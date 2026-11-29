@@ -1324,7 +1324,7 @@ def test_p1_r6_strict_uncached_auth_fingerprint_defeats_mtime_size_cache(tmp_pat
     vault = tmp_path / "vault"
     _seed_library(
         vault,
-        [_make_item("P_AUTH", ocr_status="pending", pdf_rel="Resources/Literature/Ortho/P_AUTH - Paper/P_AUTH.pdf")],
+        [_make_item("P_AUTH", ocr_status="pending", pdf_rel="[[Resources/Literature/Ortho/P_AUTH - Paper/P_AUTH.pdf]]")],
     )
     pdf_path = vault / "Resources" / "Literature" / "Ortho" / "P_AUTH - Paper" / "P_AUTH.pdf"
     original_bytes = b"%PDF-1.4\n%AUTH_ORIGINAL_BYTES\n"

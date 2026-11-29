@@ -697,8 +697,8 @@ def test_p0_r1_p1_r1_pdf_replacement_invalidates_all_rust_and_python_consumers(
     mcp_frames = {json.loads(ln)["id"]: json.loads(ln) for ln in mcp_ret_proc.stdout.splitlines() if ln.strip()}
     rs_bm25 = json.loads(mcp_frames[2]["result"]["content"][0]["text"])["data"]
     rs_like = json.loads(mcp_frames[3]["result"]["content"][0]["text"])["data"]
-    assert not any(r.get("paper_id") == "PAR_INV" for r in rs_bm25.get("chunks", rs_bm25.get("results", [])))
-    assert not any(r.get("paper_id") == "PAR_INV" for r in rs_like.get("chunks", rs_like.get("results", [])))
+    assert not any(r.get("paper_id") == "PAR_INV" for r in rs_bm25.get("matches", []))
+    assert not any(r.get("paper_id") == "PAR_INV" for r in rs_like.get("matches", []))
 
     # 3. Rust + Python base-snapshot
     _, rs_snap = _run_stdio(["memory-card", "base-snapshot", "--json"])
@@ -732,7 +732,7 @@ def test_p0_r1_p1_r1_pdf_replacement_invalidates_all_rust_and_python_consumers(
             check=True,
         ).stdout
     )["data"]
-    assert not any(c.get("paper_id") == "PAR_INV" for c in py_ret_unscoped.get("chunks", py_ret_unscoped.get("results", [])))
+    assert not any(c.get("paper_id") == "PAR_INV" for c in py_ret_unscoped.get("matches", []))
 
     # 5. Python commands/read (plain + --anchors), local_read, pdf_grounding
     py_read_plain = json.loads(
@@ -1074,6 +1074,33 @@ def test_p0_r4_r5_and_p1_r5_rust_python_parity(tmp_path: Path, monkeypatch) -> N
     assert rs_board["body_units_count"] > 0
     assert rs_board["index_status"] == "indexed"
 
+    def _call_mcp_retrieve() -> tuple[list[dict], list[dict]]:
+        mcp_reqs = "\n".join(
+            [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "r3", "version": "1.0"}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "paperforge_retrieve", "arguments": {"query": "UniqueMissingToken9911", "deep": True}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "paperforge_retrieve", "arguments": {"query": "ROI 特征", "deep": True}}}),
+            ]
+        ) + "\n"
+        mcp_proc = subprocess.run(
+            [str(bin_path), "--mcp", "--vault", str(vault)],
+            input=mcp_reqs,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        frames = {json.loads(ln)["id"]: json.loads(ln) for ln in mcp_proc.stdout.splitlines() if ln.strip()}
+        d2 = json.loads(frames[2]["result"]["content"][0]["text"])["data"]
+        d3 = json.loads(frames[3]["result"]["content"][0]["text"])["data"]
+        return list(d2.get("matches", [])), list(d3.get("matches", []))
+
+    # Pre-deletion positive control: Rust paperforge_retrieve returns PAR_R3 before deleting structural files
+    pre_m2, pre_m3 = _call_mcp_retrieve()
+    assert any(c.get("paper_id") == "PAR_R3" for c in pre_m2)
+    assert any(c.get("paper_id") == "PAR_R3" for c in pre_m3)
+
     # P0-R5: Deleting blocks.structured.jsonl (and separately structure-tree.json) invalidates ALL consumers
     def _assert_all_consumers_invalidated(expected_state: str) -> None:
         assert is_paper_ocr_invalidated(vault, "PAR_R3") == (True, expected_state)
@@ -1111,27 +1138,9 @@ def test_p0_r4_r5_and_p1_r5_rust_python_parity(tmp_path: Path, monkeypatch) -> N
         assert snap_row["ocr_asset_state"] == expected_state
         assert snap_row["index_status"] != "indexed"
 
-        mcp_reqs = "\n".join(
-            [
-                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "r3", "version": "1.0"}}}),
-                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "paperforge_retrieve", "arguments": {"query": "UniqueMissingToken9911", "deep": True}}}),
-                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "paperforge_retrieve", "arguments": {"query": "ROI 特征", "deep": True}}}),
-            ]
-        ) + "\n"
-        mcp_proc = subprocess.run(
-            [str(bin_path), "--mcp", "--vault", str(vault)],
-            input=mcp_reqs,
-            text=True,
-            encoding="utf-8",
-            capture_output=True,
-            env=env,
-            check=True,
-        )
-        frames = {json.loads(ln)["id"]: json.loads(ln) for ln in mcp_proc.stdout.splitlines() if ln.strip()}
-        d2 = json.loads(frames[2]["result"]["content"][0]["text"])["data"]
-        d3 = json.loads(frames[3]["result"]["content"][0]["text"])["data"]
-        assert not any(c.get("paper_id") == "PAR_R3" for c in d2.get("chunks", d2.get("results", [])))
-        assert not any(c.get("paper_id") == "PAR_R3" for c in d3.get("chunks", d3.get("results", [])))
+        post_m2, post_m3 = _call_mcp_retrieve()
+        assert not any(c.get("paper_id") == "PAR_R3" for c in post_m2)
+        assert not any(c.get("paper_id") == "PAR_R3" for c in post_m3)
 
     blocks_path.unlink()
     _assert_all_consumers_invalidated("missing")

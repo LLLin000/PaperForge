@@ -128,11 +128,16 @@ def _resolve_entry_pdf(vault: Path, entry: dict[str, Any]) -> Path | None:
     """Best-effort resolution of the local PDF path for a canonical index entry."""
     raw = str(entry.get("pdf_path") or "").strip()
     if raw:
-        cand = Path(raw)
-        if not cand.is_absolute():
-            cand = vault / cand
-        if cand.is_file():
-            return cand
+        cleaned = raw
+        if cleaned.startswith("[[") and cleaned.endswith("]]"):
+            cleaned = cleaned[2:-2]
+        cleaned = cleaned.split("|", 1)[0].strip()
+        if cleaned:
+            cand = Path(cleaned)
+            if not cand.is_absolute():
+                cand = vault / cleaned.replace("\\", "/")
+            if cand.is_file():
+                return cand
     paper_root = str(entry.get("paper_root") or "").strip().rstrip("/")
     key = str(entry.get("zotero_key") or "").strip()
     if paper_root and key:
