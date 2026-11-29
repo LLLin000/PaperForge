@@ -257,10 +257,15 @@ def assess_vector_substrate(
     # trigger global rebuild, and an empty stored value (old build before
     # endpoint recording) counts as "different" when a custom endpoint is
     # now configured.
+    # When zero vector rows exist AND no build has ever published an identity
+    # (has_any_rows == False and identity_version == 0), there is no prior
+    # vector space to mix or rebuild — even if _default_state() left running defaults.
+    has_published_identity = bool(has_any_rows or identity_version > 0)
     stored_endpoint_norm = (stored_endpoint or DEFAULT_OPENAI_BASE_URL).rstrip("/")
-    identity_changed = bool(
-        stored_model and current_model and stored_model != current_model
-    ) or (stored_endpoint_norm != current_endpoint)
+    identity_changed = has_published_identity and (
+        bool(stored_model and current_model and stored_model != current_model)
+        or (stored_endpoint_norm != current_endpoint)
+    )
     if identity_changed:
         reason_codes.append(
             f"vector.identity_changed({stored_model}@{stored_endpoint_norm}->{current_model}@{current_endpoint})"

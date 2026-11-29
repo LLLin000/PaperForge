@@ -135,7 +135,10 @@ def _seed_vault(vault: Path, items: list[dict]) -> None:
 
 
 def _materialize_ocr(vault: Path, key: str, *, page_count: int = 6) -> None:
+    from paperforge.worker.ocr_hash import publish_ocr_result_hash
+
     ocr_dir = vault / ".paperforge" / "ocr" / key
+    (ocr_dir / "canonical").mkdir(parents=True, exist_ok=True)
     (ocr_dir / "structure").mkdir(parents=True, exist_ok=True)
     (ocr_dir / "index").mkdir(parents=True, exist_ok=True)
     (ocr_dir / "render").mkdir(parents=True, exist_ok=True)
@@ -149,9 +152,10 @@ def _materialize_ocr(vault: Path, key: str, *, page_count: int = 6) -> None:
         {"block_id": 1, "page": 1, "role": "body", "bbox": [10, 10, 100, 40], "section_path": ["1. Introduction"], "text": f"{key} baseline osteogenesis findings."},
         {"block_id": 2, "page": 3, "role": "body", "bbox": [10, 50, 100, 80], "section_path": ["2. Methods"], "text": "75 Hz PEMF stimulation protocol."},
     ]
-    (ocr_dir / "structure" / "blocks.structured.jsonl").write_text(
-        "\n".join(json.dumps(b) for b in blocks) + "\n", encoding="utf-8"
-    )
+    blocks_jsonl = "\n".join(json.dumps(b) for b in blocks) + "\n"
+    (ocr_dir / "canonical" / "blocks.raw.jsonl").write_bytes(blocks_jsonl.encode("utf-8"))
+    raw_blocks_hash = "sha256:" + hashlib.sha256(blocks_jsonl.encode("utf-8")).hexdigest()
+    (ocr_dir / "structure" / "blocks.structured.jsonl").write_text(blocks_jsonl, encoding="utf-8")
     (ocr_dir / "structure" / "figure_inventory.json").write_text(
         json.dumps({"matched_figures": [{"figure_id": "figure_001", "page": 3, "caption_text": "Fig 1. TEM"}]}),
         encoding="utf-8",
@@ -160,7 +164,9 @@ def _materialize_ocr(vault: Path, key: str, *, page_count: int = 6) -> None:
         json.dumps({"matched_tables": [{"table_id": "table_001", "page": 4, "caption_text": "Table 1. Primers"}]}),
         encoding="utf-8",
     )
-    (ocr_dir / "index" / "role-index.json").write_text(json.dumps({}), encoding="utf-8")
+    (ocr_dir / "index" / "role-index.json").write_text(
+        json.dumps({"figure_captions": [], "table_captions": []}), encoding="utf-8"
+    )
     (ocr_dir / "index" / "structure-tree.json").write_text(
         json.dumps(
             {
@@ -193,13 +199,22 @@ def _materialize_ocr(vault: Path, key: str, *, page_count: int = 6) -> None:
     pdf_path = vault / "Resources" / "Literature" / "Ortho" / f"{key} - Study" / f"{key}.pdf"
     fp = compute_pdf_fingerprint(pdf_path) if pdf_path.is_file() else "unknown"
     (ocr_dir / "meta.json").write_text(
-        json.dumps({"ocr_status": "done", "page_count": page_count, "derived_stale": False, "raw_version": {"pdf_fingerprint": fp}}),
+        json.dumps(
+            {
+                "zotero_key": key,
+                "ocr_status": "done",
+                "page_count": page_count,
+                "derived_stale": False,
+                "raw_version": {"pdf_fingerprint": fp, "raw_blocks_hash": raw_blocks_hash},
+            }
+        ),
         encoding="utf-8",
     )
+    publish_ocr_result_hash(ocr_dir)
 
 
 def _seed_real_vectors(vault: Path, keys: list[str], *, start_rowid: int = 1) -> int:
-    """Populate genuine ``sqlite-vec`` ``vec_body`` + ``vec_body_meta`` rows for ``body_units``."""
+    """Populate genuine ``sqlite-vec`` ``vec_body`` + ``vec_objects`` rows for indexable units."""
     conn = get_connection(get_memory_db_path(vault), read_only=False)
     try:
         ensure_vec_extension(conn)
@@ -209,8 +224,15 @@ def _seed_real_vectors(vault: Path, keys: list[str], *, start_rowid: int = 1) ->
         dim = int(m.group(1)) if m else 1536
         if not row:
             conn.execute(f"CREATE VIRTUAL TABLE vec_body USING vec0(embedding float[{dim}])")
-        max_existing = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM vec_body_meta").fetchone()[0]
-        rid = max(start_rowid, int(max_existing) + 1)
+        obj_row = conn.execute("SELECT sql FROM sqlite_master WHERE name='vec_objects' AND type='table'").fetchone()
+        if not obj_row:
+            conn.execute(f"CREATE VIRTUAL TABLE vec_objects USING vec0(embedding float[{dim}])")
+
+        max_body = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM vec_body_meta").fetchone()[0]
+        body_rid = max(start_rowid, int(max_body) + 1)
+        max_obj = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM vec_objects_meta").fetchone()[0]
+        obj_rid = max(start_rowid, int(max_obj) + 1)
+
         vec_blob = struct.pack(f"<{dim}f", *([0.1] * dim))
         for k in keys:
             unit_rows = conn.execute(
@@ -218,14 +240,26 @@ def _seed_real_vectors(vault: Path, keys: list[str], *, start_rowid: int = 1) ->
                 (k,),
             ).fetchall()
             for uid, utext in unit_rows:
-                conn.execute("INSERT OR REPLACE INTO vec_body (rowid, embedding) VALUES (?, ?)", (rid, vec_blob))
+                conn.execute("INSERT OR REPLACE INTO vec_body (rowid, embedding) VALUES (?, ?)", (body_rid, vec_blob))
                 conn.execute(
                     "INSERT OR REPLACE INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, ?, 0, ?, ?)",
-                    (rid, k, uid, utext),
+                    (body_rid, k, uid, utext),
                 )
-                rid += 1
+                body_rid += 1
+
+            obj_rows = conn.execute(
+                "SELECT unit_id, caption_text FROM object_units WHERE paper_id = ? AND indexable = 1 ORDER BY rowid ASC",
+                (k,),
+            ).fetchall()
+            for uid, otext in obj_rows:
+                conn.execute("INSERT OR REPLACE INTO vec_objects (rowid, embedding) VALUES (?, ?)", (obj_rid, vec_blob))
+                conn.execute(
+                    "INSERT OR REPLACE INTO vec_objects_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, ?, 0, ?, ?)",
+                    (obj_rid, k, uid, otext or ""),
+                )
+                obj_rid += 1
         conn.commit()
-        return rid
+        return max(body_rid, obj_rid)
     finally:
         conn.close()
 
@@ -715,3 +749,362 @@ def test_e2e_cross_process_lock_kill_recovery(tmp_path: Path, monkeypatch) -> No
     ok_res = run_index_pipeline(vault, keys=["K_LOCK"])
     assert ok_res["ok"] is True
     assert ok_res["outcomes_by_key"]["K_LOCK"] == "already_current"
+
+
+def _configure_http_embedding_vault(
+    vault: Path,
+    base_url: str,
+    *,
+    model: str = "mock-embed-v1",
+    dimensions: int = 1536,
+) -> None:
+    """Configure canonical vault config (paperforge.json) to use local HTTP requests provider."""
+    from paperforge.config import set_config
+
+    set_config(vault, "vector_db_provider_type", "requests")
+    set_config(vault, "vector_db_api_base", base_url)
+    set_config(vault, "vector_db_api_model", model)
+    set_config(vault, "vector_db_dimensions", str(dimensions))
+
+
+def _extract_mcp_jobs(st_resp: dict) -> list[dict]:
+    jobs_payload = json.loads(st_resp["content"][0]["text"])["data"]["daemon_jobs"]
+    if isinstance(jobs_payload, dict):
+        return [
+            *(jobs_payload.get("jobs") or []),
+            *(jobs_payload.get("active") or []),
+            *(jobs_payload.get("recent") or []),
+        ]
+    return list(jobs_payload or [])
+
+
+def _start_local_embedding_server(dim: int = 1536):
+    import contextlib
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    state = {
+        "requests": [],
+        "gate_enabled": False,
+        "entered": threading.Event(),
+        "release": threading.Event(),
+    }
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            if not self.path.rstrip("/").endswith("/embeddings"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            req_body = json.loads(raw.decode("utf-8"))
+            state["requests"].append({"path": self.path, "body": req_body})
+            if state["gate_enabled"]:
+                state["entered"].set()
+                state["release"].wait(timeout=15.0)
+            inputs = req_body.get("input") or []
+            data = [{"embedding": [0.1] * dim, "index": i} for i in range(len(inputs))]
+            payload = json.dumps({"data": data, "model": req_body.get("model") or "mock-embed-v1"}).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    @contextlib.contextmanager
+    def _ctx():
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            yield f"http://127.0.0.1:{port}/v1", state
+        finally:
+            state["release"].set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    return _ctx()
+
+
+def test_e2e_mcp_real_http_embedding_job_and_post_dryrun_token_invalidation(tmp_path: Path) -> None:
+    """Real ``--mcp`` daemon drives a non-empty local HTTP embedding job and invalidates stale tokens."""
+    bin_path = _daemon_bin()
+    vault = tmp_path / "vault"
+    _seed_vault(vault, [_make_paper_workspace(vault, "K_HTTP", has_pdf=True, ocr_status="done")])
+    _materialize_ocr(vault, "K_HTTP")
+    build_for_keys(vault, keys=None)
+
+    with _start_local_embedding_server() as (base_url, srv_state):
+        _configure_http_embedding_vault(vault, base_url)
+        env = os.environ.copy()
+        for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env.pop(pk, None)
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+        env["no_proxy"] = "127.0.0.1,localhost"
+        env["PAPERFORGE_PYTHON_EXE"] = sys.executable
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        env["PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT"] = "mock-key"
+
+        proc = subprocess.Popen(
+            [str(bin_path), "--mcp", "--vault", str(vault)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        req_id = 1
+
+        def rpc(method: str, params: dict) -> dict:
+            nonlocal req_id
+            rid = req_id
+            req_id += 1
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, f"MCP daemon exited; stderr={proc.stderr.read() if proc.stderr else ''}"
+            return json.loads(line)
+
+        try:
+            rpc(
+                "initialize",
+                {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e-http", "version": "1.0"}},
+            )
+            dry1 = rpc(
+                "tools/call",
+                {"name": "paperforge_job", "arguments": {"action": "index", "paper_keys": ["K_HTTP"], "dry_run": True}},
+            )["result"]
+            dry1_data = json.loads(dry1["content"][0]["text"])["data"]
+            old_token = dry1_data["plan_token"]
+            assert old_token.startswith("pfplan:")
+            assert dry1_data["needs_embed_keys"] == ["K_HTTP"]
+
+            # Mutate embedding endpoint AFTER dry_run -> mutated dry_run MUST produce a distinct token, and old plan_token MUST be rejected before any HTTP call
+            _configure_http_embedding_vault(vault, base_url + "/mutated")
+            dry_mut = rpc(
+                "tools/call",
+                {"name": "paperforge_job", "arguments": {"action": "index", "paper_keys": ["K_HTTP"], "dry_run": True}},
+            )["result"]
+            mutated_token = json.loads(dry_mut["content"][0]["text"])["data"]["plan_token"]
+            assert mutated_token != old_token
+
+            bad_submit = rpc(
+                "tools/call",
+                {
+                    "name": "paperforge_job",
+                    "arguments": {
+                        "action": "index",
+                        "paper_keys": ["K_HTTP"],
+                        "confirm": True,
+                        "plan_token": old_token,
+                    },
+                },
+            )["result"]
+            if bad_submit.get("isError") is True:
+                err_txt = bad_submit["content"][0]["text"]
+                assert "ACTION_CONFIRMATION_REQUIRED" in err_txt or "plan_token" in err_txt
+            else:
+                bad_data = json.loads(bad_submit["content"][0]["text"])["data"]
+                bad_jid = (bad_data.get("job") or {}).get("job_id") or bad_data.get("job_id")
+                deadline = time.monotonic() + 25.0
+                term = None
+                while time.monotonic() < deadline:
+                    st = rpc("tools/call", {"name": "paperforge_job", "arguments": {"action": "status"}})["result"]
+                    found = [j for j in _extract_mcp_jobs(st) if j.get("job_id") == bad_jid]
+                    if found and found[0].get("status") in {"failed", "completed", "succeeded", "cancelled"}:
+                        term = found[0]
+                        break
+                    time.sleep(0.15)
+                assert term is not None and term["status"] == "failed", term
+            assert srv_state["requests"] == []
+
+            # Restore valid mock endpoint -> fresh dry_run matches original deterministic token -> submit real managed MCP job
+            _configure_http_embedding_vault(vault, base_url)
+            dry2 = rpc(
+                "tools/call",
+                {"name": "paperforge_job", "arguments": {"action": "index", "paper_keys": ["K_HTTP"], "dry_run": True}},
+            )["result"]
+            fresh_token = json.loads(dry2["content"][0]["text"])["data"]["plan_token"]
+            assert fresh_token == old_token
+            assert fresh_token != mutated_token
+
+            ok_submit = rpc(
+                "tools/call",
+                {
+                    "name": "paperforge_job",
+                    "arguments": {
+                        "action": "index",
+                        "paper_keys": ["K_HTTP"],
+                        "confirm": True,
+                        "plan_token": fresh_token,
+                    },
+                },
+            )["result"]
+            assert ok_submit.get("isError") is not True, ok_submit
+            ok_data = json.loads(ok_submit["content"][0]["text"])["data"]
+            job_id = (ok_data.get("job") or {}).get("job_id") or ok_data.get("job_id")
+            assert job_id
+
+            deadline = time.monotonic() + 60.0
+            final_job = None
+            while time.monotonic() < deadline:
+                st = rpc("tools/call", {"name": "paperforge_job", "arguments": {"action": "status"}})["result"]
+                found = [j for j in _extract_mcp_jobs(st) if j.get("job_id") == job_id]
+                if found and found[0].get("status") in {"completed", "succeeded", "failed", "cancelled"}:
+                    final_job = found[0]
+                    break
+                time.sleep(0.5)
+            assert final_job is not None, "Timed out waiting for local-HTTP MCP index job"
+            assert final_job["status"] in {"completed", "succeeded"}, final_job
+            assert len(srv_state["requests"]) >= 1
+            assert "K_HTTP" in _knn_paper_ids(vault)
+
+            board_resp = rpc("tools/call", {"name": "paperforge_paper_board", "arguments": {"paper_key": "K_HTTP"}})["result"]
+            board_data = json.loads(board_resp["content"][0]["text"])["data"]
+            assert board_data["tier1_inventory"]["index_status"] == "indexed"
+        finally:
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=10)
+
+
+def test_e2e_mcp_real_midrun_cancel_and_clean_recovery(tmp_path: Path) -> None:
+    """Real mid-run ``paperforge_job(action='cancel')`` leaves DB intact and recovers cleanly."""
+    bin_path = _daemon_bin()
+    vault = tmp_path / "vault"
+    _seed_vault(vault, [_make_paper_workspace(vault, "K_CAN", has_pdf=True, ocr_status="done")])
+    _materialize_ocr(vault, "K_CAN")
+    build_for_keys(vault, keys=None)
+
+    with _start_local_embedding_server() as (base_url, srv_state):
+        srv_state["gate_enabled"] = True
+        _configure_http_embedding_vault(vault, base_url)
+        env = os.environ.copy()
+        for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env.pop(pk, None)
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+        env["no_proxy"] = "127.0.0.1,localhost"
+        env["PAPERFORGE_PYTHON_EXE"] = sys.executable
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        env["PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT"] = "mock-key"
+
+        proc = subprocess.Popen(
+            [str(bin_path), "--mcp", "--vault", str(vault)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            env=env,
+        )
+        req_id = 1
+
+        def rpc(method: str, params: dict) -> dict:
+            nonlocal req_id
+            rid = req_id
+            req_id += 1
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, f"MCP daemon exited; stderr={proc.stderr.read() if proc.stderr else ''}"
+            return json.loads(line)
+
+        try:
+            rpc(
+                "initialize",
+                {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e-cancel", "version": "1.0"}},
+            )
+            dry1 = rpc(
+                "tools/call",
+                {"name": "paperforge_job", "arguments": {"action": "index", "paper_keys": ["K_CAN"], "dry_run": True}},
+            )["result"]
+            tok1 = json.loads(dry1["content"][0]["text"])["data"]["plan_token"]
+
+            sub1 = rpc(
+                "tools/call",
+                {
+                    "name": "paperforge_job",
+                    "arguments": {"action": "index", "paper_keys": ["K_CAN"], "confirm": True, "plan_token": tok1},
+                },
+            )["result"]
+            assert sub1.get("isError") is not True, sub1
+            sub1_data = json.loads(sub1["content"][0]["text"])["data"]
+            job1_id = (sub1_data.get("job") or {}).get("job_id") or sub1_data.get("job_id")
+            assert job1_id
+
+            assert srv_state["entered"].wait(timeout=15.0), "Worker did not hit /v1/embeddings within 15s"
+            cancel_resp = rpc(
+                "tools/call",
+                {"name": "paperforge_job", "arguments": {"action": "cancel", "job_id": job1_id}},
+            )["result"]
+            assert cancel_resp.get("isError") is not True, cancel_resp
+
+            # Keep HTTP request blocked until daemon cancel settles (grace + hard terminate),
+            # proving cancel interrupts an in-flight provider stall without writing partial vectors.
+            deadline = time.monotonic() + 25.0
+            term1 = None
+            while time.monotonic() < deadline:
+                st = rpc("tools/call", {"name": "paperforge_job", "arguments": {"action": "status"}})["result"]
+                found = [j for j in _extract_mcp_jobs(st) if j.get("job_id") == job1_id]
+                if found and found[0].get("status") in {"cancelled", "failed", "completed", "succeeded"}:
+                    term1 = found[0]
+                    break
+                time.sleep(0.3)
+            srv_state["release"].set()
+            assert term1 is not None
+            assert term1["status"] in {"cancelled", "failed"}, term1
+
+            # Paper stays intact at indexed_text_only with readable memory DB
+            board_mid = rpc("tools/call", {"name": "paperforge_paper_board", "arguments": {"paper_key": "K_CAN"}})["result"]
+            mid_data = json.loads(board_mid["content"][0]["text"])["data"]
+            assert mid_data["tier1_inventory"]["index_status"] == "indexed_text_only"
+
+            # Release gate -> subsequent clean re-run completes to indexed
+            srv_state["gate_enabled"] = False
+            dry2 = rpc(
+                "tools/call",
+                {"name": "paperforge_job", "arguments": {"action": "index", "paper_keys": ["K_CAN"], "dry_run": True}},
+            )["result"]
+            tok2 = json.loads(dry2["content"][0]["text"])["data"]["plan_token"]
+            sub2 = rpc(
+                "tools/call",
+                {
+                    "name": "paperforge_job",
+                    "arguments": {"action": "index", "paper_keys": ["K_CAN"], "confirm": True, "plan_token": tok2},
+                },
+            )["result"]
+            assert sub2.get("isError") is not True, sub2
+            sub2_data = json.loads(sub2["content"][0]["text"])["data"]
+            job2_id = (sub2_data.get("job") or {}).get("job_id") or sub2_data.get("job_id")
+
+            deadline2 = time.monotonic() + 30.0
+            term2 = None
+            while time.monotonic() < deadline2:
+                st = rpc("tools/call", {"name": "paperforge_job", "arguments": {"action": "status"}})["result"]
+                found = [j for j in _extract_mcp_jobs(st) if j.get("job_id") == job2_id]
+                if found and found[0].get("status") in {"completed", "succeeded", "failed", "cancelled"}:
+                    term2 = found[0]
+                    break
+                time.sleep(0.15)
+            assert term2 is not None and term2["status"] in {"completed", "succeeded"}, term2
+
+            board_end = rpc("tools/call", {"name": "paperforge_paper_board", "arguments": {"paper_key": "K_CAN"}})["result"]
+            end_data = json.loads(board_end["content"][0]["text"])["data"]
+            assert end_data["tier1_inventory"]["index_status"] == "indexed"
+        finally:
+            srv_state["release"].set()
+            if proc.stdin:
+                proc.stdin.close()
+            proc.wait(timeout=10)

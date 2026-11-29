@@ -77,7 +77,8 @@ def _resolve_auth_binding_context(vault: Path) -> dict[str, str]:
         embed_provider_type = str(getattr(vals.get("vector_db_provider_type"), "value", "") or "").strip()
         embed_endpoint = str(getattr(vals.get("vector_db_api_base"), "value", "") or "").strip()
         embed_model = str(getattr(vals.get("vector_db_api_model"), "value", "") or "").strip()
-        embed_dims = str(getattr(vals.get("vector_db_api_dimensions"), "value", "") or "").strip()
+        dims_cv = vals.get("vector_db_dimensions") or vals.get("vector_db_api_dimensions")
+        embed_dims = str(getattr(dims_cv, "value", "") or "").strip()
     except ConfigError as exc:
         logger.debug("auth binding context config read skipped: %s", exc)
 

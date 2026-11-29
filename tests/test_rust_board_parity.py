@@ -521,3 +521,387 @@ def test_p1_04_rust_python_read_exact_parity_tables_headings_and_page_bounds(tmp
     py_oob = subprocess.run([sys.executable, "-m", "paperforge", "--vault", str(vault), "read", "PAR00002", "--pages", "99", "--json"], capture_output=True, text=True, encoding="utf-8")
     assert py_oob.returncode != 0
     assert frames[3]["exit_code"] != 0
+
+
+def test_p0_r1_p1_r1_pdf_replacement_invalidates_all_rust_and_python_consumers(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+    import struct
+    import pymupdf as fitz
+
+    from paperforge.embedding.search import hybrid_search
+    from paperforge.memory.builder import build_for_keys
+    from paperforge.memory.db import ensure_vec_extension, get_connection, get_memory_db_path
+    from paperforge.services.local_read import read_paper_local
+    from paperforge.services.memory_card_service import get_base_table_snapshot
+    from paperforge.services.pdf_grounding import ground_target_in_pdf
+    from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
+
+    def _pdf_bytes(text: str) -> bytes:
+        doc = fitz.open()
+        try:
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((72, 72), text)
+            return doc.tobytes()
+        finally:
+            doc.close()
+
+    vault = _seed_parity_vault(tmp_path, key="PAR_INV")
+    bin_path = _daemon_bin()
+    ws = vault / "Resources" / "Literature" / "Ortho" / "PAR_INV - Parity Test"
+    pdf_path = ws / "PAR_INV.pdf"
+    pdf_path.write_bytes(_pdf_bytes("UniqueStaleToken7788 initial cohort results."))
+
+    ocr_dir = vault / ".paperforge" / "ocr" / "PAR_INV"
+    (ocr_dir / "render").mkdir(parents=True, exist_ok=True)
+    ft = "<!-- page 1 -->\n# Abstract\nUniqueStaleToken7788 initial cohort results.\n"
+    (ocr_dir / "fulltext.md").write_text(ft, encoding="utf-8")
+    (ocr_dir / "render" / "fulltext.md").write_text(ft, encoding="utf-8")
+    (ocr_dir / "structure" / "blocks.structured.jsonl").write_text(
+        json.dumps(
+            {
+                "block_id": 1,
+                "page": 1,
+                "role": "body",
+                "bbox": [60, 50, 420, 110],
+                "page_width": 595,
+                "page_height": 842,
+                "section_path": "Abstract",
+                "text": "UniqueStaleToken7788 initial cohort results.",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (ocr_dir / "structure" / "table_inventory.json").write_text(
+        json.dumps(
+            {
+                "matched_tables": [
+                    {
+                        "table_id": "table_001",
+                        "page": 1,
+                        "caption_text": "Table 1 UniqueStaleToken7788 table",
+                        "markdown": "| Metric | Val |\n|---|---|\n| UniqueStaleToken7788 | 0.91 |",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ocr_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "ocr_status": "done",
+                "page_count": 1,
+                "derived_stale": False,
+                "raw_version": {"pdf_fingerprint": compute_pdf_fingerprint(pdf_path)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    from paperforge.worker.asset_index import read_index
+
+    idx_doc = read_index(vault)
+    for it in idx_doc.get("items", []):
+        if it.get("zotero_key") == "PAR_INV":
+            it["pdf_path"] = pdf_path.relative_to(vault).as_posix()
+    atomic_write_index(vault / ".paperforge" / "indexes" / "formal-library.json", idx_doc)
+    build_for_keys(vault, keys=None)
+
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_vec_extension(conn)
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_body USING vec0(embedding float[1536])")
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_objects USING vec0(embedding float[1536])")
+        blob = struct.pack("<1536f", *([0.1] * 1536))
+        for i, (uid, utxt) in enumerate(
+            conn.execute("SELECT unit_id, unit_text FROM body_units WHERE paper_id = 'PAR_INV' AND indexable = 1").fetchall(),
+            start=1,
+        ):
+            conn.execute("INSERT INTO vec_body (rowid, embedding) VALUES (?, ?)", (i, blob))
+            conn.execute(
+                "INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, 'PAR_INV', ?, ?, ?)",
+                (i, i - 1, uid, utxt),
+            )
+        for j, (uid, summary) in enumerate(
+            conn.execute("SELECT unit_id, caption_text FROM object_units WHERE paper_id = 'PAR_INV' AND indexable = 1").fetchall(),
+            start=10,
+        ):
+            conn.execute("INSERT INTO vec_objects (rowid, embedding) VALUES (?, ?)", (j, blob))
+            conn.execute(
+                "INSERT INTO vec_objects_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, 'PAR_INV', ?, ?, ?)",
+                (j, j - 10, uid, summary),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Overwrite PDF AFTER full indexing -> stale OCR + body/object/vector assets must ALL be invalidated
+    pdf_path.write_bytes(_pdf_bytes("FreshReplacedPdfContent9911 completely new article."))
+
+    env = os.environ.copy()
+    env["PAPERFORGE_PYTHON_EXE"] = sys.executable
+    env["PYTHONPATH"] = str(REPO_ROOT)
+
+    def _run_stdio(argv: list[str]) -> tuple[dict, dict]:
+        proc = subprocess.run(
+            [str(bin_path), "--stdio"],
+            input=json.dumps({"id": 1, "op": "cli.exec", "vault": str(vault), "argv": argv})
+            + "\n"
+            + json.dumps({"id": 2, "op": "shutdown"})
+            + "\n",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        frame = json.loads(proc.stdout.splitlines()[0])
+        return frame, json.loads(frame["stdout"])["data"]
+
+    # 1. Rust paper-board, pull --kind structure, pull --kind objects
+    _, board = _run_stdio(["paper-board", "PAR_INV", "--json"])
+    assert board["tier1_inventory"]["index_status"] == "needs_repair"
+    assert board["tier1_inventory"]["ocr_asset_state"] == "pdf_replaced"
+    assert board["tier1_inventory"]["structure_valid"] is False
+    assert board["tier1_inventory"]["structure_tree"] is None
+
+    _, pull_struct = _run_stdio(["pull", "PAR_INV", "--kind", "structure", "--json"])
+    assert pull_struct["ocr_asset_state"] == "pdf_replaced"
+    assert pull_struct["structure_valid"] is False
+    assert pull_struct["items"] == []
+
+    _, pull_obj = _run_stdio(["pull", "PAR_INV", "--kind", "objects", "--json"])
+    assert pull_obj["ocr_asset_state"] == "pdf_replaced"
+    assert pull_obj["structure_valid"] is False
+    assert pull_obj["items"] == []
+
+    # 2. Rust native BM25 + LIKE-triggering CJK query via --mcp paperforge_retrieve(deep=True)
+    mcp_reqs = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "parity-ret", "version": "1.0"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "paperforge_retrieve", "arguments": {"query": "UniqueStaleToken7788", "deep": True}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "paperforge_retrieve", "arguments": {"query": "ROI 特征", "deep": True}}}),
+        ]
+    ) + "\n"
+    mcp_ret_proc = subprocess.run(
+        [str(bin_path), "--mcp", "--vault", str(vault)],
+        input=mcp_reqs,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        env=env,
+        check=True,
+    )
+    mcp_frames = {json.loads(ln)["id"]: json.loads(ln) for ln in mcp_ret_proc.stdout.splitlines() if ln.strip()}
+    rs_bm25 = json.loads(mcp_frames[2]["result"]["content"][0]["text"])["data"]
+    rs_like = json.loads(mcp_frames[3]["result"]["content"][0]["text"])["data"]
+    assert not any(r.get("paper_id") == "PAR_INV" for r in rs_bm25.get("chunks", rs_bm25.get("results", [])))
+    assert not any(r.get("paper_id") == "PAR_INV" for r in rs_like.get("chunks", rs_like.get("results", [])))
+
+    # 3. Rust + Python base-snapshot
+    _, rs_snap = _run_stdio(["memory-card", "base-snapshot", "--json"])
+    py_snap = get_base_table_snapshot(vault)
+    assert rs_snap["rows"]["PAR_INV"]["index_status"] == "needs_repair"
+    assert py_snap["rows"]["PAR_INV"]["index_status"] == "needs_repair"
+
+    # 4. Python hybrid_search + commands/retrieve
+    monkeypatch.setattr("paperforge.embedding.search._vec_search", lambda *_a, **_kw: [])
+    assert hybrid_search(vault, "UniqueStaleToken7788") == []
+    assert hybrid_search(vault, "UniqueStaleToken7788", paper_id="PAR_INV") == []
+
+    py_ret_scoped = json.loads(
+        subprocess.run(
+            [sys.executable, "-m", "paperforge", "--vault", str(vault), "retrieve", "UniqueStaleToken7788", "--paper", "PAR_INV", "--deep", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout
+    )["data"]
+    assert py_ret_scoped.get("fulltext_unavailable") is True
+    assert py_ret_scoped.get("matches", []) == []
+
+    py_ret_unscoped = json.loads(
+        subprocess.run(
+            [sys.executable, "-m", "paperforge", "--vault", str(vault), "retrieve", "UniqueStaleToken7788", "--deep", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout
+    )["data"]
+    assert not any(c.get("paper_id") == "PAR_INV" for c in py_ret_unscoped.get("chunks", py_ret_unscoped.get("results", [])))
+
+    # 5. Python commands/read (plain + --anchors), local_read, pdf_grounding
+    py_read_plain = json.loads(
+        subprocess.run(
+            [sys.executable, "-m", "paperforge", "--vault", str(vault), "read", "PAR_INV", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout
+    )["data"]
+    assert "UniqueStaleToken7788" not in json.dumps(py_read_plain)
+
+    py_read_anc = json.loads(
+        subprocess.run(
+            [sys.executable, "-m", "paperforge", "--vault", str(vault), "read", "PAR_INV", "--anchors", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout
+    )["data"]
+    assert py_read_anc.get("source") != "ocr_fulltext"
+    assert "UniqueStaleToken7788" not in json.dumps(py_read_anc)
+
+    lr = read_paper_local(vault, "PAR_INV", "UniqueStaleToken7788")
+    assert lr["status"] != "matched"
+
+    with pytest.raises(ValueError):
+        ground_target_in_pdf(vault, "PAR_INV", pdf_path, quote="UniqueStaleToken7788")
+
+
+def test_p0_r3_p1_r1_partial_and_object_vector_4_consumer_parity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import struct
+    from paperforge.memory.builder import build_for_keys
+    from paperforge.memory.db import ensure_vec_extension, get_connection, get_memory_db_path
+    from paperforge.services.index_pipeline import plan_index_run
+    from paperforge.services.memory_card_service import get_base_table_snapshot
+    from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
+
+    vault = _seed_parity_vault(tmp_path, key="PAR_VEC")
+    bin_path = _daemon_bin()
+    ws = vault / "Resources" / "Literature" / "Ortho" / "PAR_VEC - Parity Test"
+    pdf_path = ws / "PAR_VEC.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n%PAR_VEC\n")
+    ocr_dir = vault / ".paperforge" / "ocr" / "PAR_VEC"
+    (ocr_dir / "fulltext.md").write_text(
+        "<!-- page 1 -->\n# 1. Introduction\nBaseline osteogenesis findings across patient cohort.\n\n"
+        "# 2. Methods\nRandomized pulsed electromagnetic field stimulation protocol.\n",
+        encoding="utf-8",
+    )
+    (ocr_dir / "index" / "structure-tree.json").write_text(
+        json.dumps(
+            {
+                "paper_id": "PAR_VEC",
+                "nodes": [
+                    {"node_id": "n1", "title": "1. Introduction", "level": 1, "page_span": [1, 1], "own_block_ids": ["p1:1"], "subtree_block_ids": ["p1:1"], "children": []},
+                    {"node_id": "n2", "title": "2. Methods", "level": 1, "page_span": [1, 1], "own_block_ids": ["p1:2"], "subtree_block_ids": ["p1:2", "p1:3"], "children": []},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ocr_dir / "index" / "role-index.json").write_text(
+        json.dumps(
+            {
+                "table_captions": [
+                    {"table_id": "table_001", "page": 1, "block_id": 3, "text": "Table 1. Cohort summary metrics for parity validation."}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ocr_dir / "structure" / "blocks.structured.jsonl").write_text(
+        json.dumps({"block_id": 1, "page": 1, "role": "body", "section_path": "1. Introduction", "text": "Baseline osteogenesis findings across patient cohort."})
+        + "\n"
+        + json.dumps({"block_id": 2, "page": 1, "role": "body", "section_path": "2. Methods", "text": "Randomized pulsed electromagnetic field stimulation protocol."})
+        + "\n"
+        + json.dumps({"block_id": 3, "page": 1, "role": "table_caption", "section_path": "2. Methods", "text": "Table 1. Cohort summary metrics for parity validation."})
+        + "\n",
+        encoding="utf-8",
+    )
+    (ocr_dir / "structure" / "table_inventory.json").write_text(
+        json.dumps({"matched_tables": [{"table_id": "table_001", "page": 1, "caption_text": "Table 1", "markdown": "| A | B |\n|---|---|\n| 1 | 2 |"}]}),
+        encoding="utf-8",
+    )
+    (ocr_dir / "meta.json").write_text(
+        json.dumps({"ocr_status": "done", "page_count": 1, "derived_stale": False, "raw_version": {"pdf_fingerprint": compute_pdf_fingerprint(pdf_path)}}),
+        encoding="utf-8",
+    )
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        conn.execute("UPDATE papers SET pdf_path = ? WHERE zotero_key = 'PAR_VEC'", (pdf_path.as_posix(),))
+        conn.commit()
+    finally:
+        conn.close()
+    build_for_keys(vault, keys=None)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    def _four_statuses() -> tuple[str, str, str, str]:
+        py_plan = plan_index_run(vault, keys=["PAR_VEC"])["papers"][0]["current_status"]
+        py_base = get_base_table_snapshot(vault)["rows"]["PAR_VEC"]["index_status"]
+        rs_snap = json.loads(
+            subprocess.run(
+                [str(bin_path), "--stdio"],
+                input=json.dumps({"id": 1, "op": "cli.exec", "vault": str(vault), "argv": ["memory-card", "base-snapshot", "--json"]})
+                + "\n"
+                + json.dumps({"id": 2, "op": "shutdown"})
+                + "\n",
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                check=True,
+            ).stdout.splitlines()[0]
+        )
+        rs_base = json.loads(rs_snap["stdout"])["data"]["rows"]["PAR_VEC"]["index_status"]
+        rs_board = json.loads(
+            subprocess.run(
+                [str(bin_path), "--vault", str(vault), "paper-board", "--key", "PAR_VEC"],
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                check=True,
+            ).stdout
+        )["data"]["tier1_inventory"]["index_status"]
+        return py_plan, py_base, rs_base, rs_board
+
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_vec_extension(conn)
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_body USING vec0(embedding float[1536])")
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_objects USING vec0(embedding float[1536])")
+        body_units = conn.execute("SELECT unit_id, unit_text FROM body_units WHERE paper_id = 'PAR_VEC' AND indexable = 1").fetchall()
+        obj_units = conn.execute("SELECT unit_id, caption_text FROM object_units WHERE paper_id = 'PAR_VEC' AND indexable = 1").fetchall()
+        assert len(body_units) >= 2 and len(obj_units) >= 1
+        blob = struct.pack("<1536f", *([0.1] * 1536))
+        # Partial body vectors (1 of 2) -> all 4 consumers must report indexed_text_only
+        conn.execute("INSERT INTO vec_body (rowid, embedding) VALUES (1, ?)", (blob,))
+        conn.execute("INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (1, 'PAR_VEC', 0, ?, ?)", (body_units[0][0], body_units[0][1]))
+        conn.commit()
+    finally:
+        conn.close()
+    assert _four_statuses() == ("indexed_text_only", "indexed_text_only", "indexed_text_only", "indexed_text_only")
+
+    # Full body vectors (2 of 2) but missing object vectors (0 of 1) -> STILL indexed_text_only across all 4
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_vec_extension(conn)
+        blob = struct.pack("<1536f", *([0.1] * 1536))
+        for idx, (uid, utxt) in enumerate(body_units[1:], start=2):
+            conn.execute("INSERT INTO vec_body (rowid, embedding) VALUES (?, ?)", (idx, blob))
+            conn.execute("INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, 'PAR_VEC', ?, ?, ?)", (idx, idx - 1, uid, utxt))
+        conn.commit()
+    finally:
+        conn.close()
+    assert _four_statuses() == ("indexed_text_only", "indexed_text_only", "indexed_text_only", "indexed_text_only")
+
+    # Complete object vectors too -> all 4 converge on indexed
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_vec_extension(conn)
+        blob = struct.pack("<1536f", *([0.1] * 1536))
+        for idx, (uid, summary) in enumerate(obj_units, start=10):
+            conn.execute("INSERT INTO vec_objects (rowid, embedding) VALUES (?, ?)", (idx, blob))
+            conn.execute("INSERT INTO vec_objects_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, 'PAR_VEC', ?, ?, ?)", (idx, idx - 10, uid, summary))
+        conn.commit()
+    finally:
+        conn.close()
+    assert _four_statuses() == ("indexed", "indexed", "indexed", "indexed")

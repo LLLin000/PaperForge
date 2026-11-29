@@ -728,3 +728,389 @@ def test_p1_03_and_p1_05_unverified_corrupt_ocr_and_fail_closed_vector_substrate
         assert len(knn) == 1 and knn[0][0] == "P_LEG"
     finally:
         conn_ro.close()
+
+
+def test_p0_r2_plan_token_binding_and_cli_confirm_contract(tmp_path: Path, monkeypatch) -> None:
+    import os
+    from paperforge.config import set_config
+
+    vault = tmp_path / "vault_a"
+    vault_b = tmp_path / "vault_b"
+    pdf_a = vault / "Resources" / "Literature" / "Ortho" / "P_TOK - Paper" / "P_TOK.pdf"
+    _seed_library(vault, [_make_item("P_TOK", ocr_status="pending")])
+    _seed_library(vault_b, [_make_item("P_TOK", ocr_status="pending")])
+    pdf_a.write_bytes(b"%PDF-1.4\n%same-length-AAAA\n")
+    (vault_b / "Resources" / "Literature" / "Ortho" / "P_TOK - Paper" / "P_TOK.pdf").write_bytes(
+        b"%PDF-1.4\n%same-length-AAAA\n"
+    )
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    plan1 = plan_index_run(vault, keys=["P_TOK"])
+    plan_vault_b = plan_index_run(vault_b, keys=["P_TOK"])
+    assert plan1["plan_token"] != plan_vault_b["plan_token"]
+
+    # Same byte length & same page structure PDF mutation MUST invalidate plan_token
+    pdf_a.write_bytes(b"%PDF-1.4\n%same-length-BBBB\n")
+    plan2 = plan_index_run(vault, keys=["P_TOK"])
+    assert plan2["plan_token"] != plan1["plan_token"]
+
+    # Mutating embedding endpoint/model MUST invalidate plan_token
+    set_config(vault, "vector_db_api_base", "http://127.0.0.1:18080/v1")
+    set_config(vault, "vector_db_api_model", "mock-embed-v2")
+    plan3 = plan_index_run(vault, keys=["P_TOK"])
+    assert plan3["plan_token"] != plan2["plan_token"]
+
+    # Missing plan_token under require_plan_token_for_remote=True rejects & settles all 7-state keys
+    missing_tok = run_index_pipeline(
+        vault,
+        keys=["P_TOK"],
+        require_plan_token_for_remote=True,
+        expected_plan_token=None,
+    )
+    assert missing_tok["ok"] is False
+    assert missing_tok["error_code"] == "action.confirmation_required"
+    assert missing_tok["reason"] == "plan_token_missing"
+    assert missing_tok["outcomes_by_key"] == {"P_TOK": "blocked"}
+    assert missing_tok["final_status_by_key"] == {"P_TOK": "pdf_only"}
+
+    # CLI `--confirm` WITHOUT `--plan-token` MUST exit 3 with ACTION_CONFIRMATION_REQUIRED
+    env = os.environ.copy()
+    env["PAPERFORGE_CREDENTIAL_OCR__DEFAULT"] = "mock-ocr-key"
+    proc_no_tok = subprocess.run(
+        [sys.executable, "-m", "paperforge", "--vault", str(vault), "index", "--key", "P_TOK", "--confirm", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=30,
+    )
+    assert proc_no_tok.returncode == 3
+    assert json.loads(proc_no_tok.stdout)["error"]["code"] == "action.confirmation_required"
+
+    # CLI `--confirm --plan-token <tok>` passes confirmation guard (may still fail later on offline dummy key, never exit 3)
+    proc_dry = subprocess.run(
+        [sys.executable, "-m", "paperforge", "--vault", str(vault), "index", "--key", "P_TOK", "--dry-run", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=True,
+        timeout=30,
+    )
+    cli_tok = json.loads(proc_dry.stdout)["data"]["plan_token"]
+    proc_wrong_tok = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "paperforge",
+            "--vault",
+            str(vault),
+            "index",
+            "--key",
+            "P_TOK",
+            "--confirm",
+            "--plan-token",
+            "pfplan:0000000000000000",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        timeout=30,
+    )
+    assert proc_wrong_tok.returncode == 3
+    assert json.loads(proc_wrong_tok.stdout)["error"]["code"] == "action.confirmation_required"
+
+    # With active OCR controller lock, valid `--confirm --plan-token <cli_tok>` passes auth gate and hits busy (exit != 3)
+    lock_file = vault / ".paperforge" / "ocr" / "controller.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_text("busy", encoding="utf-8")
+    try:
+        proc_with_tok = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "paperforge",
+                "--vault",
+                str(vault),
+                "index",
+                "--key",
+                "P_TOK",
+                "--confirm",
+                "--plan-token",
+                cli_tok,
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=30,
+        )
+        assert proc_with_tok.returncode != 3
+        assert json.loads(proc_with_tok.stdout)["error"]["code"] == "action.busy"
+    finally:
+        lock_file.unlink(missing_ok=True)
+
+
+def test_p0_r3_partial_body_and_object_vectors_plus_lineage_and_unverified_settlement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("P_OBJ", ocr_status="done")])
+    ocr_dir = vault / ".paperforge" / "ocr" / "P_OBJ"
+    (ocr_dir / "structure").mkdir(parents=True, exist_ok=True)
+    (ocr_dir / "index").mkdir(parents=True, exist_ok=True)
+    (ocr_dir / "fulltext.md").write_text(
+        "<!-- page 1 -->\n# 1. Introduction\nBaseline osteogenesis body chunk A with extended cohort details.\n\n"
+        "# 2. Methods\nStimulation protocol body chunk B with randomized assignment.\n",
+        encoding="utf-8",
+    )
+    (ocr_dir / "index" / "structure-tree.json").write_text(
+        json.dumps(
+            {
+                "paper_id": "P_OBJ",
+                "nodes": [
+                    {"node_id": "n1", "title": "1. Introduction", "level": 1, "page_span": [1, 1], "own_block_ids": ["p1:1"], "subtree_block_ids": ["p1:1"], "children": []},
+                    {"node_id": "n2", "title": "2. Methods", "level": 1, "page_span": [1, 1], "own_block_ids": ["p1:2"], "subtree_block_ids": ["p1:2", "p1:3"], "children": []},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ocr_dir / "index" / "role-index.json").write_text(
+        json.dumps(
+            {
+                "table_captions": [
+                    {"table_id": "table_001", "page": 1, "block_id": 3, "text": "Table 1. Cohort summary metrics for randomized arms."}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ocr_dir / "structure" / "blocks.structured.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"block_id": 1, "page": 1, "role": "body", "bbox": [0, 0, 10, 10], "section_path": "1. Introduction", "text": "Baseline osteogenesis body chunk A with extended cohort details."}),
+                json.dumps({"block_id": 2, "page": 1, "role": "body", "bbox": [0, 20, 10, 30], "section_path": "2. Methods", "text": "Stimulation protocol body chunk B with randomized assignment."}),
+                json.dumps({"block_id": 3, "page": 1, "role": "table_caption", "bbox": [0, 40, 10, 50], "section_path": "2. Methods", "text": "Table 1. Cohort summary metrics for randomized arms."}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (ocr_dir / "structure" / "table_inventory.json").write_text(
+        json.dumps(
+            {
+                "matched_tables": [
+                    {"table_id": "table_001", "page": 1, "caption_text": "Table 1 Cohort summary", "markdown": "| A | B |\n|---|---|\n| 1 | 2 |"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    build_for_keys(vault, keys=None)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_vec_extension(conn)
+        body_units = conn.execute(
+            "SELECT unit_id, unit_text FROM body_units WHERE paper_id = 'P_OBJ' AND indexable = 1 ORDER BY rowid ASC"
+        ).fetchall()
+        obj_units = conn.execute(
+            "SELECT unit_id, caption_text FROM object_units WHERE paper_id = 'P_OBJ' AND indexable = 1 ORDER BY rowid ASC"
+        ).fetchall()
+        assert len(body_units) >= 2 and len(obj_units) >= 1
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_body USING vec0(embedding float[1536])")
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_objects USING vec0(embedding float[1536])")
+        blob = struct.pack("<1536f", *([0.1] * 1536))
+        # Seed ONLY 1 of 2 body units -> partial body vector coverage must NOT count as semantic_ready
+        conn.execute("INSERT INTO vec_body (rowid, embedding) VALUES (1, ?)", (blob,))
+        conn.execute(
+            "INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (1, 'P_OBJ', 0, ?, ?)",
+            (body_units[0][0], body_units[0][1]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    plan_partial = plan_index_run(vault, keys=["P_OBJ"])
+    p_part = plan_partial["papers"][0]
+    assert p_part["body_semantic_ready"] is False
+    assert p_part["semantic_ready"] is False
+    assert p_part["current_status"] == "indexed_text_only"
+    assert plan_partial["needs_embed_keys"] == ["P_OBJ"]
+
+    # Fake embed_runner claiming success without writing vectors MUST fail settlement
+    lying_res = run_index_pipeline(
+        vault,
+        keys=["P_OBJ"],
+        embed_runner=lambda _v, _k: {"ok": True, "succeeded": ["P_OBJ"], "failed": []},
+    )
+    assert lying_res["ok"] is False
+    assert lying_res["outcomes_by_key"]["P_OBJ"] == "partial"
+    assert "P_OBJ" not in lying_res["successful_keys"]
+    assert "P_OBJ" in lying_res["failed_keys"]
+
+    # Complete all body vectors, still missing object vectors -> semantic_ready still False
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_vec_extension(conn)
+        blob = struct.pack("<1536f", *([0.1] * 1536))
+        for idx, (uid, utext) in enumerate(body_units[1:], start=2):
+            conn.execute("INSERT INTO vec_body (rowid, embedding) VALUES (?, ?)", (idx, blob))
+            conn.execute(
+                "INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, 'P_OBJ', ?, ?, ?)",
+                (idx, idx - 1, uid, utext),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    plan_no_obj = plan_index_run(vault, keys=["P_OBJ"])
+    p_no_obj = plan_no_obj["papers"][0]
+    assert p_no_obj["body_semantic_ready"] is True
+    assert p_no_obj["object_semantic_ready"] is False
+    assert p_no_obj["semantic_ready"] is False
+    assert p_no_obj["current_status"] == "indexed_text_only"
+    assert plan_no_obj["needs_embed_keys"] == ["P_OBJ"]
+
+    # Seed object vectors too -> full semantic_ready + indexed
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_vec_extension(conn)
+        blob = struct.pack("<1536f", *([0.1] * 1536))
+        for idx, (uid, summary) in enumerate(obj_units, start=10):
+            conn.execute("INSERT INTO vec_objects (rowid, embedding) VALUES (?, ?)", (idx, blob))
+            conn.execute(
+                "INSERT INTO vec_objects_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, 'P_OBJ', ?, ?, ?)",
+                (idx, idx - 10, uid, summary),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    plan_full = plan_index_run(vault, keys=["P_OBJ"])
+    assert plan_full["already_indexed_keys"] == ["P_OBJ"]
+    assert plan_full["papers"][0]["object_semantic_ready"] is True
+    assert plan_full["papers"][0]["semantic_ready"] is True
+
+    # Missing manifest & lineage -> explicit 'unverified', never silently 'current'
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        conn.execute("DELETE FROM lineage WHERE paper_id = 'P_OBJ'")
+        conn.execute("DELETE FROM meta WHERE key = 'manifest:P_OBJ'")
+        conn.commit()
+    finally:
+        conn.close()
+    plan_unver = plan_index_run(vault, keys=["P_OBJ"])
+    assert plan_unver["papers"][0]["lineage_state"] == "unverified"
+
+
+def test_p1_r2_corrupt_structured_with_raw_json_routes_to_derived_rebuild_zero_ocr(
+    tmp_path: Path, monkeypatch
+) -> None:
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("P_REC", ocr_status="done")])
+    _write_minimal_ocr_artifacts(vault, "P_REC")
+    raw_dir = vault / ".paperforge" / "ocr" / "P_REC" / "json"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "result.json").write_text('{"ok": true}', encoding="utf-8")
+    (vault / ".paperforge" / "ocr" / "P_REC" / "structure" / "blocks.structured.jsonl").write_text(
+        "{CORRUPT JSONL\n", encoding="utf-8"
+    )
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: False)
+
+    plan = plan_index_run(vault, keys=["P_REC"])
+    assert plan["needs_ocr_keys"] == []
+    assert plan["needs_derived_rebuild_keys"] == ["P_REC"]
+    assert "0 OCR 费用" in plan["upload_disclosure"]
+
+    calls = {"ocr": 0, "derived": 0}
+
+    def _rec_derived(v: Path, ks: list[str]) -> dict:
+        calls["derived"] += 1
+        for k in ks:
+            _write_minimal_ocr_artifacts(v, k)
+        return {"ok": True, "succeeded": list(ks), "failed": []}
+
+    res = run_index_pipeline(
+        vault,
+        keys=["P_REC"],
+        ocr_runner=lambda _v, _k: calls.__setitem__("ocr", calls["ocr"] + 1) or {"succeeded": [], "failed": []},
+        derived_rebuild_runner=_rec_derived,
+    )
+    assert res["ok"] is True
+    assert calls["ocr"] == 0
+    assert calls["derived"] == 1
+    assert res["stages"]["derived_rebuild"]["status"] == "completed"
+    assert res["outcomes_by_key"]["P_REC"] == "succeeded"
+
+
+def test_p1_r3_writer_lock_after_ocr_and_controller_lock_settle_honestly(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from paperforge.memory.db import WriterLock
+
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("P_BUSY", ocr_status="pending")])
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    # 1. Active controller.lock settles 7-state maps rather than returning empty dicts
+    ctrl_lock = vault / ".paperforge" / "ocr" / "controller.lock"
+    ctrl_lock.parent.mkdir(parents=True, exist_ok=True)
+    ctrl_lock.write_text("active", encoding="utf-8")
+    try:
+        ctrl_res = run_index_pipeline(vault, keys=["P_BUSY"])
+        assert ctrl_res["ok"] is False
+        assert ctrl_res["error_code"] == "action.busy"
+        assert ctrl_res["outcomes_by_key"] == {"P_BUSY": "blocked"}
+        assert ctrl_res["final_status_by_key"] == {"P_BUSY": "pdf_only"}
+        assert ctrl_res["blocked_keys"] == ["P_BUSY"]
+    finally:
+        ctrl_lock.unlink(missing_ok=True)
+
+    # 2. Cross-process WriterLock contention AFTER OCR completes settles OCR key as partial (NEVER in successful_keys)
+    held_proc = {"proc": None}
+
+    def _ocr_then_contend_writer(v: Path, ks: list[str]) -> dict:
+        for k in ks:
+            _write_minimal_ocr_artifacts(v, k)
+        holder = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys, time; from pathlib import Path; from paperforge.memory.db import WriterLock; "
+                "wl = WriterLock(Path(sys.argv[1]), timeout=0); wl.__enter__(); print('LOCKED', flush=True); time.sleep(30)",
+                str(v),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "LOCKED"
+        held_proc["proc"] = holder
+        return {"succeeded": list(ks), "failed": []}
+
+    try:
+        busy_res = run_index_pipeline(vault, keys=["P_BUSY"], ocr_runner=_ocr_then_contend_writer)
+    finally:
+        if held_proc["proc"] is not None:
+            held_proc["proc"].kill()
+            held_proc["proc"].wait(timeout=5)
+
+    assert busy_res["ok"] is False
+    assert busy_res["error_code"] == "action.busy"
+    assert busy_res["successful_keys"] == []
+    assert busy_res["partial_keys"] == ["P_BUSY"]
+    assert busy_res["outcomes_by_key"]["P_BUSY"] == "partial"
+    assert busy_res["final_status_by_key"]["P_BUSY"] == "indexed_text_only"
+    assert busy_res["incurred_ocr_keys"] == ["P_BUSY"]
