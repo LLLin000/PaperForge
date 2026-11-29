@@ -189,7 +189,12 @@ export class PaperForgePdfView extends ItemView {
   private _ctx: PaperPdfContextDto | null = null;
   private _doc: PdfDocumentLike | null = null;
   private _annotations: PdfAnnotationDto[] = [];
-  private _tocItems: Array<{ title: string; page: number; depth: number }> = [];
+  private _tocItems: Array<{
+    title: string;
+    page: number;
+    endPage?: number;
+    depth: number;
+  }> = [];
   private _boardObjects: Array<{
     id: string;
     kind: string;
@@ -3969,7 +3974,12 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private async _loadTocOutline(): Promise<void> {
-    const items: Array<{ title: string; page: number; depth: number }> = [];
+    const items: Array<{
+      title: string;
+      page: number;
+      endPage?: number;
+      depth: number;
+    }> = [];
     this._boardObjects = [];
     this._boardHasStructure = false;
     this._boardIndexStatus = "";
@@ -4023,8 +4033,17 @@ export class PaperForgePdfView extends ItemView {
               const page = Array.isArray(node.page_span)
                 ? Math.max(1, Number(node.page_span[0] || 1))
                 : 1;
+              const rawEnd =
+                Array.isArray(node.page_span) && node.page_span.length > 1
+                  ? Math.max(page, Number(node.page_span[1] || page))
+                  : page;
               const depth = Math.max(0, Number(node.depth || 1) - 1);
-              items.push({ title, page, depth });
+              items.push({
+                title,
+                page,
+                endPage: rawEnd > page ? rawEnd : undefined,
+                depth,
+              });
             }
             this._boardHasStructure = items.length > 0;
           }
@@ -4109,7 +4128,10 @@ export class PaperForgePdfView extends ItemView {
         row.createEl("span", { cls: "pf-pdf-toc-title", text: item.title });
         row.createEl("span", {
           cls: "pf-pdf-toc-page pf-tnum",
-          text: `P${item.page}`,
+          text:
+            item.endPage && item.endPage > item.page
+              ? `P${item.page}–${item.endPage}`
+              : `P${item.page}`,
         });
         row.addEventListener("click", () => {
           this.scrollToPage(item.page);

@@ -319,6 +319,7 @@
   "tests/test_paper_context_evidence.py": 3,
   "tests/test_retrieve_evidence.py": 0,
   "tests/test_rust_board_parity.py": 1,
+  "tests/test_foundation_real_e2e.py": 2,
   "tests/test_system_performance_benchmark.py": 2,
   "tests/test_tracked_files_present.py": 3,
   "tests/test_x04_kill_terminal.py": 0,

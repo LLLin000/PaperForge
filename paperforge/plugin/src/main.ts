@@ -1213,8 +1213,12 @@ export default class PaperForgePlugin extends Plugin {
       planInfo = await this.getClient().planIndexRun(
         snapshot.kind === "papers" ? cleanKeys : undefined
       );
-    } catch {
-      planInfo = null;
+    } catch (err) {
+      new Notice(
+        `${t("base_run_selected_index") || "建立索引"}预检失败，已中止上传：${formatHumanError(err)}`,
+        7000
+      );
+      return;
     }
 
     if (
@@ -1231,11 +1235,7 @@ export default class PaperForgePlugin extends Plugin {
       return;
     }
 
-    const effectSummary = planInfo
-      ? `${t("base_run_selected_index") || "建立索引"}：选中 ${planInfo.total_selected} 篇 · 需新 OCR ${planInfo.needs_ocr_keys.length} 篇（约 ${planInfo.needs_ocr_pages} 页） · 跳过已 OCR ${planInfo.skip_ocr_keys.length} 篇 · 目标状态「${planInfo.target_label}」。${planInfo.upload_disclosure}`
-      : snapshot.kind === "papers"
-        ? `${t("base_run_selected_index") || "建立索引"} (${cleanKeys.length}): ${cleanKeys.join(", ")}`
-        : `${t("base_run_selected_index") || "建立索引"} (All)`;
+    const effectSummary = `${t("base_run_selected_index") || "建立索引"}：选中 ${planInfo.total_selected} 篇 · 需新 OCR ${planInfo.needs_ocr_keys.length} 篇（约 ${planInfo.needs_ocr_pages} 页） · 跳过已 OCR ${planInfo.skip_ocr_keys.length} 篇 · 目标状态「${planInfo.target_label}」。${planInfo.upload_disclosure}`;
 
     const startIndex = () => {
       if (this.getClient().isOperationActive()) {

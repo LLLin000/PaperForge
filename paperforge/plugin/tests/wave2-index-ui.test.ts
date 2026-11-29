@@ -154,7 +154,9 @@ describe("PaperForgePdfView paper-board TOC integration (Wave 2B)", () => {
     );
     expect(sectionRows.length).toBe(2);
     expect(sectionRows[0]?.textContent).toContain("1. Introduction");
+    expect(sectionRows[0]?.textContent).toContain("P1–2");
     expect(sectionRows[1]?.textContent).toContain("2.1 Fabrication");
+    expect(sectionRows[1]?.textContent).toContain("P3–4");
 
     const objRows = sidebarBody.querySelectorAll<HTMLButtonElement>(
       '[data-pf-testid="pdf-toc-object-row"]'

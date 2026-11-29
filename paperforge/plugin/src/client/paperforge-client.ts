@@ -354,6 +354,11 @@ export interface IndexPlanDto {
   target_label: string;
   degraded_to_ocr_only: boolean;
   upload_disclosure: string;
+  ocr_provider_label?: string;
+  embedding_provider_label?: string;
+  vector_substrate_compatible?: boolean;
+  vector_rebuild_required?: boolean;
+  pdf_replaced_keys?: string[];
 }
 
 export interface PaperBoardDto {

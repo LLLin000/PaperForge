@@ -18799,3 +18799,24 @@ body.theme-dark.pf-theme-obsidian,
   line-height: 1.45;
   color: var(--pf-text-muted, var(--text-muted));
 }
+
+.pf-base-status-stack {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.pf-badge-outline.is-deep {
+  color: var(--interactive-accent);
+  border-color: color-mix(in srgb, var(--interactive-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--interactive-accent) 8%, transparent);
+}
+
+.pf-sb-index-bar .is-indexing {
+  background: var(--text-warning, #d97706);
+}
+
+.pf-sb-index-bar .is-repair {
+  background: var(--text-error, #dc2626);
+}

@@ -1107,6 +1107,8 @@ export class PaperForgeStatusView extends ItemView {
       deepReadDone = 0,
       indexedCount = 0,
       ocrOnlyCount = 0,
+      indexingCount = 0,
+      needsRepairCount = 0,
       pdfOnlyCount = 0;
     for (const item of items) {
       if (item.has_pdf) pdfReady++;
@@ -1123,6 +1125,8 @@ export class PaperForgeStatusView extends ItemView {
             : "no_pdf");
       if (st === "indexed") indexedCount++;
       else if (st === "indexed_text_only") ocrOnlyCount++;
+      else if (st === "indexing" && item.has_pdf) indexingCount++;
+      else if (st === "needs_repair" && item.has_pdf) needsRepairCount++;
       else if (st === "pdf_only") pdfOnlyCount++;
     }
     // Recovery guidance is rendered by the mode shell (#244), so it is
@@ -1165,10 +1169,31 @@ export class PaperForgeStatusView extends ItemView {
       idxSeg.style.width = `${(indexedCount / pdfReady) * 100}%`;
       const ocrSeg = bar.createEl("span", { cls: "is-ocr" });
       ocrSeg.style.width = `${(ocrOnlyCount / pdfReady) * 100}%`;
+      if (indexingCount > 0) {
+        const ingSeg = bar.createEl("span", { cls: "is-indexing" });
+        ingSeg.style.width = `${(indexingCount / pdfReady) * 100}%`;
+      }
+      if (needsRepairCount > 0) {
+        const repSeg = bar.createEl("span", { cls: "is-repair" });
+        repSeg.style.width = `${(needsRepairCount / pdfReady) * 100}%`;
+      }
       const pdfSeg = bar.createEl("span", { cls: "is-pdf" });
       pdfSeg.style.width = `${(pdfOnlyCount / pdfReady) * 100}%`;
+      const parts = [
+        `${t("index_status_indexed") || "已索引"} ${indexedCount}`,
+        `${t("index_status_ocr_only") || "已 OCR"} ${ocrOnlyCount}`,
+        ...(indexingCount > 0
+          ? [`${t("index_status_indexing") || "索引中"} ${indexingCount}`]
+          : []),
+        ...(needsRepairCount > 0
+          ? [
+              `${t("index_status_needs_repair") || "待修复"} ${needsRepairCount}`,
+            ]
+          : []),
+        `${t("index_status_pdf_only") || "仅 PDF"} ${pdfOnlyCount}`,
+      ];
       idxSummary.createEl("div", {
-        text: `${t("index_status_indexed") || "已索引"} ${indexedCount} · ${t("index_status_ocr_only") || "已 OCR"} ${ocrOnlyCount} · ${t("index_status_pdf_only") || "仅 PDF"} ${pdfOnlyCount}`,
+        text: parts.join(" · "),
       });
     }
     const statusSection = view.createEl("div", {
