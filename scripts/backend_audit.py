@@ -926,6 +926,7 @@ def gate_s12_polyglot_schema_parity() -> GateResult:
     """S12 (P9): Dynamically verify Rust daemon SQL tables & manifest files match Python authorities."""
     rust_dir = REPO_ROOT / "crates" / "paperforge-daemon" / "src"
     py_schema = REPO_ROOT / "paperforge" / "memory" / "schema.py"
+    py_stat_cache = REPO_ROOT / "paperforge" / "core" / "stat_cache.py"
     py_engine = REPO_ROOT / "paperforge" / "services" / "vault_engine.py"
     py_asset = REPO_ROOT / "paperforge" / "worker" / "asset_index.py"
     py_cfg = REPO_ROOT / "paperforge" / "config.py"
@@ -943,7 +944,11 @@ def gate_s12_polyglot_schema_parity() -> GateResult:
         for p in rust_dir.glob("*.rs")
         if p.name != "main.rs"
     )
-    py_schema_text = py_schema.read_text(encoding="utf-8", errors="ignore")
+    py_schema_text = "\n".join(
+        p.read_text(encoding="utf-8", errors="ignore")
+        for p in (py_schema, py_stat_cache)
+        if p.is_file()
+    )
     py_tables = {
         m.lower()
         for m in re.findall(
@@ -955,7 +960,7 @@ def gate_s12_polyglot_schema_parity() -> GateResult:
     }
     py_authority_text = "\n".join(
         p.read_text(encoding="utf-8", errors="ignore")
-        for p in (py_schema, py_engine, py_asset, py_cfg)
+        for p in (py_schema, py_stat_cache, py_engine, py_asset, py_cfg)
         if p.is_file()
     )
 
