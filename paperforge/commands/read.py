@@ -199,18 +199,30 @@ def _collect_anchored_content(
     """Build lightweight `[p.N·anchor_id]` tagged content + object catalog for Agents."""
     from paperforge.config import paperforge_paths
     from paperforge.core.io import read_json, read_jsonl
+    from paperforge.services.index_pipeline import get_ocr_artifact_status
 
     paths = paperforge_paths(vault)
-    ocr_dir = Path(paths["ocr"]) / paper_key
+    ocr_root = Path(paths["ocr"])
+    ocr_dir = ocr_root / paper_key
     structured_path = ocr_dir / "structure" / "blocks.structured.jsonl"
+    ocr_invalidated = False
+    ocr_state = "missing"
+    if ocr_dir.is_dir():
+        _, ocr_state = get_ocr_artifact_status(ocr_root, paper_key, pdf_path=pdf)
+        ocr_invalidated = ocr_state in {"pdf_replaced", "stale", "corrupt"}
+
     blocks: list[dict] = []
     reading_mode = "native_pdf"
     reading_note = (
+        f"OCR artifacts are {ocr_state}; fell back to current native PDF blocks. "
+        if ocr_invalidated
+        else ""
+    ) + (
         "Native PDF text mode: tables or scanned areas may need `paperforge_view_pdf` "
         "or OCR for higher structural confidence."
     )
 
-    if structured_path.exists():
+    if not ocr_invalidated and structured_path.exists():
         for b in read_jsonl(structured_path):
             if b.get("text"):
                 blocks.append(b)
@@ -281,43 +293,44 @@ def _collect_anchored_content(
         lines.append(f"[p.{pno}·{bid}]{sec_tag} {txt}")
 
     objects: list[dict] = []
-    for fname, list_key, kind in (
-        ("figure_inventory.json", "matched_figures", "figure"),
-        ("table_inventory.json", "matched_tables", "table"),
-    ):
-        inv_path = ocr_dir / "structure" / fname
-        if not inv_path.exists():
-            continue
-        inv = read_json(inv_path)
-        for entry in inv.get(list_key) or inv.get("tables") or inv.get("figures") or []:
-            if not isinstance(entry, dict):
+    if not ocr_invalidated:
+        for fname, list_key, kind in (
+            ("figure_inventory.json", "matched_figures", "figure"),
+            ("table_inventory.json", "matched_tables", "table"),
+        ):
+            inv_path = ocr_dir / "structure" / fname
+            if not inv_path.exists():
                 continue
-            oid = str(
-                entry.get("figure_id") or entry.get("table_id") or entry.get("id") or ""
-            ).strip()
-            if not oid and kind == "table":
-                num = entry.get("table_number") or entry.get("formal_table_number")
-                if num is not None and str(num).strip().isdigit():
-                    oid = f"table_{int(num):03d}"
-            elif not oid and kind == "figure":
-                num = entry.get("figure_number")
-                if num is not None and str(num).strip().isdigit():
-                    oid = f"figure_{int(num):03d}"
-            if not oid:
-                continue
-            objects.append(
-                {
-                    "id": oid,
-                    "kind": kind,
-                    "page": int(entry.get("page") or 1),
-                    "caption": str(
-                        entry.get("caption_text")
-                        or entry.get("caption")
-                        or entry.get("text")
-                        or ""
-                    )[:200],
-                }
-            )
+            inv = read_json(inv_path)
+            for entry in inv.get(list_key) or inv.get("tables") or inv.get("figures") or []:
+                if not isinstance(entry, dict):
+                    continue
+                oid = str(
+                    entry.get("figure_id") or entry.get("table_id") or entry.get("id") or ""
+                ).strip()
+                if not oid and kind == "table":
+                    num = entry.get("table_number") or entry.get("formal_table_number")
+                    if num is not None and str(num).strip().isdigit():
+                        oid = f"table_{int(num):03d}"
+                elif not oid and kind == "figure":
+                    num = entry.get("figure_number")
+                    if num is not None and str(num).strip().isdigit():
+                        oid = f"figure_{int(num):03d}"
+                if not oid:
+                    continue
+                objects.append(
+                    {
+                        "id": oid,
+                        "kind": kind,
+                        "page": int(entry.get("page") or 1),
+                        "caption": str(
+                            entry.get("caption_text")
+                            or entry.get("caption")
+                            or entry.get("text")
+                            or ""
+                        )[:200],
+                    }
+                )
 
     return "\n".join(lines), objects, reading_mode, reading_note
 

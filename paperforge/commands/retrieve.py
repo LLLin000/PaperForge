@@ -61,10 +61,18 @@ def _paper_scope_check(vault, paper_key: str, allow_bm25_only: bool = False) -> 
     Returns a result dict to short-circuit on failure, or None to proceed.
     """
     from paperforge.memory.db import get_memory_db_path, open_live_reader
+    from paperforge.services.index_pipeline import is_paper_ocr_invalidated
+
     db_path = get_memory_db_path(vault)
     if not db_path.exists():
         return None
+    invalidated, ocr_state = is_paper_ocr_invalidated(vault, paper_key)
     with open_live_reader(vault, db_path) as conn:
+        if invalidated:
+            paper_exists = conn.execute("SELECT 1 FROM papers WHERE zotero_key=?", (paper_key,)).fetchone()
+            if not paper_exists:
+                return {"error": "paper_not_found", "message": f"Paper not found: {paper_key}"}
+            return {"fulltext_unavailable": True, "ocr_asset_state": ocr_state}
         return _check_paper_scope_locked(conn, paper_key, allow_bm25_only)
 
 

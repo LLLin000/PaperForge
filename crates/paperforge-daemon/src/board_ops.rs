@@ -81,10 +81,16 @@ pub(crate) struct ResolvedPaper {
     pub has_pdf: bool,
     pub main_note_path: String,
     pub body_units_count: i64,
+    pub object_units_count: i64,
     pub vector_metadata_count: i64,
+    pub valid_body_units: i64,
+    pub valid_object_units: i64,
     pub valid_vector_count: i64,
+    pub body_semantic_ready: bool,
+    pub object_semantic_ready: bool,
     pub semantic_ready: bool,
     pub lineage_stale: bool,
+    pub lineage_state: &'static str,
     pub manifest_ocr_hash: String,
     pub vector_identity: String,
     pub index_generation: String,
@@ -392,7 +398,25 @@ pub(crate) fn inspect_ocr_asset_validity(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn inspect_ocr_asset_summary_fast(ocr_dir: &Path, db_ocr_status: &str) -> OcrAssetValidity {
+    inspect_ocr_asset_summary_impl(ocr_dir, None, db_ocr_status, false)
+}
+
+pub(crate) fn inspect_ocr_asset_summary_with_pdf(
+    ocr_dir: &Path,
+    pdf_path: Option<&Path>,
+    db_ocr_status: &str,
+) -> OcrAssetValidity {
+    inspect_ocr_asset_summary_impl(ocr_dir, pdf_path, db_ocr_status, true)
+}
+
+fn inspect_ocr_asset_summary_impl(
+    ocr_dir: &Path,
+    pdf_path: Option<&Path>,
+    db_ocr_status: &str,
+    check_pdf_sha256: bool,
+) -> OcrAssetValidity {
     let db_st = db_ocr_status.trim().to_ascii_lowercase();
     if matches!(db_st.as_str(), "failed" | "error" | "done_incomplete") {
         return OcrAssetValidity {
@@ -475,6 +499,21 @@ pub(crate) fn inspect_ocr_asset_summary_fast(ocr_dir: &Path, db_ocr_status: &str
             .unwrap_or("")
             .trim();
         let state = if stored_fp.starts_with("sha256:") {
+            if check_pdf_sha256 {
+                if let Some(pp) = pdf_path.filter(|p| p.is_file()) {
+                    if let Some(cur_fp) = sha256_file_fingerprint(pp) {
+                        if cur_fp != stored_fp {
+                            return OcrAssetValidity {
+                                state: "pdf_replaced",
+                                usable: false,
+                                page_count,
+                                derived_stale: true,
+                                result_json_hash: String::new(),
+                            };
+                        }
+                    }
+                }
+            }
             "fresh"
         } else {
             "unverified"
@@ -570,7 +609,7 @@ pub(crate) fn check_substrate_compatible(conn: &Connection, vault_doc: &Map<Stri
     (compatible, identity)
 }
 
-fn resolve_ws_dir(vault_root: &Path, paper_root: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_ws_dir(vault_root: &Path, paper_root: &str) -> Option<PathBuf> {
     let clean = paper_root.replace('\\', "/").trim_end_matches('/').to_string();
     if clean.is_empty() {
         return None;
@@ -628,10 +667,16 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
     let mut paper_root = String::new();
     let mut raw_pdf_path = String::new();
     let mut body_units_count: i64 = 0;
+    let mut object_units_count: i64 = 0;
     let mut vector_metadata_count: i64 = 0;
+    let mut valid_body_units: i64 = 0;
+    let mut valid_object_units: i64 = 0;
     let mut valid_vector_count: i64 = 0;
+    let mut body_semantic_ready = false;
+    let mut object_semantic_ready = false;
     let mut semantic_ready = false;
     let mut lineage_stale = false;
+    let mut lineage_state: &'static str = "unverified";
     let mut manifest_ocr_hash = String::new();
     let mut vector_identity = String::new();
     let mut index_generation = String::new();
@@ -741,6 +786,15 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                     )
                     .unwrap_or(0);
             }
+            if table_exists(&conn, "object_units") {
+                object_units_count = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM object_units WHERE paper_id = ?1 AND indexable = 1",
+                        [&zotero_key],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0);
+            }
             if table_exists(&conn, "vec_body_meta") {
                 vector_metadata_count += conn
                     .query_row(
@@ -760,12 +814,12 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                     .unwrap_or(0);
             }
 
-            let mut valid_body_units: i64 = 0;
+            let mut valid_body_cnt: i64 = 0;
             if table_exists(&conn, "vec_body_meta")
                 && table_exists(&conn, "vec_body_rowids")
                 && table_exists(&conn, "body_units")
             {
-                valid_body_units = conn
+                valid_body_cnt = conn
                     .query_row(
                         "SELECT COUNT(DISTINCT m.unit_id) \
                          FROM vec_body_meta m \
@@ -777,12 +831,12 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                     )
                     .unwrap_or(0);
             }
-            let mut valid_obj_units: i64 = 0;
+            let mut valid_obj_cnt: i64 = 0;
             if table_exists(&conn, "vec_objects_meta")
                 && table_exists(&conn, "vec_objects_rowids")
                 && table_exists(&conn, "object_units")
             {
-                valid_obj_units = conn
+                valid_obj_cnt = conn
                     .query_row(
                         "SELECT COUNT(DISTINCT m.unit_id) \
                          FROM vec_objects_meta m \
@@ -833,6 +887,15 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                 && lin_derived != "legacy-fulltext-v1"
                 && !ret_identity.is_empty()
                 && lin_derived != ret_identity;
+            lineage_state = if lineage_stale {
+                "stale"
+            } else if lin_derived == "legacy-fulltext-v1"
+                || (!lin_derived.is_empty() && !ret_identity.is_empty() && lin_derived == ret_identity)
+            {
+                "current"
+            } else {
+                "unverified"
+            };
 
             let (sub_ok, fallback_vec_id) = check_substrate_compatible(&conn, &loaded.doc);
             vector_identity = if !lin_emb.is_empty() { lin_emb } else { fallback_vec_id };
@@ -842,8 +905,12 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                 manifest_ocr_hash.clone()
             };
             if sub_ok && !lineage_stale {
-                valid_vector_count = valid_body_units + valid_obj_units;
-                semantic_ready = body_units_count > 0 && valid_body_units >= body_units_count;
+                valid_body_units = valid_body_cnt;
+                valid_object_units = valid_obj_cnt;
+                valid_vector_count = valid_body_units + valid_object_units;
+                body_semantic_ready = body_units_count > 0 && valid_body_units >= body_units_count;
+                object_semantic_ready = object_units_count == 0 || valid_object_units >= object_units_count;
+                semantic_ready = body_semantic_ready && object_semantic_ready;
             }
         }
     }
@@ -933,10 +1000,16 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
         has_pdf,
         main_note_path,
         body_units_count,
+        object_units_count,
         vector_metadata_count,
+        valid_body_units,
+        valid_object_units,
         valid_vector_count,
+        body_semantic_ready,
+        object_semantic_ready,
         semantic_ready,
         lineage_stale,
+        lineage_state,
         manifest_ocr_hash,
         vector_identity,
         index_generation,
@@ -1496,9 +1569,26 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
     } else {
         0
     };
+    let effective_obj_cnt = if retrieval_current {
+        resolved.object_units_count
+    } else {
+        0
+    };
+    let effective_body_sem = validity.usable && retrieval_current && resolved.body_semantic_ready;
+    let effective_obj_sem = validity.usable && retrieval_current && resolved.object_semantic_ready;
     let effective_semantic = validity.usable && retrieval_current && resolved.semantic_ready;
     let effective_vec_cnt = if effective_semantic {
         resolved.valid_vector_count
+    } else {
+        0
+    };
+    let effective_val_b = if validity.usable && retrieval_current {
+        resolved.valid_body_units
+    } else {
+        0
+    };
+    let effective_val_o = if validity.usable && retrieval_current {
+        resolved.valid_object_units
     } else {
         0
     };
@@ -1661,10 +1751,16 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
             "blocks_ready": has_blocks_structured,
             "fulltext_ready": fulltext_ready,
             "body_units_count": effective_body_cnt,
-            "expected_unit_count": resolved.body_units_count,
+            "expected_unit_count": effective_body_cnt,
+            "expected_object_count": effective_obj_cnt,
             "vector_metadata_count": resolved.vector_metadata_count,
+            "valid_body_units": effective_val_b,
+            "valid_object_units": effective_val_o,
             "valid_vector_count": effective_vec_cnt,
+            "body_semantic_ready": effective_body_sem,
+            "object_semantic_ready": effective_obj_sem,
             "semantic_ready": effective_semantic,
+            "lineage_state": resolved.lineage_state,
             "vector_identity": resolved.vector_identity,
             "index_generation": resolved.index_generation,
             "structure_tree": structure_tree,
@@ -1800,6 +1896,24 @@ pub fn pull_paper_artifacts_native(
             }))
         }
         "structure" => {
+            let validity = inspect_ocr_asset_validity(
+                &resolved.ocr_dir,
+                resolved.pdf_path.as_deref(),
+                &resolved.ocr_status,
+                true,
+            );
+            if !validity.usable {
+                return Ok(json!({
+                    "native_rust": true,
+                    "paper_key": resolved.zotero_key,
+                    "kind": "structure",
+                    "version": "",
+                    "structure_valid": false,
+                    "ocr_asset_state": validity.state,
+                    "count": 0,
+                    "items": [],
+                }));
+            }
             let tree = load_compact_structure_tree(&resolved.ocr_dir, conn_ref, &resolved.zotero_key);
             let nodes: Vec<Value> = tree
                 .as_ref()
@@ -1839,11 +1953,30 @@ pub fn pull_paper_artifacts_native(
                 "paper_key": resolved.zotero_key,
                 "kind": "structure",
                 "version": tree.as_ref().and_then(|t| t.get("version")).cloned().unwrap_or(json!("")),
+                "structure_valid": true,
+                "ocr_asset_state": validity.state,
                 "count": nodes.len(),
                 "items": nodes,
             }))
         }
         "objects" => {
+            let validity = inspect_ocr_asset_validity(
+                &resolved.ocr_dir,
+                resolved.pdf_path.as_deref(),
+                &resolved.ocr_status,
+                true,
+            );
+            if !validity.usable {
+                return Ok(json!({
+                    "native_rust": true,
+                    "paper_key": resolved.zotero_key,
+                    "kind": "objects",
+                    "structure_valid": false,
+                    "ocr_asset_state": validity.state,
+                    "count": 0,
+                    "items": [],
+                }));
+            }
             let objs = load_object_catalog(&resolved.ocr_dir);
             let items: Vec<Value> = objs
                 .into_iter()
@@ -1866,6 +1999,8 @@ pub fn pull_paper_artifacts_native(
                 "native_rust": true,
                 "paper_key": resolved.zotero_key,
                 "kind": "objects",
+                "structure_valid": true,
+                "ocr_asset_state": validity.state,
                 "count": items.len(),
                 "items": items,
             }))
@@ -2382,6 +2517,137 @@ fn run_body_like_query(
     rows.flatten().collect()
 }
 
+fn is_paper_retrieval_usable(
+    conn: &Connection,
+    vault_root: &Path,
+    ocr_root: &Path,
+    paper_id: &str,
+) -> (bool, &'static str) {
+    let cols = table_columns(conn, "papers");
+    let has_c = |name: &str| cols.iter().any(|c| c == name);
+    let sel = |name: &str| -> String {
+        if has_c(name) {
+            format!("COALESCE(CAST({name} AS TEXT), '')")
+        } else {
+            "''".to_string()
+        }
+    };
+    let sql = format!(
+        "SELECT {}, {}, {}, {} FROM papers WHERE zotero_key = ?1 LIMIT 1",
+        sel("ocr_status"),
+        sel("pdf_path"),
+        sel("paper_root"),
+        sel("fulltext_path"),
+    );
+    let (ocr_status, raw_pdf_path, paper_root, fulltext_path) = conn
+        .query_row(&sql, [paper_id], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, String>(3).unwrap_or_default(),
+            ))
+        })
+        .unwrap_or_default();
+
+    let db_st = ocr_status.trim().to_ascii_lowercase();
+    if matches!(db_st.as_str(), "failed" | "error" | "done_incomplete") {
+        return (false, "stale");
+    }
+
+    let mut manifest_ret_id = String::new();
+    let mut manifest_ocr_hash = String::new();
+    if table_exists(conn, "meta") {
+        if let Ok(raw_m) = conn.query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            [format!("manifest:{paper_id}")],
+            |r| r.get::<_, String>(0),
+        ) {
+            if let Ok(mv) = serde_json::from_str::<Value>(&raw_m) {
+                manifest_ret_id = mv
+                    .get("retrieval_identity")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                manifest_ocr_hash = mv
+                    .get("ocr_result_hash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+        }
+    }
+    if table_exists(conn, "lineage") {
+        if let Ok(df) = conn.query_row(
+            "SELECT COALESCE(derived_from,'') FROM lineage WHERE paper_id = ?1 AND layer = 'vector'",
+            [paper_id],
+            |r| r.get::<_, String>(0),
+        ) {
+            if !df.is_empty()
+                && df != "legacy-fulltext-v1"
+                && !manifest_ret_id.is_empty()
+                && df != manifest_ret_id
+            {
+                return (false, "stale");
+            }
+        }
+    }
+
+    let paper_ocr_dir = ocr_root.join(paper_id);
+    if paper_ocr_dir.is_dir() {
+        let ws_dir = resolve_ws_dir(vault_root, &paper_root);
+        let pdf_path = resolve_pdf_path_for_paper(vault_root, &raw_pdf_path, ws_dir.as_deref(), paper_id);
+        let validity = inspect_ocr_asset_validity(&paper_ocr_dir, pdf_path.as_deref(), &ocr_status, true);
+        if !validity.usable {
+            return (false, validity.state);
+        }
+        if !validity.result_json_hash.is_empty()
+            && !manifest_ocr_hash.is_empty()
+            && validity.result_json_hash != manifest_ocr_hash
+        {
+            return (false, "stale");
+        }
+        return (true, validity.state);
+    }
+
+    if !fulltext_path.trim().is_empty() {
+        return (false, "missing");
+    }
+    (true, "unverified")
+}
+
+fn filter_valid_retrieval_hits(
+    conn: &Connection,
+    vault_root: &Path,
+    ocr_root: &Path,
+    hits: Vec<Value>,
+    limit: usize,
+) -> Vec<Value> {
+    let mut cache: HashMap<String, bool> = HashMap::new();
+    let mut out: Vec<Value> = Vec::with_capacity(limit.min(hits.len()));
+    for hit in hits {
+        let pid = hit
+            .get("paper_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if pid.is_empty() {
+            continue;
+        }
+        let usable = *cache
+            .entry(pid.clone())
+            .or_insert_with(|| is_paper_retrieval_usable(conn, vault_root, ocr_root, &pid).0);
+        if usable {
+            out.push(hit);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// 4. Native Rust BM25 retrieval (`paperforge_retrieve`).
 /// Returns `None` when `!force_bm25` and valid semantic vectors exist so Python handles hybrid vector search.
 pub fn try_retrieve_bm25_native(
@@ -2396,6 +2662,11 @@ pub fn try_retrieve_bm25_native(
     let loaded = load_canonical_config(&vault_root).ok()?;
     let paths = resolve_vault_paths(&vault_root, &loaded.doc);
     let engine_dir = PathBuf::from(paths.get("paperforge").and_then(|v| v.as_str())?);
+    let ocr_root = paths
+        .get("ocr")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| engine_dir.join("ocr"));
     let db_path = engine_dir.join("indexes").join("paperforge.db");
     let conn = open_readonly_db(&db_path)?;
 
@@ -2457,12 +2728,15 @@ pub fn try_retrieve_bm25_native(
         return Some(Err("`query` is required.".into()));
     }
     if let Some(ref rp) = resolved_paper {
-        if rp.body_units_count == 0 {
+        let (scoped_usable, scoped_ocr_state) =
+            is_paper_retrieval_usable(&conn, &vault_root, &ocr_root, &rp.zotero_key);
+        if rp.body_units_count == 0 || !scoped_usable {
             return Some(Ok(json!({
                 "query": clean_q,
                 "matches": [],
                 "count": 0,
                 "fulltext_unavailable": true,
+                "ocr_asset_state": scoped_ocr_state,
                 "scoped_paper": rp.zotero_key,
                 "native_rust": true,
             })));
@@ -2470,9 +2744,11 @@ pub fn try_retrieve_bm25_native(
     }
     let resolved_pk = resolved_paper.map(|r| r.zotero_key);
     let lim = limit.clamp(1, 50);
+    let fetch_lim = if resolved_pk.is_some() { lim } else { (lim * 4).max(40) };
 
-    let mut matches = run_body_fts_query(&conn, clean_q, resolved_pk.as_deref(), domain, lim)
+    let mut matches = run_body_fts_query(&conn, clean_q, resolved_pk.as_deref(), domain, fetch_lim)
         .filter(|v| !v.is_empty())
+        .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
         .unwrap_or_default();
 
     if matches.is_empty() {
@@ -2483,14 +2759,16 @@ pub fn try_retrieve_bm25_native(
                 .map(|t| format!("\"{t}\""))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            matches = run_body_fts_query(&conn, &quoted_expr, resolved_pk.as_deref(), domain, lim)
+            matches = run_body_fts_query(&conn, &quoted_expr, resolved_pk.as_deref(), domain, fetch_lim)
                 .filter(|v| !v.is_empty())
+                .map(|v| filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, v, lim))
                 .unwrap_or_default();
         }
     }
 
     if matches.is_empty() {
-        matches = run_body_like_query(&conn, clean_q, resolved_pk.as_deref(), domain, lim);
+        let raw_like = run_body_like_query(&conn, clean_q, resolved_pk.as_deref(), domain, fetch_lim);
+        matches = filter_valid_retrieval_hits(&conn, &vault_root, &ocr_root, raw_like, lim);
     }
 
     let mut out = json!({

@@ -224,7 +224,8 @@ def test_upgrade_ocr_only_to_indexed_skips_ocr_stage(tmp_path: Path, monkeypatch
         ocr_called = True
         return {"succeeded": [], "failed": []}
 
-    def _fake_embed(_v: Path, target_keys: list[str]) -> dict:
+    def _fake_embed(v: Path, target_keys: list[str]) -> dict:
+        _seed_real_vectors(v, target_keys, start_rowid=1)
         return {"ok": True, "succeeded": list(target_keys), "failed": []}
 
     res = run_index_pipeline(vault, keys=["PAP_UPG"], ocr_runner=_never_ocr, embed_runner=_fake_embed)

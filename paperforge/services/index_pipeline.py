@@ -149,6 +149,28 @@ def _read_ocr_meta_dict(paper_dir: Path) -> tuple[bool, dict[str, Any] | None]:
     return True, meta
 
 
+_PDF_FP_CACHE: dict[Path, tuple[int, int, str]] = {}
+
+
+def _cached_pdf_fingerprint(pdf_path: Path) -> str:
+    """Compute SHA-256 fingerprint cached by ``(path, mtime_ns, st_size)``."""
+    try:
+        st = pdf_path.stat()
+    except OSError:
+        return "unknown"
+    cached = _PDF_FP_CACHE.get(pdf_path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
+
+    fp = compute_pdf_fingerprint(pdf_path)
+    if fp != "unknown":
+        if len(_PDF_FP_CACHE) > 8192:
+            _PDF_FP_CACHE.clear()
+        _PDF_FP_CACHE[pdf_path] = (st.st_mtime_ns, st.st_size, fp)
+    return fp
+
+
 def _ocr_artifact_status(
     ocr_root: Path,
     key: str,
@@ -231,9 +253,7 @@ def _ocr_artifact_status(
             if not verify_pdf_fingerprint:
                 return True, "fresh"
             if pdf_path is not None and pdf_path.is_file():
-                from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
-
-                cur_fp = compute_pdf_fingerprint(pdf_path)
+                cur_fp = _cached_pdf_fingerprint(pdf_path)
                 if cur_fp == "unknown":
                     return True, "unverified"
                 if cur_fp != stored_fp:
@@ -246,6 +266,41 @@ def _ocr_artifact_status(
 def get_ocr_artifact_status(ocr_root: Path, key: str, *, pdf_path: Path | None = None) -> tuple[bool, str]:
     """Return ``(usable, state)`` for a paper's published OCR artifacts."""
     return _ocr_artifact_status(ocr_root, key, pdf_path=pdf_path)
+
+
+def is_paper_ocr_invalidated(
+    vault: Path,
+    paper_key: str,
+    *,
+    pdf_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Return ``(True, state)`` when a paper's published OCR assets are replaced/stale/corrupt."""
+    try:
+        ocr_root = paperforge_paths(vault)["ocr"]
+    except Exception:  # noqa: BLE001
+        return False, "unverified"
+    if not (ocr_root / paper_key).is_dir():
+        return False, "missing"
+    resolved_pdf = pdf_path
+    if resolved_pdf is None or not resolved_pdf.is_file():
+        db_path = get_memory_db_path(vault)
+        if db_path.is_file():
+            try:
+                conn = get_connection(db_path, read_only=True)
+                try:
+                    row = conn.execute(
+                        "SELECT pdf_path, paper_root FROM papers WHERE zotero_key = ? LIMIT 1",
+                        (paper_key,),
+                    ).fetchone()
+                    if row:
+                        entry = {"zotero_key": paper_key, "pdf_path": str(row[0] or ""), "paper_root": str(row[1] or "")}
+                        resolved_pdf = _resolve_entry_pdf(vault, entry)
+                finally:
+                    conn.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("pdf lookup for OCR invalidation check failed for %s: %s", paper_key, exc)
+    _usable, state = _ocr_artifact_status(ocr_root, paper_key, pdf_path=resolved_pdf)
+    return state in {"pdf_replaced", "stale", "corrupt"}, state
 
 
 def _has_fresh_ocr_artifacts(ocr_root: Path, key: str, pdf_path: Path | None = None) -> bool:
@@ -483,14 +538,25 @@ def observe_vault_vector_truth(
             and ret_id
             and lin_derived != ret_id
         )
+        if lineage_stale:
+            lineage_state = "stale"
+        elif lin_derived == "legacy-fulltext-v1" or (lin_derived and ret_id and lin_derived == ret_id):
+            lineage_state = "current"
+        else:
+            lineage_state = "unverified"
+
         if compat_state != "compatible" or lineage_stale:
             val_b = 0
             val_o = 0
+            body_sem_ready = False
+            obj_sem_ready = False
             sem_ready = False
         else:
             val_b = valid_body_units.get(pid, 0)
             val_o = valid_obj_units.get(pid, 0)
-            sem_ready = bool(exp_b > 0 and val_b >= exp_b)
+            body_sem_ready = bool(exp_b > 0 and val_b >= exp_b)
+            obj_sem_ready = bool(exp_o == 0 or val_o >= exp_o)
+            sem_ready = bool(body_sem_ready and obj_sem_ready)
 
         papers[pid] = {
             "expected_unit_count": exp_b,
@@ -499,8 +565,11 @@ def observe_vault_vector_truth(
             "valid_body_units": val_b,
             "valid_object_units": val_o,
             "valid_vector_count": val_b + val_o,
+            "body_semantic_ready": body_sem_ready,
+            "object_semantic_ready": obj_sem_ready,
             "semantic_ready": sem_ready,
             "lineage_stale": lineage_stale,
+            "lineage_state": lineage_state,
             "vector_identity": lin.get("embedding_identity") or fallback_vec_id,
             "index_generation": ret_id or ocr_hash,
             "manifest_ocr_hash": ocr_hash,
@@ -574,6 +643,7 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
 
     no_pdf_keys: list[str] = []
     needs_ocr_keys: list[str] = []
+    needs_derived_rebuild_keys: list[str] = []
     skip_ocr_keys: list[str] = []
     pdf_replaced_keys: list[str] = []
     unverified_ocr_keys: list[str] = []
@@ -637,12 +707,16 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
                     valid_vector_count=0,
                     ocr_status=ocr_status,
                 )
-            needs_ocr_keys.append(key)
+            # P1-R2: When raw OCR is intact and source PDF was NOT replaced, recover locally with 0 OCR cost.
+            if ocr_state in {"corrupt", "stale"} and can_rebuild_derived:
+                needs_derived_rebuild_keys.append(key)
+            else:
+                needs_ocr_keys.append(key)
+                pages = _estimate_pdf_pages(pdf_path)
+                needs_ocr_pages += pages
             needs_memory_keys.append(key)
             if embedding_configured:
                 needs_embed_keys.append(key)
-            pages = _estimate_pdf_pages(pdf_path)
-            needs_ocr_pages += pages
         else:
             skip_ocr_keys.append(key)
             current_status = derive_paper_index_status(
@@ -679,12 +753,19 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
                 "ocr_asset_state": ocr_state,
                 "can_rebuild_derived": can_rebuild_derived,
                 "expected_unit_count": expected_unit_count,
+                "expected_object_count": int(pt.get("expected_object_count", 0) or 0),
                 "vector_metadata_count": vector_metadata_count,
+                "valid_body_units": int(pt.get("valid_body_units", 0) or 0) if ocr_usable else 0,
+                "valid_object_units": int(pt.get("valid_object_units", 0) or 0) if ocr_usable else 0,
                 "valid_vector_count": effective_valid_vecs,
+                "body_semantic_ready": bool(pt.get("body_semantic_ready", False)) and ocr_usable,
+                "object_semantic_ready": bool(pt.get("object_semantic_ready", False)) and ocr_usable,
                 "semantic_ready": effective_semantic_ready,
+                "lineage_state": str(pt.get("lineage_state") or "unverified"),
                 "vector_identity": str(pt.get("vector_identity") or ""),
                 "index_generation": str(pt.get("index_generation") or ""),
                 "needs_ocr": key in needs_ocr_keys,
+                "needs_derived_rebuild": key in needs_derived_rebuild_keys,
                 "needs_memory": key in needs_memory_keys,
                 "needs_embed": key in needs_embed_keys,
                 "pdf_replaced": key in pdf_replaced_keys,
@@ -704,6 +785,10 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         )
     else:
         disclosure_parts.append("本次无需上传 PDF 至 OCR 服务商，仅执行本地结构化/向量增量补齐。")
+    if needs_derived_rebuild_keys:
+        disclosure_parts.append(
+            f"其中 {len(needs_derived_rebuild_keys)} 篇保留完整原始 OCR 数据，将本地免费重建派生结构（0 OCR 费用）。"
+        )
     if needs_embed_keys and embedding_configured:
         disclosure_parts.append(f"文本单元将发送至语义服务「{embedding_provider_label}」生成向量。")
     if vector_rebuild_required:
@@ -718,6 +803,7 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         "scope_kind": "all" if keys is None else "papers",
         "total_selected": len(papers),
         "needs_ocr_keys": needs_ocr_keys,
+        "needs_derived_rebuild_keys": needs_derived_rebuild_keys,
         "skip_ocr_keys": skip_ocr_keys,
         "pdf_replaced_keys": pdf_replaced_keys,
         "unverified_ocr_keys": unverified_ocr_keys,
@@ -792,6 +878,28 @@ def _run_default_ocr_stage(vault: Path, target_keys: list[str], hooks: Any) -> d
     succeeded = sorted(k for k in target_keys if per_key.get(k) in {"done", "done_degraded"})
     failed = sorted(set(target_keys) - set(succeeded))
     return {"rc": rc, "succeeded": succeeded, "failed": failed, "per_key": per_key}
+
+
+def _run_default_derived_rebuild_stage(vault: Path, target_keys: list[str], hooks: Any) -> dict[str, Any]:
+    """Locally rebuild derived OCR artifacts from intact raw OCR data (0 remote API calls)."""
+    from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
+
+    progress_seen: list[str] = []
+
+    def _on_progress(key: str, _res: dict[str, Any] | None = None) -> None:
+        progress_seen.append(key)
+        if hooks is not None and hooks.progress is not None:
+            hooks.progress(len(progress_seen), len(target_keys), key)
+
+    res = run_derived_rebuild_for_keys(
+        vault,
+        list(target_keys),
+        on_progress=_on_progress,
+        stop_check=hooks.is_stopped if hooks is not None else None,
+    )
+    succeeded = sorted(str(k) for k in (res.get("success_keys") or []))
+    failed = sorted(set(target_keys) - set(succeeded))
+    return {"ok": len(failed) == 0, "succeeded": succeeded, "failed": failed, "raw": res}
 
 
 def _run_default_memory_stage(vault: Path, target_keys: list[str]) -> dict[str, Any]:
@@ -886,16 +994,33 @@ def _settle_final_statuses(
     mem_failed: set[str],
     embed_failed: set[str],
     *,
+    derived_succeeded: set[str] | None = None,
+    derived_failed: set[str] | None = None,
     embed_blocked: set[str] | None = None,
     cancelled: bool = False,
     cancelled_stage: str | None = None,
     embedding_skipped_unconfigured: bool = False,
+    pdf_by_key: dict[str, Path | None] | None = None,
 ) -> tuple[list[str], list[str], dict[str, str], dict[str, str]]:
-    """Compute honest 7-state per-paper terminal outcomes and user-facing index statuses."""
+    """Compute honest 7-state per-paper terminal outcomes from verified on-disk/DB assets."""
     blocked_embed_set = set(embed_blocked or ())
+    der_succ_set = set(derived_succeeded or ())
+    der_fail_set = set(derived_failed or ())
     ocr_root = paperforge_paths(vault)["ocr"]
     vec_truth = observe_vault_vector_truth(vault, require_unit_join=True)
     db_papers = vec_truth["papers"]
+    compat_ok = str(vec_truth.get("compat_state") or "") == "compatible"
+
+    resolved_pdfs = dict(pdf_by_key or {})
+    if not resolved_pdfs:
+        try:
+            idx_items, _ = _extract_index_items(vault, None)
+            for it in idx_items:
+                zk = str(it.get("zotero_key") or "")
+                if zk:
+                    resolved_pdfs[zk] = _resolve_entry_pdf(vault, it) if it.get("has_pdf") or it.get("pdf_path") else None
+        except Exception:  # noqa: BLE001
+            resolved_pdfs = {}
 
     needs_ocr_set = set(plan.get("needs_ocr_keys") or [])
     already_set = set(plan.get("already_indexed_keys") or [])
@@ -904,33 +1029,45 @@ def _settle_final_statuses(
 
     outcomes_by_key: dict[str, str] = {}
     final_status_by_key: dict[str, str] = {}
+    unverified_asset_failed: set[str] = set()
     for paper in plan["papers"]:
         key = paper["key"]
-        ocr_usable, _ = _ocr_artifact_status(ocr_root, key)
-        has_ocr_now = ocr_usable or (key in ocr_succeeded)
+        ocr_usable, ocr_state = _ocr_artifact_status(ocr_root, key, pdf_path=resolved_pdfs.get(key))
+        has_ocr_now = bool(ocr_usable)
         pt = db_papers.get(key, {})
-        has_mem_now = int(pt.get("expected_unit_count", 0) or 0) > 0 or (key in mem_succeeded)
+        has_mem_real = int(pt.get("expected_unit_count", 0) or 0) > 0
+        sem_ready_real = bool(pt.get("semantic_ready", False))
+        lineage_stale = bool(pt.get("lineage_stale", False))
+        meta_ocr_hash = _ocr_result_hash_from_meta(ocr_root, key) if ocr_usable else ""
+        manifest_ocr_hash = str(pt.get("manifest_ocr_hash") or "")
+        ocr_hash_mismatch = bool(
+            ocr_usable and meta_ocr_hash and manifest_ocr_hash and meta_ocr_hash != manifest_ocr_hash
+        )
+        retrieval_current = bool(has_ocr_now and has_mem_real and not lineage_stale and not ocr_hash_mismatch)
+        fully_indexed_real = bool(
+            retrieval_current and compat_ok and sem_ready_real
+        )
 
         if key in no_pdf_set or not paper["has_pdf"]:
             outcomes_by_key[key] = "blocked"
             final_status_by_key[key] = "no_pdf"
-        elif key in ocr_failed or key in mem_failed:
+        elif key in ocr_failed or key in der_fail_set or key in mem_failed:
             outcomes_by_key[key] = "failed"
             final_status_by_key[key] = "needs_repair"
         elif key in embed_failed or key in blocked_embed_set:
-            if has_ocr_now and has_mem_now:
+            if has_ocr_now and has_mem_real:
                 outcomes_by_key[key] = "blocked" if key in blocked_embed_set else "partial"
                 final_status_by_key[key] = "indexed_text_only"
             else:
                 outcomes_by_key[key] = "failed"
                 final_status_by_key[key] = "needs_repair"
-        elif key in already_set:
+        elif key in already_set and fully_indexed_real:
             outcomes_by_key[key] = "already_current"
             final_status_by_key[key] = "indexed"
         elif cancelled:
-            if key in ocr_succeeded or key in mem_succeeded:
+            if key in ocr_succeeded or key in der_succ_set or key in mem_succeeded:
                 outcomes_by_key[key] = "partial"
-                final_status_by_key[key] = "indexed_text_only"
+                final_status_by_key[key] = "indexed_text_only" if has_ocr_now else "needs_repair"
             elif cancelled_stage == "ocr" and key in needs_ocr_set:
                 outcomes_by_key[key] = "cancelled"
                 final_status_by_key[key] = paper["current_status"]
@@ -938,19 +1075,38 @@ def _settle_final_statuses(
                 outcomes_by_key[key] = "not_started"
                 final_status_by_key[key] = paper["current_status"]
         elif key in embed_succeeded:
-            outcomes_by_key[key] = "succeeded"
-            final_status_by_key[key] = "indexed"
-        elif (not embedding_configured or embedding_skipped_unconfigured) and (
-            key in mem_succeeded or (has_ocr_now and has_mem_now)
-        ):
-            outcomes_by_key[key] = "succeeded"
-            final_status_by_key[key] = "indexed_text_only"
-        elif has_ocr_now and has_mem_now and bool(pt.get("semantic_ready")):
+            if fully_indexed_real:
+                outcomes_by_key[key] = "succeeded"
+                final_status_by_key[key] = "indexed"
+            else:
+                # P0-R3 Problem B: Runner exit 0 without verified sqlite-vec + retrieval assets is NOT success.
+                unverified_asset_failed.add(key)
+                if has_ocr_now and has_mem_real:
+                    outcomes_by_key[key] = "partial"
+                    final_status_by_key[key] = "indexed_text_only"
+                else:
+                    outcomes_by_key[key] = "failed"
+                    final_status_by_key[key] = "needs_repair"
+        elif not embedding_configured or embedding_skipped_unconfigured:
+            if has_ocr_now and has_mem_real:
+                outcomes_by_key[key] = "succeeded"
+                final_status_by_key[key] = "indexed_text_only"
+            elif key in mem_succeeded or key in ocr_succeeded or key in der_succ_set or has_ocr_now:
+                unverified_asset_failed.add(key)
+                outcomes_by_key[key] = "partial" if has_ocr_now else "failed"
+                final_status_by_key[key] = "indexed_text_only" if has_ocr_now else "needs_repair"
+            else:
+                outcomes_by_key[key] = "not_started"
+                final_status_by_key[key] = paper["current_status"]
+        elif fully_indexed_real:
             outcomes_by_key[key] = "already_current"
             final_status_by_key[key] = "indexed"
-        elif has_ocr_now:
+        elif has_ocr_now and has_mem_real:
             outcomes_by_key[key] = "partial" if embedding_configured else "succeeded"
             final_status_by_key[key] = "indexed_text_only"
+        elif ocr_state in {"pdf_replaced", "corrupt", "stale"}:
+            outcomes_by_key[key] = "failed"
+            final_status_by_key[key] = "needs_repair"
         else:
             outcomes_by_key[key] = "not_started"
             final_status_by_key[key] = paper["current_status"]
@@ -959,7 +1115,7 @@ def _settle_final_statuses(
         k for k, o in outcomes_by_key.items() if o in {"succeeded", "already_current"}
     )
     failed_all = sorted(
-        ocr_failed | mem_failed | embed_failed | blocked_embed_set
+        ocr_failed | der_fail_set | mem_failed | embed_failed | blocked_embed_set | unverified_asset_failed
     )
     return successful_all, failed_all, final_status_by_key, outcomes_by_key
 
@@ -971,10 +1127,11 @@ def run_index_pipeline(
     hooks: Any = None,
     expected_plan_token: str | None = None,
     ocr_runner: Callable[[Path, list[str]], dict[str, Any]] | None = None,
+    derived_rebuild_runner: Callable[[Path, list[str]], dict[str, Any]] | None = None,
     memory_runner: Callable[[Path, list[str]], dict[str, Any]] | None = None,
     embed_runner: Callable[[Path, list[str]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run incremental OCR -> Memory -> Embedding for selected papers or whole library."""
+    """Run incremental OCR -> Derived Rebuild -> Memory -> Embedding for selected papers or whole library."""
     from filelock import FileLock, Timeout as FileLockTimeout
     from paperforge.memory.db import WriterLock
 
@@ -1048,9 +1205,19 @@ def run_index_pipeline(
                 "final_status_by_key": {},
             }
 
+        pdf_by_key: dict[str, Path | None] = {
+            str(it.get("zotero_key") or ""): (
+                _resolve_entry_pdf(vault, it) if it.get("has_pdf") or it.get("pdf_path") else None
+            )
+            for it in all_items
+            if it.get("zotero_key")
+        }
+
         stages: dict[str, Any] = {}
         ocr_succeeded: set[str] = set()
         ocr_failed: set[str] = set()
+        derived_succeeded: set[str] = set()
+        derived_failed: set[str] = set()
         mem_succeeded: set[str] = set()
         mem_failed: set[str] = set()
         embed_succeeded: set[str] = set()
@@ -1059,7 +1226,7 @@ def run_index_pipeline(
         cancelled = False
         cancelled_stage: str | None = None
 
-        # Stage 1: OCR (only for papers lacking fresh matching OCR artifacts)
+        # Stage 1: OCR (only for papers lacking fresh matching OCR artifacts and unrecoverable locally)
         if _is_stopped(hooks):
             cancelled = True
             cancelled_stage = "ocr"
@@ -1083,8 +1250,35 @@ def run_index_pipeline(
         else:
             stages["ocr"] = {"status": "skipped_fresh", "requested": [], "succeeded": [], "failed": []}
 
+        # Stage 1b: Local Derived Rebuild for recoverable corrupt/stale OCR (0 remote OCR cost)
+        needs_derived = list(plan.get("needs_derived_rebuild_keys") or [])
+        if not cancelled and _is_stopped(hooks):
+            cancelled = True
+            cancelled_stage = "derived_rebuild"
+        if cancelled:
+            if needs_derived:
+                stages["derived_rebuild"] = {"status": "cancelled", "requested": needs_derived, "succeeded": [], "failed": []}
+        elif needs_derived:
+            if hooks is not None and hooks.phase is not None:
+                hooks.phase("derived_rebuild")
+            der_res = (
+                derived_rebuild_runner(vault, needs_derived)
+                if derived_rebuild_runner is not None
+                else _run_default_derived_rebuild_stage(vault, needs_derived, hooks)
+            )
+            derived_succeeded = set(der_res.get("succeeded", []))
+            derived_failed = set(der_res.get("failed", []))
+            stages["derived_rebuild"] = {
+                "status": "failed" if derived_failed else "completed",
+                "requested": needs_derived,
+                "succeeded": sorted(derived_succeeded),
+                "failed": sorted(derived_failed),
+            }
+        else:
+            stages["derived_rebuild"] = {"status": "skipped_not_needed", "requested": [], "succeeded": [], "failed": []}
+
         # Stages 2 & 3 hold non-blocking WriterLock so concurrent memory.rebuild / embed.build fail fast as busy
-        memory_targets = sorted((set(plan["needs_memory_keys"]) | ocr_succeeded) - ocr_failed)
+        memory_targets = sorted((set(plan["needs_memory_keys"]) | ocr_succeeded | derived_succeeded) - ocr_failed - derived_failed)
         embed_targets: list[str] = []
         writer_busy = False
         db_writer_lock: WriterLock | None = None
@@ -1136,7 +1330,7 @@ def run_index_pipeline(
                 stages["memory"] = {"status": "skipped_current", "requested": [], "succeeded": [], "failed": []}
 
             # Stage 3: Incremental Embedding (fail-closed on incompatible/unknown substrate; degrades cleanly to indexed_text_only)
-            embed_targets = sorted((set(plan["needs_embed_keys"]) | mem_succeeded) - ocr_failed - mem_failed)
+            embed_targets = sorted((set(plan["needs_embed_keys"]) | mem_succeeded) - ocr_failed - derived_failed - mem_failed)
             if not cancelled and _is_stopped(hooks):
                 cancelled = True
                 cancelled_stage = "embedding"
@@ -1207,10 +1401,13 @@ def run_index_pipeline(
             ocr_failed,
             mem_failed,
             embed_failed,
+            derived_succeeded=derived_succeeded,
+            derived_failed=derived_failed,
             embed_blocked=embed_blocked,
             cancelled=cancelled,
             cancelled_stage=cancelled_stage,
             embedding_skipped_unconfigured=emb_unconf,
+            pdf_by_key=pdf_by_key,
         )
 
         try:

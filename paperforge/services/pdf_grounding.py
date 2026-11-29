@@ -158,15 +158,26 @@ class PdfGroundingContext:
     def get_inventories(self) -> dict[str, dict[str, Any]]:
         if self._inventories is None:
             loaded: dict[str, dict[str, Any]] = {}
-            for fname in ("figure_inventory.json", "table_inventory.json"):
-                inv_path = self.ocr_dir / "structure" / fname
-                if inv_path.exists():
-                    try:
-                        loaded[fname] = read_json(inv_path)
-                    except Exception:
-                        pass
+            if _ocr_dir_usable(self.ocr_dir, self.pdf_path):
+                for fname in ("figure_inventory.json", "table_inventory.json"):
+                    inv_path = self.ocr_dir / "structure" / fname
+                    if inv_path.exists():
+                        try:
+                            loaded[fname] = read_json(inv_path)
+                        except Exception:
+                            pass
             self._inventories = loaded
         return self._inventories
+
+
+def _ocr_dir_usable(ocr_dir: Path, pdf_path: Path | None) -> bool:
+    """Return True when published OCR artifacts are present and NOT invalidated."""
+    if not ocr_dir.is_dir():
+        return False
+    from paperforge.services.index_pipeline import get_ocr_artifact_status
+
+    _, state = get_ocr_artifact_status(ocr_dir.parent, ocr_dir.name, pdf_path=pdf_path)
+    return state not in {"pdf_replaced", "stale", "corrupt"}
 
 
 def _extract_pdf_chars_in_rect(
@@ -590,29 +601,31 @@ def _ocr_page_dimensions(
     ocr_dir: Path, page_no: int, ctx: PdfGroundingContext | None
 ) -> tuple[float, float]:
     """Infer OCR page image pixel dimensions for normalizing matched_assets/asset_bbox."""
-    if ctx is not None:
-        for blk in ctx.get_blocks():
-            if int(blk.get("page") or 0) == page_no:
-                pw = float(blk.get("page_width") or 0.0)
-                ph = float(blk.get("page_height") or 0.0)
-                if pw > 0 and ph > 0:
-                    return pw, ph
-    else:
-        sb_path = ocr_dir / "structure" / "blocks.structured.jsonl"
-        if sb_path.exists():
-            for blk in read_jsonl(sb_path):
+    ocr_usable = _ocr_dir_usable(ocr_dir, ctx.pdf_path if ctx is not None else None)
+    if ocr_usable:
+        if ctx is not None:
+            for blk in ctx.get_blocks():
                 if int(blk.get("page") or 0) == page_no:
                     pw = float(blk.get("page_width") or 0.0)
                     ph = float(blk.get("page_height") or 0.0)
                     if pw > 0 and ph > 0:
                         return pw, ph
-    page_img = ocr_dir / "pages" / f"page_{page_no:03d}.png"
-    if page_img.is_file():
-        import pymupdf
+        else:
+            sb_path = ocr_dir / "structure" / "blocks.structured.jsonl"
+            if sb_path.exists():
+                for blk in read_jsonl(sb_path):
+                    if int(blk.get("page") or 0) == page_no:
+                        pw = float(blk.get("page_width") or 0.0)
+                        ph = float(blk.get("page_height") or 0.0)
+                        if pw > 0 and ph > 0:
+                            return pw, ph
+        page_img = ocr_dir / "pages" / f"page_{page_no:03d}.png"
+        if page_img.is_file():
+            import pymupdf
 
-        pix = pymupdf.Pixmap(str(page_img))
-        if pix.width > 0 and pix.height > 0:
-            return float(pix.width), float(pix.height)
+            pix = pymupdf.Pixmap(str(page_img))
+            if pix.width > 0 and pix.height > 0:
+                return float(pix.width), float(pix.height)
     return 0.0, 0.0
 
 
@@ -630,15 +643,16 @@ def _resolve_object_target(
     target_norm = figure_id.strip().lower().replace(" ", "_")
     target_parsed = _parse_object_id(figure_id)
     candidates: list[tuple[dict[str, Any], str]] = []
-    inventories = (
-        ctx.get_inventories()
-        if ctx is not None
-        else {
+    if ctx is not None:
+        inventories = ctx.get_inventories()
+    elif _ocr_dir_usable(ocr_dir, pdf_path):
+        inventories = {
             fname: read_json(ocr_dir / "structure" / fname)
             for fname in ("figure_inventory.json", "table_inventory.json")
             if (ocr_dir / "structure" / fname).exists()
         }
-    )
+    else:
+        inventories = {}
 
     for fname, list_key, kind in (
         ("figure_inventory.json", "matched_figures", "figure"),
@@ -729,7 +743,7 @@ def _collect_candidate_blocks(
     doc: Any | None = None,
 ) -> list[dict[str, Any]]:
     structured_path = ocr_dir / "structure" / "blocks.structured.jsonl"
-    if structured_path.exists():
+    if _ocr_dir_usable(ocr_dir, pdf_path) and structured_path.exists():
         blocks: list[dict[str, Any]] = []
         for b in read_jsonl(structured_path):
             if b.get("text") and b.get("bbox"):
