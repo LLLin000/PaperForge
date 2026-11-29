@@ -8,7 +8,7 @@
 
 PaperForge 将 Zotero 文献库与 Obsidian 工作区深度整合，采用**三层协同架构**，坚持**软件本身不收费、BYOK（按需自带计算密钥）**的清晰产品边界：
 
-1. **Obsidian 插件（Thin-Client）**：提供单一 `.base` 文献工作台、伴读 Companion 面板、内置无损 PDF 批注器（含 Rust `<5 ms` 结构化目录与图表目录）、OCR 排错工作台、Quick Switcher 与四页极简设置中心。
+1. **Obsidian 插件（Thin-Client）**：提供单一 `.base` 文献工作台、伴读 Companion 面板、内置无损 PDF 批注器（含原生 Rust 结构化目录与图表目录）、OCR 排错工作台、Quick Switcher 与四页极简设置中心。
 2. **原生 Rust 守护进程（`paperforge-daemon`）**：驻留 `~/.paperforge/bin/`（`< 6–15 MB` 内存），承担零 Python 快路径（Base 快照、FTS5 搜索、`paper-board` / `pull` 认知分层接口、Zotero 检测、配置校验）、`--mcp` 服务器（**14 个原生工具**）以及零前置运行时引导。
 3. **托管 Python 核心（`paperforge`）**：通过 `uv` 自动部署到完全隔离的 `~/.paperforge/runtime/`，负责 Zotero 同步、云端/离线 V3 OCR 版面解析与图表裁切、SQLite + `sqlite-vec` 增量索引与 Living Memory Card 持久化。
 
@@ -79,7 +79,7 @@ PaperForge 将 Zotero 文献库与 Obsidian 工作区深度整合，采用**三�
 在 Base 表格或 Companion 点击 **打开 PDF**，即在 Obsidian 内打开原生 `loadPdfJs()` 渲染的阅读器：
 
 - **双层 Apple Preview 风格工具条**：支持划词高亮 / 下划线 / 删除线、科研意图标签（`evidence`、`question`、`method`、`quote`）、区域框选截图（保存为工作区 `assets/<KEY>_ann_<id>.jpg`）、自由画笔、几何形状、文本框与便签。
-- **`<5 ms` Rust `paper-board` 结构化目录与图表目录**：左侧检查器栏 `目录` 标签页优先调用原生 Rust `paperforge-daemon paper-board` 读取 `structure_tree` 与 **图表目录（`Fig` / `Tab` 一键跳页）**；尚未索引的 `仅 PDF` 论文自动回退到 PDF 原生大纲，并在底部显示轻量非阻塞「为本篇建立索引」入口。
+- **原生 Rust `paper-board` 结构化目录与图表目录**：左侧检查器栏 `目录` 标签页优先调用原生 Rust `paperforge-daemon paper-board` 读取有效 `structure_tree` 与 **图表目录（`Fig` / `Tab` 一键跳页）**；尚未索引或目录陈旧（如源 PDF 已替换/`needs_repair`）时自动回退到 PDF 原生大纲，并在底部显示轻量非阻塞「为本篇建立索引」入口。
 - **零侵入侧车存储**：全部批注保存在 `<workspace>/annotations.jsonl` 并同步至 SQLite `paper_annotations` 表，**严格不修改原始 PDF 文件字节**，并记录 `pdf_sha256` 溯源校验（源文件变动时顶部提示 `Source PDF modified`）。
 - **人机双层协作**：支持切换 `all / user / agent` 图层视图；AI 生成的批注支持一键 **采纳（Adopt）** 或 **晋升（Promote）** 为 `reading-log` 证据卡，并在执行 `/pf-deep` 时自动喂给 Agent 优先解答你的疑问。
 
@@ -114,9 +114,9 @@ PaperForge 2.0.x 已全面移除 ChromaDB 与本地 `sentence-transformers` 依�
 
 ### 6.1 MCP 原生接入与高速 Cognitive Blackboard（推荐）
 
-`paperforge-daemon --mcp --vault <VAULT_DIR>` 直接为 Claude Code、Cursor、Codex、OpenCode 等客户端提供 **14 个原生工具**，其中核心读写采用「`<5 ms` 黑板看门 + `<3 ms` 按需懒加载」架构以大幅节省上下文开销：
+`paperforge-daemon --mcp --vault <VAULT_DIR>` 直接为 Claude Code、Cursor、Codex、OpenCode 等客户端提供 **14 个原生工具**，其中核心读写采用「轻量黑板看门 + 按需懒加载」架构（972 篇实测 Vault 上 `paper-board` warm p50 ≈9 ms、`pull` warm p50 ≈7 ms）以大幅节省上下文开销：
 
-- **黑板与懒加载**：`paperforge_paper_board`（`<5 ms` 返回三层分离结构树/图表清单/用户高亮/AI 历史指针）、`paperforge_pull`（`<3 ms` 按 ID 拉取全文或指定 facet/annotation/object）、`paperforge_read_paper`、`paperforge_view_pdf`；
+- **黑板与懒加载**：`paperforge_paper_board`（返回三层分离结构树/图表清单/用户高亮/AI 历史指针）、`paperforge_pull`（按 ID 拉取全文或指定 facet/annotation/object）、`paperforge_read_paper`、`paperforge_view_pdf`；
 - **全局检索与库查询**：`paperforge_brief`、`paperforge_search`、`paperforge_library_query`、`paperforge_retrieve`、`paperforge_paper_context`；
 - **批注、记忆与任务控制**：`paperforge_annotate_batch`、`paperforge_annotations`、`paperforge_memory_refine`、`paperforge_log_write`、`paperforge_job`。
 

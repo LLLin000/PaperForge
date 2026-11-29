@@ -368,11 +368,17 @@ export interface PaperBoardDto {
   paper?: Record<string, unknown>;
   tier1_inventory?: {
     index_status?: string;
+    derived_stale?: boolean;
+    structure_valid?: boolean;
+    ocr_asset_state?: string;
     page_count?: number;
     blocks_ready?: boolean;
     fulltext_ready?: boolean;
     body_units_count?: number;
+    expected_unit_count?: number;
+    vector_metadata_count?: number;
     valid_vector_count?: number;
+    semantic_ready?: boolean;
     structure_tree?: {
       version?: string;
       nodes?: Array<{

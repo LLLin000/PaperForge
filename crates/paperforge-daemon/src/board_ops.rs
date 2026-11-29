@@ -1874,43 +1874,148 @@ pub fn pull_paper_artifacts_native(
     }
 }
 
-fn parse_page_spec(spec: &str, page_count: i64) -> Vec<i64> {
-    let raw = spec.trim();
-    if raw.is_empty() {
-        return (1..=page_count.max(1)).collect();
+fn parse_page_spec_strict(spec: &str, page_count: i64) -> Result<Vec<i64>, String> {
+    if page_count <= 0 {
+        return Ok(Vec::new());
     }
-    let mut pages: BTreeSet<i64> = BTreeSet::new();
+    let raw = spec.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("all") {
+        return Ok((1..=page_count).collect());
+    }
+    let mut pages: Vec<i64> = Vec::new();
+    let mut seen: BTreeSet<i64> = BTreeSet::new();
     for part in raw.split(',') {
-        let item = part.trim();
-        if item.is_empty() {
+        let token = part.trim();
+        if token.is_empty() {
             continue;
         }
-        if let Some((a_s, b_s)) = item.split_once('-') {
-            if let (Ok(mut a), Ok(mut b)) = (a_s.trim().parse::<i64>(), b_s.trim().parse::<i64>()) {
-                if a > b {
-                    std::mem::swap(&mut a, &mut b);
-                }
-                for p in a..=b {
-                    if p >= 1 && p <= page_count {
-                        pages.insert(p);
-                    }
+        if let Some((a_s, b_s)) = token.split_once('-') {
+            let a_t = a_s.trim();
+            let b_t = b_s.trim();
+            if a_t.is_empty()
+                || b_t.is_empty()
+                || !a_t.bytes().all(|b| b.is_ascii_digit())
+                || !b_t.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(format!("Invalid --pages range: '{token}'"));
+            }
+            let start: i64 = a_t.parse().map_err(|_| format!("Invalid --pages range: '{token}'"))?;
+            let end: i64 = b_t.parse().map_err(|_| format!("Invalid --pages range: '{token}'"))?;
+            if start < 1 || end < start {
+                return Err(format!("Invalid --pages range: '{token}'"));
+            }
+            if start > page_count {
+                return Err(format!("Requested page {start} exceeds page_count={page_count}"));
+            }
+            let clamped_end = end.min(page_count);
+            for p in start..=clamped_end {
+                if seen.insert(p) {
+                    pages.push(p);
                 }
             }
-        } else if let Ok(p) = item.parse::<i64>() {
-            if p >= 1 && p <= page_count {
-                pages.insert(p);
+        } else {
+            if !token.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("Invalid --pages value: '{token}'"));
+            }
+            let p: i64 = token.parse().map_err(|_| format!("Invalid --pages value: '{token}'"))?;
+            if p < 1 || p > page_count {
+                return Err(format!("Requested page {p} out of range (1..{page_count})"));
+            }
+            if seen.insert(p) {
+                pages.push(p);
             }
         }
     }
     if pages.is_empty() {
-        vec![1.min(page_count.max(1))]
+        return Err(format!("Invalid empty --pages specification: '{spec}'"));
+    }
+    Ok(pages)
+}
+
+fn split_fulltext_pages(raw: &str) -> BTreeMap<i64, String> {
+    let mut buckets: BTreeMap<i64, Vec<&str>> = BTreeMap::new();
+    let mut current: Option<i64> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(inner) = trimmed.strip_prefix("<!--").and_then(|s| s.strip_suffix("-->")) {
+            let parts: Vec<&str> = inner.split_whitespace().collect();
+            if parts.len() == 2 && parts[0].eq_ignore_ascii_case("page") {
+                if let Ok(p) = parts[1].parse::<i64>() {
+                    current = Some(p);
+                    buckets.entry(p).or_default();
+                    continue;
+                }
+            }
+        }
+        if let Some(p) = current {
+            if let Some(v) = buckets.get_mut(&p) {
+                v.push(line);
+            }
+        }
+    }
+    buckets
+        .into_iter()
+        .map(|(p, lines)| (p, lines.join("\n").trim().to_string()))
+        .collect()
+}
+
+fn filter_markdown_section(raw: &str, section_query: &str) -> String {
+    let q = section_query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return raw.to_string();
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut start_idx: Option<usize> = None;
+    let mut start_level: usize = 7;
+    for (idx, line) in lines.iter().enumerate() {
+        let stripped = line.trim_start();
+        if stripped.starts_with('#') {
+            let hashes = stripped.bytes().take_while(|&b| b == b'#').count();
+            let heading = stripped[hashes..].trim().to_ascii_lowercase();
+            if heading.contains(&q) {
+                start_idx = Some(idx);
+                start_level = hashes;
+                break;
+            }
+        }
+    }
+    let Some(sidx) = start_idx else {
+        return String::new();
+    };
+    let mut out = vec![lines[sidx]];
+    for line in &lines[(sidx + 1)..] {
+        let stripped = line.trim_start();
+        if stripped.starts_with('#') {
+            let hashes = stripped.bytes().take_while(|&b| b == b'#').count();
+            if hashes <= start_level {
+                break;
+            }
+        }
+        out.push(line);
+    }
+    out.join("\n").trim().to_string()
+}
+
+fn format_block_text_for_read(blk: &Value) -> String {
+    let raw = blk.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let role = blk
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        role.as_str(),
+        "table" | "formula" | "equation" | "display_formula" | "code" | "table_body"
+    ) {
+        raw.trim().to_string()
     } else {
-        pages.into_iter().collect()
+        raw.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 }
 
-/// 3. Native Rust fast-path for `read` when OCR `blocks.structured.jsonl` is indexed.
-/// Returns `None` if `source == "pdf"` or blocks are unavailable (delegating to Python PyMuPDF).
+/// 3. Native Rust fast-path for `read` when OCR `blocks.structured.jsonl` / `fulltext.md` is valid.
+/// Returns `None` if `source == "pdf"` or assets are missing/corrupt/stale (delegating to Python).
 pub fn try_read_indexed_paper_native(
     vault: &Path,
     key: &str,
@@ -1936,6 +2041,74 @@ pub fn try_read_indexed_paper_native(
     if !validity.usable {
         return None;
     }
+
+    if !with_anchors {
+        let ft_path = resolved.ocr_dir.join("fulltext.md");
+        let render_ft_path = resolved.ocr_dir.join("render").join("fulltext.md");
+        let chosen_ft = if ft_path.is_file() {
+            ft_path
+        } else if render_ft_path.is_file() {
+            render_ft_path
+        } else {
+            return None;
+        };
+        let Ok(raw_ft) = fs::read_to_string(&chosen_ft) else {
+            return None;
+        };
+        let marked_pages = split_fulltext_pages(&raw_ft);
+        let (page_count, pages_returned, mut content) = if !marked_pages.is_empty() {
+            let pc = *marked_pages.keys().max().unwrap_or(&1);
+            if !pages_spec.trim().is_empty() {
+                let target_pages = match parse_page_spec_strict(pages_spec, pc) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(e)),
+                };
+                let mut chunks: Vec<String> = Vec::new();
+                let mut ret: Vec<i64> = Vec::new();
+                for p in target_pages {
+                    if let Some(body) = marked_pages.get(&p) {
+                        chunks.push(format!("--- Page {p} ---\n{body}"));
+                        ret.push(p);
+                    }
+                }
+                (pc, ret, chunks.join("\n\n"))
+            } else {
+                let ret: Vec<i64> = marked_pages.keys().copied().collect();
+                (pc, ret, raw_ft)
+            }
+        } else {
+            let pc = validity.page_count.max(1);
+            let ret = if !pages_spec.trim().is_empty() {
+                match parse_page_spec_strict(pages_spec, pc) {
+                    Ok(p) => p,
+                    Err(e) => return Some(Err(e)),
+                }
+            } else {
+                vec![1]
+            };
+            (pc, ret, raw_ft)
+        };
+
+        if !section.trim().is_empty() {
+            content = filter_markdown_section(&content, section);
+        }
+
+        let mut truncated = false;
+        if max_chars > 0 && content.chars().count() > max_chars {
+            content = truncate_chars(&content, max_chars);
+            truncated = true;
+        }
+        return Some(Ok(json!({
+            "paper_key": resolved.zotero_key,
+            "source": "ocr_fulltext",
+            "page_count": page_count,
+            "pages_returned": pages_returned,
+            "content": content,
+            "truncated": truncated,
+            "native_rust": true,
+        })));
+    }
+
     let sb_path = resolved.ocr_dir.join("structure").join("blocks.structured.jsonl");
     if !sb_path.is_file() {
         return None;
@@ -1950,9 +2123,13 @@ pub fn try_read_indexed_paper_native(
         if trimmed.is_empty() {
             continue;
         }
+        // Fail closed on corrupt JSONL lines (never silently drop content).
         let Ok(blk) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+            return None;
         };
+        if !blk.is_object() {
+            return None;
+        }
         let pno = blk.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
         if pno > total_pages {
             total_pages = pno;
@@ -1971,8 +2148,11 @@ pub fn try_read_indexed_paper_native(
     if blocks.is_empty() {
         return None;
     }
-    let page_count = total_pages.max(1);
-    let target_pages = parse_page_spec(pages_spec, page_count);
+    let page_count = total_pages.max(validity.page_count).max(1);
+    let target_pages = match parse_page_spec_strict(pages_spec, page_count) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
     let page_set: BTreeSet<i64> = target_pages.iter().copied().collect();
     let sec_low = section.trim().to_ascii_lowercase();
 
@@ -1990,19 +2170,20 @@ pub fn try_read_indexed_paper_native(
             .or_else(|| blk.get("section_title"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let txt = blk
-            .get("text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let txt = format_block_text_for_read(blk);
         if txt.is_empty() {
             continue;
         }
+        let role = blk
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let is_heading = matches!(role.as_str(), "heading" | "section_header" | "title");
         if !sec_low.is_empty()
             && !sec_path.to_ascii_lowercase().contains(&sec_low)
-            && !txt.to_ascii_lowercase().contains(&sec_low)
+            && !(is_heading && txt.to_ascii_lowercase().contains(&sec_low))
         {
             continue;
         }
@@ -2011,17 +2192,13 @@ pub fn try_read_indexed_paper_native(
             lines.push(format!("--- Page {pno} ---"));
         }
         pages_returned_set.insert(pno);
-        if with_anchors {
-            let aid = canonical_block_anchor_id(blk, pno);
-            let sec_tag = if sec_path.is_empty() {
-                String::new()
-            } else {
-                format!(" ({sec_path})")
-            };
-            lines.push(format!("[p.{pno}·{aid}]{sec_tag} {txt}"));
+        let aid = canonical_block_anchor_id(blk, pno);
+        let sec_tag = if sec_path.is_empty() {
+            String::new()
         } else {
-            lines.push(txt);
-        }
+            format!(" ({sec_path})")
+        };
+        lines.push(format!("[p.{pno}·{aid}]{sec_tag} {txt}"));
     }
 
     let mut content = lines.join("\n");
@@ -2047,17 +2224,15 @@ pub fn try_read_indexed_paper_native(
         "truncated": truncated,
         "native_rust": true,
     });
-    if with_anchors {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("reading_mode".into(), json!("ocr_structured"));
-            obj.insert(
-                "reading_note".into(),
-                json!(
-                    "Structured OCR mode: cite [p.N·anchor_id] directly in `paperforge_annotate_batch` or call `paperforge_view_pdf` for original figure/table visuals."
-                ),
-            );
-            obj.insert("objects".into(), json!(objects));
-        }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("reading_mode".into(), json!("ocr_structured"));
+        obj.insert(
+            "reading_note".into(),
+            json!(
+                "Structured OCR mode: cite [p.N·anchor_id] directly in `paperforge_annotate_batch` or call `paperforge_view_pdf` for original figure/table visuals."
+            ),
+        );
+        obj.insert("objects".into(), json!(objects));
     }
     Some(Ok(payload))
 }
@@ -2267,9 +2442,9 @@ pub fn try_retrieve_bm25_native(
         return None;
     }
 
-    let resolved_pk = if let Some(pk) = paper_key.map(str::trim).filter(|s| !s.is_empty()) {
+    let resolved_paper = if let Some(pk) = paper_key.map(str::trim).filter(|s| !s.is_empty()) {
         match resolve_paper_native(&vault_root, pk) {
-            Ok(r) => Some(r.zotero_key),
+            Ok(r) => Some(r),
             Err(e) => return Some(Err(e)),
         }
     } else {
@@ -2280,6 +2455,19 @@ pub fn try_retrieve_bm25_native(
     if clean_q.is_empty() {
         return Some(Err("`query` is required.".into()));
     }
+    if let Some(ref rp) = resolved_paper {
+        if rp.body_units_count == 0 {
+            return Some(Ok(json!({
+                "query": clean_q,
+                "matches": [],
+                "count": 0,
+                "fulltext_unavailable": true,
+                "scoped_paper": rp.zotero_key,
+                "native_rust": true,
+            })));
+        }
+    }
+    let resolved_pk = resolved_paper.map(|r| r.zotero_key);
     let lim = limit.clamp(1, 50);
 
     let mut matches = run_body_fts_query(&conn, clean_q, resolved_pk.as_deref(), domain, lim)

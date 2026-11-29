@@ -119,7 +119,7 @@ python scripts/dev/render_obsidian_ui_docs.py
 
 ### 5.3 268 px 左侧检查器栏与 Zotero 式「拷贝引用至笔记」
 
-左侧可折叠栏提供 Apple Preview 一致的 `.pf-segmented` 三标签：`缩略图`（实时画布缩略图 + 当前页紫框高亮）、`目录`（优先调用 `<5 ms` Rust `paperforge-daemon paper-board` 呈现 `structure_tree` 结构化章节目录与 `objects` **图表目录（`Fig`/`Tab` 一键跳页）**；未索引的 `仅 PDF` 论文回退至 PDF 原生 Outline / `section_path`，并在底部显示非阻塞 `.pf-pdf-toc-index-hint` 提示）与 `批注`（`全部 | 我的 | AI 导读` 筛选、`清空 AI 标注`、语义化类型与 AI 透镜徽章、`p.N` 右对齐页码、与标注同色的单条左侧引文竖线、`采纳`、以及 Zotero 风格的 **`拷贝引用至笔记`** 一键生成带双链页码的引用文本 `> "<exact_text>" — [[<note_rel>|<key> p.<page>]]`）。
+左侧可折叠栏提供 Apple Preview 一致的 `.pf-segmented` 三标签：`缩略图`（实时画布缩略图 + 当前页紫框高亮）、`目录`（优先调用原生 Rust `paperforge-daemon paper-board` 呈现有效 `structure_tree` 结构化章节目录与 `objects` **图表目录（`Fig`/`Tab` 一键跳页）**；未索引或目录失效的论文回退至 PDF 原生 Outline / `section_path`，并在底部显示非阻塞 `.pf-pdf-toc-index-hint` 提示）与 `批注`（`全部 | 我的 | AI 导读` 筛选、`清空 AI 标注`、语义化类型与 AI 透镜徽章、`p.N` 右对齐页码、与标注同色的单条左侧引文竖线、`采纳`、以及 Zotero 风格的 **`拷贝引用至笔记`** 一键生成带双链页码的引用文本 `> "<exact_text>" — [[<note_rel>|<key> p.<page>]]`）。
 
 ![07 · macOS 预览双层工具栏、矢量批注与左栏引述桥](images/ui-states/v4-07-pdf-annotator-human-and-ai-layers.png)
 

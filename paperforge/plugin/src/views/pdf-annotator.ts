@@ -658,6 +658,9 @@ export class PaperForgePdfView extends ItemView {
       if (this._ctx) {
         this._ctx.annotations = list;
       }
+      if (this._doc) {
+        await this._loadTocOutline();
+      }
       this._refreshOverlays();
       this._renderSidebarBody();
     } catch {
@@ -3984,11 +3987,39 @@ export class PaperForgePdfView extends ItemView {
     this._boardHasStructure = false;
     this._boardIndexStatus = "";
 
+    const maxPages = this._doc?.numPages || 0;
+    const validStartPage = (raw: unknown): number | null => {
+      if (typeof raw !== "number" && typeof raw !== "string") return null;
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n < 1) return null;
+      const p = Math.floor(n);
+      if (maxPages > 0 && p > maxPages) return null;
+      return p;
+    };
+    const clampEndPage = (
+      start: number,
+      rawEnd: unknown
+    ): number | undefined => {
+      if (typeof rawEnd !== "number" && typeof rawEnd !== "string") {
+        return undefined;
+      }
+      const n = Number(rawEnd);
+      if (!Number.isFinite(n) || n < start) return undefined;
+      let end = Math.floor(n);
+      if (maxPages > 0) {
+        end = Math.min(end, maxPages);
+      }
+      return end > start ? end : undefined;
+    };
+
     const client = this.plugin.getClient() as PaperForgeClient & {
       paperBoard?: (key: string) => Promise<{
         paper?: Record<string, unknown>;
         tier1_inventory?: {
           index_status?: string;
+          derived_stale?: boolean;
+          structure_valid?: boolean;
+          ocr_asset_state?: string;
           structure_tree?: {
             nodes?: Array<{
               title?: string;
@@ -4009,43 +4040,57 @@ export class PaperForgePdfView extends ItemView {
       try {
         const board = await client.paperBoard(this._state.paperKey);
         if (board) {
+          const inv = board.tier1_inventory;
           this._boardIndexStatus = String(
-            board.tier1_inventory?.index_status ||
-              board.paper?.index_status ||
-              ""
+            inv?.index_status || board.paper?.index_status || ""
           );
-          const rawObjs = board.tier1_inventory?.objects;
-          if (Array.isArray(rawObjs)) {
-            this._boardObjects = rawObjs
-              .filter((o) => o && (o.id || o.caption))
-              .map((o) => ({
-                id: String(o.id || ""),
-                kind: String(o.kind || "figure"),
-                page: Math.max(1, Number(o.page || 1)),
-                caption: String(o.caption || ""),
-              }));
-          }
-          const rawNodes = board.tier1_inventory?.structure_tree?.nodes;
-          if (Array.isArray(rawNodes) && rawNodes.length > 0) {
-            for (const node of rawNodes) {
-              const title = String(node?.title || "").trim();
-              if (!title) continue;
-              const page = Array.isArray(node.page_span)
-                ? Math.max(1, Number(node.page_span[0] || 1))
-                : 1;
-              const rawEnd =
-                Array.isArray(node.page_span) && node.page_span.length > 1
-                  ? Math.max(page, Number(node.page_span[1] || page))
-                  : page;
-              const depth = Math.max(0, Number(node.depth || 1) - 1);
-              items.push({
-                title,
-                page,
-                endPage: rawEnd > page ? rawEnd : undefined,
-                depth,
-              });
+          const assetState = String(inv?.ocr_asset_state || "");
+          const structureUsable =
+            inv?.structure_valid !== false &&
+            !inv?.derived_stale &&
+            this._boardIndexStatus !== "needs_repair" &&
+            this._boardIndexStatus !== "pdf_only" &&
+            this._boardIndexStatus !== "no_pdf" &&
+            assetState !== "pdf_replaced" &&
+            assetState !== "corrupt" &&
+            assetState !== "stale";
+          if (structureUsable) {
+            const rawObjs = inv?.objects;
+            if (Array.isArray(rawObjs)) {
+              for (const o of rawObjs) {
+                if (!o || (!o.id && !o.caption)) continue;
+                const page = validStartPage(o.page);
+                if (page === null) continue;
+                this._boardObjects.push({
+                  id: String(o.id || ""),
+                  kind: String(o.kind || "figure"),
+                  page,
+                  caption: String(o.caption || ""),
+                });
+              }
             }
-            this._boardHasStructure = items.length > 0;
+            const rawNodes = inv?.structure_tree?.nodes;
+            if (Array.isArray(rawNodes) && rawNodes.length > 0) {
+              for (const node of rawNodes) {
+                const title = String(node?.title || "").trim();
+                if (!title) continue;
+                const page = Array.isArray(node.page_span)
+                  ? validStartPage(node.page_span[0])
+                  : null;
+                if (page === null) continue;
+                const endPage = Array.isArray(node.page_span)
+                  ? clampEndPage(page, node.page_span[1])
+                  : undefined;
+                const depth = Math.max(0, Number(node.depth || 1) - 1);
+                items.push({
+                  title,
+                  page,
+                  endPage,
+                  depth,
+                });
+              }
+              this._boardHasStructure = items.length > 0;
+            }
           }
         }
       } catch {
@@ -4064,13 +4109,17 @@ export class PaperForgePdfView extends ItemView {
           if (!nodes) return;
           for (const node of nodes) {
             let pageNum = 1;
+            let pageValid = true;
             try {
               if (
                 Array.isArray(node.dest) &&
                 node.dest[0] &&
                 doc.getPageIndex
               ) {
-                pageNum = (await doc.getPageIndex(node.dest[0])) + 1;
+                const candidate = (await doc.getPageIndex(node.dest[0])) + 1;
+                const checked = validStartPage(candidate);
+                if (checked === null) pageValid = false;
+                else pageNum = checked;
               } else if (
                 typeof node.dest === "string" &&
                 doc.getDestination &&
@@ -4078,13 +4127,16 @@ export class PaperForgePdfView extends ItemView {
               ) {
                 const resolved = await doc.getDestination(node.dest);
                 if (resolved?.[0]) {
-                  pageNum = (await doc.getPageIndex(resolved[0])) + 1;
+                  const candidate = (await doc.getPageIndex(resolved[0])) + 1;
+                  const checked = validStartPage(candidate);
+                  if (checked === null) pageValid = false;
+                  else pageNum = checked;
                 }
               }
             } catch {
               pageNum = 1;
             }
-            if (node.title) {
+            if (node.title && pageValid) {
               items.push({ title: node.title, page: pageNum, depth });
             }
             await walk(node.items, depth + 1);
@@ -4098,9 +4150,10 @@ export class PaperForgePdfView extends ItemView {
     if (items.length === 0 && this._annotations.length > 0) {
       const seen = new Set<string>();
       for (const ann of this._annotations) {
-        if (ann.section_path && !seen.has(ann.section_path)) {
+        const pg = validStartPage(ann.page);
+        if (ann.section_path && pg !== null && !seen.has(ann.section_path)) {
           seen.add(ann.section_path);
-          items.push({ title: ann.section_path, page: ann.page, depth: 0 });
+          items.push({ title: ann.section_path, page: pg, depth: 0 });
         }
       }
     }

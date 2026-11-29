@@ -9,8 +9,8 @@
 | 场景 / 意图 | 推荐入口 | 说明 |
 | :--- | :--- | :--- |
 | Agent 会话冷启动 | `paperforge-daemon agent-brief --vault <DIR>` | 零 Python 极速返回库统计、配置、可用工具与阻塞提示 |
-| 论文认知分层黑板 | `paperforge-daemon paper-board --vault <DIR> --key <KEY>` | `<5 ms` 返回三阶索引状态、结构树、图表清单与历史指针 |
-| 黑板条目按需懒加载 | `paperforge-daemon pull --vault <DIR> --key <KEY> --kind ...` | `<3 ms` 按 ID 拉取全文块、记忆切片、批注或图表对象 |
+| 论文认知分层黑板 | `paperforge-daemon paper-board --vault <DIR> --key <KEY>` | 毫秒级原生读取（实测 972 篇库 warm p50 ≈9 ms），返回三阶索引状态、结构树、图表清单与历史指针 |
+| 黑板条目按需懒加载 | `paperforge-daemon pull --vault <DIR> --key <KEY> --kind ...` | 毫秒级按 ID 拉取全文块、记忆切片、批注或图表对象（实测 972 篇库 warm p50 ≈7 ms） |
 | Agent MCP 接入与自检 | `paperforge-daemon mcp-install` / `mcp-check --probe-mcp` | 自动写入主流 Agent MCP 配置并验证连通与 Skill 链接 |
 | 一键同步所有已注册 Skill | `paperforge-daemon skill-sync-all` | 从 `~/.paperforge/skills/paperforge` 同步至各 Agent 工作区 |
 | 检索意图规划 | `paperforge query-plan "<query>" --intent locate\|discover\|content --json` | 按意图路由至 `paper-context` / `search` / `retrieve` |
@@ -18,7 +18,7 @@
 | 元数据全文搜索（FTS5） | `paperforge search "<query>" --json` | 跨标题、摘要、作者、期刊检索（不要求 OCR） |
 | 正文混合语义检索 | `paperforge retrieve "<query>" [--deep] [--paper <KEY>] --json` | BM25 + `sqlite-vec`（`vec0`）全并集 RRF（无向量时回退 BM25） |
 | Zotero 同步与索引重建 | `paperforge sync [--dry-run] [--prune] --json` | 直连 `zotero.sqlite`（或 BBT 导出）生成笔记与 Base |
-| 统一增量索引 | `paperforge index [--key <KEY> ...] [--all] [--dry-run] [--json]` | 单篇/批量增量执行 `OCR → 结构化记忆 → Embedding`（跳过已 OCR） |
+| 统一增量索引 | `paperforge index [--key <KEY> ...] [--all] [--dry-run] [--confirm] [--plan-token <TOK>] [--json]` | 单篇/批量增量执行 `OCR → 结构化记忆 → Embedding`；含远端上传时须 `--confirm` 或绑定 `--plan-token` |
 | 单篇 6 阶段只读诊断 | `paperforge inspect <KEY\|DOI\|title> --json` | SQLite `?mode=ro` 只读排查全链路瓶颈 |
 | 运维体检与修复 | `paperforge doctor --json` / `paperforge repair --fix --json` | 检查并修复路径、索引与状态不一致 |
 | OCR 解析与离线重建 | `paperforge ocr` / `paperforge ocr rebuild` | 云端版面解析与零成本本地 Stage V3 重建 |
@@ -49,8 +49,8 @@ paperforge-daemon install-runtime [--action install|update|repair] [--expected-v
 | `paperforge_brief` | 获取当前 Vault 全景概览、实时阻塞与可用性检查 | `vault?`, `paper_key?` |
 | `paperforge_search` | 元数据 FTS5 快速搜索（`<2 ms`） | `query`, `domain?`, `ocr?`, `year_from?`, `year_to?`, `limit?` |
 | `paperforge_library_query` | 按条件列举或筛选 SQLite 文献库快照 | `collection?`, `query?`, `domain?`, `ocr?`, `has_pdf?`, `limit?` |
-| `paperforge_paper_board` | `<5 ms` 单篇认知分层黑板（Tier 1 清单 / Tier 2 批注 / Tier 3 指针） | `paper_key`, `vault?` |
-| `paperforge_pull` | `<3 ms` 按 ID 懒加载黑板折叠项（facet/annotation/log/node/object） | `paper_key`, `kind`, `ids?`, `author?`, `vault?` |
+| `paperforge_paper_board` | 原生单篇认知分层黑板（Tier 1 真实向量与清单 / Tier 2 批注 / Tier 3 指针） | `paper_key`, `vault?` |
+| `paperforge_pull` | 原生按 ID 懒加载黑板折叠项（facet/annotation/log/node/object） | `paper_key`, `kind`, `ids?`, `author?`, `vault?` |
 | `paperforge_paper_context` | 读取单篇论文完整上下文包、批注与记忆卡片 | `key`, `structure?` |
 | `paperforge_read_paper` | 干净分页读取论文正文与 `[p.N·anchor_id]` 锚点（兼容未 OCR PDF） | `paper_key`, `pages?`, `section?`, `with_anchors?` |
 | `paperforge_view_pdf` | 视觉检视论文图表或 PDF 指定页/归一化区域 | `paper_key`, `object_id?`, `page?`, `region?` |
@@ -59,7 +59,7 @@ paperforge-daemon install-runtime [--action install|update|repair] [--expected-v
 | `paperforge_annotations` | 查询或管理侧车批注（`list` / `adopt` / `clear_agent` / `delete`） | `paper_key`, `action`, `ann_id?`, `lens?` |
 | `paperforge_memory_refine` | 原位演进论文 Living Paper Memory Card 指定认知维度 | `paper_key`, `facet`, `content` |
 | `paperforge_log_write` | 结构化追加 `reading_log` / `project_log` / `methodology` 记录 | `kind`, `paper_key?`, `excerpt?`, `usage?`, `content?` |
-| `paperforge_job` | 查询或控制后台流水线任务（`status` / `ocr` / `embed` / `sync` / `cancel`） | `action`, `paper_keys?`, `collection?`, `embed_mode?`, `job_id?` |
+| `paperforge_job` | 查询或控制后台流水线任务（`index` 需先 `dry_run=true` 取 `plan_token`，再传 `confirm=true` + `plan_token`） | `action`, `paper_keys?`, `dry_run?`, `confirm?`, `plan_token?`, `allow_all_library?`, `job_id?` |
 
 ### Agent 引导、原生读板、MCP 配置与 Skill Hub 命令
 

@@ -78,7 +78,7 @@ PaperForge 将单篇论文的 **OCR 版面解析 → 结构化记忆建库 → E
 在 `.base` 表格或 Companion 面板点击 **打开 PDF** / **打开笔记** / **分屏阅读**，即可在 Obsidian 标签页使用内置 **PaperForge PDF Annotator**（基于原生 `loadPdfJs()`）：
 
 - **双层标记工具条**：支持划词高亮 / 下划线 / 删除线（`evidence`、`question`、`method`、`quote`）、区域框选截图（自动生成 `assets/<key>_ann_<id>.jpg`）、自由画笔、几何图形、文本框与便签。
-- **`<5 ms` Rust 结构化目录与图表目录**：左侧栏 `目录` 标签页直连 `paperforge-daemon paper-board`，在 `已 OCR` / `已索引` 论文中直接展示结构化章节树与 **图表目录（Fig / Tab 一键跳页）**；`仅 PDF` 论文则优雅回退至 PDF 原生大纲，并在底部给出非阻塞「为本篇建立索引」提示。
+- **原生 Rust 结构化目录与图表目录**：左侧栏 `目录` 标签页直连 `paperforge-daemon paper-board`，在有效 `已 OCR` / `已索引` 论文中直接展示结构化章节树与 **图表目录（Fig / Tab 一键跳页）**；`仅 PDF` 或资产陈旧论文则自动回退至 PDF 原生大纲，并在底部给出非阻塞「为本篇建立索引」提示。
 - **人机双层协作与原 PDF 零改动**：全部批注保存在 `<workspace>/annotations.jsonl` 并同步至 SQLite，严格不修改原始 PDF 字节；支持过滤 Human vs Agent 批注层、一键 `[✓ 采纳]` AI 批注或晋升为 `reading-log` 证据卡。
 
 ---
@@ -106,7 +106,7 @@ OCR 完成后，把笔记的 `analyze` 改为 `true`（可用 `paperforge deep-r
    paperforge-daemon mcp-install --vault <VAULT_DIR> --platform claude
    paperforge-daemon mcp-check --vault <VAULT_DIR> --platform claude --probe-mcp
    ```
-2. 支持 Claude Code、Cursor、Codex、OpenCode、Windsurf、GitHub Copilot、Cline 等平台；Agent 启动即可调用 `paperforge_brief`、`paperforge_search`、`paperforge_library_query`、`paperforge_paper_board`（`<5 ms` 认知分层黑板）、`paperforge_pull`（`<3 ms` 按 ID 懒加载）、`paperforge_paper_context`、`paperforge_read_paper`、`paperforge_view_pdf`、`paperforge_retrieve`、`paperforge_annotate_batch`、`paperforge_annotations`、`paperforge_memory_refine`、`paperforge_log_write`、`paperforge_job` 共 **14 个原生 MCP 工具**。
+2. 支持 Claude Code、Cursor、Codex、OpenCode、Windsurf、GitHub Copilot、Cline 等平台；Agent 启动即可调用 `paperforge_brief`、`paperforge_search`、`paperforge_library_query`、`paperforge_paper_board`（原生认知分层黑板）、`paperforge_pull`（按 ID 懒加载）、`paperforge_paper_context`、`paperforge_read_paper`、`paperforge_view_pdf`、`paperforge_retrieve`、`paperforge_annotate_batch`、`paperforge_annotations`、`paperforge_memory_refine`、`paperforge_log_write`、`paperforge_job`（含两段式 `dry_run` + `plan_token` 授权门禁）共 **14 个原生 MCP 工具**。
 3. 执行 `paperforge-daemon skill-sync-all` 可一键将 `~/.paperforge/skills/paperforge` 同步到所有已登记工作区。
 
 ---

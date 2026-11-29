@@ -258,8 +258,16 @@ def _collect_anchored_content(
         if page_set is not None and pno not in page_set:
             continue
         sec_path = str(b.get("section_path") or b.get("section_title") or "")
-        txt = " ".join(str(b.get("text") or "").split())
-        if sec_low and sec_low not in sec_path.lower() and sec_low not in txt.lower():
+        role = str(b.get("role") or "").strip().lower()
+        raw_text = str(b.get("text") or "")
+        if role in {"table", "formula", "equation", "display_formula", "code", "table_body"}:
+            txt = raw_text.strip()
+        else:
+            txt = " ".join(raw_text.split())
+        if not txt:
+            continue
+        is_heading = role in {"heading", "section_header", "title"}
+        if sec_low and sec_low not in sec_path.lower() and not (is_heading and sec_low in txt.lower()):
             continue
         if pno != current_page:
             current_page = pno

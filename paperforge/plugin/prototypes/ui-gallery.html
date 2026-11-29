@@ -10962,9 +10962,10 @@
 
       .pf-control-center .pf-cc-module-card {
         display: grid !important;
-        grid-template-columns:
-          24px minmax(78px, auto) auto minmax(0, 1fr)
-          auto 14px;
+        grid-template-columns: 24px minmax(78px, auto) auto minmax(
+            0,
+            1fr
+          ) auto 14px;
         align-items: center !important;
         gap: 10px !important;
         padding: 11px 14px !important;
@@ -11570,9 +11571,10 @@
       .pf-control-center .pf-cc-module-card,
       .modal-content .pf-control-center .pf-cc-module-card {
         display: grid !important;
-        grid-template-columns:
-          24px minmax(78px, auto) auto minmax(0, 1fr)
-          auto 12px;
+        grid-template-columns: 24px minmax(78px, auto) auto minmax(
+            0,
+            1fr
+          ) auto 12px;
         align-items: center !important;
         gap: 10px !important;
         padding: 12px 16px !important;
@@ -32267,10 +32269,12 @@ Content preview.`,
                     p = (c / a) * 100,
                     u = r.createEl("div", { cls: "bar-row" });
                   (u.createEl("div", { cls: "bar-label", text: o.label }),
-                    u.createEl("div", { cls: "bar-track" }).createEl("div", {
-                      cls: `bar-fill ${o.cls}`,
-                      attr: { style: `width:${p.toFixed(1)}%` },
-                    }),
+                    u
+                      .createEl("div", { cls: "bar-track" })
+                      .createEl("div", {
+                        cls: `bar-fill ${o.cls}`,
+                        attr: { style: `width:${p.toFixed(1)}%` },
+                      }),
                     u.createEl("div", {
                       cls: "bar-count",
                       text: c.toString(),
@@ -37709,6 +37713,7 @@ Content preview.`,
                     let t = await this.plugin.getClient().listAnnotations(e);
                     ((this._annotations = t),
                       this._ctx && (this._ctx.annotations = t),
+                      this._doc && (await this._loadTocOutline()),
                       this._refreshOverlays(),
                       this._renderSidebarBody());
                   } catch {}
@@ -38690,15 +38695,17 @@ Content preview.`,
                 let n = this._state.paperKey;
                 if (n)
                   try {
-                    let r = await this.plugin.getClient().addAnnotation(n, {
-                      page: e.pageNumber,
-                      rects: e.rects,
-                      kind: this._highlightKind,
-                      color: t ?? this._highlightColor,
-                      intent: "general",
-                      exact_text: e.exactText,
-                      comment: "",
-                    });
+                    let r = await this.plugin
+                      .getClient()
+                      .addAnnotation(n, {
+                        page: e.pageNumber,
+                        rects: e.rects,
+                        kind: this._highlightKind,
+                        color: t ?? this._highlightColor,
+                        intent: "general",
+                        exact_text: e.exactText,
+                        comment: "",
+                      });
                     (this._annotations.push(r),
                       this._pushUndo({
                         type: "create",
@@ -39521,17 +39528,19 @@ Content preview.`,
                 let o = this._state.paperKey;
                 if (o)
                   try {
-                    let c = await this.plugin.getClient().addAnnotation(o, {
-                      page: e,
-                      rects: t,
-                      kind: n,
-                      color:
-                        n === "textbox" ? "transparent" : this._markupColor,
-                      intent: "general",
-                      exact_text: "",
-                      comment: a,
-                      style: r,
-                    });
+                    let c = await this.plugin
+                      .getClient()
+                      .addAnnotation(o, {
+                        page: e,
+                        rects: t,
+                        kind: n,
+                        color:
+                          n === "textbox" ? "transparent" : this._markupColor,
+                        intent: "general",
+                        exact_text: "",
+                        comment: a,
+                        style: r,
+                      });
                     (this._annotations.push(c),
                       this._pushUndo({
                         type: "create",
@@ -39607,13 +39616,15 @@ Content preview.`,
                   let _ = this._state.paperKey;
                   if (_)
                     try {
-                      let g = await this.plugin.getClient().addAnnotation(_, {
-                        page: t,
-                        rects: [n],
-                        kind: "area",
-                        color: this._highlightColor,
-                        intent: "general",
-                      });
+                      let g = await this.plugin
+                        .getClient()
+                        .addAnnotation(_, {
+                          page: t,
+                          rects: [n],
+                          kind: "area",
+                          color: this._highlightColor,
+                          intent: "general",
+                        });
                       if (
                         (this._annotations.push(g),
                         this._pushUndo({
@@ -40674,96 +40685,126 @@ Content preview.`,
                 ((this._boardObjects = []),
                   (this._boardHasStructure = !1),
                   (this._boardIndexStatus = ""));
-                let t = this.plugin.getClient();
-                if (this._state.paperKey && typeof t.paperBoard == "function")
+                let t = this._doc?.numPages || 0,
+                  n = (c) => {
+                    if (typeof c != "number" && typeof c != "string")
+                      return null;
+                    let p = Number(c);
+                    if (!Number.isFinite(p) || p < 1) return null;
+                    let u = Math.floor(p);
+                    return t > 0 && u > t ? null : u;
+                  },
+                  r = (c, p) => {
+                    if (typeof p != "number" && typeof p != "string") return;
+                    let u = Number(p);
+                    if (!Number.isFinite(u) || u < c) return;
+                    let d = Math.floor(u);
+                    return (t > 0 && (d = Math.min(d, t)), d > c ? d : void 0);
+                  },
+                  a = this.plugin.getClient();
+                if (this._state.paperKey && typeof a.paperBoard == "function")
                   try {
-                    let r = await t.paperBoard(this._state.paperKey);
-                    if (r) {
+                    let c = await a.paperBoard(this._state.paperKey);
+                    if (c) {
+                      let p = c.tier1_inventory;
                       this._boardIndexStatus = String(
-                        r.tier1_inventory?.index_status ||
-                          r.paper?.index_status ||
-                          ""
+                        p?.index_status || c.paper?.index_status || ""
                       );
-                      let a = r.tier1_inventory?.objects;
-                      Array.isArray(a) &&
-                        (this._boardObjects = a
-                          .filter((c) => c && (c.id || c.caption))
-                          .map((c) => ({
-                            id: String(c.id || ""),
-                            kind: String(c.kind || "figure"),
-                            page: Math.max(1, Number(c.page || 1)),
-                            caption: String(c.caption || ""),
-                          })));
-                      let o = r.tier1_inventory?.structure_tree?.nodes;
-                      if (Array.isArray(o) && o.length > 0) {
-                        for (let c of o) {
-                          let p = String(c?.title || "").trim();
-                          if (!p) continue;
-                          let u = Array.isArray(c.page_span)
-                              ? Math.max(1, Number(c.page_span[0] || 1))
-                              : 1,
-                            d =
-                              Array.isArray(c.page_span) &&
-                              c.page_span.length > 1
-                                ? Math.max(u, Number(c.page_span[1] || u))
-                                : u,
-                            _ = Math.max(0, Number(c.depth || 1) - 1);
-                          e.push({
-                            title: p,
-                            page: u,
-                            endPage: d > u ? d : void 0,
-                            depth: _,
-                          });
+                      let u = String(p?.ocr_asset_state || "");
+                      if (
+                        p?.structure_valid !== !1 &&
+                        !p?.derived_stale &&
+                        this._boardIndexStatus !== "needs_repair" &&
+                        this._boardIndexStatus !== "pdf_only" &&
+                        this._boardIndexStatus !== "no_pdf" &&
+                        u !== "pdf_replaced" &&
+                        u !== "corrupt" &&
+                        u !== "stale"
+                      ) {
+                        let _ = p?.objects;
+                        if (Array.isArray(_))
+                          for (let f of _) {
+                            if (!f || (!f.id && !f.caption)) continue;
+                            let h = n(f.page);
+                            h !== null &&
+                              this._boardObjects.push({
+                                id: String(f.id || ""),
+                                kind: String(f.kind || "figure"),
+                                page: h,
+                                caption: String(f.caption || ""),
+                              });
+                          }
+                        let g = p?.structure_tree?.nodes;
+                        if (Array.isArray(g) && g.length > 0) {
+                          for (let f of g) {
+                            let h = String(f?.title || "").trim();
+                            if (!h) continue;
+                            let m = Array.isArray(f.page_span)
+                              ? n(f.page_span[0])
+                              : null;
+                            if (m === null) continue;
+                            let b = Array.isArray(f.page_span)
+                                ? r(m, f.page_span[1])
+                                : void 0,
+                              v = Math.max(0, Number(f.depth || 1) - 1);
+                            e.push({ title: h, page: m, endPage: b, depth: v });
+                          }
+                          this._boardHasStructure = e.length > 0;
                         }
-                        this._boardHasStructure = e.length > 0;
                       }
                     }
                   } catch {}
-                let n = this._doc;
-                if (e.length === 0 && n && typeof n.getOutline == "function")
+                let o = this._doc;
+                if (e.length === 0 && o && typeof o.getOutline == "function")
                   try {
-                    let r = await n.getOutline(),
-                      a = async (o, c) => {
-                        if (o)
-                          for (let p of o) {
-                            let u = 1;
+                    let c = await o.getOutline(),
+                      p = async (u, d) => {
+                        if (u)
+                          for (let _ of u) {
+                            let g = 1,
+                              f = !0;
                             try {
                               if (
-                                Array.isArray(p.dest) &&
-                                p.dest[0] &&
-                                n.getPageIndex
-                              )
-                                u = (await n.getPageIndex(p.dest[0])) + 1;
-                              else if (
-                                typeof p.dest == "string" &&
-                                n.getDestination &&
-                                n.getPageIndex
+                                Array.isArray(_.dest) &&
+                                _.dest[0] &&
+                                o.getPageIndex
                               ) {
-                                let d = await n.getDestination(p.dest);
-                                d?.[0] &&
-                                  (u = (await n.getPageIndex(d[0])) + 1);
+                                let h = (await o.getPageIndex(_.dest[0])) + 1,
+                                  m = n(h);
+                                m === null ? (f = !1) : (g = m);
+                              } else if (
+                                typeof _.dest == "string" &&
+                                o.getDestination &&
+                                o.getPageIndex
+                              ) {
+                                let h = await o.getDestination(_.dest);
+                                if (h?.[0]) {
+                                  let m = (await o.getPageIndex(h[0])) + 1,
+                                    b = n(m);
+                                  b === null ? (f = !1) : (g = b);
+                                }
                               }
                             } catch {
-                              u = 1;
+                              g = 1;
                             }
-                            (p.title &&
-                              e.push({ title: p.title, page: u, depth: c }),
-                              await a(p.items, c + 1));
+                            (_.title &&
+                              f &&
+                              e.push({ title: _.title, page: g, depth: d }),
+                              await p(_.items, d + 1));
                           }
                       };
-                    await a(r, 0);
+                    await p(c, 0);
                   } catch {}
                 if (e.length === 0 && this._annotations.length > 0) {
-                  let r = new Set();
-                  for (let a of this._annotations)
-                    a.section_path &&
-                      !r.has(a.section_path) &&
-                      (r.add(a.section_path),
-                      e.push({
-                        title: a.section_path,
-                        page: a.page,
-                        depth: 0,
-                      }));
+                  let c = new Set();
+                  for (let p of this._annotations) {
+                    let u = n(p.page);
+                    p.section_path &&
+                      u !== null &&
+                      !c.has(p.section_path) &&
+                      (c.add(p.section_path),
+                      e.push({ title: p.section_path, page: u, depth: 0 }));
+                  }
                 }
                 ((this._tocItems = e),
                   this._sidebarTab === "toc" && this._renderSidebarBody());
@@ -50074,9 +50115,11 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       });
                   let c = e.createEl("details", { cls: "pf-runtime-manual" });
                   (c.createEl("summary", { text: i("runtime_manual_summary") }),
-                    c.createEl("pre").createEl("code", {
-                      text: this._runtimeInstallerCommand(a),
-                    }),
+                    c
+                      .createEl("pre")
+                      .createEl("code", {
+                        text: this._runtimeInstallerCommand(a),
+                      }),
                     j(e, {
                       label: i("setup_runtime_refresh"),
                       variant: "secondary",
@@ -54853,10 +54896,12 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                     (a.addEventListener("click", () => {
                       ((this.activeSectionId = r.id),
                         this.updateActiveNav(),
-                        this.sectionEls.get(r.id)?.scrollIntoView({
-                          behavior: "smooth",
-                          block: "start",
-                        }));
+                        this.sectionEls
+                          .get(r.id)
+                          ?.scrollIntoView({
+                            behavior: "smooth",
+                            block: "start",
+                          }));
                     }),
                       this.navBtnEls.set(r.id, a));
                   }
