@@ -6,11 +6,13 @@
 
 ## 一、PaperForge 是什么
 
-PaperForge 将 Zotero 文献库与 Obsidian 工作区深度整合，采用**三层协同架构**，兼顾极速交互与可复现科研工作流：
+PaperForge 将 Zotero 文献库与 Obsidian 工作区深度整合，采用**三层协同架构**，坚持**软件本身不收费、BYOK（按需自带计算密钥）**的清晰产品边界：
 
-1. **Obsidian 插件（Thin-Client）**：提供单一 `.base` 文献工作台、伴读 Companion 面板、内置无损 PDF 批注器、OCR 排错工作台、Quick Switcher 与四页极简设置中心。
-2. **原生 Rust 守护进程（`paperforge-daemon`）**：驻留 `~/.paperforge/bin/`（`< 6–15 MB` 内存），承担零 Python 快路径（Base 快照、FTS5 搜索、Zotero 检测、配置校验）、`--mcp` 服务器（7 个原生工具）以及零前置运行时引导。
-3. **托管 Python 核心（`paperforge`）**：通过 `uv` 自动部署到完全隔离的 `~/.paperforge/runtime/`，负责 Zotero 同步、云端/离线 V3 OCR 版面解析与图表裁切、SQLite + `sqlite-vec` 向量检索与 Living Memory Card 持久化。
+1. **Obsidian 插件（Thin-Client）**：提供单一 `.base` 文献工作台、伴读 Companion 面板、内置无损 PDF 批注器（含 Rust `<5 ms` 结构化目录与图表目录）、OCR 排错工作台、Quick Switcher 与四页极简设置中心。
+2. **原生 Rust 守护进程（`paperforge-daemon`）**：驻留 `~/.paperforge/bin/`（`< 6–15 MB` 内存），承担零 Python 快路径（Base 快照、FTS5 搜索、`paper-board` / `pull` 认知分层接口、Zotero 检测、配置校验）、`--mcp` 服务器（**14 个原生工具**）以及零前置运行时引导。
+3. **托管 Python 核心（`paperforge`）**：通过 `uv` 自动部署到完全隔离的 `~/.paperforge/runtime/`，负责 Zotero 同步、云端/离线 V3 OCR 版面解析与图表裁切、SQLite + `sqlite-vec` 增量索引与 Living Memory Card 持久化。
+
+> 免费基础能力（Zotero 只读同步、内置 PDF 阅读与批注、文献 `.md` 主笔记、FTS5 元数据检索）无需任何 API Key；仅在使用 **「建立索引（Index）」** 进行深度全文结构化与向量检索时，才需按需配置第三方科研计算服务或本地 Ollama。
 
 ---
 
@@ -21,16 +23,16 @@ PaperForge 将 Zotero 文献库与 Obsidian 工作区深度整合，采用**三�
 - **Obsidian 桌面版**（`minAppVersion: 1.11.4`）
 - **Zotero 7 / 8**（直接只读读取 `zotero.sqlite`，**不再强制安装 Better BibTeX**）
 - **无需预装 Python**：插件与 `paperforge-daemon` 自动拉取便携 `uv` 与托管 Python 3.12（如有本机 Python 3.11+ 亦可作为命令行宿主）
-- **PaddleOCR API Token / Embedding API Key（可选）**：仅在开启云端 OCR 或语义检索时需要，所有密钥写入操作系统 Keyring（不存明文 `.env`）
+- **科研计算服务密钥（按需可选 BYOK）**：**文献解析服务 (OCR)**（如 PaddleOCR API Key）与 **语义检索服务 (Embedding)**（硅基流动、百炼、智谱、OpenAI 等云端 API Key 或本地 Ollama）仅在执行全文索引时使用；跳过配置完全不影响文献同步与 PDF 批注。所有密钥写入操作系统 Keyring（不存明文 `.env`）。
 
-### 2.2 一屏极速开启（Express Onboarding）
+### 2.2 一屏极速开启与四步引导（Onboarding）
 
 1. 在 Obsidian 社区插件市场、BRAT（`LLLin000/PaperForge`）或 [GitHub Releases](https://github.com/LLLin000/PaperForge/releases) 安装并启用 PaperForge。
-2. 打开 **设置 → PaperForge**，即进入 **「一屏极速开启」**：
-   - **第 1 步（一键启用引擎）**：自动下载校验 `paperforge-daemon` 与托管运行时（`~/.paperforge/runtime/`）。
-   - **第 2 步（直连 Zotero 与目录组织预览）**：自动探测 `zotero.sqlite` 与文献集合；若检测到库根目录已有非空个人 `Literature` / `Resources` / `Bases` 文件夹，自动隔离到 `PaperForge/` 前缀下。支持实时预览 **选项 A（按 Zotero 顶级分类建子文件夹，推荐）** 与 **选项 B（全库平铺，依靠 Base 筛选条定位）**。
-   - **第 3 步（可选 AI / 期刊指标配置）**：折叠区提供 PaddleOCR 与向量模型（硅基流动、百炼、智谱、OpenAI、Ollama 一键预设与实时测通）配置，留空即可先完成同步与批注。
-3. 点击 **「保存配置并立即同步文献库」**，完成首次同步。
+2. 打开 **设置 → PaperForge**，默认进入 **「一屏极速开启」**（右上角可随时切换 **「四步分步详情模式」**：① 了解 PaperForge → ② 连接文献库 → ③ 科研计算服务 → ④ 完成与首次索引）：
+   - **第 1 步（了解边界与计算引擎）**：展示「免费基础能力 vs 按需配置科研计算服务」对照与 BYOK 计费说明，自动下载校验 `paperforge-daemon` 与托管运行时（`~/.paperforge/runtime/`）。
+   - **第 2 步（直连 Zotero、分类勾选与目录预览）**：自动探测 `zotero.sqlite` 与文献集合，支持按 Zotero 文件夹勾选导入范围；若检测到库根目录已有非空个人 `Literature` / `Resources` / `Bases` 文件夹，自动隔离到 `PaperForge/` 前缀下。右侧实时预览 **选项 A（按 Zotero 顶级分类建子文件夹，推荐）** 与 **选项 B（全库平铺，依靠 Base 筛选条定位）**。
+   - **第 3 步（科研计算服务 · 按需可选，可跳过）**：收拢 **文献解析服务 (OCR)**、**语义检索服务 (Embedding)**（含 6 大预设、模型下拉与联网拉取、Ollama 本机探测）及 EasyScholar，明示「按服务商实际用量计费 · 仅上传你主动选中索引的论文」，跳过不阻塞后续流程。
+   - **第 4 步（完成与首次索引建议）**：点击主按钮完成首次同步，并推荐在 `.base` 总表先勾选 **1–3 篇论文点击「建立索引」** 体验完整结构化成果。
 
 > 若需要纯终端/无头初始化，可执行：
 > ```bash
@@ -41,9 +43,9 @@ PaperForge 将 Zotero 文献库与 Obsidian 工作区深度整合，采用**三�
 
 ### 2.3 设置中心四页架构与 10 态决策树
 
-- **概览（Overview）**：顶部由 **10 态确定性决策树（Control Center）** 驱动，任何时刻仅呈现 1 张主卡片与 1 个最优先动作（如引擎热更新中、安全软件隔离提示、旧版 Vault `<3s` Fast Cutover 升级、连接 Zotero、同步受阻重试、一切就绪），下方为 5 行精简模块状态入口。
-- **模块配置（Modules）**：分模块（基础环境、文献库、OCR、智能检索、Agent 集成）管理参数、运行探针与存储维护/回滚。
-- **外观（Appearance）**：切换 **AsterLab 原色（默认）** 与 **跟随 Obsidian 主题**、排版密度，并按需开关液态玻璃模糊（默认关闭以零 GPU 占用运行）或减弱动画。
+- **概览（Overview）**：顶部由 **10 态确定性决策树（Control Center）** 驱动，任何时刻仅呈现 1 张主卡片与 1 个最优先动作（如引擎热更新中、安全软件隔离提示、旧版 Vault `<3s` Fast Cutover 升级、连接 Zotero、同步受阻重试、一切就绪），下方分设「核心基础（计算引擎、Zotero 文献库）」与「科研计算服务与扩展（文献解析服务 OCR、语义检索服务 Embedding、AI Agent 技能）」。
+- **模块配置（Modules）**：分模块管理 Zotero 路径与导入范围、OCR / Embedding 服务商参数与模型、Agent MCP 一键配置，以及存储维护/回滚。
+- **外观（Appearance）**：切换 **跟随 Obsidian 主题** 与 **AsterLab 原色**、排版密度，并按需开关液态玻璃模糊（默认关闭以零 GPU 占用运行）或减弱动画。
 - **帮助（Help）**：查看版本更新说明、使用手册链接与 UI Gallery。
 
 ---
@@ -55,18 +57,19 @@ PaperForge 将 Zotero 文献库与 Obsidian 工作区深度整合，采用**三�
 2.0.x 将旧版多面板 Base 收敛为 `Bases/` 下的单一 **「文献库」总表**：
 
 - **持久化多维筛选条**：支持标题/作者/期刊即时过滤、专题与子分类级联筛选、处理状态胶囊与影响因子筛选。
-- **高性能分块渲染与批量操作**：固定比例 `<colgroup>` 列宽 + 80 行分块流式渲染 + `content-visibility` 隔离；勾选左侧复选框（支持 `Shift` 连选）会在表头浮现上下文操作栏（批量解析全文、打开 PDF、诊断跳转）。
+- **高性能分块渲染与统一索引操作**：固定比例 `<colgroup>` 列宽 + 80 行分块流式渲染 + `content-visibility` 隔离；状态采用 `仅 PDF` → `已 OCR` → `已索引` 三阶派生词表（叠加 `索引中`、`待修复`、`无 PDF` 与可选 `已精读`）；勾选左侧复选框（支持 `Shift` 连选）会在表头浮现上下文操作栏——单选提供 **打开笔记 / 打开 PDF**，主强调动作为 **「建立索引」**（`index.run`）。
 - **用户可编辑 frontmatter 字段**：`do_ocr`、`analyze`、`ocr_redo`、`tags`（`tags` 与用户自定义 YAML 键在 sync 时永久保留）。
 
-### 3.2 伴读 Companion 面板（三态上下文）
+### 3.2 伴读 Companion 面板（极简三态上下文）
 
-通过左侧栏按钮或命令面板打开 **Companion 面板**，根据当前活动标签页自动切换：
+通过左侧栏按钮或命令面板打开 **Companion 面板**，根据当前活动标签页自动切换，遵循克制信息密度与免费用户的零误报原则：
 
-- **Global 模式**：全库漏斗统计、系统健康状态与快捷入口（同步、体检、修复）；Companion 仅在真正打开时挂载事件监听并在关闭时完整清理。
+- **Global 模式**：全库文献总数与 **三阶索引覆盖条**（`已索引` / `已 OCR` / `仅 PDF`）、极简系统状态行（未配置 OCR / Embedding 时以温和灰点显示 `未配置（按需）`，不再亮红灯误报）；Companion 仅在真正打开时挂载事件监听并在关闭时完整清理。
 - **Collection 模式**：展示当前专题的进度分布并限定范围操作。
 - **Paper 模式**：
-  - 展示 PDF / OCR / 精读状态指示器与快捷打开 PDF 按钮（内部机器 `fulltext.md` 已移出用户面板，仅在 OCR 排错工作台以只读脱敏预览方式查看）；
-  - **Living Paper Memory Card**：展示并直接编辑 5 维认知卡片（`idea_logic`、`methods_params`、`research_craft`、`critique_limits`、`my_connection`）及查看/恢复修订历史；
+  - 顶部呈现 **单枚派生索引状态徽章**（及可选 `已精读`）、快捷按钮 **打开 PDF** / **打开笔记** / **分屏阅读**，以及「为本篇建立索引」或零 OCR 重复成本升级向量的引导；
+  - **AI Agent 精读入口**：保留一键复制 `/pf-deep <ZOTERO_KEY>` 命令与状态提示；
+  - **Living Paper Memory Card**：展示并直接编辑 5 维认知卡片（`idea_logic`、`methods_params`、`research_craft`、`critique_limits`、`my_connection`），底部轻量放置 `版本历史` 入口；
   - **研究记录（Research Record）**：支持保存带引用原文、用途与 PDF 物理页码锚点的 JSONL 证据记录，支持精确字面检索与追加修正。
 
 ---
@@ -76,48 +79,46 @@ PaperForge 将 Zotero 文献库与 Obsidian 工作区深度整合，采用**三�
 在 Base 表格或 Companion 点击 **打开 PDF**，即在 Obsidian 内打开原生 `loadPdfJs()` 渲染的阅读器：
 
 - **双层 Apple Preview 风格工具条**：支持划词高亮 / 下划线 / 删除线、科研意图标签（`evidence`、`question`、`method`、`quote`）、区域框选截图（保存为工作区 `assets/<KEY>_ann_<id>.jpg`）、自由画笔、几何形状、文本框与便签。
+- **`<5 ms` Rust `paper-board` 结构化目录与图表目录**：左侧检查器栏 `目录` 标签页优先调用原生 Rust `paperforge-daemon paper-board` 读取 `structure_tree` 与 **图表目录（`Fig` / `Tab` 一键跳页）**；尚未索引的 `仅 PDF` 论文自动回退到 PDF 原生大纲，并在底部显示轻量非阻塞「为本篇建立索引」入口。
 - **零侵入侧车存储**：全部批注保存在 `<workspace>/annotations.jsonl` 并同步至 SQLite `paper_annotations` 表，**严格不修改原始 PDF 文件字节**，并记录 `pdf_sha256` 溯源校验（源文件变动时顶部提示 `Source PDF modified`）。
 - **人机双层协作**：支持切换 `all / user / agent` 图层视图；AI 生成的批注支持一键 **采纳（Adopt）** 或 **晋升（Promote）** 为 `reading-log` 证据卡，并在执行 `/pf-deep` 时自动喂给 Agent 优先解答你的疑问。
 
 ---
 
-## 五、OCR 解析与离线重建
+## 五、文献索引（Index）与深度检索（`仅 PDF → 已 OCR → 已索引`）
 
-1. 在 `.base` 工作台勾选论文点击 **解析全文**（或在笔记 frontmatter 设置 `do_ocr: true` 后运行 `paperforge ocr`）。
-2. **输出位置**：
-   - OCR 原始块与渲染产物保存在隐藏引擎目录 `.paperforge/ocr/<KEY>/`；
-   - 裁切并合并好内嵌文字坐标的图表资产以 `<KEY>_figure_*.jpg` / `<KEY>_table_*.jpg` 独立命名写入论文工作区 `assets/`，由正式笔记原生嵌入渲染。
-3. **零成本离线重建**：OCR 渲染/分块规则升级后，运行 `paperforge ocr rebuild`（或在 OCR 排错工作台触发）即可基于本地 `blocks.raw.jsonl` 零 API 费用重建图表与全文，并通过 `paperforge versions` 支持历史版本预览与安全切回。
+PaperForge 2.0.x 已全面移除 ChromaDB 与本地 `sentence-transformers` 依赖，所有结构化索引、全文搜索与向量检索均统一收敛于单文件 `.paperforge/indexes/paperforge.db`，并将单篇流水线整合为统一入口 **「建立索引（Index）」**：
 
----
+### 5.1 统一增量索引流水线（`paperforge index` / `index.run`）
 
-## 六、记忆层与混合检索（SQLite + FTS5 + `sqlite-vec`）
+1. 在 `.base` 工作台或 Companion 单篇面板点击 **「建立索引」**（命令行：`paperforge index --key <KEY>` 或 `paperforge index --all`）：
+   - **OCR 阶段**：若论文尚未完成 OCR，先调用已配置的文献解析服务生成 `.paperforge/ocr/<KEY>/` 原始块、结构树与工作区 `assets/<KEY>_figure_*.jpg` / `<KEY>_table_*.jpg` 图表资产；**已完成 OCR 的论文自动跳过远程 OCR**，不重复产生费用；
+   - **Memory 阶段**：增量写入 `body_units` 与结构化索引（严格 scoped upsert，绝不覆盖或清空其他论文数据）；
+   - **Embedding 阶段**：若已配置向量模型，增量写入 `sqlite-vec` 向量表并将状态推进至 `已索引`；若尚未配置 Embedding，平滑停留在 `已 OCR` 且不报错，后续随时补配模型后再次点击「建立索引」即可零重复 OCR 升级。
+2. **零成本离线重建**：OCR 渲染/分块规则升级后，运行 `paperforge ocr rebuild`（或在 OCR 排错工作台触发）即可基于本地 `blocks.raw.jsonl` 零 API 费用重建图表与全文，并通过 `paperforge versions` 支持历史版本预览与安全切回。
 
-PaperForge 2.0.x 已全面移除 ChromaDB 与本地 `sentence-transformers` 依赖，所有结构化索引、全文搜索与向量检索均统一收敛于单文件 `.paperforge/indexes/paperforge.db`：
+### 5.2 SQLite + FTS5 + `sqlite-vec` 混合检索
 
-### 6.1 结构化记忆与 FTS5（默认内置）
-
-- 存储 `papers`、`assets`、`aliases`、`paper_annotations`、`paper_memory_cards`、`units` 与 FTS5 全文索引；
-- 在 Zotero 未变动时，插件自动同步门禁通过 `stat()` 零开销跳过重复重建。
-
-### 6.2 向量语义检索（可选，`sqlite-vec` `vec0`）
-
-- 安装向量扩展依赖（插件托管环境默认包含，CLI 安装可使用 `pip install "paperforge[vector]"`）；
-- 在设置「模块配置 → 智能检索」配置 API Key 与嵌入模型后点击构建，或运行：
+- **结构化记忆与 FTS5（默认内置、零配置）**：存储 `papers`、`assets`、`aliases`、`paper_annotations`、`paper_memory_cards`、`body_units` 与 FTS5 全文索引；Zotero 未变动时同步门禁通过 `stat()` 零开销跳过重复重建。
+- **向量语义检索（按需启用，`sqlite-vec` `vec0`）**：在设置「科研计算服务 → 语义检索服务」选择硅基流动/百炼/智谱/OpenAI/本地 Ollama 等预设或自定义端点并测通后，执行「建立索引」或运行：
   ```bash
   paperforge embed test-connection --json
   paperforge embed list-models --json
-  paperforge embed build --resume --json
+  paperforge index --key <KEY>
   ```
-- 检索入口 `paperforge retrieve "<query>" --deep --json` 执行 BM25 + `vec_body` + `vec_objects` 全并集 RRF 融合排序；未构建向量时自动平滑回退到 FTS5 BM25。
+- **RRF 混合检索**：`paperforge retrieve "<query>" --deep --json` 执行 BM25 + `vec_body` + `vec_objects` 全并集 RRF 融合排序；未配置向量时自动平滑回退到 FTS5 BM25。
 
 ---
 
-## 七、与 AI Agent 协作（MCP Server + Skill Hub）
+## 六、与 AI Agent 协作（14 个原生 MCP 工具 + Skill Hub）
 
-### 7.1 MCP 原生接入（推荐）
+### 6.1 MCP 原生接入与高速 Cognitive Blackboard（推荐）
 
-`paperforge-daemon --mcp --vault <VAULT_DIR>` 直接为 Claude Code、Cursor、Codex、OpenCode 等客户端提供 7 个受控工具（`paperforge_brief`、`paperforge_search`、`paperforge_library_query`、`paperforge_paper_context`、`paperforge_retrieve`、`paperforge_annotate_batch`、`paperforge_memory_refine`）：
+`paperforge-daemon --mcp --vault <VAULT_DIR>` 直接为 Claude Code、Cursor、Codex、OpenCode 等客户端提供 **14 个原生工具**，其中核心读写采用「`<5 ms` 黑板看门 + `<3 ms` 按需懒加载」架构以大幅节省上下文开销：
+
+- **黑板与懒加载**：`paperforge_paper_board`（`<5 ms` 返回三层分离结构树/图表清单/用户高亮/AI 历史指针）、`paperforge_pull`（`<3 ms` 按 ID 拉取全文或指定 facet/annotation/object）、`paperforge_read_paper`、`paperforge_view_pdf`；
+- **全局检索与库查询**：`paperforge_brief`、`paperforge_search`、`paperforge_library_query`、`paperforge_retrieve`、`paperforge_paper_context`；
+- **批注、记忆与任务控制**：`paperforge_annotate_batch`、`paperforge_annotations`、`paperforge_memory_refine`、`paperforge_log_write`、`paperforge_job`。
 
 ```bash
 paperforge-daemon agent-onboarding --vault <VAULT_DIR> --lang zh
@@ -125,7 +126,7 @@ paperforge-daemon mcp-install --vault <VAULT_DIR> --platform claude
 paperforge-daemon mcp-check --vault <VAULT_DIR> --platform claude --probe-mcp
 ```
 
-### 7.2 Skill 触发工作流与 Skill Hub
+### 6.2 Skill 触发工作流与 Skill Hub
 
 | 触发词 | 做什么 | 说明 |
 | :--- | :--- | :--- |
@@ -137,7 +138,7 @@ paperforge-daemon mcp-check --vault <VAULT_DIR> --platform claude --probe-mcp
 
 ---
 
-## 八、目录结构参考（`.paperforge/` 隐藏引擎布局）
+## 七、目录结构参考（`.paperforge/` 隐藏引擎布局）
 
 ```text
 Vault/

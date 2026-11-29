@@ -60,15 +60,15 @@ python scripts/dev/render_obsidian_ui_docs.py
 遵循「聚焦文献收集整理、状态隐于文件属性」的设计决策，`.base` 工作台完成两项结构性精简（`paperforge/worker/base_views.py` 与 `paperforge/plugin/src/views/paperforge-base-view.ts`）：
 
 1. **收敛为单一「文献库」主视图**：`build_base_views` 仅产出单一主视图 `"文献库"`（`type: "paperforge-table"`）；通过 `RETIRED_PF_VIEWS` 在增量迁移与健康检查阶段自动清理旧版队列分页（`控制面板`、`待 OCR`、`待深度阅读`、`重做OCR` 等），同时完整保留用户自建自定义视图、筛选器与列宽配置。
-2. **去除行内操作墙与队列开关列**：不再每行堆砌 `[解析]`/`[诊断]` 按钮矩阵，也不默认展示 `do_ocr` / `analyze` 布尔开关列。状态以 `.pf-badge-outline` 克制边框胶囊呈现（如 `已精读`、`解析中 2/5`、`未解析`、`解析异常`）；有 PDF 的条目在标题左侧直接提供 14 px 线条文档图标入口，点击标题直接打开笔记、右键呼出 Obsidian 原生 `Menu`。
-3. **原生 Bases API 兼容 + 粘性多维筛选条**：严格读取 Obsidian `config.getOrder()`、`config.getDisplayName()`（兼容用户在 Bases UI 新增自定义列，如 `note.priority` → `课题优先级`）以及 `data.groupedData`（渲染 AsterLab 8 色科学分类圆点分组标题）；表头内建持久化 `.pf-base-filter-bar`（关键词检索、专题 / 二级子分类级联筛选、状态胶囊 `全部 / 待解析 / 已解析 / 已精读` 与 `IF` 阈值选择），筛选态按视图键自动持久保留，不随切换标签或重渲染丢失；若影响因子来源为 OpenAlex 2 年平均被引（`impact_factor_source === "openalex_2yr"`），数值旁以 `.pf-if-approx` 弱提示 `≈` 标志区分。
+2. **去除行内操作墙与队列开关列**：不再每行堆砌 `[解析]`/`[诊断]` 按钮矩阵，也不默认展示 `do_ocr` / `analyze` 布尔开关列。状态以 `.pf-badge-outline` 克制边框胶囊呈现统一的 **`index_status` 派生词表**（`已索引`、`已 OCR`、`索引中`、`仅 PDF`、`待修复`、`无 PDF`，以及叠加 `已精读`）；有 PDF 的条目在标题左侧直接提供 14 px 线条文档图标入口，点击标题直接打开笔记、右键呼出 Obsidian 原生 `Menu`。
+3. **原生 Bases API 兼容 + 粘性多维筛选条**：严格读取 Obsidian `config.getOrder()`、`config.getDisplayName()`（兼容用户在 Bases UI 新增自定义列，如 `note.priority` → `课题优先级`）以及 `data.groupedData`（渲染 AsterLab 8 色科学分类圆点分组标题）；表头内建持久化 `.pf-base-filter-bar`（关键词检索、专题 / 二级子分类级联筛选、状态胶囊 `全部 / 仅 PDF / 已 OCR / 已索引 / 已精读` 与 `IF` 阈值选择），筛选态按视图键自动持久保留，不随切换标签或重渲染丢失；若影响因子来源为 OpenAlex 2 年平均被引（`impact_factor_source === "openalex_2yr"`），数值旁以 `.pf-if-approx` 弱提示 `≈` 标志区分。
 
 ### 3.2 最左侧勾选框与表头多选上下文操作栏
 
 每行最左侧设置 `32px` 复选框（表头全选 + 支持 `Shift+Click` 连续区间选中）。选中 `>= 1` 篇条目时，表格上方滑出 `.pf-base-selection-bar` 上下文动作栏：
 
 - 左侧显示已选计数（`.pf-tnum`，如 `已选 3 篇`）与 `取消选择`。
-- 右侧提供面向所选集合的上下文操作：`查看诊断`、`同步文献库`、以及唯一主强调动作 `解析全文`——直接以 `ActionScope { kind: "papers", keys }` 派发至 `requestOcrRun`，不再需要人工切换 `待 OCR` 分页或逐行点击解析。
+- 右侧提供面向所选集合的上下文操作：单选时显示 `打开笔记`、`查看诊断`、`同步文献库`、以及唯一主强调动作 **`建立索引`**——以 `ActionScope { kind: "papers", keys }` 派发至 `requestIndexRun`（底层执行增量 `index.run`，整合 OCR → 结构化记忆 → 向量索引）。
 
 ![01 · Obsidian Bases 文献库单视图工作台](images/ui-states/v4-01-base-workbench-all-states.png)
 
@@ -78,12 +78,12 @@ python scripts/dev/render_obsidian_ui_docs.py
 
 ## 4. Companion 伴读侧栏（`PaperForgeStatusView`）与检索交互
 
-`PaperForgeStatusView` 根据当前焦点叶节点自动在四种模式间切换，同样遵循 AsterLab 暖灰分层卡片、`高级选项与技术标识`折叠披露与克制单主 CTA：
+`PaperForgeStatusView` 根据当前焦点叶节点自动在四种模式间切换，遵循极简伴读信息密度、AsterLab 暖灰分层卡片与「免费功能无误报」原则：
 
-1. **Global Mode（全局概览）**：展示文献总数、系统状态行、环境缺失或索引过期恢复引导，以及系统检索入口。
-2. **Collection Mode（集合漏斗）**：在激活特定领域或 `.base` 视图时，并排呈现「总文献 → PDF 就绪 → OCR 完成 → 精读沉淀」漏斗与 OCR 流水线分布。
-3. **Paper Mode（单篇伴读 + 5 维度研究认知记忆）**：展示一句话精读总览与 5 维度 **研究认知记忆**（`研究思路与逻辑链`、`实验技术与关键参数`、`研究技巧与巧思`、`硬伤、边界与存疑`、`课题迁移与灵感` —— 采用 Refine-Don't-Append 原位演进机制，移除 `rev` 版本噪声标签），将流程控制与工程元数据收入 `高级选项与技术标识` 折叠区块。
-4. **检索状态矩阵**：区分 `M` 元数据快速检索、`@` 混合语义深度检索，以及索引/向量未就绪时的就地重建引导卡。
+1. **Global Mode（全局概览）**：展示文献总数、**`.pf-sb-index-summary` 三阶索引覆盖条**（`已索引` / `已 OCR` / `仅 PDF`）与系统状态行——未配置 OCR / Embedding 时以温和灰点 `.paperforge-status-dot.optional` 显示 `未配置（按需）`，不再对免费用户亮红灯误报或提供全局盲跑 `运行 OCR` 按钮。
+2. **Collection Mode（集合漏斗）**：在激活特定领域或 `.base` 视图时，并排呈现「总文献 → PDF 就绪 → 索引完成 → 精读沉淀」漏斗与索引分布。
+3. **Paper Mode（单篇伴读 + 5 维度研究认知记忆）**：顶部收拢为 **1 枚统一派生索引状态徽章**（及可选 `已精读`）、三个一级阅读动作（`打开 PDF`、`打开笔记`、`分屏阅读`）以及 `为本篇建立索引` / 零 OCR 重复成本升级向量提示；保留一键复制 `/pf-deep <KEY>` 的 **AI Agent 精读卡片** 与 5 维度 **研究认知记忆**（`Refine-Don't-Append` 原位演进），并将 `版本历史` 轻量移至底部脚注栏（保留 `data-pf-testid="version-history"`）。
+4. **检索状态矩阵**：区分 `M` 元数据快速检索、`@` 混合语义深度检索，以及索引/向量未就绪时的就地引导卡。
 
 ![03 · Dashboard 全局模式（健康态 vs 恢复引导态）](images/ui-states/v4-03-dashboard-global-modes.png)
 
@@ -119,7 +119,7 @@ python scripts/dev/render_obsidian_ui_docs.py
 
 ### 5.3 268 px 左侧检查器栏与 Zotero 式「拷贝引用至笔记」
 
-左侧可折叠栏提供 Apple Preview 一致的 `.pf-segmented` 三标签：`缩略图`（实时画布缩略图 + 当前页紫框高亮）、`目录`（读取 PDF Outline 并兼容 OCR `section_path` 回退）与 `批注`（`全部 | 我的 | AI 导读` 筛选、`清空 AI 标注`、语义化类型与 AI 透镜徽章、`p.N` 右对齐页码、与标注同色的单条左侧引文竖线、`采纳`、以及 Zotero 风格的 **`拷贝引用至笔记`** 一键生成带双链页码的引用文本 `> "<exact_text>" — [[<note_rel>|<key> p.<page>]]`）。
+左侧可折叠栏提供 Apple Preview 一致的 `.pf-segmented` 三标签：`缩略图`（实时画布缩略图 + 当前页紫框高亮）、`目录`（优先调用 `<5 ms` Rust `paperforge-daemon paper-board` 呈现 `structure_tree` 结构化章节目录与 `objects` **图表目录（`Fig`/`Tab` 一键跳页）**；未索引的 `仅 PDF` 论文回退至 PDF 原生 Outline / `section_path`，并在底部显示非阻塞 `.pf-pdf-toc-index-hint` 提示）与 `批注`（`全部 | 我的 | AI 导读` 筛选、`清空 AI 标注`、语义化类型与 AI 透镜徽章、`p.N` 右对齐页码、与标注同色的单条左侧引文竖线、`采纳`、以及 Zotero 风格的 **`拷贝引用至笔记`** 一键生成带双链页码的引用文本 `> "<exact_text>" — [[<note_rel>|<key> p.<page>]]`）。
 
 ![07 · macOS 预览双层工具栏、矢量批注与左栏引述桥](images/ui-states/v4-07-pdf-annotator-human-and-ai-layers.png)
 
@@ -127,12 +127,13 @@ python scripts/dev/render_obsidian_ui_docs.py
 
 ---
 
-## 6. 设置控制中心、一屏极速引导与二级批量维护台
+## 6. 设置控制中心、BYOK 四步引导与二级批量维护台
 
-1. **一屏极速引导（默认新户入口 · `_renderExpressSetup`）**：面向零代码科研工作者砍掉繁琐四步跳转——**单屏整合**「① 计算引擎（后台自动安装不阻塞后续选项）→ ② 直连 Zotero（`zotero.sqlite` 免 BBT、同名 `Literature/` 自动隔离防护、交互式 A/B 目录与 Base 总表实时预览）→ ③ 可折叠可选 AI 与期刊数据源预设（硅基流动 / 百炼 / 智谱 / OpenAI / Ollama 一键填参 + 实测连接）→ 底部单一主按钮保存并同步」；右上角仍保留「分步详情模式」以便高级排查。
-2. **设置控制中心（`PaperForgeSettingTab` · 同屏手风琴 + 静默重检）**：淘汰“打开设置就 5 个模块一起转圈 Checking”与“5 个卡片跳 5 个独立子页”的繁琐路径——缓存采用 SWR（保留上次有效状态、后台合并单次 `probeAll` 静默校对），并将「核心连接（Zotero + 引擎）」与「AI 与扩展能力（OCR / 智能检索 / Agent 集成）」整合为同屏可就地展开的手风琴行，无需跳转即可修改密钥与模型，底部集成 `界面配色` 与动效开关。
-3. **四阶段安装向导（分步详细视图）**：支持逐阶细致检验托管运行时、Zotero 库路径、可选能力与就绪检查。
-4. **二级维护台与安全弹窗（`OcrWorkspaceView` & Modals）**：仅按需进入的批量 OCR 重跑、版本恢复对比、只读 OCR 排版诊断预览与 Zotero 孤儿清理弹窗均已统一切换至 AsterLab 语义变量与线条图标体系。
+1. **一屏极速引导与四步分步引导（`_renderExpressSetup` / `_renderSetupJourney`）**：
+   - 明晰 **BYOK 边界**（`.pf-setup-byok-note`：软件本身免费，配置计算服务时直接向所选模型服务商按实际用量付费）；
+   - 四阶段对齐为 **「① 了解 PaperForge → ② 连接文献库（免 BBT、按分类范围勾选 `_renderZoteroFolderScopeBox`、同名目录隔离与交互式 A/B 实时预览 `renderDomainModePreview`）→ ③ 科研计算服务（`step3-gate.ts` 不再因未填 OCR Key 硬阻塞，支持直接跳过；保留全部 6 大 `EMBEDDING_PRESETS` + API Key + 模型下拉 + 联网拉取 + 本地 Ollama 探测）→ ④ 完成与首次索引（`.pf-setup-first-index-card` 推荐选 1–3 篇建立索引体验）」**。
+2. **设置控制中心（`PaperForgeSettingTab` · 同屏手风琴 + 静默重检）**：采用 SWR（保留上次有效状态、后台合并单次 `probeAll` 静默校对），并将分组调整为 **「核心基础（计算引擎 + Zotero 文献库）」** 与 **「科研计算服务与扩展（文献解析服务 OCR / 语义检索服务 Embedding / AI Agent 技能）」**，底部与外观页集成 `界面配色` 与动效开关。
+3. **二级维护台与安全弹窗（`OcrWorkspaceView` & Modals）**：仅按需进入的批量 OCR 重跑、版本恢复对比、只读 OCR 排版诊断预览与 Zotero 孤儿清理弹窗均已统一切换至 AsterLab 语义变量与线条图标体系。
 
 ![13 · 一屏极速引导（免 BBT · 目录防冲突）与 A/B 目录实时预览](images/ui-states/v4-13-express-onboarding-and-domain-preview.png)
 
@@ -151,7 +152,7 @@ python scripts/dev/render_obsidian_ui_docs.py
 围绕任务收敛、可恢复反馈与窄分栏可读性，UI 在现有暖灰体系之上补充了五项可门禁验收的交互约束：
 
 1. **三档圆角与零日志前缀门禁**：全量 `styles.css` 收口至 `--pf-radius-control`（`6px`）/ `--pf-radius-panel`（`10px`）/ `--pf-radius-dialog`（`12px`）三档（零 `5/7/8/9px` 散落字面量），所有界面视图移除 `[!!]` / `[OK]` / `[i]` 工程师前缀。
-2. **全端统一词表**：Companion 模式切换徽章统一使用本地化语义词（`全局` / `单篇` / `集合` / `版本历史`）；Base 表格与 `OcrWorkspaceView` 共用同一套状态词表（`已精读` / `已解析` / `解析中` / `排队中` / `部分解析` / `解析异常` / `未解析` / `无附件`）；高技术字段折叠区统一本地化为 `渲染核查`、`PDF 状态`、`解析状态`、`附件状态`、`笔记路径`。
+2. **全端统一词表**：Companion 模式切换徽章统一使用本地化语义词（`全局` / `单篇` / `集合` / `版本历史`）；Base 表格与 Companion 共用同一套统一索引状态词表（`已精读` / `已索引` / `已 OCR` / `索引中` / `仅 PDF` / `待修复` / `无 PDF`）；高技术字段折叠区统一本地化为 `渲染核查`、`PDF 状态`、`解析状态`、`附件状态`、`笔记路径`。
 3. **行内可恢复报错横幅（`.pf-recovery-banner`）**：遇到库未同步、`.base` 目录缺失、PDF/全文定位失败、同步或版本读取异常时，不再只弹一闪而过的 Toast，而是在 Companion 顶部保留带 **原因说明 + 直达修复/重试按钮** 的持久化恢复条。
 4. **单主 CTA 约束 + 零占位后台活动条（`.pf-global-activity-strip`）**：单一视口只保留一个高亮主按钮；通过 `PaperForgePlugin.getActiveBackgroundTasks()` 聚合后台同步/OCR/向量任务，空闲态 `0px` 不占位，运行态实时显示进度并支持一键 DeepLink 跳转对应文献或 OCR 工作台。
 5. **研究认知记忆 ↔ PDF 原位 DeepLink 与窄分栏响应**：研究记忆正文中的页码引用（如 `[p.3, Sec. 3.1]`、`第 5 页`）自动渲染为可点击 `.pf-memory-deeplink` 芯片，直接定位并滚动内置 `PaperForgePdfView`；PDF 视图在 `<= 680px` 分栏宽度下自动切换 `.is-narrow` 折叠换行，保证工具按钮与全文搜索框不被裁切。

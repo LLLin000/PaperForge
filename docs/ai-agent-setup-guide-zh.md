@@ -76,11 +76,11 @@ python -c "from pathlib import Path; d = Path.home() / 'Zotero'; print(str(d) if
 
 **拿不到绝对路径不往下走。**
 
-**Q4: PaddleOCR API Key**
+**Q4: 科研计算服务 API Key（OCR / Embedding，按需可选）**
 
-> PaperForge 的 OCR 功能依赖 PaddleOCR。你有 API Key 吗？
-> 没有的话去 https://paddleocr.baidu.com 注册（免费额度）。
-> 如果现在跳过，OCR 功能暂时不可用。是否跳过？
+> PaperForge 本身免费，跳过计算服务完全不影响 Zotero 同步、PDF 阅读/批注和元数据检索。
+> 如需使用「建立索引（Index）」提取论文结构与图表，需要配置文献解析服务（PaddleOCR API Key，可在 https://aistudio.baidu.com/paddleocr/task 申请免费额度）；如需跨文献语义检索，可在设置页配置云端 Embedding（硅基流动等）或本地 Ollama。
+> 如果现在跳过，基础管理与阅读功能可正常使用，后续随时可在设置或 CLI 补配。是否先跳过？
 
 **Q5: 目录名称**
 
