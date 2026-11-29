@@ -1457,10 +1457,12 @@ def _run_cli(argv: list[str] | None = None) -> int:
                 return 0
 
             plan_preview = plan_index_run(vault, keys=scope_keys)
-            if plan_preview.get("requires_remote_upload") and not (confirmed or plan_token):
+            if plan_preview.get("requires_remote_upload") and not (
+                confirmed and str(plan_token or "").strip()
+            ):
                 msg = (
-                    f"Confirmation required before remote upload: {plan_preview['upload_disclosure']} "
-                    f"Re-run with --confirm or --plan-token {plan_preview['plan_token']}."
+                    f"Confirmation and plan_token required before remote upload: {plan_preview['upload_disclosure']} "
+                    f"Re-run with --confirm --plan-token {plan_preview['plan_token']}."
                 )
                 if as_json:
                     print(
@@ -1480,7 +1482,12 @@ def _run_cli(argv: list[str] | None = None) -> int:
                     print(msg, file=sys.stderr)
                 return 3
 
-            outcome = run_index_pipeline(vault, keys=scope_keys, expected_plan_token=plan_token)
+            outcome = run_index_pipeline(
+                vault,
+                keys=scope_keys,
+                expected_plan_token=plan_token,
+                require_plan_token_for_remote=True,
+            )
             ok = bool(outcome.get("ok"))
             err_code_str = str(outcome.get("error_code") or "")
             code_map = {

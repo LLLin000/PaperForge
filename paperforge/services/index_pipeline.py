@@ -61,6 +61,52 @@ def _resolve_provider_labels(vault: Path) -> tuple[str, str]:
     return ocr_label, embed_label
 
 
+def _resolve_auth_binding_context(vault: Path) -> dict[str, str]:
+    """Return canonical vault, config, endpoint, and model identifiers for plan_token binding."""
+    vault_id = "sha256:" + hashlib.sha256(str(vault.resolve()).encode("utf-8")).hexdigest()[:16]
+    ocr_endpoint = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
+    ocr_model = "PaddleOCR-VL-1.6"
+    embed_provider_type = ""
+    embed_endpoint = ""
+    embed_model = ""
+    embed_dims = ""
+    try:
+        vals = load_config(vault).values
+        ocr_endpoint = str(getattr(vals.get("paddleocr_job_url"), "value", "") or "").strip() or ocr_endpoint
+        ocr_model = str(getattr(vals.get("paddleocr_model"), "value", "") or "").strip() or ocr_model
+        embed_provider_type = str(getattr(vals.get("vector_db_provider_type"), "value", "") or "").strip()
+        embed_endpoint = str(getattr(vals.get("vector_db_api_base"), "value", "") or "").strip()
+        embed_model = str(getattr(vals.get("vector_db_api_model"), "value", "") or "").strip()
+        embed_dims = str(getattr(vals.get("vector_db_api_dimensions"), "value", "") or "").strip()
+    except ConfigError as exc:
+        logger.debug("auth binding context config read skipped: %s", exc)
+
+    if not embed_endpoint:
+        try:
+            from paperforge.embedding.substrate import assess_vector_substrate
+
+            embed_endpoint = str(assess_vector_substrate(vault).current_endpoint or "").strip()
+        except Exception:  # noqa: BLE001
+            embed_endpoint = "https://api.openai.com/v1"
+
+    cfg_snapshot = {
+        "ocr_endpoint": ocr_endpoint,
+        "ocr_model": ocr_model,
+        "embedding_provider_type": embed_provider_type,
+        "embedding_endpoint": embed_endpoint,
+        "embedding_model": embed_model,
+        "embedding_dimensions": embed_dims,
+    }
+    config_version_hash = "sha256:" + hashlib.sha256(
+        json.dumps(cfg_snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    return {
+        "vault_id": vault_id,
+        "config_version_hash": config_version_hash,
+        **cfg_snapshot,
+    }
+
+
 def _is_embedding_configured(vault: Path) -> bool:
     """Return True when an embedding API key or local Ollama endpoint is configured."""
     if credential_status(CredentialKey("embedding")).state == "available":
@@ -636,6 +682,7 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
     ocr_configured = _is_ocr_configured()
     embedding_configured = _is_embedding_configured(vault)
     ocr_provider_label, embedding_provider_label = _resolve_provider_labels(vault)
+    auth_ctx = _resolve_auth_binding_context(vault)
     vector_rebuild_required = bool(
         embedding_configured and vec_has_rows and compat_state == "incompatible"
     )
@@ -652,6 +699,7 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
     needs_memory_keys: list[str] = []
     needs_embed_keys: list[str] = []
     already_indexed_keys: list[str] = []
+    target_fingerprints: dict[str, dict[str, Any]] = {}
     papers: list[dict[str, Any]] = []
     needs_ocr_pages = 0
 
@@ -664,6 +712,11 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         pdf_path = _resolve_entry_pdf(vault, entry) if has_pdf else None
         ocr_usable, ocr_state = _ocr_artifact_status(ocr_root, key, pdf_path=pdf_path)
         can_rebuild_derived = _has_recoverable_raw_ocr(ocr_root, key)
+        cur_pdf_fp = (
+            _cached_pdf_fingerprint(pdf_path)
+            if (pdf_path is not None and pdf_path.is_file())
+            else ("none" if not has_pdf else "unknown")
+        )
 
         if ocr_state == "pdf_replaced":
             pdf_replaced_keys.append(key)
@@ -744,6 +797,20 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
                 ):
                     needs_embed_keys.append(key)
 
+        if (
+            key in needs_ocr_keys
+            or key in needs_derived_rebuild_keys
+            or key in needs_memory_keys
+            or key in needs_embed_keys
+        ):
+            target_fingerprints[key] = {
+                "pdf_fingerprint": cur_pdf_fp,
+                "ocr_hash": meta_ocr_hash or _ocr_result_hash_from_meta(ocr_root, key),
+                "index_generation": str(pt.get("index_generation") or ""),
+                "expected_unit_count": expected_unit_count,
+                "expected_object_count": int(pt.get("expected_object_count", 0) or 0),
+            }
+
         papers.append(
             {
                 "key": key,
@@ -801,6 +868,9 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
 
     plan_out: dict[str, Any] = {
         "scope_kind": "all" if keys is None else "papers",
+        "selected_keys": sorted(p["key"] for p in papers),
+        "vault_id": auth_ctx["vault_id"],
+        "config_version_hash": auth_ctx["config_version_hash"],
         "total_selected": len(papers),
         "needs_ocr_keys": needs_ocr_keys,
         "needs_derived_rebuild_keys": needs_derived_rebuild_keys,
@@ -818,7 +888,13 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         "embedding_configured": embedding_configured,
         "requires_remote_upload": bool(needs_ocr_keys or (needs_embed_keys and embedding_configured)),
         "ocr_provider_label": ocr_provider_label,
+        "ocr_endpoint": auth_ctx["ocr_endpoint"],
+        "ocr_model": auth_ctx["ocr_model"],
         "embedding_provider_label": embedding_provider_label,
+        "embedding_endpoint": auth_ctx["embedding_endpoint"],
+        "embedding_model": auth_ctx["embedding_model"],
+        "embedding_dimensions": auth_ctx["embedding_dimensions"],
+        "target_fingerprints": target_fingerprints,
         "vector_substrate_state": compat_state,
         "vector_substrate_compatible": compat_state == "compatible",
         "vector_substrate_reasons": vec_reasons,
@@ -834,15 +910,28 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
 
 
 def compute_plan_token(plan: dict[str, Any]) -> str:
-    """Compute a deterministic authorization token bound to scope, providers, and pending work."""
+    """Compute a deterministic TOCTOU-integrity token bound to vault, scope, endpoints, models, and pending fingerprints."""
+    raw_fps = plan.get("target_fingerprints") or {}
+    sorted_fps = {str(k): raw_fps[k] for k in sorted(raw_fps)} if isinstance(raw_fps, dict) else {}
     payload = {
+        "vault_id": str(plan.get("vault_id") or ""),
+        "config_version_hash": str(plan.get("config_version_hash") or ""),
         "scope_kind": str(plan.get("scope_kind") or "all"),
+        "selected_keys": sorted(str(k) for k in (plan.get("selected_keys") or [])),
         "needs_ocr_keys": sorted(str(k) for k in (plan.get("needs_ocr_keys") or [])),
+        "needs_derived_rebuild_keys": sorted(str(k) for k in (plan.get("needs_derived_rebuild_keys") or [])),
+        "needs_memory_keys": sorted(str(k) for k in (plan.get("needs_memory_keys") or [])),
         "needs_embed_keys": sorted(str(k) for k in (plan.get("needs_embed_keys") or [])),
         "needs_ocr_pages": int(plan.get("needs_ocr_pages") or 0),
         "ocr_provider_label": str(plan.get("ocr_provider_label") or ""),
+        "ocr_endpoint": str(plan.get("ocr_endpoint") or ""),
+        "ocr_model": str(plan.get("ocr_model") or ""),
         "embedding_provider_label": str(plan.get("embedding_provider_label") or ""),
+        "embedding_endpoint": str(plan.get("embedding_endpoint") or ""),
+        "embedding_model": str(plan.get("embedding_model") or ""),
+        "embedding_dimensions": str(plan.get("embedding_dimensions") or ""),
         "vector_rebuild_required": bool(plan.get("vector_rebuild_required")),
+        "target_fingerprints": sorted_fps,
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -999,6 +1088,8 @@ def _settle_final_statuses(
     embed_blocked: set[str] | None = None,
     cancelled: bool = False,
     cancelled_stage: str | None = None,
+    lock_blocked: bool = False,
+    writer_busy: bool = False,
     embedding_skipped_unconfigured: bool = False,
     pdf_by_key: dict[str, Path | None] | None = None,
 ) -> tuple[list[str], list[str], dict[str, str], dict[str, str]]:
@@ -1023,6 +1114,12 @@ def _settle_final_statuses(
             resolved_pdfs = {}
 
     needs_ocr_set = set(plan.get("needs_ocr_keys") or [])
+    needs_pending_set = (
+        needs_ocr_set
+        | set(plan.get("needs_derived_rebuild_keys") or [])
+        | set(plan.get("needs_memory_keys") or [])
+        | set(plan.get("needs_embed_keys") or [])
+    )
     already_set = set(plan.get("already_indexed_keys") or [])
     no_pdf_set = set(plan.get("no_pdf_keys") or [])
     embedding_configured = bool(plan.get("embedding_configured"))
@@ -1030,6 +1127,7 @@ def _settle_final_statuses(
     outcomes_by_key: dict[str, str] = {}
     final_status_by_key: dict[str, str] = {}
     unverified_asset_failed: set[str] = set()
+    writer_busy_partial: set[str] = set()
     for paper in plan["papers"]:
         key = paper["key"]
         ocr_usable, ocr_state = _ocr_artifact_status(ocr_root, key, pdf_path=resolved_pdfs.get(key))
@@ -1064,6 +1162,24 @@ def _settle_final_statuses(
         elif key in already_set and fully_indexed_real:
             outcomes_by_key[key] = "already_current"
             final_status_by_key[key] = "indexed"
+        elif writer_busy:
+            if key in ocr_succeeded or key in der_succ_set:
+                writer_busy_partial.add(key)
+                outcomes_by_key[key] = "partial"
+                final_status_by_key[key] = "indexed_text_only" if has_ocr_now else "needs_repair"
+            elif key in needs_pending_set:
+                outcomes_by_key[key] = "blocked"
+                final_status_by_key[key] = paper["current_status"]
+            else:
+                outcomes_by_key[key] = "not_started"
+                final_status_by_key[key] = paper["current_status"]
+        elif lock_blocked:
+            if key in needs_pending_set:
+                outcomes_by_key[key] = "blocked"
+                final_status_by_key[key] = paper["current_status"]
+            else:
+                outcomes_by_key[key] = "not_started"
+                final_status_by_key[key] = paper["current_status"]
         elif cancelled:
             if key in ocr_succeeded or key in der_succ_set or key in mem_succeeded:
                 outcomes_by_key[key] = "partial"
@@ -1115,7 +1231,7 @@ def _settle_final_statuses(
         k for k, o in outcomes_by_key.items() if o in {"succeeded", "already_current"}
     )
     failed_all = sorted(
-        ocr_failed | der_fail_set | mem_failed | embed_failed | blocked_embed_set | unverified_asset_failed
+        ocr_failed | der_fail_set | mem_failed | embed_failed | blocked_embed_set | unverified_asset_failed | writer_busy_partial
     )
     return successful_all, failed_all, final_status_by_key, outcomes_by_key
 
@@ -1126,6 +1242,7 @@ def run_index_pipeline(
     *,
     hooks: Any = None,
     expected_plan_token: str | None = None,
+    require_plan_token_for_remote: bool = False,
     ocr_runner: Callable[[Path, list[str]], dict[str, Any]] | None = None,
     derived_rebuild_runner: Callable[[Path, list[str]], dict[str, Any]] | None = None,
     memory_runner: Callable[[Path, list[str]], dict[str, Any]] | None = None,
@@ -1148,6 +1265,11 @@ def run_index_pipeline(
             "plan": {},
             "stages": {},
             "successful_keys": [],
+            "already_current_keys": [],
+            "partial_keys": [],
+            "cancelled_keys": [],
+            "not_started_keys": [],
+            "blocked_keys": [],
             "failed_keys": [],
             "outcomes_by_key": {},
             "final_status_by_key": {},
@@ -1157,54 +1279,6 @@ def run_index_pipeline(
         # P0-05: Compute/re-compute plan strictly INSIDE the exclusive index lock.
         all_items, _ = _extract_index_items(vault, keys)
         plan = plan_index_run(vault, keys=keys)
-
-        if expected_plan_token is not None and str(expected_plan_token).strip():
-            if str(expected_plan_token).strip() != str(plan.get("plan_token") or ""):
-                return {
-                    "ok": False,
-                    "error_code": "action.confirmation_required",
-                    "reason": "plan_token_mismatch",
-                    "message": "Index plan changed since preflight; re-run dry-run/preflight and re-confirm.",
-                    "plan": plan,
-                    "stages": {},
-                    "successful_keys": [],
-                    "failed_keys": [],
-                    "outcomes_by_key": {},
-                    "final_status_by_key": {},
-                }
-
-        needs_ocr = list(plan["needs_ocr_keys"])
-        if needs_ocr and not plan["ocr_configured"] and ocr_runner is None:
-            blocked_outcomes = {
-                p["key"]: ("blocked" if (p["key"] in needs_ocr or not p["has_pdf"]) else "not_started")
-                for p in plan["papers"]
-            }
-            return {
-                "ok": False,
-                "error_code": "credential.missing",
-                "message": "OCR credential is not configured — configure OCR service first",
-                "plan": plan,
-                "stages": {},
-                "successful_keys": [],
-                "failed_keys": needs_ocr,
-                "blocked_keys": sorted(k for k, o in blocked_outcomes.items() if o == "blocked"),
-                "outcomes_by_key": blocked_outcomes,
-                "final_status_by_key": {},
-            }
-
-        if needs_ocr and ocr_runner is None and _ocr_controller_lock_active(vault):
-            return {
-                "ok": False,
-                "error_code": "action.busy",
-                "message": "Another OCR controller is already active on this vault",
-                "plan": plan,
-                "stages": {},
-                "successful_keys": [],
-                "failed_keys": [],
-                "outcomes_by_key": {},
-                "final_status_by_key": {},
-            }
-
         pdf_by_key: dict[str, Path | None] = {
             str(it.get("zotero_key") or ""): (
                 _resolve_entry_pdf(vault, it) if it.get("has_pdf") or it.get("pdf_path") else None
@@ -1212,6 +1286,89 @@ def run_index_pipeline(
             for it in all_items
             if it.get("zotero_key")
         }
+
+        def _settled_error(
+            error_code: str,
+            message: str,
+            *,
+            reason: str | None = None,
+            stages_map: dict[str, Any] | None = None,
+            lock_blocked: bool = False,
+            writer_busy_flag: bool = False,
+            ocr_s: set[str] | None = None,
+            ocr_f: set[str] | None = None,
+            der_s: set[str] | None = None,
+            der_f: set[str] | None = None,
+            extra: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            s_all, f_all, f_status, outcomes = _settle_final_statuses(
+                vault,
+                plan,
+                ocr_s or set(),
+                set(),
+                set(),
+                ocr_f or set(),
+                set(),
+                set(),
+                derived_succeeded=der_s,
+                derived_failed=der_f,
+                lock_blocked=lock_blocked,
+                writer_busy=writer_busy_flag,
+                pdf_by_key=pdf_by_key,
+            )
+            res: dict[str, Any] = {
+                "ok": False,
+                "error_code": error_code,
+                "message": message,
+                "plan": plan,
+                "stages": stages_map or {},
+                "successful_keys": s_all,
+                "already_current_keys": sorted(k for k, o in outcomes.items() if o == "already_current"),
+                "partial_keys": sorted(k for k, o in outcomes.items() if o == "partial"),
+                "cancelled_keys": sorted(k for k, o in outcomes.items() if o == "cancelled"),
+                "not_started_keys": sorted(k for k, o in outcomes.items() if o == "not_started"),
+                "blocked_keys": sorted(k for k, o in outcomes.items() if o == "blocked"),
+                "failed_keys": f_all,
+                "outcomes_by_key": outcomes,
+                "final_status_by_key": f_status,
+            }
+            if reason:
+                res["reason"] = reason
+            if extra:
+                res.update(extra)
+            return res
+
+        tok = str(expected_plan_token or "").strip()
+        if require_plan_token_for_remote and plan.get("requires_remote_upload") and not tok:
+            return _settled_error(
+                "action.confirmation_required",
+                "Remote upload requires both confirmation and a valid --plan-token from preflight/dry-run.",
+                reason="plan_token_missing",
+                lock_blocked=True,
+            )
+        if tok and tok != str(plan.get("plan_token") or ""):
+            return _settled_error(
+                "action.confirmation_required",
+                "Index plan changed since preflight; re-run dry-run/preflight and re-confirm.",
+                reason="plan_token_mismatch",
+                lock_blocked=True,
+            )
+
+        needs_ocr = list(plan["needs_ocr_keys"])
+        if needs_ocr and not plan["ocr_configured"] and ocr_runner is None:
+            return _settled_error(
+                "credential.missing",
+                "OCR credential is not configured — configure OCR service first",
+                lock_blocked=True,
+                extra={"failed_keys": needs_ocr},
+            )
+
+        if needs_ocr and ocr_runner is None and _ocr_controller_lock_active(vault):
+            return _settled_error(
+                "action.busy",
+                "Another OCR controller is already active on this vault",
+                lock_blocked=True,
+            )
 
         stages: dict[str, Any] = {}
         ocr_succeeded: set[str] = set()
@@ -1291,17 +1448,17 @@ def run_index_pipeline(
                 writer_busy = True
 
         if writer_busy:
-            return {
-                "ok": False,
-                "error_code": "action.busy",
-                "message": "Database write lock is held by another memory/embedding operation on this vault",
-                "plan": plan,
-                "stages": stages,
-                "successful_keys": sorted(ocr_succeeded) if not ocr_failed else [],
-                "failed_keys": [],
-                "outcomes_by_key": {},
-                "final_status_by_key": {},
-            }
+            return _settled_error(
+                "action.busy",
+                "Database write lock is held by another memory/embedding operation on this vault",
+                stages_map=stages,
+                writer_busy_flag=True,
+                ocr_s=ocr_succeeded,
+                ocr_f=ocr_failed,
+                der_s=derived_succeeded,
+                der_f=derived_failed,
+                extra={"incurred_ocr_keys": sorted(ocr_succeeded)},
+            )
 
         try:
             # Stage 2: Incremental Memory Upsert (preserving untouched papers' vectors)

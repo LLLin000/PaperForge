@@ -18,7 +18,7 @@
 | 元数据全文搜索（FTS5） | `paperforge search "<query>" --json` | 跨标题、摘要、作者、期刊检索（不要求 OCR） |
 | 正文混合语义检索 | `paperforge retrieve "<query>" [--deep] [--paper <KEY>] --json` | BM25 + `sqlite-vec`（`vec0`）全并集 RRF（无向量时回退 BM25） |
 | Zotero 同步与索引重建 | `paperforge sync [--dry-run] [--prune] --json` | 直连 `zotero.sqlite`（或 BBT 导出）生成笔记与 Base |
-| 统一增量索引 | `paperforge index [--key <KEY> ...] [--all] [--dry-run] [--confirm] [--plan-token <TOK>] [--json]` | 单篇/批量增量执行 `OCR → 结构化记忆 → Embedding`；含远端上传时须 `--confirm` 或绑定 `--plan-token` |
+| 统一增量索引 | `paperforge index [--key <KEY> ...] [--all] [--dry-run] [--confirm --plan-token <TOK>] [--json]` | 单篇/批量增量执行 `OCR → 本地派生重建 → 结构化记忆 → Embedding`；含远端上传时须同时提供 `--confirm` 与 `--plan-token`（防计划漂移） |
 | 单篇 6 阶段只读诊断 | `paperforge inspect <KEY\|DOI\|title> --json` | SQLite `?mode=ro` 只读排查全链路瓶颈 |
 | 运维体检与修复 | `paperforge doctor --json` / `paperforge repair --fix --json` | 检查并修复路径、索引与状态不一致 |
 | OCR 解析与离线重建 | `paperforge ocr` / `paperforge ocr rebuild` | 云端版面解析与零成本本地 Stage V3 重建 |
@@ -285,8 +285,11 @@ paperforge reconcile [--scope <SCOPE>] [--key <KEY>] [--json]
 
 ```bash
 paperforge index [--key <KEY> ...] [--all] [--dry-run] [--json]
-paperforge action run index.run --scope papers --key <KEY> --confirm --stream --json
+paperforge index --key <KEY> --confirm --plan-token <TOK> [--json]
+paperforge action run index.run --scope papers --key <KEY> --confirm index.run --plan-token <TOK> --stream --json
 ```
+
+> 授权边界说明：`plan_token` 绑定库身份、目标 PDF 指纹、内容版本、Provider Endpoint 与模型身份，用于防止 preflight 到执行期间的计划漂移（TOCTOU）；实际用户同意由 Obsidian 弹窗 / CLI 显式 `--confirm` / MCP Host 确认边界强制执行。
 
 #### `paperforge ocr`
 

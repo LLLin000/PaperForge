@@ -1979,8 +1979,8 @@ pub fn mcp_tools_list() -> Value {
                         "embed_mode": { "type": "string", "enum": ["incremental", "rebuild"], "default": "incremental" },
                         "job_id": { "type": "string" },
                         "dry_run": { "type": "boolean" },
-                        "confirm": { "type": "boolean", "default": false, "description": "Explicit user authorization after reviewing dry_run plan/disclosure." },
-                        "plan_token": { "type": "string", "description": "Authorization token returned by action='index', dry_run=true." },
+                        "confirm": { "type": "boolean", "default": false, "description": "Explicit user authorization collected by the MCP Host after presenting the dry_run disclosure (MCP Host enforces interactive consent)." },
+                        "plan_token": { "type": "string", "description": "Cryptographic TOCTOU integrity token returned by action='index', dry_run=true; binds vault, target PDFs, content versions, and provider endpoints/models." },
                         "allow_all_library": { "type": "boolean", "default": false, "description": "Must be true to allow whole-library indexing when paper_keys is omitted." },
                         "vault": { "type": "string" }
                     }

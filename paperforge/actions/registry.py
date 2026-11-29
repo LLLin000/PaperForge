@@ -1105,6 +1105,7 @@ def _index_run_handler(ctx: ActionContext, request: ActionRequest) -> PFResult:
             keys=keys,
             hooks=ctx.execution_hooks,
             expected_plan_token=getattr(request, "plan_token", None),
+            require_plan_token_for_remote=True,
         )
     except ValueError as exc:
         return PFResult(

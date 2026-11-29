@@ -95,7 +95,8 @@ PaperForge 2.0.x 已全面移除 ChromaDB 与本地 `sentence-transformers` 依�
    - **OCR 阶段**：若论文尚未完成 OCR，先调用已配置的文献解析服务生成 `.paperforge/ocr/<KEY>/` 原始块、结构树与工作区 `assets/<KEY>_figure_*.jpg` / `<KEY>_table_*.jpg` 图表资产；**已完成 OCR 的论文自动跳过远程 OCR**，不重复产生费用；
    - **Memory 阶段**：增量写入 `body_units` 与结构化索引（严格 scoped upsert，绝不覆盖或清空其他论文数据）；
    - **Embedding 阶段**：若已配置向量模型，增量写入 `sqlite-vec` 向量表并将状态推进至 `已索引`；若尚未配置 Embedding，平滑停留在 `已 OCR` 且不报错，后续随时补配模型后再次点击「建立索引」即可零重复 OCR 升级。
-2. **零成本离线重建**：OCR 渲染/分块规则升级后，运行 `paperforge ocr rebuild`（或在 OCR 排错工作台触发）即可基于本地 `blocks.raw.jsonl` 零 API 费用重建图表与全文，并通过 `paperforge versions` 支持历史版本预览与安全切回。
+2. **授权与计划完整性边界**：在命令行（`paperforge index --confirm --plan-token <TOK>`）与 MCP Host 触发含远端上传的索引任务前，必须先通过 `--dry-run` 预检并绑定 `plan_token`（约束目标 PDF 指纹、内容版本及 Provider/模型配置）；交互式用户同意分别由 Obsidian 确认弹窗、CLI 显式参数及 MCP Host 确认机制保障。
+3. **零成本离线重建**：OCR 渲染/分块规则升级或本地派生 JSONL 损坏且原始 OCR 产物完好时，`index.run` 与 `paperforge ocr rebuild` 会自动优先执行本地零费用重建（0 远程 OCR 计费），并通过 `paperforge versions` 支持历史版本预览与安全切回。
 
 ### 5.2 SQLite + FTS5 + `sqlite-vec` 混合检索
 
