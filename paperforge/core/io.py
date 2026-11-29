@@ -144,3 +144,13 @@ def read_jsonl(path: Path, *, strict: bool = False) -> list[dict]:
                     raise
                 logger.warning("Skipping malformed JSONL line %d in %s", line_no, path)
     return rows
+
+
+def read_stdin_utf8() -> str:
+    """Read piped stdin deterministically as UTF-8 (ignoring Windows ACP/GBK codepage defaults)."""
+    import sys
+
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        return buf.read().decode("utf-8-sig")
+    return sys.stdin.read()

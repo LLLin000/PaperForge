@@ -193,102 +193,108 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       await view.onOpen();
       await view.setState({ paperKey: "P_UPG", page: 1 }, { history: false });
 
-    const pageEl = view.contentEl.querySelector(".pf-pdf-page") as HTMLElement;
-    // Zero 1000-span DOM text layer bottleneck
-    expect(pageEl.querySelectorAll(".pf-pdf-text-layer span")).toHaveLength(0);
+      const pageEl = view.contentEl.querySelector(
+        ".pf-pdf-page"
+      ) as HTMLElement;
+      // Zero 1000-span DOM text layer bottleneck
+      expect(pageEl.querySelectorAll(".pf-pdf-text-layer span")).toHaveLength(
+        0
+      );
 
-    // Mock bounding rect for geometric hit-testing
-    pageEl.getBoundingClientRect = () =>
-      ({
-        left: 0,
-        top: 0,
-        right: 600,
-        bottom: 800,
-        width: 600,
-        height: 800,
-      }) as DOMRect;
+      // Mock bounding rect for geometric hit-testing
+      pageEl.getBoundingClientRect = () =>
+        ({
+          left: 0,
+          top: 0,
+          right: 600,
+          bottom: 800,
+          width: 600,
+          height: 800,
+        }) as DOMRect;
 
-    // 1. Mouse drag in left column (y=96..118, x=55..235)
-    pageEl.dispatchEvent(
-      new dom.window.MouseEvent("mousedown", {
-        button: 0,
-        clientX: 55,
-        clientY: 96,
-        detail: 1,
-        bubbles: true,
-      })
-    );
-    pageEl.dispatchEvent(
-      new dom.window.MouseEvent("mousemove", {
-        clientX: 235,
-        clientY: 118,
-        bubbles: true,
-      })
-    );
-    pageEl.dispatchEvent(
-      new dom.window.MouseEvent("mouseup", {
-        clientX: 235,
-        clientY: 118,
-        detail: 1,
-        bubbles: true,
-      })
-    );
+      // 1. Mouse drag in left column (y=96..118, x=55..235)
+      pageEl.dispatchEvent(
+        new dom.window.MouseEvent("mousedown", {
+          button: 0,
+          clientX: 55,
+          clientY: 96,
+          detail: 1,
+          bubbles: true,
+        })
+      );
+      pageEl.dispatchEvent(
+        new dom.window.MouseEvent("mousemove", {
+          clientX: 235,
+          clientY: 118,
+          bubbles: true,
+        })
+      );
+      pageEl.dispatchEvent(
+        new dom.window.MouseEvent("mouseup", {
+          clientX: 235,
+          clientY: 118,
+          detail: 1,
+          bubbles: true,
+        })
+      );
 
-    expect(
-      pageEl.querySelectorAll(".pf-pdf-sel-rect").length
-    ).toBeGreaterThanOrEqual(2);
-    expect(
-      view.contentEl.querySelector('[data-pf-testid="pdf-selection-float-bar"]')
-    ).not.toBeNull();
+      expect(
+        pageEl.querySelectorAll(".pf-pdf-sel-rect").length
+      ).toBeGreaterThanOrEqual(2);
+      expect(
+        view.contentEl.querySelector(
+          '[data-pf-testid="pdf-selection-float-bar"]'
+        )
+      ).not.toBeNull();
 
-    // Ctrl+C copies sorted geometric selection text
-    const writeClip = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(globalThis.navigator, "clipboard", {
-      value: { writeText: writeClip },
-      configurable: true,
-    });
-    view.contentEl.dispatchEvent(
-      new dom.window.KeyboardEvent("keydown", {
-        key: "c",
-        ctrlKey: true,
-        bubbles: true,
-      })
-    );
-    expect(writeClip).toHaveBeenCalledWith(
-      "Left first line\nLeft second line"
-    );
+      // Ctrl+C copies sorted geometric selection text
+      const writeClip = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(globalThis.navigator, "clipboard", {
+        value: { writeText: writeClip },
+        configurable: true,
+      });
+      view.contentEl.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", {
+          key: "c",
+          ctrlKey: true,
+          bubbles: true,
+        })
+      );
+      expect(writeClip).toHaveBeenCalledWith(
+        "Left first line\nLeft second line"
+      );
 
-    // 2. Double-click selects a single word ("first")
-    pageEl.dispatchEvent(
-      new dom.window.MouseEvent("dblclick", {
-        clientX: 112,
-        clientY: 96,
-        bubbles: true,
-      })
-    );
-    const wordData = (view as any)._getSelectionData();
-    expect(wordData?.exactText).toBe("first");
+      // 2. Double-click selects a single word ("first")
+      pageEl.dispatchEvent(
+        new dom.window.MouseEvent("dblclick", {
+          clientX: 112,
+          clientY: 96,
+          bubbles: true,
+        })
+      );
+      const wordData = (view as any)._getSelectionData();
+      expect(wordData?.exactText).toBe("first");
 
-    // 3. Triple-click selects paragraph in left column without jumping into right column
-    pageEl.dispatchEvent(
-      new dom.window.MouseEvent("mousedown", {
-        button: 0,
-        clientX: 60,
-        clientY: 96,
-        detail: 3,
-        bubbles: true,
-      })
-    );
-    pageEl.dispatchEvent(
-      new dom.window.MouseEvent("mouseup", {
-        clientX: 60,
-        clientY: 96,
-        detail: 3,
-        bubbles: true,
-      })
-    );
-    const paraData = (view as any)._getSelectionData();
-    expect(paraData?.exactText).toBe("Left first line\nLeft second line");
+      // 3. Triple-click selects paragraph in left column without jumping into right column
+      pageEl.dispatchEvent(
+        new dom.window.MouseEvent("mousedown", {
+          button: 0,
+          clientX: 60,
+          clientY: 96,
+          detail: 3,
+          bubbles: true,
+        })
+      );
+      pageEl.dispatchEvent(
+        new dom.window.MouseEvent("mouseup", {
+          clientX: 60,
+          clientY: 96,
+          detail: 3,
+          bubbles: true,
+        })
+      );
+      const paraData = (view as any)._getSelectionData();
+      expect(paraData?.exactText).toBe("Left first line\nLeft second line");
 
       await view.onClose();
     } finally {
@@ -433,138 +439,150 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       await view.onOpen();
       await view.setState({ paperKey: "P_UPG", page: 1 }, { history: false });
 
-    // lensZh mapping renders Chinese labels for "methods" and "custom"
-    expect(view.contentEl.textContent).toContain("关键方法");
-    expect(view.contentEl.textContent).toContain("专题追问");
+      // lensZh mapping renders Chinese labels for "methods" and "custom"
+      expect(view.contentEl.textContent).toContain("关键方法");
+      expect(view.contentEl.textContent).toContain("专题追问");
 
-    const pageEl = view.contentEl.querySelector(".pf-pdf-page") as HTMLElement;
+      const pageEl = view.contentEl.querySelector(
+        ".pf-pdf-page"
+      ) as HTMLElement;
 
-    // 1. _showSelectionMiniBar closes on Escape and click-outside
-    (view as any)._showSelectionMiniBar(pageEl, {
-      pageNumber: 1,
-      rects: [[0.1, 0.2, 0.4, 0.24]],
-      exactText: "Sample",
-    });
-    expect(
-      view.contentEl.querySelector('[data-pf-testid="pdf-selection-float-bar"]')
-    ).not.toBeNull();
-    dom.window.document.dispatchEvent(
-      new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
-    );
-    expect(
-      view.contentEl.querySelector('[data-pf-testid="pdf-selection-float-bar"]')
-    ).toBeNull();
-
-    (view as any)._showSelectionMiniBar(pageEl, {
-      pageNumber: 1,
-      rects: [[0.1, 0.2, 0.4, 0.24]],
-      exactText: "Sample 2",
-    });
-    dom.window.document.body.dispatchEvent(
-      new dom.window.Event("pointerdown", { bubbles: true })
-    );
-    expect(
-      view.contentEl.querySelector('[data-pf-testid="pdf-selection-float-bar"]')
-    ).toBeNull();
-
-    // 2. _openCreatePopover closes on outside pointerdown & Escape
-    view._openCreatePopover({
-      anchorEl: pageEl,
-      page: 1,
-      rects: [[0.1, 0.2, 0.4, 0.24]],
-      kind: "highlight",
-      exactText: "Test quote",
-    });
-    expect(
-      view.contentEl.querySelector('[data-pf-testid="pdf-create-popover"]')
-    ).not.toBeNull();
-    dom.window.document.body.dispatchEvent(
-      new dom.window.Event("pointerdown", { bubbles: true })
-    );
-    expect(
-      view.contentEl.querySelector('[data-pf-testid="pdf-create-popover"]')
-    ).toBeNull();
-
-    // 3. Clicking an AI overlay opens on-page popover with lens + grounding badge + direct Adopt button
-    const aiBox = pageEl.querySelector(
-      `[data-ann-id="${agentMethodAnn.ann_id}"]`
-    ) as HTMLElement;
-    aiBox.click();
-    expect(
-      view.contentEl.querySelector('[data-pf-testid="pdf-popover-agent-meta"]')
-        ?.textContent
-    ).toContain("关键方法");
-    expect(
-      view.contentEl.querySelector(
-        '[data-pf-testid="pdf-popover-grounding-badge"]'
-      )?.textContent
-    ).toBe("exact");
-    const directAdoptBtn = view.contentEl.querySelector(
-      '[data-pf-testid="pdf-popover-adopt-btn"]'
-    ) as HTMLButtonElement;
-    expect(directAdoptBtn).not.toBeNull();
-    directAdoptBtn.click();
-    await vi.waitFor(() => {
-      expect(adoptAnnotation).toHaveBeenCalledWith("P_UPG", "ann_agent_m");
-    });
-
-    // 4. SVG shapes & ink strokes have pointer-events: stroke while <svg> stays none, and clicking opens edit popover with Delete
-    const svgLayer = pageEl.querySelector(".pf-pdf-svg-layer") as SVGElement;
-    expect(svgLayer).not.toBeNull();
-    const inkPolyline = svgLayer.querySelector(
-      'polyline[data-ann-id="ann_ink_1"]'
-    ) as SVGPolylineElement;
-    const shapeRect = svgLayer.querySelector(
-      'rect[data-ann-id="ann_shape_1"]'
-    ) as SVGRectElement;
-    expect(inkPolyline.style.pointerEvents).toBe("stroke");
-    expect(shapeRect.style.pointerEvents).toBe("stroke");
-
-    inkPolyline.dispatchEvent(
-      new dom.window.MouseEvent("click", { bubbles: true })
-    );
-    const popDelBtn = view.contentEl.querySelector(
-      '[data-pf-testid="pdf-popover-delete-btn"]'
-    ) as HTMLButtonElement;
-    expect(popDelBtn).not.toBeNull();
-    popDelBtn.click();
-    await vi.waitFor(() => {
-      expect(deleteAnnotation).toHaveBeenCalledWith("P_UPG", "ann_ink_1");
-    });
-    expect(
-      pageEl.querySelector('polyline[data-ann-id="ann_ink_1"]')
-    ).toBeNull();
-
-    // 5. Undo toast button or Ctrl+Z restores deleted ink annotation
-    expect(notices.length).toBeGreaterThan(0);
-    const lastNotice = notices[notices.length - 1];
-    expect(lastNotice.msg).toBeInstanceOf(dom.window.DocumentFragment);
-    view.contentEl.dispatchEvent(
-      new dom.window.KeyboardEvent("keydown", {
-        key: "z",
-        ctrlKey: true,
-        bubbles: true,
-      })
-    );
-    await vi.waitFor(() => {
-      expect(addAnnotation).toHaveBeenCalledWith(
-        "P_UPG",
-        expect.objectContaining({ page: 1, kind: "ink" })
+      // 1. _showSelectionMiniBar closes on Escape and click-outside
+      (view as any)._showSelectionMiniBar(pageEl, {
+        pageNumber: 1,
+        rects: [[0.1, 0.2, 0.4, 0.24]],
+        exactText: "Sample",
+      });
+      expect(
+        view.contentEl.querySelector(
+          '[data-pf-testid="pdf-selection-float-bar"]'
+        )
+      ).not.toBeNull();
+      dom.window.document.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+        })
       );
-    });
+      expect(
+        view.contentEl.querySelector(
+          '[data-pf-testid="pdf-selection-float-bar"]'
+        )
+      ).toBeNull();
 
-    // 6. Clear AI requires 2-click confirmation
-    const clearBtn = view.contentEl.querySelector(
-      '[data-pf-testid="pdf-clear-ai-btn"]'
-    ) as HTMLButtonElement;
-    expect(clearBtn).not.toBeNull();
-    clearBtn.click();
-    expect(clearAgentAnnotations).not.toHaveBeenCalled();
-    expect(clearBtn.getAttribute("data-confirming")).toBe("true");
-    clearBtn.click();
-    await vi.waitFor(() => {
-      expect(clearAgentAnnotations).toHaveBeenCalledWith("P_UPG");
-    });
+      (view as any)._showSelectionMiniBar(pageEl, {
+        pageNumber: 1,
+        rects: [[0.1, 0.2, 0.4, 0.24]],
+        exactText: "Sample 2",
+      });
+      dom.window.document.body.dispatchEvent(
+        new dom.window.Event("pointerdown", { bubbles: true })
+      );
+      expect(
+        view.contentEl.querySelector(
+          '[data-pf-testid="pdf-selection-float-bar"]'
+        )
+      ).toBeNull();
+
+      // 2. _openCreatePopover closes on outside pointerdown & Escape
+      view._openCreatePopover({
+        anchorEl: pageEl,
+        page: 1,
+        rects: [[0.1, 0.2, 0.4, 0.24]],
+        kind: "highlight",
+        exactText: "Test quote",
+      });
+      expect(
+        view.contentEl.querySelector('[data-pf-testid="pdf-create-popover"]')
+      ).not.toBeNull();
+      dom.window.document.body.dispatchEvent(
+        new dom.window.Event("pointerdown", { bubbles: true })
+      );
+      expect(
+        view.contentEl.querySelector('[data-pf-testid="pdf-create-popover"]')
+      ).toBeNull();
+
+      // 3. Clicking an AI overlay opens on-page popover with lens + grounding badge + direct Adopt button
+      const aiBox = pageEl.querySelector(
+        `[data-ann-id="${agentMethodAnn.ann_id}"]`
+      ) as HTMLElement;
+      aiBox.click();
+      expect(
+        view.contentEl.querySelector(
+          '[data-pf-testid="pdf-popover-agent-meta"]'
+        )?.textContent
+      ).toContain("关键方法");
+      expect(
+        view.contentEl.querySelector(
+          '[data-pf-testid="pdf-popover-grounding-badge"]'
+        )?.textContent
+      ).toBe("exact");
+      const directAdoptBtn = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-popover-adopt-btn"]'
+      ) as HTMLButtonElement;
+      expect(directAdoptBtn).not.toBeNull();
+      directAdoptBtn.click();
+      await vi.waitFor(() => {
+        expect(adoptAnnotation).toHaveBeenCalledWith("P_UPG", "ann_agent_m");
+      });
+
+      // 4. SVG shapes & ink strokes have pointer-events: stroke while <svg> stays none, and clicking opens edit popover with Delete
+      const svgLayer = pageEl.querySelector(".pf-pdf-svg-layer") as SVGElement;
+      expect(svgLayer).not.toBeNull();
+      const inkPolyline = svgLayer.querySelector(
+        'polyline[data-ann-id="ann_ink_1"]'
+      ) as SVGPolylineElement;
+      const shapeRect = svgLayer.querySelector(
+        'rect[data-ann-id="ann_shape_1"]'
+      ) as SVGRectElement;
+      expect(inkPolyline.style.pointerEvents).toBe("stroke");
+      expect(shapeRect.style.pointerEvents).toBe("stroke");
+
+      inkPolyline.dispatchEvent(
+        new dom.window.MouseEvent("click", { bubbles: true })
+      );
+      const popDelBtn = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-popover-delete-btn"]'
+      ) as HTMLButtonElement;
+      expect(popDelBtn).not.toBeNull();
+      popDelBtn.click();
+      await vi.waitFor(() => {
+        expect(deleteAnnotation).toHaveBeenCalledWith("P_UPG", "ann_ink_1");
+      });
+      expect(
+        pageEl.querySelector('polyline[data-ann-id="ann_ink_1"]')
+      ).toBeNull();
+
+      // 5. Undo toast button or Ctrl+Z restores deleted ink annotation
+      expect(notices.length).toBeGreaterThan(0);
+      const lastNotice = notices[notices.length - 1];
+      expect(lastNotice.msg).toBeInstanceOf(dom.window.DocumentFragment);
+      view.contentEl.dispatchEvent(
+        new dom.window.KeyboardEvent("keydown", {
+          key: "z",
+          ctrlKey: true,
+          bubbles: true,
+        })
+      );
+      await vi.waitFor(() => {
+        expect(addAnnotation).toHaveBeenCalledWith(
+          "P_UPG",
+          expect.objectContaining({ page: 1, kind: "ink" })
+        );
+      });
+
+      // 6. Clear AI requires 2-click confirmation
+      const clearBtn = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-clear-ai-btn"]'
+      ) as HTMLButtonElement;
+      expect(clearBtn).not.toBeNull();
+      clearBtn.click();
+      expect(clearAgentAnnotations).not.toHaveBeenCalled();
+      expect(clearBtn.getAttribute("data-confirming")).toBe("true");
+      clearBtn.click();
+      await vi.waitFor(() => {
+        expect(clearAgentAnnotations).toHaveBeenCalledWith("P_UPG");
+      });
 
       await view.onClose();
     } finally {
@@ -709,7 +727,9 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       expect(view._renderedPages.size).toBeGreaterThan(1);
       // Simulate _syncZoomAndRerender clearing _renderedPages while leaving a stale canvas on page 7
       view._renderedPages.delete(7);
-      expect(view.contentEl.querySelectorAll(".pf-pdf-canvas").length).toBeGreaterThan(1);
+      expect(
+        view.contentEl.querySelectorAll(".pf-pdf-canvas").length
+      ).toBeGreaterThan(1);
       Object.defineProperty(dom.window.document, "hidden", {
         value: true,
         configurable: true,
@@ -751,6 +771,178 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
         value: origRevokeObjectURL,
         configurable: true,
       });
+    }
+  });
+
+  it("supports whole-card click-to-jump flash, 150ms hover callout, margin rail toggle, linked_anchors jump, and inline visual cards", async () => {
+    vi.useFakeTimers();
+    (globalThis as any).DOMParser = dom.window.DOMParser;
+    const origScrollIntoView = (dom.window.HTMLElement.prototype as any)
+      .scrollIntoView;
+    const scrollIntoViewSpy = vi.fn();
+    (dom.window.HTMLElement.prototype as any).scrollIntoView =
+      scrollIntoViewSpy;
+
+    try {
+      mockLoadPdfJs.mockResolvedValue({
+        getDocument: () => ({
+          promise: Promise.resolve({
+            numPages: 2,
+            getPage: async () => ({
+              getViewport: ({ scale }: { scale: number }) => ({
+                width: 600 * scale,
+                height: 800 * scale,
+                transform: [scale, 0, 0, -scale, 0, 800 * scale],
+              }),
+              render: () => ({ promise: Promise.resolve() }),
+              getTextContent: async () => ({ items: [] }),
+            }),
+          }),
+        }),
+      });
+
+      const richAnn = {
+        ann_id: "ann_rich_1",
+        paper_id: "P_UPG",
+        page: 1,
+        kind: "highlight",
+        color: "red",
+        author: "agent",
+        lens: "critique",
+        exact_text: "Validation cohort included 60 patients.",
+        comment: "方法学写 60 例，但 Table 1 写 62 例，需跨节核对。",
+        rects: [[0.1, 0.2, 0.5, 0.25]],
+        style: {
+          verification_status: "exact",
+          linked_anchors: [
+            {
+              page: 2,
+              rects: [[0.1, 0.3, 0.6, 0.35]],
+              anchor_id: "p2_b003",
+              label: "Table 1 (n=62)",
+              exact_text: "Table 1 reported 62 validation subjects.",
+            },
+          ],
+        },
+        updated_at: "2026-11-29T00:00:00Z",
+      };
+      const visualAnn = {
+        ann_id: "ann_vis_1",
+        paper_id: "P_UPG",
+        page: 1,
+        kind: "visual",
+        color: "blue",
+        author: "agent",
+        lens: "skeleton",
+        exact_text: "Pipeline architecture",
+        comment:
+          '结构示意图：\n```svg\n<svg viewBox="0 0 120 40"><rect width="100" height="24" /></svg>\n```',
+        rects: [[0.12, 0.4, 0.72, 0.48]],
+        style: {
+          verification_status: "exact",
+          visual_placement: "inline",
+        },
+        updated_at: "2026-11-29T00:01:00Z",
+      };
+
+      const client: any = {
+        getPdfContext: vi
+          .fn()
+          .mockResolvedValue(makeBaseContext([richAnn, visualAnn], 2)),
+        listAnnotations: vi.fn().mockResolvedValue([richAnn, visualAnn]),
+      };
+      const fakeApp = {
+        vault: { adapter: { getResourcePath: (p: string) => p } },
+        workspace: { on: vi.fn().mockReturnValue({}), offref: vi.fn() },
+      } as any;
+      const view = new PaperForgePdfView({} as any, {
+        getClient: () => client,
+      });
+      view.app = fakeApp;
+      setLanguage(view.app, "zh");
+
+      await view.onOpen();
+      await view.setState({ paperKey: "P_UPG", page: 1 }, { history: false });
+      await vi.advanceTimersByTimeAsync(10);
+
+      // a) Clicking the whole sidebar card flashes the overlay box on page 1
+      const sidebarCard = view.contentEl.querySelector(
+        '.pf-pdf-ann-card.is-clickable[data-ann-id="ann_rich_1"]'
+      ) as HTMLElement | null;
+      expect(sidebarCard).not.toBeNull();
+      sidebarCard!.click();
+      const overlayBox = view.contentEl.querySelector(
+        '.pf-pdf-overlay-layer [data-ann-id="ann_rich_1"]'
+      ) as HTMLElement | null;
+      expect(overlayBox).not.toBeNull();
+      expect(overlayBox!.classList.contains("is-flash")).toBe(true);
+
+      // b) Hovering over the highlight box opens the hover card after 150ms
+      overlayBox!.getBoundingClientRect = () =>
+        ({
+          left: 100,
+          top: 200,
+          right: 260,
+          bottom: 224,
+          width: 160,
+          height: 24,
+        }) as DOMRect;
+      overlayBox!.dispatchEvent(
+        new dom.window.MouseEvent("mouseenter", { bubbles: true })
+      );
+      await vi.advanceTimersByTimeAsync(160);
+      const hoverCard = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-hover-card"]'
+      ) as HTMLElement | null;
+      expect(hoverCard).not.toBeNull();
+      expect(hoverCard!.textContent).toContain("方法学写 60 例");
+
+      // c) Clicking the margin rail toggle enables the margin rail & cards
+      const railBtn = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-toggle-margin-rail"]'
+      ) as HTMLButtonElement | null;
+      expect(railBtn).not.toBeNull();
+      railBtn!.click();
+      expect(
+        view.contentEl
+          .querySelector(".pf-pdf-pages-stage")
+          ?.classList.contains("is-margin-rail-open")
+      ).toBe(true);
+      expect(
+        view.contentEl.querySelector(".pf-pdf-margin-rail")
+      ).not.toBeNull();
+      expect(
+        view.contentEl.querySelector(
+          '.pf-pdf-margin-card[data-ann-id="ann_rich_1"]'
+        )
+      ).not.toBeNull();
+
+      // d) Clicking the linked anchor chip navigates to page 2
+      const scrollSpy = vi.spyOn(view as any, "scrollToPage");
+      const linkedChip = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-linked-anchor-chip"]'
+      ) as HTMLButtonElement | null;
+      expect(linkedChip).not.toBeNull();
+      linkedChip!.click();
+      expect(scrollSpy).toHaveBeenCalledWith(
+        2,
+        undefined,
+        [0.1, 0.3, 0.6, 0.35]
+      );
+
+      // e) Inline visual annotation renders a pinned visual card on the page
+      const inlineCard = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-inline-visual-card"][data-ann-id="ann_vis_1"]'
+      ) as HTMLElement | null;
+      expect(inlineCard).not.toBeNull();
+      expect(inlineCard!.querySelector(".pf-pdf-rich-svg svg")).not.toBeNull();
+
+      setLanguage(fakeApp, "en");
+      await view.onClose();
+    } finally {
+      (dom.window.HTMLElement.prototype as any).scrollIntoView =
+        origScrollIntoView;
+      vi.useRealTimers();
     }
   });
 });

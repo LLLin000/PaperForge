@@ -48,6 +48,9 @@ vi.mock("obsidian", () => {
 
 import {
   PaperForgeUpgradeModal,
+  HEAVY_LEGACY_INDEXED_FILE_THRESHOLD,
+  clearCurrentVaultIndexedDbCache,
+  countLegacyIndexedFiles,
   renderUpgradeAvailableBanner,
   renderStorageMigrationMaintenanceSection,
 } from "../src/views/upgrade-modal";
@@ -748,5 +751,119 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
 
     resolveApply({ applied: true, errors: [] });
     await vi.waitFor(() => expect(onUpgraded).toHaveBeenCalledTimes(1));
+  });
+
+  it("defers heavy ocr/trash dirs, clears ONLY current vault IndexedDB (including onblocked), finalizes via RPC, and reloads Obsidian", async () => {
+    // 1. Build mock Obsidian App with >= threshold indexed files under System/PaperForge
+    const files = Array.from(
+      { length: HEAVY_LEGACY_INDEXED_FILE_THRESHOLD + 25 },
+      (_, i) => ({ path: `System/PaperForge/ocr/K${i}/fulltext.md` })
+    );
+    files.push({ path: "Project/note.md" });
+
+    const executeCommandById = vi.fn();
+    const mockApp = {
+      appId: "testvaultid12345",
+      vault: { getFiles: () => files },
+      commands: { executeCommandById },
+    };
+
+    expect(countLegacyIndexedFiles(mockApp as never, "System/PaperForge")).toBe(
+      HEAVY_LEGACY_INDEXED_FILE_THRESHOLD + 25
+    );
+    expect(countLegacyIndexedFiles(mockApp as never, ".paperforge")).toBe(0);
+
+    // 2. Verify clearCurrentVaultIndexedDbCache strictly filters by appId prefix & never hangs on onblocked
+    const deletedNames: string[] = [];
+    const origIdb = (globalThis as { indexedDB?: unknown }).indexedDB;
+    (globalThis as { indexedDB?: unknown }).indexedDB = {
+      databases: vi
+        .fn()
+        .mockResolvedValue([
+          { name: "testvaultid12345-cache" },
+          { name: "othervault999999-cache" },
+          { name: "testvaultid12345" },
+        ]),
+      deleteDatabase: vi.fn((name: string) => {
+        deletedNames.push(name);
+        const req: {
+          onsuccess?: () => void;
+          onerror?: () => void;
+          onblocked?: () => void;
+        } = {};
+        setTimeout(() => {
+          if (name === "testvaultid12345") req.onblocked?.();
+          else req.onsuccess?.();
+        }, 0);
+        return req;
+      }),
+    };
+
+    try {
+      const vaultUpgradeApply = vi.fn().mockResolvedValue({
+        applied: true,
+        errors: [],
+      });
+      const vaultUpgradeFinalizeHeavyCutover = vi.fn().mockResolvedValue({
+        ok: true,
+        moved: ["ocr"],
+      });
+      const daemonSubmitJob = vi.fn();
+      const onBeforeHeavyReload = vi.fn().mockResolvedValue(undefined);
+
+      const modal = new PaperForgeUpgradeModal(
+        mockApp as never,
+        {
+          vaultUpgradeApply,
+          vaultUpgradeFinalizeHeavyCutover,
+          daemonSubmitJob,
+        } as never,
+        sampleVeteranPlan(),
+        { onBeforeHeavyReload }
+      );
+      modal.open();
+
+      // Shows heavy-vault advisory callout before applying
+      expect(
+        modal.contentEl.querySelector(
+          '[data-pf-testid="upgrade-heavy-vault-notice"]'
+        )
+      ).not.toBeNull();
+
+      (
+        modal.contentEl.querySelector(
+          '[data-pf-testid="upgrade-apply-btn"]'
+        ) as HTMLButtonElement
+      ).click();
+
+      await vi.waitFor(() =>
+        expect(executeCommandById).toHaveBeenCalledWith("app:reload")
+      );
+
+      expect(vaultUpgradeApply).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fastCutover: true,
+          deferHeavyDirs: true,
+        })
+      );
+      expect(onBeforeHeavyReload).toHaveBeenCalledTimes(1);
+      expect(deletedNames.sort()).toEqual([
+        "testvaultid12345",
+        "testvaultid12345-cache",
+      ]);
+      expect(deletedNames).not.toContain("othervault999999-cache");
+      expect(vaultUpgradeFinalizeHeavyCutover).toHaveBeenCalledWith(
+        "System/PaperForge"
+      );
+      expect(daemonSubmitJob).not.toHaveBeenCalled();
+
+      // Short/missing appId refuses cleanly without touching databases
+      const safeEmpty = await clearCurrentVaultIndexedDbCache({
+        appId: "",
+      } as never);
+      expect(safeEmpty.requested).toEqual([]);
+    } finally {
+      (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
+    }
   });
 });

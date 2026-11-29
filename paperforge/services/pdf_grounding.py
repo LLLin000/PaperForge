@@ -520,6 +520,102 @@ def _resolve_native_caption_object(
     }
 
 
+def _canonical_block_anchor_id(blk: dict[str, Any]) -> str:
+    """Return a globally unique block anchor ID (qualifying numeric per-page IDs with p<N>_b<id>)."""
+    raw = str(blk.get("block_id") if blk.get("block_id") is not None else "").strip()
+    if not raw:
+        return ""
+    if raw.isdigit():
+        return f"p{int(blk.get('page') or 1)}_b{raw}"
+    return raw
+
+
+def _inventory_object_id(entry: dict[str, Any], kind: str) -> str:
+    """Extract canonical object ID from figure/table inventory entry (synthesizing table_NNN/figure_NNN if absent)."""
+    explicit = str(
+        entry.get("figure_id") or entry.get("table_id") or entry.get("id") or ""
+    ).strip()
+    if explicit:
+        return explicit
+    if kind == "table":
+        num = entry.get("table_number") or entry.get("formal_table_number")
+        if num is not None and str(num).strip().isdigit():
+            return f"table_{int(num):03d}"
+    elif kind == "figure":
+        num = entry.get("figure_number")
+        if num is not None and str(num).strip().isdigit():
+            return f"figure_{int(num):03d}"
+    return ""
+
+
+def _inventory_object_bbox(obj: dict[str, Any], page_no: int) -> list[float] | None:
+    """Extract [x0, y0, x1, y1] from legacy bbox/crop_bbox/asset_bbox or vnext matched_assets/segments."""
+    for key in ("cluster_bbox", "crop_bbox", "bbox", "asset_bbox"):
+        val = obj.get(key)
+        if isinstance(val, (list, tuple)) and len(val) >= 4:
+            return [float(val[0]), float(val[1]), float(val[2]), float(val[3])]
+
+    asset_boxes: list[list[float]] = []
+    for asset_key, sub_key in (("matched_assets", "bbox"), ("segments", "asset_bbox")):
+        items = obj.get(asset_key)
+        if not isinstance(items, list):
+            continue
+        page_boxes: list[list[float]] = []
+        any_boxes: list[list[float]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_b = item.get(sub_key) or item.get("bbox")
+            if not isinstance(raw_b, (list, tuple)) or len(raw_b) < 4:
+                continue
+            coords = [float(raw_b[0]), float(raw_b[1]), float(raw_b[2]), float(raw_b[3])]
+            any_boxes.append(coords)
+            if item.get("page") is None or int(item.get("page") or 0) == page_no:
+                page_boxes.append(coords)
+        asset_boxes = page_boxes or any_boxes
+        if asset_boxes:
+            break
+
+    if not asset_boxes:
+        return None
+    return [
+        min(b[0] for b in asset_boxes),
+        min(b[1] for b in asset_boxes),
+        max(b[2] for b in asset_boxes),
+        max(b[3] for b in asset_boxes),
+    ]
+
+
+def _ocr_page_dimensions(
+    ocr_dir: Path, page_no: int, ctx: PdfGroundingContext | None
+) -> tuple[float, float]:
+    """Infer OCR page image pixel dimensions for normalizing matched_assets/asset_bbox."""
+    if ctx is not None:
+        for blk in ctx.get_blocks():
+            if int(blk.get("page") or 0) == page_no:
+                pw = float(blk.get("page_width") or 0.0)
+                ph = float(blk.get("page_height") or 0.0)
+                if pw > 0 and ph > 0:
+                    return pw, ph
+    else:
+        sb_path = ocr_dir / "structure" / "blocks.structured.jsonl"
+        if sb_path.exists():
+            for blk in read_jsonl(sb_path):
+                if int(blk.get("page") or 0) == page_no:
+                    pw = float(blk.get("page_width") or 0.0)
+                    ph = float(blk.get("page_height") or 0.0)
+                    if pw > 0 and ph > 0:
+                        return pw, ph
+    page_img = ocr_dir / "pages" / f"page_{page_no:03d}.png"
+    if page_img.is_file():
+        import pymupdf
+
+        pix = pymupdf.Pixmap(str(page_img))
+        if pix.width > 0 and pix.height > 0:
+            return float(pix.width), float(pix.height)
+    return 0.0, 0.0
+
+
 def _resolve_object_target(
     ocr_dir: Path,
     pdf_path: Path,
@@ -533,7 +629,7 @@ def _resolve_object_target(
 
     target_norm = figure_id.strip().lower().replace(" ", "_")
     target_parsed = _parse_object_id(figure_id)
-    candidates: list[dict[str, Any]] = []
+    candidates: list[tuple[dict[str, Any], str]] = []
     inventories = (
         ctx.get_inventories()
         if ctx is not None
@@ -544,9 +640,9 @@ def _resolve_object_target(
         }
     )
 
-    for fname, list_key in (
-        ("figure_inventory.json", "matched_figures"),
-        ("table_inventory.json", "matched_tables"),
+    for fname, list_key, kind in (
+        ("figure_inventory.json", "matched_figures", "figure"),
+        ("table_inventory.json", "matched_tables", "table"),
     ):
         inv = inventories.get(fname)
         if not inv:
@@ -555,15 +651,15 @@ def _resolve_object_target(
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            eid = str(entry.get("figure_id") or entry.get("table_id") or entry.get("id") or "").strip().lower()
+            eid = _inventory_object_id(entry, kind).lower()
             elabel = str(entry.get("label") or entry.get("object_label") or "").strip().lower().replace(" ", "_")
-            if eid == target_norm or elabel == target_norm:
-                candidates.append(entry)
+            if eid == target_norm or (elabel and elabel == target_norm):
+                candidates.append((entry, kind))
                 continue
             if target_parsed is not None:
                 e_parsed = _parse_object_id(eid) or _parse_object_id(elabel)
                 if e_parsed == target_parsed:
-                    candidates.append(entry)
+                    candidates.append((entry, kind))
 
     own_doc = doc is None
     active_doc = doc if doc is not None else pymupdf.open(str(pdf_path))
@@ -579,18 +675,19 @@ def _resolve_object_target(
                 "pass a verbatim quote from the caption or run OCR."
             )
 
-        obj = candidates[0]
+        obj, matched_kind = candidates[0]
         page_no = int(obj.get("page") or 1)
-        bbox = obj.get("cluster_bbox") or obj.get("crop_bbox") or obj.get("bbox")
+        bbox = _inventory_object_bbox(obj, page_no)
         if not bbox or len(bbox) < 4:
             raise ValueError(f"Object {figure_id} has no bounding box on page {page_no}")
         if page_no < 1 or page_no > len(active_doc):
             raise ValueError(f"Object page {page_no} out of range for PDF ({len(active_doc)} pages)")
 
         page = active_doc[page_no - 1]
-        pr = page.rect
         pw = float(obj.get("page_width") or 0.0)
         ph = float(obj.get("page_height") or 0.0)
+        if pw <= 0 or ph <= 0:
+            pw, ph = _ocr_page_dimensions(ocr_dir, page_no, ctx)
         if pw > 0 and ph > 0:
             x0 = _clamp01(float(bbox[0]) / pw)
             y0 = _clamp01(float(bbox[1]) / ph)
@@ -610,14 +707,17 @@ def _resolve_object_target(
         if own_doc:
             active_doc.close()
 
+    resolved_oid = _inventory_object_id(obj, matched_kind) or figure_id
     return {
         "page": page_no,
         "rects": [norm_bbox],
         "kind": "area",
         "grounding_tier": "exact_object",
-        "matched_text": str(obj.get("caption_text") or obj.get("caption") or figure_id),
+        "matched_text": str(
+            obj.get("caption_text") or obj.get("caption") or obj.get("text") or figure_id
+        ),
         "section_path": str(obj.get("section_path") or ""),
-        "figure_id": str(obj.get("figure_id") or obj.get("table_id") or figure_id),
+        "figure_id": resolved_oid,
         "confidence": 1.0,
     }
 
@@ -646,6 +746,7 @@ def _collect_candidate_blocks(
         for page_idx in range(len(active_doc)):
             page = active_doc[page_idx]
             pr = page.rect
+            page_blk_idx = 0
             for blk in page.get_text("blocks"):
                 if len(blk) < 5:
                     continue
@@ -667,10 +768,11 @@ def _collect_candidate_blocks(
                         "page_width": float(pr.width),
                         "page_height": float(pr.height),
                         "text": txt,
-                        "block_id": "",
+                        "block_id": f"p{page_idx + 1}_b{page_blk_idx:03d}",
                         "section_path": "",
                     }
                 )
+                page_blk_idx += 1
     finally:
         if own_doc:
             active_doc.close()
@@ -775,16 +877,224 @@ def _margin_fallback_result(
     sec_path: str,
     figure_id: str,
     confidence: float,
+    anchor_id: str = "",
 ) -> dict[str, Any]:
     return {
         "page": page_no,
         "rects": rects,
         "kind": "margin",
+        "status": "margin_fallback",
         "grounding_tier": "margin_fallback",
         "matched_text": clean_quote,
         "section_path": sec_path,
         "figure_id": figure_id,
+        "anchor_id": anchor_id,
         "confidence": round(confidence, 3),
+    }
+
+
+def _find_exact_block_candidates(
+    blocks: list[dict[str, Any]],
+    q_norm: str,
+    *,
+    page_hint: int | None = None,
+    section_hint: str = "",
+) -> list[dict[str, Any]]:
+    """Collect candidate blocks containing *q_norm* to detect ambiguous matches."""
+    if not q_norm:
+        return []
+    sec_low = section_hint.strip().lower()
+    hits: list[dict[str, Any]] = []
+    for blk in blocks:
+        txt = str(blk.get("text") or "")
+        if q_norm in _fold_text(txt):
+            hits.append(blk)
+    if len(hits) <= 1:
+        return []
+    if page_hint is not None:
+        hinted = [b for b in hits if int(b.get("page") or 0) == int(page_hint)]
+        if len(hinted) == 1:
+            return []
+        if hinted:
+            hits = hinted
+    if sec_low:
+        sec_hits = [
+            b
+            for b in hits
+            if sec_low in str(b.get("section_path") or b.get("section_title") or "").lower()
+        ]
+        if len(sec_hits) == 1:
+            return []
+        if sec_hits:
+            hits = sec_hits
+    return [
+        {
+            "page": int(b.get("page") or 1),
+            "anchor_id": _canonical_block_anchor_id(b),
+            "section_path": str(b.get("section_path") or b.get("section_title") or ""),
+            "snippet": " ".join(str(b.get("text") or "").split())[:140],
+        }
+        for b in hits[:5]
+    ]
+
+
+def _resolve_anchor_block_target(
+    active_ctx: PdfGroundingContext,
+    anchor_id: str,
+    *,
+    clean_quote: str,
+    q_norm: str,
+    page_hint: int | None,
+    section_hint: str,
+    figure_id: str,
+    strict_verify: bool,
+) -> dict[str, Any]:
+    import pymupdf
+
+    aid_norm = anchor_id.strip().lower()
+    doc = active_ctx.doc
+    blocks = active_ctx.get_blocks()
+    matched = [
+        b
+        for b in blocks
+        if aid_norm
+        in (
+            _canonical_block_anchor_id(b).lower(),
+            str(b.get("block_id") if b.get("block_id") is not None else "").strip().lower(),
+        )
+    ]
+    if len(matched) > 1 and page_hint is not None:
+        hinted = [b for b in matched if int(b.get("page") or 0) == int(page_hint)]
+        if hinted:
+            matched = hinted
+    if len(matched) > 1 and strict_verify:
+        return {
+            "status": "ambiguous",
+            "candidates": [
+                {
+                    "page": int(b.get("page") or 1),
+                    "anchor_id": _canonical_block_anchor_id(b),
+                    "section_path": str(b.get("section_path") or b.get("section_title") or ""),
+                    "snippet": " ".join(str(b.get("text") or "").split())[:140],
+                }
+                for b in matched[:5]
+            ],
+            "detail": f"Anchor ID {anchor_id!r} matched {len(matched)} blocks; use page-qualified ID (e.g. p<N>_b<id>) or pass page_hint.",
+        }
+    if not matched:
+        if _parse_object_id(anchor_id) is not None:
+            return _resolve_object_target(
+                active_ctx.ocr_dir,
+                active_ctx.pdf_path,
+                anchor_id.strip(),
+                doc=doc,
+                page_hint=page_hint,
+                ctx=active_ctx,
+            )
+        if strict_verify:
+            return {
+                "status": "unmatched",
+                "candidates": [],
+                "detail": f"Anchor ID {anchor_id!r} not found in paper blocks.",
+            }
+        raise ValueError(f"Anchor ID {anchor_id!r} not found in paper blocks")
+
+    blk = matched[0]
+    page_no = int(blk.get("page") or 1)
+    if page_no < 1 or page_no > len(doc):
+        raise ValueError(f"Anchor block page {page_no} out of range ({len(doc)} pages)")
+    page = doc[page_no - 1]
+    pr = page.rect
+    sec_path = str(blk.get("section_path") or blk.get("section_title") or section_hint or "")
+    canonical_aid = _canonical_block_anchor_id(blk) or anchor_id.strip()
+
+    pad = 6.0
+    cb_bbox = blk["bbox"]
+    cb_pw = float(blk.get("page_width") or pr.width or 1.0)
+    cb_ph = float(blk.get("page_height") or pr.height or 1.0)
+    cb_sx = float(pr.width) / cb_pw if cb_pw > 0 else 1.0
+    cb_sy = float(pr.height) / cb_ph if cb_ph > 0 else 1.0
+    vis_rect = pymupdf.Rect(
+        float(pr.x0) + float(cb_bbox[0]) * cb_sx - pad,
+        float(pr.y0) + float(cb_bbox[1]) * cb_sy - pad,
+        float(pr.x0) + float(cb_bbox[2]) * cb_sx + pad,
+        float(pr.y0) + float(cb_bbox[3]) * cb_sy + pad,
+    )
+    rawdict = active_ctx.get_rawdict(page_no)
+    blk_chars = _extract_pdf_chars_in_rects(rawdict, [_to_raw_rect(vis_rect, page)])
+
+    if clean_quote and q_norm:
+        hit_chars, align_score = _align_folded_quote(
+            blk_chars,
+            q_norm,
+            require_unique=False,
+            min_fuzzy_score=0.72,
+        )
+        if hit_chars:
+            rects, recovered = _cluster_chars_to_rects(hit_chars, page)
+            if not _rects_look_distorted(rects, len(q_norm), page=page):
+                return {
+                    "page": page_no,
+                    "rects": rects,
+                    "kind": "highlight",
+                    "status": "exact",
+                    "grounding_tier": "exact_anchor_sentence",
+                    "matched_text": clean_quote or recovered,
+                    "section_path": sec_path,
+                    "figure_id": figure_id,
+                    "anchor_id": canonical_aid,
+                    "confidence": round(min(1.0, align_score), 3),
+                }
+        if strict_verify:
+            return {
+                "status": "unmatched",
+                "candidates": [
+                    {
+                        "page": page_no,
+                        "anchor_id": canonical_aid,
+                        "section_path": sec_path,
+                        "snippet": " ".join(str(blk.get("text") or "").split())[:140],
+                    }
+                ],
+                "detail": f"Quote did not align inside anchor {canonical_aid!r} on page {page_no}.",
+            }
+
+    if blk_chars:
+        rects, recovered = _cluster_chars_to_rects(blk_chars, page)
+        if rects and not _rects_look_distorted(rects, max(1, len(recovered)), page=page):
+            return {
+                "page": page_no,
+                "rects": rects,
+                "kind": "highlight",
+                "status": "exact",
+                "grounding_tier": "exact_anchor_block",
+                "matched_text": clean_quote or recovered or str(blk.get("text") or "").strip()[:300],
+                "section_path": sec_path,
+                "figure_id": figure_id,
+                "anchor_id": canonical_aid,
+                "confidence": 1.0,
+            }
+
+    norm_blk_rect = _norm_rect_for_pdfjs(
+        pymupdf.Rect(
+            float(pr.x0) + float(cb_bbox[0]) * cb_sx,
+            float(pr.y0) + float(cb_bbox[1]) * cb_sy,
+            float(pr.x0) + float(cb_bbox[2]) * cb_sx,
+            float(pr.y0) + float(cb_bbox[3]) * cb_sy,
+        ),
+        page,
+    )
+    return {
+        "page": page_no,
+        "rects": [norm_blk_rect],
+        "kind": "highlight",
+        "status": "exact",
+        "grounding_tier": "exact_anchor_block",
+        "matched_text": clean_quote or str(blk.get("text") or "").strip()[:300],
+        "section_path": sec_path,
+        "figure_id": figure_id,
+        "anchor_id": canonical_aid,
+        "confidence": 0.9,
     }
 
 
@@ -795,28 +1105,48 @@ def ground_target_in_pdf(
     *,
     quote: str = "",
     figure_id: str = "",
+    anchor_id: str = "",
     page_hint: int | None = None,
     section_hint: str = "",
     ctx: PdfGroundingContext | None = None,
+    strict_verify: bool = False,
 ) -> dict[str, Any]:
-    """Ground a quote or figure/table ID inside *pdf_path* with 3-stage error tolerance."""
+    """Ground a quote, block anchor_id, or figure/table ID inside *pdf_path* deterministically."""
     own_ctx = ctx is None
     active_ctx = ctx if ctx is not None else PdfGroundingContext(vault, paper_key, pdf_path)
 
     try:
-        if figure_id.strip() and not quote.strip():
-            return _resolve_object_target(
+        clean_anchor = str(anchor_id or "").strip()
+        clean_quote = str(quote or "").strip()
+        clean_fig = str(figure_id or "").strip()
+
+        if clean_anchor:
+            return _resolve_anchor_block_target(
+                active_ctx,
+                clean_anchor,
+                clean_quote=clean_quote,
+                q_norm=_fold_text(clean_quote) if clean_quote else "",
+                page_hint=page_hint,
+                section_hint=section_hint,
+                figure_id=clean_fig,
+                strict_verify=strict_verify,
+            )
+
+        if clean_fig and not clean_quote:
+            res = _resolve_object_target(
                 active_ctx.ocr_dir,
                 pdf_path,
-                figure_id.strip(),
+                clean_fig,
                 doc=active_ctx.doc,
                 page_hint=page_hint,
                 ctx=active_ctx,
             )
+            res.setdefault("status", "exact")
+            res.setdefault("anchor_id", res.get("figure_id") or clean_fig)
+            return res
 
-        clean_quote = str(quote or "").strip()
         if not clean_quote:
-            raise ValueError("Either --quote or --figure-id must be provided")
+            raise ValueError("Either --quote, --anchor-id, or --figure-id must be provided")
 
         q_norm = _fold_text(clean_quote)
         q_tokens = _text_tokens(clean_quote)
@@ -837,13 +1167,33 @@ def ground_target_in_pdf(
                     rects=[[0.015, 0.12, 0.025, 0.22]],
                     clean_quote=clean_quote,
                     sec_path=section_hint,
-                    figure_id=figure_id.strip(),
+                    figure_id=clean_fig,
                     confidence=0.2,
                 )
+            if strict_verify:
+                return {
+                    "status": "unmatched",
+                    "candidates": [],
+                    "detail": "PDF has no extractable text layer or OCR blocks; pass page_hint or run OCR.",
+                }
             raise ValueError(
                 "PDF has no extractable text layer and no OCR artifacts (likely a scanned image PDF). "
                 "Run OCR first or pass page_hint to place a margin annotation."
             )
+
+        if strict_verify:
+            ambiguous_hits = _find_exact_block_candidates(
+                blocks,
+                q_norm,
+                page_hint=page_hint,
+                section_hint=section_hint,
+            )
+            if ambiguous_hits:
+                return {
+                    "status": "ambiguous",
+                    "candidates": ambiguous_hits,
+                    "detail": f"Quote matches {len(ambiguous_hits)} distinct locations; pass anchor_id or page_hint to disambiguate.",
+                }
 
         best_blk, _best_rank, best_raw_score = _score_block_or_pair(
             blocks,
@@ -866,7 +1216,7 @@ def ground_target_in_pdf(
                             rects=[[0.015, 0.12, 0.025, 0.22]],
                             clean_quote=clean_quote,
                             sec_path=section_hint,
-                            figure_id=figure_id.strip(),
+                            figure_id=clean_fig,
                             confidence=0.2,
                         )
                     min_cross = 0.86 if len(q_norm) >= 35 else (0.92 if len(q_norm) >= 16 else 1.0)
@@ -884,12 +1234,20 @@ def ground_target_in_pdf(
                                 "page": ph_int,
                                 "rects": rects,
                                 "kind": "highlight",
+                                "status": "exact",
                                 "grounding_tier": "exact_cross_column",
                                 "matched_text": clean_quote or recovered,
                                 "section_path": section_hint,
-                                "figure_id": figure_id.strip(),
+                                "figure_id": clean_fig,
+                                "anchor_id": "",
                                 "confidence": round(min(1.0, hint_score), 3),
                             }
+            if strict_verify:
+                return {
+                    "status": "unmatched",
+                    "candidates": [],
+                    "detail": "Quote could not be verified deterministically in PDF text or OCR blocks.",
+                }
             raise ValueError(
                 "Quote could not be grounded in source text; pass a verbatim sentence from the paper."
             )
@@ -902,6 +1260,7 @@ def ground_target_in_pdf(
         page = doc[page_no - 1]
         pr = page.rect
         sec_path = str(best_blk.get("section_path") or best_blk.get("section_title") or "")
+        matched_aid = str(best_blk.get("block_id") or "")
 
         component_blocks = best_blk.get("_pair_blocks") or [best_blk]
         pad = 6.0
@@ -937,10 +1296,12 @@ def ground_target_in_pdf(
                     "page": page_no,
                     "rects": rects,
                     "kind": "highlight",
+                    "status": "exact",
                     "grounding_tier": tier,
                     "matched_text": clean_quote or recovered,
                     "section_path": sec_path,
-                    "figure_id": figure_id.strip(),
+                    "figure_id": clean_fig,
+                    "anchor_id": matched_aid,
                     "confidence": round(min(1.0, align_score), 3),
                 }
 
@@ -960,12 +1321,28 @@ def ground_target_in_pdf(
                     "page": page_no,
                     "rects": rects,
                     "kind": "highlight",
+                    "status": "exact",
                     "grounding_tier": "exact_cross_column",
                     "matched_text": clean_quote or recovered,
                     "section_path": sec_path,
-                    "figure_id": figure_id.strip(),
+                    "figure_id": clean_fig,
+                    "anchor_id": matched_aid,
                     "confidence": round(min(1.0, cross_score), 3),
                 }
+
+        if strict_verify:
+            return {
+                "status": "unmatched",
+                "candidates": [
+                    {
+                        "page": page_no,
+                        "anchor_id": matched_aid,
+                        "section_path": sec_path,
+                        "snippet": " ".join(str(best_blk.get("text") or "").split())[:140],
+                    }
+                ],
+                "detail": "Quote could not align precisely on the PDF character layer (refusing to guess highlight).",
+            }
 
         # Stage 3: honest left-margin bracket fallback along the grounded anchor block
         anchor_blk = component_blocks[0]
@@ -990,8 +1367,9 @@ def ground_target_in_pdf(
             rects=[[round(margin_x0, 4), round(by0, 4), round(margin_x1, 4), round(by1, 4)]],
             clean_quote=clean_quote,
             sec_path=sec_path,
-            figure_id=figure_id.strip(),
+            figure_id=clean_fig,
             confidence=best_raw_score,
+            anchor_id=matched_aid,
         )
     finally:
         if own_ctx:

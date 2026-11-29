@@ -1,11 +1,14 @@
 //! Native SQLite FTS5 search, Base table snapshots, Living Memory reads,
 //! and Zero-Python Veteran Provenance detection.
 
-use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_vault_paths, PF_VERSION};
+use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_vault_paths, strip_verbatim_prefix, PF_VERSION};
+use crate::platform::atomic_write_bytes;
 use rusqlite::{params_from_iter, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub fn resolve_engine_dir(vault: &Path) -> PathBuf {
@@ -1197,6 +1200,9 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
 
     let mut manifest_present = false;
     let mut manifest_layout_version: i64 = 0;
+    let mut manifest_heal_pending = false;
+    let mut manifest_post_sync_pending = false;
+    let mut manifest_heavy_pending = false;
     if manifest_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&manifest_path) {
             if let Ok(Value::Object(mobj)) = serde_json::from_str::<Value>(&raw) {
@@ -1205,6 +1211,18 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                     .get("layout_version")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
+                manifest_heal_pending = mobj
+                    .get("heal_pending")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                manifest_post_sync_pending = mobj
+                    .get("post_upgrade_sync_pending")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                manifest_heavy_pending = mobj
+                    .get("heavy_cutover_pending")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
             }
         }
     }
@@ -1221,9 +1239,10 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
     let (state, needs_upgrade) = if manifest_present
         && manifest_layout_version >= CURRENT_LAYOUT_VERSION
         && !has_legacy_dir
+        && !manifest_heavy_pending
     {
         ("standard_current", false)
-    } else if !tier1_evidence.is_empty() {
+    } else if !tier1_evidence.is_empty() || manifest_heavy_pending {
         ("veteran_legacy", true)
     } else {
         tier2_evidence = bounded_tier2_rescue_probe(vault);
@@ -1309,6 +1328,11 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                 "legacy_engine_dir": legacy_rel,
             },
             "manifest_present": manifest_present,
+            "manifest_state": {
+                "heal_pending": manifest_heal_pending,
+                "post_upgrade_sync_pending": manifest_post_sync_pending,
+                "heavy_cutover_pending": manifest_heavy_pending,
+            },
             "rollback_available": rollback_available,
             "census": {
                 "pf_machine_pure": 0,
@@ -1765,4 +1789,599 @@ pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
         }),
     );
     (0, format!("{out}\n"), String::new())
+}
+
+fn is_symlink_or_reparse(p: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn canonical_inside_root(target: &Path, root: &Path) -> Option<PathBuf> {
+    let canon_root = strip_verbatim_prefix(&fs::canonicalize(root).ok()?);
+    let canon_target = strip_verbatim_prefix(&fs::canonicalize(target).ok()?);
+    if canon_target.starts_with(&canon_root) {
+        Some(canon_target)
+    } else {
+        None
+    }
+}
+
+/// Instant `< 2ms` atomic rename of deferred heavy dirs (`ocr`, `trash`) into `.paperforge/`
+/// executed while the Obsidian renderer reloads with cleared vault cache.
+pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>) -> Result<Value, String> {
+    let vault_root = strip_verbatim_prefix(
+        &fs::canonicalize(vault).map_err(|e| format!("Invalid vault path: {e}"))?,
+    );
+    let dot_pf = vault_root.join(".paperforge");
+    fs::create_dir_all(&dot_pf).map_err(|e| format!("Failed to prepare .paperforge: {e}"))?;
+
+    let mut legacy_cands: Vec<PathBuf> = Vec::new();
+    if let Some(arg) = legacy_dir_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        let raw_p = Path::new(arg);
+        if raw_p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("legacy_dir escapes vault boundary".to_string());
+        }
+        let joined = if raw_p.is_absolute() {
+            raw_p.to_path_buf()
+        } else {
+            vault_root.join(arg)
+        };
+        if is_symlink_or_reparse(&joined) {
+            return Err("Refusing symlink/reparse legacy engine directory".to_string());
+        }
+        if joined.exists() {
+            let inside = canonical_inside_root(&joined, &vault_root)
+                .ok_or_else(|| "legacy_dir escapes vault boundary".to_string())?;
+            if inside != dot_pf {
+                legacy_cands.push(inside);
+            }
+        }
+    }
+    if legacy_cands.is_empty() {
+        for rel in ["System/PaperForge", "99_System/PaperForge"] {
+            let cand = vault_root.join(rel);
+            if !is_symlink_or_reparse(&cand) && cand.is_dir() {
+                if let Some(inside) = canonical_inside_root(&cand, &vault_root) {
+                    if inside != dot_pf && !legacy_cands.contains(&inside) {
+                        legacy_cands.push(inside);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut moved: Vec<String> = Vec::new();
+    let mut fallback_needed = false;
+
+    for lroot in &legacy_cands {
+        if is_symlink_or_reparse(lroot) {
+            continue;
+        }
+        for sub_name in ["ocr", "trash"] {
+            let src = lroot.join(sub_name);
+            if !src.exists() || is_symlink_or_reparse(&src) || !src.is_dir() {
+                continue;
+            }
+            let dst = dot_pf.join(sub_name);
+            if !dst.exists() {
+                match fs::rename(&src, &dst) {
+                    Ok(()) => moved.push(sub_name.to_string()),
+                    Err(_) => {
+                        fallback_needed = true;
+                    }
+                }
+            } else {
+                fallback_needed = true;
+            }
+        }
+        if !fallback_needed {
+            let is_empty_dir = |p: &Path| -> bool {
+                fs::read_dir(p).map(|mut it| it.next().is_none()).unwrap_or(false)
+            };
+            if is_empty_dir(lroot) {
+                let _ = fs::remove_dir(lroot);
+            }
+            if let Some(parent) = lroot.parent() {
+                if parent != vault_root && is_empty_dir(parent) {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+        }
+    }
+
+    if !fallback_needed {
+        let manifest_path = dot_pf.join("vault-manifest.json");
+        if manifest_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&manifest_path) {
+                if let Ok(mut mval) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(obj) = mval.as_object_mut() {
+                        obj.insert("heavy_cutover_pending".to_string(), Value::Bool(false));
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&mval) {
+                            let _ = atomic_write_bytes(&manifest_path, &bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": !fallback_needed,
+        "moved": moved,
+        "fallback_needed": fallback_needed,
+        "fallback_used": false,
+    }))
+}
+
+fn sha256_file_hex(path: &Path) -> String {
+    let Ok(mut f) = fs::File::open(path) else {
+        return String::new();
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(_) => return String::new(),
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn first_pdf_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut cands: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        })
+        .collect();
+    cands.sort();
+    cands.into_iter().next()
+}
+
+fn resolve_pdf_for_key(
+    vault_root: &Path,
+    paths: &Map<String, Value>,
+    paper_key: &str,
+    raw_pdf_locator: &str,
+) -> Result<Option<(PathBuf, String, bool, String)>, ()> {
+    // Returns Err(()) when locator requires Python Zotero prefs (`attachments:`) fallback.
+    let zot_dir_opt = paths
+        .get("zotero_dir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| strip_verbatim_prefix(&fs::canonicalize(s).unwrap_or_else(|_| PathBuf::from(s))));
+
+    let mut candidates: Vec<String> = Vec::new();
+    if !raw_pdf_locator.trim().is_empty() {
+        candidates.push(raw_pdf_locator.trim().to_string());
+    }
+    if let Some(ocr_dir) = paths.get("ocr").and_then(|v| v.as_str()) {
+        let meta_path = Path::new(ocr_dir).join(paper_key).join("meta.json");
+        if let Ok(raw) = fs::read_to_string(meta_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(sp) = val.get("source_pdf").and_then(|v| v.as_str()) {
+                    if !sp.trim().is_empty() {
+                        candidates.push(sp.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for raw in candidates {
+        let mut loc = raw.trim().to_string();
+        if loc.starts_with("[[") && loc.ends_with("]]") && loc.len() >= 4 {
+            loc = loc[2..loc.len() - 2].trim().to_string();
+        }
+        if let Some(rest) = loc.strip_prefix("absolute:") {
+            loc = rest.trim().to_string();
+        }
+        let mut resolved: Option<PathBuf> = None;
+        if let Some(rest) = loc.strip_prefix("storage:") {
+            if let Some(ref zroot) = zot_dir_opt {
+                let rel = rest.replace('\\', "/");
+                let rel_trim = rel.trim_start_matches('/');
+                let cand = zroot.join("storage").join(rel_trim);
+                if let Some(canon) = canonical_inside_root(&cand, zroot) {
+                    if canon.is_file() {
+                        resolved = Some(canon);
+                    }
+                }
+                if resolved.is_none() {
+                    if let Some(skey) = rel_trim.split('/').next().map(str::trim).filter(|s| !s.is_empty()) {
+                        let sdir = zroot.join("storage").join(skey);
+                        if let Some(first_pdf) = first_pdf_in_dir(&sdir) {
+                            if let Some(canon) = canonical_inside_root(&first_pdf, zroot) {
+                                resolved = Some(canon);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if loc.starts_with("attachments:") {
+            // Needs Zotero prefs base attachment path resolution -> delegate cleanly to Python
+            return Err(());
+        } else {
+            let p = Path::new(&loc);
+            if p.is_absolute() {
+                if let Ok(canon) = fs::canonicalize(p) {
+                    resolved = Some(strip_verbatim_prefix(&canon));
+                }
+            } else {
+                let norm = loc.replace('\\', "/");
+                let cand = vault_root.join(&norm);
+                if let Some(canon) = canonical_inside_root(&cand, vault_root) {
+                    resolved = Some(canon);
+                } else if let Some(ref zroot) = zot_dir_opt {
+                    if let Some(canon) = canonical_inside_root(&cand, zroot) {
+                        resolved = Some(canon);
+                    }
+                }
+            }
+            if resolved.as_ref().map_or(true, |r| !r.is_file()) {
+                if let Some(ref zroot) = zot_dir_opt {
+                    let norm_loc = loc.replace('\\', "/");
+                    if let Some(idx) = norm_loc.to_ascii_lowercase().find("storage/") {
+                        let after = &norm_loc[idx + "storage/".len()..];
+                        if let Some(skey) = after.split('/').next().map(str::trim).filter(|s| s.len() == 8 && s.chars().all(|c| c.is_ascii_alphanumeric())) {
+                            if let Some(first_pdf) = first_pdf_in_dir(&zroot.join("storage").join(skey)) {
+                                if let Some(canon) = canonical_inside_root(&first_pdf, zroot) {
+                                    resolved = Some(canon);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(res_path) = resolved {
+            if res_path.is_file()
+                && res_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            {
+                let is_rel = res_path.starts_with(vault_root);
+                let rel_str = if is_rel {
+                    res_path
+                        .strip_prefix(vault_root)
+                        .map(|rp| rp.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                return Ok(Some((res_path, rel_str, is_rel, loc)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn replay_active_annotations(ws_dir: &Path, current_sha: &str) -> Vec<Value> {
+    let jsonl_path = ws_dir.join("annotations.jsonl");
+    let Ok(raw) = fs::read_to_string(jsonl_path) else {
+        return Vec::new();
+    };
+    let mut state: HashMap<String, Value> = HashMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let op = ev.get("op").and_then(|v| v.as_str()).unwrap_or("add");
+        let ann_id = ev
+            .get("ann_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if ann_id.is_empty() {
+            continue;
+        }
+        match op {
+            "add" => {
+                let mut rec = ev
+                    .get("record")
+                    .cloned()
+                    .unwrap_or_else(|| ev.clone());
+                if let Some(obj) = rec.as_object_mut() {
+                    obj.remove("op");
+                }
+                state.insert(ann_id, rec);
+            }
+            "update" => {
+                if let Some(existing) = state.get_mut(&ann_id) {
+                    if let (Some(target), Some(patch)) =
+                        (existing.as_object_mut(), ev.get("patch").and_then(|v| v.as_object()))
+                    {
+                        for (k, v) in patch {
+                            target.insert(k.clone(), v.clone());
+                        }
+                        if let Some(ua) = ev.get("updated_at") {
+                            target.insert("updated_at".to_string(), ua.clone());
+                        }
+                    }
+                }
+            }
+            "delete" => {
+                state.remove(&ann_id);
+            }
+            _ => {}
+        }
+    }
+
+    let mut active: Vec<Value> = state
+        .into_values()
+        .map(|mut rec| {
+            let stored_sha = rec
+                .get("pdf_sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let prov = if current_sha.is_empty() || stored_sha.is_empty() {
+                "unknown"
+            } else if stored_sha == current_sha {
+                "verified"
+            } else {
+                "changed"
+            };
+            if let Some(obj) = rec.as_object_mut() {
+                obj.insert("provenance_status".to_string(), Value::String(prov.to_string()));
+            }
+            rec
+        })
+        .collect();
+
+    active.sort_by(|a, b| {
+        let page_a = a.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
+        let page_b = b.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
+        let r0 = |v: &Value, idx: usize| -> f64 {
+            v.get("rects")
+                .and_then(|r| r.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|rc| rc.as_array())
+                .and_then(|coords| coords.get(idx))
+                .and_then(|n| n.as_f64())
+                .unwrap_or(0.0)
+        };
+        let ca = a.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+        let cb = b.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+        page_a
+            .cmp(&page_b)
+            .then_with(|| r0(a, 1).total_cmp(&r0(b, 1)))
+            .then_with(|| r0(a, 0).total_cmp(&r0(b, 0)))
+            .then_with(|| ca.cmp(cb))
+    });
+    active
+}
+
+/// Native `< 5ms` handler for `annotations pdf-info <KEY> --json` and `annotations list <KEY> --json`.
+/// Returns `None` when resolution needs Python (e.g. `attachments:` Zotero prefs or unknown key fallback).
+pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
+    if argv.first().map(|s| s.as_str()) != Some("annotations") || !argv.iter().any(|a| a == "--json")
+    {
+        return None;
+    }
+    let verb = argv.get(1).map(|s| s.as_str())?;
+    if !matches!(verb, "pdf-info" | "list") {
+        return None;
+    }
+    let paper_key = argv
+        .iter()
+        .skip(2)
+        .find(|a| !a.starts_with('-'))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())?;
+
+    let vault_root = strip_verbatim_prefix(&fs::canonicalize(vault).ok()?);
+    let cfg = load_canonical_config(&vault_root).ok()?;
+    let paths = resolve_vault_paths(&vault_root, &cfg.doc);
+    let engine = PathBuf::from(paths.get("paperforge").and_then(|v| v.as_str())?);
+
+    let mut title = String::new();
+    let mut pdf_locator = String::new();
+    let mut main_note_path = String::new();
+    let mut paper_root = String::new();
+    let mut found_item = false;
+
+    let db_path = engine.join("indexes").join("paperforge.db");
+    if let Some(conn) = open_readonly_db(&db_path) {
+        if table_exists(&conn, "workspace_registry") {
+            if let Ok((ws_rel, mn_rel)) = conn.query_row(
+                "SELECT COALESCE(workspace_relpath,''), COALESCE(main_note_relpath,'') FROM workspace_registry WHERE zotero_key = ?1 LIMIT 1",
+                [paper_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            ) {
+                if !ws_rel.is_empty() {
+                    paper_root = ws_rel;
+                    found_item = true;
+                }
+                if !mn_rel.is_empty() {
+                    main_note_path = mn_rel;
+                }
+            }
+        }
+        if table_exists(&conn, "papers") {
+            let cols = table_columns(&conn, "papers");
+            let has = |c: &str| cols.iter().any(|x| x == c);
+            let col_or = |c: &str| -> String {
+                if has(c) {
+                    format!("COALESCE(CAST({c} AS TEXT), '')")
+                } else {
+                    "''".to_string()
+                }
+            };
+            let sql = format!(
+                "SELECT {}, {}, {}, {} FROM papers WHERE zotero_key = ?1 LIMIT 1",
+                col_or("title"),
+                col_or("pdf_path"),
+                col_or("main_note_path"),
+                col_or("paper_root"),
+            );
+            if let Ok((t, pp, mn, pr)) = conn.query_row(&sql, [paper_key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
+                found_item = true;
+                if !t.is_empty() {
+                    title = t;
+                }
+                if !pp.is_empty() {
+                    pdf_locator = pp;
+                }
+                if main_note_path.is_empty() && !mn.is_empty() {
+                    main_note_path = mn;
+                }
+                if paper_root.is_empty() && !pr.is_empty() {
+                    paper_root = pr;
+                }
+            }
+        }
+    }
+
+    // Supplement `pdf_path` / `paper_root` / `title` from formal-library.json if needed
+    if pdf_locator.is_empty() || paper_root.is_empty() || title.is_empty() {
+        if let Some(idx_str) = paths.get("index").and_then(|v| v.as_str()) {
+            if let Ok(raw) = fs::read_to_string(idx_str) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let items: &[Value] = match &val {
+                        Value::Object(m) => m.get("items").and_then(|v| v.as_array()).map(|v| v.as_slice()).unwrap_or(&[]),
+                        Value::Array(a) => a.as_slice(),
+                        _ => &[],
+                    };
+                    if let Some(obj) = items
+                        .iter()
+                        .filter_map(|v| v.as_object())
+                        .find(|o| o.get("zotero_key").and_then(|v| v.as_str()) == Some(paper_key))
+                    {
+                        found_item = true;
+                        if title.is_empty() {
+                            if let Some(s) = obj.get("title").and_then(|v| v.as_str()) {
+                                title = s.to_string();
+                            }
+                        }
+                        if pdf_locator.is_empty() {
+                            if let Some(s) = obj.get("pdf_path").and_then(|v| v.as_str()) {
+                                pdf_locator = s.trim().to_string();
+                            }
+                        }
+                        if paper_root.is_empty() {
+                            if let Some(s) = obj.get("paper_root").and_then(|v| v.as_str()) {
+                                paper_root = s.trim().to_string();
+                            }
+                        }
+                        if main_note_path.is_empty() {
+                            if let Some(s) = obj
+                                .get("main_note_path")
+                                .or_else(|| obj.get("note_path"))
+                                .and_then(|v| v.as_str())
+                            {
+                                main_note_path = s.trim().to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_item || paper_root.is_empty() {
+        return None;
+    }
+
+    let ws_rel = paper_root.replace('\\', "/").trim_end_matches('/').to_string();
+    let ws_cand = vault_root.join(&ws_rel);
+    if is_symlink_or_reparse(&ws_cand) {
+        return None;
+    }
+    // Note: workspace dir might or might not exist yet if newly synced
+    if ws_cand.exists() && canonical_inside_root(&ws_cand, &vault_root).is_none() {
+        return None;
+    }
+
+    let Ok(pdf_opt) = resolve_pdf_for_key(&vault_root, &paths, paper_key, &pdf_locator) else {
+        // Needs Python (e.g. `attachments:` locator)
+        return None;
+    };
+
+    let (pdf_abs_path, pdf_vault_rel, is_vault_relative, resolved_locator, pdf_sha) = match pdf_opt {
+        Some((abs_p, vrel, is_rel, loc_str)) => {
+            let sha = sha256_file_hex(&abs_p);
+            (
+                abs_p.to_string_lossy().into_owned(),
+                vrel,
+                is_rel,
+                loc_str,
+                sha,
+            )
+        }
+        None => (String::new(), String::new(), false, String::new(), String::new()),
+    };
+
+    let annotations = replay_active_annotations(&ws_cand, &pdf_sha);
+    if verb == "list" {
+        let out = pf_ok(
+            "annotations",
+            json!({
+                "paper_id": paper_key,
+                "annotations": annotations,
+            }),
+        );
+        return Some((0, format!("{out}\n"), String::new()));
+    }
+
+    let note_rel_path = if !main_note_path.is_empty() {
+        main_note_path.replace('\\', "/")
+    } else {
+        format!("{ws_rel}/{paper_key}.md")
+    };
+
+    let out = pf_ok(
+        "annotations",
+        json!({
+            "paper_id": paper_key,
+            "title": if title.is_empty() { paper_key.to_string() } else { title },
+            "pdf_abs_path": pdf_abs_path,
+            "pdf_vault_rel": pdf_vault_rel,
+            "pdf_locator": resolved_locator,
+            "is_vault_relative": is_vault_relative,
+            "pdf_sha256": pdf_sha,
+            "page_count": 0,
+            "workspace_rel": ws_rel,
+            "note_rel_path": note_rel_path,
+            "annotations": annotations,
+        }),
+    );
+    Some((0, format!("{out}\n"), String::new()))
 }

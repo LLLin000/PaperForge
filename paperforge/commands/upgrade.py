@@ -20,6 +20,7 @@ def run(args: argparse.Namespace) -> int:
     raw_plan = bool(getattr(args, "plan", False))
     apply_changes = raw_apply and not raw_dry_run
     fast_cutover = bool(getattr(args, "fast_cutover", False))
+    defer_heavy_dirs = bool(getattr(args, "defer_heavy_dirs", False))
     backfill_ocr = bool(getattr(args, "backfill_ocr", False))
     quarantine_residuals = bool(getattr(args, "quarantine_residuals", False))
     quarantine_ids_raw = str(getattr(args, "quarantine_ids", "") or "").strip()
@@ -68,6 +69,7 @@ def run(args: argparse.Namespace) -> int:
                 vault,
                 dry_run=False,
                 fast_cutover=fast_cutover,
+                defer_heavy_dirs=defer_heavy_dirs,
                 backfill_ocr=backfill_ocr,
                 quarantine_residuals=quarantine_residuals,
                 quarantine_ids=quarantine_ids,

@@ -54,8 +54,108 @@ export interface UpgradeZoteroContext {
   }) => Promise<void>;
 }
 
+export const HEAVY_LEGACY_INDEXED_FILE_THRESHOLD = 2000;
+
+export function countLegacyIndexedFiles(
+  app: App,
+  legacyEngineDir?: string | null
+): number {
+  const rel = String(legacyEngineDir ?? "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+|\/+$/g, "")
+    .trim();
+  if (!rel || rel.startsWith(".")) return 0;
+  const prefix = `${rel.toLowerCase()}/`;
+  const files = app?.vault?.getFiles?.() ?? [];
+  let count = 0;
+  for (const f of files) {
+    const p = String((f as { path?: string })?.path ?? "")
+      .replace(/\\/g, "/")
+      .toLowerCase();
+    if (p.startsWith(prefix)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * Safely clear Obsidian IndexedDB caches scoped STRICTLY to the active vault (`app.appId`).
+ * Other vaults in the same Obsidian profile are NEVER touched.
+ * Resolves even on `onblocked` within `timeoutMs` so Chrome finalizes deletion upon window reload.
+ */
+export async function clearCurrentVaultIndexedDbCache(
+  app: App,
+  timeoutMs = 500
+): Promise<{ appId: string; requested: string[] }> {
+  const appId = String(
+    (app as unknown as { appId?: unknown })?.appId ?? ""
+  ).trim();
+  if (appId.length < 8) {
+    return { appId: "", requested: [] };
+  }
+  const idb = (globalThis as { indexedDB?: IDBFactory }).indexedDB;
+  if (
+    !idb ||
+    typeof idb.databases !== "function" ||
+    typeof idb.deleteDatabase !== "function"
+  ) {
+    return { appId, requested: [] };
+  }
+  let allDbs: Array<{ name?: string }> = [];
+  try {
+    allDbs = (await idb.databases()) ?? [];
+  } catch {
+    return { appId, requested: [] };
+  }
+  const targets = allDbs
+    .map((d) => String(d?.name ?? ""))
+    .filter(
+      (name) =>
+        name === appId ||
+        name.startsWith(`${appId}-`) ||
+        name.startsWith(`${appId}_`)
+    );
+  await Promise.all(
+    targets.map(
+      (name) =>
+        new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(finish, timeoutMs);
+          try {
+            const req = idb.deleteDatabase(name);
+            req.onsuccess = finish;
+            req.onerror = finish;
+            req.onblocked = finish;
+          } catch {
+            finish();
+          }
+        })
+    )
+  );
+  return { appId, requested: targets };
+}
+
+export function triggerObsidianReload(app: App): void {
+  const cmdApp = app as unknown as {
+    commands?: { executeCommandById?: (id: string) => unknown };
+  };
+  if (typeof cmdApp?.commands?.executeCommandById === "function") {
+    cmdApp.commands.executeCommandById("app:reload");
+    return;
+  }
+  globalThis.window?.location?.reload?.();
+}
+
 export interface UpgradeModalCallbacks {
   onUpgraded?: (meta?: { healSubmitted?: boolean }) => Promise<void> | void;
+  onBeforeHeavyReload?: () => Promise<void> | void;
   onDismissForSession?: () => void;
   zoteroContext?: UpgradeZoteroContext;
 }
@@ -66,6 +166,7 @@ export class PaperForgeUpgradeModal extends Modal {
   private readonly _callbacks: UpgradeModalCallbacks;
   private _expanded = false;
   private _busy = false;
+  private _legacyIndexedCount = 0;
   private _zoteroMode: "sqlite" | "bbt";
   private _zoteroSelected: string[];
   private _zoteroDetectData: ZoteroDetectDto | null = null;
@@ -385,6 +486,21 @@ export class PaperForgeUpgradeModal extends Modal {
       this._renderZoteroSection();
     } else {
       this._zoteroSectionEl = null;
+    }
+
+    this._legacyIndexedCount = countLegacyIndexedFiles(
+      this.app,
+      this._plan?.provenance?.legacy_engine_dir
+    );
+    if (this._legacyIndexedCount >= HEAVY_LEGACY_INDEXED_FILE_THRESHOLD) {
+      contentEl.createDiv({
+        cls: "pf-upgrade-heavy-notice",
+        attr: { "data-pf-testid": "upgrade-heavy-vault-notice" },
+        text: t("upgrade_heavy_vault_notice").replace(
+          "{count}",
+          String(this._legacyIndexedCount)
+        ),
+      });
     }
 
     // ── Status Feedback Slot ──
@@ -719,13 +835,20 @@ export class PaperForgeUpgradeModal extends Modal {
       }
     }, 600);
 
+    const isHeavyVault =
+      this._legacyIndexedCount >= HEAVY_LEGACY_INDEXED_FILE_THRESHOLD;
+
     try {
       const applyOpts: {
         fastCutover: true;
+        deferHeavyDirs?: boolean;
         zoteroSourceMode?: "sqlite" | "bbt";
         zoteroSelectedCollections?: string[];
         zoteroDataDir?: string;
-      } = { fastCutover: true };
+      } = {
+        fastCutover: true,
+        ...(isHeavyVault ? { deferHeavyDirs: true } : {}),
+      };
       if (zctx) {
         applyOpts.zoteroSourceMode = this._zoteroMode;
         applyOpts.zoteroSelectedCollections =
@@ -769,6 +892,22 @@ export class PaperForgeUpgradeModal extends Modal {
           zoteroDataDir:
             this._zoteroDetectData?.zotero_dir || zctx.zoteroDataDir,
         });
+      }
+
+      if (isHeavyVault) {
+        pct = 90;
+        barFill.style.width = "90%";
+        stageLabelEl.setText(t("upgrade_progress_heavy_reload"));
+        await this._callbacks.onBeforeHeavyReload?.();
+        await clearCurrentVaultIndexedDbCache(this.app, 500);
+        await this._client.vaultUpgradeFinalizeHeavyCutover(
+          this._plan?.provenance?.legacy_engine_dir ?? undefined
+        );
+        this._clearProgressTimer();
+        barFill.style.width = "100%";
+        this.close();
+        triggerObsidianReload(this.app);
+        return;
       }
 
       pct = 90;

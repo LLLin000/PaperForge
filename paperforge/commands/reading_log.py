@@ -549,7 +549,9 @@ def run(args: argparse.Namespace) -> int:
         input_arg = str(getattr(args, "input", "") or "").strip()
         if input_arg:
             try:
-                raw_in = _sys.stdin.read() if input_arg == "-" else Path(input_arg).read_text(encoding="utf-8-sig")
+                from paperforge.core.io import read_stdin_utf8
+
+                raw_in = read_stdin_utf8() if input_arg == "-" else Path(input_arg).read_text(encoding="utf-8-sig")
                 parsed = json.loads(raw_in)
                 if not isinstance(parsed, dict):
                     raise ValueError("--input JSON must be an object")

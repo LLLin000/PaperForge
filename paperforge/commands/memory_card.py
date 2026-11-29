@@ -18,7 +18,9 @@ def _resolve_refine_inputs(args: argparse.Namespace) -> tuple[str, str]:
 
     if input_arg:
         if input_arg == "-":
-            raw = sys.stdin.read()
+            from paperforge.core.io import read_stdin_utf8
+
+            raw = read_stdin_utf8()
         else:
             raw = Path(input_arg).read_text(encoding="utf-8-sig")
         raw_stripped = raw.strip()

@@ -1024,7 +1024,7 @@ pub fn handle_agent_onboarding(
 - MCP binary: `{bin_str}`\n\
 - MCP args: `[\"--mcp\", \"--vault\", \"{vault_str}\"]`\n\n\
 ### Steps\n\
-1. **Register the `paperforge` stdio MCP server globally** and non-destructively in your native config (`mcpServers` JSON, OpenCode `mcp` JSON, or Codex `[mcp_servers.paperforge]` TOML). On handshake, PaperForge auto-injects concise instructions, resources, prompts, and all 11 tools (local Skill install is optional).\n\
+1. **Register the `paperforge` stdio MCP server globally** and non-destructively in your native config (`mcpServers` JSON, OpenCode `mcp` JSON, or Codex `[mcp_servers.paperforge]` TOML). On handshake, PaperForge auto-injects concise instructions, resources, prompts, and all 12 tools (local Skill install is optional).\n\
 2. **Verify MCP handshake**:\n\
    ```bash\n\
    {self_check_tpl}\n\
@@ -1696,9 +1696,8 @@ pub fn handle_mcp_check(vault: &Path, platform: &str) -> Value {
 }
 
 pub fn mcp_tools_list() -> Value {
-    json!({
-        "tools": [
-            {
+    let tools = vec![
+            json!({
                 "name": "paperforge_brief",
                 "description": "Fast (<5ms) session handoff returning vault paths, runtime health, live Obsidian daemon jobs/barriers, library stats, collection hierarchy, capabilities, blocked actions, actionable hints, and optional single-paper snapshot. Automatically heals missing logs/ or unbuilt SQLite index in-place.",
                 "inputSchema": {
@@ -1708,8 +1707,8 @@ pub fn mcp_tools_list() -> Value {
                         "paper_key": { "type": "string", "description": "Optional canonical Zotero key, citation_key, or DOI for single-paper preflight context." }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "paperforge_search",
                 "description": "Fast (<2ms) metadata FTS5 search over title, abstract, authors, journal, domain, and collections.",
                 "inputSchema": {
@@ -1727,8 +1726,8 @@ pub fn mcp_tools_list() -> Value {
                         "evidence": { "type": "boolean" }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "paperforge_library_query",
                 "description": "Filtered and paginated SQLite SSOT library snapshot (Base table view) without flooding context.",
                 "inputSchema": {
@@ -1746,8 +1745,8 @@ pub fn mcp_tools_list() -> Value {
                         "offset": { "type": "integer", "minimum": 0, "default": 0 }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "paperforge_paper_context",
                 "description": "Load full context pack for a single paper including structure tree, fulltext path, user PDF annotations/questions, AI annotations, and Living Paper Memory Card facets.",
                 "inputSchema": {
@@ -1759,10 +1758,10 @@ pub fn mcp_tools_list() -> Value {
                         "structure": { "type": "boolean", "default": true }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "paperforge_read_paper",
-                "description": "Read paper fulltext cleanly from OCR fulltext.md OR directly from native PDF pages when OCR is pending/incomplete. Supports page ranges (e.g. '1-3' or '2'), section filtering, and character budgets.",
+                "description": "Read paper fulltext cleanly from OCR fulltext.md OR directly from native PDF pages when OCR is pending/incomplete. Supports page ranges (e.g. '1-3' or '2'), section filtering, lightweight [p.N·anchor_id] tags, and figure/table object catalogs.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key"],
@@ -1772,11 +1771,34 @@ pub fn mcp_tools_list() -> Value {
                         "section": { "type": "string", "description": "Optional section title substring filter." },
                         "max_chars": { "type": "integer", "minimum": 500, "maximum": 200000 },
                         "source": { "type": "string", "enum": ["auto", "fulltext", "pdf"], "default": "auto" },
+                        "with_anchors": { "type": "boolean", "default": true, "description": "Prefix blocks with [p.N·anchor_id] tags and return figure/table object IDs." },
                         "vault": { "type": "string" }
                     }
                 }
-            },
-            {
+            }),
+            json!({
+                "name": "paperforge_view_pdf",
+                "description": "Inspect a PDF figure, table, page region, or full page visually (returns cropped OCR image when available or renders crisp PNG on demand).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["paper_key"],
+                    "properties": {
+                        "paper_key": { "type": "string", "description": "Canonical Zotero key, citation_key, or DOI." },
+                        "object_id": { "type": "string", "description": "Figure or table ID (e.g. figure_001, table_001)." },
+                        "page": { "type": "integer", "minimum": 1, "description": "1-based page number (when object_id is omitted)." },
+                        "bbox": {
+                            "type": "array",
+                            "minItems": 4,
+                            "maxItems": 4,
+                            "items": { "type": "number", "minimum": 0, "maximum": 1 },
+                            "description": "Optional normalized [x0, y0, x1, y1] region inside the page."
+                        },
+                        "dpi": { "type": "integer", "minimum": 72, "maximum": 300, "default": 150 },
+                        "vault": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
                 "name": "paperforge_retrieve",
                 "description": "Fulltext evidence retrieval across OCR body units and vector embeddings (use deep=true to force FTS5 BM25 when vectors are disabled/building).",
                 "inputSchema": {
@@ -1790,10 +1812,10 @@ pub fn mcp_tools_list() -> Value {
                         "domain": { "type": "string" }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "paperforge_annotate_batch",
-                "description": "Atomically ground and save a batch of AI review annotations onto the PDF sidecar layer (works with or without OCR by grounding against OCR blocks or native PDF text layers, enforces batch limit, rejects pure paraphrases, deduplicates existing marks, optional replace_lens).",
+                "description": "Verify and atomically save AI review annotations onto the PDF sidecar layer (supports anchor_id/quote/figure_id/linked_anchors, dry_run pre-verification, Mermaid/SVG visual cards, and strict non-guessing mode).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key", "items"],
@@ -1802,6 +1824,8 @@ pub fn mcp_tools_list() -> Value {
                         "vault": { "type": "string" },
                         "lens": { "type": "string", "enum": ["skeleton", "methods", "critique", "custom"], "default": "skeleton" },
                         "replace_lens": { "type": "boolean", "default": false },
+                        "dry_run": { "type": "boolean", "default": false, "description": "Pre-verify grounding (resolved page, matched text, ambiguity) without writing annotations." },
+                        "strict": { "type": "boolean", "default": false, "description": "Reject ambiguous or unverified anchors instead of falling back to margin brackets." },
                         "max_items": { "type": "integer", "minimum": 1, "maximum": 25, "default": 15 },
                         "items": {
                             "type": "array",
@@ -1811,9 +1835,27 @@ pub fn mcp_tools_list() -> Value {
                                 "type": "object",
                                 "required": ["comment"],
                                 "properties": {
-                                    "quote": { "type": "string", "description": "Verbatim substring copied from fulltext.md or the PDF text layer." },
-                                    "figure_id": { "type": "string", "description": "Figure/table ID such as figure_001 or table_001 (resolved via OCR inventory or native PDF caption fallback)." },
-                                    "comment": { "type": "string", "description": "Non-paraphrase analytical/review insight (>=8 chars)." },
+                                    "anchor_id": { "type": "string", "description": "Lightweight block/object ID from paperforge_read_paper (e.g. B042 or p3_b002)." },
+                                    "quote": { "type": "string", "description": "Verbatim substring copied from fulltext or PDF text layer (optional when anchor_id or figure_id is given)." },
+                                    "figure_id": { "type": "string", "description": "Figure/table ID such as figure_001 or table_001." },
+                                    "kind": { "type": "string", "enum": ["highlight", "underline", "area", "margin", "visual"], "description": "Optional annotation kind ('visual' pins a standalone Mermaid/SVG card directly on the page)." },
+                                    "visual_placement": { "type": "string", "enum": ["card", "inline"], "description": "Show rich Mermaid/SVG diagrams in card only or pinned inline on the PDF page." },
+                                    "visual_rect": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number", "minimum": 0, "maximum": 1 } },
+                                    "linked_anchors": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "anchor_id": { "type": "string" },
+                                                "quote": { "type": "string" },
+                                                "figure_id": { "type": "string" },
+                                                "page_hint": { "type": "integer", "minimum": 1 },
+                                                "label": { "type": "string" }
+                                            }
+                                        },
+                                        "description": "Cross-section evidence links (e.g. comparing Abstract vs Results vs Table 1) with one-click jump."
+                                    },
+                                    "comment": { "type": "string", "description": "Rich Markdown/Mermaid/SVG analytical insight (>=8 chars, non-paraphrase)." },
                                     "color": { "type": "string", "enum": ["yellow", "green", "blue", "red", "purple"] },
                                     "lens": { "type": "string", "enum": ["skeleton", "methods", "critique", "custom"] },
                                     "page_hint": { "type": "integer", "minimum": 1 },
@@ -1824,8 +1866,8 @@ pub fn mcp_tools_list() -> Value {
                         }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "paperforge_annotations",
                 "description": "Inspect or manage PDF sidecar annotations for a paper: list user/AI annotations, adopt an AI mark as permanent user highlight, clear AI marks by lens, or delete a specific annotation.",
                 "inputSchema": {
@@ -1839,8 +1881,8 @@ pub fn mcp_tools_list() -> Value {
                         "vault": { "type": "string" }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "paperforge_memory_refine",
                 "description": "Evolve one cognitive facet of a paper's Living Paper Memory Card.",
                 "inputSchema": {
@@ -1853,8 +1895,8 @@ pub fn mcp_tools_list() -> Value {
                         "vault": { "type": "string" }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "paperforge_log_write",
                 "description": "Persist structured research records without shell escaping: reading_log entries (verified excerpt + usage), project_log entries (decisions/detours/reusable insights), or reusable methodology cards.",
                 "inputSchema": {
@@ -1874,8 +1916,8 @@ pub fn mcp_tools_list() -> Value {
                         "vault": { "type": "string" }
                     }
                 }
-            },
-            {
+            }),
+            json!({
                 "name": "paperforge_job",
                 "description": "Inspect or control PaperForge background pipeline jobs: check live daemon/OCR/embedding/per-paper status, trigger targeted or collection OCR, build/rebuild vector embeddings, sync Zotero, reconcile vault state, or cancel an active job.",
                 "inputSchema": {
@@ -1894,9 +1936,9 @@ pub fn mcp_tools_list() -> Value {
                         "vault": { "type": "string" }
                     }
                 }
-            }
-        ]
-    })
+            }),
+    ];
+    json!({ "tools": tools })
 }
 
 fn parse_iso_utc_unix(raw: &str) -> Option<f64> {
@@ -2820,10 +2862,99 @@ fn execute_mcp_tool_with_meta(
                 argv.push("--source".into());
                 argv.push(src.into());
             }
+            if args.get("with_anchors").and_then(|v| v.as_bool()).unwrap_or(true) {
+                argv.push("--anchors".into());
+            }
             argv.push("--json".into());
             argv.push("--".into());
             argv.push(key.into());
             Ok(call_python_tool(daemon, &vault, &argv, None))
+        }
+        "paperforge_view_pdf" => {
+            let key = args
+                .get("paper_key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if key.is_empty() {
+                return (Ok(tool_err("`paper_key` is required.")), Some(vault), None);
+            }
+            if let Err(e) = validate_no_nul(key, "paper_key") {
+                return (Ok(tool_err(&e)), Some(vault), None);
+            }
+            let mut argv = vec!["view-pdf".to_string(), "--json".to_string()];
+            if let Some(oid) = args
+                .get("object_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Err(e) = validate_no_nul(oid, "object_id") {
+                    return (Ok(tool_err(&e)), Some(vault), None);
+                }
+                argv.push("--object-id".into());
+                argv.push(oid.into());
+            }
+            if let Some(p) = args.get("page").and_then(|v| v.as_i64()) {
+                argv.push("--page".into());
+                argv.push(p.max(1).to_string());
+            }
+            if let Some(bbox) = args.get("bbox").and_then(|v| v.as_array()) {
+                if bbox.len() == 4 {
+                    let coords: Vec<String> = bbox
+                        .iter()
+                        .filter_map(|x| x.as_f64().map(|f| f.clamp(0.0, 1.0).to_string()))
+                        .collect();
+                    if coords.len() == 4 {
+                        argv.push("--bbox".into());
+                        argv.push(coords.join(","));
+                    }
+                }
+            }
+            if let Some(dpi) = args.get("dpi").and_then(|v| v.as_i64()) {
+                argv.push("--dpi".into());
+                argv.push(dpi.clamp(72, 300).to_string());
+            }
+            argv.push("--".into());
+            argv.push(key.into());
+            let (rc, out, err) = daemon.delegate_to_python(Some(&vault), &argv, None);
+            if let Ok(parsed) = serde_json::from_str::<Value>(out.trim()) {
+                let ok_flag = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                if ok_flag && rc == 0 {
+                    if let Some(data) = parsed.get("data") {
+                        let b64 = data.get("base64_png").and_then(|v| v.as_str()).unwrap_or("");
+                        let mime = data
+                            .get("mime_type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("image/png");
+                        let meta = json!({
+                            "paper_key": data.get("paper_key"),
+                            "source": data.get("source"),
+                            "object_id": data.get("object_id"),
+                            "page": data.get("page"),
+                            "bbox": data.get("bbox"),
+                            "width": data.get("width"),
+                            "height": data.get("height"),
+                            "caption": data.get("caption"),
+                        });
+                        if !b64.is_empty() {
+                            return (
+                                Ok(json!({
+                                    "content": [
+                                        { "type": "image", "data": b64, "mimeType": mime },
+                                        { "type": "text", "text": serde_json::to_string_pretty(&meta).unwrap_or_default() }
+                                    ],
+                                    "isError": false
+                                })),
+                                Some(vault),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            let detail = if !out.trim().is_empty() { out.trim() } else { err.trim() };
+            Ok(tool_err(detail))
         }
         "paperforge_retrieve" => {
             let query = args
@@ -2861,16 +2992,22 @@ fn execute_mcp_tool_with_meta(
             Ok(call_python_tool(daemon, &vault, &argv, None))
         }
         "paperforge_annotate_batch" => {
-            if let Some(barrier) = active_exclusive_barrier(daemon, &vault) {
-                return (
-                    Ok(tool_err(&format!(
-                        "Vault exclusive upgrade barrier active ({barrier}); write operations are temporarily locked."
-                    ))),
-                    Some(vault),
-                    None,
-                );
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !dry_run {
+                if let Some(barrier) = active_exclusive_barrier(daemon, &vault) {
+                    return (
+                        Ok(tool_err(&format!(
+                            "Vault exclusive upgrade barrier active ({barrier}); write operations are temporarily locked."
+                        ))),
+                        Some(vault),
+                        None,
+                    );
+                }
+                reconciled_now = Some(self_heal_vault_in_place(daemon, &vault));
             }
-            reconciled_now = Some(self_heal_vault_in_place(daemon, &vault));
             let key = args
                 .get("paper_key")
                 .and_then(|v| v.as_str())
@@ -2916,6 +3053,10 @@ fn execute_mcp_tool_with_meta(
                 .get("replace_lens")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let strict = args
+                .get("strict")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let max_items = args
                 .get("max_items")
                 .and_then(|v| v.as_i64())
@@ -2936,12 +3077,20 @@ fn execute_mcp_tool_with_meta(
             if replace_lens {
                 argv.push("--replace-lens".into());
             }
+            if dry_run {
+                argv.push("--dry-run".into());
+            }
+            if strict {
+                argv.push("--strict".into());
+            }
             argv.push("--".into());
             argv.push(key.into());
             let stdin_payload = json!({
                 "items": items,
                 "lens": lens,
                 "replace_lens": replace_lens,
+                "dry_run": dry_run,
+                "strict": strict,
                 "max_items": max_items,
             })
             .to_string();
@@ -3628,14 +3777,14 @@ fn mcp_read_resource(uri: &str, default_vault: Option<&Path>) -> Result<Value, (
             "contents": [{
                 "uri": uri,
                 "mimeType": "text/markdown",
-                "text": "# PaperForge PDF Annotation Guide\n\n1. Call `paperforge_brief(paper_key)` and `paperforge_paper_context(key)` first.\n2. Read the paper with `paperforge_read_paper(paper_key, pages=...)` (works for both OCR and non-OCR native PDFs).\n3. Choose a review lens: `skeleton` (purple), `methods` (blue), `critique` (red), or `custom` (yellow/green).\n4. Call `paperforge_annotate_batch` with 8-15 verbatim quotes or `figure_id` anchors and analytical non-paraphrase comments.\n5. Use `paperforge_annotations` (`list`/`adopt`/`clear_agent`/`delete`) to inspect or clean up marks, then update `paperforge_memory_refine`.\n"
+                "text": "# PaperForge PDF Annotation & Evidence Verification Guide\n\nTwo supported modes:\n- **Goal-Driven Focused Mode**: Annotate only what the user asked about (e.g. methods, stats, figures) without forcing a rigid 8-15 blanket pass.\n- **3-Pass Deep-Read Mode**: Full-paper pass covering sample sizes, cohorts, validation splits, primary endpoints, and cross-section discrepancies.\n\nWorkflow:\n1. Preflight: `paperforge_brief(paper_key)` and `paperforge_paper_context(key)`.\n2. Read with anchors: `paperforge_read_paper(paper_key, pages=..., with_anchors=true)` emits lightweight `[p.N·anchor_id]` block tags (works for both OCR and native PDFs).\n3. On-demand visual inspection: call `paperforge_view_pdf(paper_key, object_id=...)` or `paperforge_view_pdf(paper_key, page=N, bbox=[x0,y0,x1,y1])` whenever figures, tables, Kaplan-Meier curves, nomograms, or OCR anomalies need direct visual verification.\n4. Evidence grounding before writing: pass `anchor_id` (preferred) or `quote`, plus `dry_run=true, strict=true` to `paperforge_annotate_batch` to pre-verify page, exact block, and ambiguity candidates. Do NOT guess or draw a highlight on unmatched/ambiguous targets.\n5. Write verified annotations: omit `dry_run` (keep `strict=true` for quote-grounded notes). Separate author-reported numbers from Agent judgment, use `linked_anchors` to link conflicting sections while preserving both verbatim claims, and optionally emit `kind=\"visual\"` (`visual_placement=\"inline\"`) or fenced `mermaid`/`svg` diagrams.\n6. Note: **Source verified (`已定位原文`) != Interpretation verified (`解读正确`)** — readers can verify quotes by clicking to jump, while analytical claims remain marked `AI · Unreviewed`.\n"
             }]
         })),
         "paperforge://guide/deep-read" => Ok(json!({
             "contents": [{
                 "uri": uri,
                 "mimeType": "text/markdown",
-                "text": "# PaperForge Deep Reading & Living Memory Guide\n\n1. Preflight: `paperforge_brief(paper_key)` -> `paperforge_paper_context(key)`.\n2. Pass 1-3 Reading: `paperforge_read_paper` by `pages` or `section` (never fabricate quotes or statistics).\n3. Evolve facets via `paperforge_memory_refine`: `idea_logic`, `methods_params`, `research_craft`, `critique_limits`, `my_connection`.\n4. Persist verified quotes via `paperforge_log_write(kind=\"reading_log\", ...)` and session takeaways via `kind=\"project_log\"` or `kind=\"methodology\"`.\n"
+                "text": "# PaperForge Deep Reading & Cross-Section Audit Guide\n\n1. Preflight: `paperforge_brief(paper_key)` -> `paperforge_paper_context(key)`.\n2. Read with anchors: `paperforge_read_paper(..., with_anchors=true)` across pages/sections, plus `paperforge_view_pdf` on key tables/figures so visual/numeric claims are checked directly.\n3. Cross-section audit before concluding: list sample sizes (`N`), groups/muscles/subgroups, validation split vs external validation, endpoints, and limitations across Abstract, Methods, Tables, Results, Figures, and Conclusion. Whenever two sections disagree, retain BOTH verbatim quotes and link them via `linked_anchors` instead of silently picking one.\n4. Synchronize findings to PDF annotations (`paperforge_annotate_batch` with `dry_run=true, strict=true` first), update Living Paper Memory facets via `paperforge_memory_refine`, and persist verified quotes via `paperforge_log_write(kind=\"reading_log\", ...)`.\n"
             }]
         })),
         "paperforge://guide/pipeline-jobs" => Ok(json!({
@@ -3690,11 +3839,12 @@ fn mcp_prompt_get(name: &str, args: &Value) -> Result<Value, (i32, String)> {
                     "content": {
                         "type": "text",
                         "text": format!(
-                            "Annotate paper `{pk}` using lens `{lens}`:\n\
+                            "Annotate paper `{pk}` using lens `{lens}` (Goal-Driven or 3-Pass Deep-Read):\n\
 1. Call `paperforge_brief(paper_key=\"{pk}\")` and `paperforge_paper_context(key=\"{pk}\")`.\n\
-2. Read the paper via `paperforge_read_paper(paper_key=\"{pk}\", pages=\"1-3\")` (continue page-by-page as needed; works even when OCR is pending).\n\
-3. Call `paperforge_annotate_batch(paper_key=\"{pk}\", lens=\"{lens}\", items=[...])` with verbatim quotes and analytical comments (never paraphrases).\n\
-4. Summarize key takeaways via `paperforge_memory_refine`."
+2. Read the paper via `paperforge_read_paper(paper_key=\"{pk}\", pages=\"1-3\", with_anchors=true)` to obtain `[p.N·anchor_id]` tags (works even when OCR is pending).\n\
+3. Call `paperforge_view_pdf` on key figures/tables whenever visual verification helps.\n\
+4. Pre-verify with `paperforge_annotate_batch(..., dry_run=true, strict=true)` using `anchor_id` + `quote`, then write confirmed notes (distinguishing author report vs Agent judgment, linking discrepancies with `linked_anchors`, and optionally adding `kind=\"visual\"` Mermaid/SVG diagrams).\n\
+5. Update Living Paper Memory via `paperforge_memory_refine`."
                         )
                     }
                 }]
@@ -3711,8 +3861,9 @@ fn mcp_prompt_get(name: &str, args: &Value) -> Result<Value, (i32, String)> {
                         "text": format!(
                             "Perform a structured 3-pass deep read of paper `{pk}`:\n\
 1. Run `paperforge_brief(paper_key=\"{pk}\")` and `paperforge_paper_context(key=\"{pk}\")`.\n\
-2. Read fulltext/PDF via `paperforge_read_paper` across sections/pages; check any existing `user_question_count` highlights.\n\
-3. Update relevant Living Paper Memory facets via `paperforge_memory_refine` and record verified quotes with `paperforge_log_write(kind=\"reading_log\", ...)`."
+2. Read fulltext/PDF via `paperforge_read_paper(..., with_anchors=true)` across all sections/pages and use `paperforge_view_pdf` for key figures/tables; check any existing `user_question_count` highlights.\n\
+3. Build a cross-section audit table (sample sizes, cohorts/subgroups, validation split vs external validation, primary metrics) comparing Abstract, Methods, Tables, Results, Figures, and Conclusion; preserve both verbatim quotes on contradictions.\n\
+4. Sync verified deep-read findings + `linked_anchors` onto the PDF via `paperforge_annotate_batch(..., dry_run=true, strict=true)` -> commit, then update `paperforge_memory_refine` and `paperforge_log_write(kind=\"reading_log\", ...)`."
                         )
                     }
                 }]

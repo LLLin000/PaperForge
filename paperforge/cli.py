@@ -471,7 +471,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument("--max-chars", type=int, default=40000, help="Max characters to return (0 for unlimited)")
     p_read.add_argument("--source", choices=("auto", "fulltext", "pdf"), default="auto",
                         help="Source to read (default auto = fulltext + canonical PDF)")
+    p_read.add_argument("--anchors", action="store_true",
+                        help="Emit lightweight [p.N·anchor_id] tags and figure/table object catalog")
     p_read.add_argument("--json", action="store_true", help="Output as JSON")
+
+    p_vpdf = sub.add_parser("view-pdf", help="Render PDF page, bbox, or figure/table image on demand")
+    p_vpdf.add_argument("key", help="Paper identifier (zotero key, DOI, or citation key)")
+    p_vpdf.add_argument("--object-id", default="", help="Figure or table ID (e.g. figure_001, table_001)")
+    p_vpdf.add_argument("--page", type=int, default=None, help="1-based page number")
+    p_vpdf.add_argument("--bbox", default="", help="Optional normalized region x0,y0,x1,y1")
+    p_vpdf.add_argument("--dpi", type=int, default=150, help="Render DPI (72..300)")
+    p_vpdf.add_argument("--json", action="store_true", help="Output JSON with base64 PNG")
 
     p_rl = sub.add_parser("reading-log", help="Record or export reading notes")
     p_rl.add_argument("--write", dest="paper_id", help="Write note for this zotero_key")
@@ -921,6 +931,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_upgrade.add_argument("--dry-run", action="store_true", help="Preview upgrade plan without writing disk")
     p_upgrade.add_argument("--apply", action="store_true", help="Apply safe migrations with pre-flight backups")
     p_upgrade.add_argument("--fast-cutover", action="store_true", help="Perform O(1) <3s structural cutover and defer per-paper healing")
+    p_upgrade.add_argument("--defer-heavy-dirs", action="store_true", help="Defer heavy indexed ocr/trash subdirs during Phase-1 fast cutover for zero UI freeze")
     p_upgrade.add_argument("--heal", action="store_true", help="Run background/JIT progressive healing batch")
     p_upgrade.add_argument("--priority-key", metavar="KEY", help="Prioritize one paper key for JIT healing")
     p_upgrade.add_argument("--limit", type=int, help="Max workspaces per progressive healing batch")
@@ -1046,6 +1057,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ann_aa.add_argument("--lens", default="skeleton", help="Default lens (skeleton|methods|critique|custom)")
     p_ann_aa.add_argument("--replace-lens", action="store_true", help="Clear existing AI annotations for this lens before applying")
     p_ann_aa.add_argument("--max-items", type=int, default=15, help="Max annotations to create in one batch (1..25)")
+    p_ann_aa.add_argument("--dry-run", action="store_true", help="Pre-verify quotes/anchors without writing to disk or DB")
+    p_ann_aa.add_argument("--strict", action="store_true", help="Reject ambiguous or unverified anchors instead of falling back")
     p_ann_aa.add_argument("--json", action="store_true", help="Output JSON")
 
     p_ann_adopt = p_ann_sub.add_parser("adopt", help="Adopt an agent annotation into user annotations")
@@ -1179,6 +1192,13 @@ def _cmd_ocr_doctor(vault: Path, args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point with per-command phase timing (stderr only)."""
+    for _stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
+
     from paperforge.core import timing
 
     timing.reset()
@@ -1247,7 +1267,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
         "project-log", "search", "agent-context", "runtime-health", "doctor",
         "setup", "selection-sync", "index-refresh", "base-refresh", "read",
         "paper-lookup", "content-discovery", "paper-navigation", "scoped-fetch",
-        "probe", "inspect", "migrate-storage", "annotations", "memory-card",
+        "probe", "inspect", "migrate-storage", "annotations", "memory-card", "view-pdf",
     }
     if args.command in lightweight_commands:
         _resolve_pipeline()
@@ -1436,6 +1456,11 @@ def _run_cli(argv: list[str] | None = None) -> int:
 
     if args.command == "read":
         from paperforge.commands.read import run
+
+        return run(args)
+
+    if args.command == "view-pdf":
+        from paperforge.commands.view_pdf import run
 
         return run(args)
 

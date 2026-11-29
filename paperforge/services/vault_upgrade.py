@@ -159,6 +159,7 @@ def _capture_pre_upgrade_counts(
     fast_mode: bool = False,
     scan: Any | None = None,
     skip_workspace_scan: bool = False,
+    extra_ocr_roots: list[Path] | None = None,
 ) -> dict[str, int]:
     """Capture non-zero lossless data invariants before any upgrade mutation."""
     candidate_db = engine_root / "indexes" / "paperforge.db"
@@ -169,7 +170,11 @@ def _capture_pre_upgrade_counts(
     if fast_mode:
         tier0_valid = 0
         seen_ocr_keys: set[str] = set()
-        for ocr_parent in (engine_root / "ocr", vault_root / ".paperforge" / "ocr"):
+        ocr_roots = [engine_root / "ocr", vault_root / ".paperforge" / "ocr"]
+        if extra_ocr_roots:
+            for r in extra_ocr_roots:
+                ocr_roots.append(r / "ocr")
+        for ocr_parent in ocr_roots:
             if not safe_is_dir(ocr_parent):
                 continue
             for pdir in safe_iterdir(ocr_parent):
@@ -415,10 +420,12 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
         # only treat a remaining legacy folder as un-migrated if it still holds engine artifacts.
         has_legacy_engine = any(_has_legacy_engine_artifacts(p) for p in seen_legacy_resolved)
 
+    heavy_pending = bool(manifest.get("heavy_cutover_pending")) if isinstance(manifest, dict) else False
     if (
         manifest is not None
         and int(manifest.get("layout_version") or 0) >= CURRENT_LAYOUT_VERSION
         and not has_legacy_engine
+        and not heavy_pending
     ):
         return {
             "state": "standard_current",
@@ -1422,6 +1429,9 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
         "post_upgrade_sync_pending": bool(manifest.get("post_upgrade_sync_pending"))
         if isinstance(manifest, dict)
         else False,
+        "heavy_cutover_pending": bool(manifest.get("heavy_cutover_pending"))
+        if isinstance(manifest, dict)
+        else False,
     }
 
     return {
@@ -1682,6 +1692,7 @@ def verify_vault_upgrade(
     check_healed_paths: bool = False,
     fast_mode: bool = False,
     scan: Any | None = None,
+    extra_ocr_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Post-upgrade & post-heal hard reconciliation checks (Zero Silent Data Loss gate)."""
     from paperforge.config import ConfigError, resolve_paths, validate_config
@@ -1721,7 +1732,13 @@ def verify_vault_upgrade(
     base_root = paths.get("bases")
 
     if fast_mode:
-        fast_post = _capture_pre_upgrade_counts(vault_root, vault_root / ".paperforge", lit_root, fast_mode=True)
+        fast_post = _capture_pre_upgrade_counts(
+            vault_root,
+            vault_root / ".paperforge",
+            lit_root,
+            fast_mode=True,
+            extra_ocr_roots=extra_ocr_roots,
+        )
         tier0_valid = fast_post["tier0_ocr_valid"]
         ws_count = fast_post["workspaces"]
         ann_files = 0
@@ -2205,11 +2222,15 @@ def _quarantine_residuals_only(
     }
 
 
+_HEAVY_DEFERRED_SUBDIRS = frozenset({"ocr", "trash"})
+
+
 def execute_vault_upgrade(
     vault: Path,
     *,
     dry_run: bool = True,
     fast_cutover: bool = False,
+    defer_heavy_dirs: bool = False,
     backfill_ocr: bool = False,
     quarantine_residuals: bool = False,
     quarantine_ids: list[str] | None = None,
@@ -2265,6 +2286,7 @@ def execute_vault_upgrade(
             fsm=fsm,
             plan=plan,
             fast_cutover=fast_cutover,
+            defer_heavy_dirs=defer_heavy_dirs,
             backfill_ocr=backfill_ocr,
             quarantine_residuals=quarantine_residuals,
             quarantine_ids=quarantine_ids,
@@ -2281,6 +2303,7 @@ def _execute_vault_upgrade_locked(
     fsm: Any,
     plan: dict[str, Any],
     fast_cutover: bool,
+    defer_heavy_dirs: bool = False,
     backfill_ocr: bool,
     quarantine_residuals: bool,
     quarantine_ids: list[str] | None,
@@ -2497,6 +2520,7 @@ def _execute_vault_upgrade_locked(
                         "conflicts_quarantined": 0,
                         "skipped_user_or_symlink": 0,
                     }
+                    deferred_subs = _HEAVY_DEFERRED_SUBDIRS if defer_heavy_dirs else None
                     for lroot in legacy_roots_cutover:
                         sub_counts = _move_tree_entries(
                             lroot,
@@ -2505,6 +2529,7 @@ def _execute_vault_upgrade_locked(
                             moved_pairs=moved_pairs,
                             conflict_backup_dir=conflict_dir,
                             on_progress=lambda: _flush_fast_journal("in_progress"),
+                            skip_top_level_dirs=deferred_subs,
                         )
                         for k in ("moved", "skipped_existing", "conflicts_quarantined", "skipped_user_or_symlink"):
                             t_counts[k] = t_counts.get(k, 0) + sub_counts.get(k, 0)
@@ -2586,6 +2611,7 @@ def _execute_vault_upgrade_locked(
 
     # G2 mid-flight DB / OCR sovereignty check (skip workspace rescan — G2 only checks OCR & SQLite invariants)
     cutover_failed = any(e.get("step") == "storage_migration" for e in errors)
+    heavy_extra_roots = legacy_roots_cutover if (fast_cutover and defer_heavy_dirs) else None
     if not cutover_failed:
         post_cutover_counts = _capture_pre_upgrade_counts(
             vault_root,
@@ -2593,6 +2619,7 @@ def _execute_vault_upgrade_locked(
             pre_lit_root,
             fast_mode=fast_cutover,
             skip_workspace_scan=True,
+            extra_ocr_roots=heavy_extra_roots,
         )
         g2_failures: list[str] = []
         if post_cutover_counts["tier0_ocr_valid"] < pre_counts["tier0_ocr_valid"]:
@@ -2743,6 +2770,7 @@ def _execute_vault_upgrade_locked(
                 or zotero_source_mode is not None
                 or zotero_selected_collections is not None
             )
+            heavy_deferred = bool(fast_cutover and defer_heavy_dirs and any(safe_is_dir(lr / sub) for lr in legacy_roots_cutover for sub in _HEAVY_DEFERRED_SUBDIRS))
             manifest_path = write_vault_manifest(
                 vault_root,
                 migration_entry={
@@ -2755,6 +2783,7 @@ def _execute_vault_upgrade_locked(
                 },
                 heal_pending=bool(fast_cutover),
                 post_upgrade_sync_pending=sync_pending,
+                heavy_cutover_pending=heavy_deferred,
             )
             manifest_written = True
             executed_steps.append({"step": "write_vault_manifest", "path": str(manifest_path)})
@@ -2798,6 +2827,7 @@ def _execute_vault_upgrade_locked(
         check_healed_paths=not fast_cutover,
         fast_mode=fast_cutover,
         scan=heal_scan_box[0] if heal_scan_box else None,
+        extra_ocr_roots=heavy_extra_roots,
     )
 
     if not cutover_failed and (
@@ -2835,6 +2865,27 @@ def _execute_vault_upgrade_locked(
     fsm.transition(terminal_phase, gate="G4_final_verify", detail={"ok": verification["ok"]})
     fsm.persist(backup_dir / "fsm-trace.json")
 
+    heavy_pending_out = bool(
+        fast_cutover
+        and defer_heavy_dirs
+        and any(safe_is_dir(lr / sub) for lr in legacy_roots_cutover for sub in _HEAVY_DEFERRED_SUBDIRS)
+    )
+    fast_post_check = (
+        {
+            "provenance": {
+                "needs_upgrade": heavy_pending_out,
+                "state": "heavy_cutover_pending" if heavy_pending_out else "standard_current",
+            },
+            "manifest_state": {
+                "heal_pending": True,
+                "post_upgrade_sync_pending": True,
+                "heavy_cutover_pending": heavy_pending_out,
+            },
+        }
+        if fast_cutover
+        else inspect_vault_upgrade(vault_root, fast_summary=True)
+    )
+
     return {
         "dry_run": False,
         "applied": True,
@@ -2842,11 +2893,12 @@ def _execute_vault_upgrade_locked(
         "mode": "fast_cutover" if fast_cutover else "full",
         "backup_dir": str(backup_dir),
         "healing_pending": bool(fast_cutover),
+        "heavy_cutover_pending": heavy_pending_out,
         "executed_steps": executed_steps,
         "errors": errors,
         "verification": verification,
         "fsm": fsm.to_dict(),
-        "post_check": inspect_vault_upgrade(vault_root, fast_summary=True),
+        "post_check": fast_post_check,
     }
 
 

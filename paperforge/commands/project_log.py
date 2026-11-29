@@ -83,7 +83,9 @@ def _read_json_input(args: argparse.Namespace) -> dict:
     payload_str = str(getattr(args, "payload", "") or "").strip()
     input_arg = str(getattr(args, "input", "") or "").strip()
     if input_arg:
-        raw = sys.stdin.read() if input_arg == "-" else Path(input_arg).read_text(encoding="utf-8-sig")
+        from paperforge.core.io import read_stdin_utf8
+
+        raw = read_stdin_utf8() if input_arg == "-" else Path(input_arg).read_text(encoding="utf-8-sig")
         parsed = json.loads(raw)
     elif payload_str:
         parsed = json.loads(payload_str)

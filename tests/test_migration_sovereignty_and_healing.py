@@ -1611,4 +1611,40 @@ def test_pf_r01_same_rowid_content_drift_detected_healed_and_upsert_atomic(tmp_p
         conn.close()
 
 
+def test_fast_cutover_defer_heavy_dirs_preserves_ocr_and_clears_when_finalized(tmp_path: Path) -> None:
+    v = tmp_path / "heavy_defer_vault"
+    v.mkdir()
+    canonical_test_config(v, system_dir="System")
+    legacy_pf = v / "System" / "PaperForge"
+    ocr_dir = legacy_pf / "ocr" / "H0001"
+    (ocr_dir / "json").mkdir(parents=True)
+    (ocr_dir / "json" / "result.json").write_text('{"ok": true, "pages": []}', encoding="utf-8")
+    (legacy_pf / "trash").mkdir(parents=True)
+    (legacy_pf / "trash" / "old.txt").write_text("trash", encoding="utf-8")
+    (legacy_pf / "indexes").mkdir(parents=True)
+    (legacy_pf / "indexes" / "formal-library.json").write_text('{"items": []}', encoding="utf-8")
+    (legacy_pf / "logs").mkdir(parents=True)
+    (legacy_pf / "logs" / "p.log").write_text("log", encoding="utf-8")
+
+    # Phase 1: fast_cutover with defer_heavy_dirs=True leaves heavy ocr/ & trash/ in place while cutting config & indexes
+    res1 = execute_vault_upgrade(v, dry_run=False, fast_cutover=True, defer_heavy_dirs=True)
+    assert res1["applied"] is True
+    assert res1["heavy_cutover_pending"] is True
+    assert res1["post_check"]["provenance"]["needs_upgrade"] is True
+    assert (v / ".paperforge" / "indexes" / "formal-library.json").is_file()
+    assert (v / ".paperforge" / "logs" / "p.log").is_file()
+    assert (legacy_pf / "ocr" / "H0001" / "json" / "result.json").is_file()
+    assert (legacy_pf / "trash" / "old.txt").is_file()
+    assert load_config(v).values["system_dir"].value == ".paperforge"
+
+    # Phase 2 fallback / finalization: finishing fast_cutover without defer moves ocr/ & trash/ cleanly
+    res2 = execute_vault_upgrade(v, dry_run=False, fast_cutover=True, defer_heavy_dirs=False)
+    assert res2["applied"] is True
+    assert res2["heavy_cutover_pending"] is False
+    assert (v / ".paperforge" / "ocr" / "H0001" / "json" / "result.json").is_file()
+    assert (v / ".paperforge" / "trash" / "old.txt").is_file()
+    assert not legacy_pf.exists()
+
+
+
 

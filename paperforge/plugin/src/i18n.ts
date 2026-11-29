@@ -1364,6 +1364,7 @@ const LANG: Record<string, Record<string, string>> = {
     living_memory_empty:
       "No research memory recorded yet — notes evolve as you annotate or discuss this paper.",
     pdf_ai_layer_toggle: "AI Guide",
+    pdf_margin_rail_toggle: "Margin Notes",
     pdf_filter_mine: "Mine",
     pdf_filter_ai: "AI Guide",
     pdf_adopt_btn: "Adopt",
@@ -1371,6 +1372,12 @@ const LANG: Record<string, Record<string, string>> = {
     pdf_clear_ai_btn: "Clear AI",
     pdf_cleared_ai_notice: "Cleared AI guide annotations",
     pdf_margin_badge: "Margin",
+    pdf_verified_grounding: "Source verified",
+    pdf_margin_grounding: "Margin fallback",
+    pdf_ai_unreviewed: "AI · Unreviewed",
+    pdf_linked_evidence: "Cross-ref",
+    pdf_expand_visual: "Expand diagram",
+    pdf_collapse_visual: "Collapse",
     md_ocr_workspace_advanced: "Advanced Batch Maintenance Workspace",
     settings_theme_label: "Appearance & Palette",
     settings_theme_desc:
@@ -1560,6 +1567,10 @@ const LANG: Record<string, Record<string, string>> = {
       "2/3 Saving Zotero import source and selected folders…",
     upgrade_progress_phase3:
       "3/3 Handing background workspace organization to daemon…",
+    upgrade_progress_heavy_reload:
+      "3/3 Clearing Obsidian vault cache, switching large folders & reloading window…",
+    upgrade_heavy_vault_notice:
+      "Large legacy cache detected ({count} indexed files). To prevent Obsidian from freezing on mass file events, PaperForge will reset this vault's index cache cleanly and reload Obsidian (~3s), leaving all notes and other vaults untouched.",
     upgrade_progress_wait_hint:
       "Usually finishes in a few seconds; this window will close automatically once ready.",
     upgrade_maint_open_upgrade_btn: "Review & Upgrade Vault",
@@ -3247,6 +3258,7 @@ const LANG: Record<string, Record<string, string>> = {
     living_memory_empty:
       "尚未沉淀研究记忆 — 批注或在讨论中提炼观点后将按维度持续更新。",
     pdf_ai_layer_toggle: "AI 导读标注",
+    pdf_margin_rail_toggle: "页边批注栏",
     pdf_filter_mine: "我的",
     pdf_filter_ai: "AI 导读",
     pdf_adopt_btn: "采纳",
@@ -3254,6 +3266,12 @@ const LANG: Record<string, Record<string, string>> = {
     pdf_clear_ai_btn: "清空 AI 标注",
     pdf_cleared_ai_notice: "已清空 AI 导读标注",
     pdf_margin_badge: "页边定位",
+    pdf_verified_grounding: "原文已定位",
+    pdf_margin_grounding: "页边定位",
+    pdf_ai_unreviewed: "AI 解读 · 待复核",
+    pdf_linked_evidence: "关联对照",
+    pdf_expand_visual: "放大视图",
+    pdf_collapse_visual: "收起",
     md_ocr_workspace_advanced: "高级全文批量维护工作台",
     settings_theme_label: "外观与配色",
     settings_theme_desc:
@@ -3398,6 +3416,10 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_progress_phase1: "1/3 正在备份旧配置并原子切流目录至 .paperforge/…",
     upgrade_progress_phase2: "2/3 正在写入 Zotero 导入方式与同步分组范围…",
     upgrade_progress_phase3: "3/3 正在移交后台守护进程静默整理工作区…",
+    upgrade_progress_heavy_reload:
+      "3/3 正在重置本库索引缓存并极速切流大目录（即将自动重载窗口）…",
+    upgrade_heavy_vault_notice:
+      "检测到旧内部目录包含 {count} 个已被 Obsidian 索引的文件。为避免直接搬迁触发数十秒卡死，点击升级后将仅清空当前文献库的 Obsidian 缓存并在重载瞬间极速切流（约 3 秒，不影响其他库和任何个人笔记）。",
     upgrade_progress_wait_hint:
       "通常仅需数秒；完成后将自动关闭弹窗，后台整理进度可在设置首页查看。",
     upgrade_maint_open_upgrade_btn: "查看并升级文献库",
