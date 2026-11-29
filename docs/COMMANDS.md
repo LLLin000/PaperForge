@@ -376,12 +376,12 @@ paperforge annotations delete <KEY> <ANN_ID> [--json]
 paperforge annotations promote <KEY> <ANN_ID> [--usage ...] [--project "..."] [--json]
 paperforge annotations fulltext-preview <KEY> [--max-chars 80000] [--json]
 paperforge annotations agent-mark <KEY> --quote "<原文>" [--figure-id figure_001] [--page-hint N] [--section-hint "..."] [--comment "<洞见>"] [--color purple] [--lens skeleton|methods|critique|custom] [--tags-json '[]'] [--json]
-paperforge annotations agent-apply <KEY> [--items-json '<JSON>' | --input <FILE>] [--lens <LENS>] [--replace-lens] [--max-items N] [--json]
+paperforge annotations agent-apply <KEY> [--items-json '<JSON>' | --input <FILE>] [--lens <LENS>] [--replace-lens] [--dry-run] [--strict] [--max-items N] [--json]
 paperforge annotations adopt <KEY> <ANN_ID> [--json]
 paperforge annotations clear-agent <KEY> [--lens <LENS>] [--json]
 ```
 
-#### `paperforge reading-log` & `paperforge read`
+#### `paperforge reading-log`, `paperforge read` & `paperforge view-pdf`
 
 ```bash
 paperforge reading-log --write <KEY> --section "Discussion P12" --excerpt "..." --usage "..." [--source-json '{...}'] [--json]
@@ -394,7 +394,8 @@ paperforge reading-log --since <YYYY-MM-DD> --limit 100 --output notes.md
 paperforge reading-log --validate reading-log.md
 paperforge reading-log --import reading-log.md
 
-paperforge read <KEY> [--find "<TEXT>"] [--source] [--json]
+paperforge read <KEY> [--find "<TEXT>"] [--pages 1-3] [--section "..."] [--anchors] [--source auto|fulltext|pdf] [--json]
+paperforge view-pdf <KEY> [--object-id figure_001 | --page 1 --bbox 0.1,0.1,0.9,0.5] [--dpi 150] [--json]
 ```
 
 #### `paperforge project-log`
