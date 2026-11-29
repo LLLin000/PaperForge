@@ -149,7 +149,7 @@ class TestRegistryInvariants:
         assert validate_registry() == []
         assert set(ACTION_REGISTRY) == {
             "memory.build", "memory.rebuild", "embed.resume", "embed.build", "ocr.run",
-            "ocr.rebuild_derived", "foundation.update", "foundation.repair", "library.prune",
+            "ocr.rebuild_derived", "index.run", "foundation.update", "foundation.repair", "library.prune",
         }
 
     def test_memory_builds_are_explicit_vector_mutations(self) -> None:
@@ -939,10 +939,10 @@ class TestCliExitCodes:
         actions = payload["data"]["actions"]
         ids = [a["action_id"] for a in actions]
         assert ids == ["embed.build", "embed.resume", "foundation.repair", "foundation.update",
-                "library.prune", "memory.build", "memory.rebuild", "ocr.rebuild_derived", "ocr.run"]
+                "index.run", "library.prune", "memory.build", "memory.rebuild", "ocr.rebuild_derived", "ocr.run"]
         for a in actions:
             assert a["execution_mode"] in ("result", "stream")
-            if a["action_id"] in ("embed.build", "embed.resume", "foundation.update", "ocr.run", "ocr.rebuild_derived"):
+            if a["action_id"] in ("embed.build", "embed.resume", "foundation.update", "index.run", "ocr.run", "ocr.rebuild_derived"):
                 assert a["execution_mode"] == "stream"
             else:
                 assert a["execution_mode"] == "result"
