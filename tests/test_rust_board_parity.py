@@ -905,3 +905,246 @@ def test_p0_r3_p1_r1_partial_and_object_vector_4_consumer_parity(
     finally:
         conn.close()
     assert _four_statuses() == ("indexed", "indexed", "indexed", "indexed")
+
+
+def test_p0_r4_r5_and_p1_r5_rust_python_parity(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import struct
+    from paperforge.commands.read import _collect_anchored_content, _read_full_or_pages
+    from paperforge.embedding.search import hybrid_search
+    from paperforge.memory.builder import build_for_keys
+    from paperforge.memory.db import ensure_vec_extension, get_connection, get_memory_db_path
+    from paperforge.services.index_pipeline import (
+        inspect_ocr_asset_facts,
+        is_paper_ocr_invalidated,
+        plan_index_run,
+    )
+    from paperforge.services.local_read import read_paper_local
+    from paperforge.services.memory_card_service import get_base_table_snapshot
+    from paperforge.services.pdf_grounding import ground_target_in_pdf
+    from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
+
+    vault = _seed_parity_vault(tmp_path, key="PAR_R3")
+    bin_path = _daemon_bin()
+    ws = vault / "Resources" / "Literature" / "Ortho" / "PAR_R3 - Parity Test"
+    pdf_path = ws / "PAR_R3.pdf"
+
+    import fitz
+
+    doc = fitz.open()
+    p1 = doc.new_page()
+    p1.insert_text((72, 72), "Current PDF Page 1 without stale tokens.")
+    doc.save(str(pdf_path))
+    doc.close()
+
+    ocr_dir = vault / ".paperforge" / "ocr" / "PAR_R3"
+    (ocr_dir / "fulltext.md").write_text(
+        "<!-- page 1 -->\n# Abstract\nUniqueMissingToken9911 and ROI 特征 in fulltext.\n",
+        encoding="utf-8",
+    )
+    (ocr_dir / "index" / "structure-tree.json").write_text(
+        json.dumps(
+            {
+                "paper_id": "PAR_R3",
+                "nodes": [
+                    {
+                        "node_id": "n1",
+                        "title": "Abstract",
+                        "level": 1,
+                        "page_span": [1, 1],
+                        "own_block_ids": ["p1:1"],
+                        "subtree_block_ids": ["p1:1"],
+                        "children": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ocr_dir / "index" / "role-index.json").write_text(json.dumps({}), encoding="utf-8")
+    blocks_payload = (
+        json.dumps(
+            {
+                "block_id": 1,
+                "page": 1,
+                "role": "body",
+                "section_path": "Abstract",
+                "text": "UniqueMissingToken9911 and ROI 特征 in fulltext.",
+                "bbox": [70, 70, 500, 120],
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    blocks_path = ocr_dir / "structure" / "blocks.structured.jsonl"
+    blocks_path.write_text(blocks_payload, encoding="utf-8")
+    tree_path = ocr_dir / "index" / "structure-tree.json"
+    tree_payload = tree_path.read_text(encoding="utf-8")
+    (ocr_dir / "structure" / "table_inventory.json").write_text(
+        json.dumps(
+            {
+                "matched_tables": [
+                    {
+                        "table_id": "table_001",
+                        "page": 1,
+                        "caption_text": "Table 1 UniqueMissingToken9911",
+                        "markdown": "| Metric | Value |\n|---|---|\n| AUC | 0.91 |",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ocr_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "ocr_status": "done",
+                "page_count": 1,
+                "derived_stale": False,
+                "raw_version": {
+                    "pdf_fingerprint": compute_pdf_fingerprint(pdf_path),
+                    "result_json_hash": "sha256:raw_different_namespace",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    from paperforge.worker.ocr_hash import publish_ocr_result_hash
+
+    publish_ocr_result_hash(ocr_dir)
+
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        conn.execute("UPDATE papers SET pdf_path = ? WHERE zotero_key = 'PAR_R3'", (pdf_path.as_posix(),))
+        conn.commit()
+    finally:
+        conn.close()
+    build_for_keys(vault, keys=None)
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_vec_extension(conn)
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_body USING vec0(embedding float[1536])")
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_objects USING vec0(embedding float[1536])")
+        b_rows = conn.execute("SELECT unit_id, unit_text FROM body_units WHERE paper_id = 'PAR_R3' AND indexable = 1").fetchall()
+        o_rows = conn.execute("SELECT unit_id, caption_text FROM object_units WHERE paper_id = 'PAR_R3' AND indexable = 1").fetchall()
+        blob = struct.pack("<1536f", *([0.1] * 1536))
+        for idx, (uid, utxt) in enumerate(b_rows, start=1):
+            conn.execute("INSERT INTO vec_body (rowid, embedding) VALUES (?, ?)", (idx, blob))
+            conn.execute("INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, 'PAR_R3', ?, ?, ?)", (idx, idx - 1, uid, utxt))
+        for idx, (uid, cap) in enumerate(o_rows, start=10):
+            conn.execute("INSERT INTO vec_objects (rowid, embedding) VALUES (?, ?)", (idx, blob))
+            conn.execute("INSERT INTO vec_objects_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, 'PAR_R3', ?, ?, ?)", (idx, idx - 10, uid, cap))
+        conn.execute("DELETE FROM lineage WHERE paper_id = 'PAR_R3'")
+        conn.execute("DELETE FROM meta WHERE key = 'manifest:PAR_R3'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+    env = dict(os.environ)
+    env["PAPERFORGE_RUST_E2E_FORCE"] = "1"
+
+    def _stdio(argv: list[str]) -> dict:
+        out = subprocess.run(
+            [str(bin_path), "--stdio"],
+            input=json.dumps({"id": 1, "op": "cli.exec", "vault": str(vault), "argv": argv})
+            + "\n"
+            + json.dumps({"id": 2, "op": "shutdown"})
+            + "\n",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        return json.loads(json.loads(out.stdout.splitlines()[0])["stdout"])["data"]
+
+    # P1-R5: Legacy unverified vectors (compatible, missing lineage & manifest) across Rust & Python
+    # Also verifies production hash contract: different raw_version.result_json_hash + matching index/result-hash.txt
+    py_plan = plan_index_run(vault, keys=["PAR_R3"])["papers"][0]
+    py_snap = get_base_table_snapshot(vault)["rows"]["PAR_R3"]
+    rs_snap = _stdio(["memory-card", "base-snapshot", "--json"])["rows"]["PAR_R3"]
+    rs_board = _stdio(["paper-board", "--key", "PAR_R3", "--json"])["tier1_inventory"]
+    for src in (py_plan, py_snap, rs_snap, rs_board):
+        assert src["lineage_state"] == "unverified"
+        assert src["semantic_ready"] is True
+        assert src["semantic_verified"] is False
+        assert src["semantic_compatibility_mode"] == "legacy_unverified"
+    assert rs_board["body_units_count"] > 0
+    assert rs_board["index_status"] == "indexed"
+
+    # P0-R5: Deleting blocks.structured.jsonl (and separately structure-tree.json) invalidates ALL consumers
+    def _assert_all_consumers_invalidated(expected_state: str) -> None:
+        assert is_paper_ocr_invalidated(vault, "PAR_R3") == (True, expected_state)
+        monkeypatch.setattr("paperforge.embedding.search._vec_search", lambda *_a, **_kw: [])
+        assert hybrid_search(vault, "UniqueMissingToken9911") == []
+
+        py_ret = json.loads(
+            subprocess.run(
+                [sys.executable, "-m", "paperforge", "--vault", str(vault), "retrieve", "UniqueMissingToken9911", "--paper", "PAR_R3", "--deep", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            ).stdout
+        )["data"]
+        assert py_ret.get("fulltext_unavailable") is True
+
+        full_res, full_err = _read_full_or_pages(vault, "PAR_R3", pages_spec="", source="fulltext")
+        assert full_res is None and full_err is not None
+        anc_text, _, anc_mode, _ = _collect_anchored_content(vault, "PAR_R3", pdf_path, target_pages=[1], section="")
+        assert anc_mode != "ocr_structured"
+        assert "UniqueMissingToken9911" not in anc_text
+        assert read_paper_local(vault, "PAR_R3", "UniqueMissingToken9911")["status"] != "matched"
+        with pytest.raises(ValueError):
+            ground_target_in_pdf(vault, "PAR_R3", pdf_path, quote="UniqueMissingToken9911")
+
+        board = _stdio(["paper-board", "--key", "PAR_R3", "--json"])["tier1_inventory"]
+        pull_obj = _stdio(["pull", "--key", "PAR_R3", "--kind", "objects", "--json"])
+        snap_row = _stdio(["memory-card", "base-snapshot", "--json"])["rows"]["PAR_R3"]
+        assert board["ocr_asset_state"] == expected_state
+        assert board["structure_valid"] is False
+        assert board["objects"] == []
+        assert pull_obj["structure_valid"] is False
+        assert pull_obj["items"] == []
+        assert snap_row["ocr_asset_state"] == expected_state
+        assert snap_row["index_status"] != "indexed"
+
+        mcp_reqs = "\n".join(
+            [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "r3", "version": "1.0"}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "paperforge_retrieve", "arguments": {"query": "UniqueMissingToken9911", "deep": True}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "paperforge_retrieve", "arguments": {"query": "ROI 特征", "deep": True}}}),
+            ]
+        ) + "\n"
+        mcp_proc = subprocess.run(
+            [str(bin_path), "--mcp", "--vault", str(vault)],
+            input=mcp_reqs,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        frames = {json.loads(ln)["id"]: json.loads(ln) for ln in mcp_proc.stdout.splitlines() if ln.strip()}
+        d2 = json.loads(frames[2]["result"]["content"][0]["text"])["data"]
+        d3 = json.loads(frames[3]["result"]["content"][0]["text"])["data"]
+        assert not any(c.get("paper_id") == "PAR_R3" for c in d2.get("chunks", d2.get("results", [])))
+        assert not any(c.get("paper_id") == "PAR_R3" for c in d3.get("chunks", d3.get("results", [])))
+
+    blocks_path.unlink()
+    _assert_all_consumers_invalidated("missing")
+    blocks_path.write_text(blocks_payload, encoding="utf-8")
+
+    tree_path.unlink()
+    _assert_all_consumers_invalidated("missing")
+
+    # P0-R4 Rust parity: Replaced PDF + corrupt blocks / missing structure -> BOTH Rust & Python report pdf_replaced
+    pdf_path.write_bytes(b"%PDF-1.4\n%REPLACED_PAR_R3\n")
+    blocks_path.write_text("{CORRUPT BLOCKS\n", encoding="utf-8")
+    tree_path.write_text(tree_payload, encoding="utf-8")
+    assert inspect_ocr_asset_facts(vault / ".paperforge" / "ocr", "PAR_R3", pdf_path=pdf_path)["state"] == "pdf_replaced"
+    assert _stdio(["paper-board", "--key", "PAR_R3", "--json"])["tier1_inventory"]["ocr_asset_state"] == "pdf_replaced"
+    assert _stdio(["memory-card", "base-snapshot", "--json"])["rows"]["PAR_R3"]["ocr_asset_state"] == "pdf_replaced"
+    assert get_base_table_snapshot(vault)["rows"]["PAR_R3"]["ocr_asset_state"] == "pdf_replaced"

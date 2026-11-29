@@ -679,18 +679,34 @@ def test_p1_02_cancellation_7_state_settlement_and_action_handler_error_fidelity
 
 def test_p1_03_and_p1_05_unverified_corrupt_ocr_and_fail_closed_vector_substrate(tmp_path: Path, monkeypatch) -> None:
     import struct
+    from paperforge.worker.ocr_artifacts import compute_json_hash, compute_pdf_fingerprint
 
     vault = tmp_path / "vault"
     items = [
         _make_item("P_LEG", ocr_status="done"),
-        _make_item("P_COR", ocr_status="done"),
+        _make_item("P_COR", ocr_status="done", pdf_rel="Resources/Literature/Ortho/P_COR - Paper/P_COR.pdf"),
     ]
     _seed_library(vault, items)
     _write_minimal_ocr_artifacts(vault, "P_LEG")
     _write_minimal_ocr_artifacts(vault, "P_COR")
-    # Simulate recoverable raw JSON on P_COR while corrupting structured JSONL
+    cor_pdf = vault / "Resources" / "Literature" / "Ortho" / "P_COR - Paper" / "P_COR.pdf"
+    cor_pdf.write_bytes(b"%PDF-1.4\n%P_COR\n")
+    raw_obj = {"ok": True}
+    # Simulate recoverable raw JSON matching current PDF while corrupting structured JSONL
     (vault / ".paperforge" / "ocr" / "P_COR" / "json").mkdir(parents=True, exist_ok=True)
-    (vault / ".paperforge" / "ocr" / "P_COR" / "json" / "result.json").write_text('{"ok": true}', encoding="utf-8")
+    (vault / ".paperforge" / "ocr" / "P_COR" / "json" / "result.json").write_text(json.dumps(raw_obj), encoding="utf-8")
+    (vault / ".paperforge" / "ocr" / "P_COR" / "meta.json").write_text(
+        json.dumps(
+            {
+                "ocr_status": "done",
+                "raw_version": {
+                    "pdf_fingerprint": compute_pdf_fingerprint(cor_pdf),
+                    "result_json_hash": compute_json_hash(raw_obj),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     (vault / ".paperforge" / "ocr" / "P_COR" / "structure" / "blocks.structured.jsonl").write_text("{BROKEN JSON\n", encoding="utf-8")
     build_for_keys(vault, keys=None)
     _seed_real_vectors(vault, ["P_LEG"], start_rowid=1)
@@ -1015,12 +1031,32 @@ def test_p0_r3_partial_body_and_object_vectors_plus_lineage_and_unverified_settl
 def test_p1_r2_corrupt_structured_with_raw_json_routes_to_derived_rebuild_zero_ocr(
     tmp_path: Path, monkeypatch
 ) -> None:
+    from paperforge.worker.ocr_artifacts import compute_json_hash, compute_pdf_fingerprint
+
     vault = tmp_path / "vault"
-    _seed_library(vault, [_make_item("P_REC", ocr_status="done")])
+    _seed_library(
+        vault,
+        [_make_item("P_REC", ocr_status="done", pdf_rel="Resources/Literature/Ortho/P_REC - Paper/P_REC.pdf")],
+    )
     _write_minimal_ocr_artifacts(vault, "P_REC")
+    rec_pdf = vault / "Resources" / "Literature" / "Ortho" / "P_REC - Paper" / "P_REC.pdf"
+    rec_pdf.write_bytes(b"%PDF-1.4\n%P_REC\n")
     raw_dir = vault / ".paperforge" / "ocr" / "P_REC" / "json"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    (raw_dir / "result.json").write_text('{"ok": true}', encoding="utf-8")
+    raw_obj = {"ok": True}
+    (raw_dir / "result.json").write_text(json.dumps(raw_obj), encoding="utf-8")
+    (vault / ".paperforge" / "ocr" / "P_REC" / "meta.json").write_text(
+        json.dumps(
+            {
+                "ocr_status": "done",
+                "raw_version": {
+                    "pdf_fingerprint": compute_pdf_fingerprint(rec_pdf),
+                    "result_json_hash": compute_json_hash(raw_obj),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     (vault / ".paperforge" / "ocr" / "P_REC" / "structure" / "blocks.structured.jsonl").write_text(
         "{CORRUPT JSONL\n", encoding="utf-8"
     )
@@ -1114,3 +1150,209 @@ def test_p1_r3_writer_lock_after_ocr_and_controller_lock_settle_honestly(
     assert busy_res["outcomes_by_key"]["P_BUSY"] == "partial"
     assert busy_res["final_status_by_key"]["P_BUSY"] == "indexed_text_only"
     assert busy_res["incurred_ocr_keys"] == ["P_BUSY"]
+
+
+def test_p0_r4_source_raw_derived_combination_matrix(tmp_path: Path, monkeypatch) -> None:
+    from paperforge.worker.ocr_artifacts import compute_json_hash, compute_pdf_fingerprint
+
+    vault = tmp_path / "vault"
+    keys = ["C1_REPL_COR", "C2_REPL_STALE", "C3_REPL_MISS", "C4_COR_RAW", "C5_UNK_SRC", "C6_MATCH_MISS"]
+    items = [
+        _make_item(k, ocr_status="done", pdf_rel=f"Resources/Literature/Ortho/{k} - Paper/{k}.pdf")
+        for k in keys
+    ]
+    _seed_library(vault, items)
+
+    old_pdf_bytes = b"%PDF-1.4\n%OLD_CONTENT_VERSION_1\n"
+    tmp_old = tmp_path / "old.pdf"
+    tmp_old.write_bytes(old_pdf_bytes)
+    old_fp = compute_pdf_fingerprint(tmp_old)
+    valid_raw = {"pages": [{"page": 1}]}
+    valid_raw_hash = compute_json_hash(valid_raw)
+
+    for idx, k in enumerate(keys):
+        _write_minimal_ocr_artifacts(vault, k)
+        ocr_dir = vault / ".paperforge" / "ocr" / k
+        (ocr_dir / "json").mkdir(parents=True, exist_ok=True)
+        (ocr_dir / "json" / "result.json").write_text(json.dumps(valid_raw), encoding="utf-8")
+        pdf_path = vault / "Resources" / "Literature" / "Ortho" / f"{k} - Paper" / f"{k}.pdf"
+        pdf_path.write_bytes(f"%PDF-1.4\n%CURRENT_{k}_{idx}\n".encode("utf-8"))
+        cur_fp = compute_pdf_fingerprint(pdf_path)
+
+        if k in {"C1_REPL_COR", "C2_REPL_STALE", "C3_REPL_MISS"}:
+            fp_meta = old_fp  # replaced source PDF
+        elif k == "C5_UNK_SRC":
+            fp_meta = ""  # unknown source
+        else:
+            fp_meta = cur_fp
+
+        meta_doc = {
+            "ocr_status": "done",
+            "derived_stale": (k == "C2_REPL_STALE"),
+            "raw_version": {"result_json_hash": valid_raw_hash},
+        }
+        if fp_meta:
+            meta_doc["raw_version"]["pdf_fingerprint"] = fp_meta
+        (ocr_dir / "meta.json").write_text(json.dumps(meta_doc), encoding="utf-8")
+
+        if k in {"C1_REPL_COR", "C4_COR_RAW", "C5_UNK_SRC"}:
+            (ocr_dir / "structure" / "blocks.structured.jsonl").write_text("{BROKEN JSON\n", encoding="utf-8")
+        if k in {"C3_REPL_MISS", "C6_MATCH_MISS"}:
+            (ocr_dir / "index" / "structure-tree.json").unlink()
+        if k == "C4_COR_RAW":
+            (ocr_dir / "json" / "result.json").write_text("{CORRUPT_RAW", encoding="utf-8")
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: False)
+
+    plan = plan_index_run(vault)
+    by_k = {p["key"]: p for p in plan["papers"]}
+
+    for k in ("C1_REPL_COR", "C2_REPL_STALE", "C3_REPL_MISS"):
+        assert by_k[k]["source_identity"] == "replaced", k
+        assert by_k[k]["ocr_asset_state"] == "pdf_replaced", k
+        assert by_k[k]["can_rebuild_derived"] is False, k
+        assert k in plan["needs_ocr_keys"], k
+        assert k not in plan["needs_derived_rebuild_keys"], k
+
+    assert by_k["C4_COR_RAW"]["source_identity"] == "matched"
+    assert by_k["C4_COR_RAW"]["raw_asset_state"] == "corrupt"
+    assert by_k["C4_COR_RAW"]["can_rebuild_derived"] is False
+    assert "C4_COR_RAW" in plan["needs_ocr_keys"]
+    assert "C4_COR_RAW" not in plan["needs_derived_rebuild_keys"]
+
+    assert by_k["C5_UNK_SRC"]["source_identity"] == "unknown"
+    assert by_k["C5_UNK_SRC"]["raw_asset_state"] == "valid"
+    assert by_k["C5_UNK_SRC"]["can_rebuild_derived"] is False
+    assert "C5_UNK_SRC" in plan["needs_ocr_keys"]
+    assert "C5_UNK_SRC" not in plan["needs_derived_rebuild_keys"]
+
+    assert by_k["C6_MATCH_MISS"]["source_identity"] == "matched"
+    assert by_k["C6_MATCH_MISS"]["raw_asset_state"] == "valid"
+    assert by_k["C6_MATCH_MISS"]["derived_asset_state"] == "missing"
+    assert by_k["C6_MATCH_MISS"]["can_rebuild_derived"] is True
+    assert plan["needs_derived_rebuild_keys"] == ["C6_MATCH_MISS"]
+    assert "C6_MATCH_MISS" not in plan["needs_ocr_keys"]
+
+
+def test_p1_r4_text_only_settlement_rejects_stale_manifest_ocr_hash(tmp_path: Path, monkeypatch) -> None:
+    vault = tmp_path / "vault"
+    _seed_library(
+        vault,
+        [_make_item("P_STALE", ocr_status="done", pdf_rel="Resources/Literature/Ortho/P_STALE - Paper/P_STALE.pdf")],
+    )
+    _write_minimal_ocr_artifacts(vault, "P_STALE")
+    pdf_path = vault / "Resources" / "Literature" / "Ortho" / "P_STALE - Paper" / "P_STALE.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n%P_STALE\n")
+    from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
+
+    (vault / ".paperforge" / "ocr" / "P_STALE" / "meta.json").write_text(
+        json.dumps(
+            {
+                "ocr_status": "done",
+                "raw_version": {
+                    "pdf_fingerprint": compute_pdf_fingerprint(pdf_path),
+                    "result_json_hash": "sha256:raw_json_hash",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (vault / ".paperforge" / "ocr" / "P_STALE" / "index" / "result-hash.txt").write_text(
+        "new_canonical_ocr_hash_hex",
+        encoding="utf-8",
+    )
+    build_for_keys(vault, keys=None)
+    # Overwrite manifest:P_STALE with an older ocr_result_hash so retrieval is stale despite body_units > 0
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        old_man = json.dumps({"paper_id": "P_STALE", "ocr_result_hash": "old_canonical_ocr_hash_hex", "retrieval_identity": "ret_old"})
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('manifest:P_STALE', ?)", (old_man,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: False)
+
+    # Simulate a buggy/stale memory runner that exits ok:True without updating manifest hash
+    res = run_index_pipeline(
+        vault,
+        keys=["P_STALE"],
+        memory_runner=lambda _v, ks: {"ok": True, "succeeded": list(ks), "failed": []},
+    )
+    assert res["ok"] is False
+    assert "P_STALE" not in res["successful_keys"]
+    assert "P_STALE" in res["failed_keys"]
+    assert res["outcomes_by_key"]["P_STALE"] == "failed"
+    assert res["final_status_by_key"]["P_STALE"] == "needs_repair"
+
+
+def test_p1_r5_lineage_unverified_clarity_without_forced_paid_rebuild(tmp_path: Path, monkeypatch) -> None:
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("P_UNVER", ocr_status="done")])
+    _write_minimal_ocr_artifacts(vault, "P_UNVER")
+    build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["P_UNVER"], start_rowid=1)
+
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        conn.execute("DELETE FROM lineage WHERE paper_id = 'P_UNVER'")
+        conn.execute("DELETE FROM meta WHERE key = 'manifest:P_UNVER'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    plan = plan_index_run(vault, keys=["P_UNVER"])
+    p = plan["papers"][0]
+    assert p["lineage_state"] == "unverified"
+    assert p["semantic_ready"] is True
+    assert p["semantic_verified"] is False
+    assert p["semantic_compatibility_mode"] == "legacy_unverified"
+    assert "P_UNVER" in plan["unverified_lineage_keys"]
+    assert plan["already_indexed_keys"] == ["P_UNVER"]
+    assert plan["needs_embed_keys"] == []
+
+
+def test_p1_r6_strict_uncached_auth_fingerprint_defeats_mtime_size_cache(tmp_path: Path, monkeypatch) -> None:
+    import os
+    from paperforge.services.index_pipeline import _cached_pdf_fingerprint
+
+    vault = tmp_path / "vault"
+    _seed_library(
+        vault,
+        [_make_item("P_AUTH", ocr_status="pending", pdf_rel="Resources/Literature/Ortho/P_AUTH - Paper/P_AUTH.pdf")],
+    )
+    pdf_path = vault / "Resources" / "Literature" / "Ortho" / "P_AUTH - Paper" / "P_AUTH.pdf"
+    original_bytes = b"%PDF-1.4\n%AUTH_ORIGINAL_BYTES\n"
+    mutated_bytes = b"%PDF-1.4\n%AUTH_MUTATED_BYTE_S\n"
+    assert len(original_bytes) == len(mutated_bytes)
+    pdf_path.write_bytes(original_bytes)
+    st_orig = pdf_path.stat()
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: False)
+
+    cached_before = _cached_pdf_fingerprint(pdf_path)
+    plan1 = plan_index_run(vault, keys=["P_AUTH"])
+
+    # Replace file content with identical byte length AND restore exact (atime_ns, mtime_ns)
+    pdf_path.write_bytes(mutated_bytes)
+    os.utime(pdf_path, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+    assert _cached_pdf_fingerprint(pdf_path) == cached_before
+
+    ocr_calls = {"n": 0}
+    res = run_index_pipeline(
+        vault,
+        keys=["P_AUTH"],
+        expected_plan_token=plan1["plan_token"],
+        require_plan_token_for_remote=True,
+        ocr_runner=lambda _v, _ks: ocr_calls.__setitem__("n", ocr_calls["n"] + 1) or {"succeeded": [], "failed": []},
+    )
+    assert res["ok"] is False
+    assert res["error_code"] == "action.confirmation_required"
+    assert res["reason"] == "plan_token_mismatch"
+    assert ocr_calls["n"] == 0
