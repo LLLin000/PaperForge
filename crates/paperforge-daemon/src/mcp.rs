@@ -1700,10 +1700,11 @@ pub fn handle_mcp_check(vault: &Path, platform: &str) -> Value {
 }
 
 pub fn mcp_tools_list() -> Value {
-    let tools = vec![
+    let mut tools = vec![
             json!({
                 "name": "paperforge_brief",
-                "description": "Fast (<5ms) session handoff returning vault paths, runtime health, live Obsidian daemon jobs/barriers, library stats, collection hierarchy, capabilities, blocked actions, actionable hints, and optional single-paper snapshot. Automatically heals missing logs/ or unbuilt SQLite index in-place.",
+                "description": "Fast session handoff returning vault paths, runtime health, live Obsidian daemon jobs/barriers, library stats, collection hierarchy, capabilities, blocked actions, actionable hints, and optional single-paper snapshot. Automatically heals missing logs/ or unbuilt SQLite index in-place.",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1714,7 +1715,8 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_search",
-                "description": "Fast (<2ms) metadata FTS5 search over title, abstract, authors, journal, domain, and collections.",
+                "description": "Fast metadata FTS5 search over title, abstract, authors, journal, domain, and collections.",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["query"],
@@ -1734,6 +1736,7 @@ pub fn mcp_tools_list() -> Value {
             json!({
                 "name": "paperforge_library_query",
                 "description": "Filtered and paginated SQLite SSOT library snapshot (Base table view) without flooding context.",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1752,7 +1755,8 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_paper_board",
-                "description": "Fast (<5ms) native Rust Blackboard for a single paper with strict epistemic separation: Tier 1 primary source inventory (index_status, structure tree, figure/table objects), Tier 2 user highlights & questions, and Tier 3 historical AI memory/annotations/reading-log pointers only (call paperforge_pull to hydrate by ID).",
+                "description": "Native Rust Blackboard for a single paper with strict epistemic separation: Tier 1 primary source inventory (index_status, structure tree, figure/table objects), Tier 2 user highlights & questions, and Tier 3 historical AI memory/annotations/reading-log pointers only (call paperforge_pull to hydrate by ID).",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key"],
@@ -1764,7 +1768,8 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_pull",
-                "description": "Fast (<3ms) pull-by-ID accessor for lazy hydration of folded Paper Board items (memory facets, annotations, reading_log, structure nodes, or figure/table objects).",
+                "description": "Pull-by-ID accessor for lazy hydration of folded Paper Board items (memory facets, annotations, reading_log, structure nodes, or figure/table objects).",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key", "kind"],
@@ -1782,6 +1787,7 @@ pub fn mcp_tools_list() -> Value {
             json!({
                 "name": "paperforge_paper_context",
                 "description": "Load full context pack for a single paper including structure tree, fulltext path, user PDF annotations/questions, AI annotations, and Living Paper Memory Card facets.",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["key"],
@@ -1795,6 +1801,7 @@ pub fn mcp_tools_list() -> Value {
             json!({
                 "name": "paperforge_read_paper",
                 "description": "Read paper fulltext cleanly from OCR fulltext.md OR directly from native PDF pages when OCR is pending/incomplete. Supports page ranges (e.g. '1-3' or '2'), section filtering, lightweight [p.N·anchor_id] tags, and figure/table object catalogs.",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key"],
@@ -1812,6 +1819,7 @@ pub fn mcp_tools_list() -> Value {
             json!({
                 "name": "paperforge_view_pdf",
                 "description": "Inspect a PDF figure, table, page region, or full page visually (returns cropped OCR image when available or renders crisp PNG on demand).",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key"],
@@ -1834,6 +1842,7 @@ pub fn mcp_tools_list() -> Value {
             json!({
                 "name": "paperforge_retrieve",
                 "description": "Fulltext evidence retrieval across OCR body units and vector embeddings (use deep=true to force FTS5 BM25 when vectors are disabled/building).",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["query"],
@@ -1903,6 +1912,7 @@ pub fn mcp_tools_list() -> Value {
             json!({
                 "name": "paperforge_annotations",
                 "description": "Inspect or manage PDF sidecar annotations for a paper: list user/AI annotations, adopt an AI mark as permanent user highlight, clear AI marks by lens, or delete a specific annotation.",
+                "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key", "action"],
@@ -1918,6 +1928,7 @@ pub fn mcp_tools_list() -> Value {
             json!({
                 "name": "paperforge_memory_refine",
                 "description": "Evolve one cognitive facet of a paper's Living Paper Memory Card.",
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key", "facet", "content"],
@@ -1932,6 +1943,7 @@ pub fn mcp_tools_list() -> Value {
             json!({
                 "name": "paperforge_log_write",
                 "description": "Persist structured research records without shell escaping: reading_log entries (verified excerpt + usage), project_log entries (decisions/detours/reusable insights), or reusable methodology cards.",
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["kind"],
@@ -1952,12 +1964,13 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_job",
-                "description": "Inspect or control PaperForge background pipeline jobs: check live daemon/OCR/embedding/per-paper status, trigger targeted or collection OCR, build/rebuild vector embeddings, sync Zotero, reconcile vault state, or cancel an active job.",
+                "description": "Inspect or control PaperForge background pipeline jobs: check live daemon/OCR/embedding/per-paper status, run unified incremental indexing (`index`: OCR -> Memory -> Embedding), trigger standalone OCR or vector embeddings, sync Zotero, reconcile vault state, or cancel an active job.",
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true },
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": { "type": "string", "enum": ["status", "ocr", "embed", "sync", "reconcile", "cancel"] },
+                        "action": { "type": "string", "enum": ["status", "index", "ocr", "embed", "sync", "reconcile", "cancel"] },
                         "paper_keys": { "type": "array", "items": { "type": "string" } },
                         "collection": { "type": "string" },
                         "domain": { "type": "string" },
@@ -1971,6 +1984,17 @@ pub fn mcp_tools_list() -> Value {
                 }
             }),
     ];
+    for tool in &mut tools {
+        if let Some(obj) = tool.as_object_mut() {
+            let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if !obj.contains_key("annotations") && name == "paperforge_annotate_batch" {
+                obj.insert(
+                    "annotations".to_string(),
+                    json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }),
+                );
+            }
+        }
+    }
     json!({ "tools": tools })
 }
 
@@ -3615,7 +3639,7 @@ fn execute_mcp_tool_with_meta(
                 .unwrap_or("");
             if let Err(e) = validate_enum(
                 action,
-                &["status", "ocr", "embed", "sync", "reconcile", "cancel"],
+                &["status", "index", "ocr", "embed", "sync", "reconcile", "cancel"],
                 "action",
             ) {
                 return (Ok(tool_err(&e)), Some(vault), None);
@@ -3704,6 +3728,52 @@ fn execute_mcp_tool_with_meta(
                             "papers_status": papers_status,
                         }),
                     )))
+                }
+                "index" => {
+                    if dry_run {
+                        let mut argv = vec!["index".into()];
+                        if !paper_keys.is_empty() {
+                            for pk in &paper_keys {
+                                argv.push("--key".into());
+                                argv.push(pk.clone());
+                            }
+                        } else {
+                            argv.push("--all".into());
+                        }
+                        argv.push("--dry-run".into());
+                        argv.push("--json".into());
+                        Ok(call_python_tool(daemon, &vault, &argv, None))
+                    } else {
+                        let mut argv = vec![
+                            "action".into(),
+                            "run".into(),
+                            "index.run".into(),
+                        ];
+                        if !paper_keys.is_empty() {
+                            argv.push("--scope".into());
+                            argv.push("papers".into());
+                            for pk in &paper_keys {
+                                argv.push("--key".into());
+                                argv.push(pk.clone());
+                            }
+                        } else {
+                            argv.push("--scope".into());
+                            argv.push("all".into());
+                        }
+                        argv.push("--confirm".into());
+                        argv.push("--stream".into());
+                        let prio = if paper_keys.len() == 1 {
+                            Some(paper_keys[0].clone())
+                        } else {
+                            None
+                        };
+                        let res = daemon.submit_job(&vault, "index", Some(argv), prio, false);
+                        if res.get("accepted").and_then(|v| v.as_bool()) == Some(true) {
+                            Ok(tool_ok(pf_ok("job", res)))
+                        } else {
+                            Ok(tool_err(res.get("error").and_then(|v| v.as_str()).unwrap_or("Failed to submit index job")))
+                        }
+                    }
                 }
                 "ocr" => {
                     let mut argv = vec!["ocr".into(), "run".into()];

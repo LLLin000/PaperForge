@@ -275,3 +275,153 @@ def test_action_registry_preflight_and_cli_dry_run(tmp_path: Path, monkeypatch) 
     assert payload["ok"] is True
     assert payload["command"] == "index"
     assert payload["data"]["needs_ocr_keys"] == ["PAP_CLI"]
+    assert "PaddleOCR" in payload["data"]["upload_disclosure"]
+
+
+def test_derive_paper_index_status_parity_edge_cases() -> None:
+    from paperforge.services.index_pipeline import derive_paper_index_status
+
+    for processing_st in ("processing", "queued", "running", "in_progress"):
+        assert derive_paper_index_status(has_pdf=True, has_ocr=True, body_units_count=5, valid_vector_count=5, ocr_status=processing_st) == "indexing"
+    for err_st in ("failed", "error", "done_incomplete"):
+        assert derive_paper_index_status(has_pdf=True, has_ocr=True, body_units_count=5, valid_vector_count=5, ocr_status=err_st) == "needs_repair"
+    assert derive_paper_index_status(has_pdf=False, has_ocr=True, body_units_count=3, valid_vector_count=0, ocr_status="done") == "indexed_text_only"
+    assert derive_paper_index_status(has_pdf=False, has_ocr=False, body_units_count=0, valid_vector_count=0, ocr_status="pending") == "no_pdf"
+
+
+def test_pdf_replacement_invalidates_stale_ocr_artifacts(tmp_path: Path, monkeypatch) -> None:
+    from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
+
+    vault = tmp_path / "vault"
+    pdf_file = vault / "Resources" / "Literature" / "Ortho" / "PAP_REP - Test" / "PAP_REP.pdf"
+    pdf_file.parent.mkdir(parents=True, exist_ok=True)
+    pdf_file.write_bytes(b"%PDF-1.4 original content")
+    orig_fp = compute_pdf_fingerprint(pdf_file)
+
+    item = _make_item("PAP_REP", ocr_status="done")
+    item["pdf_path"] = "Resources/Literature/Ortho/PAP_REP - Test/PAP_REP.pdf"
+    _seed_library(vault, [item])
+    _write_minimal_ocr_artifacts(vault, "PAP_REP")
+    (vault / ".paperforge" / "ocr" / "PAP_REP" / "meta.json").write_text(
+        json.dumps({"ocr_status": "done", "raw_version": {"pdf_fingerprint": orig_fp}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: False)
+
+    plan_fresh = plan_index_run(vault, keys=["PAP_REP"])
+    assert plan_fresh["skip_ocr_keys"] == ["PAP_REP"]
+    assert plan_fresh["needs_ocr_keys"] == []
+
+    # Replace PDF bytes -> old fingerprint must invalidate OCR skip
+    pdf_file.write_bytes(b"%PDF-1.4 replaced edition")
+    plan_stale = plan_index_run(vault, keys=["PAP_REP"])
+    assert plan_stale["needs_ocr_keys"] == ["PAP_REP"]
+    assert plan_stale["pdf_replaced_keys"] == ["PAP_REP"]
+
+
+def test_inter_stage_cancellation_preserves_ocr_and_skips_downstream(tmp_path: Path, monkeypatch) -> None:
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("PAP_CAN", ocr_status="pending")])
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    stopped = {"flag": False}
+
+    class _Hooks:
+        phase = staticmethod(lambda _p: None)
+        progress = None
+
+        @staticmethod
+        def is_stopped() -> bool:
+            return stopped["flag"]
+
+    def _fake_ocr(v: Path, target_keys: list[str]) -> dict:
+        for k in target_keys:
+            _write_minimal_ocr_artifacts(v, k, snippet="OCR before cancel.")
+        stopped["flag"] = True
+        return {"succeeded": list(target_keys), "failed": []}
+
+    called = {"mem": False, "emb": False}
+
+    res = run_index_pipeline(
+        vault,
+        keys=["PAP_CAN"],
+        hooks=_Hooks(),
+        ocr_runner=_fake_ocr,
+        memory_runner=lambda _v, _k: called.__setitem__("mem", True) or {"ok": True},
+        embed_runner=lambda _v, _k: called.__setitem__("emb", True) or {"ok": True},
+    )
+    assert res["ok"] is False
+    assert res["cancelled"] is True
+    assert res["error_code"] == "action.cancelled"
+    assert res["stages"]["ocr"]["status"] == "completed"
+    assert res["stages"]["memory"]["status"] == "cancelled"
+    assert res["stages"]["embedding"]["status"] == "cancelled"
+    assert called["mem"] is False and called["emb"] is False
+
+
+def test_concurrent_lock_and_embed_only_failure_preserves_ocr_status(tmp_path: Path, monkeypatch) -> None:
+    import os
+
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("PAP_LOCK", ocr_status="done")])
+    _write_minimal_ocr_artifacts(vault, "PAP_LOCK")
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    lock_file = get_memory_db_path(vault).parent / ".index-pipeline.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_file.write_text(str(os.getpid()), encoding="ascii")
+    try:
+        busy = run_index_pipeline(vault, keys=["PAP_LOCK"])
+        assert busy["ok"] is False
+        assert busy["error_code"] == "action.busy"
+    finally:
+        lock_file.unlink()
+
+    res = run_index_pipeline(
+        vault,
+        keys=["PAP_LOCK"],
+        embed_runner=lambda _v, ks: {"ok": False, "succeeded": [], "failed": list(ks)},
+    )
+    assert res["ok"] is False
+    assert res["failed_keys"] == ["PAP_LOCK"]
+    assert res["final_status_by_key"]["PAP_LOCK"] == "indexed_text_only"
+
+
+def test_embedding_model_change_flags_rebuild_and_blocks_mixed_scoped_vectors(tmp_path: Path, monkeypatch) -> None:
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("PAP_MOD", ocr_status="done")])
+    _write_minimal_ocr_artifacts(vault, "PAP_MOD")
+    build_for_keys(vault, keys=None)
+
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_schema(conn)
+        conn.execute(
+            "INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (1, 'PAP_MOD', 0, 'PAP_MOD:u1', 'sample')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+    monkeypatch.setattr(
+        "paperforge.services.index_pipeline._assess_vector_compat",
+        lambda _v: (False, ("vector.identity_changed",), True, "old-embed-model", "new-embed-model"),
+    )
+
+    plan = plan_index_run(vault, keys=["PAP_MOD"])
+    assert plan["vector_rebuild_required"] is True
+    assert plan["already_indexed_keys"] == []
+    assert plan["needs_embed_keys"] == ["PAP_MOD"]
+    assert "old-embed-model" in plan["upload_disclosure"]
+    assert "new-embed-model" in plan["upload_disclosure"]
+
+    res = run_index_pipeline(vault, keys=["PAP_MOD"])
+    assert res["ok"] is False
+    assert res["stages"]["embedding"]["reason"] == "vector_substrate_incompatible"
+    assert res["final_status_by_key"]["PAP_MOD"] == "indexed_text_only"

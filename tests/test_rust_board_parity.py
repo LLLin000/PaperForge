@@ -212,3 +212,82 @@ def test_rust_daemon_matches_python_cli_on_read_anchors_and_memory_card(tmp_path
     assert board_json["native_rust"] is True
     assert board_json["tier1_inventory"]["index_status"] == "indexed_text_only"
     assert "ROI 特征参数验证记录。" not in json.dumps(board_json, ensure_ascii=False)
+
+
+def test_rust_deleted_paper_no_resurrection_and_mcp_14_tools_with_index(tmp_path: Path) -> None:
+    from paperforge.memory.db import get_connection, get_memory_db_path
+    from paperforge.services.index_pipeline import derive_paper_index_status
+
+    vault = _seed_parity_vault(tmp_path, key="PAR_DEL")
+    bin_path = _daemon_bin()
+
+    # 1. Verify status parity when ocr_status is `processing`
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        conn.execute("UPDATE papers SET ocr_status = 'processing' WHERE zotero_key = 'PAR_DEL'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    snap_proc = subprocess.run(
+        [str(bin_path), "--stdio"],
+        input=json.dumps({"id": 10, "op": "cli.exec", "vault": str(vault), "argv": ["memory-card", "base-snapshot", "--json"]})
+        + "\n"
+        + json.dumps({"id": 11, "op": "shutdown"})
+        + "\n",
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=True,
+    )
+    snap_frame = json.loads(snap_proc.stdout.splitlines()[0])
+    rs_row = json.loads(snap_frame["stdout"])["data"]["rows"]["PAR_DEL"]
+    py_expected = derive_paper_index_status(
+        has_pdf=True,
+        has_ocr=False,
+        body_units_count=int(rs_row["body_units_count"]),
+        valid_vector_count=int(rs_row["valid_vector_count"]),
+        ocr_status="processing",
+    )
+    assert rs_row["index_status"] == py_expected == "indexing"
+
+    # 2. Delete from SQLite `papers` while stale formal-library.json still contains PAR_DEL
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        conn.execute("DELETE FROM paper_memory_cards WHERE zotero_key = 'PAR_DEL'")
+        conn.execute("DELETE FROM papers WHERE zotero_key = 'PAR_DEL'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    del_proc = subprocess.run(
+        [str(bin_path), "--vault", str(vault), "paper-board", "--key", "PAR_DEL"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert del_proc.returncode != 0
+
+    # 3. Verify --mcp tools/list exposes all 14 tools, MCP annotations hints, and paperforge_job action='index'
+    mcp_reqs = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "audit", "version": "1.0"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+        ]
+    ) + "\n"
+    mcp_proc = subprocess.run(
+        [str(bin_path), "--mcp", "--vault", str(vault)],
+        input=mcp_reqs,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=True,
+    )
+    lines = [json.loads(line) for line in mcp_proc.stdout.splitlines() if line.strip()]
+    tools_resp = next(m for m in lines if m.get("id") == 2)
+    tools = tools_resp["result"]["tools"]
+    assert len(tools) == 14
+    by_name = {t["name"]: t for t in tools}
+    assert by_name["paperforge_paper_board"]["annotations"]["readOnlyHint"] is True
+    assert by_name["paperforge_job"]["annotations"]["readOnlyHint"] is False
+    assert "index" in by_name["paperforge_job"]["inputSchema"]["properties"]["action"]["enum"]

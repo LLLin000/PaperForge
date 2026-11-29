@@ -19,10 +19,10 @@ pub fn derive_index_status(
     has_blocks_structured: bool,
 ) -> &'static str {
     let st = ocr_status.trim().to_ascii_lowercase();
-    if st == "processing" {
+    if matches!(st.as_str(), "processing" | "queued" | "running" | "in_progress") {
         return "indexing";
     }
-    if st == "failed" || st == "done_incomplete" {
+    if matches!(st.as_str(), "failed" | "error" | "done_incomplete") {
         return "needs_repair";
     }
     if body_units_count > 0 || has_blocks_structured {
@@ -139,9 +139,11 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
     let mut paper_root = String::new();
     let mut body_units_count: i64 = 0;
     let mut valid_vector_count: i64 = 0;
+    let mut db_has_papers_table = false;
 
     if let Some(conn) = open_readonly_db(&db_path) {
         if table_exists(&conn, "papers") {
+            db_has_papers_table = true;
             let cols = table_columns(&conn, "papers");
             let has = |c: &str| cols.iter().any(|x| x == c);
             let col_s = |c: &str, default_expr: &str| -> String {
@@ -263,8 +265,9 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
         }
     }
 
-    // Fallback to formal-library.json if DB didn't have the paper
-    if zotero_key.is_empty() {
+    // Fallback to formal-library.json only when SQLite `papers` table does not exist
+    // yet (never resurrect deleted papers from stale JSON when SQLite SSOT is present).
+    if zotero_key.is_empty() && !db_has_papers_table {
         if let Some(idx_str) = paths.get("index").and_then(|v| v.as_str()) {
             if let Ok(raw) = fs::read_to_string(idx_str) {
                 if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -829,8 +832,33 @@ fn canonical_block_anchor_id(blk: &Value, page_no: i64) -> String {
     }
 }
 
-fn count_blocks_pages(ocr_dir: &Path) -> (bool, i64) {
+fn read_ocr_meta_summary(ocr_dir: &Path) -> (i64, bool) {
+    let meta_path = ocr_dir.join("meta.json");
+    let Ok(raw) = fs::read_to_string(&meta_path) else {
+        return (0, false);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return (0, false);
+    };
+    let pages = val.get("page_count").and_then(|v| v.as_i64()).unwrap_or(0);
+    let derived_stale = val
+        .get("derived_stale")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    (pages, derived_stale)
+}
+
+fn count_blocks_pages(ocr_dir: &Path, meta_page_count: i64) -> (bool, i64) {
     let sb_path = ocr_dir.join("structure").join("blocks.structured.jsonl");
+    let has_blocks = fs::metadata(&sb_path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if !has_blocks {
+        return (false, 0);
+    }
+    if meta_page_count > 0 {
+        return (true, meta_page_count);
+    }
     let Ok(raw) = fs::read_to_string(&sb_path) else {
         return (false, 0);
     };
@@ -863,7 +891,9 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
     let conn_opt = open_readonly_db(&resolved.db_path);
     let conn_ref = conn_opt.as_ref();
 
-    let (has_blocks_structured, blocks_max_page) = count_blocks_pages(&resolved.ocr_dir);
+    let (meta_page_count, derived_stale) = read_ocr_meta_summary(&resolved.ocr_dir);
+    let (has_blocks_structured, blocks_max_page) =
+        count_blocks_pages(&resolved.ocr_dir, meta_page_count);
     let fulltext_ready =
         has_blocks_structured || resolved.ocr_dir.join("fulltext.md").is_file();
     let index_status = derive_index_status(
@@ -1000,6 +1030,7 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
         "tier1_inventory": {
             "authority": "primary_source",
             "index_status": index_status,
+            "derived_stale": derived_stale,
             "page_count": page_count,
             "blocks_ready": has_blocks_structured,
             "fulltext_ready": fulltext_ready,
