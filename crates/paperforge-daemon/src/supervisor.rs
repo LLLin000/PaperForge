@@ -8,7 +8,7 @@ use crate::platform::{
 };
 use crate::query_ops::{open_readonly_db, read_state_seq, resolve_engine_dir};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -273,7 +273,7 @@ struct InnerState {
     base_snapshot_cache: VecDeque<CachedBaseSnapshot>,
     notices: VecDeque<Value>,
     active_jobs: HashMap<String, Arc<Mutex<JobRecord>>>,
-    delegated_pids: HashSet<u32>,
+    delegated_pids: HashMap<u32, String>,
     recent_jobs: VecDeque<Value>,
     exclusive_barriers: HashMap<String, String>,
     followup_heal_priority: HashMap<String, String>,
@@ -300,7 +300,7 @@ impl NativeControlDaemon {
                 base_snapshot_cache: VecDeque::new(),
                 notices: VecDeque::new(),
                 active_jobs: HashMap::new(),
-                delegated_pids: HashSet::new(),
+                delegated_pids: HashMap::new(),
                 recent_jobs: VecDeque::new(),
                 exclusive_barriers: HashMap::new(),
                 followup_heal_priority: HashMap::new(),
@@ -636,10 +636,11 @@ impl NativeControlDaemon {
 
     pub fn acquire_exclusive_barrier(&self, vault: &Path, reason: &str) {
         let vkey = Self::norm_vault(vault);
-        let to_cancel: Vec<String> = {
+        let (to_cancel, delegated_to_reap): (Vec<String>, Vec<u32>) = {
             let mut g = self.inner.lock().unwrap();
             g.exclusive_barriers.insert(vkey.clone(), reason.to_string());
-            g.active_jobs
+            let jobs = g
+                .active_jobs
                 .iter()
                 .filter_map(|(jid, job_arc)| {
                     let j = job_arc.lock().unwrap();
@@ -649,12 +650,33 @@ impl NativeControlDaemon {
                         None
                     }
                 })
-                .collect()
+                .collect();
+            let pids = g
+                .delegated_pids
+                .iter()
+                .filter_map(|(&pid, pv)| if *pv == vkey { Some(pid) } else { None })
+                .collect();
+            (jobs, pids)
         };
         for jid in to_cancel {
             let _ = self.cancel_job(&jid, 1500, true);
         }
-        self.write_heartbeat(vault);
+        if !delegated_to_reap.is_empty() {
+            for &pid in &delegated_to_reap {
+                kill_pid_tree(pid);
+            }
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                if delegated_to_reap.iter().all(|&pid| !is_pid_alive(pid, None)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            let mut g = self.inner.lock().unwrap();
+            for pid in delegated_to_reap {
+                g.delegated_pids.remove(&pid);
+            }
+        }
     }
 
     pub fn release_exclusive_barrier(&self, vault: &Path) {
@@ -1474,7 +1496,7 @@ impl NativeControlDaemon {
             let g = self.inner.lock().unwrap();
             (
                 g.active_jobs.keys().cloned().collect(),
-                g.delegated_pids.iter().copied().collect(),
+                g.delegated_pids.keys().copied().collect(),
             )
         };
         for jid in ids {
@@ -1673,9 +1695,11 @@ impl NativeControlDaemon {
 
         if let Some(v) = vault {
             if is_exclusive_upgrade {
+                self.invalidate_vault(Some(v));
                 self.acquire_exclusive_barrier(v, "upgrade_cutover_or_rollback");
+            } else {
+                let _ = self.get_or_refresh_vault(v);
             }
-            let _ = self.get_or_refresh_vault(v);
         }
 
         let mut cmd = Command::new(py_exe);
@@ -1707,7 +1731,11 @@ impl NativeControlDaemon {
             Ok(mut child) => {
                 attach_child_to_job(&child);
                 let pid = child.id();
-                self.inner.lock().unwrap().delegated_pids.insert(pid);
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .delegated_pids
+                    .insert(pid, vkey_str.clone());
                 if let Some(secret_in) = stdin_text {
                     if let Some(mut sin) = child.stdin.take() {
                         let _ = sin.write_all(secret_in.as_bytes());
@@ -1898,5 +1926,66 @@ mod tests {
         assert_eq!(res["coalesced"], true);
         assert_eq!(res["job"]["job_id"], active_id);
         assert_eq!(sup.inner.lock().unwrap().active_jobs.len(), 1);
+    }
+
+    #[test]
+    fn exclusive_barrier_reaps_vault_delegated_pids_and_keeps_other_vaults() {
+        let tmp = env::temp_dir().join(format!("pf_barrier_reap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let vault_a = tmp.join("vault_a");
+        let vault_b = tmp.join("vault_b");
+        fs::create_dir_all(&vault_a).unwrap();
+        fs::create_dir_all(&vault_b).unwrap();
+
+        let spawn_sleeper = || -> Child {
+            if cfg!(windows) {
+                Command::new("ping")
+                    .args(["-n", "15", "127.0.0.1"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            } else {
+                Command::new("sleep")
+                    .arg("15")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            }
+        };
+
+        let mut child_a = spawn_sleeper();
+        let mut child_b = spawn_sleeper();
+        let pid_a = child_a.id();
+        let pid_b = child_b.id();
+
+        let sup = NativeControlDaemon::new(None, None);
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.delegated_pids.insert(pid_a, NativeControlDaemon::norm_vault(&vault_a));
+            g.delegated_pids.insert(pid_b, NativeControlDaemon::norm_vault(&vault_b));
+        }
+
+        sup.acquire_exclusive_barrier(&vault_a, "upgrade_cutover_or_rollback");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if matches!(child_a.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(matches!(child_a.try_wait(), Ok(Some(_))));
+        assert!(matches!(child_b.try_wait(), Ok(None)));
+        {
+            let g = sup.inner.lock().unwrap();
+            assert!(!g.delegated_pids.contains_key(&pid_a));
+            assert!(g.delegated_pids.contains_key(&pid_b));
+        }
+
+        let _ = child_b.kill();
+        let _ = child_b.wait();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

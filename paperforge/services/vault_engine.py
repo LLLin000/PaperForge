@@ -199,7 +199,13 @@ def quarantine_move(
     ``backup_dir/<uuid>/<name>`` and records a ``manifest.json`` after
     enforcing the same fail-closed containment check.
     """
-    from paperforge.worker.trash import DangerousPathError, MANIFEST_NAME, trash_remove, validate_target
+    from paperforge.worker.trash import (
+        DangerousPathError,
+        MANIFEST_NAME,
+        move_to_trash_atomic,
+        trash_remove,
+        validate_target,
+    )
 
     if backup_dir is None:
         return trash_remove(
@@ -221,7 +227,7 @@ def quarantine_move(
     dest_root = Path(backup_dir) / record_id
     dest_root.mkdir(parents=True, exist_ok=True)
     dest = dest_root / resolved.name
-    shutil.move(str(resolved), str(dest))
+    move_to_trash_atomic(resolved, dest)
     manifest = {
         "quarantine_id": record_id,
         "operation": operation,

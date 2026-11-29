@@ -16,9 +16,13 @@ fail-closed replacement:
 
 from __future__ import annotations
 
+import errno
+import gc
 import json
 import logging
+import os
 import shutil
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,6 +75,24 @@ def validate_target(target: Path | None, *, allowed_root: Path) -> Path:
     return resolved
 
 
+def move_to_trash_atomic(src: Path, dst: Path, *, retries: int = 8, delay_sec: float = 0.25) -> None:
+    """Atomically move *src* to *dst*, retrying Windows locks and never falling back to copytree on lock."""
+    for attempt in range(max(1, retries)):
+        try:
+            os.rename(str(src), str(dst))
+            return
+        except PermissionError:
+            if attempt + 1 >= max(1, retries):
+                raise
+            gc.collect()
+            time.sleep(delay_sec)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                shutil.move(str(src), str(dst))
+                return
+            raise
+
+
 def trash_remove(
     target: Path | None,
     *,
@@ -99,9 +121,9 @@ def trash_remove(
     dest_root.mkdir(parents=True, exist_ok=True)
     dest = dest_root / resolved.name
 
-    # Move (not copy+delete, not rmtree).  On failure the data remains at
-    # the source — the safe failure mode.
-    shutil.move(str(resolved), str(dest))
+    # Atomic rename (retrying transient Windows handle locks; copy+move ONLY on EXDEV).
+    # On failure the data stays safely in place without partial copy into trash.
+    move_to_trash_atomic(resolved, dest)
 
     manifest = {
         "trash_id": record_id,
@@ -185,7 +207,7 @@ def restore_trash(vault: Path, trash_id: str) -> Path:
         if original.exists():
             raise FileExistsError(f"original path already exists: {original}")
         original.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(trashed), str(original))
+        move_to_trash_atomic(trashed, original)
 
         # PF-MIG-016: Remove stale manifest and empty container dirs so restored
         # items never linger as ghost entries in `trash list`.

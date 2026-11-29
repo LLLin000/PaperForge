@@ -1155,6 +1155,63 @@ def gate_s14_unbounded_storage_and_retention() -> GateResult:
     )
 
 
+def gate_s15_unsafe_shutil_move(files: list[Path]) -> GateResult:
+    """S15 (P4): Forbid raw shutil.move() in backend code outside cross-device EXDEV trash fallback."""
+    findings: list[AuditFinding] = []
+    for fp in files:
+        rel = _rel(fp)
+        txt = fp.read_text(encoding="utf-8", errors="ignore")
+        if "shutil" not in txt or "move" not in txt:
+            continue
+        try:
+            tree = ast.parse(txt, filename=rel)
+        except SyntaxError:
+            continue
+
+        imported_move_aliases: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "shutil":
+                for alias in node.names:
+                    if alias.name == "move":
+                        imported_move_aliases.add(alias.asname or alias.name)
+
+        allowed_ranges: list[tuple[int, int]] = []
+        if rel == "paperforge/worker/trash.py":
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == "move_to_trash_atomic":
+                    allowed_ranges.append((node.lineno, getattr(node, "end_lineno", node.lineno)))
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fname = _full_attr_name(node.func)
+            if fname != "shutil.move" and fname not in imported_move_aliases:
+                continue
+            ln = getattr(node, "lineno", 1)
+            if any(start <= ln <= end for start, end in allowed_ranges):
+                continue
+            findings.append(
+                AuditFinding(
+                    gate="S15",
+                    pillar="P4",
+                    severity="P0",
+                    file=rel,
+                    line=ln,
+                    symbol=fname,
+                    message="Use try_atomic_dir_rename / _move_file_safe / move_to_trash_atomic instead of raw shutil.move",
+                )
+            )
+
+    return GateResult(
+        gate_id="S15_unsafe_shutil_move",
+        title="No Raw shutil.move() Copytree-Nesting Calls",
+        pillar="P4",
+        status="FAIL" if findings else "PASS",
+        summary=f"{len(findings)} unsafe shutil.move() site(s) found",
+        findings=findings,
+    )
+
+
 def _dir_size_and_subdirs(root: Path) -> tuple[int, int]:
     if not root.is_dir() or root.is_symlink():
         return 0, 0
@@ -1468,6 +1525,7 @@ def main(argv: list[str] | None = None) -> int:
         gate_s12_polyglot_schema_parity(),
         gate_s13_external_api_and_zotero_safety(py_files),
         gate_s14_unbounded_storage_and_retention(),
+        gate_s15_unsafe_shutil_move(py_files),
     ]
 
     if args.vault is not None:

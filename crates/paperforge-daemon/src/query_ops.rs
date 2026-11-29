@@ -1025,6 +1025,61 @@ fn bounded_tier2_rescue_probe(vault: &Path) -> Vec<String> {
     tier2
 }
 
+fn has_legacy_engine_artifacts(dir: &Path) -> bool {
+    const ENGINE_SUBDIRS: &[&str] = &[
+        "indexes",
+        "ocr",
+        "exports",
+        "trash",
+        "backups",
+        "cache",
+        "logs",
+        "tmp",
+        "temp",
+        "zotero",
+        "config",
+        "state",
+        "staging",
+        "worker",
+        "methodology",
+        "audits",
+        "pending_ops",
+        "quarantine",
+    ];
+    const ENGINE_FILES: &[&str] = &[
+        "paperforge.db",
+        "formal-library.json",
+        "ocr_queue.json",
+        "deep-reading-queue.md",
+        "deep-reading-queue.md.edtz",
+        ".ocr_rebuild_checkpoint.json",
+        ".migration-journal.json",
+        "cli.py",
+        "_loss_survey_expanded.md",
+        "bio-analysis-for-gpt.md",
+    ];
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let lower = entry.file_name().to_string_lossy().to_lowercase();
+        if meta.is_dir() && ENGINE_SUBDIRS.contains(&lower.as_str()) {
+            return true;
+        }
+        if meta.is_file() && (ENGINE_FILES.contains(&lower.as_str()) || lower.starts_with("_tmp_")) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fast Zero-Python `upgrade --plan --json` fallback so brand-new users see zero
 /// prompts and veteran users immediately see the non-blocking upgrade banner even
 /// before Python finishes installing!
@@ -1049,12 +1104,15 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
     let mut tier1_evidence: Vec<String> = Vec::new();
     let mut has_legacy_dir = false;
     let mut legacy_rel: Option<String> = None;
+    let mut legacy_dirs_found: Vec<PathBuf> = Vec::new();
+    let mut configured_sys_dir = String::new();
     for (cand, label) in [
         (&legacy_sys, "System/PaperForge"),
         (&legacy_99, "99_System/PaperForge"),
     ] {
         if cand.is_dir() {
             has_legacy_dir = true;
+            legacy_dirs_found.push(cand.to_path_buf());
             if legacy_rel.is_none() {
                 legacy_rel = Some(label.to_string());
             }
@@ -1079,10 +1137,12 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                     .or_else(|| obj.get("system_dir").and_then(|v| v.as_str()))
                     .map(str::trim)
                     .unwrap_or("");
+                configured_sys_dir = sys_d.to_string();
                 if !sys_d.is_empty() && sys_d != ".paperforge" {
                     let cand = vault.join(sys_d).join("PaperForge");
                     if cand.is_dir() {
                         has_legacy_dir = true;
+                        legacy_dirs_found.push(cand);
                         let rel = format!("{sys_d}/PaperForge");
                         if legacy_rel.is_none() {
                             legacy_rel = Some(rel.clone());
@@ -1147,6 +1207,14 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                     .unwrap_or(0);
             }
         }
+    }
+
+    if manifest_present
+        && manifest_layout_version >= CURRENT_LAYOUT_VERSION
+        && configured_sys_dir == ".paperforge"
+        && has_legacy_dir
+    {
+        has_legacy_dir = legacy_dirs_found.iter().any(|p| has_legacy_engine_artifacts(p));
     }
 
     let mut tier2_evidence: Vec<String> = Vec::new();
@@ -1356,42 +1424,12 @@ fn auto_detect_zotero_dir() -> Option<PathBuf> {
     None
 }
 
-/// Native Zero-Python `paperforge zotero detect [--path DIR] --json`.
-pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
-    let explicit = path_arg
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| crate::config_ops::expand_tilde(s));
-    let detected = explicit.or_else(auto_detect_zotero_dir);
-    let Some(zdir) = detected else {
-        let out = pf_ok(
-            "zotero detect",
-            json!({
-                "found": false,
-                "zotero_dir": "",
-                "total_papers": 0,
-                "collections": [],
-            }),
-        );
-        return (0, format!("{out}\n"), String::new());
-    };
-    let db_src = zdir.join("zotero.sqlite");
-    if !db_src.is_file() {
-        let out = pf_ok(
-            "zotero detect",
-            json!({
-                "found": false,
-                "zotero_dir": zdir.to_string_lossy(),
-                "total_papers": 0,
-                "collections": [],
-            }),
-        );
-        return (0, format!("{out}\n"), String::new());
-    }
-
-    // Transactionally consistent read-only snapshot using SQLite Online Backup API
-    // (safe while Zotero desktop is open and writing to WAL; never writes to zotero.sqlite).
-    let tmp_dir = std::env::temp_dir().join(format!(
+fn try_snapshot_zotero_in_parent(
+    src_db: &Path,
+    zdir: &Path,
+    parent_dir: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let tmp_dir = parent_dir.join(format!(
         "pf_zot_rust_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -1400,23 +1438,14 @@ pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
             .unwrap_or(0)
     ));
     if let Err(e) = fs::create_dir_all(&tmp_dir) {
-        let out = pf_err(
-            "zotero detect",
-            "ZOTERO_SNAPSHOT_FAILED",
-            &format!("Failed to prepare temporary snapshot directory: {e}"),
-            json!({ "zotero_dir": zdir.to_string_lossy() }),
-            &[],
-        );
-        return (1, format!("{out}\n"), String::new());
+        return Err(format!("Failed to prepare temporary snapshot directory: {e}"));
     }
     let snap_db = tmp_dir.join("zotero.sqlite");
-    let src_db = zdir.join("zotero.sqlite");
-
     let mut snap_ok = false;
     let mut last_err = String::new();
 
     // Primary path: SQLite Online Backup API from read-only source connection
-    if let Some(src_conn) = open_readonly_db(&src_db) {
+    if let Some(src_conn) = open_readonly_db(src_db) {
         match Connection::open(&snap_db) {
             Ok(mut dst_conn) => {
                 match rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
@@ -1455,7 +1484,7 @@ pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
                 .collect()
         };
         for _attempt in 0..3 {
-            let before = stat_sig(&zdir);
+            let before = stat_sig(zdir);
             let mut copy_ok = true;
             for suf in ["", "-wal", "-shm"] {
                 let src = zdir.join(format!("zotero.sqlite{suf}"));
@@ -1470,7 +1499,7 @@ pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
                     let _ = fs::remove_file(&dst);
                 }
             }
-            let after = stat_sig(&zdir);
+            let after = stat_sig(zdir);
             if copy_ok && before == after {
                 if let Some(check_conn) = open_readonly_db(&snap_db) {
                     let qc = check_conn
@@ -1494,15 +1523,76 @@ pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
         } else {
             last_err
         };
+        return Err(msg);
+    }
+    Ok((tmp_dir, snap_db))
+}
+
+/// Native Zero-Python `paperforge zotero detect [--path DIR] --json`.
+pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
+    let explicit = path_arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::config_ops::expand_tilde(s));
+    let detected = explicit.or_else(auto_detect_zotero_dir);
+    let Some(zdir) = detected else {
+        let out = pf_ok(
+            "zotero detect",
+            json!({
+                "found": false,
+                "zotero_dir": "",
+                "total_papers": 0,
+                "collections": [],
+            }),
+        );
+        return (0, format!("{out}\n"), String::new());
+    };
+    let src_db = zdir.join("zotero.sqlite");
+    if !src_db.is_file() {
+        let out = pf_ok(
+            "zotero detect",
+            json!({
+                "found": false,
+                "zotero_dir": zdir.to_string_lossy(),
+                "total_papers": 0,
+                "collections": [],
+            }),
+        );
+        return (0, format!("{out}\n"), String::new());
+    }
+
+    // Transactionally consistent read-only snapshot using SQLite Online Backup API
+    // (safe while Zotero desktop is open and writing to WAL; never writes to zotero.sqlite).
+    // If system temp lacks space or fails (e.g. full C: drive), retry once on zdir.parent().
+    let mut temp_parents = vec![std::env::temp_dir()];
+    if let Some(parent) = zdir.parent() {
+        if parent != zdir && parent.is_dir() && !temp_parents.iter().any(|p| p == parent) {
+            temp_parents.push(parent.to_path_buf());
+        }
+    }
+    let mut snap_res: Option<(PathBuf, PathBuf)> = None;
+    let mut last_err = String::new();
+    for parent in &temp_parents {
+        match try_snapshot_zotero_in_parent(&src_db, &zdir, parent) {
+            Ok(pair) => {
+                snap_res = Some(pair);
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    let Some((tmp_dir, snap_db)) = snap_res else {
         let out = pf_err(
             "zotero detect",
             "ZOTERO_DB_UNREADABLE",
-            &msg,
+            &last_err,
             json!({ "zotero_dir": zdir.to_string_lossy() }),
             &["Close Zotero or retry once Zotero finishes syncing."],
         );
         return (1, format!("{out}\n"), String::new());
-    }
+    };
 
     let Some(conn) = open_readonly_db(&snap_db) else {
         let _ = fs::remove_dir_all(&tmp_dir);

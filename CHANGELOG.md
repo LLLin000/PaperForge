@@ -4,6 +4,18 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.15] - 2026-11-29
+
+### Migration Overlap Self-Healing, Daemon Barrier Reaping & Diverse-User Resilience
+
+- **Zero-`shutil.move` Atomic Migration & Overlap Self-Healing (`core/fs_safe.py`, `storage_migration.py`, `vault_upgrade.py`, `trash.py`, `vault_engine.py`, `asset_index.py`, `memory/db.py`)**: Replaced directory `shutil.move()` calls across migration, trash/quarantine, domain moves, and corrupt DB quarantine with pure `os.rename` (`try_atomic_dir_rename`, `_move_file_safe`, `move_to_trash_atomic`), eliminating Windows `copytree` self-nesting (`indexes/indexes`); added `_flatten_nested_self_dir` self-healing (even when `legacy_pf` was already pruned) plus Rich-Wins SQLite arbitration, JSONL union merging, and `_prune_empty_legacy_tree` safe cleanup.
+- **Rust ControlDaemon Barrier Reaping & Provenance Parity (`supervisor.rs`, `query_ops.rs`, `vault_upgrade.py`)**: Updated `acquire_exclusive_barrier` to track and reap vault-scoped `delegated_pids` and suppress pre-cutover `write_heartbeat` races; aligned Python `detect_vault_provenance` and Rust `handle_zero_python_upgrade_plan` so preserved user notes inside `System/PaperForge` never re-trigger infinite upgrade loops.
+- **Read-Only, Multi-Root, Low-Temp-Space & Rollback Hardening (`core/io.py`, `zotero_sqlite.py`, `query_ops.rs`, `vault_upgrade.py`)**: Cleared DOS/POSIX read-only attributes during cutover, atomic replacement (`_atomic_replace_with_retry`), and stale Zotero export pruning; added `zdir.parent()` fallback for Zotero SQLite snapshots when system `TEMP` lacks disk space; migrated dual legacy roots (`System` + `99_System`) together; fixed same-drive `fast_cutover` disk-headroom overestimation; made pre-flight backup dirs strictly unique and shielded rollback target selection from secondary `.paperforge` repair snapshots.
+- **Plugin Settings Hydration & Defensive Modal (`main.ts`, `upgrade-modal.ts`)**: Synchronized `settings.system_dir = ".paperforge"`, `saveSettings()`, `_hydrateConfigMirrors()`, and background read-model refreshes after cutover, and guarded `PaperForgeUpgradeModal` against partial plan payloads.
+- **Static & Multi-Step Fuzz Verification Gates (`backend_audit.py`, `test_migration_multi_step_journeys.py`, `test_migration_stateful_fuzz.py`, `migration_fuzz_harness.py`, `installation-navigation.test.ts`)**: Added PBAF `S15_unsafe_shutil_move` gate (`15` static gates total), 11 multi-step integration journeys + 3-seed PR smoke fuzzer, L6 20-seed × 14-step Chaos stateful fuzzer + subprocess pull-the-plug drill, and frontend double-click/retry fuzz coverage.
+
+---
+
 ## [2.0.14] - 2026-11-28
 
 ### Veteran Upgrade UX & Latency Hardening (Desktop Acceptance Fixes)

@@ -322,6 +322,35 @@ def find_legacy_engine_dirs(vault_root: Path, configured_sys_dir: str = "") -> l
 
 _find_legacy_engine_dirs = find_legacy_engine_dirs
 
+_LEGACY_ENGINE_MARKER_FILES = frozenset({
+    "paperforge.db",
+    "formal-library.json",
+    "ocr_queue.json",
+    "deep-reading-queue.md",
+    "deep-reading-queue.md.edtz",
+    ".ocr_rebuild_checkpoint.json",
+    ".migration-journal.json",
+    "cli.py",
+    "_loss_survey_expanded.md",
+    "bio-analysis-for-gpt.md",
+})
+
+
+def _has_legacy_engine_artifacts(engine_dir: Path) -> bool:
+    """Return True if *engine_dir* still holds un-migrated PaperForge engine subdirs or state files."""
+    from paperforge.services.storage_migration import _ENGINE_SUBDIR_NAMES
+
+    engine_subdirs = {s.lower() for s in (set(_ENGINE_SUBDIR_NAMES) | {"zotero", "backups"})}
+    for child in safe_iterdir(engine_dir):
+        if child.is_symlink():
+            continue
+        lower_name = child.name.lower()
+        if safe_is_dir(child) and lower_name in engine_subdirs:
+            return True
+        if safe_is_file(child) and (lower_name in _LEGACY_ENGINE_MARKER_FILES or lower_name.startswith("_tmp_")):
+            return True
+    return False
+
 
 def detect_vault_provenance(vault: Path) -> dict[str, Any]:
     """Classify *vault* into ``standard_current`` | ``veteran_legacy`` | ``veteran_rescue`` | ``fresh_or_foreign``."""
@@ -375,6 +404,16 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
                 pdata.get(k) for k in ("_setup_complete", "last_seen_version", "_migrated_keys", "zotero_data_dir")
             ):
                 tier1_evidence.append("plugin_data.json")
+
+    if (
+        manifest is not None
+        and int(manifest.get("layout_version") or 0) >= CURRENT_LAYOUT_VERSION
+        and sys_d == ".paperforge"
+        and has_legacy_engine
+    ):
+        # Cutover preserves user-created files (e.g. System/PaperForge/user-keep.md) in place;
+        # only treat a remaining legacy folder as un-migrated if it still holds engine artifacts.
+        has_legacy_engine = any(_has_legacy_engine_artifacts(p) for p in seen_legacy_resolved)
 
     if (
         manifest is not None
@@ -576,8 +615,18 @@ def _snapshot_preflight_backups(
 
     Never copies plaintext secret files (``.env``) into the backup directory.
     """
-    snap_dir = vault_root / ".paperforge" / "backups" / f"upgrade-{_utcnow_compact()}"
-    snap_dir.mkdir(parents=True, exist_ok=True)
+    backups_root = vault_root / ".paperforge" / "backups"
+    backups_root.mkdir(parents=True, exist_ok=True)
+    stamp = _utcnow_compact()
+    seq = 0
+    while True:
+        name = f"upgrade-{stamp}" if seq == 0 else f"upgrade-{stamp}-{seq:02d}"
+        snap_dir = backups_root / name
+        try:
+            snap_dir.mkdir(parents=True, exist_ok=False)
+            break
+        except FileExistsError:
+            seq += 1
     for rel in (
         "paperforge.json",
         ".obsidian/plugins/paperforge/data.json",
@@ -1448,6 +1497,7 @@ def _reconcile_db_and_index_after_cutover(
     )
     from paperforge.memory.db import WriterLock, check_and_heal_fts, get_connection, get_memory_db_path
     from paperforge.memory.schema import ensure_schema
+    from paperforge.services.storage_migration import _move_file_safe
     from paperforge.services.vault_engine import rebuild_db_from_truth
 
     db_path = get_memory_db_path(vault_root)
@@ -1508,7 +1558,7 @@ def _reconcile_db_and_index_after_cutover(
             bak_dir = vault_root / ".paperforge" / "backups" / f"db-corrupt-{_utcnow_compact()}"
             bak_dir.mkdir(parents=True, exist_ok=True)
             with contextlib.suppress(OSError):
-                shutil.move(str(db_path), str(bak_dir / db_path.name))
+                _move_file_safe(db_path, bak_dir / db_path.name)
         if formal_idx_path.is_file():
             try:
                 rebuild_db_from_truth(vault_root, backup_existing=False)
@@ -1837,7 +1887,7 @@ def heal_vault_progressive(
     from paperforge.config import ConfigError, load_config, resolve_paths
     from paperforge.materialization.ocr import assess_ocr_bundle_atoms
     from paperforge.services.identity_resolver import scan_vault_identities
-    from paperforge.services.storage_migration import rewrite_visual_embeds_for_key
+    from paperforge.services.storage_migration import _move_file_safe, rewrite_visual_embeds_for_key
     from paperforge.services.vault_engine import (
         VaultOperationLock,
         quarantine_move,
@@ -1879,7 +1929,7 @@ def _heal_vault_progressive_locked(
     from paperforge.config import ConfigError, load_config, resolve_paths
     from paperforge.materialization.ocr import assess_ocr_bundle_atoms
     from paperforge.services.identity_resolver import scan_vault_identities
-    from paperforge.services.storage_migration import rewrite_visual_embeds_for_key
+    from paperforge.services.storage_migration import _move_file_safe, rewrite_visual_embeds_for_key
     from paperforge.services.vault_engine import (
         quarantine_move,
         read_vault_manifest,
@@ -1983,7 +2033,7 @@ def _heal_vault_progressive_locked(
                         old_note = ws.legacy_named_notes[0]
                 if old_note is not None and safe_is_file(old_note):
                     old_stem = unicodedata.normalize("NFC", old_note.stem)
-                    shutil.move(str(old_note), str(canonical_note))
+                    _move_file_safe(old_note, canonical_note)
                     _inject_backlink_alias(canonical_note, old_stem)
                     ws.main_note_path = canonical_note
                     notes_renamed += 1
@@ -2173,7 +2223,10 @@ def execute_vault_upgrade(
     from paperforge.config import ConfigError, load_config, migrate_config, resolve_paths, set_config, validate_config
     from paperforge.services.migration_contract import UpgradePhase, UpgradeStateMachine
     from paperforge.services.storage_migration import (
+        _ENGINE_SUBDIR_NAMES,
+        _flatten_nested_self_dir,
         _move_tree_entries,
+        _prune_empty_legacy_tree,
         migrate_vault_storage,
         quiesce_sqlite_wal,
     )
@@ -2239,7 +2292,10 @@ def _execute_vault_upgrade_locked(
     from paperforge.config import ConfigError, load_config, migrate_config, resolve_paths, set_config, validate_config
     from paperforge.services.migration_contract import UpgradePhase
     from paperforge.services.storage_migration import (
+        _ENGINE_SUBDIR_NAMES,
+        _flatten_nested_self_dir,
         _move_tree_entries,
+        _prune_empty_legacy_tree,
         migrate_vault_storage,
         quiesce_sqlite_wal,
     )
@@ -2287,7 +2343,19 @@ def _execute_vault_upgrade_locked(
         cfg_base = raw_layout["base_dir"]
         pre_lit_root = raw_layout["literature"]
 
-    legacy_pf = _detect_legacy_engine_root(vault_root, cfg_sys)
+    legacy_roots: list[Path] = []
+    seen_legacy: set[Path] = set()
+    primary_legacy = _detect_legacy_engine_root(vault_root, cfg_sys)
+    if primary_legacy is not None:
+        legacy_roots.append(primary_legacy)
+        seen_legacy.add(primary_legacy.resolve())
+    for extra_legacy in find_legacy_engine_dirs(vault_root, configured_sys_dir=cfg_sys):
+        with contextlib.suppress(OSError):
+            res_extra = extra_legacy.resolve()
+            if res_extra not in seen_legacy:
+                seen_legacy.add(res_extra)
+                legacy_roots.append(extra_legacy)
+    legacy_pf = legacy_roots[0] if legacy_roots else None
     engine_root = (
         vault_root / ".paperforge"
         if (vault_root / ".paperforge" / "indexes").exists()
@@ -2300,11 +2368,12 @@ def _execute_vault_upgrade_locked(
         if safe_is_file(db_probe):
             with contextlib.suppress(OSError):
                 db_sz = max(db_sz, int(db_probe.stat().st_size))
-    req_headroom = max(req_headroom, db_sz // 2 + 32 * 1024 * 1024)
-    if legacy_pf is not None:
+    if not fast_cutover:
+        req_headroom = max(req_headroom, db_sz // 2 + 32 * 1024 * 1024)
+    for lroot in legacy_roots:
         with contextlib.suppress(OSError):
-            if legacy_pf.stat().st_dev != vault_root.stat().st_dev:
-                req_headroom = max(req_headroom, _dir_or_file_bytes(legacy_pf))
+            if lroot.stat().st_dev != vault_root.stat().st_dev:
+                req_headroom = max(req_headroom, _dir_or_file_bytes(lroot))
 
     ok_space, free_bytes = _check_disk_headroom(vault_root, req_headroom)
     if not ok_space:
@@ -2381,8 +2450,20 @@ def _execute_vault_upgrade_locked(
         except Exception as exc:  # noqa: BLE001
             errors.append({"step": "config_migrate", "error": str(exc)})
 
-    # 2. Storage layout migration (`System/PaperForge` or `99_System/PaperForge` -> `.paperforge`)
-    legacy_pf = _detect_legacy_engine_root(vault_root, cfg_sys)
+    # 2. Storage layout migration (ALL detected legacy `<system_dir>/PaperForge` roots -> `.paperforge`)
+    legacy_roots_cutover: list[Path] = []
+    seen_cutover: set[Path] = set()
+    primary_cutover = _detect_legacy_engine_root(vault_root, cfg_sys)
+    if primary_cutover is not None:
+        legacy_roots_cutover.append(primary_cutover)
+        seen_cutover.add(primary_cutover.resolve())
+    for extra_cutover in find_legacy_engine_dirs(vault_root, configured_sys_dir=cfg_sys):
+        with contextlib.suppress(OSError):
+            res_extra = extra_cutover.resolve()
+            if res_extra not in seen_cutover:
+                seen_cutover.add(res_extra)
+                legacy_roots_cutover.append(extra_cutover)
+    legacy_pf = legacy_roots_cutover[0] if legacy_roots_cutover else None
     if legacy_pf is not None:
         try:
             if fast_cutover:
@@ -2401,6 +2482,7 @@ def _execute_vault_upgrade_locked(
                             "state": state_val,
                             "mode": "fast_cutover",
                             "source_engine_dir": str(legacy_pf),
+                            "source_engine_dirs": [str(r) for r in legacy_roots_cutover],
                             "target_engine_dir": str(target_pf),
                             "previous_system_dir": cfg_sys,
                             "moved_pairs": serialized_pairs,
@@ -2409,14 +2491,35 @@ def _execute_vault_upgrade_locked(
 
                 _flush_fast_journal("in_progress")
                 try:
-                    t_counts = _move_tree_entries(
-                        legacy_pf,
-                        target_pf,
-                        dry_run=False,
-                        moved_pairs=moved_pairs,
-                        conflict_backup_dir=conflict_dir,
-                        on_progress=lambda: _flush_fast_journal("in_progress"),
-                    )
+                    t_counts: dict[str, Any] = {
+                        "moved": 0,
+                        "skipped_existing": 0,
+                        "conflicts_quarantined": 0,
+                        "skipped_user_or_symlink": 0,
+                    }
+                    for lroot in legacy_roots_cutover:
+                        sub_counts = _move_tree_entries(
+                            lroot,
+                            target_pf,
+                            dry_run=False,
+                            moved_pairs=moved_pairs,
+                            conflict_backup_dir=conflict_dir,
+                            on_progress=lambda: _flush_fast_journal("in_progress"),
+                        )
+                        for k in ("moved", "skipped_existing", "conflicts_quarantined", "skipped_user_or_symlink"):
+                            t_counts[k] = t_counts.get(k, 0) + sub_counts.get(k, 0)
+                    for sub_name in _ENGINE_SUBDIR_NAMES:
+                        sub_dir = target_pf / sub_name
+                        if safe_is_dir(sub_dir):
+                            healed = _flatten_nested_self_dir(
+                                sub_dir,
+                                dry_run=False,
+                                moved_pairs=None,
+                                conflict_backup_dir=conflict_dir,
+                                on_progress=lambda: _flush_fast_journal("in_progress"),
+                            )
+                            for k in ("moved", "skipped_existing", "conflicts_quarantined", "skipped_user_or_symlink"):
+                                t_counts[k] = t_counts.get(k, 0) + healed.get(k, 0)
                     if (vault_root / "paperforge.json").is_file():
                         set_config(vault_root, "system_dir", ".paperforge")
                 except Exception:
@@ -2424,11 +2527,10 @@ def _execute_vault_upgrade_locked(
                         _flush_fast_journal("in_progress")
                     raise
                 _flush_fast_journal("completed")
-                with contextlib.suppress(OSError):
-                    if safe_is_dir(legacy_pf) and not safe_iterdir(legacy_pf):
-                        legacy_pf.rmdir()
-                    if safe_is_dir(legacy_pf.parent) and legacy_pf.parent != vault_root and not safe_iterdir(legacy_pf.parent):
-                        legacy_pf.parent.rmdir()
+                remaining_all: set[str] = set()
+                for lroot in legacy_roots_cutover:
+                    remaining_all.update(_prune_empty_legacy_tree(lroot, vault_root))
+                t_counts["remaining_legacy_items"] = sorted(remaining_all)
                 executed_steps.append({"step": "fast_storage_cutover", "result": t_counts})
             else:
                 sres = migrate_vault_storage(
@@ -2448,9 +2550,39 @@ def _execute_vault_upgrade_locked(
                     )
         except Exception as exc:  # noqa: BLE001
             errors.append({"step": "storage_migration", "error": str(exc)})
-    elif (vault_root / "paperforge.json").is_file() and cfg_sys != ".paperforge":
-        with contextlib.suppress(Exception):
-            set_config(vault_root, "system_dir", ".paperforge")
+    else:
+        if (vault_root / "paperforge.json").is_file() and cfg_sys != ".paperforge":
+            with contextlib.suppress(Exception):
+                set_config(vault_root, "system_dir", ".paperforge")
+        target_pf = vault_root / ".paperforge"
+        if safe_is_dir(target_pf):
+            conflict_dir = target_pf / "backups" / "storage-migration"
+            heal_counts: dict[str, Any] = {
+                "moved": 0,
+                "skipped_existing": 0,
+                "conflicts_quarantined": 0,
+                "skipped_user_or_symlink": 0,
+            }
+            for sub_name in _ENGINE_SUBDIR_NAMES:
+                sub_dir = target_pf / sub_name
+                if safe_is_dir(sub_dir):
+                    healed = _flatten_nested_self_dir(
+                        sub_dir,
+                        dry_run=False,
+                        moved_pairs=None,
+                        conflict_backup_dir=conflict_dir,
+                    )
+                    for k in ("moved", "skipped_existing", "conflicts_quarantined", "skipped_user_or_symlink"):
+                        heal_counts[k] = heal_counts.get(k, 0) + healed.get(k, 0)
+            if any(heal_counts.values()):
+                executed_steps.append({"step": "nested_self_heal", "result": heal_counts})
+            journal_path = target_pf / ".migration-journal.json"
+            if journal_path.is_file():
+                with contextlib.suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    jdata = json.loads(journal_path.read_text(encoding="utf-8"))
+                    if isinstance(jdata, dict) and jdata.get("state") == "in_progress":
+                        jdata["state"] = "completed"
+                        write_json_atomic(journal_path, jdata)
 
     # G2 mid-flight DB / OCR sovereignty check (skip workspace rescan — G2 only checks OCR & SQLite invariants)
     cutover_failed = any(e.get("step") == "storage_migration" for e in errors)
@@ -2722,8 +2854,10 @@ def rollback_vault_upgrade(vault: Path, *, backup_dir: Path | None = None) -> di
     """One-Click Time-Machine rollback restoring directory structure, `paperforge.json`, and `.base` files."""
     from paperforge.services.storage_migration import (
         _load_rewritten_notes_for_rollback,
+        _move_file_safe,
         _move_tree_entries,
         _rollback_mutations,
+        _try_atomic_dir_rename,
         _validate_vault_contained_path,
         rollback_incomplete_migration,
     )
@@ -2737,8 +2871,10 @@ def rollback_vault_upgrade(vault: Path, *, backup_dir: Path | None = None) -> di
 def _rollback_vault_upgrade_locked(vault_root: Path, *, backup_dir: Path | None = None) -> dict[str, Any]:
     from paperforge.services.storage_migration import (
         _load_rewritten_notes_for_rollback,
+        _move_file_safe,
         _move_tree_entries,
         _rollback_mutations,
+        _try_atomic_dir_rename,
         _validate_vault_contained_path,
         rollback_incomplete_migration,
     )
@@ -2747,9 +2883,48 @@ def _rollback_vault_upgrade_locked(vault_root: Path, *, backup_dir: Path | None 
     backups_root = vault_root / ".paperforge" / "backups"
     target_snap = backup_dir
     if target_snap is None and backups_root.is_dir():
-        snaps = sorted(backups_root.glob("upgrade-*"), reverse=True)
-        if snaps:
-            target_snap = snaps[0]
+        snaps = [s for s in sorted(backups_root.glob("upgrade-*"), reverse=True) if not (s / "rolled-back-vault-manifest.json").is_file()]
+        for cand in snaps:
+            prev_sys = ""
+            cm_p = cand / "cutover-meta.json"
+            if cm_p.is_file():
+                with contextlib.suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    cm_raw = json.loads(cm_p.read_text(encoding="utf-8"))
+                    if isinstance(cm_raw, dict):
+                        prev_sys = str(cm_raw.get("previous_system_dir") or "").strip()
+            has_pairs = False
+            mp_p = cand / "moved-pairs.json"
+            if mp_p.is_file():
+                with contextlib.suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    has_pairs = bool(json.loads(mp_p.read_text(encoding="utf-8")))
+            has_muts = False
+            mu_p = cand / "migration-mutations.json"
+            if mu_p.is_file():
+                with contextlib.suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    mu_raw = json.loads(mu_p.read_text(encoding="utf-8"))
+                    has_muts = bool(
+                        isinstance(mu_raw, dict)
+                        and any(mu_raw.get(k) for k in ("moved_pairs", "rewritten_notes", "restorable_fulltexts", "created_assets"))
+                    )
+            if (prev_sys and prev_sys != ".paperforge") or (prev_sys != ".paperforge" and (has_pairs or has_muts)):
+                target_snap = cand
+                break
+        if target_snap is None and snaps:
+            if vault_manifest_path(vault_root).is_file():
+                target_snap = snaps[0]
+            else:
+                jfile = vault_root / ".paperforge" / ".migration-journal.json"
+                in_prog = False
+                if jfile.is_file():
+                    with contextlib.suppress(OSError, json.JSONDecodeError, UnicodeDecodeError):
+                        in_prog = json.loads(jfile.read_text(encoding="utf-8")).get("state") == "in_progress"
+                if not in_prog:
+                    return {
+                        "rolled_back": False,
+                        "reason": "already_rolled_back",
+                        "restored_moves": 0,
+                        "restored_files": 0,
+                    }
 
     if target_snap is None or not target_snap.is_dir():
         rb = rollback_incomplete_migration(vault_root)
@@ -2789,13 +2964,23 @@ def _rollback_vault_upgrade_locked(vault_root: Path, *, backup_dir: Path | None 
         for src_p, dst_p in reversed(validated_pairs):
             if not dst_p.exists():
                 continue
-            if not src_p.exists():
+            if safe_is_dir(dst_p):
+                if not src_p.exists():
+                    src_p.parent.mkdir(parents=True, exist_ok=True)
+                    if _try_atomic_dir_rename(dst_p, src_p):
+                        restored_moves += 1
+                    else:
+                        sub_res = _move_tree_entries(dst_p, src_p, dry_run=False)
+                        restored_moves += int(sub_res.get("moved", 0))
+                elif safe_is_dir(src_p):
+                    sub_res = _move_tree_entries(dst_p, src_p, dry_run=False)
+                    restored_moves += int(sub_res.get("moved", 0))
+                else:
+                    raise OSError(f"cannot restore {dst_p} -> {src_p}: destination already exists")
+            elif not src_p.exists():
                 src_p.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dst_p), str(src_p))
+                _move_file_safe(dst_p, src_p)
                 restored_moves += 1
-            elif dst_p.is_dir() and src_p.is_dir():
-                sub_res = _move_tree_entries(dst_p, src_p, dry_run=False)
-                restored_moves += int(sub_res.get("moved", 0))
             else:
                 raise OSError(f"cannot restore {dst_p} -> {src_p}: destination already exists")
     except OSError as exc:
@@ -2901,7 +3086,9 @@ def _rollback_vault_upgrade_locked(vault_root: Path, *, backup_dir: Path | None 
     mf = vault_manifest_path(vault_root)
     if mf.is_file():
         archived = target_snap / "rolled-back-vault-manifest.json"
-        shutil.move(str(mf), str(archived))
+        if archived.exists():
+            archived.unlink()
+        _move_file_safe(mf, archived)
 
     if journal_file.is_file():
         write_json_atomic(

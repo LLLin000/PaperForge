@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Iterator
 
 from paperforge.core.date_utils import extract_year
+from paperforge.core.fs_safe import clear_readonly_best_effort
 from paperforge.core.io import read_json, write_json
 
 logger = logging.getLogger(__name__)
@@ -240,6 +241,31 @@ def _snapshot_sqlite_ro(src_db: Path, dst_db: Path) -> None:
     )
 
 
+def _pick_snapshot_temp_parent(zotero_dir: Path, required_bytes: int) -> Path | None:
+    """Use system temp unless free space is insufficient and ``zotero_dir.parent`` has headroom."""
+    try:
+        sys_free = int(shutil.disk_usage(tempfile.gettempdir()).free)
+    except OSError:
+        return None
+    if sys_free >= required_bytes:
+        return None
+    fallback = zotero_dir.parent
+    if fallback != zotero_dir and fallback.is_dir():
+        with contextlib.suppress(OSError):
+            if (
+                int(shutil.disk_usage(str(fallback)).free) >= required_bytes
+                and os.access(str(fallback), os.W_OK | os.X_OK)
+            ):
+                logger.warning(
+                    "System temp free space low (%d bytes < %d required); placing Zotero snapshot in %s",
+                    sys_free,
+                    required_bytes,
+                    fallback,
+                )
+                return fallback
+    return None
+
+
 @contextlib.contextmanager
 def open_zotero_snapshot_ro(zotero_dir: Path) -> Iterator[tuple[sqlite3.Connection, sqlite3.Connection | None]]:
     """Yield read-only connections to a consistent temp snapshot of zotero.sqlite (+ optional BBT sqlite)."""
@@ -247,7 +273,16 @@ def open_zotero_snapshot_ro(zotero_dir: Path) -> Iterator[tuple[sqlite3.Connecti
     if not src_db.is_file():
         raise FileNotFoundError(f"zotero.sqlite not found in {zotero_dir}")
 
-    with tempfile.TemporaryDirectory(prefix="pf-zot-snap-") as tmp_dir_str:
+    bbt_src = zotero_dir / "better-bibtex.sqlite"
+    required_bytes = 32 * 1024 * 1024
+    for db_p in (src_db, bbt_src):
+        with contextlib.suppress(OSError):
+            if db_p.is_file():
+                required_bytes += int(db_p.stat().st_size)
+    temp_parent = _pick_snapshot_temp_parent(zotero_dir, required_bytes)
+    temp_dir_kw = {"dir": str(temp_parent)} if temp_parent is not None else {}
+
+    with tempfile.TemporaryDirectory(prefix="pf-zot-snap-", **temp_dir_kw) as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
         conn: sqlite3.Connection | None = None
         bbt_conn: sqlite3.Connection | None = None
@@ -867,9 +902,10 @@ def materialize_zotero_sqlite_exports(
         try:
             old_doc = read_json(existing)
             if isinstance(old_doc, dict) and old_doc.get("__managed_by") == "zotero_sqlite":
+                clear_readonly_best_effort(existing)
                 existing.unlink(missing_ok=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Skipping stale export prune for %s: %s", existing, exc)
 
     written: list[Path] = []
     for fname, doc in sorted(target_names.items()):

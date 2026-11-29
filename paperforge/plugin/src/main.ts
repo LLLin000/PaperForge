@@ -890,13 +890,17 @@ export default class PaperForgePlugin extends Plugin {
         if (this._upgradePlanCache?.provenance) {
           this._upgradePlanCache.provenance.needs_upgrade = false;
         }
+        this.settings.system_dir = ".paperforge";
+        void this.saveSettings().catch(() => undefined);
         if (vaultBase) {
           if (meta?.healSubmitted || this.isHealing()) {
             this._syncAfterHealVault = vaultBase;
           } else {
             this._autoSync(vaultBase);
           }
+          void this._hydrateConfigMirrors(vaultBase).catch(() => undefined);
         }
+        this._settingTab?._refreshAllReadModels({ background: true });
         this._settingTab?.display();
         void this.refreshUpgradePlan()
           .then(() => {

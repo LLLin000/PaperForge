@@ -451,3 +451,138 @@ def test_fast_cutover_skips_sync_reconcile_and_quarantine_only_never_triggers_cu
     fc.write_bytes(b"hello-different" * 1024)
     assert _files_same_content(fa, fb, chunk_bytes=128) is True
     assert _files_same_content(fa, fc, chunk_bytes=128) is False
+
+
+def test_dir_rename_permission_error_falls_back_to_merge_without_nesting(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Locked directory rename on Windows must fall back to file-by-file merge, never dir/dir nesting."""
+    import os
+    from paperforge.services.storage_migration import _move_tree_entries
+
+    vault = tmp_path / "locked_dir_vault"
+    src_root = vault / "System" / "PaperForge"
+    dst_root = vault / ".paperforge"
+    (src_root / "indexes").mkdir(parents=True)
+    (src_root / "indexes" / "vector-state.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (src_root / "indexes" / "recovery-census.json").write_text('{"n": 2}\n', encoding="utf-8")
+    (src_root / "indexes" / ".daemon-state.json").write_text('{"pid": 1}\n', encoding="utf-8")
+
+    real_rename = os.rename
+    idx_src = str((src_root / "indexes").resolve()).lower()
+
+    def _fail_dir_rename(src: str, dst: str) -> None:
+        if os.path.abspath(src).lower() == idx_src:
+            raise PermissionError(13, "WinError 32 simulated dir lock", src)
+        real_rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", _fail_dir_rename)
+
+    counts = _move_tree_entries(
+        src_root,
+        dst_root,
+        dry_run=False,
+        conflict_backup_dir=dst_root / "backups" / "storage-migration",
+    )
+
+    assert counts["moved"] == 2
+    assert (dst_root / "indexes" / "vector-state.json").is_file()
+    assert (dst_root / "indexes" / "recovery-census.json").is_file()
+    assert not (dst_root / "indexes" / "indexes").exists()
+    assert not (dst_root / "indexes" / ".daemon-state.json").exists()
+    assert not (src_root / "indexes").exists()
+
+
+def test_overlapping_subdirs_rich_wins_jsonl_merge_and_ephemeral_cleanup(tmp_path: Path) -> None:
+    """Overlapping dirs across multiple folders must merge, arbitrate Rich-Wins DBs, and clean ephemerals."""
+    from paperforge.services.storage_migration import _move_tree_entries
+
+    vault = tmp_path / "overlap_vault"
+    src_root = vault / "System" / "PaperForge"
+    dst_root = vault / ".paperforge"
+    backup_dir = dst_root / "backups" / "storage-migration"
+
+    for sub in ("indexes", "ocr/K1", "exports", "logs/sub"):
+        (src_root / sub).mkdir(parents=True, exist_ok=True)
+        (dst_root / sub).mkdir(parents=True, exist_ok=True)
+
+    # Richer source paperforge.db vs minimal destination DB
+    src_db = src_root / "indexes" / "paperforge.db"
+    dst_db = dst_root / "indexes" / "paperforge.db"
+    c1 = sqlite3.connect(str(src_db))
+    c1.executescript("CREATE TABLE papers (id TEXT); INSERT INTO papers VALUES ('P1'), ('P2');")
+    c1.commit()
+    c1.close()
+    c2 = sqlite3.connect(str(dst_db))
+    c2.executescript("CREATE TABLE papers (id TEXT);")
+    c2.commit()
+    c2.close()
+
+    # Identical vs conflicting files + ephemeral + 0-byte WAL
+    (src_root / "ocr" / "K1" / "same.json").write_text('{"x": 1}', encoding="utf-8")
+    (dst_root / "ocr" / "K1" / "same.json").write_text('{"x": 1}', encoding="utf-8")
+    (src_root / "exports" / "lib.json").write_text('{"v": "src"}', encoding="utf-8")
+    (dst_root / "exports" / "lib.json").write_text('{"v": "dst"}', encoding="utf-8")
+    (src_root / "logs" / "sub" / "reading-log.jsonl").write_text('{"id": "a"}\n{"id": "b"}\n', encoding="utf-8")
+    (dst_root / "logs" / "sub" / "reading-log.jsonl").write_text('{"id": "a"}\n', encoding="utf-8")
+    (src_root / "indexes" / ".daemon-state.json").write_text('{"pid": 99}', encoding="utf-8")
+    (src_root / "indexes" / "paperforge.db-wal").write_bytes(b"")
+
+    _move_tree_entries(src_root, dst_root, dry_run=False, conflict_backup_dir=backup_dir)
+
+    check_con = sqlite3.connect(str(dst_db))
+    row_cnt = check_con.execute("SELECT COUNT(*) FROM papers").fetchone()[0]
+    check_con.close()
+    assert row_cnt == 2
+    assert (backup_dir / "rich_wins_loser").is_dir()
+    assert (backup_dir / "duplicates" / "K1__same.json").is_file()
+    assert (backup_dir / "conflicts" / "exports__lib.json").is_file()
+    assert (dst_root / "exports" / "lib.json").read_text(encoding="utf-8") == '{"v": "dst"}'
+    merged_lines = (dst_root / "logs" / "sub" / "reading-log.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(merged_lines) == 2
+    assert not (dst_root / "indexes" / ".daemon-state.json").exists()
+    assert not (src_root / "indexes").exists()
+
+
+def test_self_heals_nested_indexes_and_prunes_legacy_dir_while_keeping_user_notes(tmp_path: Path) -> None:
+    """v2.0.14 accidental `.paperforge/indexes/indexes` is flattened cleanly and empty System dir removed; user files stay."""
+    vault1 = tmp_path / "heal_clean"
+    (vault1 / "System" / "PaperForge" / "indexes").mkdir(parents=True)
+    nested = vault1 / ".paperforge" / "indexes" / "indexes"
+    nested.mkdir(parents=True)
+    db_src = vault1 / "System" / "PaperForge" / "indexes" / "paperforge.db"
+    c1 = sqlite3.connect(str(db_src))
+    c1.executescript("CREATE TABLE papers (id TEXT); INSERT INTO papers VALUES ('A1');")
+    c1.commit()
+    c1.close()
+    (nested / "nested-extra.json").write_text('{"from": "nested"}', encoding="utf-8")
+    (nested / "paperforge.db").write_bytes((db_src).read_bytes())
+    (vault1 / "System" / "PaperForge" / "indexes" / ".daemon-state.json").write_text('{"pid": 1}', encoding="utf-8")
+    (vault1 / ".paperforge" / "indexes" / ".daemon-state.json").write_text('{"pid": 2}', encoding="utf-8")
+    canonical_test_config(vault1, system_dir="System")
+
+    res1 = execute_vault_upgrade(vault1, dry_run=False, fast_cutover=True)
+    assert res1["applied"] is True
+    assert res1["errors"] == []
+    assert not (vault1 / ".paperforge" / "indexes" / "indexes").exists()
+    assert (vault1 / ".paperforge" / "indexes" / "paperforge.db").is_file()
+    assert (vault1 / ".paperforge" / "indexes" / "nested-extra.json").is_file()
+    assert not (vault1 / "System" / "PaperForge").exists()
+    assert not (vault1 / "System").exists()
+    cut_step = [s for s in res1["executed_steps"] if s["step"] == "fast_storage_cutover"][0]
+    assert cut_step["result"]["remaining_legacy_items"] == []
+
+    # Vault with a user-authored Markdown note inside System/PaperForge keeps that note in place
+    vault2 = tmp_path / "heal_keep_note"
+    (vault2 / "System" / "PaperForge" / "indexes").mkdir(parents=True)
+    (vault2 / "System" / "PaperForge" / "my-notes.md").write_text("# Keep me\n", encoding="utf-8")
+    (vault2 / "System" / "PaperForge" / "indexes" / "recovery.json").write_text("{}", encoding="utf-8")
+    canonical_test_config(vault2, system_dir="System")
+
+    res2 = execute_vault_upgrade(vault2, dry_run=False, fast_cutover=True)
+    assert res2["applied"] is True
+    assert res2["errors"] == []
+    assert (vault2 / "System" / "PaperForge" / "my-notes.md").is_file()
+    assert (vault2 / ".paperforge" / "indexes" / "recovery.json").is_file()
+    cut_step2 = [s for s in res2["executed_steps"] if s["step"] == "fast_storage_cutover"][0]
+    assert cut_step2["result"]["remaining_legacy_items"] == ["System/PaperForge/my-notes.md"]
