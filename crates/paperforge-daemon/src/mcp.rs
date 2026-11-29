@@ -1979,6 +1979,9 @@ pub fn mcp_tools_list() -> Value {
                         "embed_mode": { "type": "string", "enum": ["incremental", "rebuild"], "default": "incremental" },
                         "job_id": { "type": "string" },
                         "dry_run": { "type": "boolean" },
+                        "confirm": { "type": "boolean", "default": false, "description": "Explicit user authorization after reviewing dry_run plan/disclosure." },
+                        "plan_token": { "type": "string", "description": "Authorization token returned by action='index', dry_run=true." },
+                        "allow_all_library": { "type": "boolean", "default": false, "description": "Must be true to allow whole-library indexing when paper_keys is omitted." },
                         "vault": { "type": "string" }
                     }
                 }
@@ -3730,6 +3733,23 @@ fn execute_mcp_tool_with_meta(
                     )))
                 }
                 "index" => {
+                    let allow_all_library = args
+                        .get("allow_all_library")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let confirm_flag = args
+                        .get("confirm")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let plan_token = args
+                        .get("plan_token")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if let Err(e) = validate_no_nul(plan_token, "plan_token") {
+                        return (Ok(tool_err(&e)), Some(vault), None);
+                    }
+
                     if dry_run {
                         let mut argv = vec!["index".into()];
                         if !paper_keys.is_empty() {
@@ -3743,6 +3763,14 @@ fn execute_mcp_tool_with_meta(
                         argv.push("--dry-run".into());
                         argv.push("--json".into());
                         Ok(call_python_tool(daemon, &vault, &argv, None))
+                    } else if paper_keys.is_empty() && !allow_all_library {
+                        Ok(tool_err(
+                            "ACTION_SCOPE_INVALID: Whole-library MCP indexing requires explicit `allow_all_library: true` (or specify `paper_keys`). Call `dry_run: true` first to inspect scope and cost.",
+                        ))
+                    } else if !confirm_flag || plan_token.is_empty() {
+                        Ok(tool_err(
+                            "ACTION_CONFIRMATION_REQUIRED: call `paperforge_job(action='index', dry_run=true, ...)` first, present the target papers/pages/provider/model disclosure to the user, then re-call with `confirm: true` and the returned `plan_token`.",
+                        ))
                     } else {
                         let mut argv = vec![
                             "action".into(),
@@ -3761,6 +3789,9 @@ fn execute_mcp_tool_with_meta(
                             argv.push("all".into());
                         }
                         argv.push("--confirm".into());
+                        argv.push("index.run".into());
+                        argv.push("--plan-token".into());
+                        argv.push(plan_token.to_string());
                         argv.push("--stream".into());
                         let prio = if paper_keys.len() == 1 {
                             Some(paper_keys[0].clone())

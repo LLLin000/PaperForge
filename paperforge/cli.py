@@ -809,6 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_action_run.add_argument("--keys-file", default=None, metavar="PATH",
                               help="File of paper keys (one per line / whitespace / comma separated; CRLF and BOM tolerated — P0-4)")
     p_action_run.add_argument("--confirm", default=None, help="Exact action id to confirm (confirmation-required actions)")
+    p_action_run.add_argument("--plan-token", default=None, help="Optional plan authorization token from preflight/dry-run")
     # T2 shipped --follow none; T6 (#167) adds auto: automatic-local
     # descendants run inline, remote/destructive stay pending.
     p_action_run.add_argument("--follow", choices=["none", "auto"], default="none",
@@ -1110,6 +1111,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_index.add_argument("--key", action="append", dest="keys", metavar="KEY", help="Target Zotero key (repeatable)")
     p_index.add_argument("--all", action="store_true", dest="index_all", help="Target all papers in the library")
     p_index.add_argument("--dry-run", action="store_true", help="Preview plan, OCR page count, and upload scope without executing")
+    p_index.add_argument("--confirm", "--yes", action="store_true", dest="confirm", help="Confirm remote OCR/embedding upload execution")
+    p_index.add_argument("--plan-token", default=None, help="Bind execution to a specific plan_token from --dry-run")
     p_index.add_argument("--json", action="store_true", help="Output PFResult JSON")
     return parser
 
@@ -1420,6 +1423,8 @@ def _run_cli(argv: list[str] | None = None) -> int:
         req_keys = list(getattr(args, "keys", None) or [])
         use_all = bool(getattr(args, "index_all", False))
         dry_run = bool(getattr(args, "dry_run", False))
+        confirmed = bool(getattr(args, "confirm", False))
+        plan_token = getattr(args, "plan_token", None)
         as_json = bool(getattr(args, "json", False))
 
         if not dry_run and not use_all and not req_keys:
@@ -1447,20 +1452,50 @@ def _run_cli(argv: list[str] | None = None) -> int:
                     print(
                         f"Index plan: selected={plan['total_selected']}, needs_ocr={len(plan['needs_ocr_keys'])} "
                         f"({plan['needs_ocr_pages']}p), skip_ocr={len(plan['skip_ocr_keys'])}, "
-                        f"target={plan['target_label']}"
+                        f"target={plan['target_label']}, plan_token={plan['plan_token']}"
                     )
                 return 0
 
-            outcome = run_index_pipeline(vault, keys=scope_keys)
+            plan_preview = plan_index_run(vault, keys=scope_keys)
+            if plan_preview.get("requires_remote_upload") and not (confirmed or plan_token):
+                msg = (
+                    f"Confirmation required before remote upload: {plan_preview['upload_disclosure']} "
+                    f"Re-run with --confirm or --plan-token {plan_preview['plan_token']}."
+                )
+                if as_json:
+                    print(
+                        PFResult(
+                            ok=False,
+                            command="index",
+                            version=_PF_VER,
+                            data=plan_preview,
+                            error=PFError(
+                                code=ErrorCode.ACTION_CONFIRMATION_REQUIRED,
+                                message=msg,
+                                details={"plan_token": plan_preview["plan_token"]},
+                            ),
+                        ).to_json()
+                    )
+                else:
+                    print(msg, file=sys.stderr)
+                return 3
+
+            outcome = run_index_pipeline(vault, keys=scope_keys, expected_plan_token=plan_token)
             ok = bool(outcome.get("ok"))
+            err_code_str = str(outcome.get("error_code") or "")
+            code_map = {
+                "credential.missing": ErrorCode.CREDENTIAL_MISSING,
+                "action.cancelled": ErrorCode.ACTION_CANCELLED,
+                "action.busy": ErrorCode.ACTION_BUSY,
+                "action.confirmation_required": ErrorCode.ACTION_CONFIRMATION_REQUIRED,
+                "precondition.failed": ErrorCode.PRECONDITION_FAILED,
+            }
             if as_json:
                 err = (
                     None
                     if ok
                     else PFError(
-                        code=ErrorCode.CREDENTIAL_MISSING
-                        if outcome.get("error_code") == "credential.missing"
-                        else ErrorCode.PARTIAL_FAILURE,
+                        code=code_map.get(err_code_str, ErrorCode.PARTIAL_FAILURE),
                         message=str(outcome.get("message") or "Incremental index run incomplete"),
                     )
                 )
@@ -1479,7 +1514,13 @@ def _run_cli(argv: list[str] | None = None) -> int:
                     f"Index finished: ok={ok}, succeeded={len(outcome.get('successful_keys', []))}, "
                     f"failed={len(outcome.get('failed_keys', []))}"
                 )
-            return 0 if ok else 1
+            if ok:
+                return 0
+            if err_code_str == "action.cancelled":
+                return 130
+            if err_code_str == "action.confirmation_required":
+                return 3
+            return 1
         except (FileNotFoundError, ValueError) as exc:
             if as_json:
                 print(

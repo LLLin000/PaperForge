@@ -917,6 +917,8 @@ impl NativeControlDaemon {
                     "barrier": barrier,
                 });
             }
+            let is_pipeline_group = matches!(kind, "index" | "ocr" | "embed" | "memory");
+            let mut pipeline_conflict: Option<Value> = None;
             let mut coalesced: Option<(Value, Option<String>)> = None;
             for active in g.active_jobs.values() {
                 let aj = active.lock().unwrap();
@@ -936,6 +938,26 @@ impl NativeControlDaemon {
                     coalesced = Some((aj.to_json(), new_prio));
                     break;
                 }
+                if is_pipeline_group
+                    && aj.vault == vkey
+                    && matches!(aj.kind.as_str(), "index" | "ocr" | "embed" | "memory")
+                    && matches!(aj.status, JobStatus::Queued | JobStatus::Running)
+                {
+                    pipeline_conflict = Some(aj.to_json());
+                    break;
+                }
+            }
+            if let Some(conflict_job) = pipeline_conflict {
+                let active_kind = conflict_job
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("pipeline");
+                return json!({
+                    "accepted": false,
+                    "reason": "pipeline_job_conflict",
+                    "error": format!("Another pipeline job ({active_kind}) is already active on this vault."),
+                    "active_job": conflict_job,
+                });
             }
             if let Some((snap_json, maybe_prio)) = coalesced {
                 if let Some(pk) = maybe_prio {

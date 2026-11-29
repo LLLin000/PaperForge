@@ -1208,6 +1208,7 @@ export default class PaperForgePlugin extends Plugin {
       ocr_configured: boolean;
       target_label: string;
       upload_disclosure: string;
+      plan_token?: string;
     } | null = null;
     try {
       planInfo = await this.getClient().planIndexRun(
@@ -1255,6 +1256,7 @@ export default class PaperForgePlugin extends Plugin {
           action_id: "index.run",
           scope: snapshot,
           confirm: "index.run",
+          plan_token: planInfo?.plan_token,
         };
         const result = await this.getClient().runAction(request, {
           onEvent: (event) => {

@@ -1100,7 +1100,12 @@ def _index_run_handler(ctx: ActionContext, request: ActionRequest) -> PFResult:
 
     keys = None if request.scope.kind == "all" else list(request.scope.keys)
     try:
-        outcome = run_index_pipeline(ctx.vault, keys=keys, hooks=ctx.execution_hooks)
+        outcome = run_index_pipeline(
+            ctx.vault,
+            keys=keys,
+            hooks=ctx.execution_hooks,
+            expected_plan_token=getattr(request, "plan_token", None),
+        )
     except ValueError as exc:
         return PFResult(
             ok=False,
@@ -1120,15 +1125,21 @@ def _index_run_handler(ctx: ActionContext, request: ActionRequest) -> PFResult:
     err = None
     if not ok:
         err_code_str = str(outcome.get("error_code") or "")
-        err_code = (
-            ErrorCode.CREDENTIAL_MISSING
-            if err_code_str == "credential.missing"
-            else ErrorCode.PARTIAL_FAILURE
-        )
+        code_map = {
+            "credential.missing": ErrorCode.CREDENTIAL_MISSING,
+            "action.cancelled": ErrorCode.ACTION_CANCELLED,
+            "action.busy": ErrorCode.ACTION_BUSY,
+            "action.confirmation_required": ErrorCode.ACTION_CONFIRMATION_REQUIRED,
+            "precondition.failed": ErrorCode.PRECONDITION_FAILED,
+        }
+        err_code = code_map.get(err_code_str, ErrorCode.PARTIAL_FAILURE)
         err = PFError(
             code=err_code,
             message=str(outcome.get("message") or "Incremental index run failed for some papers"),
-            details={"failed_keys": outcome.get("failed_keys", [])},
+            details={
+                "failed_keys": outcome.get("failed_keys", []),
+                "outcomes_by_key": outcome.get("outcomes_by_key", {}),
+            },
         )
     return PFResult(
         ok=ok,

@@ -357,7 +357,10 @@ export interface IndexPlanDto {
   ocr_provider_label?: string;
   embedding_provider_label?: string;
   vector_substrate_compatible?: boolean;
+  vector_substrate_state?: string;
   vector_rebuild_required?: boolean;
+  requires_remote_upload?: boolean;
+  plan_token?: string;
   pdf_replaced_keys?: string[];
 }
 

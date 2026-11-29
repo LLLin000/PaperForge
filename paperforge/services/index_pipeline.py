@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-import os
 import sqlite3
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
@@ -708,7 +709,8 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
     if vector_substrate_unknown:
         disclosure_parts.append("向量基底兼容性检查失败，本次将阻止未经验证的向量写入，仅保留全文索引。")
 
-    return {
+    plan_out: dict[str, Any] = {
+        "scope_kind": "all" if keys is None else "papers",
         "total_selected": len(papers),
         "needs_ocr_keys": needs_ocr_keys,
         "skip_ocr_keys": skip_ocr_keys,
@@ -723,6 +725,7 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         "needs_ocr_pages": needs_ocr_pages,
         "ocr_configured": ocr_configured,
         "embedding_configured": embedding_configured,
+        "requires_remote_upload": bool(needs_ocr_keys or (needs_embed_keys and embedding_configured)),
         "ocr_provider_label": ocr_provider_label,
         "embedding_provider_label": embedding_provider_label,
         "vector_substrate_state": compat_state,
@@ -735,6 +738,25 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         "upload_disclosure": " ".join(disclosure_parts),
         "papers": papers,
     }
+    plan_out["plan_token"] = compute_plan_token(plan_out)
+    return plan_out
+
+
+def compute_plan_token(plan: dict[str, Any]) -> str:
+    """Compute a deterministic authorization token bound to scope, providers, and pending work."""
+    payload = {
+        "scope_kind": str(plan.get("scope_kind") or "all"),
+        "needs_ocr_keys": sorted(str(k) for k in (plan.get("needs_ocr_keys") or [])),
+        "needs_embed_keys": sorted(str(k) for k in (plan.get("needs_embed_keys") or [])),
+        "needs_ocr_pages": int(plan.get("needs_ocr_pages") or 0),
+        "ocr_provider_label": str(plan.get("ocr_provider_label") or ""),
+        "embedding_provider_label": str(plan.get("embedding_provider_label") or ""),
+        "vector_rebuild_required": bool(plan.get("vector_rebuild_required")),
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"pfplan:{digest}"
 
 
 def _run_default_ocr_stage(vault: Path, target_keys: list[str], hooks: Any) -> dict[str, Any]:
@@ -834,33 +856,15 @@ def _run_default_embed_stage(
     return {"ok": ok, "rc": rc, "succeeded": sorted(succeeded), "failed": sorted(failed)}
 
 
-def _acquire_index_lock(vault: Path) -> Path | None:
-    """Acquire a non-blocking PID lock for ``index.run`` on *vault*, recovering stale PIDs."""
-    from paperforge.services.embedding import is_pid_alive
-
-    lock_path = get_memory_db_path(vault).parent / ".index-pipeline.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    for _attempt in range(2):
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            try:
-                os.write(fd, str(os.getpid()).encode("ascii"))
-            finally:
-                os.close(fd)
-            return lock_path
-        except FileExistsError:
-            try:
-                raw_pid = lock_path.read_text(encoding="ascii").strip()
-                holder_pid = int(raw_pid) if raw_pid.isdigit() else 0
-            except OSError:
-                holder_pid = 0
-            if holder_pid > 0 and is_pid_alive(holder_pid):
-                return None
-            try:
-                lock_path.unlink()
-            except OSError:
-                return None
-    return None
+def _ocr_controller_lock_active(vault: Path) -> bool:
+    """Return True if an independent OCR controller currently holds ``controller.lock``."""
+    lock_path = paperforge_paths(vault)["ocr"] / "controller.lock"
+    try:
+        if lock_path.is_file() and (time.time() - lock_path.stat().st_mtime) <= 30.0:
+            return True
+    except OSError:
+        return False
+    return False
 
 
 def _is_stopped(hooks: Any) -> bool:
@@ -876,38 +880,83 @@ def _settle_final_statuses(
     ocr_failed: set[str],
     mem_failed: set[str],
     embed_failed: set[str],
-) -> tuple[list[str], list[str], dict[str, str]]:
-    """Compute honest per-paper final statuses preserving valid OCR when only embedding failed."""
-    failed_all = sorted(ocr_failed | mem_failed | embed_failed)
-    successful_all = sorted(
-        k
-        for k in (p["key"] for p in plan["papers"])
-        if k not in failed_all and k not in plan["no_pdf_keys"]
-    )
+    *,
+    embed_blocked: set[str] | None = None,
+    cancelled: bool = False,
+    cancelled_stage: str | None = None,
+    embedding_skipped_unconfigured: bool = False,
+) -> tuple[list[str], list[str], dict[str, str], dict[str, str]]:
+    """Compute honest 7-state per-paper terminal outcomes and user-facing index statuses."""
+    blocked_embed_set = set(embed_blocked or ())
     ocr_root = paperforge_paths(vault)["ocr"]
-    body_counts, vec_counts = _batch_read_db_counts(vault)
+    vec_truth = observe_vault_vector_truth(vault, require_unit_join=True)
+    db_papers = vec_truth["papers"]
+
+    needs_ocr_set = set(plan.get("needs_ocr_keys") or [])
+    already_set = set(plan.get("already_indexed_keys") or [])
+    no_pdf_set = set(plan.get("no_pdf_keys") or [])
+    embedding_configured = bool(plan.get("embedding_configured"))
+
+    outcomes_by_key: dict[str, str] = {}
     final_status_by_key: dict[str, str] = {}
     for paper in plan["papers"]:
         key = paper["key"]
-        has_ocr_now = _has_fresh_ocr_artifacts(ocr_root, key) or (key in ocr_succeeded)
-        has_mem_now = body_counts.get(key, 0) > 0 or (key in mem_succeeded)
-        if not paper["has_pdf"]:
+        ocr_usable, _ = _ocr_artifact_status(ocr_root, key)
+        has_ocr_now = ocr_usable or (key in ocr_succeeded)
+        pt = db_papers.get(key, {})
+        has_mem_now = int(pt.get("expected_unit_count", 0) or 0) > 0 or (key in mem_succeeded)
+
+        if key in no_pdf_set or not paper["has_pdf"]:
+            outcomes_by_key[key] = "blocked"
             final_status_by_key[key] = "no_pdf"
         elif key in ocr_failed or key in mem_failed:
+            outcomes_by_key[key] = "failed"
             final_status_by_key[key] = "needs_repair"
-        elif key in embed_failed:
-            final_status_by_key[key] = "indexed_text_only" if (has_ocr_now and has_mem_now) else "needs_repair"
-        elif key in embed_succeeded or (
-            key in plan["already_indexed_keys"] and vec_counts.get(key, 0) > 0
-        ):
+        elif key in embed_failed or key in blocked_embed_set:
+            if has_ocr_now and has_mem_now:
+                outcomes_by_key[key] = "blocked" if key in blocked_embed_set else "partial"
+                final_status_by_key[key] = "indexed_text_only"
+            else:
+                outcomes_by_key[key] = "failed"
+                final_status_by_key[key] = "needs_repair"
+        elif key in already_set:
+            outcomes_by_key[key] = "already_current"
             final_status_by_key[key] = "indexed"
-        elif vec_counts.get(key, 0) > 0 and has_mem_now and has_ocr_now:
+        elif cancelled:
+            if key in ocr_succeeded or key in mem_succeeded:
+                outcomes_by_key[key] = "partial"
+                final_status_by_key[key] = "indexed_text_only"
+            elif cancelled_stage == "ocr" and key in needs_ocr_set:
+                outcomes_by_key[key] = "cancelled"
+                final_status_by_key[key] = paper["current_status"]
+            else:
+                outcomes_by_key[key] = "not_started"
+                final_status_by_key[key] = paper["current_status"]
+        elif key in embed_succeeded:
+            outcomes_by_key[key] = "succeeded"
+            final_status_by_key[key] = "indexed"
+        elif (not embedding_configured or embedding_skipped_unconfigured) and (
+            key in mem_succeeded or (has_ocr_now and has_mem_now)
+        ):
+            outcomes_by_key[key] = "succeeded"
+            final_status_by_key[key] = "indexed_text_only"
+        elif has_ocr_now and has_mem_now and bool(pt.get("semantic_ready")):
+            outcomes_by_key[key] = "already_current"
             final_status_by_key[key] = "indexed"
         elif has_ocr_now:
+            outcomes_by_key[key] = "partial" if embedding_configured else "succeeded"
             final_status_by_key[key] = "indexed_text_only"
         else:
+            outcomes_by_key[key] = "not_started"
             final_status_by_key[key] = paper["current_status"]
-    return successful_all, failed_all, final_status_by_key
+
+    successful_all = sorted(
+        k for k, o in outcomes_by_key.items() if o in {"succeeded", "already_current"}
+    )
+    failed_all = sorted(
+        ocr_failed | mem_failed | embed_failed | blocked_embed_set
+    )
+    return successful_all, failed_all, final_status_by_key, outcomes_by_key
 
 
 def run_index_pipeline(
@@ -915,41 +964,85 @@ def run_index_pipeline(
     keys: list[str] | None = None,
     *,
     hooks: Any = None,
+    expected_plan_token: str | None = None,
     ocr_runner: Callable[[Path, list[str]], dict[str, Any]] | None = None,
     memory_runner: Callable[[Path, list[str]], dict[str, Any]] | None = None,
     embed_runner: Callable[[Path, list[str]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run incremental OCR -> Memory -> Embedding for selected papers or whole library."""
-    all_items, _ = _extract_index_items(vault, keys)
-    plan = plan_index_run(vault, keys=keys)
+    from filelock import FileLock, Timeout as FileLockTimeout
+    from paperforge.memory.db import WriterLock
 
-    needs_ocr = list(plan["needs_ocr_keys"])
-    if needs_ocr and not plan["ocr_configured"] and ocr_runner is None:
-        return {
-            "ok": False,
-            "error_code": "credential.missing",
-            "message": "OCR credential is not configured — configure OCR service first",
-            "plan": plan,
-            "stages": {},
-            "successful_keys": [],
-            "failed_keys": needs_ocr,
-            "final_status_by_key": {},
-        }
-
-    lock_path = _acquire_index_lock(vault)
-    if lock_path is None:
+    lock_path = get_memory_db_path(vault).parent / "paperforge.index.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    index_lock = FileLock(str(lock_path), timeout=0)
+    try:
+        index_lock.acquire()
+    except FileLockTimeout:
         return {
             "ok": False,
             "error_code": "action.busy",
             "message": "Another index.run operation is already in progress on this vault",
-            "plan": plan,
+            "plan": {},
             "stages": {},
             "successful_keys": [],
             "failed_keys": [],
+            "outcomes_by_key": {},
             "final_status_by_key": {},
         }
 
     try:
+        # P0-05: Compute/re-compute plan strictly INSIDE the exclusive index lock.
+        all_items, _ = _extract_index_items(vault, keys)
+        plan = plan_index_run(vault, keys=keys)
+
+        if expected_plan_token is not None and str(expected_plan_token).strip():
+            if str(expected_plan_token).strip() != str(plan.get("plan_token") or ""):
+                return {
+                    "ok": False,
+                    "error_code": "action.confirmation_required",
+                    "reason": "plan_token_mismatch",
+                    "message": "Index plan changed since preflight; re-run dry-run/preflight and re-confirm.",
+                    "plan": plan,
+                    "stages": {},
+                    "successful_keys": [],
+                    "failed_keys": [],
+                    "outcomes_by_key": {},
+                    "final_status_by_key": {},
+                }
+
+        needs_ocr = list(plan["needs_ocr_keys"])
+        if needs_ocr and not plan["ocr_configured"] and ocr_runner is None:
+            blocked_outcomes = {
+                p["key"]: ("blocked" if (p["key"] in needs_ocr or not p["has_pdf"]) else "not_started")
+                for p in plan["papers"]
+            }
+            return {
+                "ok": False,
+                "error_code": "credential.missing",
+                "message": "OCR credential is not configured — configure OCR service first",
+                "plan": plan,
+                "stages": {},
+                "successful_keys": [],
+                "failed_keys": needs_ocr,
+                "blocked_keys": sorted(k for k, o in blocked_outcomes.items() if o == "blocked"),
+                "outcomes_by_key": blocked_outcomes,
+                "final_status_by_key": {},
+            }
+
+        if needs_ocr and ocr_runner is None and _ocr_controller_lock_active(vault):
+            return {
+                "ok": False,
+                "error_code": "action.busy",
+                "message": "Another OCR controller is already active on this vault",
+                "plan": plan,
+                "stages": {},
+                "successful_keys": [],
+                "failed_keys": [],
+                "outcomes_by_key": {},
+                "final_status_by_key": {},
+            }
+
         stages: dict[str, Any] = {}
         ocr_succeeded: set[str] = set()
         ocr_failed: set[str] = set()
@@ -957,11 +1050,14 @@ def run_index_pipeline(
         mem_failed: set[str] = set()
         embed_succeeded: set[str] = set()
         embed_failed: set[str] = set()
+        embed_blocked: set[str] = set()
         cancelled = False
+        cancelled_stage: str | None = None
 
         # Stage 1: OCR (only for papers lacking fresh matching OCR artifacts)
         if _is_stopped(hooks):
             cancelled = True
+            cancelled_stage = "ocr"
             stages["ocr"] = {"status": "cancelled", "requested": needs_ocr, "succeeded": [], "failed": []}
         elif needs_ocr:
             if hooks is not None and hooks.phase is not None:
@@ -982,91 +1078,134 @@ def run_index_pipeline(
         else:
             stages["ocr"] = {"status": "skipped_fresh", "requested": [], "succeeded": [], "failed": []}
 
-        # Stage 2: Incremental Memory Upsert (preserving untouched papers' vectors)
+        # Stages 2 & 3 hold non-blocking WriterLock so concurrent memory.rebuild / embed.build fail fast as busy
         memory_targets = sorted((set(plan["needs_memory_keys"]) | ocr_succeeded) - ocr_failed)
-        if not cancelled and _is_stopped(hooks):
-            cancelled = True
-        if cancelled:
-            stages["memory"] = {"status": "cancelled", "requested": memory_targets, "succeeded": [], "failed": []}
-        elif memory_targets:
-            if hooks is not None and hooks.phase is not None:
-                hooks.phase("memory")
-            mem_res = (
-                memory_runner(vault, memory_targets)
-                if memory_runner is not None
-                else _run_default_memory_stage(vault, memory_targets)
-            )
-            mem_succeeded = set(mem_res.get("succeeded", memory_targets if mem_res.get("ok", True) else []))
-            mem_failed = set(mem_res.get("failed", []))
-            stages["memory"] = {
-                "status": "failed" if mem_failed else "completed",
-                "requested": memory_targets,
-                "succeeded": sorted(mem_succeeded),
-                "failed": sorted(mem_failed),
-            }
-        else:
-            stages["memory"] = {"status": "skipped_current", "requested": [], "succeeded": [], "failed": []}
+        embed_targets: list[str] = []
+        writer_busy = False
+        db_writer_lock: WriterLock | None = None
+        if not cancelled and (memory_targets or plan["needs_embed_keys"]):
+            db_writer_lock = WriterLock(vault, timeout=0)
+            try:
+                db_writer_lock.__enter__()
+            except FileLockTimeout:
+                db_writer_lock = None
+                writer_busy = True
 
-        # Stage 3: Incremental Embedding (fail-closed on incompatible/unknown substrate; degrades cleanly to indexed_text_only)
-        embed_targets = sorted((set(plan["needs_embed_keys"]) | mem_succeeded) - ocr_failed - mem_failed)
-        if not cancelled and _is_stopped(hooks):
-            cancelled = True
-        if cancelled:
-            stages["embedding"] = {"status": "cancelled", "requested": embed_targets, "succeeded": [], "failed": []}
-        elif embed_targets and plan.get("vector_substrate_state") == "unknown" and embed_runner is None:
-            embed_failed = set(embed_targets)
-            stages["embedding"] = {
-                "status": "blocked",
-                "requested": embed_targets,
-                "succeeded": [],
-                "failed": embed_targets,
-                "reason": "vector_substrate_unverified",
-                "error": "Embedding substrate compatibility check failed; vector writes blocked while FTS5 text remains intact.",
+        if writer_busy:
+            return {
+                "ok": False,
+                "error_code": "action.busy",
+                "message": "Database write lock is held by another memory/embedding operation on this vault",
+                "plan": plan,
+                "stages": stages,
+                "successful_keys": sorted(ocr_succeeded) if not ocr_failed else [],
+                "failed_keys": [],
+                "outcomes_by_key": {},
+                "final_status_by_key": {},
             }
-        elif embed_targets and plan.get("vector_rebuild_required") and keys is not None and embed_runner is None:
-            embed_failed = set(embed_targets)
-            stages["embedding"] = {
-                "status": "failed",
-                "requested": embed_targets,
-                "succeeded": [],
-                "failed": embed_targets,
-                "reason": "vector_substrate_incompatible",
-                "error": "Embedding model/dimension changed; run `paperforge embed build` or `paperforge index --all`.",
-            }
-        elif embed_targets and (plan["embedding_configured"] or embed_runner is not None):
-            if hooks is not None and hooks.phase is not None:
-                hooks.phase("embedding")
-            emb_res = (
-                embed_runner(vault, embed_targets)
-                if embed_runner is not None
-                else _run_default_embed_stage(
-                    vault,
-                    all_items,
-                    embed_targets,
-                    hooks,
-                    force_rebuild=bool(plan.get("vector_rebuild_required") and keys is None),
+
+        try:
+            # Stage 2: Incremental Memory Upsert (preserving untouched papers' vectors)
+            if not cancelled and _is_stopped(hooks):
+                cancelled = True
+                cancelled_stage = "memory"
+            if cancelled:
+                stages["memory"] = {"status": "cancelled", "requested": memory_targets, "succeeded": [], "failed": []}
+            elif memory_targets:
+                if hooks is not None and hooks.phase is not None:
+                    hooks.phase("memory")
+                mem_res = (
+                    memory_runner(vault, memory_targets)
+                    if memory_runner is not None
+                    else _run_default_memory_stage(vault, memory_targets)
                 )
-            )
-            embed_succeeded = set(emb_res.get("succeeded", embed_targets if emb_res.get("ok", True) else []))
-            embed_failed = set(emb_res.get("failed", []))
-            stages["embedding"] = {
-                "status": "failed" if embed_failed else "completed",
-                "requested": embed_targets,
-                "succeeded": sorted(embed_succeeded),
-                "failed": sorted(embed_failed),
-            }
-        elif embed_targets:
-            stages["embedding"] = {
-                "status": "skipped_unconfigured",
-                "requested": [],
-                "skipped": embed_targets,
-                "reason": "embedding_not_configured",
-            }
-        else:
-            stages["embedding"] = {"status": "skipped_current", "requested": [], "succeeded": [], "failed": []}
+                mem_succeeded = set(mem_res.get("succeeded", memory_targets if mem_res.get("ok", True) else []))
+                mem_failed = set(mem_res.get("failed", []))
+                stages["memory"] = {
+                    "status": "failed" if mem_failed else "completed",
+                    "requested": memory_targets,
+                    "succeeded": sorted(mem_succeeded),
+                    "failed": sorted(mem_failed),
+                }
+            else:
+                stages["memory"] = {"status": "skipped_current", "requested": [], "succeeded": [], "failed": []}
 
-        successful_all, failed_all, final_status_by_key = _settle_final_statuses(
-            vault, plan, ocr_succeeded, mem_succeeded, embed_succeeded, ocr_failed, mem_failed, embed_failed
+            # Stage 3: Incremental Embedding (fail-closed on incompatible/unknown substrate; degrades cleanly to indexed_text_only)
+            embed_targets = sorted((set(plan["needs_embed_keys"]) | mem_succeeded) - ocr_failed - mem_failed)
+            if not cancelled and _is_stopped(hooks):
+                cancelled = True
+                cancelled_stage = "embedding"
+            if cancelled:
+                stages["embedding"] = {"status": "cancelled", "requested": embed_targets, "succeeded": [], "failed": []}
+            elif embed_targets and plan.get("vector_substrate_state") == "unknown" and embed_runner is None:
+                embed_blocked = set(embed_targets)
+                stages["embedding"] = {
+                    "status": "blocked",
+                    "requested": embed_targets,
+                    "succeeded": [],
+                    "failed": embed_targets,
+                    "reason": "vector_substrate_unverified",
+                    "error": "Embedding substrate compatibility check failed; vector writes blocked while FTS5 text remains intact.",
+                }
+            elif embed_targets and plan.get("vector_rebuild_required") and keys is not None and embed_runner is None:
+                embed_blocked = set(embed_targets)
+                stages["embedding"] = {
+                    "status": "failed",
+                    "requested": embed_targets,
+                    "succeeded": [],
+                    "failed": embed_targets,
+                    "reason": "vector_substrate_incompatible",
+                    "error": "Embedding model/dimension changed; run `paperforge embed build` or `paperforge index --all`.",
+                }
+            elif embed_targets and (plan["embedding_configured"] or embed_runner is not None):
+                if hooks is not None and hooks.phase is not None:
+                    hooks.phase("embedding")
+                emb_res = (
+                    embed_runner(vault, embed_targets)
+                    if embed_runner is not None
+                    else _run_default_embed_stage(
+                        vault,
+                        all_items,
+                        embed_targets,
+                        hooks,
+                        force_rebuild=bool(plan.get("vector_rebuild_required") and keys is None),
+                    )
+                )
+                embed_succeeded = set(emb_res.get("succeeded", embed_targets if emb_res.get("ok", True) else []))
+                embed_failed = set(emb_res.get("failed", []))
+                stages["embedding"] = {
+                    "status": "failed" if embed_failed else "completed",
+                    "requested": embed_targets,
+                    "succeeded": sorted(embed_succeeded),
+                    "failed": sorted(embed_failed),
+                }
+            elif embed_targets:
+                stages["embedding"] = {
+                    "status": "skipped_unconfigured",
+                    "requested": [],
+                    "skipped": embed_targets,
+                    "reason": "embedding_not_configured",
+                }
+            else:
+                stages["embedding"] = {"status": "skipped_current", "requested": [], "succeeded": [], "failed": []}
+        finally:
+            if db_writer_lock is not None:
+                db_writer_lock.__exit__(None, None, None)
+
+        emb_unconf = stages.get("embedding", {}).get("status") == "skipped_unconfigured"
+        successful_all, failed_all, final_status_by_key, outcomes_by_key = _settle_final_statuses(
+            vault,
+            plan,
+            ocr_succeeded,
+            mem_succeeded,
+            embed_succeeded,
+            ocr_failed,
+            mem_failed,
+            embed_failed,
+            embed_blocked=embed_blocked,
+            cancelled=cancelled,
+            cancelled_stage=cancelled_stage,
+            embedding_skipped_unconfigured=emb_unconf,
         )
 
         try:
@@ -1076,22 +1215,37 @@ def run_index_pipeline(
         except (OSError, RuntimeError, ValueError) as exc:
             logger.debug("state_seq bump after index.run skipped: %s", exc)
 
+        already_current_keys = sorted(k for k, o in outcomes_by_key.items() if o == "already_current")
+        partial_keys = sorted(k for k, o in outcomes_by_key.items() if o == "partial")
+        cancelled_keys = sorted(k for k, o in outcomes_by_key.items() if o == "cancelled")
+        not_started_keys = sorted(k for k, o in outcomes_by_key.items() if o == "not_started")
+        blocked_keys = sorted(k for k, o in outcomes_by_key.items() if o == "blocked")
+
+        ok = (not cancelled) and len(failed_all) == 0
         out: dict[str, Any] = {
-            "ok": (not cancelled) and len(failed_all) == 0,
+            "ok": ok,
             "plan": plan,
             "stages": stages,
             "successful_keys": successful_all,
+            "already_current_keys": already_current_keys,
+            "partial_keys": partial_keys,
+            "cancelled_keys": cancelled_keys,
+            "not_started_keys": not_started_keys,
+            "blocked_keys": blocked_keys,
             "failed_keys": failed_all,
+            "outcomes_by_key": outcomes_by_key,
             "final_status_by_key": final_status_by_key,
         }
         if cancelled:
             out["cancelled"] = True
             out["error_code"] = "action.cancelled"
             out["message"] = "Indexing cancelled by user"
+        elif embed_blocked and plan.get("vector_substrate_state") == "unknown":
+            out["error_code"] = "precondition.failed"
+            out["message"] = "Embedding substrate compatibility unverified; vector writes blocked"
         return out
     finally:
         try:
-            if lock_path.exists():
-                lock_path.unlink()
-        except OSError:
+            index_lock.release()
+        except Exception:
             pass

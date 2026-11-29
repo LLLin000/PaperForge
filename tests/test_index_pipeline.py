@@ -370,7 +370,7 @@ def test_inter_stage_cancellation_preserves_ocr_and_skips_downstream(tmp_path: P
 
 
 def test_concurrent_lock_and_embed_only_failure_preserves_ocr_status(tmp_path: Path, monkeypatch) -> None:
-    import os
+    from filelock import FileLock
 
     vault = tmp_path / "vault"
     _seed_library(vault, [_make_item("PAP_LOCK", ocr_status="done")])
@@ -378,15 +378,16 @@ def test_concurrent_lock_and_embed_only_failure_preserves_ocr_status(tmp_path: P
     monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
 
-    lock_file = get_memory_db_path(vault).parent / ".index-pipeline.lock"
+    lock_file = get_memory_db_path(vault).parent / "paperforge.index.lock"
     lock_file.parent.mkdir(parents=True, exist_ok=True)
-    lock_file.write_text(str(os.getpid()), encoding="ascii")
+    holder = FileLock(str(lock_file), timeout=0)
+    holder.acquire()
     try:
         busy = run_index_pipeline(vault, keys=["PAP_LOCK"])
         assert busy["ok"] is False
         assert busy["error_code"] == "action.busy"
     finally:
-        lock_file.unlink()
+        holder.release()
 
     res = run_index_pipeline(
         vault,

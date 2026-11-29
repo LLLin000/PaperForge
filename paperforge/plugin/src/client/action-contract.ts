@@ -17,6 +17,8 @@ export interface ActionRequest {
   scope: ActionScope;
   /** Exact action id for the confirmation gate (post-user-confirmation). */
   confirm?: string;
+  /** Plan authorization token returned by dry-run preflight. */
+  plan_token?: string;
   follow?: "none" | "auto";
 }
 
@@ -37,6 +39,9 @@ export function buildActionArgv(req: ActionRequest): string[] {
   }
   if (req.confirm) {
     argv.push("--confirm", req.confirm);
+  }
+  if (req.plan_token) {
+    argv.push("--plan-token", req.plan_token);
   }
   if (req.follow === "auto") {
     argv.push("--follow", "auto");
