@@ -424,3 +424,306 @@ def test_embedding_model_change_flags_rebuild_and_blocks_mixed_scoped_vectors(tm
     assert res["ok"] is False
     assert res["stages"]["embedding"]["reason"] == "vector_substrate_incompatible"
     assert res["final_status_by_key"]["PAP_MOD"] == "indexed_text_only"
+
+
+def test_p0_01_fully_indexed_paper_pdf_replacement_invalidates_skip_and_old_vectors(tmp_path: Path, monkeypatch) -> None:
+    from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
+
+    vault = tmp_path / "vault"
+    pdf_file = vault / "Resources" / "Literature" / "Ortho" / "P_FULL - Study" / "P_FULL.pdf"
+    pdf_file.parent.mkdir(parents=True, exist_ok=True)
+    pdf_file.write_bytes(b"%PDF-1.4 original full paper bytes")
+
+    item = _make_item("P_FULL", ocr_status="done", pdf_rel="Resources/Literature/Ortho/P_FULL - Study/P_FULL.pdf")
+    item["paper_root"] = "Resources/Literature/Ortho/P_FULL - Study/"
+    _seed_library(vault, [item])
+    _write_minimal_ocr_artifacts(vault, "P_FULL", snippet="Original version finding.")
+    (vault / ".paperforge" / "ocr" / "P_FULL" / "meta.json").write_text(
+        json.dumps({"ocr_status": "done", "raw_version": {"pdf_fingerprint": compute_pdf_fingerprint(pdf_file)}}),
+        encoding="utf-8",
+    )
+    build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["P_FULL"], start_rowid=1)
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    plan_ok = plan_index_run(vault, keys=["P_FULL"])
+    assert plan_ok["already_indexed_keys"] == ["P_FULL"]
+    assert plan_ok["papers"][0]["semantic_ready"] is True
+
+    # P0-01 regression: even though old body_units + real vec_body rows remain in DB,
+    # replacing the source PDF MUST invalidate skip and require full OCR -> Memory -> Embed.
+    pdf_file.write_bytes(b"%PDF-1.4 revised edition uploaded later")
+    plan_rep = plan_index_run(vault, keys=["P_FULL"])
+    assert plan_rep["pdf_replaced_keys"] == ["P_FULL"]
+    assert plan_rep["already_indexed_keys"] == []
+    assert plan_rep["skip_ocr_keys"] == []
+    assert plan_rep["needs_ocr_keys"] == ["P_FULL"]
+    assert plan_rep["needs_memory_keys"] == ["P_FULL"]
+    assert plan_rep["needs_embed_keys"] == ["P_FULL"]
+    assert plan_rep["papers"][0]["current_status"] == "needs_repair"
+    assert plan_rep["papers"][0]["semantic_ready"] is False
+    assert "需解析 PDF" in plan_rep["upload_disclosure"]
+
+
+def test_p0_02_metadata_only_rejected_and_real_sqlite_vec_knn_verified(tmp_path: Path, monkeypatch) -> None:
+    import struct
+
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("P_VEC", ocr_status="done")])
+    ocr_dir = vault / ".paperforge" / "ocr" / "P_VEC"
+    (ocr_dir / "structure").mkdir(parents=True, exist_ok=True)
+    (ocr_dir / "index").mkdir(parents=True, exist_ok=True)
+    (ocr_dir / "fulltext.md").write_text("<!-- page 1 -->\n# Intro\nUnit A.\n# Methods\nUnit B.\n", encoding="utf-8")
+    (ocr_dir / "index" / "structure-tree.json").write_text(
+        json.dumps({"paper_id": "P_VEC", "nodes": [{"node_id": "n1", "title": "Intro", "level": 1, "own_block_ids": ["p1:1", "p1:2"], "children": []}]}),
+        encoding="utf-8",
+    )
+    (ocr_dir / "index" / "role-index.json").write_text(json.dumps({}), encoding="utf-8")
+    blocks = [
+        {"block_id": 1, "page": 1, "role": "body", "text": "Unit A baseline.", "bbox": [10, 10, 100, 40], "section_path": ["Intro"]},
+        {"block_id": 2, "page": 1, "role": "body", "text": "Unit B protocol.", "bbox": [10, 50, 100, 80], "section_path": ["Methods"]},
+    ]
+    (ocr_dir / "structure" / "blocks.structured.jsonl").write_text("\n".join(json.dumps(b) for b in blocks) + "\n", encoding="utf-8")
+    build_for_keys(vault, keys=None)
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    # 1. Insert metadata rows WITHOUT vec_body backing -> must be rejected as not semantically indexed
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_schema(conn)
+        uids = [r[0] for r in conn.execute("SELECT unit_id FROM body_units WHERE paper_id='P_VEC' ORDER BY rowid").fetchall()]
+        assert len(uids) >= 1
+        conn.execute(
+            "INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (50, 'P_VEC', 0, ?, 'fake meta')",
+            (uids[0],),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    plan_meta_only = plan_index_run(vault, keys=["P_VEC"])
+    assert plan_meta_only["papers"][0]["vector_metadata_count"] == 1
+    assert plan_meta_only["papers"][0]["valid_vector_count"] == 0
+    assert plan_meta_only["papers"][0]["semantic_ready"] is False
+    assert plan_meta_only["already_indexed_keys"] == []
+    assert plan_meta_only["needs_embed_keys"] == ["P_VEC"]
+
+    # 2. Clean fake row and insert REAL sqlite-vec vector backing -> semantic_ready=True & KNN query works
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        conn.execute("DELETE FROM vec_body_meta WHERE paper_id='P_VEC'")
+        conn.commit()
+    finally:
+        conn.close()
+    _seed_real_vectors(vault, ["P_VEC"], start_rowid=1)
+
+    plan_real = plan_index_run(vault, keys=["P_VEC"])
+    assert plan_real["already_indexed_keys"] == ["P_VEC"]
+    assert plan_real["papers"][0]["semantic_ready"] is True
+    assert plan_real["papers"][0]["valid_vector_count"] >= 1
+
+    conn_ro = get_connection(get_memory_db_path(vault), read_only=True)
+    try:
+        ensure_vec_extension(conn_ro)
+        q_blob = struct.pack("<1536f", *([0.1] * 1536))
+        knn = conn_ro.execute(
+            "SELECT m.paper_id, v.distance FROM vec_body v JOIN vec_body_meta m ON m.rowid = v.rowid WHERE v.embedding MATCH ? AND k = 1",
+            (q_blob,),
+        ).fetchall()
+        assert len(knn) == 1 and knn[0][0] == "P_VEC"
+    finally:
+        conn_ro.close()
+
+
+def test_p0_04_cli_confirmation_gate_and_plan_token_mismatch(tmp_path: Path, monkeypatch) -> None:
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("P_AUTH", ocr_status="pending")])
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: False)
+
+    # CLI without --confirm must exit 3 (ACTION_CONFIRMATION_REQUIRED) when OCR upload is needed
+    env_ok = plan_index_run(vault, keys=["P_AUTH"])
+    assert env_ok["plan_token"].startswith("pfplan:")
+
+    # Test wrong plan_token rejection in run_index_pipeline before OCR runs
+    called = {"ocr": False}
+    rejected = run_index_pipeline(
+        vault,
+        keys=["P_AUTH"],
+        expected_plan_token="pfplan:stale0000000000",
+        ocr_runner=lambda _v, _k: called.__setitem__("ocr", True) or {"succeeded": _k, "failed": []},
+    )
+    assert rejected["ok"] is False
+    assert rejected["error_code"] == "action.confirmation_required"
+    assert called["ocr"] is False
+
+    # CLI integration check (when OCR credential absent/mocked env, dry-run returns token;
+    # unconfirmed index with remote upload env exits 3)
+    proc_dry = subprocess.run(
+        [sys.executable, "-m", "paperforge", "--vault", str(vault), "index", "--key", "P_AUTH", "--dry-run", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert proc_dry.returncode == 0
+    assert json.loads(proc_dry.stdout)["data"]["plan_token"].startswith("pfplan:")
+
+    proc_unconfirmed = subprocess.run(
+        [sys.executable, "-m", "paperforge", "--vault", str(vault), "index", "--key", "P_AUTH", "--json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert proc_unconfirmed.returncode == 3
+    err_payload = json.loads(proc_unconfirmed.stdout)
+    assert err_payload["error"]["code"] == "action.confirmation_required"
+
+
+def test_p0_05_real_subprocess_lock_kill_recovery_and_writer_lock(tmp_path: Path, monkeypatch) -> None:
+    import time
+
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("P_LK", ocr_status="done")])
+    _write_minimal_ocr_artifacts(vault, "P_LK")
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: False)
+
+    lock_file = get_memory_db_path(vault).parent / "paperforge.index.lock"
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time; from filelock import FileLock; fl = FileLock(sys.argv[1]); fl.acquire(); print('LOCKED', flush=True); time.sleep(30)",
+            str(lock_file),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "LOCKED"
+        busy = run_index_pipeline(vault, keys=["P_LK"])
+        assert busy["ok"] is False
+        assert busy["error_code"] == "action.busy"
+    finally:
+        holder.kill()
+        holder.wait(timeout=5)
+
+    # OS kernel auto-releases FileLock immediately on SIGKILL/TerminateProcess; no stale PID wait needed.
+    time.sleep(0.05)
+    res_ok = run_index_pipeline(vault, keys=["P_LK"])
+    assert res_ok["ok"] is True
+    assert res_ok["final_status_by_key"]["P_LK"] == "indexed_text_only"
+
+
+def test_p1_02_cancellation_7_state_settlement_and_action_handler_error_fidelity(tmp_path: Path, monkeypatch) -> None:
+    vault = tmp_path / "vault"
+    items = [
+        _make_item("P_CUR", ocr_status="done"),
+        _make_item("P_PART", ocr_status="pending"),
+        _make_item("P_NOPDF", has_pdf=False, ocr_status="pending"),
+    ]
+    _seed_library(vault, items)
+    _write_minimal_ocr_artifacts(vault, "P_CUR")
+    build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["P_CUR"], start_rowid=1)
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    stopped = {"flag": False}
+
+    class _CancelHooks:
+        phase = staticmethod(lambda _p: None)
+        progress = None
+
+        @staticmethod
+        def is_stopped() -> bool:
+            return stopped["flag"]
+
+    def _ocr_then_cancel(v: Path, ks: list[str]) -> dict:
+        for k in ks:
+            _write_minimal_ocr_artifacts(v, k)
+        stopped["flag"] = True
+        return {"succeeded": list(ks), "failed": []}
+
+    res = run_index_pipeline(vault, keys=None, hooks=_CancelHooks(), ocr_runner=_ocr_then_cancel)
+    assert res["ok"] is False
+    assert res["error_code"] == "action.cancelled"
+    assert res["outcomes_by_key"]["P_CUR"] == "already_current"
+    assert res["outcomes_by_key"]["P_PART"] == "partial"
+    assert res["outcomes_by_key"]["P_NOPDF"] == "blocked"
+    # successful_keys MUST NEVER contain partial/cancelled/blocked/not_started!
+    assert res["successful_keys"] == ["P_CUR"]
+
+    # Verify ACTION_REGISTRY['index.run'].handler preserves ACTION_CANCELLED & ACTION_BUSY (not flattened to PARTIAL_FAILURE)
+    monkeypatch.setattr("paperforge.services.index_pipeline.run_index_pipeline", lambda *_a, **_kw: {"ok": False, "error_code": "action.cancelled", "message": "cancelled"})
+    handler_res = ACTION_REGISTRY["index.run"].handler(ActionContext(vault=vault, config={}, paths={}), ActionRequest(action_id="index.run", scope=AllScope()))
+    assert handler_res.error is not None
+    assert handler_res.error.code.value == "action.cancelled"
+
+    monkeypatch.setattr("paperforge.services.index_pipeline.run_index_pipeline", lambda *_a, **_kw: {"ok": False, "error_code": "action.busy", "message": "busy"})
+    busy_res = ACTION_REGISTRY["index.run"].handler(ActionContext(vault=vault, config={}, paths={}), ActionRequest(action_id="index.run", scope=AllScope()))
+    assert busy_res.error is not None
+    assert busy_res.error.code.value == "action.busy"
+
+
+def test_p1_03_and_p1_05_unverified_corrupt_ocr_and_fail_closed_vector_substrate(tmp_path: Path, monkeypatch) -> None:
+    import struct
+
+    vault = tmp_path / "vault"
+    items = [
+        _make_item("P_LEG", ocr_status="done"),
+        _make_item("P_COR", ocr_status="done"),
+    ]
+    _seed_library(vault, items)
+    _write_minimal_ocr_artifacts(vault, "P_LEG")
+    _write_minimal_ocr_artifacts(vault, "P_COR")
+    # Simulate recoverable raw JSON on P_COR while corrupting structured JSONL
+    (vault / ".paperforge" / "ocr" / "P_COR" / "json").mkdir(parents=True, exist_ok=True)
+    (vault / ".paperforge" / "ocr" / "P_COR" / "json" / "result.json").write_text('{"ok": true}', encoding="utf-8")
+    (vault / ".paperforge" / "ocr" / "P_COR" / "structure" / "blocks.structured.jsonl").write_text("{BROKEN JSON\n", encoding="utf-8")
+    build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["P_LEG"], start_rowid=1)
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    plan = plan_index_run(vault)
+    by_k = {p["key"]: p for p in plan["papers"]}
+    assert by_k["P_LEG"]["ocr_asset_state"] == "unverified"
+    assert "P_LEG" in plan["skip_ocr_keys"]  # preserves paid OCR without false re-charge
+    assert by_k["P_COR"]["ocr_asset_state"] == "corrupt"
+    assert by_k["P_COR"]["can_rebuild_derived"] is True
+    assert by_k["P_COR"]["current_status"] == "needs_repair"
+
+    # P1-05: If assess_vector_substrate raises, _assess_vector_compat must fail CLOSED ('unknown') and block vector writes
+    def _boom(_v: Path):
+        raise RuntimeError("corrupt vector catalog")
+
+    monkeypatch.setattr("paperforge.embedding.substrate.assess_vector_substrate", _boom)
+    res_blocked = run_index_pipeline(vault, keys=["P_LEG"])
+    assert res_blocked["ok"] is False
+    assert res_blocked["error_code"] == "precondition.failed"
+    assert res_blocked["stages"]["embedding"]["status"] == "blocked"
+
+    # Live sqlite-vec table from before failed check must remain intact and queryable
+    conn_ro = get_connection(get_memory_db_path(vault), read_only=True)
+    try:
+        ensure_vec_extension(conn_ro)
+        q_blob = struct.pack("<1536f", *([0.1] * 1536))
+        knn = conn_ro.execute(
+            "SELECT m.paper_id FROM vec_body v JOIN vec_body_meta m ON m.rowid = v.rowid WHERE v.embedding MATCH ? AND k = 1",
+            (q_blob,),
+        ).fetchall()
+        assert len(knn) == 1 and knn[0][0] == "P_LEG"
+    finally:
+        conn_ro.close()

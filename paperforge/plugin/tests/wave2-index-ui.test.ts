@@ -218,4 +218,113 @@ describe("PaperForgePdfView paper-board TOC integration (Wave 2B)", () => {
     indexBtn?.click();
     expect(requestIndexRun).toHaveBeenCalledWith({ keys: ["K_PDF"] });
   });
+
+  it("rejects stale or replaced paperBoard structure trees and clamps out-of-range page numbers (P1-06)", async () => {
+    const paperBoard = vi.fn().mockResolvedValue({
+      paper: { zotero_key: "K_STALE", index_status: "needs_repair" },
+      tier1_inventory: {
+        index_status: "needs_repair",
+        derived_stale: true,
+        structure_valid: false,
+        ocr_asset_state: "pdf_replaced",
+        structure_tree: {
+          version: "v1",
+          nodes: [{ title: "Stale OCR Heading", depth: 1, page_span: [2, 5] }],
+        },
+        objects: [
+          {
+            id: "figure_999",
+            kind: "figure",
+            page: 3,
+            caption: "Stale Figure 1",
+          },
+        ],
+      },
+    });
+    const plugin = {
+      getClient: () => ({ paperBoard }),
+      requestIndexRun: vi.fn(),
+    };
+    const view = new PaperForgePdfView({} as never, plugin as never);
+    const sidebarBody = dom.window.document.createElement("div");
+    (view as unknown as Record<string, unknown>)._state = {
+      paperKey: "K_STALE",
+    };
+    (view as unknown as Record<string, unknown>)._sidebarTab = "toc";
+    (view as unknown as Record<string, unknown>)._sidebarContentEl =
+      sidebarBody;
+    (view as unknown as Record<string, unknown>)._doc = {
+      numPages: 4,
+      getOutline: async () => [
+        { title: "Fresh Native Outline", dest: null, items: [] },
+      ],
+    };
+
+    await (
+      view as unknown as { _loadTocOutline: () => Promise<void> }
+    )._loadTocOutline();
+
+    expect(sidebarBody.textContent).not.toContain("Stale OCR Heading");
+    expect(sidebarBody.textContent).not.toContain("Stale Figure 1");
+    expect(sidebarBody.textContent).toContain("Fresh Native Outline");
+    expect(
+      sidebarBody.querySelectorAll('[data-pf-testid="pdf-toc-object-row"]')
+        .length
+    ).toBe(0);
+  });
+
+  it("skips structure nodes/objects with missing or out-of-range pages and clamps endPage to numPages", async () => {
+    const paperBoard = vi.fn().mockResolvedValue({
+      paper: { zotero_key: "K_BND", index_status: "indexed" },
+      tier1_inventory: {
+        index_status: "indexed",
+        structure_valid: true,
+        derived_stale: false,
+        structure_tree: {
+          version: "v1",
+          nodes: [
+            { title: "Valid Clamped Section", depth: 1, page_span: [2, 99] },
+            { title: "OOB Section", depth: 1, page_span: [10, 12] },
+            { title: "Missing Page Section", depth: 1 },
+          ],
+        },
+        objects: [
+          { id: "figure_001", kind: "figure", page: 0, caption: "Invalid P0" },
+          { id: "figure_002", kind: "figure", page: 12, caption: "OOB Fig" },
+          { id: "figure_003", kind: "figure", page: 3, caption: "Valid Fig 3" },
+        ],
+      },
+    });
+    const plugin = {
+      getClient: () => ({ paperBoard }),
+      requestIndexRun: vi.fn(),
+    };
+    const view = new PaperForgePdfView({} as never, plugin as never);
+    const sidebarBody = dom.window.document.createElement("div");
+    (view as unknown as Record<string, unknown>)._state = { paperKey: "K_BND" };
+    (view as unknown as Record<string, unknown>)._sidebarTab = "toc";
+    (view as unknown as Record<string, unknown>)._sidebarContentEl =
+      sidebarBody;
+    (view as unknown as Record<string, unknown>)._doc = {
+      numPages: 4,
+      getOutline: async () => [],
+    };
+
+    await (
+      view as unknown as { _loadTocOutline: () => Promise<void> }
+    )._loadTocOutline();
+
+    const sectionRows = sidebarBody.querySelectorAll(
+      ".pf-pdf-toc-row:not(.pf-pdf-toc-obj-row)"
+    );
+    expect(sectionRows.length).toBe(1);
+    expect(sectionRows[0]?.textContent).toContain("Valid Clamped Section");
+    expect(sectionRows[0]?.textContent).toContain("P2–4");
+
+    const objRows = sidebarBody.querySelectorAll(
+      '[data-pf-testid="pdf-toc-object-row"]'
+    );
+    expect(objRows.length).toBe(1);
+    expect(objRows[0]?.textContent).toContain("Valid Fig 3");
+  });
 });

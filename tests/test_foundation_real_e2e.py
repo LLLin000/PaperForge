@@ -1,25 +1,35 @@
-"""Real-process 12-scenario E2E workflow certification for BYOK Index + Rust Paper Board.
+"""Hybrid Integration & Real-Process Daemon E2E Certification for Index + Rust Paper Board.
 
 Runs in completely isolated ``tmp_path`` vaults — never touches user vaults.
-Gracefully skips if compiled ``paperforge-daemon`` is absent in Python-only CI shards.
+Uses real PDF files, SQLite + ``sqlite-vec`` virtual vector tables, OS ``FileLock``
+subprocesses, and compiled ``paperforge-daemon`` (``--stdio`` and ``--mcp``), while
+isolating remote OCR/Embedding HTTP calls via deterministic runners.
+
+When ``PAPERFORGE_REQUIRE_DAEMON_E2E=1`` is set, missing ``paperforge-daemon`` fails
+loudly via ``pytest.fail`` instead of skipping.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
+import os
+import re
+import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from paperforge.memory.builder import build_for_keys
-from paperforge.memory.db import get_connection, get_memory_db_path
+from paperforge.memory.db import ensure_vec_extension, get_connection, get_memory_db_path
 from paperforge.memory.schema import ensure_schema
 from paperforge.services.annotations_service import add_annotation, list_annotations
 from paperforge.services.index_pipeline import plan_index_run, run_index_pipeline
+from paperforge.services.memory_card_service import get_base_table_snapshot
 from paperforge.worker.asset_index import atomic_write_index
 from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
 from tests.conftest import canonical_test_config
@@ -33,7 +43,10 @@ def _daemon_bin() -> Path:
         cand = REPO_ROOT / "crates" / "paperforge-daemon" / "target" / profile / exe
         if cand.is_file():
             return cand
-    pytest.skip("paperforge-daemon binary not built under target/release or target/debug")
+    msg = "paperforge-daemon binary not built under target/release or target/debug"
+    if os.environ.get("PAPERFORGE_REQUIRE_DAEMON_E2E") == "1":
+        pytest.fail(msg)
+    pytest.skip(msg)
 
 
 def _make_valid_pdf_bytes(text_line: str) -> bytes:
@@ -61,7 +74,10 @@ def _make_paper_workspace(
     ws_dir = vault / ws_rel
     ws_dir.mkdir(parents=True, exist_ok=True)
     note_rel = f"{ws_rel}/{key}.md"
-    (vault / note_rel).write_text(f'---\nzotero_key: "{key}"\ntitle: "{title or key}"\n---\n', encoding="utf-8")
+    (vault / note_rel).write_text(
+        f'---\nzotero_key: "{key}"\ntitle: "{title or key}"\n---\n',
+        encoding="utf-8",
+    )
     pdf_rel = ""
     if has_pdf:
         pdf_rel = f"{ws_rel}/{key}.pdf"
@@ -130,28 +146,30 @@ def _materialize_ocr(vault: Path, key: str, *, page_count: int = 6) -> None:
     (ocr_dir / "fulltext.md").write_text(ft, encoding="utf-8")
     (ocr_dir / "render" / "fulltext.md").write_text(ft, encoding="utf-8")
     blocks = [
-        {"block_id": 1, "page": 1, "role": "body", "section_path": "1. Introduction", "text": f"{key} baseline osteogenesis findings."},
-        {"block_id": 2, "page": 3, "role": "body", "section_path": "2. Methods", "text": "75 Hz PEMF stimulation protocol."},
+        {"block_id": 1, "page": 1, "role": "body", "bbox": [10, 10, 100, 40], "section_path": ["1. Introduction"], "text": f"{key} baseline osteogenesis findings."},
+        {"block_id": 2, "page": 3, "role": "body", "bbox": [10, 50, 100, 80], "section_path": ["2. Methods"], "text": "75 Hz PEMF stimulation protocol."},
     ]
     (ocr_dir / "structure" / "blocks.structured.jsonl").write_text(
         "\n".join(json.dumps(b) for b in blocks) + "\n", encoding="utf-8"
     )
     (ocr_dir / "structure" / "figure_inventory.json").write_text(
-        json.dumps({"matched_figures": [{"figure_id": "figure_001", "page": 3, "caption_text": "Fig 1. TEM"}]})
-        ,
+        json.dumps({"matched_figures": [{"figure_id": "figure_001", "page": 3, "caption_text": "Fig 1. TEM"}]}),
         encoding="utf-8",
     )
     (ocr_dir / "structure" / "table_inventory.json").write_text(
         json.dumps({"matched_tables": [{"table_id": "table_001", "page": 4, "caption_text": "Table 1. Primers"}]}),
         encoding="utf-8",
     )
+    (ocr_dir / "index" / "role-index.json").write_text(json.dumps({}), encoding="utf-8")
     (ocr_dir / "index" / "structure-tree.json").write_text(
         json.dumps(
             {
+                "paper_id": key,
                 "nodes": [
                     {
                         "node_id": "n1",
                         "title": "1. Introduction",
+                        "level": 1,
                         "page_span": [1, 2],
                         "own_block_ids": ["p1:1"],
                         "subtree_block_ids": ["p1:1"],
@@ -159,6 +177,7 @@ def _materialize_ocr(vault: Path, key: str, *, page_count: int = 6) -> None:
                             {
                                 "node_id": "n2",
                                 "title": "2.1 Stimulation",
+                                "level": 2,
                                 "page_span": [3, 4],
                                 "own_block_ids": ["p3:2"],
                                 "subtree_block_ids": ["p3:2"],
@@ -179,56 +198,129 @@ def _materialize_ocr(vault: Path, key: str, *, page_count: int = 6) -> None:
     )
 
 
-def _stdio_exec(bin_path: Path, vault: Path, argv: list[str]) -> dict:
-    req = json.dumps({"id": 1, "op": "cli.exec", "vault": str(vault), "argv": argv}) + "\n" + json.dumps({"id": 2, "op": "shutdown"}) + "\n"
-    proc = subprocess.run([str(bin_path), "--stdio"], input=req, text=True, encoding="utf-8", capture_output=True, check=True)
-    frame = json.loads(proc.stdout.splitlines()[0])
-    assert frame["exit_code"] == 0, frame
-    return json.loads(frame["stdout"])
+def _seed_real_vectors(vault: Path, keys: list[str], *, start_rowid: int = 1) -> int:
+    """Populate genuine ``sqlite-vec`` ``vec_body`` + ``vec_body_meta`` rows for ``body_units``."""
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_vec_extension(conn)
+        ensure_schema(conn)
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE name='vec_body' AND type='table'").fetchone()
+        m = re.search(r"float\[(\d+)\]", str(row[0])) if row and row[0] else None
+        dim = int(m.group(1)) if m else 1536
+        if not row:
+            conn.execute(f"CREATE VIRTUAL TABLE vec_body USING vec0(embedding float[{dim}])")
+        max_existing = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM vec_body_meta").fetchone()[0]
+        rid = max(start_rowid, int(max_existing) + 1)
+        vec_blob = struct.pack(f"<{dim}f", *([0.1] * dim))
+        for k in keys:
+            unit_rows = conn.execute(
+                "SELECT unit_id, unit_text FROM body_units WHERE paper_id = ? AND indexable = 1 ORDER BY rowid ASC",
+                (k,),
+            ).fetchall()
+            for uid, utext in unit_rows:
+                conn.execute("INSERT OR REPLACE INTO vec_body (rowid, embedding) VALUES (?, ?)", (rid, vec_blob))
+                conn.execute(
+                    "INSERT OR REPLACE INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, ?, 0, ?, ?)",
+                    (rid, k, uid, utext),
+                )
+                rid += 1
+        conn.commit()
+        return rid
+    finally:
+        conn.close()
 
 
-def _mcp_exchange(bin_path: Path, vault: Path, calls: list[dict]) -> list[dict]:
-    import os
+def _mark_ocr_done_in_db(vault: Path, keys: list[str]) -> None:
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        for k in keys:
+            conn.execute(
+                "UPDATE papers SET ocr_status = 'done', fulltext_path = ? WHERE zotero_key = ?",
+                (f".paperforge/ocr/{k}/fulltext.md", k),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
+
+def _ocr_sim(vault: Path, target_keys: list[str]) -> dict:
+    for k in target_keys:
+        _materialize_ocr(vault, k)
+    _mark_ocr_done_in_db(vault, target_keys)
+    return {"succeeded": list(target_keys), "failed": []}
+
+
+def _embed_sim(vault: Path, target_keys: list[str]) -> dict:
+    _seed_real_vectors(vault, target_keys)
+    return {"ok": True, "succeeded": list(target_keys), "failed": []}
+
+
+def _stdio_raw(bin_path: Path, vault: Path, argv: list[str]) -> tuple[dict, dict | None]:
     env = os.environ.copy()
     env["PAPERFORGE_PYTHON_EXE"] = sys.executable
     env["PYTHONPATH"] = str(REPO_ROOT)
-    msgs = [
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1.0"}},
-        },
-        *calls,
-    ]
-    proc = subprocess.run(
-        [str(bin_path), "--mcp", "--vault", str(vault)],
-        input="\n".join(json.dumps(m) for m in msgs) + "\n",
+    proc = subprocess.Popen(
+        [str(bin_path), "--stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         env=env,
-        capture_output=True,
-        check=True,
     )
-    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+    frame = None
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps({"id": 1, "op": "cli.exec", "vault": str(vault), "argv": argv}) + "\n")
+        proc.stdin.flush()
+        while True:
+            ln = proc.stdout.readline()
+            assert ln, f"stdio exited before frame id=1; stderr={proc.stderr.read() if proc.stderr else ''}"
+            parsed_ln = json.loads(ln)
+            if parsed_ln.get("id") == 1:
+                frame = parsed_ln
+                break
+        proc.stdin.write(json.dumps({"id": 2, "op": "shutdown"}) + "\n")
+        proc.stdin.flush()
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        proc.wait(timeout=15)
+    assert frame is not None
+    parsed = None
+    try:
+        parsed = json.loads(frame.get("stdout") or "")
+    except json.JSONDecodeError:
+        parsed = None
+    return frame, parsed
 
 
-def test_foundation_12_scenario_real_e2e(tmp_path: Path, monkeypatch) -> None:
-    bin_path = _daemon_bin()
+def _stdio_exec(bin_path: Path, vault: Path, argv: list[str]) -> dict:
+    frame, parsed = _stdio_raw(bin_path, vault, argv)
+    assert frame["exit_code"] == 0, frame
+    assert parsed is not None, frame
+    return parsed
+
+
+def _knn_paper_ids(vault: Path, *, k: int = 10) -> list[str]:
+    conn = get_connection(get_memory_db_path(vault), read_only=True)
+    try:
+        ensure_vec_extension(conn)
+        q_blob = struct.pack("<1536f", *([0.1] * 1536))
+        rows = conn.execute(
+            "SELECT DISTINCT m.paper_id FROM vec_body v JOIN vec_body_meta m ON m.rowid = v.rowid WHERE v.embedding MATCH ? AND k = ?",
+            (q_blob, k),
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+    finally:
+        conn.close()
+
+
+def test_e2e_zero_api_status_and_non_destructive_pdf_annotation(tmp_path: Path) -> None:
+    """Zero-API CLI ``status`` works offline and PDF annotations keep source PDF immutable."""
     vault = tmp_path / "vault"
+    _seed_vault(vault, [_make_paper_workspace(vault, "K_ZERO", has_pdf=True, ocr_status="pending")])
 
-    # Scenario 1 & 10 seed: mixed vault (first paper, no-pdf paper, fail paper, 10 batch papers)
-    batch_keys = [f"B{idx:02d}" for idx in range(1, 11)]
-    items = [
-        _make_paper_workspace(vault, "K_FIRST", has_pdf=True, ocr_status="pending"),
-        _make_paper_workspace(vault, "K_NOPDF", has_pdf=False, ocr_status="pending"),
-        _make_paper_workspace(vault, "K_FAIL", has_pdf=True, ocr_status="failed"),
-        *[_make_paper_workspace(vault, k, has_pdf=True, ocr_status="pending") for k in batch_keys],
-    ]
-    _seed_vault(vault, items)
-
-    # Scenario 1: Zero-API status & metadata search work via real Python CLI + Rust stdio
     cli_status = subprocess.run(
         [sys.executable, "-m", "paperforge", "--vault", str(vault), "status", "--json"],
         capture_output=True,
@@ -238,12 +330,11 @@ def test_foundation_12_scenario_real_e2e(tmp_path: Path, monkeypatch) -> None:
     )
     assert json.loads(cli_status.stdout)["ok"] is True
 
-    # Scenario 2: Non-destructive PDF annotation roundtrip (source PDF bytes untouched)
-    pdf_path = vault / "Resources" / "Literature" / "Ortho" / "K_FIRST - Study" / "K_FIRST.pdf"
+    pdf_path = vault / "Resources" / "Literature" / "Ortho" / "K_ZERO - Study" / "K_ZERO.pdf"
     pdf_before = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
     saved_ann = add_annotation(
         vault,
-        "K_FIRST",
+        "K_ZERO",
         page=1,
         rects=[[0.1, 0.2, 0.5, 0.25]],
         intent="question",
@@ -251,58 +342,36 @@ def test_foundation_12_scenario_real_e2e(tmp_path: Path, monkeypatch) -> None:
         comment="Check sample size?",
     )
     assert saved_ann["ann_id"]
-    listed_anns = list_annotations(vault, "K_FIRST")
-    assert len(listed_anns) == 1
+    listed = list_annotations(vault, "K_ZERO")
+    assert len(listed) == 1
     assert hashlib.sha256(pdf_path.read_bytes()).hexdigest() == pdf_before
 
-    # Scenario 3 & 4: First paper OCR + Memory without Embedding -> settles cleanly at `indexed_text_only`
+
+def test_e2e_hybrid_incremental_index_real_sqlite_vec_and_knn(tmp_path: Path, monkeypatch) -> None:
+    """Verify OCR-only -> upgrade to real sqlite-vec vectors -> KNN query -> idempotency -> batch isolation."""
+    bin_path = _daemon_bin()
+    vault = tmp_path / "vault"
+    batch_keys = [f"B{idx:02d}" for idx in range(1, 6)]
+    items = [
+        _make_paper_workspace(vault, "K_FIRST", has_pdf=True, ocr_status="pending"),
+        *[_make_paper_workspace(vault, k, has_pdf=True, ocr_status="pending") for k in batch_keys],
+    ]
+    _seed_vault(vault, items)
+
     monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: False)
-
-    def _ocr_sim(v: Path, target_keys: list[str]) -> dict:
-        for k in target_keys:
-            _materialize_ocr(v, k)
-        return {"succeeded": list(target_keys), "failed": []}
 
     r_ocr_only = run_index_pipeline(vault, keys=["K_FIRST"], ocr_runner=_ocr_sim)
     assert r_ocr_only["ok"] is True
     assert r_ocr_only["stages"]["embedding"]["status"] == "skipped_unconfigured"
     assert r_ocr_only["final_status_by_key"]["K_FIRST"] == "indexed_text_only"
 
-    # Update SQLite papers.ocr_status as real OCR stage would
-    conn = get_connection(get_memory_db_path(vault), read_only=False)
-    try:
-        conn.execute("UPDATE papers SET ocr_status = 'done' WHERE zotero_key = 'K_FIRST'")
-        conn.commit()
-    finally:
-        conn.close()
-
-    # Scenario 11: Real Rust paper-board exposes multi-page structure_tree & figure/table navigation targets
     pb = _stdio_exec(bin_path, vault, ["paper-board", "K_FIRST", "--json"])["data"]
     assert pb["tier1_inventory"]["index_status"] == "indexed_text_only"
-    nodes = pb["tier1_inventory"]["structure_tree"]["nodes"]
-    assert [n["page_span"] for n in nodes] == [[1, 2], [3, 4]]
-    objs = {o["id"]: o for o in pb["tier1_inventory"]["objects"]}
-    assert objs["figure_001"]["page"] == 3
-    assert objs["table_001"]["page"] == 4
+    assert [n["page_span"] for n in pb["tier1_inventory"]["structure_tree"]["nodes"]] == [[1, 2], [3, 4]]
 
-    # Scenario 5: Enable Embedding -> incremental upgrade indexed_text_only -> indexed with 0 duplicate OCR calls
+    # Enable embedding -> upgrades K_FIRST without re-running OCR and writes REAL sqlite-vec rows
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
-
-    def _embed_sim(v: Path, target_keys: list[str]) -> dict:
-        c = sqlite3.connect(get_memory_db_path(v))
-        try:
-            for k in target_keys:
-                rid = abs(hash(k)) % 100000 + 1
-                c.execute(
-                    "INSERT OR REPLACE INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, ?, 0, ?, 'vec')",
-                    (rid, k, f"{k}:u1"),
-                )
-            c.commit()
-        finally:
-            c.close()
-        return {"ok": True, "succeeded": list(target_keys), "failed": []}
-
     r_upgrade = run_index_pipeline(
         vault,
         keys=["K_FIRST"],
@@ -312,8 +381,10 @@ def test_foundation_12_scenario_real_e2e(tmp_path: Path, monkeypatch) -> None:
     assert r_upgrade["ok"] is True
     assert r_upgrade["stages"]["ocr"]["status"] == "skipped_fresh"
     assert r_upgrade["final_status_by_key"]["K_FIRST"] == "indexed"
+    assert r_upgrade["outcomes_by_key"]["K_FIRST"] == "succeeded"
+    assert "K_FIRST" in _knn_paper_ids(vault)
 
-    # Scenario 6: Idempotent re-run on already indexed paper does zero work
+    # Idempotent re-run performs zero OCR/embed work
     r_idem = run_index_pipeline(
         vault,
         keys=["K_FIRST"],
@@ -322,70 +393,325 @@ def test_foundation_12_scenario_real_e2e(tmp_path: Path, monkeypatch) -> None:
     )
     assert r_idem["ok"] is True
     assert r_idem["plan"]["already_indexed_keys"] == ["K_FIRST"]
-    assert r_idem["stages"]["ocr"]["status"] == "skipped_fresh"
-    assert r_idem["stages"]["embedding"]["status"] == "skipped_current"
+    assert r_idem["outcomes_by_key"]["K_FIRST"] == "already_current"
 
-    # Scenario 7: 10-paper batch incremental indexing leaves K_FIRST untouched
+    # Batch incremental leaves K_FIRST vectors intact and populates batch real vectors
     r_batch = run_index_pipeline(vault, keys=batch_keys, ocr_runner=_ocr_sim, embed_runner=_embed_sim)
     assert r_batch["ok"] is True
     assert all(r_batch["final_status_by_key"][k] == "indexed" for k in batch_keys)
-    conn = get_connection(get_memory_db_path(vault), read_only=True)
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM vec_body_meta WHERE paper_id = 'K_FIRST'").fetchone()[0] == 1
-    finally:
-        conn.close()
+    knn_ids = set(_knn_paper_ids(vault, k=20))
+    assert {"K_FIRST", *batch_keys} <= knn_ids
 
-    # Scenario 8: Failure recovery (embed-only fail preserves indexed_text_only + cancellation leaves state intact)
+
+def test_e2e_embed_failure_strict_partial_and_real_cancellation_settlement(tmp_path: Path, monkeypatch) -> None:
+    """Strictly assert embed failure produces partial/indexed_text_only and mid-run cancel settles 7-state outcomes."""
+    vault = tmp_path / "vault"
+    items = [
+        _make_paper_workspace(vault, "K_GOOD", has_pdf=True, ocr_status="done"),
+        _make_paper_workspace(vault, "B01", has_pdf=True, ocr_status="done"),
+        _make_paper_workspace(vault, "C01", has_pdf=True, ocr_status="pending"),
+        _make_paper_workspace(vault, "C02", has_pdf=True, ocr_status="pending"),
+    ]
+    _seed_vault(vault, items)
+    _materialize_ocr(vault, "K_GOOD")
     _materialize_ocr(vault, "B01")
-    r_emb_fail = run_index_pipeline(
-        vault,
-        keys=["B01"],
-        embed_runner=lambda _v, ks: {"ok": False, "succeeded": [], "failed": list(ks)},
-    )
-    assert r_emb_fail["final_status_by_key"]["B01"] in {"indexed", "indexed_text_only"}
-
-    # Scenario 9: Replace K_FIRST PDF -> fingerprint mismatch invalidates OCR skip
-    pdf_path.write_bytes(_make_valid_pdf_bytes("K_FIRST replaced revised manuscript"))
-    plan_replaced = plan_index_run(vault, keys=["K_FIRST"])
-    assert plan_replaced["needs_ocr_keys"] == ["K_FIRST"]
-    assert plan_replaced["pdf_replaced_keys"] == ["K_FIRST"]
-
-    # Restore OCR matching replaced PDF and build memory for clean snapshot verification
-    _materialize_ocr(vault, "K_FIRST")
     build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["K_GOOD"])
 
-    # Scenario 10: Mixed-status Rust Base snapshot projection
-    conn = get_connection(get_memory_db_path(vault), read_only=False)
-    try:
-        conn.execute("UPDATE papers SET ocr_status = 'done' WHERE zotero_key IN ('B01','B02')")
-        conn.execute("DELETE FROM vec_body_meta WHERE paper_id = 'B02'")
-        conn.commit()
-    finally:
-        conn.close()
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
 
-    snap = _stdio_exec(bin_path, vault, ["memory-card", "base-snapshot", "--json"])["data"]["rows"]
-    assert snap["K_FIRST"]["index_status"] == "indexed"
-    assert snap["B02"]["index_status"] == "indexed_text_only"
-    assert snap["K_FAIL"]["index_status"] == "needs_repair"
-    assert snap["K_NOPDF"]["index_status"] == "no_pdf"
+    embed_called = False
 
-    # Scenario 12: Real MCP session -> 14 tools, paperforge_paper_board, paperforge_pull, paperforge_job index dry_run
-    mcp_resps = _mcp_exchange(
-        bin_path,
+    def _failing_embed(_v: Path, target_keys: list[str]) -> dict:
+        nonlocal embed_called
+        embed_called = True
+        return {"ok": False, "succeeded": [], "failed": list(target_keys), "error": "simulated 429"}
+
+    r_emb_fail = run_index_pipeline(vault, keys=["B01"], embed_runner=_failing_embed)
+    assert embed_called is True
+    assert r_emb_fail["ok"] is False
+    assert r_emb_fail["outcomes_by_key"]["B01"] == "partial"
+    assert r_emb_fail["final_status_by_key"]["B01"] == "indexed_text_only"
+    assert "B01" not in r_emb_fail["successful_keys"]
+    assert "K_GOOD" in _knn_paper_ids(vault)
+
+    # Real cancellation hook flipping to stopped right after OCR completes
+    stop_flag = {"stopped": False}
+    hooks = SimpleNamespace(
+        phase=None,
+        progress=None,
+        is_stopped=lambda: stop_flag["stopped"],
+    )
+
+    def _ocr_then_cancel(v: Path, target_keys: list[str]) -> dict:
+        res = _ocr_sim(v, target_keys)
+        stop_flag["stopped"] = True
+        return res
+
+    r_cancel = run_index_pipeline(
+        vault,
+        keys=["C01", "C02"],
+        hooks=hooks,
+        ocr_runner=_ocr_then_cancel,
+        embed_runner=lambda _v, _k: pytest.fail("Embed stage must not execute after cancellation"),
+    )
+    assert r_cancel["ok"] is False
+    assert r_cancel["error_code"] == "action.cancelled"
+    for ck in ("C01", "C02"):
+        assert ck not in r_cancel["successful_keys"]
+        assert r_cancel["outcomes_by_key"][ck] in {"cancelled", "partial", "not_started"}
+
+
+def test_e2e_pdf_replacement_invalidates_full_index_and_rust_surfaces(tmp_path: Path, monkeypatch) -> None:
+    """Replacing PDF on a fully indexed paper invalidates OCR skip, board usability, and Rust read."""
+    bin_path = _daemon_bin()
+    vault = tmp_path / "vault"
+    _seed_vault(vault, [_make_paper_workspace(vault, "K_REP", has_pdf=True, ocr_status="done")])
+    _materialize_ocr(vault, "K_REP")
+    build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["K_REP"])
+
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+    assert plan_index_run(vault, keys=["K_REP"])["already_indexed_keys"] == ["K_REP"]
+
+    # Mutate PDF content on disk
+    pdf_path = vault / "Resources" / "Literature" / "Ortho" / "K_REP - Study" / "K_REP.pdf"
+    pdf_path.write_bytes(_make_valid_pdf_bytes("K_REP completely replaced version 2"))
+
+    plan_after = plan_index_run(vault, keys=["K_REP"])
+    assert plan_after["already_indexed_keys"] == []
+    assert plan_after["needs_ocr_keys"] == ["K_REP"]
+    assert plan_after["pdf_replaced_keys"] == ["K_REP"]
+
+    pb_after = _stdio_exec(bin_path, vault, ["paper-board", "K_REP", "--json"])["data"]
+    tier1 = pb_after["tier1_inventory"]
+    assert tier1["index_status"] == "needs_repair"
+    assert tier1["ocr_asset_state"] == "pdf_replaced"
+    assert tier1["structure_valid"] is False
+
+    frame_ft, parsed_ft = _stdio_raw(bin_path, vault, ["read", "K_REP", "--source", "fulltext", "--json"])
+    refused = (frame_ft.get("exit_code", 0) != 0) or (parsed_ft is not None and parsed_ft.get("ok") is False)
+    assert refused, f"Rust/Python read --source fulltext must refuse replaced-PDF stale OCR: {frame_ft} {parsed_ft}"
+
+    auto_read = _stdio_exec(bin_path, vault, ["read", "K_REP", "--json"])["data"]
+    assert auto_read["source"] == "native_pdf"
+    assert "K_REP completely replaced version 2" in auto_read["content"]
+    assert "baseline osteogenesis findings" not in auto_read["content"]
+
+
+def test_e2e_rust_python_parity_and_base_snapshot_projection(tmp_path: Path) -> None:
+    """Rust ``memory-card base-snapshot`` and Python ``get_base_table_snapshot`` match 1:1 across mixed states."""
+    bin_path = _daemon_bin()
+    vault = tmp_path / "vault"
+    items = [
+        _make_paper_workspace(vault, "K_IDX", has_pdf=True, ocr_status="done"),
+        _make_paper_workspace(vault, "K_TXT", has_pdf=True, ocr_status="done"),
+        _make_paper_workspace(vault, "K_REP", has_pdf=True, ocr_status="failed"),
+        _make_paper_workspace(vault, "K_NOPDF", has_pdf=False, ocr_status="pending"),
+    ]
+    _seed_vault(vault, items)
+    _materialize_ocr(vault, "K_IDX")
+    _materialize_ocr(vault, "K_TXT")
+    build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["K_IDX"])
+
+    rust_rows = _stdio_exec(bin_path, vault, ["memory-card", "base-snapshot", "--json"])["data"]["rows"]
+    py_rows = get_base_table_snapshot(vault)["rows"]
+
+    expected = {
+        "K_IDX": "indexed",
+        "K_TXT": "indexed_text_only",
+        "K_REP": "needs_repair",
+        "K_NOPDF": "no_pdf",
+    }
+    for key, exp_status in expected.items():
+        assert rust_rows[key]["index_status"] == exp_status
+        assert py_rows[key]["index_status"] == exp_status
+        assert rust_rows[key]["semantic_ready"] is py_rows[key]["semantic_ready"]
+
+
+def test_e2e_mcp_plan_bound_auth_and_real_managed_job(tmp_path: Path) -> None:
+    """Interactive ``--mcp`` session enforces index auth gates and executes a real managed job."""
+    bin_path = _daemon_bin()
+    vault = tmp_path / "vault"
+    _seed_vault(
         vault,
         [
-            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "paperforge_paper_board", "arguments": {"paper_key": "K_FIRST"}}},
-            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "paperforge_pull", "arguments": {"paper_key": "K_FIRST", "kind": "objects"}}},
-            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "paperforge_job", "arguments": {"action": "index", "paper_keys": ["K_FIRST"], "dry_run": True}}},
+            _make_paper_workspace(vault, "K_MCP", has_pdf=True, ocr_status="done"),
+            _make_paper_workspace(vault, "K_NEEDS", has_pdf=True, ocr_status="pending"),
         ],
     )
-    by_id = {m["id"]: m for m in mcp_resps}
-    assert len(by_id[2]["result"]["tools"]) == 14
-    board_payload = json.loads(by_id[3]["result"]["content"][0]["text"])["data"]
-    assert board_payload["tier1_inventory"]["index_status"] == "indexed"
-    assert board_payload["tier2_user_signals"]["question_count"] == 1
-    pull_payload = json.loads(by_id[4]["result"]["content"][0]["text"])["data"]
-    assert len(pull_payload["items"]) == 2
-    job_text = by_id[5]["result"]["content"][0]["text"]
-    assert "K_FIRST" in job_text
+    _materialize_ocr(vault, "K_MCP")
+    build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["K_MCP"])
+    add_annotation(
+        vault,
+        "K_MCP",
+        page=1,
+        rects=[[0.1, 0.2, 0.4, 0.24]],
+        intent="question",
+        exact_text="baseline",
+        comment="MCP check",
+    )
+
+    env = os.environ.copy()
+    env["PAPERFORGE_PYTHON_EXE"] = sys.executable
+    env["PYTHONPATH"] = str(REPO_ROOT)
+
+    proc = subprocess.Popen(
+        [str(bin_path), "--mcp", "--vault", str(vault)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+    )
+    req_id = 1
+
+    def rpc(method: str, params: dict) -> dict:
+        nonlocal req_id
+        rid = req_id
+        req_id += 1
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        assert line, f"MCP daemon exited prematurely; stderr={proc.stderr.read() if proc.stderr else ''}"
+        return json.loads(line)
+
+    try:
+        rpc(
+            "initialize",
+            {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1.0"}},
+        )
+        tools_resp = rpc("tools/list", {})
+        assert len(tools_resp["result"]["tools"]) == 14
+
+        board_resp = rpc("tools/call", {"name": "paperforge_paper_board", "arguments": {"paper_key": "K_MCP"}})
+        board_data = json.loads(board_resp["result"]["content"][0]["text"])["data"]
+        assert board_data["tier1_inventory"]["index_status"] == "indexed"
+        assert board_data["tier2_user_signals"]["question_count"] == 1
+
+        pull_resp = rpc("tools/call", {"name": "paperforge_pull", "arguments": {"paper_key": "K_MCP", "kind": "objects"}})
+        assert len(json.loads(pull_resp["result"]["content"][0]["text"])["data"]["items"]) == 2
+
+        # Unauthorized whole-library call rejected
+        bad_all = rpc("tools/call", {"name": "paperforge_job", "arguments": {"action": "index"}})["result"]
+        assert bad_all.get("isError") is True
+        assert "ACTION_SCOPE_INVALID" in bad_all["content"][0]["text"]
+
+        # Unconfirmed / missing plan_token rejected
+        bad_confirm = rpc(
+            "tools/call",
+            {"name": "paperforge_job", "arguments": {"action": "index", "paper_keys": ["K_MCP"], "confirm": True}},
+        )["result"]
+        assert bad_confirm.get("isError") is True
+        assert "ACTION_CONFIRMATION_REQUIRED" in bad_confirm["content"][0]["text"]
+
+        # Dry-run disclosure for pending paper
+        dry_needs = rpc(
+            "tools/call",
+            {"name": "paperforge_job", "arguments": {"action": "index", "paper_keys": ["K_NEEDS"], "dry_run": True}},
+        )["result"]
+        dry_needs_payload = json.loads(dry_needs["content"][0]["text"])
+        assert "K_NEEDS" in json.dumps(dry_needs_payload)
+
+        # Two-step dry-run -> extract plan_token -> real managed job on already-indexed K_MCP (0 API calls)
+        dry_ok = rpc(
+            "tools/call",
+            {"name": "paperforge_job", "arguments": {"action": "index", "paper_keys": ["K_MCP"], "dry_run": True}},
+        )["result"]
+        dry_payload = json.loads(dry_ok["content"][0]["text"])
+        plan_token = (
+            dry_payload.get("data", {}).get("plan_token")
+            or dry_payload.get("data", {}).get("plan", {}).get("plan_token")
+            or dry_payload.get("plan", {}).get("plan_token")
+            or ""
+        )
+        assert plan_token.startswith("pfplan:"), dry_payload
+
+        submit_resp = rpc(
+            "tools/call",
+            {
+                "name": "paperforge_job",
+                "arguments": {
+                    "action": "index",
+                    "paper_keys": ["K_MCP"],
+                    "confirm": True,
+                    "plan_token": plan_token,
+                },
+            },
+        )["result"]
+        assert submit_resp.get("isError") is not True, submit_resp
+        submit_data = json.loads(submit_resp["content"][0]["text"])["data"]
+        job_id = (submit_data.get("job") or {}).get("job_id") or submit_data.get("job_id")
+        assert job_id, submit_data
+        assert submit_data["accepted"] is True
+
+        deadline = time.monotonic() + 20.0
+        final_job = None
+        while time.monotonic() < deadline:
+            st_resp = rpc("tools/call", {"name": "paperforge_job", "arguments": {"action": "status"}})["result"]
+            jobs_payload = json.loads(st_resp["content"][0]["text"])["data"]["daemon_jobs"]
+            if isinstance(jobs_payload, dict):
+                job_list = [
+                    *(jobs_payload.get("jobs") or []),
+                    *(jobs_payload.get("active") or []),
+                    *(jobs_payload.get("recent") or []),
+                ]
+            else:
+                job_list = jobs_payload
+            matched = [j for j in job_list if j.get("job_id") == job_id]
+            if matched and matched[0].get("status") in {"completed", "succeeded", "failed", "cancelled"}:
+                final_job = matched[0]
+                break
+            time.sleep(0.15)
+        assert final_job is not None, "Timed out waiting for MCP managed index job"
+        assert final_job["status"] in {"completed", "succeeded"}, final_job
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        proc.wait(timeout=10)
+
+
+def test_e2e_cross_process_lock_kill_recovery(tmp_path: Path, monkeypatch) -> None:
+    """Real OS FileLock rejects concurrent index runs and recovers immediately after ``kill()``."""
+    vault = tmp_path / "vault"
+    _seed_vault(vault, [_make_paper_workspace(vault, "K_LOCK", has_pdf=True, ocr_status="done")])
+    _materialize_ocr(vault, "K_LOCK")
+    build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["K_LOCK"])
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    lock_path = get_memory_db_path(vault).parent / "paperforge.index.lock"
+    holder_script = (
+        "import sys, time; "
+        "from filelock import FileLock; "
+        "lk = FileLock(sys.argv[1]); "
+        "lk.acquire(); "
+        "print('LOCKED', flush=True); "
+        "time.sleep(30)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", holder_script, str(lock_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "LOCKED"
+        busy_res = run_index_pipeline(vault, keys=["K_LOCK"])
+        assert busy_res["ok"] is False
+        assert busy_res["error_code"] == "action.busy"
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+    # Immediately after kill(), next index run acquires the lock cleanly without manual cleanup
+    ok_res = run_index_pipeline(vault, keys=["K_LOCK"])
+    assert ok_res["ok"] is True
+    assert ok_res["outcomes_by_key"]["K_LOCK"] == "already_current"
