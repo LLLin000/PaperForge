@@ -199,7 +199,7 @@ def _collect_anchored_content(
     """Build lightweight `[p.N·anchor_id]` tagged content + object catalog for Agents."""
     from paperforge.config import paperforge_paths
     from paperforge.core.io import read_json, read_jsonl
-    from paperforge.services.index_pipeline import get_ocr_artifact_status
+    from paperforge.services.index_pipeline import is_ocr_dir_usable_for_blocks
 
     paths = paperforge_paths(vault)
     ocr_root = Path(paths["ocr"])
@@ -208,8 +208,8 @@ def _collect_anchored_content(
     ocr_invalidated = False
     ocr_state = "missing"
     if ocr_dir.is_dir():
-        _, ocr_state = get_ocr_artifact_status(ocr_root, paper_key, pdf_path=pdf)
-        ocr_invalidated = ocr_state in {"pdf_replaced", "stale", "corrupt"}
+        ocr_usable, ocr_state = is_ocr_dir_usable_for_blocks(ocr_root, paper_key, pdf_path=pdf)
+        ocr_invalidated = not ocr_usable
 
     blocks: list[dict] = []
     reading_mode = "native_pdf"
@@ -360,12 +360,12 @@ def _read_full_or_pages(
     stale_ocr_reason = ""
     if ft is not None:
         from paperforge.config import paperforge_paths
-        from paperforge.services.index_pipeline import get_ocr_artifact_status
+        from paperforge.services.index_pipeline import is_ocr_dir_usable_for_fulltext
 
         ocr_root = paperforge_paths(vault)["ocr"]
         if (ocr_root / paper_key).is_dir():
-            _, ocr_state = get_ocr_artifact_status(ocr_root, paper_key, pdf_path=pdf_for_validity)
-            if ocr_state in {"pdf_replaced", "stale", "corrupt"}:
+            ocr_usable, ocr_state = is_ocr_dir_usable_for_fulltext(ocr_root, paper_key, pdf_path=pdf_for_validity)
+            if not ocr_usable:
                 if source == "fulltext":
                     return None, PFError(
                         code=ErrorCode.PRECONDITION_FAILED,

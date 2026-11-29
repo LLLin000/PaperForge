@@ -56,7 +56,7 @@ def filter_readable(vault: Path, hits: list[dict[str, Any]], *, require_vector: 
         return []
     papers = probe.get("papers", {})
 
-    invalidated_cache: dict[str, bool] = {}
+    invalidated_cache: dict[tuple[str, bool], bool] = {}
     out: list[dict[str, Any]] = []
     for hit in hits:
         paper_id = str(hit.get("paper_id", ""))
@@ -68,9 +68,15 @@ def filter_readable(vault: Path, hits: list[dict[str, Any]], *, require_vector: 
         if require_vector and state.get("vector") not in ("current", "incomplete"):
             continue  # mismatched vector chain → never serve
         if paper_id:
-            if paper_id not in invalidated_cache:
-                invalidated_cache[paper_id], _ = is_paper_ocr_invalidated(vault, paper_id)
-            if invalidated_cache[paper_id]:
+            allow_inc = state.get("retrieval") == "incomplete"
+            ckey = (paper_id, allow_inc)
+            if ckey not in invalidated_cache:
+                invalidated_cache[ckey], _ = is_paper_ocr_invalidated(
+                    vault,
+                    paper_id,
+                    allow_incomplete_no_fulltext=allow_inc,
+                )
+            if invalidated_cache[ckey]:
                 continue
         out.append(hit)
     return out

@@ -813,6 +813,7 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
         let mut ocr_asset_state = "unverified";
         let mut eff_ocr_status = ocr_status.clone();
         let paper_ocr_dir = ocr_root.join(&key);
+        let mut invalidated_by_assets = false;
         if paper_ocr_dir.is_dir() {
             let v = crate::board_ops::inspect_ocr_asset_summary_with_pdf(
                 &paper_ocr_dir,
@@ -822,18 +823,33 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
             ocr_asset_state = v.state;
             has_blocks = v.usable;
             if !v.usable {
+                invalidated_by_assets = true;
                 body_cnt = 0;
                 obj_cnt = 0;
                 vec_cnt = 0;
                 body_sem_ready = false;
                 obj_sem_ready = false;
                 sem_ready = false;
-                if matches!(v.state, "pdf_replaced" | "corrupt" | "stale") {
+                if matches!(v.state, "pdf_replaced" | "corrupt" | "stale" | "missing") {
                     eff_ocr_status = "done_incomplete".to_string();
                 }
             }
         }
         let effective_vec_for_status = if sem_ready { vec_cnt } else { 0 };
+        let sem_verified = sem_ready && lineage_state == "current";
+        let sem_compat_mode = if invalidated_by_assets || !substrate_compatible || lin_stale {
+            if vec_meta_cnt > 0 || !substrate_compatible || lin_stale {
+                "stale"
+            } else {
+                "missing"
+            }
+        } else if sem_verified {
+            "verified"
+        } else if sem_ready && lineage_state == "unverified" {
+            "legacy_unverified"
+        } else {
+            "missing"
+        };
         let index_status = crate::board_ops::derive_index_status(
             has_pdf,
             &eff_ocr_status,
@@ -872,13 +888,15 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                 "body_semantic_ready": body_sem_ready,
                 "object_semantic_ready": obj_sem_ready,
                 "semantic_ready": sem_ready,
+                "semantic_verified": sem_verified,
+                "semantic_compatibility_mode": sem_compat_mode,
                 "lineage_state": lineage_state,
                 "main_note_path": main_note,
                 "user_ann_count": u_cnt,
                 "agent_ann_count": a_cnt,
                 "memory_facet_count": m_cnt,
                 "memory_updated_at": m_upd,
-                "needs_diagnostic": needs_diag || (!has_blocks && matches!(ocr_asset_state, "pdf_replaced" | "corrupt" | "stale")),
+                "needs_diagnostic": needs_diag || (!has_blocks && matches!(ocr_asset_state, "pdf_replaced" | "corrupt" | "stale" | "missing")),
             }),
         );
     }

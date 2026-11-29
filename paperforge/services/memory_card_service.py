@@ -550,6 +550,12 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
             obj_sem_ready = bool(pt.get("object_semantic_ready", False)) and compat_ok
             sem_ready = bool(pt.get("semantic_ready", False)) and compat_ok
             lineage_state = str(pt.get("lineage_state") or "unverified")
+            sem_verified = bool(sem_ready and lineage_state == "current")
+            sem_compat_mode = (
+                "verified"
+                if sem_verified
+                else ("legacy_unverified" if (sem_ready and lineage_state == "unverified") else ("stale" if (not compat_ok or lineage_state == "stale") else "missing"))
+            )
 
             pdf_entry = {
                 "zotero_key": key,
@@ -577,11 +583,14 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                     body_sem_ready = False
                     obj_sem_ready = False
                     sem_ready = False
+                    sem_verified = False
+                    if sem_compat_mode in {"verified", "legacy_unverified"}:
+                        sem_compat_mode = "stale"
 
             eff_vec_for_status = valid_vec_cnt if sem_ready else 0
             eff_ocr_status = (
                 "done_incomplete"
-                if (not ocr_asset_usable and ocr_asset_state in {"pdf_replaced", "corrupt", "stale"})
+                if (not ocr_asset_usable and ocr_asset_state in {"pdf_replaced", "corrupt", "stale", "missing"})
                 else ocr_status
             )
             index_status = derive_paper_index_status(
@@ -622,6 +631,8 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                 "body_semantic_ready": body_sem_ready,
                 "object_semantic_ready": obj_sem_ready,
                 "semantic_ready": sem_ready,
+                "semantic_verified": sem_verified,
+                "semantic_compatibility_mode": sem_compat_mode,
                 "lineage_state": lineage_state,
                 "main_note_path": str(
                     db_p.get("main_note_path") or item.get("main_note_path") or item.get("note_path") or ""
@@ -631,7 +642,7 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                 "memory_facet_count": m_cnt,
                 "memory_updated_at": m_upd,
                 "needs_diagnostic": ocr_status in ("failed", "done_incomplete", "unknown")
-                or (not ocr_asset_usable and ocr_asset_state in {"pdf_replaced", "corrupt", "stale"})
+                or (not ocr_asset_usable and ocr_asset_state in {"pdf_replaced", "corrupt", "stale", "missing"})
                 or (ocr_status == "done" and ocr_health not in ("", "healthy")),
             }
     else:
@@ -654,6 +665,12 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
             obj_sem_ready = bool(pt.get("object_semantic_ready", False)) and compat_ok
             sem_ready = bool(pt.get("semantic_ready", False)) and compat_ok
             lineage_state = str(pt.get("lineage_state") or "unverified")
+            sem_verified = bool(sem_ready and lineage_state == "current")
+            sem_compat_mode = (
+                "verified"
+                if sem_verified
+                else ("legacy_unverified" if (sem_ready and lineage_state == "unverified") else ("stale" if (not compat_ok or lineage_state == "stale") else "missing"))
+            )
 
             resolved_pdf = _resolve_entry_pdf(vault_root, item) if has_pdf else None
 
@@ -676,11 +693,14 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                     body_sem_ready = False
                     obj_sem_ready = False
                     sem_ready = False
+                    sem_verified = False
+                    if sem_compat_mode in {"verified", "legacy_unverified"}:
+                        sem_compat_mode = "stale"
 
             eff_vec_for_status = valid_vec_cnt if sem_ready else 0
             eff_ocr_status = (
                 "done_incomplete"
-                if (not ocr_asset_usable and ocr_asset_state in {"pdf_replaced", "corrupt", "stale"})
+                if (not ocr_asset_usable and ocr_asset_state in {"pdf_replaced", "corrupt", "stale", "missing"})
                 else ocr_status
             )
             index_status = derive_paper_index_status(
@@ -733,6 +753,8 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                 "body_semantic_ready": body_sem_ready,
                 "object_semantic_ready": obj_sem_ready,
                 "semantic_ready": sem_ready,
+                "semantic_verified": sem_verified,
+                "semantic_compatibility_mode": sem_compat_mode,
                 "lineage_state": lineage_state,
                 "main_note_path": str(item.get("main_note_path") or item.get("note_path") or ""),
                 "user_ann_count": u_cnt,
@@ -740,7 +762,7 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                 "memory_facet_count": m_cnt,
                 "memory_updated_at": m_upd,
                 "needs_diagnostic": ocr_status in ("failed", "done_incomplete", "unknown")
-                or (not ocr_asset_usable and ocr_asset_state in {"pdf_replaced", "corrupt", "stale"})
+                or (not ocr_asset_usable and ocr_asset_state in {"pdf_replaced", "corrupt", "stale", "missing"})
                 or (ocr_status == "done" and ocr_health not in ("", "healthy")),
             }
 

@@ -171,13 +171,13 @@ class PdfGroundingContext:
 
 
 def _ocr_dir_usable(ocr_dir: Path, pdf_path: Path | None) -> bool:
-    """Return True when published OCR artifacts are present and NOT invalidated."""
+    """Return True when published OCR structural blocks are usable (explicit blocks-only compat policy)."""
     if not ocr_dir.is_dir():
         return False
-    from paperforge.services.index_pipeline import get_ocr_artifact_status
+    from paperforge.services.index_pipeline import is_ocr_dir_usable_for_blocks
 
-    _, state = get_ocr_artifact_status(ocr_dir.parent, ocr_dir.name, pdf_path=pdf_path)
-    return state not in {"pdf_replaced", "stale", "corrupt"}
+    usable, _state = is_ocr_dir_usable_for_blocks(ocr_dir.parent, ocr_dir.name, pdf_path=pdf_path)
+    return usable
 
 
 def _extract_pdf_chars_in_rect(

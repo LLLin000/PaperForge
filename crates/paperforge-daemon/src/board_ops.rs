@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -168,9 +169,16 @@ fn sha256_file_fingerprint(path: &Path) -> Option<String> {
             }
         }
     }
-    let bytes = fs::read(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     let digest = format!("sha256:{:x}", hasher.finalize());
     if let (Some((mtime, len)), Ok(mut guard)) = (
         stat_key,
@@ -235,33 +243,127 @@ fn blocks_jsonl_valid_cached(sb_path: &Path) -> bool {
     valid
 }
 
-pub(crate) fn inspect_ocr_asset_validity(
+fn inspect_ocr_asset_core(
     ocr_dir: &Path,
     pdf_path: Option<&Path>,
     db_ocr_status: &str,
     check_pdf_sha256: bool,
+    parse_derived: bool,
 ) -> OcrAssetValidity {
-    let db_st = db_ocr_status.trim().to_ascii_lowercase();
-    if matches!(db_st.as_str(), "failed" | "error" | "done_incomplete") {
-        return OcrAssetValidity {
-            state: "stale",
-            usable: false,
-            page_count: 0,
-            derived_stale: true,
-            result_json_hash: String::new(),
-        };
+    // Axis 1: Read meta.json & check PDF fingerprint FIRST so PDF replacement
+    // always wins over missing/corrupt/stale derived artifacts.
+    let meta_path = ocr_dir.join("meta.json");
+    let mut meta_corrupt = false;
+    let mut page_count: i64 = 0;
+    let mut meta_derived_stale = false;
+    let mut meta_status = String::new();
+    let mut result_json_hash = String::new();
+    let mut stored_fp = String::new();
+
+    if meta_path.is_file() {
+        match fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        {
+            Some(Value::Object(meta_obj)) => {
+                page_count = meta_obj.get("page_count").and_then(|v| v.as_i64()).unwrap_or(0);
+                meta_derived_stale = meta_obj
+                    .get("derived_stale")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                meta_status = meta_obj
+                    .get("ocr_status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if let Some(rv) = meta_obj.get("raw_version").and_then(|v| v.as_object()) {
+                    result_json_hash = rv
+                        .get("result_json_hash")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    stored_fp = rv
+                        .get("pdf_fingerprint")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                }
+            }
+            _ => {
+                meta_corrupt = true;
+            }
+        }
     }
 
+    let mut pdf_matched: Option<bool> = None;
+    if stored_fp.starts_with("sha256:") {
+        if !check_pdf_sha256 {
+            pdf_matched = Some(true);
+        } else if let Some(pp) = pdf_path.filter(|p| p.is_file()) {
+            if let Some(cur_fp) = sha256_file_fingerprint(pp) {
+                if cur_fp != stored_fp {
+                    return OcrAssetValidity {
+                        state: "pdf_replaced",
+                        usable: false,
+                        page_count,
+                        derived_stale: true,
+                        result_json_hash,
+                    };
+                }
+                pdf_matched = Some(true);
+            }
+        }
+    }
+
+    // Axis 2/3: Check derived artifacts (blocks.structured.jsonl, structure-tree.json, fulltext.md)
     let sb_path = ocr_dir.join("structure").join("blocks.structured.jsonl");
     let tree_path = ocr_dir.join("index").join("structure-tree.json");
     let ft_path = ocr_dir.join("fulltext.md");
     let render_ft_path = ocr_dir.join("render").join("fulltext.md");
+
+    let sb_exists = sb_path.is_file();
+    let tree_exists = tree_path.is_file();
     let has_ft = fs::metadata(&ft_path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
         || fs::metadata(&render_ft_path)
             .map(|m| m.is_file() && m.len() > 0)
             .unwrap_or(false);
 
-    if !sb_path.is_file() || !tree_path.is_file() || !has_ft {
+    let sb_ok = if !sb_exists {
+        false
+    } else if parse_derived {
+        blocks_jsonl_valid_cached(&sb_path)
+    } else {
+        fs::metadata(&sb_path).map(|m| m.len() > 0).unwrap_or(false)
+    };
+    let sb_corrupt = sb_exists && !sb_ok;
+
+    let tree_ok = if !tree_exists {
+        false
+    } else if parse_derived {
+        fs::read_to_string(&tree_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().and_then(|m| m.get("nodes")).and_then(|n| n.as_array()).map(|_| ()))
+            .is_some()
+    } else {
+        fs::metadata(&tree_path).map(|m| m.len() > 0).unwrap_or(false)
+    };
+    let tree_corrupt = tree_exists && !tree_ok;
+
+    if meta_corrupt || sb_corrupt || tree_corrupt {
+        return OcrAssetValidity {
+            state: "corrupt",
+            usable: false,
+            page_count,
+            derived_stale: false,
+            result_json_hash,
+        };
+    }
+
+    if !sb_ok || !tree_ok || !has_ft {
         return OcrAssetValidity {
             state: "missing",
             usable: false,
@@ -271,136 +373,41 @@ pub(crate) fn inspect_ocr_asset_validity(
         };
     }
 
-    if !blocks_jsonl_valid_cached(&sb_path) {
+    let db_st = db_ocr_status.trim().to_ascii_lowercase();
+    if meta_derived_stale
+        || matches!(meta_status.as_str(), "failed" | "error" | "done_incomplete")
+        || matches!(db_st.as_str(), "failed" | "error" | "done_incomplete")
+    {
         return OcrAssetValidity {
-            state: "corrupt",
+            state: "stale",
             usable: false,
-            page_count: 0,
-            derived_stale: false,
-            result_json_hash: String::new(),
-        };
-    }
-
-    let tree_ok = fs::read_to_string(&tree_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.as_object().and_then(|m| m.get("nodes")).and_then(|n| n.as_array()).map(|_| ()))
-        .is_some();
-    if !tree_ok {
-        return OcrAssetValidity {
-            state: "corrupt",
-            usable: false,
-            page_count: 0,
-            derived_stale: false,
-            result_json_hash: String::new(),
-        };
-    }
-
-    let meta_path = ocr_dir.join("meta.json");
-    if meta_path.is_file() {
-        let Ok(raw_meta) = fs::read_to_string(&meta_path) else {
-            return OcrAssetValidity {
-                state: "corrupt",
-                usable: false,
-                page_count: 0,
-                derived_stale: false,
-                result_json_hash: String::new(),
-            };
-        };
-        let Ok(Value::Object(meta_obj)) = serde_json::from_str::<Value>(&raw_meta) else {
-            return OcrAssetValidity {
-                state: "corrupt",
-                usable: false,
-                page_count: 0,
-                derived_stale: false,
-                result_json_hash: String::new(),
-            };
-        };
-        let page_count = meta_obj.get("page_count").and_then(|v| v.as_i64()).unwrap_or(0);
-        let derived_stale = meta_obj
-            .get("derived_stale")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let meta_status = meta_obj
-            .get("ocr_status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if derived_stale || matches!(meta_status.as_str(), "failed" | "error" | "done_incomplete") {
-            return OcrAssetValidity {
-                state: "stale",
-                usable: false,
-                page_count,
-                derived_stale: true,
-                result_json_hash: String::new(),
-            };
-        }
-        let raw_ver = meta_obj.get("raw_version").and_then(|v| v.as_object());
-        let result_json_hash = raw_ver
-            .and_then(|rv| rv.get("result_json_hash"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let stored_fp = raw_ver
-            .and_then(|rv| rv.get("pdf_fingerprint"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if stored_fp.starts_with("sha256:") {
-            if check_pdf_sha256 {
-                if let Some(pp) = pdf_path.filter(|p| p.is_file()) {
-                    if let Some(cur_fp) = sha256_file_fingerprint(pp) {
-                        if cur_fp != stored_fp {
-                            return OcrAssetValidity {
-                                state: "pdf_replaced",
-                                usable: false,
-                                page_count,
-                                derived_stale: true,
-                                result_json_hash,
-                            };
-                        }
-                        return OcrAssetValidity {
-                            state: "fresh",
-                            usable: true,
-                            page_count,
-                            derived_stale: false,
-                            result_json_hash,
-                        };
-                    }
-                }
-            } else {
-                return OcrAssetValidity {
-                    state: "fresh",
-                    usable: true,
-                    page_count,
-                    derived_stale: false,
-                    result_json_hash,
-                };
-            }
-        }
-        return OcrAssetValidity {
-            state: "unverified",
-            usable: true,
             page_count,
-            derived_stale: false,
+            derived_stale: true,
             result_json_hash,
         };
     }
 
     OcrAssetValidity {
-        state: "unverified",
+        state: if pdf_matched == Some(true) { "fresh" } else { "unverified" },
         usable: true,
-        page_count: 0,
+        page_count,
         derived_stale: false,
-        result_json_hash: String::new(),
+        result_json_hash,
     }
+}
+
+pub(crate) fn inspect_ocr_asset_validity(
+    ocr_dir: &Path,
+    pdf_path: Option<&Path>,
+    db_ocr_status: &str,
+    check_pdf_sha256: bool,
+) -> OcrAssetValidity {
+    inspect_ocr_asset_core(ocr_dir, pdf_path, db_ocr_status, check_pdf_sha256, true)
 }
 
 #[allow(dead_code)]
 pub(crate) fn inspect_ocr_asset_summary_fast(ocr_dir: &Path, db_ocr_status: &str) -> OcrAssetValidity {
-    inspect_ocr_asset_summary_impl(ocr_dir, None, db_ocr_status, false)
+    inspect_ocr_asset_core(ocr_dir, None, db_ocr_status, false, false)
 }
 
 pub(crate) fn inspect_ocr_asset_summary_with_pdf(
@@ -408,132 +415,7 @@ pub(crate) fn inspect_ocr_asset_summary_with_pdf(
     pdf_path: Option<&Path>,
     db_ocr_status: &str,
 ) -> OcrAssetValidity {
-    inspect_ocr_asset_summary_impl(ocr_dir, pdf_path, db_ocr_status, true)
-}
-
-fn inspect_ocr_asset_summary_impl(
-    ocr_dir: &Path,
-    pdf_path: Option<&Path>,
-    db_ocr_status: &str,
-    check_pdf_sha256: bool,
-) -> OcrAssetValidity {
-    let db_st = db_ocr_status.trim().to_ascii_lowercase();
-    if matches!(db_st.as_str(), "failed" | "error" | "done_incomplete") {
-        return OcrAssetValidity {
-            state: "stale",
-            usable: false,
-            page_count: 0,
-            derived_stale: true,
-            result_json_hash: String::new(),
-        };
-    }
-
-    let sb_ok = fs::metadata(ocr_dir.join("structure").join("blocks.structured.jsonl"))
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false);
-    let tree_ok = fs::metadata(ocr_dir.join("index").join("structure-tree.json"))
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false);
-    let ft_ok = fs::metadata(ocr_dir.join("fulltext.md"))
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false)
-        || fs::metadata(ocr_dir.join("render").join("fulltext.md"))
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false);
-
-    if !sb_ok || !tree_ok || !ft_ok {
-        return OcrAssetValidity {
-            state: "missing",
-            usable: false,
-            page_count: 0,
-            derived_stale: false,
-            result_json_hash: String::new(),
-        };
-    }
-
-    let meta_path = ocr_dir.join("meta.json");
-    if meta_path.is_file() {
-        let Ok(raw_meta) = fs::read_to_string(&meta_path) else {
-            return OcrAssetValidity {
-                state: "corrupt",
-                usable: false,
-                page_count: 0,
-                derived_stale: false,
-                result_json_hash: String::new(),
-            };
-        };
-        let Ok(Value::Object(meta_obj)) = serde_json::from_str::<Value>(&raw_meta) else {
-            return OcrAssetValidity {
-                state: "corrupt",
-                usable: false,
-                page_count: 0,
-                derived_stale: false,
-                result_json_hash: String::new(),
-            };
-        };
-        let page_count = meta_obj.get("page_count").and_then(|v| v.as_i64()).unwrap_or(0);
-        let derived_stale = meta_obj
-            .get("derived_stale")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let meta_status = meta_obj
-            .get("ocr_status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        if derived_stale || matches!(meta_status.as_str(), "failed" | "error" | "done_incomplete") {
-            return OcrAssetValidity {
-                state: "stale",
-                usable: false,
-                page_count,
-                derived_stale: true,
-                result_json_hash: String::new(),
-            };
-        }
-        let stored_fp = meta_obj
-            .get("raw_version")
-            .and_then(|v| v.as_object())
-            .and_then(|rv| rv.get("pdf_fingerprint"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        let state = if stored_fp.starts_with("sha256:") {
-            if check_pdf_sha256 {
-                if let Some(pp) = pdf_path.filter(|p| p.is_file()) {
-                    if let Some(cur_fp) = sha256_file_fingerprint(pp) {
-                        if cur_fp != stored_fp {
-                            return OcrAssetValidity {
-                                state: "pdf_replaced",
-                                usable: false,
-                                page_count,
-                                derived_stale: true,
-                                result_json_hash: String::new(),
-                            };
-                        }
-                    }
-                }
-            }
-            "fresh"
-        } else {
-            "unverified"
-        };
-        return OcrAssetValidity {
-            state,
-            usable: true,
-            page_count,
-            derived_stale: false,
-            result_json_hash: String::new(),
-        };
-    }
-
-    OcrAssetValidity {
-        state: "unverified",
-        usable: true,
-        page_count: 0,
-        derived_stale: false,
-        result_json_hash: String::new(),
-    }
+    inspect_ocr_asset_core(ocr_dir, pdf_path, db_ocr_status, true, false)
 }
 
 pub(crate) fn check_substrate_compatible(conn: &Connection, vault_doc: &Map<String, Value>) -> (bool, String) {
@@ -1577,6 +1459,20 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
     let effective_body_sem = validity.usable && retrieval_current && resolved.body_semantic_ready;
     let effective_obj_sem = validity.usable && retrieval_current && resolved.object_semantic_ready;
     let effective_semantic = validity.usable && retrieval_current && resolved.semantic_ready;
+    let effective_sem_verified = effective_semantic && resolved.lineage_state == "current";
+    let effective_compat_mode = if !validity.usable || ocr_hash_mismatch || resolved.lineage_stale {
+        if resolved.vector_metadata_count > 0 || ocr_hash_mismatch || resolved.lineage_stale {
+            "stale"
+        } else {
+            "missing"
+        }
+    } else if effective_sem_verified {
+        "verified"
+    } else if effective_semantic && resolved.lineage_state == "unverified" {
+        "legacy_unverified"
+    } else {
+        "missing"
+    };
     let effective_vec_cnt = if effective_semantic {
         resolved.valid_vector_count
     } else {
@@ -1592,7 +1488,7 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
     } else {
         0
     };
-    let effective_ocr_status = if !validity.usable && matches!(validity.state, "pdf_replaced" | "corrupt" | "stale") {
+    let effective_ocr_status = if !validity.usable && matches!(validity.state, "pdf_replaced" | "corrupt" | "stale" | "missing") {
         "done_incomplete"
     } else {
         resolved.ocr_status.as_str()
@@ -1760,6 +1656,8 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
             "body_semantic_ready": effective_body_sem,
             "object_semantic_ready": effective_obj_sem,
             "semantic_ready": effective_semantic,
+            "semantic_verified": effective_sem_verified,
+            "semantic_compatibility_mode": effective_compat_mode,
             "lineage_state": resolved.lineage_state,
             "vector_identity": resolved.vector_identity,
             "index_generation": resolved.index_generation,
@@ -2610,7 +2508,7 @@ fn is_paper_retrieval_usable(
         return (true, validity.state);
     }
 
-    if !fulltext_path.trim().is_empty() {
+    if !fulltext_path.trim().is_empty() || !manifest_ocr_hash.trim().is_empty() {
         return (false, "missing");
     }
     (true, "unverified")

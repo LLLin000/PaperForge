@@ -166,12 +166,12 @@ def read_paper_local(
     ft = _resolve_fulltext(vault, paper) if source in ("auto", "fulltext") else None
     if ft is not None:
         from paperforge.config import paperforge_paths
-        from paperforge.services.index_pipeline import get_ocr_artifact_status
+        from paperforge.services.index_pipeline import is_ocr_dir_usable_for_fulltext
 
         ocr_root = paperforge_paths(vault)["ocr"]
         if (ocr_root / paper_key).is_dir():
-            _, ocr_state = get_ocr_artifact_status(ocr_root, paper_key, pdf_path=pdf)
-            if ocr_state in {"pdf_replaced", "stale", "corrupt"}:
+            ocr_usable, _ocr_state = is_ocr_dir_usable_for_fulltext(ocr_root, paper_key, pdf_path=pdf)
+            if not ocr_usable:
                 ft = None
 
     matches: list[ReadMatch] = []

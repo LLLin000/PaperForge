@@ -168,17 +168,89 @@ _OCR_RECOVERABLE_MARKERS = (
 )
 
 
-def _has_recoverable_raw_ocr(ocr_root: Path, key: str) -> bool:
-    """Return True when raw/canonical OCR outputs exist on disk for local derived recovery."""
-    paper_dir = ocr_root / key
+def _inspect_raw_ocr_asset(paper_dir: Path, meta: dict[str, Any] | None) -> str:
+    """Classify raw/canonical OCR recoverability as ``valid``, ``corrupt``, or ``missing``."""
+    raw_ver = meta.get("raw_version") if isinstance(meta, dict) and isinstance(meta.get("raw_version"), dict) else {}
+    expected_res_hash = str(raw_ver.get("result_json_hash") or "").strip()
+    expected_raw_hash = str(raw_ver.get("raw_blocks_hash") or "").strip()
+
+    found_any = False
     for parts in _OCR_RECOVERABLE_MARKERS:
         cand = paper_dir.joinpath(*parts)
         try:
-            if cand.is_file() and cand.stat().st_size > 0:
-                return True
+            if not cand.is_file():
+                continue
+            found_any = True
+            raw_bytes = cand.read_bytes()
+            if not raw_bytes.strip():
+                continue
         except OSError:
+            found_any = True
             continue
-    return False
+
+        if cand.suffix == ".json":
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(parsed, (dict, list)) or len(parsed) == 0:
+                continue
+            if expected_res_hash.startswith("sha256:"):
+                from paperforge.worker.ocr_artifacts import compute_json_hash
+
+                raw_sha = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
+                canon_sha = compute_json_hash(parsed)
+                if expected_res_hash not in {raw_sha, canon_sha}:
+                    continue
+            return "valid"
+
+        # .jsonl candidate (canonical/blocks.raw.jsonl or raw/raw_blocks.jsonl)
+        try:
+            lines = raw_bytes.decode("utf-8").splitlines()
+            any_row = False
+            all_dicts = True
+            for line in lines:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                obj = json.loads(stripped)
+                if not isinstance(obj, dict):
+                    all_dicts = False
+                    break
+                any_row = True
+            if not (any_row and all_dicts):
+                continue
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if parts == ("canonical", "blocks.raw.jsonl") and expected_raw_hash.startswith("sha256:"):
+            raw_sha = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
+            if raw_sha != expected_raw_hash:
+                continue
+        return "valid"
+
+    return "corrupt" if found_any else "missing"
+
+
+def _has_recoverable_raw_ocr(
+    ocr_root: Path,
+    key: str,
+    *,
+    pdf_path: Path | None = None,
+    strict_fingerprint: bool = False,
+) -> bool:
+    """Return True when raw OCR is valid AND (when ``pdf_path`` is known) safe for 0-cost local rebuild."""
+    if pdf_path is not None:
+        return bool(
+            inspect_ocr_asset_facts(
+                ocr_root,
+                key,
+                pdf_path=pdf_path,
+                strict_fingerprint=strict_fingerprint,
+            )["can_rebuild_derived"]
+        )
+    paper_dir = ocr_root / key
+    _exists, meta = _read_ocr_meta_dict(paper_dir)
+    return _inspect_raw_ocr_asset(paper_dir, meta) == "valid"
 
 
 def _read_ocr_meta_dict(paper_dir: Path) -> tuple[bool, dict[str, Any] | None]:
@@ -218,6 +290,150 @@ def _cached_pdf_fingerprint(pdf_path: Path) -> str:
     return fp
 
 
+def _inspect_blocks_file(blocks_path: Path, *, fast_batch: bool) -> tuple[bool, bool]:
+    """Return ``(valid, corrupt)`` for ``structure/blocks.structured.jsonl``."""
+    if not blocks_path.is_file():
+        return False, False
+    try:
+        if blocks_path.stat().st_size <= 0:
+            return False, True
+    except OSError:
+        return False, True
+    if fast_batch:
+        return True, False
+    try:
+        any_block = False
+        for line in blocks_path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parsed = json.loads(stripped)
+            if not isinstance(parsed, dict):
+                return False, True
+            any_block = True
+        return (True, False) if any_block else (False, True)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False, True
+
+
+def _inspect_tree_file(tree_path: Path, *, fast_batch: bool) -> tuple[bool, bool]:
+    """Return ``(valid, corrupt)`` for ``index/structure-tree.json``."""
+    if not tree_path.is_file():
+        return False, False
+    try:
+        if tree_path.stat().st_size <= 0:
+            return False, True
+    except OSError:
+        return False, True
+    if fast_batch:
+        return True, False
+    try:
+        tree_val = json.loads(tree_path.read_text(encoding="utf-8"))
+        if not isinstance(tree_val, dict) or not isinstance(tree_val.get("nodes"), list):
+            return False, True
+        return True, False
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False, True
+
+
+def inspect_ocr_asset_facts(
+    ocr_root: Path,
+    key: str,
+    *,
+    pdf_path: Path | None = None,
+    verify_pdf_fingerprint: bool = True,
+    fast_batch: bool = False,
+    strict_fingerprint: bool = False,
+) -> dict[str, Any]:
+    """Inspect source identity, raw OCR asset, and derived artifacts as 3 explicit axes."""
+    paper_dir = ocr_root / key
+    meta_exists, meta = _read_ocr_meta_dict(paper_dir)
+    meta_corrupt = meta_exists and meta is None
+    raw_ver = meta.get("raw_version") if isinstance(meta, dict) and isinstance(meta.get("raw_version"), dict) else {}
+    stored_fp = str(raw_ver.get("pdf_fingerprint") or "").strip()
+    result_json_hash = str(raw_ver.get("result_json_hash") or "").strip()
+    derived_stale = bool(isinstance(meta, dict) and meta.get("derived_stale") is True)
+    meta_status = str(meta.get("ocr_status") or "").strip().lower() if isinstance(meta, dict) else ""
+
+    cur_fp = ""
+    if pdf_path is not None and pdf_path.is_file():
+        if strict_fingerprint:
+            from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
+
+            cur_fp = compute_pdf_fingerprint(pdf_path)
+        else:
+            cur_fp = _cached_pdf_fingerprint(pdf_path)
+
+    # Axis 1: Source identity MUST be evaluated BEFORE derived checks so PDF replacement never masquerades as corrupt/missing.
+    if stored_fp.startswith("sha256:"):
+        if not verify_pdf_fingerprint:
+            source_identity = "matched"
+        elif cur_fp.startswith("sha256:"):
+            source_identity = "matched" if cur_fp == stored_fp else "replaced"
+        else:
+            source_identity = "unknown"
+    else:
+        source_identity = "unknown"
+
+    # Axis 2: Raw asset integrity
+    raw_asset = _inspect_raw_ocr_asset(paper_dir, meta)
+
+    # Axis 3: Derived structural & display artifacts
+    blocks_valid, blocks_corrupt = _inspect_blocks_file(paper_dir / "structure" / "blocks.structured.jsonl", fast_batch=fast_batch)
+    tree_valid, tree_corrupt = _inspect_tree_file(paper_dir / "index" / "structure-tree.json", fast_batch=fast_batch)
+    fulltext_valid = False
+    for ft_cand in (paper_dir / "fulltext.md", paper_dir / "render" / "fulltext.md"):
+        try:
+            if ft_cand.is_file() and ft_cand.stat().st_size > 0:
+                fulltext_valid = True
+                break
+        except OSError:
+            continue
+
+    if meta_corrupt or blocks_corrupt or tree_corrupt:
+        derived_asset = "corrupt"
+    elif not (blocks_valid and tree_valid and fulltext_valid):
+        derived_asset = "missing"
+    elif derived_stale or meta_status in {"failed", "error", "done_incomplete"}:
+        derived_asset = "stale"
+    else:
+        derived_asset = "valid"
+
+    if source_identity == "replaced":
+        usable, state = False, "pdf_replaced"
+    elif derived_asset == "corrupt":
+        usable, state = False, "corrupt"
+    elif derived_asset == "stale":
+        usable, state = False, "stale"
+    elif derived_asset == "missing":
+        usable, state = False, "missing"
+    else:
+        usable = True
+        state = "fresh" if source_identity == "matched" else "unverified"
+
+    can_rebuild_derived = bool(
+        source_identity == "matched"
+        and raw_asset == "valid"
+        and derived_asset in {"corrupt", "stale", "missing"}
+    )
+
+    return {
+        "source_identity": source_identity,
+        "raw_asset": raw_asset,
+        "derived_asset": derived_asset,
+        "state": state,
+        "usable": usable,
+        "can_rebuild_derived": can_rebuild_derived,
+        "meta_present": meta_exists,
+        "blocks_valid": blocks_valid,
+        "tree_valid": tree_valid,
+        "fulltext_valid": fulltext_valid,
+        "result_json_hash": result_json_hash,
+        "pdf_fingerprint_stored": stored_fp,
+        "pdf_fingerprint_current": cur_fp or ("unknown" if pdf_path is not None else "none"),
+    }
+
+
 def _ocr_artifact_status(
     ocr_root: Path,
     key: str,
@@ -225,94 +441,123 @@ def _ocr_artifact_status(
     *,
     verify_pdf_fingerprint: bool = True,
     fast_batch: bool = False,
+    strict_fingerprint: bool = False,
 ) -> tuple[bool, str]:
     """Check OCR structural artifact existence, health, and source PDF fingerprint.
 
     Returns ``(usable, state)`` where ``state`` distinguishes:
     ``fresh`` | ``unverified`` | ``stale`` | ``pdf_replaced`` | ``missing`` | ``corrupt``.
     """
-    paper_dir = ocr_root / key
-    blocks_path = paper_dir / "structure" / "blocks.structured.jsonl"
-    tree_path = paper_dir / "index" / "structure-tree.json"
-    fulltext_path = paper_dir / "fulltext.md"
-    render_fulltext_path = paper_dir / "render" / "fulltext.md"
-
-    has_ft = False
-    for ft_cand in (fulltext_path, render_fulltext_path):
-        try:
-            if ft_cand.is_file() and ft_cand.stat().st_size > 0:
-                has_ft = True
-                break
-        except OSError:
-            continue
-
-    if not blocks_path.is_file() or not tree_path.is_file() or not has_ft:
-        return False, "missing"
-
-    try:
-        if blocks_path.stat().st_size <= 0 or tree_path.stat().st_size <= 0:
-            return False, "corrupt"
-    except OSError as exc:
-        logger.debug("failed to stat OCR artifacts for %s: %s", key, exc)
-        return False, "corrupt"
-
-    if not fast_batch:
-        try:
-            has_any_block = False
-            for line in blocks_path.read_text(encoding="utf-8").splitlines():
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                parsed = json.loads(stripped)
-                if not isinstance(parsed, dict):
-                    return False, "corrupt"
-                has_any_block = True
-            if not has_any_block:
-                return False, "corrupt"
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            logger.debug("corrupt blocks.structured.jsonl for %s: %s", key, exc)
-            return False, "corrupt"
-
-        try:
-            tree_val = json.loads(tree_path.read_text(encoding="utf-8"))
-            if not isinstance(tree_val, dict) or not isinstance(tree_val.get("nodes"), list):
-                return False, "corrupt"
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            logger.debug("corrupt structure-tree.json for %s: %s", key, exc)
-            return False, "corrupt"
-
-    meta_exists, meta = _read_ocr_meta_dict(paper_dir)
-    if meta_exists and meta is None:
-        return False, "corrupt"
-    if isinstance(meta, dict):
-        if meta.get("derived_stale") is True:
-            return False, "stale"
-        meta_status = str(meta.get("ocr_status") or "").strip().lower()
-        if meta_status in {"failed", "error", "done_incomplete"}:
-            return False, "stale"
-        raw_ver = meta.get("raw_version")
-        stored_fp = (
-            str(raw_ver.get("pdf_fingerprint") or "").strip()
-            if isinstance(raw_ver, dict)
-            else ""
-        )
-        if stored_fp.startswith("sha256:"):
-            if not verify_pdf_fingerprint:
-                return True, "fresh"
-            if pdf_path is not None and pdf_path.is_file():
-                cur_fp = _cached_pdf_fingerprint(pdf_path)
-                if cur_fp == "unknown":
-                    return True, "unverified"
-                if cur_fp != stored_fp:
-                    return False, "pdf_replaced"
-                return True, "fresh"
-            return True, "unverified"
-    return True, "unverified"
+    facts = inspect_ocr_asset_facts(
+        ocr_root,
+        key,
+        pdf_path=pdf_path,
+        verify_pdf_fingerprint=verify_pdf_fingerprint,
+        fast_batch=fast_batch,
+        strict_fingerprint=strict_fingerprint,
+    )
+    return bool(facts["usable"]), str(facts["state"])
 
 
-def get_ocr_artifact_status(ocr_root: Path, key: str, *, pdf_path: Path | None = None) -> tuple[bool, str]:
+def get_ocr_artifact_status(
+    ocr_root: Path,
+    key: str,
+    *,
+    pdf_path: Path | None = None,
+    strict_fingerprint: bool = False,
+) -> tuple[bool, str]:
     """Return ``(usable, state)`` for a paper's published OCR artifacts."""
-    return _ocr_artifact_status(ocr_root, key, pdf_path=pdf_path)
+    return _ocr_artifact_status(ocr_root, key, pdf_path=pdf_path, strict_fingerprint=strict_fingerprint)
+
+
+def _is_legacy_db_only_compatible(vault: Path, paper_key: str) -> bool:
+    """Explicit compatibility policy: DB-only synthetic/legacy papers with no expected OCR artifacts."""
+    db_path = get_memory_db_path(vault)
+    if not db_path.is_file():
+        return True
+    try:
+        conn = get_connection(db_path, read_only=True)
+        try:
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "papers" in tables:
+                cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(papers)").fetchall()}
+                if "fulltext_path" in cols:
+                    row = conn.execute(
+                        "SELECT fulltext_path FROM papers WHERE zotero_key = ? LIMIT 1",
+                        (paper_key,),
+                    ).fetchone()
+                    if row and str(row[0] or "").strip():
+                        return False
+            if "meta" in tables:
+                mrow = conn.execute(
+                    "SELECT value FROM meta WHERE key = ? LIMIT 1",
+                    (f"manifest:{paper_key}",),
+                ).fetchone()
+                if mrow and mrow[0]:
+                    try:
+                        man = json.loads(str(mrow[0]))
+                        if isinstance(man, dict) and str(man.get("ocr_result_hash") or "").strip():
+                            return False
+                    except ValueError:
+                        return False
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("legacy DB-only policy check failed for %s: %s", paper_key, exc)
+        return False
+    return True
+
+
+def is_ocr_dir_usable_for_blocks(
+    ocr_root: Path,
+    key: str,
+    *,
+    pdf_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Check whether OCR dir can safely supply structured blocks (with explicit blocks-only legacy policy)."""
+    paper_dir = ocr_root / key
+    if not paper_dir.is_dir():
+        return False, "missing"
+    facts = inspect_ocr_asset_facts(ocr_root, key, pdf_path=pdf_path, strict_fingerprint=False)
+    if facts["usable"]:
+        return True, str(facts["state"])
+    if (
+        not facts["meta_present"]
+        and facts["source_identity"] != "replaced"
+        and facts["derived_asset"] == "missing"
+        and facts["blocks_valid"]
+        and not (paper_dir / "index").is_dir()
+    ):
+        return True, str(facts["state"])
+    return False, str(facts["state"])
+
+
+def is_ocr_dir_usable_for_fulltext(
+    ocr_root: Path,
+    key: str,
+    *,
+    pdf_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Check whether OCR dir can safely supply fulltext (with explicit fulltext-only legacy policy)."""
+    paper_dir = ocr_root / key
+    if not paper_dir.is_dir():
+        return False, "missing"
+    facts = inspect_ocr_asset_facts(ocr_root, key, pdf_path=pdf_path, strict_fingerprint=False)
+    if facts["usable"]:
+        return True, str(facts["state"])
+    if (
+        not facts["meta_present"]
+        and facts["source_identity"] != "replaced"
+        and facts["derived_asset"] == "missing"
+        and facts["fulltext_valid"]
+        and not (paper_dir / "structure").is_dir()
+        and not (paper_dir / "index").is_dir()
+    ):
+        return True, str(facts["state"])
+    return False, str(facts["state"])
 
 
 def is_paper_ocr_invalidated(
@@ -320,14 +565,17 @@ def is_paper_ocr_invalidated(
     paper_key: str,
     *,
     pdf_path: Path | None = None,
+    allow_incomplete_no_fulltext: bool = False,
 ) -> tuple[bool, str]:
-    """Return ``(True, state)`` when a paper's published OCR assets are replaced/stale/corrupt."""
+    """Return ``(True, state)`` when OCR assets are missing/replaced/stale/corrupt vs explicit legacy policy."""
     try:
         ocr_root = paperforge_paths(vault)["ocr"]
     except Exception:  # noqa: BLE001
         return False, "unverified"
     if not (ocr_root / paper_key).is_dir():
-        return False, "missing"
+        if _is_legacy_db_only_compatible(vault, paper_key):
+            return False, "legacy_db_only"
+        return True, "missing"
     resolved_pdf = pdf_path
     if resolved_pdf is None or not resolved_pdf.is_file():
         db_path = get_memory_db_path(vault)
@@ -346,8 +594,18 @@ def is_paper_ocr_invalidated(
                     conn.close()
             except Exception as exc:  # noqa: BLE001
                 logger.debug("pdf lookup for OCR invalidation check failed for %s: %s", paper_key, exc)
-    _usable, state = _ocr_artifact_status(ocr_root, paper_key, pdf_path=resolved_pdf)
-    return state in {"pdf_replaced", "stale", "corrupt"}, state
+    facts = inspect_ocr_asset_facts(ocr_root, paper_key, pdf_path=resolved_pdf, strict_fingerprint=False)
+    if (
+        allow_incomplete_no_fulltext
+        and not facts["usable"]
+        and facts["state"] == "missing"
+        and facts["source_identity"] != "replaced"
+        and facts["blocks_valid"]
+        and facts["tree_valid"]
+        and not facts["fulltext_valid"]
+    ):
+        return False, "incomplete_no_fulltext"
+    return not bool(facts["usable"]), str(facts["state"])
 
 
 def _has_fresh_ocr_artifacts(ocr_root: Path, key: str, pdf_path: Path | None = None) -> bool:
@@ -605,6 +863,16 @@ def observe_vault_vector_truth(
             obj_sem_ready = bool(exp_o == 0 or val_o >= exp_o)
             sem_ready = bool(body_sem_ready and obj_sem_ready)
 
+        semantic_verified = bool(sem_ready and lineage_state == "current")
+        if compat_state != "compatible" or lineage_stale:
+            semantic_compatibility_mode = "stale"
+        elif sem_ready and lineage_state == "current":
+            semantic_compatibility_mode = "verified"
+        elif sem_ready and lineage_state == "unverified":
+            semantic_compatibility_mode = "legacy_unverified"
+        else:
+            semantic_compatibility_mode = "missing"
+
         papers[pid] = {
             "expected_unit_count": exp_b,
             "expected_object_count": exp_o,
@@ -615,6 +883,8 @@ def observe_vault_vector_truth(
             "body_semantic_ready": body_sem_ready,
             "object_semantic_ready": obj_sem_ready,
             "semantic_ready": sem_ready,
+            "semantic_verified": semantic_verified,
+            "semantic_compatibility_mode": semantic_compatibility_mode,
             "lineage_stale": lineage_stale,
             "lineage_state": lineage_state,
             "vector_identity": lin.get("embedding_identity") or fallback_vec_id,
@@ -663,7 +933,12 @@ def _extract_index_items(vault: Path, keys: list[str] | None) -> tuple[list[dict
     return all_items, [by_key[k] for k in requested]
 
 
-def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]:
+def plan_index_run(
+    vault: Path,
+    keys: list[str] | None = None,
+    *,
+    strict_fingerprint: bool = True,
+) -> dict[str, Any]:
     """Compute a dry-run incremental indexing plan without mutating disk or DB.
 
     Asset validity gate runs strictly BEFORE product-status skip checks so replaced
@@ -697,6 +972,7 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
     unverified_ocr_keys: list[str] = []
     corrupt_ocr_keys: list[str] = []
     stale_ocr_keys: list[str] = []
+    unverified_lineage_keys: list[str] = []
     needs_memory_keys: list[str] = []
     needs_embed_keys: list[str] = []
     already_indexed_keys: list[str] = []
@@ -711,10 +987,17 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         has_pdf = bool(entry.get("has_pdf")) or bool(str(entry.get("pdf_path") or "").strip())
         ocr_status = str(entry.get("ocr_status") or "")
         pdf_path = _resolve_entry_pdf(vault, entry) if has_pdf else None
-        ocr_usable, ocr_state = _ocr_artifact_status(ocr_root, key, pdf_path=pdf_path)
-        can_rebuild_derived = _has_recoverable_raw_ocr(ocr_root, key)
+        ocr_facts = inspect_ocr_asset_facts(
+            ocr_root,
+            key,
+            pdf_path=pdf_path,
+            strict_fingerprint=strict_fingerprint,
+        )
+        ocr_usable = bool(ocr_facts["usable"])
+        ocr_state = str(ocr_facts["state"])
+        can_rebuild_derived = bool(ocr_facts["can_rebuild_derived"])
         cur_pdf_fp = (
-            _cached_pdf_fingerprint(pdf_path)
+            str(ocr_facts["pdf_fingerprint_current"])
             if (pdf_path is not None and pdf_path.is_file())
             else ("none" if not has_pdf else "unknown")
         )
@@ -734,8 +1017,9 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         valid_vector_count = int(pt.get("valid_vector_count", 0) or 0)
         semantic_ready = bool(pt.get("semantic_ready", False))
         lineage_stale = bool(pt.get("lineage_stale", False))
+        lineage_state = str(pt.get("lineage_state") or "unverified")
         manifest_ocr_hash = str(pt.get("manifest_ocr_hash") or "")
-        meta_ocr_hash = _ocr_result_hash_from_meta(ocr_root, key) if ocr_usable else ""
+        meta_ocr_hash = str(ocr_facts.get("result_json_hash") or "") if ocr_usable else ""
         ocr_hash_mismatch = bool(
             ocr_usable and meta_ocr_hash and manifest_ocr_hash and meta_ocr_hash != manifest_ocr_hash
         )
@@ -743,6 +1027,20 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
             ocr_usable and expected_unit_count > 0 and not ocr_hash_mismatch and not lineage_stale
         )
         effective_semantic_ready = bool(ocr_usable and retrieval_current and semantic_ready)
+        effective_semantic_verified = bool(effective_semantic_ready and lineage_state == "current")
+        if compat_state != "compatible" or lineage_stale or ocr_hash_mismatch or not ocr_usable:
+            effective_compat_mode = (
+                "stale"
+                if (vector_metadata_count > 0 or lineage_stale or ocr_hash_mismatch or compat_state != "compatible")
+                else "missing"
+            )
+        elif effective_semantic_verified:
+            effective_compat_mode = "verified"
+        elif effective_semantic_ready:
+            effective_compat_mode = "legacy_unverified"
+            unverified_lineage_keys.append(key)
+        else:
+            effective_compat_mode = "missing"
         effective_valid_vecs = valid_vector_count if effective_semantic_ready else 0
 
         pages = 0
@@ -751,7 +1049,7 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
             no_pdf_keys.append(key)
         elif not ocr_usable:
             # P0-01: Upstream asset invalidation MUST win over stale downstream DB rows.
-            if ocr_state in {"pdf_replaced", "corrupt", "stale"}:
+            if ocr_state in {"pdf_replaced", "corrupt", "stale"} or can_rebuild_derived:
                 current_status = "needs_repair"
             else:
                 current_status = derive_paper_index_status(
@@ -761,8 +1059,8 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
                     valid_vector_count=0,
                     ocr_status=ocr_status,
                 )
-            # P1-R2: When raw OCR is intact and source PDF was NOT replaced, recover locally with 0 OCR cost.
-            if ocr_state in {"corrupt", "stale"} and can_rebuild_derived:
+            # P0-R4 / P1-R2: Only recover locally when source PDF matched AND raw OCR integrity verified.
+            if can_rebuild_derived:
                 needs_derived_rebuild_keys.append(key)
             else:
                 needs_ocr_keys.append(key)
@@ -819,6 +1117,9 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
                 "has_pdf": has_pdf,
                 "current_status": current_status,
                 "ocr_asset_state": ocr_state,
+                "source_identity": str(ocr_facts["source_identity"]),
+                "raw_asset_state": str(ocr_facts["raw_asset"]),
+                "derived_asset_state": str(ocr_facts["derived_asset"]),
                 "can_rebuild_derived": can_rebuild_derived,
                 "expected_unit_count": expected_unit_count,
                 "expected_object_count": int(pt.get("expected_object_count", 0) or 0),
@@ -829,7 +1130,9 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
                 "body_semantic_ready": bool(pt.get("body_semantic_ready", False)) and ocr_usable,
                 "object_semantic_ready": bool(pt.get("object_semantic_ready", False)) and ocr_usable,
                 "semantic_ready": effective_semantic_ready,
-                "lineage_state": str(pt.get("lineage_state") or "unverified"),
+                "semantic_verified": effective_semantic_verified,
+                "semantic_compatibility_mode": effective_compat_mode,
+                "lineage_state": lineage_state,
                 "vector_identity": str(pt.get("vector_identity") or ""),
                 "index_generation": str(pt.get("index_generation") or ""),
                 "needs_ocr": key in needs_ocr_keys,
@@ -880,6 +1183,7 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         "unverified_ocr_keys": unverified_ocr_keys,
         "corrupt_ocr_keys": corrupt_ocr_keys,
         "stale_ocr_keys": stale_ocr_keys,
+        "unverified_lineage_keys": unverified_lineage_keys,
         "needs_memory_keys": needs_memory_keys,
         "needs_embed_keys": needs_embed_keys,
         "already_indexed_keys": already_indexed_keys,
@@ -1131,7 +1435,12 @@ def _settle_final_statuses(
     writer_busy_partial: set[str] = set()
     for paper in plan["papers"]:
         key = paper["key"]
-        ocr_usable, ocr_state = _ocr_artifact_status(ocr_root, key, pdf_path=resolved_pdfs.get(key))
+        ocr_usable, ocr_state = _ocr_artifact_status(
+            ocr_root,
+            key,
+            pdf_path=resolved_pdfs.get(key),
+            strict_fingerprint=True,
+        )
         has_ocr_now = bool(ocr_usable)
         pt = db_papers.get(key, {})
         has_mem_real = int(pt.get("expected_unit_count", 0) or 0) > 0
@@ -1146,6 +1455,7 @@ def _settle_final_statuses(
         fully_indexed_real = bool(
             retrieval_current and compat_ok and sem_ready_real
         )
+        partial_text_safe = bool(has_ocr_now and not ocr_hash_mismatch and not lineage_stale)
 
         if key in no_pdf_set or not paper["has_pdf"]:
             outcomes_by_key[key] = "blocked"
@@ -1154,7 +1464,7 @@ def _settle_final_statuses(
             outcomes_by_key[key] = "failed"
             final_status_by_key[key] = "needs_repair"
         elif key in embed_failed or key in blocked_embed_set:
-            if has_ocr_now and has_mem_real:
+            if retrieval_current:
                 outcomes_by_key[key] = "blocked" if key in blocked_embed_set else "partial"
                 final_status_by_key[key] = "indexed_text_only"
             else:
@@ -1167,7 +1477,7 @@ def _settle_final_statuses(
             if key in ocr_succeeded or key in der_succ_set:
                 writer_busy_partial.add(key)
                 outcomes_by_key[key] = "partial"
-                final_status_by_key[key] = "indexed_text_only" if has_ocr_now else "needs_repair"
+                final_status_by_key[key] = "indexed_text_only" if partial_text_safe else "needs_repair"
             elif key in needs_pending_set:
                 outcomes_by_key[key] = "blocked"
                 final_status_by_key[key] = paper["current_status"]
@@ -1184,7 +1494,7 @@ def _settle_final_statuses(
         elif cancelled:
             if key in ocr_succeeded or key in der_succ_set or key in mem_succeeded:
                 outcomes_by_key[key] = "partial"
-                final_status_by_key[key] = "indexed_text_only" if has_ocr_now else "needs_repair"
+                final_status_by_key[key] = "indexed_text_only" if partial_text_safe else "needs_repair"
             elif cancelled_stage == "ocr" and key in needs_ocr_set:
                 outcomes_by_key[key] = "cancelled"
                 final_status_by_key[key] = paper["current_status"]
@@ -1198,30 +1508,34 @@ def _settle_final_statuses(
             else:
                 # P0-R3 Problem B: Runner exit 0 without verified sqlite-vec + retrieval assets is NOT success.
                 unverified_asset_failed.add(key)
-                if has_ocr_now and has_mem_real:
+                if retrieval_current:
                     outcomes_by_key[key] = "partial"
                     final_status_by_key[key] = "indexed_text_only"
                 else:
                     outcomes_by_key[key] = "failed"
                     final_status_by_key[key] = "needs_repair"
         elif not embedding_configured or embedding_skipped_unconfigured:
-            if has_ocr_now and has_mem_real:
+            if retrieval_current:
                 outcomes_by_key[key] = "succeeded"
                 final_status_by_key[key] = "indexed_text_only"
+            elif ocr_hash_mismatch or lineage_stale:
+                unverified_asset_failed.add(key)
+                outcomes_by_key[key] = "failed"
+                final_status_by_key[key] = "needs_repair"
             elif key in mem_succeeded or key in ocr_succeeded or key in der_succ_set or has_ocr_now:
                 unverified_asset_failed.add(key)
                 outcomes_by_key[key] = "partial" if has_ocr_now else "failed"
-                final_status_by_key[key] = "indexed_text_only" if has_ocr_now else "needs_repair"
+                final_status_by_key[key] = "indexed_text_only" if partial_text_safe else "needs_repair"
             else:
                 outcomes_by_key[key] = "not_started"
                 final_status_by_key[key] = paper["current_status"]
         elif fully_indexed_real:
             outcomes_by_key[key] = "already_current"
             final_status_by_key[key] = "indexed"
-        elif has_ocr_now and has_mem_real:
+        elif retrieval_current:
             outcomes_by_key[key] = "partial" if embedding_configured else "succeeded"
             final_status_by_key[key] = "indexed_text_only"
-        elif ocr_state in {"pdf_replaced", "corrupt", "stale"}:
+        elif ocr_state in {"pdf_replaced", "corrupt", "stale", "missing"} or ocr_hash_mismatch or lineage_stale:
             outcomes_by_key[key] = "failed"
             final_status_by_key[key] = "needs_repair"
         else:
@@ -1277,9 +1591,9 @@ def run_index_pipeline(
         }
 
     try:
-        # P0-05: Compute/re-compute plan strictly INSIDE the exclusive index lock.
+        # P0-05 / P1-R6: Compute/re-compute strict uncached plan inside the exclusive index lock.
         all_items, _ = _extract_index_items(vault, keys)
-        plan = plan_index_run(vault, keys=keys)
+        plan = plan_index_run(vault, keys=keys, strict_fingerprint=True)
         pdf_by_key: dict[str, Path | None] = {
             str(it.get("zotero_key") or ""): (
                 _resolve_entry_pdf(vault, it) if it.get("has_pdf") or it.get("pdf_path") else None
