@@ -365,8 +365,24 @@ export interface PaperBoardDto {
     fulltext_ready?: boolean;
     body_units_count?: number;
     valid_vector_count?: number;
-    structure_tree?: Array<Record<string, unknown>>;
-    objects?: Array<Record<string, unknown>>;
+    structure_tree?: {
+      version?: string;
+      nodes?: Array<{
+        node_id?: string;
+        parent_id?: string | null;
+        title?: string;
+        path?: string[];
+        depth?: number;
+        page_span?: number[];
+        document_order?: number;
+      }>;
+    } | null;
+    objects?: Array<{
+      id?: string;
+      kind?: string;
+      page?: number;
+      caption?: string;
+    }>;
   };
   tier2_user_signals?: Record<string, unknown>;
   tier3_artifact_pointers?: Record<string, unknown>;

@@ -190,6 +190,14 @@ export class PaperForgePdfView extends ItemView {
   private _doc: PdfDocumentLike | null = null;
   private _annotations: PdfAnnotationDto[] = [];
   private _tocItems: Array<{ title: string; page: number; depth: number }> = [];
+  private _boardObjects: Array<{
+    id: string;
+    kind: string;
+    page: number;
+    caption: string;
+  }> = [];
+  private _boardHasStructure = false;
+  private _boardIndexStatus = "";
 
   private _scale = 1.25;
   private _committedScale = 1.25;
@@ -3962,8 +3970,72 @@ export class PaperForgePdfView extends ItemView {
 
   private async _loadTocOutline(): Promise<void> {
     const items: Array<{ title: string; page: number; depth: number }> = [];
+    this._boardObjects = [];
+    this._boardHasStructure = false;
+    this._boardIndexStatus = "";
+
+    const client = this.plugin.getClient() as PaperForgeClient & {
+      paperBoard?: (key: string) => Promise<{
+        paper?: Record<string, unknown>;
+        tier1_inventory?: {
+          index_status?: string;
+          structure_tree?: {
+            nodes?: Array<{
+              title?: string;
+              depth?: number;
+              page_span?: number[];
+            }>;
+          } | null;
+          objects?: Array<{
+            id?: string;
+            kind?: string;
+            page?: number;
+            caption?: string;
+          }>;
+        };
+      } | null>;
+    };
+    if (this._state.paperKey && typeof client.paperBoard === "function") {
+      try {
+        const board = await client.paperBoard(this._state.paperKey);
+        if (board) {
+          this._boardIndexStatus = String(
+            board.tier1_inventory?.index_status ||
+              board.paper?.index_status ||
+              ""
+          );
+          const rawObjs = board.tier1_inventory?.objects;
+          if (Array.isArray(rawObjs)) {
+            this._boardObjects = rawObjs
+              .filter((o) => o && (o.id || o.caption))
+              .map((o) => ({
+                id: String(o.id || ""),
+                kind: String(o.kind || "figure"),
+                page: Math.max(1, Number(o.page || 1)),
+                caption: String(o.caption || ""),
+              }));
+          }
+          const rawNodes = board.tier1_inventory?.structure_tree?.nodes;
+          if (Array.isArray(rawNodes) && rawNodes.length > 0) {
+            for (const node of rawNodes) {
+              const title = String(node?.title || "").trim();
+              if (!title) continue;
+              const page = Array.isArray(node.page_span)
+                ? Math.max(1, Number(node.page_span[0] || 1))
+                : 1;
+              const depth = Math.max(0, Number(node.depth || 1) - 1);
+              items.push({ title, page, depth });
+            }
+            this._boardHasStructure = items.length > 0;
+          }
+        }
+      } catch {
+        // Non-blocking: fall back to PDF outline below
+      }
+    }
+
     const doc = this._doc;
-    if (doc && typeof doc.getOutline === "function") {
+    if (items.length === 0 && doc && typeof doc.getOutline === "function") {
       try {
         const outline = await doc.getOutline();
         const walk = async (
@@ -4020,7 +4092,68 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _renderTocTab(container: HTMLElement): void {
-    if (this._tocItems.length === 0) {
+    if (this._tocItems.length > 0) {
+      container.createDiv({
+        cls: "pf-pdf-toc-section-label",
+        text: this._boardHasStructure
+          ? t("pdf_toc_sections_structured")
+          : t("pdf_toc_sections_native"),
+      });
+      const list = container.createDiv({ cls: "pf-pdf-toc-list" });
+      for (const item of this._tocItems) {
+        const row = list.createEl("button", {
+          cls: "pf-pdf-toc-row",
+          type: "button",
+        });
+        row.style.paddingLeft = `${10 + item.depth * 14}px`;
+        row.createEl("span", { cls: "pf-pdf-toc-title", text: item.title });
+        row.createEl("span", {
+          cls: "pf-pdf-toc-page pf-tnum",
+          text: `P${item.page}`,
+        });
+        row.addEventListener("click", () => {
+          this.scrollToPage(item.page);
+        });
+      }
+    }
+
+    if (this._boardObjects.length > 0) {
+      container.createDiv({
+        cls: "pf-pdf-toc-section-label",
+        text: `${t("pdf_toc_objects_heading")} (${this._boardObjects.length})`,
+      });
+      const objList = container.createDiv({
+        cls: "pf-pdf-toc-list pf-pdf-toc-objects",
+      });
+      for (const obj of this._boardObjects) {
+        const label = obj.caption ? obj.caption : obj.id;
+        const row = objList.createEl("button", {
+          cls: "pf-pdf-toc-row pf-pdf-toc-obj-row",
+          type: "button",
+          attr: {
+            "data-pf-testid": "pdf-toc-object-row",
+            title: label,
+          },
+        });
+        row.createEl("span", {
+          cls: `pf-pdf-toc-obj-kind is-${obj.kind === "table" ? "table" : "figure"}`,
+          text: obj.kind === "table" ? "Tab" : "Fig",
+        });
+        row.createEl("span", {
+          cls: "pf-pdf-toc-title",
+          text: label,
+        });
+        row.createEl("span", {
+          cls: "pf-pdf-toc-page pf-tnum",
+          text: `P${obj.page}`,
+        });
+        row.addEventListener("click", () => {
+          this.scrollToPage(obj.page);
+        });
+      }
+    }
+
+    if (this._tocItems.length === 0 && this._boardObjects.length === 0) {
       container.createDiv({
         cls: "pf-pdf-sidebar-empty",
         text: lbl(
@@ -4028,22 +4161,34 @@ export class PaperForgePdfView extends ItemView {
           "No outline sections found in this PDF."
         ),
       });
-      return;
     }
-    const list = container.createDiv({ cls: "pf-pdf-toc-list" });
-    for (const item of this._tocItems) {
-      const row = list.createEl("button", {
-        cls: "pf-pdf-toc-row",
+
+    if (
+      !this._boardHasStructure &&
+      this._boardObjects.length === 0 &&
+      this._state.paperKey
+    ) {
+      const hintCard = container.createDiv({
+        cls: "pf-pdf-toc-index-hint",
+        attr: { "data-pf-testid": "pdf-toc-index-hint" },
+      });
+      hintCard.createEl("p", {
+        cls: "pf-pdf-toc-index-hint-text",
+        text: t("pdf_toc_index_hint"),
+      });
+      const btn = hintCard.createEl("button", {
+        cls: "pf-btn pf-btn-secondary pf-btn-sm",
         type: "button",
+        text: t("pdf_toc_index_btn"),
+        attr: { "data-pf-testid": "pdf-toc-index-btn" },
       });
-      row.style.paddingLeft = `${10 + item.depth * 14}px`;
-      row.createEl("span", { cls: "pf-pdf-toc-title", text: item.title });
-      row.createEl("span", {
-        cls: "pf-pdf-toc-page pf-tnum",
-        text: `P${item.page}`,
-      });
-      row.addEventListener("click", () => {
-        this.scrollToPage(item.page);
+      btn.addEventListener("click", () => {
+        const key = this._state.paperKey;
+        if (!key) return;
+        const host = this.plugin as unknown as {
+          requestIndexRun?: (s: { keys: string[] }) => Promise<void>;
+        };
+        void host.requestIndexRun?.({ keys: [key] });
       });
     }
   }

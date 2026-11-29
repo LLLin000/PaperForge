@@ -232,7 +232,7 @@ const LANG: Record<string, Record<string, string>> = {
     tab_appearance: "Appearance",
     tab_help: "Help",
     cc_group_core: "Core Setup",
-    cc_group_ai: "AI & Extensions",
+    cc_group_ai: "Research Compute & Extensions",
     cc_appearance_heading: "Appearance & Experience",
     cc_appearance_lede:
       "Adjust theme palette, translucent surfaces, and motion preferences.",
@@ -703,10 +703,10 @@ const LANG: Record<string, Record<string, string>> = {
     setup_welcome: "Set up PaperForge",
     setup_desc:
       "Complete the required stages, then choose any optional capabilities you want to enable.",
-    setup_stage_1: "Foundation",
+    setup_stage_1: "Understand PaperForge",
     setup_stage_2: "Connect Library",
-    setup_stage_3: "Optional Capabilities",
-    setup_stage_4: "Review & Begin",
+    setup_stage_3: "Research Compute",
+    setup_stage_4: "Finish & First Index",
     setup_progress: "Setup progress",
     setup_foundation_title: "Step 1: Foundation",
     setup_foundation_desc:
@@ -906,8 +906,8 @@ const LANG: Record<string, Record<string, string>> = {
     cc_module_installation: "Foundation",
     cc_module_help: "Help & Docs",
     cc_module_library: "Library",
-    cc_module_ocr: "OCR Engine",
-    cc_module_memory: "Smart Retrieval",
+    cc_module_ocr: "Document Parsing (OCR)",
+    cc_module_memory: "Smart Retrieval (Embedding)",
     cc_module_maintenance: "Maintenance",
     cc_state_ready: "Ready",
     cc_state_limited: "Limited",
@@ -2006,6 +2006,21 @@ const LANG: Record<string, Record<string, string>> = {
       "Full toolset ready (search / read / annotate / OCR & vector jobs)",
     agent_statusbar_tooltip:
       "{client} connected via MCP — click to open Agent Integration",
+    setup_byok_notice:
+      "PaperForge itself is free; if you enable OCR or semantic search, you pay your chosen model provider directly by usage.",
+    setup_compute_billing_hint:
+      "Billed by provider usage · Only papers you explicitly index are uploaded",
+    setup_first_index_title: "Next: Try indexing 1–3 papers",
+    setup_first_index_desc_ready:
+      "In the library table, select 1–3 papers and click Index to try structured outlines, figure jump, and semantic search.",
+    setup_first_index_desc_free:
+      "Free mode is ready: Zotero sync, PDF reader & annotations, and metadata search all work now. Enable indexing anytime under Settings → Research Compute.",
+    pdf_toc_sections_structured: "Structured Outline",
+    pdf_toc_sections_native: "PDF Outline",
+    pdf_toc_objects_heading: "Figures & Tables",
+    pdf_toc_index_hint:
+      "Index this paper to unlock structured sections and one-click Figure/Table jump",
+    pdf_toc_index_btn: "Index This Paper",
   },
   zh: {
     record_save: "保存研究记录",
@@ -2231,7 +2246,7 @@ const LANG: Record<string, Record<string, string>> = {
     tab_appearance: "外观",
     tab_help: "帮助",
     cc_group_core: "核心基础",
-    cc_group_ai: "AI 与扩展",
+    cc_group_ai: "科研计算服务与扩展",
     cc_appearance_heading: "外观与体验",
     cc_appearance_lede: "按个人偏好调整配色风格、磨砂质感与动画效果。",
     tab_features: "功能",
@@ -2661,10 +2676,10 @@ const LANG: Record<string, Record<string, string>> = {
     feat_install_deps_desc: "安装智能检索所需的依赖项。",
     setup_welcome: "设置 PaperForge",
     setup_desc: "完成必需阶段，然后选择需要启用的可选功能。",
-    setup_stage_1: "基础环境",
+    setup_stage_1: "了解 PaperForge",
     setup_stage_2: "连接文献库",
-    setup_stage_3: "可选功能",
-    setup_stage_4: "检查并开始",
+    setup_stage_3: "科研计算服务",
+    setup_stage_4: "完成与首次索引",
     setup_progress: "设置进度",
     setup_foundation_title: "第 1 步：基础环境",
     setup_foundation_desc:
@@ -2855,8 +2870,8 @@ const LANG: Record<string, Record<string, string>> = {
     cc_module_installation: "安装",
     cc_module_help: "帮助与文档",
     cc_module_library: "文献库",
-    cc_module_ocr: "OCR 引擎",
-    cc_module_memory: "智能检索",
+    cc_module_ocr: "文献解析服务 (OCR)",
+    cc_module_memory: "语义检索服务 (Embedding)",
     cc_module_maintenance: "维护",
     cc_state_ready: "就绪",
     cc_state_limited: "受限",
@@ -3853,6 +3868,20 @@ const LANG: Record<string, Record<string, string>> = {
       "全能力工具就绪（检索 / 读原文 / 批注 / OCR & 向量控制）",
     agent_statusbar_tooltip:
       "{client} 已通过 MCP 实时连接 — 点击打开 Agent 集成设置",
+    setup_byok_notice:
+      "PaperForge 本身不收费；需要深度全文检索或图表解析时，直接向所选模型服务商按实际用量付费。",
+    setup_compute_billing_hint:
+      "按服务商实际用量计费 · 仅上传你主动选中索引的论文",
+    setup_first_index_title: "下一步体验：选 1–3 篇论文建立索引",
+    setup_first_index_desc_ready:
+      "进入文献总表后，勾选 1–3 篇论文点击「建立索引」，即可体验结构化目录、图表跳转与跨文献语义检索。",
+    setup_first_index_desc_free:
+      "你已启用免费基础模式：Zotero 同步、PDF 阅读批注与元数据检索均可直接使用；随时可在设置 → 科研计算服务中按需开启索引。",
+    pdf_toc_sections_structured: "结构化目录",
+    pdf_toc_sections_native: "PDF 原生大纲",
+    pdf_toc_objects_heading: "图表目录",
+    pdf_toc_index_hint: "建立索引后可自动解锁结构化章节目录与图表一键跳转",
+    pdf_toc_index_btn: "为本篇建立索引",
   },
 };
 

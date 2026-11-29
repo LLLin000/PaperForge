@@ -19076,6 +19076,95 @@
         max-width: 100%;
         height: auto;
       }
+
+      /* ── Wave 2B: BYOK Compute Onboarding + Paper Board PDF Outline ── */
+      .pf-setup-byok-note {
+        margin: 8px 0 12px;
+        padding: 8px 12px;
+        border-radius: var(--pf-r-md, 8px);
+        border: 1px solid var(--pf-border, var(--background-modifier-border));
+        background: var(--pf-surface-alt, var(--background-secondary));
+        color: var(--pf-text-muted, var(--text-muted));
+        font-size: 12px;
+        line-height: 1.45;
+      }
+
+      .pf-setup-compute-billing {
+        margin: 4px 0 8px;
+        font-size: 11.5px;
+        color: var(--pf-text-muted, var(--text-muted));
+      }
+
+      .pf-setup-first-index-card {
+        margin: 12px 0;
+        padding: 10px 14px;
+        border-radius: var(--pf-r-md, 8px);
+        border: 1px solid var(--pf-border, var(--background-modifier-border));
+        background: var(--pf-surface-alt, var(--background-secondary));
+      }
+
+      .pf-setup-first-index-title {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--pf-text, var(--text-normal));
+        margin-bottom: 4px;
+      }
+
+      .pf-setup-first-index-desc {
+        margin: 0;
+        font-size: 12px;
+        color: var(--pf-text-muted, var(--text-muted));
+        line-height: 1.45;
+      }
+
+      .pf-pdf-toc-section-label {
+        padding: 8px 10px 4px;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--pf-text-muted, var(--text-muted));
+        letter-spacing: 0.02em;
+      }
+
+      .pf-pdf-toc-obj-row {
+        align-items: center;
+      }
+
+      .pf-pdf-toc-obj-kind {
+        flex-shrink: 0;
+        padding: 1px 5px;
+        border-radius: 4px;
+        font-size: 10px;
+        font-weight: 600;
+        background: color-mix(
+          in srgb,
+          var(--interactive-accent) 14%,
+          transparent
+        );
+        color: var(--interactive-accent);
+      }
+
+      .pf-pdf-toc-obj-kind.is-table {
+        background: color-mix(in srgb, var(--text-success) 14%, transparent);
+        color: var(--text-success);
+      }
+
+      .pf-pdf-toc-index-hint {
+        margin: 10px 8px;
+        padding: 10px 12px;
+        border-radius: var(--pf-r-md, 8px);
+        border: 1px dashed var(--pf-border, var(--background-modifier-border));
+        background: var(--pf-surface-alt, var(--background-secondary));
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .pf-pdf-toc-index-hint-text {
+        margin: 0;
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: var(--pf-text-muted, var(--text-muted));
+      }
     </style>
   </head>
   <body
@@ -19705,7 +19794,7 @@ Content preview.`,
         }
         var Qt,
           Xt,
-          we = q(() => {
+          ke = q(() => {
             "use strict";
             ((Qt = {
               en: {
@@ -19947,7 +20036,7 @@ Content preview.`,
                 tab_appearance: "Appearance",
                 tab_help: "Help",
                 cc_group_core: "Core Setup",
-                cc_group_ai: "AI & Extensions",
+                cc_group_ai: "Research Compute & Extensions",
                 cc_appearance_heading: "Appearance & Experience",
                 cc_appearance_lede:
                   "Adjust theme palette, translucent surfaces, and motion preferences.",
@@ -20442,10 +20531,10 @@ Content preview.`,
                 setup_welcome: "Set up PaperForge",
                 setup_desc:
                   "Complete the required stages, then choose any optional capabilities you want to enable.",
-                setup_stage_1: "Foundation",
+                setup_stage_1: "Understand PaperForge",
                 setup_stage_2: "Connect Library",
-                setup_stage_3: "Optional Capabilities",
-                setup_stage_4: "Review & Begin",
+                setup_stage_3: "Research Compute",
+                setup_stage_4: "Finish & First Index",
                 setup_progress: "Setup progress",
                 setup_foundation_title: "Step 1: Foundation",
                 setup_foundation_desc:
@@ -20657,8 +20746,8 @@ Content preview.`,
                 cc_module_installation: "Foundation",
                 cc_module_help: "Help & Docs",
                 cc_module_library: "Library",
-                cc_module_ocr: "OCR Engine",
-                cc_module_memory: "Smart Retrieval",
+                cc_module_ocr: "Document Parsing (OCR)",
+                cc_module_memory: "Smart Retrieval (Embedding)",
                 cc_module_maintenance: "Maintenance",
                 cc_state_ready: "Ready",
                 cc_state_limited: "Limited",
@@ -21819,6 +21908,21 @@ Content preview.`,
                   "Full toolset ready (search / read / annotate / OCR & vector jobs)",
                 agent_statusbar_tooltip:
                   "{client} connected via MCP \u2014 click to open Agent Integration",
+                setup_byok_notice:
+                  "PaperForge itself is free; if you enable OCR or semantic search, you pay your chosen model provider directly by usage.",
+                setup_compute_billing_hint:
+                  "Billed by provider usage \xB7 Only papers you explicitly index are uploaded",
+                setup_first_index_title: "Next: Try indexing 1\u20133 papers",
+                setup_first_index_desc_ready:
+                  "In the library table, select 1\u20133 papers and click Index to try structured outlines, figure jump, and semantic search.",
+                setup_first_index_desc_free:
+                  "Free mode is ready: Zotero sync, PDF reader & annotations, and metadata search all work now. Enable indexing anytime under Settings \u2192 Research Compute.",
+                pdf_toc_sections_structured: "Structured Outline",
+                pdf_toc_sections_native: "PDF Outline",
+                pdf_toc_objects_heading: "Figures & Tables",
+                pdf_toc_index_hint:
+                  "Index this paper to unlock structured sections and one-click Figure/Table jump",
+                pdf_toc_index_btn: "Index This Paper",
               },
               zh: {
                 record_save: "\u4FDD\u5B58\u7814\u7A76\u8BB0\u5F55",
@@ -22108,7 +22212,8 @@ Content preview.`,
                 tab_appearance: "\u5916\u89C2",
                 tab_help: "\u5E2E\u52A9",
                 cc_group_core: "\u6838\u5FC3\u57FA\u7840",
-                cc_group_ai: "AI \u4E0E\u6269\u5C55",
+                cc_group_ai:
+                  "\u79D1\u7814\u8BA1\u7B97\u670D\u52A1\u4E0E\u6269\u5C55",
                 cc_appearance_heading: "\u5916\u89C2\u4E0E\u4F53\u9A8C",
                 cc_appearance_lede:
                   "\u6309\u4E2A\u4EBA\u504F\u597D\u8C03\u6574\u914D\u8272\u98CE\u683C\u3001\u78E8\u7802\u8D28\u611F\u4E0E\u52A8\u753B\u6548\u679C\u3002",
@@ -22648,10 +22753,10 @@ Content preview.`,
                 setup_welcome: "\u8BBE\u7F6E PaperForge",
                 setup_desc:
                   "\u5B8C\u6210\u5FC5\u9700\u9636\u6BB5\uFF0C\u7136\u540E\u9009\u62E9\u9700\u8981\u542F\u7528\u7684\u53EF\u9009\u529F\u80FD\u3002",
-                setup_stage_1: "\u57FA\u7840\u73AF\u5883",
+                setup_stage_1: "\u4E86\u89E3 PaperForge",
                 setup_stage_2: "\u8FDE\u63A5\u6587\u732E\u5E93",
-                setup_stage_3: "\u53EF\u9009\u529F\u80FD",
-                setup_stage_4: "\u68C0\u67E5\u5E76\u5F00\u59CB",
+                setup_stage_3: "\u79D1\u7814\u8BA1\u7B97\u670D\u52A1",
+                setup_stage_4: "\u5B8C\u6210\u4E0E\u9996\u6B21\u7D22\u5F15",
                 setup_progress: "\u8BBE\u7F6E\u8FDB\u5EA6",
                 setup_foundation_title:
                   "\u7B2C 1 \u6B65\uFF1A\u57FA\u7840\u73AF\u5883",
@@ -22913,8 +23018,9 @@ Content preview.`,
                 cc_module_installation: "\u5B89\u88C5",
                 cc_module_help: "\u5E2E\u52A9\u4E0E\u6587\u6863",
                 cc_module_library: "\u6587\u732E\u5E93",
-                cc_module_ocr: "OCR \u5F15\u64CE",
-                cc_module_memory: "\u667A\u80FD\u68C0\u7D22",
+                cc_module_ocr: "\u6587\u732E\u89E3\u6790\u670D\u52A1 (OCR)",
+                cc_module_memory:
+                  "\u8BED\u4E49\u68C0\u7D22\u670D\u52A1 (Embedding)",
                 cc_module_maintenance: "\u7EF4\u62A4",
                 cc_state_ready: "\u5C31\u7EEA",
                 cc_state_limited: "\u53D7\u9650",
@@ -24276,6 +24382,22 @@ Content preview.`,
                   "\u5168\u80FD\u529B\u5DE5\u5177\u5C31\u7EEA\uFF08\u68C0\u7D22 / \u8BFB\u539F\u6587 / \u6279\u6CE8 / OCR & \u5411\u91CF\u63A7\u5236\uFF09",
                 agent_statusbar_tooltip:
                   "{client} \u5DF2\u901A\u8FC7 MCP \u5B9E\u65F6\u8FDE\u63A5 \u2014 \u70B9\u51FB\u6253\u5F00 Agent \u96C6\u6210\u8BBE\u7F6E",
+                setup_byok_notice:
+                  "PaperForge \u672C\u8EAB\u4E0D\u6536\u8D39\uFF1B\u9700\u8981\u6DF1\u5EA6\u5168\u6587\u68C0\u7D22\u6216\u56FE\u8868\u89E3\u6790\u65F6\uFF0C\u76F4\u63A5\u5411\u6240\u9009\u6A21\u578B\u670D\u52A1\u5546\u6309\u5B9E\u9645\u7528\u91CF\u4ED8\u8D39\u3002",
+                setup_compute_billing_hint:
+                  "\u6309\u670D\u52A1\u5546\u5B9E\u9645\u7528\u91CF\u8BA1\u8D39 \xB7 \u4EC5\u4E0A\u4F20\u4F60\u4E3B\u52A8\u9009\u4E2D\u7D22\u5F15\u7684\u8BBA\u6587",
+                setup_first_index_title:
+                  "\u4E0B\u4E00\u6B65\u4F53\u9A8C\uFF1A\u9009 1\u20133 \u7BC7\u8BBA\u6587\u5EFA\u7ACB\u7D22\u5F15",
+                setup_first_index_desc_ready:
+                  "\u8FDB\u5165\u6587\u732E\u603B\u8868\u540E\uFF0C\u52FE\u9009 1\u20133 \u7BC7\u8BBA\u6587\u70B9\u51FB\u300C\u5EFA\u7ACB\u7D22\u5F15\u300D\uFF0C\u5373\u53EF\u4F53\u9A8C\u7ED3\u6784\u5316\u76EE\u5F55\u3001\u56FE\u8868\u8DF3\u8F6C\u4E0E\u8DE8\u6587\u732E\u8BED\u4E49\u68C0\u7D22\u3002",
+                setup_first_index_desc_free:
+                  "\u4F60\u5DF2\u542F\u7528\u514D\u8D39\u57FA\u7840\u6A21\u5F0F\uFF1AZotero \u540C\u6B65\u3001PDF \u9605\u8BFB\u6279\u6CE8\u4E0E\u5143\u6570\u636E\u68C0\u7D22\u5747\u53EF\u76F4\u63A5\u4F7F\u7528\uFF1B\u968F\u65F6\u53EF\u5728\u8BBE\u7F6E \u2192 \u79D1\u7814\u8BA1\u7B97\u670D\u52A1\u4E2D\u6309\u9700\u5F00\u542F\u7D22\u5F15\u3002",
+                pdf_toc_sections_structured: "\u7ED3\u6784\u5316\u76EE\u5F55",
+                pdf_toc_sections_native: "PDF \u539F\u751F\u5927\u7EB2",
+                pdf_toc_objects_heading: "\u56FE\u8868\u76EE\u5F55",
+                pdf_toc_index_hint:
+                  "\u5EFA\u7ACB\u7D22\u5F15\u540E\u53EF\u81EA\u52A8\u89E3\u9501\u7ED3\u6784\u5316\u7AE0\u8282\u76EE\u5F55\u4E0E\u56FE\u8868\u4E00\u952E\u8DF3\u8F6C",
+                pdf_toc_index_btn: "\u4E3A\u672C\u7BC7\u5EFA\u7ACB\u7D22\u5F15",
               },
             }),
               (Xt = null));
@@ -24343,7 +24465,7 @@ Content preview.`,
           if (!l || typeof l != "object") return !1;
           let e = l;
           if (
-            e.schema_version !== wn ||
+            e.schema_version !== kn ||
             typeof e.module != "string" ||
             !e.module ||
             !Ce.includes(e.module) ||
@@ -24425,7 +24547,7 @@ Content preview.`,
         }
         function Fe(l) {
           return {
-            schema_version: wn,
+            schema_version: kn,
             module: l,
             capability_state: "unknown",
             activity_state: "idle",
@@ -24449,7 +24571,7 @@ Content preview.`,
         }
         function sr(l) {
           return {
-            schema_version: wn,
+            schema_version: kn,
             module: l,
             capability_state: "unknown",
             activity_state: "idle",
@@ -24473,7 +24595,7 @@ Content preview.`,
         }
         function rt(l) {
           return {
-            schema_version: wn,
+            schema_version: kn,
             module: l,
             capability_state: "unknown",
             activity_state: "idle",
@@ -24495,7 +24617,7 @@ Content preview.`,
             ttl_seconds: 0,
           };
         }
-        function kn(l) {
+        function wn(l) {
           if (l.activity_state === "running") return !1;
           if (l.ttl_seconds <= 0) return !0;
           let s = new Date(l.updated_at).getTime();
@@ -24526,7 +24648,7 @@ Content preview.`,
               e[t] = rt(t);
               continue;
             }
-            if (kn(n)) {
+            if (wn(n)) {
               e[t] = sr(t);
               continue;
             }
@@ -24541,7 +24663,7 @@ Content preview.`,
           Jr,
           mt,
           Yr,
-          wn,
+          kn,
           Ce,
           os,
           jr,
@@ -24640,7 +24762,7 @@ Content preview.`,
                 ui_liquid_glass: !1,
                 reduce_motion: !1,
               }));
-            ((wn = 2),
+            ((kn = 2),
               (Ce = [
                 "installation",
                 "library",
@@ -25500,7 +25622,7 @@ Content preview.`,
           "use strict";
           ge();
           ge();
-          we();
+          ke();
         });
         function us() {
           let l = ft;
@@ -25650,7 +25772,7 @@ Content preview.`,
             ge();
             ge();
             it();
-            we();
+            ke();
             Pe();
             Ot();
             cr = class {
@@ -27578,31 +27700,31 @@ Content preview.`,
                       x.style.width = "34px";
                     }
                     let v = [];
-                    _.forEach((x, w) => {
+                    _.forEach((x, k) => {
                       let E = R(this._colgroupEl, "col", {
                           cls: `pf-base-colgroup-${x.key.replace(/[^a-z0-9_-]/gi, "-")}`,
                         }),
-                        k = f[String(x.id)] ?? f[x.key];
-                      ((E.style.width = k ? `${k}px` : g[w]), v.push(E));
+                        w = f[String(x.id)] ?? f[x.key];
+                      ((E.style.width = w ? `${w}px` : g[k]), v.push(E));
                     });
                     let y = R(this._theadEl, "tr");
                     if (((this._selectAllCbEl = null), d)) {
                       let x = R(y, "th", { cls: "pf-base-col-check" }),
-                        w = R(x, "input", {
+                        k = R(x, "input", {
                           attr: {
                             type: "checkbox",
                             "aria-label": i("base_select_all_aria"),
                             "data-pf-testid": "base-select-all",
                           },
                         });
-                      ((this._selectAllCbEl = w),
-                        (w.checked =
+                      ((this._selectAllCbEl = k),
+                        (k.checked =
                           p.length > 0 && this._selectedKeys.size === p.length),
-                        (w.indeterminate =
+                        (k.indeterminate =
                           this._selectedKeys.size > 0 &&
                           this._selectedKeys.size < p.length),
-                        w.addEventListener("change", () => {
-                          if (w.checked)
+                        k.addEventListener("change", () => {
+                          if (k.checked)
                             for (let E of p)
                               this._selectedKeys.add(E.row.zotero_key);
                           else this._selectedKeys.clear();
@@ -27610,9 +27732,9 @@ Content preview.`,
                             this._syncSelectionUi());
                         }));
                     }
-                    _.forEach((x, w) => {
+                    _.forEach((x, k) => {
                       let E = o?.key === x.key,
-                        k = R(y, "th", {
+                        w = R(y, "th", {
                           cls: [
                             `pf-base-th-${x.key.replace(/[^a-z0-9_-]/gi, "-")}`,
                             x.numeric ? "is-num" : "",
@@ -27630,21 +27752,21 @@ Content preview.`,
                               : "none",
                           },
                         }),
-                        S = R(k, "span", { cls: "pf-base-th-inner" });
+                        S = R(w, "span", { cls: "pf-base-th-inner" });
                       (R(S, "span", { cls: "pf-base-th-label", text: x.label }),
                         E &&
                           R(S, "span", {
                             cls: "pf-base-sort-ind",
                             text: o.dir === "DESC" ? "\u2193" : "\u2191",
                           }),
-                        k.addEventListener("click", () => {
+                        w.addEventListener("click", () => {
                           this._toggleColumnSort(x);
                         }));
-                      let P = R(k, "span", {
+                      let P = R(w, "span", {
                         cls: "pf-base-col-resizer",
                         attr: { "aria-hidden": "true" },
                       });
-                      this._bindColumnResize(P, k, v[w], x);
+                      this._bindColumnResize(P, w, v[k], x);
                     });
                   }
                   let h = [],
@@ -27895,7 +28017,7 @@ Content preview.`,
         }
         var st = q(() => {
           "use strict";
-          we();
+          ke();
         });
         function mi(l) {
           let s = String(l),
@@ -28102,7 +28224,7 @@ Content preview.`,
           $t = q(() => {
             "use strict";
             ge();
-            we();
+            ke();
             st();
             vt = class extends xe {
               constructor(e, t, n, r) {
@@ -28642,7 +28764,7 @@ Content preview.`,
                 clearInFlight: (l) => gr.delete(l),
               }));
           });
-        function ws(l, s) {
+        function ks(l, s) {
           return {
             action_id: l.action_id,
             scope: l.scope ?? { kind: "all" },
@@ -28650,7 +28772,7 @@ Content preview.`,
             follow: "auto",
           };
         }
-        async function wi(l, s, e = 0) {
+        async function ki(l, s, e = 0) {
           let t = 0;
           for (let n of l) {
             if (n.schema_version !== Es) {
@@ -28681,7 +28803,7 @@ Content preview.`,
             }
             s.markInFlight(r);
             try {
-              (await s.runAction(ws(n, a)), (t += 1));
+              (await s.runAction(ks(n, a)), (t += 1));
             } finally {
               s.clearInFlight(r);
             }
@@ -28689,7 +28811,7 @@ Content preview.`,
           return t;
         }
         var Es,
-          ki = q(() => {
+          wi = q(() => {
             "use strict";
             mr();
             Es = 1;
@@ -28708,7 +28830,7 @@ Content preview.`,
           }
           return t.length === 0
             ? 0
-            : wi(t, {
+            : ki(t, {
                 runAction: async (r) => {
                   try {
                     let a = await s.runAction(r);
@@ -28744,8 +28866,8 @@ Content preview.`,
           br = q(() => {
             "use strict";
             ge();
-            we();
-            ki();
+            ke();
+            wi();
             mr();
             Si = new Set();
           });
@@ -28838,7 +28960,7 @@ Content preview.`,
           "use strict";
         });
         function Li(l) {
-          ks = l;
+          ws = l;
         }
         function Cs(l) {
           return l
@@ -28888,11 +29010,11 @@ Content preview.`,
           Di.length = 0;
         }
         var Di,
-          ks,
+          ws,
           Ss,
           Ht = q(() => {
             "use strict";
-            ((Di = []), (ks = !1));
+            ((Di = []), (ws = !1));
             Ss = {
               cancelled: !0,
               NO_PYTHON: !0,
@@ -29347,18 +29469,18 @@ Content preview.`,
           Ln,
           Er,
           Ye,
-          wr = q(() => {
+          kr = q(() => {
             "use strict";
             yr();
             ge();
             se();
             it();
-            we();
+            ke();
             st();
             Ht();
             Dn();
             $t();
-            kr();
+            wr();
             ((sn = 100),
               (Ln = class extends Ze {
                 constructor(e, t) {
@@ -30256,7 +30378,7 @@ Content preview.`,
                     t.status === "failed" || t.status === "done_incomplete")
                   ) {
                     let y = i("nav_close") === "\u5173\u95ED",
-                      w =
+                      k =
                         t.status === "done_incomplete"
                           ? y
                             ? `\u300C${t.title}\u300D\u4EC5\u751F\u6210\u4E86\u90E8\u5206\u7ED3\u6784\u5316\u5185\u5BB9\uFF08\u53EF\u80FD\u5B58\u5728\u7F3A\u9875\u6216\u56FE\u8868\u5757\u672A\u5BF9\u9F50\uFF09\u3002`
@@ -30265,7 +30387,7 @@ Content preview.`,
                             ? `\u300C${t.title}\u300D\u5728 OCR \u89E3\u6790\u6D41\u7A0B\u4E2D\u5931\u8D25\uFF0C\u672A\u80FD\u751F\u6210\u53EF\u7528\u7684\u7ED3\u6784\u5316\u6B63\u6587\u3002`
                             : `"${t.title}" failed during OCR extraction before structured blocks were produced.`,
                       E = xt(r, {
-                        whatHappened: w,
+                        whatHappened: k,
                         impact: y
                           ? "\u539F\u59CB PDF \u6587\u4EF6\u5B8C\u597D\u65E0\u635F\uFF1B\u8BE5\u7BC7\u6587\u732E\u6682\u4E0D\u53C2\u4E0E\u5168\u6587\u6DF7\u5408\u68C0\u7D22\uFF0C\u5176\u4F59\u6587\u732E\u4E0D\u53D7\u5F71\u54CD\u3002"
                           : "The source PDF is untouched; only this paper is excluded from fulltext search.",
@@ -30366,7 +30488,7 @@ Content preview.`,
                             y.versions,
                             y.current_label,
                             y.current_path,
-                            (w) => m.versionsRestore(h, w),
+                            (k) => m.versionsRestore(h, k),
                             () => {
                               this._loadPapers().then(() => {
                                 this._closed || this._render();
@@ -30387,7 +30509,7 @@ Content preview.`,
                           x,
                           "",
                           y.current_path,
-                          (w) => m.versionsRestore(h, w),
+                          (k) => m.versionsRestore(h, k),
                           () => {
                             this._loadPapers().then(() => this._render());
                           },
@@ -30404,8 +30526,8 @@ Content preview.`,
                     if (m)
                       try {
                         let x = (await m.versionsShow(h)).versions.length > 0,
-                          w = x ? !1 : (await m.versionsBackups(h)).length > 0,
-                          E = x || w;
+                          k = x ? !1 : (await m.versionsBackups(h)).length > 0,
+                          E = x || k;
                         if (this.selectedKey !== h) return;
                         ((f.disabled = !E),
                           f.setText(
@@ -30851,8 +30973,8 @@ Content preview.`,
                               ).replace("{v}", o.label)
                             ));
                         let E = m.createEl("div", { cls: "pf-vr-diff-body" }),
-                          k = Ri(y, x);
-                        for (let P of k) {
+                          w = Ri(y, x);
+                        for (let P of w) {
                           let D = E.createEl("div", {
                             cls: "pf-vr-diff-line pf-vr-diff-" + P.type,
                           });
@@ -30872,7 +30994,7 @@ Content preview.`,
                                 (P.text.length > 200 ? "\u2026" : ""),
                             }));
                         }
-                        (k.length === 0 &&
+                        (w.length === 0 &&
                           E.createEl("div", {
                             cls: "pf-vr-diff-empty",
                             text:
@@ -30997,7 +31119,7 @@ Content preview.`,
           ji = q(() => {
             "use strict";
             ge();
-            we();
+            ke();
             Tn = class extends xe {
               constructor(e, t, n, r, a) {
                 super(e);
@@ -31406,7 +31528,7 @@ Content preview.`,
         var Cr = q(() => {
           "use strict";
           ge();
-          we();
+          ke();
           st();
           Sr();
           Pe();
@@ -31415,13 +31537,13 @@ Content preview.`,
         var Et,
           qs,
           Pr,
-          kr = q(() => {
+          wr = q(() => {
             "use strict";
             ge();
             se();
             se();
             it();
-            we();
+            ke();
             st();
             bi();
             hr();
@@ -31429,7 +31551,7 @@ Content preview.`,
             br();
             yr();
             Ot();
-            wr();
+            kr();
             Ht();
             ji();
             Pe();
@@ -32331,7 +32453,7 @@ Content preview.`,
                   y ? "healthy" : "missing",
                   x
                 );
-                let w = this.app.plugins?.plugins?.paperforge,
+                let k = this.app.plugins?.plugins?.paperforge,
                   E = this._renderSystemStatusRow(
                     h,
                     i("dash_row_ocr_token"),
@@ -32363,7 +32485,7 @@ Content preview.`,
                           i("dash_status_unavailable"));
                     }
                   );
-                let k = this.app.vault.adapter.basePath ?? "",
+                let w = this.app.vault.adapter.basePath ?? "",
                   S = m?.settings?.capabilityState?.memory,
                   P = S?.capability_state === "ready",
                   D =
@@ -32411,7 +32533,7 @@ Content preview.`,
                     });
                   (ne.createEl("span", { text: i("dash_run_doctor") }),
                     ne.addEventListener("click", () => {
-                      let ae = mt.find((ke) => ke.id === "paperforge-doctor");
+                      let ae = mt.find((we) => we.id === "paperforge-doctor");
                       ae && this._runAction(ae, ne);
                     }));
                   let ce = J.createEl("button", {
@@ -32419,7 +32541,7 @@ Content preview.`,
                   });
                   (ce.createEl("span", { text: i("dash_repair_issues") }),
                     ce.addEventListener("click", () => {
-                      let ae = mt.find((ke) => ke.id === "paperforge-repair");
+                      let ae = mt.find((we) => we.id === "paperforge-repair");
                       ae && this._runAction(ae, ce);
                     }));
                 }
@@ -32743,7 +32865,7 @@ Content preview.`,
                         return;
                       }
                       let x = e.pdf_path.match(/\[\[([^\]]+)\]\]/),
-                        w = x !== null,
+                        k = x !== null,
                         E = (x ? x[1] : e.pdf_path)
                           .replace(/^absolute:/i, "")
                           .trim();
@@ -32751,7 +32873,7 @@ Content preview.`,
                         this._openExternalPath(E);
                         return;
                       }
-                      if (w) {
+                      if (k) {
                         if (this.app.vault.getAbstractFileByPath(E)) {
                           De(this.app, { filePath: E, preferRootLeaf: !0 });
                           return;
@@ -32769,10 +32891,10 @@ Content preview.`,
                         );
                         return;
                       }
-                      let k = this.app.vault.adapter.getBasePath?.() ?? "",
+                      let w = this.app.vault.adapter.getBasePath?.() ?? "",
                         S = Lt.openPath;
-                      k && typeof S == "function"
-                        ? S.call(Lt, U(k, E))
+                      w && typeof S == "function"
+                        ? S.call(Lt, U(w, E))
                         : this._setRecoveryError(
                             i("dash_pdf_missing") || "PDF not found",
                             E,
@@ -32805,20 +32927,20 @@ Content preview.`,
                           preferRootLeaf: !0,
                         });
                       }));
-                    let w = d.createEl("button", {
+                    let k = d.createEl("button", {
                         cls: "paperforge-contextual-btn",
                         attr: { "data-pf-testid": "open-split-reading" },
                       }),
-                      E = w.createEl("span", {
+                      E = k.createEl("span", {
                         cls: "paperforge-contextual-btn-icon",
                       });
                     (B(E, "columns-2", 14),
-                      w.createEl("span", { text: i("dash_btn_split_read") }),
-                      w.addEventListener("click", () => {
-                        let k = this.app.plugins?.plugins?.paperforge;
+                      k.createEl("span", { text: i("dash_btn_split_read") }),
+                      k.addEventListener("click", () => {
+                        let w = this.app.plugins?.plugins?.paperforge;
                         t &&
-                          typeof k?.openPaperSplitReading == "function" &&
-                          k.openPaperSplitReading(t, o);
+                          typeof w?.openPaperSplitReading == "function" &&
+                          w.openPaperSplitReading(t, o);
                       }));
                   }
                 }
@@ -32891,14 +33013,14 @@ Content preview.`,
                             y.versions,
                             y.current_label,
                             y.current_path,
-                            (w) => v.versionsRestore(b, w)
+                            (k) => v.versionsRestore(b, k)
                           ).open();
                           return;
                         }
                         let x = await v.versionsBackups(b);
                         x.length > 0
-                          ? new Ye(this.app, b, x, "", y.current_path, (w) =>
-                              v.versionsRestore(b, w)
+                          ? new Ye(this.app, b, x, "", y.current_path, (k) =>
+                              v.versionsRestore(b, k)
                             ).open()
                           : new C(
                               i("ocr_ws_restore_unavailable") ||
@@ -33539,11 +33661,11 @@ Content preview.`,
                             this._currentPaperEntry,
                             { [m.key]: y }
                           )));
-                      } catch (w) {
+                      } catch (k) {
                         ((v.checked = !y),
                           this._setRecoveryError(
                             i("dash_status_update_failed"),
-                            V(w),
+                            V(k),
                             [
                               {
                                 label: i("dash_recovery_retry"),
@@ -34220,14 +34342,14 @@ Content preview.`,
                     E.ocr_status === "done" && o++,
                     E.ocr_status === "done" && E.analyze === !0 && c++,
                     E.deep_reading_status === "done" && p++);
-                  let k = E.ocr_status || "";
-                  k === "pending" || k === "queued"
+                  let w = E.ocr_status || "";
+                  w === "pending" || w === "queued"
                     ? u++
-                    : k === "processing"
+                    : w === "processing"
                       ? d++
-                      : (k === "failed" ||
-                          k === "blocked" ||
-                          k === "done_incomplete") &&
+                      : (w === "failed" ||
+                          w === "blocked" ||
+                          w === "done_incomplete") &&
                         _++;
                 }
                 n.createEl("div", {
@@ -34253,14 +34375,14 @@ Content preview.`,
                     { value: p, label: "Deep Read" },
                   ];
                 for (let E = 0; E < m.length; E++) {
-                  let k = h.createEl("div", {
+                  let w = h.createEl("div", {
                     cls: "paperforge-workflow-stage",
                   });
-                  (k.createEl("div", {
+                  (w.createEl("div", {
                     cls: "paperforge-workflow-stage-value",
                     text: String(m[E].value),
                   }),
-                    k.createEl("div", {
+                    w.createEl("div", {
                       cls: "paperforge-workflow-stage-label",
                       text: m[E].label,
                     }),
@@ -34272,14 +34394,14 @@ Content preview.`,
                 }
                 if (u + d + o + _ > 0) {
                   let E = n.createEl("div", { cls: "paperforge-ocr-section" }),
-                    k = E.createEl("div", {
+                    w = E.createEl("div", {
                       cls: "paperforge-collection-ocr-header",
                     });
-                  k.createEl("h4", {
+                  w.createEl("h4", {
                     cls: "paperforge-ocr-title",
                     text: i("dash_ocr_pipeline"),
                   });
-                  let S = k.createEl("span", {
+                  let S = w.createEl("span", {
                     cls: "paperforge-ocr-badge idle",
                   });
                   d > 0
@@ -34349,16 +34471,16 @@ Content preview.`,
                 (B(y, "play", 13),
                   v.createEl("span", { text: i("dash_run_ocr") }),
                   v.addEventListener("click", () => {
-                    let E = mt.find((k) => k.id === "paperforge-ocr");
+                    let E = mt.find((w) => w.id === "paperforge-ocr");
                     E && this._runAction(E, v);
                   }));
                 let x = b.createEl("button", {
                     cls: "paperforge-contextual-btn",
                   }),
-                  w = x.createEl("span", {
+                  k = x.createEl("span", {
                     cls: "paperforge-contextual-btn-icon",
                   });
-                (B(w, "refresh-cw", 13),
+                (B(k, "refresh-cw", 13),
                   x.createEl("span", { text: i("dash_sync_library") }),
                   x.addEventListener("click", () => {
                     this._runLibrarySync();
@@ -34590,15 +34712,15 @@ Content preview.`,
                         x = v.createEl("div", {
                           cls: "paperforge-version-content",
                         }),
-                        w = x.createEl("div", {
+                        k = x.createEl("div", {
                           cls: "paperforge-version-label-row",
                         });
-                      (w.createEl("span", {
+                      (k.createEl("span", {
                         cls: "paperforge-version-label",
                         text: m.label,
                       }),
                         b &&
-                          w.createEl("span", {
+                          k.createEl("span", {
                             cls: "paperforge-version-current-tag",
                             text: i("version_current"),
                           }));
@@ -34607,13 +34729,13 @@ Content preview.`,
                         cls: "paperforge-meta",
                         text: E + " \u2014 " + m.source,
                       });
-                      let k = m.fulltext_size
+                      let w = m.fulltext_size
                         ? m.fulltext_size > 1024
                           ? (m.fulltext_size / 1024).toFixed(0) + "KB"
                           : m.fulltext_size + "B"
                         : "";
-                      k &&
-                        x.createEl("div", { cls: "paperforge-meta", text: k });
+                      w &&
+                        x.createEl("div", { cls: "paperforge-meta", text: w });
                       let S = x.createEl("div", {
                         cls: "paperforge-version-actions",
                       });
@@ -34685,9 +34807,9 @@ Content preview.`,
                   try {
                     let y = await h.versionsPaths(_.key, g),
                       x = await h.versionsPaths(_.key, f),
-                      w = W(y.source_path) ? ye(y.source_path, "utf-8") : "",
+                      k = W(y.source_path) ? ye(y.source_path, "utf-8") : "",
                       E = W(x.source_path) ? ye(x.source_path, "utf-8") : "";
-                    m = Pi(w, E);
+                    m = Pi(k, E);
                   } catch (y) {
                     this._setRecoveryError(
                       i("dash_version_diff_failed"),
@@ -34729,7 +34851,7 @@ Content preview.`,
                     let x = v.createEl("div", {
                         cls: "paperforge-version-diff-row",
                       }),
-                      w =
+                      k =
                         y.type === "added"
                           ? "[+]"
                           : y.type === "removed"
@@ -34738,7 +34860,7 @@ Content preview.`,
                       E = y.heading || "paragraph " + (y.paragraphIndex + 1);
                     (x.createEl("span", {
                       cls: "paperforge-version-diff-label",
-                      text: w + " " + E,
+                      text: k + " " + E,
                     }),
                       y.oldText &&
                         x.createEl("pre", {
@@ -35467,19 +35589,19 @@ Content preview.`,
                     h = g || f;
                   if (!h && d) {
                     let x = this._getCachedIndex().find(
-                      (w) =>
-                        w !== null &&
-                        typeof w == "object" &&
-                        "zotero_key" in w &&
-                        w.zotero_key === d
+                      (k) =>
+                        k !== null &&
+                        typeof k == "object" &&
+                        "zotero_key" in k &&
+                        k.zotero_key === d
                     );
                     if (x && typeof x == "object") {
-                      let w = x;
+                      let k = x;
                       h =
-                        typeof w.main_note_path == "string" && w.main_note_path
-                          ? w.main_note_path
-                          : typeof w.note_path == "string" && w.note_path
-                            ? w.note_path
+                        typeof k.main_note_path == "string" && k.main_note_path
+                          ? k.main_note_path
+                          : typeof k.note_path == "string" && k.note_path
+                            ? k.note_path
                             : null;
                     }
                   }
@@ -35602,14 +35724,14 @@ Content preview.`,
                         .replace(/^@\s*/, "")
                         .trim()
                         .split(/\s+/)
-                        .map((k) => k.trim())
-                        .filter((k) => k.length >= 2)
+                        .map((w) => w.trim())
+                        .filter((w) => w.length >= 2)
                         .slice(0, 5);
                     if (E.length > 0) {
-                      let k = E.map((D) =>
+                      let w = E.map((D) =>
                           D.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
                         ),
-                        S = new RegExp(`(${k.join("|")})`, "gi");
+                        S = new RegExp(`(${w.join("|")})`, "gi");
                       y.split(S).forEach((D, L) => {
                         if (D)
                           if (L % 2 === 1)
@@ -36548,11 +36670,11 @@ Content preview.`,
                   v = -1;
                 for (let y = h; y < o.length; y++) {
                   let x = y === 0 ? -1 : (o[y - 1].maxR + o[y].minL) / 2,
-                    w =
+                    k =
                       y === o.length - 1 ? 2 : (o[y].maxR + o[y + 1].minL) / 2,
                     E = y > 0 && m.l < x - 0.002,
-                    k = y < o.length - 1 && m.r > w + 0.002;
-                  if (!E && !k && b >= x && b <= w) {
+                    w = y < o.length - 1 && m.r > k + 0.002;
+                  if (!E && !w && b >= x && b <= k) {
                     let S = Math.min(o[y].minL, m.l),
                       P = Math.max(o[y].maxR, m.r),
                       D = y === 0 || S - o[y - 1].maxR >= _,
@@ -36653,16 +36775,16 @@ Content preview.`,
                 y.ascent <= 1.2
                   ? y.ascent
                   : 0.84,
-              w = typeof y?.descent == "number" ? Math.abs(y.descent) : 0.18,
-              E = w > 0.05 && w <= 0.45 ? w : 0.18,
-              k =
+              k = typeof y?.descent == "number" ? Math.abs(y.descent) : 0.18,
+              E = k > 0.05 && k <= 0.45 ? k : 0.18,
+              w =
                 typeof _.width == "number" && _.width > 0
                   ? _.width * v
                   : Ys(g, b),
               S = Math.max(0, m - b * x),
               P = Math.min(t, m + b * E),
               D = Math.max(0, h),
-              L = Math.min(e, h + Math.max(1, k));
+              L = Math.min(e, h + Math.max(1, w));
             L <= D ||
               P <= S ||
               a.push({
@@ -36695,12 +36817,12 @@ Content preview.`,
                 v = 1,
                 y = 1,
                 x = 0,
-                w = 0;
+                k = 0;
               for (let E of h) {
-                let k = p.length;
-                (b.push(k),
+                let w = p.length;
+                (b.push(w),
                   p.push({
-                    id: k,
+                    id: w,
                     str: E.str,
                     l: E.l,
                     t: E.t,
@@ -36711,13 +36833,13 @@ Content preview.`,
                     charEdges: Js(E.str, E.l, E.r - E.l),
                     lineIndex: m,
                     columnId: g,
-                    orderIndex: k,
+                    orderIndex: w,
                     flowClass: f.flowClass,
                   }),
                   (v = Math.min(v, E.l)),
                   (y = Math.min(y, E.t)),
                   (x = Math.max(x, E.r)),
-                  (w = Math.max(w, E.b)));
+                  (k = Math.max(k, E.b)));
               }
               u.push({
                 lineIndex: m,
@@ -36725,7 +36847,7 @@ Content preview.`,
                 l: v,
                 t: y,
                 r: x,
-                b: w,
+                b: k,
                 runIndices: b,
                 flowClass: f.flowClass,
               });
@@ -36808,13 +36930,13 @@ Content preview.`,
               y = h.charEdges[m] ?? h.l,
               x = h.charEdges[b] ?? h.r;
             if (x <= y) continue;
-            let w = p.get(h.lineIndex);
-            (w
-              ? ((w.l = Math.min(w.l, y)),
-                (w.t = Math.min(w.t, h.t)),
-                (w.r = Math.max(w.r, x)),
-                (w.b = Math.max(w.b, h.b)))
-              : ((w = {
+            let k = p.get(h.lineIndex);
+            (k
+              ? ((k.l = Math.min(k.l, y)),
+                (k.t = Math.min(k.t, h.t)),
+                (k.r = Math.max(k.r, x)),
+                (k.b = Math.max(k.b, h.b)))
+              : ((k = {
                   l: y,
                   t: h.t,
                   r: x,
@@ -36822,8 +36944,8 @@ Content preview.`,
                   lineIndex: h.lineIndex,
                   runs: [],
                 }),
-                p.set(h.lineIndex, w)),
-              w.runs.push({ run: h, slice: v, l: y, r: x }));
+                p.set(h.lineIndex, k)),
+              k.runs.push({ run: h, slice: v, l: y, r: x }));
           }
           let u = Array.from(p.values()).sort(
             (f, h) => f.lineIndex - h.lineIndex
@@ -36935,10 +37057,10 @@ Content preview.`,
             let v = a[d],
               y = a[d - 1],
               x = v.t - y.b,
-              w =
+              k =
                 Math.max(v.b - v.t, y.b - y.t) /
                 Math.max(1e-4, Math.min(v.b - v.t, y.b - y.t));
-            if (x > u || w > 1.35) break;
+            if (x > u || k > 1.35) break;
             d--;
           }
           let _ = o;
@@ -36946,10 +37068,10 @@ Content preview.`,
             let v = a[_],
               y = a[_ + 1],
               x = y.t - v.b,
-              w =
+              k =
                 Math.max(v.b - v.t, y.b - y.t) /
                 Math.max(1e-4, Math.min(v.b - v.t, y.b - y.t));
-            if (x > u || w > 1.35) break;
+            if (x > u || k > 1.35) break;
             _++;
           }
           let g = a[d],
@@ -37025,7 +37147,7 @@ Content preview.`,
             ge();
             ge();
             it();
-            we();
+            ke();
             st();
             Pe();
             Ot();
@@ -37075,6 +37197,9 @@ Content preview.`,
                 this._doc = null;
                 this._annotations = [];
                 this._tocItems = [];
+                this._boardObjects = [];
+                this._boardHasStructure = !1;
+                this._boardIndexStatus = "";
                 this._scale = 1.25;
                 this._committedScale = 1.25;
                 this._fitWidth = !1;
@@ -37878,21 +38003,21 @@ Content preview.`,
                   }).addEventListener("click", () => {
                     this._openNoteSideBySide();
                   }));
-                let w = b.createDiv({ cls: "pf-pdf-search-wrap" }),
-                  E = w.createEl("span", { cls: "pf-pdf-search-icon" });
+                let k = b.createDiv({ cls: "pf-pdf-search-wrap" }),
+                  E = k.createEl("span", { cls: "pf-pdf-search-icon" });
                 B(E, "search", 13);
-                let k = w.createEl("input", {
+                let w = k.createEl("input", {
                   cls: "pf-pdf-search-input",
                   type: "text",
                   placeholder: i("pdf_search_placeholder") || "Search",
                   attr: { "data-pf-testid": "pdf-search-input" },
                 });
-                ((this._searchInputEl = k),
-                  (this._searchCountEl = w.createEl("span", {
+                ((this._searchInputEl = w),
+                  (this._searchCountEl = k.createEl("span", {
                     cls: "pf-pdf-search-count pf-tnum",
                   })),
-                  k.addEventListener("input", () => {
-                    ((this._searchQuery = k.value.trim().toLowerCase()),
+                  w.addEventListener("input", () => {
+                    ((this._searchQuery = w.value.trim().toLowerCase()),
                       this._searchDebounceTimer &&
                         clearTimeout(this._searchDebounceTimer),
                       (this._searchDebounceTimer = setTimeout(() => {
@@ -37900,7 +38025,7 @@ Content preview.`,
                           this._runSearch(!1));
                       }, 160)));
                   }),
-                  k.addEventListener("keydown", (M) => {
+                  w.addEventListener("keydown", (M) => {
                     M.key === "Enter" &&
                       (M.preventDefault(),
                       this._searchDebounceTimer &&
@@ -38820,16 +38945,16 @@ Content preview.`,
                       this._renderTasks.set(e, x);
                       try {
                         await y.promise;
-                      } catch (w) {
+                      } catch (k) {
                         if (
-                          w &&
-                          typeof w == "object" &&
-                          w.name === "RenderingCancelledException"
+                          k &&
+                          typeof k == "object" &&
+                          k.name === "RenderingCancelledException"
                         ) {
                           ((p.width = 0), (p.height = 0));
                           return;
                         }
-                        throw w;
+                        throw k;
                       } finally {
                         this._renderTasks.get(e) === x &&
                           this._renderTasks.delete(e);
@@ -39246,21 +39371,21 @@ Content preview.`,
                     }
                     let y = Math.min(h.x, v[0]),
                       x = Math.min(h.y, v[1]),
-                      w = Math.max(h.x, v[0]),
+                      k = Math.max(h.x, v[0]),
                       E = Math.max(h.y, v[1]);
                     if (this._activeTool === "area") {
-                      if ((m?.remove(), w - y < 0.015 || E - x < 0.015)) return;
-                      this._showAreaFloatActions(e, t, [y, x, w, E]);
+                      if ((m?.remove(), k - y < 0.015 || E - x < 0.015)) return;
+                      this._showAreaFloatActions(e, t, [y, x, k, E]);
                       return;
                     }
                     if (this._activeTool === "ink") {
                       if ((b?.remove(), _.length < 2)) return;
-                      let k = _.map((D) => D[0]),
+                      let w = _.map((D) => D[0]),
                         S = _.map((D) => D[1]),
                         P = [
-                          Math.min(...k),
+                          Math.min(...w),
                           Math.min(...S),
-                          Math.max(...k),
+                          Math.max(...w),
                           Math.max(...S),
                         ];
                       this._saveMarkupAnnotation(t, [P], "ink", {
@@ -39277,7 +39402,7 @@ Content preview.`,
                           Math.abs(v[1] - h.y) < 0.01)
                       )
                         return;
-                      let k = {
+                      let w = {
                         shape_type: this._shapeSubtype,
                         stroke_color: this._markupStrokeHex,
                         fill_color: this._markupFillTransparent
@@ -39295,12 +39420,12 @@ Content preview.`,
                           [
                             y,
                             x,
-                            Math.max(w, y + 0.005),
+                            Math.max(k, y + 0.005),
                             Math.max(E, x + 0.005),
                           ],
                         ],
                         "shape",
-                        k
+                        w
                       );
                     }
                   }));
@@ -39500,8 +39625,8 @@ Content preview.`,
                   b = Math.max(12, a.width - _ - 12),
                   y = d + 8 + g <= a.height - 12 ? d + 8 : u - g - 8,
                   x = Math.max(h, Math.min(m, Math.round(y))),
-                  w = Math.max(12, Math.min(b, Math.round(p)));
-                ((e.style.left = `${w}px`),
+                  k = Math.max(12, Math.min(b, Math.round(p)));
+                ((e.style.left = `${k}px`),
                   (e.style.top = `${x}px`),
                   (e.style.right = "auto"),
                   (e.style.width = `${_}px`));
@@ -40462,50 +40587,88 @@ Content preview.`,
                 });
               }
               async _loadTocOutline() {
-                let e = [],
-                  t = this._doc;
-                if (t && typeof t.getOutline == "function")
+                let e = [];
+                ((this._boardObjects = []),
+                  (this._boardHasStructure = !1),
+                  (this._boardIndexStatus = ""));
+                let t = this.plugin.getClient();
+                if (this._state.paperKey && typeof t.paperBoard == "function")
                   try {
-                    let n = await t.getOutline(),
-                      r = async (a, o) => {
-                        if (a)
-                          for (let c of a) {
-                            let p = 1;
+                    let r = await t.paperBoard(this._state.paperKey);
+                    if (r) {
+                      this._boardIndexStatus = String(
+                        r.tier1_inventory?.index_status ||
+                          r.paper?.index_status ||
+                          ""
+                      );
+                      let a = r.tier1_inventory?.objects;
+                      Array.isArray(a) &&
+                        (this._boardObjects = a
+                          .filter((c) => c && (c.id || c.caption))
+                          .map((c) => ({
+                            id: String(c.id || ""),
+                            kind: String(c.kind || "figure"),
+                            page: Math.max(1, Number(c.page || 1)),
+                            caption: String(c.caption || ""),
+                          })));
+                      let o = r.tier1_inventory?.structure_tree?.nodes;
+                      if (Array.isArray(o) && o.length > 0) {
+                        for (let c of o) {
+                          let p = String(c?.title || "").trim();
+                          if (!p) continue;
+                          let u = Array.isArray(c.page_span)
+                              ? Math.max(1, Number(c.page_span[0] || 1))
+                              : 1,
+                            d = Math.max(0, Number(c.depth || 1) - 1);
+                          e.push({ title: p, page: u, depth: d });
+                        }
+                        this._boardHasStructure = e.length > 0;
+                      }
+                    }
+                  } catch {}
+                let n = this._doc;
+                if (e.length === 0 && n && typeof n.getOutline == "function")
+                  try {
+                    let r = await n.getOutline(),
+                      a = async (o, c) => {
+                        if (o)
+                          for (let p of o) {
+                            let u = 1;
                             try {
                               if (
-                                Array.isArray(c.dest) &&
-                                c.dest[0] &&
-                                t.getPageIndex
+                                Array.isArray(p.dest) &&
+                                p.dest[0] &&
+                                n.getPageIndex
                               )
-                                p = (await t.getPageIndex(c.dest[0])) + 1;
+                                u = (await n.getPageIndex(p.dest[0])) + 1;
                               else if (
-                                typeof c.dest == "string" &&
-                                t.getDestination &&
-                                t.getPageIndex
+                                typeof p.dest == "string" &&
+                                n.getDestination &&
+                                n.getPageIndex
                               ) {
-                                let u = await t.getDestination(c.dest);
-                                u?.[0] &&
-                                  (p = (await t.getPageIndex(u[0])) + 1);
+                                let d = await n.getDestination(p.dest);
+                                d?.[0] &&
+                                  (u = (await n.getPageIndex(d[0])) + 1);
                               }
                             } catch {
-                              p = 1;
+                              u = 1;
                             }
-                            (c.title &&
-                              e.push({ title: c.title, page: p, depth: o }),
-                              await r(c.items, o + 1));
+                            (p.title &&
+                              e.push({ title: p.title, page: u, depth: c }),
+                              await a(p.items, c + 1));
                           }
                       };
-                    await r(n, 0);
+                    await a(r, 0);
                   } catch {}
                 if (e.length === 0 && this._annotations.length > 0) {
-                  let n = new Set();
-                  for (let r of this._annotations)
-                    r.section_path &&
-                      !n.has(r.section_path) &&
-                      (n.add(r.section_path),
+                  let r = new Set();
+                  for (let a of this._annotations)
+                    a.section_path &&
+                      !r.has(a.section_path) &&
+                      (r.add(a.section_path),
                       e.push({
-                        title: r.section_path,
-                        page: r.page,
+                        title: a.section_path,
+                        page: a.page,
                         depth: 0,
                       }));
                 }
@@ -40513,34 +40676,99 @@ Content preview.`,
                   this._sidebarTab === "toc" && this._renderSidebarBody());
               }
               _renderTocTab(e) {
-                if (this._tocItems.length === 0) {
+                if (this._tocItems.length > 0) {
                   e.createDiv({
-                    cls: "pf-pdf-sidebar-empty",
-                    text: z(
-                      "\u8BE5 PDF \u6682\u65E0\u5D4C\u5165\u5927\u7EB2\u76EE\u5F55",
-                      "No outline sections found in this PDF."
-                    ),
+                    cls: "pf-pdf-toc-section-label",
+                    text: this._boardHasStructure
+                      ? i("pdf_toc_sections_structured")
+                      : i("pdf_toc_sections_native"),
                   });
-                  return;
+                  let t = e.createDiv({ cls: "pf-pdf-toc-list" });
+                  for (let n of this._tocItems) {
+                    let r = t.createEl("button", {
+                      cls: "pf-pdf-toc-row",
+                      type: "button",
+                    });
+                    ((r.style.paddingLeft = `${10 + n.depth * 14}px`),
+                      r.createEl("span", {
+                        cls: "pf-pdf-toc-title",
+                        text: n.title,
+                      }),
+                      r.createEl("span", {
+                        cls: "pf-pdf-toc-page pf-tnum",
+                        text: `P${n.page}`,
+                      }),
+                      r.addEventListener("click", () => {
+                        this.scrollToPage(n.page);
+                      }));
+                  }
                 }
-                let t = e.createDiv({ cls: "pf-pdf-toc-list" });
-                for (let n of this._tocItems) {
-                  let r = t.createEl("button", {
-                    cls: "pf-pdf-toc-row",
-                    type: "button",
+                if (this._boardObjects.length > 0) {
+                  e.createDiv({
+                    cls: "pf-pdf-toc-section-label",
+                    text: `${i("pdf_toc_objects_heading")} (${this._boardObjects.length})`,
                   });
-                  ((r.style.paddingLeft = `${10 + n.depth * 14}px`),
-                    r.createEl("span", {
-                      cls: "pf-pdf-toc-title",
-                      text: n.title,
+                  let t = e.createDiv({
+                    cls: "pf-pdf-toc-list pf-pdf-toc-objects",
+                  });
+                  for (let n of this._boardObjects) {
+                    let r = n.caption ? n.caption : n.id,
+                      a = t.createEl("button", {
+                        cls: "pf-pdf-toc-row pf-pdf-toc-obj-row",
+                        type: "button",
+                        attr: {
+                          "data-pf-testid": "pdf-toc-object-row",
+                          title: r,
+                        },
+                      });
+                    (a.createEl("span", {
+                      cls: `pf-pdf-toc-obj-kind is-${n.kind === "table" ? "table" : "figure"}`,
+                      text: n.kind === "table" ? "Tab" : "Fig",
                     }),
-                    r.createEl("span", {
-                      cls: "pf-pdf-toc-page pf-tnum",
-                      text: `P${n.page}`,
+                      a.createEl("span", { cls: "pf-pdf-toc-title", text: r }),
+                      a.createEl("span", {
+                        cls: "pf-pdf-toc-page pf-tnum",
+                        text: `P${n.page}`,
+                      }),
+                      a.addEventListener("click", () => {
+                        this.scrollToPage(n.page);
+                      }));
+                  }
+                }
+                if (
+                  (this._tocItems.length === 0 &&
+                    this._boardObjects.length === 0 &&
+                    e.createDiv({
+                      cls: "pf-pdf-sidebar-empty",
+                      text: z(
+                        "\u8BE5 PDF \u6682\u65E0\u5D4C\u5165\u5927\u7EB2\u76EE\u5F55",
+                        "No outline sections found in this PDF."
+                      ),
                     }),
-                    r.addEventListener("click", () => {
-                      this.scrollToPage(n.page);
-                    }));
+                  !this._boardHasStructure &&
+                    this._boardObjects.length === 0 &&
+                    this._state.paperKey)
+                ) {
+                  let t = e.createDiv({
+                    cls: "pf-pdf-toc-index-hint",
+                    attr: { "data-pf-testid": "pdf-toc-index-hint" },
+                  });
+                  (t.createEl("p", {
+                    cls: "pf-pdf-toc-index-hint-text",
+                    text: i("pdf_toc_index_hint"),
+                  }),
+                    t
+                      .createEl("button", {
+                        cls: "pf-btn pf-btn-secondary pf-btn-sm",
+                        type: "button",
+                        text: i("pdf_toc_index_btn"),
+                        attr: { "data-pf-testid": "pdf-toc-index-btn" },
+                      })
+                      .addEventListener("click", () => {
+                        let r = this._state.paperKey;
+                        if (!r) return;
+                        this.plugin.requestIndexRun?.({ keys: [r] });
+                      }));
                 }
               }
               _formatLensLabel(e) {
@@ -40828,7 +41056,7 @@ Content preview.`,
                       sourcePath: this._ctx?.note_rel_path || "",
                       component: this._mdComponent,
                       compact: !0,
-                      onOpenLightbox: (w, E) => this._openVisualLightbox(w, E),
+                      onOpenLightbox: (k, E) => this._openVisualLightbox(k, E),
                     });
                   }
                   if ((this._renderLinkedAnchorChips(d, p), p.crop_asset_rel)) {
@@ -40860,24 +41088,24 @@ Content preview.`,
                       ((x.disabled = !0),
                         (async () => {
                           try {
-                            let w = await this.plugin
+                            let k = await this.plugin
                                 .getClient()
                                 .adoptAnnotation(
                                   this._state.paperKey,
                                   p.ann_id
                                 ),
                               E = this._annotations.findIndex(
-                                (k) => k.ann_id === p.ann_id
+                                (w) => w.ann_id === p.ann_id
                               );
-                            (E >= 0 && (this._annotations[E] = w),
-                              this._refreshOverlays(w.page ?? p.page),
+                            (E >= 0 && (this._annotations[E] = k),
+                              this._refreshOverlays(k.page ?? p.page),
                               this._renderSidebarBody(),
                               new C(
                                 i("pdf_adopted_notice") ||
                                   "Adopted into your annotations"
                               ));
-                          } catch (w) {
-                            ((x.disabled = !1), new C(V(w)));
+                          } catch (k) {
+                            ((x.disabled = !1), new C(V(k)));
                           }
                         })());
                     });
@@ -40936,8 +41164,8 @@ Content preview.`,
                                     i("pdf_promoted_notice") ||
                                       "Added to Reading Log"
                                   ));
-                              } catch (w) {
-                                new C(V(w));
+                              } catch (k) {
+                                new C(V(k));
                               }
                             })();
                           }));
@@ -41203,7 +41431,7 @@ Content preview.`,
           co,
           da = q(() => {
             "use strict";
-            we();
+            ke();
             st();
             ((lo = "paddleocr-api-key"), (co = "vector-db-api-key"));
           });
@@ -41295,7 +41523,7 @@ Content preview.`,
           } catch {}
           return null;
         }
-        function wo(l) {
+        function ko(l) {
           try {
             let s = ye(l);
             return gi("sha256").update(s).digest("hex").toLowerCase();
@@ -41352,7 +41580,7 @@ Content preview.`,
             }
           }
         }
-        function ko(l, s) {
+        function wo(l, s) {
           if (!l || !s) return !1;
           try {
             if (fi(s).isSymbolicLink()) return !1;
@@ -41387,11 +41615,11 @@ Content preview.`,
           if (t) {
             let o = je(qt(t, s)),
               c = Eo(t, s);
-            if (c?.binaryPath && ko(o, c.binaryPath) && So(c.sha256))
+            if (c?.binaryPath && wo(o, c.binaryPath) && So(c.sha256))
               try {
                 W(c.binaryPath) &&
                   at(c.binaryPath).isFile() &&
-                  wo(c.binaryPath) === c.sha256.toLowerCase() &&
+                  ko(c.binaryPath) === c.sha256.toLowerCase() &&
                   a.push(c.binaryPath);
               } catch {}
             a.push(qt(t, s));
@@ -41742,7 +41970,7 @@ Content preview.`,
         var Co,
           Tr = q(() => {
             "use strict";
-            we();
+            ke();
             Co = { a: -3, b: -2, rc: -1, "": 0 };
           });
         function Bn(l, s) {
@@ -42015,7 +42243,7 @@ Content preview.`,
           let s = Bt(l).replace(/\\/g, "/").replace(/\/+$/, "");
           return process.platform === "win32" ? s.toLowerCase() : s;
         }
-        function wa(l) {
+        function ka(l) {
           if (typeof l == "number" && Number.isFinite(l))
             return l < 1e12 ? l * 1e3 : l;
           if (typeof l == "string" && l.trim()) {
@@ -42026,7 +42254,7 @@ Content preview.`,
         }
         function Lo(l, s, e) {
           if (!l || typeof l != "object" || !l.session_id) return !1;
-          let t = wa(l.last_seen_at) ?? wa(l.connected_at);
+          let t = ka(l.last_seen_at) ?? ka(l.connected_at);
           if (t !== null && e - t > Ro) return !1;
           let n = String(l.vault ?? "").trim();
           return s && n ? Ea(n) === Ea(s) : !0;
@@ -42064,9 +42292,9 @@ Content preview.`,
                 x && (o.push(x), c || (c = x));
               } else if (y && typeof y == "object") {
                 let x = y,
-                  w = String(x.client_name ?? x.client ?? "").trim(),
+                  k = String(x.client_name ?? x.client ?? "").trim(),
                   E = String(x.last_seen_at ?? "").trim();
-                w && (o.push(w), (!c || E >= p) && ((c = w), (p = E)));
+                k && (o.push(k), (!c || E >= p) && ((c = k), (p = E)));
               }
           }
           for (let y of o) a.add(y);
@@ -42136,7 +42364,7 @@ Content preview.`,
         }
         var Ro,
           Do,
-          ka = q(() => {
+          wa = q(() => {
             "use strict";
             se();
             se();
@@ -42469,12 +42697,12 @@ Content preview.`,
             se();
             da();
             ma();
-            we();
+            ke();
             st();
             Tr();
             Ar();
             Sr();
-            ka();
+            wa();
             it();
             Sa();
             Dn();
@@ -43114,21 +43342,21 @@ Content preview.`,
                             "setup_library_config_failed"
                           )));
                         let E = f,
-                          k =
+                          w =
                             typeof E?.error == "string"
                               ? E.error
                               : typeof E?.reason == "string"
                                 ? E.reason
                                 : "";
-                        (k && (this._setupFailureDetail = k), this.display());
+                        (w && (this._setupFailureDetail = w), this.display());
                         return;
                       }
                       p = !1;
                       let h = await u.configList(),
                         m = [],
                         b = !1;
-                      for (let [E, k] of Object.entries(r)) {
-                        let S = k?.trim();
+                      for (let [E, w] of Object.entries(r)) {
+                        let S = w?.trim();
                         if (!S) continue;
                         m.push({ key: E, value: S });
                         let P = h.fields.find((D) => D.key === E);
@@ -43146,7 +43374,7 @@ Content preview.`,
                       }
                       if (o.length === 0 && m.length > 0) {
                         b && (h = await u.configList());
-                        for (let { key: E, value: k } of m) {
+                        for (let { key: E, value: w } of m) {
                           let S = h.fields.find((D) => D.key === E);
                           if (!S) {
                             o.push({
@@ -43156,18 +43384,18 @@ Content preview.`,
                             continue;
                           }
                           let P = String(S.stored_value ?? "").trim();
-                          (P !== k &&
+                          (P !== w &&
                             o.push({
                               key: E,
                               reason:
                                 `backend stored ${JSON.stringify(P)}, expected ` +
-                                JSON.stringify(k) +
+                                JSON.stringify(w) +
                                 (S.source === "environment"
                                   ? ` (environment override ${S.environment ?? "set"} in effect)`
                                   : ""),
                             }),
                             S.source === "environment" &&
-                              String(S.value ?? "").trim() !== k &&
+                              String(S.value ?? "").trim() !== w &&
                               c.push(`${E} (${S.environment ?? "env"})`));
                         }
                       }
@@ -43188,11 +43416,11 @@ Content preview.`,
                             : "",
                         ],
                       ];
-                      for (let [E, k] of v) {
+                      for (let [E, w] of v) {
                         let S = h.fields.find((P) => P.key === E);
                         S &&
-                          String(S.stored_value ?? "") !== k &&
-                          (await u.configSet(E, k).catch(() => {}));
+                          String(S.stored_value ?? "") !== w &&
+                          (await u.configSet(E, w).catch(() => {}));
                       }
                       if (o.length > 0) {
                         ((this._setupOperation = "failed"),
@@ -43223,7 +43451,7 @@ Content preview.`,
                         ? `${x.phaseText} (0s)`
                         : `${i("setup_library_syncing")} (0s)`),
                         this.display());
-                      let w = setInterval(() => {
+                      let k = setInterval(() => {
                         if (this._setupOperation !== "running") return;
                         let E = Math.max(1, Math.floor((Date.now() - y) / 1e3)),
                           S =
@@ -43241,11 +43469,11 @@ Content preview.`,
                           (this._setupFeedback = i(
                             "setup_library_sync_failed"
                           )));
-                        let k = this._formatSetupFailure(E);
-                        (k && (this._setupFailureDetail = k), this.display());
+                        let w = this._formatSetupFailure(E);
+                        (w && (this._setupFailureDetail = w), this.display());
                         return;
                       } finally {
-                        clearInterval(w);
+                        clearInterval(k);
                       }
                       (this._attemptedProbes.add("library"),
                         this._probeModule("library"),
@@ -43898,21 +44126,21 @@ Content preview.`,
                         : i("foundation_openai_missing"),
                       x ? "pf-status-ok" : "pf-status-error"
                     ));
-                  let w = p.createDiv({ cls: "pf-config-row" });
-                  w.createEl("span", {
+                  let k = p.createDiv({ cls: "pf-config-row" });
+                  k.createEl("span", {
                     cls: "pf-config-key",
                     text:
                       i("md_foundation_legacy_migrate") ??
                       "Migrate legacy credentials",
                   });
-                  let k = w
+                  let w = k
                     .createDiv({ cls: "pf-config-right" })
                     .createEl("button", {
                       cls: "paperforge-refresh-btn",
                       text: i("foundation_migrate_btn"),
                     });
-                  ((k.title = i("foundation_migrate_hint")),
-                    (k.onclick = () => this._migrateLegacyCredentials(k)),
+                  ((w.title = i("foundation_migrate_hint")),
+                    (w.onclick = () => this._migrateLegacyCredentials(w)),
                     u(
                       i("foundation_python_packages"),
                       o?.vector_ready
@@ -44113,15 +44341,15 @@ Content preview.`,
                           x = x.trim();
                         }
                       }
-                      let w = m.match(/^source:\s*(.+)$/m),
+                      let k = m.match(/^source:\s*(.+)$/m),
                         E = m.match(/^disable-model-invocation:\s*(.+)$/m),
-                        k = m.match(/^version:\s*(.+)$/m),
+                        w = m.match(/^version:\s*(.+)$/m),
                         S = {
                           name: b ? b[1].trim() : f.name,
                           desc: x,
-                          source: w ? w[1].trim() : "user",
+                          source: k ? k[1].trim() : "user",
                           disabled: !!E && E[1].trim() === "true",
-                          version: k ? k[1].trim() : "",
+                          version: w ? w[1].trim() : "",
                           path: h,
                           content: m,
                           dirName: f.name,
@@ -44148,42 +44376,42 @@ Content preview.`,
                         text: `${f} (${h.length})`,
                         cls: "paperforge-skills-subheader",
                       }),
-                        h.forEach((k) => {
-                          let S = k.name + (k.version ? " v" + k.version : ""),
+                        h.forEach((w) => {
+                          let S = w.name + (w.version ? " v" + w.version : ""),
                             P = m
                               ? " [" + i("skills_system") + "]"
                               : " [" + i("skills_user") + "]",
-                            D = k.desc || "",
+                            D = w.desc || "",
                             L = new tt(y).setName(S + P).setDesc(D);
-                          ((L.settingEl.style.opacity = k.disabled
+                          ((L.settingEl.style.opacity = w.disabled
                             ? "0.4"
                             : "1"),
                             L.addToggle((H) => {
-                              H.setValue(!k.disabled).onChange((M) => {
+                              H.setValue(!w.disabled).onChange((M) => {
                                 let F = !M,
-                                  G = k.content.match(
+                                  G = w.content.match(
                                     /^disable-model-invocation:\s*(.+)$/m
                                   )
-                                    ? k.content.replace(
+                                    ? w.content.replace(
                                         /^disable-model-invocation:\s*.+$/m,
                                         `disable-model-invocation: ${F}`
                                       )
-                                    : k.content.replace(
+                                    : w.content.replace(
                                         /^(---\r?\n)/,
                                         `$1disable-model-invocation: ${F}
 `
                                       );
-                                (k.path,
-                                  (k.disabled = F),
-                                  (k.content = G),
-                                  (L.settingEl.style.opacity = k.disabled
+                                (w.path,
+                                  (w.disabled = F),
+                                  (w.content = G),
+                                  (L.settingEl.style.opacity = w.disabled
                                     ? "0.4"
                                     : "1"));
                               });
                             }));
                         }));
-                      let w = m ? "system" : "user";
-                      ((this._skillsCollapsed[w] || !1) &&
+                      let k = m ? "system" : "user";
+                      ((this._skillsCollapsed[k] || !1) &&
                         ((y.style.display = "none"),
                         (x.style.transform = "rotate(-90deg)")),
                         v.addEventListener("click", () => {
@@ -44192,7 +44420,7 @@ Content preview.`,
                               (x.style.transform = "rotate(-90deg)"))
                             : ((y.style.display = ""),
                               (x.style.transform = "rotate(0deg)")),
-                            (this._skillsCollapsed[w] =
+                            (this._skillsCollapsed[k] =
                               y.style.display === "none"));
                         }));
                     };
@@ -45112,10 +45340,10 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         ? i("agent_mcp_bin_ready")
                         : i("agent_mcp_bin_missing"),
                     }));
-                  let w = y.createDiv({ cls: "pf-module-fact" });
+                  let k = y.createDiv({ cls: "pf-module-fact" });
                   if (
-                    (w.createEl("span", { text: i("agent_skill_hub_label") }),
-                    w.createEl("span", {
+                    (k.createEl("span", { text: i("agent_skill_hub_label") }),
+                    k.createEl("span", {
                       text:
                         d.total_active > 0
                           ? i("agent_skill_hub_ready").replace(
@@ -45243,22 +45471,22 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       }));
                   }
                   let x = !m,
-                    w = r.createDiv({ cls: "pf-sr-cfg" }),
-                    E = w.createDiv({ cls: "pf-sr-cfg-head" });
+                    k = r.createDiv({ cls: "pf-sr-cfg" }),
+                    E = k.createDiv({ cls: "pf-sr-cfg-head" });
                   E.createEl("span", {
                     cls: "pf-sr-cfg-title",
                     text: i("sr_config_label") || "\u914D\u7F6E",
                   });
-                  let k = E.createEl("span", {
+                  let w = E.createEl("span", {
                       cls: "pf-sr-cfg-icon",
                       text: x ? "\u25BC" : "\u25B6",
                     }),
-                    S = w.createDiv({ cls: "pf-sr-cfg-body" });
+                    S = k.createDiv({ cls: "pf-sr-cfg-body" });
                   ((S.style.display = x ? "" : "none"),
                     E.addEventListener("click", () => {
                       let $ = S.style.display !== "none";
                       ((S.style.display = $ ? "none" : ""),
-                        (k.textContent = $ ? "\u25B6" : "\u25BC"));
+                        (w.textContent = $ ? "\u25B6" : "\u25BC"));
                     }));
                   let P = i("nav_close") === "\u5173\u95ED",
                     D = S.createDiv({ cls: "pf-sr-cfg-row" });
@@ -45321,7 +45549,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         ((ee.value = ""),
                         (ee.placeholder = "\u2022\u2022\u2022\u2022"),
                         (S.style.display = "none"),
-                        (k.textContent = "\u25B6"));
+                        (w.textContent = "\u25B6"));
                     };
                   (ue
                     .createEl("button", {
@@ -45373,8 +45601,8 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     text: i("feat_api_model") || "Model",
                     cls: "pf-sr-cfg-lbl",
                   });
-                  let ke = ae.createDiv({ cls: "pf-embed-model-row" }),
-                    te = ke.createEl("input", {
+                  let we = ae.createDiv({ cls: "pf-embed-model-row" }),
+                    te = we.createEl("input", {
                       cls: "pf-sr-cfg-input",
                       attr: {
                         type: "text",
@@ -45387,7 +45615,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       (this._setVectorDbConfig("vector_db_api_model", te),
                         J && te.value.trim() !== ne && (ce.style.display = ""));
                     }));
-                  let ie = ke.createEl("button", {
+                  let ie = we.createEl("button", {
                       cls: "pf-btn pf-btn-secondary",
                       text: P ? "\u62C9\u53D6\u6A21\u578B" : "Fetch models",
                       attr: {
@@ -46294,11 +46522,11 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     n.availability === "available"
                   ) {
                     let E = "action_" + n.action_id.replace(/[.-]/g, "_"),
-                      k = i(E),
+                      w = i(E),
                       S = e.createDiv({ cls: "pf-help-restore" });
                     (S.createEl("p", { text: i("help_restore_missing") }),
                       j(S, {
-                        label: k !== E ? k : n.label,
+                        label: w !== E ? w : n.label,
                         onClick: () => this._dispatchModuleAction("help", t),
                       }));
                   }
@@ -46389,48 +46617,48 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     v = ["guide", "faq", "support"],
                     y = this,
                     x = e.createDiv({ cls: "pf-help-docs-host" }),
-                    w = async (E) => {
+                    k = async (E) => {
                       if (typeof xn == "function") {
-                        let k = await xn({ url: E });
+                        let w = await xn({ url: E });
                         if (
-                          !k ||
-                          (typeof k.status == "number" && k.status >= 400)
+                          !w ||
+                          (typeof w.status == "number" && w.status >= 400)
                         )
-                          throw new Error(`HTTP ${k?.status ?? "error"}`);
-                        if (k.json && typeof k.json.content == "string")
-                          return k.json;
-                        if (typeof k.text == "string" && k.text.trim())
-                          return JSON.parse(k.text);
+                          throw new Error(`HTTP ${w?.status ?? "error"}`);
+                        if (w.json && typeof w.json.content == "string")
+                          return w.json;
+                        if (typeof w.text == "string" && w.text.trim())
+                          return JSON.parse(w.text);
                         throw new Error("Empty help response");
                       }
                       if (typeof fetch == "function") {
-                        let k = await fetch(E);
-                        if (!k.ok) throw new Error(`HTTP ${k.status}`);
-                        return await k.json();
+                        let w = await fetch(E);
+                        if (!w.ok) throw new Error(`HTTP ${w.status}`);
+                        return await w.json();
                       }
                       throw new Error("No HTTP client available");
                     };
                   Promise.all(
                     v.map((E) =>
-                      w(`${b}/${m}/${E}.md`)
-                        .then((k) => {
-                          let S = atob(k.content.replace(/\n/g, "")),
+                      k(`${b}/${m}/${E}.md`)
+                        .then((w) => {
+                          let S = atob(w.content.replace(/\n/g, "")),
                             P = new Uint8Array(S.length);
                           for (let D = 0; D < S.length; D++)
                             P[D] = S.charCodeAt(D);
                           return new TextDecoder().decode(P);
                         })
-                        .then((k) => ({ name: E, text: k }))
+                        .then((w) => ({ name: E, text: w }))
                         .catch(() => ({ name: E, text: "" }))
                     )
                   )
                     .then((E) => {
                       if (h.parentElement !== e) return;
                       h.remove();
-                      let k = 0;
+                      let w = 0;
                       for (let { name: S, text: P } of E) {
                         if (!P) continue;
-                        k++;
+                        w++;
                         let D = P.match(/^#\s+(.+)/m),
                           L = D ? D[1] : S,
                           H = P.replace(/^#\s+.+(\r?\n|$)/, "").trim(),
@@ -46442,7 +46670,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         let F = M.createDiv({ cls: "pf-help-section-body" });
                         Ne.render(y.app, H, F, "", y.plugin);
                       }
-                      if (k === 0) {
+                      if (w === 0) {
                         let S = x.createDiv({
                           cls: "pf-help-load-error",
                           attr: { "data-pf-testid": "help-offline-fallback" },
@@ -46677,7 +46905,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     o &&
                       typeof o == "object" &&
                       Mt(o, a) &&
-                      kn(o) &&
+                      wn(o) &&
                       o.user_state !== "checking" &&
                       ((r[a] = o),
                       this._staleModulesNeedingSilentRefresh.add(a));
@@ -46928,15 +47156,15 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                                 : t === "help"
                                   ? i("module_detail_open_help")
                                   : i("md_select_installation"),
-                      k = d.createEl("button", {
+                      w = d.createEl("button", {
                         cls: "pf-open-module-btn",
                         text: i("cc_module_" + t),
                         attr: { "data-module": t, "aria-label": E },
                       });
-                    (k.addEventListener("click", () =>
+                    (w.addEventListener("click", () =>
                       this._handleCardNavigation(t)
                     ),
-                      k.addEventListener("keydown", (S) => {
+                      w.addEventListener("keydown", (S) => {
                         (S.key === "Enter" || S.key === " ") &&
                           (S.preventDefault(), this._handleCardNavigation(t));
                       }));
@@ -46970,7 +47198,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       (E.createEl("span", { text: r.activity_label }),
                       r.activity_progress && r.activity_progress.total > 0)
                     ) {
-                      let k = Math.round(
+                      let w = Math.round(
                           (r.activity_progress.current /
                             r.activity_progress.total) *
                             100
@@ -46986,7 +47214,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                             "aria-valuemax": String(r.activity_progress.total),
                           },
                         }).createEl("div", { cls: "pf-cc-card-progress-fill" });
-                      P.style.width = k + "%";
+                      P.style.width = w + "%";
                     }
                   }
                   let g = p.createEl("div", { cls: "pf-cc-card-footer" });
@@ -47034,7 +47262,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     }));
                   let x = h.createEl("div");
                   x.appendText(i("cc_diag_reason") + ": " + _ + " ");
-                  let w = x.createEl("code", { text: r.reason.code });
+                  let k = x.createEl("code", { text: r.reason.code });
                   (h.createEl("div", {
                     text: `${i("cc_diag_ttl")}: ${String(r.ttl_seconds)}s`,
                   }),
@@ -47096,7 +47324,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         selected:
                           this.plugin.settings.zotero_selected_collections,
                       }).requiresFolderChoice,
-                    w = ya({
+                    k = ya({
                       daemonUpdating: !!p.isDaemonUpdating?.(),
                       runtimeUpdating: _,
                       canCancelInstall: !!this._runtimePollTimer,
@@ -47126,38 +47354,38 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     }),
                     E = t.createEl("div", {
                       cls: "pf-cc-summary",
-                      attr: { "data-pf-decision": w.id },
+                      attr: { "data-pf-decision": k.id },
                     });
                   E.createEl("span", {
-                    cls: `pf-cc-summary-badge pf-cc-summary-badge--${w.badgeCls}`,
-                    text: w.badgeText,
+                    cls: `pf-cc-summary-badge pf-cc-summary-badge--${k.badgeCls}`,
+                    text: k.badgeText,
                   });
-                  let k = E.createDiv({ cls: "pf-cc-summary-copy" });
+                  let w = E.createDiv({ cls: "pf-cc-summary-copy" });
                   if (
-                    (k.createEl("strong", { text: w.title }),
-                    k.createEl("span", { cls: "caption", text: w.body }),
-                    w.progress)
+                    (w.createEl("strong", { text: k.title }),
+                    w.createEl("span", { cls: "caption", text: k.body }),
+                    k.progress)
                   ) {
-                    let A = k.createDiv({ cls: "pf-cc-progress-wrap" }),
+                    let A = w.createDiv({ cls: "pf-cc-progress-wrap" }),
                       J = A.createDiv({
                         cls: "pf-runtime-stage-bar",
                       }).createDiv({ cls: "pf-runtime-stage-fill" });
-                    if (w.progress.current > 0 && w.progress.total > 0) {
+                    if (k.progress.current > 0 && k.progress.total > 0) {
                       let ae = Math.max(
                         12,
                         Math.min(
                           100,
                           Math.round(
-                            (w.progress.current / w.progress.total) * 100
+                            (k.progress.current / k.progress.total) * 100
                           )
                         )
                       );
                       J.style.width = `${ae}%`;
                     } else J.classList.add("is-indeterminate");
                     let ne = A.createDiv({ cls: "pf-cc-progress-meta" });
-                    ne.createEl("span", { text: w.progress.detail || "" });
+                    ne.createEl("span", { text: k.progress.detail || "" });
                     let ce = ne.createEl("span", {
-                      text: w.progress.elapsed || "",
+                      text: k.progress.elapsed || "",
                     });
                     ((this._liveElapsedEl = ce),
                       (this._liveElapsedStartedAt = v),
@@ -47189,10 +47417,10 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       this._liveActivityTimer &&
                         (clearInterval(this._liveActivityTimer),
                         (this._liveActivityTimer = null)));
-                  w.codeBlock &&
-                    k.createEl("code", {
+                  k.codeBlock &&
+                    w.createEl("code", {
                       cls: "pf-defender-path-code",
-                      text: w.codeBlock,
+                      text: k.codeBlock,
                     });
                   let S = (A) => {
                     switch (A) {
@@ -47200,9 +47428,9 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         this._cancelRuntimePoll();
                         break;
                       case "copy_quarantine_path":
-                        w.codeBlock &&
+                        k.codeBlock &&
                           navigator.clipboard
-                            ?.writeText?.(w.codeBlock)
+                            ?.writeText?.(k.codeBlock)
                             .then(() => {
                               new C(i("main_defender_path_copied"));
                             });
@@ -47236,14 +47464,14 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         break;
                     }
                   };
-                  if (w.primaryAction || w.secondaryAction) {
+                  if (k.primaryAction || k.secondaryAction) {
                     let A = E.createDiv({ cls: "pf-cc-summary-actions" });
-                    if (w.primaryAction) {
-                      let N = w.primaryAction;
+                    if (k.primaryAction) {
+                      let N = k.primaryAction;
                       j(A, { label: N.label, onClick: () => S(N.kind) });
                     }
-                    if (w.secondaryAction) {
-                      let N = w.secondaryAction;
+                    if (k.secondaryAction) {
+                      let N = k.secondaryAction;
                       j(A, {
                         label: N.label,
                         variant: "ghost",
@@ -47275,7 +47503,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     }).addEventListener("click", () =>
                       this._refreshAllModules()
                     ),
-                    this._pendingOrphans.length > 0 && w.id === "ready")
+                    this._pendingOrphans.length > 0 && k.id === "ready")
                   ) {
                     let A = t.createDiv({
                       cls: "pf-upgrade-banner pf-orphan-banner",
@@ -47339,40 +47567,48 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     cls: "pf-cc-section-title",
                     text:
                       i("cc_group_ai") ||
-                      (r ? "AI \u4E0E\u6269\u5C55" : "AI & Extensions"),
+                      (r
+                        ? "\u79D1\u7814\u8BA1\u7B97\u670D\u52A1\u4E0E\u6269\u5C55"
+                        : "Research Compute & Extensions"),
                   }),
                     I.createEl("span", {
                       cls: "caption",
-                      text:
-                        i("cc_optional_note") ||
-                        "Optional modules do not affect core readiness.",
+                      text: r
+                        ? "PaperForge \u672C\u8EAB\u4E0D\u6536\u8D39\uFF1B\u672A\u914D\u7F6E\u4E0D\u5F71\u54CD Zotero \u540C\u6B65\u3001PDF \u9605\u8BFB\u4E0E\u6279\u6CE8\u3002"
+                        : "PaperForge itself is free; unconfigured services do not affect Zotero sync, PDF reading, or annotations.",
                     }));
                   let G = t.createDiv({ cls: "pf-cc-module-list" }),
                     ue = n.ocr ?? Fe("ocr");
                   this._renderOverviewNavRow(
                     G,
                     "ocr",
-                    i("cc_module_ocr") || "PDF \u89E3\u6790 (OCR)",
+                    i("cc_module_ocr") ||
+                      (r
+                        ? "\u6587\u732E\u89E3\u6790\u670D\u52A1 (OCR)"
+                        : "Document Parsing (OCR)"),
                     ue,
                     ue.user_state === "ready"
                       ? void 0
                       : r
-                        ? "\u628A PDF \u91CC\u7684\u56FE\u8868\u3001\u516C\u5F0F\u4E0E\u626B\u63CF\u4EF6\u62C6\u6210\u53EF\u7F16\u8F91 Markdown \u7B14\u8BB0\uFF08\u6309\u9700\u542F\u7528\uFF09"
-                        : "Turn scanned PDFs & figures into editable Markdown notes (unlock anytime)"
+                        ? "\u5C06 PDF \u8F6C\u4E3A\u7ED3\u6784\u5316\u7AE0\u8282\u4E0E\u56FE\u8868\u8D44\u4EA7\uFF08\u6BCF\u7BC7\u901A\u5E38\u53EA\u9700\u89E3\u6790\u4E00\u6B21\uFF0C\u6309\u9700\u542F\u7528\uFF09"
+                        : "Convert PDFs into structured sections and figures (once per paper, optional)"
                   );
                   let ee = n.memory ?? Fe("memory");
                   this._renderOverviewNavRow(
                     G,
                     "memory",
-                    i("cc_module_memory") || "\u667A\u80FD\u68C0\u7D22",
+                    i("cc_module_memory") ||
+                      (r
+                        ? "\u8BED\u4E49\u68C0\u7D22\u670D\u52A1 (Embedding)"
+                        : "Smart Retrieval (Embedding)"),
                     ee,
                     this.plugin.settings.vector_db_api_model
                       ? `${this.plugin.settings.vector_db_api_model} \xB7 ${this._getModuleConsequence("memory", ee)}`
                       : ee.user_state === "ready"
                         ? void 0
                         : r
-                          ? "\u5FD8\u6389\u8BBA\u6587\u6807\u9898\u4E5F\u80FD\u7528\u5927\u767D\u8BDD\u8DE8\u5168\u5E93\u627E\u56DE\u67D0\u6BB5\u7ED3\u8BBA\uFF08\u6309\u9700\u542F\u7528\uFF09"
-                          : "Search across hundreds of papers using plain questions (unlock anytime)"
+                          ? "\u5EFA\u7ACB\u5168\u6587\u4E0E\u56FE\u8868\u8BED\u4E49\u5173\u8054\uFF0C\u652F\u6301\u4E91\u7AEF\u6A21\u578B\u6216\u672C\u5730 Ollama\uFF08\u6309\u9700\u542F\u7528\uFF09"
+                          : "Enable semantic fulltext search across your library via cloud API or local Ollama (optional)"
                   );
                   let _e = this._getAgentPlaceholderEnvelope(),
                     Oe = this._getEffectiveAgentPresence();
@@ -47384,7 +47620,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       _e,
                       this._getAgentPresenceSentence(Oe)
                     ),
-                    w.id === "ready" && !this._exploreChecklistDismissed)
+                    k.id === "ready" && !this._exploreChecklistDismissed)
                   ) {
                     let A = [];
                     if (
@@ -47392,22 +47628,22 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         A.push({
                           id: "ocr",
                           title: r
-                            ? "\u5F00\u542F PDF \u56FE\u8868\u4E0E\u5168\u6587\u63D0\u53D6"
-                            : "Unlock PDF Chart & Fulltext Extraction",
+                            ? "\u914D\u7F6E\u6587\u732E\u89E3\u6790\u670D\u52A1 (OCR) \xB7 \u89E3\u9501\u5EFA\u7ACB\u7D22\u5F15"
+                            : "Configure Document Parsing (OCR) \xB7 Unlock Indexing",
                           desc: r
-                            ? "\u53EA\u9700 1 \u4E2A PaddleOCR \u514D\u8D39\u5BC6\u94A5\uFF0C\u81EA\u52A8\u62C6\u51FA\u56FE\u8868\u4E0E\u6B63\u6587\u3002"
-                            : "Add 1 free PaddleOCR key to extract charts, tables & text.",
+                            ? "\u586B\u5165 PaddleOCR \u5BC6\u94A5\u540E\uFF0C\u9009\u4E2D\u8BBA\u6587\u70B9\u51FB\u300C\u5EFA\u7ACB\u7D22\u5F15\u300D\u5373\u53EF\u63D0\u53D6\u7AE0\u8282\u7ED3\u6784\u4E0E\u56FE\u8868\u3002"
+                            : "Add a PaddleOCR key and click Index on selected papers to extract sections and figures.",
                           targetMod: "ocr",
                         }),
                       ee.user_state !== "ready" &&
                         A.push({
                           id: "memory",
                           title: r
-                            ? "\u5F00\u542F\u8DE8\u6587\u732E AI \u8BED\u4E49\u6DF1\u68C0"
-                            : "Unlock Cross-Paper AI Semantic Search",
+                            ? "\u914D\u7F6E\u8BED\u4E49\u68C0\u7D22\u670D\u52A1 (Embedding)"
+                            : "Configure Semantic Retrieval (Embedding)",
                           desc: r
-                            ? "\u53EF\u9009\u7845\u57FA\u6D41\u52A8\u6216\u672C\u5730 Ollama\uFF0C\u652F\u6301\u81EA\u7136\u8BED\u8A00\u8DE8\u5168\u6587\u68C0\u7D22\u3002"
-                            : "Use SiliconFlow preset or local Ollama for fulltext semantic Q&A.",
+                            ? "\u53EF\u9009\u7845\u57FA\u6D41\u52A8\u7B49\u4E91\u7AEF\u9884\u8BBE\u6216\u672C\u5730 Ollama\uFF0C\u4E3A\u5DF2\u7D22\u5F15\u8BBA\u6587\u542F\u7528\u8BED\u4E49\u6DF1\u68C0\u3002"
+                            : "Choose SiliconFlow or local Ollama to enable semantic search on indexed papers.",
                           targetMod: "memory",
                         }),
                       this.plugin.settings._easyscholar_configured ||
@@ -47447,22 +47683,22 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         }));
                       let ce = N.createDiv({ cls: "pf-cc-explore-list" });
                       for (let ae of A) {
-                        let ke = ce.createEl("button", {
+                        let we = ce.createEl("button", {
                           cls: "pf-cc-explore-item",
                           attr: {
                             type: "button",
                             "data-pf-testid": `cc-explore-${ae.id}`,
                           },
                         });
-                        (ke.createEl("span", {
+                        (we.createEl("span", {
                           cls: "pf-cc-explore-item-title",
                           text: `${ae.title} \u2192`,
                         }),
-                          ke.createEl("span", {
+                          we.createEl("span", {
                             cls: "pf-cc-explore-item-desc",
                             text: ae.desc,
                           }),
-                          ke.addEventListener("click", () => {
+                          we.addEventListener("click", () => {
                             this._handleCardNavigation(ae.targetMod);
                           }));
                       }
@@ -47546,14 +47782,14 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     cls: "pf-cc-theme-select",
                     attr: { "data-pf-testid": "settings-theme-mode" },
                   });
-                  for (let [k, S] of [
+                  for (let [w, S] of [
                     ["obsidian", i("settings_theme_obsidian")],
                     ["asterlab", i("settings_theme_asterlab")],
                     ["zinc", i("settings_theme_zinc")],
                     ["warm", i("settings_theme_warm")],
                   ]) {
                     let P = c.createEl("option", { text: S });
-                    P.value = k;
+                    P.value = w;
                   }
                   let p = this.plugin.settings.ui_theme_mode;
                   ((c.value =
@@ -47565,13 +47801,13 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                           ? "warm"
                           : "obsidian"),
                     c.addEventListener("change", () => {
-                      let k = c.value;
+                      let w = c.value;
                       ((this.plugin.settings.ui_theme_mode =
-                        k === "asterlab"
+                        w === "asterlab"
                           ? "asterlab"
-                          : k === "zinc"
+                          : w === "zinc"
                             ? "zinc"
-                            : k === "warm"
+                            : w === "warm"
                               ? "warm"
                               : "obsidian"),
                         this.plugin.applyUiThemeMode?.(),
@@ -47591,13 +47827,13 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     cls: "dropdown pf-select pf-cc-theme-select",
                     attr: { "data-pf-testid": "settings-density-mode" },
                   });
-                  for (let [k, S] of [
+                  for (let [w, S] of [
                     ["compact", i("settings_density_compact")],
                     ["default", i("settings_density_default")],
                     ["comfortable", i("settings_density_comfortable")],
                   ]) {
                     let P = _.createEl("option", { text: S });
-                    P.value = k;
+                    P.value = w;
                   }
                   let g = this.plugin.settings.ui_density;
                   ((_.value =
@@ -47607,11 +47843,11 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         ? "comfortable"
                         : "default"),
                     _.addEventListener("change", () => {
-                      let k = _.value;
+                      let w = _.value;
                       ((this.plugin.settings.ui_density =
-                        k === "compact"
+                        w === "compact"
                           ? "compact"
-                          : k === "comfortable"
+                          : w === "comfortable"
                             ? "comfortable"
                             : "default"),
                         this.plugin.applyUiThemeMode?.(),
@@ -47650,12 +47886,12 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         this.plugin.saveSettings());
                     }));
                   let x = m.createDiv({ cls: "pf-cc-theme-bar" }),
-                    w = x.createDiv({ cls: "pf-cc-theme-copy" });
-                  (w.createEl("div", {
+                    k = x.createDiv({ cls: "pf-cc-theme-copy" });
+                  (k.createEl("div", {
                     cls: "pf-cc-theme-label",
                     text: i("settings_reduce_motion_label"),
                   }),
-                    w.createEl("div", {
+                    k.createEl("div", {
                       cls: "pf-cc-theme-desc",
                       text: i("settings_reduce_motion_desc"),
                     }));
@@ -47821,7 +48057,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                   for (let t of Ce) {
                     let n = this._capabilityState[t];
                     n &&
-                      kn(n) &&
+                      wn(n) &&
                       ((this._capabilityState[t] = sr(t)), (e = !0));
                   }
                   e && this._persistCapabilityState();
@@ -47930,8 +48166,8 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         this._silentRevalidating = !1;
                         let h = f.modules ?? {},
                           m = !1;
-                        for (let [E, k] of Object.entries(h))
-                          E !== "installation" && g(E, k) && (m = !0);
+                        for (let [E, w] of Object.entries(h))
+                          E !== "installation" && g(E, w) && (m = !0);
                         (r
                           ? (this._persistCapabilityState(),
                             p(this._capabilityState) !== u &&
@@ -47944,10 +48180,10 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         let v = (f.modules?.maintenance ?? null)?.orphan ?? {},
                           y = v.count ?? 0,
                           x = y > 0 ? (v.orphans ?? []) : [],
-                          w = y !== this._lastOrphanCount;
+                          k = y !== this._lastOrphanCount;
                         ((this._pendingOrphans = x),
                           (this._lastOrphanCount = y),
-                          w && !this._displayInProgress && this.display());
+                          k && !this._displayInProgress && this.display());
                       })
                       .catch(() => {
                         for (let f of Ce)
@@ -48175,7 +48411,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                   let x = p.createEl("label", {
                       cls: "pf-zotero-scope-all-toggle",
                     }),
-                    w = x.createEl("input", {
+                    k = x.createEl("input", {
                       attr: {
                         type: "checkbox",
                         "data-pf-testid": "zotero-scope-import-all",
@@ -48196,7 +48432,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       for (let D of y)
                         ((D.cb.checked = P.has(D.key)),
                           (D.cb.disabled = S.explicitAll));
-                      ((w.checked = S.explicitAll),
+                      ((k.checked = S.explicitAll),
                         p.classList.toggle(
                           "is-attention",
                           S.requiresFolderChoice
@@ -48224,7 +48460,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                                   ? `\u5168\u90E8\u6587\u5E93 \xB7 \u5171 ${S.estimatedPapers} \u7BC7`
                                   : `All \xB7 ${S.estimatedPapers}`)));
                     },
-                    k = (S) => {
+                    w = (S) => {
                       ((o.zotero_selected_collections = S),
                         this.plugin.saveSettings(),
                         E(),
@@ -48240,17 +48476,17 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                           : []
                       );
                       (S.cb.checked ? P.add(S.key) : P.delete(S.key),
-                        k(Array.from(P)));
+                        w(Array.from(P)));
                     });
                   return (
-                    w.addEventListener("change", () => {
-                      k(w.checked ? ["*"] : []);
+                    k.addEventListener("change", () => {
+                      w(k.checked ? ["*"] : []);
                     }),
                     f.addEventListener("click", () => {
-                      k(a.map((S) => S.key));
+                      w(a.map((S) => S.key));
                     }),
                     h.addEventListener("click", () => {
-                      k([]);
+                      w([]);
                     }),
                     E(),
                     { boxEl: p }
@@ -48354,50 +48590,50 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       {
                         icon: "database",
                         title: t
-                          ? "\u6587\u732E\u603B\u8868\u4E0E\u7B5B\u9009"
-                          : "Master Library Table",
-                        badge: t ? "\u5F00\u7BB1\u53EF\u7528" : "Ready Now",
+                          ? "\u6587\u732E\u7BA1\u7406\u4E0E\u5143\u6570\u636E\u68C0\u7D22"
+                          : "Library Sync & Metadata Search",
+                        badge: t
+                          ? "\u514D\u8D39\u53EF\u7528"
+                          : "Free \xB7 Ready",
                         free: !0,
                         desc: t
-                          ? "\u81EA\u52A8\u6C47\u603B\u5168\u90E8 Zotero \u6587\u732E\uFF0C\u6309\u4E13\u9898\u3001\u5E74\u4EFD\u4E0E\u5F71\u54CD\u56E0\u5B50\u968F\u65F6\u7B5B\u9009\u3002"
-                          : "All Zotero papers in one filterable table with topics, years & metrics.",
+                          ? "\u53EA\u8BFB\u540C\u6B65 Zotero \u6587\u732E\u603B\u8868\uFF0C\u6309\u4E13\u9898\u3001\u5E74\u4EFD\u4E0E\u671F\u520A\u6307\u6807\u968F\u65F6\u7B5B\u9009\u3002"
+                          : "Read-only Zotero sync with topics, years, and journal metrics.",
                       },
                       {
                         icon: "book-open",
                         title: t
-                          ? "\u5185\u7F6E PDF \u4F34\u8BFB\u6279\u6CE8"
-                          : "Built-in PDF Reader",
-                        badge: t ? "\u5F00\u7BB1\u53EF\u7528" : "Ready Now",
+                          ? "\u5185\u7F6E PDF \u9605\u8BFB\u4E0E\u6279\u6CE8"
+                          : "Built-in PDF Reader & Notes",
+                        badge: t
+                          ? "\u514D\u8D39\u53EF\u7528"
+                          : "Free \xB7 Ready",
                         free: !0,
                         desc: t
-                          ? "\u76F4\u63A5\u5728 Obsidian \u6253\u5F00 PDF \u9605\u8BFB\uFF0C\u9AD8\u4EAE\u4E0E\u56FE\u5F62\u6279\u6CE8\u81EA\u52A8\u8BB0\u5165\u7B14\u8BB0\u3002"
-                          : "Read PDFs side-by-side with highlights and callouts synced to notes.",
+                          ? "\u76F4\u63A5\u5728 Obsidian \u6253\u5F00 PDF \u4E0E\u4E3B\u7B14\u8BB0\u5206\u5C4F\u9605\u8BFB\uFF0C\u9AD8\u4EAE\u6279\u6CE8\u81EA\u52A8\u540C\u6B65\u3002"
+                          : "Read PDFs side-by-side with main notes; highlights sync automatically.",
                       },
                       {
                         icon: "file-text",
                         title: t
-                          ? "PDF \u56FE\u8868\u4E0E\u5168\u6587\u63D0\u53D6"
-                          : "PDF Chart & Fulltext OCR",
-                        badge: t
-                          ? "\u6309\u9700\u914D\u7F6E"
-                          : "Optional Setup",
+                          ? "\u6587\u732E\u89E3\u6790\u670D\u52A1 (OCR)"
+                          : "Document Parsing (OCR)",
+                        badge: t ? "\u6309\u9700\u914D\u7F6E" : "Optional",
                         free: !1,
                         desc: t
-                          ? "\u628A\u626B\u63CF\u4EF6\u3001\u516C\u5F0F\u548C\u8BBA\u6587\u63D2\u56FE\u63D0\u53D6\u4E3A\u53EF\u68C0\u7D22\u7684\u7ED3\u6784\u5316 Markdown\uFF08OCR\uFF09\u3002"
-                          : "Turn scanned PDFs, equations and figures into structured Markdown.",
+                          ? "\u5C06 PDF \u8F6C\u4E3A\u7ED3\u6784\u5316\u7AE0\u8282\u4E0E\u56FE\u8868\u8D44\u4EA7\uFF0C\u6BCF\u7BC7\u8BBA\u6587\u901A\u5E38\u53EA\u9700\u89E3\u6790\u4E00\u6B21\u3002"
+                          : "Turn PDFs into structured sections & figures (typically parsed once per paper).",
                       },
                       {
                         icon: "sparkles",
                         title: t
-                          ? "\u8DE8\u6587\u732E AI \u8BED\u4E49\u6DF1\u68C0"
-                          : "AI Semantic Deep Search",
-                        badge: t
-                          ? "\u6309\u9700\u914D\u7F6E"
-                          : "Optional Setup",
+                          ? "\u8BED\u4E49\u68C0\u7D22\u670D\u52A1 (Embedding)"
+                          : "Semantic Retrieval (Embedding)",
+                        badge: t ? "\u6309\u9700\u914D\u7F6E" : "Optional",
                         free: !1,
                         desc: t
-                          ? "\u5FD8\u6389\u8BBA\u6587\u6807\u9898\u4E5F\u80FD\u7528\u5927\u767D\u8BDD\u641C\u56DE\u51E0\u767E\u7BC7\u6587\u732E\u4E2D\u7684\u67D0\u6BB5\u5B9E\u9A8C\u7ED3\u8BBA\u3002"
-                          : "Recall findings across hundreds of papers using natural questions.",
+                          ? "\u5EFA\u7ACB\u5168\u6587\u4E0E\u56FE\u8868\u8BED\u4E49\u5173\u8054\uFF0C\u652F\u6301\u4E91\u7AEF\u6A21\u578B\u670D\u52A1\u5546\u6216\u672C\u5730 Ollama\u3002"
+                          : "Semantic search & cross-paper links via cloud provider or local Ollama.",
                       },
                     ];
                   for (let T of x) {
@@ -48418,10 +48654,14 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         text: T.desc,
                       }));
                   }
-                  let w = e.createDiv({
+                  e.createDiv({
+                    cls: "pf-setup-byok-note",
+                    text: i("setup_byok_notice"),
+                  });
+                  let k = e.createDiv({
                       cls: "pf-express-card pf-express-primary-card",
                     }),
-                    E = w.createDiv({ cls: "pf-express-card-head" });
+                    E = k.createDiv({ cls: "pf-express-card-head" });
                   (E.createEl("span", { cls: "pf-express-num", text: "1" }),
                     E.createEl("strong", {
                       text: t
@@ -48453,13 +48693,13 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                               : "Pick folder",
                     }),
                     this._detectedFolderCollisionMsg &&
-                      w.createEl("p", {
+                      k.createEl("p", {
                         cls: "pf-setup-ok pf-collision-guard-banner",
                         text: t
                           ? `\u5DF2\u5F00\u542F\u76EE\u5F55\u9632\u51B2\u7A81\u4FDD\u62A4\uFF1A${this._detectedFolderCollisionMsg}`
                           : this._detectedFolderCollisionMsg,
                       }));
-                  let k =
+                  let w =
                       n.domain_mode === "unified"
                         ? "unified"
                         : "per_collection",
@@ -48468,7 +48708,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     D = this._zoteroDetectData?.collections ?? [],
                     L = D.filter((T) => T.top_level !== !1),
                     H = L.length > 0 ? L : D,
-                    M = w.createEl("div", {
+                    M = k.createEl("div", {
                       cls: "pf-express-default-summary",
                     }),
                     F = () =>
@@ -48585,16 +48825,16 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     };
                   ce();
                   let ae = null,
-                    ke = null;
+                    we = null;
                   (d &&
                     H.length > 0 &&
-                    (ae = this._renderZoteroFolderScopeBox(w, {
+                    (ae = this._renderZoteroFolderScopeBox(k, {
                       isZh: t,
                       totalPapers: P,
                       collections: H,
                       settings: n,
                       onScopeChange: () => {
-                        (ce(), ke?.());
+                        (ce(), we?.());
                       },
                     }).boxEl),
                     (_e = !!this.plugin?.isDaemonUpdating?.()));
@@ -48618,7 +48858,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     (ue = _e || Oe || ee || A),
                     _e)
                   ) {
-                    let T = w.createDiv({ cls: "pf-express-pipeline-box" });
+                    let T = k.createDiv({ cls: "pf-express-pipeline-box" });
                     (T.createDiv({
                       cls: "pf-express-pipeline-steps",
                       text: t
@@ -48651,7 +48891,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                                 )
                               )
                             : 25,
-                        X = w.createDiv({ cls: "pf-express-pipeline-box" });
+                        X = k.createDiv({ cls: "pf-express-pipeline-box" });
                       X.createDiv({
                         cls: "pf-express-pipeline-steps",
                         text: t
@@ -48686,7 +48926,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                           : T.includes("2/5")
                             ? (O = 40)
                             : T.includes("1/5") && (O = 22);
-                    let X = w.createDiv({ cls: "pf-express-pipeline-box" });
+                    let X = k.createDiv({ cls: "pf-express-pipeline-box" });
                     X.createDiv({
                       cls: "pf-express-pipeline-steps",
                       text: this._autoContinueSetupAfterInstall
@@ -48702,13 +48942,13 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     }).createDiv({ cls: "pf-runtime-stage-fill" });
                     de.style.width = `${O}%`;
                   } else
-                    w.createEl("p", {
+                    k.createEl("p", {
                       cls: "pf-express-card-sub",
                       text: t
                         ? "\u63D0\u793A\uFF1A\u70B9\u51FB\u53F3\u4E0B\u89D2\u6309\u94AE\u4F1A\u5148\u5168\u81EA\u52A8\u5B89\u88C5 PaperForge \u8BA1\u7B97\u5F15\u64CE\uFF08\u7EA6 20 \u79D2\uFF0C\u65E0\u9700\u624B\u52A8\u88C5 Python\uFF09\uFF0C\u5C31\u7EEA\u540E\u81EA\u52A8\u5F00\u59CB\u5BFC\u5165\u6587\u732E\u3002"
                         : "Note: Clicking the button below first installs the PaperForge compute engine (~20s, zero terminal needed), then automatically imports your library.",
                     });
-                  let me = w.createEl("details", {
+                  let me = k.createEl("details", {
                     cls: "pf-express-customize-details",
                   });
                   (d || (me.open = !0),
@@ -48799,7 +49039,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       }),
                         ce());
                     };
-                  ((ke = Ct),
+                  ((we = Ct),
                     dt.addEventListener("change", () => {
                       let T =
                         dt.value.trim().replace(/^\/+|\/+$/g, "") ||
@@ -48832,7 +49072,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     },
                   ]) {
                     let Z = Yn.createEl("button", {
-                      cls: `pf-mode-choice-card${k === T.id ? " is-selected" : ""}`,
+                      cls: `pf-mode-choice-card${w === T.id ? " is-selected" : ""}`,
                       attr: { type: "button" },
                     });
                     (Pt.push(Z),
@@ -48873,8 +49113,8 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     fe.createEl("span", { cls: "pf-express-num", text: "2" }),
                     fe.createEl("strong", {
                       text: t
-                        ? "\u8FDB\u9636\u79D1\u7814\u80FD\u529B\uFF08\u5168\u90E8\u53EF\u9009 \xB7 \u6309\u9700\u542F\u7528\uFF09"
-                        : "Optional AI & Metrics (Skip for now, unlock later)",
+                        ? "\u79D1\u7814\u8BA1\u7B97\u670D\u52A1\uFF08\u5168\u90E8\u53EF\u9009 \xB7 \u6309\u9700\u914D\u7F6E\uFF0C\u53EF\u8DF3\u8FC7\uFF09"
+                        : "Research Compute Services (Optional \xB7 Skip anytime)",
                     }),
                     fe.createEl("span", {
                       cls: `pf-express-pill ${_ > 0 ? "is-ok" : "is-warn"}`,
@@ -48896,8 +49136,8 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     re.createEl("p", {
                       cls: "pf-express-card-sub",
                       text: t
-                        ? "\u73B0\u5728\u76F4\u63A5\u8DF3\u8FC7\u5B8C\u5168\u4E0D\u5F71\u54CD\u7BA1\u7406\u6587\u732E\u4E0E\u9605\u8BFB PDF \u6279\u6CE8\uFF1B\u9700\u8981\u63D0\u53D6\u56FE\u8868\u516C\u5F0F\u6216\u8DE8\u6587\u732E AI \u95EE\u7B54\u65F6\u518D\u6765\u5F00\u542F\u5373\u53EF\u3002"
-                        : "Skipping now does not affect library management or PDF annotations; enable OCR or AI search whenever you need them.",
+                        ? "\u8DF3\u8FC7\u5B8C\u5168\u4E0D\u5F71\u54CD Zotero \u540C\u6B65\u3001PDF \u9605\u8BFB\u4E0E\u6279\u6CE8\uFF1B\u9700\u8981\u4E3A\u8BBA\u6587\u300C\u5EFA\u7ACB\u7D22\u5F15\u300D\uFF08\u7ED3\u6784\u5316\u76EE\u5F55\u3001\u56FE\u8868\u8DF3\u8F6C\u4E0E\u8BED\u4E49\u68C0\u7D22\uFF09\u65F6\u518D\u6765\u914D\u7F6E\u5373\u53EF\u3002"
+                        : "Skipping does not affect Zotero sync, PDF reading, or annotations; configure when you want to Index papers for structured outlines and semantic search.",
                     }),
                     $)
                   ) {
@@ -48909,22 +49149,22 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         {
                           id: "ocr",
                           label: t
-                            ? "\u63D0\u53D6 PDF \u56FE\u8868\u4E0E\u5168\u6587 (OCR)"
-                            : "PDF OCR",
+                            ? "\u6587\u732E\u89E3\u6790\u670D\u52A1 (OCR)"
+                            : "Document Parsing (OCR)",
                           ok: !!n._paddleocr_configured,
                         },
                         {
                           id: "embed",
                           label: t
-                            ? "AI \u8BED\u4E49\u6DF1\u68C0 (\u5411\u91CF\u68C0\u7D22)"
-                            : "AI Semantic Search",
+                            ? "\u8BED\u4E49\u68C0\u7D22\u670D\u52A1 (Embedding)"
+                            : "Semantic Retrieval (Embedding)",
                           ok: !!n._vector_db_configured,
                         },
                         {
                           id: "easyscholar",
                           label: t
-                            ? "\u7CBE\u786E\u5F71\u54CD\u56E0\u5B50\u4E0E\u5206\u533A"
-                            : "EasyScholar IF",
+                            ? "\u7CBE\u786E\u5F71\u54CD\u56E0\u5B50 (EasyScholar)"
+                            : "EasyScholar IF Metrics",
                           ok: !!n._easyscholar_configured,
                         },
                       ];
@@ -48944,7 +49184,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       let X = O.createDiv({ cls: "pf-express-label-row" });
                       (X.createEl("strong", {
                         text: t
-                          ? "PaddleOCR VL \xB7 \u5C06\u626B\u63CF\u4EF6/\u56FE\u8868\u8F6C\u4E3A\u53EF\u68C0\u7D22\u7ED3\u6784\u5316 Markdown"
+                          ? "PaddleOCR \xB7 \u5C06 PDF \u8F6C\u4E3A\u7ED3\u6784\u5316\u7AE0\u8282\u3001\u56FE\u8868\u4E0E\u5168\u6587\u8D44\u4EA7"
                           : "PaddleOCR \xB7 Structured Markdown & Figure Extraction",
                       }),
                         X.createEl("a", {
@@ -48957,6 +49197,10 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                             target: "_blank",
                             rel: "noopener noreferrer",
                           },
+                        }),
+                        O.createDiv({
+                          cls: "pf-setup-compute-billing",
+                          text: i("setup_compute_billing_hint"),
                         }));
                       let be = O.createDiv({ cls: "pf-secret-input-row" }),
                         de = h(
@@ -49094,6 +49338,10 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         (We.createEl("span", {
                           cls: "pf-embed-trait",
                           text: t ? de.traitZh : de.traitEn,
+                        }),
+                        O.createDiv({
+                          cls: "pf-setup-compute-billing",
+                          text: i("setup_compute_billing_hint"),
                         }),
                         be !== "custom" && de.models.length > 0)
                       ) {
@@ -49653,6 +49901,10 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                           : "repair"
                         : "install";
                   (e.createEl("h3", { text: i("setup_foundation_title") }),
+                    e.createDiv({
+                      cls: "pf-setup-byok-note",
+                      text: i("setup_byok_notice"),
+                    }),
                     e.createEl("p", { text: i("setup_foundation_desc") }));
                   let o =
                     !r &&
@@ -49881,11 +50133,11 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         done: h,
                       },
                     ],
-                    y = v.find((k) => !k.done)?.id ?? null,
+                    y = v.find((w) => !w.done)?.id ?? null,
                     x = this._setupOpenStep ?? y,
-                    w = e.createDiv({ cls: "pf-setup-flow" });
-                  for (let [k, S] of v.entries()) {
-                    let P = w.createDiv({ cls: "pf-setup-flow-step" });
+                    k = e.createDiv({ cls: "pf-setup-flow" });
+                  for (let [w, S] of v.entries()) {
+                    let P = k.createDiv({ cls: "pf-setup-flow-step" });
                     P.dataset.state = S.done
                       ? "done"
                       : S.id === y
@@ -49895,7 +50147,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     if (
                       (D.createEl("span", {
                         cls: "pf-step-num",
-                        text: String(k + 1),
+                        text: String(w + 1),
                       }),
                       D.createEl("span", {
                         cls: "pf-step-title",
@@ -50168,7 +50420,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                                 : i("settings_easyscholar_placeholder"),
                             },
                           }),
-                          ke = ce.createEl("button", {
+                          we = ce.createEl("button", {
                             cls: "pf-btn pf-btn-secondary",
                             text: i("config_save"),
                             attr: { type: "button" },
@@ -50176,7 +50428,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                           te = ce.createEl("span", {
                             cls: "pf-test-conn-status",
                           });
-                        ke.addEventListener("click", () => {
+                        we.addEventListener("click", () => {
                           let ie = ae.value.trim();
                           ie &&
                             this.getClient()
@@ -50587,7 +50839,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         x.addEventListener("change", () => {
                           this._setVectorDbConfig("paddleocr_model", x);
                         }));
-                      let w = async () => {
+                      let k = async () => {
                         let D = b.value.trim();
                         if (!D) return;
                         let L = await this._storeSetupSecret(
@@ -50601,11 +50853,11 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                         ),
                           L && (b.value = ""));
                       };
-                      n.push(w);
+                      n.push(k);
                       let E = m.createDiv({
                           cls: "pf-setup-optional-footer pf-test-conn-row",
                         }),
-                        k = E.createEl("button", {
+                        w = E.createEl("button", {
                           cls: "pf-setup-verify",
                           text: i("config_save"),
                           attr: { type: "button" },
@@ -50616,14 +50868,14 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                           attr: { type: "button" },
                         }),
                         P = E.createEl("span", { cls: "pf-test-conn-status" });
-                      (k.addEventListener("click", () => {
-                        w();
+                      (w.addEventListener("click", () => {
+                        k();
                       }),
                         S.addEventListener("click", () => {
                           let D = nt(this.app) === "zh";
                           ((S.disabled = !0),
                             (P.textContent = i("settings_testing")),
-                            w()
+                            k()
                               .then(() => this.getClient().ocrTestConnection())
                               .then((L) => {
                                 L?.passed
@@ -50684,14 +50936,14 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                               : "sk-...",
                           },
                         }),
-                        w = m.createEl("details", {
+                        k = m.createEl("details", {
                           cls: "pf-adv-inline-details",
                         });
-                      (w.createEl("summary", {
+                      (k.createEl("summary", {
                         text: i("settings_embed_adv_custom"),
                       }),
-                        w.createEl("label", { text: i("feat_api_model") }));
-                      let E = w.createEl("input", {
+                        k.createEl("label", { text: i("feat_api_model") }));
+                      let E = k.createEl("input", {
                         cls: "pf-setup-input",
                         attr: {
                           type: "text",
@@ -50703,8 +50955,8 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                       (E.addEventListener("change", () => {
                         this._setVectorDbConfig("vector_db_api_model", E);
                       }),
-                        w.createEl("label", { text: i("feat_api_base_url") }));
-                      let k = w.createEl("input", {
+                        k.createEl("label", { text: i("feat_api_base_url") }));
+                      let w = k.createEl("input", {
                         cls: "pf-setup-input",
                         attr: {
                           type: "text",
@@ -50713,14 +50965,14 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                             "https://api.openai.com/v1",
                         },
                       });
-                      (k.addEventListener("change", () => {
-                        this._setVectorDbConfig("vector_db_api_base", k);
+                      (w.addEventListener("change", () => {
+                        this._setVectorDbConfig("vector_db_api_base", w);
                       }),
-                        w.createEl("label", {
+                        k.createEl("label", {
                           text:
                             i("mem_provider_type_label") || "API Client Mode",
                         }));
-                      let S = w.createEl("select", { cls: "pf-setup-select" });
+                      let S = k.createEl("select", { cls: "pf-setup-select" });
                       for (let [F, I] of [
                         ["openai_sdk", "openai_sdk (OpenAI SDK)"],
                         ["requests", "requests (HTTP Direct / Proxy)"],
@@ -50741,9 +50993,9 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                           !F ||
                             F.id === "custom" ||
                             ((E.value = F.model),
-                            (k.value = F.baseUrl),
+                            (w.value = F.baseUrl),
                             this._setVectorDbConfig("vector_db_api_model", E),
-                            this._setVectorDbConfig("vector_db_api_base", k));
+                            this._setVectorDbConfig("vector_db_api_base", w));
                         }));
                       let P = async () => {
                         let F = x.value.trim();
@@ -50821,26 +51073,26 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                           text: i("agent_external_cli_hint"),
                         }));
                       let x = m.createEl("select"),
-                        w = this.plugin.agentPlatformChoices.length
+                        k = this.plugin.agentPlatformChoices.length
                           ? this.plugin.agentPlatformChoices
                           : Object.keys(Hn);
-                      for (let E of w) {
-                        let k = x.createEl("option", {
+                      for (let E of k) {
+                        let w = x.createEl("option", {
                           text: Hn[E] ?? E,
                           attr: { value: E },
                         });
-                        k.selected = E === this.plugin.settings.agent_platform;
+                        w.selected = E === this.plugin.settings.agent_platform;
                       }
                       x.addEventListener("change", () => {
                         let E = String(
                             this.plugin.settings.agent_platform ?? ""
                           ),
-                          k = x.value;
+                          w = x.value;
                         this.getClient()
-                          .configSet("agent_platform", k)
+                          .configSet("agent_platform", w)
                           .then(
                             () => {
-                              ((this.plugin.settings.agent_platform = k),
+                              ((this.plugin.settings.agent_platform = w),
                                 this.plugin.saveSettings(),
                                 h.setText(i("setup_optional_saved")));
                             },
@@ -50916,12 +51168,30 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                   let c = Object.entries(this._setupOptionals)
                     .filter(([, u]) => u)
                     .map(([u]) => this._getUserModuleName(u));
-                  e.createEl("p", {
-                    text:
-                      c.length > 0
-                        ? i("setup_review_selected") + c.join(", ")
-                        : i("setup_no_optionals"),
-                  });
+                  if (
+                    (e.createEl("p", {
+                      text:
+                        c.length > 0
+                          ? i("setup_review_selected") + c.join(", ")
+                          : i("setup_no_optionals"),
+                    }),
+                    r && a)
+                  ) {
+                    let u = e.createDiv({
+                      cls: "pf-setup-first-index-card",
+                      attr: { "data-pf-testid": "setup-first-index-card" },
+                    });
+                    (u.createEl("div", {
+                      cls: "pf-setup-first-index-title",
+                      text: i("setup_first_index_title"),
+                    }),
+                      u.createEl("p", {
+                        cls: "pf-setup-first-index-desc",
+                        text: this.plugin.settings._paddleocr_configured
+                          ? i("setup_first_index_desc_ready")
+                          : i("setup_first_index_desc_free"),
+                      }));
+                  }
                   let p = e.createDiv({ cls: "pf-setup-nav" });
                   (j(p, {
                     label: i("setup_nav_exit"),
@@ -51014,7 +51284,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
           return (l.classList.add("pf-focus-ring"), l);
         }
         var Io,
-          wt = q(() => {
+          kt = q(() => {
             "use strict";
             Io = [
               "pf-elev-canvas",
@@ -51085,7 +51355,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
             t
           );
         }
-        function kt(l, s) {
+        function wt(l, s) {
           let e = l.ownerDocument || document,
             t = e.createElement("span");
           return (
@@ -51280,7 +51550,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
         var un = q(() => {
           "use strict";
           Pe();
-          wt();
+          kt();
         });
         function Oa(l) {
           return (
@@ -51388,7 +51658,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
           Ia = q(() => {
             "use strict";
             ge();
-            we();
+            ke();
             un();
             Pe();
             Ot();
@@ -51518,7 +51788,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                     let m =
                       this.plugin.getCommandRegistry?.()?.shortcutFor(u.id) ||
                       u.defaultShortcut;
-                    m && kt(f, m);
+                    m && wt(f, m);
                     return;
                   }
                   let n = e;
@@ -52011,7 +52281,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
           qa = q(() => {
             "use strict";
             Pe();
-            wt();
+            kt();
             Vn = class {
               constructor() {
                 this._items = [];
@@ -52209,7 +52479,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
           Va = q(() => {
             "use strict";
             Pe();
-            wt();
+            kt();
             Un = class {
               constructor(s, e) {
                 this._rootEl = null;
@@ -52459,8 +52729,8 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
               for (let y of s.fields) {
                 let x = e.createElement("button");
                 x.type = "button";
-                let w = t.pickerField === y.key;
-                ((x.className = `pf-kit-btn ${w ? "pf-kit-btn--toolbar is-active" : "pf-kit-btn--ghost"}`),
+                let k = t.pickerField === y.key;
+                ((x.className = `pf-kit-btn ${k ? "pf-kit-btn--toolbar is-active" : "pf-kit-btn--ghost"}`),
                   (x.textContent = y.label),
                   x.addEventListener("click", (E) => {
                     (E.stopPropagation(),
@@ -52480,8 +52750,8 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                   title: y.label,
                   selected: x,
                   compact: !0,
-                  renderStart: (w) => {
-                    B(w, x ? "check-circle" : "circle", 14);
+                  renderStart: (k) => {
+                    B(k, x ? "check-circle" : "circle", 14);
                   },
                   onClick: () => {
                     (t.toggleFilter(m.key, y.value), s.onChange?.());
@@ -52542,7 +52812,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
           Ka = q(() => {
             "use strict";
             Pe();
-            wt();
+            kt();
             un();
             Kn = class {
               constructor() {
@@ -52595,15 +52865,15 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
           let p = [];
           for (let b of e) {
             if (b.kind === "separator") {
-              let w = r.createElement("div");
-              ((w.className = "pf-kit-menu-sep"), c.appendChild(w));
+              let k = r.createElement("div");
+              ((k.className = "pf-kit-menu-sep"), c.appendChild(k));
               continue;
             }
             if (b.kind === "group") {
-              let w = r.createElement("div");
-              ((w.className = "pf-kit-menu-group"),
-                (w.textContent = b.label),
-                c.appendChild(w));
+              let k = r.createElement("div");
+              ((k.className = "pf-kit-menu-group"),
+                (k.textContent = b.label),
+                c.appendChild(k));
               continue;
             }
             let v = r.createElement("button");
@@ -52624,10 +52894,10 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
               v.appendChild(x),
               b.shortcut)
             ) {
-              let w = r.createElement("span");
-              ((w.className = "pf-kit-menu-shortcut"),
-                kt(w, b.shortcut),
-                v.appendChild(w));
+              let k = r.createElement("span");
+              ((k.className = "pf-kit-menu-shortcut"),
+                wt(k, b.shortcut),
+                v.appendChild(k));
             }
             (v.addEventListener("click", () => {
               b.disabled || (m(), b.onSelect());
@@ -52645,17 +52915,17 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
               v = Math.max(b.width, 190),
               y = Math.max(b.height, 120),
               x = a.innerWidth || 1024,
-              w = a.innerHeight || 768,
+              k = a.innerHeight || 768,
               E = l;
             l + v + 8 > x && l - v >= 8
               ? (E = l - v)
               : (E = Math.max(8, Math.min(l, x - v - 8)));
-            let k = s;
-            (s + y + 8 > w && s - y >= 8
-              ? ((k = s - y), c.classList.add("is-flipped-up"))
-              : (k = Math.max(8, Math.min(s, w - y - 8))),
+            let w = s;
+            (s + y + 8 > k && s - y >= 8
+              ? ((w = s - y), c.classList.add("is-flipped-up"))
+              : (w = Math.max(8, Math.min(s, k - y - 8))),
               (c.style.left = `${E}px`),
-              (c.style.top = `${k}px`));
+              (c.style.top = `${w}px`));
           }
           let u = -1,
             d = (b) => {
@@ -52727,7 +52997,7 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
           Wa = q(() => {
             "use strict";
             Pe();
-            wt();
+            kt();
             un();
             hn = null;
           });
@@ -52801,9 +53071,9 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
             y = (E) => {
               if (c === "editing") {
                 if (E) {
-                  let k = Number.parseFloat(m.value.trim());
-                  if (Number.isFinite(k)) {
-                    let S = Kt(jt(k, r), e.min, e.max);
+                  let w = Number.parseFloat(m.value.trim());
+                  if (Number.isFinite(w)) {
+                    let S = Kt(jt(w, r), e.min, e.max);
                     (S !== o && ((o = S), e.onChange?.(o)), e.onCommit?.(o));
                   }
                 }
@@ -52815,19 +53085,19 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
             },
             x = (E) => {
               if (c !== "pointing" && c !== "dragging") return;
-              let k = E.clientX - p;
+              let w = E.clientX - p;
               if (c === "pointing") {
-                if (Math.abs(k) < 3) return;
+                if (Math.abs(w) < 3) return;
                 ((c = "dragging"), d.classList.add("is-dragging"));
               }
               let S = E.shiftKey ? 0.1 : E.ctrlKey || E.metaKey ? 5 : 1,
-                P = (k / a) * S,
+                P = (w / a) * S,
                 D = Kt(jt(u + P * n, r), e.min, e.max);
               D !== o && ((o = D), b(), e.onChange?.(o));
             },
-            w = () => {
+            k = () => {
               (t.removeEventListener("mousemove", x),
-                t.removeEventListener("mouseup", w),
+                t.removeEventListener("mouseup", k),
                 d.classList.remove("is-dragging"),
                 c === "dragging"
                   ? ((c = "idle"), e.onCommit?.(o))
@@ -52841,21 +53111,21 @@ args = ["--mcp", "--vault", "${c(e)}"]`;
                 (p = E.clientX),
                 (u = o),
                 t.addEventListener("mousemove", x),
-                t.addEventListener("mouseup", w));
+                t.addEventListener("mouseup", k));
             }),
             _.addEventListener("keydown", (E) => {
               if (E.key === "Enter" || E.key === " ") (E.preventDefault(), v());
               else if (E.key === "ArrowRight" || E.key === "ArrowUp") {
                 E.preventDefault();
-                let k = E.shiftKey ? 0.1 : E.ctrlKey || E.metaKey ? 5 : 1;
-                ((o = Kt(jt(o + n * k, r), e.min, e.max)),
+                let w = E.shiftKey ? 0.1 : E.ctrlKey || E.metaKey ? 5 : 1;
+                ((o = Kt(jt(o + n * w, r), e.min, e.max)),
                   b(),
                   e.onChange?.(o),
                   e.onCommit?.(o));
               } else if (E.key === "ArrowLeft" || E.key === "ArrowDown") {
                 E.preventDefault();
-                let k = E.shiftKey ? 0.1 : E.ctrlKey || E.metaKey ? 5 : 1;
-                ((o = Kt(jt(o - n * k, r), e.min, e.max)),
+                let w = E.shiftKey ? 0.1 : E.ctrlKey || E.metaKey ? 5 : 1;
+                ((o = Kt(jt(o - n * w, r), e.min, e.max)),
                   b(),
                   e.onChange?.(o),
                   e.onCommit?.(o));
@@ -54059,11 +54329,11 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
           ns = q(() => {
             "use strict";
             ge();
-            we();
+            ke();
             _i();
-            kr();
-            la();
             wr();
+            la();
+            kr();
             La();
             $t();
             Ia();
@@ -54071,7 +54341,7 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
             Dn();
             Pe();
             Ha();
-            wt();
+            kt();
             Na();
             za();
             qa();
@@ -54574,13 +54844,13 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                         ((x.style.background = y.surface),
                           (x.style.color = y.text),
                           (x.style.borderColor = y.borderStrong));
-                        let w = x.createDiv({ cls: "pf-kit-section-header" });
-                        ((w.createSpan({
+                        let k = x.createDiv({ cls: "pf-kit-section-header" });
+                        ((k.createSpan({
                           text: v.toUpperCase(),
                           cls: "pf-gallery-panel-title",
                         }).style.color = y.text),
                           v === e.state.preset &&
-                            pn(w, "\u5F53\u524D", "accent"));
+                            pn(k, "\u5F53\u524D", "accent"));
                         let E = x.createDiv({ cls: "pf-gallery-swatch-bar" });
                         for (let S of [
                           y.canvas,
@@ -54759,12 +55029,12 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                         o = r.createDiv(),
                         c = r.createDiv(),
                         p = (E) => {
-                          let k = a.query.trim().toLowerCase();
+                          let w = a.query.trim().toLowerCase();
                           if (
-                            k &&
+                            w &&
                             !`${E.title} ${E.first_author} ${E.journal}`
                               .toLowerCase()
-                              .includes(k)
+                              .includes(w)
                           )
                             return !1;
                           for (let S of a.active)
@@ -54892,17 +55162,17 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                           "CommandRegistry \u547D\u4EE4\u6CE8\u518C\u8868 & ListItem / Keycap",
                       });
                       let b = new _n();
-                      for (let E of Hr((k) =>
-                        e.toast.push({ message: k, tone: "success" })
+                      for (let E of Hr((w) =>
+                        e.toast.push({ message: w, tone: "success" })
                       ))
                         b.register(E);
                       for (let E of b.all()) {
-                        let k = b.shortcutFor(E.id);
+                        let w = b.shortcutFor(E.id);
                         dn(m, {
                           title: E.title,
                           subtitle: E.category,
                           renderStart: (S) => B(S, "terminal", 14),
-                          renderEnd: k ? (S) => kt(S, k) : void 0,
+                          renderEnd: w ? (S) => wt(S, w) : void 0,
                           onClick: () => E.run(),
                         });
                       }
@@ -54922,7 +55192,7 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                       ])
                         Je(y, E);
                       let x = v.createDiv({ cls: "pf-gallery-controls" });
-                      for (let [E, k] of [
+                      for (let [E, w] of [
                         ["is-pending", "\u4EC5 PDF"],
                         ["is-info", "\u5DF2 OCR"],
                         ["is-done", "\u5DF2\u7D22\u5F15"],
@@ -54932,25 +55202,25 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                       ])
                         x.createEl("span", {
                           cls: `pf-badge-outline ${E}`,
-                          text: k,
-                        }).setAttr("title", `Index status pill: ${k}`);
-                      let w = v.createDiv({ cls: "pf-gallery-controls" });
-                      (j(w, {
+                          text: w,
+                        }).setAttr("title", `Index status pill: ${w}`);
+                      let k = v.createDiv({ cls: "pf-gallery-controls" });
+                      (j(k, {
                         label: "\u4E3B\u8981\u64CD\u4F5C CTA",
                         variant: "primary",
                         onClick: () => {},
                       }),
-                        j(w, {
+                        j(k, {
                           label: "\u6B21\u8981\u6309\u94AE",
                           variant: "secondary",
                           onClick: () => {},
                         }),
-                        j(w, {
+                        j(k, {
                           label: "\u9759\u9ED8\u5E7D\u7075\u6309\u94AE",
                           variant: "ghost",
                           onClick: () => {},
                         }),
-                        kt(w, "Mod+Shift+O"),
+                        wt(k, "Mod+Shift+O"),
                         Rn(v, {
                           label:
                             "\u540E\u53F0\u961F\u5217\u89E3\u6790\u5168\u6587 (KEY_PROC)",
@@ -55538,10 +55808,10 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                         text: "A. PaperForgeQuickSwitcherModal \u5B9E\u65F6\u68C0\u7D22\u4E0E > \u547D\u4EE4\u53CC\u6816\u9884\u89C8",
                       });
                       let a = new _n();
-                      for (let k of Hr((S) =>
+                      for (let w of Hr((S) =>
                         e.toast.push({ message: S, tone: "success" })
                       ))
-                        a.register(k);
+                        a.register(w);
                       let o = new zn(
                           t.app,
                           { ...t.plugin, getCommandRegistry: () => a },
@@ -55562,11 +55832,11 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                         o
                           .getSuggestions("PEMF")
                           .slice(0, 2)
-                          .forEach((k, S) => {
+                          .forEach((w, S) => {
                             let P = u.createDiv({
                               cls: `suggestion-item${S === 0 ? " is-selected" : ""}`,
                             });
-                            o.renderSuggestion(k, P);
+                            o.renderSuggestion(w, P);
                           }),
                         u.createDiv({
                           cls: "pf-qs-gallery-group",
@@ -55575,9 +55845,9 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                         o
                           .getSuggestions("> ocr")
                           .slice(0, 2)
-                          .forEach((k) => {
+                          .forEach((w) => {
                             let S = u.createDiv({ cls: "suggestion-item" });
-                            o.renderSuggestion(k, S);
+                            o.renderSuggestion(w, S);
                           }));
                       let g = n.createDiv({ cls: "pf-gallery-panel" });
                       (g.createDiv({
@@ -55610,9 +55880,9 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                           subtitle:
                             "Zhang W., Chen R., Liu K. \xB7 D:\\\u79D1\u7814\u6587\u732E\\\u9AA8\u79D1\u751F\u7269\u6750\u6599\\2025 PEMF \u7EFC\u8FF0\\paper.pdf \xB7 Nature Biomedical Engineering (IF 27.7)",
                           selected: !0,
-                          renderStart: (k) => B(k, "file-text", 14),
-                          renderEnd: (k) =>
-                            pn(k, "2026 \xB7 \u9632\u6EA2\u51FA", "accent"),
+                          renderStart: (w) => B(w, "file-text", 14),
+                          renderEnd: (w) =>
+                            pn(w, "2026 \xB7 \u9632\u6EA2\u51FA", "accent"),
                         }));
                       let f = s.createDiv({ cls: "pf-gallery-grid-2" }),
                         h = f.createDiv({ cls: "pf-gallery-panel" });
@@ -55685,10 +55955,10 @@ PEMF stimulation at 75 Hz markedly enhanced osteogenic differentiation.`,
                         text: "D. \u5B64\u513F\u5DE5\u4F5C\u533A\u6E05\u7406\u5F39\u7A97\uFF08PaperForgeOrphanModal\uFF09",
                       });
                       let x = y.createDiv({ cls: "pf-gallery-modal-frame" }),
-                        w = Ee();
-                      w.app.__modalHost = x;
+                        k = Ee();
+                      k.app.__modalHost = x;
                       let E = new vt(
-                        w.app,
+                        k.app,
                         [
                           {
                             key: "OLD_DEL01",
