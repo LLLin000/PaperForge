@@ -543,14 +543,101 @@ pub fn handle_base_snapshot_with_bg(
 
     let vault_canon = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
     let mut stat_cache = crate::board_ops::StatCacheSession::open();
-    let mut verify_budget = crate::board_ops::PdfVerifyBudget::new(allow_defer);
+    let preloaded_stat_cache = stat_cache.preload_all();
     let mut pending_pdfs: Vec<PathBuf> = Vec::new();
     let mut verified_count: usize = 0;
     let mut cached_count: usize = 0;
     let mut pending_count: usize = 0;
 
+    let probe_inputs: Vec<(&str, String, String)> = keys
+        .iter()
+        .map(|key| {
+            let db_p = db_papers.get(key);
+            let obj = json_by_key.get(key.as_str()).copied();
+            let raw_pr = db_p
+                .map(|p| p.paper_root.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    match obj.and_then(|m| m.get("paper_root")) {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        _ => String::new(),
+                    }
+                });
+            let raw_pp = db_p
+                .map(|p| p.pdf_path.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    match obj.and_then(|m| m.get("pdf_path")) {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        _ => String::new(),
+                    }
+                });
+            (key.as_str(), raw_pr, raw_pp)
+        })
+        .collect();
+
+    let probe_one = |item: &(&str, String, String)| -> Option<crate::board_ops::OcrAssetSummaryProbe> {
+        let (key, raw_pr, raw_pp) = item;
+        let paper_ocr_dir = ocr_root.join(key);
+        if !paper_ocr_dir.is_dir() {
+            return None;
+        }
+        let resolved_pdf = if !raw_pp.trim().is_empty() {
+            crate::board_ops::resolve_pdf_path_with_meta(&vault_canon, raw_pp, None, key)
+        } else {
+            None
+        }
+        .or_else(|| {
+            if raw_pr.trim().is_empty() {
+                None
+            } else {
+                let ws_dir = crate::board_ops::resolve_ws_dir(&vault_canon, raw_pr);
+                crate::board_ops::resolve_pdf_path_with_meta(
+                    &vault_canon,
+                    "",
+                    ws_dir.as_deref(),
+                    key,
+                )
+            }
+        });
+        Some(crate::board_ops::probe_ocr_asset_summary_readonly(
+            &paper_ocr_dir,
+            resolved_pdf.as_ref().map(|(p, m)| (p.as_path(), m)),
+            &preloaded_stat_cache,
+        ))
+    };
+
+    let probes: Vec<Option<crate::board_ops::OcrAssetSummaryProbe>> = if probe_inputs.len() >= 32 {
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(probe_inputs.len());
+        let chunk_size = probe_inputs.len().div_ceil(num_threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = probe_inputs
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(|| chunk.iter().map(&probe_one).collect::<Vec<_>>()))
+                .collect();
+            let mut out = Vec::with_capacity(probe_inputs.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    out.extend(part);
+                }
+            }
+            out
+        })
+    } else {
+        probe_inputs.iter().map(probe_one).collect()
+    };
+
+    let mut verify_budget = crate::board_ops::PdfVerifyBudget::new(allow_defer);
     let mut out_rows = Map::with_capacity(keys.len());
-    for key in keys {
+    for (key, probe_opt) in keys.into_iter().zip(probes.into_iter()) {
         let db_p = db_papers.get(&key);
         let obj = json_by_key.get(key.as_str()).copied();
 
@@ -805,35 +892,15 @@ pub fn handle_base_snapshot_with_bg(
         let mut obj_sem_ready = substrate_compatible && !lin_stale && (obj_cnt == 0 || val_o >= obj_cnt);
         let mut sem_ready = body_sem_ready && obj_sem_ready;
 
-        let raw_paper_root = db_p
-            .map(|p| p.paper_root.as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| json_str("paper_root"));
-        let raw_pdf_path = db_p
-            .map(|p| p.pdf_path.as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| json_str("pdf_path"));
-        let ws_dir = crate::board_ops::resolve_ws_dir(&vault_canon, &raw_paper_root);
-        let resolved_pdf = crate::board_ops::resolve_pdf_path_for_paper(
-            &vault_canon,
-            &raw_pdf_path,
-            ws_dir.as_deref(),
-            &key,
-        );
-
         let mut has_blocks =
             body_cnt > 0 || ocr_status == "done" || ocr_cat_ok.get(&key).copied() == Some(true);
         let mut ocr_asset_state = "unverified";
         let mut pdf_verification_mode = "not_applicable";
         let mut eff_ocr_status = ocr_status.clone();
-        let paper_ocr_dir = ocr_root.join(&key);
         let mut invalidated_by_assets = false;
-        if paper_ocr_dir.is_dir() {
-            let (v, deferred) = crate::board_ops::inspect_ocr_asset_summary_budgeted(
-                &paper_ocr_dir,
-                resolved_pdf.as_deref(),
+        if let Some(probe) = probe_opt {
+            let (v, deferred) = crate::board_ops::finalize_ocr_asset_summary_probe(
+                probe,
                 &ocr_status,
                 &mut stat_cache,
                 &mut verify_budget,

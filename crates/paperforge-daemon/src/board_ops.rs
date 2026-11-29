@@ -108,12 +108,24 @@ pub(crate) struct OcrAssetValidity {
     pub pdf_verification_mode: &'static str,
 }
 
-pub(crate) fn resolve_pdf_path_for_paper(
+pub(crate) fn join_vault_relpath(vault_root: &Path, raw: &str) -> PathBuf {
+    let normalized = raw.replace('\\', "/");
+    let mut out = vault_root.to_path_buf();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        out.push(seg);
+    }
+    out
+}
+
+pub(crate) fn resolve_pdf_path_with_meta(
     vault_root: &Path,
     raw_pdf_path: &str,
     ws_dir: Option<&Path>,
     zotero_key: &str,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, fs::Metadata)> {
     let raw = raw_pdf_path.trim();
     if !raw.is_empty() {
         let cleaned = raw
@@ -127,19 +139,32 @@ pub(crate) fn resolve_pdf_path_for_paper(
         let cand = if p.is_absolute() {
             p.to_path_buf()
         } else {
-            vault_root.join(cleaned.replace('\\', "/"))
+            join_vault_relpath(vault_root, cleaned)
         };
-        if cand.is_file() {
-            return Some(cand);
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() {
+                return Some((cand, meta));
+            }
         }
     }
     if let Some(ws) = ws_dir {
         let cand = ws.join(format!("{zotero_key}.pdf"));
-        if cand.is_file() {
-            return Some(cand);
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() {
+                return Some((cand, meta));
+            }
         }
     }
     None
+}
+
+pub(crate) fn resolve_pdf_path_for_paper(
+    vault_root: &Path,
+    raw_pdf_path: &str,
+    ws_dir: Option<&Path>,
+    zotero_key: &str,
+) -> Option<PathBuf> {
+    resolve_pdf_path_with_meta(vault_root, raw_pdf_path, ws_dir, zotero_key).map(|(p, _)| p)
 }
 
 static PDF_SHA256_CACHE: OnceLock<Mutex<HashMap<String, (i64, i64, i64, String)>>> = OnceLock::new();
@@ -193,13 +218,7 @@ pub(crate) fn stat_cache_db_path() -> PathBuf {
     resolve_user_cache_dir().join("stat_cache_v1.sqlite3")
 }
 
-pub(crate) fn file_stat_sig(path: &Path) -> Option<(String, i64, i64, i64, bool)> {
-    let canon = fs::canonicalize(path)
-        .ok()
-        .map(|p| strip_verbatim_prefix(&p))
-        .unwrap_or_else(|| strip_verbatim_prefix(path));
-    let cache_key = canon.to_string_lossy().to_string();
-    let meta = fs::metadata(&canon).ok()?;
+pub(crate) fn stat_meta_sig(meta: &fs::Metadata) -> (i64, i64, i64, bool) {
     let size_bytes = meta.len() as i64;
     let mtime_ns = meta
         .modified()
@@ -224,6 +243,17 @@ pub(crate) fn file_stat_sig(path: &Path) -> Option<(String, i64, i64, i64, bool)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
     let is_racy = (now_ns - mtime_ns).abs() < RACY_WINDOW_NS;
+    (size_bytes, mtime_ns, ctime_ns, is_racy)
+}
+
+pub(crate) fn file_stat_sig(path: &Path) -> Option<(String, i64, i64, i64, bool)> {
+    let canon = fs::canonicalize(path)
+        .ok()
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|| strip_verbatim_prefix(path));
+    let cache_key = canon.to_string_lossy().to_string();
+    let meta = fs::metadata(&canon).ok()?;
+    let (size_bytes, mtime_ns, ctime_ns, is_racy) = stat_meta_sig(&meta);
     Some((cache_key, size_bytes, mtime_ns, ctime_ns, is_racy))
 }
 
@@ -278,12 +308,95 @@ pub(crate) enum StatCacheLookup {
     Unreadable,
 }
 
+pub(crate) type PreloadedStatCache = HashMap<String, (i64, i64, i64, String)>;
+
+pub(crate) fn lookup_preloaded_with_meta(
+    path: &Path,
+    meta: &fs::Metadata,
+    preloaded: &PreloadedStatCache,
+) -> StatCacheLookup {
+    if !meta.is_file() {
+        return StatCacheLookup::Unreadable;
+    }
+    let (size_bytes, mtime_ns, ctime_ns, is_racy) = stat_meta_sig(meta);
+    let lex_key = strip_verbatim_prefix(path).to_string_lossy().to_string();
+    let check_hit = |key: &str| -> Option<String> {
+        if let Some(cached) = mem_cache_get(key, size_bytes, mtime_ns, ctime_ns) {
+            return Some(cached);
+        }
+        if let Some((s, m, c, h)) = preloaded.get(key) {
+            if *s == size_bytes && *m == mtime_ns && *c == ctime_ns && !h.is_empty() {
+                let fp = if h.starts_with("sha256:") {
+                    h.clone()
+                } else {
+                    format!("sha256:{h}")
+                };
+                mem_cache_put(key, size_bytes, mtime_ns, ctime_ns, &fp);
+                return Some(fp);
+            }
+        }
+        None
+    };
+
+    if !is_racy {
+        if let Some(fp) = check_hit(&lex_key) {
+            return StatCacheLookup::HitCached(fp);
+        }
+    }
+
+    let canon_key = fs::canonicalize(path)
+        .ok()
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|| strip_verbatim_prefix(path))
+        .to_string_lossy()
+        .to_string();
+    if !is_racy && canon_key != lex_key {
+        if let Some(fp) = check_hit(&canon_key) {
+            return StatCacheLookup::HitCached(fp);
+        }
+    }
+    StatCacheLookup::Miss {
+        cache_key: canon_key,
+        size_bytes,
+        mtime_ns,
+        ctime_ns,
+        is_racy,
+    }
+}
+
 pub(crate) struct StatCacheSession {
     conn: Option<Connection>,
     pending_writes: Vec<(String, i64, i64, i64, String)>,
 }
 
 impl StatCacheSession {
+    pub(crate) fn preload_all(&self) -> PreloadedStatCache {
+        let mut out = HashMap::new();
+        let Some(ref conn) = self.conn else {
+            return out;
+        };
+        if let Ok(mut st) = conn.prepare(
+            "SELECT cache_key, size_bytes, mtime_ns, ctime_ns, sha256 FROM file_stat_hashes",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            }) {
+                for (k, s, m, c, h) in rows.flatten() {
+                    if !k.is_empty() && !h.is_empty() {
+                        out.insert(k, (s, m, c, h));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn open() -> Self {
         let db_path = stat_cache_db_path();
         if let Some(parent) = db_path.parent() {
@@ -401,9 +514,9 @@ impl PdfVerifyBudget {
             started: std::time::Instant::now(),
             inline_files: 0,
             inline_bytes: 0,
-            max_files: 24,
-            max_bytes: 16 * 1024 * 1024,
-            max_ms: 120,
+            max_files: 12,
+            max_bytes: 4 * 1024 * 1024,
+            max_ms: 40,
             allow_defer: allow_defer && !sync_env,
         }
     }
@@ -518,22 +631,24 @@ fn inspect_ocr_asset_core(
     let mut meta_derived_stale = false;
     let mut meta_status = String::new();
     let mut stored_fp = String::new();
-    let result_hash_pending = ocr_dir.join("index").join("result-hash.pending").is_file();
-    let published_ocr_hash = if result_hash_pending {
-        String::new()
+    let (result_hash_pending, published_ocr_hash) = if parse_derived {
+        let pending = ocr_dir.join("index").join("result-hash.pending").is_file();
+        let published = if pending {
+            String::new()
+        } else {
+            fs::read_to_string(ocr_dir.join("index").join("result-hash.txt"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        };
+        (pending, published)
     } else {
-        fs::read_to_string(ocr_dir.join("index").join("result-hash.txt"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
+        (false, String::new())
     };
 
-    if meta_path.is_file() {
-        match fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        {
-            Some(Value::Object(meta_obj)) => {
+    match fs::read_to_string(&meta_path) {
+        Ok(raw) => {
+            if let Ok(Value::Object(meta_obj)) = serde_json::from_str::<Value>(&raw) {
                 page_count = meta_obj.get("page_count").and_then(|v| v.as_i64()).unwrap_or(0);
                 meta_derived_stale = meta_obj
                     .get("derived_stale")
@@ -553,10 +668,13 @@ fn inspect_ocr_asset_core(
                         .trim()
                         .to_string();
                 }
-            }
-            _ => {
+            } else {
                 meta_corrupt = true;
             }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            meta_corrupt = true;
         }
     }
 
@@ -662,8 +780,10 @@ fn inspect_ocr_asset_core(
     let ft_path = ocr_dir.join("fulltext.md");
     let render_ft_path = ocr_dir.join("render").join("fulltext.md");
 
-    let sb_exists = sb_path.is_file();
-    let tree_exists = tree_path.is_file();
+    let sb_meta = fs::metadata(&sb_path).ok();
+    let sb_exists = sb_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
+    let tree_meta = fs::metadata(&tree_path).ok();
+    let tree_exists = tree_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
     let has_ft = fs::metadata(&ft_path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
         || fs::metadata(&render_ft_path)
             .map(|m| m.is_file() && m.len() > 0)
@@ -674,7 +794,7 @@ fn inspect_ocr_asset_core(
     } else if parse_derived {
         blocks_jsonl_valid_cached(&sb_path)
     } else {
-        fs::metadata(&sb_path).map(|m| m.len() > 0).unwrap_or(false)
+        sb_meta.map(|m| m.len() > 0).unwrap_or(false)
     };
     let sb_corrupt = sb_exists && !sb_ok;
 
@@ -687,7 +807,7 @@ fn inspect_ocr_asset_core(
             .and_then(|v| v.as_object().and_then(|m| m.get("nodes")).and_then(|n| n.as_array()).map(|_| ()))
             .is_some()
     } else {
-        fs::metadata(&tree_path).map(|m| m.len() > 0).unwrap_or(false)
+        tree_meta.map(|m| m.len() > 0).unwrap_or(false)
     };
     let tree_corrupt = tree_exists && !tree_ok;
 
@@ -777,6 +897,7 @@ pub(crate) fn inspect_ocr_asset_summary_with_pdf(
     inspect_ocr_asset_core(ocr_dir, pdf_path, db_ocr_status, true, false, None).0
 }
 
+#[allow(dead_code)]
 pub(crate) fn inspect_ocr_asset_summary_budgeted(
     ocr_dir: &Path,
     pdf_path: Option<&Path>,
@@ -791,6 +912,294 @@ pub(crate) fn inspect_ocr_asset_summary_budgeted(
         true,
         false,
         Some((stat_cache, budget)),
+    )
+}
+
+pub(crate) enum PdfProbeState {
+    NotApplicable,
+    MatchedCached,
+    ReplacedCached,
+    NeedsHash {
+        pdf_path: PathBuf,
+        cache_key: String,
+        size_bytes: i64,
+        mtime_ns: i64,
+        ctime_ns: i64,
+        is_racy: bool,
+    },
+}
+
+pub(crate) struct OcrAssetSummaryProbe {
+    pub meta_corrupt: bool,
+    pub page_count: i64,
+    pub meta_derived_stale: bool,
+    pub meta_status: String,
+    pub stored_fp: String,
+    pub sb_exists: bool,
+    pub sb_ok: bool,
+    pub tree_exists: bool,
+    pub tree_ok: bool,
+    pub has_ft: bool,
+    pub pdf_probe: PdfProbeState,
+}
+
+pub(crate) fn probe_ocr_asset_summary_readonly(
+    ocr_dir: &Path,
+    pdf_with_meta: Option<(&Path, &fs::Metadata)>,
+    preloaded: &PreloadedStatCache,
+) -> OcrAssetSummaryProbe {
+    let meta_path = ocr_dir.join("meta.json");
+    let mut meta_corrupt = false;
+    let mut page_count: i64 = 0;
+    let mut meta_derived_stale = false;
+    let mut meta_status = String::new();
+    let mut stored_fp = String::new();
+
+    match fs::read_to_string(&meta_path) {
+        Ok(raw) => {
+            if let Ok(Value::Object(meta_obj)) = serde_json::from_str::<Value>(&raw) {
+                page_count = meta_obj.get("page_count").and_then(|v| v.as_i64()).unwrap_or(0);
+                meta_derived_stale = meta_obj
+                    .get("derived_stale")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                meta_status = meta_obj
+                    .get("ocr_status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if let Some(rv) = meta_obj.get("raw_version").and_then(|v| v.as_object()) {
+                    stored_fp = rv
+                        .get("pdf_fingerprint")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                }
+            } else {
+                meta_corrupt = true;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            meta_corrupt = true;
+        }
+    }
+
+    let pdf_probe = if stored_fp.starts_with("sha256:") {
+        if let Some((pp, meta)) = pdf_with_meta {
+            match lookup_preloaded_with_meta(pp, meta, preloaded) {
+                StatCacheLookup::HitCached(cur_fp) => {
+                    if cur_fp == stored_fp {
+                        PdfProbeState::MatchedCached
+                    } else {
+                        PdfProbeState::ReplacedCached
+                    }
+                }
+                StatCacheLookup::Miss {
+                    cache_key,
+                    size_bytes,
+                    mtime_ns,
+                    ctime_ns,
+                    is_racy,
+                } => PdfProbeState::NeedsHash {
+                    pdf_path: pp.to_path_buf(),
+                    cache_key,
+                    size_bytes,
+                    mtime_ns,
+                    ctime_ns,
+                    is_racy,
+                },
+                StatCacheLookup::Unreadable => PdfProbeState::NotApplicable,
+            }
+        } else {
+            PdfProbeState::NotApplicable
+        }
+    } else {
+        PdfProbeState::NotApplicable
+    };
+
+    let sb_path = ocr_dir.join("structure").join("blocks.structured.jsonl");
+    let tree_path = ocr_dir.join("index").join("structure-tree.json");
+    let ft_path = ocr_dir.join("fulltext.md");
+    let render_ft_path = ocr_dir.join("render").join("fulltext.md");
+
+    let sb_meta = fs::metadata(&sb_path).ok();
+    let sb_exists = sb_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
+    let sb_ok = sb_exists && sb_meta.map(|m| m.len() > 0).unwrap_or(false);
+
+    let tree_meta = fs::metadata(&tree_path).ok();
+    let tree_exists = tree_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
+    let tree_ok = tree_exists && tree_meta.map(|m| m.len() > 0).unwrap_or(false);
+
+    let has_ft = fs::metadata(&ft_path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+        || fs::metadata(&render_ft_path)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+
+    OcrAssetSummaryProbe {
+        meta_corrupt,
+        page_count,
+        meta_derived_stale,
+        meta_status,
+        stored_fp,
+        sb_exists,
+        sb_ok,
+        tree_exists,
+        tree_ok,
+        has_ft,
+        pdf_probe,
+    }
+}
+
+pub(crate) fn finalize_ocr_asset_summary_probe(
+    probe: OcrAssetSummaryProbe,
+    db_ocr_status: &str,
+    stat_cache: &mut StatCacheSession,
+    budget: &mut PdfVerifyBudget,
+) -> (OcrAssetValidity, Option<PathBuf>) {
+    let mut pdf_matched: Option<bool> = None;
+    let mut pdf_verification_mode: &'static str = "not_applicable";
+    let mut deferred_pdf: Option<PathBuf> = None;
+
+    // Axis 1 FIRST: PDF replacement always wins over missing/corrupt/stale derived artifacts.
+    match probe.pdf_probe {
+        PdfProbeState::ReplacedCached => {
+            return (
+                OcrAssetValidity {
+                    state: "pdf_replaced",
+                    usable: false,
+                    page_count: probe.page_count,
+                    derived_stale: true,
+                    published_ocr_hash: String::new(),
+                    result_hash_pending: false,
+                    pdf_verification_mode: "cached_stat",
+                },
+                None,
+            );
+        }
+        PdfProbeState::NeedsHash {
+            pdf_path,
+            cache_key,
+            size_bytes,
+            mtime_ns,
+            ctime_ns,
+            is_racy,
+        } => {
+            if budget.can_hash_inline(size_bytes.max(0) as u64) {
+                if let Some(hex) = stream_sha256_hex(&pdf_path) {
+                    budget.inline_files += 1;
+                    budget.inline_bytes = budget
+                        .inline_bytes
+                        .saturating_add(size_bytes.max(0) as u64);
+                    let cur_fp = format!("sha256:{hex}");
+                    if !is_racy {
+                        mem_cache_put(&cache_key, size_bytes, mtime_ns, ctime_ns, &cur_fp);
+                        stat_cache.record_pending_write(
+                            cache_key,
+                            size_bytes,
+                            mtime_ns,
+                            ctime_ns,
+                            hex,
+                        );
+                    }
+                    pdf_verification_mode = "verified_content";
+                    if cur_fp != probe.stored_fp {
+                        return (
+                            OcrAssetValidity {
+                                state: "pdf_replaced",
+                                usable: false,
+                                page_count: probe.page_count,
+                                derived_stale: true,
+                                published_ocr_hash: String::new(),
+                                result_hash_pending: false,
+                                pdf_verification_mode,
+                            },
+                            None,
+                        );
+                    }
+                    pdf_matched = Some(true);
+                }
+            } else {
+                pdf_verification_mode = "pending_background";
+                deferred_pdf = Some(pdf_path);
+            }
+        }
+        PdfProbeState::MatchedCached => {
+            pdf_verification_mode = "cached_stat";
+            pdf_matched = Some(true);
+        }
+        PdfProbeState::NotApplicable => {}
+    }
+
+    // Axis 2/3: Derived artifact completeness & staleness
+    let sb_corrupt = probe.sb_exists && !probe.sb_ok;
+    let tree_corrupt = probe.tree_exists && !probe.tree_ok;
+    if probe.meta_corrupt || sb_corrupt || tree_corrupt {
+        return (
+            OcrAssetValidity {
+                state: "corrupt",
+                usable: false,
+                page_count: probe.page_count,
+                derived_stale: false,
+                published_ocr_hash: String::new(),
+                result_hash_pending: false,
+                pdf_verification_mode,
+            },
+            deferred_pdf,
+        );
+    }
+
+    if !probe.sb_ok || !probe.tree_ok || !probe.has_ft {
+        return (
+            OcrAssetValidity {
+                state: "missing",
+                usable: false,
+                page_count: 0,
+                derived_stale: false,
+                published_ocr_hash: String::new(),
+                result_hash_pending: false,
+                pdf_verification_mode,
+            },
+            deferred_pdf,
+        );
+    }
+
+    let db_st = db_ocr_status.trim().to_ascii_lowercase();
+    if probe.meta_derived_stale
+        || matches!(probe.meta_status.as_str(), "failed" | "error" | "done_incomplete")
+        || matches!(db_st.as_str(), "failed" | "error" | "done_incomplete")
+    {
+        return (
+            OcrAssetValidity {
+                state: "stale",
+                usable: false,
+                page_count: probe.page_count,
+                derived_stale: true,
+                published_ocr_hash: String::new(),
+                result_hash_pending: false,
+                pdf_verification_mode,
+            },
+            deferred_pdf,
+        );
+    }
+
+    (
+        OcrAssetValidity {
+            state: if pdf_matched == Some(true) {
+                "fresh"
+            } else {
+                "unverified"
+            },
+            usable: true,
+            page_count: probe.page_count,
+            derived_stale: false,
+            published_ocr_hash: String::new(),
+            result_hash_pending: false,
+            pdf_verification_mode,
+        },
+        deferred_pdf,
     )
 }
 
