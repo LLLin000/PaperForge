@@ -4,6 +4,18 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.16] - 2026-11-29
+
+### Deterministic PDF Evidence Engine, On-Demand PDF Vision, Hover/Margin/Visual Annotations & Heavy-Vault Deferred Cutover
+
+- **Heavy-Vault Cutover & UI Polish (`storage_migration.py`, `vault_engine.py`, `vault_upgrade.py`, `query_ops.rs`, `upgrade-modal.ts`, `main.ts`, `base_views.py`, `styles.css`)**: Added `--defer-heavy-dirs` + Rust `finalize_heavy_cutover_native` + vault-scoped IndexedDB reload to eliminate Windows UI freezes when migrating GB-scale OCR caches; stripped trailing empty lines from generated `.base` views; fixed multi-line button label clipping on Control Center explore & setup choice cards; aligned `_hydrateConfigMirrors()` for Zotero settings sync.
+- **Two-Column PDF Selection & Fast Opening (`pdf-selection-engine.ts`, `pdf-annotator.ts`, `query_ops.rs`)**: Replaced custom XY-cut text selection with Stream-First + Surgical De-Interleave + Zotero-style `pointRectDist` hit testing (zero DOM text-span bottlenecks, zero right-column leak); added native Rust `annotations pdf-info / list` fast paths and concurrent `loadPdfJs()` / `getTextContent()`.
+- **Windows Chinese UTF-8 Stdio Fix (`platform.rs`, `supervisor.rs`, `cli.py`, `core/io.py`, `annotations.py`, `memory_card.py`, `project_log.py`, `reading_log.py`)**: Propagated `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8` from Rust daemon worker spawners, reconfigured Python CLI stdio streams to UTF-8, and standardized `--input -` decoding via `read_stdin_utf8()` to prevent CP936/GBK mojibake.
+- **Deterministic Evidence Verification Engine & Anchored Reading (`pdf_grounding.py`, `annotations_service.py`, `commands/read.py`, `pdf_vision.py`, `commands/view_pdf.py`, `mcp.rs`)**: Added `anchor_id` block grounding, `dry_run` pre-verification and `strict` non-guessing mode (returning `exact` / `ambiguous` + `candidates` / `unmatched` without drawing unverified highlights), bidirectional `linked_anchors` cross-section linking, vnext `matched_assets`/`table_number`/`asset_bbox` & per-page numeric `block_id` disambiguation, lightweight `[p.N·anchor_id]` output for `read --anchors`, and on-demand visual inspection via `paperforge view-pdf` and MCP `paperforge_view_pdf`.
+- **Interactive PDF Reader UX, Inline SVG/Mermaid & Skill Workflow Alignment (`pdf-annotator.ts`, `pdf-rich-render.ts`, `paperforge-client.ts`, `annotate-paper-pdf.md`, `deep-analyze-paper.md`, `mcp.rs`)**: Added 150ms hover callouts beside highlights, toggleable margin rail cards, whole-card click-to-jump with overlay pulse, clickable cross-section `linked_anchors` chips, distinct `Source verified` vs `AI · Unreviewed` status badges, sanitized inline SVG/Mermaid visual cards (`kind="visual"` / `visual_placement="inline"`) with zoom lightbox, and Goal-Driven + 3-Pass PDF Deep-Read workflows.
+
+---
+
 ## [2.0.15] - 2026-11-29
 
 ### Migration Overlap Self-Healing, Daemon Barrier Reaping & Diverse-User Resilience
