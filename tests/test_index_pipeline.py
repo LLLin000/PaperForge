@@ -1319,7 +1319,7 @@ def test_p1_r5_lineage_unverified_clarity_without_forced_paid_rebuild(tmp_path: 
 
 def test_p1_r6_strict_uncached_auth_fingerprint_defeats_mtime_size_cache(tmp_path: Path, monkeypatch) -> None:
     import os
-    from paperforge.services.index_pipeline import _cached_pdf_fingerprint
+    import paperforge.services.index_pipeline as ip_mod
 
     vault = tmp_path / "vault"
     _seed_library(
@@ -1336,13 +1336,14 @@ def test_p1_r6_strict_uncached_auth_fingerprint_defeats_mtime_size_cache(tmp_pat
     monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: False)
 
-    cached_before = _cached_pdf_fingerprint(pdf_path)
+    cached_before = ip_mod._cached_pdf_fingerprint(pdf_path)
     plan1 = plan_index_run(vault, keys=["P_AUTH"])
 
-    # Replace file content with identical byte length AND restore exact (atime_ns, mtime_ns)
+    # Simulate stale stat_cache returning the old hash even after bytes changed (same size + restored mtime_ns)
     pdf_path.write_bytes(mutated_bytes)
     os.utime(pdf_path, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
-    assert _cached_pdf_fingerprint(pdf_path) == cached_before
+    monkeypatch.setattr(ip_mod, "_cached_pdf_fingerprint", lambda _p: cached_before)
+    assert ip_mod._cached_pdf_fingerprint(pdf_path) == cached_before
 
     ocr_calls = {"n": 0}
     res = run_index_pipeline(

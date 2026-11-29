@@ -183,6 +183,16 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
     if not paper_root.exists():
         return {"key": key, "status": "skipped", "reason": "no_paper_dir"}
     if not artifacts.blocks_raw.exists():
+        if artifacts.result_json.exists():
+            bf = backfill_from_result(vault, key)
+            if bf.get("backfill_status") == "done":
+                return {"key": key, "status": "ok", "via": "backfill_from_result"}
+            return {
+                "key": key,
+                "status": "failed",
+                "reason": str(bf.get("backfill_status") or "backfill_failed"),
+                "error": str(bf.get("error") or ""),
+            }
         return {"key": key, "status": "skipped", "reason": "no_raw_blocks"}
 
     # #126: publication marker BEFORE any derived mutation — a crash or failure

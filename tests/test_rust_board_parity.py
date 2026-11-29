@@ -1157,3 +1157,75 @@ def test_p0_r4_r5_and_p1_r5_rust_python_parity(tmp_path: Path, monkeypatch) -> N
     assert _stdio(["paper-board", "--key", "PAR_R3", "--json"])["tier1_inventory"]["ocr_asset_state"] == "pdf_replaced"
     assert _stdio(["memory-card", "base-snapshot", "--json"])["rows"]["PAR_R3"]["ocr_asset_state"] == "pdf_replaced"
     assert get_base_table_snapshot(vault)["rows"]["PAR_R3"]["ocr_asset_state"] == "pdf_replaced"
+
+
+def test_rc1_persistent_stat_cache_and_nonblocking_base_snapshot(tmp_path: Path) -> None:
+    import os
+    import time
+    from paperforge.memory.db import get_connection, get_memory_db_path
+    from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
+
+    cache_dir = tmp_path / "isolated_cache"
+    vault = _seed_parity_vault(tmp_path, key="RC1_KEY")
+    bin_path = _daemon_bin()
+    ws = vault / "Resources" / "Literature" / "Ortho" / "RC1_KEY - Parity Test"
+    pdf_path = ws / "RC1_KEY.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n%RC1_ORIGINAL_CONTENT\n")
+    # Age mtime past the 2s racy-git guard so the persistent stat_cache records & reuses the fingerprint
+    old_ns = time.time_ns() - 10_000_000_000
+    os.utime(pdf_path, ns=(old_ns, old_ns))
+    orig_fp = compute_pdf_fingerprint(pdf_path)
+
+    ocr_dir = vault / ".paperforge" / "ocr" / "RC1_KEY"
+    (ocr_dir / "meta.json").write_text(
+        json.dumps({"ocr_status": "done", "page_count": 1, "raw_version": {"pdf_fingerprint": orig_fp}}),
+        encoding="utf-8",
+    )
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        conn.execute("UPDATE papers SET pdf_path = ? WHERE zotero_key = 'RC1_KEY'", (f"[[{pdf_path.relative_to(vault).as_posix()}]]",))
+        conn.commit()
+    finally:
+        conn.close()
+
+    env = dict(os.environ)
+    env["PAPERFORGE_RUST_E2E_FORCE"] = "1"
+    env["PAPERFORGE_CACHE_DIR"] = str(cache_dir)
+
+    def _fresh_daemon_base_snapshot() -> dict:
+        out = subprocess.run(
+            [str(bin_path), "--stdio"],
+            input=json.dumps({"id": 1, "op": "cli.exec", "vault": str(vault), "argv": ["memory-card", "base-snapshot", "--json"]})
+            + "\n"
+            + json.dumps({"id": 2, "op": "shutdown"})
+            + "\n",
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        return json.loads(json.loads(out.stdout.splitlines()[0])["stdout"])["data"]
+
+    # 1. First daemon cold start hashes inline (within budget) and persists to stat_cache_v1.sqlite3
+    d1 = _fresh_daemon_base_snapshot()
+    assert (cache_dir / "stat_cache_v1.sqlite3").is_file()
+    assert d1["pdf_verification"]["verified_count"] == 1
+    assert d1["pdf_verification"]["pending_count"] == 0
+    assert d1["rows"]["RC1_KEY"]["pdf_verification_mode"] == "verified_content"
+    assert d1["rows"]["RC1_KEY"]["ocr_asset_state"] == "fresh"
+
+    # 2. Brand-new daemon process reuses stat_cache_v1.sqlite3 with 0 PDF bytes hashed
+    d2 = _fresh_daemon_base_snapshot()
+    assert d2["pdf_verification"]["cached_count"] == 1
+    assert d2["pdf_verification"]["verified_count"] == 0
+    assert d2["pdf_verification"]["status"] == "complete"
+    assert d2["rows"]["RC1_KEY"]["pdf_verification_mode"] == "cached_stat"
+    assert d2["rows"]["RC1_KEY"]["ocr_asset_state"] == "fresh"
+
+    # 3. Replacing PDF bytes updates stat signature -> cache invalidates -> immediately detects pdf_replaced
+    pdf_path.write_bytes(b"%PDF-1.4\n%RC1_REPLACED_DIFFERENT_PDF_CONTENT\n")
+    d3 = _fresh_daemon_base_snapshot()
+    assert d3["rows"]["RC1_KEY"]["pdf_verification_mode"] == "verified_content"
+    assert d3["rows"]["RC1_KEY"]["ocr_asset_state"] == "pdf_replaced"
+    assert d3["rows"]["RC1_KEY"]["index_status"] == "needs_repair"

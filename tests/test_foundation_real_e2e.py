@@ -1108,3 +1108,177 @@ def test_e2e_mcp_real_midrun_cancel_and_clean_recovery(tmp_path: Path) -> None:
             if proc.stdin:
                 proc.stdin.close()
             proc.wait(timeout=10)
+
+
+def test_rc2_real_raw_ocr_free_local_derived_rebuild_end_to_end(tmp_path: Path, monkeypatch) -> None:
+    """RC #2: Real Raw OCR fixtures (canonical blocks.raw.jsonl & PaddleOCR result.json) rebuild 0-cost to indexed."""
+    import shutil
+    from paperforge.worker.ocr_artifacts import compute_json_hash
+
+    bin_path = _daemon_bin()
+    vault = tmp_path / "vault"
+    tstone_item = _make_paper_workspace(vault, "TSTONE001", has_pdf=True, ocr_status="done")
+    paddle_item = _make_paper_workspace(vault, "PADDLE_RAW1", has_pdf=True, ocr_status="done")
+    real8_item = _make_paper_workspace(vault, "8LZUYXMH", has_pdf=True, ocr_status="done")
+    _seed_vault(vault, [tstone_item, paddle_item, real8_item])
+
+    # Case A: Real fixture tests/sandbox/ocr-complete/TSTONE001 (canonical/blocks.raw.jsonl + figures/tables), strip derived outputs
+    ocr_a = vault / ".paperforge" / "ocr" / "TSTONE001"
+    shutil.copytree(REPO_ROOT / "tests" / "sandbox" / "ocr-complete" / "TSTONE001", ocr_a, dirs_exist_ok=True)
+    for rel in (
+        "structure/blocks.structured.jsonl",
+        "index/structure-tree.json",
+        "index/result-hash.txt",
+        "fulltext.md",
+        "structure/figure_inventory.json",
+        "structure/table_inventory.json",
+    ):
+        (ocr_a / rel).unlink(missing_ok=True)
+    pdf_a = vault / tstone_item["pdf_path"]
+    raw_a = ocr_a / "canonical" / "blocks.raw.jsonl"
+    meta_a = json.loads((ocr_a / "meta.json").read_text(encoding="utf-8"))
+    meta_a.pop("raw_version", None)
+    meta_a["source_pdf"] = str(pdf_a)
+    meta_a["raw_version"] = {
+        "pdf_fingerprint": compute_pdf_fingerprint(pdf_a),
+        "raw_blocks_hash": "sha256:" + hashlib.sha256(raw_a.read_bytes()).hexdigest(),
+    }
+    res_a = ocr_a / "json" / "result.json"
+    if res_a.is_file():
+        meta_a["raw_version"]["result_json_hash"] = compute_json_hash(json.loads(res_a.read_text(encoding="utf-8")))
+    (ocr_a / "meta.json").write_text(json.dumps(meta_a, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Case B: Real PaddleOCR schema from tests/sandbox/ocr-real/8LZUYXMH (ONLY json/result.json, NO canonical/blocks.raw.jsonl)
+    # 8LZUYXMH verbatim exercises real PaddleOCR backfill_from_result; PADDLE_RAW1 uses the same real PaddleOCR envelope
+    # with prose sections so body_units + object_units both materialize and reach full 'indexed' + 'verified'.
+    real8_json = json.loads((REPO_ROOT / "tests" / "sandbox" / "ocr-real" / "8LZUYXMH" / "json" / "result.json").read_text(encoding="utf-8"))
+    ocr_8 = vault / ".paperforge" / "ocr" / "8LZUYXMH"
+    (ocr_8 / "json").mkdir(parents=True, exist_ok=True)
+    (ocr_8 / "json" / "result.json").write_text(json.dumps(real8_json, ensure_ascii=False), encoding="utf-8")
+    pdf_8 = vault / real8_item["pdf_path"]
+    meta_8 = json.loads((REPO_ROOT / "tests" / "sandbox" / "ocr-real" / "8LZUYXMH" / "meta.json").read_text(encoding="utf-8"))
+    meta_8["source_pdf"] = str(pdf_8)
+    meta_8["raw_version"] = {
+        "pdf_fingerprint": compute_pdf_fingerprint(pdf_8),
+        "result_json_hash": compute_json_hash(real8_json),
+    }
+    (ocr_8 / "meta.json").write_text(json.dumps(meta_8, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    paddle_json = json.loads(json.dumps(real8_json))
+    paddle_json[0]["layoutParsingResults"][0]["prunedResult"]["parsing_res_list"].extend(
+        [
+            {
+                "block_id": 90,
+                "block_label": "paragraph_title",
+                "block_content": "1. Methods",
+                "block_bbox": [80, 420, 400, 450],
+                "block_order": 90,
+            },
+            {
+                "block_id": 91,
+                "block_label": "text",
+                "block_content": "Pulsed electromagnetic field therapy significantly enhanced osteogenic differentiation across 64 cases.",
+                "block_bbox": [80, 460, 900, 560],
+                "block_order": 91,
+            },
+        ]
+    )
+    ocr_b = vault / ".paperforge" / "ocr" / "PADDLE_RAW1"
+    (ocr_b / "json").mkdir(parents=True, exist_ok=True)
+    (ocr_b / "json" / "result.json").write_text(json.dumps(paddle_json, ensure_ascii=False), encoding="utf-8")
+    pdf_b = vault / paddle_item["pdf_path"]
+    meta_b = json.loads(json.dumps(meta_8))
+    meta_b["zotero_key"] = "PADDLE_RAW1"
+    meta_b["source_pdf"] = str(pdf_b)
+    meta_b["raw_version"] = {
+        "pdf_fingerprint": compute_pdf_fingerprint(pdf_b),
+        "result_json_hash": compute_json_hash(paddle_json),
+    }
+    (ocr_b / "meta.json").write_text(json.dumps(meta_b, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _forbid_ocr(*_args, **_kwargs):
+        raise AssertionError("OCR runner must NOT be invoked for real raw OCR local recovery")
+
+    with _start_local_embedding_server() as (base_url, srv_state):
+        _configure_http_embedding_vault(vault, base_url)
+        monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+        monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+        monkeypatch.setenv("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT", "mock-key")
+        for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            monkeypatch.delenv(pk, raising=False)
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+        monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+
+        plan_all = plan_index_run(vault)
+        assert plan_all["needs_ocr_keys"] == []
+        assert sorted(plan_all["needs_derived_rebuild_keys"]) == ["8LZUYXMH", "PADDLE_RAW1", "TSTONE001"]
+        assert "0 OCR 费用" in plan_all["upload_disclosure"]
+
+        # Verbatim 8LZUYXMH: verify derived_rebuild -> backfill_from_result regenerates blocks/tree/tables/hash with 0 OCR calls
+        from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
+
+        rb_8 = run_derived_rebuild_for_keys(vault, ["8LZUYXMH"])
+        assert rb_8["success_keys"] == ["8LZUYXMH"]
+        assert (ocr_8 / "canonical" / "blocks.raw.jsonl").is_file()
+        assert (ocr_8 / "structure" / "blocks.structured.jsonl").is_file()
+        assert (ocr_8 / "index" / "structure-tree.json").is_file()
+        assert (ocr_8 / "structure" / "table_inventory.json").is_file()
+        assert (ocr_8 / "index" / "result-hash.txt").is_file()
+
+        # Full end-to-end 0-OCR index pipeline on TSTONE001 + PADDLE_RAW1 (canonical raw & result.json-only backfill paths)
+        plan = plan_index_run(vault, keys=["TSTONE001", "PADDLE_RAW1"])
+        assert plan["needs_ocr_keys"] == []
+        assert sorted(plan["needs_derived_rebuild_keys"]) == ["PADDLE_RAW1", "TSTONE001"]
+
+        res = run_index_pipeline(
+            vault,
+            keys=["TSTONE001", "PADDLE_RAW1"],
+            expected_plan_token=plan["plan_token"],
+            ocr_runner=_forbid_ocr,
+        )
+        assert res["ok"] is True, res
+        assert res["stages"]["ocr"]["status"] == "skipped_fresh"
+        assert res["stages"]["derived_rebuild"]["status"] == "completed"
+        assert sorted(res["successful_keys"]) == ["PADDLE_RAW1", "TSTONE001"]
+        assert len(srv_state["requests"]) >= 1
+
+    # Verify regenerated derived files, manifest hashes, real sqlite-vec rows, and Rust paper-board/base-snapshot parity
+    conn = get_connection(get_memory_db_path(vault), read_only=True)
+    try:
+        for k in ("TSTONE001", "PADDLE_RAW1"):
+            od = vault / ".paperforge" / "ocr" / k
+            assert (od / "canonical" / "blocks.raw.jsonl").is_file()
+            assert (od / "structure" / "blocks.structured.jsonl").is_file()
+            assert (od / "index" / "structure-tree.json").is_file()
+            assert (od / "fulltext.md").is_file()
+            pub_hash = (od / "index" / "result-hash.txt").read_text(encoding="utf-8").strip()
+            assert pub_hash
+            b_cnt = conn.execute("SELECT COUNT(*) FROM body_units WHERE paper_id = ? AND indexable = 1", (k,)).fetchone()[0]
+            assert b_cnt > 0, k
+            man_raw = conn.execute("SELECT value FROM meta WHERE key = ?", (f"manifest:{k}",)).fetchone()
+            assert man_raw is not None
+            man = json.loads(man_raw[0])
+            assert man["ocr_result_hash"] == pub_hash, k
+            lin = conn.execute("SELECT derived_from FROM lineage WHERE paper_id = ? AND layer = 'vector'", (k,)).fetchone()
+            assert lin is not None and lin[0] == man["retrieval_identity"], k
+    finally:
+        conn.close()
+
+    assert (vault / ".paperforge" / "ocr" / "TSTONE001" / "structure" / "figure_inventory.json").is_file()
+    assert (vault / ".paperforge" / "ocr" / "TSTONE001" / "structure" / "table_inventory.json").is_file()
+
+    for k in ("TSTONE001", "PADDLE_RAW1"):
+        _, pb = _stdio_raw(bin_path, vault, ["paper-board", "--key", k, "--json"])
+        assert pb is not None
+        inv = pb["data"]["tier1_inventory"]
+        assert inv["index_status"] == "indexed"
+        assert inv["semantic_verified"] is True
+        assert inv["semantic_compatibility_mode"] == "verified"
+
+    _, snap = _stdio_raw(bin_path, vault, ["memory-card", "base-snapshot", "--json"])
+    assert snap is not None
+    for k in ("TSTONE001", "PADDLE_RAW1"):
+        row = snap["data"]["rows"][k]
+        assert row["index_status"] == "indexed"
+        assert row["semantic_verified"] is True
+        assert row["semantic_compatibility_mode"] == "verified"
