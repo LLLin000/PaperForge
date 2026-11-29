@@ -103,7 +103,8 @@ pub(crate) struct OcrAssetValidity {
     pub usable: bool,
     pub page_count: i64,
     pub derived_stale: bool,
-    pub result_json_hash: String,
+    pub published_ocr_hash: String,
+    pub result_hash_pending: bool,
 }
 
 pub(crate) fn resolve_pdf_path_for_paper(
@@ -257,8 +258,16 @@ fn inspect_ocr_asset_core(
     let mut page_count: i64 = 0;
     let mut meta_derived_stale = false;
     let mut meta_status = String::new();
-    let mut result_json_hash = String::new();
     let mut stored_fp = String::new();
+    let result_hash_pending = ocr_dir.join("index").join("result-hash.pending").is_file();
+    let published_ocr_hash = if result_hash_pending {
+        String::new()
+    } else {
+        fs::read_to_string(ocr_dir.join("index").join("result-hash.txt"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    };
 
     if meta_path.is_file() {
         match fs::read_to_string(&meta_path)
@@ -278,12 +287,6 @@ fn inspect_ocr_asset_core(
                     .trim()
                     .to_ascii_lowercase();
                 if let Some(rv) = meta_obj.get("raw_version").and_then(|v| v.as_object()) {
-                    result_json_hash = rv
-                        .get("result_json_hash")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
                     stored_fp = rv
                         .get("pdf_fingerprint")
                         .and_then(|v| v.as_str())
@@ -310,7 +313,8 @@ fn inspect_ocr_asset_core(
                         usable: false,
                         page_count,
                         derived_stale: true,
-                        result_json_hash,
+                        published_ocr_hash,
+                        result_hash_pending,
                     };
                 }
                 pdf_matched = Some(true);
@@ -359,7 +363,8 @@ fn inspect_ocr_asset_core(
             usable: false,
             page_count,
             derived_stale: false,
-            result_json_hash,
+            published_ocr_hash,
+            result_hash_pending,
         };
     }
 
@@ -369,7 +374,8 @@ fn inspect_ocr_asset_core(
             usable: false,
             page_count: 0,
             derived_stale: false,
-            result_json_hash: String::new(),
+            published_ocr_hash: String::new(),
+            result_hash_pending,
         };
     }
 
@@ -383,7 +389,8 @@ fn inspect_ocr_asset_core(
             usable: false,
             page_count,
             derived_stale: true,
-            result_json_hash,
+            published_ocr_hash,
+            result_hash_pending,
         };
     }
 
@@ -392,7 +399,8 @@ fn inspect_ocr_asset_core(
         usable: true,
         page_count,
         derived_stale: false,
-        result_json_hash,
+        published_ocr_hash,
+        result_hash_pending,
     }
 }
 
@@ -1430,9 +1438,10 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
     );
     let derived_stale = validity.derived_stale || resolved.lineage_stale;
     let ocr_hash_mismatch = validity.usable
-        && !validity.result_json_hash.is_empty()
-        && !resolved.manifest_ocr_hash.is_empty()
-        && validity.result_json_hash != resolved.manifest_ocr_hash;
+        && (validity.result_hash_pending
+            || (!validity.published_ocr_hash.is_empty()
+                && !resolved.manifest_ocr_hash.is_empty()
+                && validity.published_ocr_hash != resolved.manifest_ocr_hash));
     let retrieval_current =
         validity.usable && resolved.body_units_count > 0 && !ocr_hash_mismatch && !resolved.lineage_stale;
 
@@ -2499,9 +2508,10 @@ fn is_paper_retrieval_usable(
         if !validity.usable {
             return (false, validity.state);
         }
-        if !validity.result_json_hash.is_empty()
-            && !manifest_ocr_hash.is_empty()
-            && validity.result_json_hash != manifest_ocr_hash
+        if validity.result_hash_pending
+            || (!validity.published_ocr_hash.is_empty()
+                && !manifest_ocr_hash.is_empty()
+                && validity.published_ocr_hash != manifest_ocr_hash)
         {
             return (false, "stale");
         }

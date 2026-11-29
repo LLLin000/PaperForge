@@ -615,7 +615,7 @@ def _has_fresh_ocr_artifacts(ocr_root: Path, key: str, pdf_path: Path | None = N
 
 
 def _ocr_result_hash_from_meta(ocr_root: Path, key: str) -> str:
-    """Extract published ``raw_version.result_json_hash`` from ``meta.json`` when present."""
+    """Extract ``raw_version.result_json_hash`` from ``meta.json`` when present."""
     _exists, meta = _read_ocr_meta_dict(ocr_root / key)
     if not isinstance(meta, dict):
         return ""
@@ -623,6 +623,26 @@ def _ocr_result_hash_from_meta(ocr_root: Path, key: str) -> str:
     if isinstance(raw_ver, dict):
         return str(raw_ver.get("result_json_hash") or "").strip()
     return ""
+
+
+def _published_ocr_result_hash(ocr_root: Path, key: str) -> tuple[str, bool]:
+    """Return ``(canonical_ocr_result_hash, is_pending)`` matching ``materialization.published_identity_hash``."""
+    paper_dir = ocr_root / key
+    if (paper_dir / "index" / "result-hash.pending").is_file():
+        return "", True
+    rp = paper_dir / "index" / "result-hash.txt"
+    if rp.is_file():
+        try:
+            return rp.read_text(encoding="utf-8").strip(), False
+        except OSError:
+            return "", False
+    try:
+        from paperforge.worker.ocr_hash import compute_ocr_result_hash
+
+        digest = compute_ocr_result_hash(paper_dir)
+        return str(digest or "").strip(), False
+    except Exception:  # noqa: BLE001
+        return "", False
 
 
 def derive_paper_index_status(
@@ -1019,9 +1039,13 @@ def plan_index_run(
         lineage_stale = bool(pt.get("lineage_stale", False))
         lineage_state = str(pt.get("lineage_state") or "unverified")
         manifest_ocr_hash = str(pt.get("manifest_ocr_hash") or "")
-        meta_ocr_hash = str(ocr_facts.get("result_json_hash") or "") if ocr_usable else ""
+        pub_ocr_hash, pub_pending = _published_ocr_result_hash(ocr_root, key) if ocr_usable else ("", False)
         ocr_hash_mismatch = bool(
-            ocr_usable and meta_ocr_hash and manifest_ocr_hash and meta_ocr_hash != manifest_ocr_hash
+            ocr_usable
+            and (
+                pub_pending
+                or (pub_ocr_hash and manifest_ocr_hash and pub_ocr_hash != manifest_ocr_hash)
+            )
         )
         retrieval_current = bool(
             ocr_usable and expected_unit_count > 0 and not ocr_hash_mismatch and not lineage_stale
@@ -1104,7 +1128,7 @@ def plan_index_run(
         ):
             target_fingerprints[key] = {
                 "pdf_fingerprint": cur_pdf_fp,
-                "ocr_hash": meta_ocr_hash or _ocr_result_hash_from_meta(ocr_root, key),
+                "ocr_hash": pub_ocr_hash or _ocr_result_hash_from_meta(ocr_root, key),
                 "index_generation": str(pt.get("index_generation") or ""),
                 "expected_unit_count": expected_unit_count,
                 "expected_object_count": int(pt.get("expected_object_count", 0) or 0),
@@ -1446,10 +1470,14 @@ def _settle_final_statuses(
         has_mem_real = int(pt.get("expected_unit_count", 0) or 0) > 0
         sem_ready_real = bool(pt.get("semantic_ready", False))
         lineage_stale = bool(pt.get("lineage_stale", False))
-        meta_ocr_hash = _ocr_result_hash_from_meta(ocr_root, key) if ocr_usable else ""
         manifest_ocr_hash = str(pt.get("manifest_ocr_hash") or "")
+        pub_ocr_hash, pub_pending = _published_ocr_result_hash(ocr_root, key) if ocr_usable else ("", False)
         ocr_hash_mismatch = bool(
-            ocr_usable and meta_ocr_hash and manifest_ocr_hash and meta_ocr_hash != manifest_ocr_hash
+            ocr_usable
+            and (
+                pub_pending
+                or (pub_ocr_hash and manifest_ocr_hash and pub_ocr_hash != manifest_ocr_hash)
+            )
         )
         retrieval_current = bool(has_ocr_now and has_mem_real and not lineage_stale and not ocr_hash_mismatch)
         fully_indexed_real = bool(
