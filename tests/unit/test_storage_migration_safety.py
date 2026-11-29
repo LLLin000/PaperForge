@@ -215,18 +215,20 @@ def test_migration_fault_injection_rolls_back_on_nth_move_asset_note_or_journal_
     m1.write_text('{"zotero_key": "A01"}', encoding="utf-8")
     m2.write_text('{"ok": true}', encoding="utf-8")
 
-    orig_move = storage_migration.shutil.move
+    import os
+
+    orig_rename = os.rename
     forward_moves = 0
 
-    def _fail_second_move(src: str, dst: str) -> str:
+    def _fail_second_move(src: str, dst: str) -> None:
         nonlocal forward_moves
-        if ".paperforge" in Path(dst).parts:
+        if ".paperforge" in Path(dst).parts and "backups" not in Path(dst).parts:
             forward_moves += 1
             if forward_moves >= 2:
                 raise OSError("injected move failure")
-        return orig_move(src, dst)
+        orig_rename(src, dst)
 
-    monkeypatch.setattr(storage_migration.shutil, "move", _fail_second_move)
+    monkeypatch.setattr(os, "rename", _fail_second_move)
     with pytest.raises(RuntimeError, match="rolled back"):
         migrate_vault_storage(vault1, dry_run=False)
     monkeypatch.undo()

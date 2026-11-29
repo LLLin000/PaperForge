@@ -45,20 +45,20 @@ def test_fast_cutover_mid_move_crash_flushes_journal_and_rolls_back(
     f1.write_text('{"ok": true}', encoding="utf-8")
     f2.write_text('{"pages": [{"p": 1}]}', encoding="utf-8")
 
-    from paperforge.services import storage_migration
+    import os
 
-    orig_move = storage_migration.shutil.move
+    orig_rename = os.rename
     moves = 0
 
-    def _fail_second_move(src: str, dst: str) -> str:
+    def _fail_second_move(src: str, dst: str) -> None:
         nonlocal moves
         if ".paperforge" in Path(dst).parts and "backups" not in Path(dst).parts:
             moves += 1
             if moves >= 2:
                 raise OSError("injected fast_cutover mid-move crash")
-        return orig_move(src, dst)
+        orig_rename(src, dst)
 
-    monkeypatch.setattr(storage_migration.shutil, "move", _fail_second_move)
+    monkeypatch.setattr(os, "rename", _fail_second_move)
     res = execute_vault_upgrade(tmp_path, dry_run=False, fast_cutover=True)
     monkeypatch.undo()
 

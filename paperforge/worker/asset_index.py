@@ -428,11 +428,11 @@ def _build_entry(
                 target_ws = paths["literature"] / domain / old_ws.name
                 if not target_ws.exists():
                     target_ws.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(old_ws), str(target_ws))
-                    if existing_workspaces is not None:
-                        existing_workspaces.get(other_name, {}).pop(key, None)
-                        existing_workspaces.setdefault(domain, {})[key] = target_ws
-                    workspace_dir = target_ws
+                    workspace_dir = _move_domain_workspace_atomic(
+                        old_ws, target_ws, key=key,
+                        domain=domain, other_name=other_name,
+                        existing_workspaces=existing_workspaces,
+                    )
                     title_slug = (
                         workspace_dir.name.split(" - ", 1)[1]
                         if " - " in workspace_dir.name
@@ -1197,3 +1197,29 @@ def summarize_index(vault: Path) -> dict | None:
         "health_aggregate": health_agg,
         "maturity_distribution": maturity_dist,
     }
+
+
+def _move_domain_workspace_atomic(
+    old_ws: Path,
+    target_ws: Path,
+    *,
+    key: str,
+    domain: str,
+    other_name: str,
+    existing_workspaces: dict[str, dict[str, Path]] | None,
+) -> Path:
+    """Move a paper workspace across domain folders atomically, keeping old path if blocked."""
+    from paperforge.core.fs_safe import try_atomic_dir_rename
+
+    if try_atomic_dir_rename(old_ws, target_ws):
+        if existing_workspaces is not None:
+            existing_workspaces.get(other_name, {}).pop(key, None)
+            existing_workspaces.setdefault(domain, {})[key] = target_ws
+        return target_ws
+    logger.warning(
+        "Deferred domain move for %s (%s -> %s) because directory rename was blocked",
+        key,
+        old_ws,
+        target_ws,
+    )
+    return old_ws

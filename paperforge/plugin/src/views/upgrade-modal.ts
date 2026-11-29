@@ -158,7 +158,7 @@ export class PaperForgeUpgradeModal extends Modal {
     remediation?: string;
   }> {
     const blockingIds = new Set(["config.corrupt_json", "db.file_locked"]);
-    return (this._plan.category_c_tamper ?? []).filter((it) =>
+    return (this._plan?.category_c_tamper ?? []).filter((it) =>
       blockingIds.has(it.id)
     );
   }
@@ -183,15 +183,22 @@ export class PaperForgeUpgradeModal extends Modal {
     });
 
     // ── Compact Metric Strip (.pf-tnum) ──
-    const census = (this._plan.census ?? {}) as Record<
+    const census = (this._plan?.census ?? {}) as Record<
       string,
       Record<string, number>
     >;
+    const summary = (this._plan?.summary ?? {}) as {
+      ocr_atoms?: {
+        backfill_from_result_json?: number;
+        rebuild_derived_local?: number;
+      };
+      auto_count?: number;
+    };
     const wsCount = Number(census?.pf_canonical?.workspaces ?? 0);
     const salvageCount =
-      Number(this._plan.summary?.ocr_atoms?.backfill_from_result_json ?? 0) +
-      Number(this._plan.summary?.ocr_atoms?.rebuild_derived_local ?? 0);
-    const autoCount = Number(this._plan.summary?.auto_count ?? 0);
+      Number(summary?.ocr_atoms?.backfill_from_result_json ?? 0) +
+      Number(summary?.ocr_atoms?.rebuild_derived_local ?? 0);
+    const autoCount = Number(summary?.auto_count ?? 0);
 
     const metrics = contentEl.createDiv({
       cls: "pf-upgrade-metrics",
@@ -252,7 +259,8 @@ export class PaperForgeUpgradeModal extends Modal {
     }
 
     // ── Iceberg Progressive Disclosure ──
-    if (this._plan.category_a_auto.length > 0) {
+    const autoItems = this._plan?.category_a_auto ?? [];
+    if (autoItems.length > 0) {
       const discWrap = contentEl.createDiv({ cls: "pf-upgrade-disclosure" });
       const toggleBtn = discWrap.createEl("button", {
         cls: "pf-upgrade-disclosure-btn",
@@ -271,7 +279,7 @@ export class PaperForgeUpgradeModal extends Modal {
       toggleBtn.createSpan({
         text: t("upgrade_disclosure_summary").replace(
           "{count}",
-          String(this._plan.category_a_auto.length)
+          String(autoItems.length)
         ),
       });
 
@@ -282,7 +290,7 @@ export class PaperForgeUpgradeModal extends Modal {
         attr: { "data-pf-testid": "upgrade-disclosure-drawer" },
       });
       const drawerInner = drawer.createDiv({ cls: "pf-upgrade-drawer-inner" });
-      this._plan.category_a_auto.forEach((item, idx) => {
+      autoItems.forEach((item, idx) => {
         const row = drawerInner.createDiv({ cls: "pf-upgrade-item-row" });
         row.style.animationDelay = `${Math.min(idx * 28, 140)}ms`;
         const rowHead = row.createDiv({ cls: "pf-upgrade-item-head" });
@@ -326,7 +334,7 @@ export class PaperForgeUpgradeModal extends Modal {
     }
 
     // ── Non-blocking Category-B Follow-up Items (e.g., .env migration, Chroma rebuild, Skill Hub) ──
-    const followups = this._plan.category_b_reconfig ?? [];
+    const followups = this._plan?.category_b_reconfig ?? [];
     if (followups.length > 0) {
       const fuWrap = contentEl.createDiv({
         cls: "pf-upgrade-followup",

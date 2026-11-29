@@ -133,13 +133,13 @@ def quarantine_corrupt_db(db_path: Path) -> Path | None:
     if not corrupt:
         return None
 
-    import shutil
+    import os
     import time
 
     ts = time.strftime("%Y%m%dT%H%M%S")
     ns = str(int(time.time_ns() % 1_000_000_000)).zfill(9)
     quarantine_path = db_path.with_name(f"paperforge.corrupt-{ts}-{ns}.db")
-    shutil.move(str(db_path), str(quarantine_path))
+    os.replace(str(db_path), str(quarantine_path))
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = Path(str(db_path) + suffix)
         if sidecar.exists():

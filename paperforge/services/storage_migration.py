@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import gc
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import sqlite3
@@ -15,7 +17,14 @@ from pathlib import Path
 from typing import Any
 
 from paperforge.config import bootstrap_config, load_config, resolve_paths, set_config
-from paperforge.core.fs_safe import is_windows_reserved_name, safe_is_dir, safe_is_file, safe_iterdir
+from paperforge.core.fs_safe import (
+    clear_readonly_best_effort,
+    is_windows_reserved_name,
+    safe_is_dir,
+    safe_is_file,
+    safe_iterdir,
+    try_atomic_dir_rename,
+)
 from paperforge.core.io import write_bytes_atomic, write_json_atomic, write_text_atomic
 from paperforge.worker.asset_index import cleanup_or_preserve_workspace_fulltext, sync_workspace_visual_assets
 
@@ -27,6 +36,19 @@ _VISUAL_MD_EMBED_RE = re.compile(
 )
 
 _MERGEABLE_JSONL_LOGS = frozenset({"reading-log.jsonl", "project-log.jsonl", "correction-log.jsonl"})
+_EPHEMERAL_ENGINE_FILES = frozenset({".daemon-state.json", ".DS_Store", "Thumbs.db", "desktop.ini"})
+_ENGINE_SUBDIR_NAMES = (
+    "indexes",
+    "ocr",
+    "logs",
+    "state",
+    "config",
+    "exports",
+    "cache",
+    "methodology",
+    "audits",
+    "worker",
+)
 _JOURNAL_FLUSH_MUTATION_INTERVAL = 50
 _JOURNAL_FLUSH_TIME_INTERVAL_SEC = 1.0
 
@@ -187,7 +209,7 @@ def _merge_jsonl_by_id(
     if conflict_backup_dir is not None and safe_is_file(src_path):
         merged_dir = conflict_backup_dir / "merged_sources"
         merged_dir.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src_path), str(_unique_dest_path(merged_dir, f"{src_path.parent.name}__{src_path.name}")))
+        _move_file_safe(src_path, _unique_dest_path(merged_dir, f"{src_path.parent.name}__{src_path.name}"))
 
     return len(merged)
 
@@ -254,17 +276,148 @@ def _files_same_content(src: Path, dst: Path, *, chunk_bytes: int = 1024 * 1024)
         return False
 
 
-def _move_with_windows_retry(src: Path, dst: Path, *, retries: int = 8, delay_sec: float = 0.25) -> None:
-    """Move a file or directory, retrying transient Windows WinError 32 handle locks."""
+_clear_readonly_best_effort = clear_readonly_best_effort
+_try_atomic_dir_rename = try_atomic_dir_rename
+
+
+def _move_file_safe(src_file: Path, dst_file: Path, *, retries: int = 8, delay_sec: float = 0.25) -> None:
+    """Atomically move a single file across directories, retrying Windows handle locks."""
+    if safe_is_dir(dst_file):
+        raise IsADirectoryError(f"Refusing to move file {src_file} into directory slot {dst_file}")
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(max(1, retries)):
         try:
-            shutil.move(str(src), str(dst))
+            os.rename(str(src_file), str(dst_file))
             return
+        except FileExistsError:
+            raise
         except PermissionError:
+            _clear_readonly_best_effort(src_file)
+            if dst_file.exists():
+                _clear_readonly_best_effort(dst_file)
             if attempt + 1 >= max(1, retries):
                 raise
             gc.collect()
             time.sleep(delay_sec)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            tmp_dst = dst_file.with_name(f".{dst_file.name}.pfmove.tmp")
+            shutil.copy2(str(src_file), str(tmp_dst))
+            os.replace(str(tmp_dst), str(dst_file))
+            src_file.unlink()
+            return
+
+
+def _move_with_windows_retry(src: Path, dst: Path, *, retries: int = 8, delay_sec: float = 0.25) -> None:
+    """Compatibility helper: move a file safely with Windows handle-lock retries."""
+    if safe_is_dir(src):
+        raise IsADirectoryError(f"Use _try_atomic_dir_rename / _move_tree_entries for directory {src}")
+    _move_file_safe(src, dst, retries=retries, delay_sec=delay_sec)
+
+
+def _flatten_nested_self_dir(
+    target_dir: Path,
+    *,
+    dry_run: bool,
+    moved_pairs: list[tuple[Path, Path]] | None = None,
+    conflict_backup_dir: Path | None = None,
+    on_progress=None,
+) -> dict[str, int]:
+    """Self-heal an accidental ``<name>/<name>`` nesting inside *target_dir* (e.g. ``indexes/indexes``)."""
+    from paperforge.services.identity_resolver import is_reparse_or_symlink
+
+    counts = {
+        "moved": 0,
+        "skipped_existing": 0,
+        "conflicts_quarantined": 0,
+        "skipped_user_or_symlink": 0,
+    }
+    nested = target_dir / target_dir.name
+    if not safe_is_dir(nested) or is_reparse_or_symlink(nested):
+        return counts
+    sub = _move_tree_entries(
+        nested,
+        target_dir,
+        dry_run=dry_run,
+        moved_pairs=moved_pairs,
+        conflict_backup_dir=conflict_backup_dir,
+        on_progress=on_progress,
+    )
+    for k in counts:
+        counts[k] += sub[k]
+    if not dry_run:
+        with contextlib.suppress(OSError):
+            if safe_is_dir(nested) and not safe_iterdir(nested):
+                nested.rmdir()
+    return counts
+
+
+def _prune_empty_legacy_tree(legacy_pf: Path, vault_root: Path) -> list[str]:
+    """Remove leftover ephemeral files and empty directories under *legacy_pf*; return remaining items."""
+    from paperforge.services.identity_resolver import is_reparse_or_symlink
+
+    remaining: list[str] = []
+    if not safe_is_dir(legacy_pf):
+        with contextlib.suppress(OSError):
+            if (
+                legacy_pf.parent != vault_root
+                and safe_is_dir(legacy_pf.parent)
+                and not is_reparse_or_symlink(legacy_pf.parent)
+                and not safe_iterdir(legacy_pf.parent)
+            ):
+                legacy_pf.parent.rmdir()
+        return remaining
+
+    for root, dirs, files in os.walk(str(legacy_pf), topdown=False, followlinks=False):
+        root_p = Path(root)
+        if is_windows_reserved_name(root_p.name) or is_reparse_or_symlink(root_p):
+            continue
+        for fname in files:
+            fpath = root_p / fname
+            if is_windows_reserved_name(fname) or is_reparse_or_symlink(fpath):
+                continue
+            is_zero_wal = False
+            if fname.endswith(("-wal", "-shm")):
+                with contextlib.suppress(OSError):
+                    is_zero_wal = fpath.stat().st_size == 0
+            if fname in _EPHEMERAL_ENGINE_FILES or is_zero_wal:
+                with contextlib.suppress(OSError):
+                    _clear_readonly_best_effort(fpath)
+                    fpath.unlink()
+        for dname in dirs:
+            dpath = root_p / dname
+            if is_windows_reserved_name(dname) or is_reparse_or_symlink(dpath):
+                continue
+            with contextlib.suppress(OSError):
+                if safe_is_dir(dpath) and not safe_iterdir(dpath):
+                    _clear_readonly_best_effort(dpath)
+                    dpath.rmdir()
+
+    with contextlib.suppress(OSError):
+        if safe_is_dir(legacy_pf) and not safe_iterdir(legacy_pf):
+            _clear_readonly_best_effort(legacy_pf)
+            legacy_pf.rmdir()
+    with contextlib.suppress(OSError):
+        if (
+            legacy_pf.parent != vault_root
+            and safe_is_dir(legacy_pf.parent)
+            and not is_reparse_or_symlink(legacy_pf.parent)
+            and not safe_iterdir(legacy_pf.parent)
+        ):
+            _clear_readonly_best_effort(legacy_pf.parent)
+            legacy_pf.parent.rmdir()
+
+    if safe_is_dir(legacy_pf):
+        for root, _dirs, files in os.walk(str(legacy_pf), topdown=True, followlinks=False):
+            root_p = Path(root)
+            for fname in sorted(files):
+                fpath = root_p / fname
+                try:
+                    remaining.append(fpath.relative_to(vault_root).as_posix())
+                except ValueError:
+                    remaining.append(str(fpath))
+    return sorted(remaining)
 
 
 def _move_tree_entries(
@@ -278,10 +431,11 @@ def _move_tree_entries(
 ) -> dict[str, int]:
     """Move directories and files from *src_dir* into *dst_dir* safely.
 
-    Never overwrites existing destination files blindly. Applies WAL quiesce,
-    Rich-Wins arbitration for ``paperforge.db`` and ``formal-library.json``,
-    union-by-id merge for permanent JSONL logs, and SHA-256 quarantine for
-    other collisions.
+    Never nests ``dir/dir`` via ``shutil.move``, falls back to recursive per-file
+    merging when a directory rename is blocked or already exists, self-heals any
+    accidental nested ``<name>/<name>`` folders, applies Rich-Wins arbitration for
+    ``paperforge.db`` and ``formal-library.json``, union-merges permanent JSONL
+    logs, and quarantines remaining collisions with chunked SHA-256 verification.
     """
     from paperforge.services.identity_resolver import is_reparse_or_symlink
 
@@ -301,8 +455,15 @@ def _move_tree_entries(
     if not dry_run:
         dst_dir.mkdir(parents=True, exist_ok=True)
     for child in safe_iterdir(src_dir):
+        if not child.exists():
+            continue
         if is_windows_reserved_name(child.name) or is_reparse_or_symlink(child):
             counts["skipped_user_or_symlink"] += 1
+            continue
+        if child.name in _EPHEMERAL_ENGINE_FILES and safe_is_file(child):
+            if not dry_run:
+                with contextlib.suppress(OSError):
+                    child.unlink()
             continue
         # Remove empty 0-byte SQLite WAL/SHM sidecars so they do not clutter cutover or collide
         if child.name.endswith(("-wal", "-shm")) and safe_is_file(child):
@@ -327,15 +488,46 @@ def _move_tree_entries(
             _ensure_wal_quiesced(child)
 
         target = dst_dir / child.name
-        if not target.exists():
-            if not dry_run:
-                _move_with_windows_retry(child, target)
-                if moved_pairs is not None:
-                    moved_pairs.append((child, target))
-                if on_progress is not None:
-                    on_progress()
-            counts["moved"] += 1
-        elif safe_is_dir(child) and safe_is_dir(target):
+
+        if safe_is_dir(child):
+            if safe_is_dir(target):
+                healed = _flatten_nested_self_dir(
+                    target,
+                    dry_run=dry_run,
+                    moved_pairs=None,
+                    conflict_backup_dir=conflict_backup_dir,
+                    on_progress=on_progress,
+                )
+                for k in counts:
+                    counts[k] += healed[k]
+
+            if not target.exists():
+                if dry_run:
+                    counts["moved"] += 1
+                    continue
+                if _try_atomic_dir_rename(child, target):
+                    if moved_pairs is not None:
+                        moved_pairs.append((child, target))
+                    if on_progress is not None:
+                        on_progress()
+                    counts["moved"] += 1
+                    continue
+                # Atomic directory rename failed (locked file or concurrent creation): merge entry-by-entry
+                target.mkdir(parents=True, exist_ok=True)
+            elif safe_is_file(target):
+                if conflict_backup_dir is None:
+                    counts["skipped_existing"] += 1
+                    continue
+                if not dry_run:
+                    dest_dir = conflict_backup_dir / "conflicts"
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    archived_file = _unique_dest_path(dest_dir, f"{target.parent.name}__{target.name}")
+                    _move_file_safe(target, archived_file)
+                    if moved_pairs is not None:
+                        moved_pairs.append((target, archived_file))
+                    target.mkdir(parents=True, exist_ok=True)
+                counts["conflicts_quarantined"] += 1
+
             sub = _move_tree_entries(
                 child,
                 target,
@@ -344,15 +536,31 @@ def _move_tree_entries(
                 conflict_backup_dir=conflict_backup_dir,
                 on_progress=on_progress,
             )
-            counts["moved"] += sub["moved"]
-            counts["skipped_existing"] += sub["skipped_existing"]
-            counts["conflicts_quarantined"] += sub["conflicts_quarantined"]
-            counts["skipped_user_or_symlink"] += sub["skipped_user_or_symlink"]
+            for k in counts:
+                counts[k] += sub[k]
             if not dry_run:
                 with contextlib.suppress(OSError):
                     if not safe_iterdir(child):
                         child.rmdir()
-        elif safe_is_file(child) and safe_is_file(target) and conflict_backup_dir is not None:
+            continue
+
+        # Single-file handling
+        if not target.exists():
+            if dry_run:
+                counts["moved"] += 1
+                continue
+            try:
+                _move_file_safe(child, target)
+                if moved_pairs is not None:
+                    moved_pairs.append((child, target))
+                if on_progress is not None:
+                    on_progress()
+                counts["moved"] += 1
+                continue
+            except FileExistsError as exc:
+                logger.debug("concurrent destination appeared during move for %s: %s", target, exc)
+
+        if safe_is_file(child) and safe_is_file(target) and conflict_backup_dir is not None:
             if child.name in _MERGEABLE_JSONL_LOGS:
                 if not dry_run:
                     _merge_jsonl_by_id(child, target, conflict_backup_dir)
@@ -370,8 +578,8 @@ def _move_tree_entries(
                         loser_dir = conflict_backup_dir / "rich_wins_loser"
                         loser_dir.mkdir(parents=True, exist_ok=True)
                         archived_loser = _unique_dest_path(loser_dir, f"{target.parent.name}__{target.name}")
-                        _move_with_windows_retry(target, archived_loser)
-                        _move_with_windows_retry(child, target)
+                        _move_file_safe(target, archived_loser)
+                        _move_file_safe(child, target)
                         if moved_pairs is not None:
                             moved_pairs.append((target, archived_loser))
                             moved_pairs.append((child, target))
@@ -387,8 +595,8 @@ def _move_tree_entries(
                         loser_dir = conflict_backup_dir / "rich_wins_loser"
                         loser_dir.mkdir(parents=True, exist_ok=True)
                         archived_loser = _unique_dest_path(loser_dir, f"{target.parent.name}__{target.name}")
-                        _move_with_windows_retry(target, archived_loser)
-                        _move_with_windows_retry(child, target)
+                        _move_file_safe(target, archived_loser)
+                        _move_file_safe(child, target)
                         if moved_pairs is not None:
                             moved_pairs.append((target, archived_loser))
                             moved_pairs.append((child, target))
@@ -403,7 +611,18 @@ def _move_tree_entries(
                 dest_dir = conflict_backup_dir / sub_dir
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 dest = _unique_dest_path(dest_dir, f"{child.parent.name}__{child.name}")
-                _move_with_windows_retry(child, dest)
+                _move_file_safe(child, dest)
+                if moved_pairs is not None:
+                    moved_pairs.append((child, dest))
+                if on_progress is not None:
+                    on_progress()
+            counts["conflicts_quarantined"] += 1
+        elif safe_is_file(child) and safe_is_dir(target) and conflict_backup_dir is not None:
+            if not dry_run:
+                dest_dir = conflict_backup_dir / "conflicts"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = _unique_dest_path(dest_dir, f"{child.parent.name}__{child.name}")
+                _move_file_safe(child, dest)
                 if moved_pairs is not None:
                     moved_pairs.append((child, dest))
                 if on_progress is not None:
@@ -444,9 +663,18 @@ def _rollback_mutations(
                 asset_path.unlink()
     for src_p, dst_p in reversed(moved_pairs):
         with contextlib.suppress(OSError):
-            if dst_p.exists() and not src_p.exists():
+            if not dst_p.exists():
+                continue
+            if safe_is_dir(dst_p):
+                if not src_p.exists():
+                    src_p.parent.mkdir(parents=True, exist_ok=True)
+                    if not _try_atomic_dir_rename(dst_p, src_p):
+                        _move_tree_entries(dst_p, src_p, dry_run=False)
+                elif safe_is_dir(src_p):
+                    _move_tree_entries(dst_p, src_p, dry_run=False)
+            elif not src_p.exists():
                 src_p.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(dst_p), str(src_p))
+                _move_file_safe(dst_p, src_p)
 
 
 def _validate_vault_contained_path(

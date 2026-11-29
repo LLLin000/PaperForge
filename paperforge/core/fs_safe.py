@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import os
+import stat
+import time
 from pathlib import Path
 
 _WIN_RESERVED_NAMES = frozenset(
@@ -142,3 +146,42 @@ def safe_rglob(
         return sorted(matched)
     matched.sort()
     return matched
+
+
+def clear_readonly_best_effort(path: Path) -> None:
+    """Clear read-only bit best-effort while preserving POSIX directory execute/traverse bits."""
+    with contextlib.suppress(OSError):
+        cur_mode = os.stat(str(path)).st_mode
+        add_bits = stat.S_IWUSR | stat.S_IRUSR | (stat.S_IXUSR if stat.S_ISDIR(cur_mode) else 0)
+        os.chmod(str(path), stat.S_IMODE(cur_mode) | add_bits)
+
+
+def try_atomic_dir_rename(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    retries: int = 4,
+    delay_sec: float = 0.2,
+) -> bool:
+    """Attempt an atomic O(1) directory rename without ever calling ``shutil.move``.
+
+    Never falls back to ``copytree`` + ``rmtree`` and never nests ``src_dir`` inside an
+    already-existing ``dst_dir``; returning ``False`` signals the caller to handle conflicts.
+    """
+    for attempt in range(max(1, retries)):
+        if dst_dir.exists():
+            return False
+        try:
+            os.rename(str(src_dir), str(dst_dir))
+            return True
+        except FileExistsError:
+            return False
+        except PermissionError:
+            clear_readonly_best_effort(src_dir)
+            if attempt + 1 >= max(1, retries):
+                return False
+            gc.collect()
+            time.sleep(delay_sec)
+        except OSError:
+            return False
+    return False

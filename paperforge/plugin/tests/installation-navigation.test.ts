@@ -705,19 +705,44 @@ function polyfillHTMLElement() {
   if (!proto.createEl) {
     proto.createEl = function (
       tag: string,
-      opts?: Record<string, unknown>
+      opts?: string | Record<string, unknown>
     ): HTMLElement {
       const el = doc.createElement(tag);
-      if (opts?.cls) el.className = String(opts.cls);
-      if (opts?.text) el.textContent = String(opts.text);
-      if (opts?.attr) {
-        const attrs = opts.attr as Record<string, string>;
-        for (const [k, v] of Object.entries(attrs)) {
-          el.setAttribute(k, v);
+      if (typeof opts === "string") {
+        el.className = opts;
+      } else if (opts) {
+        if (opts.cls) el.className = String(opts.cls);
+        if (opts.text !== undefined) el.textContent = String(opts.text);
+        if (opts.type && "type" in el) {
+          (el as HTMLInputElement).type = String(opts.type);
+        }
+        if (opts.attr) {
+          const attrs = opts.attr as Record<string, string>;
+          for (const [k, v] of Object.entries(attrs)) {
+            el.setAttribute(k, v);
+          }
         }
       }
       this.appendChild(el);
       return el;
+    };
+  }
+
+  if (!proto.createSpan) {
+    proto.createSpan = function (
+      opts?: string | Record<string, unknown>
+    ): HTMLElement {
+      return (this as unknown as { createEl: Function }).createEl("span", opts);
+    };
+  }
+
+  if (!proto.addClass) {
+    proto.addClass = function (...cls: string[]) {
+      for (const c of cls) {
+        for (const p of String(c).split(/\s+/).filter(Boolean)) {
+          this.classList.add(p);
+        }
+      }
     };
   }
 
@@ -2017,19 +2042,19 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       } as any
     );
     (tab as any)._resolveRuntimeCommand = () => ({ path: "python", args: [] });
-    const ptrSpy = vi
-      .spyOn(fs, "readFileSync")
-      .mockImplementation(((p: fs.PathOrFileDescriptor) => {
-        if (String(p).endsWith("pointer.json")) {
-          return JSON.stringify({
-            schema_version: 1,
-            python_path: "/opt/pf/python",
-            environment_root: "/opt/pf",
-            paperforge_version: "2.0.0",
-          });
-        }
-        return "{}";
-      }) as typeof fs.readFileSync);
+    const ptrSpy = vi.spyOn(fs, "readFileSync").mockImplementation(((
+      p: fs.PathOrFileDescriptor
+    ) => {
+      if (String(p).endsWith("pointer.json")) {
+        return JSON.stringify({
+          schema_version: 1,
+          python_path: "/opt/pf/python",
+          environment_root: "/opt/pf",
+          paperforge_version: "2.0.0",
+        });
+      }
+      return "{}";
+    }) as typeof fs.readFileSync);
 
     const root = document.createElement("div");
     tab.containerEl = root;
@@ -2047,7 +2072,8 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       expect(navRows).toHaveLength(5);
       expect(root.querySelector(".pf-cc-inline-drawer")).toBeNull();
       // 4 clean topbar tabs: Overview, Modules, Appearance, Help
-      const topbarTabs = root.querySelectorAll<HTMLElement>(".pf-cc-topbar-tab");
+      const topbarTabs =
+        root.querySelectorAll<HTMLElement>(".pf-cc-topbar-tab");
       expect(topbarTabs).toHaveLength(4);
 
       // Clicking OCR navigates cleanly to dedicated Module Detail page (ocr)
@@ -2078,7 +2104,9 @@ describe("Issue #356 recovery: openSetupJourney", () => {
         root.querySelector('[data-pf-testid="cc-explore-checklist"]')
       ).toBeTruthy();
       (
-        root.querySelector('[data-pf-testid="cc-explore-dismiss"]') as HTMLElement
+        root.querySelector(
+          '[data-pf-testid="cc-explore-dismiss"]'
+        ) as HTMLElement
       )?.click();
       expect(
         root.querySelector('[data-pf-testid="cc-explore-checklist"]')
@@ -2405,9 +2433,8 @@ describe("Issue #356 recovery: openSetupJourney", () => {
   });
 
   it("PF-RT-004 / PF-RT-010: resolveSetupDecision treats null pointer as engine_not_installed even when cached installation is ready, and honors minEngineVersion", async () => {
-    const { resolveSetupDecision } = await import(
-      "../src/services/setup-decision-tree"
-    );
+    const { resolveSetupDecision } =
+      await import("../src/services/setup-decision-tree");
     const readyInst = {
       ...createUnknownEnvelope("installation"),
       user_state: "ready" as const,
@@ -2562,7 +2589,9 @@ describe("Issue #356 recovery: openSetupJourney", () => {
 
     const existsSpy = vi
       .spyOn(fs, "existsSync")
-      .mockImplementation((p: fs.PathLike) => String(p) === "/vault/.paperforge");
+      .mockImplementation(
+        (p: fs.PathLike) => String(p) === "/vault/.paperforge"
+      );
     try {
       const detailHost = document.createElement("div");
       (tab as any)._renderInstallationDetail(detailHost, { inline: true });
@@ -2573,6 +2602,355 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       expect(vals).not.toContain(".paperforge/PaperForge");
     } finally {
       existsSpy.mockRestore();
+    }
+  });
+
+  it("Journey 4: openUpgradeModal cutover re-hydrates system_dir='.paperforge', mirrors, and background probes even after probeAll was reaped", async () => {
+    const { PaperForgeUpgradeModal } =
+      await import("../src/views/upgrade-modal");
+    const saveSettings = vi.fn(async () => undefined);
+    const hydrateSpy = vi.fn(async () => undefined);
+    const refreshReadModelsSpy = vi.fn();
+    const displaySpy = vi.fn();
+    const vaultUpgradeApply = vi.fn(async () => ({
+      dry_run: false,
+      applied: true,
+      fast_cutover: true,
+      executed_steps: [{ step: "fast_storage_cutover", result: {} }],
+      errors: [],
+    }));
+    const daemonSubmitJob = vi.fn(async () => ({ accepted: true }));
+    const configSet = vi.fn(async () => undefined);
+    const refreshUpgradePlan = vi.fn(async () => ({
+      provenance: { needs_upgrade: false },
+    }));
+    const refreshBaseSnapshot = vi.fn(async () => undefined);
+
+    const plan = {
+      schema_version: 2,
+      provenance: {
+        state: "veteran_legacy",
+        needs_upgrade: true,
+        legacy_engine_dir: "System/PaperForge",
+      },
+      summary: {
+        protected_workspaces: 10,
+        auto_migratable: 3,
+        cleanup_candidates: 0,
+      },
+      census: { pf_canonical: { workspaces: 10 } },
+      cleanup_candidates: [],
+      category_c_tamper: [],
+    };
+
+    const pluginLike: Record<string, any> = {
+      app: { vault: { adapter: { basePath: "/vault" } } },
+      settings: {
+        system_dir: "System",
+        zotero_source_mode: "sqlite",
+        zotero_selected_collections: ["C1"],
+        zotero_data_dir: "/zotero",
+      },
+      _upgradePlanCache: plan,
+      _settingTab: {
+        _refreshAllReadModels: refreshReadModelsSpy,
+        display: displaySpy,
+      },
+      saveSettings,
+      refreshUpgradePlan,
+      refreshBaseSnapshot,
+      _hydrateConfigMirrors: hydrateSpy,
+      dismissUpgradeBannerForSession: vi.fn(),
+      isHealing: () => false,
+      _autoSync: vi.fn(),
+      getClient: () => ({
+        vaultUpgradeApply,
+        daemonSubmitJob,
+        configSet,
+        zoteroDetect: vi.fn(async () => ({
+          found: true,
+          zotero_dir: "/zotero",
+          total_papers: 10,
+          collections: [
+            { key: "C1", name: "Sports", item_count: 10, top_level: true },
+          ],
+        })),
+      }),
+      _buildUpgradeZoteroContext:
+        PaperForgePlugin.prototype["_buildUpgradeZoteroContext"],
+    };
+
+    let openedModal: InstanceType<typeof PaperForgeUpgradeModal> | null = null;
+    const openSpy = vi
+      .spyOn(PaperForgeUpgradeModal.prototype, "open")
+      .mockImplementation(function (this: any) {
+        openedModal = this;
+        this.onOpen?.();
+      });
+    try {
+      await PaperForgePlugin.prototype.openUpgradeModal.call(pluginLike);
+      expect(openedModal).not.toBeNull();
+      const applyBtn = openedModal!.contentEl.querySelector(
+        '[data-pf-testid="upgrade-apply-btn"]'
+      ) as HTMLButtonElement;
+      expect(applyBtn).not.toBeNull();
+      applyBtn.click();
+
+      await vi.waitFor(() => {
+        expect(vaultUpgradeApply).toHaveBeenCalledTimes(1);
+        expect(refreshReadModelsSpy).toHaveBeenCalledWith({ background: true });
+      });
+      expect(pluginLike.settings.system_dir).toBe(".paperforge");
+      expect(saveSettings).toHaveBeenCalled();
+      expect(hydrateSpy).toHaveBeenCalledWith("/vault");
+      expect(refreshUpgradePlan).toHaveBeenCalled();
+      expect(pluginLike._syncAfterHealVault).toBe("/vault");
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("Journey 4b: openUpgradeModal handles partial plan safely, shows error + re-enables buttons on failure, and succeeds on retry", async () => {
+    const { PaperForgeUpgradeModal } =
+      await import("../src/views/upgrade-modal");
+    const saveSettings = vi.fn(async () => undefined);
+    const hydrateSpy = vi.fn(async () => undefined);
+    const refreshReadModelsSpy = vi.fn();
+    let attempt = 0;
+    const vaultUpgradeApply = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return {
+          dry_run: false,
+          applied: false,
+          fast_cutover: true,
+          executed_steps: [],
+          errors: [{ step: "fast_storage_cutover", error: "DB file locked" }],
+        };
+      }
+      return {
+        dry_run: false,
+        applied: true,
+        fast_cutover: true,
+        executed_steps: [{ step: "fast_storage_cutover", result: {} }],
+        errors: [],
+      };
+    });
+
+    const partialPlan = {
+      schema_version: 2,
+      provenance: {
+        state: "veteran_legacy",
+        needs_upgrade: true,
+        legacy_engine_dir: "System/PaperForge",
+      },
+      // Intentionally omit category_a_auto / summary / census to verify defensive rendering
+    } as any;
+
+    const pluginLike: Record<string, any> = {
+      app: { vault: { adapter: { basePath: "/vault" } } },
+      settings: { system_dir: "System" },
+      _upgradePlanCache: partialPlan,
+      _settingTab: { _refreshAllReadModels: refreshReadModelsSpy },
+      saveSettings,
+      refreshUpgradePlan: vi.fn(async () => ({
+        provenance: { needs_upgrade: false },
+      })),
+      refreshBaseSnapshot: vi.fn(async () => undefined),
+      _hydrateConfigMirrors: hydrateSpy,
+      dismissUpgradeBannerForSession: vi.fn(),
+      isHealing: () => false,
+      _autoSync: vi.fn(),
+      getClient: () => ({
+        vaultUpgradeApply,
+        daemonSubmitJob: vi.fn(async () => ({ accepted: true })),
+        configSet: vi.fn(async () => undefined),
+      }),
+      _buildUpgradeZoteroContext:
+        PaperForgePlugin.prototype["_buildUpgradeZoteroContext"],
+    };
+
+    let openedModal: InstanceType<typeof PaperForgeUpgradeModal> | null = null;
+    const openSpy = vi
+      .spyOn(PaperForgeUpgradeModal.prototype, "open")
+      .mockImplementation(function (this: any) {
+        openedModal = this;
+        this.onOpen?.();
+      });
+    try {
+      await PaperForgePlugin.prototype.openUpgradeModal.call(pluginLike);
+      expect(openedModal).not.toBeNull();
+      const applyBtn = openedModal!.contentEl.querySelector(
+        '[data-pf-testid="upgrade-apply-btn"]'
+      ) as HTMLButtonElement;
+      const deferBtn = openedModal!.contentEl.querySelector(
+        '[data-pf-testid="upgrade-defer-btn"]'
+      ) as HTMLButtonElement;
+
+      // Attempt 1 fails -> buttons re-enabled and error shown
+      applyBtn.click();
+      await vi.waitFor(() => {
+        expect(vaultUpgradeApply).toHaveBeenCalledTimes(1);
+        const errEl = openedModal!.contentEl.querySelector(
+          ".pf-upgrade-error-msg"
+        );
+        expect(errEl?.textContent || "").toMatch(/locked/i);
+      });
+      expect(applyBtn.disabled).toBe(false);
+      expect(deferBtn.disabled).toBe(false);
+
+      // Attempt 2 succeeds -> cutover hydrates settings & mirrors
+      applyBtn.click();
+      await vi.waitFor(() => {
+        expect(vaultUpgradeApply).toHaveBeenCalledTimes(2);
+        expect(refreshReadModelsSpy).toHaveBeenCalledWith({ background: true });
+      });
+      expect(pluginLike.settings.system_dir).toBe(".paperforge");
+      expect(saveSettings).toHaveBeenCalled();
+      expect(hydrateSpy).toHaveBeenCalledWith("/vault");
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("Journey 4c: chaotic double-clicks, toggle churn, and multi-failure retries keep single-flight safety and never trap buttons", async () => {
+    const { PaperForgeUpgradeModal } =
+      await import("../src/views/upgrade-modal");
+    const saveSettings = vi.fn(async () => undefined);
+    const hydrateSpy = vi.fn(async () => undefined);
+    const refreshReadModelsSpy = vi.fn();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let callCount = 0;
+
+    const vaultUpgradeApply = vi.fn(async () => {
+      callCount += 1;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 10));
+      inFlight -= 1;
+      if (callCount <= 2) {
+        return {
+          dry_run: false,
+          applied: false,
+          fast_cutover: true,
+          executed_steps: [],
+          errors: [{ step: "fast_storage_cutover", error: "transient lock" }],
+        };
+      }
+      return {
+        dry_run: false,
+        applied: true,
+        fast_cutover: true,
+        executed_steps: [{ step: "fast_storage_cutover", result: {} }],
+        errors: [],
+      };
+    });
+
+    const pluginLike: Record<string, any> = {
+      app: { vault: { adapter: { basePath: "/vault" } } },
+      settings: {
+        system_dir: "System",
+        zotero_source_mode: "sqlite",
+        zotero_selected_collections: ["C1"],
+        zotero_data_dir: "/zotero",
+      },
+      _upgradePlanCache: {
+        schema_version: 2,
+        provenance: {
+          state: "veteran_legacy",
+          needs_upgrade: true,
+          legacy_engine_dir: "System/PaperForge",
+        },
+        category_a_auto: [
+          {
+            id: "storage.move_to_dot_paperforge",
+            title: "Move engine storage",
+            detail: "Atomic cutover",
+            fast_cutover: true,
+          },
+        ],
+        summary: { auto_count: 1 },
+        census: { pf_canonical: { workspaces: 5 } },
+        category_c_tamper: [],
+      },
+      _settingTab: { _refreshAllReadModels: refreshReadModelsSpy },
+      saveSettings,
+      refreshUpgradePlan: vi.fn(async () => ({
+        provenance: { needs_upgrade: false },
+      })),
+      refreshBaseSnapshot: vi.fn(async () => undefined),
+      _hydrateConfigMirrors: hydrateSpy,
+      dismissUpgradeBannerForSession: vi.fn(),
+      isHealing: () => false,
+      _autoSync: vi.fn(),
+      getClient: () => ({
+        vaultUpgradeApply,
+        daemonSubmitJob: vi.fn(async () => ({ accepted: true })),
+        configSet: vi.fn(async () => undefined),
+        zoteroDetect: vi.fn(async () => ({
+          found: true,
+          zotero_dir: "/zotero",
+          total_papers: 5,
+          collections: [
+            { key: "C1", name: "Sports", item_count: 5, top_level: true },
+          ],
+        })),
+      }),
+      _buildUpgradeZoteroContext:
+        PaperForgePlugin.prototype["_buildUpgradeZoteroContext"],
+    };
+
+    let openedModal: InstanceType<typeof PaperForgeUpgradeModal> | null = null;
+    const openSpy = vi
+      .spyOn(PaperForgeUpgradeModal.prototype, "open")
+      .mockImplementation(function (this: any) {
+        openedModal = this;
+        this.onOpen?.();
+      });
+    try {
+      await PaperForgePlugin.prototype.openUpgradeModal.call(pluginLike);
+      const root = openedModal!.contentEl;
+      const applyBtn = root.querySelector(
+        '[data-pf-testid="upgrade-apply-btn"]'
+      ) as HTMLButtonElement;
+      const deferBtn = root.querySelector(
+        '[data-pf-testid="upgrade-defer-btn"]'
+      ) as HTMLButtonElement;
+      const discBtn = root.querySelector(
+        '[data-pf-testid="upgrade-disclosure-toggle"]'
+      ) as HTMLButtonElement;
+
+      // Chaotic disclosure toggling + rapid double-clicks during first failing attempt
+      discBtn?.click();
+      discBtn?.click();
+      applyBtn.click();
+      applyBtn.click();
+      deferBtn.click();
+      await vi.waitFor(() => expect(callCount).toBe(1));
+      await vi.waitFor(() => expect(applyBtn.disabled).toBe(false));
+      expect(maxInFlight).toBe(1);
+
+      // Second chaotic retry (also double-clicked) -> fails again, recovers cleanly
+      applyBtn.click();
+      applyBtn.click();
+      await vi.waitFor(() => expect(callCount).toBe(2));
+      await vi.waitFor(() => expect(applyBtn.disabled).toBe(false));
+      expect(deferBtn.disabled).toBe(false);
+      expect(maxInFlight).toBe(1);
+
+      // Third retry succeeds
+      applyBtn.click();
+      await vi.waitFor(() => {
+        expect(callCount).toBe(3);
+        expect(refreshReadModelsSpy).toHaveBeenCalledWith({ background: true });
+      });
+      expect(maxInFlight).toBe(1);
+      expect(pluginLike.settings.system_dir).toBe(".paperforge");
+      expect(saveSettings).toHaveBeenCalled();
+      expect(hydrateSpy).toHaveBeenCalledWith("/vault");
+    } finally {
+      openSpy.mockRestore();
     }
   });
 });
