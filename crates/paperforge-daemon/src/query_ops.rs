@@ -57,7 +57,7 @@ pub fn open_readonly_db(db_path: &Path) -> Option<Connection> {
     Some(conn)
 }
 
-fn table_exists(conn: &Connection, name: &str) -> bool {
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
         [name],
@@ -84,7 +84,7 @@ struct DbPaperRow {
     collections: Option<Vec<Value>>,
 }
 
-fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+pub(crate) fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
     let sql = format!("PRAGMA table_info({table})");
     conn.prepare(&sql)
         .and_then(|mut st| {
@@ -2082,7 +2082,7 @@ fn resolve_pdf_for_key(
     Ok(None)
 }
 
-fn replay_active_annotations(ws_dir: &Path, current_sha: &str) -> Vec<Value> {
+pub(crate) fn replay_active_annotations(ws_dir: &Path, current_sha: &str) -> Vec<Value> {
     let jsonl_path = ws_dir.join("annotations.jsonl");
     let Ok(raw) = fs::read_to_string(jsonl_path) else {
         return Vec::new();

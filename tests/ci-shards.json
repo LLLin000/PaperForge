@@ -317,11 +317,12 @@
   "tests/test_ocr_runtime_preflight.py": 0,
   "tests/test_paper_context_evidence.py": 1,
   "tests/test_retrieve_evidence.py": 2,
-  "tests/test_system_performance_benchmark.py": 3,
-  "tests/test_tracked_files_present.py": 0,
-  "tests/test_x04_kill_terminal.py": 1,
-  "tests/unit/memory/test_context.py": 2,
-  "tests/unit/test_config_lock_concurrency.py": 3,
-  "tests/cli/test_contract_helpers.py": 0
+  "tests/test_rust_board_parity.py": 3,
+  "tests/test_system_performance_benchmark.py": 0,
+  "tests/test_tracked_files_present.py": 1,
+  "tests/test_x04_kill_terminal.py": 2,
+  "tests/unit/memory/test_context.py": 3,
+  "tests/unit/test_config_lock_concurrency.py": 0,
+  "tests/cli/test_contract_helpers.py": 1
  }
 }

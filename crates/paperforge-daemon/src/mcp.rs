@@ -9,13 +9,17 @@
 //! - Non-destructive vault-local MCP config installation (`.mcp.json`,
 //!   `.cursor/mcp.json`, `opencode.json`) that never clobbers unrelated servers
 
+use crate::board_ops::{
+    build_paper_board_native, pull_paper_artifacts_native, try_read_indexed_paper_native,
+    try_retrieve_bm25_native,
+};
 use crate::brief::{build_agent_brief, discover_vault_from_cwd, query_library_filtered};
 use crate::config_ops::{load_canonical_config, pf_err, pf_ok, strip_verbatim_prefix, PF_VERSION};
 use crate::platform::{
     acquire_advisory_lock, atomic_write_bytes, attach_child_to_job, is_pid_alive,
     kill_process_tree, now_unix_secs,
 };
-use crate::query_ops::{resolve_engine_dir, try_handle_search_cli};
+use crate::query_ops::{resolve_engine_dir, try_handle_annotations_cli, try_handle_search_cli};
 use crate::supervisor::NativeControlDaemon;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -1747,6 +1751,35 @@ pub fn mcp_tools_list() -> Value {
                 }
             }),
             json!({
+                "name": "paperforge_paper_board",
+                "description": "Fast (<5ms) native Rust Blackboard for a single paper with strict epistemic separation: Tier 1 primary source inventory (index_status, structure tree, figure/table objects), Tier 2 user highlights & questions, and Tier 3 historical AI memory/annotations/reading-log pointers only (call paperforge_pull to hydrate by ID).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["paper_key"],
+                    "properties": {
+                        "paper_key": { "type": "string", "description": "Canonical Zotero key, citation_key, or DOI." },
+                        "vault": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "paperforge_pull",
+                "description": "Fast (<3ms) pull-by-ID accessor for lazy hydration of folded Paper Board items (memory facets, annotations, reading_log, structure nodes, or figure/table objects).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["paper_key", "kind"],
+                    "properties": {
+                        "paper_key": { "type": "string", "description": "Canonical Zotero key, citation_key, or DOI." },
+                        "kind": { "type": "string", "enum": ["memory", "annotations", "reading_log", "structure", "objects"] },
+                        "ids": { "type": "array", "items": { "type": "string" }, "description": "Optional facet slugs, ann_ids, log IDs, node_ids, or object_ids to pull." },
+                        "author": { "type": "string", "enum": ["user", "agent"], "description": "Optional filter when kind='annotations'." },
+                        "lens": { "type": "string", "enum": ["skeleton", "methods", "critique", "custom"] },
+                        "page": { "type": "integer", "minimum": 1 },
+                        "vault": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
                 "name": "paperforge_paper_context",
                 "description": "Load full context pack for a single paper including structure tree, fulltext path, user PDF annotations/questions, AI annotations, and Living Paper Memory Card facets.",
                 "inputSchema": {
@@ -2784,6 +2817,64 @@ fn execute_mcp_tool_with_meta(
             }
             Ok(call_python_tool(daemon, &vault, &argv, None))
         }
+        "paperforge_paper_board" => {
+            let key = args
+                .get("paper_key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if key.is_empty() {
+                return (Ok(tool_err("`paper_key` is required.")), Some(vault), None);
+            }
+            if let Err(e) = validate_no_nul(key, "paper_key") {
+                return (Ok(tool_err(&e)), Some(vault), None);
+            }
+            match build_paper_board_native(&vault, key) {
+                Ok(data) => Ok(tool_ok(pf_ok("paper-board", data))),
+                Err(msg) => Ok(tool_ok(pf_err("paper-board", "PATH_NOT_FOUND", &msg, json!({}), &[]))),
+            }
+        }
+        "paperforge_pull" => {
+            let key = args
+                .get("paper_key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if key.is_empty() || kind.is_empty() {
+                return (Ok(tool_err("`paper_key` and `kind` are required.")), Some(vault), None);
+            }
+            if let Err(e) = validate_no_nul(key, "paper_key") {
+                return (Ok(tool_err(&e)), Some(vault), None);
+            }
+            if let Err(e) = validate_enum(
+                kind,
+                &["memory", "annotations", "reading_log", "structure", "objects"],
+                "kind",
+            ) {
+                return (Ok(tool_err(&e)), Some(vault), None);
+            }
+            let ids: Vec<String> = args
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let author = args.get("author").and_then(|v| v.as_str());
+            let lens = args.get("lens").and_then(|v| v.as_str());
+            let page = args.get("page").and_then(|v| v.as_i64());
+            match pull_paper_artifacts_native(&vault, key, kind, &ids, author, lens, page) {
+                Ok(data) => Ok(tool_ok(pf_ok("pull", data))),
+                Err(msg) => Ok(tool_ok(pf_err("pull", "PATH_NOT_FOUND", &msg, json!({}), &[]))),
+            }
+        }
         "paperforge_paper_context" => {
             let key = args
                 .get("key")
@@ -2821,54 +2912,81 @@ fn execute_mcp_tool_with_meta(
             if let Err(e) = validate_no_nul(key, "paper_key") {
                 return (Ok(tool_err(&e)), Some(vault), None);
             }
-            let mut argv = vec!["read".to_string()];
-            if let Some(pages) = args
+            let pages_opt = args
                 .get("pages")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if let Some(pages) = pages_opt {
                 if let Err(e) = validate_no_nul(pages, "pages") {
                     return (Ok(tool_err(&e)), Some(vault), None);
                 }
-                argv.push("--pages".into());
-                argv.push(pages.into());
             }
-            if let Some(sec) = args
+            let sec_opt = args
                 .get("section")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if let Some(sec) = sec_opt {
                 if let Err(e) = validate_no_nul(sec, "section") {
                     return (Ok(tool_err(&e)), Some(vault), None);
                 }
-                argv.push("--section".into());
-                argv.push(sec.into());
             }
-            if let Some(mc) = args.get("max_chars").and_then(|v| v.as_i64()) {
-                argv.push("--max-chars".into());
-                argv.push(mc.clamp(500, 200_000).to_string());
-            }
-            if let Some(src) = args
+            let max_chars = args
+                .get("max_chars")
+                .and_then(|v| v.as_i64())
+                .map(|n| n.clamp(500, 200_000) as usize)
+                .unwrap_or(40_000);
+            let src_opt = args
                 .get("source")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if let Some(src) = src_opt {
                 if let Err(e) = validate_enum(src, &["auto", "fulltext", "pdf"], "source") {
                     return (Ok(tool_err(&e)), Some(vault), None);
                 }
-                argv.push("--source".into());
-                argv.push(src.into());
             }
-            if args.get("with_anchors").and_then(|v| v.as_bool()).unwrap_or(true) {
-                argv.push("--anchors".into());
+            let with_anchors = args.get("with_anchors").and_then(|v| v.as_bool()).unwrap_or(true);
+            if let Some(native_res) = try_read_indexed_paper_native(
+                &vault,
+                key,
+                pages_opt.unwrap_or(""),
+                sec_opt.unwrap_or(""),
+                max_chars,
+                src_opt.unwrap_or("auto"),
+                with_anchors,
+            ) {
+                match native_res {
+                    Ok(data) => Ok(tool_ok(pf_ok("read", data))),
+                    Err(msg) => Ok(tool_ok(pf_err("read", "PATH_NOT_FOUND", &msg, json!({}), &[]))),
+                }
+            } else {
+                let mut argv = vec!["read".to_string()];
+                if let Some(pages) = pages_opt {
+                    argv.push("--pages".into());
+                    argv.push(pages.into());
+                }
+                if let Some(sec) = sec_opt {
+                    argv.push("--section".into());
+                    argv.push(sec.into());
+                }
+                if args.get("max_chars").is_some() {
+                    argv.push("--max-chars".into());
+                    argv.push(max_chars.to_string());
+                }
+                if let Some(src) = src_opt {
+                    argv.push("--source".into());
+                    argv.push(src.into());
+                }
+                if with_anchors {
+                    argv.push("--anchors".into());
+                }
+                argv.push("--json".into());
+                argv.push("--".into());
+                argv.push(key.into());
+                Ok(call_python_tool(daemon, &vault, &argv, None))
             }
-            argv.push("--json".into());
-            argv.push("--".into());
-            argv.push(key.into());
-            Ok(call_python_tool(daemon, &vault, &argv, None))
         }
         "paperforge_view_pdf" => {
             let key = args
@@ -2968,28 +3086,45 @@ fn execute_mcp_tool_with_meta(
             if let Err(e) = validate_no_nul(query, "query") {
                 return (Ok(tool_err(&e)), Some(vault), None);
             }
-            let mut argv = vec!["retrieve".to_string(), "--json".to_string()];
-            if let Some(lim) = args.get("limit").and_then(|v| v.as_i64()) {
-                argv.push("--limit".into());
-                argv.push(lim.clamp(1, 50).to_string());
-            }
-            if args.get("deep").and_then(|v| v.as_bool()) == Some(true) {
-                argv.push("--deep".into());
-            }
-            if let Some(dom) = args
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_i64())
+                .map(|n| n.clamp(1, 50) as usize)
+                .unwrap_or(5);
+            let deep_flag = args.get("deep").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dom_opt = args
                 .get("domain")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if let Some(dom) = dom_opt {
                 if let Err(e) = validate_no_nul(dom, "domain") {
                     return (Ok(tool_err(&e)), Some(vault), None);
                 }
-                argv.push(format!("--domain={dom}"));
             }
-            argv.push("--".into());
-            argv.push(query.to_string());
-            Ok(call_python_tool(daemon, &vault, &argv, None))
+            if let Some(native_res) =
+                try_retrieve_bm25_native(&vault, query, limit, None, dom_opt, deep_flag)
+            {
+                match native_res {
+                    Ok(data) => Ok(tool_ok(pf_ok("retrieve", data))),
+                    Err(msg) => Ok(tool_ok(pf_err("retrieve", "VALIDATION_ERROR", &msg, json!({}), &[]))),
+                }
+            } else {
+                let mut argv = vec!["retrieve".to_string(), "--json".to_string()];
+                if args.get("limit").is_some() {
+                    argv.push("--limit".into());
+                    argv.push(limit.to_string());
+                }
+                if deep_flag {
+                    argv.push("--deep".into());
+                }
+                if let Some(dom) = dom_opt {
+                    argv.push(format!("--domain={dom}"));
+                }
+                argv.push("--".into());
+                argv.push(query.to_string());
+                Ok(call_python_tool(daemon, &vault, &argv, None))
+            }
         }
         "paperforge_annotate_batch" => {
             let dry_run = args
@@ -3127,6 +3262,22 @@ fn execute_mcp_tool_with_meta(
                     );
                 }
                 reconciled_now = Some(self_heal_vault_in_place(daemon, &vault));
+            }
+            if action == "list" {
+                let native_argv = vec![
+                    "annotations".to_string(),
+                    "list".to_string(),
+                    "--json".to_string(),
+                    key.to_string(),
+                ];
+                if let Some((rc, out, _err)) = try_handle_annotations_cli(&vault, &native_argv) {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(out.trim()) {
+                        return (Ok(tool_ok(parsed)), Some(vault), reconciled_now);
+                    }
+                    if rc == 0 {
+                        return (Ok(tool_ok(json!({ "ok": true, "raw": out.trim() }))), Some(vault), reconciled_now);
+                    }
+                }
             }
             let argv = match action {
                 "list" => vec![
@@ -3777,14 +3928,14 @@ fn mcp_read_resource(uri: &str, default_vault: Option<&Path>) -> Result<Value, (
             "contents": [{
                 "uri": uri,
                 "mimeType": "text/markdown",
-                "text": "# PaperForge PDF Annotation & Evidence Verification Guide\n\nTwo supported modes:\n- **Goal-Driven Focused Mode**: Annotate only what the user asked about (e.g. methods, stats, figures) without forcing a rigid 8-15 blanket pass.\n- **3-Pass Deep-Read Mode**: Full-paper pass covering sample sizes, cohorts, validation splits, primary endpoints, and cross-section discrepancies.\n\nWorkflow:\n1. Preflight: `paperforge_brief(paper_key)` and `paperforge_paper_context(key)`.\n2. Read with anchors: `paperforge_read_paper(paper_key, pages=..., with_anchors=true)` emits lightweight `[p.N·anchor_id]` block tags (works for both OCR and native PDFs).\n3. On-demand visual inspection: call `paperforge_view_pdf(paper_key, object_id=...)` or `paperforge_view_pdf(paper_key, page=N, bbox=[x0,y0,x1,y1])` whenever figures, tables, Kaplan-Meier curves, nomograms, or OCR anomalies need direct visual verification.\n4. Evidence grounding before writing: pass `anchor_id` (preferred) or `quote`, plus `dry_run=true, strict=true` to `paperforge_annotate_batch` to pre-verify page, exact block, and ambiguity candidates. Do NOT guess or draw a highlight on unmatched/ambiguous targets.\n5. Write verified annotations: omit `dry_run` (keep `strict=true` for quote-grounded notes). Separate author-reported numbers from Agent judgment, use `linked_anchors` to link conflicting sections while preserving both verbatim claims, and optionally emit `kind=\"visual\"` (`visual_placement=\"inline\"`) or fenced `mermaid`/`svg` diagrams.\n6. Note: **Source verified (`已定位原文`) != Interpretation verified (`解读正确`)** — readers can verify quotes by clicking to jump, while analytical claims remain marked `AI · Unreviewed`.\n"
+                "text": "# PaperForge PDF Annotation & Evidence Verification Guide\n\nTwo supported modes:\n- **Goal-Driven Focused Mode**: Annotate only what the user asked about without forcing a rigid blanket count.\n- **Self-Directed Cross-Section Deep-Read Mode**: Inspect the Paper Board first, decide key verification dimensions for the study's design, and cross-check Abstract, Methods, Tables, Results, Figures, and Conclusion.\n\nWorkflow:\n1. Preflight: `paperforge_brief(paper_key)` and `paperforge_paper_board(paper_key)` (shows Tier 1 inventory/structure/objects + Tier 2 user questions; Tier 3 historical notes stay folded to prevent anchoring bias — hydrate via `paperforge_pull` only when needed).\n2. Read with anchors: `paperforge_read_paper(paper_key, pages=..., with_anchors=true)` serves indexed papers natively in <5ms and falls back to native PDF text when unindexed, emitting `[p.N·anchor_id]` tags.\n3. On-demand visual inspection: call `paperforge_view_pdf(paper_key, object_id=...)` or `paperforge_view_pdf(paper_key, page=N, bbox=[x0,y0,x1,y1])` whenever figures, tables, curves, or OCR anomalies need direct visual verification.\n4. Evidence grounding before writing: pass `anchor_id` (preferred) or `quote`, plus `dry_run=true, strict=true` to `paperforge_annotate_batch` to pre-verify page, exact block, and ambiguity candidates. Do NOT guess highlights on unmatched/ambiguous targets.\n5. Write verified annotations: omit `dry_run` (keep `strict=true` for quote-grounded notes). Separate author-reported numbers from Agent judgment, use `linked_anchors` to link conflicting sections while preserving both verbatim claims, and optionally emit `kind=\"visual\"` (`visual_placement=\"inline\"`) or fenced `mermaid`/`svg` diagrams.\n6. Note: **Source verified (`已定位原文`) != Interpretation verified (`解读正确`)**.\n"
             }]
         })),
         "paperforge://guide/deep-read" => Ok(json!({
             "contents": [{
                 "uri": uri,
                 "mimeType": "text/markdown",
-                "text": "# PaperForge Deep Reading & Cross-Section Audit Guide\n\n1. Preflight: `paperforge_brief(paper_key)` -> `paperforge_paper_context(key)`.\n2. Read with anchors: `paperforge_read_paper(..., with_anchors=true)` across pages/sections, plus `paperforge_view_pdf` on key tables/figures so visual/numeric claims are checked directly.\n3. Cross-section audit before concluding: list sample sizes (`N`), groups/muscles/subgroups, validation split vs external validation, endpoints, and limitations across Abstract, Methods, Tables, Results, Figures, and Conclusion. Whenever two sections disagree, retain BOTH verbatim quotes and link them via `linked_anchors` instead of silently picking one.\n4. Synchronize findings to PDF annotations (`paperforge_annotate_batch` with `dry_run=true, strict=true` first), update Living Paper Memory facets via `paperforge_memory_refine`, and persist verified quotes via `paperforge_log_write(kind=\"reading_log\", ...)`.\n"
+                "text": "# PaperForge Deep Reading & Cross-Section Audit Guide\n\n1. Preflight: `paperforge_brief(paper_key)` -> `paperforge_paper_board(paper_key)` (pull old memory/logs selectively via `paperforge_pull` only if needed).\n2. Read with anchors: `paperforge_read_paper(..., with_anchors=true)` across pages/sections, plus `paperforge_view_pdf` on key tables/figures.\n3. Self-derived verification: based on the study's design, systematically cross-check sample sizes, groups/arms, validation splits, primary metrics, and caveats across sections. Retain BOTH verbatim quotes linked via `linked_anchors` whenever sections disagree.\n4. Sync findings to PDF annotations (`paperforge_annotate_batch` with `dry_run=true, strict=true` first), update Living Paper Memory facets via `paperforge_memory_refine`, and persist verified quotes via `paperforge_log_write(kind=\"reading_log\", ...)`.\n"
             }]
         })),
         "paperforge://guide/pipeline-jobs" => Ok(json!({
@@ -3839,12 +3990,11 @@ fn mcp_prompt_get(name: &str, args: &Value) -> Result<Value, (i32, String)> {
                     "content": {
                         "type": "text",
                         "text": format!(
-                            "Annotate paper `{pk}` using lens `{lens}` (Goal-Driven or 3-Pass Deep-Read):\n\
-1. Call `paperforge_brief(paper_key=\"{pk}\")` and `paperforge_paper_context(key=\"{pk}\")`.\n\
-2. Read the paper via `paperforge_read_paper(paper_key=\"{pk}\", pages=\"1-3\", with_anchors=true)` to obtain `[p.N·anchor_id]` tags (works even when OCR is pending).\n\
-3. Call `paperforge_view_pdf` on key figures/tables whenever visual verification helps.\n\
-4. Pre-verify with `paperforge_annotate_batch(..., dry_run=true, strict=true)` using `anchor_id` + `quote`, then write confirmed notes (distinguishing author report vs Agent judgment, linking discrepancies with `linked_anchors`, and optionally adding `kind=\"visual\"` Mermaid/SVG diagrams).\n\
-5. Update Living Paper Memory via `paperforge_memory_refine`."
+                            "Annotate paper `{pk}` using lens `{lens}`:\n\
+1. Call `paperforge_brief(paper_key=\"{pk}\")` and `paperforge_paper_board(paper_key=\"{pk}\")` to inspect structure, objects, and user questions (use `paperforge_pull` only if historical notes are needed).\n\
+2. Read relevant sections/pages via `paperforge_read_paper(paper_key=\"{pk}\", pages=\"1-3\", with_anchors=true)` for `[p.N·anchor_id]` tags, and call `paperforge_view_pdf` for key figures/tables.\n\
+3. Pre-verify with `paperforge_annotate_batch(..., dry_run=true, strict=true)` using `anchor_id` + `quote`, then write confirmed notes (distinguishing author report vs Agent judgment, linking discrepancies with `linked_anchors`, and optionally adding `kind=\"visual\"` Mermaid/SVG diagrams).\n\
+4. Update Living Paper Memory via `paperforge_memory_refine`."
                         )
                     }
                 }]
@@ -3860,9 +4010,9 @@ fn mcp_prompt_get(name: &str, args: &Value) -> Result<Value, (i32, String)> {
                         "type": "text",
                         "text": format!(
                             "Perform a structured 3-pass deep read of paper `{pk}`:\n\
-1. Run `paperforge_brief(paper_key=\"{pk}\")` and `paperforge_paper_context(key=\"{pk}\")`.\n\
-2. Read fulltext/PDF via `paperforge_read_paper(..., with_anchors=true)` across all sections/pages and use `paperforge_view_pdf` for key figures/tables; check any existing `user_question_count` highlights.\n\
-3. Build a cross-section audit table (sample sizes, cohorts/subgroups, validation split vs external validation, primary metrics) comparing Abstract, Methods, Tables, Results, Figures, and Conclusion; preserve both verbatim quotes on contradictions.\n\
+1. Run `paperforge_brief(paper_key=\"{pk}\")` and `paperforge_paper_board(paper_key=\"{pk}\")` (pull prior memory/logs by ID via `paperforge_pull` only if needed).\n\
+2. Read fulltext/PDF via `paperforge_read_paper(..., with_anchors=true)` across sections/pages and use `paperforge_view_pdf` for key figures/tables; address any Tier 2 user questions.\n\
+3. Identify study-specific critical claims/endpoints and cross-check Abstract, Methods, Tables, Results, Figures, and Conclusion; preserve BOTH verbatim quotes with `linked_anchors` wherever sections disagree.\n\
 4. Sync verified deep-read findings + `linked_anchors` onto the PDF via `paperforge_annotate_batch(..., dry_run=true, strict=true)` -> commit, then update `paperforge_memory_refine` and `paperforge_log_write(kind=\"reading_log\", ...)`."
                         )
                     }

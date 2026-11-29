@@ -1,0 +1,1891 @@
+//! Native Rust read-only hot paths: Paper Board (Tier 1/2/3), Pull-by-ID,
+//! indexed block reading (`[p.N·anchor_id]`), BM25 fulltext retrieval, and
+//! Living Paper Memory Card reads.
+
+use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_vault_paths, strip_verbatim_prefix};
+use crate::query_ops::{open_readonly_db, replay_active_annotations, table_columns, table_exists};
+use rusqlite::{params_from_iter, types::Value as SqlValue, Connection};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Unified product-layer index status derived deterministically from DB/OCR state.
+pub fn derive_index_status(
+    has_pdf: bool,
+    ocr_status: &str,
+    body_units_count: i64,
+    valid_vector_count: i64,
+    has_blocks_structured: bool,
+) -> &'static str {
+    let st = ocr_status.trim().to_ascii_lowercase();
+    if st == "processing" {
+        return "indexing";
+    }
+    if st == "failed" || st == "done_incomplete" {
+        return "needs_repair";
+    }
+    if body_units_count > 0 || has_blocks_structured {
+        if valid_vector_count > 0 {
+            return "indexed";
+        }
+        return "indexed_text_only";
+    }
+    if has_pdf {
+        return "pdf_only";
+    }
+    "no_pdf"
+}
+
+fn facet_label_zh(slug: &str) -> &str {
+    match slug {
+        "idea_logic" => "研究思路与逻辑链",
+        "methods_params" => "实验技术与关键参数",
+        "research_craft" => "研究技巧与巧思",
+        "critique_limits" => "硬伤、边界与存疑",
+        "my_connection" => "课题迁移与灵感",
+        other => other,
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(crate) struct ResolvedPaper {
+    pub ocr_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub ws_dir: Option<PathBuf>,
+    pub zotero_key: String,
+    pub citation_key: String,
+    pub title: String,
+    pub year: String,
+    pub journal: String,
+    pub first_author: String,
+    pub domain: String,
+    pub ocr_status: String,
+    pub deep_reading_status: String,
+    pub has_pdf: bool,
+    pub main_note_path: String,
+    pub body_units_count: i64,
+    pub valid_vector_count: i64,
+}
+
+fn resolve_ws_dir(vault_root: &Path, paper_root: &str) -> Option<PathBuf> {
+    let clean = paper_root.replace('\\', "/").trim_end_matches('/').to_string();
+    if clean.is_empty() {
+        return None;
+    }
+    let cand = vault_root.join(&clean);
+    if cand.exists() {
+        if let Ok(c) = fs::canonicalize(&cand) {
+            let c_clean = strip_verbatim_prefix(&c);
+            if c_clean.starts_with(vault_root) {
+                return Some(c_clean);
+            }
+        }
+        return None;
+    }
+    Some(cand)
+}
+
+pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<ResolvedPaper, String> {
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return Err("`paper_key` is required.".into());
+    }
+
+    let vault_root = strip_verbatim_prefix(
+        &fs::canonicalize(vault).map_err(|e| format!("Invalid vault path: {e}"))?,
+    );
+    let loaded = load_canonical_config(&vault_root).map_err(|e| format!("Invalid vault config: {e:?}"))?;
+    let paths = resolve_vault_paths(&vault_root, &loaded.doc);
+    let engine_dir = PathBuf::from(
+        paths
+            .get("paperforge")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Could not resolve paperforge directory".to_string())?,
+    );
+    let ocr_root = PathBuf::from(
+        paths
+            .get("ocr")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| engine_dir.join("ocr").to_string_lossy().into_owned()),
+    );
+    let db_path = engine_dir.join("indexes").join("paperforge.db");
+
+    let mut zotero_key = String::new();
+    let mut citation_key = String::new();
+    let mut title = String::new();
+    let mut year = String::new();
+    let mut journal = String::new();
+    let mut first_author = String::new();
+    let mut domain = String::new();
+    let mut ocr_status = "pending".to_string();
+    let mut deep_reading_status = "pending".to_string();
+    let mut has_pdf = false;
+    let mut main_note_path = String::new();
+    let mut paper_root = String::new();
+    let mut body_units_count: i64 = 0;
+    let mut valid_vector_count: i64 = 0;
+
+    if let Some(conn) = open_readonly_db(&db_path) {
+        if table_exists(&conn, "papers") {
+            let cols = table_columns(&conn, "papers");
+            let has = |c: &str| cols.iter().any(|x| x == c);
+            let col_s = |c: &str, default_expr: &str| -> String {
+                if has(c) {
+                    format!("COALESCE(CAST({c} AS TEXT), {default_expr})")
+                } else {
+                    default_expr.to_string()
+                }
+            };
+            let query_by_where = |where_clause: &str, arg: &str| {
+                let sql = format!(
+                    "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {}, {}, {}, COALESCE(has_pdf, 0), {}, {}, {} \
+                     FROM papers WHERE {where_clause} LIMIT 1",
+                    col_s("citation_key", "''"),
+                    col_s("title", "''"),
+                    col_s("year", "''"),
+                    col_s("doi", "''"),
+                    col_s("journal", "''"),
+                    col_s("first_author", "''"),
+                    col_s("domain", "''"),
+                    col_s("ocr_status", "'pending'"),
+                    col_s("deep_reading_status", "'pending'"),
+                    col_s("main_note_path", "''"),
+                    col_s("paper_root", "''"),
+                    col_s("pdf_path", "''"),
+                );
+                conn.query_row(&sql, [arg], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, i64>(10).unwrap_or(0) != 0,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, String>(13)?,
+                    ))
+                })
+                .ok()
+            };
+
+            let mut row = query_by_where(
+                "zotero_key = ?1 OR citation_key = ?1 OR LOWER(COALESCE(doi,'')) = LOWER(?1)",
+                key,
+            );
+            if row.is_none() && table_exists(&conn, "paper_aliases") {
+                if let Ok(pid) = conn.query_row(
+                    "SELECT paper_id FROM paper_aliases WHERE alias = ?1 OR alias_norm = LOWER(?1) LIMIT 1",
+                    [key],
+                    |r| r.get::<_, String>(0),
+                ) {
+                    row = query_by_where("zotero_key = ?1", &pid);
+                }
+            }
+            if let Some((zk, ck, t, y, _d, j, fa, dom, os, ds, hp, mn, pr, _pp)) = row {
+                zotero_key = zk;
+                citation_key = ck;
+                title = t;
+                year = y;
+                journal = j;
+                first_author = fa;
+                domain = dom;
+                ocr_status = os;
+                deep_reading_status = ds;
+                has_pdf = hp;
+                main_note_path = mn;
+                paper_root = pr;
+            }
+        }
+
+        if !zotero_key.is_empty() {
+            if paper_root.is_empty() && table_exists(&conn, "workspace_registry") {
+                if let Ok((ws_rel, mn_rel)) = conn.query_row(
+                    "SELECT COALESCE(workspace_relpath,''), COALESCE(main_note_relpath,'') FROM workspace_registry WHERE zotero_key = ?1 LIMIT 1",
+                    [&zotero_key],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                ) {
+                    if !ws_rel.is_empty() {
+                        paper_root = ws_rel;
+                    }
+                    if main_note_path.is_empty() && !mn_rel.is_empty() {
+                        main_note_path = mn_rel;
+                    }
+                }
+            }
+            if table_exists(&conn, "body_units") {
+                body_units_count = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM body_units WHERE paper_id = ?1 AND indexable = 1",
+                        [&zotero_key],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0);
+            }
+            if table_exists(&conn, "vec_body_meta") {
+                valid_vector_count += conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM vec_body_meta WHERE paper_id = ?1 AND unit_id <> ''",
+                        [&zotero_key],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0);
+            }
+            if table_exists(&conn, "vec_objects_meta") {
+                valid_vector_count += conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM vec_objects_meta WHERE paper_id = ?1 AND unit_id <> ''",
+                        [&zotero_key],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    // Fallback to formal-library.json if DB didn't have the paper
+    if zotero_key.is_empty() {
+        if let Some(idx_str) = paths.get("index").and_then(|v| v.as_str()) {
+            if let Ok(raw) = fs::read_to_string(idx_str) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    let items: &[Value] = match &val {
+                        Value::Object(m) => m
+                            .get("items")
+                            .and_then(|v| v.as_array())
+                            .map(|v| v.as_slice())
+                            .unwrap_or(&[]),
+                        Value::Array(a) => a.as_slice(),
+                        _ => &[],
+                    };
+                    let key_low = key.to_ascii_lowercase();
+                    if let Some(obj) = items.iter().filter_map(|v| v.as_object()).find(|o| {
+                        let zk = o.get("zotero_key").and_then(|v| v.as_str()).unwrap_or("");
+                        let ck = o.get("citation_key").and_then(|v| v.as_str()).unwrap_or("");
+                        let dj = o.get("doi").and_then(|v| v.as_str()).unwrap_or("");
+                        zk == key || (!ck.is_empty() && ck == key) || (!dj.is_empty() && dj.to_ascii_lowercase() == key_low)
+                    }) {
+                        let s_of = |k: &str| {
+                            obj.get(k)
+                                .and_then(|v| {
+                                    v.as_str().map(str::to_string).or_else(|| {
+                                        v.as_i64().map(|n| n.to_string())
+                                    })
+                                })
+                                .unwrap_or_default()
+                        };
+                        zotero_key = s_of("zotero_key");
+                        citation_key = s_of("citation_key");
+                        title = s_of("title");
+                        year = s_of("year");
+                        journal = s_of("journal");
+                        first_author = s_of("first_author");
+                        domain = s_of("domain");
+                        let os = s_of("ocr_status");
+                        if !os.is_empty() {
+                            ocr_status = os;
+                        }
+                        let ds = s_of("deep_reading_status");
+                        if !ds.is_empty() {
+                            deep_reading_status = ds;
+                        }
+                        has_pdf = obj.get("has_pdf").and_then(|v| v.as_bool()).unwrap_or(false)
+                            || !s_of("pdf_path").is_empty();
+                        paper_root = s_of("paper_root");
+                        main_note_path = s_of("main_note_path");
+                        if main_note_path.is_empty() {
+                            main_note_path = s_of("note_path");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if zotero_key.is_empty() {
+        return Err(format!("Paper not found: {key}"));
+    }
+
+    let ws_dir = resolve_ws_dir(&vault_root, &paper_root);
+    let ocr_dir = ocr_root.join(&zotero_key);
+
+    Ok(ResolvedPaper {
+        ocr_dir,
+        db_path,
+        ws_dir,
+        zotero_key,
+        citation_key,
+        title,
+        year,
+        journal,
+        first_author,
+        domain,
+        ocr_status,
+        deep_reading_status,
+        has_pdf,
+        main_note_path,
+        body_units_count,
+        valid_vector_count,
+    })
+}
+
+fn load_compact_structure_tree(
+    ocr_dir: &Path,
+    conn: Option<&Connection>,
+    zotero_key: &str,
+) -> Option<Value> {
+    let tree_path = ocr_dir.join("index").join("structure-tree.json");
+    let raw = fs::read_to_string(&tree_path).ok()?;
+    let tree: Value = serde_json::from_str(&raw).ok()?;
+    let raw_nodes = tree.get("nodes").and_then(|v| v.as_array())?;
+    if raw_nodes.is_empty() {
+        return None;
+    }
+
+    fn dfs(
+        nodes: &[Value],
+        parent_id: Option<&str>,
+        path: &[String],
+        depth: usize,
+        out: &mut Vec<Value>,
+    ) {
+        for node in nodes {
+            let nid = node.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+            let title = node.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let mut cur_path = path.to_vec();
+            if !title.is_empty() {
+                cur_path.push(title.to_string());
+            }
+            let own_cnt = node
+                .get("own_block_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let sub_cnt = node
+                .get("subtree_block_ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let children = node
+                .get("children")
+                .and_then(|v| v.as_array())
+                .map(|a| a.as_slice())
+                .unwrap_or(&[]);
+            let page_span = node.get("page_span").cloned().unwrap_or_else(|| json!([]));
+            let doc_order = out.len() + 1;
+            out.push(json!({
+                "node_id": nid,
+                "parent_id": parent_id,
+                "title": title,
+                "path": cur_path,
+                "depth": depth,
+                "own_block_count": own_cnt,
+                "subtree_block_count": sub_cnt,
+                "child_count": children.len(),
+                "page_span": page_span,
+                "document_order": doc_order,
+            }));
+            if !children.is_empty() {
+                dfs(children, Some(nid), &cur_path, depth + 1, out);
+            }
+        }
+    }
+
+    let mut compact: Vec<Value> = Vec::new();
+    dfs(raw_nodes, None, &[], 1, &mut compact);
+
+    let mut version = String::new();
+    if let Some(c) = conn {
+        if table_exists(c, "meta") {
+            let mkey = format!("manifest:{zotero_key}");
+            if let Ok(mraw) = c.query_row(
+                "SELECT value FROM meta WHERE key = ?1 LIMIT 1",
+                [&mkey],
+                |r| r.get::<_, String>(0),
+            ) {
+                if let Ok(mval) = serde_json::from_str::<Value>(&mraw) {
+                    if let Some(h) = mval.get("ocr_result_hash").and_then(|v| v.as_str()) {
+                        version = h.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    Some(json!({ "version": version, "nodes": compact }))
+}
+
+fn inventory_object_id(entry: &Map<String, Value>, kind: &str) -> String {
+    for k in ["figure_id", "table_id", "id"] {
+        if let Some(s) = entry.get(k).and_then(|v| v.as_str()).map(str::trim) {
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    if kind == "table" {
+        if let Some(num) = entry
+            .get("table_number")
+            .or_else(|| entry.get("formal_table_number"))
+            .and_then(|v| v.as_i64())
+        {
+            return format!("table_{num:03}");
+        }
+    } else if kind == "figure" {
+        if let Some(num) = entry.get("figure_number").and_then(|v| v.as_i64()) {
+            return format!("figure_{num:03}");
+        }
+    }
+    String::new()
+}
+
+pub(crate) fn load_object_catalog(ocr_dir: &Path) -> Vec<Value> {
+    let mut objects = Vec::new();
+    for (fname, list_key, kind) in [
+        ("figure_inventory.json", "matched_figures", "figure"),
+        ("table_inventory.json", "matched_tables", "table"),
+    ] {
+        let inv_path = ocr_dir.join("structure").join(fname);
+        let Ok(raw) = fs::read_to_string(&inv_path) else {
+            continue;
+        };
+        let Ok(inv) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let entries = inv
+            .get(list_key)
+            .or_else(|| inv.get("tables"))
+            .or_else(|| inv.get("figures"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        for item in entries {
+            let Some(entry) = item.as_object() else {
+                continue;
+            };
+            let oid = inventory_object_id(entry, kind);
+            if oid.is_empty() {
+                continue;
+            }
+            let page = entry.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
+            let raw_cap = entry
+                .get("caption_text")
+                .or_else(|| entry.get("caption"))
+                .or_else(|| entry.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let caption = truncate_chars(raw_cap, 200);
+            objects.push(json!({
+                "id": oid,
+                "kind": kind,
+                "page": page,
+                "caption": caption,
+            }));
+        }
+    }
+    objects
+}
+
+pub(crate) fn load_memory_card_native(
+    ws_dir: Option<&Path>,
+    conn: Option<&Connection>,
+    zotero_key: &str,
+) -> Value {
+    let mut facet_map: BTreeMap<String, Value> = BTreeMap::new();
+    if let Some(ws) = ws_dir {
+        let card_path = ws.join("ai").join("memory-card.json");
+        if let Ok(raw) = fs::read_to_string(&card_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                match val.get("facets") {
+                    Some(Value::Array(arr)) => {
+                        for entry in arr {
+                            if let Some(slug) = entry.get("facet").and_then(|v| v.as_str()) {
+                                let content = entry.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                                if !slug.is_empty() && !content.is_empty() {
+                                    facet_map.insert(
+                                        slug.to_string(),
+                                        json!({
+                                            "facet": slug,
+                                            "label": entry.get("label").and_then(|v| v.as_str()).unwrap_or_else(|| facet_label_zh(slug)),
+                                            "content": content,
+                                            "revision": entry.get("revision").and_then(|v| v.as_i64()).unwrap_or(1),
+                                            "updated_at": entry.get("updated_at").and_then(|v| v.as_str()).unwrap_or(""),
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Some(Value::Object(obj)) => {
+                        for (slug, entry) in obj {
+                            let content = entry.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                            if !content.is_empty() {
+                                facet_map.insert(
+                                    slug.clone(),
+                                    json!({
+                                        "facet": slug,
+                                        "label": entry.get("label").and_then(|v| v.as_str()).unwrap_or_else(|| facet_label_zh(slug)),
+                                        "content": content,
+                                        "revision": entry.get("revision").and_then(|v| v.as_i64()).unwrap_or(1),
+                                        "updated_at": entry.get("updated_at").and_then(|v| v.as_str()).unwrap_or(""),
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if facet_map.is_empty() {
+        if let Some(c) = conn {
+            if table_exists(c, "paper_memory_cards") {
+                if let Ok(mut st) = c.prepare(
+                    "SELECT facet, COALESCE(content,''), COALESCE(revision,1), COALESCE(updated_at,'') \
+                     FROM paper_memory_cards WHERE zotero_key = ?1",
+                ) {
+                    if let Ok(rows) = st.query_map([zotero_key], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    }) {
+                        for (slug, content, rev, upd) in rows.flatten() {
+                            if !content.is_empty() {
+                                facet_map.insert(
+                                    slug.clone(),
+                                    json!({
+                                        "facet": slug,
+                                        "label": facet_label_zh(&slug),
+                                        "content": content,
+                                        "revision": rev,
+                                        "updated_at": upd,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ordered_keys = [
+        "idea_logic",
+        "methods_params",
+        "research_craft",
+        "critique_limits",
+        "my_connection",
+    ];
+    let mut ordered_facets: Vec<Value> = Vec::new();
+    for k in ordered_keys {
+        if let Some(v) = facet_map.remove(k) {
+            ordered_facets.push(v);
+        }
+    }
+    for (_k, v) in facet_map {
+        ordered_facets.push(v);
+    }
+    let updated_at = ordered_facets
+        .iter()
+        .filter_map(|f| f.get("updated_at").and_then(|v| v.as_str()))
+        .max()
+        .unwrap_or("")
+        .to_string();
+
+    json!({
+        "paper_id": zotero_key,
+        "updated_at": updated_at,
+        "facet_count": ordered_facets.len(),
+        "facets": ordered_facets,
+    })
+}
+
+pub(crate) fn load_memory_history_native(
+    ws_dir: Option<&Path>,
+    conn: Option<&Connection>,
+    zotero_key: &str,
+    facet_filter: &str,
+) -> Value {
+    let mut entries: Vec<Value> = Vec::new();
+    let f_trim = facet_filter.trim().to_ascii_lowercase().replace('-', "_");
+
+    if let Some(ws) = ws_dir {
+        let card_path = ws.join("ai").join("memory-card.json");
+        if let Ok(raw) = fs::read_to_string(&card_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(arr) = val.get("history").and_then(|v| v.as_array()) {
+                    for e in arr {
+                        let slug = e.get("facet").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let content = e.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if slug.is_empty() || content.is_empty() {
+                            continue;
+                        }
+                        if !f_trim.is_empty() && slug != f_trim {
+                            continue;
+                        }
+                        entries.push(json!({
+                            "facet": slug,
+                            "label": e.get("label").and_then(|v| v.as_str()).unwrap_or_else(|| facet_label_zh(slug)),
+                            "content": content,
+                            "revision": e.get("revision").and_then(|v| v.as_i64()).unwrap_or(1),
+                            "created_at": e.get("created_at").or_else(|| e.get("updated_at")).and_then(|v| v.as_str()).unwrap_or(""),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        if let Some(c) = conn {
+            if table_exists(c, "paper_memory_history") {
+                if let Ok(mut st) = c.prepare(
+                    "SELECT facet, COALESCE(content,''), COALESCE(revision,1), COALESCE(created_at,'') \
+                     FROM paper_memory_history WHERE zotero_key = ?1 ORDER BY id DESC",
+                ) {
+                    if let Ok(rows) = st.query_map([zotero_key], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    }) {
+                        for (slug, content, rev, ca) in rows.flatten() {
+                            if !f_trim.is_empty() && slug != f_trim {
+                                continue;
+                            }
+                            entries.push(json!({
+                                "facet": slug,
+                                "label": facet_label_zh(&slug),
+                                "content": content,
+                                "revision": rev,
+                                "created_at": ca,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        entries.reverse();
+    }
+
+    json!({
+        "paper_id": zotero_key,
+        "facet": if f_trim.is_empty() { Value::Null } else { json!(f_trim) },
+        "count": entries.len(),
+        "entries": entries,
+    })
+}
+
+fn load_annotations_native(
+    ws_dir: Option<&Path>,
+    conn: Option<&Connection>,
+    zotero_key: &str,
+) -> Vec<Value> {
+    if let Some(ws) = ws_dir {
+        let anns = replay_active_annotations(ws, "");
+        if !anns.is_empty() {
+            return anns;
+        }
+    }
+    let Some(c) = conn else {
+        return Vec::new();
+    };
+    if !table_exists(c, "paper_annotations") {
+        return Vec::new();
+    }
+    let cols = table_columns(c, "paper_annotations");
+    let has = |col: &str| cols.iter().any(|x| x == col);
+    let col_expr = |col: &str, default_sql: &str| {
+        if has(col) {
+            format!("COALESCE({col}, {default_sql})")
+        } else {
+            default_sql.to_string()
+        }
+    };
+    let sql = format!(
+        "SELECT ann_id, page, kind, color, intent, {}, {}, {}, exact_text, comment, section_path, \
+         {}, {}, {}, {}, created_at, updated_at \
+         FROM paper_annotations WHERE paper_id = ?1 ORDER BY page ASC, created_at ASC",
+        col_expr("author", "'user'"),
+        col_expr("lens", "''"),
+        col_expr("grounding_tier", "'manual'"),
+        col_expr("block_id", "''"),
+        col_expr("figure_id", "''"),
+        col_expr("rects_json", "'[]'"),
+        col_expr("style_json", "'{}'"),
+    );
+    let Ok(mut st) = c.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([zotero_key], |r| {
+        let rects_raw = r.get::<_, String>(13).unwrap_or_else(|_| "[]".into());
+        let style_raw = r.get::<_, String>(14).unwrap_or_else(|_| "{}".into());
+        let rects: Value = serde_json::from_str(&rects_raw).unwrap_or_else(|_| json!([]));
+        let style: Value = serde_json::from_str(&style_raw).unwrap_or_else(|_| json!({}));
+        Ok(json!({
+            "ann_id": r.get::<_, String>(0)?,
+            "paper_id": zotero_key,
+            "page": r.get::<_, i64>(1)?,
+            "kind": r.get::<_, String>(2)?,
+            "color": r.get::<_, String>(3)?,
+            "intent": r.get::<_, String>(4)?,
+            "author": r.get::<_, String>(5)?,
+            "lens": r.get::<_, String>(6)?,
+            "grounding_tier": r.get::<_, String>(7)?,
+            "exact_text": r.get::<_, String>(8)?,
+            "comment": r.get::<_, String>(9)?,
+            "section_path": r.get::<_, String>(10)?,
+            "block_id": r.get::<_, String>(11)?,
+            "figure_id": r.get::<_, String>(12)?,
+            "rects": rects,
+            "style": style,
+            "created_at": r.get::<_, String>(15)?,
+            "updated_at": r.get::<_, String>(16)?,
+        }))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+fn load_reading_log_native(conn: Option<&Connection>, zotero_key: &str) -> Vec<Value> {
+    let Some(c) = conn else {
+        return Vec::new();
+    };
+    if !table_exists(c, "reading_log") {
+        return Vec::new();
+    }
+    let Ok(mut st) = c.prepare(
+        "SELECT id, COALESCE(project,''), COALESCE(section,''), COALESCE(excerpt,''), \
+         COALESCE(context,''), COALESCE(usage,''), COALESCE(note,''), COALESCE(tags_json,'[]'), \
+         COALESCE(created_at,''), COALESCE(agent,''), COALESCE(verified,0) \
+         FROM reading_log WHERE paper_id = ?1 ORDER BY created_at DESC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([zotero_key], |r| {
+        let tags_raw = r.get::<_, String>(7).unwrap_or_else(|_| "[]".into());
+        let tags: Value = serde_json::from_str(&tags_raw).unwrap_or_else(|_| json!([]));
+        Ok(json!({
+            "id": r.get::<_, String>(0)?,
+            "paper_id": zotero_key,
+            "project": r.get::<_, String>(1)?,
+            "section": r.get::<_, String>(2)?,
+            "excerpt": r.get::<_, String>(3)?,
+            "context": r.get::<_, String>(4)?,
+            "usage": r.get::<_, String>(5)?,
+            "note": r.get::<_, String>(6)?,
+            "tags": tags,
+            "created_at": r.get::<_, String>(8)?,
+            "agent": r.get::<_, String>(9)?,
+            "verified": r.get::<_, i64>(10).unwrap_or(0) != 0,
+        }))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+fn canonical_block_anchor_id(blk: &Value, page_no: i64) -> String {
+    let raw = match blk.get("block_id") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    if raw.is_empty() {
+        return format!("p{page_no}_blk");
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        format!("p{page_no}_b{raw}")
+    } else {
+        raw
+    }
+}
+
+fn count_blocks_pages(ocr_dir: &Path) -> (bool, i64) {
+    let sb_path = ocr_dir.join("structure").join("blocks.structured.jsonl");
+    let Ok(raw) = fs::read_to_string(&sb_path) else {
+        return (false, 0);
+    };
+    let mut max_page: i64 = 0;
+    let mut any_text = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(p) = val.get("page").and_then(|v| v.as_i64()) {
+                if p > max_page {
+                    max_page = p;
+                }
+            }
+            if !val.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+                any_text = true;
+            }
+        }
+    }
+    (any_text, max_page)
+}
+
+/// 1. Lightweight Swarm-style Paper Board (`paperforge_paper_board`).
+/// Exposes Tier 1 inventory (structure + objects), Tier 2 user signals, and
+/// Tier 3 artifact *pointers only* (no prior AI prose pollution).
+pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String> {
+    let resolved = resolve_paper_native(vault, key)?;
+    let conn_opt = open_readonly_db(&resolved.db_path);
+    let conn_ref = conn_opt.as_ref();
+
+    let (has_blocks_structured, blocks_max_page) = count_blocks_pages(&resolved.ocr_dir);
+    let fulltext_ready =
+        has_blocks_structured || resolved.ocr_dir.join("fulltext.md").is_file();
+    let index_status = derive_index_status(
+        resolved.has_pdf,
+        &resolved.ocr_status,
+        resolved.body_units_count,
+        resolved.valid_vector_count,
+        has_blocks_structured,
+    );
+
+    let structure_tree = load_compact_structure_tree(&resolved.ocr_dir, conn_ref, &resolved.zotero_key);
+    let tree_max_page = structure_tree
+        .as_ref()
+        .and_then(|t| t.get("nodes"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|n| n.get("page_span").and_then(|p| p.as_array()))
+                .flatten()
+                .filter_map(|v| v.as_i64())
+                .max()
+        })
+        .unwrap_or(0);
+    let page_count = blocks_max_page.max(tree_max_page);
+    let objects = load_object_catalog(&resolved.ocr_dir);
+
+    let all_anns = load_annotations_native(resolved.ws_dir.as_deref(), conn_ref, &resolved.zotero_key);
+    let mut user_questions: Vec<Value> = Vec::new();
+    let mut user_highlights: Vec<Value> = Vec::new();
+    let mut agent_pointers: Vec<Value> = Vec::new();
+    let mut agent_lenses: BTreeSet<String> = BTreeSet::new();
+
+    for ann in &all_anns {
+        let author = ann.get("author").and_then(|v| v.as_str()).unwrap_or("user");
+        let aid = ann.get("ann_id").and_then(|v| v.as_str()).unwrap_or("");
+        let page = ann.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
+        let sec = ann.get("section_path").and_then(|v| v.as_str()).unwrap_or("");
+        if author == "agent" {
+            let lens = ann.get("lens").and_then(|v| v.as_str()).unwrap_or("");
+            if !lens.is_empty() {
+                agent_lenses.insert(lens.to_string());
+            }
+            let vstat = ann
+                .get("style")
+                .and_then(|s| s.get("verification_status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("exact");
+            agent_pointers.push(json!({
+                "ann_id": aid,
+                "page": page,
+                "kind": ann.get("kind").and_then(|v| v.as_str()).unwrap_or("highlight"),
+                "lens": lens,
+                "color": ann.get("color").and_then(|v| v.as_str()).unwrap_or("purple"),
+                "section_path": sec,
+                "verification_status": vstat,
+            }));
+        } else {
+            let intent = ann.get("intent").and_then(|v| v.as_str()).unwrap_or("general");
+            let item = json!({
+                "ann_id": aid,
+                "page": page,
+                "kind": ann.get("kind").and_then(|v| v.as_str()).unwrap_or("highlight"),
+                "color": ann.get("color").and_then(|v| v.as_str()).unwrap_or("yellow"),
+                "intent": intent,
+                "section_path": sec,
+                "exact_text": truncate_chars(ann.get("exact_text").and_then(|v| v.as_str()).unwrap_or(""), 160),
+                "comment": truncate_chars(ann.get("comment").and_then(|v| v.as_str()).unwrap_or(""), 180),
+            });
+            if intent == "question" {
+                user_questions.push(item);
+            } else {
+                user_highlights.push(item);
+            }
+        }
+    }
+    let user_highlight_count = user_highlights.len();
+    user_highlights.truncate(15);
+
+    let card = load_memory_card_native(resolved.ws_dir.as_deref(), conn_ref, &resolved.zotero_key);
+    let facet_pointers: Vec<Value> = card
+        .get("facets")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|f| {
+                    let content_len = f
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.chars().count())
+                        .unwrap_or(0);
+                    json!({
+                        "facet": f.get("facet").cloned().unwrap_or(Value::Null),
+                        "label": f.get("label").cloned().unwrap_or(Value::Null),
+                        "revision": f.get("revision").cloned().unwrap_or(json!(1)),
+                        "updated_at": f.get("updated_at").cloned().unwrap_or(json!("")),
+                        "char_len": content_len,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let reading_logs = load_reading_log_native(conn_ref, &resolved.zotero_key);
+    let rlog_pointers: Vec<Value> = reading_logs
+        .iter()
+        .take(20)
+        .map(|rl| {
+            json!({
+                "id": rl.get("id").cloned().unwrap_or(json!("")),
+                "section": rl.get("section").cloned().unwrap_or(json!("")),
+                "created_at": rl.get("created_at").cloned().unwrap_or(json!("")),
+                "verified": rl.get("verified").cloned().unwrap_or(json!(false)),
+                "usage_preview": truncate_chars(rl.get("usage").and_then(|v| v.as_str()).unwrap_or(""), 80),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "native_rust": true,
+        "paper": {
+            "zotero_key": resolved.zotero_key,
+            "citation_key": resolved.citation_key,
+            "title": resolved.title,
+            "first_author": resolved.first_author,
+            "year": resolved.year,
+            "journal": resolved.journal,
+            "domain": resolved.domain,
+            "has_pdf": resolved.has_pdf,
+            "index_status": index_status,
+            "ocr_status": resolved.ocr_status,
+            "deep_reading_status": resolved.deep_reading_status,
+            "main_note_path": resolved.main_note_path,
+        },
+        "tier1_inventory": {
+            "authority": "primary_source",
+            "index_status": index_status,
+            "page_count": page_count,
+            "blocks_ready": has_blocks_structured,
+            "fulltext_ready": fulltext_ready,
+            "body_units_count": resolved.body_units_count,
+            "valid_vector_count": resolved.valid_vector_count,
+            "structure_tree": structure_tree,
+            "objects": objects,
+            "read_hint": "Call paperforge_read_paper(paper_key, pages=...) for [p.N·anchor_id] text or paperforge_view_pdf(paper_key, object_id/page) for visual inspection.",
+        },
+        "tier2_user_signals": {
+            "authority": "user_intent",
+            "question_count": user_questions.len(),
+            "questions": user_questions,
+            "highlight_count": user_highlight_count,
+            "recent_highlights": user_highlights,
+        },
+        "tier3_artifact_pointers": {
+            "authority": "secondary_cache_unverified",
+            "agent_annotations": {
+                "count": agent_pointers.len(),
+                "lenses": agent_lenses.into_iter().collect::<Vec<_>>(),
+                "items": agent_pointers,
+            },
+            "living_memory": {
+                "updated_at": card.get("updated_at").cloned().unwrap_or(json!("")),
+                "facet_count": facet_pointers.len(),
+                "facets": facet_pointers,
+            },
+            "reading_log": {
+                "count": reading_logs.len(),
+                "entries": rlog_pointers,
+            },
+            "pull_hint": "Historical AI notes and logs are folded here to prevent anchoring bias. Use paperforge_pull(paper_key, kind='memory'|'annotations'|'reading_log', ids=[...]) only if needed.",
+        },
+    }))
+}
+
+/// 2. Pull-by-ID endpoint (`paperforge_pull`) for lazy artifact hydration.
+pub fn pull_paper_artifacts_native(
+    vault: &Path,
+    key: &str,
+    kind: &str,
+    ids: &[String],
+    author_filter: Option<&str>,
+    lens_filter: Option<&str>,
+    page_filter: Option<i64>,
+) -> Result<Value, String> {
+    let resolved = resolve_paper_native(vault, key)?;
+    let conn_opt = open_readonly_db(&resolved.db_path);
+    let conn_ref = conn_opt.as_ref();
+    let id_set: BTreeSet<String> = ids.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+
+    match kind {
+        "memory" => {
+            let card = load_memory_card_native(resolved.ws_dir.as_deref(), conn_ref, &resolved.zotero_key);
+            let facets: Vec<Value> = card
+                .get("facets")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|f| {
+                            id_set.is_empty()
+                                || f.get("facet")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| id_set.contains(s))
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "native_rust": true,
+                "paper_key": resolved.zotero_key,
+                "kind": "memory",
+                "count": facets.len(),
+                "items": facets,
+            }))
+        }
+        "annotations" => {
+            let all = load_annotations_native(resolved.ws_dir.as_deref(), conn_ref, &resolved.zotero_key);
+            let af = author_filter.map(str::trim).filter(|s| !s.is_empty());
+            let lf = lens_filter.map(str::trim).filter(|s| !s.is_empty());
+            let items: Vec<Value> = all
+                .into_iter()
+                .filter(|a| {
+                    if !id_set.is_empty() {
+                        let aid = a.get("ann_id").and_then(|v| v.as_str()).unwrap_or("");
+                        if !id_set.contains(aid) {
+                            return false;
+                        }
+                    }
+                    if let Some(auth) = af {
+                        if a.get("author").and_then(|v| v.as_str()).unwrap_or("user") != auth {
+                            return false;
+                        }
+                    }
+                    if let Some(lens) = lf {
+                        if a.get("lens").and_then(|v| v.as_str()).unwrap_or("") != lens {
+                            return false;
+                        }
+                    }
+                    if let Some(pg) = page_filter {
+                        if a.get("page").and_then(|v| v.as_i64()).unwrap_or(0) != pg {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+            Ok(json!({
+                "native_rust": true,
+                "paper_key": resolved.zotero_key,
+                "kind": "annotations",
+                "count": items.len(),
+                "items": items,
+            }))
+        }
+        "reading_log" => {
+            let logs = load_reading_log_native(conn_ref, &resolved.zotero_key);
+            let items: Vec<Value> = logs
+                .into_iter()
+                .filter(|rl| {
+                    id_set.is_empty()
+                        || rl
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| id_set.contains(s))
+                })
+                .collect();
+            Ok(json!({
+                "native_rust": true,
+                "paper_key": resolved.zotero_key,
+                "kind": "reading_log",
+                "count": items.len(),
+                "items": items,
+            }))
+        }
+        "structure" => {
+            let tree = load_compact_structure_tree(&resolved.ocr_dir, conn_ref, &resolved.zotero_key);
+            let nodes: Vec<Value> = tree
+                .as_ref()
+                .and_then(|t| t.get("nodes"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|n| {
+                            if !id_set.is_empty() {
+                                let nid = n.get("node_id").and_then(|v| v.as_str()).unwrap_or("");
+                                if !id_set.contains(nid) {
+                                    return false;
+                                }
+                            }
+                            if let Some(pg) = page_filter {
+                                let spans = n
+                                    .get("page_span")
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| a.iter().filter_map(|x| x.as_i64()).collect::<Vec<_>>())
+                                    .unwrap_or_default();
+                                if !spans.is_empty() && !spans.contains(&pg) {
+                                    let min_p = spans.iter().copied().min().unwrap_or(pg);
+                                    let max_p = spans.iter().copied().max().unwrap_or(pg);
+                                    if pg < min_p || pg > max_p {
+                                        return false;
+                                    }
+                                }
+                            }
+                            true
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({
+                "native_rust": true,
+                "paper_key": resolved.zotero_key,
+                "kind": "structure",
+                "version": tree.as_ref().and_then(|t| t.get("version")).cloned().unwrap_or(json!("")),
+                "count": nodes.len(),
+                "items": nodes,
+            }))
+        }
+        "objects" => {
+            let objs = load_object_catalog(&resolved.ocr_dir);
+            let items: Vec<Value> = objs
+                .into_iter()
+                .filter(|o| {
+                    if !id_set.is_empty() {
+                        let oid = o.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        if !id_set.contains(oid) {
+                            return false;
+                        }
+                    }
+                    if let Some(pg) = page_filter {
+                        if o.get("page").and_then(|v| v.as_i64()).unwrap_or(0) != pg {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+            Ok(json!({
+                "native_rust": true,
+                "paper_key": resolved.zotero_key,
+                "kind": "objects",
+                "count": items.len(),
+                "items": items,
+            }))
+        }
+        other => Err(format!("Unsupported pull kind: {other}")),
+    }
+}
+
+fn parse_page_spec(spec: &str, page_count: i64) -> Vec<i64> {
+    let raw = spec.trim();
+    if raw.is_empty() {
+        return (1..=page_count.max(1)).collect();
+    }
+    let mut pages: BTreeSet<i64> = BTreeSet::new();
+    for part in raw.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((a_s, b_s)) = item.split_once('-') {
+            if let (Ok(mut a), Ok(mut b)) = (a_s.trim().parse::<i64>(), b_s.trim().parse::<i64>()) {
+                if a > b {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                for p in a..=b {
+                    if p >= 1 && p <= page_count {
+                        pages.insert(p);
+                    }
+                }
+            }
+        } else if let Ok(p) = item.parse::<i64>() {
+            if p >= 1 && p <= page_count {
+                pages.insert(p);
+            }
+        }
+    }
+    if pages.is_empty() {
+        vec![1.min(page_count.max(1))]
+    } else {
+        pages.into_iter().collect()
+    }
+}
+
+/// 3. Native Rust fast-path for `read` when OCR `blocks.structured.jsonl` is indexed.
+/// Returns `None` if `source == "pdf"` or blocks are unavailable (delegating to Python PyMuPDF).
+pub fn try_read_indexed_paper_native(
+    vault: &Path,
+    key: &str,
+    pages_spec: &str,
+    section: &str,
+    max_chars: usize,
+    source: &str,
+    with_anchors: bool,
+) -> Option<Result<Value, String>> {
+    if source.eq_ignore_ascii_case("pdf") {
+        return None;
+    }
+    let resolved = match resolve_paper_native(vault, key) {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    let sb_path = resolved.ocr_dir.join("structure").join("blocks.structured.jsonl");
+    if !sb_path.is_file() {
+        return None;
+    }
+    let Ok(raw) = fs::read_to_string(&sb_path) else {
+        return None;
+    };
+    let mut blocks: Vec<Value> = Vec::new();
+    let mut total_pages: i64 = 0;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(blk) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let pno = blk.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
+        if pno > total_pages {
+            total_pages = pno;
+        }
+        if blk
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            continue;
+        }
+        blocks.push(blk);
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let page_count = total_pages.max(1);
+    let target_pages = parse_page_spec(pages_spec, page_count);
+    let page_set: BTreeSet<i64> = target_pages.iter().copied().collect();
+    let sec_low = section.trim().to_ascii_lowercase();
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut current_page: Option<i64> = None;
+    let mut pages_returned_set: BTreeSet<i64> = BTreeSet::new();
+
+    for blk in &blocks {
+        let pno = blk.get("page").and_then(|v| v.as_i64()).unwrap_or(1);
+        if !page_set.contains(&pno) {
+            continue;
+        }
+        let sec_path = blk
+            .get("section_path")
+            .or_else(|| blk.get("section_title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let txt = blk
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if txt.is_empty() {
+            continue;
+        }
+        if !sec_low.is_empty()
+            && !sec_path.to_ascii_lowercase().contains(&sec_low)
+            && !txt.to_ascii_lowercase().contains(&sec_low)
+        {
+            continue;
+        }
+        if current_page != Some(pno) {
+            current_page = Some(pno);
+            lines.push(format!("--- Page {pno} ---"));
+        }
+        pages_returned_set.insert(pno);
+        if with_anchors {
+            let aid = canonical_block_anchor_id(blk, pno);
+            let sec_tag = if sec_path.is_empty() {
+                String::new()
+            } else {
+                format!(" ({sec_path})")
+            };
+            lines.push(format!("[p.{pno}·{aid}]{sec_tag} {txt}"));
+        } else {
+            lines.push(txt);
+        }
+    }
+
+    let mut content = lines.join("\n");
+    let mut truncated = false;
+    if max_chars > 0 && content.chars().count() > max_chars {
+        content = truncate_chars(&content, max_chars);
+        truncated = true;
+    }
+
+    let pages_returned: Vec<i64> = if pages_returned_set.is_empty() {
+        target_pages
+    } else {
+        pages_returned_set.into_iter().collect()
+    };
+    let objects = load_object_catalog(&resolved.ocr_dir);
+
+    let mut payload = json!({
+        "paper_key": resolved.zotero_key,
+        "source": "ocr_fulltext",
+        "page_count": page_count,
+        "pages_returned": pages_returned,
+        "content": content,
+        "truncated": truncated,
+        "native_rust": true,
+    });
+    if with_anchors {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("reading_mode".into(), json!("ocr_structured"));
+            obj.insert(
+                "reading_note".into(),
+                json!(
+                    "Structured OCR mode: cite [p.N·anchor_id] directly in `paperforge_annotate_batch` or call `paperforge_view_pdf` for original figure/table visuals."
+                ),
+            );
+            obj.insert("objects".into(), json!(objects));
+        }
+    }
+    Some(Ok(payload))
+}
+
+fn tokenize_fts_terms(q: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in q.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            tokens.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn run_body_fts_query(
+    conn: &Connection,
+    fts_expr: &str,
+    paper_id: Option<&str>,
+    domain: Option<&str>,
+    limit: usize,
+) -> Option<Vec<Value>> {
+    let mut sql = String::from(
+        "SELECT b.unit_id, b.paper_id, b.section_path, b.unit_text, b.page_span_json, \
+         COALESCE(p.title,''), COALESCE(p.citation_key,''), COALESCE(p.domain,''), \
+         (-bm25(body_units_fts)) AS score \
+         FROM body_units_fts f \
+         JOIN body_units b ON b.rowid = f.rowid \
+         LEFT JOIN papers p ON p.zotero_key = b.paper_id \
+         WHERE body_units_fts MATCH ?1 AND b.indexable = 1",
+    );
+    let mut params: Vec<SqlValue> = vec![SqlValue::from(fts_expr.to_string())];
+    let mut next_idx = 2;
+    if let Some(pk) = paper_id.filter(|s| !s.is_empty()) {
+        sql.push_str(&format!(" AND b.paper_id = ?{next_idx}"));
+        params.push(SqlValue::from(pk.to_string()));
+        next_idx += 1;
+    }
+    if let Some(dom) = domain.filter(|s| !s.is_empty()) {
+        sql.push_str(&format!(" AND LOWER(COALESCE(p.domain,'')) = LOWER(?{next_idx})"));
+        params.push(SqlValue::from(dom.to_string()));
+        next_idx += 1;
+    }
+    sql.push_str(&format!(" ORDER BY rank LIMIT ?{next_idx}"));
+    params.push(SqlValue::from(limit as i64));
+
+    let mut st = conn.prepare(&sql).ok()?;
+    let rows = st
+        .query_map(params_from_iter(params), |r| {
+            let page_raw = r.get::<_, String>(4).unwrap_or_else(|_| "[]".into());
+            let page_span: Value = serde_json::from_str(&page_raw).unwrap_or_else(|_| json!([]));
+            let score = r.get::<_, f64>(8).unwrap_or(0.0).max(0.0);
+            Ok(json!({
+                "unit_id": r.get::<_, String>(0)?,
+                "paper_id": r.get::<_, String>(1)?,
+                "section_path": r.get::<_, String>(2)?,
+                "text": r.get::<_, String>(3)?,
+                "page_span": page_span,
+                "title": r.get::<_, String>(5)?,
+                "citation_key": r.get::<_, String>(6)?,
+                "domain": r.get::<_, String>(7)?,
+                "score": (score * 10000.0).round() / 10000.0,
+                "bm25_score": (score * 10000.0).round() / 10000.0,
+                "vec_score": 0.0,
+                "source": "deep_bm25",
+            }))
+        })
+        .ok()?;
+    Some(rows.flatten().collect())
+}
+
+fn run_body_like_query(
+    conn: &Connection,
+    query: &str,
+    paper_id: Option<&str>,
+    domain: Option<&str>,
+    limit: usize,
+) -> Vec<Value> {
+    let mut tokens = tokenize_fts_terms(query);
+    if tokens.is_empty() && !query.trim().is_empty() {
+        tokens.push(query.trim().to_string());
+    }
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut sql = String::from(
+        "SELECT b.unit_id, b.paper_id, b.section_path, b.unit_text, b.page_span_json, \
+         COALESCE(p.title,''), COALESCE(p.citation_key,''), COALESCE(p.domain,'') \
+         FROM body_units b \
+         LEFT JOIN papers p ON p.zotero_key = b.paper_id \
+         WHERE b.indexable = 1",
+    );
+    let mut params: Vec<SqlValue> = Vec::new();
+    let mut idx = 1;
+    for tok in tokens.iter().take(6) {
+        let escaped = tok.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        sql.push_str(&format!(
+            " AND (b.unit_text LIKE ?{idx} ESCAPE '\\' OR b.section_path LIKE ?{idx} ESCAPE '\\')"
+        ));
+        params.push(SqlValue::from(format!("%{escaped}%")));
+        idx += 1;
+    }
+    if let Some(pk) = paper_id.filter(|s| !s.is_empty()) {
+        sql.push_str(&format!(" AND b.paper_id = ?{idx}"));
+        params.push(SqlValue::from(pk.to_string()));
+        idx += 1;
+    }
+    if let Some(dom) = domain.filter(|s| !s.is_empty()) {
+        sql.push_str(&format!(" AND LOWER(COALESCE(p.domain,'')) = LOWER(?{idx})"));
+        params.push(SqlValue::from(dom.to_string()));
+        idx += 1;
+    }
+    sql.push_str(&format!(" LIMIT ?{idx}"));
+    params.push(SqlValue::from(limit as i64));
+
+    let Ok(mut st) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map(params_from_iter(params), |r| {
+        let page_raw = r.get::<_, String>(4).unwrap_or_else(|_| "[]".into());
+        let page_span: Value = serde_json::from_str(&page_raw).unwrap_or_else(|_| json!([]));
+        Ok(json!({
+            "unit_id": r.get::<_, String>(0)?,
+            "paper_id": r.get::<_, String>(1)?,
+            "section_path": r.get::<_, String>(2)?,
+            "text": r.get::<_, String>(3)?,
+            "page_span": page_span,
+            "title": r.get::<_, String>(5)?,
+            "citation_key": r.get::<_, String>(6)?,
+            "domain": r.get::<_, String>(7)?,
+            "score": 0.5,
+            "bm25_score": 0.5,
+            "vec_score": 0.0,
+            "source": "deep_like",
+        }))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+/// 4. Native Rust BM25 retrieval (`paperforge_retrieve`).
+/// Returns `None` when `!force_bm25` and valid semantic vectors exist so Python handles hybrid vector search.
+pub fn try_retrieve_bm25_native(
+    vault: &Path,
+    query: &str,
+    limit: usize,
+    paper_key: Option<&str>,
+    domain: Option<&str>,
+    force_bm25: bool,
+) -> Option<Result<Value, String>> {
+    let vault_root = strip_verbatim_prefix(&fs::canonicalize(vault).ok()?);
+    let loaded = load_canonical_config(&vault_root).ok()?;
+    let paths = resolve_vault_paths(&vault_root, &loaded.doc);
+    let engine_dir = PathBuf::from(paths.get("paperforge").and_then(|v| v.as_str())?);
+    let db_path = engine_dir.join("indexes").join("paperforge.db");
+    let conn = open_readonly_db(&db_path)?;
+
+    if !table_exists(&conn, "body_units") || !table_exists(&conn, "body_units_fts") {
+        return None;
+    }
+
+    let mut valid_vecs: i64 = 0;
+    if table_exists(&conn, "vec_body_meta") {
+        valid_vecs += conn
+            .query_row("SELECT COUNT(*) FROM vec_body_meta WHERE unit_id <> ''", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+    }
+    if table_exists(&conn, "vec_objects_meta") {
+        valid_vecs += conn
+            .query_row("SELECT COUNT(*) FROM vec_objects_meta WHERE unit_id <> ''", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+    }
+    if !force_bm25 && valid_vecs > 0 {
+        return None;
+    }
+
+    let resolved_pk = if let Some(pk) = paper_key.map(str::trim).filter(|s| !s.is_empty()) {
+        match resolve_paper_native(&vault_root, pk) {
+            Ok(r) => Some(r.zotero_key),
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        None
+    };
+
+    let clean_q = query.trim();
+    if clean_q.is_empty() {
+        return Some(Err("`query` is required.".into()));
+    }
+    let lim = limit.clamp(1, 50);
+
+    let mut matches = run_body_fts_query(&conn, clean_q, resolved_pk.as_deref(), domain, lim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_default();
+
+    if matches.is_empty() {
+        let tokens = tokenize_fts_terms(clean_q);
+        if !tokens.is_empty() {
+            let quoted_expr = tokens
+                .iter()
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            matches = run_body_fts_query(&conn, &quoted_expr, resolved_pk.as_deref(), domain, lim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or_default();
+        }
+    }
+
+    if matches.is_empty() {
+        matches = run_body_like_query(&conn, clean_q, resolved_pk.as_deref(), domain, lim);
+    }
+
+    let mut out = json!({
+        "query": clean_q,
+        "matches": matches,
+        "count": matches.len(),
+        "deep": true,
+        "native_rust": true,
+        "route_explanation": {
+            "primary_arm": "rust_bm25_fts",
+            "hybrid": false,
+        },
+    });
+    if let Some(pk) = resolved_pk {
+        out.as_object_mut().unwrap().insert("scoped_paper".into(), json!(pk));
+    }
+    if let Some(dom) = domain.filter(|s| !s.is_empty()) {
+        out.as_object_mut().unwrap().insert("domain".into(), json!(dom));
+    }
+    Some(Ok(out))
+}
+
+/// 5. Native CLI fast-path for `memory-card get <KEY> --json` and `memory-card history <KEY> [--facet F] --json`.
+pub fn try_handle_memory_card_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
+    if argv.first().map(|s| s.as_str()) != Some("memory-card") || !argv.iter().any(|a| a == "--json") {
+        return None;
+    }
+    let verb = argv.get(1).map(|s| s.as_str())?;
+    if !matches!(verb, "get" | "history") {
+        return None;
+    }
+
+    let mut pos: Vec<&str> = Vec::new();
+    let mut facet = String::new();
+    let mut i = 2usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if a == "--facet" {
+            if let Some(v) = argv.get(i + 1) {
+                facet = v.clone();
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--facet=") {
+            facet = v.to_string();
+            i += 1;
+            continue;
+        }
+        if !a.starts_with('-') {
+            pos.push(a);
+        }
+        i += 1;
+    }
+    let key = pos.first().copied().unwrap_or("").trim();
+    if key.is_empty() {
+        return None;
+    }
+    let resolved = match resolve_paper_native(vault, key) {
+        Ok(r) => r,
+        Err(msg) => {
+            let err = pf_err("memory-card", "PATH_NOT_FOUND", &msg, json!({}), &[]);
+            return Some((1, format!("{err}\n"), String::new()));
+        }
+    };
+    let conn_opt = open_readonly_db(&resolved.db_path);
+    let data = if verb == "get" {
+        load_memory_card_native(resolved.ws_dir.as_deref(), conn_opt.as_ref(), &resolved.zotero_key)
+    } else {
+        load_memory_history_native(
+            resolved.ws_dir.as_deref(),
+            conn_opt.as_ref(),
+            &resolved.zotero_key,
+            &facet,
+        )
+    };
+    let ok = pf_ok("memory-card", data);
+    Some((0, format!("{ok}\n"), String::new()))
+}
+
+/// 6. Native CLI fast-path for `read <KEY> ... --json` when `--find` is omitted and paper is indexed.
+pub fn try_handle_read_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
+    if argv.first().map(|s| s.as_str()) != Some("read") || !argv.iter().any(|a| a == "--json") {
+        return None;
+    }
+    let mut key = String::new();
+    let mut pages_spec = String::new();
+    let mut section = String::new();
+    let mut max_chars: usize = 40000;
+    let mut source = String::from("auto");
+    let mut with_anchors = false;
+
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--find" || a.starts_with("--find=") {
+            return None; // Keep literal find in Python local_read for full parity
+        }
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if a == "--anchors" {
+            with_anchors = true;
+            i += 1;
+            continue;
+        }
+        if a == "--pages" {
+            pages_spec = argv.get(i + 1).cloned().unwrap_or_default();
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--pages=") {
+            pages_spec = v.to_string();
+            i += 1;
+            continue;
+        }
+        if a == "--section" {
+            section = argv.get(i + 1).cloned().unwrap_or_default();
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--section=") {
+            section = v.to_string();
+            i += 1;
+            continue;
+        }
+        if a == "--max-chars" {
+            if let Some(v) = argv.get(i + 1).and_then(|s| s.parse::<usize>().ok()) {
+                max_chars = v;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--max-chars=") {
+            if let Ok(n) = v.parse::<usize>() {
+                max_chars = n;
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--source" {
+            source = argv.get(i + 1).cloned().unwrap_or_else(|| "auto".into());
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--source=") {
+            source = v.to_string();
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            if let Some(k) = argv.get(i + 1) {
+                key = k.clone();
+            }
+            break;
+        }
+        if !a.starts_with('-') && key.is_empty() {
+            key = a.to_string();
+        }
+        i += 1;
+    }
+
+    if key.is_empty() || !matches!(source.as_str(), "auto" | "fulltext" | "pdf") {
+        return None;
+    }
+
+    match try_read_indexed_paper_native(
+        vault,
+        &key,
+        &pages_spec,
+        &section,
+        max_chars,
+        &source,
+        with_anchors,
+    )? {
+        Ok(data) => {
+            let out = pf_ok("read", data);
+            Some((0, format!("{out}\n"), String::new()))
+        }
+        Err(msg) => {
+            let err = pf_err("read", "PATH_NOT_FOUND", &msg, json!({}), &[]);
+            Some((1, format!("{err}\n"), String::new()))
+        }
+    }
+}
+
+/// 7. Native CLI handler for `paper-board <KEY> --json` and `pull <KEY> --kind <K> ... --json`.
+pub fn try_handle_paper_board_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
+    let sub = argv.first().map(|s| s.as_str())?;
+    if !matches!(sub, "paper-board" | "pull") {
+        return None;
+    }
+
+    let mut key = String::new();
+    let mut kind = String::from("memory");
+    let mut ids: Vec<String> = Vec::new();
+    let mut author: Option<String> = None;
+    let mut lens: Option<String> = None;
+    let mut page: Option<i64> = None;
+
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--json" {
+            i += 1;
+            continue;
+        }
+        if a == "--kind" {
+            kind = argv.get(i + 1).cloned().unwrap_or_default();
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--kind=") {
+            kind = v.to_string();
+            i += 1;
+            continue;
+        }
+        if a == "--ids" {
+            if let Some(raw_ids) = argv.get(i + 1) {
+                ids.extend(raw_ids.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+            }
+            i += 2;
+            continue;
+        }
+        if a == "--author" {
+            author = argv.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if a == "--lens" {
+            lens = argv.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if a == "--page" {
+            page = argv.get(i + 1).and_then(|s| s.parse::<i64>().ok());
+            i += 2;
+            continue;
+        }
+        if a == "--" {
+            if let Some(k) = argv.get(i + 1) {
+                key = k.clone();
+            }
+            break;
+        }
+        if !a.starts_with('-') && key.is_empty() {
+            key = a.to_string();
+        }
+        i += 1;
+    }
+
+    let res = if sub == "paper-board" {
+        build_paper_board_native(vault, &key)
+    } else {
+        pull_paper_artifacts_native(
+            vault,
+            &key,
+            &kind,
+            &ids,
+            author.as_deref(),
+            lens.as_deref(),
+            page,
+        )
+    };
+    match res {
+        Ok(data) => {
+            let out = pf_ok(sub, data);
+            Some((0, format!("{out}\n"), String::new()))
+        }
+        Err(msg) => {
+            let code = if msg.contains("not found") {
+                "PATH_NOT_FOUND"
+            } else {
+                "VALIDATION_ERROR"
+            };
+            let err = pf_err(sub, code, &msg, json!({}), &[]);
+            Some((1, format!("{err}\n"), String::new()))
+        }
+    }
+}

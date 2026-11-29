@@ -28,22 +28,33 @@ PaperForge 将文献、阅读痕迹、工作过程、方法论和产物
 
 ## 1. MCP-First 工作流（首选入口 — 零引号转义问题）
 
-**第一步始终直接调用 `paperforge_brief`**（如已锁定单篇论文，传入 `paper_key`），一次性获取库路径、能力状态、活跃作业与高优先级提示。
+**第一步始终直接调用 `paperforge_brief`**（如已锁定单篇论文，传入 `paper_key`），一次性获取库路径、能力状态（含 `index_counts`）、活跃作业与高优先级提示。
 
-核心 MCP 工具全集（11 个）：
+核心 MCP 工具全集（14 个，参数细则以 MCP Tool Schema 为准）：
 
 | 类别 | MCP 工具 | 用途 |
 |---|---|---|
-| 交接与盘点 | `paperforge_brief` / `paperforge_library_query` | 会话交接、按 domain/collection/status 分页盘点 |
-| 检索与定位 | `paperforge_search` / `paperforge_retrieve` | 元数据 FTS5 检索与全库正文/向量检索（`deep=true` 强制 BM25） |
-| 读论文 | `paperforge_paper_context` / `paperforge_read_paper` | 单篇上下文/批注/记忆卡片；**无论是否完成 OCR** 均可分页读取原文（`pages="1-3"`） |
-| 批注读写 | `paperforge_annotate_batch` / `paperforge_annotations` | 原子提交 AI 批注（支持 OCR 与无 OCR 原生 PDF）；`list` / `adopt` / `clear_agent` / `delete` |
+| 状态板与按需拉取 | `paperforge_brief` / `paperforge_library_query` / `paperforge_paper_board` / `paperforge_pull` | 会话交接、分页盘点、单篇轻状态板（Tier 1 索引、Tier 2 用户信号、Tier 3 折叠指针）与按 ID 懒加载 |
+| 检索与定位 | `paperforge_search` / `paperforge_retrieve` | 元数据 FTS5 与全库正文 BM25/向量检索（均由 Rust/混合路由加速） |
+| 读原文与看原图 | `paperforge_read_paper` / `paperforge_view_pdf` / `paperforge_paper_context` | 已建库论文由 Rust 直接返回 `[p.N·anchor_id]` 与图表清单（<5ms），未建库回退原生 PDF；按需调 `paperforge_view_pdf` 直接查看图表/区域 PNG |
+| 批注读写 | `paperforge_annotate_batch` / `paperforge_annotations` | `dry_run`+`strict` 证据校验与原子提交（支持 `anchor_id`、`linked_anchors` 与 `visual`/Mermaid/SVG）；`list`/`adopt`/`clear_agent`/`delete` |
 | 记忆与日志 | `paperforge_memory_refine` / `paperforge_log_write` | 演化 Living Paper Memory Card；写入 `reading_log` / `project_log` / `methodology` |
-| 流水线作业 | `paperforge_job` | 查询或触发 `status` / `ocr`（按 keys/collection/domain/dry_run）/ `embed` / `sync` / `reconcile` |
+| 流水线作业 | `paperforge_job` | 查询或触发 `status` / `ocr` / `embed` / `sync` / `reconcile` / `cancel` |
 
-> **CLI 回退（仅在无 MCP 的纯终端环境使用）**：`paperforge-daemon agent-brief --vault "$VAULT" --json` 或 `python -m paperforge --vault "$VAULT" <command> --json`；在 Windows PowerShell 传中文/多行 JSON 时优先使用 `--input <file>` 或 stdin `--input -`，避免引号转义损坏。
+> **CLI 回退（仅在无 MCP 的纯终端环境使用）**：`paperforge-daemon agent-brief` / `paperforge-daemon paper-board --vault "$VAULT" --key <KEY>` 或 `python -m paperforge --vault "$VAULT" <command> --json`；在 Windows PowerShell 传中文/多行 JSON 时优先使用 `--input <file>` 或 stdin `--input -`。
 
-## 1a. Pre-flight Checklist（强制门禁）
+## 1a. 权威分层、科研底线与按需探索原则
+
+1. **三层信息权威划分（防止旧 AI 结论污染判断）**：
+   - **Tier 1（原文与原图，最高权威）**：`paperforge_read_paper` 输出的 `[p.N·anchor_id]`、Structure Tree、图表清单及 `paperforge_view_pdf` 原图；
+   - **Tier 2（用户意图）**：用户自己在 PDF 划的 `user_questions` 与高亮；
+   - **Tier 3（二手参考）**：历史 `living_memory`、旧 AI 批注与 `reading_log`。`paperforge_paper_board` 默认只给指针，仅在你需要对比演化或核查前次判断时用 `paperforge_pull` 按 ID 拉取，严禁未回查 Tier 1 原文就直接沿用历史总结。
+2. **过程自由、结果严谨**：
+   - 不必每篇论文都机械走同一套固定条数；根据用户提问与论文研究设计（如临床试验 / 影像组学 / 机制研究 / 综述），自主规划需核查的关键维度与页码范围；
+   - 系统深读或跨段核查时，应核对样本量、分组/部位、验证口径与主要指标，遇到前后矛盾时保留双方逐字原文并用 `linked_anchors` 双向互链，不擅自挑选单一口径。
+   - **「已定位原文」不等于「解读正确」**：写批注前建议 `dry_run=true, strict=true` 预校验定位，无法定位时严禁硬猜高亮。
+
+## 1b. Pre-flight Checklist（强制门禁）
 
 **进入任何 molecule 之前，必须核对以下事项：**
 
