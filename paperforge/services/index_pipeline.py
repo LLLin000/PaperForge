@@ -243,6 +243,11 @@ def _ocr_artifact_status(
     return True, "unverified"
 
 
+def get_ocr_artifact_status(ocr_root: Path, key: str, *, pdf_path: Path | None = None) -> tuple[bool, str]:
+    """Return ``(usable, state)`` for a paper's published OCR artifacts."""
+    return _ocr_artifact_status(ocr_root, key, pdf_path=pdf_path)
+
+
 def _has_fresh_ocr_artifacts(ocr_root: Path, key: str, pdf_path: Path | None = None) -> bool:
     """Return True when published OCR structural artifacts exist, are healthy, and match PDF."""
     fresh, _ = _ocr_artifact_status(ocr_root, key, pdf_path=pdf_path)

@@ -341,7 +341,27 @@ def _read_full_or_pages(
 
     ft = _resolve_fulltext_path(vault, paper) if source in ("auto", "fulltext") else None
     pdf = _resolve_pdf_file(vault, paper) if source in ("auto", "pdf") else None
+    pdf_for_validity = pdf or _resolve_pdf_file(vault, paper)
     paper_key = paper["zotero_key"]
+
+    stale_ocr_reason = ""
+    if ft is not None:
+        from paperforge.config import paperforge_paths
+        from paperforge.services.index_pipeline import get_ocr_artifact_status
+
+        ocr_root = paperforge_paths(vault)["ocr"]
+        if (ocr_root / paper_key).is_dir():
+            _, ocr_state = get_ocr_artifact_status(ocr_root, paper_key, pdf_path=pdf_for_validity)
+            if ocr_state in {"pdf_replaced", "stale", "corrupt"}:
+                if source == "fulltext":
+                    return None, PFError(
+                        code=ErrorCode.PRECONDITION_FAILED,
+                        message=f"OCR artifacts are {ocr_state}; re-index before reading fulltext",
+                    )
+                ft = None
+                stale_ocr_reason = (
+                    f"OCR artifacts are {ocr_state}; bypassed stale OCR fulltext in favor of current PDF"
+                )
 
     content = ""
     src_label = ""
@@ -426,11 +446,11 @@ def _read_full_or_pages(
 
     truncated = False
     reading_mode = "ocr_fulltext" if ft is not None else "native_pdf"
-    reading_note = ""
+    reading_note = stale_ocr_reason
     objects: list[dict] = []
 
     if with_anchors:
-        anchored_text, objects, reading_mode, reading_note = _collect_anchored_content(
+        anchored_text, objects, reading_mode, anchored_note = _collect_anchored_content(
             vault,
             paper_key,
             pdf or _resolve_pdf_file(vault, paper),
@@ -439,6 +459,8 @@ def _read_full_or_pages(
         )
         if anchored_text.strip():
             content = anchored_text
+        if anchored_note:
+            reading_note = anchored_note
 
     if max_chars > 0 and len(content) > max_chars:
         content = content[:max_chars]
@@ -456,6 +478,8 @@ def _read_full_or_pages(
         out["reading_mode"] = reading_mode
         out["reading_note"] = reading_note
         out["objects"] = objects
+    elif reading_note:
+        out["reading_note"] = reading_note
     return out, None
 
 

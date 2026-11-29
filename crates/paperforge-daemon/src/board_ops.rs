@@ -2052,9 +2052,10 @@ pub fn try_read_indexed_paper_native(
         } else {
             return None;
         };
-        let Ok(raw_ft) = fs::read_to_string(&chosen_ft) else {
+        let Ok(raw_ft_raw) = fs::read_to_string(&chosen_ft) else {
             return None;
         };
+        let raw_ft = raw_ft_raw.replace("\r\n", "\n");
         let marked_pages = split_fulltext_pages(&raw_ft);
         let (page_count, pages_returned, mut content) = if !marked_pages.is_empty() {
             let pc = *marked_pages.keys().max().unwrap_or(&1);

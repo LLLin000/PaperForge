@@ -161,21 +161,30 @@ def read_paper_local(
     if paper is None or not term:
         return {"status": "no_readable_source", "matches": []}
 
+    paper_key = str(paper.get("zotero_key") or key)
+    pdf = _resolve_canonical_pdf(vault, paper) if source in ("auto", "pdf", "fulltext") else None
+    ft = _resolve_fulltext(vault, paper) if source in ("auto", "fulltext") else None
+    if ft is not None:
+        from paperforge.config import paperforge_paths
+        from paperforge.services.index_pipeline import get_ocr_artifact_status
+
+        ocr_root = paperforge_paths(vault)["ocr"]
+        if (ocr_root / paper_key).is_dir():
+            _, ocr_state = get_ocr_artifact_status(ocr_root, paper_key, pdf_path=pdf)
+            if ocr_state in {"pdf_replaced", "stale", "corrupt"}:
+                ft = None
+
     matches: list[ReadMatch] = []
-    if source in ("auto", "fulltext"):
-        ft = _resolve_fulltext(vault, paper)
-        if ft is not None:
-            matches.extend(_match_fulltext(ft, term))
-    if source in ("auto", "pdf"):
-        pdf = _resolve_canonical_pdf(vault, paper)
-        if pdf is not None:
-            matches.extend(_match_pdf(pdf, term))
+    if source in ("auto", "fulltext") and ft is not None:
+        matches.extend(_match_fulltext(ft, term))
+    if source in ("auto", "pdf") and pdf is not None:
+        matches.extend(_match_pdf(pdf, term))
 
     if not matches:
         # Distinguish "readable but absent" from "nothing to read".
-        if source in ("auto", "fulltext") and _resolve_fulltext(vault, paper) is not None:
+        if source in ("auto", "fulltext") and ft is not None:
             return {"status": "no_match", "matches": []}
-        if source in ("auto", "pdf") and _resolve_canonical_pdf(vault, paper) is not None:
+        if source in ("auto", "pdf") and pdf is not None:
             return {"status": "no_match", "matches": []}
         return {"status": "no_readable_source", "matches": []}
 
