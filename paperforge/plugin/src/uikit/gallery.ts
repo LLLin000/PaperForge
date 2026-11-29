@@ -1072,6 +1072,21 @@ export class PaperForgeGalleryController {
           ] as const) {
             renderStatusBadge(badgeRow, st);
           }
+          const idxBadgeRow = primBox.createDiv({ cls: "pf-gallery-controls" });
+          for (const [cls, label] of [
+            ["is-pending", "仅 PDF"],
+            ["is-info", "已 OCR"],
+            ["is-done", "已索引"],
+            ["is-running", "索引中"],
+            ["is-warn", "待修复"],
+            ["is-muted", "无 PDF"],
+          ] as const) {
+            const b = idxBadgeRow.createEl("span", {
+              cls: `pf-badge-outline ${cls}`,
+              text: label,
+            });
+            b.setAttr("title", `Index status pill: ${label}`);
+          }
           const btnRow = primBox.createDiv({ cls: "pf-gallery-controls" });
           renderActionButton(btnRow, {
             label: "主要操作 CTA",

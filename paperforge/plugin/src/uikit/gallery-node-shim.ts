@@ -93,6 +93,23 @@ export function readFileSync(): string {
 
 export function writeFileSync(): void {}
 export function unlinkSync(): void {}
+export function chmodSync(): void {}
+export function symlinkSync(): void {}
+export function renameSync(): void {}
+export function copyFileSync(): void {}
+export function realpathSync(p = ""): string {
+  return normalizeSlash(p);
+}
+export function lstatSync() {
+  return statSync();
+}
+export function createReadStream() {
+  return {
+    on: () => {},
+    pipe: () => {},
+    destroy: () => {},
+  };
+}
 export function watch() {
   return { close() {} };
 }
@@ -152,6 +169,15 @@ export function createHash() {
   };
 }
 
+export function connect() {
+  return {
+    on: () => {},
+    end: () => {},
+    destroy: () => {},
+    setTimeout: () => {},
+  };
+}
+
 export default {
   sep,
   delimiter,
@@ -168,9 +194,16 @@ export default {
   opendirSync,
   posix,
   statSync,
+  lstatSync,
+  realpathSync,
   readFileSync,
   writeFileSync,
   unlinkSync,
+  chmodSync,
+  symlinkSync,
+  renameSync,
+  copyFileSync,
+  createReadStream,
   watch,
   promises,
   homedir,
@@ -179,6 +212,7 @@ export default {
   arch,
   get,
   request,
+  connect,
   spawn,
   execFile,
   createHash,

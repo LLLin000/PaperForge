@@ -172,6 +172,8 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
     let mut ocr_cat_ok: HashMap<String, bool> = HashMap::new();
     let mut ann_counts: HashMap<String, (i64, i64)> = HashMap::new();
     let mut mem_counts: HashMap<String, (i64, String)> = HashMap::new();
+    let mut body_counts: HashMap<String, i64> = HashMap::new();
+    let mut vec_counts: HashMap<String, i64> = HashMap::new();
 
     let db_path = engine.join("indexes").join("paperforge.db");
     if let Some(conn) = open_readonly_db(&db_path) {
@@ -366,6 +368,35 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                 }) {
                     for r in rows.flatten() {
                         mem_counts.insert(r.0, (r.1, r.2));
+                    }
+                }
+            }
+        }
+        if table_exists(&conn, "body_units") {
+            if let Ok(mut st) = conn.prepare(
+                "SELECT paper_id, COUNT(*) FROM body_units WHERE indexable = 1 GROUP BY paper_id",
+            ) {
+                if let Ok(rows) = st.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                }) {
+                    for (pid, cnt) in rows.flatten() {
+                        body_counts.insert(pid, cnt);
+                    }
+                }
+            }
+        }
+        for vec_tbl in ["vec_body_meta", "vec_objects_meta"] {
+            if table_exists(&conn, vec_tbl) {
+                let sql = format!(
+                    "SELECT paper_id, COUNT(*) FROM {vec_tbl} WHERE unit_id <> '' GROUP BY paper_id"
+                );
+                if let Ok(mut st) = conn.prepare(&sql) {
+                    if let Ok(rows) = st.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                    }) {
+                        for (pid, cnt) in rows.flatten() {
+                            *vec_counts.entry(pid).or_insert(0) += cnt;
+                        }
                     }
                 }
             }
@@ -617,6 +648,17 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
             .and_then(|p| p.analyze)
             .or_else(|| obj.and_then(|m| m.get("analyze")).and_then(|v| v.as_bool()))
             .unwrap_or(false);
+        let body_cnt = body_counts.get(&key).copied().unwrap_or(0);
+        let vec_cnt = vec_counts.get(&key).copied().unwrap_or(0);
+        let has_blocks =
+            body_cnt > 0 || ocr_status == "done" || ocr_cat_ok.get(&key).copied() == Some(true);
+        let index_status = crate::board_ops::derive_index_status(
+            has_pdf,
+            &ocr_status,
+            body_cnt,
+            vec_cnt,
+            has_blocks,
+        );
 
         out_rows.insert(
             key.clone(),
@@ -636,6 +678,9 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                 "analyze": analyze,
                 "ocr_status": ocr_status,
                 "deep_reading_status": dr_status,
+                "index_status": index_status,
+                "body_units_count": body_cnt,
+                "valid_vector_count": vec_cnt,
                 "main_note_path": main_note,
                 "user_ann_count": u_cnt,
                 "agent_ann_count": a_cnt,

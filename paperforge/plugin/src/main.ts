@@ -1176,6 +1176,152 @@ export default class PaperForgePlugin extends Plugin {
       start
     ).open();
   }
+
+  /** Unified incremental index run path (OCR -> Memory upsert -> Embedding). */
+  async requestIndexRun(scope: ActionScope = { kind: "all" }): Promise<void> {
+    if (this.getClient().isOperationActive()) {
+      new Notice(t("ocr_already_running"));
+      return;
+    }
+    const cleanKeys =
+      scope.kind === "papers"
+        ? [
+            ...new Set(
+              (scope.keys ?? []).map((key) => key.trim()).filter(Boolean)
+            ),
+          ]
+        : [];
+    if (scope.kind === "papers" && cleanKeys.length === 0) {
+      new Notice(t("ocr_scope_empty"));
+      return;
+    }
+    const snapshot: ActionScope =
+      scope.kind === "papers"
+        ? { kind: "papers", keys: cleanKeys }
+        : { kind: "all" };
+
+    let planInfo: {
+      total_selected: number;
+      needs_ocr_keys: string[];
+      skip_ocr_keys: string[];
+      needs_ocr_pages: number;
+      ocr_configured: boolean;
+      target_label: string;
+      upload_disclosure: string;
+    } | null = null;
+    try {
+      planInfo = await this.getClient().planIndexRun(
+        snapshot.kind === "papers" ? cleanKeys : undefined
+      );
+    } catch {
+      planInfo = null;
+    }
+
+    if (
+      planInfo &&
+      planInfo.needs_ocr_keys.length > 0 &&
+      !planInfo.ocr_configured
+    ) {
+      new Notice(
+        t("index_need_ocr_service") ||
+          "请先在设置 → 科研计算服务 中配置文献解析服务 (OCR)",
+        7000
+      );
+      this.openSettingsControlCenter();
+      return;
+    }
+
+    const effectSummary = planInfo
+      ? `${t("base_run_selected_index") || "建立索引"}：选中 ${planInfo.total_selected} 篇 · 需新 OCR ${planInfo.needs_ocr_keys.length} 篇（约 ${planInfo.needs_ocr_pages} 页） · 跳过已 OCR ${planInfo.skip_ocr_keys.length} 篇 · 目标状态「${planInfo.target_label}」。${planInfo.upload_disclosure}`
+      : snapshot.kind === "papers"
+        ? `${t("base_run_selected_index") || "建立索引"} (${cleanKeys.length}): ${cleanKeys.join(", ")}`
+        : `${t("base_run_selected_index") || "建立索引"} (All)`;
+
+    const startIndex = () => {
+      if (this.getClient().isOperationActive()) {
+        new Notice(t("ocr_already_running"));
+        return;
+      }
+      this._ocrRunning = true;
+      this._ocrProgress = {
+        current: 0,
+        total: Math.max(1, snapshot.kind === "papers" ? cleanKeys.length : 1),
+        key: cleanKeys[0] || "",
+      };
+      this._settingTab?.display();
+      this._emitStateChanged();
+      void (async () => {
+        const request: ActionRequest = {
+          action_id: "index.run",
+          scope: snapshot,
+          confirm: "index.run",
+        };
+        const result = await this.getClient().runAction(request, {
+          onEvent: (event) => {
+            if (
+              event.event === "start" ||
+              event.event === "phase" ||
+              event.event === "progress" ||
+              event.event === "item_result"
+            ) {
+              this._ocrProgress = {
+                current: Number(event.current ?? this._ocrProgress.current),
+                total: Number(event.total ?? this._ocrProgress.total),
+                key: String(event.item_id ?? this._ocrProgress.key),
+              };
+              this._refreshSettingTabIfOpen();
+              this._emitStateChanged(
+                this._ocrProgress.key ? [this._ocrProgress.key] : []
+              );
+            }
+          },
+        });
+        if (result.ok) {
+          new Notice(t("ocr_run_complete"));
+        } else if (result.cancelled) {
+          new Notice(t("ocr_stopped_notice"));
+        } else {
+          const payload = result.payload as Record<string, unknown> | null;
+          const payloadErr = payload?.error as
+            | { message?: unknown }
+            | undefined;
+          const detail =
+            (typeof payloadErr?.message === "string"
+              ? payloadErr.message
+              : "") ||
+            formatHumanError(
+              `exit code ${result.exitCode}`,
+              "ocr_error_notice"
+            );
+          new Notice(`${t("ocr_failed_notice")}: ${detail}`, 8000);
+        }
+        this._ocrRunning = false;
+        this._emitStateChanged();
+        this._refreshSettingTabIfOpen();
+        const vaultPath = (this.app.vault.adapter as any).basePath as string;
+        this._autoSync(vaultPath);
+      })().catch((error: Error) => {
+        this._ocrRunning = false;
+        this._emitStateChanged();
+        new Notice(
+          `${t("ocr_failed_notice")}: ${formatHumanError(error, "ocr_error_notice")}`,
+          8000
+        );
+        this._refreshSettingTabIfOpen();
+      });
+    };
+
+    new PaperForgeConfirmModal(
+      this.app,
+      {
+        title: t("base_run_selected_index") || "建立索引",
+        effectLabel: effectSummary,
+        confirmLabel: t("base_run_selected_index") || "建立索引",
+        cancelLabel: t("maintenance_confirm_cancel"),
+      },
+      startIndex
+    ).open();
+  }
   async onload() {
     this._unloaded = false;
     await this.loadSettings();

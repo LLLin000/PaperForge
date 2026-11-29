@@ -403,12 +403,55 @@ body.pf-theme-obsidian,
   white-space: nowrap;
 }
 .pf-badge-outline.is-done {
+  color: var(--pf-success);
+  border-color: color-mix(in srgb, var(--pf-success) 35%, var(--pf-border));
+  background: color-mix(in srgb, var(--pf-success) 8%, var(--pf-surface));
+}
+.pf-badge-outline.is-info {
+  color: var(--pf-accent);
+  border-color: var(--pf-accent-line);
+  background: var(--pf-accent-tint);
+}
+.pf-badge-outline.is-pending,
+.pf-badge-outline.is-muted {
   color: var(--pf-text-muted);
 }
 .pf-badge-outline.is-running {
   color: var(--pf-accent);
   border-color: var(--pf-accent-line);
   background: var(--pf-accent-soft);
+}
+.paperforge-status-dot.optional {
+  background: var(--pf-text-subtle);
+  opacity: 0.65;
+}
+.pf-sb-index-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: var(--pf-radius-panel, 10px);
+  border: 1px solid var(--pf-border);
+  background: var(--pf-elevated);
+  font-size: 12px;
+  color: var(--pf-text-muted);
+  margin: 8px 0 10px;
+}
+.pf-sb-index-bar {
+  display: flex;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--pf-border);
+}
+.pf-sb-index-bar > span.is-indexed {
+  background: var(--pf-success);
+}
+.pf-sb-index-bar > span.is-ocr {
+  background: var(--pf-accent);
+}
+.pf-sb-index-bar > span.is-pdf {
+  background: var(--pf-border-strong);
 }
 .pf-badge-outline.is-warn {
   color: var(--pf-warning);

@@ -461,6 +461,20 @@ const LANG: Record<string, Record<string, string>> = {
     dash_open_hub: "Open literature hub",
     dash_sync_library: "Sync library",
     dash_run_ocr: "Run OCR",
+    index_status_indexed: "Indexed",
+    index_status_ocr_only: "OCR Done",
+    index_status_indexing: "Indexing",
+    index_status_pdf_only: "PDF Only",
+    index_status_needs_repair: "Needs Repair",
+    index_status_no_pdf: "No PDF",
+    base_run_selected_index: "Index Selected",
+    base_open_note: "Open Note",
+    dash_status_optional_unset: "Optional (not set)",
+    dash_index_this_paper: "Index This Paper",
+    dash_upgrade_vectors_hint:
+      "OCR done · add semantic vectors (zero OCR cost)",
+    index_need_ocr_service:
+      "Configure the Document Parsing (OCR) service in Settings first.",
     dash_config_missing:
       "This vault is not configured yet. Run Setup (Settings → Foundation → Vault setup).",
     dash_cli_unreachable:
@@ -2383,6 +2397,20 @@ const LANG: Record<string, Record<string, string>> = {
     dash_open_hub: "打开文献中心",
     dash_sync_library: "同步文献库",
     dash_run_ocr: "运行 OCR",
+    index_status_indexed: "已索引",
+    index_status_ocr_only: "已 OCR",
+    index_status_indexing: "索引中",
+    index_status_pdf_only: "仅 PDF",
+    index_status_needs_repair: "待修复",
+    index_status_no_pdf: "无 PDF",
+    base_run_selected_index: "建立索引",
+    base_open_note: "打开笔记",
+    dash_status_optional_unset: "未配置（按需）",
+    dash_index_this_paper: "为本篇建立索引",
+    dash_upgrade_vectors_hint:
+      "已完成 OCR · 可零 OCR 费补全语义向量升级为「已索引」",
+    index_need_ocr_service:
+      "请先在 设置 → 科研计算服务 中配置文献解析服务 (OCR)",
     dash_config_missing:
       "当前文献库尚未配置。请完成设置（设置 → 基础环境 → 库配置）。",
     dash_cli_unreachable:

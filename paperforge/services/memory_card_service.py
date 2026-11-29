@@ -410,6 +410,8 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
 
     ann_counts: dict[str, tuple[int, int]] = {}
     mem_counts: dict[str, tuple[int, str]] = {}
+    body_counts: dict[str, int] = {}
+    vec_counts: dict[str, int] = {}
     db_papers: dict[str, dict[str, Any]] = {}
     db_has_papers_table = False
 
@@ -479,6 +481,24 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                         "FROM paper_memory_cards GROUP BY zotero_key"
                     ).fetchall():
                         mem_counts[str(r["zotero_key"])] = (int(r["f_cnt"] or 0), str(r["last_upd"] or ""))
+                tbl_rows = {
+                    str(r["name"])
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "body_units" in tbl_rows:
+                    for r in conn.execute(
+                        "SELECT paper_id, COUNT(*) AS b_cnt FROM body_units WHERE indexable = 1 GROUP BY paper_id"
+                    ).fetchall():
+                        body_counts[str(r["paper_id"])] = int(r["b_cnt"] or 0)
+                for vec_tbl in ("vec_body_meta", "vec_objects_meta"):
+                    if vec_tbl in tbl_rows:
+                        for r in conn.execute(
+                            f"SELECT paper_id, COUNT(*) AS v_cnt FROM {vec_tbl} WHERE unit_id <> '' GROUP BY paper_id"
+                        ).fetchall():
+                            pid = str(r["paper_id"])
+                            vec_counts[pid] = vec_counts.get(pid, 0) + int(r["v_cnt"] or 0)
+
+    from paperforge.services.index_pipeline import derive_paper_index_status
 
     rows: dict[str, dict[str, Any]] = {}
     state_authority = "sqlite" if db_has_papers_table else "index_json"
@@ -493,6 +513,16 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
             ocr_health = str(health.get("ocr_health") or "")
             u_cnt, a_cnt = ann_counts.get(key, (0, 0))
             m_cnt, m_upd = mem_counts.get(key, (0, ""))
+            has_pdf = bool(db_p.get("has_pdf"))
+            body_cnt = body_counts.get(key, 0)
+            vec_cnt = vec_counts.get(key, 0)
+            index_status = derive_paper_index_status(
+                has_pdf=has_pdf,
+                has_ocr=body_cnt > 0 or ocr_status == "done",
+                body_units_count=body_cnt,
+                valid_vector_count=vec_cnt,
+                ocr_status=ocr_status,
+            )
 
             rows[key] = {
                 "zotero_key": key,
@@ -507,11 +537,14 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                 "collections": db_p.get("collections") or [
                     str(c) for c in (item.get("collections") or []) if str(c).strip()
                 ],
-                "has_pdf": bool(db_p.get("has_pdf")),
+                "has_pdf": has_pdf,
                 "do_ocr": bool(item["do_ocr"]) if "do_ocr" in item else bool(db_p.get("do_ocr")),
                 "analyze": bool(item["analyze"]) if "analyze" in item else bool(db_p.get("analyze")),
                 "ocr_status": ocr_status,
                 "deep_reading_status": dr_status,
+                "index_status": index_status,
+                "body_units_count": body_cnt,
+                "valid_vector_count": vec_cnt,
                 "main_note_path": str(
                     db_p.get("main_note_path") or item.get("main_note_path") or item.get("note_path") or ""
                 ),
@@ -530,6 +563,16 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
             ocr_health = str(health.get("ocr_health") or "")
             u_cnt, a_cnt = ann_counts.get(key, (0, 0))
             m_cnt, m_upd = mem_counts.get(key, (0, ""))
+            has_pdf = bool(item.get("has_pdf"))
+            body_cnt = body_counts.get(key, 0)
+            vec_cnt = vec_counts.get(key, 0)
+            index_status = derive_paper_index_status(
+                has_pdf=has_pdf,
+                has_ocr=body_cnt > 0 or ocr_status == "done",
+                body_units_count=body_cnt,
+                valid_vector_count=vec_cnt,
+                ocr_status=ocr_status,
+            )
 
             if item.get("paper_root"):
                 ws_dir = vault_root / str(item["paper_root"]).rstrip("/")
@@ -556,11 +599,14 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                 "journal_partition": str(item.get("journal_partition") or ""),
                 "domain": str(item.get("domain") or ""),
                 "collections": [str(c) for c in (item.get("collections") or []) if str(c).strip()],
-                "has_pdf": bool(item.get("has_pdf")),
+                "has_pdf": has_pdf,
                 "do_ocr": bool(item.get("do_ocr")),
                 "analyze": bool(item.get("analyze")),
                 "ocr_status": ocr_status,
                 "deep_reading_status": dr_status,
+                "index_status": index_status,
+                "body_units_count": body_cnt,
+                "valid_vector_count": vec_cnt,
                 "main_note_path": str(item.get("main_note_path") or item.get("note_path") or ""),
                 "user_ann_count": u_cnt,
                 "agent_ann_count": a_cnt,
