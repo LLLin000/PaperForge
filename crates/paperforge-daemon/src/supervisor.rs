@@ -256,6 +256,7 @@ pub type PushSink = Arc<dyn Fn(Value) + Send + Sync>;
 struct CachedBaseSnapshot {
     vault_key: String,
     fingerprint: (i64, u64, u64, u64, u64, u64, u64),
+    verify_epoch: u64,
     payload: (i32, String, String),
     last_access: Instant,
 }
@@ -271,6 +272,8 @@ struct InnerState {
     push_sink: Option<PushSink>,
     vault_lru: VecDeque<VaultCacheEntry>,
     base_snapshot_cache: VecDeque<CachedBaseSnapshot>,
+    verify_epochs: HashMap<String, u64>,
+    bg_verify_active: std::collections::HashSet<String>,
     notices: VecDeque<Value>,
     active_jobs: HashMap<String, Arc<Mutex<JobRecord>>>,
     delegated_pids: HashMap<u32, String>,
@@ -298,6 +301,8 @@ impl NativeControlDaemon {
                 push_sink,
                 vault_lru: VecDeque::new(),
                 base_snapshot_cache: VecDeque::new(),
+                verify_epochs: HashMap::new(),
+                bg_verify_active: std::collections::HashSet::new(),
                 notices: VecDeque::new(),
                 active_jobs: HashMap::new(),
                 delegated_pids: HashMap::new(),
@@ -479,12 +484,13 @@ impl NativeControlDaemon {
     pub fn get_or_build_base_snapshot(&self, vault: &Path) -> (i32, String, String) {
         let vkey = Self::norm_vault(vault);
         let fp = crate::query_ops::base_snapshot_fingerprint(vault);
-        {
+        let cur_epoch = {
             let mut g = self.inner.lock().unwrap();
+            let ep = *g.verify_epochs.get(&vkey).unwrap_or(&0);
             if let Some(pos) = g
                 .base_snapshot_cache
                 .iter()
-                .position(|c| c.vault_key == vkey && c.fingerprint == fp)
+                .position(|c| c.vault_key == vkey && c.fingerprint == fp && c.verify_epoch == ep)
             {
                 let mut entry = g.base_snapshot_cache.remove(pos).unwrap();
                 entry.last_access = Instant::now();
@@ -492,25 +498,84 @@ impl NativeControlDaemon {
                 g.base_snapshot_cache.push_back(entry);
                 return res;
             }
-        }
-        let fresh = crate::query_ops::handle_base_snapshot(vault);
-        let mut g = self.inner.lock().unwrap();
-        if let Some(pos) = g
-            .base_snapshot_cache
-            .iter()
-            .position(|c| c.vault_key == vkey)
+            ep
+        };
+        let (rc, out, err, pending_pdfs) = crate::query_ops::handle_base_snapshot_with_bg(vault, true);
+        let fresh = (rc, out, err);
+        let mut spawn_bg = false;
         {
-            g.base_snapshot_cache.remove(pos);
+            let mut g = self.inner.lock().unwrap();
+            if let Some(pos) = g
+                .base_snapshot_cache
+                .iter()
+                .position(|c| c.vault_key == vkey)
+            {
+                g.base_snapshot_cache.remove(pos);
+            }
+            while g.base_snapshot_cache.len() >= MAX_SNAPSHOT_CACHE {
+                g.base_snapshot_cache.pop_front();
+            }
+            g.base_snapshot_cache.push_back(CachedBaseSnapshot {
+                vault_key: vkey.clone(),
+                fingerprint: fp,
+                verify_epoch: cur_epoch,
+                payload: fresh.clone(),
+                last_access: Instant::now(),
+            });
+            if !pending_pdfs.is_empty() && !g.bg_verify_active.contains(&vkey) {
+                g.bg_verify_active.insert(vkey.clone());
+                spawn_bg = true;
+            }
         }
-        while g.base_snapshot_cache.len() >= MAX_SNAPSHOT_CACHE {
-            g.base_snapshot_cache.pop_front();
+        if spawn_bg {
+            let inner = Arc::clone(&self.inner);
+            let vk = vkey;
+            let _ = std::thread::Builder::new()
+                .name("pf-bg-pdf-verify".to_string())
+                .spawn(move || {
+                    let mut cache = crate::board_ops::StatCacheSession::open();
+                    let mut processed = 0usize;
+                    for pp in pending_pdfs {
+                        if let Some((cache_key, size_bytes, mtime_ns, ctime_ns, is_racy)) =
+                            crate::board_ops::file_stat_sig(&pp)
+                        {
+                            if let Some(hex) = crate::board_ops::stream_sha256_hex(&pp) {
+                                let fp = format!("sha256:{hex}");
+                                if !is_racy {
+                                    crate::board_ops::mem_cache_put(
+                                        &cache_key,
+                                        size_bytes,
+                                        mtime_ns,
+                                        ctime_ns,
+                                        &fp,
+                                    );
+                                    cache.record_pending_write(
+                                        cache_key,
+                                        size_bytes,
+                                        mtime_ns,
+                                        ctime_ns,
+                                        hex,
+                                    );
+                                }
+                            }
+                        }
+                        processed += 1;
+                        if processed % 50 == 0 {
+                            cache.flush_writes();
+                            let mut g = inner.lock().unwrap();
+                            let ep = g.verify_epochs.entry(vk.clone()).or_insert(0);
+                            *ep += 1;
+                            g.base_snapshot_cache.retain(|c| c.vault_key != vk);
+                        }
+                    }
+                    cache.flush_writes();
+                    let mut g = inner.lock().unwrap();
+                    let ep = g.verify_epochs.entry(vk.clone()).or_insert(0);
+                    *ep += 1;
+                    g.base_snapshot_cache.retain(|c| c.vault_key != vk);
+                    g.bg_verify_active.remove(&vk);
+                });
         }
-        g.base_snapshot_cache.push_back(CachedBaseSnapshot {
-            vault_key: vkey,
-            fingerprint: fp,
-            payload: fresh.clone(),
-            last_access: Instant::now(),
-        });
         fresh
     }
 

@@ -273,26 +273,15 @@ def _read_ocr_meta_dict(paper_dir: Path) -> tuple[bool, dict[str, Any] | None]:
     return True, meta
 
 
-_PDF_FP_CACHE: dict[Path, tuple[int, int, str]] = {}
-
-
 def _cached_pdf_fingerprint(pdf_path: Path) -> str:
-    """Compute SHA-256 fingerprint cached by ``(path, mtime_ns, st_size)``."""
+    """Compute SHA-256 fingerprint via persistent ``stat_cache_v1`` with racy-git protection."""
+    from paperforge.core.stat_cache import cached_sha256_hex
+
     try:
-        st = pdf_path.stat()
+        digest = cached_sha256_hex(pdf_path)
     except OSError:
         return "unknown"
-    cached = _PDF_FP_CACHE.get(pdf_path)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return cached[2]
-    from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
-
-    fp = compute_pdf_fingerprint(pdf_path)
-    if fp != "unknown":
-        if len(_PDF_FP_CACHE) > 8192:
-            _PDF_FP_CACHE.clear()
-        _PDF_FP_CACHE[pdf_path] = (st.st_mtime_ns, st.st_size, fp)
-    return fp
+    return f"sha256:{digest}" if digest else "unknown"
 
 
 def _inspect_blocks_file(blocks_path: Path, *, fast_batch: bool) -> tuple[bool, bool]:

@@ -105,6 +105,7 @@ pub(crate) struct OcrAssetValidity {
     pub derived_stale: bool,
     pub published_ocr_hash: String,
     pub result_hash_pending: bool,
+    pub pdf_verification_mode: &'static str,
 }
 
 pub(crate) fn resolve_pdf_path_for_paper(
@@ -141,8 +142,281 @@ pub(crate) fn resolve_pdf_path_for_paper(
     None
 }
 
-static PDF_SHA256_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, String)>>> = OnceLock::new();
+static PDF_SHA256_CACHE: OnceLock<Mutex<HashMap<String, (i64, i64, i64, String)>>> = OnceLock::new();
 static BLOCKS_VALID_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, bool)>>> = OnceLock::new();
+
+const RACY_WINDOW_NS: i64 = 2_000_000_000;
+
+pub(crate) fn resolve_user_cache_dir() -> PathBuf {
+    if let Ok(ov) = std::env::var("PAPERFORGE_CACHE_DIR") {
+        let trimmed = ov.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local_app.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("PaperForge").join("cache");
+            }
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            return PathBuf::from(home).join("AppData").join("Local").join("PaperForge").join("cache");
+        }
+        return PathBuf::from(".").join("PaperForge").join("cache");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Library").join("Caches").join("PaperForge");
+        }
+        return PathBuf::from(".").join(".cache").join("paperforge");
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("paperforge");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".cache").join("paperforge");
+        }
+        PathBuf::from(".").join(".cache").join("paperforge")
+    }
+}
+
+pub(crate) fn stat_cache_db_path() -> PathBuf {
+    resolve_user_cache_dir().join("stat_cache_v1.sqlite3")
+}
+
+pub(crate) fn file_stat_sig(path: &Path) -> Option<(String, i64, i64, i64, bool)> {
+    let canon = fs::canonicalize(path)
+        .ok()
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|| strip_verbatim_prefix(path));
+    let cache_key = canon.to_string_lossy().to_string();
+    let meta = fs::metadata(&canon).ok()?;
+    let size_bytes = meta.len() as i64;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ctime_ns: i64 = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ctime().saturating_mul(1_000_000_000).saturating_add(meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let ctime_ns: i64 = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    let is_racy = (now_ns - mtime_ns).abs() < RACY_WINDOW_NS;
+    Some((cache_key, size_bytes, mtime_ns, ctime_ns, is_racy))
+}
+
+pub(crate) fn mem_cache_get(cache_key: &str, size_bytes: i64, mtime_ns: i64, ctime_ns: i64) -> Option<String> {
+    let guard = PDF_SHA256_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()?;
+    if let Some((cs, cm, cc, cached)) = guard.get(cache_key) {
+        if *cs == size_bytes && *cm == mtime_ns && *cc == ctime_ns {
+            return Some(cached.clone());
+        }
+    }
+    None
+}
+
+pub(crate) fn mem_cache_put(cache_key: &str, size_bytes: i64, mtime_ns: i64, ctime_ns: i64, digest: &str) {
+    if let Ok(mut guard) = PDF_SHA256_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        if guard.len() > 8192 {
+            guard.clear();
+        }
+        guard.insert(cache_key.to_string(), (size_bytes, mtime_ns, ctime_ns, digest.to_string()));
+    }
+}
+
+pub(crate) fn stream_sha256_hex(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+pub(crate) enum StatCacheLookup {
+    HitCached(String),
+    Miss {
+        cache_key: String,
+        size_bytes: i64,
+        mtime_ns: i64,
+        ctime_ns: i64,
+        is_racy: bool,
+    },
+    Unreadable,
+}
+
+pub(crate) struct StatCacheSession {
+    conn: Option<Connection>,
+    pending_writes: Vec<(String, i64, i64, i64, String)>,
+}
+
+impl StatCacheSession {
+    pub(crate) fn open() -> Self {
+        let db_path = stat_cache_db_path();
+        if let Some(parent) = db_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(&db_path).ok().and_then(|c| {
+            let _ = c.busy_timeout(std::time::Duration::from_millis(1500));
+            let _ = c.execute_batch(
+                "PRAGMA journal_mode=WAL;\
+                 PRAGMA synchronous=NORMAL;\
+                 CREATE TABLE IF NOT EXISTS file_stat_hashes (\
+                     cache_key TEXT PRIMARY KEY,\
+                     size_bytes INTEGER NOT NULL,\
+                     mtime_ns INTEGER NOT NULL,\
+                     ctime_ns INTEGER NOT NULL,\
+                     sha256 TEXT NOT NULL\
+                 );",
+            );
+            Some(c)
+        });
+        Self {
+            conn,
+            pending_writes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn lookup(&self, path: &Path) -> StatCacheLookup {
+        let Some((cache_key, size_bytes, mtime_ns, ctime_ns, is_racy)) = file_stat_sig(path) else {
+            return StatCacheLookup::Unreadable;
+        };
+        if !is_racy {
+            if let Some(cached) = mem_cache_get(&cache_key, size_bytes, mtime_ns, ctime_ns) {
+                return StatCacheLookup::HitCached(cached);
+            }
+            if let Some(ref conn) = self.conn {
+                if let Ok(mut st) = conn.prepare_cached(
+                    "SELECT size_bytes, mtime_ns, ctime_ns, sha256 FROM file_stat_hashes WHERE cache_key = ?1",
+                ) {
+                    if let Ok((s, m, c, h)) = st.query_row([&cache_key], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    }) {
+                        if s == size_bytes && m == mtime_ns && c == ctime_ns && !h.is_empty() {
+                            let fp = if h.starts_with("sha256:") { h } else { format!("sha256:{h}") };
+                            mem_cache_put(&cache_key, size_bytes, mtime_ns, ctime_ns, &fp);
+                            return StatCacheLookup::HitCached(fp);
+                        }
+                    }
+                }
+            }
+        }
+        StatCacheLookup::Miss {
+            cache_key,
+            size_bytes,
+            mtime_ns,
+            ctime_ns,
+            is_racy,
+        }
+    }
+
+    pub(crate) fn record_pending_write(
+        &mut self,
+        cache_key: String,
+        size_bytes: i64,
+        mtime_ns: i64,
+        ctime_ns: i64,
+        hex_digest: String,
+    ) {
+        self.pending_writes
+            .push((cache_key, size_bytes, mtime_ns, ctime_ns, hex_digest));
+    }
+
+    pub(crate) fn flush_writes(&mut self) {
+        if self.pending_writes.is_empty() {
+            return;
+        }
+        let Some(ref mut conn) = self.conn else {
+            self.pending_writes.clear();
+            return;
+        };
+        if let Ok(tx) = conn.transaction() {
+            if let Ok(mut st) = tx.prepare_cached(
+                "INSERT OR REPLACE INTO file_stat_hashes (cache_key, size_bytes, mtime_ns, ctime_ns, sha256) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            ) {
+                for (k, s, m, c, h) in self.pending_writes.drain(..) {
+                    let _ = st.execute(rusqlite::params![k, s, m, c, h]);
+                }
+            }
+            let _ = tx.commit();
+        } else {
+            self.pending_writes.clear();
+        }
+    }
+}
+
+pub(crate) struct PdfVerifyBudget {
+    pub started: std::time::Instant,
+    pub inline_files: usize,
+    pub inline_bytes: u64,
+    pub max_files: usize,
+    pub max_bytes: u64,
+    pub max_ms: u128,
+    pub allow_defer: bool,
+}
+
+impl PdfVerifyBudget {
+    pub(crate) fn new(allow_defer: bool) -> Self {
+        let sync_env = std::env::var("PAPERFORGE_BASE_SNAPSHOT_SYNC").ok().as_deref() == Some("1");
+        Self {
+            started: std::time::Instant::now(),
+            inline_files: 0,
+            inline_bytes: 0,
+            max_files: 24,
+            max_bytes: 16 * 1024 * 1024,
+            max_ms: 120,
+            allow_defer: allow_defer && !sync_env,
+        }
+    }
+
+    fn can_hash_inline(&self, file_size: u64) -> bool {
+        if !self.allow_defer {
+            return true;
+        }
+        self.inline_files < self.max_files
+            && self.inline_bytes.saturating_add(file_size) <= self.max_bytes
+            && self.started.elapsed().as_millis() < self.max_ms
+    }
+}
 
 fn path_mtime_len(path: &Path) -> Option<(u128, u64)> {
     let meta = fs::metadata(path).ok()?;
@@ -156,43 +430,27 @@ fn path_mtime_len(path: &Path) -> Option<(u128, u64)> {
 }
 
 fn sha256_file_fingerprint(path: &Path) -> Option<String> {
-    let stat_key = path_mtime_len(path);
-    if let (Some((mtime, len)), Some(guard)) = (
-        stat_key,
-        PDF_SHA256_CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .ok(),
-    ) {
-        if let Some((cm, cl, cached)) = guard.get(path) {
-            if *cm == mtime && *cl == len {
-                return Some(cached.clone());
+    let mut cache = StatCacheSession::open();
+    match cache.lookup(path) {
+        StatCacheLookup::HitCached(fp) => Some(fp),
+        StatCacheLookup::Miss {
+            cache_key,
+            size_bytes,
+            mtime_ns,
+            ctime_ns,
+            is_racy,
+        } => {
+            let hex = stream_sha256_hex(path)?;
+            let fp = format!("sha256:{hex}");
+            if !is_racy {
+                mem_cache_put(&cache_key, size_bytes, mtime_ns, ctime_ns, &fp);
+                cache.record_pending_write(cache_key, size_bytes, mtime_ns, ctime_ns, hex);
+                cache.flush_writes();
             }
+            Some(fp)
         }
+        StatCacheLookup::Unreadable => None,
     }
-    let mut file = fs::File::open(path).ok()?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = format!("sha256:{:x}", hasher.finalize());
-    if let (Some((mtime, len)), Ok(mut guard)) = (
-        stat_key,
-        PDF_SHA256_CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock(),
-    ) {
-        if guard.len() > 2048 {
-            guard.clear();
-        }
-        guard.insert(path.to_path_buf(), (mtime, len, digest.clone()));
-    }
-    Some(digest)
 }
 
 fn blocks_jsonl_valid_cached(sb_path: &Path) -> bool {
@@ -250,7 +508,8 @@ fn inspect_ocr_asset_core(
     db_ocr_status: &str,
     check_pdf_sha256: bool,
     parse_derived: bool,
-) -> OcrAssetValidity {
+    budgeted: Option<(&mut StatCacheSession, &mut PdfVerifyBudget)>,
+) -> (OcrAssetValidity, Option<PathBuf>) {
     // Axis 1: Read meta.json & check PDF fingerprint FIRST so PDF replacement
     // always wins over missing/corrupt/stale derived artifacts.
     let meta_path = ocr_dir.join("meta.json");
@@ -302,20 +561,95 @@ fn inspect_ocr_asset_core(
     }
 
     let mut pdf_matched: Option<bool> = None;
+    let mut pdf_verification_mode: &'static str = "not_applicable";
+    let mut deferred_pdf: Option<PathBuf> = None;
+
     if stored_fp.starts_with("sha256:") {
         if !check_pdf_sha256 {
             pdf_matched = Some(true);
+            pdf_verification_mode = "cached_stat";
         } else if let Some(pp) = pdf_path.filter(|p| p.is_file()) {
-            if let Some(cur_fp) = sha256_file_fingerprint(pp) {
+            if let Some((stat_cache, budget)) = budgeted {
+                match stat_cache.lookup(pp) {
+                    StatCacheLookup::HitCached(cur_fp) => {
+                        pdf_verification_mode = "cached_stat";
+                        if cur_fp != stored_fp {
+                            return (
+                                OcrAssetValidity {
+                                    state: "pdf_replaced",
+                                    usable: false,
+                                    page_count,
+                                    derived_stale: true,
+                                    published_ocr_hash,
+                                    result_hash_pending,
+                                    pdf_verification_mode,
+                                },
+                                None,
+                            );
+                        }
+                        pdf_matched = Some(true);
+                    }
+                    StatCacheLookup::Miss {
+                        cache_key,
+                        size_bytes,
+                        mtime_ns,
+                        ctime_ns,
+                        is_racy,
+                    } => {
+                        if budget.can_hash_inline(size_bytes.max(0) as u64) {
+                            if let Some(hex) = stream_sha256_hex(pp) {
+                                budget.inline_files += 1;
+                                budget.inline_bytes = budget.inline_bytes.saturating_add(size_bytes.max(0) as u64);
+                                let cur_fp = format!("sha256:{hex}");
+                                if !is_racy {
+                                    mem_cache_put(&cache_key, size_bytes, mtime_ns, ctime_ns, &cur_fp);
+                                    stat_cache.record_pending_write(
+                                        cache_key,
+                                        size_bytes,
+                                        mtime_ns,
+                                        ctime_ns,
+                                        hex,
+                                    );
+                                }
+                                pdf_verification_mode = "verified_content";
+                                if cur_fp != stored_fp {
+                                    return (
+                                        OcrAssetValidity {
+                                            state: "pdf_replaced",
+                                            usable: false,
+                                            page_count,
+                                            derived_stale: true,
+                                            published_ocr_hash,
+                                            result_hash_pending,
+                                            pdf_verification_mode,
+                                        },
+                                        None,
+                                    );
+                                }
+                                pdf_matched = Some(true);
+                            }
+                        } else {
+                            pdf_verification_mode = "pending_background";
+                            deferred_pdf = Some(pp.to_path_buf());
+                        }
+                    }
+                    StatCacheLookup::Unreadable => {}
+                }
+            } else if let Some(cur_fp) = sha256_file_fingerprint(pp) {
+                pdf_verification_mode = "verified_content";
                 if cur_fp != stored_fp {
-                    return OcrAssetValidity {
-                        state: "pdf_replaced",
-                        usable: false,
-                        page_count,
-                        derived_stale: true,
-                        published_ocr_hash,
-                        result_hash_pending,
-                    };
+                    return (
+                        OcrAssetValidity {
+                            state: "pdf_replaced",
+                            usable: false,
+                            page_count,
+                            derived_stale: true,
+                            published_ocr_hash,
+                            result_hash_pending,
+                            pdf_verification_mode,
+                        },
+                        None,
+                    );
                 }
                 pdf_matched = Some(true);
             }
@@ -358,25 +692,33 @@ fn inspect_ocr_asset_core(
     let tree_corrupt = tree_exists && !tree_ok;
 
     if meta_corrupt || sb_corrupt || tree_corrupt {
-        return OcrAssetValidity {
-            state: "corrupt",
-            usable: false,
-            page_count,
-            derived_stale: false,
-            published_ocr_hash,
-            result_hash_pending,
-        };
+        return (
+            OcrAssetValidity {
+                state: "corrupt",
+                usable: false,
+                page_count,
+                derived_stale: false,
+                published_ocr_hash,
+                result_hash_pending,
+                pdf_verification_mode,
+            },
+            deferred_pdf,
+        );
     }
 
     if !sb_ok || !tree_ok || !has_ft {
-        return OcrAssetValidity {
-            state: "missing",
-            usable: false,
-            page_count: 0,
-            derived_stale: false,
-            published_ocr_hash: String::new(),
-            result_hash_pending,
-        };
+        return (
+            OcrAssetValidity {
+                state: "missing",
+                usable: false,
+                page_count: 0,
+                derived_stale: false,
+                published_ocr_hash: String::new(),
+                result_hash_pending,
+                pdf_verification_mode,
+            },
+            deferred_pdf,
+        );
     }
 
     let db_st = db_ocr_status.trim().to_ascii_lowercase();
@@ -384,24 +726,32 @@ fn inspect_ocr_asset_core(
         || matches!(meta_status.as_str(), "failed" | "error" | "done_incomplete")
         || matches!(db_st.as_str(), "failed" | "error" | "done_incomplete")
     {
-        return OcrAssetValidity {
-            state: "stale",
-            usable: false,
-            page_count,
-            derived_stale: true,
-            published_ocr_hash,
-            result_hash_pending,
-        };
+        return (
+            OcrAssetValidity {
+                state: "stale",
+                usable: false,
+                page_count,
+                derived_stale: true,
+                published_ocr_hash,
+                result_hash_pending,
+                pdf_verification_mode,
+            },
+            deferred_pdf,
+        );
     }
 
-    OcrAssetValidity {
-        state: if pdf_matched == Some(true) { "fresh" } else { "unverified" },
-        usable: true,
-        page_count,
-        derived_stale: false,
-        published_ocr_hash,
-        result_hash_pending,
-    }
+    (
+        OcrAssetValidity {
+            state: if pdf_matched == Some(true) { "fresh" } else { "unverified" },
+            usable: true,
+            page_count,
+            derived_stale: false,
+            published_ocr_hash,
+            result_hash_pending,
+            pdf_verification_mode,
+        },
+        deferred_pdf,
+    )
 }
 
 pub(crate) fn inspect_ocr_asset_validity(
@@ -410,20 +760,38 @@ pub(crate) fn inspect_ocr_asset_validity(
     db_ocr_status: &str,
     check_pdf_sha256: bool,
 ) -> OcrAssetValidity {
-    inspect_ocr_asset_core(ocr_dir, pdf_path, db_ocr_status, check_pdf_sha256, true)
+    inspect_ocr_asset_core(ocr_dir, pdf_path, db_ocr_status, check_pdf_sha256, true, None).0
 }
 
 #[allow(dead_code)]
 pub(crate) fn inspect_ocr_asset_summary_fast(ocr_dir: &Path, db_ocr_status: &str) -> OcrAssetValidity {
-    inspect_ocr_asset_core(ocr_dir, None, db_ocr_status, false, false)
+    inspect_ocr_asset_core(ocr_dir, None, db_ocr_status, false, false, None).0
 }
 
+#[allow(dead_code)]
 pub(crate) fn inspect_ocr_asset_summary_with_pdf(
     ocr_dir: &Path,
     pdf_path: Option<&Path>,
     db_ocr_status: &str,
 ) -> OcrAssetValidity {
-    inspect_ocr_asset_core(ocr_dir, pdf_path, db_ocr_status, true, false)
+    inspect_ocr_asset_core(ocr_dir, pdf_path, db_ocr_status, true, false, None).0
+}
+
+pub(crate) fn inspect_ocr_asset_summary_budgeted(
+    ocr_dir: &Path,
+    pdf_path: Option<&Path>,
+    db_ocr_status: &str,
+    stat_cache: &mut StatCacheSession,
+    budget: &mut PdfVerifyBudget,
+) -> (OcrAssetValidity, Option<PathBuf>) {
+    inspect_ocr_asset_core(
+        ocr_dir,
+        pdf_path,
+        db_ocr_status,
+        true,
+        false,
+        Some((stat_cache, budget)),
+    )
 }
 
 pub(crate) fn check_substrate_compatible(conn: &Connection, vault_doc: &Map<String, Value>) -> (bool, String) {

@@ -130,6 +130,14 @@ pub fn base_snapshot_fingerprint(vault: &Path) -> (i64, u64, u64, u64, u64, u64,
 ///   not yet materialized into SQLite (`impact_factor`, `impact_factor_source`,
 ///   `collections`, `has_pdf`, `do_ocr`, `analyze`) or legacy fallback when SQLite is empty.
 pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
+    let (rc, out, err, _pending) = handle_base_snapshot_with_bg(vault, true);
+    (rc, out, err)
+}
+
+pub fn handle_base_snapshot_with_bg(
+    vault: &Path,
+    allow_defer: bool,
+) -> (i32, String, String, Vec<PathBuf>) {
     let engine = resolve_engine_dir(vault);
     let loaded_cfg = load_canonical_config(vault).ok();
     let cfg_doc = loaded_cfg
@@ -533,6 +541,14 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
         }
     }
 
+    let vault_canon = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
+    let mut stat_cache = crate::board_ops::StatCacheSession::open();
+    let mut verify_budget = crate::board_ops::PdfVerifyBudget::new(allow_defer);
+    let mut pending_pdfs: Vec<PathBuf> = Vec::new();
+    let mut verified_count: usize = 0;
+    let mut cached_count: usize = 0;
+    let mut pending_count: usize = 0;
+
     let mut out_rows = Map::with_capacity(keys.len());
     for key in keys {
         let db_p = db_papers.get(&key);
@@ -799,7 +815,6 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .unwrap_or_else(|| json_str("pdf_path"));
-        let vault_canon = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
         let ws_dir = crate::board_ops::resolve_ws_dir(&vault_canon, &raw_paper_root);
         let resolved_pdf = crate::board_ops::resolve_pdf_path_for_paper(
             &vault_canon,
@@ -811,16 +826,29 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
         let mut has_blocks =
             body_cnt > 0 || ocr_status == "done" || ocr_cat_ok.get(&key).copied() == Some(true);
         let mut ocr_asset_state = "unverified";
+        let mut pdf_verification_mode = "not_applicable";
         let mut eff_ocr_status = ocr_status.clone();
         let paper_ocr_dir = ocr_root.join(&key);
         let mut invalidated_by_assets = false;
         if paper_ocr_dir.is_dir() {
-            let v = crate::board_ops::inspect_ocr_asset_summary_with_pdf(
+            let (v, deferred) = crate::board_ops::inspect_ocr_asset_summary_budgeted(
                 &paper_ocr_dir,
                 resolved_pdf.as_deref(),
                 &ocr_status,
+                &mut stat_cache,
+                &mut verify_budget,
             );
             ocr_asset_state = v.state;
+            pdf_verification_mode = v.pdf_verification_mode;
+            match pdf_verification_mode {
+                "verified_content" => verified_count += 1,
+                "cached_stat" => cached_count += 1,
+                "pending_background" => pending_count += 1,
+                _ => {}
+            }
+            if let Some(pp) = deferred {
+                pending_pdfs.push(pp);
+            }
             has_blocks = v.usable;
             if !v.usable {
                 invalidated_by_assets = true;
@@ -878,6 +906,7 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                 "deep_reading_status": dr_status,
                 "index_status": index_status,
                 "ocr_asset_state": ocr_asset_state,
+                "pdf_verification_mode": pdf_verification_mode,
                 "body_units_count": body_cnt,
                 "expected_unit_count": body_cnt,
                 "expected_object_count": obj_cnt,
@@ -901,16 +930,28 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
         );
     }
 
+    stat_cache.flush_writes();
+    let verify_status = if pending_count > 0 {
+        "pending_background"
+    } else {
+        "complete"
+    };
     let out = pf_ok(
         "memory-card",
         json!({
             "seq": seq,
             "updated_at": updated_at,
             "state_authority": if sqlite_authoritative { "sqlite" } else { "legacy_json_fallback" },
+            "pdf_verification": {
+                "status": verify_status,
+                "verified_count": verified_count,
+                "cached_count": cached_count,
+                "pending_count": pending_count,
+            },
             "rows": out_rows,
         }),
     );
-    (0, format!("{out}\n"), String::new())
+    (0, format!("{out}\n"), String::new(), pending_pdfs)
 }
 
 fn tokenize_for_fts(q: &str) -> Vec<String> {
