@@ -129,6 +129,20 @@ pub fn base_snapshot_fingerprint(vault: &Path) -> (i64, u64, u64, u64, u64, u64,
 ///   `collections`, `has_pdf`, `do_ocr`, `analyze`) or legacy fallback when SQLite is empty.
 pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
     let engine = resolve_engine_dir(vault);
+    let loaded_cfg = load_canonical_config(vault).ok();
+    let cfg_doc = loaded_cfg
+        .as_ref()
+        .map(|c| c.doc.clone())
+        .unwrap_or_default();
+    let ocr_root = loaded_cfg
+        .as_ref()
+        .and_then(|c| {
+            resolve_vault_paths(vault, &c.doc)
+                .get("ocr")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| engine.join("ocr"));
     let (seq, updated_at) = read_state_seq(vault);
     let index_path = engine.join("indexes").join("formal-library.json");
     let json_root: Value = if let Ok(raw) = fs::read_to_string(&index_path) {
@@ -173,7 +187,12 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
     let mut ann_counts: HashMap<String, (i64, i64)> = HashMap::new();
     let mut mem_counts: HashMap<String, (i64, String)> = HashMap::new();
     let mut body_counts: HashMap<String, i64> = HashMap::new();
-    let mut vec_counts: HashMap<String, i64> = HashMap::new();
+    let mut vec_meta_counts: HashMap<String, i64> = HashMap::new();
+    let mut valid_body_units: HashMap<String, i64> = HashMap::new();
+    let mut valid_obj_units: HashMap<String, i64> = HashMap::new();
+    let mut manifest_ret_id: HashMap<String, String> = HashMap::new();
+    let mut lineage_derived: HashMap<String, String> = HashMap::new();
+    let mut substrate_compatible = true;
 
     let db_path = engine.join("indexes").join("paperforge.db");
     if let Some(conn) = open_readonly_db(&db_path) {
@@ -395,12 +414,67 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
                     }) {
                         for (pid, cnt) in rows.flatten() {
-                            *vec_counts.entry(pid).or_insert(0) += cnt;
+                            *vec_meta_counts.entry(pid).or_insert(0) += cnt;
                         }
                     }
                 }
             }
         }
+        if table_exists(&conn, "vec_body_meta") && table_exists(&conn, "vec_body_rowids") {
+            let sql = "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) \
+                       FROM vec_body_meta m \
+                       JOIN vec_body_rowids vr ON vr.rowid = m.rowid \
+                       WHERE m.unit_id <> '' GROUP BY m.paper_id";
+            if let Ok(mut st) = conn.prepare(sql) {
+                if let Ok(rows) = st.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                }) {
+                    for (pid, cnt) in rows.flatten() {
+                        valid_body_units.insert(pid, cnt);
+                    }
+                }
+            }
+        }
+        if table_exists(&conn, "vec_objects_meta") && table_exists(&conn, "vec_objects_rowids") {
+            let sql = "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) \
+                       FROM vec_objects_meta m \
+                       JOIN vec_objects_rowids vr ON vr.rowid = m.rowid \
+                       WHERE m.unit_id <> '' GROUP BY m.paper_id";
+            if let Ok(mut st) = conn.prepare(sql) {
+                if let Ok(rows) = st.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                }) {
+                    for (pid, cnt) in rows.flatten() {
+                        valid_obj_units.insert(pid, cnt);
+                    }
+                }
+            }
+        }
+        if table_exists(&conn, "meta") {
+            if let Ok(mut st) = conn.prepare("SELECT key, value FROM meta WHERE key LIKE 'manifest:%'") {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    for (k, raw_v) in rows.flatten() {
+                        let pid = k.trim_start_matches("manifest:").to_string();
+                        if let Ok(mv) = serde_json::from_str::<Value>(&raw_v) {
+                            if let Some(ri) = mv.get("retrieval_identity").and_then(|v| v.as_str()) {
+                                manifest_ret_id.insert(pid, ri.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if table_exists(&conn, "lineage") {
+            if let Ok(mut st) = conn.prepare("SELECT paper_id, COALESCE(derived_from,'') FROM lineage WHERE layer = 'vector'") {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    for (pid, df) in rows.flatten() {
+                        lineage_derived.insert(pid, df);
+                    }
+                }
+            }
+        }
+        let (sub_ok, _) = crate::board_ops::check_substrate_compatible(&conn, &cfg_doc);
+        substrate_compatible = sub_ok;
     }
 
     // Authoritative whenever paperforge.db exists with a valid papers /
@@ -648,13 +722,50 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
             .and_then(|p| p.analyze)
             .or_else(|| obj.and_then(|m| m.get("analyze")).and_then(|v| v.as_bool()))
             .unwrap_or(false);
-        let body_cnt = body_counts.get(&key).copied().unwrap_or(0);
-        let vec_cnt = vec_counts.get(&key).copied().unwrap_or(0);
-        let has_blocks =
+        let mut body_cnt = body_counts.get(&key).copied().unwrap_or(0);
+        let vec_meta_cnt = vec_meta_counts.get(&key).copied().unwrap_or(0);
+        let lin_stale = lineage_derived
+            .get(&key)
+            .zip(manifest_ret_id.get(&key))
+            .map(|(df, ri)| !df.is_empty() && df != "legacy-fulltext-v1" && !ri.is_empty() && df != ri)
+            .unwrap_or(false);
+        let val_b = if substrate_compatible && !lin_stale {
+            valid_body_units.get(&key).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let val_o = if substrate_compatible && !lin_stale {
+            valid_obj_units.get(&key).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let mut vec_cnt = val_b + val_o;
+        let mut sem_ready = substrate_compatible && !lin_stale && body_cnt > 0 && val_b >= body_cnt;
+
+        let mut has_blocks =
             body_cnt > 0 || ocr_status == "done" || ocr_cat_ok.get(&key).copied() == Some(true);
+        let mut ocr_asset_state = "unverified";
+        let mut eff_ocr_status = ocr_status.clone();
+        let paper_ocr_dir = ocr_root.join(&key);
+        if paper_ocr_dir.is_dir() {
+            let v = crate::board_ops::inspect_ocr_asset_summary_fast(
+                &paper_ocr_dir,
+                &ocr_status,
+            );
+            ocr_asset_state = v.state;
+            has_blocks = v.usable;
+            if !v.usable {
+                body_cnt = 0;
+                vec_cnt = 0;
+                sem_ready = false;
+                if matches!(v.state, "corrupt" | "stale") {
+                    eff_ocr_status = "done_incomplete".to_string();
+                }
+            }
+        }
         let index_status = crate::board_ops::derive_index_status(
             has_pdf,
-            &ocr_status,
+            &eff_ocr_status,
             body_cnt,
             vec_cnt,
             has_blocks,
@@ -679,14 +790,18 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                 "ocr_status": ocr_status,
                 "deep_reading_status": dr_status,
                 "index_status": index_status,
+                "ocr_asset_state": ocr_asset_state,
                 "body_units_count": body_cnt,
+                "expected_unit_count": body_cnt,
+                "vector_metadata_count": vec_meta_cnt,
                 "valid_vector_count": vec_cnt,
+                "semantic_ready": sem_ready,
                 "main_note_path": main_note,
                 "user_ann_count": u_cnt,
                 "agent_ann_count": a_cnt,
                 "memory_facet_count": m_cnt,
                 "memory_updated_at": m_upd,
-                "needs_diagnostic": needs_diag,
+                "needs_diagnostic": needs_diag || (!has_blocks && matches!(ocr_asset_state, "corrupt" | "stale")),
             }),
         );
     }

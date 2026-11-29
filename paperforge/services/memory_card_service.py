@@ -498,7 +498,21 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                             pid = str(r["paper_id"])
                             vec_counts[pid] = vec_counts.get(pid, 0) + int(r["v_cnt"] or 0)
 
-    from paperforge.services.index_pipeline import derive_paper_index_status
+    from paperforge.config import paperforge_paths
+    from paperforge.services.index_pipeline import (
+        _ocr_artifact_status,
+        derive_paper_index_status,
+        observe_vault_vector_truth,
+    )
+
+    try:
+        ocr_root = paperforge_paths(vault_root)["ocr"]
+    except Exception:  # noqa: BLE001
+        ocr_root = None
+
+    vec_truth = observe_vault_vector_truth(vault_root, require_unit_join=True)
+    vec_papers = vec_truth["papers"]
+    compat_ok = vec_truth["compat_state"] == "compatible"
 
     rows: dict[str, dict[str, Any]] = {}
     state_authority = "sqlite" if db_has_papers_table else "index_json"
@@ -514,14 +528,34 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
             u_cnt, a_cnt = ann_counts.get(key, (0, 0))
             m_cnt, m_upd = mem_counts.get(key, (0, ""))
             has_pdf = bool(db_p.get("has_pdf"))
-            body_cnt = body_counts.get(key, 0)
-            vec_cnt = vec_counts.get(key, 0)
+            pt = vec_papers.get(key, {})
+            body_cnt = int(pt.get("expected_unit_count", body_counts.get(key, 0)) or 0)
+            vec_meta_cnt = int(pt.get("vector_metadata_count", vec_counts.get(key, 0)) or 0)
+            valid_vec_cnt = int(pt.get("valid_vector_count", 0) or 0) if compat_ok else 0
+            sem_ready = bool(pt.get("semantic_ready", False)) and compat_ok
+
+            ocr_asset_usable = bool(body_cnt > 0 or ocr_status == "done")
+            ocr_asset_state = "unverified"
+            if ocr_root is not None and (ocr_root / key).is_dir():
+                ocr_asset_usable, ocr_asset_state = _ocr_artifact_status(
+                    ocr_root, key, pdf_path=None, verify_pdf_fingerprint=False, fast_batch=True
+                )
+                if not ocr_asset_usable:
+                    body_cnt = 0
+                    valid_vec_cnt = 0
+                    sem_ready = False
+
+            eff_ocr_status = (
+                "done_incomplete"
+                if (not ocr_asset_usable and ocr_asset_state in {"corrupt", "stale"})
+                else ocr_status
+            )
             index_status = derive_paper_index_status(
                 has_pdf=has_pdf,
-                has_ocr=body_cnt > 0 or ocr_status == "done",
+                has_ocr=ocr_asset_usable,
                 body_units_count=body_cnt,
-                valid_vector_count=vec_cnt,
-                ocr_status=ocr_status,
+                valid_vector_count=valid_vec_cnt,
+                ocr_status=eff_ocr_status,
             )
 
             rows[key] = {
@@ -543,8 +577,12 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                 "ocr_status": ocr_status,
                 "deep_reading_status": dr_status,
                 "index_status": index_status,
+                "ocr_asset_state": ocr_asset_state,
                 "body_units_count": body_cnt,
-                "valid_vector_count": vec_cnt,
+                "expected_unit_count": body_cnt,
+                "vector_metadata_count": vec_meta_cnt,
+                "valid_vector_count": valid_vec_cnt,
+                "semantic_ready": sem_ready,
                 "main_note_path": str(
                     db_p.get("main_note_path") or item.get("main_note_path") or item.get("note_path") or ""
                 ),
@@ -553,6 +591,7 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                 "memory_facet_count": m_cnt,
                 "memory_updated_at": m_upd,
                 "needs_diagnostic": ocr_status in ("failed", "done_incomplete", "unknown")
+                or (not ocr_asset_usable and ocr_asset_state in {"corrupt", "stale"})
                 or (ocr_status == "done" and ocr_health not in ("", "healthy")),
             }
     else:
@@ -564,14 +603,34 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
             u_cnt, a_cnt = ann_counts.get(key, (0, 0))
             m_cnt, m_upd = mem_counts.get(key, (0, ""))
             has_pdf = bool(item.get("has_pdf"))
-            body_cnt = body_counts.get(key, 0)
-            vec_cnt = vec_counts.get(key, 0)
+            pt = vec_papers.get(key, {})
+            body_cnt = int(pt.get("expected_unit_count", body_counts.get(key, 0)) or 0)
+            vec_meta_cnt = int(pt.get("vector_metadata_count", vec_counts.get(key, 0)) or 0)
+            valid_vec_cnt = int(pt.get("valid_vector_count", 0) or 0) if compat_ok else 0
+            sem_ready = bool(pt.get("semantic_ready", False)) and compat_ok
+
+            ocr_asset_usable = bool(body_cnt > 0 or ocr_status == "done")
+            ocr_asset_state = "unverified"
+            if ocr_root is not None and (ocr_root / key).is_dir():
+                ocr_asset_usable, ocr_asset_state = _ocr_artifact_status(
+                    ocr_root, key, pdf_path=None, verify_pdf_fingerprint=False, fast_batch=True
+                )
+                if not ocr_asset_usable:
+                    body_cnt = 0
+                    valid_vec_cnt = 0
+                    sem_ready = False
+
+            eff_ocr_status = (
+                "done_incomplete"
+                if (not ocr_asset_usable and ocr_asset_state in {"corrupt", "stale"})
+                else ocr_status
+            )
             index_status = derive_paper_index_status(
                 has_pdf=has_pdf,
-                has_ocr=body_cnt > 0 or ocr_status == "done",
+                has_ocr=ocr_asset_usable,
                 body_units_count=body_cnt,
-                valid_vector_count=vec_cnt,
-                ocr_status=ocr_status,
+                valid_vector_count=valid_vec_cnt,
+                ocr_status=eff_ocr_status,
             )
 
             if item.get("paper_root"):
@@ -605,14 +664,19 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                 "ocr_status": ocr_status,
                 "deep_reading_status": dr_status,
                 "index_status": index_status,
+                "ocr_asset_state": ocr_asset_state,
                 "body_units_count": body_cnt,
-                "valid_vector_count": vec_cnt,
+                "expected_unit_count": body_cnt,
+                "vector_metadata_count": vec_meta_cnt,
+                "valid_vector_count": valid_vec_cnt,
+                "semantic_ready": sem_ready,
                 "main_note_path": str(item.get("main_note_path") or item.get("note_path") or ""),
                 "user_ann_count": u_cnt,
                 "agent_ann_count": a_cnt,
                 "memory_facet_count": m_cnt,
                 "memory_updated_at": m_upd,
                 "needs_diagnostic": ocr_status in ("failed", "done_incomplete", "unknown")
+                or (not ocr_asset_usable and ocr_asset_state in {"corrupt", "stale"})
                 or (ocr_status == "done" and ocr_health not in ("", "healthy")),
             }
 

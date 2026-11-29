@@ -3136,6 +3136,11 @@ mod tests {
         );
         fs::write(ws.join("annotations.jsonl"), ann_lines).unwrap();
         fs::write(
+            ocr.join("fulltext.md"),
+            "<!-- page 1 -->\n# Abstract\nValidation AUC was 0.808.\n\n<!-- page 2 -->\n# Methods\nSupraspinatus cohort included 60 validation patients.\n",
+        )
+        .unwrap();
+        fs::write(
             ocr.join("index").join("structure-tree.json"),
             json!({
                 "nodes": [

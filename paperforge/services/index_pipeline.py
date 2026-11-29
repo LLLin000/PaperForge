@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
@@ -111,59 +112,151 @@ def _estimate_pdf_pages(pdf_path: Path | None) -> int:
             doc.close()
 
 
+_OCR_RECOVERABLE_MARKERS = (
+    ("json", "result.json"),
+    ("canonical", "blocks.raw.jsonl"),
+    ("raw", "result.json"),
+    ("raw", "raw_blocks.jsonl"),
+)
+
+
+def _has_recoverable_raw_ocr(ocr_root: Path, key: str) -> bool:
+    """Return True when raw/canonical OCR outputs exist on disk for local derived recovery."""
+    paper_dir = ocr_root / key
+    for parts in _OCR_RECOVERABLE_MARKERS:
+        cand = paper_dir.joinpath(*parts)
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _read_ocr_meta_dict(paper_dir: Path) -> tuple[bool, dict[str, Any] | None]:
+    """Read `meta.json` returning ``(exists, parsed_dict_or_None_on_corrupt)``."""
+    meta_path = paper_dir / "meta.json"
+    if not meta_path.is_file():
+        return False, None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        logger.debug("failed to parse meta.json at %s: %s", meta_path, exc)
+        return True, None
+    if not isinstance(meta, dict):
+        return True, None
+    return True, meta
+
+
 def _ocr_artifact_status(
     ocr_root: Path,
     key: str,
     pdf_path: Path | None = None,
+    *,
+    verify_pdf_fingerprint: bool = True,
+    fast_batch: bool = False,
 ) -> tuple[bool, str]:
-    """Check OCR structural artifact existence, health, and source PDF fingerprint."""
+    """Check OCR structural artifact existence, health, and source PDF fingerprint.
+
+    Returns ``(usable, state)`` where ``state`` distinguishes:
+    ``fresh`` | ``unverified`` | ``stale`` | ``pdf_replaced`` | ``missing`` | ``corrupt``.
+    """
     paper_dir = ocr_root / key
     blocks_path = paper_dir / "structure" / "blocks.structured.jsonl"
     tree_path = paper_dir / "index" / "structure-tree.json"
     fulltext_path = paper_dir / "fulltext.md"
     render_fulltext_path = paper_dir / "render" / "fulltext.md"
-    has_ft = fulltext_path.is_file() or render_fulltext_path.is_file()
-    if not (blocks_path.is_file() and tree_path.is_file() and has_ft):
-        return False, "missing"
-    try:
-        if blocks_path.stat().st_size <= 0:
-            return False, "empty_blocks"
-    except OSError as exc:
-        logger.debug("failed to stat %s: %s", blocks_path, exc)
-        return False, "stat_error"
 
-    meta_path = paper_dir / "meta.json"
-    if meta_path.is_file():
+    has_ft = False
+    for ft_cand in (fulltext_path, render_fulltext_path):
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            logger.debug("failed to inspect meta.json for %s: %s", key, exc)
-            meta = {}
-        if isinstance(meta, dict):
-            if meta.get("derived_stale") is True:
-                return False, "derived_stale"
-            meta_status = str(meta.get("ocr_status") or "").strip().lower()
-            if meta_status in {"failed", "error", "done_incomplete"}:
-                return False, "ocr_incomplete"
-            raw_ver = meta.get("raw_version")
-            stored_fp = (
-                str(raw_ver.get("pdf_fingerprint") or "").strip()
-                if isinstance(raw_ver, dict)
-                else ""
-            )
-            if stored_fp.startswith("sha256:") and pdf_path is not None and pdf_path.is_file():
+            if ft_cand.is_file() and ft_cand.stat().st_size > 0:
+                has_ft = True
+                break
+        except OSError:
+            continue
+
+    if not blocks_path.is_file() or not tree_path.is_file() or not has_ft:
+        return False, "missing"
+
+    try:
+        if blocks_path.stat().st_size <= 0 or tree_path.stat().st_size <= 0:
+            return False, "corrupt"
+    except OSError as exc:
+        logger.debug("failed to stat OCR artifacts for %s: %s", key, exc)
+        return False, "corrupt"
+
+    if not fast_batch:
+        try:
+            has_any_block = False
+            for line in blocks_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, dict):
+                    return False, "corrupt"
+                has_any_block = True
+            if not has_any_block:
+                return False, "corrupt"
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            logger.debug("corrupt blocks.structured.jsonl for %s: %s", key, exc)
+            return False, "corrupt"
+
+        try:
+            tree_val = json.loads(tree_path.read_text(encoding="utf-8"))
+            if not isinstance(tree_val, dict) or not isinstance(tree_val.get("nodes"), list):
+                return False, "corrupt"
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            logger.debug("corrupt structure-tree.json for %s: %s", key, exc)
+            return False, "corrupt"
+
+    meta_exists, meta = _read_ocr_meta_dict(paper_dir)
+    if meta_exists and meta is None:
+        return False, "corrupt"
+    if isinstance(meta, dict):
+        if meta.get("derived_stale") is True:
+            return False, "stale"
+        meta_status = str(meta.get("ocr_status") or "").strip().lower()
+        if meta_status in {"failed", "error", "done_incomplete"}:
+            return False, "stale"
+        raw_ver = meta.get("raw_version")
+        stored_fp = (
+            str(raw_ver.get("pdf_fingerprint") or "").strip()
+            if isinstance(raw_ver, dict)
+            else ""
+        )
+        if stored_fp.startswith("sha256:"):
+            if not verify_pdf_fingerprint:
+                return True, "fresh"
+            if pdf_path is not None and pdf_path.is_file():
                 from paperforge.worker.ocr_artifacts import compute_pdf_fingerprint
 
                 cur_fp = compute_pdf_fingerprint(pdf_path)
-                if cur_fp != "unknown" and cur_fp != stored_fp:
+                if cur_fp == "unknown":
+                    return True, "unverified"
+                if cur_fp != stored_fp:
                     return False, "pdf_replaced"
-    return True, "fresh"
+                return True, "fresh"
+            return True, "unverified"
+    return True, "unverified"
 
 
 def _has_fresh_ocr_artifacts(ocr_root: Path, key: str, pdf_path: Path | None = None) -> bool:
     """Return True when published OCR structural artifacts exist, are healthy, and match PDF."""
     fresh, _ = _ocr_artifact_status(ocr_root, key, pdf_path=pdf_path)
     return fresh
+
+
+def _ocr_result_hash_from_meta(ocr_root: Path, key: str) -> str:
+    """Extract published ``raw_version.result_json_hash`` from ``meta.json`` when present."""
+    _exists, meta = _read_ocr_meta_dict(ocr_root / key)
+    if not isinstance(meta, dict):
+        return ""
+    raw_ver = meta.get("raw_version")
+    if isinstance(raw_ver, dict):
+        return str(raw_ver.get("result_json_hash") or "").strip()
+    return ""
 
 
 def derive_paper_index_status(
@@ -189,14 +282,78 @@ def derive_paper_index_status(
     return "no_pdf"
 
 
-def _batch_read_db_counts(vault: Path) -> tuple[dict[str, int], dict[str, int]]:
-    """Read per-paper indexable body-unit and valid vector counts in a single DB pass."""
+def _compat_state_str(compat_val: Any) -> str:
+    if isinstance(compat_val, bool):
+        return "compatible" if compat_val else "incompatible"
+    s = str(compat_val or "").strip().lower()
+    if s in {"compatible", "incompatible", "unknown"}:
+        return s
+    return "unknown"
+
+
+def _assess_vector_compat(vault: Path) -> tuple[str, tuple[str, ...], bool, str, str]:
+    """Fail-closed observation of vector substrate compatibility (model/endpoint/dimension).
+
+    Returns ``(state, reason_codes, has_any_rows, stored_model, current_model)`` where
+    ``state`` is ``compatible`` | ``incompatible`` | ``unknown``.
+    """
+    try:
+        from paperforge.embedding.substrate import assess_vector_substrate
+
+        sub = assess_vector_substrate(vault)
+        state = "incompatible" if (sub.identity_changed or sub.layout_incompatible) else "compatible"
+        return (
+            state,
+            sub.reason_codes,
+            sub.has_any_rows,
+            sub.stored_model,
+            sub.current_model,
+        )
+    except (ConfigError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        logger.warning("vector substrate check failed (fail-closed): %s", exc)
+        return "unknown", ("vector.substrate_check_failed",), True, "", ""
+
+
+def observe_vault_vector_truth(
+    vault: Path,
+    *,
+    require_unit_join: bool = True,
+) -> dict[str, Any]:
+    """Observe real per-paper vector coverage & generation validity from ``paperforge.db``.
+
+    Never trusts bare ``vec_*_meta`` rows as proof of valid vectors: verifies
+    backing rows in sqlite-vec shadow ``*_rowids`` tables, live ``body_units`` /
+    ``object_units`` membership, ``lineage`` vs ``manifest`` generation match,
+    and vector substrate identity compatibility.
+    """
+    raw_compat = _assess_vector_compat(vault)
+    compat_state = _compat_state_str(raw_compat[0])
+    vec_reasons = tuple(raw_compat[1])
+    vec_has_rows = bool(raw_compat[2])
+    stored_model = str(raw_compat[3] or "")
+    current_model = str(raw_compat[4] or "")
+
     db_path = get_memory_db_path(vault)
     if not db_path.is_file():
-        return {}, {}
+        return {
+            "compat_state": compat_state,
+            "reasons": vec_reasons,
+            "has_any_rows": vec_has_rows,
+            "stored_model": stored_model,
+            "current_model": current_model,
+            "papers": {},
+        }
 
-    body_counts: dict[str, int] = {}
-    vec_counts: dict[str, int] = {}
+    expected_body: dict[str, int] = {}
+    expected_obj: dict[str, int] = {}
+    meta_body: dict[str, int] = {}
+    meta_obj: dict[str, int] = {}
+    valid_body_units: dict[str, int] = {}
+    valid_obj_units: dict[str, int] = {}
+    manifests: dict[str, dict[str, Any]] = {}
+    vec_lineage: dict[str, dict[str, str]] = {}
+    build_state: dict[str, str] = {}
+
     conn = get_connection(db_path, read_only=True)
     try:
         tables = {
@@ -209,16 +366,155 @@ def _batch_read_db_counts(vault: Path) -> tuple[dict[str, int], dict[str, int]]:
             for paper_id, cnt in conn.execute(
                 "SELECT paper_id, COUNT(*) FROM body_units WHERE indexable = 1 GROUP BY paper_id"
             ).fetchall():
-                body_counts[str(paper_id)] = int(cnt or 0)
-        for vec_table in ("vec_body_meta", "vec_objects_meta"):
-            if vec_table in tables:
-                for paper_id, cnt in conn.execute(
-                    f"SELECT paper_id, COUNT(*) FROM {vec_table} WHERE unit_id <> '' GROUP BY paper_id"
-                ).fetchall():
-                    pid = str(paper_id)
-                    vec_counts[pid] = vec_counts.get(pid, 0) + int(cnt or 0)
+                expected_body[str(paper_id)] = int(cnt or 0)
+        if "object_units" in tables:
+            for paper_id, cnt in conn.execute(
+                "SELECT paper_id, COUNT(*) FROM object_units WHERE indexable = 1 GROUP BY paper_id"
+            ).fetchall():
+                expected_obj[str(paper_id)] = int(cnt or 0)
+
+        if "vec_body_meta" in tables:
+            for paper_id, cnt in conn.execute(
+                "SELECT paper_id, COUNT(*) FROM vec_body_meta WHERE unit_id <> '' GROUP BY paper_id"
+            ).fetchall():
+                meta_body[str(paper_id)] = int(cnt or 0)
+        if "vec_objects_meta" in tables:
+            for paper_id, cnt in conn.execute(
+                "SELECT paper_id, COUNT(*) FROM vec_objects_meta WHERE unit_id <> '' GROUP BY paper_id"
+            ).fetchall():
+                meta_obj[str(paper_id)] = int(cnt or 0)
+
+        # Require real sqlite-vec shadow rowid backing; bare metadata is NOT valid vectors.
+        if {"vec_body_meta", "vec_body_rowids", "body_units"} <= tables:
+            sql_body = (
+                "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) "
+                "FROM vec_body_meta m "
+                "JOIN vec_body_rowids vr ON vr.rowid = m.rowid "
+                + (
+                    "JOIN body_units b ON b.unit_id = m.unit_id AND b.paper_id = m.paper_id AND b.indexable = 1 "
+                    if require_unit_join
+                    else ""
+                )
+                + "WHERE m.unit_id <> '' GROUP BY m.paper_id"
+            )
+            for paper_id, cnt in conn.execute(sql_body).fetchall():
+                valid_body_units[str(paper_id)] = int(cnt or 0)
+
+        if {"vec_objects_meta", "vec_objects_rowids", "object_units"} <= tables:
+            sql_obj = (
+                "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) "
+                "FROM vec_objects_meta m "
+                "JOIN vec_objects_rowids vr ON vr.rowid = m.rowid "
+                + (
+                    "JOIN object_units o ON o.unit_id = m.unit_id AND o.paper_id = m.paper_id AND o.indexable = 1 "
+                    if require_unit_join
+                    else ""
+                )
+                + "WHERE m.unit_id <> '' GROUP BY m.paper_id"
+            )
+            for paper_id, cnt in conn.execute(sql_obj).fetchall():
+                valid_obj_units[str(paper_id)] = int(cnt or 0)
+
+        if "build_state" in tables:
+            for k_row, v_row in conn.execute("SELECT key, value FROM build_state").fetchall():
+                build_state[str(k_row)] = str(v_row or "")
+
+        if "meta" in tables:
+            for k_row, v_row in conn.execute(
+                "SELECT key, value FROM meta WHERE key LIKE 'manifest:%'"
+            ).fetchall():
+                pid = str(k_row).removeprefix("manifest:")
+                try:
+                    parsed = json.loads(str(v_row or ""))
+                    if isinstance(parsed, dict):
+                        manifests[pid] = parsed
+                except ValueError:
+                    continue
+
+        if "lineage" in tables:
+            for pid, ident, d_from, emb_id in conn.execute(
+                "SELECT paper_id, COALESCE(identity,''), COALESCE(derived_from,''), COALESCE(embedding_identity,'') "
+                "FROM lineage WHERE layer = 'vector'"
+            ).fetchall():
+                vec_lineage[str(pid)] = {
+                    "identity": str(ident),
+                    "derived_from": str(d_from),
+                    "embedding_identity": str(emb_id),
+                }
     finally:
         conn.close()
+
+    bs_model = stored_model or build_state.get("model", "")
+    bs_endpoint = build_state.get("vector_provider_endpoint", "")
+    bs_dim = build_state.get("vector_dimension", "")
+    fallback_vec_id = (
+        f"{bs_model}@{bs_endpoint}:{bs_dim}".strip("@:")
+        if (bs_model or bs_endpoint or bs_dim)
+        else ""
+    )
+
+    all_keys = (
+        set(expected_body)
+        | set(expected_obj)
+        | set(meta_body)
+        | set(meta_obj)
+        | set(manifests)
+        | set(vec_lineage)
+    )
+    papers: dict[str, dict[str, Any]] = {}
+    for pid in all_keys:
+        exp_b = expected_body.get(pid, 0)
+        exp_o = expected_obj.get(pid, 0)
+        meta_cnt = meta_body.get(pid, 0) + meta_obj.get(pid, 0)
+        man = manifests.get(pid, {})
+        lin = vec_lineage.get(pid, {})
+        ret_id = str(man.get("retrieval_identity") or "")
+        ocr_hash = str(man.get("ocr_result_hash") or "")
+        lin_derived = str(lin.get("derived_from") or "")
+        lineage_stale = bool(
+            lin_derived
+            and lin_derived != "legacy-fulltext-v1"
+            and ret_id
+            and lin_derived != ret_id
+        )
+        if compat_state != "compatible" or lineage_stale:
+            val_b = 0
+            val_o = 0
+            sem_ready = False
+        else:
+            val_b = valid_body_units.get(pid, 0)
+            val_o = valid_obj_units.get(pid, 0)
+            sem_ready = bool(exp_b > 0 and val_b >= exp_b)
+
+        papers[pid] = {
+            "expected_unit_count": exp_b,
+            "expected_object_count": exp_o,
+            "vector_metadata_count": meta_cnt,
+            "valid_body_units": val_b,
+            "valid_object_units": val_o,
+            "valid_vector_count": val_b + val_o,
+            "semantic_ready": sem_ready,
+            "lineage_stale": lineage_stale,
+            "vector_identity": lin.get("embedding_identity") or fallback_vec_id,
+            "index_generation": ret_id or ocr_hash,
+            "manifest_ocr_hash": ocr_hash,
+        }
+
+    return {
+        "compat_state": compat_state,
+        "reasons": vec_reasons,
+        "has_any_rows": vec_has_rows,
+        "stored_model": stored_model,
+        "current_model": current_model,
+        "papers": papers,
+    }
+
+
+def _batch_read_db_counts(vault: Path) -> tuple[dict[str, int], dict[str, int]]:
+    """Read per-paper indexable body-unit and real valid vector counts in a single DB pass."""
+    truth = observe_vault_vector_truth(vault, require_unit_join=True)
+    body_counts = {k: int(p["expected_unit_count"]) for k, p in truth["papers"].items() if p["expected_unit_count"] > 0}
+    vec_counts = {k: int(p["valid_vector_count"]) for k, p in truth["papers"].items() if p["valid_vector_count"] > 0}
     return body_counts, vec_counts
 
 
@@ -245,41 +541,38 @@ def _extract_index_items(vault: Path, keys: list[str] | None) -> tuple[list[dict
     return all_items, [by_key[k] for k in requested]
 
 
-def _assess_vector_compat(vault: Path) -> tuple[bool, tuple[str, ...], bool, str, str]:
-    """Read-only observation of vector substrate compatibility (model/endpoint/dimension)."""
-    try:
-        from paperforge.embedding.substrate import assess_vector_substrate
-
-        sub = assess_vector_substrate(vault)
-        compatible_for_index = not (sub.identity_changed or sub.layout_incompatible)
-        return (
-            compatible_for_index,
-            sub.reason_codes,
-            sub.has_any_rows,
-            sub.stored_model,
-            sub.current_model,
-        )
-    except (ConfigError, OSError, RuntimeError, ValueError) as exc:
-        logger.debug("vector substrate check skipped: %s", exc)
-        return True, (), False, "", ""
-
-
 def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]:
-    """Compute a dry-run incremental indexing plan without mutating disk or DB."""
+    """Compute a dry-run incremental indexing plan without mutating disk or DB.
+
+    Asset validity gate runs strictly BEFORE product-status skip checks so replaced
+    PDFs or corrupt/stale OCR assets invalidate downstream memory/vectors even
+    when stale rows still sit in SQLite.
+    """
     _, target_items = _extract_index_items(vault, keys)
     ocr_root = paperforge_paths(vault)["ocr"]
-    body_counts, vec_counts = _batch_read_db_counts(vault)
+    vec_truth = observe_vault_vector_truth(vault, require_unit_join=True)
+    db_papers = vec_truth["papers"]
+    compat_state = str(vec_truth["compat_state"])
+    vec_reasons = list(vec_truth["reasons"])
+    vec_has_rows = bool(vec_truth["has_any_rows"])
+    stored_model = str(vec_truth["stored_model"] or "")
+    current_model = str(vec_truth["current_model"] or "")
 
     ocr_configured = _is_ocr_configured()
     embedding_configured = _is_embedding_configured(vault)
     ocr_provider_label, embedding_provider_label = _resolve_provider_labels(vault)
-    vec_compat, vec_reasons, vec_has_rows, stored_model, current_model = _assess_vector_compat(vault)
-    vector_rebuild_required = bool(embedding_configured and vec_has_rows and not vec_compat)
+    vector_rebuild_required = bool(
+        embedding_configured and vec_has_rows and compat_state == "incompatible"
+    )
+    vector_substrate_unknown = bool(embedding_configured and compat_state == "unknown")
 
     no_pdf_keys: list[str] = []
     needs_ocr_keys: list[str] = []
     skip_ocr_keys: list[str] = []
     pdf_replaced_keys: list[str] = []
+    unverified_ocr_keys: list[str] = []
+    corrupt_ocr_keys: list[str] = []
+    stale_ocr_keys: list[str] = []
     needs_memory_keys: list[str] = []
     needs_embed_keys: list[str] = []
     already_indexed_keys: list[str] = []
@@ -293,38 +586,83 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         has_pdf = bool(entry.get("has_pdf")) or bool(str(entry.get("pdf_path") or "").strip())
         ocr_status = str(entry.get("ocr_status") or "")
         pdf_path = _resolve_entry_pdf(vault, entry) if has_pdf else None
-        has_ocr, ocr_fresh_reason = _ocr_artifact_status(ocr_root, key, pdf_path=pdf_path)
-        if ocr_fresh_reason == "pdf_replaced":
+        ocr_usable, ocr_state = _ocr_artifact_status(ocr_root, key, pdf_path=pdf_path)
+        can_rebuild_derived = _has_recoverable_raw_ocr(ocr_root, key)
+
+        if ocr_state == "pdf_replaced":
             pdf_replaced_keys.append(key)
-        body_cnt = body_counts.get(key, 0)
-        vec_cnt = vec_counts.get(key, 0)
-        current_status = derive_paper_index_status(
-            has_pdf=has_pdf,
-            has_ocr=has_ocr,
-            body_units_count=body_cnt,
-            valid_vector_count=vec_cnt,
-            ocr_status=ocr_status,
+        elif ocr_state == "unverified":
+            unverified_ocr_keys.append(key)
+        elif ocr_state == "corrupt":
+            corrupt_ocr_keys.append(key)
+        elif ocr_state == "stale":
+            stale_ocr_keys.append(key)
+
+        pt = db_papers.get(key, {})
+        expected_unit_count = int(pt.get("expected_unit_count", 0) or 0)
+        vector_metadata_count = int(pt.get("vector_metadata_count", 0) or 0)
+        valid_vector_count = int(pt.get("valid_vector_count", 0) or 0)
+        semantic_ready = bool(pt.get("semantic_ready", False))
+        lineage_stale = bool(pt.get("lineage_stale", False))
+        manifest_ocr_hash = str(pt.get("manifest_ocr_hash") or "")
+        meta_ocr_hash = _ocr_result_hash_from_meta(ocr_root, key) if ocr_usable else ""
+        ocr_hash_mismatch = bool(
+            ocr_usable and meta_ocr_hash and manifest_ocr_hash and meta_ocr_hash != manifest_ocr_hash
         )
+        retrieval_current = bool(
+            ocr_usable and expected_unit_count > 0 and not ocr_hash_mismatch and not lineage_stale
+        )
+        effective_semantic_ready = bool(ocr_usable and retrieval_current and semantic_ready)
+        effective_valid_vecs = valid_vector_count if effective_semantic_ready else 0
 
         pages = 0
         if not has_pdf:
+            current_status = "no_pdf"
             no_pdf_keys.append(key)
-        elif current_status == "indexed" and not vector_rebuild_required:
-            already_indexed_keys.append(key)
-            skip_ocr_keys.append(key)
-        elif has_ocr:
-            skip_ocr_keys.append(key)
-            if body_cnt == 0:
-                needs_memory_keys.append(key)
-            if embedding_configured and (vec_cnt == 0 or vector_rebuild_required):
-                needs_embed_keys.append(key)
-        else:
+        elif not ocr_usable:
+            # P0-01: Upstream asset invalidation MUST win over stale downstream DB rows.
+            if ocr_state in {"pdf_replaced", "corrupt", "stale"}:
+                current_status = "needs_repair"
+            else:
+                current_status = derive_paper_index_status(
+                    has_pdf=True,
+                    has_ocr=False,
+                    body_units_count=0,
+                    valid_vector_count=0,
+                    ocr_status=ocr_status,
+                )
             needs_ocr_keys.append(key)
             needs_memory_keys.append(key)
             if embedding_configured:
                 needs_embed_keys.append(key)
             pages = _estimate_pdf_pages(pdf_path)
             needs_ocr_pages += pages
+        else:
+            skip_ocr_keys.append(key)
+            current_status = derive_paper_index_status(
+                has_pdf=True,
+                has_ocr=True,
+                body_units_count=expected_unit_count if retrieval_current else 0,
+                valid_vector_count=effective_valid_vecs,
+                ocr_status=ocr_status,
+            )
+            if (
+                current_status == "indexed"
+                and retrieval_current
+                and effective_semantic_ready
+                and compat_state == "compatible"
+                and not vector_rebuild_required
+            ):
+                already_indexed_keys.append(key)
+            else:
+                if not retrieval_current:
+                    needs_memory_keys.append(key)
+                if embedding_configured and (
+                    not effective_semantic_ready
+                    or vector_rebuild_required
+                    or compat_state != "compatible"
+                ):
+                    needs_embed_keys.append(key)
 
         papers.append(
             {
@@ -332,6 +670,14 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
                 "title": str(entry.get("title") or key),
                 "has_pdf": has_pdf,
                 "current_status": current_status,
+                "ocr_asset_state": ocr_state,
+                "can_rebuild_derived": can_rebuild_derived,
+                "expected_unit_count": expected_unit_count,
+                "vector_metadata_count": vector_metadata_count,
+                "valid_vector_count": effective_valid_vecs,
+                "semantic_ready": effective_semantic_ready,
+                "vector_identity": str(pt.get("vector_identity") or ""),
+                "index_generation": str(pt.get("index_generation") or ""),
                 "needs_ocr": key in needs_ocr_keys,
                 "needs_memory": key in needs_memory_keys,
                 "needs_embed": key in needs_embed_keys,
@@ -359,12 +705,17 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
             f"检测到向量模型变化（{stored_model or '?'} → {current_model or '?'}），"
             "请运行全库 `embed rebuild` 或全量 `index --all` 以避免混用不同维度向量。"
         )
+    if vector_substrate_unknown:
+        disclosure_parts.append("向量基底兼容性检查失败，本次将阻止未经验证的向量写入，仅保留全文索引。")
 
     return {
         "total_selected": len(papers),
         "needs_ocr_keys": needs_ocr_keys,
         "skip_ocr_keys": skip_ocr_keys,
         "pdf_replaced_keys": pdf_replaced_keys,
+        "unverified_ocr_keys": unverified_ocr_keys,
+        "corrupt_ocr_keys": corrupt_ocr_keys,
+        "stale_ocr_keys": stale_ocr_keys,
         "needs_memory_keys": needs_memory_keys,
         "needs_embed_keys": needs_embed_keys,
         "already_indexed_keys": already_indexed_keys,
@@ -374,8 +725,9 @@ def plan_index_run(vault: Path, keys: list[str] | None = None) -> dict[str, Any]
         "embedding_configured": embedding_configured,
         "ocr_provider_label": ocr_provider_label,
         "embedding_provider_label": embedding_provider_label,
-        "vector_substrate_compatible": vec_compat,
-        "vector_substrate_reasons": list(vec_reasons),
+        "vector_substrate_state": compat_state,
+        "vector_substrate_compatible": compat_state == "compatible",
+        "vector_substrate_reasons": vec_reasons,
         "vector_rebuild_required": vector_rebuild_required,
         "target_status": target_status,
         "target_label": target_label,
@@ -655,12 +1007,22 @@ def run_index_pipeline(
         else:
             stages["memory"] = {"status": "skipped_current", "requested": [], "succeeded": [], "failed": []}
 
-        # Stage 3: Incremental Embedding (degrades cleanly to indexed_text_only / 已 OCR)
+        # Stage 3: Incremental Embedding (fail-closed on incompatible/unknown substrate; degrades cleanly to indexed_text_only)
         embed_targets = sorted((set(plan["needs_embed_keys"]) | mem_succeeded) - ocr_failed - mem_failed)
         if not cancelled and _is_stopped(hooks):
             cancelled = True
         if cancelled:
             stages["embedding"] = {"status": "cancelled", "requested": embed_targets, "succeeded": [], "failed": []}
+        elif embed_targets and plan.get("vector_substrate_state") == "unknown" and embed_runner is None:
+            embed_failed = set(embed_targets)
+            stages["embedding"] = {
+                "status": "blocked",
+                "requested": embed_targets,
+                "succeeded": [],
+                "failed": embed_targets,
+                "reason": "vector_substrate_unverified",
+                "error": "Embedding substrate compatibility check failed; vector writes blocked while FTS5 text remains intact.",
+            }
         elif embed_targets and plan.get("vector_rebuild_required") and keys is not None and embed_runner is None:
             embed_failed = set(embed_targets)
             stages["embedding"] = {

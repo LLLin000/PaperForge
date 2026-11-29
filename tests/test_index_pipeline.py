@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -11,11 +12,44 @@ from pathlib import Path
 from paperforge.actions.registry import ACTION_REGISTRY
 from paperforge.actions.types import ActionContext, ActionRequest, AllScope, PapersScope
 from paperforge.memory.builder import build_for_keys
-from paperforge.memory.db import get_connection, get_memory_db_path
+from paperforge.memory.db import ensure_vec_extension, get_connection, get_memory_db_path
 from paperforge.memory.schema import ensure_schema
 from paperforge.services.index_pipeline import plan_index_run, run_index_pipeline
 from paperforge.worker.asset_index import atomic_write_index
 from tests.conftest import canonical_test_config
+
+
+def _seed_real_vectors(vault: Path, keys: list[str], *, start_rowid: int = 1) -> int:
+    """Insert genuine sqlite-vec ``vec_body`` + ``vec_body_meta`` rows for all indexable body_units."""
+    import re
+
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        ensure_vec_extension(conn)
+        ensure_schema(conn)
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE name='vec_body' AND type='table'").fetchone()
+        m = re.search(r"float\[(\d+)\]", str(row[0])) if row and row[0] else None
+        dim = int(m.group(1)) if m else 1536
+        if not row:
+            conn.execute(f"CREATE VIRTUAL TABLE vec_body USING vec0(embedding float[{dim}])")
+        vec_blob = struct.pack(f"<{dim}f", *([0.1] * dim))
+        rid = start_rowid
+        for k in keys:
+            unit_rows = conn.execute(
+                "SELECT unit_id, unit_text FROM body_units WHERE paper_id = ? AND indexable = 1 ORDER BY rowid ASC",
+                (k,),
+            ).fetchall()
+            for uid, utext in unit_rows:
+                conn.execute("INSERT OR REPLACE INTO vec_body (rowid, embedding) VALUES (?, ?)", (rid, vec_blob))
+                conn.execute(
+                    "INSERT OR REPLACE INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, ?, 0, ?, ?)",
+                    (rid, k, uid, utext),
+                )
+                rid += 1
+        conn.commit()
+        return rid
+    finally:
+        conn.close()
 
 
 def _write_minimal_ocr_artifacts(vault: Path, key: str, *, snippet: str = "Rotator cuff cohort n=120.") -> None:
@@ -93,16 +127,7 @@ def test_plan_index_run_classifies_statuses_and_skips_ocr(tmp_path: Path, monkey
     _write_minimal_ocr_artifacts(vault, "PAP_IDX")
     _write_minimal_ocr_artifacts(vault, "PAP_OCR")
     build_for_keys(vault, keys=None)
-
-    conn = get_connection(get_memory_db_path(vault), read_only=False)
-    try:
-        ensure_schema(conn)
-        conn.execute(
-            "INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (1, 'PAP_IDX', 0, 'PAP_IDX:u1', 'sample')"
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    _seed_real_vectors(vault, ["PAP_IDX"], start_rowid=1)
 
     monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
@@ -126,16 +151,7 @@ def test_incremental_index_preserves_untouched_paper_vectors(tmp_path: Path, mon
     _seed_library(vault, items)
     _write_minimal_ocr_artifacts(vault, "PAPER_A", snippet="Existing paper A finding.")
     build_for_keys(vault, keys=None)
-
-    conn = get_connection(get_memory_db_path(vault), read_only=False)
-    try:
-        ensure_schema(conn)
-        conn.execute(
-            "INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (101, 'PAPER_A', 0, 'PAPER_A:u1', 'finding')"
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    _seed_real_vectors(vault, ["PAPER_A"], start_rowid=101)
 
     monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
@@ -151,16 +167,7 @@ def test_incremental_index_preserves_untouched_paper_vectors(tmp_path: Path, mon
 
     def _fake_embed(v: Path, target_keys: list[str]) -> dict:
         embed_calls.append(list(target_keys))
-        c = sqlite3.connect(get_memory_db_path(v))
-        try:
-            for idx, k in enumerate(target_keys, start=201):
-                c.execute(
-                    "INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (?, ?, 0, ?, 'embed')",
-                    (idx, k, f"{k}:u1"),
-                )
-            c.commit()
-        finally:
-            c.close()
+        _seed_real_vectors(v, target_keys, start_rowid=201)
         return {"ok": True, "succeeded": list(target_keys), "failed": []}
 
     res = run_index_pipeline(vault, keys=["PAPER_B"], ocr_runner=_fake_ocr, embed_runner=_fake_embed)
@@ -173,14 +180,14 @@ def test_incremental_index_preserves_untouched_paper_vectors(tmp_path: Path, mon
     conn2 = get_connection(get_memory_db_path(vault), read_only=True)
     try:
         a_vecs = conn2.execute(
-            "SELECT unit_id FROM vec_body_meta WHERE paper_id='PAPER_A'"
+            "SELECT m.unit_id FROM vec_body_meta m JOIN vec_body_rowids vr ON vr.rowid = m.rowid WHERE m.paper_id='PAPER_A'"
         ).fetchall()
         b_units = conn2.execute(
             "SELECT COUNT(*) FROM body_units WHERE paper_id='PAPER_B' AND indexable=1"
         ).fetchone()[0]
     finally:
         conn2.close()
-    assert [r[0] for r in a_vecs] == ["PAPER_A:u1"]
+    assert len(a_vecs) == 1
     assert b_units > 0
 
 
@@ -396,22 +403,13 @@ def test_embedding_model_change_flags_rebuild_and_blocks_mixed_scoped_vectors(tm
     _seed_library(vault, [_make_item("PAP_MOD", ocr_status="done")])
     _write_minimal_ocr_artifacts(vault, "PAP_MOD")
     build_for_keys(vault, keys=None)
-
-    conn = get_connection(get_memory_db_path(vault), read_only=False)
-    try:
-        ensure_schema(conn)
-        conn.execute(
-            "INSERT INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text) VALUES (1, 'PAP_MOD', 0, 'PAP_MOD:u1', 'sample')"
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    _seed_real_vectors(vault, ["PAP_MOD"], start_rowid=1)
 
     monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
     monkeypatch.setattr(
         "paperforge.services.index_pipeline._assess_vector_compat",
-        lambda _v: (False, ("vector.identity_changed",), True, "old-embed-model", "new-embed-model"),
+        lambda _v: ("incompatible", ("vector.identity_changed",), True, "old-embed-model", "new-embed-model"),
     )
 
     plan = plan_index_run(vault, keys=["PAP_MOD"])
