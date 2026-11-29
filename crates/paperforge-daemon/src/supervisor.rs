@@ -1713,6 +1713,8 @@ impl NativeControlDaemon {
             }
         }
         cmd.args(argv)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(if stdin_text.is_some() {
                 Stdio::piped()
             } else {

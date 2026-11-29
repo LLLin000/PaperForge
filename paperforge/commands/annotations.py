@@ -106,15 +106,15 @@ def run(args: argparse.Namespace) -> int:
                 tags=tags,
             )
         elif verb == "agent-apply":
-            import sys
+            from paperforge.core.io import read_stdin_utf8
 
             raw_src = ""
             input_arg = str(getattr(args, "input", "") or "").strip()
             items_json_arg = str(getattr(args, "items_json", "") or "").strip()
             if input_arg == "-":
-                raw_src = sys.stdin.read()
+                raw_src = read_stdin_utf8()
             elif input_arg:
-                raw_src = Path(input_arg).read_text(encoding="utf-8")
+                raw_src = Path(input_arg).read_text(encoding="utf-8-sig")
             elif items_json_arg:
                 raw_src = items_json_arg
             else:
@@ -123,6 +123,8 @@ def run(args: argparse.Namespace) -> int:
             parsed = json.loads(raw_src)
             lens = str(getattr(args, "lens", "skeleton") or "skeleton")
             replace_lens = bool(getattr(args, "replace_lens", False))
+            dry_run = bool(getattr(args, "dry_run", False))
+            strict = bool(getattr(args, "strict", False))
             max_items = int(getattr(args, "max_items", 15) or 15)
             if isinstance(parsed, dict):
                 items_list = parsed.get("items") or []
@@ -130,6 +132,10 @@ def run(args: argparse.Namespace) -> int:
                     lens = str(parsed["lens"])
                 if "replace_lens" in parsed:
                     replace_lens = bool(parsed["replace_lens"])
+                if "dry_run" in parsed:
+                    dry_run = bool(parsed["dry_run"])
+                if "strict" in parsed:
+                    strict = bool(parsed["strict"])
                 if parsed.get("max_items"):
                     max_items = int(parsed["max_items"])
             elif isinstance(parsed, list):
@@ -144,6 +150,8 @@ def run(args: argparse.Namespace) -> int:
                 lens=lens,
                 replace_lens=replace_lens,
                 max_items=max_items,
+                dry_run=dry_run,
+                strict=strict,
             )
         elif verb == "adopt":
             data = adopt_agent_annotation(vault, paper_key, str(args.ann_id))

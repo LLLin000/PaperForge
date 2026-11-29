@@ -188,6 +188,132 @@ def _clean_pdf_page_text(raw: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", cleaned)
 
 
+def _collect_anchored_content(
+    vault: Path,
+    paper_key: str,
+    pdf: Path | None,
+    *,
+    target_pages: list[int] | None,
+    section: str,
+) -> tuple[str, list[dict], str, str]:
+    """Build lightweight `[p.N·anchor_id]` tagged content + object catalog for Agents."""
+    from paperforge.config import paperforge_paths
+    from paperforge.core.io import read_json, read_jsonl
+
+    paths = paperforge_paths(vault)
+    ocr_dir = Path(paths["ocr"]) / paper_key
+    structured_path = ocr_dir / "structure" / "blocks.structured.jsonl"
+    blocks: list[dict] = []
+    reading_mode = "native_pdf"
+    reading_note = (
+        "Native PDF text mode: tables or scanned areas may need `paperforge_view_pdf` "
+        "or OCR for higher structural confidence."
+    )
+
+    if structured_path.exists():
+        for b in read_jsonl(structured_path):
+            if b.get("text"):
+                blocks.append(b)
+    if blocks:
+        reading_mode = "ocr_structured"
+        reading_note = (
+            "Structured OCR mode: cite [p.N·anchor_id] directly in `paperforge_annotate_batch` "
+            "or call `paperforge_view_pdf` for original figure/table visuals."
+        )
+    elif pdf is not None:
+        try:
+            import pymupdf
+        except ImportError:  # pragma: no cover
+            import fitz as pymupdf
+
+        with pymupdf.open(str(pdf)) as doc:
+            pages_to_scan = target_pages if target_pages else list(range(1, doc.page_count + 1))
+            for pno in pages_to_scan:
+                if pno < 1 or pno > doc.page_count:
+                    continue
+                page = doc[pno - 1]
+                b_idx = 0
+                for blk in page.get_text("blocks"):
+                    if len(blk) >= 7 and int(blk[6] or 0) != 0:
+                        continue
+                    txt = str(blk[4] or "").strip()
+                    if not txt:
+                        continue
+                    blocks.append(
+                        {
+                            "page": pno,
+                            "block_id": f"p{pno}_b{b_idx:03d}",
+                            "section_path": "",
+                            "text": txt,
+                        }
+                    )
+                    b_idx += 1
+
+    sec_low = section.strip().lower()
+    page_set = set(target_pages) if target_pages else None
+    lines: list[str] = []
+    current_page: int | None = None
+    for b in blocks:
+        pno = int(b.get("page") or 1)
+        if page_set is not None and pno not in page_set:
+            continue
+        sec_path = str(b.get("section_path") or b.get("section_title") or "")
+        txt = " ".join(str(b.get("text") or "").split())
+        if sec_low and sec_low not in sec_path.lower() and sec_low not in txt.lower():
+            continue
+        if pno != current_page:
+            current_page = pno
+            lines.append(f"--- Page {pno} ---")
+        raw_bid = str(b.get("block_id") if b.get("block_id") is not None else "").strip()
+        if raw_bid.isdigit():
+            bid = f"p{pno}_b{raw_bid}"
+        else:
+            bid = raw_bid or f"p{pno}_blk"
+        sec_tag = f" ({sec_path})" if sec_path else ""
+        lines.append(f"[p.{pno}·{bid}]{sec_tag} {txt}")
+
+    objects: list[dict] = []
+    for fname, list_key, kind in (
+        ("figure_inventory.json", "matched_figures", "figure"),
+        ("table_inventory.json", "matched_tables", "table"),
+    ):
+        inv_path = ocr_dir / "structure" / fname
+        if not inv_path.exists():
+            continue
+        inv = read_json(inv_path)
+        for entry in inv.get(list_key) or inv.get("tables") or inv.get("figures") or []:
+            if not isinstance(entry, dict):
+                continue
+            oid = str(
+                entry.get("figure_id") or entry.get("table_id") or entry.get("id") or ""
+            ).strip()
+            if not oid and kind == "table":
+                num = entry.get("table_number") or entry.get("formal_table_number")
+                if num is not None and str(num).strip().isdigit():
+                    oid = f"table_{int(num):03d}"
+            elif not oid and kind == "figure":
+                num = entry.get("figure_number")
+                if num is not None and str(num).strip().isdigit():
+                    oid = f"figure_{int(num):03d}"
+            if not oid:
+                continue
+            objects.append(
+                {
+                    "id": oid,
+                    "kind": kind,
+                    "page": int(entry.get("page") or 1),
+                    "caption": str(
+                        entry.get("caption_text")
+                        or entry.get("caption")
+                        or entry.get("text")
+                        or ""
+                    )[:200],
+                }
+            )
+
+    return "\n".join(lines), objects, reading_mode, reading_note
+
+
 def _read_full_or_pages(
     vault: Path,
     key: str,
@@ -196,6 +322,7 @@ def _read_full_or_pages(
     section: str = "",
     max_chars: int = 40000,
     source: str = "auto",
+    with_anchors: bool = False,
 ) -> tuple[dict | None, PFError | None]:
     paper = _lookup_paper_fallback(vault, key)
     if paper is None:
@@ -290,18 +417,38 @@ def _read_full_or_pages(
         )
 
     truncated = False
+    reading_mode = "ocr_fulltext" if ft is not None else "native_pdf"
+    reading_note = ""
+    objects: list[dict] = []
+
+    if with_anchors:
+        anchored_text, objects, reading_mode, reading_note = _collect_anchored_content(
+            vault,
+            paper_key,
+            pdf or _resolve_pdf_file(vault, paper),
+            target_pages=pages_returned or None,
+            section=section,
+        )
+        if anchored_text.strip():
+            content = anchored_text
+
     if max_chars > 0 and len(content) > max_chars:
         content = content[:max_chars]
         truncated = True
 
-    return {
+    out = {
         "paper_key": paper_key,
         "source": src_label,
         "page_count": page_count,
         "pages_returned": pages_returned,
         "content": content,
         "truncated": truncated,
-    }, None
+    }
+    if with_anchors:
+        out["reading_mode"] = reading_mode
+        out["reading_note"] = reading_note
+        out["objects"] = objects
+    return out, None
 
 
 def run(args: argparse.Namespace) -> int:
@@ -332,6 +479,7 @@ def run(args: argparse.Namespace) -> int:
                 section=str(getattr(args, "section", "") or ""),
                 max_chars=int(getattr(args, "max_chars", 40000) or 0),
                 source=source,
+                with_anchors=bool(getattr(args, "anchors", False)),
             )
         except ValueError as exc:
             result = PFResult(

@@ -252,9 +252,60 @@ describe("Performance hygiene & zero-lag runtime invariants", () => {
       mainSrc.indexOf("const runStartupHydration"),
       mainSrc.indexOf("const scheduleDeferredStartup")
     );
-    const hydrateIdx = hydrationBlock.indexOf("this._hydrateConfigMirrors(vaultBase)");
-    const watcherIdx = hydrationBlock.indexOf("this._startStateSeqWatcher(vaultBase)");
+    const hydrateIdx = hydrationBlock.indexOf(
+      "this._hydrateConfigMirrors(vaultBase)"
+    );
+    const watcherIdx = hydrationBlock.indexOf(
+      "this._startStateSeqWatcher(vaultBase)"
+    );
     expect(hydrateIdx).toBeGreaterThan(-1);
     expect(watcherIdx).toBeGreaterThan(hydrateIdx);
+  });
+
+  it("_hydrateConfigMirrors hydrates zotero_source_mode, zotero_selected_collections, and zotero_data_dir from configList", async () => {
+    const pf = Object.create(PaperForgePlugin.prototype) as unknown as {
+      settings: Record<string, unknown>;
+      getClient: () => {
+        configList: () => Promise<{
+          fields: Array<{ key: string; value: unknown; choices?: string[] }>;
+        }>;
+      };
+      _refreshSettingTabIfOpen: () => void;
+      agentPlatformChoices?: string[];
+      _hydrateConfigMirrors: (vaultPath: string) => Promise<void>;
+    };
+    pf.settings = {
+      ...DEFAULT_SETTINGS,
+      zotero_source_mode: "bbt",
+      zotero_selected_collections: [],
+      zotero_data_dir: "",
+    };
+    pf._refreshSettingTabIfOpen = vi.fn();
+    pf.getClient = () => ({
+      configList: vi.fn().mockResolvedValue({
+        fields: [
+          { key: "system_dir", value: ".paperforge" },
+          { key: "resources_dir", value: "Resources" },
+          { key: "literature_dir", value: "Literature" },
+          { key: "base_dir", value: "Bases" },
+          { key: "zotero_data_dir", value: "D:/Zotero" },
+          { key: "zotero_source_mode", value: "sqlite" },
+          {
+            key: "zotero_selected_collections",
+            value: JSON.stringify(["运动医学", "骨科"]),
+          },
+        ],
+      }),
+    });
+
+    await pf._hydrateConfigMirrors("/vault");
+
+    expect(pf.settings.zotero_data_dir).toBe("D:/Zotero");
+    expect(pf.settings.zotero_source_mode).toBe("sqlite");
+    expect(pf.settings.zotero_selected_collections).toEqual([
+      "运动医学",
+      "骨科",
+    ]);
+    expect(pf._refreshSettingTabIfOpen).toHaveBeenCalledOnce();
   });
 });

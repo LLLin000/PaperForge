@@ -164,7 +164,8 @@ export type AnnotationKind =
   | "textbox"
   | "shape"
   | "ink"
-  | "margin";
+  | "margin"
+  | "visual";
 export type AnnotationColor =
   | "yellow"
   | "green"
@@ -182,6 +183,16 @@ export type AnnotationIntent =
   | "quote"
   | "general";
 
+export interface LinkedAnnotationAnchorDto {
+  page: number;
+  rects?: number[][];
+  exact_text?: string;
+  section_path?: string;
+  anchor_id?: string;
+  figure_id?: string;
+  label?: string;
+}
+
 export interface AnnotationStyleDto {
   shape_type?: "rect" | "ellipse" | "arrow" | "line";
   stroke_color?: string;
@@ -190,6 +201,15 @@ export interface AnnotationStyleDto {
   font_size?: number;
   points?: number[][];
   opacity?: number;
+  linked_anchors?: LinkedAnnotationAnchorDto[];
+  visual_placement?: "card" | "inline";
+  visual_rect?: number[];
+  verification_status?:
+    | "exact"
+    | "ambiguous"
+    | "unmatched"
+    | "margin_fallback"
+    | string;
 }
 
 export interface PdfAnnotationDto {
@@ -2888,6 +2908,7 @@ export class PaperForgeClient {
 
   async vaultUpgradeApply(opts?: {
     fastCutover?: boolean;
+    deferHeavyDirs?: boolean;
     backfillOcr?: boolean;
     quarantineResiduals?: boolean;
     quarantineIds?: string[];
@@ -2899,6 +2920,7 @@ export class PaperForgeClient {
   }): Promise<VaultUpgradeApplyResultDto> {
     const argv = ["upgrade", "--apply", "--json"];
     if (opts?.fastCutover) argv.push("--fast-cutover");
+    if (opts?.deferHeavyDirs) argv.push("--defer-heavy-dirs");
     if (opts?.backfillOcr) argv.push("--backfill-ocr");
     if (opts?.quarantineResiduals) argv.push("--quarantine-residuals");
     if (opts?.quarantineIds?.length) {
@@ -2922,6 +2944,41 @@ export class PaperForgeClient {
       return await this._executePfResult<VaultUpgradeApplyResultDto>(argv, {
         timeoutMs: 180000,
       });
+    } finally {
+      this.invalidateCache();
+    }
+  }
+
+  async vaultUpgradeFinalizeHeavyCutover(legacyDir?: string): Promise<{
+    ok: boolean;
+    moved?: string[];
+    fallback_used?: boolean;
+  }> {
+    try {
+      if (typeof this._transport.rpc === "function") {
+        const raw = await this._transport.rpc(
+          {
+            op: "upgrade.finalize_heavy_cutover",
+            legacy_dir: legacyDir ?? null,
+          },
+          60000
+        );
+        const parsed = JSON.parse(raw) as {
+          ok?: boolean;
+          moved?: string[];
+          fallback_used?: boolean;
+          data?: { applied?: boolean };
+        };
+        if (parsed.ok !== undefined) {
+          return {
+            ok: Boolean(parsed.ok),
+            moved: Array.isArray(parsed.moved) ? parsed.moved : undefined,
+            fallback_used: Boolean(parsed.fallback_used ?? parsed.data),
+          };
+        }
+      }
+      const res = await this.vaultUpgradeApply({ fastCutover: true });
+      return { ok: Boolean(res.applied), fallback_used: true };
     } finally {
       this.invalidateCache();
     }

@@ -428,6 +428,7 @@ def _move_tree_entries(
     moved_pairs: list[tuple[Path, Path]] | None = None,
     conflict_backup_dir: Path | None = None,
     on_progress=None,
+    skip_top_level_dirs: frozenset[str] | None = None,
 ) -> dict[str, int]:
     """Move directories and files from *src_dir* into *dst_dir* safely.
 
@@ -490,6 +491,8 @@ def _move_tree_entries(
         target = dst_dir / child.name
 
         if safe_is_dir(child):
+            if skip_top_level_dirs and child.name.lower() in skip_top_level_dirs:
+                continue
             if safe_is_dir(target):
                 healed = _flatten_nested_self_dir(
                     target,

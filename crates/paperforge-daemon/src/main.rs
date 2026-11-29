@@ -21,7 +21,10 @@ use mcp::{
     handle_mcp_config, handle_mcp_install, handle_skill_sync_all, maybe_reexec_latest_binary,
     serve_mcp,
 };
-use query_ops::{handle_zero_python_upgrade_plan, try_handle_search_cli};
+use query_ops::{
+    finalize_heavy_cutover_native, handle_zero_python_upgrade_plan, try_handle_annotations_cli,
+    try_handle_search_cli,
+};
 use serde_json::{json, Value};
 use std::env;
 use std::io::{self, BufRead, Write};
@@ -388,6 +391,46 @@ fn dispatch_request(
                 stdin_text: None,
             };
         }
+        "upgrade.finalize_heavy_cutover" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let legacy_arg = req
+                .get("legacy_dir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            daemon.invalidate_vault(Some(vp));
+            daemon.acquire_exclusive_barrier(vp, "heavy_cutover_finalize");
+            let native_res = finalize_heavy_cutover_native(vp, legacy_arg);
+            daemon.release_exclusive_barrier(vp);
+            match native_res {
+                Ok(val) if val.get("fallback_needed").and_then(|v| v.as_bool()) == Some(true) => {
+                    let trace_id = daemon.next_trace_id(caller_trace);
+                    return DispatchOutcome::DelegatePython {
+                        id,
+                        trace_id,
+                        vault_path,
+                        argv: vec![
+                            "upgrade".to_string(),
+                            "--apply".to_string(),
+                            "--fast-cutover".to_string(),
+                            "--json".to_string(),
+                        ],
+                        stdin_text: None,
+                    };
+                }
+                Ok(val) => {
+                    return DispatchOutcome::Immediate(json_ok_resp(id, val), false);
+                }
+                Err(e) => {
+                    return DispatchOutcome::Immediate(json_err_resp(id, &e, 1), false);
+                }
+            }
+        }
         _ => {}
     }
 
@@ -624,6 +667,12 @@ fn dispatch_request(
             );
         }
         if let Some((rc, out, err)) = try_handle_search_cli(vp, &argv, python_available) {
+            return DispatchOutcome::Immediate(
+                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+                false,
+            );
+        }
+        if let Some((rc, out, err)) = try_handle_annotations_cli(vp, &argv) {
             return DispatchOutcome::Immediate(
                 json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
                 false,
@@ -1799,7 +1848,7 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .unwrap();
-        assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 12);
 
         let lib_resp = mcp::process_mcp_message(
             &daemon,
@@ -2497,7 +2546,7 @@ mod tests {
             _ => panic!("expected immediate response for argv agent-sessions"),
         }
 
-        // Verify all 11 tools
+        // Verify all 12 tools
         let tools_resp = mcp::process_mcp_message_with_session(
             &daemon,
             Some(&vault),
@@ -2511,13 +2560,14 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(tool_names.len(), 11);
+        assert_eq!(tool_names.len(), 12);
         for expected in [
             "paperforge_brief",
             "paperforge_search",
             "paperforge_library_query",
             "paperforge_paper_context",
             "paperforge_read_paper",
+            "paperforge_view_pdf",
             "paperforge_retrieve",
             "paperforge_annotate_batch",
             "paperforge_annotations",
@@ -2694,6 +2744,212 @@ mod tests {
         assert_eq!(s_after_eof["data"]["has_connected_before"], true);
         assert_eq!(s_after_eof["data"]["last_client_name"], "cursor");
         assert_eq!(s_after_eof["data"]["historical_clients"][0]["client_name"], "cursor");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn heavy_cutover_finalize_moves_ocr_and_trash_atomically_and_preserves_user_dirs() {
+        let tmp = env::temp_dir().join(format!("pf_heavy_finalize_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let legacy_pf = vault.join("System").join("PaperForge");
+        let attachments = vault.join("System").join("Attachments");
+        let dot_pf = vault.join(".paperforge");
+
+        fs::create_dir_all(legacy_pf.join("ocr").join("K001").join("json")).unwrap();
+        fs::write(legacy_pf.join("ocr").join("K001").join("json").join("result.json"), b"{}").unwrap();
+        fs::create_dir_all(legacy_pf.join("trash")).unwrap();
+        fs::write(legacy_pf.join("trash").join("old.tmp"), b"x").unwrap();
+        fs::create_dir_all(&attachments).unwrap();
+        fs::write(attachments.join("note-img.png"), b"png").unwrap();
+        fs::create_dir_all(dot_pf.join("indexes")).unwrap();
+        fs::write(
+            dot_pf.join("vault-manifest.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "layout_version": 2,
+                "heavy_cutover_pending": true,
+                "heal_pending": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let (resp, shutdown) = execute_request(
+            &daemon,
+            &json!({
+                "id": 101,
+                "op": "upgrade.finalize_heavy_cutover",
+                "vault": vault.to_string_lossy(),
+                "legacy_dir": "System/PaperForge",
+            }),
+        );
+        assert!(!shutdown);
+        assert_eq!(resp["exit_code"], 0, "resp={resp}");
+        let body: Value = serde_json::from_str(resp["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert!(dot_pf.join("ocr").join("K001").join("json").join("result.json").is_file());
+        assert!(dot_pf.join("trash").join("old.tmp").is_file());
+        assert!(!legacy_pf.exists());
+        assert!(attachments.join("note-img.png").is_file());
+        let manifest_after: Value =
+            serde_json::from_str(&fs::read_to_string(dot_pf.join("vault-manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest_after["heavy_cutover_pending"], false);
+
+        // Traversal refusal (both non-existent .. and existing outside dir)
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let esc = finalize_heavy_cutover_native(&vault, Some("../outside"));
+        assert!(esc.is_err());
+        let esc_abs = finalize_heavy_cutover_native(&vault, Some(&outside.to_string_lossy()));
+        assert!(esc_abs.is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_annotations_pdf_info_and_list_resolve_without_python() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = env::temp_dir().join(format!("pf_ann_native_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let dot_pf = vault.join(".paperforge");
+        let ws = vault.join("Resources").join("Literature").join("Ortho").join("P1 - Test");
+        fs::create_dir_all(dot_pf.join("indexes")).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let pdf_bytes = b"%PDF-1.4\n%fake-pdf-payload\n";
+        let pdf_path = vault.join("System").join("pdfs").join("paper.pdf");
+        fs::create_dir_all(pdf_path.parent().unwrap()).unwrap();
+        fs::write(&pdf_path, pdf_bytes).unwrap();
+        let mut h = Sha256::new();
+        h.update(pdf_bytes);
+        let pdf_sha = format!("{:x}", h.finalize());
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let conn = Connection::open(dot_pf.join("indexes").join("paperforge.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE workspace_registry (zotero_key TEXT PRIMARY KEY, workspace_relpath TEXT, main_note_relpath TEXT);
+             CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, title TEXT, pdf_path TEXT, main_note_path TEXT, paper_root TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspace_registry VALUES (?1, ?2, ?3)",
+            [
+                "P1",
+                "Resources/Literature/Ortho/P1 - Test",
+                "Resources/Literature/Ortho/P1 - Test/P1.md",
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO papers VALUES (?1, ?2, ?3, ?4, ?5)",
+            [
+                "P1",
+                "Fast Rust PDF Loading",
+                "System/pdfs/paper.pdf",
+                "Resources/Literature/Ortho/P1 - Test/P1.md",
+                "Resources/Literature/Ortho/P1 - Test",
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let ann_lines = format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({
+                "op": "add",
+                "ann_id": "ann_1",
+                "record": {
+                    "ann_id": "ann_1",
+                    "paper_id": "P1",
+                    "page": 2,
+                    "rects": [[0.1, 0.2, 0.4, 0.25]],
+                    "pdf_sha256": pdf_sha,
+                    "exact_text": "hello",
+                    "created_at": "2026-11-29T00:00:00Z"
+                }
+            }),
+            json!({
+                "op": "update",
+                "ann_id": "ann_1",
+                "patch": { "comment": "updated" },
+                "updated_at": "2026-11-29T00:01:00Z"
+            }),
+            json!({
+                "op": "add",
+                "ann_id": "ann_2",
+                "record": {
+                    "ann_id": "ann_2",
+                    "paper_id": "P1",
+                    "page": 1,
+                    "rects": [[0.1, 0.1, 0.3, 0.15]],
+                    "pdf_sha256": "deadbeef",
+                    "created_at": "2026-11-29T00:00:01Z"
+                }
+            }),
+            json!({ "op": "delete", "ann_id": "ann_2" })
+        );
+        fs::write(ws.join("annotations.jsonl"), ann_lines).unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let (resp, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 102,
+                "vault": vault.to_string_lossy(),
+                "argv": ["annotations", "pdf-info", "P1", "--json"]
+            }),
+        );
+        assert_eq!(resp["exit_code"], 0, "resp={resp}");
+        let parsed: Value = serde_json::from_str(resp["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["title"], "Fast Rust PDF Loading");
+        assert_eq!(parsed["data"]["is_vault_relative"], true);
+        assert_eq!(parsed["data"]["pdf_vault_rel"], "System/pdfs/paper.pdf");
+        assert_eq!(parsed["data"]["pdf_sha256"], pdf_sha);
+        assert_eq!(parsed["data"]["annotations"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["data"]["annotations"][0]["comment"], "updated");
+        assert_eq!(parsed["data"]["annotations"][0]["provenance_status"], "verified");
+
+        let (resp_list, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 103,
+                "vault": vault.to_string_lossy(),
+                "argv": ["annotations", "list", "P1", "--json"]
+            }),
+        );
+        assert_eq!(resp_list["exit_code"], 0);
+        let parsed_list: Value =
+            serde_json::from_str(resp_list["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_list["data"]["annotations"].as_array().unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&tmp);
     }

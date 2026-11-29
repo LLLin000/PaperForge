@@ -419,8 +419,10 @@ pub fn is_pid_alive(pid: u32, initial_ppid: Option<u32>) -> bool {
 }
 
 pub fn configure_worker_command(cmd: &mut Command) {
-    // Propagate daemon PID so workers can also self-terminate if parent dies unexpectedly.
+    // Propagate daemon PID and force UTF-8 stdio in child Python workers (prevents Windows GBK pipe errors).
     cmd.env("PAPERFORGE_PARENT_PID", std::process::id().to_string());
+    cmd.env("PYTHONUTF8", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8");
 
     #[cfg(windows)]
     {

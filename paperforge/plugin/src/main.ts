@@ -886,6 +886,13 @@ export default class PaperForgePlugin extends Plugin {
     new PaperForgeUpgradeModal(this.app, this.getClient(), plan, {
       onDismissForSession: () => this.dismissUpgradeBannerForSession(),
       zoteroContext,
+      onBeforeHeavyReload: async () => {
+        if (this._upgradePlanCache?.provenance) {
+          this._upgradePlanCache.provenance.needs_upgrade = false;
+        }
+        this.settings.system_dir = ".paperforge";
+        await this.saveSettings();
+      },
       onUpgraded: async (meta) => {
         if (this._upgradePlanCache?.provenance) {
           this._upgradePlanCache.provenance.needs_upgrade = false;
@@ -3596,12 +3603,33 @@ export default class PaperForgePlugin extends Plugin {
       const ocrJobUrl = String(pick("paddleocr_job_url") ?? "");
       const ocrModel = String(pick("paddleocr_model") ?? "");
       const agentPlatform = String(pick("agent_platform") ?? "");
+      const zoteroDir = String(pick("zotero_data_dir") ?? "").trim();
+      const zoteroMode = String(pick("zotero_source_mode") ?? "").trim();
+      const zoteroColsRaw = String(
+        pick("zotero_selected_collections") ?? ""
+      ).trim();
       if (apiBase) this.settings.vector_db_api_base = apiBase;
       if (apiModel) this.settings.vector_db_api_model = apiModel;
       if (providerType) this.settings.vector_db_provider_type = providerType;
       if (ocrJobUrl) this.settings.paddleocr_job_url = ocrJobUrl;
       if (ocrModel) this.settings.paddleocr_model = ocrModel;
       if (agentPlatform) this.settings.agent_platform = agentPlatform;
+      if (zoteroDir) this.settings.zotero_data_dir = zoteroDir;
+      if (zoteroMode === "sqlite" || zoteroMode === "bbt") {
+        this.settings.zotero_source_mode = zoteroMode;
+      }
+      if (zoteroColsRaw) {
+        try {
+          const parsed = JSON.parse(zoteroColsRaw);
+          if (Array.isArray(parsed)) {
+            this.settings.zotero_selected_collections = parsed.map((c) =>
+              String(c)
+            );
+          }
+        } catch {
+          // Ignore malformed legacy zotero_selected_collections strings
+        }
+      }
       const platformField = list.fields.find((f) => f.key === "agent_platform");
       this.agentPlatformChoices = platformField?.choices ?? [];
       this._refreshSettingTabIfOpen();

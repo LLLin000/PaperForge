@@ -904,4 +904,68 @@ describe("PaperForgePdfView & hidden fulltext safety (Commit 2C)", () => {
     expect(m[4]).toBe(80);
     expect(m[5]).toBe(200);
   });
+
+  it("initiates loadPdfJs concurrently with getPdfContext during _loadAndRender", async () => {
+    let loadPdfJsCalledWhileContextPending = false;
+    let resolveContext!: (val: any) => void;
+    const contextPromise = new Promise((res) => {
+      resolveContext = res;
+    });
+
+    mockLoadPdfJs.mockImplementation(() => {
+      loadPdfJsCalledWhileContextPending = true;
+      return Promise.resolve({
+        getDocument: () => ({
+          promise: Promise.resolve({
+            numPages: 1,
+            getPage: async () => ({
+              getViewport: () => ({
+                width: 400,
+                height: 600,
+                transform: [1, 0, 0, -1, 0, 600],
+              }),
+              render: () => ({ promise: Promise.resolve() }),
+              getTextContent: async () => ({ items: [] }),
+            }),
+          }),
+        }),
+      });
+    });
+
+    const view = new PaperForgePdfView(
+      {} as any,
+      {
+        getClient: () => ({
+          getPdfContext: () => contextPromise,
+        }),
+      } as any
+    );
+    (view as any).app = {
+      vault: { adapter: { getResourcePath: (p: string) => `app://v/${p}` } },
+      workspace: { on: () => ({}) },
+    };
+
+    const setStatePromise = view.setState(
+      { paperKey: "P_ASYNC" },
+      { history: false }
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(loadPdfJsCalledWhileContextPending).toBe(true);
+
+    resolveContext({
+      paper_id: "P_ASYNC",
+      title: "Parallel Load",
+      pdf_abs_path: "/tmp/p.pdf",
+      pdf_vault_rel: "System/p.pdf",
+      pdf_locator: "System/p.pdf",
+      is_vault_relative: true,
+      pdf_sha256: "abc",
+      page_count: 1,
+      workspace_rel: "Resources/Literature/Ortho/P_ASYNC",
+      note_rel_path: "",
+      annotations: [],
+    });
+    await setStatePromise;
+    await view.onClose();
+  });
 });

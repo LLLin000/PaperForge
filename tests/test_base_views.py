@@ -1,6 +1,7 @@
 """Tests for the 4-view Base generation system (Phase 44: slim base views)."""
 
 from paperforge.worker.base_views import (
+    _sanitize_base_file,
     build_base_views,
     substitute_config_placeholders,
 )
@@ -94,5 +95,30 @@ class TestSubstituteConfigPlaceholders:
         lit.mkdir()
         result = substitute_config_placeholders(content, {"literature": lit, "vault": vault})
         assert "\\" not in result  # Should use forward slash
+
+
+def test_sanitize_base_file_trims_trailing_newlines_and_is_idempotent():
+    views = build_base_views("骨科")
+    sample = (
+        "# paperforge-base-schema: 2\n"
+        "filters:\n"
+        "  and:\n"
+        '    - file.inFolder("Resources/Literature/骨科")\n'
+        "views:\n"
+        "# PAPERFORGE_VIEW: 文献库\n"
+        "  - type: paperforge-table\n"
+        '    name: "文献库"\n'
+        "    order:\n"
+        "      - title\n"
+        + ("\n" * 300)
+    )
+    once = _sanitize_base_file(sample, views, folder_filter="Resources/Literature/骨科")
+    assert once.endswith("\n")
+    assert not once.endswith("\n\n")
+    cur = once
+    for _ in range(10):
+        cur = _sanitize_base_file(cur, views, folder_filter="Resources/Literature/骨科")
+        assert cur == once
+
 
 

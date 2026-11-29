@@ -44,6 +44,8 @@ export interface TextCharBox {
   b: number;
 }
 
+export type SelectionFlowClass = "body" | "header_footer";
+
 export interface TextRun {
   id: number;
   str: string;
@@ -58,6 +60,7 @@ export interface TextRun {
   lineIndex: number;
   columnId: number;
   orderIndex: number;
+  flowClass?: SelectionFlowClass;
 }
 
 export interface TextLine {
@@ -68,6 +71,7 @@ export interface TextLine {
   r: number;
   b: number;
   runIndices: number[];
+  flowClass?: SelectionFlowClass;
 }
 
 export interface PageTextModel {
@@ -235,7 +239,11 @@ function charAdvanceWeight(ch: string): number {
   return 0.52;
 }
 
-function buildCharEdges(str: string, leftNorm: number, widthNorm: number): number[] {
+function buildCharEdges(
+  str: string,
+  leftNorm: number,
+  widthNorm: number
+): number[] {
   const n = str.length;
   const edges = new Array<number>(n + 1);
   edges[0] = leftNorm;
@@ -278,6 +286,23 @@ interface RawRun {
   hasEOL: boolean;
 }
 
+interface StreamLine {
+  l: number;
+  t: number;
+  r: number;
+  b: number;
+  cy: number;
+  medH: number;
+  runs: RawRun[];
+  flowClass: SelectionFlowClass;
+}
+
+interface ColumnBucket {
+  minL: number;
+  maxR: number;
+  lines: StreamLine[];
+}
+
 function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
 }
@@ -288,163 +313,295 @@ function median(vals: number[], fallback: number): number {
   return sorted[Math.floor(sorted.length / 2)] || fallback;
 }
 
-/**
- * Find the widest interior vertical gutter `[gx0, gx1]` where the fewest runs cross,
- * requiring meaningful content on both left and right sides so single-column gaps
- * or short tabbed lines never trigger false column splits.
- */
-function findColumnGutter(
-  runs: RawRun[]
-): { gx0: number; gx1: number; crossers: RawRun[] } | null {
-  if (runs.length < 3) return null;
-  let minX = 1;
-  let maxX = 0;
-  const heights: number[] = [];
-  for (const r of runs) {
-    if (r.l < minX) minX = r.l;
-    if (r.r > maxX) maxX = r.r;
-    heights.push(r.b - r.t);
-  }
-  const spanX = maxX - minX;
-  const medH = median(heights, 0.015);
-  const minGutterW = Math.max(0.016, medH * 1.35);
-  if (spanX < minGutterW * 4) return null;
-
-  // Exclude wide spanning runs (> 55% of region width) when searching for body gutters
-  const narrowRuns = runs.filter((r) => r.r - r.l <= spanX * 0.56);
-  if (narrowRuns.length < 3) return null;
-
-  // Sweep candidate X coordinates across narrow runs
-  const events: Array<{ x: number; delta: number }> = [];
-  for (const r of narrowRuns) {
-    events.push({ x: r.l, delta: 1 });
-    events.push({ x: r.r, delta: -1 });
-  }
-  events.sort((a, b) => a.x - b.x || a.delta - b.delta);
-
-  let active = 0;
-  let prevX = minX;
-  let bestGap: { x0: number; x1: number; score: number } | null = null;
-  const marginGuard = spanX * 0.16;
-
-  for (const ev of events) {
-    if (active === 0 && ev.x - prevX >= minGutterW) {
-      const x0 = prevX;
-      const x1 = ev.x;
-      const mid = (x0 + x1) / 2;
-      if (mid >= minX + marginGuard && mid <= maxX - marginGuard) {
-        let leftCount = 0;
-        let rightCount = 0;
-        for (const r of narrowRuns) {
-          if (r.r <= x0 + 1e-4) leftCount++;
-          else if (r.l >= x1 - 1e-4) rightCount++;
-        }
-        const width = x1 - x0;
-        const validColPair =
-          (leftCount >= 2 && rightCount >= 2) ||
-          (Math.max(leftCount, rightCount) >= 2 &&
-            Math.min(leftCount, rightCount) >= 1 &&
-            width >= 0.035);
-        if (validColPair) {
-          const balance = Math.min(leftCount, rightCount) / Math.max(leftCount, rightCount);
-          const score = width * (0.5 + balance);
-          if (!bestGap || score > bestGap.score) {
-            bestGap = { x0, x1, score };
-          }
-        }
-      }
-    }
-    active += ev.delta;
-    prevX = ev.x;
-  }
-
-  if (!bestGap) return null;
-  const mid = (bestGap.x0 + bestGap.x1) / 2;
-  const crossers = runs.filter((r) => r.l < mid - 1e-4 && r.r > mid + 1e-4);
-  const leftTotal = runs.filter((r) => r.r <= mid + 1e-4).length;
-  const rightTotal = runs.filter((r) => r.l >= mid - 1e-4).length;
-  // Require majority of lines in this region to actually sit in left/right columns
-  const gapW = bestGap.x1 - bestGap.x0;
-  const hasTwoSides =
-    (leftTotal >= 2 && rightTotal >= 2) ||
-    (Math.max(leftTotal, rightTotal) >= 2 &&
-      Math.min(leftTotal, rightTotal) >= 1 &&
-      gapW >= 0.035);
-  if (!hasTwoSides) return null;
-  if (crossers.length > Math.max(2, runs.length * 0.45)) return null;
-
-  return { gx0: bestGap.x0, gx1: bestGap.x1, crossers };
+/** Zotero `rectsDist` Euclidean distance from point (nx, ny) to normalized box [l, t, r, b]. */
+function pointRectDist(
+  nx: number,
+  ny: number,
+  l: number,
+  t: number,
+  r: number,
+  b: number
+): number {
+  const dx = nx < l ? l - nx : nx > r ? nx - r : 0;
+  const dy = ny < t ? t - ny : ny > b ? ny - b : 0;
+  return Math.hypot(dx, dy);
 }
 
 /**
- * Recursive XY-cut column & block ordering.
- * Produces leaf groups sorted in natural human reading order.
+ * Stage B: Coalesce consecutive runs in PDF.js native stream order into visual lines
+ * WITHOUT global Y-sorting, refusing to merge across column gutters or backward X jumps.
  */
-function xyCutOrder(runs: RawRun[]): RawRun[][] {
-  if (runs.length === 0) return [];
-  if (runs.length === 1) return [runs];
+function groupStreamLines(
+  rawRuns: RawRun[],
+  pageWidth: number,
+  pageHeight: number
+): StreamLine[] {
+  if (rawRuns.length === 0) return [];
+  const aspect = Math.max(0.25, pageHeight / Math.max(1, pageWidth));
+  const rawLines: Array<{
+    runs: RawRun[];
+    refCy: number;
+    refH: number;
+    l: number;
+    t: number;
+    r: number;
+    b: number;
+    medH: number;
+  }> = [];
 
-  const gutter = findColumnGutter(runs);
-  if (gutter) {
-    const mid = (gutter.gx0 + gutter.gx1) / 2;
-    if (gutter.crossers.length === 0) {
-      const left = runs.filter((r) => (r.l + r.r) / 2 <= mid);
-      const right = runs.filter((r) => (r.l + r.r) / 2 > mid);
-      if (left.length > 0 && right.length > 0) {
-        return [...xyCutOrder(left), ...xyCutOrder(right)];
+  for (const r of rawRuns) {
+    const rH = r.b - r.t;
+    const rCy = (r.t + r.b) / 2;
+    const cur = rawLines[rawLines.length - 1];
+    if (cur) {
+      const maxH = Math.max(cur.refH, rH);
+      const yTol = Math.max(0.004, maxH * 0.55);
+      const refFontX = cur.refH * aspect;
+      const curFontX = r.fontH * aspect;
+      const gutterJumpLimit = Math.max(
+        0.022,
+        Math.max(cur.refH, Math.min(refFontX, curFontX)) * 1.9
+      );
+      const backwardLimit = Math.max(0.015, cur.refH * 1.5);
+      const sameBaseline = Math.abs(rCy - cur.refCy) <= yTol;
+      const contiguousX =
+        r.l <= cur.r + gutterJumpLimit && r.l >= cur.l - backwardLimit;
+      if (sameBaseline && contiguousX) {
+        cur.runs.push(r);
+        cur.l = Math.min(cur.l, r.l);
+        cur.t = Math.min(cur.t, r.t);
+        cur.r = Math.max(cur.r, r.r);
+        cur.b = Math.max(cur.b, r.b);
+        if (rH >= cur.refH * 0.9) {
+          cur.refCy = rCy;
+          cur.refH = rH;
+        }
+        cur.medH = Math.max(cur.medH, rH);
+        continue;
       }
-    } else {
-      // Partition horizontally around spanning header/footer/figure blocks so each
-      // non-spanning Y-band can cleanly X-cut into columns without column jumping.
-      const sortedCrossers = [...gutter.crossers].sort((a, b) => a.t - b.t);
-      const bands: Array<{ y0: number; y1: number }> = [];
-      for (const c of sortedCrossers) {
-        const last = bands[bands.length - 1];
-        if (last && c.t <= last.y1 + 0.004) {
-          last.y1 = Math.max(last.y1, c.b);
-        } else {
-          bands.push({ y0: c.t, y1: c.b });
+    }
+    rawLines.push({
+      runs: [r],
+      refCy: rCy,
+      refH: rH,
+      l: r.l,
+      t: r.t,
+      r: r.r,
+      b: r.b,
+      medH: rH,
+    });
+  }
+
+  const lines: StreamLine[] = rawLines.map((rl) => {
+    rl.runs.sort((a, b) => a.l - b.l);
+    const medH = median(
+      rl.runs.map((x) => x.b - x.t),
+      rl.medH || 0.015
+    );
+    return {
+      l: rl.l,
+      t: rl.t,
+      r: rl.r,
+      b: rl.b,
+      cy: (rl.t + rl.b) / 2,
+      medH,
+      runs: rl.runs,
+      flowClass: "body",
+    };
+  });
+
+  // Tag isolated top/bottom running headers & page numbers (`selection-flow.mjs` principle)
+  for (let i = 0; i < lines.length; i++) {
+    const f = lines[i];
+    const nearMargin = f.b <= 0.065 || f.t >= 0.935;
+    if (!nearMargin || f.b - f.t > 0.035) continue;
+    const hasCloseBodyNeighbor = lines.some(
+      (other, j) =>
+        j !== i &&
+        !(other.b <= 0.065 || other.t >= 0.935) &&
+        ((f.b <= 0.065 && other.t - f.b <= f.medH * 1.2) ||
+          (f.t >= 0.935 && f.t - other.b <= f.medH * 1.2))
+    );
+    if (!hasCloseBodyNeighbor) {
+      f.flowClass = "header_footer";
+    }
+  }
+
+  return lines;
+}
+
+/**
+ * Stage C + D: Stream-first + surgical de-interleave.
+ * - Keeps native PDF.js stream order untouched when lines already arrive column-by-column
+ *   (e.g. Title -> Abstract -> Left Col -> Right Col -> Footer).
+ * - Only de-interleaves contiguous same-baseline rows where the stream explicitly emits
+ *   multiple side-by-side columns on the same Y before moving down.
+ */
+function orderStreamLinesSurgically(streamLines: StreamLine[]): StreamLine[][] {
+  if (streamLines.length === 0) return [];
+
+  interface StreamRow {
+    lines: StreamLine[];
+    t: number;
+    b: number;
+    cy: number;
+    medH: number;
+  }
+
+  const rows: StreamRow[] = [];
+  for (const line of streamLines) {
+    const prevRow = rows[rows.length - 1];
+    if (prevRow) {
+      const lastInRow = prevRow.lines[prevRow.lines.length - 1];
+      const maxH = Math.max(prevRow.medH, line.medH);
+      const minH = Math.min(prevRow.medH, line.medH);
+      const sameRowY =
+        Math.abs(line.cy - prevRow.cy) <= Math.max(0.005, maxH * 0.65);
+      const gap = line.l - lastInRow.r;
+      const distinctRightColumn = gap > Math.max(0.014, minH * 1.1);
+      if (sameRowY && distinctRightColumn) {
+        prevRow.lines.push(line);
+        prevRow.t = Math.min(prevRow.t, line.t);
+        prevRow.b = Math.max(prevRow.b, line.b);
+        prevRow.cy = (prevRow.t + prevRow.b) / 2;
+        prevRow.medH = Math.max(prevRow.medH, line.medH);
+        continue;
+      }
+    }
+    rows.push({
+      lines: [line],
+      t: line.t,
+      b: line.b,
+      cy: line.cy,
+      medH: line.medH,
+    });
+  }
+
+  const columnGroups: StreamLine[][] = [];
+  let currentNativeGroup: StreamLine[] = [];
+
+  const flushNativeGroup = () => {
+    if (currentNativeGroup.length > 0) {
+      columnGroups.push(currentNativeGroup);
+      currentNativeGroup = [];
+    }
+  };
+
+  let idx = 0;
+  while (idx < rows.length) {
+    const row = rows[idx];
+    if (row.lines.length <= 1) {
+      const line = row.lines[0];
+      const prev = currentNativeGroup[currentNativeGroup.length - 1];
+      if (prev) {
+        const upJumpThreshold = Math.max(prev.medH, line.medH) * 2.0;
+        const jumpedUpToNextColumn =
+          line.t < prev.t - upJumpThreshold &&
+          (line.l > prev.r - 0.02 || line.r < prev.l + 0.02);
+        if (jumpedUpToNextColumn) {
+          flushNativeGroup();
         }
       }
+      currentNativeGroup.push(line);
+      idx++;
+      continue;
+    }
 
-      // Check if partitioning by crosser Y-bands strictly shrinks the problem
-      const groups: RawRun[][] = [];
-      let cursorY = -1;
-      for (const band of bands) {
-        const above = runs.filter(
-          (r) => !gutter.crossers.includes(r) && (r.t + r.b) / 2 > cursorY && (r.t + r.b) / 2 < band.y0
-        );
-        if (above.length > 0) groups.push(above);
+    // Multi-column interleaved band detected on this same-Y row:
+    flushNativeGroup();
+    const buckets: ColumnBucket[] = row.lines.map((l) => ({
+      minL: l.l,
+      maxR: l.r,
+      lines: [l],
+    }));
+    let bandPrevRow = row;
+    let bandMedH = row.medH;
+    idx++;
 
-        const inBand = runs.filter(
-          (r) =>
-            gutter.crossers.includes(r)
-              ? r.t >= band.y0 - 1e-4 && r.b <= band.y1 + 1e-4
-              : (r.t + r.b) / 2 >= band.y0 && (r.t + r.b) / 2 <= band.y1
-        );
-        if (inBand.length > 0) groups.push(inBand);
-        cursorY = band.y1;
+    while (idx < rows.length) {
+      const nextRow = rows[idx];
+      if (nextRow.lines.length > buckets.length) break;
+      const maxH = Math.max(bandMedH, nextRow.medH);
+      // Close band if Y jumps upward or across a huge vertical gap (e.g. distant footer)
+      if (nextRow.t < bandPrevRow.t - maxH * 0.5) break;
+      if (
+        nextRow.lines.length === 1 &&
+        nextRow.t - bandPrevRow.b > maxH * 2.5
+      ) {
+        break;
       }
-      const below = runs.filter(
-        (r) => !gutter.crossers.includes(r) && (r.t + r.b) / 2 > cursorY
-      );
-      if (below.length > 0) groups.push(below);
 
-      if (groups.length > 1) {
-        const out: RawRun[][] = [];
-        for (const g of groups) {
-          if (g.length < runs.length) {
-            out.push(...xyCutOrder(g));
-          } else {
-            out.push(g);
+      // Match each line in nextRow cleanly to a distinct bucket without crossing gutters
+      const minGutterGap = Math.max(0.012, maxH * 0.8);
+      const assignments: number[] = [];
+      let valid = true;
+      let minBucketAllowed = 0;
+
+      for (const ln of nextRow.lines) {
+        const centerX = (ln.l + ln.r) / 2;
+        let chosen = -1;
+        for (let bIdx = minBucketAllowed; bIdx < buckets.length; bIdx++) {
+          const leftBound =
+            bIdx === 0 ? -1 : (buckets[bIdx - 1].maxR + buckets[bIdx].minL) / 2;
+          const rightBound =
+            bIdx === buckets.length - 1
+              ? 2
+              : (buckets[bIdx].maxR + buckets[bIdx + 1].minL) / 2;
+          // Reject lines spanning across either adjacent column gutter
+          const crossesLeft = bIdx > 0 && ln.l < leftBound - 0.002;
+          const crossesRight =
+            bIdx < buckets.length - 1 && ln.r > rightBound + 0.002;
+          if (
+            !crossesLeft &&
+            !crossesRight &&
+            centerX >= leftBound &&
+            centerX <= rightBound
+          ) {
+            // Also ensure bucket corridors remain well-separated after expansion
+            const newMinL = Math.min(buckets[bIdx].minL, ln.l);
+            const newMaxR = Math.max(buckets[bIdx].maxR, ln.r);
+            const gapLeftOk =
+              bIdx === 0 || newMinL - buckets[bIdx - 1].maxR >= minGutterGap;
+            const gapRightOk =
+              bIdx === buckets.length - 1 ||
+              buckets[bIdx + 1].minL - newMaxR >= minGutterGap;
+            if (gapLeftOk && gapRightOk) {
+              chosen = bIdx;
+              break;
+            }
           }
         }
-        return out;
+        if (chosen < 0) {
+          valid = false;
+          break;
+        }
+        assignments.push(chosen);
+        minBucketAllowed = chosen + 1;
+      }
+
+      if (!valid) break;
+
+      for (let k = 0; k < nextRow.lines.length; k++) {
+        const b = buckets[assignments[k]];
+        const ln = nextRow.lines[k];
+        b.minL = Math.min(b.minL, ln.l);
+        b.maxR = Math.max(b.maxR, ln.r);
+        b.lines.push(ln);
+      }
+      bandPrevRow = nextRow;
+      bandMedH = Math.max(bandMedH, nextRow.medH);
+      idx++;
+    }
+
+    for (const bucket of buckets) {
+      if (bucket.lines.length > 0) {
+        columnGroups.push(bucket.lines);
       }
     }
   }
 
-  return [runs];
+  flushNativeGroup();
+  return columnGroups;
 }
 
 function joinRunsText(runs: TextRun[]): string {
@@ -455,20 +612,21 @@ function joinRunsText(runs: TextRun[]): string {
     const cur = runs[i];
     const sameLine = prev.lineIndex === cur.lineIndex;
     if (!sameLine) {
-      if (out.endsWith("-") && !out.endsWith(" -") && /^[a-zA-Z]/.test(cur.str)) {
+      if (
+        out.endsWith("-") &&
+        !out.endsWith(" -") &&
+        /^[a-zA-Z]/.test(cur.str)
+      ) {
         out = out.slice(0, -1) + cur.str;
       } else {
         out += "\n" + cur.str;
       }
       continue;
     }
-    const avgCharW =
-      (prev.r - prev.l) / Math.max(1, prev.str.length) || 0.005;
+    const avgCharW = (prev.r - prev.l) / Math.max(1, prev.str.length) || 0.005;
     const gap = cur.l - prev.r;
     const needsSpace =
-      gap > avgCharW * 0.22 &&
-      !out.endsWith(" ") &&
-      !cur.str.startsWith(" ");
+      gap > avgCharW * 0.22 && !out.endsWith(" ") && !cur.str.startsWith(" ");
     out += (needsSpace ? " " : "") + cur.str;
   }
   return out;
@@ -494,7 +652,10 @@ export function buildPageTextModel(
     const tx = item.transform;
     let xPx = 0;
     let baselineYPx = pageHeight * 0.5;
-    let fontHPx = Math.max(6, (item.height || 10) * (vt ? Math.hypot(vt[0], vt[1]) || 1 : 1));
+    let fontHPx = Math.max(
+      6,
+      (item.height || 10) * (vt ? Math.hypot(vt[0], vt[1]) || 1 : 1)
+    );
     let vpScale = 1;
 
     if (tx && tx.length >= 6 && vt && vt.length >= 6) {
@@ -505,17 +666,15 @@ export function buildPageTextModel(
         baselineYPx = m[5];
         fontHPx = Math.max(
           4,
-          Math.hypot(m[2], m[3]) || Math.hypot(m[0], m[1]) || (item.height || 10) * vpScale
+          Math.hypot(m[2], m[3]) ||
+            Math.hypot(m[0], m[1]) ||
+            (item.height || 10) * vpScale
         );
       } else {
         const scaleY = Math.hypot(vt[2], vt[3]) || vpScale;
         xPx = vt[0] * tx[4] + vt[2] * tx[5] + vt[4];
-        baselineYPx =
-          pageHeight - (vt[1] * tx[4] + vt[3] * tx[5] + vt[5]);
-        fontHPx = Math.max(
-          4,
-          Math.abs(tx[3] || item.height || 10) * scaleY
-        );
+        baselineYPx = pageHeight - (vt[1] * tx[4] + vt[3] * tx[5] + vt[5]);
+        fontHPx = Math.max(4, Math.abs(tx[3] || item.height || 10) * scaleY);
       }
     } else if (tx && tx.length >= 6) {
       xPx = tx[4];
@@ -525,11 +684,15 @@ export function buildPageTextModel(
 
     const styleMeta = item.fontName ? styles[item.fontName] : undefined;
     const ascent =
-      typeof styleMeta?.ascent === "number" && styleMeta.ascent > 0.3 && styleMeta.ascent <= 1.2
+      typeof styleMeta?.ascent === "number" &&
+      styleMeta.ascent > 0.3 &&
+      styleMeta.ascent <= 1.2
         ? styleMeta.ascent
         : 0.84;
     const descentRaw =
-      typeof styleMeta?.descent === "number" ? Math.abs(styleMeta.descent) : 0.18;
+      typeof styleMeta?.descent === "number"
+        ? Math.abs(styleMeta.descent)
+        : 0.18;
     const descent = descentRaw > 0.05 && descentRaw <= 0.45 ? descentRaw : 0.18;
 
     const itemWidthPx =
@@ -559,43 +722,17 @@ export function buildPageTextModel(
     return { pageWidth, pageHeight, runs: [], lines: [], plainText: "" };
   }
 
-  // Partition into reading-order columns/blocks via recursive XY-cut
-  const columnGroups = xyCutOrder(rawRuns);
+  // Stage B-D: Preserve native PDF.js stream order, only de-interleaving
+  // contiguous same-baseline multi-column rows.
+  const streamLines = groupStreamLines(rawRuns, pageWidth, pageHeight);
+  const columnGroups = orderStreamLinesSurgically(streamLines);
 
   const runs: TextRun[] = [];
   const lines: TextLine[] = [];
 
-  columnGroups.forEach((group, colIdx) => {
-    const heights = group.map((g) => g.b - g.t);
-    const medH = median(heights, 0.015);
-    const lineTol = Math.max(0.004, medH * 0.48);
-
-    const sorted = [...group].sort((a, b) => {
-      const cyA = (a.t + a.b) / 2;
-      const cyB = (b.t + b.b) / 2;
-      if (Math.abs(cyA - cyB) > lineTol) return cyA - cyB;
-      return a.l - b.l;
-    });
-
-    // Cluster runs into visual lines within this column/block
-    const colLines: RawRun[][] = [];
-    for (const r of sorted) {
-      const cy = (r.t + r.b) / 2;
-      const prevLine = colLines[colLines.length - 1];
-      if (prevLine) {
-        const ref = prevLine[0];
-        const refCy = (ref.t + ref.b) / 2;
-        const tol = Math.max(0.003, Math.min(ref.b - ref.t, r.b - r.t) * 0.52);
-        if (Math.abs(cy - refCy) <= tol) {
-          prevLine.push(r);
-          continue;
-        }
-      }
-      colLines.push([r]);
-    }
-
-    for (const rawLine of colLines) {
-      rawLine.sort((a, b) => a.l - b.l);
+  columnGroups.forEach((colFrags, colIdx) => {
+    for (const frag of colFrags) {
+      const rawLine = frag.runs;
       const lineIdx = lines.length;
       const runIndices: number[] = [];
       let lineL = 1;
@@ -619,6 +756,7 @@ export function buildPageTextModel(
           lineIndex: lineIdx,
           columnId: colIdx,
           orderIndex: runIdx,
+          flowClass: frag.flowClass,
         });
         lineL = Math.min(lineL, r.l);
         lineT = Math.min(lineT, r.t);
@@ -634,6 +772,7 @@ export function buildPageTextModel(
         r: lineR,
         b: lineB,
         runIndices,
+        flowClass: frag.flowClass,
       });
     }
   });
@@ -655,8 +794,9 @@ function charOffsetInRun(run: TextRun, nx: number): number {
 }
 
 /**
- * Hit-test normalized coordinates `(nx, ny)` against `PageTextModel`.
- * Prioritizes lines in the same column bounds to prevent column-jumping when dragging near gutters.
+ * Hit-test normalized coordinates `(nx, ny)` against `PageTextModel`
+ * using Zotero-style Euclidean rect distance plus a gentle gutter-jitter lock
+ * in whitespace so cross-column drags directly over target text still cross naturally.
  */
 export function hitTestPoint(
   model: PageTextModel,
@@ -666,9 +806,9 @@ export function hitTestPoint(
 ): TextPosition | null {
   if (model.runs.length === 0 || model.lines.length === 0) return null;
 
-  // 1. Direct run hit (with slight vertical tolerance)
+  // 1. Direct run hit (allows dragging intentionally onto any target column)
   for (const run of model.runs) {
-    const padY = (run.b - run.t) * 0.15;
+    const padY = Math.max(0.002, (run.b - run.t) * 0.15);
     if (
       nx >= run.l &&
       nx <= run.r &&
@@ -682,19 +822,17 @@ export function hitTestPoint(
     }
   }
 
-  // 2. Nearest line, preferring matching column if active drag started in one
+  // 2. Nearest line in whitespace/gutter via Zotero `rectsDist` + gentle same-column preference
   let bestLine: TextLine | null = null;
   let bestScore = Infinity;
 
   for (const line of model.lines) {
-    const dx = nx < line.l ? line.l - nx : nx > line.r ? nx - line.r : 0;
-    const dy = ny < line.t ? line.t - ny : ny > line.b ? ny - line.b : 0;
+    const dist = pointRectDist(nx, ny, line.l, line.t, line.r, line.b);
     const colPenalty =
       preferredColumnId !== undefined && line.columnId !== preferredColumnId
-        ? 0.25
+        ? 0.08
         : 0;
-    // Weight vertical distance inside same horizontal band gently, penalize cross-column distance strongly
-    const score = dy * 2.5 + dx * 4.0 + colPenalty;
+    const score = dist + colPenalty;
     if (score < bestScore) {
       bestScore = score;
       bestLine = line;
@@ -741,10 +879,7 @@ export function selectRange(
   const start = forward ? anchor : focus;
   const end = forward ? focus : anchor;
 
-  if (
-    start.runIndex === end.runIndex &&
-    start.charOffset === end.charOffset
-  ) {
+  if (start.runIndex === end.runIndex && start.charOffset === end.charOffset) {
     return { rects: [], exactText: "", start, end };
   }
 
@@ -757,11 +892,20 @@ export function selectRange(
     runs: Array<{ run: TextRun; slice: string; l: number; r: number }>;
   }
 
+  // Zotero `selection-flow.mjs` flow isolation: when both endpoints belong to body prose,
+  // exclude intermediate running headers/footers/page numbers swept across columns.
+  const anchorRun = model.runs[start.runIndex];
+  const focusRun = model.runs[end.runIndex];
+  const isolateBodyFlow =
+    (anchorRun?.flowClass ?? "body") === "body" &&
+    (focusRun?.flowClass ?? "body") === "body";
+
   const lineMap = new Map<number, LineSeg>();
 
   for (let i = start.runIndex; i <= end.runIndex; i++) {
     const run = model.runs[i];
     if (!run) continue;
+    if (isolateBodyFlow && run.flowClass === "header_footer") continue;
     const c0 = i === start.runIndex ? Math.max(0, start.charOffset) : 0;
     const c1 =
       i === end.runIndex
@@ -882,16 +1026,24 @@ export function selectWordAt(
   if (!line) return null;
 
   // Flatten line runs into character tokens to allow words spanning run boundaries
-  const flatChars: Array<{ runIndex: number; charOffset: number; ch: string }> = [];
+  const flatChars: Array<{ runIndex: number; charOffset: number; ch: string }> =
+    [];
   let targetFlatIdx = 0;
   for (const rIdx of line.runIndices) {
     const r = model.runs[rIdx];
     const prevRun =
-      flatChars.length > 0 ? model.runs[flatChars[flatChars.length - 1].runIndex] : null;
+      flatChars.length > 0
+        ? model.runs[flatChars[flatChars.length - 1].runIndex]
+        : null;
     if (prevRun) {
-      const avgW = (prevRun.r - prevRun.l) / Math.max(1, prevRun.str.length) || 0.005;
+      const avgW =
+        (prevRun.r - prevRun.l) / Math.max(1, prevRun.str.length) || 0.005;
       if (r.l - prevRun.r > avgW * 0.22) {
-        flatChars.push({ runIndex: prevRun.orderIndex, charOffset: prevRun.str.length, ch: " " });
+        flatChars.push({
+          runIndex: prevRun.orderIndex,
+          charOffset: prevRun.str.length,
+          ch: " ",
+        });
       }
     }
     for (let c = 0; c < r.str.length; c++) {
@@ -909,7 +1061,11 @@ export function selectWordAt(
   let right = targetFlatIdx;
   if (isWord) {
     while (left > 0 && WORD_CHAR_RE.test(flatChars[left - 1].ch)) left--;
-    while (right + 1 < flatChars.length && WORD_CHAR_RE.test(flatChars[right + 1].ch)) right++;
+    while (
+      right + 1 < flatChars.length &&
+      WORD_CHAR_RE.test(flatChars[right + 1].ch)
+    )
+      right++;
   }
 
   const startToken = flatChars[left];
@@ -933,7 +1089,9 @@ export function selectLineOrParagraphAt(
   if (!anchorRun) return null;
   const colId = anchorRun.columnId;
   const colLines = model.lines.filter((l) => l.columnId === colId);
-  const localIdx = colLines.findIndex((l) => l.lineIndex === anchorRun.lineIndex);
+  const localIdx = colLines.findIndex(
+    (l) => l.lineIndex === anchorRun.lineIndex
+  );
   if (localIdx < 0) return null;
 
   const lineHeights = colLines.map((l) => l.b - l.t);
@@ -945,7 +1103,9 @@ export function selectLineOrParagraphAt(
     const cur = colLines[startLocal];
     const prev = colLines[startLocal - 1];
     const gap = cur.t - prev.b;
-    const hRatio = Math.max(cur.b - cur.t, prev.b - prev.t) / Math.max(1e-4, Math.min(cur.b - cur.t, prev.b - prev.t));
+    const hRatio =
+      Math.max(cur.b - cur.t, prev.b - prev.t) /
+      Math.max(1e-4, Math.min(cur.b - cur.t, prev.b - prev.t));
     if (gap > maxParaGap || hRatio > 1.35) break;
     startLocal--;
   }
@@ -955,7 +1115,9 @@ export function selectLineOrParagraphAt(
     const cur = colLines[endLocal];
     const next = colLines[endLocal + 1];
     const gap = next.t - cur.b;
-    const hRatio = Math.max(cur.b - cur.t, next.b - next.t) / Math.max(1e-4, Math.min(cur.b - cur.t, next.b - next.t));
+    const hRatio =
+      Math.max(cur.b - cur.t, next.b - next.t) /
+      Math.max(1e-4, Math.min(cur.b - cur.t, next.b - next.t));
     if (gap > maxParaGap || hRatio > 1.35) break;
     endLocal++;
   }

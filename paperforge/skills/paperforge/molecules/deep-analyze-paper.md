@@ -231,7 +231,7 @@ $PYTHON "$SKILL_DIR/scripts/pf_deep.py" validate-note "<formal_note_path>" --ful
 
 ---
 
-### Step 7: Finalize (`deep-finalize`) & 同步演进单篇记忆
+### Step 7: Finalize (`deep-finalize`) & 同步演进单篇记忆与 PDF 原页批注
 
 ```bash
 $PYTHON -m paperforge --vault "$VAULT" deep-finalize <zotero_key> --json
@@ -239,7 +239,11 @@ $PYTHON -m paperforge --vault "$VAULT" deep-finalize <zotero_key> --json
 
 确认返回 `ok: true` 后：
 1. 按 `atoms/update-paper-memory.md` 将本轮精读沉淀的关键内容分别融合更新至 `idea_logic`、`methods_params`、`research_craft`、`critique_limits`、`my_connection` 对应分面；
-2. 告知用户精读与动态记忆已更新，Obsidian 文献工作台（Base）及 Dashboard 会实时反映最新状态。
+2. **同步精读洞见至 PDF 原页（推荐）**：当论文绑定了 PDF 且用户需要在阅读器内对照原文复核时，按 `annotate-paper-pdf.md`：
+   - 用 `paperforge_read_paper(..., with_anchors=true)` 获取 `[p.N·anchor_id]` 并按需调用 `paperforge_view_pdf` 核对关键图表/表格；
+   - 整理每个终点的样本量 $N$、分组/部位、划分/验证方式及主要指标，交叉核对摘要、方法、表格、结果与结论；
+   - 对发现的前后矛盾或关键推论，用 `dry_run: true, strict: true` 预校验后通过 `paperforge_annotate_batch` 写入 PDF（对冲突处使用 `linked_anchors` 双向互链并保留双方原文，必要时附 `kind="visual"` Mermaid/SVG 机理或流程示意图）；
+3. 告知用户精读、PDF 锚定批注与动态记忆已更新，Obsidian 文献工作台（Base）、PDF 阅读器及 Dashboard 会实时反映最新状态。
 
 ---
 

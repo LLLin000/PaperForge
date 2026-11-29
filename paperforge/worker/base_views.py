@@ -484,6 +484,8 @@ def _sanitize_base_file(content: str, views: list[dict], folder_filter: str) -> 
                     break
                 block_lines.append(next_line)
                 i += 1
+            while block_lines and not block_lines[-1].strip():
+                block_lines.pop()
             view_blocks.append((True, view_name, "\n".join(block_lines)))
             continue
 
@@ -500,6 +502,8 @@ def _sanitize_base_file(content: str, views: list[dict], folder_filter: str) -> 
                     break
                 block_lines.append(next_line)
                 i += 1
+            while block_lines and not block_lines[-1].strip():
+                block_lines.pop()
             block_text = "\n".join(block_lines)
             name_match = re.search(r'name:\s*"?([^"\n]*)"?', block_text)
             view_name = name_match.group(1).strip() if name_match else ""
@@ -576,7 +580,7 @@ def _sanitize_base_file(content: str, views: list[dict], folder_filter: str) -> 
             break
 
     # --- Phase 6: rebuild ---
-    rebuilt = "\n".join(header_lines_fixed) + "\n"
+    rebuilt = "\n".join(header_lines_fixed).rstrip("\r\n") + "\n"
     # Rebuild view blocks in order: standard views first, then non-standard (preserve original order)
     view_order = []
     seen = set()
@@ -590,9 +594,9 @@ def _sanitize_base_file(content: str, views: list[dict], folder_filter: str) -> 
             seen.add(view_name)
 
     for view_name in view_order:
-        rebuilt += _quote_unquoted_bang_filters(deduped[view_name]) + "\n"
+        rebuilt += _quote_unquoted_bang_filters(deduped[view_name]).rstrip("\r\n") + "\n"
 
-    return rebuilt
+    return rebuilt.rstrip("\r\n") + "\n"
 
 
 def ensure_base_views(vault: Path, paths: dict[str, Path], config: dict, force: bool = False) -> None:

@@ -21,6 +21,30 @@ function resolveMenuClass(): (new () => obsidian.Menu) | null {
   }
   return null;
 }
+
+function createSafeComponent(): obsidian.Component {
+  try {
+    const mod = (obsidian as unknown as Record<string, unknown>)["Component"];
+    if (typeof mod === "function") {
+      return new (mod as new () => obsidian.Component)();
+    }
+  } catch {
+    // Partial mock fallback in tests without Component
+  }
+  return {
+    load() {},
+    unload() {},
+    addChild<T>(c: T): T {
+      return c;
+    },
+    register() {},
+    registerEvent() {},
+    registerDomEvent() {},
+    registerInterval(id: number): number {
+      return id;
+    },
+  } as unknown as obsidian.Component;
+}
 import { VIEW_TYPE_PAPERFORGE_PDF } from "../constants";
 import { t } from "../i18n";
 import { formatHumanError } from "../services/feedback";
@@ -34,6 +58,10 @@ import type {
 } from "../client/paperforge-client";
 import { createPfIconBtn, setPfIcon, type PfIconName } from "./icons";
 import { openVaultFileSafely } from "./paper-interactions";
+import {
+  hasRichVisualSyntax,
+  renderRichAnnotationContent,
+} from "./pdf-rich-render";
 import {
   buildPageTextModel,
   hitTestPoint,
@@ -185,6 +213,13 @@ export class PaperForgePdfView extends ItemView {
   private _popoverColor: AnnotationColor = "yellow";
   private _authorFilter: AuthorFilter = "all";
   private _showAgentLayer = true;
+  private _showMarginRail = false;
+  private _mdComponent = createSafeComponent();
+  private _hoverCardEl: HTMLElement | null = null;
+  private _hoverShowTimer: ReturnType<typeof setTimeout> | null = null;
+  private _hoverHideTimer: ReturnType<typeof setTimeout> | null = null;
+  private _hoverAnnId: string | null = null;
+  private _lightboxEl: HTMLElement | null = null;
   private _searchQuery = "";
   private _searchMatches: Array<{ page: number; text: string }> = [];
   private _searchIndex = 0;
@@ -250,6 +285,7 @@ export class PaperForgePdfView extends ItemView {
   private _splitMainBtn: HTMLButtonElement | null = null;
   private _markupToggleBtn: HTMLButtonElement | null = null;
   private _aiToggleBtn: HTMLButtonElement | null = null;
+  private _marginToggleBtn: HTMLButtonElement | null = null;
   private _sideToggleBtn: HTMLButtonElement | null = null;
   private _clearAiBtn: HTMLButtonElement | null = null;
   private _fitWidthBtn: HTMLButtonElement | null = null;
@@ -343,6 +379,7 @@ export class PaperForgePdfView extends ItemView {
   }
 
   async onOpen(): Promise<void> {
+    this._mdComponent.load?.();
     this._subscribeStateChanges();
     this._bindNarrowObserver();
     this._bindKeyboardShortcuts();
@@ -445,7 +482,10 @@ export class PaperForgePdfView extends ItemView {
         if (!this._activeSelection?.exactText) return;
         const winSel = this._domWin().getSelection()?.toString()?.trim();
         if (winSel) return;
-        ev.clipboardData?.setData("text/plain", this._activeSelection.exactText);
+        ev.clipboardData?.setData(
+          "text/plain",
+          this._activeSelection.exactText
+        );
         ev.preventDefault();
       };
       this.contentEl.addEventListener("copy", this._copyHandler);
@@ -523,6 +563,9 @@ export class PaperForgePdfView extends ItemView {
       clearTimeout(this._clearAiConfirmTimer);
       this._clearAiConfirmTimer = null;
     }
+    this._dismissHoverCard(true);
+    this._closeVisualLightbox();
+    this._mdComponent.unload?.();
     if (this._keyHandler && this.contentEl) {
       this.contentEl.removeEventListener("keydown", this._keyHandler);
       this._keyHandler = null;
@@ -632,7 +675,10 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _revokeThumbUrls(): void {
-    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    if (
+      typeof URL !== "undefined" &&
+      typeof URL.revokeObjectURL === "function"
+    ) {
       for (const url of this._thumbObjectUrls.values()) {
         try {
           URL.revokeObjectURL(url);
@@ -666,6 +712,9 @@ export class PaperForgePdfView extends ItemView {
       clearTimeout(this._clearAiConfirmTimer);
       this._clearAiConfirmTimer = null;
     }
+    this._dismissHoverCard(true);
+    this._closeVisualLightbox();
+    this._mdComponent.unload?.();
     this._isFastScrolling = false;
     this._searchGen += 1;
     this._cancelAllRenderTasks();
@@ -716,6 +765,8 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _closeTransientPopups(): void {
+    this._dismissHoverCard(true);
+    this._closeVisualLightbox();
     this._popoverOutsideCleanup?.();
     this._popoverOutsideCleanup = null;
     this._popoverEl?.remove();
@@ -753,6 +804,11 @@ export class PaperForgePdfView extends ItemView {
     const loading = root.createDiv({ cls: "pf-pdf-empty" });
     loading.setText(t("pdf_loading") || "Loading PDF...");
 
+    // Start loading Obsidian's PDF.js runtime concurrently while resolving context
+    const pdfjsPromise = Promise.resolve()
+      .then(() => loadPdfJs())
+      .catch((err) => ({ __loadError: err }) as { __loadError: unknown });
+
     let ctx: PaperPdfContextDto;
     try {
       ctx = await this.plugin.getClient().getPdfContext(this._state.paperKey);
@@ -784,7 +840,11 @@ export class PaperForgePdfView extends ItemView {
     }
 
     try {
-      const pdfjsLib = await loadPdfJs();
+      const loaded = await pdfjsPromise;
+      if (loaded && typeof loaded === "object" && "__loadError" in loaded) {
+        throw (loaded as { __loadError: unknown }).__loadError;
+      }
+      const pdfjsLib = loaded as Awaited<ReturnType<typeof loadPdfJs>>;
       const task = pdfjsLib.getDocument(resourceUrl);
       this._doc = (await task.promise) as PdfDocumentLike;
     } catch (err) {
@@ -997,6 +1057,19 @@ export class PaperForgePdfView extends ItemView {
       this._syncChromeState();
       this._refreshOverlays();
       this._renderSidebarBody();
+    });
+
+    this._marginToggleBtn = createPfIconBtn(rightGroup, {
+      icon: "panel-right",
+      label: t("pdf_margin_rail_toggle") || "Margin Notes",
+      cls: "pf-pdf-icon-btn",
+      testid: "pdf-toggle-margin-rail",
+      active: this._showMarginRail,
+    });
+    this._marginToggleBtn.addEventListener("click", () => {
+      this._showMarginRail = !this._showMarginRail;
+      this._syncChromeState();
+      this._refreshOverlays();
     });
 
     const splitNoteBtn = createPfIconBtn(rightGroup, {
@@ -1423,6 +1496,11 @@ export class PaperForgePdfView extends ItemView {
     this._sideToggleBtn?.toggleClass("is-active", this._sidebarOpen);
     this._markupToggleBtn?.toggleClass("is-active", this._markupOpen);
     this._aiToggleBtn?.toggleClass("is-active", this._showAgentLayer);
+    this._marginToggleBtn?.toggleClass("is-active", this._showMarginRail);
+    this._pagesStageEl?.toggleClass(
+      "is-margin-rail-open",
+      this._showMarginRail
+    );
     this._fitWidthBtn?.toggleClass("is-active", this._fitWidth);
 
     if (this._splitMainBtn) {
@@ -2041,6 +2119,12 @@ export class PaperForgePdfView extends ItemView {
       canvas.style.width = `${Math.round(viewport.width)}px`;
       canvas.style.height = `${Math.round(viewport.height)}px`;
 
+      const textContentPromise = !this._pageTextModels.has(pageNumber)
+        ? Promise.resolve()
+            .then(() => page.getTextContent())
+            .catch(() => null)
+        : null;
+
       const ctx2d = canvas.getContext("2d");
       if (ctx2d) {
         if (typeof ctx2d.setTransform === "function") {
@@ -2104,8 +2188,11 @@ export class PaperForgePdfView extends ItemView {
       }
 
       if (!this._pageTextModels.has(pageNumber)) {
-        const textContent = await page.getTextContent();
-        if (!this._doc || !this._pageEls.has(pageNumber)) return;
+        const textContent = textContentPromise
+          ? await textContentPromise
+          : await page.getTextContent();
+        if (!this._doc || !this._pageEls.has(pageNumber) || !textContent)
+          return;
         const model = buildPageTextModel(textContent, viewport);
         this._pageTextModels.set(pageNumber, model);
         this._pageTexts.set(pageNumber, model.plainText);
@@ -3084,6 +3171,392 @@ export class PaperForgePdfView extends ItemView {
     });
   }
 
+  private _clearHoverTimers(): void {
+    if (this._hoverShowTimer) {
+      clearTimeout(this._hoverShowTimer);
+      this._hoverShowTimer = null;
+    }
+    if (this._hoverHideTimer) {
+      clearTimeout(this._hoverHideTimer);
+      this._hoverHideTimer = null;
+    }
+  }
+
+  private _dismissHoverCard(immediate = false): void {
+    this._clearHoverTimers();
+    if (immediate) {
+      this._hoverCardEl?.remove();
+      this._hoverCardEl = null;
+      this._hoverAnnId = null;
+      return;
+    }
+    this._hoverHideTimer = setTimeout(() => {
+      this._hoverHideTimer = null;
+      this._hoverCardEl?.remove();
+      this._hoverCardEl = null;
+      this._hoverAnnId = null;
+    }, 180);
+  }
+
+  private _closeVisualLightbox(): void {
+    this._lightboxEl?.remove();
+    this._lightboxEl = null;
+  }
+
+  private _openVisualLightbox(
+    title: string,
+    renderFn: (host: HTMLElement) => void
+  ): void {
+    this._closeVisualLightbox();
+    if (!this.contentEl) return;
+    const backdrop = this.contentEl.createDiv({
+      cls: "pf-pdf-visual-lightbox",
+      attr: { "data-pf-testid": "pdf-visual-lightbox" },
+    });
+    this._lightboxEl = backdrop;
+    const card = backdrop.createDiv({
+      cls: "pf-pdf-visual-lightbox-card pf-elev-floating",
+    });
+    const head = card.createDiv({ cls: "pf-pdf-visual-lightbox-head" });
+    head.createEl("span", { cls: "pf-pdf-visual-lightbox-title", text: title });
+    const closeBtn = createPfIconBtn(head, {
+      icon: "x",
+      label: t("wizard_cancel") || "Close",
+      cls: "pf-pdf-icon-btn",
+      testid: "pdf-lightbox-close-btn",
+    });
+    closeBtn.addEventListener("click", () => this._closeVisualLightbox());
+    backdrop.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) this._closeVisualLightbox();
+    });
+    const body = card.createDiv({ cls: "pf-pdf-visual-lightbox-body" });
+    renderFn(body);
+  }
+
+  private _renderAnnotationBadges(
+    container: HTMLElement,
+    ann: PdfAnnotationDto
+  ): void {
+    const row = container.createDiv({ cls: "pf-pdf-status-badges" });
+    const vStatus =
+      ann.style?.verification_status ||
+      (ann.kind === "margin" || ann.grounding_tier === "margin_fallback"
+        ? "margin_fallback"
+        : "exact");
+    const isVerified = vStatus !== "margin_fallback" && vStatus !== "unmatched";
+    row.createEl("span", {
+      cls: `pf-pdf-ground-badge ${isVerified ? "is-verified" : "is-margin"}`,
+      text: isVerified
+        ? t("pdf_verified_grounding") || "Source verified"
+        : t("pdf_margin_grounding") || "Margin fallback",
+    });
+    if (ann.author === "agent") {
+      row.createEl("span", {
+        cls: "pf-pdf-review-badge",
+        text: t("pdf_ai_unreviewed") || "AI · Unreviewed",
+      });
+    }
+  }
+
+  private _renderLinkedAnchorChips(
+    container: HTMLElement,
+    ann: PdfAnnotationDto
+  ): void {
+    const linked = ann.style?.linked_anchors;
+    if (!Array.isArray(linked) || linked.length === 0) return;
+    const bar = container.createDiv({ cls: "pf-pdf-linked-bar" });
+    for (const la of linked) {
+      if (!la || !la.page) continue;
+      const chipLabel =
+        (la.label ? `${la.label} · p.${la.page}` : "") ||
+        `${t("pdf_linked_evidence") || "Cross-ref"} p.${la.page}`;
+      const chip = bar.createEl("button", {
+        cls: "pf-pdf-linked-chip",
+        type: "button",
+        text: `↔ ${chipLabel}`,
+        attr: {
+          "data-pf-testid": "pdf-linked-anchor-chip",
+          title: la.exact_text || chipLabel,
+        },
+      });
+      chip.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._dismissHoverCard(true);
+        this.scrollToPage(la.page, undefined, la.rects?.[0]);
+      });
+    }
+  }
+
+  private _showHoverCard(
+    pageEl: HTMLElement,
+    anchorEl: Element,
+    ann: PdfAnnotationDto
+  ): void {
+    if (this._popoverEl || !ann.comment?.trim()) return;
+    if (this._hoverAnnId === ann.ann_id && this._hoverCardEl?.isConnected)
+      return;
+    this._dismissHoverCard(true);
+
+    const card = pageEl.createDiv({
+      cls: `pf-pdf-hover-card pf-elev-floating${ann.author === "agent" ? " is-agent" : ""}`,
+      attr: {
+        "data-pf-testid": "pdf-hover-card",
+        "data-ann-id": ann.ann_id,
+      },
+    });
+    this._hoverCardEl = card;
+    this._hoverAnnId = ann.ann_id;
+
+    // Position neatly right below/beside the highlighted rect within page bounds
+    const r = ann.rects?.[0] ?? [0.1, 0.15, 0.4, 0.18];
+    const leftPct = Math.max(2, Math.min(54, Math.round(r[0] * 100)));
+    const topPct = Math.max(2, Math.min(82, Math.round(r[3] * 100) + 1));
+    card.style.left = `${leftPct}%`;
+    card.style.top = `${topPct}%`;
+
+    card.addEventListener("mouseenter", () => {
+      if (this._hoverHideTimer) {
+        clearTimeout(this._hoverHideTimer);
+        this._hoverHideTimer = null;
+      }
+    });
+    card.addEventListener("mouseleave", () => {
+      this._dismissHoverCard(false);
+    });
+    card.addEventListener("mousedown", (ev) => ev.stopPropagation());
+    card.addEventListener("click", (ev) => ev.stopPropagation());
+
+    const head = card.createDiv({ cls: "pf-pdf-hover-head" });
+    this._renderAnnotationBadges(head, ann);
+
+    const body = card.createDiv({ cls: "pf-pdf-hover-body" });
+    renderRichAnnotationContent({
+      app: this.app,
+      markdown: ann.comment,
+      containerEl: body,
+      sourcePath: this._ctx?.note_rel_path || "",
+      component: this._mdComponent,
+      compact: true,
+      onOpenLightbox: (title, fn) => this._openVisualLightbox(title, fn),
+    });
+
+    this._renderLinkedAnchorChips(card, ann);
+
+    const actions = card.createDiv({ cls: "pf-pdf-hover-actions" });
+    if (ann.author === "agent") {
+      const adoptBtn = actions.createEl("button", {
+        cls: "pf-btn pf-btn-secondary",
+        type: "button",
+        text: t("pdf_adopt_btn") || "Adopt",
+        attr: { "data-pf-testid": "pdf-hover-adopt-btn" },
+      });
+      adoptBtn.addEventListener("click", () => {
+        adoptBtn.disabled = true;
+        void (async () => {
+          try {
+            const updated = await this.plugin
+              .getClient()
+              .adoptAnnotation(this._state.paperKey, ann.ann_id);
+            const idx = this._annotations.findIndex(
+              (a) => a.ann_id === ann.ann_id
+            );
+            if (idx >= 0) this._annotations[idx] = updated;
+            this._dismissHoverCard(true);
+            this._refreshOverlays(updated.page ?? ann.page);
+            this._renderSidebarBody();
+            new Notice(
+              t("pdf_adopted_notice") || "Adopted into your annotations"
+            );
+          } catch (err) {
+            adoptBtn.disabled = false;
+            new Notice(formatHumanError(err));
+          }
+        })();
+      });
+    }
+    const editBtn = actions.createEl("button", {
+      cls: "pf-btn pf-btn-ghost",
+      type: "button",
+      text: lbl("编辑 / 详情", "Edit"),
+      attr: { "data-pf-testid": "pdf-hover-edit-btn" },
+    });
+    editBtn.addEventListener("click", () => {
+      this._dismissHoverCard(true);
+      this._openCreatePopover({
+        anchorEl: pageEl,
+        page: ann.page,
+        rects: ann.rects,
+        kind: ann.kind,
+        exactText: ann.exact_text,
+        existingAnn: ann,
+      });
+    });
+    void anchorEl;
+  }
+
+  private _renderMarginRail(
+    pageEl: HTMLElement,
+    pageAnns: PdfAnnotationDto[]
+  ): void {
+    const existingRail = pageEl.querySelector(".pf-pdf-margin-rail");
+    existingRail?.remove();
+    if (!this._showMarginRail) return;
+    const withComment = pageAnns.filter((a) => Boolean(a.comment?.trim()));
+    if (withComment.length === 0) return;
+
+    const rail = pageEl.createDiv({
+      cls: "pf-pdf-margin-rail",
+      attr: { "data-pf-testid": "pdf-margin-rail" },
+    });
+    const pageH = Math.max(600, pageEl.clientHeight || 800);
+    const sorted = [...withComment].sort(
+      (a, b) => (a.rects?.[0]?.[1] ?? 0) - (b.rects?.[0]?.[1] ?? 0)
+    );
+
+    let nextMinTopPx = 8;
+    for (const ann of sorted) {
+      const targetTopPx = Math.max(
+        8,
+        Math.round((ann.rects?.[0]?.[1] ?? 0.05) * pageH)
+      );
+      const placedTopPx = Math.max(nextMinTopPx, targetTopPx);
+      const card = rail.createDiv({
+        cls: `pf-pdf-margin-card${ann.author === "agent" ? " is-agent" : ""}`,
+        attr: {
+          "data-pf-testid": "pdf-margin-card",
+          "data-ann-id": ann.ann_id,
+        },
+      });
+      card.style.top = `${placedTopPx}px`;
+
+      const head = card.createDiv({ cls: "pf-pdf-margin-head" });
+      this._renderAnnotationBadges(head, ann);
+      const body = card.createDiv({ cls: "pf-pdf-margin-body" });
+      renderRichAnnotationContent({
+        app: this.app,
+        markdown: ann.comment,
+        containerEl: body,
+        sourcePath: this._ctx?.note_rel_path || "",
+        component: this._mdComponent,
+        compact: !hasRichVisualSyntax(ann.comment),
+        onOpenLightbox: (title, fn) => this._openVisualLightbox(title, fn),
+      });
+      this._renderLinkedAnchorChips(card, ann);
+
+      card.addEventListener("click", (ev) => {
+        const tEl = ev.target as HTMLElement | null;
+        if (tEl?.closest?.("button, a")) return;
+        this.scrollToPage(ann.page, ann.ann_id);
+      });
+      card.addEventListener("dblclick", () => {
+        this._openCreatePopover({
+          anchorEl: pageEl,
+          page: ann.page,
+          rects: ann.rects,
+          kind: ann.kind,
+          exactText: ann.exact_text,
+          existingAnn: ann,
+        });
+      });
+
+      nextMinTopPx =
+        placedTopPx + (hasRichVisualSyntax(ann.comment) ? 148 : 88);
+    }
+  }
+
+  private _renderInlineVisualCard(
+    layer: HTMLElement,
+    pageEl: HTMLElement,
+    ann: PdfAnnotationDto
+  ): void {
+    const doc = this._domDoc();
+    const vr = ann.style?.visual_rect ??
+      ann.rects?.[0] ?? [0.52, 0.12, 0.96, 0.42];
+    const card = doc.createElement("div");
+    card.className = `pf-pdf-inline-visual-card pf-elev-floating${ann.author === "agent" ? " is-agent" : ""}`;
+    card.setAttribute("data-ann-id", ann.ann_id);
+    card.setAttribute("data-pf-testid", "pdf-inline-visual-card");
+    card.style.left = `${Math.max(2, Math.min(62, vr[0] * 100))}%`;
+    card.style.top = `${Math.max(2, Math.min(82, vr[1] * 100))}%`;
+    card.style.width = `${Math.max(26, Math.min(48, (vr[2] - vr[0]) * 100 || 36))}%`;
+
+    const head = doc.createElement("div");
+    head.className = "pf-pdf-inline-visual-head";
+    const badge = doc.createElement("span");
+    badge.className = "pf-pdf-ann-agent-badge";
+    badge.textContent = ann.lens
+      ? `AI · ${this._formatLensLabel(ann.lens)}`
+      : "AI";
+    head.appendChild(badge);
+
+    const actionsWrap = doc.createElement("div");
+    actionsWrap.className = "pf-pdf-inline-visual-actions";
+    const collapseBtn = createPfIconBtn(actionsWrap, {
+      icon: "chevron-down",
+      label: t("pdf_collapse_visual") || "Collapse",
+      cls: "pf-pdf-icon-btn",
+      testid: "pdf-inline-visual-collapse",
+    });
+    const zoomBtn = createPfIconBtn(actionsWrap, {
+      icon: "maximize-2",
+      label: t("pdf_expand_visual") || "Expand diagram",
+      cls: "pf-pdf-icon-btn",
+      testid: "pdf-inline-visual-expand",
+    });
+    head.appendChild(actionsWrap);
+    card.appendChild(head);
+
+    const body = doc.createElement("div");
+    body.className = "pf-pdf-inline-visual-body";
+    renderRichAnnotationContent({
+      app: this.app,
+      markdown: ann.comment || "",
+      containerEl: body,
+      sourcePath: this._ctx?.note_rel_path || "",
+      component: this._mdComponent,
+      compact: false,
+      onOpenLightbox: (title, fn) => this._openVisualLightbox(title, fn),
+    });
+    card.appendChild(body);
+    this._renderLinkedAnchorChips(card, ann);
+
+    collapseBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      card.classList.toggle("is-collapsed");
+    });
+    zoomBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this._openVisualLightbox(
+        ann.section_path || lbl("可视化精读批注", "Visual Annotation"),
+        (host) =>
+          renderRichAnnotationContent({
+            app: this.app,
+            markdown: ann.comment || "",
+            containerEl: host,
+            sourcePath: this._ctx?.note_rel_path || "",
+            component: this._mdComponent,
+            compact: false,
+          })
+      );
+    });
+    card.addEventListener("mousedown", (ev) => ev.stopPropagation());
+    card.addEventListener("click", (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest?.("button, a")) return;
+      ev.stopPropagation();
+      this._openCreatePopover({
+        anchorEl: pageEl,
+        page: ann.page,
+        rects: ann.rects,
+        kind: ann.kind,
+        exactText: ann.exact_text,
+        existingAnn: ann,
+      });
+    });
+
+    layer.appendChild(card);
+  }
+
   private _bindOverlayAnnotationEvents(
     el: Element,
     layer: HTMLElement,
@@ -3094,14 +3567,33 @@ export class PaperForgePdfView extends ItemView {
       layer
         .querySelectorAll(`[data-ann-id="${ann.ann_id}"]`)
         .forEach((node) => node.classList.add("is-ann-hover"));
+      if (ann.comment?.trim() && ann.kind !== "visual") {
+        if (this._hoverHideTimer) {
+          clearTimeout(this._hoverHideTimer);
+          this._hoverHideTimer = null;
+        }
+        if (this._hoverShowTimer) clearTimeout(this._hoverShowTimer);
+        this._hoverShowTimer = setTimeout(() => {
+          this._hoverShowTimer = null;
+          this._showHoverCard(pageEl, el, ann);
+        }, 150);
+      }
     });
     el.addEventListener("mouseleave", () => {
       layer
         .querySelectorAll(`[data-ann-id="${ann.ann_id}"]`)
         .forEach((node) => node.classList.remove("is-ann-hover"));
+      if (this._hoverShowTimer) {
+        clearTimeout(this._hoverShowTimer);
+        this._hoverShowTimer = null;
+      }
+      if (this._hoverAnnId === ann.ann_id) {
+        this._dismissHoverCard(false);
+      }
     });
     el.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      this._dismissHoverCard(true);
       this._openCreatePopover({
         anchorEl: pageEl,
         page: ann.page,
@@ -3131,7 +3623,10 @@ export class PaperForgePdfView extends ItemView {
         if (ann.author === "agent" && !this._showAgentLayer) return false;
         return true;
       });
-    if (pageAnns.length === 0) return;
+    if (pageAnns.length === 0) {
+      pageEl.querySelector(".pf-pdf-margin-rail")?.remove();
+      return;
+    }
 
     const needsSvg = pageAnns.some(
       (a) => a.kind === "shape" || a.kind === "ink"
@@ -3148,6 +3643,11 @@ export class PaperForgePdfView extends ItemView {
 
     const frag = doc.createDocumentFragment();
     for (const ann of pageAnns) {
+      if (ann.kind === "visual") {
+        this._renderInlineVisualCard(layer, pageEl, ann);
+        continue;
+      }
+
       if (ann.kind === "ink" && svgEl) {
         const pts = ann.style?.points || [];
         if (pts.length >= 2) {
@@ -3237,10 +3737,15 @@ export class PaperForgePdfView extends ItemView {
         this._bindOverlayAnnotationEvents(box, layer, pageEl, ann);
         frag.appendChild(box);
       });
+
+      if (ann.style?.visual_placement === "inline") {
+        this._renderInlineVisualCard(layer, pageEl, ann);
+      }
     }
     if (frag.childNodes.length > 0) {
       layer.appendChild(frag);
     }
+    this._renderMarginRail(pageEl, pageAnns);
   }
 
   private _renderSvgShape(
@@ -3636,7 +4141,9 @@ export class PaperForgePdfView extends ItemView {
     }
   }
 
-  private async _deleteAnnotationWithUndo(ann: PdfAnnotationDto): Promise<void> {
+  private async _deleteAnnotationWithUndo(
+    ann: PdfAnnotationDto
+  ): Promise<void> {
     const key = this._state.paperKey;
     if (!key) return;
     await this.plugin.getClient().deleteAnnotation(key, ann.ann_id);
@@ -3762,8 +4269,13 @@ export class PaperForgePdfView extends ItemView {
     for (const ann of filtered) {
       const isAgent = ann.author === "agent";
       const card = listEl.createDiv({
-        cls: `pf-pdf-ann-card${isAgent ? " is-agent" : ""}`,
+        cls: `pf-pdf-ann-card is-clickable${isAgent ? " is-agent" : ""}`,
         attr: { "data-ann-id": ann.ann_id },
+      });
+      card.addEventListener("click", (ev) => {
+        const target = ev.target as HTMLElement | null;
+        if (target?.closest?.("button, a, input, textarea")) return;
+        this.scrollToPage(ann.page, ann.ann_id);
       });
 
       const head = card.createDiv({ cls: "pf-pdf-ann-card-head" });
@@ -3786,13 +4298,16 @@ export class PaperForgePdfView extends ItemView {
         shape: lbl("图形", "shape"),
         textbox: lbl("文本框", "textbox"),
         note: lbl("便签", "note"),
+        visual: lbl("可视化导图", "visual"),
       };
       head.createEl("span", {
         cls: "pf-pdf-ann-kind",
         text: kindLabels[ann.kind] || ann.kind,
       });
       if (isAgent) {
-        const lensText = ann.lens ? ` · ${this._formatLensLabel(ann.lens)}` : "";
+        const lensText = ann.lens
+          ? ` · ${this._formatLensLabel(ann.lens)}`
+          : "";
         head.createEl("span", {
           cls: "pf-pdf-ann-agent-badge",
           text: `AI${lensText}`,
@@ -3809,14 +4324,13 @@ export class PaperForgePdfView extends ItemView {
         text: `p.${ann.page}`,
       });
 
+      this._renderAnnotationBadges(card, ann);
+
       if (ann.section_path) {
-        const sec = card.createEl("div", {
+        card.createEl("div", {
           cls: "pf-pdf-ann-section",
           text: ann.section_path,
         });
-        sec.addEventListener("click", () =>
-          this.scrollToPage(ann.page, ann.ann_id)
-        );
       }
 
       if (ann.exact_text) {
@@ -3827,18 +4341,23 @@ export class PaperForgePdfView extends ItemView {
         quoteEl.style.borderLeftColor = swHex;
       }
       if (ann.comment) {
-        card.createEl("p", {
-          cls: "pf-pdf-ann-comment",
-          text: ann.comment,
+        const commentHost = card.createDiv({ cls: "pf-pdf-ann-comment" });
+        renderRichAnnotationContent({
+          app: this.app,
+          markdown: ann.comment,
+          containerEl: commentHost,
+          sourcePath: this._ctx?.note_rel_path || "",
+          component: this._mdComponent,
+          compact: true,
+          onOpenLightbox: (title, fn) => this._openVisualLightbox(title, fn),
         });
       }
+
+      this._renderLinkedAnchorChips(card, ann);
 
       if (ann.crop_asset_rel) {
         const img = card.createEl("img", { cls: "pf-pdf-ann-crop-img" });
         img.src = this.app.vault.adapter.getResourcePath(ann.crop_asset_rel);
-        img.addEventListener("click", () =>
-          this.scrollToPage(ann.page, ann.ann_id)
-        );
       }
 
       const actions = card.createDiv({ cls: "pf-pdf-ann-card-actions" });
@@ -4082,7 +4601,11 @@ export class PaperForgePdfView extends ItemView {
     menu.showAtMouseEvent(ev);
   }
 
-  public scrollToPage(page: number, annId?: string): void {
+  public scrollToPage(
+    page: number,
+    annId?: string,
+    focusRect?: number[]
+  ): void {
     this._currentPage = page;
     if (this._pageInputEl) {
       this._pageInputEl.value = String(page);
@@ -4091,17 +4614,49 @@ export class PaperForgePdfView extends ItemView {
     this._highlightActiveThumb();
     const el = this._pageEls.get(page);
     if (el) {
-      el.scrollIntoView?.({ behavior: "smooth", block: "start" });
       void this._ensurePageRendered(page);
     }
     this._evictDistantCanvases(page);
-    if (annId) {
-      const box = this.contentEl.querySelector(
-        `[data-ann-id="${annId}"]`
-      );
-      if (box) {
-        box.classList.add("is-flash");
-        this._domWin().setTimeout(() => box.classList.remove("is-flash"), 1600);
+
+    if (annId && el) {
+      const overlayBoxes = Array.from(
+        el.querySelectorAll(
+          `.pf-pdf-overlay-layer [data-ann-id="${annId}"], .pf-pdf-margin-card[data-ann-id="${annId}"]`
+        )
+      ) as HTMLElement[];
+      const firstBox = overlayBoxes[0];
+      if (firstBox) {
+        firstBox.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      } else {
+        el.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      }
+      for (const node of overlayBoxes) {
+        node.classList.add("is-flash");
+        this._domWin().setTimeout(
+          () => node.classList.remove("is-flash"),
+          1600
+        );
+      }
+      return;
+    }
+
+    if (el) {
+      if (
+        focusRect &&
+        focusRect.length >= 4 &&
+        this._scrollEl &&
+        el.clientHeight > 0
+      ) {
+        const targetTop =
+          el.offsetTop +
+          Math.max(0, Math.round(focusRect[1] * el.clientHeight) - 120);
+        if (typeof this._scrollEl.scrollTo === "function") {
+          this._scrollEl.scrollTo({ top: targetTop, behavior: "smooth" });
+        } else {
+          this._scrollEl.scrollTop = targetTop;
+        }
+      } else {
+        el.scrollIntoView?.({ behavior: "smooth", block: "start" });
       }
     }
   }

@@ -247,10 +247,11 @@ sequenceDiagram
 | `inspect`       | `query`, `--json`                                                                                                                   | 单论文 6 阶段端到端瓶颈诊断（只读 `?mode=ro`）         |
 | `paper-status`  | `query`, `--json`                                                                                                                   | 查询单篇论文状态                                       |
 | `paper-context` | `key`, `--json`, `--structure`                                                                                                      | 获取论文元信息、章节结构树及批注                       |
-| `read`          | `key`, `--find` (必选), `--source auto\|fulltext\|pdf`, `--json`                                                                    | 受控本地原文/PDF 字面量检索                            |
+| `read`          | `key`, `--pages`, `--section`, `--anchors`, `--find`, `--source auto\|fulltext\|pdf`, `--json`                                       | 受控本地原文/PDF 分页锚点读取与字面量检索              |
+| `view-pdf`      | `key`, `--object-id`, `--page`, `--bbox`, `--dpi`, `--json`                                                                         | 按需渲染 PDF 页面/区域或复用 OCR 图表裁剪 PNG（看图校验） |
 | `context`       | `key`, `--domain`, `--collection`, `--all`                                                                                          | 生成可溯源 AI 上下文包                                 |
 | `dashboard`     | `--json`                                                                                                                            | 聚合仪表盘统计与权限投影                               |
-| `annotations`   | `pdf-info\|list\|add\|update\|delete\|promote\|fulltext-preview\|agent-mark\|adopt\|clear-agent`                                    | 非破坏性侧车 PDF 批注与 Agent 句子锚定                 |
+| `annotations`   | `pdf-info\|list\|add\|update\|delete\|promote\|fulltext-preview\|agent-mark\|agent-apply(--dry-run,--strict)\|adopt\|clear-agent`   | 非破坏性侧车 PDF 批注与 Agent 证据校验锚定             |
 | `memory-card`   | `get\|refine\|history\|clear\|base-snapshot`                                                                                        | 5 维动态论文记忆卡片及 Base 快照                       |
 | `reading-log`   | `--write`, `--render`, `--correct`, `--search`, `--lookup`, `--validate`, `--import`, `--json` 等                                   | 科研精读摘录记录与纠错账本                             |
 | `project-log`   | `--write`, `--payload`, `--project`, `--list`, `--render`                                                                           | 项目级研究工作日志                                     |

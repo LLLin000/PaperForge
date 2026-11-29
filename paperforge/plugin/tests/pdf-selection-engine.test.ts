@@ -197,4 +197,262 @@ describe("pdf-selection-engine (Option B geometric engine)", () => {
     expect(sel.exactText).toBe("hyperparameterized model.");
     expect(model.runs.every((r) => r.columnId === 0)).toBe(true);
   });
+
+  it("handles mixed full-width Abstract with fragmented italic/superscript runs crossing x=0.5 without merging 2-column body below", () => {
+    // Reproduces Fitzsimmons et al. (J Orthop Res 2008) layout:
+    // Top full-width Title + fragmented Abstract crossing page midline, followed by 2-column body + bottom footer
+    const tc: PdfTextContentLike = {
+      items: [
+        makeItem("Title Across Entire Width", 60, 50, 480, 16),
+        // Fragmented full-width Abstract line (italic/superscript pieces sit directly on x=300 midline)
+        makeItem(
+          "ABSTRACT: A potential treatment modality uses ",
+          60,
+          110,
+          225,
+          10
+        ),
+        makeItem("nitric oxide", 288, 110, 54, 10), // crosses x=300 center!
+        makeItem("1", 343, 108, 6, 7),
+        makeItem("signaling in human chondrocytes.", 352, 110, 188, 10),
+        makeItem("Second line of abstract also wraps ", 60, 126, 228, 10),
+        makeItem("calmodulin", 290, 126, 56, 10), // crosses x=300 center!
+        makeItem("and cGMP pathways cleanly.", 349, 126, 191, 10),
+        makeItem("Short ending line of abstract.", 60, 142, 160, 10),
+        // Two-column body underneath (gutter gap between x=280 and x=320 = 40px)
+        makeItem(
+          "To provide patients with better pain relief,",
+          60,
+          210,
+          220,
+          11
+        ),
+        makeItem("studies and human clinical trials showed", 320, 210, 220, 11),
+        makeItem("cartilage defects require new scaffolds.", 60, 228, 220, 11),
+        makeItem(
+          "consistent improvements in matrix synthesis.",
+          320,
+          228,
+          220,
+          11
+        ),
+        makeItem(
+          "We evaluated pulsed electric fields today.",
+          60,
+          246,
+          220,
+          11
+        ),
+        makeItem(
+          "These findings support our main hypothesis.",
+          320,
+          246,
+          220,
+          11
+        ),
+        // Isolated bottom running footer
+        makeItem("854 JOURNAL OF ORTHOPAEDIC RESEARCH", 60, 770, 210, 8),
+      ],
+    };
+
+    const model = buildPageTextModel(tc, BASE_VP);
+    const ordered = model.runs.map((r) => r.str);
+    const idxLeft3 = ordered.indexOf(
+      "We evaluated pulsed electric fields today."
+    );
+    const idxRight1 = ordered.indexOf(
+      "studies and human clinical trials showed"
+    );
+    expect(idxLeft3).toBeGreaterThan(-1);
+    expect(idxRight1).toBeGreaterThan(idxLeft3);
+
+    // Dragging inside Left column NEVER merges Right column runs on the same Y!
+    const lAnchor = hitTestPoint(model, 60 / 600, 210 / 800)!;
+    const lAnchorCol = model.runs[lAnchor.runIndex].columnId;
+    const lFocus = hitTestPoint(model, 282 / 600, 246 / 800, lAnchorCol)!;
+    const leftSel = selectRange(model, lAnchor, lFocus);
+    expect(leftSel.exactText).toContain("To provide patients");
+    expect(leftSel.exactText).toContain(
+      "We evaluated pulsed electric fields today."
+    );
+    expect(leftSel.exactText).not.toContain("studies and human");
+    expect(leftSel.exactText).not.toContain("consistent improvements");
+    expect(leftSel.exactText).not.toContain("These findings");
+    for (const r of leftSel.rects) {
+      expect(r[2]).toBeLessThanOrEqual(290 / 600);
+    }
+
+    // Cross-column sweep from Left column into Right column skips bottom running footer!
+    const rFocus = hitTestPoint(model, 420 / 600, 228 / 800, lAnchorCol)!;
+    const crossSel = selectRange(model, lAnchor, rFocus);
+    expect(crossSel.exactText).toContain(
+      "We evaluated pulsed electric fields today."
+    );
+    expect(crossSel.exactText).toContain(
+      "studies and human clinical trials showed"
+    );
+    expect(crossSel.exactText).not.toContain("854 JOURNAL");
+  });
+
+  it("preserves native PDF.js column-ordered stream on real Wiley/Fitzsimmons layout without scrambling", () => {
+    const tc: PdfTextContentLike = {
+      items: [
+        makeItem(
+          "A Pulsing Electric Field Increases Proliferation",
+          36,
+          40,
+          500,
+          16
+        ),
+        makeItem("Robert J. Fitzsimmons, Stephen L. Gordon", 36, 85, 380, 11),
+        // 6-line fragmented Abstract crossing center x=300
+        makeItem("ABSTRACT: A potential treatment ", 36, 168, 175, 10),
+        makeItem("modality", 214, 168, 42, 10),
+        makeItem(" for joint pain ", 258, 168, 72, 10),
+        makeItem("in vivo", 332, 168, 36, 10),
+        makeItem(".", 368, 168, 4, 10),
+        makeItem("Nitric oxide ", 36, 182, 60, 10),
+        makeItem("1", 97, 180, 5, 7),
+        makeItem(
+          " mediates downstream cGMP signaling in chondrocytes across ",
+          104,
+          182,
+          260,
+          10
+        ),
+        makeItem("time and amplitude.", 366, 182, 110, 10),
+        makeItem(
+          "LINE 3 abstract spanning midline cleanly across page width.",
+          36,
+          196,
+          490,
+          10
+        ),
+        makeItem(
+          "LINE 4 abstract spanning midline cleanly across page width.",
+          36,
+          210,
+          490,
+          10
+        ),
+        makeItem(
+          "LINE 5 abstract spanning midline cleanly across page width.",
+          36,
+          224,
+          490,
+          10
+        ),
+        makeItem(
+          "Keywords: pulsing electric field; chondrocytes; nitric oxide.",
+          36,
+          244,
+          300,
+          10
+        ),
+        // Native stream emits ENTIRE Left Column top-to-bottom BEFORE Right Column
+        makeItem(
+          "To provide patients with more treatment options for pain",
+          36,
+          346,
+          240,
+          11
+        ),
+        makeItem(
+          "Cartilage tissue has limited capacity for repair",
+          36,
+          415,
+          240,
+          11
+        ),
+        makeItem("It is well known that PEMF signals have a", 36, 656, 240, 11),
+        makeItem(
+          "significant effect on tissue growth and repair in animal",
+          36,
+          679,
+          240,
+          11
+        ),
+        // Native stream then jumps UP to top of Right Column
+        makeItem("studies and human clinical trials showed", 296, 346, 240, 11),
+        makeItem("NO appears early in biochemical cascades", 296, 473, 240, 11),
+        makeItem("MATERIALS AND METHODS", 296, 565, 135, 11),
+        makeItem(
+          "Majority of reagents were purchased from Sigma",
+          296,
+          580,
+          240,
+          11
+        ),
+        // Running bottom footer
+        makeItem(
+          "854 JOURNAL OF ORTHOPAEDIC RESEARCH JUNE 2008",
+          36,
+          760,
+          200,
+          8
+        ),
+      ],
+    };
+
+    const model = buildPageTextModel(tc, BASE_VP);
+    const ordered = model.runs.map((r) => r.str);
+    const idxLeftBottom = ordered.indexOf(
+      "significant effect on tissue growth and repair in animal"
+    );
+    const idxRightTop = ordered.indexOf(
+      "studies and human clinical trials showed"
+    );
+    expect(idxLeftBottom).toBeGreaterThan(-1);
+    expect(idxRightTop).toBeGreaterThan(idxLeftBottom);
+
+    // Drag inside Left column must select ONLY Left column, never Right column
+    const anchor = hitTestPoint(model, 36 / 600, 346 / 800)!;
+    const anchorCol = model.runs[anchor.runIndex].columnId;
+    const focusLeft = hitTestPoint(model, 280 / 600, 679 / 800, anchorCol)!;
+    const leftSel = selectRange(model, anchor, focusLeft);
+    expect(leftSel.exactText).toContain(
+      "To provide patients with more treatment options"
+    );
+    expect(leftSel.exactText).toContain(
+      "significant effect on tissue growth and repair in animal"
+    );
+    expect(leftSel.exactText).not.toContain("studies and human");
+    expect(leftSel.exactText).not.toContain("MATERIALS AND METHODS");
+    for (const r of leftSel.rects) {
+      expect(r[2]).toBeLessThanOrEqual(290 / 600);
+    }
+
+    // Dragging directly across from Left column into Right column wraps naturally without footer
+    const focusRight = hitTestPoint(model, 540 / 600, 473 / 800, anchorCol)!;
+    const crossSel = selectRange(model, anchor, focusRight);
+    expect(crossSel.exactText).toContain(
+      "significant effect on tissue growth and repair in animal"
+    );
+    expect(crossSel.exactText).toContain(
+      "NO appears early in biochemical cascades"
+    );
+    expect(crossSel.exactText).not.toContain("854 JOURNAL");
+  });
+
+  it("handles three-column layouts cleanly without bridging column gutters", () => {
+    const tc: PdfTextContentLike = {
+      items: [
+        makeItem("ColA line 1", 40, 120, 130, 11),
+        makeItem("ColB line 1", 230, 120, 130, 11),
+        makeItem("ColC line 1", 420, 120, 130, 11),
+        makeItem("ColA line 2", 40, 140, 130, 11),
+        makeItem("ColB line 2", 230, 140, 130, 11),
+        makeItem("ColC line 2", 420, 140, 130, 11),
+      ],
+    };
+    const model = buildPageTextModel(tc, BASE_VP);
+    expect(model.runs.map((r) => r.str)).toEqual([
+      "ColA line 1",
+      "ColA line 2",
+      "ColB line 1",
+      "ColB line 2",
+      "ColC line 1",
+      "ColC line 2",
+    ]);
+  });
 });

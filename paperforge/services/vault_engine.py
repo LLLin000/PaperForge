@@ -270,6 +270,7 @@ def write_vault_manifest(
     layout_version: int = CURRENT_LAYOUT_VERSION,
     heal_pending: bool | None = None,
     post_upgrade_sync_pending: bool | None = None,
+    heavy_cutover_pending: bool | None = None,
 ) -> Path:
     """Create or update ``.paperforge/vault-manifest.json`` atomically."""
     from paperforge import __version__ as pf_version
@@ -298,6 +299,8 @@ def write_vault_manifest(
         payload["heal_pending"] = bool(heal_pending)
     if post_upgrade_sync_pending is not None:
         payload["post_upgrade_sync_pending"] = bool(post_upgrade_sync_pending)
+    if heavy_cutover_pending is not None:
+        payload["heavy_cutover_pending"] = bool(heavy_cutover_pending)
     target = vault_manifest_path(vault_root)
     target.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(target, payload)

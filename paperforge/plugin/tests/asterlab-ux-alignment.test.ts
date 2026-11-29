@@ -174,6 +174,21 @@ describe("ADR-016: AsterLab UX Contract Alignment", () => {
     expect(offTier).toEqual([]);
   });
 
+  it("multi-line button cards override Obsidian global fixed button height and shadow", () => {
+    const cssPath = path.resolve(__dirname, "../styles.css");
+    const css = fs.readFileSync(cssPath, "utf-8");
+    for (const cls of [".pf-cc-explore-item", ".pf-mode-choice-card"]) {
+      const m = css.match(
+        new RegExp(`${cls.replace(".", "\\.")}\\s*\\{([^}]*)\\}`)
+      );
+      expect(m, `Missing CSS rule for ${cls}`).not.toBeNull();
+      const body = m![1];
+      expect(body).toMatch(/height:\s*auto/);
+      expect(body).toMatch(/box-shadow:\s*none/);
+      expect(body).toMatch(/white-space:\s*normal/);
+    }
+  });
+
   it("UI view sources contain zero [!!] or [OK] log-prefix strings", () => {
     const srcRoot = path.resolve(__dirname, "../src");
     const uiFiles = [

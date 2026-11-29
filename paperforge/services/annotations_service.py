@@ -39,6 +39,7 @@ VALID_KINDS = frozenset(
         "shape",
         "ink",
         "margin",
+        "visual",
     }
 )
 VALID_INTENTS = frozenset({"evidence", "question", "method", "quote", "general"})
@@ -937,6 +938,9 @@ def _norm_for_dedup(text: str) -> str:
 def _is_paraphrase_comment(quote: str, comment: str) -> bool:
     from difflib import SequenceMatcher
 
+    c_low = str(comment or "").lower()
+    if "```mermaid" in c_low or "```svg" in c_low:
+        return False
     nq = _norm_for_dedup(quote)
     nc = _norm_for_dedup(comment)
     if not nq or len(nc) < 8:
@@ -956,6 +960,8 @@ def agent_apply_annotations(
     max_items: int = 15,
     min_comment_chars: int = 8,
     batch_id: str | None = None,
+    dry_run: bool = False,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Batch-ground and apply AI review annotations with dedup, anti-paraphrase, and single-commit batching."""
     if not isinstance(items, list) or not items:
@@ -1023,7 +1029,11 @@ def agent_apply_annotations(
 
             quote = str(entry.get("quote") or "").strip()
             figure_id = str(entry.get("figure_id") or "").strip()
+            anchor_id = str(entry.get("anchor_id") or "").strip()
             comment = str(entry.get("comment") or "").strip()
+            requested_kind = str(entry.get("kind") or "").strip().lower()
+            visual_placement = str(entry.get("visual_placement") or "").strip().lower()
+            raw_visual_rect = entry.get("visual_rect")
             item_lens = str(entry.get("lens") or default_lens).strip().lower() or default_lens
             default_color = lens_default_colors.get(item_lens, "purple")
             color = str(entry.get("color") or default_color).strip().lower() or default_color
@@ -1088,8 +1098,18 @@ def agent_apply_annotations(
                 )
                 continue
 
-            if not quote and not figure_id:
-                rejected.append({"index": idx, "reason": "missing_target", "detail": "Provide quote or figure_id"})
+            is_pure_visual = (
+                requested_kind == "visual" or visual_placement == "inline"
+            ) and not (quote or figure_id or anchor_id)
+
+            if not quote and not figure_id and not anchor_id and not is_pure_visual:
+                rejected.append(
+                    {
+                        "index": idx,
+                        "reason": "missing_target",
+                        "detail": "Provide quote, anchor_id, figure_id, or visual_placement='inline' with page_hint",
+                    }
+                )
                 continue
             if len(comment) < int(min_comment_chars):
                 rejected.append(
@@ -1110,32 +1130,142 @@ def agent_apply_annotations(
                 )
                 continue
 
-            try:
-                grounded = ground_target_in_pdf(
-                    vault_root,
-                    paper_key,
-                    pdf_abs,
-                    quote=quote,
-                    figure_id=figure_id,
-                    page_hint=page_hint,
-                    section_hint=section_hint,
-                    ctx=ctx,
-                )
-            except Exception as exc:  # noqa: BLE001
+            verify_strict = bool(strict or dry_run)
+            if is_pure_visual:
+                if page_hint is None or page_hint > len(ctx.doc):
+                    rejected.append(
+                        {
+                            "index": idx,
+                            "reason": "invalid_page_hint",
+                            "detail": "Inline visual card requires a valid page_hint within PDF bounds",
+                        }
+                    )
+                    continue
+                try:
+                    v_rects = (
+                        _normalize_rects([raw_visual_rect])
+                        if isinstance(raw_visual_rect, (list, tuple)) and len(raw_visual_rect) == 4
+                        else [[0.54, 0.14, 0.96, 0.42]]
+                    )
+                except ValueError as exc:
+                    rejected.append({"index": idx, "reason": "invalid_rect", "detail": str(exc)})
+                    continue
+                grounded = {
+                    "page": page_hint,
+                    "rects": v_rects,
+                    "kind": "visual",
+                    "status": "exact",
+                    "grounding_tier": "exact_visual",
+                    "matched_text": "",
+                    "section_path": section_hint,
+                    "figure_id": figure_id,
+                    "anchor_id": anchor_id,
+                    "confidence": 1.0,
+                }
+            else:
+                try:
+                    grounded = ground_target_in_pdf(
+                        vault_root,
+                        paper_key,
+                        pdf_abs,
+                        quote=quote,
+                        figure_id=figure_id,
+                        anchor_id=anchor_id,
+                        page_hint=page_hint,
+                        section_hint=section_hint,
+                        ctx=ctx,
+                        strict_verify=verify_strict,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    rejected.append(
+                        {
+                            "index": idx,
+                            "reason": "grounding_failed",
+                            "detail": str(exc),
+                        }
+                    )
+                    continue
+
+            g_status = str(grounded.get("status") or "exact")
+            if g_status in ("ambiguous", "unmatched"):
                 rejected.append(
                     {
                         "index": idx,
-                        "reason": "grounding_failed",
-                        "detail": str(exc),
+                        "reason": g_status,
+                        "detail": str(grounded.get("detail") or g_status),
+                        "candidates": grounded.get("candidates") or [],
                     }
                 )
                 continue
 
+            # Resolve optional linked cross-section evidence anchors
+            resolved_linked: list[dict[str, Any]] = []
+            linked_error: dict[str, Any] | None = None
+            raw_linked = entry.get("linked_anchors")
+            if isinstance(raw_linked, list):
+                for l_idx, la in enumerate(raw_linked[:5]):
+                    if not isinstance(la, dict):
+                        continue
+                    la_quote = str(la.get("quote") or "").strip()
+                    la_anchor = str(la.get("anchor_id") or "").strip()
+                    la_fig = str(la.get("figure_id") or "").strip()
+                    la_page = la.get("page_hint")
+                    la_label = str(la.get("label") or "").strip()
+                    if not (la_quote or la_anchor or la_fig):
+                        continue
+                    try:
+                        la_g = ground_target_in_pdf(
+                            vault_root,
+                            paper_key,
+                            pdf_abs,
+                            quote=la_quote,
+                            figure_id=la_fig,
+                            anchor_id=la_anchor,
+                            page_hint=int(la_page) if la_page is not None and la_page != "" else None,
+                            section_hint=str(la.get("section_hint") or ""),
+                            ctx=ctx,
+                            strict_verify=verify_strict,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        if verify_strict:
+                            linked_error = {
+                                "index": idx,
+                                "reason": "linked_anchor_failed",
+                                "detail": f"linked_anchors[{l_idx}]: {exc}",
+                            }
+                            break
+                        continue
+                    if str(la_g.get("status") or "exact") in ("ambiguous", "unmatched"):
+                        if verify_strict:
+                            linked_error = {
+                                "index": idx,
+                                "reason": f"linked_anchor_{la_g.get('status')}",
+                                "detail": f"linked_anchors[{l_idx}]: {la_g.get('detail', '')}",
+                                "candidates": la_g.get("candidates") or [],
+                            }
+                            break
+                        continue
+                    resolved_linked.append(
+                        {
+                            "page": int(la_g["page"]),
+                            "rects": _normalize_rects(la_g["rects"]),
+                            "exact_text": str(la_g.get("matched_text") or "")[:300],
+                            "section_path": str(la_g.get("section_path") or ""),
+                            "anchor_id": str(la_g.get("anchor_id") or la_anchor),
+                            "figure_id": str(la_g.get("figure_id") or la_fig),
+                            "label": la_label,
+                        }
+                    )
+            if linked_error is not None:
+                rejected.append(linked_error)
+                continue
+
             g_page = int(grounded["page"])
             g_rects = _normalize_rects(grounded["rects"])
-            g_kind = str(grounded["kind"])
+            g_kind = "visual" if requested_kind == "visual" else str(grounded["kind"])
             g_fig = str(grounded.get("figure_id") or figure_id or "").strip()
             g_text = str(grounded.get("matched_text") or "").strip()
+            g_anchor = str(grounded.get("anchor_id") or anchor_id or "").strip()
             if g_kind not in VALID_KINDS or not g_rects:
                 rejected.append(
                     {
@@ -1149,33 +1279,34 @@ def agent_apply_annotations(
 
             dup_match: dict[str, Any] | None = None
             dup_reason = ""
-            for ex in active:
-                if int(ex.get("page") or 0) != g_page:
-                    continue
-                if g_fig and ex.get("author") == "agent" and str(ex.get("figure_id") or "").strip() == g_fig:
-                    dup_match = ex
-                    dup_reason = "duplicate_figure"
-                    break
-                ex_text = _norm_for_dedup(str(ex.get("exact_text") or ""))
-                if norm_g_text and ex_text and norm_g_text == ex_text:
-                    dup_match = ex
-                    dup_reason = "duplicate_target"
-                    break
-                ex_rects = ex.get("rects") or []
-                if g_rects and ex_rects:
-                    hit_overlap = False
-                    for r1 in g_rects:
-                        for r2 in ex_rects:
-                            iou, _ = _rect_iou_and_overlap(r1, r2)
-                            if iou >= 0.60:
-                                hit_overlap = True
-                                break
-                        if hit_overlap:
-                            break
-                    if hit_overlap:
+            if g_kind != "visual":
+                for ex in active:
+                    if int(ex.get("page") or 0) != g_page:
+                        continue
+                    if g_fig and ex.get("author") == "agent" and str(ex.get("figure_id") or "").strip() == g_fig:
+                        dup_match = ex
+                        dup_reason = "duplicate_figure"
+                        break
+                    ex_text = _norm_for_dedup(str(ex.get("exact_text") or ""))
+                    if norm_g_text and ex_text and norm_g_text == ex_text:
                         dup_match = ex
                         dup_reason = "duplicate_target"
                         break
+                    ex_rects = ex.get("rects") or []
+                    if g_rects and ex_rects:
+                        hit_overlap = False
+                        for r1 in g_rects:
+                            for r2 in ex_rects:
+                                iou, _ = _rect_iou_and_overlap(r1, r2)
+                                if iou >= 0.60:
+                                    hit_overlap = True
+                                    break
+                            if hit_overlap:
+                                break
+                        if hit_overlap:
+                            dup_match = ex
+                            dup_reason = "duplicate_target"
+                            break
 
             if dup_match is not None:
                 skipped.append(
@@ -1187,8 +1318,20 @@ def agent_apply_annotations(
                 )
                 continue
 
+            item_style: dict[str, Any] = {
+                "verification_status": g_status,
+            }
+            if resolved_linked:
+                item_style["linked_anchors"] = resolved_linked
+            if visual_placement in ("card", "inline"):
+                item_style["visual_placement"] = visual_placement
+            if isinstance(raw_visual_rect, (list, tuple)) and len(raw_visual_rect) == 4:
+                item_style["visual_rect"] = _normalize_rect(list(raw_visual_rect))
+
             tier = str(grounded["grounding_tier"])
             item_spec = {
+                "index": idx,
+                "status": g_status,
                 "page": g_page,
                 "rects": g_rects,
                 "kind": g_kind,
@@ -1198,13 +1341,19 @@ def agent_apply_annotations(
                 "lens": item_lens,
                 "grounding_tier": tier,
                 "exact_text": g_text,
+                "matched_text": g_text,
+                "anchor_id": g_anchor,
                 "comment": comment,
                 "tags": tags,
+                "style": item_style,
+                "section_path": str(grounded.get("section_path") or section_hint),
                 "section_hint": str(grounded.get("section_path") or section_hint),
                 "figure_hint": g_fig,
+                "linked_anchors": resolved_linked,
                 "batch_id": resolved_batch_id,
             }
             staged.append(item_spec)
+            grounding_summary[tier] = grounding_summary.get(tier, 0) + 1
             active.append(
                 {
                     "ann_id": f"_staged_{idx}",
@@ -1216,8 +1365,24 @@ def agent_apply_annotations(
                 }
             )
 
+        if dry_run:
+            return {
+                "dry_run": True,
+                "paper_id": paper_key,
+                "batch_id": resolved_batch_id,
+                "lens": default_lens,
+                "verified_count": len(staged),
+                "skipped_count": len(skipped),
+                "rejected_count": len(rejected),
+                "grounding_summary": grounding_summary,
+                "staged": staged,
+                "skipped": skipped,
+                "rejected": rejected,
+            }
+
         # Phase 2: commit atomically in ONE PDF SHA-256, ONE FileLock, ONE SQLite transaction,
         # and ONE _bump_seq_safe — never clear prior lens annotations when 0 items staged.
+        grounding_summary = {}
         if staged:
             import pymupdf
 
@@ -1272,9 +1437,9 @@ def agent_apply_annotations(
                     "comment": item_spec["comment"],
                     "tags": list(item_spec["tags"]),
                     "rects": norm_rects,
-                    "style": {},
+                    "style": dict(item_spec["style"]),
                     "section_path": ocr_binding["section_path"] or item_spec["section_hint"],
-                    "block_id": ocr_binding["block_id"],
+                    "block_id": ocr_binding["block_id"] or item_spec["anchor_id"],
                     "figure_id": ocr_binding["figure_id"] or item_spec["figure_hint"],
                     "crop_asset_rel": crop_asset_rel,
                     "embed_wikilink": embed_wikilink,
