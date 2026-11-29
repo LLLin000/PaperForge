@@ -72,6 +72,7 @@ EXCLUDED_UNGATED: dict[str, str] = {
     "tests/chaos/test_backend_chaos_and_recovery.py": "destructive/fault-injection; runs in the 3-OS Chaos workflow (ci-chaos.yml), not on PRs",
     "tests/chaos/test_corrupted_inputs.py": "destructive; runs in the weekly Chaos workflow (ci-chaos.yml), not on PRs",
     "tests/chaos/test_filesystem_errors.py": "destructive; runs in the weekly Chaos workflow (ci-chaos.yml), not on PRs",
+    "tests/chaos/test_migration_stateful_fuzz.py": "destructive/stateful fuzzing; runs in the 3-OS Chaos workflow (ci-chaos.yml), not on PRs",
     "tests/chaos/test_network_failures.py": "destructive; runs in the weekly Chaos workflow (ci-chaos.yml), not on PRs",
 }
 

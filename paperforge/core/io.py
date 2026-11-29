@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
 import os
-import stat
 import tempfile
 import time
 from pathlib import Path
@@ -28,9 +26,6 @@ def _atomic_replace_with_retry(tmp_path: Path, dst_path: Path, retries: int = 4)
             os.replace(str(tmp_path), str(dst_path))
             return
         except PermissionError:
-            if dst_path.exists():
-                with contextlib.suppress(OSError):
-                    os.chmod(str(dst_path), stat.S_IWRITE | stat.S_IREAD)
             if attempt >= retries - 1:
                 raise
             time.sleep(0.015 * (attempt + 1))

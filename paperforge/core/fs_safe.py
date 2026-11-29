@@ -149,9 +149,11 @@ def safe_rglob(
 
 
 def clear_readonly_best_effort(path: Path) -> None:
-    """Clear read-only bit (Windows DOS readonly / POSIX 0444) best-effort before atomic ops."""
+    """Clear read-only bit best-effort while preserving POSIX directory execute/traverse bits."""
     with contextlib.suppress(OSError):
-        os.chmod(str(path), stat.S_IWRITE | stat.S_IREAD)
+        cur_mode = os.stat(str(path)).st_mode
+        add_bits = stat.S_IWUSR | stat.S_IRUSR | (stat.S_IXUSR if stat.S_ISDIR(cur_mode) else 0)
+        os.chmod(str(path), stat.S_IMODE(cur_mode) | add_bits)
 
 
 def try_atomic_dir_rename(

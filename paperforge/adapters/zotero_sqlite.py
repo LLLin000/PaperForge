@@ -910,6 +910,7 @@ def materialize_zotero_sqlite_exports(
     written: list[Path] = []
     for fname, doc in sorted(target_names.items()):
         dest = exports_dir / fname
+        clear_readonly_best_effort(dest)
         write_json(dest, doc)
         written.append(dest)
     logger.info(
