@@ -1358,3 +1358,65 @@ def test_p1_r6_strict_uncached_auth_fingerprint_defeats_mtime_size_cache(tmp_pat
     assert res["error_code"] == "action.confirmation_required"
     assert res["reason"] == "plan_token_mismatch"
     assert ocr_calls["n"] == 0
+
+
+def test_plan_treats_recorded_but_absent_pdf_as_no_pdf(tmp_path: Path, monkeypatch) -> None:
+    """has_pdf + a recorded locator whose file is gone must not promise an OCR upload."""
+    vault = tmp_path / "vault"
+    _seed_library(
+        vault,
+        [_make_item("PAP_GONE", ocr_status="pending", pdf_rel="[[System/Zotero/storage/GONE0001/missing.pdf]]")],
+    )
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    plan = plan_index_run(vault)
+    assert plan["no_pdf_keys"] == ["PAP_GONE"]
+    assert plan["pdf_file_missing_keys"] == ["PAP_GONE"]
+    assert plan["needs_ocr_keys"] == []
+    assert plan["needs_ocr_pages"] == 0
+    assert plan["papers"][0]["pdf_file_missing"] is True
+    assert plan["papers"][0]["current_status"] == "no_pdf"
+
+
+def test_embedding_stage_clean_exit_without_vectors_is_reported_failed(tmp_path: Path, monkeypatch) -> None:
+    """A runner exiting 0 with no verified vectors must not leave the stage 'completed'."""
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("PAP_NOVEC", ocr_status="done")])
+    _write_minimal_ocr_artifacts(vault, "PAP_NOVEC", snippet="Body text that should be embedded.")
+    build_for_keys(vault, keys=None)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    res = run_index_pipeline(
+        vault,
+        keys=["PAP_NOVEC"],
+        embed_runner=lambda _v, ks: {"ok": True, "succeeded": list(ks), "failed": []},
+    )
+    stage = res["stages"]["embedding"]
+    assert stage["status"] == "failed"
+    assert stage["failed"] == ["PAP_NOVEC"]
+    assert stage["succeeded"] == []
+    assert stage["reason"] == "vectors_not_verified"
+    assert res["final_status_by_key"]["PAP_NOVEC"] == "indexed_text_only"
+    assert "PAP_NOVEC" in res["message"]
+
+
+def test_stage_failure_reasons_are_surfaced(tmp_path: Path, monkeypatch) -> None:
+    """OCR/embedding failure reasons reach stages[...] and the top-level message."""
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("PAP_WHY", ocr_status="pending")])
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    def _failing_ocr(v: Path, target_keys: list[str]) -> dict:
+        for k in target_keys:
+            d = v / ".paperforge" / "ocr" / k
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "meta.json").write_text(json.dumps({"error": "canonical PDF missing (has_pdf expected)"}), encoding="utf-8")
+        return {"succeeded": [], "failed": list(target_keys)}
+
+    res = run_index_pipeline(vault, keys=["PAP_WHY"], ocr_runner=_failing_ocr)
+    assert res["ok"] is False
+    assert res["stages"]["ocr"]["errors"] == {"PAP_WHY": "canonical PDF missing (has_pdf expected)"}
+    assert "canonical PDF missing" in res["message"]

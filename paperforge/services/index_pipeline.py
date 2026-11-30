@@ -984,6 +984,7 @@ def plan_index_run(
     vector_substrate_unknown = bool(embedding_configured and compat_state == "unknown")
 
     no_pdf_keys: list[str] = []
+    pdf_file_missing_keys: list[str] = []
     needs_ocr_keys: list[str] = []
     needs_derived_rebuild_keys: list[str] = []
     skip_ocr_keys: list[str] = []
@@ -1067,7 +1068,19 @@ def plan_index_run(
         effective_valid_vecs = valid_vector_count if effective_semantic_ready else 0
 
         pages = 0
-        if not has_pdf:
+        # A PDF flag/path whose file is absent on disk must not promise an OCR
+        # upload: with no usable (or locally rebuildable) OCR there is nothing
+        # to process, so settle it like a paper without a PDF and say why.
+        pdf_file_missing = bool(
+            has_pdf
+            and str(entry.get("pdf_path") or "").strip()
+            and (pdf_path is None or not pdf_path.is_file())
+            and not ocr_usable
+            and not can_rebuild_derived
+        )
+        if pdf_file_missing:
+            pdf_file_missing_keys.append(key)
+        if not has_pdf or pdf_file_missing:
             current_status = "no_pdf"
             no_pdf_keys.append(key)
         elif not ocr_usable:
@@ -1138,6 +1151,7 @@ def plan_index_run(
                 "key": key,
                 "title": str(entry.get("title") or key),
                 "has_pdf": has_pdf,
+                "pdf_file_missing": pdf_file_missing,
                 "current_status": current_status,
                 "ocr_asset_state": ocr_state,
                 "source_identity": str(ocr_facts["source_identity"]),
@@ -1211,6 +1225,7 @@ def plan_index_run(
         "needs_embed_keys": needs_embed_keys,
         "already_indexed_keys": already_indexed_keys,
         "no_pdf_keys": no_pdf_keys,
+        "pdf_file_missing_keys": pdf_file_missing_keys,
         "needs_ocr_pages": needs_ocr_pages,
         "ocr_configured": ocr_configured,
         "embedding_configured": embedding_configured,
@@ -1265,6 +1280,26 @@ def compute_plan_token(plan: dict[str, Any]) -> str:
         json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:16]
     return f"pfplan:{digest}"
+
+
+def _ocr_failure_reasons(vault: Path, keys: Any) -> dict[str, str]:
+    """Best-effort per-key OCR failure reason from each paper's ``meta.json``."""
+    reasons: dict[str, str] = {}
+    try:
+        ocr_root = paperforge_paths(vault)["ocr"]
+    except Exception:  # noqa: BLE001
+        return reasons
+    for key in sorted(keys):
+        try:
+            meta = json.loads((ocr_root / key / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        msg = str(meta.get("error") or meta.get("last_error") or "").strip()
+        if msg:
+            reasons[key] = msg
+    return reasons
 
 
 def _run_default_ocr_stage(vault: Path, target_keys: list[str], hooks: Any) -> dict[str, Any]:
@@ -1383,7 +1418,15 @@ def _run_default_embed_stage(
     else:
         succeeded = target_keys if ok else []
         failed = [] if ok else list(target_keys)
-    return {"ok": ok, "rc": rc, "succeeded": sorted(succeeded), "failed": sorted(failed)}
+    res: dict[str, Any] = {"ok": ok, "rc": rc, "succeeded": sorted(succeeded), "failed": sorted(failed)}
+    err = getattr(pf_res, "error", None) if pf_res is not None else None
+    if err is not None and not ok:
+        code = getattr(err, "code", "")
+        res["error"] = {
+            "code": str(getattr(code, "value", code) or ""),
+            "message": str(getattr(err, "message", "") or ""),
+        }
+    return res
 
 
 def _ocr_controller_lock_active(vault: Path) -> bool:
@@ -1746,6 +1789,10 @@ def run_index_pipeline(
                 "succeeded": sorted(ocr_succeeded),
                 "failed": sorted(ocr_failed),
             }
+            if ocr_failed:
+                ocr_reasons = _ocr_failure_reasons(vault, ocr_failed)
+                if ocr_reasons:
+                    stages["ocr"]["errors"] = ocr_reasons
         else:
             stages["ocr"] = {"status": "skipped_fresh", "requested": [], "succeeded": [], "failed": []}
 
@@ -1877,6 +1924,8 @@ def run_index_pipeline(
                     "succeeded": sorted(embed_succeeded),
                     "failed": sorted(embed_failed),
                 }
+                if isinstance(emb_res.get("error"), dict) and emb_res["error"].get("message"):
+                    stages["embedding"]["error"] = emb_res["error"]
             elif embed_targets:
                 stages["embedding"] = {
                     "status": "skipped_unconfigured",
@@ -1908,6 +1957,29 @@ def run_index_pipeline(
             embedding_skipped_unconfigured=emb_unconf,
             pdf_by_key=pdf_by_key,
         )
+
+        # A runner that exited cleanly but left no verified vectors is not a
+        # stage success: reflect the per-paper verdict in the stage report.
+        emb_stage = stages.get("embedding")
+        if isinstance(emb_stage, dict) and emb_stage.get("status") == "completed":
+            unverified_keys = sorted(
+                k
+                for k in embed_succeeded
+                if outcomes_by_key.get(k) not in {"succeeded", "already_current"}
+            )
+            if unverified_keys:
+                emb_stage["status"] = "failed"
+                emb_stage["succeeded"] = sorted(set(emb_stage.get("succeeded", [])) - set(unverified_keys))
+                emb_stage["failed"] = sorted(set(emb_stage.get("failed", [])) | set(unverified_keys))
+                emb_stage["unverified_keys"] = unverified_keys
+                emb_stage["reason"] = "vectors_not_verified"
+                emb_stage["error"] = {
+                    "code": "embedding.vectors_not_verified",
+                    "message": (
+                        "Embedding runner exited cleanly but no verified vectors/lineage were written for "
+                        + ", ".join(unverified_keys)
+                    ),
+                }
 
         try:
             from paperforge.services.state_signal import bump_state_seq
@@ -1944,6 +2016,18 @@ def run_index_pipeline(
         elif embed_blocked and plan.get("vector_substrate_state") == "unknown":
             out["error_code"] = "precondition.failed"
             out["message"] = "Embedding substrate compatibility unverified; vector writes blocked"
+        elif not ok:
+            parts: list[str] = []
+            for stage_name, stage in stages.items():
+                if not isinstance(stage, dict):
+                    continue
+                for k, msg in sorted((stage.get("errors") or {}).items()):
+                    parts.append(f"{stage_name} {k}: {msg}")
+                err = stage.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    parts.append(f"{stage_name}: {err['message']}")
+            if parts:
+                out["message"] = "Incremental index run incomplete — " + "; ".join(parts)
         return out
     finally:
         try:

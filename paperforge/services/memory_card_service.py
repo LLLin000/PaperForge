@@ -588,13 +588,21 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                         sem_compat_mode = "stale"
 
             eff_vec_for_status = valid_vec_cnt if sem_ready else 0
+            # PDF flag set but the file is absent and no usable OCR exists: the
+            # paper cannot be processed - report no_pdf instead of pdf_only.
+            pdf_file_missing = bool(
+                has_pdf
+                and str(pdf_entry.get("pdf_path") or "").strip()
+                and resolved_pdf is None
+                and not ocr_asset_usable
+            )
             eff_ocr_status = (
                 "done_incomplete"
                 if (not ocr_asset_usable and ocr_asset_state in {"pdf_replaced", "corrupt", "stale", "missing"})
                 else ocr_status
             )
             index_status = derive_paper_index_status(
-                has_pdf=has_pdf,
+                has_pdf=has_pdf and not pdf_file_missing,
                 has_ocr=ocr_asset_usable,
                 body_units_count=body_cnt,
                 valid_vector_count=eff_vec_for_status,
@@ -615,6 +623,7 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                     str(c) for c in (item.get("collections") or []) if str(c).strip()
                 ],
                 "has_pdf": has_pdf,
+                "pdf_file_missing": pdf_file_missing,
                 "do_ocr": bool(item["do_ocr"]) if "do_ocr" in item else bool(db_p.get("do_ocr")),
                 "analyze": bool(item["analyze"]) if "analyze" in item else bool(db_p.get("analyze")),
                 "ocr_status": ocr_status,

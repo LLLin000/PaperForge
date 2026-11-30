@@ -580,12 +580,9 @@ pub fn handle_base_snapshot_with_bg(
         })
         .collect();
 
-    let probe_one = |item: &(&str, String, String)| -> Option<crate::board_ops::OcrAssetSummaryProbe> {
+    let probe_one = |item: &(&str, String, String)| -> (Option<crate::board_ops::OcrAssetSummaryProbe>, bool) {
         let (key, raw_pr, raw_pp) = item;
         let paper_ocr_dir = ocr_root.join(key);
-        if !paper_ocr_dir.is_dir() {
-            return None;
-        }
         let resolved_pdf = if !raw_pp.trim().is_empty() {
             crate::board_ops::resolve_pdf_path_with_meta(&vault_canon, raw_pp, None, key)
         } else {
@@ -604,14 +601,22 @@ pub fn handle_base_snapshot_with_bg(
                 )
             }
         });
-        Some(crate::board_ops::probe_ocr_asset_summary_readonly(
-            &paper_ocr_dir,
-            resolved_pdf.as_ref().map(|(p, m)| (p.as_path(), m)),
-            &preloaded_stat_cache,
-        ))
+        // A locator was recorded but the file cannot be found on disk.
+        let pdf_exists = resolved_pdf.is_some() || raw_pp.trim().is_empty();
+        if !paper_ocr_dir.is_dir() {
+            return (None, pdf_exists);
+        }
+        (
+            Some(crate::board_ops::probe_ocr_asset_summary_readonly(
+                &paper_ocr_dir,
+                resolved_pdf.as_ref().map(|(p, m)| (p.as_path(), m)),
+                &preloaded_stat_cache,
+            )),
+            pdf_exists,
+        )
     };
 
-    let probes: Vec<Option<crate::board_ops::OcrAssetSummaryProbe>> = if probe_inputs.len() >= 32 {
+    let probes: Vec<(Option<crate::board_ops::OcrAssetSummaryProbe>, bool)> = if probe_inputs.len() >= 32 {
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -637,7 +642,7 @@ pub fn handle_base_snapshot_with_bg(
 
     let mut verify_budget = crate::board_ops::PdfVerifyBudget::new(allow_defer);
     let mut out_rows = Map::with_capacity(keys.len());
-    for (key, probe_opt) in keys.into_iter().zip(probes.into_iter()) {
+    for (key, (probe_opt, pdf_exists)) in keys.into_iter().zip(probes.into_iter()) {
         let db_p = db_papers.get(&key);
         let obj = json_by_key.get(key.as_str()).copied();
 
@@ -930,6 +935,8 @@ pub fn handle_base_snapshot_with_bg(
                 }
             }
         }
+        // PDF flag set but the file is absent and no usable OCR: report no_pdf (parity with Python).
+        let pdf_file_missing = has_pdf && !pdf_exists && !has_blocks;
         let effective_vec_for_status = if sem_ready { vec_cnt } else { 0 };
         let sem_verified = sem_ready && lineage_state == "current";
         let sem_compat_mode = if invalidated_by_assets || !substrate_compatible || lin_stale {
@@ -946,7 +953,7 @@ pub fn handle_base_snapshot_with_bg(
             "missing"
         };
         let index_status = crate::board_ops::derive_index_status(
-            has_pdf,
+            has_pdf && !pdf_file_missing,
             &eff_ocr_status,
             body_cnt,
             effective_vec_for_status,
@@ -967,6 +974,7 @@ pub fn handle_base_snapshot_with_bg(
                 "domain": resolved_domain,
                 "collections": collections,
                 "has_pdf": has_pdf,
+                "pdf_file_missing": pdf_file_missing,
                 "do_ocr": do_ocr,
                 "analyze": analyze,
                 "ocr_status": ocr_status,

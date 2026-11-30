@@ -1229,3 +1229,49 @@ def test_rc1_persistent_stat_cache_and_nonblocking_base_snapshot(tmp_path: Path)
     assert d3["rows"]["RC1_KEY"]["pdf_verification_mode"] == "verified_content"
     assert d3["rows"]["RC1_KEY"]["ocr_asset_state"] == "pdf_replaced"
     assert d3["rows"]["RC1_KEY"]["index_status"] == "needs_repair"
+
+
+def test_base_snapshot_reports_recorded_but_absent_pdf_as_no_pdf(tmp_path: Path) -> None:
+    """PDF flag + recorded locator + no file on disk + no OCR => no_pdf in BOTH Rust and Python."""
+    import os
+
+    from paperforge.memory.db import get_connection, get_memory_db_path
+    from paperforge.services.memory_card_service import get_base_table_snapshot
+
+    vault = _seed_parity_vault(tmp_path, key="PDFGONE")
+    bin_path = _daemon_bin()
+    ws = vault / "Resources" / "Literature" / "Ortho" / "PDFGONE - Parity Test"
+    (ws / "PDFGONE.pdf").unlink(missing_ok=True)
+    ocr_dir = vault / ".paperforge" / "ocr" / "PDFGONE"
+    import shutil
+
+    shutil.rmtree(ocr_dir, ignore_errors=True)
+    conn = get_connection(get_memory_db_path(vault), read_only=False)
+    try:
+        conn.execute(
+            "UPDATE papers SET has_pdf = 1, ocr_status = 'pending', pdf_path = ? WHERE zotero_key = 'PDFGONE'",
+            ("[[System/Zotero/storage/GONE0001/missing.pdf]]",),
+        )
+        conn.execute("DELETE FROM body_units WHERE paper_id = 'PDFGONE'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    out = subprocess.run(
+        [str(bin_path), "--stdio"],
+        input=json.dumps({"id": 1, "op": "cli.exec", "vault": str(vault), "argv": ["memory-card", "base-snapshot", "--json"]})
+        + "\n"
+        + json.dumps({"id": 2, "op": "shutdown"})
+        + "\n",
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        env={**os.environ, "PAPERFORGE_RUST_E2E_FORCE": "1"},
+        check=True,
+    )
+    rust_row = json.loads(json.loads(out.stdout.splitlines()[0])["stdout"])["data"]["rows"]["PDFGONE"]
+    py_row = get_base_table_snapshot(vault)["rows"]["PDFGONE"]
+    for row in (rust_row, py_row):
+        assert row["has_pdf"] is True
+        assert row["pdf_file_missing"] is True
+        assert row["index_status"] == "no_pdf"
