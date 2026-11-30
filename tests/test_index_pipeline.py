@@ -802,8 +802,9 @@ def test_p0_r2_plan_token_binding_and_cli_confirm_contract(tmp_path: Path, monke
         env=env,
         timeout=30,
     )
-    assert proc_no_tok.returncode == 3
-    assert json.loads(proc_no_tok.stdout)["error"]["code"] == "action.confirmation_required"
+    diag = f"rc={proc_no_tok.returncode} stdout={proc_no_tok.stdout!r} stderr={proc_no_tok.stderr[-2000:]!r}"
+    assert proc_no_tok.returncode == 3, diag
+    assert json.loads(proc_no_tok.stdout)["error"]["code"] == "action.confirmation_required", diag
 
     # CLI `--confirm --plan-token <tok>` passes confirmation guard (may still fail later on offline dummy key, never exit 3)
     proc_dry = subprocess.run(

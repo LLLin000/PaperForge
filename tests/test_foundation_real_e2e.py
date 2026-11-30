@@ -650,7 +650,10 @@ def test_e2e_mcp_plan_bound_auth_and_real_managed_job(tmp_path: Path) -> None:
             "tools/call",
             {"name": "paperforge_job", "arguments": {"action": "index", "paper_keys": ["K_NEEDS"], "dry_run": True}},
         )["result"]
-        dry_needs_payload = json.loads(dry_needs["content"][0]["text"])
+        try:
+            dry_needs_payload = json.loads(dry_needs["content"][0]["text"])
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"dry-run for K_NEEDS returned non-JSON: {dry_needs!r}") from exc
         assert "K_NEEDS" in json.dumps(dry_needs_payload)
 
         # Two-step dry-run -> extract plan_token -> real managed job on already-indexed K_MCP (0 API calls)
