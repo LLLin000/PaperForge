@@ -4,6 +4,19 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.17] - 2026-11-30
+
+### Unified Index Pipeline, Native Rust Paper Board, Asset-Validity Contract & BYOK Authorization
+
+- **Unified `index` pipeline (`services/index_pipeline.py`, `commands/index`, `actions/registry.py`)**: OCR, Memory and Embedding now run as one incremental, non-destructive `index.run` with a dry-run plan (`paperforge index --dry-run`) that discloses the exact upload scope, provider and model, and an execution that must be bound to that plan via `--confirm --plan-token`. Per-paper outcomes use a seven-state settlement (`succeeded` / `already_current` / `partial` / `blocked` / `failed` / `cancelled` / `not_started`) derived from verified on-disk and database assets, never from a runner's exit code.
+- **Native Rust Paper Board and read path (`board_ops.rs`, `query_ops.rs`, `supervisor.rs`)**: Paper Board, Pull-by-ID, BM25 retrieval and the Base snapshot are served natively. On a 972-paper library the Base snapshot returns in ~370 ms cold (was ~11 s / 3.9 GB read) and ~23 ms warm, using a persistent out-of-vault stat cache, a read-only parallel probe and a background PDF verifier that never writes into the vault.
+- **Asset-validity contract (`worker/ocr_rebuild.py`, `pdf_grounding.py`, `local_read.py`, `reader_gate.py`)**: A replaced PDF invalidates old OCR assets, vectors are only trusted with verified lineage, and corrupt or missing derived files can be rebuilt locally from intact raw OCR (including `json/result.json`-only papers) at zero OCR cost.
+- **BYOK onboarding and authorization**: Four-step provider setup for OCR and embedding, credentials only in the OS keyring, an OS-level file lock across entry points, and fail-closed upload disclosure.
+- **Honest status reporting**: `index` now surfaces per-stage failure reasons (for example a missing PDF file) in `stages[...]` and the top-level message; an embedding run that exits cleanly without verified vectors is reported as failed; a recorded-but-absent PDF is reported as `no_pdf` (with `pdf_file_missing`) in both Base and the plan instead of promising an OCR upload; PyMuPDF is imported as `pymupdf` so its deprecation warning can no longer corrupt `--json` or MCP output.
+- **Caption-only and empty papers**: Papers whose only embeddable content is figure/table captions count as `indexed` once embedded; papers with no body and no object units are a terminal text-only state and are never retried or uploaded. A papers-scoped embed on an empty vector table no longer forces a full rebuild (model, endpoint, dimension and legacy-identity changes still do).
+
+---
+
 ## [2.0.16] - 2026-11-29
 
 ### Deterministic PDF Evidence Engine, On-Demand PDF Vision, Hover/Margin/Visual Annotations & Heavy-Vault Deferred Cutover
