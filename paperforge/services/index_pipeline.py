@@ -151,7 +151,12 @@ def _estimate_pdf_pages(pdf_path: Path | None) -> int:
     """Count PDF pages using lazy PyMuPDF import so hot CLI paths stay light."""
     if pdf_path is None or not pdf_path.is_file():
         return 0
-    import fitz
+    # Prefer the modern ``pymupdf`` name: newer PyMuPDF prints a deprecation
+    # warning to STDOUT on ``import fitz``, which corrupts --json / MCP output.
+    try:
+        import pymupdf as fitz
+    except ImportError:  # pragma: no cover — older builds only ship `fitz`
+        import fitz
 
     doc = None
     try:
