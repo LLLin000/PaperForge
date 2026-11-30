@@ -1420,3 +1420,62 @@ def test_stage_failure_reasons_are_surfaced(tmp_path: Path, monkeypatch) -> None
     assert res["ok"] is False
     assert res["stages"]["ocr"]["errors"] == {"PAP_WHY": "canonical PDF missing (has_pdf expected)"}
     assert "canonical PDF missing" in res["message"]
+
+
+def test_no_embeddable_content_helper_requires_current_memory_and_zero_units() -> None:
+    from paperforge.services.index_pipeline import _is_no_embeddable_content
+
+    base = dict(
+        ocr_usable=True,
+        expected_total=0,
+        manifest_ocr_hash="h1",
+        published_ocr_hash="h1",
+        ocr_hash_pending=False,
+        lineage_stale=False,
+    )
+    assert _is_no_embeddable_content(**base) is True
+    assert _is_no_embeddable_content(**{**base, "expected_total": 1}) is False  # has content
+    assert _is_no_embeddable_content(**{**base, "ocr_usable": False}) is False
+    assert _is_no_embeddable_content(**{**base, "manifest_ocr_hash": ""}) is False  # memory never built
+    assert _is_no_embeddable_content(**{**base, "manifest_ocr_hash": "h0"}) is False  # memory stale
+    assert _is_no_embeddable_content(**{**base, "ocr_hash_pending": True}) is False
+    assert _is_no_embeddable_content(**{**base, "lineage_stale": True}) is False
+
+
+def test_paper_with_nothing_embeddable_is_a_terminal_text_only_state(tmp_path: Path, monkeypatch) -> None:
+    """Memory current + zero body AND zero object units: no failure, no retry, no upload."""
+    from paperforge.worker.ocr_hash import publish_ocr_result_hash
+
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("PAP_EMPTY", ocr_status="done")])
+    _write_minimal_ocr_artifacts(vault, "PAP_EMPTY", snippet="x")
+    # A block that never becomes a body/object unit (page furniture only).
+    ocr_dir = vault / ".paperforge" / "ocr" / "PAP_EMPTY"
+    (ocr_dir / "structure" / "blocks.structured.jsonl").write_text(
+        json.dumps({"block_id": 1, "page": 1, "role": "header", "text": "J Orthop 2024", "bbox": [1, 1, 5, 5],
+                    "section_path": []}) + "\n",
+        encoding="utf-8",
+    )
+    (ocr_dir / "index" / "structure-tree.json").write_text(
+        json.dumps({"paper_id": "PAP_EMPTY", "nodes": []}), encoding="utf-8"
+    )
+    publish_ocr_result_hash(ocr_dir)
+    build_for_keys(vault, keys=None)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    plan = plan_index_run(vault, keys=["PAP_EMPTY"])
+    assert plan["no_embeddable_keys"] == ["PAP_EMPTY"]
+    assert plan["needs_embed_keys"] == []
+    assert plan["requires_remote_upload"] is False
+
+    embed_calls: list[list[str]] = []
+    res = run_index_pipeline(
+        vault,
+        keys=["PAP_EMPTY"],
+        embed_runner=lambda _v, ks: embed_calls.append(list(ks)) or {"ok": True, "succeeded": list(ks), "failed": []},
+    )
+    assert res["ok"] is True
+    assert embed_calls == []
+    assert res["outcomes_by_key"] == {"PAP_EMPTY": "already_current"}
+    assert res["final_status_by_key"] == {"PAP_EMPTY": "indexed_text_only"}

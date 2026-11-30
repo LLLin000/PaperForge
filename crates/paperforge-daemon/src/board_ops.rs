@@ -1575,7 +1575,9 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                 valid_body_units = valid_body_cnt;
                 valid_object_units = valid_obj_cnt;
                 valid_vector_count = valid_body_units + valid_object_units;
-                body_semantic_ready = body_units_count > 0 && valid_body_units >= body_units_count;
+                // Caption-only papers (no body units, but object units) are body-ready by vacuity.
+                body_semantic_ready = (body_units_count > 0 && valid_body_units >= body_units_count)
+                    || (body_units_count == 0 && object_units_count > 0);
                 object_semantic_ready = object_units_count == 0 || valid_object_units >= object_units_count;
                 semantic_ready = body_semantic_ready && object_semantic_ready;
             }

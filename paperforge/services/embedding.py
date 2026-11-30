@@ -516,10 +516,20 @@ def run_embedding_build(
             # after a published identity (identity_version > 0) is data
             # loss → full rebuild.  RC UX Seam: a surviving candidate with
             # rows counts as "has rows" for the interrupted-shadow case.
+            # Empty substrate with a published identity: an UNSCOPED build is
+            # equivalent to a full build (every paper is missing), so it is
+            # downgraded.  A papers-SCOPED request must NOT be: nothing in an
+            # empty table can mix vector spaces (identity / layout drift are
+            # gated separately below and still route through shadow), and
+            # forcing a full rebuild here would either refuse the request or
+            # re-embed the whole library for a one-paper job.  Scoped resume
+            # just initialises the table for the requested keys; other papers
+            # remain visible as missing and are repaired by their own resume.
             if (
                 not _substrate.has_any_rows
                 and _substrate.identity_version > 0
                 and not _recover_candidate
+                and keys is None
             ):
                 resume = False
             else:

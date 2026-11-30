@@ -147,6 +147,29 @@ def _resolve_entry_pdf(vault: Path, entry: dict[str, Any]) -> Path | None:
     return None
 
 
+def _is_no_embeddable_content(
+    *,
+    ocr_usable: bool,
+    expected_total: int,
+    manifest_ocr_hash: str,
+    published_ocr_hash: str,
+    ocr_hash_pending: bool,
+    lineage_stale: bool,
+) -> bool:
+    """True when memory was built for the CURRENT OCR result and yielded no
+    body or object units at all.  Such a paper has nothing to embed: it is a
+    normal text-only terminal state, not a pipeline failure."""
+    return bool(
+        ocr_usable
+        and expected_total == 0
+        and not lineage_stale
+        and not ocr_hash_pending
+        and manifest_ocr_hash
+        and published_ocr_hash
+        and manifest_ocr_hash == published_ocr_hash
+    )
+
+
 def _estimate_pdf_pages(pdf_path: Path | None) -> int:
     """Count PDF pages using lazy PyMuPDF import so hot CLI paths stay light."""
     if pdf_path is None or not pdf_path.is_file():
@@ -878,7 +901,9 @@ def observe_vault_vector_truth(
         else:
             val_b = valid_body_units.get(pid, 0)
             val_o = valid_obj_units.get(pid, 0)
-            body_sem_ready = bool(exp_b > 0 and val_b >= exp_b)
+            # A paper whose only embeddable content is figure/table captions
+            # (no body units) is body-ready by vacuity: objects carry the check.
+            body_sem_ready = bool((exp_b > 0 and val_b >= exp_b) or (exp_b == 0 and exp_o > 0))
             obj_sem_ready = bool(exp_o == 0 or val_o >= exp_o)
             sem_ready = bool(body_sem_ready and obj_sem_ready)
 
@@ -985,6 +1010,7 @@ def plan_index_run(
 
     no_pdf_keys: list[str] = []
     pdf_file_missing_keys: list[str] = []
+    no_embeddable_keys: list[str] = []
     needs_ocr_keys: list[str] = []
     needs_derived_rebuild_keys: list[str] = []
     skip_ocr_keys: list[str] = []
@@ -1047,9 +1073,23 @@ def plan_index_run(
                 or (pub_ocr_hash and manifest_ocr_hash and pub_ocr_hash != manifest_ocr_hash)
             )
         )
+        expected_object_count_pt = int(pt.get("expected_object_count", 0) or 0)
+        expected_total = expected_unit_count + expected_object_count_pt
+        # Retrieval content = body units OR object (figure/table) units: a paper
+        # whose only embeddable text is its captions is still searchable.
         retrieval_current = bool(
-            ocr_usable and expected_unit_count > 0 and not ocr_hash_mismatch and not lineage_stale
+            ocr_usable and expected_total > 0 and not ocr_hash_mismatch and not lineage_stale
         )
+        no_embeddable = _is_no_embeddable_content(
+            ocr_usable=ocr_usable,
+            expected_total=expected_total,
+            manifest_ocr_hash=manifest_ocr_hash,
+            published_ocr_hash=pub_ocr_hash,
+            ocr_hash_pending=pub_pending,
+            lineage_stale=lineage_stale,
+        )
+        if no_embeddable:
+            no_embeddable_keys.append(key)
         effective_semantic_ready = bool(ocr_usable and retrieval_current and semantic_ready)
         effective_semantic_verified = bool(effective_semantic_ready and lineage_state == "current")
         if compat_state != "compatible" or lineage_stale or ocr_hash_mismatch or not ocr_usable:
@@ -1110,7 +1150,7 @@ def plan_index_run(
             current_status = derive_paper_index_status(
                 has_pdf=True,
                 has_ocr=True,
-                body_units_count=expected_unit_count if retrieval_current else 0,
+                body_units_count=expected_total if retrieval_current else 0,
                 valid_vector_count=effective_valid_vecs,
                 ocr_status=ocr_status,
             )
@@ -1122,6 +1162,8 @@ def plan_index_run(
                 and not vector_rebuild_required
             ):
                 already_indexed_keys.append(key)
+            elif no_embeddable:
+                pass  # memory is current and yielded nothing embeddable: terminal, nothing to do
             else:
                 if not retrieval_current:
                     needs_memory_keys.append(key)
@@ -1226,6 +1268,7 @@ def plan_index_run(
         "already_indexed_keys": already_indexed_keys,
         "no_pdf_keys": no_pdf_keys,
         "pdf_file_missing_keys": pdf_file_missing_keys,
+        "no_embeddable_keys": no_embeddable_keys,
         "needs_ocr_pages": needs_ocr_pages,
         "ocr_configured": ocr_configured,
         "embedding_configured": embedding_configured,
@@ -1509,7 +1552,10 @@ def _settle_final_statuses(
         )
         has_ocr_now = bool(ocr_usable)
         pt = db_papers.get(key, {})
-        has_mem_real = int(pt.get("expected_unit_count", 0) or 0) > 0
+        expected_total_real = int(pt.get("expected_unit_count", 0) or 0) + int(
+            pt.get("expected_object_count", 0) or 0
+        )
+        has_mem_real = expected_total_real > 0
         sem_ready_real = bool(pt.get("semantic_ready", False))
         lineage_stale = bool(pt.get("lineage_stale", False))
         manifest_ocr_hash = str(pt.get("manifest_ocr_hash") or "")
@@ -1533,6 +1579,19 @@ def _settle_final_statuses(
         elif key in ocr_failed or key in der_fail_set or key in mem_failed:
             outcomes_by_key[key] = "failed"
             final_status_by_key[key] = "needs_repair"
+        elif _is_no_embeddable_content(
+            ocr_usable=bool(has_ocr_now),
+            expected_total=expected_total_real,
+            manifest_ocr_hash=manifest_ocr_hash,
+            published_ocr_hash=pub_ocr_hash,
+            ocr_hash_pending=pub_pending,
+            lineage_stale=lineage_stale,
+        ):
+            # Memory is current for this OCR and produced nothing embeddable
+            # (no body and no figure/table units): a normal text-only terminal
+            # state — never a failure, never retried.
+            outcomes_by_key[key] = "already_current"
+            final_status_by_key[key] = "indexed_text_only"
         elif key in embed_failed or key in blocked_embed_set:
             if retrieval_current:
                 outcomes_by_key[key] = "blocked" if key in blocked_embed_set else "partial"

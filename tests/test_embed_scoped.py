@@ -598,21 +598,56 @@ class TestResumeResetRouting:
             "shadow route proves the caller intent survived"
         )
 
-    def test_requested_resume_no_rows_gate_fails_scoped(self, tmp_path: Path) -> None:
-        """Isolated #166 P0-3: same downgrade, papers-scoped request must
-        fail fast before any mutation."""
+    def test_empty_substrate_with_published_identity_scoped_resume_initializes(self, tmp_path: Path) -> None:
+        """An empty vector table (identity published, zero rows) must not force a
+        full rebuild for a papers-scoped request: nothing can mix vector spaces,
+        so the scoped resume initialises the table for the requested keys only —
+        no shadow build, no whole-library re-embed, no refusal."""
         canonical_test_config(tmp_path, system_dir="System")
         self._isolated_resume_db(tmp_path, ("A",))
 
         from unittest.mock import patch
+        from tests.test_pr9c_streaming_embed import EncodedPayload, PaperEncodedBundle
+        from paperforge.embedding.build_target import ShadowBuild
 
-        with patch("paperforge.services.embedding.encode_paper_job") as enc, \
+        encoded: list[str] = []
+
+        def encode(vault, job):
+            encoded.append(job.paper_id)
+            bundle = _make_bundle(job.paper_id, n_chunks=1)
+            return PaperEncodedBundle(
+                paper_id=bundle.paper_id,
+                payloads=[
+                    EncodedPayload(
+                        collection_name=p.collection_name,
+                        texts=p.texts,
+                        ids=p.ids,
+                        metadatas=p.metadatas,
+                        embeddings=[[0.1] * 3 for _ in p.embeddings],
+                    )
+                    for p in bundle.payloads
+                ],
+                chunk_count=bundle.chunk_count,
+            )
+
+        prepared: list[str] = []
+        orig_prepare = ShadowBuild.prepare
+
+        def spy_prepare(self):
+            prepared.append("prepare")
+            return orig_prepare(self)
+
+        with patch("paperforge.services.embedding.encode_paper_job", side_effect=encode), \
+             patch("paperforge.services.embedding.prepare_payloads_for_entry",
+                   side_effect=lambda vault, key, *a, **k: _payloads_for(key)), \
              patch("paperforge.services.embedding.ensure_vec_tables", return_value=3), \
              patch("paperforge.services.embedding.delete_paper_vectors"), \
-             patch("paperforge.services.embedding.write_encoded_payload"):
+             patch("paperforge.services.embedding.write_encoded_payload"), \
+             patch.object(ShadowBuild, "prepare", spy_prepare):
             rc = run_build(tmp_path, _papers(("A",)), keys=["A"], resume=True)
-        assert rc == 1
-        enc.assert_not_called()
+        assert rc == 0
+        assert encoded == ["A"]
+        assert prepared == [], "scoped resume on an empty substrate must not route through a shadow rebuild"
 
     def test_pristine_substrate_scoped_resume_initializes(self, tmp_path: Path) -> None:
         """#167 P0-4: pristine substrate (no rows AND no published identity

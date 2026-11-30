@@ -893,7 +893,10 @@ pub fn handle_base_snapshot_with_bg(
             0
         };
         let mut vec_cnt = val_b + val_o;
-        let mut body_sem_ready = substrate_compatible && !lin_stale && body_cnt > 0 && val_b >= body_cnt;
+        // Caption-only papers (no body units, but object units) are body-ready by vacuity.
+        let mut body_sem_ready = substrate_compatible
+            && !lin_stale
+            && ((body_cnt > 0 && val_b >= body_cnt) || (body_cnt == 0 && obj_cnt > 0));
         let mut obj_sem_ready = substrate_compatible && !lin_stale && (obj_cnt == 0 || val_o >= obj_cnt);
         let mut sem_ready = body_sem_ready && obj_sem_ready;
 
