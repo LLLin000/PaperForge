@@ -1104,11 +1104,30 @@ export class PaperForgeStatusView extends ItemView {
     const totalPapers = items.length;
     let pdfReady = 0,
       ocrDone = 0,
-      deepReadDone = 0;
+      deepReadDone = 0,
+      indexedCount = 0,
+      ocrOnlyCount = 0,
+      indexingCount = 0,
+      needsRepairCount = 0,
+      pdfOnlyCount = 0;
     for (const item of items) {
       if (item.has_pdf) pdfReady++;
       if (item.ocr_status === "done") ocrDone++;
       if (item.deep_reading_status === "done") deepReadDone++;
+      const st =
+        item.index_status ||
+        (item.ocr_status === "done"
+          ? (item.valid_vector_count ?? 0) > 0
+            ? "indexed"
+            : "indexed_text_only"
+          : item.has_pdf
+            ? "pdf_only"
+            : "no_pdf");
+      if (st === "indexed") indexedCount++;
+      else if (st === "indexed_text_only") ocrOnlyCount++;
+      else if (st === "indexing" && item.has_pdf) indexingCount++;
+      else if (st === "needs_repair" && item.has_pdf) needsRepairCount++;
+      else if (st === "pdf_only") pdfOnlyCount++;
     }
     // Recovery guidance is rendered by the mode shell (#244), so it is
     // visible in every mode — not only here.
@@ -1138,6 +1157,43 @@ export class PaperForgeStatusView extends ItemView {
       pill.createEl("span", {
         cls: "paperforge-snapshot-label",
         text: " " + s.label,
+      });
+    }
+    if (pdfReady > 0) {
+      const idxSummary = view.createEl("div", {
+        cls: "pf-sb-index-summary",
+        attr: { "data-pf-testid": "sidebar-index-summary" },
+      });
+      const bar = idxSummary.createEl("div", { cls: "pf-sb-index-bar" });
+      const idxSeg = bar.createEl("span", { cls: "is-indexed" });
+      idxSeg.style.width = `${(indexedCount / pdfReady) * 100}%`;
+      const ocrSeg = bar.createEl("span", { cls: "is-ocr" });
+      ocrSeg.style.width = `${(ocrOnlyCount / pdfReady) * 100}%`;
+      if (indexingCount > 0) {
+        const ingSeg = bar.createEl("span", { cls: "is-indexing" });
+        ingSeg.style.width = `${(indexingCount / pdfReady) * 100}%`;
+      }
+      if (needsRepairCount > 0) {
+        const repSeg = bar.createEl("span", { cls: "is-repair" });
+        repSeg.style.width = `${(needsRepairCount / pdfReady) * 100}%`;
+      }
+      const pdfSeg = bar.createEl("span", { cls: "is-pdf" });
+      pdfSeg.style.width = `${(pdfOnlyCount / pdfReady) * 100}%`;
+      const parts = [
+        `${t("index_status_indexed") || "已索引"} ${indexedCount}`,
+        `${t("index_status_ocr_only") || "已 OCR"} ${ocrOnlyCount}`,
+        ...(indexingCount > 0
+          ? [`${t("index_status_indexing") || "索引中"} ${indexingCount}`]
+          : []),
+        ...(needsRepairCount > 0
+          ? [
+              `${t("index_status_needs_repair") || "待修复"} ${needsRepairCount}`,
+            ]
+          : []),
+        `${t("index_status_pdf_only") || "仅 PDF"} ${pdfOnlyCount}`,
+      ];
+      idxSummary.createEl("div", {
+        text: parts.join(" · "),
       });
     }
     const statusSection = view.createEl("div", {
@@ -1180,7 +1236,7 @@ export class PaperForgeStatusView extends ItemView {
     const tokenRow = this._renderSystemStatusRow(
       statusGrid,
       t("dash_row_ocr_token"),
-      "checking",
+      "optional",
       t("dash_checking") || "Checking…"
     );
     void this._getClient()
@@ -1190,17 +1246,20 @@ export class PaperForgeStatusView extends ItemView {
           if (!tokenRow.isConnected) return;
           const dot = tokenRow.querySelector(".paperforge-status-dot");
           dot?.classList.toggle("ok", available);
-          dot?.classList.toggle("fail", !available);
+          dot?.classList.toggle("optional", !available);
+          dot?.classList.remove("fail");
           const detail = tokenRow.querySelector(".paperforge-status-detail");
           if (detail)
             detail.textContent = available
               ? t("dash_configured")
-              : t("dash_not_set");
+              : t("dash_status_optional_unset") || t("dash_not_set");
         },
         () => {
           if (!tokenRow.isConnected) return;
           const detail = tokenRow.querySelector(".paperforge-status-detail");
-          if (detail) detail.textContent = t("dash_status_unavailable");
+          if (detail)
+            detail.textContent =
+              t("dash_status_optional_unset") || t("dash_status_unavailable");
         }
       );
     const vp2 =
@@ -1221,11 +1280,13 @@ export class PaperForgeStatusView extends ItemView {
       ? t("dash_configured")
       : memReasonLocalized !== memReasonKey
         ? memReasonLocalized
-        : (memEnv?.reason?.text ?? t("dash_unknown"));
+        : t("dash_status_optional_unset") ||
+          memEnv?.reason?.text ||
+          t("dash_unknown");
     this._renderSystemStatusRow(
       statusGrid,
       t("dash_row_memory"),
-      memOk ? "healthy" : "fail",
+      memOk ? "healthy" : "optional",
       memDetail
     );
     const hasIssues = !indexOk || !exportOk;
@@ -1359,18 +1420,6 @@ export class PaperForgeStatusView extends ItemView {
     globalSyncBtn.addEventListener("click", () => {
       void this._runLibrarySync();
     });
-    const globalOcrBtn = btnsRow.createEl("button", {
-      cls: "paperforge-contextual-btn",
-    });
-    const ocrIcon = globalOcrBtn.createEl("span", {
-      cls: "paperforge-contextual-btn-icon",
-    });
-    setPfIcon(ocrIcon, "file-text", 14);
-    globalOcrBtn.createEl("span", { text: t("dash_run_ocr") });
-    globalOcrBtn.addEventListener("click", () => {
-      const action = ACTIONS.find((a) => a.id === "paperforge-ocr");
-      if (action) this._runAction(action, globalOcrBtn);
-    });
   }
 
   /** Guide users to install the external Core, then return to configure this Vault. */
@@ -1464,7 +1513,11 @@ export class PaperForgeStatusView extends ItemView {
     const row = container.createEl("div", { cls: "paperforge-status-row" });
     const dot = row.createEl("span", { cls: "paperforge-status-dot" });
     dot.addClass(
-      status === "healthy" || status === "configured" ? "ok" : "fail"
+      status === "healthy" || status === "configured"
+        ? "ok"
+        : status === "optional"
+          ? "optional"
+          : "fail"
     );
     row.createEl("span", { cls: "paperforge-status-label", text: label });
     row.createEl("span", {
@@ -1554,38 +1607,60 @@ export class PaperForgeStatusView extends ItemView {
     const stripRight = strip.createEl("div", {
       cls: "paperforge-status-strip-right",
     });
-    const items = [
-      { key: "pdf", label: "PDF", ok: entry.has_pdf === true },
-      {
-        key: "ocr",
-        label: "OCR",
-        ok: entry.ocr_status === "done",
-        pending: ["pending", "queued", "processing", "nopdf"].includes(
-          entry.ocr_status || ""
-        ),
-        fail: ["failed", "blocked", "done_incomplete"].includes(
-          entry.ocr_status || ""
-        ),
+    const derivedStatus: string =
+      entry.index_status ||
+      (["failed", "blocked", "done_incomplete"].includes(entry.ocr_status || "")
+        ? "needs_repair"
+        : ["queued", "processing"].includes(entry.ocr_status || "")
+          ? "indexing"
+          : entry.ocr_status === "done"
+            ? (entry.valid_vector_count ?? 0) > 0
+              ? "indexed"
+              : "indexed_text_only"
+            : entry.has_pdf
+              ? "pdf_only"
+              : "no_pdf");
+    const statusBadgeMeta: Record<string, { cls: string; text: string }> = {
+      indexed: {
+        cls: "is-done",
+        text: t("index_status_indexed") || "已索引",
       },
-      {
-        key: "deep",
-        label: t("dash_pill_deep"),
-        ok:
-          entry.deep_reading_status === "done" ||
-          entry.deep_reading_status === "complete",
+      indexed_text_only: {
+        cls: "is-info",
+        text: t("index_status_ocr_only") || "已 OCR",
       },
-    ];
-    for (const item of items) {
-      const pill = stripLeft.createEl("span", {
-        cls: "paperforge-status-pill",
+      indexing: {
+        cls: "is-running",
+        text: t("index_status_indexing") || "索引中",
+      },
+      needs_repair: {
+        cls: "is-warn",
+        text: t("index_status_needs_repair") || "待修复",
+      },
+      no_pdf: {
+        cls: "is-muted",
+        text: t("index_status_no_pdf") || "无 PDF",
+      },
+      pdf_only: {
+        cls: "is-pending",
+        text: t("index_status_pdf_only") || "仅 PDF",
+      },
+    };
+    const metaBadge =
+      statusBadgeMeta[derivedStatus] || statusBadgeMeta.pdf_only;
+    stripLeft.createEl("span", {
+      cls: `pf-badge-outline ${metaBadge.cls}`,
+      text: metaBadge.text,
+      attr: { "data-pf-testid": "paper-index-status-badge" },
+    });
+    if (
+      entry.deep_reading_status === "done" ||
+      entry.deep_reading_status === "complete"
+    ) {
+      stripLeft.createEl("span", {
+        cls: "pf-badge-outline is-done",
+        text: t("dash_pill_deep"),
       });
-      let statusCls = "pending";
-      if (item.ok) statusCls = "ok";
-      else if (item.fail) statusCls = "fail";
-      else if (item.pending) statusCls = "pending";
-      pill.addClass(statusCls);
-      pill.createEl("span", { cls: "paperforge-status-pill-dot" });
-      pill.createEl("span", { text: item.label });
     }
     if (entry.pdf_path) {
       const pdfBtn = stripRight.createEl("button", {
@@ -1659,6 +1734,25 @@ export class PaperForgeStatusView extends ItemView {
         }
       });
       if (noteLink) {
+        const noteBtn = stripRight.createEl("button", {
+          cls: "paperforge-contextual-btn",
+          attr: { "data-pf-testid": "open-paper-note" },
+        });
+        const noteIcon = noteBtn.createEl("span", {
+          cls: "paperforge-contextual-btn-icon",
+        });
+        setPfIcon(noteIcon, "book-open", 14);
+        noteBtn.createEl("span", {
+          text: t("base_open_note") || "打开笔记",
+        });
+        noteBtn.addEventListener("click", () => {
+          void openVaultFileSafely(this.app, {
+            filePath: noteLink,
+            zoteroKey: key,
+            preferRootLeaf: true,
+          });
+        });
+
         const splitBtn = stripRight.createEl("button", {
           cls: "paperforge-contextual-btn",
           attr: { "data-pf-testid": "open-split-reading" },
@@ -1680,16 +1774,60 @@ export class PaperForgeStatusView extends ItemView {
         });
       }
     }
-    // Version history button — always visible, versions mode handles empty state
-    const verBtn = stripRight.createEl("button", {
-      cls: "paperforge-contextual-btn",
+    if (derivedStatus === "pdf_only") {
+      const idxCtaRow = view.createEl("div", { cls: "pf-sb-index-summary" });
+      const idxBtn = idxCtaRow.createEl("button", {
+        cls: "paperforge-contextual-btn primary",
+        attr: { "data-pf-testid": "sidebar-index-paper" },
+      });
+      idxBtn.createEl("span", {
+        text: t("dash_index_this_paper") || "为本篇建立索引",
+      });
+      idxBtn.addEventListener("click", () => {
+        const pfPlugin = (this.app as any).plugins?.plugins?.["paperforge"];
+        if (typeof pfPlugin?.requestIndexRun === "function") {
+          void pfPlugin.requestIndexRun({ kind: "papers", keys: [key!] });
+        } else if (typeof pfPlugin?.requestOcrRun === "function") {
+          void pfPlugin.requestOcrRun({ kind: "papers", keys: [key!] });
+        }
+      });
+    } else if (derivedStatus === "indexed_text_only") {
+      const hintRow = view.createEl("div", { cls: "pf-sb-index-summary" });
+      hintRow.createEl("span", {
+        text:
+          t("dash_upgrade_vectors_hint") ||
+          "已完成 OCR · 可零 OCR 费补全语义向量升级为「已索引」",
+      });
+    }
+    this._renderPaperOverviewCard(view, entry);
+    this._renderLivingMemoryCard(view, key);
+    if (
+      entry.next_step === "ready" &&
+      (entry.deep_reading_status === "done" ||
+        entry.deep_reading_status === "complete")
+    ) {
+      const complete = view.createEl("div", { cls: "paperforge-complete-row" });
+      const checkEl = complete.createEl("span", { cls: "pf-complete-icon" });
+      setPfIcon(checkEl, "check", 14);
+      complete.createEl("span", {
+        text: t("dash_ready_to_use"),
+      });
+    } else {
+      this._renderNextStepCard(view, entry, key);
+    }
+    this._renderRecentDiscussionCard(view, entry);
+    this._renderPaperTechnicalDetails(view, entry);
+    // Low-frequency Version History entry placed cleanly below main reading workflow
+    const verFooter = view.createEl("div", {
+      cls: "paperforge-technical-footer",
+    });
+    const verBtn = verFooter.createEl("button", {
+      cls: "pf-btn pf-btn-ghost",
       attr: { "data-pf-testid": "version-history" },
     });
     verBtn.createEl("span", { text: t("version_panel_title") });
     verBtn.addEventListener("click", () => {
       const k = key!;
-      // Python authority: manifest entries + legacy backup recognition +
-      // canonical artifact paths. The modal only reads those paths.
       void (async () => {
         const client = this._getClient();
         if (!client) {
@@ -1739,24 +1877,6 @@ export class PaperForgeStatusView extends ItemView {
         }
       })();
     });
-    this._renderPaperOverviewCard(view, entry);
-    this._renderLivingMemoryCard(view, key);
-    if (
-      entry.next_step === "ready" &&
-      (entry.deep_reading_status === "done" ||
-        entry.deep_reading_status === "complete")
-    ) {
-      const complete = view.createEl("div", { cls: "paperforge-complete-row" });
-      const checkEl = complete.createEl("span", { cls: "pf-complete-icon" });
-      setPfIcon(checkEl, "check", 14);
-      complete.createEl("span", {
-        text: t("dash_ready_to_use"),
-      });
-    } else {
-      this._renderNextStepCard(view, entry, key);
-    }
-    this._renderRecentDiscussionCard(view, entry);
-    this._renderPaperTechnicalDetails(view, entry);
     this.renderSearchSection(view);
   }
 

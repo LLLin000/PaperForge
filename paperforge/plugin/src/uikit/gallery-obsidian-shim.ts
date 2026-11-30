@@ -705,6 +705,22 @@ export function createMockPdfDoc() {
   };
 }
 
+export async function requestUrl(_opts?: unknown): Promise<{
+  status: number;
+  text: string;
+  json: unknown;
+  headers: Record<string, string>;
+  arrayBuffer: ArrayBuffer;
+}> {
+  return {
+    status: 200,
+    text: "{}",
+    json: {},
+    headers: {},
+    arrayBuffer: new ArrayBuffer(0),
+  };
+}
+
 export async function loadPdfJs(): Promise<unknown> {
   return {
     getDocument: () => ({

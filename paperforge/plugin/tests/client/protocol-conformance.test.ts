@@ -113,6 +113,7 @@ const CONFIRMATION_REQUIRED = [
   "embed.resume",
   "foundation.repair",
   "foundation.update",
+  "index.run",
   "library.prune",
   "memory.build",
   "memory.rebuild",
@@ -122,6 +123,7 @@ const STREAM_ACTIONS = [
   "embed.build",
   "embed.resume",
   "foundation.update",
+  "index.run",
   "ocr.rebuild_derived",
   "ocr.run",
 ];
@@ -342,6 +344,7 @@ describe(
           "embed.resume",
           "foundation.repair",
           "foundation.update",
+          "index.run",
           "library.prune",
           "memory.build",
           "memory.rebuild",

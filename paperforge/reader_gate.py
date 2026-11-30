@@ -43,6 +43,7 @@ def filter_readable(vault: Path, hits: list[dict[str, Any]], *, require_vector: 
     # Observe only the hit papers' lineage; fall back to the full probe
     # only when hits carry no paper_id at all.
     from paperforge.lineage import observe_lineage_papers, probe_lineage
+    from paperforge.services.index_pipeline import is_paper_ocr_invalidated
 
     paper_ids = sorted({str(h.get("paper_id", "")) for h in hits if h.get("paper_id")})
     try:
@@ -55,6 +56,7 @@ def filter_readable(vault: Path, hits: list[dict[str, Any]], *, require_vector: 
         return []
     papers = probe.get("papers", {})
 
+    invalidated_cache: dict[tuple[str, bool], bool] = {}
     out: list[dict[str, Any]] = []
     for hit in hits:
         paper_id = str(hit.get("paper_id", ""))
@@ -65,5 +67,16 @@ def filter_readable(vault: Path, hits: list[dict[str, Any]], *, require_vector: 
             continue  # mismatched retrieval chain → never serve
         if require_vector and state.get("vector") not in ("current", "incomplete"):
             continue  # mismatched vector chain → never serve
+        if paper_id:
+            allow_inc = state.get("retrieval") == "incomplete"
+            ckey = (paper_id, allow_inc)
+            if ckey not in invalidated_cache:
+                invalidated_cache[ckey], _ = is_paper_ocr_invalidated(
+                    vault,
+                    paper_id,
+                    allow_incomplete_no_fulltext=allow_inc,
+                )
+            if invalidated_cache[ckey]:
+                continue
         out.append(hit)
     return out

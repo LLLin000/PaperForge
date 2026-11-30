@@ -199,18 +199,30 @@ def _collect_anchored_content(
     """Build lightweight `[p.N·anchor_id]` tagged content + object catalog for Agents."""
     from paperforge.config import paperforge_paths
     from paperforge.core.io import read_json, read_jsonl
+    from paperforge.services.index_pipeline import is_ocr_dir_usable_for_blocks
 
     paths = paperforge_paths(vault)
-    ocr_dir = Path(paths["ocr"]) / paper_key
+    ocr_root = Path(paths["ocr"])
+    ocr_dir = ocr_root / paper_key
     structured_path = ocr_dir / "structure" / "blocks.structured.jsonl"
+    ocr_invalidated = False
+    ocr_state = "missing"
+    if ocr_dir.is_dir():
+        ocr_usable, ocr_state = is_ocr_dir_usable_for_blocks(ocr_root, paper_key, pdf_path=pdf)
+        ocr_invalidated = not ocr_usable
+
     blocks: list[dict] = []
     reading_mode = "native_pdf"
     reading_note = (
+        f"OCR artifacts are {ocr_state}; fell back to current native PDF blocks. "
+        if ocr_invalidated
+        else ""
+    ) + (
         "Native PDF text mode: tables or scanned areas may need `paperforge_view_pdf` "
         "or OCR for higher structural confidence."
     )
 
-    if structured_path.exists():
+    if not ocr_invalidated and structured_path.exists():
         for b in read_jsonl(structured_path):
             if b.get("text"):
                 blocks.append(b)
@@ -258,8 +270,16 @@ def _collect_anchored_content(
         if page_set is not None and pno not in page_set:
             continue
         sec_path = str(b.get("section_path") or b.get("section_title") or "")
-        txt = " ".join(str(b.get("text") or "").split())
-        if sec_low and sec_low not in sec_path.lower() and sec_low not in txt.lower():
+        role = str(b.get("role") or "").strip().lower()
+        raw_text = str(b.get("text") or "")
+        if role in {"table", "formula", "equation", "display_formula", "code", "table_body"}:
+            txt = raw_text.strip()
+        else:
+            txt = " ".join(raw_text.split())
+        if not txt:
+            continue
+        is_heading = role in {"heading", "section_header", "title"}
+        if sec_low and sec_low not in sec_path.lower() and not (is_heading and sec_low in txt.lower()):
             continue
         if pno != current_page:
             current_page = pno
@@ -273,43 +293,44 @@ def _collect_anchored_content(
         lines.append(f"[p.{pno}·{bid}]{sec_tag} {txt}")
 
     objects: list[dict] = []
-    for fname, list_key, kind in (
-        ("figure_inventory.json", "matched_figures", "figure"),
-        ("table_inventory.json", "matched_tables", "table"),
-    ):
-        inv_path = ocr_dir / "structure" / fname
-        if not inv_path.exists():
-            continue
-        inv = read_json(inv_path)
-        for entry in inv.get(list_key) or inv.get("tables") or inv.get("figures") or []:
-            if not isinstance(entry, dict):
+    if not ocr_invalidated:
+        for fname, list_key, kind in (
+            ("figure_inventory.json", "matched_figures", "figure"),
+            ("table_inventory.json", "matched_tables", "table"),
+        ):
+            inv_path = ocr_dir / "structure" / fname
+            if not inv_path.exists():
                 continue
-            oid = str(
-                entry.get("figure_id") or entry.get("table_id") or entry.get("id") or ""
-            ).strip()
-            if not oid and kind == "table":
-                num = entry.get("table_number") or entry.get("formal_table_number")
-                if num is not None and str(num).strip().isdigit():
-                    oid = f"table_{int(num):03d}"
-            elif not oid and kind == "figure":
-                num = entry.get("figure_number")
-                if num is not None and str(num).strip().isdigit():
-                    oid = f"figure_{int(num):03d}"
-            if not oid:
-                continue
-            objects.append(
-                {
-                    "id": oid,
-                    "kind": kind,
-                    "page": int(entry.get("page") or 1),
-                    "caption": str(
-                        entry.get("caption_text")
-                        or entry.get("caption")
-                        or entry.get("text")
-                        or ""
-                    )[:200],
-                }
-            )
+            inv = read_json(inv_path)
+            for entry in inv.get(list_key) or inv.get("tables") or inv.get("figures") or []:
+                if not isinstance(entry, dict):
+                    continue
+                oid = str(
+                    entry.get("figure_id") or entry.get("table_id") or entry.get("id") or ""
+                ).strip()
+                if not oid and kind == "table":
+                    num = entry.get("table_number") or entry.get("formal_table_number")
+                    if num is not None and str(num).strip().isdigit():
+                        oid = f"table_{int(num):03d}"
+                elif not oid and kind == "figure":
+                    num = entry.get("figure_number")
+                    if num is not None and str(num).strip().isdigit():
+                        oid = f"figure_{int(num):03d}"
+                if not oid:
+                    continue
+                objects.append(
+                    {
+                        "id": oid,
+                        "kind": kind,
+                        "page": int(entry.get("page") or 1),
+                        "caption": str(
+                            entry.get("caption_text")
+                            or entry.get("caption")
+                            or entry.get("text")
+                            or ""
+                        )[:200],
+                    }
+                )
 
     return "\n".join(lines), objects, reading_mode, reading_note
 
@@ -333,7 +354,27 @@ def _read_full_or_pages(
 
     ft = _resolve_fulltext_path(vault, paper) if source in ("auto", "fulltext") else None
     pdf = _resolve_pdf_file(vault, paper) if source in ("auto", "pdf") else None
+    pdf_for_validity = pdf or _resolve_pdf_file(vault, paper)
     paper_key = paper["zotero_key"]
+
+    stale_ocr_reason = ""
+    if ft is not None:
+        from paperforge.config import paperforge_paths
+        from paperforge.services.index_pipeline import is_ocr_dir_usable_for_fulltext
+
+        ocr_root = paperforge_paths(vault)["ocr"]
+        if (ocr_root / paper_key).is_dir():
+            ocr_usable, ocr_state = is_ocr_dir_usable_for_fulltext(ocr_root, paper_key, pdf_path=pdf_for_validity)
+            if not ocr_usable:
+                if source == "fulltext":
+                    return None, PFError(
+                        code=ErrorCode.PRECONDITION_FAILED,
+                        message=f"OCR artifacts are {ocr_state}; re-index before reading fulltext",
+                    )
+                ft = None
+                stale_ocr_reason = (
+                    f"OCR artifacts are {ocr_state}; bypassed stale OCR fulltext in favor of current PDF"
+                )
 
     content = ""
     src_label = ""
@@ -418,11 +459,11 @@ def _read_full_or_pages(
 
     truncated = False
     reading_mode = "ocr_fulltext" if ft is not None else "native_pdf"
-    reading_note = ""
+    reading_note = stale_ocr_reason
     objects: list[dict] = []
 
     if with_anchors:
-        anchored_text, objects, reading_mode, reading_note = _collect_anchored_content(
+        anchored_text, objects, reading_mode, anchored_note = _collect_anchored_content(
             vault,
             paper_key,
             pdf or _resolve_pdf_file(vault, paper),
@@ -431,6 +472,8 @@ def _read_full_or_pages(
         )
         if anchored_text.strip():
             content = anchored_text
+        if anchored_note:
+            reading_note = anchored_note
 
     if max_chars > 0 and len(content) > max_chars:
         content = content[:max_chars]
@@ -448,6 +491,8 @@ def _read_full_or_pages(
         out["reading_mode"] = reading_mode
         out["reading_note"] = reading_note
         out["objects"] = objects
+    elif reading_note:
+        out["reading_note"] = reading_note
     return out, None
 
 

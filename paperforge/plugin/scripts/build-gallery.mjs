@@ -21,6 +21,8 @@ const nodeBuiltins = new Set([
   "os",
   "https",
   "http",
+  "tls",
+  "net",
   "child_process",
   "crypto",
   "stream",

@@ -295,14 +295,28 @@ def hybrid_search(
             ensure_vec_extension(conn)
         except Exception:
             pass
-        bm25_results: list[dict] = _bm25_search(conn, query_variants, limit * 2, paper_id=paper_id, domain=domain)
+        bm25_results: list[dict] = _bm25_search(conn, query_variants, limit * 3, paper_id=paper_id, domain=domain)
         try:
             vec_results: list[dict] = _vec_search(
-                conn, vault, query, limit * 2, paper_id=paper_id,
+                conn, vault, query, limit * 3, paper_id=paper_id,
                 domain=domain, query_embedding=query_embedding,
             )
         except Exception:
             vec_results = []
+
+        from paperforge.services.index_pipeline import is_paper_ocr_invalidated
+
+        inv_cache: dict[str, bool] = {}
+
+        def _not_invalidated(pid: str) -> bool:
+            if not pid:
+                return False
+            if pid not in inv_cache:
+                inv_cache[pid], _ = is_paper_ocr_invalidated(vault, pid)
+            return not inv_cache[pid]
+
+        bm25_results = [r for r in bm25_results if _not_invalidated(str(r.get("paper_id") or ""))]
+        vec_results = [r for r in vec_results if _not_invalidated(str(r.get("paper_id") or ""))]
 
         fused = _fuse_results(bm25_results, vec_results, limit)
 

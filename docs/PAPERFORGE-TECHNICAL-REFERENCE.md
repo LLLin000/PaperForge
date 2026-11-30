@@ -3,7 +3,7 @@
 
 # PaperForge 全量技术参考手册（Compiled Technical Reference）
 
-> **版本**：`2.0.16` | **章节数**：`15` | **分册指纹**：`sha256:70f51a954fbdddae`
+> **版本**：`2.0.17` | **章节数**：`15` | **分册指纹**：`sha256:a7f5d665c6a46b34`
 >
 > 本文档由 `scripts/build_technical_reference.py` 从 `docs/handbook/01`–`14` 自动汇编而成，供维护者与 AI Agent 作为单文件全景检索底本使用。所有结构、字段、CLI、Probe、Action 与 SQLite Schema 均有自动化同步门禁 `tests/test_technical_docs_sync.py` 与源码双向锁定。
 
@@ -1391,6 +1391,7 @@ flowchart TD
 | `embed.build`         | `("all",)`          | `remote_possible` | `mutating`    | `required`     | `False`     | `True`          | `stream`         | `destructive`       | **Preflight**: 校验 `embedding` 凭据 `available`。**Handler**: `run_embedding_build(..., keys=None, force=True, resume=False)` 执行全局 Shadow 向量全量重建。                                                                                                                                     |
 | `ocr.run`             | `("all", "papers")` | `remote_possible` | `mutating`    | `required`     | `False`     | `True`          | `stream`         | `destructive`       | **Preflight**: `papers` 作用域校索引存在性（未知 key exit `2`）；校验 `ocr` 凭据 `available`；投影 `per_key`。**Handler**: `worker.ocr.run_ocr()` 并经 `settlement_payload` 规范化结算、细分 `unconfirmed`/`result_unavailable`/`rate_limited`/`blocked`/`failed`/`pending` 终态。                |
 | `ocr.rebuild_derived` | `("all", "papers")` | `local`           | `mutating`    | `none`         | `True`      | `True`          | `stream`         | `safe`              | **Preflight**: 需 `ctx.config`；`papers` 作用域投影 `per_key`；无远端费用故唯一允许 `automatic=True` 与 `confirmation="none"`。**Handler**: `all` 作用域取 `collect_maintenance_rows()` 中 `r.can_rebuild` 的 key，调用 `run_derived_rebuild_for_keys()` 本地重建衍生结构与渲染。                 |
+| `index.run`           | `("all", "papers")` | `remote_possible` | `mutating`    | `required`     | `False`     | `True`          | `stream`         | `destructive`       | **Preflight**: 校验配置、索引与作用域 key（未知 key exit `2`），调用 `plan_index_run()` 统计需新 OCR 页数并披露上传范围；若有待 OCR 论文且缺少 `ocr` 凭据则报 `credential.missing`。**Handler**: `run_index_pipeline()` 依次增量执行 OCR（跳过已 OCR）、局部非破坏式记忆 upsert 与语义向量（未配语义服务时优雅降级为 `indexed_text_only`）。 |
 
 #### 3.2 `NON_REGISTRY_ACTIONS` 声明表（共 19 项，`paperforge/actions/registry.py`）
 

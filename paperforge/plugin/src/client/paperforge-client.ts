@@ -308,6 +308,16 @@ export interface BasePaperRowDto {
   analyze: boolean;
   ocr_status: string;
   deep_reading_status: string;
+  index_status?:
+    | "indexed"
+    | "indexed_text_only"
+    | "indexing"
+    | "pdf_only"
+    | "needs_repair"
+    | "no_pdf"
+    | string;
+  body_units_count?: number;
+  valid_vector_count?: number;
   main_note_path: string;
   user_ann_count: number;
   agent_ann_count: number;
@@ -327,6 +337,69 @@ export interface ClearAgentAnnotationsResultDto {
   paper_id: string;
   deleted_count: number;
   deleted_ids: string[];
+}
+
+export interface IndexPlanDto {
+  total_selected: number;
+  needs_ocr_keys: string[];
+  skip_ocr_keys: string[];
+  needs_memory_keys: string[];
+  needs_embed_keys: string[];
+  already_indexed_keys: string[];
+  no_pdf_keys: string[];
+  needs_ocr_pages: number;
+  ocr_configured: boolean;
+  embedding_configured: boolean;
+  target_status: string;
+  target_label: string;
+  degraded_to_ocr_only: boolean;
+  upload_disclosure: string;
+  ocr_provider_label?: string;
+  embedding_provider_label?: string;
+  vector_substrate_compatible?: boolean;
+  vector_substrate_state?: string;
+  vector_rebuild_required?: boolean;
+  requires_remote_upload?: boolean;
+  plan_token?: string;
+  pdf_replaced_keys?: string[];
+}
+
+export interface PaperBoardDto {
+  paper?: Record<string, unknown>;
+  tier1_inventory?: {
+    index_status?: string;
+    derived_stale?: boolean;
+    structure_valid?: boolean;
+    ocr_asset_state?: string;
+    page_count?: number;
+    blocks_ready?: boolean;
+    fulltext_ready?: boolean;
+    body_units_count?: number;
+    expected_unit_count?: number;
+    vector_metadata_count?: number;
+    valid_vector_count?: number;
+    semantic_ready?: boolean;
+    structure_tree?: {
+      version?: string;
+      nodes?: Array<{
+        node_id?: string;
+        parent_id?: string | null;
+        title?: string;
+        path?: string[];
+        depth?: number;
+        page_span?: number[];
+        document_order?: number;
+      }>;
+    } | null;
+    objects?: Array<{
+      id?: string;
+      kind?: string;
+      page?: number;
+      caption?: string;
+    }>;
+  };
+  tier2_user_signals?: Record<string, unknown>;
+  tier3_artifact_pointers?: Record<string, unknown>;
 }
 
 export interface PaperPdfContextDto {
@@ -1884,6 +1957,28 @@ export class PaperForgeClient {
     return this._executePfResult<DashboardStatsData>(["dashboard", "--json"], {
       timeoutMs: 30000,
     });
+  }
+
+  /** Dry-run preflight plan for unified incremental `index.run` (OCR -> Memory -> Embedding). */
+  async planIndexRun(keys?: string[]): Promise<IndexPlanDto> {
+    const argv = ["index", "--dry-run", "--json"];
+    if (Array.isArray(keys) && keys.length > 0) {
+      for (const k of keys) {
+        const clean = String(k || "").trim();
+        if (clean) argv.push("--key", clean);
+      }
+    } else {
+      argv.push("--all");
+    }
+    return this._executePfResult<IndexPlanDto>(argv, { timeoutMs: 20000 });
+  }
+
+  /** Fast read-only Rust paper-board projection (<5ms). */
+  async paperBoard(key: string): Promise<PaperBoardDto> {
+    return this._executePfResult<PaperBoardDto>(
+      ["paper-board", "--key", key, "--json"],
+      { timeoutMs: 10000 }
+    );
   }
 
   // ── Display-fulltext version authority (Ticket 07 step 6 item 6) ──────

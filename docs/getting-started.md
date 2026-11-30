@@ -4,16 +4,30 @@
 
 ---
 
-## 1. 一屏极速安装与连接 Zotero（`v2.0.6+`，零 Python 前置、无需 Better BibTeX）
+## 功能边界：免费基础功能 vs 按需配置科研计算服务（BYOK）
+
+PaperForge **本身不收取任何费用**；是否启用文献索引与语义检索完全按需选择：
+
+| 能力 | 仅免费基础模式（零 API Key） | 配置科研计算服务（BYOK，直接向服务商按量付费） |
+| :--- | :---: | :---: |
+| Zotero 只读同步与分类筛选 | ✓ | ✓ |
+| 内置 PDF 阅读器与无损侧车批注 | ✓ | ✓ |
+| 文献主笔记（`.md`）与元数据检索 | ✓ | ✓ |
+| 文献结构化索引（章节树与图表资产） | — | ✓（需 **文献解析服务 OCR**） |
+| 全文与图表跨文献语义检索 / 关系关联 | — | ✓（需 **语义检索服务 Embedding**，支持云端或本地 Ollama） |
+
+---
+
+## 1. 引导式配置与连接 Zotero（零 Python 前置、无需 Better BibTeX）
 
 > [!NOTE]
 > 新手科研用户全程无需打开终端、无需提前安装 Python，也**不再强制安装 Better BibTeX 插件**：内置 Rust 守护进程（`paperforge-daemon`）会自动经由 `uv` 拉取完全隔离的托管运行时（`~/.paperforge/runtime/`），并以只读 SQLite Online Backup 快照直连 Zotero 的 `zotero.sqlite` 数据库读取文献、PDF 路径与分类树。
 
-1. 在 Obsidian 社区插件市场（或 BRAT）安装并启用 **PaperForge** 后，打开「设置 → PaperForge」即进入 **「一屏极速开启」**：
-   - **第 1 步（自动计算引擎）**：点击 **「一键启用引擎并同步文献库」**（或先部署引擎），后台静默安装隔离 Python 运行时并拉起 Rust 侧车。
-   - **第 2 步（直连 Zotero 与目录隔离）**：插件自动定位 `Zotero/zotero.sqlite` 与文献分类。如果你的 Obsidian 库根目录下**已经存在非空个人 `Literature` / `Resources` / `Bases` 文件夹**，PaperForge 会自动识别并将自身目录隔离到 `PaperForge/Literature` 等路径，绝不与原有个人笔记混杂。
-   - **实时选择 Domain 组织模式**：点击卡片即可在右侧实时预览 **选项 A（按 Zotero 顶级分类各自建子文件夹，推荐）** 或 **选项 B（全部文献平铺同目录，靠顶部胶囊在单一 Base 总表中筛选）**。
-   - **第 3 步（可选 AI / 期刊分区增强）**：OCR 与 AI 语义检索（内置 `sqlite-vec` 向量索引与硅基流动、百炼、智谱、OpenAI、Ollama 一键预设与测通按钮；无需 ChromaDB）全部收在折叠区，留空也可先用基础文献管理与 PDF 批注。
+1. 在 Obsidian 社区插件市场（或 BRAT）安装并启用 **PaperForge** 后，打开「设置 → PaperForge」即可按 **「一屏极速开启」** 或右上角切换到 **「四步分步引导」** 完成初始化：
+   - **第 1 步（了解 PaperForge & 计算引擎）**：明晰免费基础功能与 BYOK 计算服务边界；点击主按钮后在后台静默安装隔离 Python 运行时并拉起 Rust 侧车。
+   - **第 2 步（连接 Zotero 文献库）**：自动定位 `Zotero/zotero.sqlite` 与文献集合，支持**按分类文件夹范围勾选**（大库保护不盲目全选）。如果你的 Obsidian 库根目录下**已经存在非空个人 `Literature` / `Resources` / `Bases` 文件夹**，PaperForge 会自动将自身目录隔离到 `PaperForge/Literature` 等路径；支持右侧实时预览 **选项 A（按 Zotero 顶级分类建子文件夹，推荐）** 或 **选项 B（全库平铺，依靠单一 Base 总表筛选）**。
+   - **第 3 步（科研计算服务 · 按需配置，可直接跳过）**：集中配置 **文献解析服务 (OCR)**（如 PaddleOCR）与 **语义检索服务 (Embedding)**（硅基流动、百炼、智谱、OpenAI、本地 Ollama 等 6 大预设与模型拉取；内置 `sqlite-vec`，无需 ChromaDB）。留空跳过完全不影响 Zotero 同步与 PDF 批注。
+   - **第 4 步（完成与首次索引体验）**：完成基础同步后，推荐先在文献总表勾选 **1–3 篇论文点击「建立索引」** 体验结构化目录、图表跳转与全文检索，确认效果后再决定是否批量建立索引。
 2. 首次同步完成后，设置页顶部的 **10 态确定性决策树（Control Center）** 会自动转为「一切就绪」状态，老用户迁移旧版 Vault 也会在主卡片呈现 `<3s` 一键无损升级入口。
 
 ![一屏极速引导与 A/B 目录实时预览](images/ui-states/v4-13-express-onboarding-and-domain-preview.png)
@@ -23,13 +37,13 @@
 
 ---
 
-## 2. 在四页设置中心管理模块与外观
+## 2. 在四页设置中心管理服务与外观
 
 `v2.0.5+` 将设置界面重构为四个清爽分页：
 
-- **概览（Overview）**：顶部仅保留 1 张确定性决策树主卡与 1 个最优先主按钮，下方列出 5 行状态摘要入口（基础环境、文献库、OCR、智能检索、Agent 集成）。
-- **模块配置（Modules）**：分模块配置 Zotero 路径、OCR API Key（写入 OS Keyring，不存明文 `.env`）、`sqlite-vec` 嵌入模型及存储维护/回滚。
-- **外观（Appearance）**：在 **AsterLab 原色** 与 **跟随 Obsidian 主题** 间切换，调节信息密度，按需开启液态玻璃半透明或减弱动画。
+- **概览（Overview）**：顶部保留 1 张确定性决策树主卡与 1 个最优先主按钮，下方「核心基础」列出计算引擎与 Zotero 文献库，「科研计算服务与扩展」列出 **文献解析服务 (OCR)**、**语义检索服务 (Embedding)** 与 **AI Agent 技能**。
+- **模块配置（Modules）**：分模块配置 Zotero 路径、OCR API Key（写入操作系统 Keyring，不存明文 `.env`）、Embedding 服务商预设/自定义端点与模型、以及存储维护/回滚。
+- **外观（Appearance）**：在 **跟随 Obsidian 主题** 与 **AsterLab 原色** 间切换，调节信息密度，按需开启液态玻璃半透明或减弱动画。
 - **帮助（Help）**：内置更新说明、文档入口与开发者 UI Gallery。
 
 ---
@@ -44,20 +58,27 @@
 
 ---
 
-## 4. 触发 OCR
+## 4. 为论文建立索引（`仅 PDF → 已 OCR → 已索引`）
 
-在 `.base` 工作台勾选论文点击批量 **解析全文**，或在正式笔记 frontmatter 里把 `do_ocr` 改为 `true` 后在 Dashboard / 命令面板执行 **Run OCR**（命令行：`paperforge ocr`）：
+PaperForge 将单篇论文的 **OCR 版面解析 → 结构化记忆建库 → Embedding 向量构建** 合并为统一的增量动作 **「建立索引（Index）」**，每篇论文采用三阶状态递进：
 
-- OCR 中间产物保存在隐藏目录 `.paperforge/ocr/<key>/`，裁切好的图表以 `<key>_figure_*.jpg` / `<key>_table_*.jpg` 独立命名写入论文工作区 `assets/` 目录并在笔记中渲染；
-- 内部机器 `fulltext.md` 收归 `.paperforge/ocr/<key>/render/fulltext.md`，不再冗余暴露到可见文献目录。
+- **`仅 PDF`**（`pdf_only`）：已从 Zotero 同步元数据与本地 PDF，可免费阅读、高亮批注与元数据检索；
+- **`已 OCR`**（`indexed_text_only`）：已完成 OCR 与 `body_units` 结构化建库（未配置 Embedding 时停在此阶，不报错；之后补配 Embedding 并再次点击「建立索引」可**零重复 OCR 成本**直接升级为 `已索引`）；
+- **`已索引`**（`indexed`）：已完成结构化章节树、图表裁切与向量索引，可在语义检索与 PDF 左侧结构目录中全量使用。
+
+在 `.base` 工作台勾选 1 篇或多篇论文并点击上下文动作栏 **「建立索引」**（或命令行运行 `paperforge index --key <KEY>`）：
+
+- **严格增量非破坏**：仅处理本次选中的论文（跳过已完成的 OCR），绝不清空或重写其他已索引论文的向量数据；
+- OCR 中间产物保存在隐藏目录 `.paperforge/ocr/<key>/`，裁切好的图表以 `<key>_figure_*.jpg` / `<key>_table_*.jpg` 写入论文工作区 `assets/` 并在笔记中渲染，内部机器 `fulltext.md` 收归 `.paperforge/ocr/<key>/render/fulltext.md`。
 
 ---
 
 ## 5. 阅读原版 PDF 并无损批注（Obsidian 内置阅读器）
 
-在 `.base` 表格或 Companion 面板点击 **打开 PDF**，即可在 Obsidian 标签页使用内置 **PaperForge PDF Annotator**（基于原生 `loadPdfJs()`）：
+在 `.base` 表格或 Companion 面板点击 **打开 PDF** / **打开笔记** / **分屏阅读**，即可在 Obsidian 标签页使用内置 **PaperForge PDF Annotator**（基于原生 `loadPdfJs()`）：
 
 - **双层标记工具条**：支持划词高亮 / 下划线 / 删除线（`evidence`、`question`、`method`、`quote`）、区域框选截图（自动生成 `assets/<key>_ann_<id>.jpg`）、自由画笔、几何图形、文本框与便签。
+- **原生 Rust 结构化目录与图表目录**：左侧栏 `目录` 标签页直连 `paperforge-daemon paper-board`，在有效 `已 OCR` / `已索引` 论文中直接展示结构化章节树与 **图表目录（Fig / Tab 一键跳页）**；`仅 PDF` 或资产陈旧论文则自动回退至 PDF 原生大纲，并在底部给出非阻塞「为本篇建立索引」提示。
 - **人机双层协作与原 PDF 零改动**：全部批注保存在 `<workspace>/annotations.jsonl` 并同步至 SQLite，严格不修改原始 PDF 字节；支持过滤 Human vs Agent 批注层、一键 `[✓ 采纳]` AI 批注或晋升为 `reading-log` 证据卡。
 
 ---
@@ -85,7 +106,7 @@ OCR 完成后，把笔记的 `analyze` 改为 `true`（可用 `paperforge deep-r
    paperforge-daemon mcp-install --vault <VAULT_DIR> --platform claude
    paperforge-daemon mcp-check --vault <VAULT_DIR> --platform claude --probe-mcp
    ```
-2. 支持 Claude Code、Cursor、Codex、OpenCode、Windsurf、GitHub Copilot、Cline 等平台；Agent 启动即可调用 `paperforge_brief`、`paperforge_search`、`paperforge_retrieve`、`paperforge_paper_context`、`paperforge_annotate_batch`、`paperforge_memory_refine` 等 7 个原生 MCP 工具。
+2. 支持 Claude Code、Cursor、Codex、OpenCode、Windsurf、GitHub Copilot、Cline 等平台；Agent 启动即可调用 `paperforge_brief`、`paperforge_search`、`paperforge_library_query`、`paperforge_paper_board`（原生认知分层黑板）、`paperforge_pull`（按 ID 懒加载）、`paperforge_paper_context`、`paperforge_read_paper`、`paperforge_view_pdf`、`paperforge_retrieve`、`paperforge_annotate_batch`、`paperforge_annotations`、`paperforge_memory_refine`、`paperforge_log_write`、`paperforge_job`（含两段式 `dry_run` + `plan_token` 授权门禁）共 **14 个原生 MCP 工具**。
 3. 执行 `paperforge-daemon skill-sync-all` 可一键将 `~/.paperforge/skills/paperforge` 同步到所有已登记工作区。
 
 ---
@@ -94,10 +115,10 @@ OCR 完成后，把笔记的 `analyze` 改为 `true`（可用 `paperforge deep-r
 
 ```text
 Zotero 添加文献（直接只读快照 zotero.sqlite，免 BBT 插件）
-  -> 自动/手动 Sync
-  -> 在单一 Base 总表筛选并打开内置 PDF 阅读器无损批注 (annotations.jsonl)
-  -> 勾选并运行 OCR
-  -> AI Agent (/pf-deep / /pf-paper / MCP) 精读与检索
+  -> 自动/手动 Sync（免费可用）
+  -> 在单一 Base 总表筛选，打开内置 PDF 阅读器无损批注 & 主笔记分屏记录
+  -> （按需）勾选 1–N 篇点击「建立索引」（OCR → 结构化记忆 → Embedding）
+  -> AI Agent (/pf-deep / /pf-paper / 14 个原生 MCP 工具) 精读与检索
 ```
 
 - [完整使用手册](user-manual.md) — 全功能详尽指南

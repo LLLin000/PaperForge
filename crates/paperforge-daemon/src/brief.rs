@@ -439,7 +439,45 @@ fn query_paper_brief(conn: &Connection, engine_dir: &Path, identifier: &str) -> 
         .join(&zkey)
         .join("structure")
         .join("blocks.structured.jsonl");
-    let fulltext_ready = ft_path.is_file() || blocks_path.is_file();
+    let has_blocks_structured = blocks_path.is_file();
+    let fulltext_ready = ft_path.is_file() || has_blocks_structured;
+
+    let mut body_units_count: i64 = 0;
+    if table_exists(conn, "body_units") {
+        body_units_count = conn
+            .query_row(
+                "SELECT COUNT(*) FROM body_units WHERE paper_id = ?1 AND indexable = 1",
+                [&zkey],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+    }
+    let mut valid_vector_count: i64 = 0;
+    if table_exists(conn, "vec_body_meta") {
+        valid_vector_count += conn
+            .query_row(
+                "SELECT COUNT(*) FROM vec_body_meta WHERE paper_id = ?1 AND unit_id <> ''",
+                [&zkey],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+    }
+    if table_exists(conn, "vec_objects_meta") {
+        valid_vector_count += conn
+            .query_row(
+                "SELECT COUNT(*) FROM vec_objects_meta WHERE paper_id = ?1 AND unit_id <> ''",
+                [&zkey],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+    }
+    let index_status = crate::board_ops::derive_index_status(
+        has_pdf,
+        &ocr_status,
+        body_units_count,
+        valid_vector_count,
+        has_blocks_structured,
+    );
 
     let mut user_ann_count: i64 = 0;
     let mut user_question_count: i64 = 0;
@@ -488,11 +526,14 @@ fn query_paper_brief(conn: &Connection, engine_dir: &Path, identifier: &str) -> 
         "year": year,
         "journal": journal,
         "domain": domain,
+        "index_status": index_status,
         "ocr_status": ocr_status,
         "deep_reading_status": deep_reading_status,
         "has_pdf": has_pdf,
         "main_note_path": main_note_path,
         "fulltext_ready": fulltext_ready,
+        "body_units_count": body_units_count,
+        "valid_vector_count": valid_vector_count,
         "user_ann_count": user_ann_count,
         "user_question_count": user_question_count,
         "agent_ann_count": agent_ann_count,
@@ -597,6 +638,7 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
     let mut domain_counts: Map<String, Value> = Map::new();
     let mut lifecycle_counts: Map<String, Value> = Map::new();
     let mut ocr_counts: Map<String, Value> = Map::new();
+    let mut index_counts: Map<String, Value> = Map::new();
     let mut deep_reading_counts: Map<String, Value> = Map::new();
     let mut collections: Vec<Value> = Vec::new();
     let mut paper_brief: Option<Value> = None;
@@ -633,6 +675,56 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
             ocr_counts = count_group("ocr_status");
             deep_reading_counts = count_group("deep_reading_status");
             collections = build_collection_tree(conn);
+
+            let mut bu_set: HashSet<String> = HashSet::new();
+            if table_exists(conn, "body_units") {
+                if let Ok(mut st) =
+                    conn.prepare("SELECT DISTINCT paper_id FROM body_units WHERE indexable = 1")
+                {
+                    if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                        bu_set.extend(rows.flatten());
+                    }
+                }
+            }
+            let mut vec_set: HashSet<String> = HashSet::new();
+            for vtbl in ["vec_body_meta", "vec_objects_meta"] {
+                if table_exists(conn, vtbl) {
+                    let vsql = format!("SELECT DISTINCT paper_id FROM {vtbl} WHERE unit_id <> ''");
+                    if let Ok(mut st) = conn.prepare(&vsql) {
+                        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                            vec_set.extend(rows.flatten());
+                        }
+                    }
+                }
+            }
+            let mut idx_tallies: BTreeMap<&'static str, i64> = BTreeMap::new();
+            if let Ok(mut st) = conn.prepare(
+                "SELECT zotero_key, COALESCE(has_pdf, 0), COALESCE(ocr_status, 'pending') FROM papers",
+            ) {
+                if let Ok(rows) = st.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1).unwrap_or(0) != 0,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (zk, hp, os) in rows.flatten() {
+                        let bu_cnt = if bu_set.contains(&zk) { 1 } else { 0 };
+                        let vec_cnt = if vec_set.contains(&zk) { 1 } else { 0 };
+                        let ist = crate::board_ops::derive_index_status(
+                            hp,
+                            &os,
+                            bu_cnt,
+                            vec_cnt,
+                            bu_cnt > 0,
+                        );
+                        *idx_tallies.entry(ist).or_insert(0) += 1;
+                    }
+                }
+            }
+            for (k, v) in idx_tallies {
+                index_counts.insert(k.to_string(), json!(v));
+            }
         }
 
         if let Some(pk) = paper_key.map(str::trim).filter(|s| !s.is_empty()) {
@@ -970,6 +1062,7 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
             "domain_counts": domain_counts,
             "lifecycle_counts": lifecycle_counts,
             "ocr_counts": ocr_counts,
+            "index_counts": index_counts,
             "deep_reading_counts": deep_reading_counts,
             "collections": collections,
         }),
@@ -1149,6 +1242,32 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
     };
     let truncated = end < total_matched;
 
+    let eng = resolve_engine_dir(vault);
+    let db_conn = open_readonly_db(&eng.join("indexes").join("paperforge.db"));
+    let mut bu_set: HashSet<String> = HashSet::new();
+    let mut vec_set: HashSet<String> = HashSet::new();
+    if let Some(ref conn) = db_conn {
+        if table_exists(conn, "body_units") {
+            if let Ok(mut st) =
+                conn.prepare("SELECT DISTINCT paper_id FROM body_units WHERE indexable = 1")
+            {
+                if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                    bu_set.extend(rows.flatten());
+                }
+            }
+        }
+        for vtbl in ["vec_body_meta", "vec_objects_meta"] {
+            if table_exists(conn, vtbl) {
+                let vsql = format!("SELECT DISTINCT paper_id FROM {vtbl} WHERE unit_id <> ''");
+                if let Ok(mut st) = conn.prepare(&vsql) {
+                    if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                        vec_set.extend(rows.flatten());
+                    }
+                }
+            }
+        }
+    }
+
     let items: Vec<Value> = slice
         .iter()
         .map(|row| {
@@ -1172,6 +1291,13 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
                     compact.insert(k, v.clone());
                 }
             }
+            let zk = row.get("zotero_key").and_then(|v| v.as_str()).unwrap_or("");
+            let hp = row.get("has_pdf").and_then(|v| v.as_bool()).unwrap_or(false);
+            let os = row.get("ocr_status").and_then(|v| v.as_str()).unwrap_or("pending");
+            let bu_cnt = if bu_set.contains(zk) || os == "done" { 1 } else { 0 };
+            let vec_cnt = if vec_set.contains(zk) { 1 } else { 0 };
+            let ist = crate::board_ops::derive_index_status(hp, os, bu_cnt, vec_cnt, bu_cnt > 0);
+            compact.insert("index_status", json!(ist));
             json!(compact)
         })
         .collect();

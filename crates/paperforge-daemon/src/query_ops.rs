@@ -57,7 +57,7 @@ pub fn open_readonly_db(db_path: &Path) -> Option<Connection> {
     Some(conn)
 }
 
-fn table_exists(conn: &Connection, name: &str) -> bool {
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
         [name],
@@ -76,6 +76,8 @@ struct DbPaperRow {
     ocr_status: String,
     deep_reading_status: String,
     main_note_path: String,
+    paper_root: String,
+    pdf_path: String,
     impact_factor: String,
     journal_partition: String,
     has_pdf: Option<bool>,
@@ -84,7 +86,7 @@ struct DbPaperRow {
     collections: Option<Vec<Value>>,
 }
 
-fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+pub(crate) fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
     let sql = format!("PRAGMA table_info({table})");
     conn.prepare(&sql)
         .and_then(|mut st| {
@@ -128,7 +130,29 @@ pub fn base_snapshot_fingerprint(vault: &Path) -> (i64, u64, u64, u64, u64, u64,
 ///   not yet materialized into SQLite (`impact_factor`, `impact_factor_source`,
 ///   `collections`, `has_pdf`, `do_ocr`, `analyze`) or legacy fallback when SQLite is empty.
 pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
+    let (rc, out, err, _pending) = handle_base_snapshot_with_bg(vault, true);
+    (rc, out, err)
+}
+
+pub fn handle_base_snapshot_with_bg(
+    vault: &Path,
+    allow_defer: bool,
+) -> (i32, String, String, Vec<PathBuf>) {
     let engine = resolve_engine_dir(vault);
+    let loaded_cfg = load_canonical_config(vault).ok();
+    let cfg_doc = loaded_cfg
+        .as_ref()
+        .map(|c| c.doc.clone())
+        .unwrap_or_default();
+    let ocr_root = loaded_cfg
+        .as_ref()
+        .and_then(|c| {
+            resolve_vault_paths(vault, &c.doc)
+                .get("ocr")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| engine.join("ocr"));
     let (seq, updated_at) = read_state_seq(vault);
     let index_path = engine.join("indexes").join("formal-library.json");
     let json_root: Value = if let Ok(raw) = fs::read_to_string(&index_path) {
@@ -172,6 +196,14 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
     let mut ocr_cat_ok: HashMap<String, bool> = HashMap::new();
     let mut ann_counts: HashMap<String, (i64, i64)> = HashMap::new();
     let mut mem_counts: HashMap<String, (i64, String)> = HashMap::new();
+    let mut body_counts: HashMap<String, i64> = HashMap::new();
+    let mut obj_counts: HashMap<String, i64> = HashMap::new();
+    let mut vec_meta_counts: HashMap<String, i64> = HashMap::new();
+    let mut valid_body_units: HashMap<String, i64> = HashMap::new();
+    let mut valid_obj_units: HashMap<String, i64> = HashMap::new();
+    let mut manifest_ret_id: HashMap<String, String> = HashMap::new();
+    let mut lineage_derived: HashMap<String, String> = HashMap::new();
+    let mut substrate_compatible = true;
 
     let db_path = engine.join("indexes").join("paperforge.db");
     if let Some(conn) = open_readonly_db(&db_path) {
@@ -201,7 +233,7 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                 }
             };
             let sql = format!(
-                "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM papers",
+                "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM papers",
                 sel("title"),
                 sel("first_author"),
                 sel("year"),
@@ -216,6 +248,8 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                 sel_int("do_ocr"),
                 sel_int("analyze"),
                 sel_opt_text("collections_json"),
+                sel("paper_root"),
+                sel("pdf_path"),
             );
             if let Ok(mut st) = conn.prepare(&sql) {
                 if let Ok(rows) = st.query_map([], |r| {
@@ -249,6 +283,8 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                             do_ocr,
                             analyze,
                             collections,
+                            paper_root: r.get::<_, String>(15).unwrap_or_default(),
+                            pdf_path: r.get::<_, String>(16).unwrap_or_default(),
                         },
                     ))
                 }) {
@@ -269,14 +305,16 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
         if table_exists(&conn, "workspace_registry") {
             sqlite_schema_present = true;
             let cols = table_columns(&conn, "workspace_registry");
+            let has_ws = cols.iter().any(|x| x == "workspace_relpath");
             let has_note = cols.iter().any(|x| x == "main_note_relpath");
             let has_dom = cols.iter().any(|x| x == "domain");
             let has_title = cols.iter().any(|x| x == "title");
             let sql = format!(
-                "SELECT zotero_key, {}, {}, {} FROM workspace_registry",
+                "SELECT zotero_key, {}, {}, {}, {} FROM workspace_registry",
                 if has_note { "COALESCE(main_note_relpath,'')" } else { "''" },
                 if has_dom { "COALESCE(domain,'')" } else { "''" },
                 if has_title { "COALESCE(title,'')" } else { "''" },
+                if has_ws { "COALESCE(workspace_relpath,'')" } else { "''" },
             );
             if let Ok(mut st) = conn.prepare(&sql) {
                 if let Ok(rows) = st.query_map([], |r| {
@@ -285,9 +323,10 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                         r.get::<_, String>(1).unwrap_or_default(),
                         r.get::<_, String>(2).unwrap_or_default(),
                         r.get::<_, String>(3).unwrap_or_default(),
+                        r.get::<_, String>(4).unwrap_or_default(),
                     ))
                 }) {
-                    for (k, note_rel, dom, title) in rows.flatten() {
+                    for (k, note_rel, dom, title, ws_rel) in rows.flatten() {
                         let tk = k.trim().to_string();
                         if tk.is_empty() {
                             continue;
@@ -305,6 +344,9 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                         };
                         if entry.main_note_path.is_empty() && !note_rel.is_empty() {
                             entry.main_note_path = note_rel;
+                        }
+                        if entry.paper_root.is_empty() && !ws_rel.is_empty() {
+                            entry.paper_root = ws_rel;
                         }
                         if entry.domain.is_empty() && !dom.is_empty() {
                             entry.domain = dom;
@@ -370,6 +412,111 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                 }
             }
         }
+        if table_exists(&conn, "body_units") {
+            if let Ok(mut st) = conn.prepare(
+                "SELECT paper_id, COUNT(*) FROM body_units WHERE indexable = 1 GROUP BY paper_id",
+            ) {
+                if let Ok(rows) = st.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                }) {
+                    for (pid, cnt) in rows.flatten() {
+                        body_counts.insert(pid, cnt);
+                    }
+                }
+            }
+        }
+        if table_exists(&conn, "object_units") {
+            if let Ok(mut st) = conn.prepare(
+                "SELECT paper_id, COUNT(*) FROM object_units WHERE indexable = 1 GROUP BY paper_id",
+            ) {
+                if let Ok(rows) = st.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                }) {
+                    for (pid, cnt) in rows.flatten() {
+                        obj_counts.insert(pid, cnt);
+                    }
+                }
+            }
+        }
+        for vec_tbl in ["vec_body_meta", "vec_objects_meta"] {
+            if table_exists(&conn, vec_tbl) {
+                let sql = format!(
+                    "SELECT paper_id, COUNT(*) FROM {vec_tbl} WHERE unit_id <> '' GROUP BY paper_id"
+                );
+                if let Ok(mut st) = conn.prepare(&sql) {
+                    if let Ok(rows) = st.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                    }) {
+                        for (pid, cnt) in rows.flatten() {
+                            *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+                        }
+                    }
+                }
+            }
+        }
+        if table_exists(&conn, "vec_body_meta")
+            && table_exists(&conn, "vec_body_rowids")
+            && table_exists(&conn, "body_units")
+        {
+            let sql = "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) \
+                       FROM vec_body_meta m \
+                       JOIN vec_body_rowids vr ON vr.rowid = m.rowid \
+                       JOIN body_units b ON b.unit_id = m.unit_id AND b.paper_id = m.paper_id AND b.indexable = 1 \
+                       WHERE m.unit_id <> '' GROUP BY m.paper_id";
+            if let Ok(mut st) = conn.prepare(sql) {
+                if let Ok(rows) = st.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                }) {
+                    for (pid, cnt) in rows.flatten() {
+                        valid_body_units.insert(pid, cnt);
+                    }
+                }
+            }
+        }
+        if table_exists(&conn, "vec_objects_meta")
+            && table_exists(&conn, "vec_objects_rowids")
+            && table_exists(&conn, "object_units")
+        {
+            let sql = "SELECT m.paper_id, COUNT(DISTINCT m.unit_id) \
+                       FROM vec_objects_meta m \
+                       JOIN vec_objects_rowids vr ON vr.rowid = m.rowid \
+                       JOIN object_units o ON o.unit_id = m.unit_id AND o.paper_id = m.paper_id AND o.indexable = 1 \
+                       WHERE m.unit_id <> '' GROUP BY m.paper_id";
+            if let Ok(mut st) = conn.prepare(sql) {
+                if let Ok(rows) = st.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(0)))
+                }) {
+                    for (pid, cnt) in rows.flatten() {
+                        valid_obj_units.insert(pid, cnt);
+                    }
+                }
+            }
+        }
+        if table_exists(&conn, "meta") {
+            if let Ok(mut st) = conn.prepare("SELECT key, value FROM meta WHERE key LIKE 'manifest:%'") {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    for (k, raw_v) in rows.flatten() {
+                        let pid = k.trim_start_matches("manifest:").to_string();
+                        if let Ok(mv) = serde_json::from_str::<Value>(&raw_v) {
+                            if let Some(ri) = mv.get("retrieval_identity").and_then(|v| v.as_str()) {
+                                manifest_ret_id.insert(pid, ri.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if table_exists(&conn, "lineage") {
+            if let Ok(mut st) = conn.prepare("SELECT paper_id, COALESCE(derived_from,'') FROM lineage WHERE layer = 'vector'") {
+                if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    for (pid, df) in rows.flatten() {
+                        lineage_derived.insert(pid, df);
+                    }
+                }
+            }
+        }
+        let (sub_ok, _) = crate::board_ops::check_substrate_compatible(&conn, &cfg_doc);
+        substrate_compatible = sub_ok;
     }
 
     // Authoritative whenever paperforge.db exists with a valid papers /
@@ -394,8 +541,108 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
         }
     }
 
+    let vault_canon = strip_verbatim_prefix(&fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf()));
+    let mut stat_cache = crate::board_ops::StatCacheSession::open();
+    let preloaded_stat_cache = stat_cache.preload_all();
+    let mut pending_pdfs: Vec<PathBuf> = Vec::new();
+    let mut verified_count: usize = 0;
+    let mut cached_count: usize = 0;
+    let mut pending_count: usize = 0;
+
+    let probe_inputs: Vec<(&str, String, String)> = keys
+        .iter()
+        .map(|key| {
+            let db_p = db_papers.get(key);
+            let obj = json_by_key.get(key.as_str()).copied();
+            let raw_pr = db_p
+                .map(|p| p.paper_root.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    match obj.and_then(|m| m.get("paper_root")) {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        _ => String::new(),
+                    }
+                });
+            let raw_pp = db_p
+                .map(|p| p.pdf_path.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    match obj.and_then(|m| m.get("pdf_path")) {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(Value::Number(n)) => n.to_string(),
+                        _ => String::new(),
+                    }
+                });
+            (key.as_str(), raw_pr, raw_pp)
+        })
+        .collect();
+
+    let probe_one = |item: &(&str, String, String)| -> (Option<crate::board_ops::OcrAssetSummaryProbe>, bool) {
+        let (key, raw_pr, raw_pp) = item;
+        let paper_ocr_dir = ocr_root.join(key);
+        let resolved_pdf = if !raw_pp.trim().is_empty() {
+            crate::board_ops::resolve_pdf_path_with_meta(&vault_canon, raw_pp, None, key)
+        } else {
+            None
+        }
+        .or_else(|| {
+            if raw_pr.trim().is_empty() {
+                None
+            } else {
+                let ws_dir = crate::board_ops::resolve_ws_dir(&vault_canon, raw_pr);
+                crate::board_ops::resolve_pdf_path_with_meta(
+                    &vault_canon,
+                    "",
+                    ws_dir.as_deref(),
+                    key,
+                )
+            }
+        });
+        // A locator was recorded but the file cannot be found on disk.
+        let pdf_exists = resolved_pdf.is_some() || raw_pp.trim().is_empty();
+        if !paper_ocr_dir.is_dir() {
+            return (None, pdf_exists);
+        }
+        (
+            Some(crate::board_ops::probe_ocr_asset_summary_readonly(
+                &paper_ocr_dir,
+                resolved_pdf.as_ref().map(|(p, m)| (p.as_path(), m)),
+                &preloaded_stat_cache,
+            )),
+            pdf_exists,
+        )
+    };
+
+    let probes: Vec<(Option<crate::board_ops::OcrAssetSummaryProbe>, bool)> = if probe_inputs.len() >= 32 {
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(probe_inputs.len());
+        let chunk_size = probe_inputs.len().div_ceil(num_threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = probe_inputs
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(|| chunk.iter().map(&probe_one).collect::<Vec<_>>()))
+                .collect();
+            let mut out = Vec::with_capacity(probe_inputs.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    out.extend(part);
+                }
+            }
+            out
+        })
+    } else {
+        probe_inputs.iter().map(probe_one).collect()
+    };
+
+    let mut verify_budget = crate::board_ops::PdfVerifyBudget::new(allow_defer);
     let mut out_rows = Map::with_capacity(keys.len());
-    for key in keys {
+    for (key, (probe_opt, pdf_exists)) in keys.into_iter().zip(probes.into_iter()) {
         let db_p = db_papers.get(&key);
         let obj = json_by_key.get(key.as_str()).copied();
 
@@ -617,6 +864,104 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
             .and_then(|p| p.analyze)
             .or_else(|| obj.and_then(|m| m.get("analyze")).and_then(|v| v.as_bool()))
             .unwrap_or(false);
+        let mut body_cnt = body_counts.get(&key).copied().unwrap_or(0);
+        let mut obj_cnt = obj_counts.get(&key).copied().unwrap_or(0);
+        let vec_meta_cnt = vec_meta_counts.get(&key).copied().unwrap_or(0);
+        let lin_df = lineage_derived.get(&key).map(|s| s.as_str()).unwrap_or("");
+        let man_ri = manifest_ret_id.get(&key).map(|s| s.as_str()).unwrap_or("");
+        let lin_stale = !lin_df.is_empty()
+            && lin_df != "legacy-fulltext-v1"
+            && !man_ri.is_empty()
+            && lin_df != man_ri;
+        let lineage_state = if lin_stale {
+            "stale"
+        } else if lin_df == "legacy-fulltext-v1"
+            || (!lin_df.is_empty() && !man_ri.is_empty() && lin_df == man_ri)
+        {
+            "current"
+        } else {
+            "unverified"
+        };
+        let val_b = if substrate_compatible && !lin_stale {
+            valid_body_units.get(&key).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let val_o = if substrate_compatible && !lin_stale {
+            valid_obj_units.get(&key).copied().unwrap_or(0)
+        } else {
+            0
+        };
+        let mut vec_cnt = val_b + val_o;
+        // Caption-only papers (no body units, but object units) are body-ready by vacuity.
+        let mut body_sem_ready = substrate_compatible
+            && !lin_stale
+            && ((body_cnt > 0 && val_b >= body_cnt) || (body_cnt == 0 && obj_cnt > 0));
+        let mut obj_sem_ready = substrate_compatible && !lin_stale && (obj_cnt == 0 || val_o >= obj_cnt);
+        let mut sem_ready = body_sem_ready && obj_sem_ready;
+
+        let mut has_blocks =
+            body_cnt > 0 || ocr_status == "done" || ocr_cat_ok.get(&key).copied() == Some(true);
+        let mut ocr_asset_state = "unverified";
+        let mut pdf_verification_mode = "not_applicable";
+        let mut eff_ocr_status = ocr_status.clone();
+        let mut invalidated_by_assets = false;
+        if let Some(probe) = probe_opt {
+            let (v, deferred) = crate::board_ops::finalize_ocr_asset_summary_probe(
+                probe,
+                &ocr_status,
+                &mut stat_cache,
+                &mut verify_budget,
+            );
+            ocr_asset_state = v.state;
+            pdf_verification_mode = v.pdf_verification_mode;
+            match pdf_verification_mode {
+                "verified_content" => verified_count += 1,
+                "cached_stat" => cached_count += 1,
+                "pending_background" => pending_count += 1,
+                _ => {}
+            }
+            if let Some(pp) = deferred {
+                pending_pdfs.push(pp);
+            }
+            has_blocks = v.usable;
+            if !v.usable {
+                invalidated_by_assets = true;
+                body_cnt = 0;
+                obj_cnt = 0;
+                vec_cnt = 0;
+                body_sem_ready = false;
+                obj_sem_ready = false;
+                sem_ready = false;
+                if matches!(v.state, "pdf_replaced" | "corrupt" | "stale" | "missing") {
+                    eff_ocr_status = "done_incomplete".to_string();
+                }
+            }
+        }
+        // PDF flag set but the file is absent and no usable OCR: report no_pdf (parity with Python).
+        let pdf_file_missing = has_pdf && !pdf_exists && !has_blocks;
+        let effective_vec_for_status = if sem_ready { vec_cnt } else { 0 };
+        let sem_verified = sem_ready && lineage_state == "current";
+        let sem_compat_mode = if invalidated_by_assets || !substrate_compatible || lin_stale {
+            if vec_meta_cnt > 0 || !substrate_compatible || lin_stale {
+                "stale"
+            } else {
+                "missing"
+            }
+        } else if sem_verified {
+            "verified"
+        } else if sem_ready && lineage_state == "unverified" {
+            "legacy_unverified"
+        } else {
+            "missing"
+        };
+        let index_status = crate::board_ops::derive_index_status(
+            has_pdf && !pdf_file_missing,
+            &eff_ocr_status,
+            body_cnt,
+            effective_vec_for_status,
+            has_blocks,
+        );
 
         out_rows.insert(
             key.clone(),
@@ -632,30 +977,59 @@ pub fn handle_base_snapshot(vault: &Path) -> (i32, String, String) {
                 "domain": resolved_domain,
                 "collections": collections,
                 "has_pdf": has_pdf,
+                "pdf_file_missing": pdf_file_missing,
                 "do_ocr": do_ocr,
                 "analyze": analyze,
                 "ocr_status": ocr_status,
                 "deep_reading_status": dr_status,
+                "index_status": index_status,
+                "ocr_asset_state": ocr_asset_state,
+                "pdf_verification_mode": pdf_verification_mode,
+                "body_units_count": body_cnt,
+                "expected_unit_count": body_cnt,
+                "expected_object_count": obj_cnt,
+                "vector_metadata_count": vec_meta_cnt,
+                "valid_body_units": if has_blocks { val_b } else { 0 },
+                "valid_object_units": if has_blocks { val_o } else { 0 },
+                "valid_vector_count": effective_vec_for_status,
+                "body_semantic_ready": body_sem_ready,
+                "object_semantic_ready": obj_sem_ready,
+                "semantic_ready": sem_ready,
+                "semantic_verified": sem_verified,
+                "semantic_compatibility_mode": sem_compat_mode,
+                "lineage_state": lineage_state,
                 "main_note_path": main_note,
                 "user_ann_count": u_cnt,
                 "agent_ann_count": a_cnt,
                 "memory_facet_count": m_cnt,
                 "memory_updated_at": m_upd,
-                "needs_diagnostic": needs_diag,
+                "needs_diagnostic": needs_diag || (!has_blocks && matches!(ocr_asset_state, "pdf_replaced" | "corrupt" | "stale" | "missing")),
             }),
         );
     }
 
+    stat_cache.flush_writes();
+    let verify_status = if pending_count > 0 {
+        "pending_background"
+    } else {
+        "complete"
+    };
     let out = pf_ok(
         "memory-card",
         json!({
             "seq": seq,
             "updated_at": updated_at,
             "state_authority": if sqlite_authoritative { "sqlite" } else { "legacy_json_fallback" },
+            "pdf_verification": {
+                "status": verify_status,
+                "verified_count": verified_count,
+                "cached_count": cached_count,
+                "pending_count": pending_count,
+            },
             "rows": out_rows,
         }),
     );
-    (0, format!("{out}\n"), String::new())
+    (0, format!("{out}\n"), String::new(), pending_pdfs)
 }
 
 fn tokenize_for_fts(q: &str) -> Vec<String> {
@@ -2082,7 +2456,7 @@ fn resolve_pdf_for_key(
     Ok(None)
 }
 
-fn replay_active_annotations(ws_dir: &Path, current_sha: &str) -> Vec<Value> {
+pub(crate) fn replay_active_annotations(ws_dir: &Path, current_sha: &str) -> Vec<Value> {
     let jsonl_path = ws_dir.join("annotations.jsonl");
     let Ok(raw) = fs::read_to_string(jsonl_path) else {
         return Vec::new();

@@ -809,6 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_action_run.add_argument("--keys-file", default=None, metavar="PATH",
                               help="File of paper keys (one per line / whitespace / comma separated; CRLF and BOM tolerated — P0-4)")
     p_action_run.add_argument("--confirm", default=None, help="Exact action id to confirm (confirmation-required actions)")
+    p_action_run.add_argument("--plan-token", default=None, help="Optional plan authorization token from preflight/dry-run")
     # T2 shipped --follow none; T6 (#167) adds auto: automatic-local
     # descendants run inline, remote/destructive stay pending.
     p_action_run.add_argument("--follow", choices=["none", "auto"], default="none",
@@ -1104,6 +1105,15 @@ def build_parser() -> argparse.ArgumentParser:
                           help="Auto-exit after SEC seconds idle (default: 300; 0 disables)")
     p_daemon.add_argument("--parent-pid", type=int, default=None, metavar="PID",
                           help="Optional host process PID to monitor (exits cleanly if parent dies)")
+
+    # index (unified incremental OCR -> Memory -> Embedding)
+    p_index = sub.add_parser("index", help="Unified incremental paper indexing (OCR + Memory + Embedding)")
+    p_index.add_argument("--key", action="append", dest="keys", metavar="KEY", help="Target Zotero key (repeatable)")
+    p_index.add_argument("--all", action="store_true", dest="index_all", help="Target all papers in the library")
+    p_index.add_argument("--dry-run", action="store_true", help="Preview plan, OCR page count, and upload scope without executing")
+    p_index.add_argument("--confirm", "--yes", action="store_true", dest="confirm", help="Confirm remote OCR/embedding upload execution")
+    p_index.add_argument("--plan-token", default=None, help="Bind execution to a specific plan_token from --dry-run")
+    p_index.add_argument("--json", action="store_true", help="Output PFResult JSON")
     return parser
 
 # ---------------------------------------------------------------------------
@@ -1403,6 +1413,134 @@ def _run_cli(argv: list[str] | None = None) -> int:
         from paperforge.commands import dashboard
 
         return dashboard.run(args)
+
+    if args.command == "index":
+        from paperforge import __version__ as _PF_VER
+        from paperforge.core.errors import ErrorCode
+        from paperforge.core.result import PFError, PFResult
+        from paperforge.services.index_pipeline import plan_index_run, run_index_pipeline
+
+        req_keys = list(getattr(args, "keys", None) or [])
+        use_all = bool(getattr(args, "index_all", False))
+        dry_run = bool(getattr(args, "dry_run", False))
+        confirmed = bool(getattr(args, "confirm", False))
+        plan_token = getattr(args, "plan_token", None)
+        as_json = bool(getattr(args, "json", False))
+
+        if not dry_run and not use_all and not req_keys:
+            msg = "Specify --key <KEY> or --all (or pass --dry-run to preview the library)."
+            if as_json:
+                print(
+                    PFResult(
+                        ok=False,
+                        command="index",
+                        version=_PF_VER,
+                        error=PFError(code=ErrorCode.ACTION_SCOPE_INVALID, message=msg),
+                    ).to_json()
+                )
+            else:
+                print(msg, file=sys.stderr)
+            return 2
+
+        scope_keys = None if (use_all or not req_keys) else req_keys
+        try:
+            if dry_run:
+                plan = plan_index_run(vault, keys=scope_keys)
+                if as_json:
+                    print(PFResult(ok=True, command="index", version=_PF_VER, data=plan).to_json())
+                else:
+                    print(
+                        f"Index plan: selected={plan['total_selected']}, needs_ocr={len(plan['needs_ocr_keys'])} "
+                        f"({plan['needs_ocr_pages']}p), skip_ocr={len(plan['skip_ocr_keys'])}, "
+                        f"target={plan['target_label']}, plan_token={plan['plan_token']}"
+                    )
+                return 0
+
+            plan_preview = plan_index_run(vault, keys=scope_keys)
+            if plan_preview.get("requires_remote_upload") and not (
+                confirmed and str(plan_token or "").strip()
+            ):
+                msg = (
+                    f"Confirmation and plan_token required before remote upload: {plan_preview['upload_disclosure']} "
+                    f"Re-run with --confirm --plan-token {plan_preview['plan_token']}."
+                )
+                if as_json:
+                    print(
+                        PFResult(
+                            ok=False,
+                            command="index",
+                            version=_PF_VER,
+                            data=plan_preview,
+                            error=PFError(
+                                code=ErrorCode.ACTION_CONFIRMATION_REQUIRED,
+                                message=msg,
+                                details={"plan_token": plan_preview["plan_token"]},
+                            ),
+                        ).to_json()
+                    )
+                else:
+                    print(msg, file=sys.stderr)
+                return 3
+
+            outcome = run_index_pipeline(
+                vault,
+                keys=scope_keys,
+                expected_plan_token=plan_token,
+                require_plan_token_for_remote=True,
+            )
+            ok = bool(outcome.get("ok"))
+            err_code_str = str(outcome.get("error_code") or "")
+            code_map = {
+                "credential.missing": ErrorCode.CREDENTIAL_MISSING,
+                "action.cancelled": ErrorCode.ACTION_CANCELLED,
+                "action.busy": ErrorCode.ACTION_BUSY,
+                "action.confirmation_required": ErrorCode.ACTION_CONFIRMATION_REQUIRED,
+                "precondition.failed": ErrorCode.PRECONDITION_FAILED,
+            }
+            if as_json:
+                err = (
+                    None
+                    if ok
+                    else PFError(
+                        code=code_map.get(err_code_str, ErrorCode.PARTIAL_FAILURE),
+                        message=str(outcome.get("message") or "Incremental index run incomplete"),
+                    )
+                )
+                print(
+                    PFResult(
+                        ok=ok,
+                        command="index",
+                        version=_PF_VER,
+                        data=outcome,
+                        successful_keys=outcome.get("successful_keys", []),
+                        error=err,
+                    ).to_json()
+                )
+            else:
+                print(
+                    f"Index finished: ok={ok}, succeeded={len(outcome.get('successful_keys', []))}, "
+                    f"failed={len(outcome.get('failed_keys', []))}"
+                )
+            if ok:
+                return 0
+            if err_code_str == "action.cancelled":
+                return 130
+            if err_code_str == "action.confirmation_required":
+                return 3
+            return 1
+        except (FileNotFoundError, ValueError) as exc:
+            if as_json:
+                print(
+                    PFResult(
+                        ok=False,
+                        command="index",
+                        version=_PF_VER,
+                        error=PFError(code=ErrorCode.ACTION_SCOPE_INVALID, message=str(exc)),
+                    ).to_json()
+                )
+            else:
+                print(str(exc), file=sys.stderr)
+            return 2
 
     if args.command == "memory":
         from paperforge.commands.memory import run

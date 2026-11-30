@@ -207,6 +207,16 @@ class TestBreakRecovery:
 # ── reader gate ───────────────────────────────────────────────────────────
 
 class TestReaderGate:
+    @pytest.fixture(autouse=True)
+    def _assets_valid(self, monkeypatch):
+        """These tests target lineage gating only; the synthetic lineage vault
+        carries no OCR asset files, so neutralise the separate asset-validity
+        gate (covered by test_index_pipeline / Rust parity suites)."""
+        monkeypatch.setattr(
+            "paperforge.services.index_pipeline.is_paper_ocr_invalidated",
+            lambda *a, **k: (False, ""),
+        )
+
     def test_stale_vector_paper_never_served(self, tmp_path: Path) -> None:
         """#159 §6: a hit whose paper's vector lineage is stale is dropped —
         the mismatched chain is never served."""

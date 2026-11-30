@@ -516,16 +516,31 @@ def run_embedding_build(
             # after a published identity (identity_version > 0) is data
             # loss → full rebuild.  RC UX Seam: a surviving candidate with
             # rows counts as "has rows" for the interrupted-shadow case.
+            # Empty substrate with a published identity: an UNSCOPED build is
+            # equivalent to a full build (every paper is missing), so it is
+            # downgraded.  A papers-SCOPED request must NOT be: nothing in an
+            # empty table can mix vector spaces (identity / layout drift are
+            # gated separately below and still route through shadow), and
+            # forcing a full rebuild here would either refuse the request or
+            # re-embed the whole library for a one-paper job.  Scoped resume
+            # just initialises the table for the requested keys; other papers
+            # remain visible as missing and are repaired by their own resume.
             if (
                 not _substrate.has_any_rows
                 and _substrate.identity_version > 0
                 and not _recover_candidate
+                and keys is None
             ):
                 resume = False
             else:
-                # 门三：过三道门后，正常 model check
+                # 门三：过三道门后，正常 model check (only when a vector identity was actually published)
                 stored_model = _substrate.stored_model
-                if stored_model and _current_model and stored_model != _current_model:
+                if (
+                    (_substrate.has_any_rows or _substrate.identity_version > 0)
+                    and stored_model
+                    and _current_model
+                    and stored_model != _current_model
+                ):
                     msg = f"Model changed: {stored_model} -> {_current_model}. Re-embedding all papers."
                     if not json:
                         print(msg, file=sys.stderr)
@@ -564,6 +579,7 @@ def run_embedding_build(
         _legacy_identity = _substrate.legacy_identity
         requires_shadow = (
             _force_rebuild
+            or (keys is None and not resume)
             or _embedding_identity_changed
             or _vec_layout_incompatible
             or _legacy_identity
@@ -752,20 +768,28 @@ def run_embedding_build(
             else:
                 mark_vector_build_state(vault, **fields)
 
-        _mark(
-            status="running",
-            current=_resume_base,
-            total=total,
-            paper_id="",
-            started_at=_now(),
-            finished_at="",
-            message="",
-            pid=_os.getpid(),
-            model=_resume_model,
-            vector_provider_endpoint=_resume_endpoint,
-            vector_identity_version=VECTOR_IDENTITY_VERSION,
-            mode=get_embed_status(vault)["mode"],
+        _stamp_identity_now = bool(
+            _candidate_conn is not None
+            or _substrate.has_any_rows
+            or _substrate.identity_version > 0
+            or _recover_candidate
         )
+        _start_fields: dict[str, Any] = {
+            "status": "running",
+            "current": _resume_base,
+            "total": total,
+            "paper_id": "",
+            "started_at": _now(),
+            "finished_at": "",
+            "message": "",
+            "pid": _os.getpid(),
+            "mode": get_embed_status(vault)["mode"],
+        }
+        if _stamp_identity_now:
+            _start_fields["model"] = _resume_model
+            _start_fields["vector_provider_endpoint"] = _resume_endpoint
+            _start_fields["vector_identity_version"] = VECTOR_IDENTITY_VERSION
+        _mark(**_start_fields)
 
         try:
             max_workers = PR9B_MAX_WORKERS

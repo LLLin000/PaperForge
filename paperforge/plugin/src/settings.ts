@@ -5920,17 +5920,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this.plugin.settings.zotero_data_dir || undefined
     );
 
-    // ── Group 2: AI & Extensions (clean 1-line rows → dedicated sub-pages) ──
+    // ── Group 2: Research Compute & Extensions (clean 1-line rows → dedicated sub-pages) ──
     const optHead = cc.createDiv({ cls: "pf-cc-section-head" });
     optHead.createEl("div", {
       cls: "pf-cc-section-title",
-      text: t("cc_group_ai") || (isZh ? "AI 与扩展" : "AI & Extensions"),
+      text:
+        t("cc_group_ai") ||
+        (isZh ? "科研计算服务与扩展" : "Research Compute & Extensions"),
     });
     optHead.createEl("span", {
       cls: "caption",
-      text:
-        t("cc_optional_note") ||
-        "Optional modules do not affect core readiness.",
+      text: isZh
+        ? "PaperForge 本身不收费；未配置不影响 Zotero 同步、PDF 阅读与批注。"
+        : "PaperForge itself is free; unconfigured services do not affect Zotero sync, PDF reading, or annotations.",
     });
 
     const optList = cc.createDiv({ cls: "pf-cc-module-list" });
@@ -5938,28 +5940,30 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._renderOverviewNavRow(
       optList,
       "ocr",
-      t("cc_module_ocr") || "PDF 解析 (OCR)",
+      t("cc_module_ocr") ||
+        (isZh ? "文献解析服务 (OCR)" : "Document Parsing (OCR)"),
       ocrEnv,
       ocrEnv.user_state === "ready"
         ? undefined
         : isZh
-          ? "把 PDF 里的图表、公式与扫描件拆成可编辑 Markdown 笔记（按需启用）"
-          : "Turn scanned PDFs & figures into editable Markdown notes (unlock anytime)"
+          ? "将 PDF 转为结构化章节与图表资产（每篇通常只需解析一次，按需启用）"
+          : "Convert PDFs into structured sections and figures (once per paper, optional)"
     );
 
     const memEnv = envelopes["memory"] ?? createUnknownEnvelope("memory");
     this._renderOverviewNavRow(
       optList,
       "memory",
-      t("cc_module_memory") || "智能检索",
+      t("cc_module_memory") ||
+        (isZh ? "语义检索服务 (Embedding)" : "Smart Retrieval (Embedding)"),
       memEnv,
       this.plugin.settings.vector_db_api_model
         ? `${this.plugin.settings.vector_db_api_model} · ${this._getModuleConsequence("memory", memEnv)}`
         : memEnv.user_state === "ready"
           ? undefined
           : isZh
-            ? "忘掉论文标题也能用大白话跨全库找回某段结论（按需启用）"
-            : "Search across hundreds of papers using plain questions (unlock anytime)"
+            ? "建立全文与图表语义关联，支持云端模型或本地 Ollama（按需启用）"
+            : "Enable semantic fulltext search across your library via cloud API or local Ollama (optional)"
     );
 
     const agentEnv = this._getAgentPlaceholderEnvelope();
@@ -5984,11 +5988,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         nextTasks.push({
           id: "ocr",
           title: isZh
-            ? "开启 PDF 图表与全文提取"
-            : "Unlock PDF Chart & Fulltext Extraction",
+            ? "配置文献解析服务 (OCR) · 解锁建立索引"
+            : "Configure Document Parsing (OCR) · Unlock Indexing",
           desc: isZh
-            ? "只需 1 个 PaddleOCR 免费密钥，自动拆出图表与正文。"
-            : "Add 1 free PaddleOCR key to extract charts, tables & text.",
+            ? "填入 PaddleOCR 密钥后，选中论文点击「建立索引」即可提取章节结构与图表。"
+            : "Add a PaddleOCR key and click Index on selected papers to extract sections and figures.",
           targetMod: "ocr",
         });
       }
@@ -5996,11 +6000,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         nextTasks.push({
           id: "memory",
           title: isZh
-            ? "开启跨文献 AI 语义深检"
-            : "Unlock Cross-Paper AI Semantic Search",
+            ? "配置语义检索服务 (Embedding)"
+            : "Configure Semantic Retrieval (Embedding)",
           desc: isZh
-            ? "可选硅基流动或本地 Ollama，支持自然语言跨全文检索。"
-            : "Use SiliconFlow preset or local Ollama for fulltext semantic Q&A.",
+            ? "可选硅基流动等云端预设或本地 Ollama，为已索引论文启用语义深检。"
+            : "Choose SiliconFlow or local Ollama to enable semantic search on indexed papers.",
           targetMod: "memory",
         });
       }
@@ -7162,39 +7166,41 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }> = [
       {
         icon: "database",
-        title: isZh ? "文献总表与筛选" : "Master Library Table",
-        badge: isZh ? "开箱可用" : "Ready Now",
+        title: isZh ? "文献管理与元数据检索" : "Library Sync & Metadata Search",
+        badge: isZh ? "免费可用" : "Free · Ready",
         free: true,
         desc: isZh
-          ? "自动汇总全部 Zotero 文献，按专题、年份与影响因子随时筛选。"
-          : "All Zotero papers in one filterable table with topics, years & metrics.",
+          ? "只读同步 Zotero 文献总表，按专题、年份与期刊指标随时筛选。"
+          : "Read-only Zotero sync with topics, years, and journal metrics.",
       },
       {
         icon: "book-open",
-        title: isZh ? "内置 PDF 伴读批注" : "Built-in PDF Reader",
-        badge: isZh ? "开箱可用" : "Ready Now",
+        title: isZh ? "内置 PDF 阅读与批注" : "Built-in PDF Reader & Notes",
+        badge: isZh ? "免费可用" : "Free · Ready",
         free: true,
         desc: isZh
-          ? "直接在 Obsidian 打开 PDF 阅读，高亮与图形批注自动记入笔记。"
-          : "Read PDFs side-by-side with highlights and callouts synced to notes.",
+          ? "直接在 Obsidian 打开 PDF 与主笔记分屏阅读，高亮批注自动同步。"
+          : "Read PDFs side-by-side with main notes; highlights sync automatically.",
       },
       {
         icon: "file-text",
-        title: isZh ? "PDF 图表与全文提取" : "PDF Chart & Fulltext OCR",
-        badge: isZh ? "按需配置" : "Optional Setup",
+        title: isZh ? "文献解析服务 (OCR)" : "Document Parsing (OCR)",
+        badge: isZh ? "按需配置" : "Optional",
         free: false,
         desc: isZh
-          ? "把扫描件、公式和论文插图提取为可检索的结构化 Markdown（OCR）。"
-          : "Turn scanned PDFs, equations and figures into structured Markdown.",
+          ? "将 PDF 转为结构化章节与图表资产，每篇论文通常只需解析一次。"
+          : "Turn PDFs into structured sections & figures (typically parsed once per paper).",
       },
       {
         icon: "sparkles",
-        title: isZh ? "跨文献 AI 语义深检" : "AI Semantic Deep Search",
-        badge: isZh ? "按需配置" : "Optional Setup",
+        title: isZh
+          ? "语义检索服务 (Embedding)"
+          : "Semantic Retrieval (Embedding)",
+        badge: isZh ? "按需配置" : "Optional",
         free: false,
         desc: isZh
-          ? "忘掉论文标题也能用大白话搜回几百篇文献中的某段实验结论。"
-          : "Recall findings across hundreds of papers using natural questions.",
+          ? "建立全文与图表语义关联，支持云端模型服务商或本地 Ollama。"
+          : "Semantic search & cross-paper links via cloud provider or local Ollama.",
       },
     ];
     for (const item of capCards) {
@@ -7215,6 +7221,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         text: item.desc,
       });
     }
+    wrapper.createDiv({
+      cls: "pf-setup-byok-note",
+      text: t("setup_byok_notice"),
+    });
 
     // ── Section B: Card 1 — 唯一需要确认的事：连接你的 Zotero ──
     const c1 = wrapper.createDiv({
@@ -7688,8 +7698,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     c2Head.createEl("span", { cls: "pf-express-num", text: "2" });
     c2Head.createEl("strong", {
       text: isZh
-        ? "进阶科研能力（全部可选 · 按需启用）"
-        : "Optional AI & Metrics (Skip for now, unlock later)",
+        ? "科研计算服务（全部可选 · 按需配置，可跳过）"
+        : "Research Compute Services (Optional · Skip anytime)",
     });
     c2Head.createEl("span", {
       cls: `pf-express-pill ${aiConfiguredCount > 0 ? "is-ok" : "is-warn"}`,
@@ -7712,8 +7722,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     c2.createEl("p", {
       cls: "pf-express-card-sub",
       text: isZh
-        ? "现在直接跳过完全不影响管理文献与阅读 PDF 批注；需要提取图表公式或跨文献 AI 问答时再来开启即可。"
-        : "Skipping now does not affect library management or PDF annotations; enable OCR or AI search whenever you need them.",
+        ? "跳过完全不影响 Zotero 同步、PDF 阅读与批注；需要为论文「建立索引」（结构化目录、图表跳转与语义检索）时再来配置即可。"
+        : "Skipping does not affect Zotero sync, PDF reading, or annotations; configure when you want to Index papers for structured outlines and semantic search.",
     });
 
     if (aiExpanded) {
@@ -7728,17 +7738,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       }> = [
         {
           id: "ocr",
-          label: isZh ? "提取 PDF 图表与全文 (OCR)" : "PDF OCR",
+          label: isZh ? "文献解析服务 (OCR)" : "Document Parsing (OCR)",
           ok: Boolean(settings._paddleocr_configured),
         },
         {
           id: "embed",
-          label: isZh ? "AI 语义深检 (向量检索)" : "AI Semantic Search",
+          label: isZh
+            ? "语义检索服务 (Embedding)"
+            : "Semantic Retrieval (Embedding)",
           ok: Boolean(settings._vector_db_configured),
         },
         {
           id: "easyscholar",
-          label: isZh ? "精确影响因子与分区" : "EasyScholar IF",
+          label: isZh ? "精确影响因子 (EasyScholar)" : "EasyScholar IF Metrics",
           ok: Boolean(settings._easyscholar_configured),
         },
       ];
@@ -7762,7 +7774,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         const lblRow = pane.createDiv({ cls: "pf-express-label-row" });
         lblRow.createEl("strong", {
           text: isZh
-            ? "PaddleOCR VL · 将扫描件/图表转为可检索结构化 Markdown"
+            ? "PaddleOCR · 将 PDF 转为结构化章节、图表与全文资产"
             : "PaddleOCR · Structured Markdown & Figure Extraction",
         });
         lblRow.createEl("a", {
@@ -7773,6 +7785,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             target: "_blank",
             rel: "noopener noreferrer",
           },
+        });
+        pane.createDiv({
+          cls: "pf-setup-compute-billing",
+          text: t("setup_compute_billing_hint"),
         });
         const ocrRow = pane.createDiv({ cls: "pf-secret-input-row" });
         const ocrKeyIn = appendSecretInput(
@@ -7916,6 +7932,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         metaBar.createEl("span", {
           cls: "pf-embed-trait",
           text: isZh ? activePreset.traitZh : activePreset.traitEn,
+        });
+        pane.createDiv({
+          cls: "pf-setup-compute-billing",
+          text: t("setup_compute_billing_hint"),
         });
         if (curP !== "custom" && activePreset.models.length > 0) {
           const modelCandidates = Array.from(
@@ -8436,6 +8456,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           : "repair";
 
     containerEl.createEl("h3", { text: t("setup_foundation_title") });
+    containerEl.createDiv({
+      cls: "pf-setup-byok-note",
+      text: t("setup_byok_notice"),
+    });
     containerEl.createEl("p", { text: t("setup_foundation_desc") });
     // A published pointer with no status yet is still "checking": never offer
     // repair/install before the status is known.
@@ -9798,6 +9822,22 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ? t("setup_review_selected") + selected.join(", ")
           : t("setup_no_optionals"),
     });
+    if (foundationReady && libraryReady) {
+      const idxCard = containerEl.createDiv({
+        cls: "pf-setup-first-index-card",
+        attr: { "data-pf-testid": "setup-first-index-card" },
+      });
+      idxCard.createEl("div", {
+        cls: "pf-setup-first-index-title",
+        text: t("setup_first_index_title"),
+      });
+      idxCard.createEl("p", {
+        cls: "pf-setup-first-index-desc",
+        text: this.plugin.settings._paddleocr_configured
+          ? t("setup_first_index_desc_ready")
+          : t("setup_first_index_desc_free"),
+      });
+    }
     const nav = containerEl.createDiv({ cls: "pf-setup-nav" });
     renderActionButton(nav, {
       label: t("setup_nav_exit"),

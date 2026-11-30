@@ -42,6 +42,7 @@ ActionScope = Union[AllScope, PapersScope]
 class ActionRequest:
     action_id: str
     scope: ActionScope
+    plan_token: str | None = None
 
 
 @dataclass(frozen=True)

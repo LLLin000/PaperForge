@@ -76,11 +76,11 @@ If `NOT_FOUND`:
 
 **Do not proceed without this path.**
 
-**Q4: PaddleOCR API Key**
+**Q4: Research Compute API Keys (OCR / Embedding, Optional BYOK)**
 
-> PaperForge needs a PaddleOCR API Key for OCR. Do you have one?
-> If not, sign up at https://paddleocr.baidu.com (free tier).
-> If you skip now, OCR won't work until configured later. Skip?
+> PaperForge itself is free; skipping compute services does not affect Zotero sync, PDF reading/annotations, or metadata search.
+> To use **Index** (`paperforge index`) for structured outlines and figure extraction, you will need a Document Parsing key (PaddleOCR, free tier at https://aistudio.baidu.com/paddleocr/task). For cross-paper semantic search, you can configure a cloud Embedding provider or local Ollama anytime in Settings.
+> Skip compute service setup for now and start with free library & PDF features?
 
 **Q5: Directory Names**
 

@@ -42,6 +42,7 @@ export interface PaperForgeBasesHost {
     notePath?: string
   ) => Promise<void>;
   requestOcrRun(scopeOrSkipConfirm?: ActionScope | boolean): Promise<void>;
+  requestIndexRun?(scope?: ActionScope): Promise<void>;
   triggerManualSync(): void;
   openOcrDiagnostic(paperKey?: string): void;
   updateNoteProperty?: (
@@ -491,8 +492,43 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
     }
     if (f.status && f.status !== "all") {
-      if (f.status === "pending" && row.ocr_status !== "pending") return false;
-      if (f.status === "done" && row.ocr_status !== "done") return false;
+      if (
+        f.status === "pending" &&
+        row.ocr_status !== "pending" &&
+        row.index_status !== "pdf_only"
+      ) {
+        return false;
+      }
+      if (
+        f.status === "ocr_only" &&
+        row.index_status !== "indexed_text_only" &&
+        !(
+          !row.index_status &&
+          row.ocr_status === "done" &&
+          (row.valid_vector_count ?? 0) === 0
+        )
+      ) {
+        return false;
+      }
+      if (
+        f.status === "indexed" &&
+        row.index_status !== "indexed" &&
+        !(
+          !row.index_status &&
+          row.ocr_status === "done" &&
+          (row.valid_vector_count ?? 0) > 0
+        )
+      ) {
+        return false;
+      }
+      if (
+        f.status === "done" &&
+        row.ocr_status !== "done" &&
+        row.index_status !== "indexed" &&
+        row.index_status !== "indexed_text_only"
+      ) {
+        return false;
+      }
       if (
         f.status === "deep_done" &&
         row.deep_reading_status !== "done" &&
@@ -836,10 +872,31 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       return;
     }
 
-    const status = row.ocr_status || "pending";
-    if (status === "failed" || status === "done_incomplete") {
-      const isFail = status === "failed";
-      const btn = mkEl(cell, "button", {
+    const rawOcr = row.ocr_status || "pending";
+    const derived =
+      row.index_status ||
+      (rawOcr === "failed" || rawOcr === "done_incomplete"
+        ? "needs_repair"
+        : rawOcr === "processing" || rawOcr === "queued"
+          ? "indexing"
+          : rawOcr === "nopdf"
+            ? "no_pdf"
+            : rawOcr === "done"
+              ? (row.valid_vector_count ?? 0) > 0
+                ? "indexed"
+                : "indexed_text_only"
+              : row.has_pdf
+                ? "pdf_only"
+                : "no_pdf");
+
+    const stack = mkEl(cell, "span", { cls: "pf-base-status-stack" });
+    if (
+      derived === "needs_repair" ||
+      rawOcr === "failed" ||
+      rawOcr === "done_incomplete"
+    ) {
+      const isFail = rawOcr === "failed";
+      const btn = mkEl(stack, "button", {
         cls: `pf-badge-outline is-clickable ${isFail ? "is-fail" : "is-warn"}`,
         text: isFail
           ? t("ocr_ws_status_failed")
@@ -854,37 +911,42 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         e.stopPropagation();
         this.plugin.openOcrDiagnostic(row.zotero_key);
       });
-      return;
+    } else if (derived === "indexed") {
+      mkEl(stack, "span", {
+        cls: "pf-badge-outline is-done",
+        text: t("index_status_indexed") || t("ocr_ws_status_done"),
+      });
+    } else if (derived === "indexed_text_only") {
+      mkEl(stack, "span", {
+        cls: "pf-badge-outline is-info",
+        text: t("index_status_ocr_only") || t("ocr_ws_status_done"),
+      });
+    } else if (derived === "indexing") {
+      mkEl(stack, "span", {
+        cls: "pf-badge-outline is-running",
+        text: t("index_status_indexing") || t("ocr_ws_status_queued"),
+      });
+    } else if (derived === "no_pdf") {
+      mkEl(stack, "span", {
+        cls: "pf-badge-outline is-muted",
+        text: t("index_status_no_pdf") || t("ocr_ws_status_nopdf"),
+      });
+    } else {
+      mkEl(stack, "span", {
+        cls: "pf-badge-outline is-pending",
+        text: t("index_status_pdf_only") || t("ocr_ws_status_pending"),
+      });
     }
 
-    if (status === "done") {
-      mkEl(cell, "span", {
-        cls: "pf-badge-outline is-done",
-        text:
-          row.deep_reading_status === "done"
-            ? t("base_status_deep_done")
-            : t("ocr_ws_status_done"),
+    if (
+      row.deep_reading_status === "done" ||
+      row.deep_reading_status === "complete"
+    ) {
+      mkEl(stack, "span", {
+        cls: "pf-badge-outline is-deep",
+        text: t("base_status_deep_done"),
       });
-      return;
     }
-    if (status === "processing" || status === "queued") {
-      mkEl(cell, "span", {
-        cls: "pf-badge-outline is-running",
-        text: t("ocr_ws_status_queued"),
-      });
-      return;
-    }
-    if (status === "nopdf") {
-      mkEl(cell, "span", {
-        cls: "pf-badge-outline is-muted",
-        text: t("ocr_ws_status_nopdf"),
-      });
-      return;
-    }
-    mkEl(cell, "span", {
-      cls: "pf-badge-outline is-muted",
-      text: t("ocr_ws_status_pending"),
-    });
   }
 
   private _updateFilterBarMeta(
@@ -1058,8 +1120,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const pills = mkEl(bar, "div", { cls: "pf-base-filter-pills" });
     const statusChoices: Array<[string, string]> = [
       ["all", t("base_filter_status_all")],
-      ["pending", t("base_filter_status_pending")],
-      ["done", t("base_filter_status_done")],
+      [
+        "pending",
+        t("index_status_pdf_only") || t("base_filter_status_pending"),
+      ],
+      ["ocr_only", t("index_status_ocr_only") || "已 OCR"],
+      ["indexed", t("index_status_indexed") || "已索引"],
       ["deep_done", t("base_filter_status_deep_done")],
     ];
     const activeStatus = filters.status || "all";
@@ -1197,9 +1263,25 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         void this.plugin.openPaperPdf(selectedItems[0].row.zotero_key);
       });
     }
+    if (selectedItems.length === 1 && selectedItems[0].row.main_note_path) {
+      const openNoteBtn = mkEl(right, "button", {
+        cls: "pf-btn",
+        text: t("base_open_note") || "打开笔记",
+        attr: { type: "button", "data-pf-testid": "base-selection-open-note" },
+      });
+      openNoteBtn.addEventListener("click", () => {
+        const it = selectedItems[0];
+        void openVaultFileSafely(this.app, {
+          filePath: it.row.main_note_path,
+          zoteroKey: it.row.zotero_key,
+          preferRootLeaf: true,
+        });
+      });
+    }
     const diagTarget = selectedItems.find(
       (it) =>
         it.row.needs_diagnostic ||
+        it.row.index_status === "needs_repair" ||
         it.row.ocr_status === "failed" ||
         it.row.ocr_status === "done_incomplete"
     );
@@ -1216,14 +1298,16 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
     const parseBtn = mkEl(right, "button", {
       cls: "pf-btn mod-cta",
-      text: t("base_run_selected_ocr"),
+      text: t("base_run_selected_index") || t("base_run_selected_ocr"),
       attr: { type: "button", "data-pf-testid": "base-run-selected-ocr" },
     });
     parseBtn.addEventListener("click", () => {
-      void this.plugin.requestOcrRun({
-        kind: "papers",
-        keys: selectedKeys,
-      });
+      const scope: ActionScope = { kind: "papers", keys: selectedKeys };
+      if (this.plugin.requestIndexRun) {
+        void this.plugin.requestIndexRun(scope);
+      } else {
+        void this.plugin.requestOcrRun(scope);
+      }
     });
   }
 
@@ -1965,8 +2049,27 @@ export class PaperForgeBasesView extends RuntimeBasesView {
             (r.agent_ann_count || 0) +
             (r.memory_facet_count || 0)
           );
-        case "ocr_status":
-          return `${r.ocr_status || ""}_${r.deep_reading_status || ""}`;
+        case "ocr_status": {
+          const rankMap: Record<string, number> = {
+            indexed: 1,
+            indexed_text_only: 2,
+            indexing: 3,
+            pdf_only: 4,
+            needs_repair: 5,
+            no_pdf: 6,
+          };
+          const derived =
+            r.index_status ||
+            (r.ocr_status === "done"
+              ? (r.valid_vector_count ?? 0) > 0
+                ? "indexed"
+                : "indexed_text_only"
+              : r.has_pdf
+                ? "pdf_only"
+                : "no_pdf");
+          const deepBonus = r.deep_reading_status === "done" ? 0 : 0.5;
+          return (rankMap[derived] ?? 9) + deepBonus;
+        }
         default:
           return readValueString(
             item.entry?.getValue?.(key as obsidian.BasesPropertyId) ??

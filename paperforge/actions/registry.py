@@ -1025,6 +1025,133 @@ def validate_registry(registry: Mapping[str, ActionSpec] | None = None) -> list[
     return problems
 
 
+def _index_run_preflight(ctx: ActionContext, request: ActionRequest) -> PreflightResult:
+    """Unified incremental index.run preflight (OCR -> Memory -> Embedding)."""
+    from paperforge.services.index_pipeline import plan_index_run
+    from paperforge.worker.asset_index import read_index
+
+    if not ctx.config:
+        return PreflightResult(
+            availability="unavailable",
+            availability_reason_code="action.config_missing",
+            availability_reason="Canonical configuration is missing — run `paperforge config init`",
+        )
+    if read_index(ctx.vault) is None:
+        return PreflightResult(
+            availability="unavailable",
+            availability_reason_code="action.library_index_missing",
+            availability_reason="formal-library.json is missing — run `paperforge sync --rebuild-index`",
+        )
+    keys = None if request.scope.kind == "all" else list(request.scope.keys)
+    try:
+        plan = plan_index_run(ctx.vault, keys=keys)
+    except ValueError as exc:
+        from paperforge.actions.runner import ActionError
+        from paperforge.core.errors import ErrorCode
+
+        raise ActionError(
+            ErrorCode.ACTION_SCOPE_INVALID.value,
+            str(exc),
+            exit_code=2,
+        ) from exc
+
+    if plan["needs_ocr_keys"] and not plan["ocr_configured"]:
+        return PreflightResult(
+            availability="unavailable",
+            availability_reason_code="credential.missing",
+            availability_reason="OCR credential is not configured — configure OCR service first",
+        )
+
+    per_key: tuple = ()
+    if request.scope.kind == "papers":
+        from paperforge.actions.preflight_projection import project_applicability
+
+        per_key = tuple(project_applicability(ctx.vault, "ocr.run", list(request.scope.keys)))
+
+    return PreflightResult(
+        availability="available",
+        availability_reason_code="action.available",
+        availability_reason=(
+            f"Ready to index {plan['total_selected']} paper(s) "
+            f"(new OCR: {len(plan['needs_ocr_keys'])}, ~{plan['needs_ocr_pages']} page(s); "
+            f"target: {plan['target_label']})"
+        ),
+        per_key=per_key,
+        preservation_facts=(
+            "Untouched papers keep existing vectors intact (incremental upsert)",
+            f"{len(plan['skip_ocr_keys'])} already-OCR paper(s) skip remote OCR",
+        ),
+        replacement_facts=(
+            str(plan["upload_disclosure"]),
+            (
+                "Embedding is not configured; papers settle as indexed_text_only (已 OCR)"
+                if plan["degraded_to_ocr_only"]
+                else f"Incremental embeddings will promote papers to {plan['target_status']}"
+            ),
+        ),
+    )
+
+
+def _index_run_handler(ctx: ActionContext, request: ActionRequest) -> PFResult:
+    from paperforge import __version__ as PF_VERSION
+    from paperforge.core.errors import ErrorCode
+    from paperforge.core.result import PFError, PFResult
+    from paperforge.services.index_pipeline import run_index_pipeline
+
+    keys = None if request.scope.kind == "all" else list(request.scope.keys)
+    try:
+        outcome = run_index_pipeline(
+            ctx.vault,
+            keys=keys,
+            hooks=ctx.execution_hooks,
+            expected_plan_token=getattr(request, "plan_token", None),
+            require_plan_token_for_remote=True,
+        )
+    except ValueError as exc:
+        return PFResult(
+            ok=False,
+            command="action run",
+            version=PF_VERSION,
+            error=PFError(code=ErrorCode.ACTION_SCOPE_INVALID, message=str(exc)),
+        )
+    except Exception as exc:  # noqa: BLE001 — structured action boundary
+        return PFResult(
+            ok=False,
+            command="action run",
+            version=PF_VERSION,
+            error=PFError(code=ErrorCode.INTERNAL_ERROR, message=str(exc)),
+        )
+
+    ok = bool(outcome.get("ok"))
+    err = None
+    if not ok:
+        err_code_str = str(outcome.get("error_code") or "")
+        code_map = {
+            "credential.missing": ErrorCode.CREDENTIAL_MISSING,
+            "action.cancelled": ErrorCode.ACTION_CANCELLED,
+            "action.busy": ErrorCode.ACTION_BUSY,
+            "action.confirmation_required": ErrorCode.ACTION_CONFIRMATION_REQUIRED,
+            "precondition.failed": ErrorCode.PRECONDITION_FAILED,
+        }
+        err_code = code_map.get(err_code_str, ErrorCode.PARTIAL_FAILURE)
+        err = PFError(
+            code=err_code,
+            message=str(outcome.get("message") or "Incremental index run failed for some papers"),
+            details={
+                "failed_keys": outcome.get("failed_keys", []),
+                "outcomes_by_key": outcome.get("outcomes_by_key", {}),
+            },
+        )
+    return PFResult(
+        ok=ok,
+        command="action run",
+        version=PF_VERSION,
+        data=outcome,
+        successful_keys=outcome.get("successful_keys", []),
+        error=err,
+    )
+
+
 _SPECS: tuple[ActionSpec, ...] = (
     ActionSpec(
         action_id="foundation.update",
@@ -1157,6 +1284,20 @@ _SPECS: tuple[ActionSpec, ...] = (
         impact="mutating",
         confirmation="none",
         automatic=True,
+        interruptible=True,
+        execution_mode="stream",
+    ),
+    ActionSpec(
+        action_id="index.run",
+        label_code="action.index.run",
+        description_code="action.index.run.description",
+        handler=_index_run_handler,
+        preflight=_index_run_preflight,
+        scope_kinds=("all", "papers"),
+        cost="remote_possible",
+        impact="mutating",
+        confirmation="required",
+        automatic=False,
         interruptible=True,
         execution_mode="stream",
     ),

@@ -403,12 +403,55 @@ body.pf-theme-obsidian,
   white-space: nowrap;
 }
 .pf-badge-outline.is-done {
+  color: var(--pf-success);
+  border-color: color-mix(in srgb, var(--pf-success) 35%, var(--pf-border));
+  background: color-mix(in srgb, var(--pf-success) 8%, var(--pf-surface));
+}
+.pf-badge-outline.is-info {
+  color: var(--pf-accent);
+  border-color: var(--pf-accent-line);
+  background: var(--pf-accent-tint);
+}
+.pf-badge-outline.is-pending,
+.pf-badge-outline.is-muted {
   color: var(--pf-text-muted);
 }
 .pf-badge-outline.is-running {
   color: var(--pf-accent);
   border-color: var(--pf-accent-line);
   background: var(--pf-accent-soft);
+}
+.paperforge-status-dot.optional {
+  background: var(--pf-text-subtle);
+  opacity: 0.65;
+}
+.pf-sb-index-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: var(--pf-radius-panel, 10px);
+  border: 1px solid var(--pf-border);
+  background: var(--pf-elevated);
+  font-size: 12px;
+  color: var(--pf-text-muted);
+  margin: 8px 0 10px;
+}
+.pf-sb-index-bar {
+  display: flex;
+  height: 6px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--pf-border);
+}
+.pf-sb-index-bar > span.is-indexed {
+  background: var(--pf-success);
+}
+.pf-sb-index-bar > span.is-ocr {
+  background: var(--pf-accent);
+}
+.pf-sb-index-bar > span.is-pdf {
+  background: var(--pf-border-strong);
 }
 .pf-badge-outline.is-warn {
   color: var(--pf-warning);
@@ -18670,4 +18713,110 @@ body.theme-dark.pf-theme-obsidian,
 .pf-pdf-visual-lightbox-body svg {
   max-width: 100%;
   height: auto;
+}
+
+/* ── Wave 2B: BYOK Compute Onboarding + Paper Board PDF Outline ── */
+.pf-setup-byok-note {
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  border-radius: var(--pf-r-md, 8px);
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--pf-surface-alt, var(--background-secondary));
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.pf-setup-compute-billing {
+  margin: 4px 0 8px;
+  font-size: 11.5px;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-setup-first-index-card {
+  margin: 12px 0;
+  padding: 10px 14px;
+  border-radius: var(--pf-r-md, 8px);
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--pf-surface-alt, var(--background-secondary));
+}
+
+.pf-setup-first-index-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pf-text, var(--text-normal));
+  margin-bottom: 4px;
+}
+
+.pf-setup-first-index-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+  line-height: 1.45;
+}
+
+.pf-pdf-toc-section-label {
+  padding: 8px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pf-text-muted, var(--text-muted));
+  letter-spacing: 0.02em;
+}
+
+.pf-pdf-toc-obj-row {
+  align-items: center;
+}
+
+.pf-pdf-toc-obj-kind {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--interactive-accent) 14%, transparent);
+  color: var(--interactive-accent);
+}
+
+.pf-pdf-toc-obj-kind.is-table {
+  background: color-mix(in srgb, var(--text-success) 14%, transparent);
+  color: var(--text-success);
+}
+
+.pf-pdf-toc-index-hint {
+  margin: 10px 8px;
+  padding: 10px 12px;
+  border-radius: var(--pf-r-md, 8px);
+  border: 1px dashed var(--pf-border, var(--background-modifier-border));
+  background: var(--pf-surface-alt, var(--background-secondary));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pf-pdf-toc-index-hint-text {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-base-status-stack {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.pf-badge-outline.is-deep {
+  color: var(--interactive-accent);
+  border-color: color-mix(in srgb, var(--interactive-accent) 40%, transparent);
+  background: color-mix(in srgb, var(--interactive-accent) 8%, transparent);
+}
+
+.pf-sb-index-bar .is-indexing {
+  background: var(--text-warning, #d97706);
+}
+
+.pf-sb-index-bar .is-repair {
+  background: var(--text-error, #dc2626);
 }

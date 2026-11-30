@@ -6,6 +6,7 @@
 //! config management, and veteran upgrade detection, while delegating heavy
 //! OCR / Embedding / Sync workers to Python on demand.
 
+mod board_ops;
 mod brief;
 mod config_ops;
 mod mcp;
@@ -13,6 +14,11 @@ mod platform;
 mod query_ops;
 mod runtime_ops;
 mod supervisor;
+
+use board_ops::{
+    build_paper_board_native, pull_paper_artifacts_native, try_handle_memory_card_cli,
+    try_handle_paper_board_cli, try_handle_read_cli,
+};
 
 use brief::{build_agent_brief, discover_vault_from_cwd};
 use config_ops::{pf_err, try_handle_config_cli, PF_VERSION};
@@ -678,6 +684,24 @@ fn dispatch_request(
                 false,
             );
         }
+        if let Some((rc, out, err)) = try_handle_memory_card_cli(vp, &argv) {
+            return DispatchOutcome::Immediate(
+                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+                false,
+            );
+        }
+        if let Some((rc, out, err)) = try_handle_read_cli(vp, &argv) {
+            return DispatchOutcome::Immediate(
+                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+                false,
+            );
+        }
+        if let Some((rc, out, err)) = try_handle_paper_board_cli(vp, &argv) {
+            return DispatchOutcome::Immediate(
+                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+                false,
+            );
+        }
         if !python_available
             && argv.first().map(|s| s.as_str()) == Some("upgrade")
             && argv.iter().any(|a| a == "--plan")
@@ -754,6 +778,8 @@ USAGE:\n\
   paperforge-daemon [--vault PATH] <SUBCOMMAND> [OPTIONS]\n\n\
 SUBCOMMANDS:\n\
   agent-brief        Session state-machine brief (--vault PATH, --paper KEY, --json)\n\
+  paper-board        Lightweight Paper Board Tier1/2/3 JSON (--vault PATH, --key KEY)\n\
+  pull               Pull folded memory/annotations/reading_log by ID (--vault PATH, --key KEY, --kind KIND)\n\
   agent-sessions     Live Poki-style MCP agent presence (--vault PATH, --json)\n\
   agent-onboarding   Generate Agent MCP & Skill onboarding prompt (--vault PATH, --lang zh|en)\n\
   mcp-config         Print MCP config snippet (--vault PATH, --platform NAME)\n\
@@ -823,7 +849,7 @@ fn main() {
     }
     if matches!(
         subcmd,
-        Some("agent-brief" | "agent-onboarding" | "mcp-config" | "mcp-install" | "mcp-check")
+        Some("agent-brief" | "paper-board" | "pull" | "agent-onboarding" | "mcp-config" | "mcp-install" | "mcp-check")
     ) {
         let sub = subcmd.unwrap();
         let vault_arg = parse_cli_kv(&args, "--vault").map(PathBuf::from);
@@ -848,6 +874,35 @@ fn main() {
                     1
                 };
                 (code, out)
+            }
+            "paper-board" => {
+                let key = parse_cli_kv(&args, "--key").unwrap_or_default();
+                match build_paper_board_native(&vp, &key) {
+                    Ok(data) => (0, config_ops::pf_ok("paper-board", data)),
+                    Err(msg) => (1, pf_err("paper-board", "PATH_NOT_FOUND", &msg, json!({}), &[])),
+                }
+            }
+            "pull" => {
+                let key = parse_cli_kv(&args, "--key").unwrap_or_default();
+                let kind = parse_cli_kv(&args, "--kind").unwrap_or_else(|| "memory".into());
+                let ids: Vec<String> = parse_cli_kv(&args, "--ids")
+                    .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                    .unwrap_or_default();
+                let author = parse_cli_kv(&args, "--author");
+                let lens = parse_cli_kv(&args, "--lens");
+                let page = parse_cli_kv(&args, "--page").and_then(|s| s.parse::<i64>().ok());
+                match pull_paper_artifacts_native(
+                    &vp,
+                    &key,
+                    &kind,
+                    &ids,
+                    author.as_deref(),
+                    lens.as_deref(),
+                    page,
+                ) {
+                    Ok(data) => (0, config_ops::pf_ok("pull", data)),
+                    Err(msg) => (1, pf_err("pull", "VALIDATION_ERROR", &msg, json!({}), &[])),
+                }
             }
             "agent-onboarding" => {
                 let lang = parse_cli_kv(&args, "--lang").unwrap_or_else(|| "zh".into());
@@ -1848,7 +1903,7 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .unwrap();
-        assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 14);
 
         let lib_resp = mcp::process_mcp_message(
             &daemon,
@@ -2546,7 +2601,7 @@ mod tests {
             _ => panic!("expected immediate response for argv agent-sessions"),
         }
 
-        // Verify all 12 tools
+        // Verify all 14 tools
         let tools_resp = mcp::process_mcp_message_with_session(
             &daemon,
             Some(&vault),
@@ -2560,11 +2615,13 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(tool_names.len(), 12);
+        assert_eq!(tool_names.len(), 14);
         for expected in [
             "paperforge_brief",
             "paperforge_search",
             "paperforge_library_query",
+            "paperforge_paper_board",
+            "paperforge_pull",
             "paperforge_paper_context",
             "paperforge_read_paper",
             "paperforge_view_pdf",
@@ -2950,6 +3007,231 @@ mod tests {
         let parsed_list: Value =
             serde_json::from_str(resp_list["stdout"].as_str().unwrap()).unwrap();
         assert_eq!(parsed_list["data"]["annotations"].as_array().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn native_paper_board_pull_read_retrieve_and_memory_card_fast_paths() {
+        let tmp = env::temp_dir().join(format!("pf_rust_board_pull_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let eng = vault.join(".paperforge");
+        let idx = eng.join("indexes");
+        let ocr = eng.join("ocr").join("BRD01");
+        let ws = vault.join("Resources").join("Literature").join("Med").join("BRD01 - Board Paper");
+        fs::create_dir_all(&idx).unwrap();
+        fs::create_dir_all(ocr.join("index")).unwrap();
+        fs::create_dir_all(ocr.join("structure")).unwrap();
+        fs::create_dir_all(ws.join("ai")).unwrap();
+        fs::create_dir_all(eng.join("logs")).unwrap();
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature",
+                    "control_dir": "LiteratureControl",
+                    "base_dir": "Bases"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(idx.join("paperforge.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY, citation_key TEXT, title TEXT, year TEXT,
+                doi TEXT, journal TEXT, first_author TEXT, domain TEXT,
+                ocr_status TEXT, deep_reading_status TEXT, has_pdf INTEGER,
+                main_note_path TEXT, paper_root TEXT, pdf_path TEXT, updated_at TEXT
+            );
+            CREATE TABLE body_units (
+                unit_id TEXT PRIMARY KEY, paper_id TEXT, section_path TEXT, unit_text TEXT,
+                page_span_json TEXT, indexable INTEGER
+            );
+            CREATE VIRTUAL TABLE body_units_fts USING fts5(
+                unit_id, paper_id, section_path, unit_text, content='body_units', content_rowid='rowid'
+            );
+            CREATE TABLE vec_body_meta (rowid INTEGER PRIMARY KEY, paper_id TEXT, unit_id TEXT);
+            CREATE TABLE vec_objects_meta (rowid INTEGER PRIMARY KEY, paper_id TEXT, unit_id TEXT);
+            CREATE TABLE reading_log (
+                id TEXT PRIMARY KEY, paper_id TEXT, project TEXT, section TEXT, excerpt TEXT,
+                context TEXT, usage TEXT, note TEXT, tags_json TEXT, created_at TEXT, agent TEXT, verified INTEGER
+            );
+            CREATE TABLE paper_annotations (
+                ann_id TEXT PRIMARY KEY, paper_id TEXT, page INTEGER, kind TEXT, color TEXT, intent TEXT,
+                author TEXT, lens TEXT, grounding_tier TEXT, exact_text TEXT, comment TEXT, section_path TEXT,
+                block_id TEXT, figure_id TEXT, rects_json TEXT, style_json TEXT, created_at TEXT, updated_at TEXT
+            );
+            CREATE TABLE paper_memory_cards (
+                zotero_key TEXT, facet TEXT, content TEXT, revision INTEGER, updated_at TEXT,
+                PRIMARY KEY (zotero_key, facet)
+            );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO papers VALUES ('BRD01','Board2026','Rotator Cuff Board Test','2026','10.1/brd','JOrtho','Lin','Med','done','done',1,'Resources/Literature/Med/BRD01 - Board Paper/BRD01.md','Resources/Literature/Med/BRD01 - Board Paper/','storage:X/paper.pdf','2026-11-29T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO body_units VALUES ('u1','BRD01','Methods','Supraspinatus cohort included 60 validation patients.','[2]',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO body_units_fts(rowid, unit_id, paper_id, section_path, unit_text) VALUES (1,'u1','BRD01','Methods','Supraspinatus cohort included 60 validation patients.')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reading_log VALUES ('rl1','BRD01','P','Methods','60 patients','','secret-usage-text','','[]','2026-11-29T00:00:00Z','agent',1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        fs::write(
+            ws.join("ai").join("memory-card.json"),
+            json!({
+                "paper_id": "BRD01",
+                "facets": {
+                    "methods_params": {
+                        "facet": "methods_params",
+                        "content": "DO_NOT_LEAK_PRIOR_MEMORY_PROSE",
+                        "revision": 2,
+                        "updated_at": "2026-11-29T01:00:00Z"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ann_lines = format!(
+            "{}\n{}\n",
+            json!({
+                "op": "add", "ann_id": "u_q1",
+                "record": {
+                    "ann_id": "u_q1", "paper_id": "BRD01", "page": 2, "kind": "highlight",
+                    "color": "yellow", "intent": "question", "author": "user",
+                    "exact_text": "60 validation patients", "comment": "Why does Table 1 say 62?",
+                    "rects": [[0.1, 0.2, 0.4, 0.25]], "created_at": "2026-11-29T00:00:00Z"
+                }
+            }),
+            json!({
+                "op": "add", "ann_id": "a_1",
+                "record": {
+                    "ann_id": "a_1", "paper_id": "BRD01", "page": 1, "kind": "highlight",
+                    "color": "purple", "intent": "skeleton", "author": "agent", "lens": "skeleton",
+                    "exact_text": "Abstract", "comment": "DO_NOT_LEAK_AGENT_COMMENT",
+                    "rects": [[0.1, 0.1, 0.5, 0.15]], "style": { "verification_status": "exact" },
+                    "created_at": "2026-11-29T00:05:00Z"
+                }
+            })
+        );
+        fs::write(ws.join("annotations.jsonl"), ann_lines).unwrap();
+        fs::write(
+            ocr.join("fulltext.md"),
+            "<!-- page 1 -->\n# Abstract\nValidation AUC was 0.808.\n\n<!-- page 2 -->\n# Methods\nSupraspinatus cohort included 60 validation patients.\n",
+        )
+        .unwrap();
+        fs::write(
+            ocr.join("index").join("structure-tree.json"),
+            json!({
+                "nodes": [
+                    { "node_id": "sec1", "title": "Methods", "page_span": [2, 3], "own_block_ids": ["1"], "subtree_block_ids": ["1"], "children": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            ocr.join("structure").join("blocks.structured.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({ "page": 1, "block_id": 7, "section_path": "Abstract", "text": "Validation AUC was 0.808." }),
+                json!({ "page": 2, "block_id": 1, "section_path": "Methods", "text": "Supraspinatus cohort included 60 validation patients." })
+            ),
+        )
+        .unwrap();
+        fs::write(
+            ocr.join("structure").join("table_inventory.json"),
+            json!({ "tables": [{ "table_number": 1, "page": 3, "caption_text": "Table 1 Baseline (n=62)." }] }).to_string(),
+        )
+        .unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let brief = build_agent_brief(&vault, Some("BRD01"));
+        assert_eq!(brief["data"]["library"]["index_counts"]["indexed_text_only"], 1);
+        assert_eq!(brief["data"]["paper"]["index_status"], "indexed_text_only");
+
+        let mut session = Some(mcp::McpSessionTracker::start(
+            Some(&vault),
+            &json!({"clientInfo": {"name": "test-client", "version": "1.0"}}),
+        ));
+        let board_resp = mcp::process_mcp_message_with_session(
+            &daemon,
+            Some(&vault),
+            &mut session,
+            &json!({ "jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": { "name": "paperforge_paper_board", "arguments": { "paper_key": "BRD01" } } }),
+        )
+        .unwrap();
+        assert_eq!(board_resp["result"]["isError"], false);
+        let board_txt = board_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!board_txt.contains("DO_NOT_LEAK_PRIOR_MEMORY_PROSE"));
+        assert!(!board_txt.contains("DO_NOT_LEAK_AGENT_COMMENT"));
+        let board_json: Value = serde_json::from_str(board_txt).unwrap();
+        assert_eq!(board_json["data"]["tier1_inventory"]["index_status"], "indexed_text_only");
+        assert_eq!(board_json["data"]["tier1_inventory"]["objects"][0]["id"], "table_001");
+        assert_eq!(board_json["data"]["tier2_user_signals"]["question_count"], 1);
+        assert_eq!(board_json["data"]["tier3_artifact_pointers"]["agent_annotations"]["count"], 1);
+        assert_eq!(board_json["data"]["tier3_artifact_pointers"]["living_memory"]["facet_count"], 1);
+
+        let pull_mem = mcp::process_mcp_message_with_session(
+            &daemon,
+            Some(&vault),
+            &mut session,
+            &json!({ "jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": { "name": "paperforge_pull", "arguments": { "paper_key": "BRD01", "kind": "memory", "ids": ["methods_params"] } } }),
+        )
+        .unwrap();
+        assert!(pull_mem["result"]["content"][0]["text"].as_str().unwrap().contains("DO_NOT_LEAK_PRIOR_MEMORY_PROSE"));
+
+        let read_resp = mcp::process_mcp_message_with_session(
+            &daemon,
+            Some(&vault),
+            &mut session,
+            &json!({ "jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": { "name": "paperforge_read_paper", "arguments": { "paper_key": "BRD01", "pages": "1-2", "with_anchors": true } } }),
+        )
+        .unwrap();
+        let read_val: Value = serde_json::from_str(read_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(read_val["data"]["native_rust"], true);
+        let read_content = read_val["data"]["content"].as_str().unwrap();
+        assert!(read_content.contains("[p.1·p1_b7]"));
+        assert!(read_content.contains("[p.2·p2_b1]"));
+
+        let ret_resp = mcp::process_mcp_message_with_session(
+            &daemon,
+            Some(&vault),
+            &mut session,
+            &json!({ "jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": { "name": "paperforge_retrieve", "arguments": { "query": "validation patients" } } }),
+        )
+        .unwrap();
+        let ret_val: Value = serde_json::from_str(ret_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ret_val["data"]["native_rust"], true);
+        assert_eq!(ret_val["data"]["count"], 1);
+
+        let mc_cli = execute_request(
+            &daemon,
+            &json!({ "id": 24, "vault": vault.to_string_lossy(), "argv": ["memory-card", "get", "BRD01", "--json"] }),
+        ).0;
+        let mc_val: Value = serde_json::from_str(mc_cli["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(mc_val["data"]["facet_count"], 1);
+        assert_eq!(mc_val["data"]["facets"][0]["content"], "DO_NOT_LEAK_PRIOR_MEMORY_PROSE");
 
         let _ = fs::remove_dir_all(&tmp);
     }

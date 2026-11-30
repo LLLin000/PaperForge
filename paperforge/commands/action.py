@@ -204,9 +204,10 @@ def run_dispatch(args: argparse.Namespace) -> int:
     emit_structured = json_output or force_stream
     action_id = args.action_id
     confirmed = getattr(args, "confirm", None)
+    plan_token = getattr(args, "plan_token", None)
     follow = getattr(args, "follow", "none")
     context = build_context(args.vault_path)
-    request = ActionRequest(action_id=action_id, scope=_parse_scope(args))
+    request = ActionRequest(action_id=action_id, scope=_parse_scope(args), plan_token=plan_token)
 
     spec = ACTION_REGISTRY.get(action_id)
     is_stream = force_stream or (json_output and (spec is not None and spec.execution_mode == "stream"))
