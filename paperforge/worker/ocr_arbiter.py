@@ -129,6 +129,8 @@ class OCRArbiter(Protocol):
 
     def drain_shadow_events(self) -> list[dict[str, Any]]: ...
 
+    def runtime_identity(self) -> dict[str, str]: ...
+
     def close(self) -> None: ...
 
 
@@ -165,6 +167,13 @@ class NoOpArbiter:
 
     def drain_shadow_events(self) -> list[dict[str, Any]]:
         return []
+
+    def runtime_identity(self) -> dict[str, str]:
+        return {
+            "arbiter_mode": "off",
+            "arbiter_bundle_version": "none",
+            "arbiter_backend": "noop",
+        }
 
     def close(self) -> None:
         pass
@@ -779,6 +788,24 @@ class HybridOCRArbiter:
 
     def get_blueprint(self) -> DocumentBlueprint | None:
         return self._blueprint
+
+    def runtime_identity(self) -> dict[str, str]:
+        """Return the EFFECTIVE runtime identity of this initialized arbiter instance."""
+        if self.mode == "off" or self._bundle is None:
+            return {
+                "arbiter_mode": self.mode,
+                "arbiter_bundle_version": "none" if self.mode == "off" else "unavailable",
+                "arbiter_backend": "noop",
+            }
+        manifest = self._bundle.get("manifest") or {}
+        bver = str(manifest.get("bundle_version") or "unknown")
+        heads_sha = str(((manifest.get("files") or {}).get("ocr_arbiter_heads.npz") or {}).get("sha256") or "")[:8]
+        bundle_id = f"{bver}:{heads_sha}" if heads_sha else bver
+        return {
+            "arbiter_mode": self.mode,
+            "arbiter_bundle_version": bundle_id,
+            "arbiter_backend": "onnx_vision" if self.has_vision else "numpy_geom",
+        }
 
     def get_page_vector_layout(self, page_num: int) -> PageVectorLayout | None:
         """Lazily extract & cache PDF native vector rules/table bands for one page (<2 ms)."""

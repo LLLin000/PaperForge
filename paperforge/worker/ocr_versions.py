@@ -85,8 +85,16 @@ def expected_raw_payload(*, ocr_model: str) -> dict:
     }
 
 
-def expected_derived_payload(*, arbiter_mode: str | None = None) -> dict:
-    identity = resolve_arbiter_runtime_identity(explicit_mode=arbiter_mode)
+def expected_derived_payload(
+    *,
+    arbiter_mode: str | None = None,
+    arbiter_identity: dict[str, str] | None = None,
+) -> dict:
+    identity = (
+        dict(arbiter_identity)
+        if arbiter_identity is not None
+        else resolve_arbiter_runtime_identity(explicit_mode=arbiter_mode)
+    )
     return {
         "ocr_pipeline_version": OCR_PIPELINE_VERSION,
         "canonical_block_version": EXPECTED_CANONICAL_BLOCK_VERSION,

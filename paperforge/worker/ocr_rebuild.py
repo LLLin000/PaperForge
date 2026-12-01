@@ -111,19 +111,28 @@ def _update_span_validity_meta(
     return updated
 
 
-def _apply_post_rebuild_version_flags(meta: dict, vault: Path | None = None, key: str | None = None) -> dict:
+def _apply_post_rebuild_version_flags(
+    meta: dict,
+    vault: Path | None = None,
+    key: str | None = None,
+    *,
+    arbiter_identity: dict[str, str] | None = None,
+) -> dict:
     """Update version state flags after a derived-layer rebuild.
 
-    - derived_stale becomes False (derived artifacts are now current)
+    - derived_stale becomes False when effective identity matches expected identity
+      (or True if runtime degraded relative to expected, e.g. ONNX -> numpy_geom)
     - raw_upgradable is preserved (only raw OCR can clear this)
     - version_state_updated_at is refreshed
     - structured_content_hash / mtime / size are stored when vault+key provided
     """
     from paperforge.worker.ocr_versions import OCR_PIPELINE_VERSION, compute_structured_hash, expected_derived_payload
     updated = dict(meta)
+    effective_derived = expected_derived_payload(arbiter_identity=arbiter_identity)
+    expected_derived = expected_derived_payload()
     updated["ocr_pipeline_version"] = OCR_PIPELINE_VERSION
-    updated["derived_version"] = expected_derived_payload()
-    updated["derived_stale"] = False
+    updated["derived_version"] = effective_derived
+    updated["derived_stale"] = (effective_derived != expected_derived)
     updated["version_state_updated_at"] = datetime.datetime.now().isoformat()
 
     if vault is not None and key is not None:
@@ -441,6 +450,7 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
         arbiter = create_ocr_arbiter(
             pdf_path=source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None
         )
+        effective_arbiter_identity = arbiter.runtime_identity()
         try:
             stage = run_association_stage(
                 structured,
@@ -484,6 +494,7 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
             # artifact already holds the committed ones.
             "structured": structured,
             "doc_structure": doc_structure,
+            "effective_arbiter_identity": effective_arbiter_identity,
         }
 
     # ── Phase 4: objects, render, health ──
@@ -611,6 +622,7 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
         rendered: "RenderOutput",
         span_meta_patch: dict,
         health_overall: str = "unknown",
+        effective_arbiter_identity: dict[str, str] | None = None,
     ) -> None:
         """Rebuild indexes, apply version flags, write meta.json."""
         from paperforge.worker.ocr_index import build_role_indexes, write_role_index
@@ -632,7 +644,12 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
 
         meta = ocr_meta
         meta.update(span_meta_patch)
-        meta = _apply_post_rebuild_version_flags(meta, vault=vault, key=key)
+        meta = _apply_post_rebuild_version_flags(
+            meta,
+            vault=vault,
+            key=key,
+            arbiter_identity=effective_arbiter_identity,
+        )
         meta["ocr_status"] = "done"
 
         from paperforge.worker.ocr_render import write_render_outputs
@@ -673,6 +690,7 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
     figure_inventory = phase3_result["figure_inventory"]
     table_inventory = phase3_result["table_inventory"]
     reader_payload = phase3_result["reader_payload"]
+    effective_arbiter_identity = phase3_result.get("effective_arbiter_identity")
 
     # ── Backup current render before overwriting ──
     from paperforge.worker.ocr_versions import backup_render_before_rebuild
@@ -683,7 +701,14 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
         reader_payload, doc_structure, ocr_meta, source_pdf_path,
     )
 
-    _phase5_finalize(resolved, structured, rendered, span_meta_patch, health_overall=health_overall)
+    _phase5_finalize(
+        resolved,
+        structured,
+        rendered,
+        span_meta_patch,
+        health_overall=health_overall,
+        effective_arbiter_identity=effective_arbiter_identity,
+    )
 
     # #126: verified success — publish the canonical hash, then clear the
     # publication marker (commit point). Missing artifacts leave the marker.

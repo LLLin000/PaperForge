@@ -2377,6 +2377,7 @@ def postprocess_ocr_result(
             page_pdf_lines_by_page = {}
 
     arbiter = create_ocr_arbiter(pdf_path=source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None)
+    effective_arbiter_identity = arbiter.runtime_identity()
     try:
         stage = run_association_stage(
             structured,
@@ -2583,6 +2584,7 @@ def postprocess_ocr_result(
         result_json_hash=result_hash,
         ocr_model=ocr_model,
         raw_blocks_hash=raw_blocks_hash,
+        arbiter_identity=effective_arbiter_identity,
     )
     meta["raw_version"] = version_payload["raw_version"]
     meta["derived_version"] = version_payload["derived_version"]

@@ -1026,6 +1026,63 @@ def test_stage_b_derived_version_binding_and_mode_isolation(monkeypatch) -> None
     assert b_hyb[0]["role"] == "section_heading"
 
 
+def test_effective_vs_expected_arbiter_runtime_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from paperforge.worker.ocr_artifacts import build_version_payload
+    from paperforge.worker.ocr_rebuild import _apply_post_rebuild_version_flags
+    from paperforge.worker.ocr_versions import classify_version_state, expected_derived_payload
+
+    assert NoOpArbiter().runtime_identity() == {
+        "arbiter_mode": "off",
+        "arbiter_bundle_version": "none",
+        "arbiter_backend": "noop",
+    }
+
+    arb_geom = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    try:
+        eff_geom = arb_geom.runtime_identity()
+    finally:
+        arb_geom.close()
+
+    assert eff_geom["arbiter_mode"] == "hybrid"
+    assert eff_geom["arbiter_backend"] == "numpy_geom"
+    assert eff_geom["arbiter_bundle_version"].startswith("2026.12.01-v1:")
+
+    monkeypatch.setenv("PAPERFORGE_OCR_ARBITER", "hybrid")
+    expected_der = expected_derived_payload()
+
+    payload = build_version_payload(
+        pdf_fingerprint="sha256:pdf",
+        result_json_hash="sha256:res",
+        ocr_model="PP-OCRv5",
+        raw_blocks_hash="sha256:raw",
+        arbiter_identity=eff_geom,
+    )
+    assert payload["derived_version"]["arbiter_backend"] == "numpy_geom"
+    assert payload["derived_version"]["arbiter_bundle_version"] == eff_geom["arbiter_bundle_version"]
+
+    state = classify_version_state(
+        meta={"raw_version": payload["raw_version"], "derived_version": payload["derived_version"]},
+        expected_raw=payload["raw_version"],
+        expected_derived=expected_der,
+    )
+    if expected_der["arbiter_backend"] == "onnx_vision":
+        assert state["derived_stale"] is True
+    else:
+        assert state["derived_stale"] is False
+
+    rebuilt_meta = _apply_post_rebuild_version_flags({}, arbiter_identity=eff_geom)
+    assert rebuilt_meta["derived_version"]["arbiter_backend"] == "numpy_geom"
+    assert rebuilt_meta["derived_stale"] is (expected_der["arbiter_backend"] != "numpy_geom")
+
+    rebuilt_matching = _apply_post_rebuild_version_flags({}, arbiter_identity={
+        "arbiter_mode": expected_der["arbiter_mode"],
+        "arbiter_bundle_version": expected_der["arbiter_bundle_version"],
+        "arbiter_backend": expected_der["arbiter_backend"],
+    })
+    assert rebuilt_matching["derived_stale"] is False
+
+
+
 
 
 
