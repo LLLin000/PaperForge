@@ -758,7 +758,9 @@ pub fn resolve_vault_paths(vault: &Path, doc: &Map<String, Value>) -> Map<String
 
 pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
-    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
         PathBuf::from(stripped)
     } else {
         p.to_path_buf()

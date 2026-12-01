@@ -24,6 +24,100 @@ const MAX_SNAPSHOT_CACHE: usize = 2;
 const MAX_WORKSPACES_PER_VAULT: usize = 2048;
 const MAX_NOTICES: usize = 100;
 const MAX_RECENT_JOBS: usize = 25;
+const MAX_INDEX_SETTLEMENT_BYTES: u64 = 1024 * 1024;
+
+fn index_settlement_paths(vault: &Path) -> Vec<PathBuf> {
+    let dir = resolve_engine_dir(vault).join("indexes").join(".index-settlements");
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str().unwrap_or("");
+            name.starts_with("settled-")
+                && name.ends_with(".json")
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+fn persist_index_settlement(vault: &Path, job: &Value) -> std::io::Result<()> {
+    let indexes = resolve_engine_dir(vault).join("indexes");
+    if !indexes.is_dir() {
+        return Ok(());
+    }
+    let mut record = job.clone();
+    // Do not persist worker stderr, argument vectors, or authorization tokens.
+    record["error"] = Value::Null;
+    let data = serde_json::to_vec(&record)?;
+    if data.len() as u64 > MAX_INDEX_SETTLEMENT_BYTES {
+        return Err(std::io::Error::other("index settlement exceeds retention limit"));
+    }
+    let finished_us = (job["finished_at"].as_f64().unwrap_or_default() * 1_000_000.0) as u64;
+    let id = job["job_id"].as_str().unwrap_or_default();
+    let path = indexes.join(".index-settlements").join(format!("settled-{finished_us:020}-{id}.json"));
+    atomic_write_bytes(&path, &data)?;
+    // Distinct filenames prevent concurrent daemons from overwriting settlements.
+    let paths = index_settlement_paths(vault);
+    for old in paths.iter().take(paths.len().saturating_sub(MAX_RECENT_JOBS)) {
+        let _ = fs::remove_file(old);
+    }
+    Ok(())
+}
+
+fn read_index_settlements(vault: &Path, vault_key: &str) -> Vec<Value> {
+    index_settlement_paths(vault)
+        .into_iter()
+        .rev()
+        .take(MAX_RECENT_JOBS)
+        .filter_map(|path| {
+            let f = fs::File::open(path).ok()?;
+            if f.metadata().ok()?.len() > MAX_INDEX_SETTLEMENT_BYTES {
+                return None;
+            }
+            let job: Value = serde_json::from_reader(f).ok()?;
+            (job["vault"].as_str() == Some(vault_key)
+                && matches!(job["status"].as_str(), Some("succeeded" | "failed" | "cancelled")))
+                .then_some(job)
+        })
+        .collect()
+}
+
+/// Aggregate admission for raster-capable jobs (MuPDF `get_pixmap` paths).
+///
+/// Each admitted job reserves at most one live `PageRenderContext`
+/// (`paperforge/worker/ocr_objects.py`, default 64 MiB pixel bytes,
+/// `width*height*3`, LRU-evicted, oversized pages refused without
+/// allocating). The reservation here bounds aggregate *pixel* bytes
+/// (`MAX_CONCURRENT_RASTER_JOBS * RASTER_JOB_PIXEL_BUDGET_BYTES`), not
+/// process RSS: RSS also covers the Python interpreter, MuPDF internals,
+/// PIL copies and allocator overhead, so no global RSS bound is promised.
+/// The reservation IS the `active_jobs` entry itself, so settlement,
+/// cancel-settlement and `spawn_failed` removal release it with no
+/// separate counter to leak.
+const MAX_CONCURRENT_RASTER_JOBS: usize = 2;
+const RASTER_JOB_PIXEL_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Kinds whose Python route can construct a `PageRenderContext` or call
+/// `get_pixmap`/`render_pdf_page_cached` today:
+/// - `ocr` (incl. `ocr rebuild`/`redo`): one ctx per rebuild session in
+///   `ocr.py` (closed before the second phase), plus one shared ctx inside
+///   `extract_and_write_objects` (2 threads, still one ctx) — sequential,
+///   so at most one live ctx per job.
+/// - `index`: same OCR stage transitively.
+/// - `upgrade.heal`: `--backfill-ocr` rebuilds derived layers (same path
+///   as above); `--page-cache-audit-only` renders live pages for
+///   byte-compare in `ocr_page_cache_migration.rs`. Conservative: admit as
+///   raster even when a given heal touches no pages.
+/// `embed`/`memory`/`sync`/search never raster. Per-request previews
+/// (`annotations_service`, `pdf_vision`) raster outside daemon jobs and are
+/// out of scope for this admission.
+pub fn is_raster_capable_kind(kind: &str) -> bool {
+    matches!(kind, "ocr" | "index" | "index.run" | "upgrade.heal")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobStatus {
@@ -942,12 +1036,29 @@ impl NativeControlDaemon {
                 _ => {}
             }
         });
-
         json!({ "accepted": true, "coalesced": false, "trace_id": trace_id, "job": snap })
+    }
+
+    fn count_active_raster_locked(active: &HashMap<String, Arc<Mutex<JobRecord>>>) -> usize {
+        active
+            .values()
+            .filter(|arc| {
+                arc.lock()
+                    .map(|j| is_raster_capable_kind(&j.kind) && !j.status.is_terminal())
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    /// Live raster-capable jobs across all vaults (aggregate pixel-byte
+    /// reservation, not RSS).
+    pub fn active_raster_jobs(&self) -> usize {
+        Self::count_active_raster_locked(&self.inner.lock().unwrap().active_jobs)
     }
 
     pub fn submit_job(
         &self,
+
         vault: &Path,
         kind: &str,
         custom_argv: Option<Vec<String>>,
@@ -1032,6 +1143,18 @@ impl NativeControlDaemon {
                     "accepted": true,
                     "coalesced": true,
                     "job": snap_json,
+                });
+            }
+            if is_raster_capable_kind(kind)
+                && Self::count_active_raster_locked(&g.active_jobs) >= MAX_CONCURRENT_RASTER_JOBS
+            {
+                let active = Self::count_active_raster_locked(&g.active_jobs);
+                return json!({
+                    "accepted": false,
+                    "reason": "raster_busy",
+                    "error": format!("Raster budget busy: {active} raster jobs active (cap {MAX_CONCURRENT_RASTER_JOBS}, {RASTER_JOB_PIXEL_BUDGET_BYTES} pixel bytes each). Retry after settlement."),
+                    "active_raster_jobs": active,
+                    "max_raster_jobs": MAX_CONCURRENT_RASTER_JOBS,
                 });
             }
             g.job_counter += 1;
@@ -1272,6 +1395,19 @@ impl NativeControlDaemon {
                     "barrier": barrier,
                 });
             }
+            if is_raster_capable_kind(&kind)
+                && Self::count_active_raster_locked(&g.active_jobs) >= MAX_CONCURRENT_RASTER_JOBS
+            {
+                let active = Self::count_active_raster_locked(&g.active_jobs);
+                return json!({
+                    "accepted": false,
+                    "reason": "raster_busy",
+                    "trace_id": trace_id,
+                    "error": format!("Raster budget busy: {active} raster jobs active (cap {MAX_CONCURRENT_RASTER_JOBS}, {RASTER_JOB_PIXEL_BUDGET_BYTES} pixel bytes each). Retry after settlement."),
+                    "active_raster_jobs": active,
+                    "max_raster_jobs": MAX_CONCURRENT_RASTER_JOBS,
+                });
+            }
             g.job_counter += 1;
             let jid = format!("job_{}_{}", std::process::id(), g.job_counter);
             let rec = Arc::new(Mutex::new(JobRecord {
@@ -1357,8 +1493,12 @@ impl NativeControlDaemon {
         let jid_out = job_id.clone();
         let tid_out = trace_id.clone();
         let sid_out = stream_id.clone();
+        let retain_index_settlement = argv.first().map(String::as_str) == Some("action")
+            && argv.get(1).map(String::as_str) == Some("run")
+            && argv.get(2).map(String::as_str) == Some("index.run");
         thread::spawn(move || {
             let mut saw_terminal_ev = false;
+            let mut settlement = None;
             if let Some(out_pipe) = stdout_pipe {
                 let reader = BufReader::new(out_pipe);
                 for line in reader.lines().map_while(Result::ok) {
@@ -1381,6 +1521,15 @@ impl NativeControlDaemon {
                     let ev_name = ev.get("event").and_then(|v| v.as_str()).unwrap_or("");
                     if matches!(ev_name, "result" | "error" | "cancelled") {
                         saw_terminal_ev = true;
+                        if retain_index_settlement && ev["operation"] == "index.run" {
+                            let data = &ev["result"]["data"];
+                            settlement = Some(json!({
+                                "outcomes_by_key": data["outcomes_by_key"],
+                                "final_status_by_key": data["final_status_by_key"],
+                                "changed_keys": data["changed_keys"],
+                                "error_code": ev["result"]["error"]["code"],
+                            }));
+                        }
                     }
                     let (v_str, snap_ev) = {
                         let mut j = job_out.lock().unwrap();
@@ -1438,6 +1587,15 @@ impl NativeControlDaemon {
                     j.to_json(),
                 )
             };
+            let mut final_snap = final_snap;
+            if retain_index_settlement {
+                if let Some(settlement) = settlement {
+                    final_snap["settlement"] = settlement;
+                }
+                if let Err(err) = persist_index_settlement(Path::new(&vault_str), &final_snap) {
+                    eprintln!("[paperforge] could not retain index settlement: {err}");
+                }
+            }
 
             {
                 let mut g = daemon_clone.inner.lock().unwrap();
@@ -1609,7 +1767,7 @@ impl NativeControlDaemon {
                 }
             })
             .collect();
-        let recent: Vec<Value> = if include_recent {
+        let mut recent: Vec<Value> = if include_recent {
             g.recent_jobs
                 .iter()
                 .filter(|r| {
@@ -1622,6 +1780,26 @@ impl NativeControlDaemon {
         } else {
             Vec::new()
         };
+        drop(g);
+        if let (true, Some(vault), Some(vkey)) = (include_recent, vault, vkey.as_deref()) {
+            for record in read_index_settlements(vault, vkey) {
+                let same_job = |job: &Value| {
+                    job["job_id"] == record["job_id"]
+                        && (job["started_at"].as_f64().unwrap_or_default()
+                            - record["started_at"].as_f64().unwrap_or_default()).abs() < 0.00001
+                };
+                if !recent.iter().chain(&active).any(same_job) {
+                    recent.push(record);
+                }
+            }
+            recent.sort_by(|a, b| {
+                a["finished_at"].as_f64().unwrap_or_default()
+                    .total_cmp(&b["finished_at"].as_f64().unwrap_or_default())
+            });
+            if recent.len() > MAX_RECENT_JOBS {
+                recent.drain(..recent.len() - MAX_RECENT_JOBS);
+            }
+        }
         json!({ "active": active, "recent": recent })
     }
 
@@ -2076,5 +2254,146 @@ mod tests {
         let _ = child_b.kill();
         let _ = child_b.wait();
         let _ = fs::remove_dir_all(&tmp);
+    }
+    fn raster_test_record(job_id: &str, kind: &str, status: JobStatus) -> Arc<Mutex<JobRecord>> {
+        Arc::new(Mutex::new(JobRecord {
+            job_id: job_id.into(),
+            trace_id: "tr_test".into(),
+            vault: "vault_test".into(),
+            kind: kind.into(),
+            scope_key: "vault".into(),
+            source: "job.submit".into(),
+            stream_id: None,
+            status,
+            current: 0,
+            total: 0,
+            phase: String::new(),
+            item_id: String::new(),
+            priority_key: None,
+            started_at: now_unix_secs(),
+            finished_at: None,
+            exit_code: None,
+            error: String::new(),
+            stderr_tail: String::new(),
+            pid: None,
+            child: None,
+            cancel_flag: None,
+            runtime_child_pid: None,
+        }))
+    }
+
+    #[test]
+    fn raster_kind_mapping_covers_ocr_and_index_paths() {
+        assert!(is_raster_capable_kind("ocr"));
+        assert!(is_raster_capable_kind("index"));
+        assert!(is_raster_capable_kind("upgrade.heal"));
+        assert!(!is_raster_capable_kind("embed"));
+        assert!(!is_raster_capable_kind("memory"));
+        assert!(!is_raster_capable_kind("sync"));
+        assert!(!is_raster_capable_kind("runtime.update"));
+        // Inferred kinds route through the same gate: `action run ocr.*`
+        // and plain argv must agree with the explicit kind strings above.
+        let (k, _) = infer_kind_and_scope(
+            &["ocr".to_string(), "rebuild".to_string(), "--stream".to_string()],
+            None,
+            None,
+        );
+        assert!(is_raster_capable_kind(&k));
+        let (k, _) = infer_kind_and_scope(
+            &[
+                "action".to_string(),
+                "run".to_string(),
+                "ocr.rebuild".to_string(),
+            ],
+            None,
+            None,
+        );
+        assert!(is_raster_capable_kind(&k));
+        let (k, _) = infer_kind_and_scope(&["index".to_string()], None, None);
+        assert!(is_raster_capable_kind(&k));
+        let (k, _) = infer_kind_and_scope(
+            &["action".into(), "run".into(), "index.run".into()],
+            None,
+            None,
+        );
+        assert!(is_raster_capable_kind(&k));
+        let (k, _) = infer_kind_and_scope(
+            &["embed".to_string(), "build".to_string()],
+            None,
+            None,
+        );
+        assert!(!is_raster_capable_kind(&k));
+        let (k, _) = infer_kind_and_scope(&["sync".to_string()], None, None);
+        assert!(!is_raster_capable_kind(&k));
+    }
+
+    #[test]
+    fn raster_aggregate_counts_live_ctx_and_releases_on_removal() {
+        let sup = NativeControlDaemon::new(None, None);
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.active_jobs.insert(
+                "job_raster_ocr".into(),
+                raster_test_record("job_raster_ocr", "ocr", JobStatus::Running),
+            );
+            g.active_jobs.insert(
+                "job_raster_index".into(),
+                raster_test_record("job_raster_index", "index", JobStatus::Running),
+            );
+            g.active_jobs.insert(
+                "job_plain_embed".into(),
+                raster_test_record("job_plain_embed", "embed", JobStatus::Running),
+            );
+            // Terminal records never hold a live ctx; even if one lingers
+            // before the settlement cleanup it must not consume budget.
+            g.active_jobs.insert(
+                "job_terminal_ocr".into(),
+                raster_test_record("job_terminal_ocr", "ocr", JobStatus::Failed),
+            );
+        }
+        // Two live raster jobs (ocr + index) under one cap of
+        // MAX_CONCURRENT_RASTER_JOBS; embed and terminal entries excluded.
+        assert_eq!(sup.active_raster_jobs(), 2);
+        assert!(sup.active_raster_jobs() >= MAX_CONCURRENT_RASTER_JOBS);
+        // Settlement/removal releases the reservation: no separate counter.
+        sup.inner.lock().unwrap().active_jobs.remove("job_raster_ocr");
+        assert_eq!(sup.active_raster_jobs(), 1);
+        sup.inner.lock().unwrap().active_jobs.remove("job_raster_index");
+        assert_eq!(sup.active_raster_jobs(), 0);
+        // Non-raster kinds never consume the raster budget.
+        assert!(!is_raster_capable_kind("embed"));
+        assert!(!is_raster_capable_kind("sync"));
+    }
+
+    #[test]
+    fn fresh_daemon_lists_partial_index_settlement_without_restarting_job() {
+        let vault = env::temp_dir().join(format!("pf-settlement-{}-{}", std::process::id(), now_unix_secs()));
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        let job = json!({
+            "job_id": "job_test_1",
+            "vault": NativeControlDaemon::norm_vault(&vault),
+            "status": "failed",
+            "started_at": 1,
+            "finished_at": 2,
+            "error": "worker stderr must not persist",
+            "settlement": {
+                "outcomes_by_key": {"P1":"succeeded","P2":"failed"},
+                "changed_keys": ["P1"],
+                "error_code": "PARTIAL_FAILURE",
+            },
+        });
+        persist_index_settlement(&vault, &job).unwrap();
+        let live = NativeControlDaemon::new(None, None);
+        let mut fresh_snapshot = job.clone();
+        fresh_snapshot["started_at"] = json!(1.0000002);
+        live.inner.lock().unwrap().recent_jobs.push_back(fresh_snapshot);
+        assert_eq!(live.list_jobs(Some(&vault), true)["recent"].as_array().unwrap().len(), 1);
+        let restarted = NativeControlDaemon::new(None, None);
+        let jobs = restarted.list_jobs(Some(&vault), true);
+        fs::remove_dir_all(&vault).unwrap();
+        assert_eq!(jobs["active"], json!([]));
+        assert_eq!(jobs["recent"].as_array().unwrap().len(), 1);
+        assert_eq!(jobs["recent"][0]["settlement"], job["settlement"]);
+        assert!(jobs["recent"][0]["error"].is_null());
     }
 }

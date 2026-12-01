@@ -3235,4 +3235,146 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+    #[test]
+    fn mcp_retrieve_paper_scope_fail_closed_and_no_broaden() {
+        let tmp = env::temp_dir().join(format!("pf_rust_retrieve_scope_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let eng = vault.join(".paperforge");
+        let idx = eng.join("indexes");
+        let ocr = eng.join("ocr").join("BRD01");
+        fs::create_dir_all(&idx).unwrap();
+        fs::create_dir_all(ocr.join("index")).unwrap();
+        fs::create_dir_all(eng.join("logs")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature",
+                    "control_dir": "LiteratureControl",
+                    "base_dir": "Bases"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(idx.join("paperforge.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY, citation_key TEXT, title TEXT, year TEXT,
+                doi TEXT, journal TEXT, first_author TEXT, domain TEXT,
+                ocr_status TEXT, deep_reading_status TEXT, has_pdf INTEGER,
+                main_note_path TEXT, paper_root TEXT, pdf_path TEXT, updated_at TEXT
+            );
+            CREATE TABLE body_units (
+                unit_id TEXT PRIMARY KEY, paper_id TEXT, section_path TEXT, unit_text TEXT,
+                page_span_json TEXT, indexable INTEGER
+            );
+            CREATE VIRTUAL TABLE body_units_fts USING fts5(
+                unit_id, paper_id, section_path, unit_text, content='body_units', content_rowid='rowid'
+            );",
+        )
+        .unwrap();
+        for (key, unit, text) in [
+            ("BRD01", "u1", "Supraspinatus cohort included 60 validation patients."),
+            ("DECOY01", "u2", "Decoy paper discusses unrelated echocardiography outcomes."),
+        ] {
+            conn.execute(
+                "INSERT INTO papers VALUES (?1,'K','T','2026','10.1/x','J','A','Med','done','done',1,'','Resources/','storage:X/paper.pdf','2026-11-29T00:00:00Z')",
+                [key],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO body_units VALUES (?1,?2,'Methods',?3,'[2]',1)",
+                rusqlite::params![unit, key, text],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO body_units_fts(rowid, unit_id, paper_id, section_path, unit_text) VALUES (1,'u1','BRD01','Methods','Supraspinatus cohort included 60 validation patients.')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO body_units_fts(rowid, unit_id, paper_id, section_path, unit_text) VALUES (2,'u2','DECOY01','Methods','Decoy paper discusses unrelated echocardiography outcomes.')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        fs::write(
+            ocr.join("fulltext.md"),
+            "<!-- page 1 -->\n# Abstract\nValidation AUC was 0.808.\n\n<!-- page 2 -->\n# Methods\nSupraspinatus cohort included 60 validation patients.\n",
+        )
+        .unwrap();
+        fs::write(
+            ocr.join("index").join("structure-tree.json"),
+            json!({
+                "nodes": [
+                    { "node_id": "sec1", "title": "Methods", "page_span": [2, 3], "own_block_ids": ["1"], "subtree_block_ids": ["1"], "children": [] }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(ocr.join("structure")).unwrap();
+        fs::write(
+            ocr.join("structure").join("blocks.structured.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({ "page": 1, "block_id": 7, "section_path": "Abstract", "text": "Validation AUC was 0.808." }),
+                json!({ "page": 2, "block_id": 1, "section_path": "Methods", "text": "Supraspinatus cohort included 60 validation patients." })
+            ),
+        )
+        .unwrap();
+        let daemon = NativeControlDaemon::new(None, None);
+        let call = |id: i64, args: Value| {
+            mcp::process_mcp_message(
+                &daemon,
+                Some(&vault),
+                &json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "paperforge_retrieve", "arguments": args } }),
+            )
+            .unwrap()
+        };
+        let parse_data = |resp: &Value| {
+            let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str::<Value>(txt).unwrap()
+        };
+        // Schema publishes canonical `paper`.
+        let tools = mcp::mcp_tools_list();
+        let ret_schema = tools["tools"].as_array().unwrap().iter()
+            .find(|t| t["name"] == "paperforge_retrieve").unwrap();
+        assert!(ret_schema["inputSchema"]["properties"].get("paper").is_some());
+        // Omitted `paper` preserves whole-library behavior.
+        let all = parse_data(&call(1, json!({ "query": "validation patients" })));
+        assert_eq!(all["data"]["count"], 1);
+        assert!(all["data"].get("scoped_paper").is_none());
+        // Valid `paper` scopes native results to that paper.
+        let scoped = parse_data(&call(2, json!({ "query": "validation patients", "paper": "BRD01" })));
+        assert_eq!(scoped["data"]["count"], 1);
+        assert_eq!(scoped["data"]["scoped_paper"], "BRD01");
+        // Wrong-paper decoy: query matching only the decoy must miss when scoped elsewhere.
+        let miss = parse_data(&call(3, json!({ "query": "echocardiography", "paper": "BRD01" })));
+        assert_eq!(miss["data"]["count"], 0);
+        assert_eq!(miss["data"]["scoped_paper"], "BRD01");
+        assert!(!miss.to_string().contains("Decoy paper"));
+        // Explicitly present but invalid `paper` must fail closed, never broaden.
+        for (id, args) in [
+            (4, json!({ "query": "validation patients", "paper": "" })),
+            (5, json!({ "query": "validation patients", "paper": "   " })),
+            (6, json!({ "query": "validation patients", "paper": null })),
+            (7, json!({ "query": "validation patients", "paper": 42 })),
+            (8, json!({ "query": "validation patients", "paper": "BRD01\0" })),
+        ] {
+            let resp = call(id, args);
+            assert_eq!(resp["result"]["isError"], true, "id={id}");
+        }
+        // Unknown key must not broaden to the library.
+        let unknown = parse_data(&call(9, json!({ "query": "validation patients", "paper": "NOPE01" })));
+        assert_eq!(unknown["ok"], false);
+        assert!(!unknown.to_string().contains("validation patients."));
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

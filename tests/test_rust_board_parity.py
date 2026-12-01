@@ -18,11 +18,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def _daemon_bin() -> Path:
     exe = "paperforge-daemon.exe" if sys.platform == "win32" else "paperforge-daemon"
-    for profile in ("release", "debug"):
-        cand = REPO_ROOT / "crates" / "paperforge-daemon" / "target" / profile / exe
-        if cand.is_file():
-            return cand
-    pytest.skip("paperforge-daemon binary not built under target/release or target/debug")
+    target = REPO_ROOT / "crates" / "paperforge-daemon" / "target"
+    binaries = [target / profile / exe for profile in ("release", "debug")]
+    available = [binary for binary in binaries if binary.is_file()]
+    if not available:
+        pytest.skip("paperforge-daemon binary not built under target/release or target/debug")
+    return max(available, key=lambda binary: binary.stat().st_mtime_ns)
 
 
 def _seed_parity_vault(tmp_path: Path, key: str = "PAR00001") -> Path:
@@ -1275,3 +1276,12 @@ def test_base_snapshot_reports_recorded_but_absent_pdf_as_no_pdf(tmp_path: Path)
         assert row["has_pdf"] is True
         assert row["pdf_file_missing"] is True
         assert row["index_status"] == "no_pdf"
+    board = subprocess.run(
+        [str(bin_path), "--vault", str(vault), "paper-board", "--key", "PDFGONE"],
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=True,
+    )
+    inventory = json.loads(board.stdout)["data"]["tier1_inventory"]
+    assert inventory["index_status"] == rust_row["index_status"]

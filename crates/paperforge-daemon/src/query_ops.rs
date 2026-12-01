@@ -2587,21 +2587,6 @@ pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32,
 
     let db_path = engine.join("indexes").join("paperforge.db");
     if let Some(conn) = open_readonly_db(&db_path) {
-        if table_exists(&conn, "workspace_registry") {
-            if let Ok((ws_rel, mn_rel)) = conn.query_row(
-                "SELECT COALESCE(workspace_relpath,''), COALESCE(main_note_relpath,'') FROM workspace_registry WHERE zotero_key = ?1 LIMIT 1",
-                [paper_key],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            ) {
-                if !ws_rel.is_empty() {
-                    paper_root = ws_rel;
-                    found_item = true;
-                }
-                if !mn_rel.is_empty() {
-                    main_note_path = mn_rel;
-                }
-            }
-        }
         if table_exists(&conn, "papers") {
             let cols = table_columns(&conn, "papers");
             let has = |c: &str| cols.iter().any(|x| x == c);
@@ -2634,11 +2619,28 @@ pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32,
                 if !pp.is_empty() {
                     pdf_locator = pp;
                 }
-                if main_note_path.is_empty() && !mn.is_empty() {
+                if !mn.is_empty() {
                     main_note_path = mn;
                 }
-                if paper_root.is_empty() && !pr.is_empty() {
+                if !pr.is_empty() {
                     paper_root = pr;
+                }
+            }
+        }
+        // The current paper row can already point at a moved workspace.
+        // Registry entries only fill missing paths, as in Board resolution.
+        if paper_root.is_empty() && table_exists(&conn, "workspace_registry") {
+            if let Ok((ws_rel, mn_rel)) = conn.query_row(
+                "SELECT COALESCE(workspace_relpath,''), COALESCE(main_note_relpath,'') FROM workspace_registry WHERE zotero_key = ?1 LIMIT 1",
+                [paper_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            ) {
+                if !ws_rel.is_empty() {
+                    paper_root = ws_rel;
+                    found_item = true;
+                }
+                if main_note_path.is_empty() && !mn_rel.is_empty() {
+                    main_note_path = mn_rel;
                 }
             }
         }
