@@ -236,8 +236,11 @@ paperforge index-refresh
 paperforge upgrade --plan [--json]                                   # 检测旧版 Vault 并生成升级计划
 paperforge upgrade --apply --fast-cutover [--dry-run] [--json]       # O(1) <3s 切入 .paperforge/ 架构
 paperforge upgrade --heal [--priority-key <KEY>] [--limit N] [--backfill-ocr] [--quarantine-residuals] [--quarantine-ids ...] [--no-rebuild-db] [--json]
+paperforge upgrade --heal --page-cache-audit-only --json            # 核验旧 OCR 页图并生成维护预览，不移动文件
 paperforge upgrade --rollback [--json]                               # 回滚最近一次升级快照
 ```
+
+旧 OCR 页图的可隔离项显示在既有升级维护区。仅在用户选中并执行隔离后移入 PaperForge 回收站；隔离不会立即释放磁盘空间。
 
 #### `paperforge migrate-storage`
 
@@ -258,6 +261,16 @@ paperforge prune [KEY...] [--force] [--json]
 paperforge trash list
 paperforge trash restore <ITEM_ID>
 paperforge trash purge [--older-than <DAYS>]
+```
+
+#### `paperforge storage`
+
+```bash
+paperforge storage report [--refresh] [--json]                         # 统计引擎存储占用、数据库空闲页、文献状态与回收站
+paperforge storage compact [--apply] [--force] [--json]                # 安全 VACUUM INTO 压缩检索数据库（原库先备份入回收站）
+paperforge storage cache-quarantine [--refresh] [--apply] [--json]     # 扫描并将可从原 PDF 再生的页面缓存 PNG 安全移入回收站
+paperforge storage trash-purge [--all | --group <GROUP> | --trash-id <ID>] --yes [--json]  # 永久清倒回收站释放磁盘空间
+paperforge storage trash-restore --trash-id <ID> [--json]              # 将回收站项目放回原处
 ```
 
 #### `paperforge note`

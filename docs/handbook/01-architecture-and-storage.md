@@ -141,7 +141,7 @@ PaperForge 采用 **Python Core Single Authority（Python 核心单一权威）+
 |   |       |-- health/ocr_health.json          # OCR 结构与角色门禁健康度报告
 |   |       |-- index/                          # structure-tree.json, role-index.json, result-hash.txt (发布门禁)
 |   |       |-- versions/                       # 重建前显示文本快照 (受 PAPERFORGE_MAX_OCR_VERSIONS 限制)
-|   |       |-- pages/                          # 可再生页面渲染缓存 (可被 cleanup_ocr_artifact_cache 清理)
+|   |       |-- pages/                          # 默认不写可再生页；既有页可能是离线裁图的唯一兜底
 |   |-- trash/
 |       |-- <YYYYMMDDTHHMMSSZ>/<12-hex-uuid>/
 |           |-- manifest.json                   # 隔离删除审计清单

@@ -21,11 +21,12 @@
 ## Step 1: 定位论文、带锚点读取原文与按需看图（MCP-First）
 
 1. 若尚未掌握唯一 `<KEY>`，调用 `paperforge_search` 或 `paperforge_library_query` 定位论文。
-2. 调用 **`paperforge_paper_context`**（`key=<KEY>`, `structure=true`），获取 `paper.has_pdf` / `paper.ocr_status`、`living_memory.facets`、`user_annotations` 及章节树。
-3. **带锚点通读原文（无需等待 OCR）**：
+2. 调用 **`paperforge_paper_board`**（`paper_key=<KEY>`）钉死单篇：确认 Tier 1 索引/结构树/图表清单状态，Tier 2/3 只看指针（不展开）。
+3. 调用 **`paperforge_paper_context`**（`key=<KEY>`, `structure=true`），只取 `paper.has_pdf` / `paper.ocr_status`、`living_memory.facets`（记入 recheck 方向，不做证据）、`user_annotations` 及章节树。
+4. **带锚点通读原文（无需等待 OCR）**：
    - 调用 **`paperforge_read_paper`**（`paper_key=<KEY>, pages="1-4", with_anchors=true`，按需翻页）。
    - 返回正文每段附带轻量块级锚点 **`[p.N·anchor_id]`**（例如 `[p.3·p3_b012]`；OCR 与非 OCR 原生 PDF 均适用），并在 `objects` 中列出已识别图表 ID。
-4. **按需视觉看图（On-Demand PDF Vision）**：
+5. **按需视觉看图（On-Demand PDF Vision）**：
    - 当正文文字不足以判断图表坐标轴、KM 曲线、列线图、ROC 表格对齐或疑似 OCR 识别异常时，调用 **`paperforge_view_pdf`**：
      - 传入 `object_id="figure_001"`（优先复用高分辨率裁剪资产），或
      - 传入 `page=<N>`（及可选归一化区域 `bbox=[x0, y0, x1, y1]`）渲染页面局部 PNG，直接核对视觉数字与版面。

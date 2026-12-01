@@ -42,7 +42,11 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 如果已有唯一 KEY，直接进入 Step 0。
 
-### Step 0: paper-context with StructureTree
+### Step 0a: Board-first 钉死（Wave 2A）
+
+先调 `paperforge_brief(paper_key=<KEY>)` 确认可读，再调 `paperforge_paper_board(paper_key=<KEY>)` 拿 Tier 1 状态/结构树指针/图表清单与 Tier 2/3 指针；事实断言一律回 `paperforge_read_paper(with_anchors=true)` + 按需 `paperforge_view_pdf` 核对。`living_memory` / `user_annotations` 只记入 `recheck_targets`，`paperforge_paper_context` 只取指针与结构树，不作为证据。
+
+### Step 0b: paper-context with StructureTree
 
 ```bash
 $PYTHON -m paperforge --vault "$VAULT" \

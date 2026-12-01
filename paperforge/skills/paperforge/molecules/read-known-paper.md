@@ -52,7 +52,18 @@ user_annotations       — 内置 PDF 阅读器上的高亮与疑问
 prior_notes            — 存在时记录 recheck_targets
 ```
 
-> [!important] **Read-Before-Speak 原则**：若 `data.living_memory.facets` 非空，务必先结合既有分面理解承接讨论并验证新问题，避免从零重复泛读；若 `user_annotations.questions` 非空，优先关注用户划出的疑点。
+> [!important] **记忆只做导航**：若 `data.living_memory.facets` 非空，只记入 `recheck_targets`（优先复查什么），仍必须按下述 Step A2b 回 Tier 1 原文核实后再回答；若 `user_annotations.questions` 非空，优先关注用户划出的疑点并逐条回原文回应。
+
+### Step A2b: Board-first 钉死单篇（Wave 2A）
+
+拿到唯一 `<KEY>` 后、回答任何事实问题前，必须依次执行：
+
+1. `paperforge_brief(paper_key=<KEY>)` → 确认 `capabilities.safe_read` 与作业 `hints`；
+2. `paperforge_paper_board(paper_key=<KEY>)` → 读 Tier 1 状态（索引/结构树/图表清单）、Tier 2 用户信号、Tier 3 指针（不展开）；
+3. `paperforge_read_paper(paper_key=<KEY>, pages="1-4", with_anchors=true)` → 带 `[p.N·anchor_id]` 通读，图表疑点按需 `paperforge_view_pdf` 核对；`paperforge_pull` 仅按 ID 拉取 Board 折叠项。
+
+- `living_memory` / `prior_notes` 只记入 `recheck_targets`，不得直接作为答案；每条事实回答必须能追溯到本次回查的原文锚点。
+- 本 session 内 `retrieve` / `read_paper` 的 `paper` 参数原样贯穿同一 KEY；KEY 非法/未知时停止并报错，不降级全库。
 
 #### 如果 primary 是 search
 
@@ -86,6 +97,8 @@ StructureTree: available / unavailable
 ## 阶段 B：论文内 Q&A
 
 ### 检索策略分类
+
+本阶段所有 `retrieve --paper <KEY>` 复用阶段 A 已钉死的 KEY（`paper` 参数原样贯穿，不扩大到全库）。
 
 #### 单事实问题
 

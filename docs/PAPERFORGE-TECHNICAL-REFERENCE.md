@@ -176,7 +176,7 @@ PaperForge 采用 **Python Core Single Authority（Python 核心单一权威）+
 |   |       |-- health/ocr_health.json          # OCR 结构与角色门禁健康度报告
 |   |       |-- index/                          # structure-tree.json, role-index.json, result-hash.txt (发布门禁)
 |   |       |-- versions/                       # 重建前显示文本快照 (受 PAPERFORGE_MAX_OCR_VERSIONS 限制)
-|   |       |-- pages/                          # 可再生页面渲染缓存 (可被 cleanup_ocr_artifact_cache 清理)
+|   |       |-- pages/                          # 默认不写可再生页；既有页可能是离线裁图的唯一兜底
 |   |-- trash/
 |       |-- <YYYYMMDDTHHMMSSZ>/<12-hex-uuid>/
 |           |-- manifest.json                   # 隔离删除审计清单
@@ -1935,12 +1935,11 @@ flowchart LR
 | `raw/source_metadata.json`                                           | Raw 原始层         | `postprocess_ocr_result()`                                | 来自 Zotero/BBT 的题录锚点（`title`、`authors`、`year`、`journal`、`doi`、`bbt_citekey`）                                                  |
 | `raw/api_error_payload.json`                                         | 故障证据           | `run_ocr()`                                               | 轮询 JSON 解码或 `data.state` 解析失败时截留前 5000 字符响应体                                                                             |
 | `canonical/blocks.raw.jsonl`                                         | Canonical 原始真值 | `write_raw_blocks_jsonl()`                                | **权威原始块序列**（含 PDF `span_metadata` 与 PDF 漏字回填标注），`rebuild-derived` 的唯一块输入                                           |
-| `pages/page_<NNN>.png\|jpg`                                          | 可再生缓存         | `render_pdf_page_cached()` / `ensure_page_image_cached()` | 页面图像缓存；`postprocess_ocr_result()` 末尾默认删除（除非 `PAPERFORGE_KEEP_PAGE_IMAGES=1`），`cleanup_ocr_artifact_cache()` 仅清理此目录 |
+| `pages/page_<NNN>.png\|jpg`                                          | 页面图与恢复输入   | `postprocess_ocr_result()`                               | 正常 PDF 裁图在内存完成；源 PDF 无法提供所需页面时保留可用的兜底页图。既有文件不自动删除；调试可设置 `PAPERFORGE_KEEP_PAGE_IMAGES=1`。 |
 | `images/blocks/...`                                                  | 兼容图像产物       | `render_page_blocks()`                                    | 兼容渲染切图目录（`meta.path_map.legacy_compat`）                                                                                          |
 | `structure/`、`metadata/`、`assets/`、`render/`、`health/`、`index/` | Derived 派生层     | `ocr_rebuild.py` / `postprocess_ocr_result()`             | 结构块、元数据解析、图表裁剪、全文 Markdown、健康报告与原子发布哈希（详见 [Chapter 08](#chapter-08)）                |
 
-> [!IMPORTANT]
-> `cleanup_ocr_artifact_cache()`（`paperforge/worker/ocr_artifacts.py`）仅清理 `pages/` 目录下的 `.jpg` / `.png` / `.webp` 页面缓存；`canonical/`、`structure/`、`metadata/`、`assets/`、`render/`、`health/`、`index/`、`raw/`、`meta.json` 与根目录 `fulltext.md` 均属于不可自动清除的规范资产。
+> 旧页图可能是离线重建的唯一裁图证据。维护前先核验来源和页面可再生性，不要按扩展名批量删除。
 
 #### 3.2 `canonical/blocks.raw.jsonl` 行级字段字典
 
@@ -2042,10 +2041,10 @@ stateDiagram-v2
 首次识别完成（`state == "done"`）调用 `postprocess_ocr_result()`，而本地重建（`ocr rebuild` / `ocr.rebuild_derived`）调用 `_rebuild_one_paper()`。两者**共享同一条产物生成链**：
 
 1. 创建 `index/result-hash.pending`。
-2. （仅首次解析）保存 `json/result.json`、`raw/raw_meta.json`、`raw/source_metadata.json`，渲染兼容页图与调用 `build_raw_blocks_for_result_lines()` 生成原始块，接着运行 `backfill_span_metadata_from_pdf()` 与 `backfill_missing_text_from_pdf()`，写入 `canonical/blocks.raw.jsonl`。
+2. （仅首次解析）保存 `json/result.json`、`raw/raw_meta.json`、`raw/source_metadata.json`，生成原始块并运行 PDF 回填，写入 `canonical/blocks.raw.jsonl`。
 3. （重建入口 Phase 1）读取 `canonical/blocks.raw.jsonl`，清理重叠的回填块（`_BACKFILL_OVERLAP_REJECT_THRESHOLD = 0.8`），校验 `span_pdf_fingerprint` 与 `MIN_SPAN_BACKFILL_COVERAGE = 0.90`，若过期或缺失则单次打开源 PDF 补全 `span_metadata` 并提取供图匹配使用的 `page_pdf_lines_by_page`。
 4. 进入 V3 结构化 → Pre-Match → 图表配对 → Post-Match → 写回 → 对象裁剪 → 渲染 → 健康报告 → 索引/结构树构建（详见 [Chapter 08](#chapter-08)）。
-5. 写入 `meta.json` 的 `raw_version`、`derived_version`、`structured_content_hash`（重建时）；原子发布 `index/result-hash.txt` 并清除 `index/result-hash.pending`；同步工作区可视化资产并清理 `pages/page_*.jpg`（除非设置 `PAPERFORGE_KEEP_PAGE_IMAGES=1`）。
+5. 写入版本元数据，同步工作区可视化资产，原子发布 `index/result-hash.txt` 并清除 `index/result-hash.pending`。不在发布过程中清理历史页图。
 
 #### 4.3 `ocr redo` 事务与孤儿恢复协议
 
@@ -2074,7 +2073,7 @@ stateDiagram-v2
 | `PAPERFORGE_RETRY_MAX` / `PAPERFORGE_RETRY_BACKOFF` | Env                                               | `"5"` / `"2.0"`                                        | `tenacity` 指数退避最大尝试次数与乘数（等待区间 `1s..30s`）                              |
 | `PAPERFORGE_PAPER_TIMEOUT_MINUTES`                  | Env                                               | `"10"`                                                 | 单篇作业基础超时分钟数（长论文叠加 `source_page_count // 2`）                            |
 | `PAPERFORGE_ZOMBIE_TIMEOUT_MINUTES`                 | Env                                               | `"30"`                                                 | 无 `ocr_job_id` 的僵死 `queued`/`running` 任务自动重置为 `pending` 的阈值（分钟）        |
-| `PAPERFORGE_KEEP_PAGE_IMAGES`                       | Env                                               | 未设置（`"0"`）                                        | 设为 `"1"` 时保留 `pages/page_*.jpg` 缓存供调试，否则后处理完毕即清理                    |
+| `PAPERFORGE_KEEP_PAGE_IMAGES`                       | Env                                               | 未设置（`"0"`）                                        | 设为 `"1"` 时显式生成并保留整页图供调试；默认只将需要保留的兜底页落盘。 |
 
 #### 5.2 CLI 入口与动作映射
 
@@ -2348,7 +2347,7 @@ flowchart TD
 | 配置/环境变量                        | 默认值                      | 生效位置                                 | 说明                                                                                                                                                                  |
 | :----------------------------------- | :-------------------------- | :--------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `OCR_PIPELINE_V3`                    | 未设置（等价于开启 `True`） | `ocr.py::_ocr_pipeline_v3_enabled()`     | 设 `"0"`/`"false"`/`"no"`/`"off"` 回退 legacy 顺序；默认走 `seed_only -> pre_match -> match -> post_match`（经 555 篇全库语料对比验证：547 篇无差异、5 篇 V3 更准确） |
-| `PAPERFORGE_KEEP_PAGE_IMAGES`        | 未设置                      | `ocr.py::postprocess_ocr_result()`       | 重建时 `extract_and_write_objects(..., use_disk_page_cache=False)` 使用内存 `PageRenderContext`，不写整页 JPG                                                         |
+| `PAPERFORGE_KEEP_PAGE_IMAGES`        | 未设置                      | `ocr.py::postprocess_ocr_result()`       | 设为 `"1"` 显式保存整页调试图；正常 PDF 裁图使用内存，已有异常兜底页仍可用于重建。 |
 | `DEFAULT_MIN_CONFIDENCE`（模块常量） | `0.80`                      | `paperforge/worker/layout/acceptance.py` | `assess_page()` 对正文排序 `before` 置信度的最低放行阈值，低于该值强制 `HOLD`                                                                                         |
 
 #### 5.2 相关 CLI 与开发辅助脚本入口

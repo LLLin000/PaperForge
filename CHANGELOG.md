@@ -4,6 +4,19 @@ All notable changes to PaperForge.
 
 ---
 
+## [Unreleased]
+
+- OCR no longer saves full-page images for ordinary PDF-backed processing by default. Figure and table crops still work, fallback page images are retained when needed, and existing page files are not automatically deleted. Set `PAPERFORGE_KEEP_PAGE_IMAGES=1` to keep full-page images for debugging.
+- For existing libraries, the upgrade maintenance screen offers legacy OCR page images for quarantine only after verifying that the original PDF can reproduce their pixels. Starting the scan does not move files; quarantined images can be restored from trash.
+- MCP evidence retrieval now honors `paper` in both native and Python retrieval, so a single-paper query never falls back to library-wide results.
+- Confirming a scoped index job no longer starts a second full-library preview, and the task strip shows one index job with its current stage instead of separate sync and OCR entries.
+- Index jobs update the open Base and Companion sidebar from published assets without starting a Zotero sync. Manual sync and syncing after Zotero changes still work as before.
+- Added `paperforge storage` (`report`, `compact`, `cache-quarantine`, `trash-purge`, `trash-restore`) and an integrated UIKit Storage & Trash section in Settings (`Modules → Embedding & Retrieval`) with live progress bars, 4-bucket storage breakdown, paper readiness badges (including un-OCR'd and missing-PDF states), safe `VACUUM INTO` SQLite compaction with automatic trash backup, and a minimalist Trash manager (category filter, per-item restore/delete, hold-to-confirm empty).
+- Unified local PDF fallback page rendering to `.png` (reserving `.jpg` strictly for provider downloads), unlocked safe quarantine of coexisting `.png` page caches alongside `.jpg`, and accelerated page-cache scanning by ~13× via bounded multi-worker raster verification and raw-byte reference prefiltering.
+- Added durable SQLite projection reconciliation (`memory/reconcile.py` + Rust Board `projection_stale` detection), fixed sectionless document structure trees missing page-qualified `own_block_ids` / `block_id == 0`, and eliminated full-library preflight scans on `action describe index.run`.
+
+---
+
 ## [2.0.17] - 2026-11-30
 
 ### Unified Index Pipeline, Native Rust Paper Board, Asset-Validity Contract & BYOK Authorization

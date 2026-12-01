@@ -66,8 +66,21 @@ PaperForge 将文献、阅读痕迹、工作过程、方法论和产物
   - 若 `hints` 中存在正在执行的作业（如 `job.ocr.running` / `job.sync.running`），避免重复触发同类作业
 - [ ] **intent identified**：用户意图已映射到一个顶层 research intent
 - [ ] **molecule selected**：已路由到对应的 `molecules/<intent>.md`
+- [ ] **board-first 就绪**：单篇范围走 §1c（`brief → board → read_paper → 按需 view_pdf/pull`），记忆只做导航；`paper` 参数原样贯穿，非法 KEY 不降级全库。
 
 > **检索路由原则**：执行语义和 fallback 规则以 `atoms/retrieval-routing.md` 为准；MCP 优先使用 `paperforge_search` / `paperforge_retrieve` / `paperforge_library_query`；若使用 CLI `query-plan`，统一使用 `--intent <locate|discover|content>`（`known-paper` 为 `locate` 的别名）。
+## 1c. Board-first 路由（Wave 2A：单篇走 Board，全库走检索）
+
+单篇范围（用户已指向一篇论文：key/DOI/标题唯一命中）必须走 Board-first，不得直接跳进检索或记忆：
+
+1. `paperforge_brief(paper_key=<KEY>)` → 拿 `capabilities` 与 `hints`（阻塞/作业状态）；
+2. `paperforge_paper_board(paper_key=<KEY>)` → 单篇轻状态板：Tier 1 索引状态/结构树/图表清单、Tier 2 用户信号、Tier 3 折叠指针（只看指针，不展开）；
+3. 事实断言必须回 Tier 1 原文：`paperforge_read_paper(paper_key=<KEY>, with_anchors=true)` 分页读原文，图表/版面疑点按需 `paperforge_view_pdf` 核对；
+4. `paperforge_pull` 仅按 ID 懒加载 Board 上已折叠的 facet/annotation/log/object；`paperforge_paper_context` 仅用于取 `user_annotations` / `living_memory` 指针与结构树，不作为证据来源。
+
+- **记忆只做导航，不做证据**：`living_memory` / 旧 AI 批注 / `reading_log` 只能决定优先复查什么（记入 `recheck_targets`），任何事实回答都必须标注已回 Tier 1 原文复核（见 §5）。
+- **单篇范围钉死**：`paperforge_retrieve` 使用 `paper=<KEY>`；`paperforge_read_paper` 使用 `paper_key=<KEY>`。检索回退也必须保留同一论文范围；KEY 非法或未知时停止，不降级为全库检索。
+- 全库范围（discover / 未指向单篇的 evidence）仍走 `atoms/retrieval-routing.md` 的 planner → primary → 至多一次 fallback；一旦用户选中单篇，立即切回 Board-first（见 `molecules/read-known-paper.md` 阶段 A）。
 
 ## 4. 意图路由
 
@@ -140,7 +153,7 @@ Reading-log 不是事实源。它记录的是**之前的关注点、解读和预
 
 - **禁止自行拼接文件路径**。所有读取、批注与写入通过 MCP 工具或 PaperForge CLI 完成。
 - **禁止绕过工具直接扫描库文件**。检索用 `paperforge_search` / `paperforge_retrieve`，不用 glob/grep 扫库。
-- **禁止在未查看 `paperforge_paper_context`（或 `paperforge_brief(paper_key=...)`）前对已知论文下结论**。
+- **禁止在未查看 `paperforge_paper_board` 并用 `paperforge_read_paper`（`with_anchors=true`）回查原文前对已知论文下结论**（`paperforge_paper_context` 只给记忆/批注指针与结构树，不算回查）。
 
 ---
 
