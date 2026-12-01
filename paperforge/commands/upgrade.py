@@ -15,6 +15,7 @@ def run(args: argparse.Namespace) -> int:
     json_output = bool(getattr(args, "json", False))
     do_rollback = bool(getattr(args, "rollback", False))
     do_heal = bool(getattr(args, "heal", False))
+    audit_only = bool(getattr(args, "page_cache_audit_only", False))
     raw_apply = bool(getattr(args, "apply", False))
     raw_dry_run = bool(getattr(args, "dry_run", False))
     raw_plan = bool(getattr(args, "plan", False))
@@ -32,6 +33,15 @@ def run(args: argparse.Namespace) -> int:
     zotero_source_mode = getattr(args, "zotero_source_mode", None)
     zotero_selected_collections = getattr(args, "zotero_selected_collections", None)
     zotero_data_dir = getattr(args, "zotero_data_dir", None)
+
+    if audit_only and (not do_heal or do_rollback or raw_apply or raw_dry_run or raw_plan):
+        msg = "--page-cache-audit-only requires --heal without other upgrade modes."
+        err_result = PFResult(
+            ok=False, command="upgrade", version=__version__,
+            error=PFError(code=ErrorCode.VALIDATION_ERROR, message=msg),
+        )
+        print(err_result.to_json() if json_output else f"upgrade error: {msg}")
+        return 2
 
     if fast_cutover and not raw_apply and not raw_dry_run and not raw_plan and not do_rollback and not do_heal:
         msg = "--fast-cutover requires --apply. Use --apply --fast-cutover to execute cutover."
@@ -61,6 +71,7 @@ def run(args: argparse.Namespace) -> int:
                 limit=heal_limit,
                 priority_key=priority_key,
                 backfill_ocr=backfill_ocr,
+                page_cache_audit_only=audit_only,
             )
         elif not apply_changes:
             data = inspect_vault_upgrade(vault)

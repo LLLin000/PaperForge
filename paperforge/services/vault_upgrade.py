@@ -56,6 +56,8 @@ _LEGACY_ENGINE_TEMP_NAMES = (
 _STALE_PATH_PREFIXES = ("99_System/", "System/PaperForge/")
 _LEGACY_SKILL_PARENTS = (".agents/skills", ".opencode/skills")
 
+_OCR_PAGE_CACHE_CANDIDATE_PREFIX = "cleanup.ocr_page_cache:"
+
 
 def _stale_path_prefixes_for_vault(vault_root: Path, configured_sys_dir: str = "") -> tuple[str, ...]:
     """Collect known legacy engine prefixes (hardcoded defaults + configured custom system_dir + backup metadata)."""
@@ -1411,6 +1413,26 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
             seen_cpaths.add(rp_str)
             dedup_cleanup.append(c)
 
+    # OCR page-cache migration candidate: cheap cached-DTO read only (never scans PDFs).
+    if not fast_summary:
+        with contextlib.suppress(Exception):
+            from paperforge.services.ocr_page_cache_migration import read_page_cache_candidate
+
+            page_cache_dto = read_page_cache_candidate(engine_root)
+            if (
+                isinstance(page_cache_dto, dict)
+                and str(page_cache_dto.get("id") or "").startswith(_OCR_PAGE_CACHE_CANDIDATE_PREFIX)
+                and not any(c.get("id") == page_cache_dto.get("id") for c in dedup_cleanup)
+            ):
+                dedup_cleanup.append(
+                    {
+                        "id": str(page_cache_dto["id"]),
+                        "path": str(page_cache_dto.get("path") or ""),
+                        "reason": str(page_cache_dto.get("reason") or ""),
+                        "bytes": int(page_cache_dto.get("bytes") or 0),
+                    }
+                )
+
     census = {
         "pf_machine_pure": ocr_counts["total"] + ws_fulltext_count + len(verified_flat),
         "pf_user_enriched": fast_ws_count + len(legacy_bases),
@@ -1433,6 +1455,18 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
         if isinstance(manifest, dict)
         else False,
     }
+
+    # OCR page-cache audit pending: read-only startup flag (standard_current only, cheap).
+    if (
+        not fast_summary
+        and provenance.get("state") == "standard_current"
+        and safe_is_dir(engine_root / "ocr")
+    ):
+        with contextlib.suppress(Exception):
+            from paperforge.services.ocr_page_cache_migration import page_cache_audit_pending
+
+            if bool(page_cache_audit_pending(engine_root)):
+                manifest_state["ocr_page_cache_audit_pending"] = True
 
     return {
         "schema_version": 2,
@@ -1891,6 +1925,7 @@ def heal_vault_progressive(
     run_reconcile: bool = True,
     run_verify: bool = True,
     out_scan: list[Any] | None = None,
+    page_cache_audit_only: bool = False,
 ) -> dict[str, Any]:
     """Non-blocking background / JIT healing pass with Skip-and-Isolate error tolerance.
 
@@ -1920,6 +1955,8 @@ def heal_vault_progressive(
 
     vault_root = Path(vault).expanduser().resolve()
     with VaultOperationLock(vault_root, operation="upgrade.heal", timeout=0.0, create_dir=True):
+        if page_cache_audit_only:
+            return _audit_page_cache_only_locked(vault_root)
         return _heal_vault_progressive_locked(
             vault_root,
             limit=limit,
@@ -1930,6 +1967,35 @@ def heal_vault_progressive(
             run_verify=run_verify,
             out_scan=out_scan,
         )
+
+
+def _resolve_page_cache_engine(vault_root: Path, configured_sys: str = "System") -> Path:
+    """Resolve the canonical engine dir for OCR page-cache audit (read-only, no migration)."""
+    dot_pf = vault_root / ".paperforge"
+    if safe_is_dir(dot_pf):
+        return dot_pf
+    legacy_hint = _detect_legacy_engine_root(vault_root, configured_sys)
+    return legacy_hint if legacy_hint is not None else dot_pf
+
+
+def _audit_page_cache_only_locked(vault_root: Path) -> dict[str, Any]:
+    """Audit-only OCR page-cache refresh: no note/index migration, never raises."""
+    engine = _resolve_page_cache_engine(vault_root)
+    try:
+        from paperforge.services.ocr_page_cache_migration import refresh_page_cache_candidate
+
+        refreshed = refresh_page_cache_candidate(vault_root, engine)
+        audit: dict[str, Any] | None = (
+            dict(refreshed) if isinstance(refreshed, dict) else {"refreshed": bool(refreshed)}
+        )
+    except Exception as exc:  # noqa: BLE001
+        audit = {"error": str(exc)}
+    return {
+        "audit_only": True,
+        "processed_workspaces": 0,
+        "page_cache_audit": audit,
+        "skipped_isolated": [],
+    }
 
 
 def _heal_vault_progressive_locked(
@@ -2142,6 +2208,22 @@ def _heal_vault_progressive_locked(
         if run_verify
         else None
     )
+    # Opportunistic OCR page-cache audit refresh on full background heals only
+    # (no priority/JIT slice), regardless of backfill_ocr; never fails the heal.
+    page_cache_audit: dict[str, Any] | None = None
+    if priority_key is None and (limit is None or limit <= 0):
+        try:
+            from paperforge.services.ocr_page_cache_migration import (
+                page_cache_audit_pending,
+                refresh_page_cache_candidate,
+            )
+
+            audit_engine = _resolve_page_cache_engine(vault_root, configured_sys)
+            if page_cache_audit_pending(audit_engine):
+                page_cache_audit = refresh_page_cache_candidate(vault_root, audit_engine)
+        except Exception as exc:  # noqa: BLE001
+            page_cache_audit = {"error": str(exc)}
+
     return {
         "processed_workspaces": processed,
         "paper_meta_cleaned": meta_cleaned,
@@ -2154,6 +2236,7 @@ def _heal_vault_progressive_locked(
         "workspace_registry_upserted": reg_res["upserted"],
         "ocr_catalog_total": ocr_res["total"],
         "skipped_isolated": skipped_isolated,
+        "page_cache_audit": page_cache_audit,
         "reconcile_epoch": epoch_reconcile,
         "verification": verify_res,
     }
@@ -2174,7 +2257,12 @@ def _quarantine_residuals_only(
     if quarantine_ids is not None:
         selected_ids = set(quarantine_ids)
     elif quarantine_residuals:
-        selected_ids = {str(c["id"]) for c in plan.get("cleanup_candidates", [])}
+        # Implicit "all" never takes OCR page-cache candidates (explicit IDs only, quarantine-only path).
+        selected_ids = {
+            str(c["id"])
+            for c in plan.get("cleanup_candidates", [])
+            if not str(c.get("id") or "").startswith(_OCR_PAGE_CACHE_CANDIDATE_PREFIX)
+        }
 
     cfg_sys = "System"
     try:
@@ -2188,8 +2276,28 @@ def _quarantine_residuals_only(
     quarantined_count = 0
     errors: list[dict[str, Any]] = []
     if selected_ids:
+        engine_for_page_cache = _resolve_page_cache_engine(vault_root, cfg_sys)
         for cand in plan.get("cleanup_candidates", []):
             if cand["id"] not in selected_ids:
+                continue
+            if str(cand["id"]).startswith(_OCR_PAGE_CACHE_CANDIDATE_PREFIX):
+                # OCR page-cache entries quarantine only via the audited helper — never raw quarantine_move.
+                try:
+                    from paperforge.services.ocr_page_cache_migration import quarantine_page_cache_candidate
+
+                    qres = quarantine_page_cache_candidate(
+                        vault_root, engine_for_page_cache, str(cand["id"])
+                    )
+                    quarantined_count += int((qres or {}).get("quarantined") or 0)
+                    for qe in (qres or {}).get("errors") or []:
+                        errors.append(
+                            {
+                                "step": str(qe.get("step") or f"quarantine:{cand['id']}"),
+                                "error": str(qe.get("error") or "page-cache quarantine error"),
+                            }
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append({"step": f"quarantine:{cand['id']}", "error": str(exc)})
                 continue
             target_p = Path(cand["path"])
             if not target_p.exists() and legacy_pf_abs is not None:
@@ -2211,6 +2319,16 @@ def _quarantine_residuals_only(
                     quarantined_count += 1
             except Exception as exc:  # noqa: BLE001
                 errors.append({"step": f"quarantine:{cand['id']}", "error": str(exc)})
+        # Stale explicit requests (including a report missing from the plan) fail visibly.
+        plan_ids = {str(c.get("id")) for c in plan.get("cleanup_candidates", []) if isinstance(c, dict)}
+        for requested_id in sorted(selected_ids):
+            if requested_id.startswith(_OCR_PAGE_CACHE_CANDIDATE_PREFIX) and requested_id not in plan_ids:
+                errors.append(
+                    {
+                        "step": f"quarantine:{requested_id}",
+                        "error": "stale cleanup request: id absent from current upgrade plan; re-run inspect before quarantining",
+                    }
+                )
 
     return {
         "dry_run": False,
@@ -2704,6 +2822,8 @@ def _execute_vault_upgrade_locked(
         for cand in plan["cleanup_candidates"]:
             if cand["id"] not in selected_ids:
                 continue
+            if str(cand["id"]).startswith(_OCR_PAGE_CACHE_CANDIDATE_PREFIX):
+                continue  # page-cache quarantine is quarantine-only path via the audited helper
             target_p = Path(cand["path"])
             if not target_p.exists() and legacy_pf_abs is not None:
                 cand_abs = Path(os.path.abspath(str(target_p)))
