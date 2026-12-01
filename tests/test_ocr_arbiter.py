@@ -403,3 +403,43 @@ def test_seam4_inner_text_veto_body_swallow_and_rescue_axis_label() -> None:
     # Formal caption c2 must NEVER be swallowed as inner_text
     assert by_id_h["c2"]["role"] == "body_paragraph"
     assert "_object_owner_id" not in by_id_h["c2"]
+
+
+def test_seam4_never_claims_noise_page_number_and_seam1_guards_boilerplate() -> None:
+    """Regression from 56-paper independent holdout audit:
+    - Seam 4 must never claim page numbers / headers with role='noise' as inner_text.
+    - Seam 1 must never promote Keywords / email / publisher boilerplate to heading.
+    """
+    asset = {
+        "block_id": "a1", "page": 24, "raw_label": "image", "role": "figure_asset",
+        "bbox": [100, 120, 900, 700], "page_width": 1200, "page_height": 1600, "text": "",
+    }
+    page_num = {
+        "block_id": "p24", "page": 24, "raw_label": "number", "role": "noise",
+        "bbox": [820, 60, 900, 95], "page_width": 1200, "page_height": 1600,
+        "text": "Page 24",
+    }
+    blocks = [dict(asset), dict(page_num)]
+    fig_inv = {
+        "matched_figures": [
+            {"figure_id": "figure_2", "page": 24, "cluster_bbox": [100, 120, 900, 700], "matched_assets": [dict(asset)], "asset_block_ids": ["a1"]}
+        ]
+    }
+    stub = _StubArbiter(mode="hybrid", inner_text_map={"p24": 0.99})
+    apply_object_writebacks(structured_blocks=blocks, figure_inventory=fig_inv, table_inventory={"tables": []}, arbiter=stub)
+    assert blocks[1]["role"] == "noise"
+    assert "_object_owner_id" not in blocks[1]
+
+    # Seam 1 boilerplate / Keywords / email guard
+    role_blocks = [
+        {"block_id": "1", "page": 1, "raw_label": "paragraph_title", "role": "unknown_structural", "bbox": [100, 100, 900, 130], "page_width": 1200, "page_height": 1600, "text": "Keywords: total hip arthroplasty; preoperative planning"},
+        {"block_id": "2", "page": 10, "raw_label": "text", "role": "unknown_structural", "bbox": [100, 200, 900, 230], "page_width": 1200, "page_height": 1600, "text": "• Matthew S. Harkey, PhD (harkeym1@msu.edu)"},
+        {"block_id": "3", "page": 9, "raw_label": "paragraph_title", "role": "unknown_structural", "bbox": [100, 300, 900, 340], "page_width": 1200, "page_height": 1600, "text": "Submit your next manuscript to BioMed Central and take full advantage of:"},
+    ]
+    arb = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    try:
+        arb.arbitrate_ambiguous_roles(role_blocks)
+        assert all(b["role"] == "unknown_structural" for b in role_blocks)
+    finally:
+        arb.close()
+

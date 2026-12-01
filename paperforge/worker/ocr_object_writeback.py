@@ -20,6 +20,11 @@ _RE_FORMAL_CAPTION_START = re.compile(
     re.I,
 )
 
+_RE_PAGE_NUM_OR_MARKER = re.compile(
+    r"^\s*(?:page\s+\d+(?:\s+of\s+\d+)?(?:\s+\d+)?|p\.?\s*\d+|\d{1,4}|article|research\s+article|original\s+article)\s*$",
+    re.I,
+)
+
 _INNER_TEXT_SKIP_ROLES = frozenset({
     "figure_asset",
     "figure_inner_text",
@@ -29,6 +34,11 @@ _INNER_TEXT_SKIP_ROLES = frozenset({
     "figure_caption_candidate",
     "table_caption",
     "table_caption_candidate",
+    "noise",
+    "page_header",
+    "page_footer",
+    "header",
+    "footer",
 })
 
 PROTECTED_ROLES = frozenset({
@@ -508,8 +518,9 @@ def apply_object_writebacks(
                         and len(txt_cand) <= 100
                         and role_s not in PROTECTED_ROLES
                         and role_s not in _INNER_TEXT_SKIP_ROLES
-                        and raw_lbl in ("text", "formula", "figure_title", "aside_text", "number", "")
+                        and raw_lbl in ("text", "formula", "figure_title", "aside_text", "")
                         and not _RE_FORMAL_CAPTION_START.match(txt_cand)
+                        and not _RE_PAGE_NUM_OR_MARKER.match(txt_cand)
                         and len(bb) >= 4
                     ):
                         pw = float(block.get("page_width") or fig.get("page_width") or 1200.0)

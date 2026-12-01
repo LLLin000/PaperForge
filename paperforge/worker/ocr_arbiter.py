@@ -80,6 +80,14 @@ _RE_BODY_VERB_AFTER_FIG = re.compile(
     re.I,
 )
 _RE_TOKEN_WORD = re.compile(r"(?u)\b\w\w+\b")
+_RE_NON_HEADING_GUARD = re.compile(
+    r"(?:^\s*(?:keywords?|key\s+words?|index\s+terms?)\s*[:：]|"
+    r"^\s*[•●▪◦]\s+|"
+    r"@[a-z0-9.-]+\.[a-z]{2,}|"
+    r"submit\s+your\s+next\s+manuscript|"
+    r"just\s+accepted\s+manuscripts)",
+    re.I,
+)
 
 
 class OCRArbiter(Protocol):
@@ -849,11 +857,16 @@ class HybridOCRArbiter:
             new_role: str | None = None
             reason = ""
             if old_role == "unknown_structural":
-                if pred_cls == "heading" and len(txt) <= 120:
+                if (
+                    pred_cls == "heading"
+                    and len(txt) <= 120
+                    and not _RE_NON_HEADING_GUARD.search(txt)
+                    and not (len(txt) > 45 and txt.endswith(":"))
+                ):
                     seed = str(b.get("seed_role") or "")
                     new_role = seed if seed in ("section_heading", "subsection_heading", "sub_subsection_heading") else "subsection_heading"
                     reason = "arbiter_unknown_heading_rescue"
-                elif pred_cls == "body" and len(txt) >= 80:
+                elif pred_cls == "body" and len(txt) >= 80 and not _RE_NON_HEADING_GUARD.search(txt):
                     new_role = "body_paragraph"
                     reason = "arbiter_unknown_body_rescue"
             elif old_role in ("figure_caption", "table_caption", "figure_caption_candidate", "table_caption_candidate"):
