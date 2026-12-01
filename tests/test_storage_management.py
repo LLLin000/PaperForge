@@ -92,3 +92,114 @@ def test_storage_cli_report_json(tmp_path: Path, capsys) -> None:
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["data"]["papers"]["states"]["never_ocr"]["keys"] == ["P_NEVER"]
+
+
+def test_db_compaction_cleans_temp_only_inside_writer_lock(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    from paperforge.memory import db as memory_db
+
+    vault = _make_vault(tmp_path)
+    tmp_file = vault / ".paperforge" / "indexes" / "paperforge.db.compact-tmp"
+    tmp_file.write_bytes(b"in-flight-by-other-writer")
+
+    class _FailLock:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def __enter__(self):
+            raise RuntimeError("lock held by another writer")
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(memory_db, "WriterLock", _FailLock)
+    with pytest.raises(RuntimeError, match="lock held"):
+        db_compaction.compact_database(vault, apply=True, force=True)
+    # Must NOT touch the temp file before acquiring WriterLock!
+    assert tmp_file.exists() and tmp_file.read_bytes() == b"in-flight-by-other-writer"
+
+
+def test_db_compaction_checks_all_tables_and_digests(tmp_path: Path) -> None:
+    vault = _make_vault(tmp_path)
+    db_path = vault / ".paperforge" / "indexes" / "paperforge.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE custom_user_notes (id INTEGER PRIMARY KEY, body TEXT)")
+    conn.execute("INSERT INTO custom_user_notes VALUES (1, 'important research note')")
+    conn.commit()
+    conn.close()
+
+    res = db_compaction.compact_database(vault, apply=True, force=True)
+    assert res["applied"] is True
+    assert res["counts"]["custom_user_notes"] == 1
+    assert "papers" in res["digests"]
+
+
+def test_db_compaction_swap_failure_honest_rollback_ok(tmp_path: Path, monkeypatch) -> None:
+    vault = _make_vault(tmp_path)
+    db_path = vault / ".paperforge" / "indexes" / "paperforge.db"
+
+    def _boom(_src, _dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(db_compaction.os, "replace", _boom)
+    res = db_compaction.compact_database(vault, apply=True, force=True)
+    assert res["applied"] is False
+    assert res["rollback_ok"] is True
+    assert res["reason"].startswith("swap_failed_rolled_back:")
+    assert db_path.exists()
+    conn = sqlite3.connect(str(db_path))
+    assert conn.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 2
+    conn.close()
+
+
+def test_db_compaction_swap_failure_honest_rollback_incomplete(tmp_path: Path, monkeypatch) -> None:
+    from paperforge.worker import trash as worker_trash
+
+    vault = _make_vault(tmp_path)
+
+    def _boom_replace(_src, _dst):
+        raise OSError("simulated replace failure")
+
+    def _boom_restore(_vault, _tid):
+        raise OSError("simulated restore failure")
+
+    monkeypatch.setattr(db_compaction.os, "replace", _boom_replace)
+    monkeypatch.setattr(worker_trash, "restore_trash", _boom_restore)
+    res = db_compaction.compact_database(vault, apply=True, force=True)
+    assert res["applied"] is False
+    assert res["rollback_ok"] is False
+    assert res["reason"].startswith("swap_failed_rollback_incomplete:")
+    assert len(res["rollback_errors"]) >= 1
+    assert len(res["unrestored_trash_ids"]) >= 1
+
+
+def test_rollback_refuses_hybrid_layout_snapshot_fail_closed(tmp_path: Path) -> None:
+    from paperforge.services.vault_upgrade import rollback_vault_upgrade
+
+    vault = _make_vault(tmp_path)
+    dot_pf = vault / ".paperforge"
+    (dot_pf / "vault-manifest.json").write_text(json.dumps({"schema_version": 2}), encoding="utf-8")
+    snap = dot_pf / "backups" / "upgrade-20261201T000000Z"
+    snap.mkdir(parents=True)
+    (snap / "cutover-meta.json").write_text(
+        json.dumps(
+            {
+                "previous_system_dir": "System",
+                "legacy_engine_root": str(dot_pf),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (snap / "moved-pairs.json").write_text("[]", encoding="utf-8")
+    (snap / "paperforge.json").write_text(
+        json.dumps({"schema_version": 1, "vault_config": {"system_dir": "System"}}),
+        encoding="utf-8",
+    )
+
+    res = rollback_vault_upgrade(vault)
+    assert res["rolled_back"] is False
+    assert res["reason"] == "unsupported_hybrid_layout_snapshot"
+    # Must leave live config and vault-manifest untouched!
+    assert (dot_pf / "vault-manifest.json").is_file()
+    live_cfg = json.loads((vault / "paperforge.json").read_text(encoding="utf-8"))
+    assert live_cfg["vault_config"]["system_dir"] == ".paperforge"

@@ -3132,6 +3132,35 @@ def _rollback_vault_upgrade_locked(vault_root: Path, *, backup_dir: Path | None 
         dst_p = _validate_vault_contained_path(item["dst"], allowed_root=vault_root, label="rollback.dst")
         validated_pairs.append((src_p, dst_p))
 
+    # Fail closed on hybrid/inconsistent pre-cutover snapshots where config pointed
+    # to a legacy system_dir (e.g. "System") while engine data already lived in
+    # ".paperforge" with no moved_pairs to restore into "<prev_sys>/PaperForge".
+    # Restoring such a paperforge.json would orphan the live ".paperforge" index/OCR.
+    prev_sys_norm = str(cutover_meta.get("previous_system_dir") or "").strip().replace("\\", "/").strip("/")
+    legacy_root_raw = str(cutover_meta.get("legacy_engine_root") or "").strip()
+    if prev_sys_norm and prev_sys_norm != ".paperforge" and legacy_root_raw and not validated_pairs:
+        dot_pf_resolved = (vault_root / ".paperforge").resolve()
+        try:
+            legacy_root_resolved = Path(legacy_root_raw).expanduser().resolve()
+        except OSError:
+            legacy_root_resolved = None
+        if legacy_root_resolved == dot_pf_resolved:
+            expected_legacy_dir = vault_root / prev_sys_norm / "PaperForge"
+            has_legacy_index = (expected_legacy_dir / "indexes" / "paperforge.db").is_file()
+            if not has_legacy_index:
+                return {
+                    "rolled_back": False,
+                    "reason": "unsupported_hybrid_layout_snapshot",
+                    "backup_dir": str(target_snap),
+                    "restored_moves": 0,
+                    "restored_files": 0,
+                    "error": (
+                        f"Refusing rollback: snapshot records previous_system_dir='{prev_sys_norm}' "
+                        f"while engine data already resided in '.paperforge' with no moved_pairs to restore "
+                        f"into '{prev_sys_norm}/PaperForge'. Only consistent legacy layouts can be rolled back."
+                    ),
+                }
+
     try:
         for src_p, dst_p in reversed(validated_pairs):
             if not dst_p.exists():
