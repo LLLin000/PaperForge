@@ -242,6 +242,41 @@ pub fn infer_kind_and_scope(
     (kind, scope_key)
 }
 
+/// Extract `--plan-token` from worker argv and hash it into a non-reversible
+/// 16-hex-char digest so active/settled jobs can deduplicate duplicate
+/// submissions without ever persisting or exposing raw authorization tokens.
+pub fn extract_plan_token_digest(argv: &[String]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut raw: Option<&str> = None;
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "--plan-token" {
+            if let Some(val) = argv.get(i + 1) {
+                raw = Some(val.as_str());
+                break;
+            }
+        } else if let Some(rest) = arg.strip_prefix("--plan-token=") {
+            raw = Some(rest);
+            break;
+        }
+        i += 1;
+    }
+    let tok = raw?.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(tok.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Some(hex)
+}
+
 #[derive(Clone)]
 pub struct VaultCacheEntry {
     pub vault_key: String,
@@ -277,6 +312,7 @@ pub struct JobRecord {
     pub child: Option<Child>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub runtime_child_pid: Option<Arc<AtomicU32>>,
+    pub plan_token_digest: Option<String>,
 }
 
 impl JobRecord {
@@ -340,6 +376,7 @@ impl JobRecord {
             "exit_code": self.exit_code,
             "error": self.error,
             "pid": self.pid,
+            "plan_token_digest": self.plan_token_digest,
         })
     }
 }
@@ -934,6 +971,7 @@ impl NativeControlDaemon {
                 child: None,
                 cancel_flag: Some(cancel_flag.clone()),
                 runtime_child_pid: Some(runtime_child_pid.clone()),
+                plan_token_digest: None,
             };
             let _ = rec_val.transition(JobStatus::Running);
             let rec = Arc::new(Mutex::new(rec_val));
@@ -1182,6 +1220,7 @@ impl NativeControlDaemon {
                 child: None,
                 cancel_flag: None,
                 runtime_child_pid: None,
+                plan_token_digest: extract_plan_token_digest(&resolved_argv),
             }));
             g.active_jobs.insert(jid.clone(), rec.clone());
             (jid, rec)
@@ -1384,9 +1423,70 @@ impl NativeControlDaemon {
         }
 
         let (kind, scope_key) = infer_kind_and_scope(&argv, None, None);
+        let plan_token_digest = extract_plan_token_digest(&argv);
+
+        // Deduplicate against already-persisted succeeded settlements before spawning
+        // so the same authorized plan cannot be replayed after a daemon restart.
+        if let Some(ref tok_digest) = plan_token_digest {
+            let persisted = read_index_settlements(vault, &vkey);
+            if let Some(settled) = persisted.into_iter().find(|j| {
+                j.get("status").and_then(|v| v.as_str()) == Some("succeeded")
+                    && j.get("plan_token_digest").and_then(|v| v.as_str())
+                        == Some(tok_digest.as_str())
+            }) {
+                let existing_id = settled["job_id"].as_str().unwrap_or_default().to_string();
+                return json!({
+                    "accepted": false,
+                    "deduplicated": true,
+                    "reason": "duplicate_plan_token_settled",
+                    "job_id": existing_id,
+                    "trace_id": trace_id,
+                    "job": settled,
+                });
+            }
+        }
 
         let (job_id, job_arc) = {
             let mut g = self.inner.lock().unwrap();
+            if let Some(ref tok_digest) = plan_token_digest {
+                if let Some(existing) = g.active_jobs.values().find_map(|arc| {
+                    let j = arc.lock().ok()?;
+                    if j.vault == vkey
+                        && !j.status.is_terminal()
+                        && j.plan_token_digest.as_deref() == Some(tok_digest.as_str())
+                    {
+                        Some(j.to_json())
+                    } else {
+                        None
+                    }
+                }) {
+                    let existing_id = existing["job_id"].as_str().unwrap_or_default().to_string();
+                    return json!({
+                        "accepted": false,
+                        "deduplicated": true,
+                        "reason": "duplicate_plan_token_active",
+                        "job_id": existing_id,
+                        "trace_id": trace_id,
+                        "job": existing,
+                    });
+                }
+                if let Some(settled) = g.recent_jobs.iter().rev().find(|j| {
+                    j.get("vault").and_then(|v| v.as_str()) == Some(vkey.as_str())
+                        && j.get("status").and_then(|v| v.as_str()) == Some("succeeded")
+                        && j.get("plan_token_digest").and_then(|v| v.as_str())
+                            == Some(tok_digest.as_str())
+                }) {
+                    let existing_id = settled["job_id"].as_str().unwrap_or_default().to_string();
+                    return json!({
+                        "accepted": false,
+                        "deduplicated": true,
+                        "reason": "duplicate_plan_token_settled",
+                        "job_id": existing_id,
+                        "trace_id": trace_id,
+                        "job": settled.clone(),
+                    });
+                }
+            }
             if let Some(barrier) = g.exclusive_barriers.get(&vkey) {
                 return json!({
                     "accepted": false,
@@ -1433,6 +1533,7 @@ impl NativeControlDaemon {
                 child: None,
                 cancel_flag: None,
                 runtime_child_pid: None,
+                plan_token_digest: plan_token_digest.clone(),
             }));
             g.active_jobs.insert(jid.clone(), rec.clone());
             (jid, rec)
@@ -2179,6 +2280,7 @@ mod tests {
                     child: None,
                     cancel_flag: None,
                     runtime_child_pid: None,
+                    plan_token_digest: None,
                 })),
             );
         }
@@ -2279,6 +2381,7 @@ mod tests {
             child: None,
             cancel_flag: None,
             runtime_child_pid: None,
+            plan_token_digest: None,
         }))
     }
 
@@ -2395,5 +2498,106 @@ mod tests {
         assert_eq!(jobs["recent"].as_array().unwrap().len(), 1);
         assert_eq!(jobs["recent"][0]["settlement"], job["settlement"]);
         assert!(jobs["recent"][0]["error"].is_null());
+    }
+
+    #[test]
+    fn extract_plan_token_digest_hashes_without_exposing_raw_token() {
+        let tok = "secret-plan-token-abc123";
+        let d1 = extract_plan_token_digest(&[
+            "action".into(),
+            "run".into(),
+            "index.run".into(),
+            "--plan-token".into(),
+            tok.into(),
+        ])
+        .unwrap();
+        let d2 = extract_plan_token_digest(&[
+            "action".into(),
+            "run".into(),
+            "index.run".into(),
+            format!("--plan-token={tok}"),
+        ])
+        .unwrap();
+        assert_eq!(d1, d2);
+        assert_eq!(d1.len(), 16);
+        assert!(!d1.contains("secret"));
+        assert!(extract_plan_token_digest(&["action".into(), "run".into()]).is_none());
+    }
+
+    #[test]
+    fn submit_stream_job_deduplicates_active_and_persisted_plan_tokens() {
+        let vault = env::temp_dir().join(format!(
+            "pf-dedup-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        let vkey = NativeControlDaemon::norm_vault(&vault);
+        let tok = "plan-tok-unique-1";
+        let argv: Vec<String> = vec![
+            "action".into(),
+            "run".into(),
+            "index.run".into(),
+            "--confirm".into(),
+            "--plan-token".into(),
+            tok.into(),
+        ];
+        let digest = extract_plan_token_digest(&argv).unwrap();
+
+        // 1. Active job with same plan_token_digest must deduplicate without minting a new job.
+        let sup = NativeControlDaemon::new(None, None);
+        {
+            let rec = raster_test_record("job_active_plan", "index.run", JobStatus::Running);
+            {
+                let mut j = rec.lock().unwrap();
+                j.vault = vkey.clone();
+                j.plan_token_digest = Some(digest.clone());
+            }
+            sup.inner.lock().unwrap().active_jobs.insert("job_active_plan".into(), rec);
+        }
+        let sink: PushSink = Arc::new(|_| {});
+        let res_active = sup.submit_stream_job(
+            &vault,
+            argv.clone(),
+            "s_dup_1".into(),
+            None,
+            true,
+            sink.clone(),
+        );
+        // Only check dedup if Python is resolvable on this host (always true on CI/dev).
+        if res_active["reason"].as_str() != Some("NO_PYTHON") {
+            assert_eq!(res_active["accepted"], json!(false));
+            assert_eq!(res_active["deduplicated"], json!(true));
+            assert_eq!(res_active["reason"], json!("duplicate_plan_token_active"));
+            assert_eq!(res_active["job_id"], json!("job_active_plan"));
+        }
+
+        // 2. Persisted succeeded settlement survives daemon restart and blocks replay.
+        let settled = json!({
+            "job_id": "job_settled_plan",
+            "vault": vkey,
+            "status": "succeeded",
+            "started_at": 10,
+            "finished_at": 12,
+            "plan_token_digest": digest,
+            "settlement": {"changed_keys": ["K1"]},
+        });
+        persist_index_settlement(&vault, &settled).unwrap();
+        let restarted = NativeControlDaemon::new(None, None);
+        let res_settled = restarted.submit_stream_job(
+            &vault,
+            argv,
+            "s_dup_2".into(),
+            None,
+            true,
+            sink,
+        );
+        fs::remove_dir_all(&vault).unwrap();
+        if res_settled["reason"].as_str() != Some("NO_PYTHON") {
+            assert_eq!(res_settled["accepted"], json!(false));
+            assert_eq!(res_settled["deduplicated"], json!(true));
+            assert_eq!(res_settled["reason"], json!("duplicate_plan_token_settled"));
+            assert_eq!(res_settled["job_id"], json!("job_settled_plan"));
+        }
     }
 }

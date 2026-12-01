@@ -1371,6 +1371,7 @@ mod tests {
             child: None,
             cancel_flag: None,
             runtime_child_pid: None,
+            plan_token_digest: None,
         };
         assert!(rec.transition(JobStatus::Running).is_ok());
         assert!(rec.transition(JobStatus::Cancelling).is_ok());
