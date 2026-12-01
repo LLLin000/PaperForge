@@ -200,13 +200,24 @@ def run(args: argparse.Namespace) -> int:
             print(result.to_json() if args.json else result.error.message, file=sys.stderr if not args.json else sys.stdout)
             return 1
 
+        from paperforge.retrieval.engine import detect_query_intent
+
         matches = _normalize_matches(raw_chunks, source_prefix="deep")
+        detected_intent = (
+            raw_chunks[0].get("query_intent") if raw_chunks else None
+        ) or detect_query_intent(query)
         data = {
             "query": query,
             "matches": matches,
             "count": len(matches),
             "deep": True,
-            "route_explanation": {"primary_arm": "deep_search", "query_rewrite": True, "hybrid": True},
+            "route_explanation": {
+                "primary_arm": "deep_search",
+                "engine": "ds1a_r6",
+                "query_intent": detected_intent,
+                "query_rewrite": True,
+                "hybrid": True,
+            },
         }
         if paper_key:
             data["scoped_paper"] = paper_key
@@ -316,6 +327,9 @@ def _normalize_matches(chunks: list[dict], source_prefix: str = "") -> list[dict
             match["caption_text"] = c["caption_text"]
         if "page_span" in c:
             match["page_span"] = c["page_span"]
+        for opt_key in ("evidence_type", "source_block_ids", "pdf_anchor", "retrieval_scores", "status", "query_intent"):
+            if opt_key in c:
+                match[opt_key] = c[opt_key]
         matches.append(match)
     return matches
 

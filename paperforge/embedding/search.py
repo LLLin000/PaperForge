@@ -14,6 +14,13 @@ from paperforge.memory.db import (
     get_memory_db_path,
     open_live_reader,
 )
+from paperforge.retrieval.engine import (
+    Reranker,
+    RetrievalPolicy,
+    build_candidate_pool,
+    rank_candidate_pool,
+)
+from paperforge.retrieval.evidence import build_evidence_contract
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +88,18 @@ def retrieve_chunks(vault: Path, query: str, limit: int = 5, expand: bool = True
     return results[:limit]
 
 
+def _parse_json_list(raw: object) -> list:
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, list) else []
+        except (TypeError, ValueError):
+            return []
+    return []
+
+
 def enrich_retrieval_hit(conn, *, paper_id: str, source_kind: str, unit_id: str) -> dict:
     """Return structural coordinates for any retrieval hit.
 
@@ -89,7 +108,8 @@ def enrich_retrieval_hit(conn, *, paper_id: str, source_kind: str, unit_id: str)
     enrichment: dict = {"structure_resolved": False}
     if source_kind == "body":
         row = conn.execute(
-            "SELECT node_id, section_path_json, section_title, section_level, part_ordinal, unit_kind "
+            "SELECT node_id, section_path_json, section_title, section_level, part_ordinal, unit_kind, "
+            "       page_span_json, block_span_json, quality_hints_json "
             "FROM body_units WHERE unit_id=? AND paper_id=?",
             (unit_id, paper_id),
         ).fetchone()
@@ -102,13 +122,18 @@ def enrich_retrieval_hit(conn, *, paper_id: str, source_kind: str, unit_id: str)
             enrichment["part_ordinal"] = row["part_ordinal"]
             enrichment["unit_kind"] = row["unit_kind"]
             enrichment["structure_resolved"] = bool(node_id)
+            ps = _parse_json_list(row["page_span_json"])
+            enrichment["page_span"] = ps if ps != [0, 0] else []
+            enrichment["source_block_ids"] = [str(x) for x in _parse_json_list(row["block_span_json"])]
+            enrichment["quality_hints"] = [str(x) for x in _parse_json_list(row["quality_hints_json"])]
         else:
             enrichment["node_id"] = ""
             enrichment["structure_path"] = []
     elif source_kind == "object":
         row = conn.execute(
             "SELECT node_id, section_path_json, object_kind, "
-            "       object_label, caption_text, page_span_json "
+            "       object_label, caption_text, page_span_json, "
+            "       block_span_json, quality_hints_json "
             "FROM object_units WHERE unit_id=? AND paper_id=?",
             (unit_id, paper_id),
         ).fetchone()
@@ -131,6 +156,8 @@ def enrich_retrieval_hit(conn, *, paper_id: str, source_kind: str, unit_id: str)
                 enrichment["page_span"] = ps if ps != [0, 0] else []
             except (json.JSONDecodeError, TypeError):
                 enrichment["page_span"] = []
+            enrichment["source_block_ids"] = [str(x) for x in _parse_json_list(row["block_span_json"])]
+            enrichment["quality_hints"] = [str(x) for x in _parse_json_list(row["quality_hints_json"])]
             enrichment["structure_resolved"] = bool(node_id)
         else:
             enrichment["node_id"] = ""
@@ -268,8 +295,11 @@ def hybrid_search(
     limit: int = 10,
     paper_id: str | None = None,
     domain: str | None = None,
+    *,
+    max_per_paper: int | None = 2,
+    reranker: Reranker | None = None,
 ) -> list[dict]:
-    """Hybrid search: BM25 FTS5 + vec0 k-NN with query rewrite.
+    """Hybrid search: 3-channel recall (BM25 + Body Vec + Object Vec) with DS-1A R6 ranking.
 
     Vector failures (no API key, stale embeddings) degrade gracefully
     to BM25-only — never crash.
@@ -295,10 +325,11 @@ def hybrid_search(
             ensure_vec_extension(conn)
         except Exception:
             pass
-        bm25_results: list[dict] = _bm25_search(conn, query_variants, limit * 3, paper_id=paper_id, domain=domain)
+        cand_limit = max(limit * 3, 30)
+        bm25_results: list[dict] = _bm25_search(conn, query_variants, cand_limit, paper_id=paper_id, domain=domain)
         try:
             vec_results: list[dict] = _vec_search(
-                conn, vault, query, limit * 3, paper_id=paper_id,
+                conn, vault, query, cand_limit, paper_id=paper_id,
                 domain=domain, query_embedding=query_embedding,
             )
         except Exception:
@@ -318,7 +349,17 @@ def hybrid_search(
         bm25_results = [r for r in bm25_results if _not_invalidated(str(r.get("paper_id") or ""))]
         vec_results = [r for r in vec_results if _not_invalidated(str(r.get("paper_id") or ""))]
 
-        fused = _fuse_results(bm25_results, vec_results, limit)
+        body_vec_hits = [r for r in vec_results if _canon_source(r.get("source")) == "body"]
+        object_vec_hits = [r for r in vec_results if _canon_source(r.get("source")) == "object"]
+        pool = build_candidate_pool(query, bm25_results, body_vec_hits, object_vec_hits)
+        # Single-paper scoped reading disables per-paper diversity cap
+        effective_cap = None if paper_id else max_per_paper
+        fused = rank_candidate_pool(
+            pool,
+            limit=limit,
+            policy=RetrievalPolicy(max_per_paper=effective_cap),
+            reranker=reranker,
+        )
 
         # Hydrate paper metadata & heading for vector-only hits in batch
         _hydrate_paper_metadata(conn, fused)
@@ -355,7 +396,7 @@ def hybrid_search(
                 if not r.get("heading") and r.get("unit_id") in omap:
                     r["heading"] = omap[r["unit_id"]]
 
-        # Enrich fused results with structural coordinates
+        # Enrich fused results with structural coordinates + DS-1B EvidenceResult contract
         for r in fused:
             enrichment = enrich_retrieval_hit(
                 conn, paper_id=r.get("paper_id", ""), source_kind=r.get("source", "body"), unit_id=r.get("unit_id", "")
@@ -363,6 +404,12 @@ def hybrid_search(
             r.update(enrichment)
             if not r.get("title"):
                 r["title"] = str(r.get("paper_id") or "")
+            contract = build_evidence_contract(r).to_dict()
+            r["evidence_type"] = contract["evidence_type"]
+            r["source_block_ids"] = contract["source_block_ids"]
+            r["pdf_anchor"] = contract["pdf_anchor"]
+            r["retrieval_scores"] = contract["retrieval_scores"]
+            r["status"] = contract["status"]
 
         return fused
 def _escape_like(term: str) -> str:
