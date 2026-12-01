@@ -4035,13 +4035,25 @@ def build_figure_inventory_vnext(
         bp_obj = get_bp() if callable(get_bp) else None
         fig_mentions = getattr(bp_obj, "fig_mention_pages", None) if bp_obj is not None else None
         pdf_fig_anchors = getattr(bp_obj, "pdf_fig_anchor_pages", None) if bp_obj is not None else None
+        pblks_by_pg: dict[int, list[dict]] = {}
+        for _sb in structured_blocks:
+            pblks_by_pg.setdefault(int(_sb.get("page") or 0), []).append(_sb)
+
+        def _extract_fig_key_fn(text: str) -> tuple[str, int] | None:
+            mk = _extract_figure_marker(text)
+            if mk["number"] is None:
+                return None
+            return (str(mk["namespace"] or "main"), int(mk["number"]))
+
         plans = plan_cross_page_completeness_matches(
             result["matched_figures"],
             result["unmatched_legends"],
             result["unmatched_assets"],
             extract_figure_number=_extract_fig_num_fn,
+            extract_figure_key=_extract_fig_key_fn,
             fig_mention_pages=fig_mentions,
             pdf_fig_anchor_pages=pdf_fig_anchors,
+            page_blocks_by_page=pblks_by_pg,
         )
         if plans:
             claimed_leg_keys: set[tuple[int, str]] = set()

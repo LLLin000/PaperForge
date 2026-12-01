@@ -79,6 +79,10 @@ _RE_IN_TEXT_TBL_MENTION = re.compile(
     r"\b(?:tables?|tbl\.?)\s*[sS]?(\d{1,2})\b|表\s*(\d{1,2})",
     re.I,
 )
+_RE_STAT_OR_VALUE_EXPR = re.compile(
+    r"(?:\b[npzr]\s*[=<>≤≥]\s*[#\d]|[±%°]|(?:\b(?:sd|se|ci|iqr|hr|or|rr)\b))",
+    re.I,
+)
 _RE_TOC_OPAQUE_CODE = re.compile(r"^[a-zA-Z]{1,3}\d+[a-zA-Z]?$")
 _RE_TOC_NON_SECTION = re.compile(
     r"^\s*(?:abstract|summary|lay\s+summary|keywords?|key\s+words?|references|bibliography|"
@@ -153,10 +157,18 @@ def parse_pdf_native_hints_raw(
         opaque_cnt = sum(1 for _, t, _ in raw_toc if _RE_TOC_OPAQUE_CODE.match(t))
         bad_pg_cnt = sum(1 for _, _, pg in raw_toc if pg < 1 or pg > max_pg)
         if opaque_cnt / len(raw_toc) <= 0.35 and bad_pg_cnt / len(raw_toc) <= 0.25:
-            # Guard: detect single-root paper-title wrapper (56/79 real medical PDFs!)
+            # Guard: detect single-root paper-title wrapper (56/79 real medical PDFs!),
+            # but NEVER strip a sole lvl-1 entry that is itself a real top-level section (e.g. "1. Introduction").
             lvl1_entries = [t for t in raw_toc if t[0] == 1]
             lvl2_entries = [t for t in raw_toc if t[0] == 2]
-            root_offset = 1 if (len(lvl1_entries) == 1 and lvl1_entries[0][2] == 1 and len(lvl2_entries) >= 2) else 0
+            is_title_wrapper = (
+                len(lvl1_entries) == 1
+                and lvl1_entries[0][2] == 1
+                and len(lvl2_entries) >= 2
+                and not RE_TOP_LEVEL_ANCHOR.match(lvl1_entries[0][1])
+                and not RE_H1_NUM.match(lvl1_entries[0][1])
+            )
+            root_offset = 1 if is_title_wrapper else 0
             eff_levels: set[int] = set()
             for lvl, title, pg in raw_toc:
                 if pg < 1 or pg > max_pg or _RE_TOC_OPAQUE_CODE.match(title):
@@ -224,16 +236,20 @@ def parse_pdf_native_hints_raw(
 
     ref_anchor_page = min(ref_dest_pages) if len(ref_dest_pages) >= 3 else None
 
-    # ── 3. Repeating Image XRef (ONLY small icons/logos; NEVER large body figures!) ──
+    # ── 3. Repeating Image XRef (ONLY small margin/edge logos; NEVER mid-body small figures!) ──
     rep_boxes_by_pg: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
     for _xr, places in (xref_placements or {}).items():
         distinct_pgs = {p for p, _, _ in places}
         if len(distinct_pgs) < 2:
             continue
         max_area = max((a for _, _, a in places), default=1.0)
-        all_in_margin = all((bb[3] <= 0.16 or bb[1] >= 0.84) for _, bb, _ in places)
-        # Strict area gate: never touch large reused scientific figures (e.g. 55ALSXAS 13.1% area!)
-        if max_area < 0.04 or (len(distinct_pgs) >= 3 and all_in_margin and max_area < 0.06):
+        all_in_margin = all(
+            (bb[3] <= 0.16 or bb[1] >= 0.84 or bb[2] <= 0.12 or bb[0] >= 0.88)
+            for _, bb, _ in places
+        )
+        # Strict margin + area gate: repeating mid-body diagrams/icons stay untouched (HOLD),
+        # and large reused scientific figures (e.g. 55ALSXAS 13.1% area) are always preserved.
+        if all_in_margin and (max_area < 0.04 or (len(distinct_pgs) >= 3 and max_area < 0.06)):
             for pg1, bb, _ in places:
                 if 1 <= pg1 <= max_pg:
                     rep_boxes_by_pg[pg1].append(bb)
@@ -733,7 +749,7 @@ def build_document_blueprint(
     total_pages = max(by_page.keys(), default=1)
     page_dims = {pg: infer_page_dims([structured_blocks[i] for i in idxs]) for pg, idxs in by_page.items()}
 
-    # 1. Cross-page repeating chrome (running headers, footers, rotated journal watermarks)
+    # 1. Cross-page repeating chrome (strictly margin/edge bands ONLY; never mid-body prose or stats!)
     slot_pages: dict[tuple[Any, ...], set[int]] = defaultdict(set)
     slot_keys: dict[tuple[Any, ...], list[tuple[int, str]]] = defaultdict(list)
     edge_text_pages: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -750,19 +766,26 @@ def build_document_blueprint(
             continue
         fpw, fph = page_dims[pg]
         x0, y0, x1, y1 = norm_box(b, fpw, fph)
+        band = (
+            "top" if y1 <= 0.13
+            else "bottom" if y0 >= 0.87
+            else "side" if (x1 <= 0.12 or x0 >= 0.88 or rl == "aside_text")
+            else "chrome_rl" if rl in ("header", "footer", "number")
+            else ""
+        )
+        # Anti-pollution gate: never classify mid-body text (e.g. repeated "n = 10", "n = 20") as chrome!
+        if not band:
+            continue
         masked = _RE_DIGITS.sub("#", " ".join(txt.lower().split()))
         if not masked:
+            continue
+        # Protect statistical expressions (e.g. "n = #", "p < #.#") even near page borders
+        if _RE_STAT_OR_VALUE_EXPR.search(masked) and rl not in ("header", "footer", "number", "aside_text"):
             continue
         slot = (round(x0 * 20), round(y0 * 20), round(x1 * 20), round(y1 * 20), masked)
         slot_pages[slot].add(pg)
         slot_keys[slot].append((pg, bid))
-        band = (
-            "top" if y1 <= 0.11
-            else "bottom" if y0 >= 0.89
-            else "side" if (x1 <= 0.12 or x0 >= 0.88 or rl == "aside_text")
-            else ""
-        )
-        if band:
+        if band in ("top", "bottom", "side"):
             ek = (band, masked)
             edge_text_pages[ek].add(pg)
             edge_text_keys[ek].append((pg, bid))
@@ -980,8 +1003,15 @@ def build_document_blueprint(
         if ref_start_page is None and pdf_hints.ref_anchor_page is not None:
             ref_start_page = pdf_hints.ref_anchor_page
 
-        # (5a) Repeating small image xref -> exact integer logo/badge suppression (never large figures!)
+        # (5a) Repeating small margin image xref -> exact integer logo/badge suppression
+        # Requires margin position + small area + NO adjacent formal Fig caption on that page (else HOLD!)
         if pdf_hints.repeating_small_xref_boxes:
+            fig_cap_boxes_by_pg: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+            for b in structured_blocks:
+                txt_c = str(b.get("text") or "").strip()
+                if txt_c and RE_FIG_CAP.match(txt_c) and not RE_BODY_VERB_AFTER_FIG.match(txt_c):
+                    cpg = int(b.get("page") or 1)
+                    fig_cap_boxes_by_pg[cpg].append(norm_box(b, *page_dims[cpg]))
             for b in structured_blocks:
                 rl = str(b.get("raw_label") or "").lower()
                 role = str(b.get("role") or "")
@@ -994,8 +1024,17 @@ def build_document_blueprint(
                 fpw, fph = page_dims[pg]
                 bx0, by0, bx1, by1 = norm_box(b, fpw, fph)
                 b_area = max(0.0, (bx1 - bx0) * (by1 - by0))
-                if b_area >= 0.06:
-                    continue  # hard safety cap: never suppress a real body figure
+                in_margin = by1 <= 0.16 or by0 >= 0.84 or bx1 <= 0.12 or bx0 >= 0.88
+                if b_area >= 0.06 or not in_margin:
+                    continue  # hard safety cap: never suppress a mid-body or large figure
+                # HOLD if a formal Fig. N caption sits right next to this asset
+                near_fig_cap = any(
+                    max(0.0, max(bx0, cx0) - min(bx1, cx1)) <= 0.08
+                    and max(0.0, max(by0, cy0) - min(by1, cy1)) <= 0.08
+                    for cx0, cy0, cx1, cy1 in fig_cap_boxes_by_pg.get(pg, ())
+                )
+                if near_fig_cap:
+                    continue
                 for rx0, ry0, rx1, ry1 in rep_boxes:
                     ox = max(0.0, min(bx1, rx1) - max(bx0, rx0))
                     oy = max(0.0, min(by1, ry1) - max(by0, ry0))
@@ -1008,7 +1047,7 @@ def build_document_blueprint(
                         icon_keys.add((pg, str(b.get("block_id") or "")))
                         break
 
-        # (5b) Publisher TOC -> exact high-precision block alignment (anti-pollution guarded!)
+        # (5b) Publisher TOC -> unique-candidate alignment with explicit HOLD on ambiguity!
         if pdf_hints.toc_entries:
             from difflib import SequenceMatcher
 
@@ -1021,11 +1060,12 @@ def build_document_blueprint(
                 norm_toc = _norm_heading_match_text(toc_title)
                 if len(norm_toc) < 2:
                     continue
-                best_key: tuple[int, str] | None = None
-                best_sim = 0.0
-                for cand_pg in (toc_pg, toc_pg + 1, toc_pg - 1):
+                chosen_key: tuple[int, str] | None = None
+                for offset_idx, cand_pg in enumerate((toc_pg, toc_pg + 1, toc_pg - 1)):
                     if cand_pg not in by_page:
                         continue
+                    min_sim = 0.90 if offset_idx == 0 else 1.0  # off-page fallback requires EXACT match!
+                    hits: list[tuple[float, tuple[int, str]]] = []
                     for idx in by_page[cand_pg]:
                         b = structured_blocks[idx]
                         bid = str(b.get("block_id") or "")
@@ -1044,17 +1084,23 @@ def build_document_blueprint(
                             continue
                         if norm_blk == norm_toc:
                             sim = 1.0
-                        elif len(norm_toc) >= 6 and abs(len(norm_blk) - len(norm_toc)) <= max(4, int(len(norm_toc) * 0.2)):
+                        elif min_sim < 1.0 and len(norm_toc) >= 6 and abs(len(norm_blk) - len(norm_toc)) <= max(4, int(len(norm_toc) * 0.2)):
                             sim = SequenceMatcher(None, norm_toc, norm_blk).ratio()
                         else:
                             sim = 0.0
-                        if sim >= 0.90 and sim > best_sim:
-                            best_sim = sim
-                            best_key = (cand_pg, bid)
-                    if best_key is not None:
-                        break  # prefer exact TOC page over +/-1 page
-                if best_key is not None:
-                    toc_heading_level_by_key[best_key] = _LVL_TO_ROLE.get(eff_lvl, "subsection_heading")
+                        if sim >= min_sim:
+                            hits.append((sim, (cand_pg, bid)))
+                    if len(hits) == 1:
+                        chosen_key = hits[0][1]
+                        break
+                    if len(hits) >= 2:
+                        # Ambiguity gate: if two blocks tie or closely compete on the same page -> HOLD!
+                        hits.sort(key=lambda t: t[0], reverse=True)
+                        if hits[0][0] >= 0.98 and hits[0][0] - hits[1][0] >= 0.05:
+                            chosen_key = hits[0][1]
+                        break  # do NOT fall through to +/-1 page when same page is ambiguous
+                if chosen_key is not None:
+                    toc_heading_level_by_key[chosen_key] = _LVL_TO_ROLE.get(eff_lvl, "subsection_heading")
 
     # 6. Full-document 1D Viterbi macro zone decoding (FRONTMATTER -> ABSTRACT -> BODY -> REFERENCES -> BACKMATTER)
     macro_zone_by_key = decode_macro_zones(

@@ -897,6 +897,73 @@ def test_pdf_native_hints_anti_pollution_guards_and_xy_cut_plus() -> None:
     ]
 
 
+def test_stage_a_strict_anti_pollution_boundaries() -> None:
+    """Verify Stage A review counterexamples:
+    1. Mid-body repeating small image xref (<4%) stays unexcluded (HOLD).
+    2. Mid-body repeating statistical text ('n = 10', 'n = 20', 'n = 30') is NEVER chrome/noise.
+    3. Cross-page completeness isolates main vs supplementary namespaces and HOLDs multi-figure pages.
+    4. TOC ambiguity (duplicate same-page text) and body-style contradiction trigger HOLD.
+    """
+    from paperforge.worker.ocr_blueprint import build_document_blueprint, parse_pdf_native_hints_raw
+    from paperforge.worker.ocr_pairing_solver import plan_cross_page_completeness_matches
+
+    # 1. Mid-body small repeating xref (y=0.45) MUST NOT enter repeating_small_xref_boxes
+    mid_body_xref = {
+        99: [(2, (0.20, 0.42, 0.35, 0.52), 0.015), (4, (0.20, 0.42, 0.35, 0.52), 0.015)],
+        88: [(1, (0.04, 0.02, 0.14, 0.07), 0.005), (2, (0.04, 0.02, 0.14, 0.07), 0.005)],
+    }
+    hints = parse_pdf_native_hints_raw([], {}, mid_body_xref, total_pages=6)
+    assert 2 in hints.repeating_small_xref_boxes and len(hints.repeating_small_xref_boxes[2]) == 1  # only margin xref 88
+    assert 4 not in hints.repeating_small_xref_boxes
+
+    # 2. Mid-body repeating stats ("n = 10", "n = 20", "n = 30") MUST NOT become repeating_chrome_keys
+    stat_blocks = [
+        {"block_id": f"s{p}", "page": p, "raw_label": "text", "role": "body_paragraph", "bbox": [120, 680, 260, 710], "page_width": 1200, "page_height": 1600, "text": f"n = {p * 10}"}
+        for p in (1, 2, 3, 4)
+    ]
+    bp_stat = build_document_blueprint(stat_blocks)
+    assert not bp_stat.repeating_chrome_keys
+
+    # 3a. Cross-page namespace isolation: Supplementary Fig. S1 must NOT collide with main Fig. 1
+    plans_ns = plan_cross_page_completeness_matches(
+        matched_figures=[{"figure_number": 1, "figure_namespace": "main", "page": 2}],
+        unmatched_legends=[{"block_id": "ls1", "page": 7, "text": "Supplementary Figure S1. Additional validation cohort curves across subgroups."}],
+        unmatched_assets=[{"block_id": "as1", "page": 8, "bbox": [100, 100, 900, 700], "page_width": 1200, "page_height": 1600}],
+        extract_figure_number=lambda s: 1,
+        extract_figure_key=lambda s: ("supplementary", 1) if "Supplementary" in s else ("main", 1),
+        pdf_fig_anchor_pages={1: 8},  # main Fig 1 anchor must NOT fire Pattern 0 for supplementary!
+    )
+    assert len(plans_ns) == 1 and plans_ns[0][2] == "cross_page_completeness_adjacent"
+
+    # 3b. Cross-page HOLD gate: target page with 2 widely separated assets MUST HOLD (not merge into 1 figure!)
+    plans_hold = plan_cross_page_completeness_matches(
+        matched_figures=[],
+        unmatched_legends=[{"block_id": "l2", "page": 3, "text": "Figure 2. Representative histological microscopy of scaffold cross-sections."}],
+        unmatched_assets=[
+            {"block_id": "a_top", "page": 4, "bbox": [100, 80, 900, 420], "page_width": 1200, "page_height": 1600},
+            {"block_id": "a_bot", "page": 4, "bbox": [100, 980, 900, 1400], "page_width": 1200, "page_height": 1600},
+        ],
+        extract_figure_number=lambda s: 2,
+        pdf_fig_anchor_pages={2: 4},
+    )
+    assert plans_hold == []  # HOLD rather than force-binding 2 separate figures!
+
+    # 4a. TOC sole lvl-1 "Introduction" MUST NOT be stripped as a paper-title wrapper
+    toc_intro = [[1, "Introduction", 1], [2, "Background", 1], [2, "Objectives", 2]]
+    hints_i = parse_pdf_native_hints_raw(toc_intro, {}, {}, total_pages=5)
+    assert hints_i.toc_entries[0] == (1, "Introduction", 1)
+
+    # 4b. TOC duplicate same-page text MUST HOLD (neither block accepted!)
+    dup_blocks = [
+        {"block_id": "d1", "page": 2, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 100, 300, 130], "page_width": 1200, "page_height": 1600, "text": "Background"},
+        {"block_id": "d2", "page": 2, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 500, 300, 530], "page_width": 1200, "page_height": 1600, "text": "Background"},
+    ]
+    hints_dup = parse_pdf_native_hints_raw([[1, "Title", 1], [2, "Background", 2], [2, "Methods", 3]], {}, {}, total_pages=5)
+    bp_dup = build_document_blueprint(dup_blocks, pdf_hints=hints_dup)
+    assert (2, "d1") not in bp_dup.toc_heading_level_by_key and (2, "d2") not in bp_dup.toc_heading_level_by_key
+
+
+
 
 
 

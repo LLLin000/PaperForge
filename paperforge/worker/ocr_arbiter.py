@@ -1128,10 +1128,17 @@ class HybridOCRArbiter:
             if prev_cont is not None and self.mode == "hybrid":
                 b["_continues_prev_paragraph"] = [prev_cont[0], prev_cont[1]]
 
-            # (0) Cross-page repeating chrome (running headers / rotated journal watermarks)
+            # (0) Cross-page repeating chrome (strictly margin/edge bands; never demote mid-body prose!)
             if key in bp.repeating_chrome_keys and old_role in ("unknown_structural", "body_paragraph", "footnote", "figure_caption_candidate"):
-                _emit(b, old_role, "noise", 0.99, "blueprint_repeating_chrome", render_default=False, index_default=False)
-                continue
+                can_demote = True
+                if old_role == "body_paragraph" and rl_low not in ("header", "footer", "number", "aside_text"):
+                    if pg not in page_dims_cache:
+                        page_dims_cache[pg] = infer_page_dims([x for x in structured_blocks if int(x.get("page") or 1) == pg])
+                    nb_c = norm_box(b, *page_dims_cache[pg])
+                    can_demote = nb_c[3] <= 0.13 or nb_c[1] >= 0.87 or nb_c[2] <= 0.12 or nb_c[0] >= 0.88
+                if can_demote:
+                    _emit(b, old_role, "noise", 0.99, "blueprint_repeating_chrome", render_default=False, index_default=False)
+                    continue
 
             # (1) Provider authority for equations & empty-text chrome images
             if old_role == "unknown_structural":
@@ -1179,6 +1186,19 @@ class HybridOCRArbiter:
                     resolved_toc_role = toc_role
 
                 if old_role in ("unknown_structural", "body_paragraph"):
+                    # Conflict gate: promoting body_paragraph -> heading requires corroborating
+                    # numbering, paragraph_title label, or non-body typography (else HOLD!).
+                    if old_role == "body_paragraph":
+                        has_num = bool(RE_H1_NUM.match(txt) or RE_H2_NUM.match(txt) or RE_H3_NUM.match(txt) or RE_TOP_LEVEL_ANCHOR.match(txt))
+                        style_contradicts = bool(
+                            rl_low == "text"
+                            and not has_num
+                            and bp.has_body_style
+                            and st["has_style"]
+                            and bp.matches_body_style(b)
+                        )
+                        if style_contradicts or (len(txt) > 105 and not has_num and rl_low != "paragraph_title"):
+                            continue
                     _emit(b, old_role, resolved_toc_role, 0.98, "pdf_toc_heading_rescue")
                     continue
                 if (
