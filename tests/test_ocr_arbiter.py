@@ -443,3 +443,78 @@ def test_seam4_never_claims_noise_page_number_and_seam1_guards_boilerplate() -> 
     finally:
         arb.close()
 
+
+def test_pdf_native_style_authority_heading_rescue_and_hierarchy() -> None:
+    """PDF native typography (span_signature) drives missed-heading rescue & H1/H2/H3 hierarchy."""
+    blocks = [
+        # Frontmatter spaced Abstract + ARTICLE INFO
+        {"block_id": "f1", "page": 1, "raw_label": "paragraph_title", "role": "section_heading", "bbox": [50, 100, 200, 120], "page_width": 1200, "page_height": 1600, "text": "ARTICLE INFO", "span_signature": {"font_size_median": 7.0, "font_family_norm": "CharisSIL", "bold": False, "italic": False}},
+        {"block_id": "f2", "page": 1, "raw_label": "paragraph_title", "role": "section_heading", "bbox": [250, 100, 450, 120], "page_width": 1200, "page_height": 1600, "text": "A B S T R A C T", "span_signature": {"font_size_median": 7.0, "font_family_norm": "CharisSIL", "bold": False, "italic": False}},
+        # Body paragraphs establishing 8.0pt CharisSIL regular baseline
+        {"block_id": "b1", "page": 2, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 200, 560, 340], "page_width": 1200, "page_height": 1600, "text": "Nanocomposite hydrogels were prepared via ionic cross-linking under ambient temperature and characterized by dynamic light scattering and FTIR spectroscopy.", "span_signature": {"font_size_median": 8.0, "font_family_norm": "CharisSIL", "bold": False, "italic": False}},
+        {"block_id": "b2", "page": 2, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 360, 560, 500], "page_width": 1200, "page_height": 1600, "text": "All experimental measurements were performed in triplicate and expressed as mean plus or minus standard deviation with statistical significance set at p less than 0.05.", "span_signature": {"font_size_median": 8.0, "font_family_norm": "CharisSIL", "bold": False, "italic": False}},
+        # Existing H2 subsection establishing CharisSIL-Italic style
+        {"block_id": "h2a", "page": 3, "raw_label": "paragraph_title", "role": "subsection_heading", "bbox": [80, 120, 520, 145], "page_width": 1200, "page_height": 1600, "text": "2.2. Synthesis of nanoparticles", "span_signature": {"font_size_median": 8.0, "font_family_norm": "CharisSIL-Italic", "bold": False, "italic": True}},
+        # Missed numbered heading labeled raw_label="text" -> body_paragraph, but matching CharisSIL-Italic!
+        {"block_id": "h2b", "page": 3, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 420, 540, 450], "page_width": 1200, "page_height": 1600, "text": "2.3. Preparation of chitosan chloride composites", "span_signature": {"font_size_median": 8.0, "font_family_norm": "CharisSIL-Italic", "bold": False, "italic": True}},
+        # Inverted H3 heading with huge 16pt SimHei font (2.0x body!) -> must calibrate to H1 section_heading!
+        {"block_id": "h1_inv", "page": 4, "raw_label": "paragraph_title", "role": "sub_subsection_heading", "bbox": [80, 100, 300, 140], "page_width": 1200, "page_height": 1600, "text": "目录", "span_signature": {"font_size_median": 16.0, "font_family_norm": "SimHei", "bold": False, "italic": False}},
+        # Display formula & formula number stuck at unknown_structural
+        {"block_id": "eq1", "page": 4, "raw_label": "display_formula", "role": "unknown_structural", "bbox": [100, 300, 700, 360], "page_width": 1200, "page_height": 1600, "text": "$$ \\nabla \\cdot \\sigma = 0 $$"},
+        {"block_id": "eqn1", "page": 4, "raw_label": "formula_number", "role": "unknown_structural", "bbox": [720, 315, 760, 345], "page_width": 1200, "page_height": 1600, "text": "(1)"},
+    ]
+    arb = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    try:
+        arb.arbitrate_ambiguous_roles(blocks)
+    finally:
+        arb.close()
+
+    by_id = {b["block_id"]: b for b in blocks}
+    assert by_id["f1"]["role"] == "frontmatter_noise"
+    assert by_id["f2"]["role"] == "abstract_heading"
+    assert by_id["h2b"]["role"] == "subsection_heading"
+    assert by_id["h1_inv"]["role"] == "section_heading"
+    assert by_id["eq1"]["role"] == "display_formula" and by_id["eq1"]["render_default"] is True
+    assert by_id["eqn1"]["role"] == "formula_number" and by_id["eqn1"]["render_default"] is False
+
+
+def test_p0_chinese_table_micro_label_split_caption_and_bio_prune() -> None:
+    """Verify P0 blind spots: Chinese table routing, Fig5.a micro-labels, AJR split captions, and bio prune."""
+    from paperforge.worker.ocr_bio import post_ref_bio_cleanup, prune_figure_inventory_after_bio
+    from paperforge.worker.ocr_roles import assign_block_role
+
+    # 1. Chinese "表 1" with raw_label="figure_title" routes deterministically to table_caption
+    assign = assign_block_role(
+        {"block_id": "t1", "page": 5, "raw_label": "figure_title", "text": "表 1 AI 组和 2D 组术前一般资料比较", "bbox": [100, 100, 600, 140]},
+        page_blocks=[],
+    )
+    assert assign.role == "table_caption"
+
+    # 2. Sub-panel micro-labels (Fig5.a/b) excluded when full Fig 5 caption exists; AJR split caption merged
+    blocks = [
+        {"block_id": "a1", "page": 9, "raw_label": "image", "role": "figure_asset", "bbox": [80, 100, 500, 400], "page_width": 1200, "page_height": 1600, "text": ""},
+        {"block_id": "m1", "page": 9, "raw_label": "figure_title", "role": "figure_caption", "bbox": [100, 410, 180, 430], "page_width": 1200, "page_height": 1600, "text": "Fig5.a"},
+        {"block_id": "c5", "page": 9, "raw_label": "figure_title", "role": "figure_caption", "bbox": [80, 450, 900, 510], "page_width": 1200, "page_height": 1600, "text": "Fig 5. (a) Use of baicalein as adjunct therapy with standard regimen."},
+        {"block_id": "a3", "page": 3, "raw_label": "image", "role": "figure_asset", "bbox": [80, 100, 540, 400], "page_width": 1200, "page_height": 1600, "text": ""},
+        {"block_id": "c3a", "page": 3, "raw_label": "figure_title", "role": "figure_caption", "bbox": [80, 420, 540, 450], "page_width": 1200, "page_height": 1600, "text": "Fig. 3—MRI-gross anatomic correlation in coronal plane."},
+        {"block_id": "c3b", "page": 3, "raw_label": "figure_title", "role": "figure_caption", "bbox": [80, 458, 540, 510], "page_width": 1200, "page_height": 1600, "text": "A and B, Coronal oblique fast-spin proton density image (A) and macroscopic section (B)."},
+    ]
+    inv = build_figure_inventory(blocks, page_width=1200)
+    unm_ids = {str(u.get("block_id")) for u in inv["unmatched_legends"]}
+    assert "m1" not in unm_ids
+    assert "c3b" not in unm_ids
+    fig3 = next(m for m in inv["matched_figures"] if m["figure_number"] == 3)
+    assert "A and B, Coronal oblique" in fig3["text"]
+
+    # 3. Post-ref bio cleanup prunes figure_caption_candidate author bios from unmatched_legends
+    bio_block = {
+        "block_id": "bio1", "page": 11, "role": "figure_caption_candidate", "zone": "",
+        "text": "Yang Liu received his Ph.D. degree from Peking University in 2018. He is now a postdoctoral research fellow at the University of Connecticut.",
+    }
+    fig_inv = {"matched_figures": [], "ambiguous_figures": [], "held_figures": [], "unmatched_legends": [bio_block]}
+    post_ref_bio_cleanup(fig_inv, [bio_block], ref_start_page=10)
+    prune_figure_inventory_after_bio(fig_inv)
+    assert bio_block["role"] == "backmatter_body"
+    assert fig_inv["unmatched_legends"] == []
+
+

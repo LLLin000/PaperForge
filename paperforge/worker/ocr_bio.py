@@ -457,20 +457,24 @@ def post_ref_bio_cleanup(
         if page < ref_start_page:
             continue
 
-        zone = block.get("zone", "")
-        if zone not in {"reference_zone", "tail_nonref_hold_zone", "post_reference_backmatter_zone"}:
-            continue
-
         role = block.get("role", "")
+        zone = block.get("zone", "")
         prose_roles = {"footnote", "body_paragraph"}
+        caption_roles = {"figure_caption", "figure_caption_candidate"}
         if role not in {
             "reference_item",
             "reference_heading",
-            "figure_caption",
             "structured_insert_candidate",
+            *caption_roles,
             *prose_roles,
         }:
             continue
+        # In V3, post_ref_bio_cleanup runs before post_match_normalize stamps
+        # tail zones; caption candidates on or after ref_start_page must still
+        # be evaluated by the strict bio score/category guard below.
+        if zone not in {"reference_zone", "tail_nonref_hold_zone", "post_reference_backmatter_zone"}:
+            if role not in caption_roles:
+                continue
 
         text = str(block.get("text", "") or "")
         if not text:
@@ -574,5 +578,16 @@ def prune_figure_inventory_after_bio(figure_inventory: dict) -> None:
             continue
         remaining_hf.append(hf)
     figure_inventory["held_figures"] = remaining_hf
+
+    # Prune unmatched_legends (e.g. post-ref author biographies mislabeled as figure_title)
+    if "unmatched_legends" in figure_inventory:
+        remaining_ul: list[dict] = []
+        for ul in figure_inventory.get("unmatched_legends", []):
+            ul_page = int(ul.get("page", ul.get("page_num", 0)) or 0)
+            ul_bid = str(ul.get("block_id", ""))
+            if (ul_page, ul_bid) in bio_block_keys:
+                continue
+            remaining_ul.append(ul)
+        figure_inventory["unmatched_legends"] = remaining_ul
 
     figure_inventory["official_figure_count"] = len(figure_inventory.get("matched_figures", []))

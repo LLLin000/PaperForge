@@ -1,7 +1,18 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
+
+_SUBPANEL_MICRO_LABEL_PATTERN = re.compile(
+    r"^\s*(?:Fig(?:ure)?\.?)\s*(\d+)\s*\.?\s*[a-z]\s*$",
+    flags=re.IGNORECASE,
+)
+
+_SPLIT_CAPTION_PANEL_CONTINUATION_PATTERN = re.compile(
+    r"^\s*(?:[A-Z]\s*(?:and|&|[-–—,])\s*[A-Z]\s*[,.:]|"
+    r"\([a-zA-Z](?:\s*[-–—,]\s*[a-zA-Z])?\)\s+[A-Z])",
+)
 
 
 @dataclass
@@ -76,6 +87,71 @@ class FigureCandidateIndex:
                 str(b.get("text", "")), b, corpus.page_width
             )
         ]
+
+        # 1. Sub-panel micro-label filter (e.g. "Fig5.a", "Fig5.b", "Fig6. a"):
+        # when the same page already carries a full formal legend (>=25 chars) for
+        # figure N, bare micro-labels belong to figure_inner_text, not formal_legends.
+        full_fig_nums_by_page: dict[int, set[int]] = {}
+        for leg in formal_legends:
+            txt = str(leg.get("text", "")).strip()
+            pg = int(leg.get("page", leg.get("page_num", 0)) or 0)
+            if len(txt) >= 25 and not _SUBPANEL_MICRO_LABEL_PATTERN.match(txt):
+                fnum = ocr_figures._extract_figure_number(txt)
+                if fnum is not None:
+                    full_fig_nums_by_page.setdefault(pg, set()).add(fnum)
+
+        filtered_formal: list[dict] = []
+        for leg in formal_legends:
+            txt = str(leg.get("text", "")).strip()
+            pg = int(leg.get("page", leg.get("page_num", 0)) or 0)
+            m_micro = _SUBPANEL_MICRO_LABEL_PATTERN.match(txt)
+            if m_micro and int(m_micro.group(1)) in full_fig_nums_by_page.get(pg, set()):
+                leg["_subpanel_micro_label"] = True
+                continue
+            filtered_formal.append(leg)
+
+        # 2. Split caption continuation merge (AJR/Radiology pattern):
+        # e.g. #5 "Fig. 3—MRI-gross..." immediately followed by #6 "A and B, Coronal..."
+        merged_continuations: set[int] = set()
+        for idx, leg in enumerate(filtered_formal):
+            txt = str(leg.get("text", "")).strip()
+            if ocr_figures._extract_figure_number(txt) is not None:
+                continue
+            if not _SPLIT_CAPTION_PANEL_CONTINUATION_PATTERN.match(txt):
+                continue
+            pg = int(leg.get("page", leg.get("page_num", 0)) or 0)
+            bb = leg.get("bbox") or leg.get("block_bbox") or []
+            if len(bb) < 4:
+                continue
+            # Look for an immediately preceding numbered legend in the same column
+            best_parent: dict | None = None
+            best_gap = 65.0
+            for cand in filtered_formal:
+                if cand is leg:
+                    continue
+                if int(cand.get("page", cand.get("page_num", 0)) or 0) != pg:
+                    continue
+                if ocr_figures._extract_figure_number(str(cand.get("text", ""))) is None:
+                    continue
+                cbb = cand.get("bbox") or cand.get("block_bbox") or []
+                if len(cbb) < 4:
+                    continue
+                v_gap = float(bb[1]) - float(cbb[3])
+                if not (-8.0 <= v_gap <= best_gap):
+                    continue
+                h_ov = max(0.0, min(float(bb[2]), float(cbb[2])) - max(float(bb[0]), float(cbb[0])))
+                min_w = max(1.0, min(float(bb[2] - bb[0]), float(cbb[2] - cbb[0])))
+                if h_ov / min_w >= 0.45:
+                    best_gap = v_gap
+                    best_parent = cand
+            if best_parent is not None:
+                best_parent["text"] = f"{str(best_parent.get('text', '')).rstrip()}\n{txt}"
+                best_parent.setdefault("_merged_caption_continuation_ids", []).append(leg.get("block_id"))
+                leg["_split_caption_continuation_of"] = best_parent.get("block_id")
+                merged_continuations.add(idx)
+
+        formal_legends = [leg for idx, leg in enumerate(filtered_formal) if idx not in merged_continuations]
+
         for leg in formal_legends:
             text = str(leg.get("text", ""))
             if ocr_figures._is_figure_continuation_caption(text):

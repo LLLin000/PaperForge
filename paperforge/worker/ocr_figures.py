@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from paperforge.core.io import write_json
-from paperforge.worker.ocr_roles import _PANEL_LABEL_PATTERN, _looks_like_figure_description_opening
+from paperforge.worker.ocr_roles import _PANEL_LABEL_PATTERN, _has_table_prefix, _looks_like_figure_description_opening
 from paperforge.worker.ocr_scores import score_figure_caption, score_figure_match
 
 _FIGURE_NUMBER_PATTERN = re.compile(
@@ -1060,6 +1060,10 @@ def _is_tight_asset_cluster(assets: list[dict], below_top: float) -> bool:
 
 def _is_formal_legend(text: str, block: dict | None = None, page_width: float = 1200) -> bool:
     if not text:
+        return False
+
+    # Table-prefix authority: Chinese "表 1" or English "Table 1" is never a figure legend.
+    if _has_table_prefix(text):
         return False
 
     if _FIGURE_NUMBER_PATTERN.search(text):

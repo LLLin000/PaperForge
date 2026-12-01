@@ -36,6 +36,7 @@ def _sync_render_index_defaults(rows: list[dict]) -> None:
                 "non_body_insert",
                 "structured_insert",
                 "author_bio_asset",
+                "formula_number",
                 "ocr_raw_error",
             }:
                 row["render_default"] = False
@@ -47,6 +48,7 @@ def _sync_render_index_defaults(rows: list[dict]) -> None:
                 "non_body_insert",
                 "structured_insert",
                 "author_bio_asset",
+                "formula_number",
                 "ocr_raw_error",
             }:
                 row["index_default"] = False

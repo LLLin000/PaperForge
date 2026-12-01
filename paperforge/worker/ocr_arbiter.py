@@ -26,7 +26,7 @@ import math
 import os
 import re
 import threading
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
@@ -88,6 +88,226 @@ _RE_NON_HEADING_GUARD = re.compile(
     r"just\s+accepted\s+manuscripts)",
     re.I,
 )
+_RE_BOLD_FONT_NAME = re.compile(r"(?:bold|black|heavy|demi|semi|medi|simhei|heiti|\.b$|-b$|bd$)", re.I)
+_RE_ITALIC_FONT_NAME = re.compile(r"(?:ital|obliq|slant|\.i$|-i$)", re.I)
+_RE_H3_NUM = re.compile(r"^\s*\d+\.\d+\.\d+\.?\s+\S")
+_RE_H2_NUM = re.compile(r"^\s*(?:\d+\.\d+\.?\s+\S|[A-Z]\.\s+[A-Z])")
+_RE_H1_NUM = re.compile(r"^\s*(?:\d+\.?\s+[A-Za-z\u4e00-\u9fff]|[IVX]{1,4}\.\s+[A-Z]|第[一二三四五六七八九十\d]+[章节篇]|[一二三四五六七八九十]+[、.])")
+_RE_TOP_LEVEL_ANCHOR = re.compile(
+    r"^\s*(?:introduction|background|materials?\s+and\s+methods?|patients?\s+and\s+methods?|"
+    r"methods?|experimental(?:\s+section)?|results?(?:\s+and\s+discussion)?|discussion|"
+    r"conclusions?|summary|acknowledg(?:e)?ments?|references|bibliography|"
+    r"author\s+contributions?|competing\s+interests?|conflict\s+of\s+interest|"
+    r"data\s+availability(?:\s+statement)?|funding|ethics(?:\s+statement)?|"
+    r"目录|缩略语|引言|前言|材料与方法|资料与方法|结果|讨论|结论|参考文献)\s*$",
+    re.I,
+)
+
+
+# ── PDF Native Style Authority (primary signal for headings & hierarchy) ──
+
+
+def _extract_pdf_style(block: dict[str, Any]) -> dict[str, Any]:
+    """Extract authoritative PDF native typography from span_signature / span_metadata."""
+    sig = block.get("span_signature")
+    sig = sig if isinstance(sig, dict) else {}
+    meta = block.get("span_metadata")
+
+    font_size: float | None = None
+    for k in ("font_size_median", "font_size"):
+        v = sig.get(k)
+        if v is not None:
+            try:
+                fv = float(v)
+                if fv > 0:
+                    font_size = fv
+                    break
+            except (TypeError, ValueError):
+                pass
+
+    family = str(sig.get("font_family_norm") or "").strip()
+    is_bold = bool(sig.get("bold"))
+    is_italic = bool(sig.get("italic"))
+    rel_override: float | None = None
+
+    if isinstance(meta, dict):
+        if font_size is None and meta.get("size") is not None:
+            try:
+                fv = float(meta["size"])
+                if fv > 0:
+                    font_size = fv
+            except (TypeError, ValueError):
+                pass
+        for rk in ("relative_font_size", "font_size_ratio"):
+            if meta.get(rk) is not None:
+                try:
+                    rel_override = float(meta[rk])
+                    break
+                except (TypeError, ValueError):
+                    pass
+        if not family:
+            family = str(meta.get("font") or meta.get("font_family") or "").strip()
+        is_bold = is_bold or bool(meta.get("is_bold") or meta.get("bold"))
+        is_italic = is_italic or bool(meta.get("is_italic") or meta.get("italic"))
+    elif isinstance(meta, list) and meta:
+        sizes = []
+        fams = []
+        for s in meta:
+            if not isinstance(s, dict):
+                continue
+            if s.get("size") is not None:
+                try:
+                    fv = float(s["size"])
+                    if fv > 0:
+                        sizes.append(fv)
+                except (TypeError, ValueError):
+                    pass
+            fn = str(s.get("font") or s.get("font_family") or "").strip()
+            if fn:
+                fams.append(fn)
+            if s.get("bold") or s.get("is_bold"):
+                is_bold = True
+            if s.get("italic") or s.get("is_italic"):
+                is_italic = True
+        if font_size is None and sizes:
+            sizes.sort()
+            font_size = sizes[len(sizes) // 2]
+        if not family and fams:
+            family = Counter(fams).most_common(1)[0][0]
+
+    # Strip embedded PDF subset prefix like "ABCDEF+CharisSIL-Italic"
+    if "+" in family and len(family.split("+", 1)[0]) == 6:
+        family = family.split("+", 1)[1]
+    fam_norm = family.lower()
+    if fam_norm:
+        if _RE_BOLD_FONT_NAME.search(fam_norm):
+            is_bold = True
+        if _RE_ITALIC_FONT_NAME.search(fam_norm):
+            is_italic = True
+
+    return {
+        "font_size": font_size,
+        "font_size_bucket": round(font_size * 2.0) / 2.0 if font_size is not None else None,
+        "font_family": fam_norm,
+        "is_bold": is_bold,
+        "is_italic": is_italic,
+        "rel_override": rel_override,
+        "has_style": (font_size is not None and font_size > 0) or rel_override is not None,
+    }
+
+
+def _build_document_style_authority(structured_blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute document-level body typography baseline & confirmed heading style tiers."""
+    body_sizes: list[float] = []
+    body_fams: Counter[str] = Counter()
+    body_bold_cnt = 0
+    body_italic_cnt = 0
+    body_total = 0
+
+    heading_style_votes: dict[tuple[float | None, str], Counter[str]] = defaultdict(Counter)
+    heading_styles: list[tuple[float, int, int, str]] = []
+
+    for b in structured_blocks:
+        role = str(b.get("role") or "")
+        txt = str(b.get("text") or "").strip()
+        st = _extract_pdf_style(b)
+        if not st["has_style"]:
+            continue
+        if role == "body_paragraph" and len(txt) >= 60:
+            body_total += 1
+            if st["font_size"] is not None:
+                body_sizes.append(st["font_size"])
+            if st["font_family"]:
+                body_fams[st["font_family"]] += 1
+            if st["is_bold"]:
+                body_bold_cnt += 1
+            if st["is_italic"]:
+                body_italic_cnt += 1
+
+    body_sizes.sort()
+    body_fs = body_sizes[len(body_sizes) // 2] if body_sizes else None
+    body_fam = body_fams.most_common(1)[0][0] if body_fams else ""
+    body_is_bold = body_total > 0 and (body_bold_cnt / body_total) >= 0.6
+    body_is_italic = body_total > 0 and (body_italic_cnt / body_total) >= 0.6
+
+    for b in structured_blocks:
+        role = str(b.get("role") or "")
+        if role not in ("section_heading", "subsection_heading", "sub_subsection_heading"):
+            continue
+        st = _extract_pdf_style(b)
+        if not st["has_style"]:
+            continue
+        sig_key = (st["font_size_bucket"], st["font_family"])
+        heading_style_votes[sig_key][role] += 1
+        if st["font_size"] is not None:
+            bold_over = 1 if (st["is_bold"] and not body_is_bold) else 0
+            not_ital = 0 if (st["is_italic"] and not body_is_italic) else 1
+            heading_styles.append((st["font_size_bucket"] or 0.0, bold_over, not_ital, st["font_family"]))
+
+    # Rank distinct heading typography tiers descending by (font_size_bucket, bold_over_body, non_italic)
+    tier_by_sig: dict[tuple[float | None, str], str] = {}
+    for sig_key, votes in heading_style_votes.items():
+        tier_by_sig[sig_key] = votes.most_common(1)[0][0]
+
+    max_heading_fs = max((t[0] for t in heading_styles), default=body_fs or 0.0)
+
+    return {
+        "has_body_style": body_fs is not None and body_fs > 0,
+        "body_font_size": body_fs,
+        "body_font_family": body_fam,
+        "body_is_bold": body_is_bold,
+        "body_is_italic": body_is_italic,
+        "tier_by_sig": tier_by_sig,
+        "max_heading_fs": max_heading_fs,
+    }
+
+
+def _infer_authoritative_heading_level(
+    text: str,
+    style: dict[str, Any],
+    doc_style: dict[str, Any],
+    seed_role: str = "",
+) -> str:
+    """Resolve H1/H2/H3 level by explicit numbering > standard anchors > PDF native style > seed."""
+    # Priority 1: Explicit hierarchical numbering authority
+    if _RE_H3_NUM.match(text):
+        return "sub_subsection_heading"
+    if _RE_H2_NUM.match(text):
+        return "subsection_heading"
+    if _RE_H1_NUM.match(text):
+        return "section_heading"
+
+    # Priority 2: Standard top-level IMRAD / Chinese structural anchors
+    if _RE_TOP_LEVEL_ANCHOR.match(text):
+        return "section_heading"
+
+    # Priority 3: PDF native typography authority (dominant signal for unnumbered headings)
+    if style["has_style"] and doc_style["has_body_style"]:
+        body_fs = doc_style["body_font_size"]
+        fs_ratio = (
+            style["rel_override"]
+            if style["rel_override"] is not None
+            else (style["font_size"] / body_fs if style["font_size"] is not None else 1.0)
+        )
+        sig_key = (style["font_size_bucket"], style["font_family"])
+        matched_tier = doc_style["tier_by_sig"].get(sig_key)
+        if matched_tier in ("section_heading", "subsection_heading", "sub_subsection_heading"):
+            # Guard against inverted seed tiers where a huge (>=1.22x) font was labeled H3
+            if matched_tier == "sub_subsection_heading" and fs_ratio >= 1.22:
+                return "section_heading"
+            return matched_tier
+        if fs_ratio >= 1.18:
+            return "section_heading"
+        bold_over = style["is_bold"] and not doc_style["body_is_bold"]
+        fam_diff = bool(style["font_family"]) and style["font_family"] != doc_style["body_font_family"]
+        if fs_ratio >= 1.05 or bold_over or fam_diff:
+            return "subsection_heading"
+        return "sub_subsection_heading"
+
+    # Priority 4: Seed role fallback
+    if seed_role in ("section_heading", "subsection_heading", "sub_subsection_heading"):
+        return seed_role
+    return "subsection_heading"
 
 
 class OCRArbiter(Protocol):
@@ -721,15 +941,140 @@ class HybridOCRArbiter:
         return res[0] if res else None
 
     def arbitrate_ambiguous_roles(self, structured_blocks: list[dict]) -> list[dict[str, Any]]:
-        """Seam 1: Rescue high-confidence unknown_structural headings/prose & veto false body-ref captions."""
+        """Seam 1: PDF-style-authoritative heading/hierarchy arbitration + ambiguous role rescue."""
         if self._bundle is None or self.mode == "off" or not structured_blocks:
             return []
         import numpy as np
 
         store = self._bundle["store"]
         vocab_index = self._bundle["vocab_index"]
+        doc_style = _build_document_style_authority(structured_blocks)
+        decisions: list[dict[str, Any]] = []
 
-        # Only evaluate when at least one candidate block warrants arbitration
+        def _emit_role_change(
+            b: dict[str, Any],
+            old_role: str,
+            new_role: str,
+            conf: float,
+            reason: str,
+            *,
+            render_default: bool = True,
+            index_default: bool = True,
+        ) -> None:
+            ev = {
+                "seam": "seam1_role",
+                "page": b.get("page"),
+                "block_id": b.get("block_id"),
+                "old_role": old_role,
+                "new_role": new_role,
+                "confidence": round(conf, 4),
+                "reason": reason,
+                "applied": self.mode == "hybrid",
+            }
+            decisions.append(ev)
+            self._shadow_events.append(ev)
+            if self.mode == "hybrid":
+                b["role"] = new_role
+                b["role_source"] = "ocr_arbiter_hybrid"
+                b["role_confidence"] = round(conf, 4)
+                b["render_default"] = render_default
+                b["index_default"] = index_default
+
+        # ── Pass 1A: PDF Native Style & Deterministic Authority (headings, hierarchy, spaced Abstract) ──
+        for b in structured_blocks:
+            old_role = str(b.get("role") or "")
+            if b.get("_object_owner_id"):
+                continue
+
+            # (0) Deterministic provider authority for equations & empty-text header/footer chrome
+            if old_role == "unknown_structural":
+                rl_low = str(b.get("raw_label") or "").lower()
+                if rl_low in ("header_image", "footer_image"):
+                    _emit_role_change(
+                        b, old_role, "noise", 0.95, "provider_chrome_image_noise",
+                        render_default=False, index_default=False,
+                    )
+                    continue
+                if rl_low == "display_formula":
+                    _emit_role_change(b, old_role, "display_formula", 0.95, "provider_display_formula_authority")
+                    continue
+                if rl_low == "formula_number":
+                    _emit_role_change(
+                        b, old_role, "formula_number", 0.95, "provider_formula_number_authority",
+                        render_default=False, index_default=False,
+                    )
+                    continue
+
+            txt = str(b.get("text") or "").strip()
+            if not txt:
+                continue
+            pg = int(b.get("page") or 1)
+            lower = txt.lower()
+            st = _extract_pdf_style(b)
+
+            # (i) Elsevier spaced "A B S T R A C T" / "ARTICLE INFO" normalization on front pages
+            if pg <= 2 and len(txt) <= 24:
+                compact = re.sub(r"\s+", "", lower)
+                if compact == "abstract" and old_role in ("body_paragraph", "section_heading", "subsection_heading", "unknown_structural"):
+                    _emit_role_change(b, old_role, "abstract_heading", 0.99, "pdf_spaced_abstract_fix")
+                    continue
+                if lower == "article info" and old_role in ("body_paragraph", "section_heading", "subsection_heading", "unknown_structural"):
+                    _emit_role_change(
+                        b, old_role, "frontmatter_noise", 0.99, "pdf_article_info_noise",
+                        render_default=False, index_default=False,
+                    )
+                    continue
+
+            # (ii) PDF-style-backed rescue of numbered headings mislabeled as body_paragraph
+            # (e.g. "2.3. Preparation of ..." with raw_label="text" but CharisSIL-Italic matching other H2s)
+            if (
+                old_role == "body_paragraph"
+                and 4 <= len(txt) <= 115
+                and not txt.endswith(".")
+                and not _RE_NON_HEADING_GUARD.search(txt)
+                and not _RE_BIO.search(txt)
+                and (_RE_H2_NUM.match(txt) or _RE_H3_NUM.match(txt) or _RE_ROMAN_HEAD.match(txt))
+                and st["has_style"]
+                and doc_style["has_body_style"]
+            ):
+                body_fs = doc_style["body_font_size"]
+                fs_ratio = (
+                    st["rel_override"]
+                    if st["rel_override"] is not None
+                    else (st["font_size"] / body_fs if st["font_size"] is not None else 1.0)
+                )
+                sig_key = (st["font_size_bucket"], st["font_family"])
+                matches_heading_tier = sig_key in doc_style["tier_by_sig"]
+                style_stands_out = (
+                    fs_ratio >= 1.05
+                    or (st["is_bold"] and not doc_style["body_is_bold"])
+                    or (st["is_italic"] and not doc_style["body_is_italic"])
+                    or (bool(st["font_family"]) and st["font_family"] != doc_style["body_font_family"])
+                )
+                if matches_heading_tier or style_stands_out:
+                    target_lvl = _infer_authoritative_heading_level(txt, st, doc_style, str(b.get("seed_role") or ""))
+                    _emit_role_change(b, old_role, target_lvl, 0.96, "pdf_style_numbered_heading_rescue")
+                    continue
+
+            # (iii) PDF-style hierarchy calibration for inverted headings
+            # (e.g. 16pt SimHei "目录" or top-level IMRAD anchor stuck at sub_subsection_heading H3)
+            if old_role == "sub_subsection_heading" and not _RE_H3_NUM.match(txt):
+                fs_ratio = 1.0
+                if st["has_style"] and doc_style["has_body_style"]:
+                    body_fs = doc_style["body_font_size"]
+                    fs_ratio = (
+                        st["rel_override"]
+                        if st["rel_override"] is not None
+                        else (st["font_size"] / body_fs if st["font_size"] is not None else 1.0)
+                    )
+                if fs_ratio >= 1.25 or _RE_TOP_LEVEL_ANCHOR.match(txt) or _RE_H1_NUM.match(txt):
+                    _emit_role_change(b, old_role, "section_heading", 0.95, "pdf_style_hierarchy_calibration")
+                    continue
+                if _RE_H2_NUM.match(txt):
+                    _emit_role_change(b, old_role, "subsection_heading", 0.95, "pdf_style_hierarchy_calibration")
+                    continue
+
+        # ── Pass 1B: Lexical + Structure + Real PDF Style MLP for remaining ambiguous blocks ──
         candidate_indices: list[int] = []
         for idx, b in enumerate(structured_blocks):
             role = str(b.get("role") or "")
@@ -741,7 +1086,7 @@ class HybridOCRArbiter:
             elif role in ("figure_caption", "table_caption", "figure_caption_candidate", "table_caption_candidate") and _RE_BODY_VERB_AFTER_FIG.match(txt):
                 candidate_indices.append(idx)
         if not candidate_indices:
-            return []
+            return decisions
 
         max_page = max(int(b.get("page") or 1) for b in structured_blocks)
         by_page: dict[int, list[int]] = defaultdict(list)
@@ -765,6 +1110,7 @@ class HybridOCRArbiter:
 
         cand_feats = []
         cand_texts = []
+        cand_styles = []
         for i in candidate_indices:
             b = structured_blocks[i]
             pg = int(b.get("page") or 1)
@@ -794,10 +1140,17 @@ class HybridOCRArbiter:
             digits = sum(1 for c in text if c.isdigit())
             rl_str = str(b.get("raw_label") or "").lower()
             rl_id = _ROLE_RAW_TO_ID.get(rl_str, _ROLE_RAW_TO_ID["other"])
-            sp = b.get("span_metadata") if isinstance(b.get("span_metadata"), dict) else {}
-            fs_ratio = float(sp.get("relative_font_size") or sp.get("font_size_ratio") or 1.0)
-            is_bold = 1.0 if sp.get("is_bold") or sp.get("bold") else 0.0
-            is_italic = 1.0 if sp.get("is_italic") or sp.get("italic") else 0.0
+
+            st = _extract_pdf_style(b)
+            cand_styles.append(st)
+            if st["rel_override"] is not None:
+                fs_ratio = st["rel_override"]
+            elif st["font_size"] is not None and doc_style["has_body_style"]:
+                fs_ratio = max(0.4, min(3.5, st["font_size"] / doc_style["body_font_size"]))
+            else:
+                fs_ratio = 1.0
+            is_bold = 1.0 if (st["is_bold"] and not doc_style["body_is_bold"]) else 0.0
+            is_italic = 1.0 if (st["is_italic"] and not doc_style["body_is_italic"]) else 0.0
             p_idxs = by_page[pg]
             pos_in_page = p_idxs.index(i) / max(1, len(p_idxs) - 1) if len(p_idxs) > 1 else 0.5
 
@@ -840,7 +1193,6 @@ class HybridOCRArbiter:
         X_lex = _tfidf_svd_transform(cand_texts, vocab_index, store["seam1_idf"], store["seam1_svd_components"])
         probs = _numpy_mlp_predict_proba("seam1_role", store, np.hstack([X_struct, X_lex]))
 
-        decisions: list[dict[str, Any]] = []
         for row_k, blk_idx in enumerate(candidate_indices):
             b = structured_blocks[blk_idx]
             old_role = str(b.get("role") or "")
@@ -863,8 +1215,9 @@ class HybridOCRArbiter:
                     and not _RE_NON_HEADING_GUARD.search(txt)
                     and not (len(txt) > 45 and txt.endswith(":"))
                 ):
-                    seed = str(b.get("seed_role") or "")
-                    new_role = seed if seed in ("section_heading", "subsection_heading", "sub_subsection_heading") else "subsection_heading"
+                    new_role = _infer_authoritative_heading_level(
+                        txt, cand_styles[row_k], doc_style, str(b.get("seed_role") or "")
+                    )
                     reason = "arbiter_unknown_heading_rescue"
                 elif pred_cls == "body" and len(txt) >= 80 and not _RE_NON_HEADING_GUARD.search(txt):
                     new_role = "body_paragraph"
@@ -877,24 +1230,7 @@ class HybridOCRArbiter:
             if not new_role or new_role == old_role:
                 continue
 
-            ev = {
-                "seam": "seam1_role",
-                "page": b.get("page"),
-                "block_id": b.get("block_id"),
-                "old_role": old_role,
-                "new_role": new_role,
-                "confidence": round(conf, 4),
-                "reason": reason,
-                "applied": self.mode == "hybrid",
-            }
-            decisions.append(ev)
-            self._shadow_events.append(ev)
-            if self.mode == "hybrid":
-                b["role"] = new_role
-                b["role_source"] = "ocr_arbiter_hybrid"
-                b["role_confidence"] = round(conf, 4)
-                b["render_default"] = True
-                b["index_default"] = True
+            _emit_role_change(b, old_role, new_role, conf, reason)
         return decisions
 
     def record_shadow_event(self, event: dict[str, Any]) -> None:

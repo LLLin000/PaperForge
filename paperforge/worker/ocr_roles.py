@@ -24,8 +24,8 @@ _FIGURE_PREFIX_PATTERN = re.compile(
 _TABLE_NUM_TOKEN = r"(?:\d+(?:\.\d+)?|[IVXLCDM]+)"
 
 _TABLE_PREFIX_PATTERN = re.compile(
-    rf"^(?:Table|Supplementary\s+Table|Extended\s+Data\s+Table)\s*"
-    rf"(?:S\.?\s*)?({_TABLE_NUM_TOKEN})\b",
+    rf"^(?:Table|Supplementary\s+Table|Extended\s+Data\s+Table|表|附表|续表)\s*"
+    rf"(?:S\.?\s*)?({_TABLE_NUM_TOKEN})(?:\b|(?=\s|[:：.、\u4e00-\u9fff]|$))",
     flags=re.IGNORECASE,
 )
 
@@ -55,6 +55,7 @@ _PAGE1_ARTICLE_TYPE_LABELS = frozenset(
 
 FRONTMATTER_NOISE = {
     "open access",
+    "article info",
     "citation",
     "keywords",
     "edited by",
@@ -1161,7 +1162,7 @@ def assign_block_role(
                 evidence=[f"frontmatter noise: {text[:60]}"],
             )
 
-        if lower == "abstract":
+        if lower == "abstract" or re.sub(r"\s+", "", lower) == "abstract":
             return RoleAssignment(
                 role="abstract_heading",
                 confidence=0.95,
@@ -1394,18 +1395,32 @@ def assign_block_role(
             evidence=[f"media label: {raw_label}"],
         )
 
-    if raw_label == "header":
+    if raw_label in {"header", "header_image"}:
         return RoleAssignment(
             role="noise",
             confidence=0.9,
-            evidence=["header label"],
+            evidence=[f"{raw_label} label"],
         )
 
-    if raw_label == "footer":
+    if raw_label in {"footer", "footer_image"}:
         return RoleAssignment(
             role="noise",
             confidence=0.9,
-            evidence=["footer label"],
+            evidence=[f"{raw_label} label"],
+        )
+
+    if raw_label == "display_formula":
+        return RoleAssignment(
+            role="display_formula",
+            confidence=0.92,
+            evidence=["display_formula label"],
+        )
+
+    if raw_label == "formula_number":
+        return RoleAssignment(
+            role="formula_number",
+            confidence=0.9,
+            evidence=["formula_number label"],
         )
 
     if raw_label == "number":
@@ -1496,7 +1511,7 @@ def assign_block_role(
             )
 
         # Check for abstract heading (may appear as text block, not paragraph_title)
-        if lower_txt.startswith("abstract") and len(text) < 30:
+        if (lower_txt.startswith("abstract") or re.sub(r"\s+", "", lower_txt) == "abstract") and len(text) < 30:
             return RoleAssignment(
                 role="abstract_heading",
                 confidence=0.85,
