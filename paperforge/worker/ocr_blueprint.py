@@ -204,6 +204,7 @@ class DocumentBlueprint:
     """Immutable Layer 0 whole-document facts shared across all OCR V3 seams."""
 
     repeating_chrome_keys: frozenset[tuple[int, str]] = field(default_factory=frozenset)
+    non_figure_icon_keys: frozenset[tuple[int, str]] = field(default_factory=frozenset)
     formula_connector_keys: frozenset[tuple[int, str]] = field(default_factory=frozenset)
     has_body_style: bool = False
     body_font_size: float | None = None
@@ -324,6 +325,34 @@ def build_document_blueprint(structured_blocks: list[dict[str, Any]]) -> Documen
     for ek, pgs in edge_text_pages.items():
         if len(pgs) >= min_repeat:
             chrome_keys.update(edge_text_keys[ek])
+
+    # 1b. Non-figure micro-icons (ORCID/email/bullet badges) & repeating corner image badges
+    icon_keys: set[tuple[int, str]] = set()
+    img_badge_pages: dict[tuple[int, int, int, int], set[int]] = defaultdict(set)
+    img_badge_keys: dict[tuple[int, int, int, int], list[tuple[int, str]]] = defaultdict(list)
+    for b in structured_blocks:
+        rl = str(b.get("raw_label") or "").lower()
+        role = str(b.get("role") or "")
+        if rl not in ("image", "figure", "chart") and role not in ("figure_asset", "media_asset"):
+            continue
+        pg = int(b.get("page") or 1)
+        bid = str(b.get("block_id") or "")
+        fpw, fph = page_dims[pg]
+        x0, y0, x1, y1 = norm_box(b, fpw, fph)
+        w, h = max(0.0, x1 - x0), max(0.0, y1 - y0)
+        area = w * h
+        # Micro-icons (<0.3% page area & <7.5% span, e.g. ORCID / email / bullet icons)
+        if area > 0.0 and area < 0.003 and max(w, h) < 0.075:
+            icon_keys.add((pg, bid))
+            continue
+        # Small corner publisher/journal logos repeating in the same top/bottom edge slot
+        if area > 0.0 and area < 0.035 and (y1 <= 0.14 or y0 >= 0.86):
+            bslot = (round(x0 * 20), round(y0 * 20), round(x1 * 20), round(y1 * 20))
+            img_badge_pages[bslot].add(pg)
+            img_badge_keys[bslot].append((pg, bid))
+    for bslot, pgs in img_badge_pages.items():
+        if len(pgs) >= 2:
+            icon_keys.update(img_badge_keys[bslot])
 
     # 2. Formula context connectors ("and", "where", "with" sandwiched beside display_formula)
     formula_conn: set[tuple[int, str]] = set()
@@ -449,6 +478,7 @@ def build_document_blueprint(structured_blocks: list[dict[str, Any]]) -> Documen
 
     return DocumentBlueprint(
         repeating_chrome_keys=frozenset(chrome_keys),
+        non_figure_icon_keys=frozenset(icon_keys),
         formula_connector_keys=frozenset(formula_conn),
         has_body_style=body_fs is not None and body_fs > 0,
         body_font_size=body_fs,

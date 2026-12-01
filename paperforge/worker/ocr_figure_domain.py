@@ -86,6 +86,17 @@ class FigureCandidateIndex:
             if callable(get_bp):
                 bp = get_bp()
 
+        # Layer 0 micro-icon & repeating journal badge filter (ORCID/email/bullet icons)
+        if bp is not None and bp.non_figure_icon_keys:
+            kept_assets = []
+            for a in corpus.raw_assets:
+                akey = (int(a.get("page", a.get("page_num", 0)) or 0), str(a.get("block_id", "")))
+                if akey in bp.non_figure_icon_keys:
+                    a["_non_body_media"] = True
+                    continue
+                kept_assets.append(a)
+            corpus.raw_assets = kept_assets
+
         formal_legends = [
             b
             for b in corpus.raw_legends

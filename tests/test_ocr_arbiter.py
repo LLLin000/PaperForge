@@ -558,4 +558,69 @@ def test_document_blueprint_chrome_formula_connectors_and_body_style_sharing() -
     assert by_id["fake_cap"]["role"] == "body_paragraph"
 
 
+def test_phase2_solvers_micro_icons_asset_head_and_multitable_bipartite() -> None:
+    """Verify Phase 2: Correlation Clustering, Optimal Bipartite Table Matching,
+    Cross-Page Completeness, Micro-Icon filter, and Asset Semantic head."""
+    from paperforge.worker.ocr_blueprint import build_document_blueprint
+    from paperforge.worker.ocr_pairing_solver import (
+        plan_cross_page_completeness_matches,
+        solve_correlation_clustering,
+        solve_optimal_bipartite_assignment,
+    )
+    from paperforge.worker.ocr_tables import build_table_inventory
+
+    # 1. Correlation clustering prevents single-edge false bridge between 2 distinct 2-panel figures
+    clusters = solve_correlation_clustering(
+        4,
+        {
+            (0, 1): 0.92,
+            (2, 3): 0.94,
+            (1, 2): 0.85,  # single false bridge
+            (0, 2): 0.08,
+            (0, 3): 0.05,
+            (1, 3): 0.10,
+        },
+    )
+    assert clusters == [[0, 1], [2, 3]]
+
+    # 2. Optimal bipartite assignment resolves 3-table same-page deadlock (Table I/II/III)
+    tbl_blocks = [
+        {"block_id": "c1", "page": 5, "raw_label": "figure_title", "role": "table_caption", "bbox": [80, 80, 900, 120], "page_width": 1200, "page_height": 1600, "text": "Table I Demographic data"},
+        {"block_id": "t1", "page": 5, "raw_label": "table", "role": "table_html", "bbox": [80, 130, 900, 350], "page_width": 1200, "page_height": 1600, "text": "<table><tr><td>A</td></tr></table>"},
+        {"block_id": "c2", "page": 5, "raw_label": "figure_title", "role": "table_caption", "bbox": [80, 420, 900, 460], "page_width": 1200, "page_height": 1600, "text": "Table II Univariate results"},
+        {"block_id": "t2", "page": 5, "raw_label": "table", "role": "table_html", "bbox": [80, 470, 900, 720], "page_width": 1200, "page_height": 1600, "text": "<table><tr><td>B</td></tr></table>"},
+        {"block_id": "c3", "page": 5, "raw_label": "figure_title", "role": "table_caption", "bbox": [80, 780, 900, 820], "page_width": 1200, "page_height": 1600, "text": "Table III Multivariate regression"},
+        {"block_id": "t3", "page": 5, "raw_label": "table", "role": "table_html", "bbox": [80, 830, 900, 1100], "page_width": 1200, "page_height": 1600, "text": "<table><tr><td>C</td></tr></table>"},
+    ]
+    tinv = build_table_inventory(tbl_blocks, arbiter=_StubArbiter(mode="hybrid"))
+    assert len(tinv["tables"]) == 3
+    assert len(tinv["unmatched_captions"]) == 0
+    by_cap = {t["caption_block_id"]: t["asset_block_id"] for t in tinv["tables"]}
+    assert by_cap == {"c1": "t1", "c2": "t2", "c3": "t3"}
+
+    # 3. Cross-page completeness closes trailing figure page gap
+    plans = plan_cross_page_completeness_matches(
+        matched_figures=[{"figure_number": 1, "page": 3}],
+        unmatched_legends=[{"block_id": "l2", "page": 8, "text": "Figure 2. Comprehensive qRT-PCR expression profiles across all cohorts."}],
+        unmatched_assets=[{"block_id": "a2", "page": 9, "bbox": [100, 100, 900, 800], "page_width": 1200, "page_height": 1600}],
+        extract_figure_number=lambda s: 2 if "2" in s else None,
+    )
+    assert len(plans) == 1 and plans[0][0]["block_id"] == "l2" and plans[0][1][0]["block_id"] == "a2"
+
+    # 4. Blueprint micro-icon filter + real Asset Semantic head
+    icon_blk = {"block_id": "ic1", "page": 1, "raw_label": "image", "role": "media_asset", "bbox": [120, 350, 150, 380], "page_width": 1200, "page_height": 1600, "text": ""}
+    big_fig = {"block_id": "fg1", "page": 4, "raw_label": "image", "role": "figure_asset", "bbox": [100, 100, 1000, 750], "page_width": 1200, "page_height": 1600, "text": ""}
+    bp = build_document_blueprint([icon_blk, big_fig])
+    assert (1, "ic1") in bp.non_figure_icon_keys
+    assert (4, "fg1") not in bp.non_figure_icon_keys
+
+    arb = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    try:
+        probs = arb.score_assets_real_figure_batch(4, [big_fig], [big_fig], total_pages=10)
+        assert probs is not None and len(probs) == 1 and 0.0 <= probs[0] <= 1.0
+    finally:
+        arb.close()
+
+
+
 

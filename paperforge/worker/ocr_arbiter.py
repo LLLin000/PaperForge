@@ -507,6 +507,56 @@ def extract_seam1_block_features(
     return np.asarray(feats, dtype=np.float32), texts, styles
 
 
+def extract_asset_geom_features(
+    asset: dict[str, Any],
+    page_blocks: list[dict[str, Any]],
+    total_pages: int = 1,
+) -> Any:
+    """Single source of truth for Asset Visual Semantic head (14-dim geom + context)."""
+    import numpy as np
+
+    fpw, fph = infer_page_dims(page_blocks or [asset])
+    x0, y0, x1, y1 = norm_box(asset, fpw, fph)
+    w, h = max(1e-5, x1 - x0), max(1e-5, y1 - y0)
+    area = w * h
+    aspect = min(10.0, w / h)
+    pg = int(asset.get("page") or asset.get("page_num") or 1)
+    mp = max(1, total_pages, pg)
+
+    n_page_assets = 0
+    near_bio = 0.0
+    near_fig_cap = 0.0
+    min_cap_dist = 2.0
+    for ob in page_blocks:
+        if _is_raw_asset(ob):
+            n_page_assets += 1
+            continue
+        otxt = str(ob.get("text") or "").strip()
+        if not otxt:
+            continue
+        ox0, oy0, ox1, oy1 = norm_box(ob, fpw, fph)
+        gx = max(0.0, max(x0, ox0) - min(x1, ox1))
+        gy = max(0.0, max(y0, oy0) - min(y1, oy1))
+        d = math.hypot(gx, gy)
+        if _RE_BIO.search(otxt) and d <= 0.18:
+            near_bio = 1.0
+        if RE_FIG_CAP.match(otxt):
+            min_cap_dist = min(min_cap_dist, d)
+            if d <= 0.25:
+                near_fig_cap = 1.0
+
+    return np.array([
+        x0, y0, x1, y1, w, h, area, aspect,
+        pg / float(mp),
+        1.0 if pg == 1 else 0.0,
+        1.0 if pg >= max(2, mp - 1) else 0.0,
+        near_bio,
+        near_fig_cap,
+        min(2.0, min_cap_dist),
+        float(n_page_assets),
+    ], dtype=np.float32)
+
+
 def _pair_geom_features(
     bi: dict[str, Any],
     bj: dict[str, Any],
@@ -793,6 +843,33 @@ class HybridOCRArbiter:
     ) -> float | None:
         res = self.score_inner_text_batch(page, [text_block], figure, page_blocks)
         return res[0] if res else None
+
+    def score_assets_real_figure_batch(
+        self,
+        page: int,
+        assets: list[dict],
+        page_blocks: list[dict],
+        total_pages: int = 1,
+    ) -> list[float] | None:
+        """Score P(asset is a real scientific figure) vs logo/portrait/decorative chrome."""
+        if not assets or self._bundle is None or self.mode == "off":
+            return None
+        store = self._bundle["store"]
+        if "asset_real_fig_geom__roots" not in store:
+            return None
+        import numpy as np
+
+        tp = max(total_pages, self._blueprint.total_pages if self._blueprint else 1)
+        xg = np.vstack([extract_asset_geom_features(a, page_blocks, tp) for a in assets]).astype(np.float32)
+        feat_chw = self._get_page_feature_map(page)
+        if feat_chw is not None and "asset_real_fig_vis__roots" in store:
+            fpw, fph = infer_page_dims(page_blocks or assets)
+            boxes = [norm_box(a, fpw, fph) for a in assets]
+            vecs = _numpy_roi_align_mean(feat_chw, boxes)
+            pca_proj = (vecs - store["asset_real_fig__pca_mean"]) @ store["asset_real_fig__pca_components"].T
+            X = np.hstack([xg, pca_proj.astype(np.float32)])
+            return [float(p) for p in _numpy_lgbm_predict_proba("asset_real_fig_vis", store, X)]
+        return [float(p) for p in _numpy_lgbm_predict_proba("asset_real_fig_geom", store, xg)]
 
     def arbitrate_ambiguous_roles(self, structured_blocks: list[dict]) -> list[dict[str, Any]]:
         """Seam 1: Layer 0 global deterministic facts + PDF style authority + Style-Cluster pooled MLP."""

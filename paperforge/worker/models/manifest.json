@@ -7,11 +7,11 @@
       "sha256": "7f2884c50281511216a8f3b83707e8c2520661943977cc6237e8d0c423e292ca"
     },
     "ocr_arbiter_heads.npz": {
-      "size_bytes": 565107,
-      "sha256": "910de4391040f41ab6e938d172de9c2183a27336cd8c3af9c663d337b08eb5c7"
+      "size_bytes": 602445,
+      "sha256": "1d5613f3c987c3f6de24647bc995bc0c59d619d20ad2e1feb5781b6c0243399f"
     }
   },
-  "total_size_kb": 1662.7,
+  "total_size_kb": 1699.2,
   "training_corpus": {
     "role_train_papers": 50,
     "role_eval_unseen_journals": 22,
@@ -34,8 +34,8 @@
         "other"
       ]
     },
-    "onnx_cpu_median_ms_per_page": 15.7,
-    "onnx_cpu_p95_ms_per_page": 43.3,
+    "onnx_cpu_median_ms_per_page": 18.9,
+    "onnx_cpu_p95_ms_per_page": 48.8,
     "same_figure": {
       "v3_f1": 0.908,
       "geom_gbdt_f1": 0.9476,
@@ -61,6 +61,12 @@
       "late_fusion_04_06_f1": 0.8281,
       "multifig_v3_f1": 0.8136,
       "multifig_late_fusion_f1": 0.879
+    },
+    "asset_real_fig": {
+      "geom_f1": 0.9718,
+      "vis_f1": 0.9825,
+      "neg_chrome_recall_at_025": 0.7556,
+      "neg_chrome_prec_at_025": 0.9444
     }
   }
 }

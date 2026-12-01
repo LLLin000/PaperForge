@@ -1490,6 +1490,52 @@ def _cluster_semantic_page_assets(
                 if p_val is not None:
                     batch_scores[dec_idx] = float(p_val)
 
+    if arb_hybrid and len(page_assets) >= 2:
+        from .ocr_pairing_solver import solve_correlation_clustering
+
+        corr_scores: dict[tuple[int, int], float] = {}
+        hard_cuts: set[tuple[int, int]] = set()
+        for dec_idx, (i, j, rule_merge, has_sep) in enumerate(pair_decisions):
+            if has_sep:
+                hard_cuts.add((i, j))
+                continue
+            p_same = batch_scores.get(dec_idx)
+            a, b = page_assets[i], page_assets[j]
+            if p_same is not None:
+                if rule_merge and p_same < 0.20:
+                    arbiter.record_shadow_event({
+                        "seam": "seam3_same_figure",
+                        "page": page_no,
+                        "asset_a": a.get("block_id"),
+                        "asset_b": b.get("block_id"),
+                        "action": "veto_merge",
+                        "p_same": round(p_same, 4),
+                        "applied": True,
+                    })
+                    hard_cuts.add((i, j))
+                elif not rule_merge and p_same >= 0.90:
+                    arbiter.record_shadow_event({
+                        "seam": "seam3_same_figure",
+                        "page": page_no,
+                        "asset_a": a.get("block_id"),
+                        "asset_b": b.get("block_id"),
+                        "action": "rescue_merge",
+                        "p_same": round(p_same, 4),
+                        "applied": True,
+                    })
+                    corr_scores[(i, j)] = float(p_same)
+                elif rule_merge:
+                    corr_scores[(i, j)] = max(0.65, float(p_same))
+                else:
+                    corr_scores[(i, j)] = float(p_same)
+            elif rule_merge:
+                corr_scores[(i, j)] = 0.75
+
+        idx_clusters = solve_correlation_clustering(
+            len(page_assets), corr_scores, hard_cuts, merge_min_mean=0.58, merge_min_edge=0.25
+        )
+        return [[page_assets[k] for k in grp] for grp in idx_clusters]
+
     for dec_idx, (i, j, rule_merge, has_sep) in enumerate(pair_decisions):
         should_merge = rule_merge
         p_same = batch_scores.get(dec_idx)
@@ -3964,6 +4010,71 @@ def build_figure_inventory_vnext(
         from .ocr_figures import _recover_missing_figure_numbers_from_assets
 
         _recover_missing_figure_numbers_from_assets(result, page_pdf_lines_by_page)
+
+    # Phase 2 whole-document completeness settlement for cross-page / trailing figure pages
+    if (
+        arbiter is not None
+        and getattr(arbiter, "mode", "off") == "hybrid"
+        and result["unmatched_legends"]
+        and result["unmatched_assets"]
+    ):
+        from .ocr_figures import _extract_figure_number as _extract_fig_num_fn
+        from .ocr_pairing_solver import plan_cross_page_completeness_matches
+
+        plans = plan_cross_page_completeness_matches(
+            result["matched_figures"],
+            result["unmatched_legends"],
+            result["unmatched_assets"],
+            extract_figure_number=_extract_fig_num_fn,
+        )
+        if plans:
+            claimed_leg_keys: set[tuple[int, str]] = set()
+            claimed_ast_keys: set[tuple[int, str]] = set()
+            for leg, ast_list, reason in plans:
+                leg_text = str(leg.get("text") or "")
+                marker = _extract_figure_marker(leg_text)
+                fnum = marker["number"]
+                if fnum is None:
+                    continue
+                fig_id = _format_figure_id(marker["namespace"], fnum, alpha_prefix=marker["alpha_prefix"])
+                ast_page = int(ast_list[0].get("page") or ast_list[0].get("page_num") or 0)
+                leg_page = int(leg.get("page") or leg.get("page_num") or 0)
+                ast_ids = sorted(str(a.get("block_id", "")) for a in ast_list if a.get("block_id") is not None)
+                result["matched_figures"].append({
+                    "figure_id": fig_id,
+                    "figure_namespace": marker["namespace"],
+                    "figure_number": fnum,
+                    "legend_block_id": leg.get("block_id"),
+                    "legend_page": leg_page,
+                    "page": ast_page,
+                    "text": leg_text,
+                    "matched_assets": [_project_asset_record(a) for a in ast_list],
+                    "asset_block_ids": ast_ids,
+                    "settlement_type": "cross_page",
+                    "confidence": 0.85,
+                    "match_score": {"score": 0.85, "decision": "matched", "evidence": [reason]},
+                    "flags": ["cross_page_completeness"],
+                    "bridge_block_ids": [],
+                })
+                claimed_leg_keys.add((leg_page, str(leg.get("block_id", ""))))
+                for a in ast_list:
+                    claimed_ast_keys.add((int(a.get("page") or a.get("page_num") or 0), str(a.get("block_id", ""))))
+                arbiter.record_shadow_event({
+                    "seam": "seam2_cross_page_completeness",
+                    "legend_page": leg_page,
+                    "asset_page": ast_page,
+                    "figure_number": fnum,
+                    "reason": reason,
+                    "applied": True,
+                })
+            result["unmatched_legends"] = [
+                u for u in result["unmatched_legends"]
+                if (int(u.get("page") or u.get("page_num") or 0), str(u.get("block_id", ""))) not in claimed_leg_keys
+            ]
+            result["unmatched_assets"] = [
+                a for a in result["unmatched_assets"]
+                if (int(a.get("page") or a.get("page_num") or 0), str(a.get("block_id", ""))) not in claimed_ast_keys
+            ]
 
     _finalize_figure_identities(result)
     return result

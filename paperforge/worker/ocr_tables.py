@@ -253,8 +253,15 @@ def _table_note_falls_into_page_footnote_prior(
     return float(note_bbox[1]) >= float(prior_by_page[page])
 
 
-def build_table_inventory(structured_blocks: list[dict]) -> dict[str, Any]:
-    return build_table_inventory_vnext(structured_blocks)
+def build_table_inventory(structured_blocks: list[dict], *, arbiter: Any = None) -> dict[str, Any]:
+    if arbiter is None:
+        return build_table_inventory_vnext(structured_blocks)
+    try:
+        return build_table_inventory_vnext(structured_blocks, arbiter=arbiter)
+    except TypeError as exc:
+        if "arbiter" not in str(exc):
+            raise
+        return build_table_inventory_vnext(structured_blocks)
 
 
 def build_table_inventory_legacy(structured_blocks: list[dict]) -> dict[str, Any]:
@@ -661,7 +668,7 @@ def write_table_inventory(dst: Path, inventory: dict[str, Any]) -> None:
     write_json(dst, inventory)
 
 
-def build_table_inventory_vnext(structured_blocks: list[dict]) -> dict[str, Any]:
+def build_table_inventory_vnext(structured_blocks: list[dict], *, arbiter: Any = None) -> dict[str, Any]:
     from .ocr_pairing_framework import run_pairing_passes
     from .ocr_pairing_state import OwnershipLedger, PipelineState
     from .ocr_table_domain import TableCandidateIndex, TableCorpus, assemble_table_inventory
@@ -675,7 +682,12 @@ def build_table_inventory_vnext(structured_blocks: list[dict]) -> dict[str, Any]
 
     corpus = TableCorpus.from_blocks(structured_blocks)
     candidate_index = TableCandidateIndex.from_corpus(corpus)
-    state = PipelineState(corpus=corpus, candidate_index=candidate_index, ledger=OwnershipLedger())
+    state = PipelineState(
+        corpus=corpus,
+        candidate_index=candidate_index,
+        ledger=OwnershipLedger(),
+        arbiter=arbiter,
+    )
     reports = run_pairing_passes(
         state,
         [

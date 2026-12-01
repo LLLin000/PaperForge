@@ -80,7 +80,65 @@ def run_association_stage(
         post_ref_bio_cleanup(figures, structured, ref_start_page=ref_start_page)
         prune_figure_inventory_after_bio(figures)
 
-    tables = build_table_inventory(structured)
+    # Phase 2 visual asset semantic filter: prune decorative badges & author portraits from unmatched_assets
+    if (
+        arbiter is not None
+        and getattr(arbiter, "mode", "off") == "hybrid"
+        and figures.get("unmatched_assets")
+    ):
+        score_assets_fn = getattr(arbiter, "score_assets_real_figure_batch", None)
+        if callable(score_assets_fn):
+            total_pages = max((int(b.get("page", 0) or 0) for b in structured), default=1)
+            by_pg_blocks: dict[int, list[dict]] = {}
+            for b in structured:
+                by_pg_blocks.setdefault(int(b.get("page", 0) or 0), []).append(b)
+            cand_by_pg: dict[int, list[dict]] = {}
+            for ua in figures["unmatched_assets"]:
+                upg = int(ua.get("page", ua.get("page_num", 0)) or 0)
+                if upg == 1 or (ref_start_page is not None and upg >= ref_start_page):
+                    cand_by_pg.setdefault(upg, []).append(ua)
+            pruned_keys: set[tuple[int, str]] = set()
+            for upg, ulist in cand_by_pg.items():
+                probs = score_assets_fn(upg, ulist, by_pg_blocks.get(upg, []), total_pages)
+                if not probs:
+                    continue
+                for ua, p_real in zip(ulist, probs):
+                    bb = ua.get("bbox") or [0, 0, 0, 0]
+                    pw = float(ua.get("page_width") or 1200.0)
+                    ph = float(ua.get("page_height") or 1600.0)
+                    area = ((bb[2] - bb[0]) * (bb[3] - bb[1])) / max(1.0, pw * ph) if len(bb) >= 4 else 1.0
+                    if p_real < 0.20 and area < 0.06:
+                        pruned_keys.add((upg, str(ua.get("block_id", ""))))
+                        ua["_non_body_media"] = True
+                        if ref_start_page is not None and upg >= ref_start_page:
+                            ua["role"] = "author_bio_asset"
+                            ua["_object_owner_family"] = "author_bio"
+                            ua["render_default"] = False
+                            ua["index_default"] = False
+                        arbiter.record_shadow_event({
+                            "seam": "seam4_asset_semantic",
+                            "page": upg,
+                            "block_id": ua.get("block_id"),
+                            "action": "prune_non_figure_asset",
+                            "p_real_figure": round(p_real, 4),
+                            "area": round(area, 4),
+                            "applied": True,
+                        })
+            if pruned_keys:
+                figures["unmatched_assets"] = [
+                    ua for ua in figures["unmatched_assets"]
+                    if (int(ua.get("page", ua.get("page_num", 0)) or 0), str(ua.get("block_id", ""))) not in pruned_keys
+                ]
+
+    if arbiter is None:
+        tables = build_table_inventory(structured)
+    else:
+        try:
+            tables = build_table_inventory(structured, arbiter=arbiter)
+        except TypeError as exc:
+            if "arbiter" not in str(exc):
+                raise
+            tables = build_table_inventory(structured)
     # Reader synthesis consumes the inventory after conflict arbitration.
     resolve_media_asset_conflicts(figures, tables, structured=structured)
     attach_ownership_conflicts(figures, tables)

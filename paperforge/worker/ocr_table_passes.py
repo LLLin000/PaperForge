@@ -42,10 +42,150 @@ class TableWeakCaptionRecoveryPass:
 class TableSamePagePass:
     name = "table_same_page"
 
+    def _emit_match(self, state, report, record: dict, top_asset: dict, top_score: dict) -> bool:
+        caption_page = int(record["caption"].get("page", 0) or 0)
+        owner = ResourceRef(
+            kind="legend",
+            page=caption_page,
+            block_id=record["caption_block_id"],
+            figure_no=record["formal_table_number"],
+        )
+        asset_ref = ResourceRef(
+            kind="asset", page=int(top_asset.get("page", 0) or 0), block_id=top_asset.get("block_id")
+        )
+        conflict = state.ledger.try_claim_assets([asset_ref], owner=owner, reason=self.name)
+        if conflict is not None:
+            report.conflicts.append(conflict)
+            return False
+        match_status = "matched" if top_score.get("score", 0.0) >= 0.6 else "matched_low_confidence"
+        state.accept_match(
+            ClaimProposal(
+                pass_name=self.name,
+                figure_no=record["formal_table_number"],
+                claim_type="match",
+                legends=[owner],
+                assets=[asset_ref],
+                groups=[],
+                texts=[],
+                confidence=float(top_score.get("score", 0.0)),
+                evidence_rank=0,
+                reason=self.name,
+            ),
+            {
+                "caption_block_id": record["caption_block_id"],
+                "page": caption_page,
+                "caption_text": record["caption_text"],
+                "table_number": record["table_number"],
+                "formal_table_number": record["formal_table_number"],
+                "asset_block_id": top_asset.get("block_id", ""),
+                "asset_bbox": top_asset.get("bbox", [0, 0, 0, 0]),
+                "assistive_text": str(top_asset.get("text", "") or ""),
+                "truth_source": "image",
+                "has_asset": True,
+                "segments": [
+                    {
+                        "page": top_asset.get("page", 0),
+                        "asset_block_id": top_asset.get("block_id", ""),
+                        "asset_bbox": top_asset.get("bbox", [0, 0, 0, 0]),
+                        "is_continuation": record["is_continuation"],
+                    }
+                ],
+                "note_block_ids": [],
+                "note_texts": [],
+                "note_bboxes": [],
+                "note_band_bbox": [],
+                "note_match_reason": "",
+                "note_confidence": 0.0,
+                "bridge_block_ids": [],
+                "consumed_block_ids": [
+                    record["caption_block_id"],
+                    top_asset.get("block_id", ""),
+                    *record.get("continuation_ids", []),
+                ],
+                "is_continuation": record["is_continuation"],
+                "continuation_of": None,
+                "match_status": match_status,
+                "candidate_assets": record["candidate_assets"],
+                "match_score": top_score,
+                "render_bbox": None,
+                "render_rotation_deg": 0,
+                "asset_family_hint": top_asset.get("asset_family_hint"),
+                "asset_family_confidence": top_asset.get("asset_family_confidence"),
+                "asset_family_evidence": top_asset.get("asset_family_evidence"),
+            },
+        )
+        record["status"] = "matched"
+        return True
+
     def run(self, state):
         from . import ocr_tables
+        from .ocr_pairing_solver import solve_optimal_bipartite_assignment
 
         report = PassReport(pass_name=self.name)
+        arbiter = getattr(state, "arbiter", None)
+        arb_hybrid = arbiter is not None and getattr(arbiter, "mode", "off") == "hybrid"
+
+        # Phase 2 global optimal bipartite assignment on multi-table pages (when hybrid arbiter active):
+        # resolves the greedy <0.15 margin deadlock while keeping Layer 1 legacy parity untouched.
+        pending_by_page: dict[int, list[dict]] = {}
+        if arb_hybrid:
+            for record in state.candidate_index.caption_records:
+                if record.get("status") == "pending":
+                    pg = int(record["caption"].get("page", 0) or 0)
+                    pending_by_page.setdefault(pg, []).append(record)
+
+        for pg, pg_records in pending_by_page.items():
+            avail_assets = [
+                (idx, asset)
+                for idx, asset in state.candidate_index.assets_by_page.get(pg, [])
+                if state.ledger.owner_of_asset(page=pg, block_id=asset.get("block_id")) is None
+            ]
+            if len(pg_records) < 2 or len(avail_assets) < 2:
+                continue
+            pg_records_sorted = sorted(
+                pg_records,
+                key=lambda r: float((r["caption"].get("bbox") or [0, 0, 0, 0])[1]),
+            )
+            weights: dict[tuple[int, int], float] = {}
+            score_lookup: dict[tuple[int, int], dict] = {}
+            for ci, rec in enumerate(pg_records_sorted):
+                cap = rec["caption"]
+                cbb = cap.get("bbox") or [0, 0, 0, 0]
+                cap_y1 = float(cbb[3]) if len(cbb) >= 4 else 0.0
+                next_cap_y0 = (
+                    float((pg_records_sorted[ci + 1]["caption"].get("bbox") or [0, 0, 0, 0])[1])
+                    if ci + 1 < len(pg_records_sorted)
+                    else 1e9
+                )
+                scored = ocr_tables._score_candidate_assets(avail_assets, cap, is_continuation=rec["is_continuation"])
+                scored_by_idx = {idx: sc for idx, _, sc in scored}
+                scored_sorted = sorted(scored, key=lambda item: item[2].get("score", 0.0), reverse=True)
+                rec["candidate_assets"] = [
+                    {"asset_block_id": asset.get("block_id", ""), "match_score": sc}
+                    for _, asset, sc in scored_sorted[:3]
+                ]
+                for ai, (orig_idx, asset) in enumerate(avail_assets):
+                    sc = scored_by_idx.get(orig_idx)
+                    if not sc:
+                        continue
+                    base = float(sc.get("score", 0.0))
+                    if base < 0.4:
+                        continue
+                    abb = asset.get("bbox") or [0, 0, 0, 0]
+                    ay0 = float(abb[1]) if len(abb) >= 4 else 0.0
+                    in_own_band = (cap_y1 - 15.0) <= ay0 < (next_cap_y0 + 10.0)
+                    weights[(ci, ai)] = base + (0.12 if in_own_band else 0.0)
+                    score_lookup[(ci, ai)] = sc
+
+            assignment = solve_optimal_bipartite_assignment(
+                len(pg_records_sorted), len(avail_assets), weights, min_weight=0.40
+            )
+            for ci, ai, _w in assignment:
+                rec = pg_records_sorted[ci]
+                _, asset = avail_assets[ai]
+                self._emit_match(state, report, rec, asset, score_lookup[(ci, ai)])
+
+        # Standard single-table & residual same-page pass
         for record in state.candidate_index.caption_records:
             if record.get("status") != "pending":
                 continue
@@ -56,6 +196,21 @@ class TableSamePagePass:
                 for idx, asset in state.candidate_index.assets_by_page.get(caption_page, [])
                 if state.ledger.owner_of_asset(page=caption_page, block_id=asset.get("block_id")) is None
             ]
+            # Footer continuation pointer ("Table 1 (continued)" at bottom of page after Table 1 matched above)
+            if arb_hybrid and not page_assets and record["is_continuation"] and record["formal_table_number"] is not None:
+                same_pg_parent = next(
+                    (
+                        m for m in state.matches
+                        if m.get("page") == caption_page
+                        and m.get("formal_table_number") == record["formal_table_number"]
+                        and m.get("has_asset")
+                    ),
+                    None,
+                )
+                if same_pg_parent is not None:
+                    same_pg_parent.setdefault("consumed_block_ids", []).append(record["caption_block_id"])
+                    record["status"] = "matched"
+                    continue
             scored = ocr_tables._score_candidate_assets(page_assets, caption, is_continuation=record["is_continuation"])
             scored.sort(key=lambda item: item[2].get("score", 0.0), reverse=True)
             record["candidate_assets"] = [
@@ -83,77 +238,7 @@ class TableSamePagePass:
                 else:
                     record["status"] = "ambiguous"
                     continue
-            owner = ResourceRef(
-                kind="legend",
-                page=caption_page,
-                block_id=record["caption_block_id"],
-                figure_no=record["formal_table_number"],
-            )
-            asset_ref = ResourceRef(
-                kind="asset", page=int(top_asset.get("page", 0) or 0), block_id=top_asset.get("block_id")
-            )
-            conflict = state.ledger.try_claim_assets([asset_ref], owner=owner, reason=self.name)
-            if conflict is not None:
-                report.conflicts.append(conflict)
-                continue
-            match_status = "matched" if top_score.get("score", 0.0) >= 0.6 else "matched_low_confidence"
-            state.accept_match(
-                ClaimProposal(
-                    pass_name=self.name,
-                    figure_no=record["formal_table_number"],
-                    claim_type="match",
-                    legends=[owner],
-                    assets=[asset_ref],
-                    groups=[],
-                    texts=[],
-                    confidence=float(top_score.get("score", 0.0)),
-                    evidence_rank=0,
-                    reason=self.name,
-                ),
-                {
-                    "caption_block_id": record["caption_block_id"],
-                    "page": caption_page,
-                    "caption_text": record["caption_text"],
-                    "table_number": record["table_number"],
-                    "formal_table_number": record["formal_table_number"],
-                    "asset_block_id": top_asset.get("block_id", ""),
-                    "asset_bbox": top_asset.get("bbox", [0, 0, 0, 0]),
-                    "assistive_text": str(top_asset.get("text", "") or ""),
-                    "truth_source": "image",
-                    "has_asset": True,
-                    "segments": [
-                        {
-                            "page": top_asset.get("page", 0),
-                            "asset_block_id": top_asset.get("block_id", ""),
-                            "asset_bbox": top_asset.get("bbox", [0, 0, 0, 0]),
-                            "is_continuation": record["is_continuation"],
-                        }
-                    ],
-                    "note_block_ids": [],
-                    "note_texts": [],
-                    "note_bboxes": [],
-                    "note_band_bbox": [],
-                    "note_match_reason": "",
-                    "note_confidence": 0.0,
-                    "bridge_block_ids": [],
-                    "consumed_block_ids": [
-                        record["caption_block_id"],
-                        top_asset.get("block_id", ""),
-                        *record.get("continuation_ids", []),
-                    ],
-                    "is_continuation": record["is_continuation"],
-                    "continuation_of": None,
-                    "match_status": match_status,
-                    "candidate_assets": record["candidate_assets"],
-                    "match_score": top_score,
-                    "render_bbox": None,
-                    "render_rotation_deg": 0,
-                    "asset_family_hint": top_asset.get("asset_family_hint"),
-                    "asset_family_confidence": top_asset.get("asset_family_confidence"),
-                    "asset_family_evidence": top_asset.get("asset_family_evidence"),
-                },
-            )
-            record["status"] = "matched"
+            self._emit_match(state, report, record, top_asset, top_score)
         return report
 
 
