@@ -1,24 +1,80 @@
 from __future__ import annotations
 
 import datetime
+import importlib.util
+import json
 import os
 import shutil
 from pathlib import Path
 
 from paperforge.core.io import read_json, write_json
 
-# Pipeline aggregate version — bumped whenever pipeline output meaningfully changes
-OCR_PIPELINE_VERSION = "2.0.0"
+# Pipeline aggregate version — bumped whenever derived pipeline output meaningfully changes
+OCR_PIPELINE_VERSION = "2.1.0"
 
 # Version constants - single source of truth
 EXPECTED_OCR_PROVIDER = "PaddleOCR"
 EXPECTED_OCR_RAW_SCHEMA_VERSION = "2.0.0"
 EXPECTED_CANONICAL_BLOCK_VERSION = "2.0.0"
-EXPECTED_STRUCTURE_VERSION = "2.0.0"
+EXPECTED_STRUCTURE_VERSION = "2.1.0"
 EXPECTED_METADATA_RESOLVER_VERSION = "2.0.0"
 EXPECTED_ASSET_EXTRACTOR_VERSION = "2.0.0"
-EXPECTED_RENDERER_VERSION = "2.1.0"
+EXPECTED_RENDERER_VERSION = "2.2.0"
 EXPECTED_DOCTOR_VERSION = "2.0.0"
+
+
+def resolve_arbiter_runtime_identity(explicit_mode: str | None = None) -> dict[str, str]:
+    """Resolve active Layer 2 OCR Arbiter mode, bundle identity, and inference backend.
+
+    Uses `importlib.util.find_spec` + manifest JSON read (<0.2 ms, zero heavy imports)
+    so derived-version checks stay fast and distinguish `off` / `numpy_geom` / `onnx_vision`.
+    """
+    raw_mode = (
+        explicit_mode if explicit_mode is not None else os.environ.get("PAPERFORGE_OCR_ARBITER", "hybrid")
+    ).strip().lower()
+    if raw_mode in ("0", "false", "no", "off", "disabled"):
+        mode = "off"
+    elif raw_mode in ("shadow", "audit", "log"):
+        mode = "shadow"
+    else:
+        mode = "hybrid"
+
+    if mode == "off":
+        return {
+            "arbiter_mode": "off",
+            "arbiter_bundle_version": "none",
+            "arbiter_backend": "noop",
+        }
+
+    models_dir = Path(__file__).resolve().parent / "models"
+    manifest_path = models_dir / "manifest.json"
+    npz_path = models_dir / "ocr_arbiter_heads.npz"
+    onnx_path = models_dir / "mobilenetv3_small_s16.onnx"
+
+    has_numpy = importlib.util.find_spec("numpy") is not None
+    if not (has_numpy and manifest_path.is_file() and npz_path.is_file()):
+        return {
+            "arbiter_mode": mode,
+            "arbiter_bundle_version": "unavailable",
+            "arbiter_backend": "noop",
+        }
+
+    bundle_id = "unknown"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        bver = str(manifest.get("bundle_version") or "unknown")
+        heads_sha = str(((manifest.get("files") or {}).get("ocr_arbiter_heads.npz") or {}).get("sha256") or "")[:8]
+        bundle_id = f"{bver}:{heads_sha}" if heads_sha else bver
+    except Exception:
+        bundle_id = "unreadable"
+
+    has_onnx = onnx_path.is_file() and importlib.util.find_spec("onnxruntime") is not None
+    backend = "onnx_vision" if has_onnx else "numpy_geom"
+    return {
+        "arbiter_mode": mode,
+        "arbiter_bundle_version": bundle_id,
+        "arbiter_backend": backend,
+    }
 
 
 def expected_raw_payload(*, ocr_model: str) -> dict:
@@ -29,7 +85,8 @@ def expected_raw_payload(*, ocr_model: str) -> dict:
     }
 
 
-def expected_derived_payload() -> dict:
+def expected_derived_payload(*, arbiter_mode: str | None = None) -> dict:
+    identity = resolve_arbiter_runtime_identity(explicit_mode=arbiter_mode)
     return {
         "ocr_pipeline_version": OCR_PIPELINE_VERSION,
         "canonical_block_version": EXPECTED_CANONICAL_BLOCK_VERSION,
@@ -38,6 +95,7 @@ def expected_derived_payload() -> dict:
         "asset_extractor_version": EXPECTED_ASSET_EXTRACTOR_VERSION,
         "renderer_version": EXPECTED_RENDERER_VERSION,
         "doctor_version": EXPECTED_DOCTOR_VERSION,
+        **identity,
     }
 
 

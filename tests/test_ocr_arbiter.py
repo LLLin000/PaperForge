@@ -963,6 +963,70 @@ def test_stage_a_strict_anti_pollution_boundaries() -> None:
     assert (2, "d1") not in bp_dup.toc_heading_level_by_key and (2, "d2") not in bp_dup.toc_heading_level_by_key
 
 
+def test_stage_b_derived_version_binding_and_mode_isolation(monkeypatch) -> None:
+    """Verify Stage B integration guarantees:
+    - expected_derived_payload() binds arbiter mode/bundle/backend without touching raw_version.
+    - Old 2.0.0 vaults are flagged derived_stale=True and raw_upgradable=False (local rebuild only!).
+    - off vs shadow mode produce identical structured block roles; hybrid applies mutations cleanly.
+    """
+    from paperforge.worker.ocr_versions import (
+        classify_version_state,
+        expected_derived_payload,
+        expected_raw_payload,
+    )
+
+    raw_exp = expected_raw_payload(ocr_model="PaddleOCR-VL-1.5")
+    old_meta = {
+        "raw_version": dict(raw_exp),
+        "derived_version": {
+            "ocr_pipeline_version": "2.0.0",
+            "canonical_block_version": "2.0.0",
+            "structure_version": "2.0.0",
+            "metadata_resolver_version": "2.0.0",
+            "asset_extractor_version": "2.0.0",
+            "renderer_version": "2.1.0",
+            "doctor_version": "2.0.0",
+        },
+    }
+    monkeypatch.setenv("PAPERFORGE_OCR_ARBITER", "hybrid")
+    der_hyb = expected_derived_payload()
+    assert der_hyb["arbiter_mode"] == "hybrid"
+    assert der_hyb["arbiter_bundle_version"].startswith("2026.12.01-v1:")
+    assert der_hyb["arbiter_backend"] in ("onnx_vision", "numpy_geom")
+
+    ver_state = classify_version_state(old_meta, raw_exp, der_hyb)
+    assert ver_state["raw_upgradable"] is False
+    assert ver_state["derived_stale"] is True
+
+    monkeypatch.setenv("PAPERFORGE_OCR_ARBITER", "off")
+    der_off = expected_derived_payload()
+    assert der_off["arbiter_mode"] == "off"
+    assert der_off["arbiter_backend"] == "noop"
+    assert der_off["arbiter_bundle_version"] == "none"
+
+    # off vs shadow isolation check on ambiguous block
+    sample_blocks = [
+        {
+            "block_id": "u1", "page": 1, "raw_label": "paragraph_title", "role": "unknown_structural",
+            "bbox": [80, 180, 300, 210], "page_width": 1200, "page_height": 1600,
+            "text": "Introduction",
+        }
+    ]
+    b_off = [dict(sample_blocks[0])]
+    b_shd = [dict(sample_blocks[0])]
+    b_hyb = [dict(sample_blocks[0])]
+
+    for mode_name, target in (("off", b_off), ("shadow", b_shd), ("hybrid", b_hyb)):
+        arb = create_ocr_arbiter(mode=mode_name, allow_onnx=False)
+        try:
+            arb.arbitrate_ambiguous_roles(target)
+        finally:
+            arb.close()
+    assert b_off[0]["role"] == b_shd[0]["role"] == "unknown_structural"
+    assert b_hyb[0]["role"] == "section_heading"
+
+
+
 
 
 

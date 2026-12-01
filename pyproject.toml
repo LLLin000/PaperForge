@@ -51,6 +51,8 @@ vector = [
     "openai>=1.0.0",
     "socksio>=1.0.0",
     "sqlite-vec>=0.1.0",
+    "numpy>=1.24.0",
+    "onnxruntime>=1.18.0",
 ]
 legacy-vector = [
     "chromadb>=0.5.0",
