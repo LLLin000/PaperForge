@@ -184,10 +184,90 @@ describe("Probe action dispatch conformance (#223)", () => {
     await vi.waitFor(() => {
       expect(
         transport.calls.some(
-          (call) => call.argv[1] === "run" && call.argv[2] === "foundation.repair"
+          (call) =>
+            call.argv[1] === "run" && call.argv[2] === "foundation.repair"
         )
       ).toBe(true);
     });
     expect(notices.list.join(" | ")).not.toMatch(/Unknown action/i);
+  });
+
+  it("dispatches confirmed index.run from action list without a describe/plan round-trip", async () => {
+    const seen: string[][] = [];
+    transport.executeHandler = (argv) => {
+      seen.push([...argv]);
+      if (argv.includes("list")) {
+        return JSON.stringify({
+          ok: true,
+          command: "action.list",
+          version: "1.5.15",
+          data: {
+            actions: [{ action_id: "index.run", execution_mode: "stream" }],
+          },
+        });
+      }
+      throw new Error(`unexpected execute: ${argv.join(" ")}`);
+    };
+    transport.streamHandler = () => ({
+      events: [
+        { schema_version: 1, event: "start", operation: "action.index.run" },
+        {
+          schema_version: 1,
+          event: "result",
+          operation: "action.index.run",
+          result: { ok: true, indexed: 2 },
+        },
+      ],
+      outcome: { ok: true, exitCode: 0 },
+    });
+
+    const result = await client.runAction({
+      action_id: "index.run",
+      scope: { kind: "papers", keys: ["A", "B"] },
+      confirm: "index.run",
+      plan_token: "tok123",
+    });
+
+    expect(seen.some((a) => a.includes("describe"))).toBe(false);
+    expect(
+      seen.some((a) => a.includes("preflight") || a.includes("--dry-run"))
+    ).toBe(false);
+    const streamCall = transport.calls.find((c) => c.kind === "stream");
+    expect(streamCall?.argv).toEqual([
+      "action",
+      "run",
+      "index.run",
+      "--scope",
+      "papers",
+      "--key",
+      "A",
+      "--key",
+      "B",
+      "--confirm",
+      "index.run",
+      "--plan-token",
+      "tok123",
+      "--json",
+    ]);
+    expect(result.ok).toBe(true);
+    expect(result.payload).toEqual({ ok: true, indexed: 2 });
+    expect(result.exitCode).toBe(0);
+  });
+
+  it("fails index.run closed when the action list has no descriptor", async () => {
+    transport.executeHandler = (argv) => {
+      if (argv.includes("list")) {
+        return JSON.stringify({ ok: true, data: { actions: [] } });
+      }
+      throw new Error(`must not dispatch: ${argv.join(" ")}`);
+    };
+    const result = await client.runAction({
+      action_id: "index.run",
+      scope: { kind: "papers", keys: ["A"] },
+      confirm: "index.run",
+    });
+    expect(result.ok).toBe(false);
+    expect(result.payload?.error).toMatchObject({ code: "action.unavailable" });
+    expect(transport.calls.some((c) => c.kind === "stream")).toBe(false);
   });
 });

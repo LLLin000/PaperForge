@@ -437,6 +437,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_trash_purge.add_argument("--yes", action="store_true", help="Confirm permanent deletion of trashed items")
     p_trash_purge.add_argument("--confirm", action="store_true", help="Confirm permanent deletion of trashed items")
 
+    # storage (explicit storage census, compaction, and trash/cache lifecycle)
+    p_storage = sub.add_parser("storage", help="Storage composition, safe compaction, and trash lifecycle")
+    p_storage_sp = p_storage.add_subparsers(dest="storage_subcommand", required=True)
+    p_storage_report = p_storage_sp.add_parser("report", help="Report engine storage composition and paper states")
+    p_storage_report.add_argument("--refresh", action="store_true", help="Force fresh scan instead of cached report")
+    p_storage_report.add_argument("--json", action="store_true", help="Output as JSON")
+    p_storage_compact = p_storage_sp.add_parser("compact", help="Compact paperforge.db safely via VACUUM INTO")
+    p_storage_compact.add_argument("--apply", action="store_true", help="Actually compact (default: dry-run)")
+    p_storage_compact.add_argument("--force", action="store_true", help="Compact even if below reclaim threshold")
+    p_storage_compact.add_argument("--json", action="store_true", help="Output as JSON")
+    p_storage_tpurge = p_storage_sp.add_parser("trash-purge", help="Permanently purge selected trash records")
+    p_storage_tpurge.add_argument("--group", default=None, help="Trash operation group to purge")
+    p_storage_tpurge.add_argument("--all", action="store_true", help="Purge all records in trash (Empty Trash)")
+    p_storage_tpurge.add_argument("--trash-id", action="append", default=[], help="Specific trash_id to purge (repeatable)")
+    p_storage_tpurge.add_argument("--yes", action="store_true", help="Confirm permanent deletion")
+    p_storage_tpurge.add_argument("--confirm", action="store_true", help="Confirm permanent deletion")
+    p_storage_tpurge.add_argument("--json", action="store_true", help="Output as JSON")
+    p_storage_trestore = p_storage_sp.add_parser("trash-restore", help="Restore a trashed item by id")
+    p_storage_trestore.add_argument("--trash-id", required=True, help="Trash record id to restore")
+    p_storage_trestore.add_argument("--json", action="store_true", help="Output as JSON")
+    p_storage_cq = p_storage_sp.add_parser("cache-quarantine", help="Preview or quarantine regenerable OCR page cache")
+    p_storage_cq.add_argument("--apply", action="store_true", help="Actually quarantine (default: dry-run preview)")
+    p_storage_cq.add_argument("--refresh", action="store_true", help="Force fresh scan")
+    p_storage_cq.add_argument("--json", action="store_true", help="Output as JSON")
+
     # Memory Layer commands
     p_memory = sub.add_parser("memory", help="Manage the Memory Layer")
     p_memory_sp = p_memory.add_subparsers(dest="memory_subcommand", required=True)
@@ -934,6 +959,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_upgrade.add_argument("--fast-cutover", action="store_true", help="Perform O(1) <3s structural cutover and defer per-paper healing")
     p_upgrade.add_argument("--defer-heavy-dirs", action="store_true", help="Defer heavy indexed ocr/trash subdirs during Phase-1 fast cutover for zero UI freeze")
     p_upgrade.add_argument("--heal", action="store_true", help="Run background/JIT progressive healing batch")
+    p_upgrade.add_argument("--page-cache-audit-only", action="store_true", help="With --heal, prepare a page-cache cleanup preview without running other migrations")
     p_upgrade.add_argument("--priority-key", metavar="KEY", help="Prioritize one paper key for JIT healing")
     p_upgrade.add_argument("--limit", type=int, help="Max workspaces per progressive healing batch")
     p_upgrade.add_argument("--rollback", action="store_true", help="One-click rollback to pre-upgrade snapshot")
@@ -1574,6 +1600,11 @@ def _run_cli(argv: list[str] | None = None) -> int:
 
     if args.command == "trash":
         from paperforge.commands.trash import run
+
+        return run(args)
+
+    if args.command == "storage":
+        from paperforge.commands.storage import run
 
         return run(args)
 

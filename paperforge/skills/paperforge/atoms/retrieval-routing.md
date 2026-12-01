@@ -427,6 +427,23 @@ query-plan 不取数据。它只返回意图分类 + 推荐的执行路径 + fal
 
 ---
 
+## 6. Board-first 单篇守卫（Wave 2A，MCP-First）
+
+`query-plan` / `paper-context` / `search` / `retrieve` 是**全库检索与 CLI 回退**路径；一旦范围收敛到单篇论文（scope=paper、有唯一 KEY），事实链切换到 Board-first：
+
+```text
+paperforge_brief(paper_key=KEY) → paperforge_paper_board(paper_key=KEY)
+  → paperforge_read_paper(paper_key=KEY, with_anchors=true) [+ 按需 paperforge_view_pdf]
+  → paperforge_pull 仅按 ID 懒加载 Board 折叠项
+```
+
+- `paperforge_paper_context` 只提供 `user_annotations` / `living_memory` 指针与结构树；记忆只做导航（记入 `recheck_targets`），不当证据。
+- `retrieve` 的单篇参数名统一为 **`paper`**（MCP `paper` / CLI `--paper`），primary 与 fallback（含 Python fallback）必须原样贯穿同一 KEY。
+- KEY 非法/未知/解析失败 → 直接报错停止；**严禁静默降级为全库检索**（`scope=paper` 永不执行 library fallback，见 §4 硬规则）。
+- CLI 无 MCP 环境回退：`paperforge-daemon paper-board --vault <DIR> --key <KEY>` / `pull --key <KEY> --kind ...` / `agent-brief --paper <KEY>`。
+
+---
+
 ## 与旧系统的关系
 
 这个 atom 取代了旧版本的 Ladder A/B/C/D 多臂检索系统：

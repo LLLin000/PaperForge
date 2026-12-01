@@ -32,6 +32,7 @@
 ```bash
 $PYTHON -m paperforge --vault "$VAULT" paper-context <KEY> --structure --json
 ```
+- 范围守卫：每篇 `<KEY>` 即单篇范围——`retrieve --paper` 原样贯穿该 KEY，不扩大；KEY 非法/未知时停止该篇并标注，不降级全库；引用前须回 `paperforge_read_paper` 原文锚点复核，记忆只做导航。
 
 1. 检查 `data.user_annotations`：汇总研究者在该文献 PDF 上标记的 `evidence` / `method` / `quote` 高亮及 `questions` 待查项（含物理页码与 `section_path` / `figure_id`）。
 2. 若 `data.paper.fulltext_available == true`，按对比维度执行定向混合检索（支持未建向量时自动回退 FTS5 BM25）：

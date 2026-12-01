@@ -45,7 +45,7 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 ### Step 3: Paper scope
 
-当 scope=paper 时（planner 返回 `paper_key` 且有值）：
+当 scope=paper 时（planner 返回 `paper_key` 且有值），先用 `paperforge_paper_board(paper_key=<KEY>)` 钉死单篇（KEY 非法/未知直接报错停止，不降级全库），再执行：
 
 ```bash
 $PYTHON -m paperforge --vault "$VAULT" \
@@ -57,6 +57,7 @@ $PYTHON -m paperforge --vault "$VAULT" \
 - 无全文 → 报告"本文无可用正文"
 - 零结果 → 报告"本文未检索到相关内容"
 - 不能再 search 其他论文
+- 引用作答前必须用 `paperforge_read_paper(with_anchors=true)` 回查原文锚点；`living_memory` 只做导航。
 
 单事实问题（"用了多少 Hz"、"样本量多少"）直接用 `retrieve --paper KEY`。
 不需要加载整篇 fulltext.md，不需要 StructureTree。

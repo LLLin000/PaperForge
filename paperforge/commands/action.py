@@ -90,7 +90,12 @@ def run_describe(args: argparse.Namespace) -> int:
         return EXIT_INVALID_REQUEST
     context = build_context(args.vault_path)
     request = ActionRequest(action_id=action_id, scope=AllScope())
-    preflight = spec.preflight(context, request)
+    if action_id == "index.run":
+        from paperforge.actions.registry import index_run_describe_preflight
+
+        preflight = index_run_describe_preflight(context, request)
+    else:
+        preflight = spec.preflight(context, request)
     descriptor = descriptor_for(spec, request, preflight)
     if json_output:
         result = PFResult(ok=True, command="action.describe", version=PF_VERSION, data=descriptor)

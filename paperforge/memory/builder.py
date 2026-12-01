@@ -1083,22 +1083,102 @@ def _incremental_units_only(
         logger.info("No papers needed incremental unit rebuild")
 
 
+def _invalidate_unit_vectors(
+    conn: sqlite3.Connection, key: str, stale_body: list[str], stale_obj: list[str]
+) -> None:
+    """Delete vector rows ONLY for removed/changed units (same transaction).
+
+    Fail-closed toward freshness: if selective deletes fail, fall back to the
+    legacy paper-wide vector wipe so stale vectors are never served. Extra
+    re-encoding is the cost; stale retrieval is the avoided harm.
+    """
+    from paperforge.embedding.vectors import delete_paper_vectors_in_conn
+
+    from paperforge.memory.db import ensure_vec_extension
+
+    try:
+        ensure_vec_extension(conn)
+        for uid in stale_body:
+            try:
+                rowids = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT rowid FROM vec_body_meta WHERE paper_id=? AND unit_id=?",
+                        (key, uid),
+                    ).fetchall()
+                ]
+            except Exception:
+                raise
+            for (rid,) in [(r,) for r in rowids]:
+                conn.execute("DELETE FROM vec_body_meta WHERE rowid=?", (rid,))
+                try:
+                    conn.execute('DELETE FROM "vec_body" WHERE rowid=?', (rid,))
+                except Exception:
+                    pass
+        for uid in stale_obj:
+            try:
+                rowids = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT rowid FROM vec_objects_meta WHERE paper_id=? AND unit_id=?",
+                        (key, uid),
+                    ).fetchall()
+                ]
+            except Exception:
+                raise
+            for (rid,) in [(r,) for r in rowids]:
+                conn.execute("DELETE FROM vec_objects_meta WHERE rowid=?", (rid,))
+                try:
+                    conn.execute('DELETE FROM "vec_objects" WHERE rowid=?', (rid,))
+                except Exception:
+                    pass
+    except Exception:
+        # Selective path failed (missing tables/extension) — wipe the paper's
+        # vectors so nothing stale survives. Re-encode cost, never stale reads.
+        try:
+            delete_paper_vectors_in_conn(conn, key)
+        except Exception:
+            for t in ("vec_body_meta", "vec_objects_meta", "vec_fulltext_meta"):
+                try:
+                    conn.execute(f"DELETE FROM {t} WHERE paper_id=?", (key,))
+                except Exception:
+                    pass
+
 def _rebuild_paper_units(conn: sqlite3.Connection, key: str, paper_dir: Path,
                           tree_path: Path, blocks_path: Path,
                           vault: Path | None = None) -> None:
     """Delete and rebuild body + object units for a single paper.
 
-    Also invalidates stale vectors so retrievals don't return old content
-    before ``embed build --resume`` re-embeds.
+    Vector lifecycle is owned by the embed build (per-unit reuse): this step
+    invalidates ONLY vectors for removed/changed units so identical units'
+    stored vectors survive for safe reuse. Unchanged units keep their rows;
+    ``embed build --resume`` re-encodes just the invalidated units.
+    Invalidation runs in the same transaction — a later failure rolls back
+    units and vector deletes together.
     """
-    # Invalidate vectors first (same transaction)
+    # Snapshot old outbound texts BEFORE deleting units, so selective
+    # invalidation can tell changed/removed units from identical ones.
+    _old_body: dict[str, str] = {}
+    _old_obj: dict[str, str] = {}
     if vault is not None:
-        from paperforge.embedding.vectors import delete_paper_vectors_in_conn
         try:
-            delete_paper_vectors_in_conn(conn, key)
+            for r in conn.execute(
+                "SELECT unit_id, unit_text FROM body_units WHERE paper_id=?", (key,)
+            ).fetchall():
+                _old_body[str(r[0])] = str(r[1] or "")
         except Exception:
-            for t in ("vec_body_meta", "vec_objects_meta", "vec_fulltext_meta"):
-                conn.execute(f"DELETE FROM {t} WHERE paper_id=?", (key,))
+            _old_body = {}
+        try:
+            for r in conn.execute(
+                "SELECT unit_id, object_label, caption_text, nearby_body_text"
+                " FROM object_units WHERE paper_id=?",
+                (key,),
+            ).fetchall():
+                _old_obj[str(r[0])] = "\n".join(
+                    x for x in [r[1] or "", r[2] or "", r[3] or ""] if x
+                )
+        except Exception:
+            _old_obj = {}
 
     # FTS before body — external-content FTS5 requires matching rows during delete
     fts_ok = safe_delete_body_units_fts(conn, key)
@@ -1112,6 +1192,18 @@ def _rebuild_paper_units(conn: sqlite3.Connection, key: str, paper_dir: Path,
     object_units = build_object_units(
         tree=tree, structured_blocks=blocks, role_index=role_index
     )
+    if vault is not None:
+        from paperforge.embedding.builder import object_outbound_text
+
+        _new_body = {u["unit_id"]: str(u.get("unit_text", "")) for u in body_units}
+        _new_obj = {u["unit_id"]: object_outbound_text(u) for u in object_units}
+        _stale_body = [
+            uid for uid, txt in _old_body.items() if _new_body.get(uid) != txt
+        ]
+        _stale_obj = [
+            uid for uid, txt in _old_obj.items() if _new_obj.get(uid) != txt
+        ]
+        _invalidate_unit_vectors(conn, key, _stale_body, _stale_obj)
     _upsert_body_units(conn, body_units, force_fts_rebuild=not fts_ok)
     if not fts_ok and not body_units:
         rebuild_fts_indexes(conn, ("body_units_fts",))

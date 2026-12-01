@@ -9,12 +9,15 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from paperforge.actions.registry import ACTION_REGISTRY
 from paperforge.actions.types import ActionContext, ActionRequest, AllScope, PapersScope
 from paperforge.memory.builder import build_for_keys
 from paperforge.memory.db import ensure_vec_extension, get_connection, get_memory_db_path
 from paperforge.memory.schema import ensure_schema
 from paperforge.services.index_pipeline import plan_index_run, run_index_pipeline
+from paperforge.services.state_signal import read_state_seq
 from paperforge.worker.asset_index import atomic_write_index
 from tests.conftest import canonical_test_config
 
@@ -640,6 +643,12 @@ def test_p1_02_cancellation_7_state_settlement_and_action_handler_error_fidelity
     monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
 
+    before = read_state_seq(vault)
+    noop = run_index_pipeline(vault, keys=["P_CUR"])
+    assert noop["already_current_keys"] == ["P_CUR"]
+    assert noop["changed_keys"] == []
+    assert read_state_seq(vault) == before
+
     stopped = {"flag": False}
 
     class _CancelHooks:
@@ -664,6 +673,10 @@ def test_p1_02_cancellation_7_state_settlement_and_action_handler_error_fidelity
     assert res["outcomes_by_key"]["P_NOPDF"] == "blocked"
     # successful_keys MUST NEVER contain partial/cancelled/blocked/not_started!
     assert res["successful_keys"] == ["P_CUR"]
+    assert res["changed_keys"] == ["P_PART"]
+    signal = read_state_seq(vault)
+    assert signal["seq"] > before["seq"]
+    assert signal["changed_keys"] == ["P_PART"]
 
     # Verify ACTION_REGISTRY['index.run'].handler preserves ACTION_CANCELLED & ACTION_BUSY (not flattened to PARTIAL_FAILURE)
     monkeypatch.setattr("paperforge.services.index_pipeline.run_index_pipeline", lambda *_a, **_kw: {"ok": False, "error_code": "action.cancelled", "message": "cancelled"})
@@ -964,6 +977,7 @@ def test_p0_r3_partial_body_and_object_vectors_plus_lineage_and_unverified_settl
     assert plan_partial["needs_embed_keys"] == ["P_OBJ"]
 
     # Fake embed_runner claiming success without writing vectors MUST fail settlement
+    before = read_state_seq(vault)
     lying_res = run_index_pipeline(
         vault,
         keys=["P_OBJ"],
@@ -973,6 +987,8 @@ def test_p0_r3_partial_body_and_object_vectors_plus_lineage_and_unverified_settl
     assert lying_res["outcomes_by_key"]["P_OBJ"] == "partial"
     assert "P_OBJ" not in lying_res["successful_keys"]
     assert "P_OBJ" in lying_res["failed_keys"]
+    assert lying_res["changed_keys"] == []
+    assert read_state_seq(vault) == before
 
     # Complete all body vectors, still missing object vectors -> semantic_ready still False
     conn = get_connection(get_memory_db_path(vault), read_only=False)
@@ -1029,10 +1045,12 @@ def test_p0_r3_partial_body_and_object_vectors_plus_lineage_and_unverified_settl
     assert plan_unver["papers"][0]["lineage_state"] == "unverified"
 
 
-def test_p1_r2_corrupt_structured_with_raw_json_routes_to_derived_rebuild_zero_ocr(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("interruption", ["corrupt", "pending"])
+def test_unpublished_structure_with_verified_raw_rebuilds_without_ocr(
+    tmp_path: Path, monkeypatch, interruption: str
 ) -> None:
     from paperforge.worker.ocr_artifacts import compute_json_hash, compute_pdf_fingerprint
+    from paperforge.worker.ocr_hash import clear_result_hash_pending, create_result_hash_pending
 
     vault = tmp_path / "vault"
     _seed_library(
@@ -1058,9 +1076,13 @@ def test_p1_r2_corrupt_structured_with_raw_json_routes_to_derived_rebuild_zero_o
         ),
         encoding="utf-8",
     )
-    (vault / ".paperforge" / "ocr" / "P_REC" / "structure" / "blocks.structured.jsonl").write_text(
-        "{CORRUPT JSONL\n", encoding="utf-8"
-    )
+    paper_dir = raw_dir.parent
+    if interruption == "pending":
+        create_result_hash_pending(paper_dir)
+    else:
+        (paper_dir / "structure" / "blocks.structured.jsonl").write_text(
+            "{CORRUPT JSONL\n", encoding="utf-8"
+        )
     monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: False)
 
@@ -1075,6 +1097,7 @@ def test_p1_r2_corrupt_structured_with_raw_json_routes_to_derived_rebuild_zero_o
         calls["derived"] += 1
         for k in ks:
             _write_minimal_ocr_artifacts(v, k)
+        clear_result_hash_pending(paper_dir)
         return {"ok": True, "succeeded": list(ks), "failed": []}
 
     res = run_index_pipeline(
@@ -1151,6 +1174,8 @@ def test_p1_r3_writer_lock_after_ocr_and_controller_lock_settle_honestly(
     assert busy_res["outcomes_by_key"]["P_BUSY"] == "partial"
     assert busy_res["final_status_by_key"]["P_BUSY"] == "indexed_text_only"
     assert busy_res["incurred_ocr_keys"] == ["P_BUSY"]
+    assert busy_res["changed_keys"] == ["P_BUSY"]
+    assert read_state_seq(vault)["changed_keys"] == ["P_BUSY"]
 
 
 def test_p0_r4_source_raw_derived_combination_matrix(tmp_path: Path, monkeypatch) -> None:
@@ -1479,3 +1504,104 @@ def test_paper_with_nothing_embeddable_is_a_terminal_text_only_state(tmp_path: P
     assert embed_calls == []
     assert res["outcomes_by_key"] == {"PAP_EMPTY": "already_current"}
     assert res["final_status_by_key"] == {"PAP_EMPTY": "indexed_text_only"}
+
+
+def test_scoped_vector_observation_bounds_db_to_requested_keys(tmp_path: Path, monkeypatch) -> None:
+    """Wave 3 I/O: a scoped plan observes only its papers' DB rows, identically to full scan."""
+    from paperforge.services import index_pipeline as ip
+
+    vault = tmp_path / "vault"
+    items = [
+        _make_item("PAP_A", ocr_status="done"),
+        _make_item("PAP_B", ocr_status="done"),
+        _make_item("PAP_C", ocr_status="done"),
+    ]
+    _seed_library(vault, items)
+    for k in ("PAP_A", "PAP_B", "PAP_C"):
+        _write_minimal_ocr_artifacts(vault, k, snippet=f"Finding for {k}.")
+    build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["PAP_A", "PAP_B"], start_rowid=1)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    statements: list[str] = []
+    real_get_connection = ip.get_connection
+
+    class _RecordingConnection:
+        def __init__(self, conn) -> None:
+            self._conn = conn
+
+        def execute(self, sql, *args):
+            statements.append(str(sql))
+            return self._conn.execute(sql, *args)
+
+        def close(self) -> None:
+            self._conn.close()
+
+    def _recording_get_connection(db_path, read_only=True):
+        return _RecordingConnection(real_get_connection(db_path, read_only=read_only))
+
+    monkeypatch.setattr(ip, "get_connection", _recording_get_connection)
+
+    full = ip.observe_vault_vector_truth(vault)
+    assert set(full["papers"]) == {"PAP_A", "PAP_B", "PAP_C"}
+
+    statements.clear()
+    scoped = ip.observe_vault_vector_truth(vault, keys=["PAP_C", "PAP_A", "PAP_A"])
+    assert set(scoped["papers"]) == {"PAP_A", "PAP_C"}
+    assert scoped["papers"]["PAP_A"] == full["papers"]["PAP_A"]
+    for field in ("compat_state", "reasons", "has_any_rows", "stored_model", "current_model"):
+        assert scoped[field] == full[field]
+    per_paper = [s for s in statements if "paper_id" in s and "sqlite_master" not in s]
+    assert per_paper and all("paper_id IN" in s for s in per_paper)
+    assert "PAP_B" not in scoped["papers"]
+
+    empty = ip.observe_vault_vector_truth(vault, keys=[])
+    assert empty["papers"] == {}
+    for field in ("compat_state", "reasons", "has_any_rows", "stored_model", "current_model"):
+        assert empty[field] == full[field]
+
+    scoped_plan = plan_index_run(vault, keys=["PAP_A"])
+    assert scoped_plan["selected_keys"] == ["PAP_A"]
+    full_plan = plan_index_run(vault)
+    assert scoped_plan["papers"][0]["expected_unit_count"] == full_plan["papers"][0]["expected_unit_count"]
+
+
+def test_scoped_run_reuses_single_index_extraction_with_token_parity(tmp_path: Path, monkeypatch) -> None:
+    """Wave 3 I/O: the lock-held run extracts formal-library.json once; plan token matches dry-run."""
+    from paperforge.services import index_pipeline as ip
+
+    vault = tmp_path / "vault"
+    _seed_library(vault, [_make_item("PAP_X", ocr_status="done"), _make_item("PAP_Y", ocr_status="pending")])
+    _write_minimal_ocr_artifacts(vault, "PAP_X", snippet="Existing paper X finding.")
+    build_for_keys(vault, keys=None)
+    _seed_real_vectors(vault, ["PAP_X"], start_rowid=1)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_ocr_configured", lambda: True)
+    monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
+
+    read_calls = 0
+    real_read_index = ip.read_index
+
+    def _counting_read_index(vault_arg):
+        nonlocal read_calls
+        read_calls += 1
+        return real_read_index(vault_arg)
+
+    monkeypatch.setattr(ip, "read_index", _counting_read_index)
+
+    def _fake_ocr(v: Path, target_keys: list[str]) -> dict:
+        for k in target_keys:
+            _write_minimal_ocr_artifacts(v, k, snippet="Newly OCR'd paper Y method.")
+        return {"succeeded": list(target_keys), "failed": []}
+
+    def _fake_embed(v: Path, target_keys: list[str]) -> dict:
+        _seed_real_vectors(v, target_keys, start_rowid=101)
+        return {"ok": True, "succeeded": list(target_keys), "failed": []}
+
+    dry = plan_index_run(vault, keys=["PAP_Y"])
+    baseline_reads = read_calls
+    res = run_index_pipeline(vault, keys=["PAP_Y"], ocr_runner=_fake_ocr, embed_runner=_fake_embed)
+    assert res["ok"] is True
+    assert read_calls - baseline_reads == 1
+    assert res["plan"]["plan_token"] == dry["plan_token"]
+    assert res["final_status_by_key"]["PAP_Y"] == "indexed"

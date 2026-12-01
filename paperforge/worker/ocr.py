@@ -9,6 +9,7 @@ import shutil
 import sys
 from datetime import datetime, timezone
 from json import JSONDecodeError
+from threading import Lock
 from typing import Callable
 
 from pathlib import Path
@@ -18,6 +19,7 @@ import requests
 from paperforge.adapters.bbt import load_export_rows
 from paperforge.config import paperforge_paths
 from paperforge.core.fs_safe import LITERATURE_SKIP_DIRS, safe_rglob
+from paperforge.core.io import write_bytes_atomic
 from paperforge.worker import sync as _sync
 from paperforge.worker._progress import progress_bar
 
@@ -733,8 +735,7 @@ def ensure_page_image_cached(url: str, destination: Path) -> Path | None:
         response.raise_for_status()
     except requests.RequestException:
         return None
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_bytes(response.content)
+    write_bytes_atomic(destination, response.content)
     return destination
 
 
@@ -1840,8 +1841,20 @@ def _apply_layered_body_reorder(blocks: list[dict], page_width: int, page_height
     return left + right
 
 
+def _keep_page_images() -> bool:
+    """Legacy override: PAPERFORGE_KEEP_PAGE_IMAGES=1 forces eager whole-page disk files."""
+    return os.environ.get("PAPERFORGE_KEEP_PAGE_IMAGES") == "1"
+
 def render_page_blocks(
-    vault: Path, page_index: int, result: dict, images_dir: Path, page_cache_dir: Path, pdf_doc=None
+    vault: Path,
+    page_index: int,
+    result: dict,
+    images_dir: Path,
+    page_cache_dir: Path,
+    pdf_doc=None,
+    page_render_context=None,
+    *,
+    allow_provider_download: bool = True,
 ) -> list[str]:
     pruned = result.get("prunedResult", {})
     ocr_width = int(pruned.get("width", 0) or 0)
@@ -1854,13 +1867,79 @@ def render_page_blocks(
     first_reference_y = min(
         (block.get("block_bbox", [0, 10**9, 0, 0])[1] for block in raw_reference_blocks), default=10**9
     )
-    page_image = render_pdf_page_cached(
-        pdf_doc, page_index, ocr_width, ocr_height, page_cache_dir / f"page_{page_index:03d}.png"
-    )
-    if not page_image:
-        page_image = ensure_page_image_cached(
-            result.get("inputImage", ""), page_cache_dir / f"page_{page_index:03d}.jpg"
+    # Whole-page PNG/JPG files are the disk blowup: only materialize a page
+    # file when an actual legacy crop needs it (or KEEP override forces the
+    # legacy eager path). Text-only pages never touch pages/ now.
+    _page_image: Path | None = None
+    _page_image_ready = False
+    provider_url = result.get("inputImage", "") if allow_provider_download else ""
+    if _keep_page_images():
+        _page_image = render_pdf_page_cached(
+            pdf_doc, page_index, ocr_width, ocr_height, page_cache_dir / f"page_{page_index:03d}.png"
         )
+        if not _page_image:
+            _page_image = ensure_page_image_cached(
+                provider_url, page_cache_dir / f"page_{page_index:03d}.jpg"
+            )
+        _page_image_ready = True
+
+    def _ensure_page_image() -> Path | None:
+        nonlocal _page_image, _page_image_ready
+        if _page_image_ready:
+            return _page_image
+        _page_image_ready = True
+        # Persisted fallback: a downloaded/rendered page file stays in pages/
+        # so an offline rebuild can crop from it when the PDF is gone.
+        _page_image = render_pdf_page_cached(
+            pdf_doc, page_index, ocr_width, ocr_height, page_cache_dir / f"page_{page_index:03d}.png"
+        )
+        if not _page_image:
+            _page_image = ensure_page_image_cached(
+                provider_url, page_cache_dir / f"page_{page_index:03d}.jpg"
+            )
+        return _page_image
+
+    def _has_crop_source() -> bool:
+        if page_render_context is not None and ocr_width > 0 and ocr_height > 0:
+            try:
+                if page_render_context.get_page_image(page_index, ocr_width, ocr_height) is not None:
+                    return True
+            except Exception:
+                pass
+        return _ensure_page_image() is not None
+
+    def _crop_legacy(bbox: list[int], asset_path: Path) -> bool:
+        # Mirror crop_block_asset: an existing output is success without
+        # touching any page source (no fetch, no render).
+        if asset_path.exists():
+            return True
+        if page_render_context is not None and ocr_width > 0 and ocr_height > 0:
+            try:
+                img = page_render_context.get_page_image(page_index, ocr_width, ocr_height)
+            except Exception:
+                img = None
+            if img is None:
+                pass  # no in-memory page: fall through to persisted disk fallback
+            else:
+                try:
+                    x1, y1, x2, y2 = (max(0, int(v)) for v in bbox)
+                    if x2 <= x1 or y2 <= y1:
+                        return False
+                    crop = img.crop((x1, y1, x2, y2))
+                    asset_path.parent.mkdir(parents=True, exist_ok=True)
+                    crop.save(asset_path)
+                    return True
+                except Exception:
+                    # Crop/save failed: report failure without generating a
+                    # full page file just to fail the same crop from disk.
+                    return False
+        page_image = _ensure_page_image()
+        if page_image:
+            try:
+                return bool(crop_block_asset(page_image, bbox, asset_path))
+            except Exception:
+                return False
+        return False
     cluster_index, clusters = media_clusters(blocks)
     figure_caption_map, table_caption_map = caption_group_assignments(blocks)
     composite_regions = compute_precaption_composite_regions(blocks, page_width=ocr_width, page_height=ocr_height)
@@ -1902,7 +1981,7 @@ def render_page_blocks(
                     / "blocks"
                     / f"page_{page_index:03d}_figure_{region_bbox[0]}_{region_bbox[1]}_{region_bbox[2]}_{region_bbox[3]}.jpg"
                 )
-                if page_image and crop_block_asset(page_image, region_bbox, asset_path):
+                if _crop_legacy(region_bbox, asset_path):
                     rendered.append(_image_embed_for_obsidian(asset_path.relative_to(vault)))
             continue
         if label in {"header", "header_image", "footer", "footer_image", "number"}:
@@ -1975,7 +2054,7 @@ def render_page_blocks(
                 linked_media = figure_caption_map.get(block.get("block_id"), []) or table_caption_map.get(
                     block.get("block_id"), []
                 )
-                if linked_media and page_image:
+                if linked_media and _has_crop_source():
                     rendered_caption_media_ids.update(item.get("block_id") for item in linked_media)
                     union_bbox = [
                         min(item["block_bbox"][0] for item in linked_media),
@@ -1989,7 +2068,7 @@ def render_page_blocks(
                         / "blocks"
                         / f"page_{page_index:03d}_{asset_kind}_{union_bbox[0]}_{union_bbox[1]}_{union_bbox[2]}_{union_bbox[3]}.jpg"
                     )
-                    if crop_block_asset(page_image, union_bbox, asset_path):
+                    if _crop_legacy(union_bbox, asset_path):
                         rendered.append(_image_embed_for_obsidian(asset_path.relative_to(vault)))
                     if asset_kind == "table":
                         for item in linked_media:
@@ -2034,7 +2113,7 @@ def render_page_blocks(
             else:
                 asset_name = f"page_{page_index:03d}_{label}_{bbox[0]}_{bbox[1]}_{bbox[2]}_{bbox[3]}.jpg"
             asset_path = images_dir / "blocks" / asset_name
-            if page_image and crop_block_asset(page_image, bbox, asset_path):
+            if _crop_legacy(bbox, asset_path):
                 rendered.append(_image_embed_for_obsidian(asset_path.relative_to(vault)))
             if label == "table" and content:
                 rendered.append(clean_block_text(content))
@@ -2048,7 +2127,7 @@ def render_page_blocks(
             linked_media = figure_caption_map.get(block.get("block_id"), []) or table_caption_map.get(
                 block.get("block_id"), []
             )
-            if linked_media and page_image:
+            if linked_media and _has_crop_source():
                 rendered_caption_media_ids.update(item.get("block_id") for item in linked_media)
                 union_bbox = [
                     min(item["block_bbox"][0] for item in linked_media),
@@ -2062,7 +2141,7 @@ def render_page_blocks(
                     / "blocks"
                     / f"page_{page_index:03d}_{asset_kind}_{union_bbox[0]}_{union_bbox[1]}_{union_bbox[2]}_{union_bbox[3]}.jpg"
                 )
-                if crop_block_asset(page_image, union_bbox, asset_path):
+                if _crop_legacy(union_bbox, asset_path):
                     rendered.append(_image_embed_for_obsidian(asset_path.relative_to(vault)))
                 if asset_kind == "table":
                     for item in linked_media:
@@ -2133,12 +2212,10 @@ def postprocess_ocr_result(
     images_dir = ocr_root / "images"
     page_cache_dir = ocr_root / "pages"
     meta_path = ocr_root / "meta.json"
-    json_dir.mkdir(parents=True, exist_ok=True)
-    images_dir.mkdir(parents=True, exist_ok=True)
-    page_cache_dir.mkdir(parents=True, exist_ok=True)
-    # #126: publication marker BEFORE any derived mutation — failure mid-way
-    # leaves it so the memory layer never consumes half-built artifacts.
-    create_result_hash_pending(ocr_root)
+    # pages/ is created lazily: only a persisted fallback page file (or
+    # PAPERFORGE_KEEP_PAGE_IMAGES=1) ever writes there, so a normal first
+    # OCR leaves no empty directory behind.
+    raw_result_path = json_dir / "result.json"
     page_num = 0
     if meta is None:
         meta = read_json(meta_path) if meta_path.exists() else {}
@@ -2149,31 +2226,61 @@ def postprocess_ocr_result(
     from paperforge.pdf_resolver import resolve_source_pdf
     from paperforge.providers.paddleocr import iter_paddleocr_page_results
 
-    source_pdf = resolve_source_pdf(vault, meta.get("source_pdf"))
+    source_pdf_path = resolve_source_pdf(vault, meta.get("source_pdf"))
+    pdf_fingerprint = compute_pdf_fingerprint(source_pdf_path) if source_pdf_path else "unknown"
+    preserve_existing_raw = preserve_raw_result and raw_result_path.exists()
+    prior_version = meta.get("raw_version")
+    if preserve_existing_raw:
+        expected_fp = prior_version.get("pdf_fingerprint") if isinstance(prior_version, dict) else None
+    else:
+        expected_fp = meta.get("submission_pdf_fingerprint")
+    # Do not crop or publish against a replacement attachment. If the
+    # original is unavailable, retain its identity and use provider evidence.
+    if isinstance(expected_fp, str) and expected_fp.startswith("sha256:"):
+        if pdf_fingerprint == "unknown":
+            source_pdf_path = None
+            pdf_fingerprint = expected_fp
+        elif pdf_fingerprint != expected_fp:
+            raise OCRPostprocessError("source PDF replaced; refusing to bind OCR evidence to replacement bytes")
+    json_dir.mkdir(parents=True, exist_ok=True)
+    images_dir.mkdir(parents=True, exist_ok=True)
+    # #126: publication marker BEFORE any derived mutation — failure mid-way
+    # leaves it so the memory layer never consumes half-built artifacts.
+    create_result_hash_pending(ocr_root)
     pdf_doc = None
+    page_ctx = None
+    provider_image_by_page: dict[int, str] = {}
     try:
-        if source_pdf and source_pdf.exists():
+        if source_pdf_path and source_pdf_path.exists():
             import pymupdf
 
-            pdf_doc = pymupdf.open(str(source_pdf))
+            pdf_doc = pymupdf.open(str(source_pdf_path))
+            try:
+                from paperforge.worker.ocr_objects import PageRenderContext
+
+                page_ctx = PageRenderContext(pdf_doc)
+            except Exception:
+                page_ctx = None
         for res in iter_paddleocr_page_results(all_results):
             page_num += 1
-            render_page_blocks(vault, page_num, res, images_dir, page_cache_dir, pdf_doc=pdf_doc)
+            if not preserve_raw_result and (url := res.get("inputImage")):
+                provider_image_by_page[page_num] = url
+            render_page_blocks(
+                vault, page_num, res, images_dir, page_cache_dir,
+                pdf_doc=pdf_doc, page_render_context=page_ctx,
+                allow_provider_download=not preserve_raw_result,
+            )
     finally:
         if pdf_doc is not None:
             pdf_doc.close()
-    raw_result_path = json_dir / "result.json"
-    if not (preserve_raw_result and raw_result_path.exists()):
+        page_ctx = None
+    if not preserve_existing_raw:
         write_json(raw_result_path, all_results)
 
     # --- Phase 1: raw metadata and source metadata ---
     artifacts = artifact_paths_for_key(vault, key)
 
     # raw_meta.json — the resolved file is the PDF identity, not the locator
-    source_pdf_path = source_pdf
-    pdf_fingerprint = (
-        compute_pdf_fingerprint(source_pdf_path) if source_pdf_path and source_pdf_path.exists() else "unknown"
-    )
     result_hash = compute_json_hash(all_results)
     now_iso = datetime.now(timezone.utc).isoformat()
     raw_meta = {
@@ -2318,6 +2425,19 @@ def postprocess_ocr_result(
         if page and width and height and page not in page_dimensions_by_page:
             page_dimensions_by_page[page] = (width, height)
 
+    # Lazy persisted provider fallback for the object seam: the old eager
+    # path downloaded a provider page image for every page when the PDF
+    # could not render; now only pages an object crop actually needs are
+    # fetched, and the file persists in pages/ for offline rebuild.
+    provider_image_lock = Lock()
+
+    def _provider_page_image(page_num: int) -> Path | None:
+        if not (url := provider_image_by_page.get(page_num)):
+            return None
+        # Two crop tasks may request the same fallback concurrently.
+        with provider_image_lock:
+            return ensure_page_image_cached(url, page_cache_dir / f"page_{page_num:03d}.jpg")
+
     extract_and_write_objects(
         pdf_path=source_pdf_path,
         figure_inventory=figure_inventory,
@@ -2326,6 +2446,11 @@ def postprocess_ocr_result(
         render_root=ocr_render_root,
         page_dimensions_by_page=page_dimensions_by_page,
         structured_blocks=structured,
+        # Whole-page disk files off by default: the in-memory
+        # PageRenderContext inside extract_and_write_objects renders on
+        # demand; disk fallback persists only pages actually cropped.
+        use_disk_page_cache=_keep_page_images(),
+        page_image_provider=_provider_page_image,
     )
 
     if any(
@@ -2478,7 +2603,10 @@ def postprocess_ocr_result(
     json_path = str((json_dir / "result.json").relative_to(paths["vault"])).replace("\\", "/")
     fulltext_md_path = str(fulltext_path.resolve())
 
-    # Materialize per-paper cropped figures/tables into Obsidian workspace assets/ and prune transient page cache
+    # Materialize per-paper cropped figures/tables into Obsidian workspace assets/.
+    # pages/ + images/ history is preserved (no destructive cleanup): fallback
+    # page files keep offline rebuild working, and figure_reconciliation reads
+    # images/blocks legacy crops.
     try:
         from paperforge.lineage import workspace_dir_for_key
         from paperforge.worker.asset_index import sync_workspace_visual_assets
@@ -2488,14 +2616,6 @@ def postprocess_ocr_result(
             sync_workspace_visual_assets(ocr_root, ws_dir, key)
     except Exception:
         pass
-    if os.environ.get("PAPERFORGE_KEEP_PAGE_IMAGES") != "1":
-        pages_dir = ocr_root / "pages"
-        if pages_dir.exists():
-            for pg_img in pages_dir.glob("page_*.jpg"):
-                try:
-                    pg_img.unlink()
-                except OSError:
-                    pass
 
     # #126: verified success — publish the canonical hash, then clear the
     # publication marker (commit point). Missing artifacts leave the marker.
@@ -3561,6 +3681,7 @@ def _run_ocr_impl(
                 meta["provider_batch_id"] = batch_id  # F2: execution identity
                 meta["job_attempt"] = _attempt
                 meta["ocr_job_id"] = meta.get("ocr_job_id", "") or ""
+                meta["submission_pdf_fingerprint"] = compute_pdf_fingerprint(Path(resolved_pdf))
                 write_json(paths["ocr"] / key / "meta.json", meta)
                 try:
                     # Uploads are not idempotent: a lost response cannot be

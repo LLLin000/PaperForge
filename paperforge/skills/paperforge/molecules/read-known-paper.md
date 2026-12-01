@@ -20,50 +20,36 @@
 
 ---
 
-## 阶段 A：定位论文
+## 阶段 A：定位论文与 Board-first 入口
 
 用户可能给 zotero_key、DOI、标题关键词、作者+年份。
 
-### Step A1: 调用 planner
+### Step A1: 定位唯一 `<KEY>`（仅当尚未掌握 Key）
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  query-plan "<identifier>" \
-  --intent locate --json
-```
+- **MCP 首选**：调用 `paperforge_search(query="<identifier>")` 或 `paperforge_library_query` 定位候选；多候选时让用户选择，无结果时告知用户「未找到匹配论文」。
+- **CLI 回退（仅无 MCP 环境）**：
+  ```bash
+  $PYTHON -m paperforge --vault "$VAULT" \
+    query-plan "<identifier>" \
+    --intent locate --json
+  ```
+  仅用来解析出唯一 `<KEY>`，**不要再自动补调 `paper-context`**。
 
-打开 `atoms/retrieval-routing.md`，按 **Planner Protocol**（§2）执行 `data.primary`。
+### Step A2: Board-first 钉死单篇（唯一默认入口）
 
-### Step A2: 安全执行 primary
+拿到唯一 `<KEY>` 后、回答任何事实问题前，直接走 Board-first，**禁止默认加载完整 `paper-context`**：
 
-按 **Safe Executor**（§3）渲染 CLI。
+1. `paperforge_brief(paper_key=<KEY>)` → 确认 `capabilities.safe_read` 与作业 `hints`；
+2. `paperforge_paper_board(paper_key=<KEY>)` → 获取 Tier 1 状态（索引/结构树/图表清单）、Tier 2 用户信号（高亮与疑问指针）、Tier 3 折叠指针（只看指针，不默认展开历史记忆，避免历史 AI 结论污染上下文）；
+3. 按任务需求直达原文工具：
+   - 通读或查上下文：`paperforge_read_paper(paper_key=<KEY>, pages="1-4", with_anchors=true)`；
+   - 单点事实/参数检索：`paperforge_retrieve(query="<question>", paper=<KEY>)`；
+   - 图表或版面核对：`paperforge_view_pdf(paper_key=<KEY>, ...)`；
+   - 仅当需要对照某条历史记忆/批注/日志正文时，按 ID 调用 `paperforge_pull` 懒加载。
 
-#### 如果 primary 是 paper-context
-
-direct_context_placeholder:
-直接复用 primary 的 response，**不再调用第二次 paper-context**。从 response 中记录：
-```
-paper_key              — session 生命周期复用
-title, first_author, year, journal, domain — 不重复调用
-fulltext_path          — 有全文时记录
-note_path              — formal note 路径
-living_memory          — 已沉淀的分面认知记忆（idea_logic/methods_params/research_craft/critique_limits/my_connection）
-user_annotations       — 内置 PDF 阅读器上的高亮与疑问
-prior_notes            — 存在时记录 recheck_targets
-```
-
-> [!important] **Read-Before-Speak 原则**：若 `data.living_memory.facets` 非空，务必先结合既有分面理解承接讨论并验证新问题，避免从零重复泛读；若 `user_annotations.questions` 非空，优先关注用户划出的疑点。
-
-#### 如果 primary 是 search
-
-用户从候选中选择后，再调用一次 paper-context 获取完整信息：
-```bash
-$PYTHON -m paperforge --vault "$VAULT" paper-context <KEY> --json
-```
-
-#### 无结果时
-
-告知用户"未找到匹配论文"。
+- **记忆只做导航，不做证据**：`living_memory` / `prior_notes` 只能记入 `recheck_targets`，不得直接作为答案；每条事实回答必须追溯到本次回查的 Tier 1 原文锚点；若 Board 显示 `user_annotations.questions` 非空，优先关注用户划出的疑点并逐条回原文回应。
+- **单篇范围钉死**：本 session 内 `retrieve` / `read_paper` 的 `paper` / `paper_key` 参数原样贯穿同一 KEY；KEY 非法/未知时停止并报错，不降级全库。
+- **兼容回退（仅限无 MCP / 无 Board 环境）**：仅当 `paperforge_paper_board` 与 `paperforge-daemon paper-board` 均不可用时，才回退使用 `paperforge paper-context <KEY> --json` 取基础元信息，且仍须回到原文核实。
 
 ### Step A3: 初始化 Q&A Session
 
@@ -87,6 +73,8 @@ StructureTree: available / unavailable
 
 ### 检索策略分类
 
+本阶段所有 `retrieve --paper <KEY>` 复用阶段 A 已钉死的 KEY（`paper` 参数原样贯穿，不扩大到全库）。
+
 #### 单事实问题
 
 如"用了多少 Hz"、"样本量是多少"、"用的什么材料"、"随访多久"：
@@ -105,15 +93,10 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 如"实验设计是什么"、"结果如何支持结论"、"Methods 和 Results 是否一致"：
 
-第一次调用加载 StructureTree：
+直接复用阶段 A 中 `paperforge_paper_board(paper_key=<KEY>)` 已返回的 Tier 1 `StructureTree` 导航地图（**不再调用 `paper-context --structure`**），再做单篇深度检索或按页读原文：
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  paper-context <KEY> --structure --json
-```
-
-缓存 `structure.nodes`（session 内不清除）。然后：
-
+- MCP 首选：`paperforge_retrieve(query="<question>", paper=<KEY>, deep=true)` 或 `paperforge_read_paper(paper_key=<KEY>, pages="<目标页码>", with_anchors=true)`；
+- CLI 回退：
 ```bash
 $PYTHON -m paperforge --vault "$VAULT" \
   retrieve "<question>" --paper <KEY> --deep --json
@@ -143,14 +126,7 @@ $PYTHON -m paperforge --vault "$VAULT" \
 - 同一 session 同一图不重复补查
 #### 总结型 / 整篇问题
 
-需要完整全文：
-
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  paper-context <KEY> --structure --json
-```
-
-读取完整 fulltext（使用 paper-context 返回的 `fulltext_path`），做全文分析。
+基于 `paperforge_paper_board(paper_key=<KEY>)` 的 StructureTree 导航地图，使用 `paperforge_read_paper(paper_key=<KEY>, pages="1-...", with_anchors=true)` 分页通读原文并按需调用 `paperforge_view_pdf` 核对关键图表（**不再默认调用 `paper-context --structure`**；仅无 MCP 时回退读取全文）。
 
 ---
 

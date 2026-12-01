@@ -1848,6 +1848,7 @@ pub fn mcp_tools_list() -> Value {
                     "required": ["query"],
                     "properties": {
                         "query": { "type": "string" },
+                        "paper": { "type": "string", "description": "Optional canonical Zotero key, citation_key, or DOI scoping retrieval to a single paper; omitted searches the whole library." },
                         "vault": { "type": "string" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
                         "deep": { "type": "boolean" },
@@ -3129,8 +3130,26 @@ fn execute_mcp_tool_with_meta(
                     return (Ok(tool_err(&e)), Some(vault), None);
                 }
             }
+            // ponytail: optional `paper` must fail closed when explicitly present but
+            // blank/null/non-string/NUL; omitted preserves whole-library behavior.
+            let paper_opt = match args.get("paper") {
+                None => None,
+                Some(v) => match v.as_str() {
+                    Some(raw) => {
+                        let key = raw.trim();
+                        if key.is_empty() {
+                            return (Ok(tool_err("`paper` must not be empty when provided.")), Some(vault), None);
+                        }
+                        if let Err(e) = validate_no_nul(key, "paper") {
+                            return (Ok(tool_err(&e)), Some(vault), None);
+                        }
+                        Some(key.to_string())
+                    }
+                    None => return (Ok(tool_err("`paper` must be a string when provided.")), Some(vault), None),
+                },
+            };
             if let Some(native_res) =
-                try_retrieve_bm25_native(&vault, query, limit, None, dom_opt, deep_flag)
+                try_retrieve_bm25_native(&vault, query, limit, paper_opt.as_deref(), dom_opt, deep_flag)
             {
                 match native_res {
                     Ok(data) => Ok(tool_ok(pf_ok("retrieve", data))),
@@ -3147,6 +3166,9 @@ fn execute_mcp_tool_with_meta(
                 }
                 if let Some(dom) = dom_opt {
                     argv.push(format!("--domain={dom}"));
+                }
+                if let Some(ref key) = paper_opt {
+                    argv.push(format!("--paper={key}"));
                 }
                 argv.push("--".into());
                 argv.push(query.to_string());

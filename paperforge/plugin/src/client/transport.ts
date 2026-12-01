@@ -30,6 +30,8 @@ export interface LongTaskOutcome {
   stderr?: string;
   /** Unified Rust daemon job identifier when executed via `job.stream`. */
   jobId?: string;
+  /** True when the daemon deduplicated a duplicate click onto an already-running job. */
+  deduplicated?: boolean;
   /** End-to-end correlation identifier for daemon jobs, notices, and logs. */
   traceId?: string;
 }

@@ -18,10 +18,10 @@
 
 ---
 
-## Step 1: 定位论文、带锚点读取原文与按需看图（MCP-First）
+## Step 1: 定位论文、Board-first 入口、带锚点读原文与按需看图（MCP-First）
 
 1. 若尚未掌握唯一 `<KEY>`，调用 `paperforge_search` 或 `paperforge_library_query` 定位论文。
-2. 调用 **`paperforge_paper_context`**（`key=<KEY>`, `structure=true`），获取 `paper.has_pdf` / `paper.ocr_status`、`living_memory.facets`、`user_annotations` 及章节树。
+2. 调用 **`paperforge_paper_board`**（`paper_key=<KEY>`）作为唯一单篇入口：直接拿到 Tier 1（`has_pdf` / 索引状态 / 结构树 / 图表清单）、Tier 2（用户高亮与疑问指针）、Tier 3（历史记忆与旧 AI 批注折叠指针）。**不再默认调用 `paperforge_paper_context`**；仅当需要查看特定用户疑问或历史记忆条目正文时，按 ID 调用 `paperforge_pull` 懒加载（记忆仅作 `recheck_targets`，不作证据）。
 3. **带锚点通读原文（无需等待 OCR）**：
    - 调用 **`paperforge_read_paper`**（`paper_key=<KEY>, pages="1-4", with_anchors=true`，按需翻页）。
    - 返回正文每段附带轻量块级锚点 **`[p.N·anchor_id]`**（例如 `[p.3·p3_b012]`；OCR 与非 OCR 原生 PDF 均适用），并在 `objects` 中列出已识别图表 ID。

@@ -564,4 +564,28 @@ describe("convergence tick cutover (Ticket 07 Stage 2 step 1)", () => {
       fs.rmSync(tmpVault, { recursive: true, force: true });
     }
   });
+
+  it("schedules one audit-only upgrade job for an already-current vault", async () => {
+    const plugin = makePlugin(client);
+    const submit = vi.fn().mockResolvedValue({ accepted: true });
+    const sync = vi.fn();
+    plugin.getClient = () =>
+      ({
+        vaultUpgradePlan: async () => ({
+          provenance: { state: "standard_current", needs_upgrade: false },
+          manifest_state: { ocr_page_cache_audit_pending: true },
+        }),
+        daemonSubmitJob: submit,
+        sync,
+      }) as unknown as PaperForgeClient;
+
+    await plugin.refreshUpgradePlan();
+    await plugin.refreshUpgradePlan();
+
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledWith("upgrade.heal", {
+      argv: ["upgrade", "--heal", "--page-cache-audit-only", "--json"],
+    });
+    expect(sync).not.toHaveBeenCalled();
+  });
 });

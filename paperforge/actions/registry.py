@@ -1027,6 +1027,7 @@ def validate_registry(registry: Mapping[str, ActionSpec] | None = None) -> list[
 
 def _index_run_preflight(ctx: ActionContext, request: ActionRequest) -> PreflightResult:
     """Unified incremental index.run preflight (OCR -> Memory -> Embedding)."""
+    from paperforge.core import timing
     from paperforge.services.index_pipeline import plan_index_run
     from paperforge.worker.asset_index import read_index
 
@@ -1044,7 +1045,8 @@ def _index_run_preflight(ctx: ActionContext, request: ActionRequest) -> Prefligh
         )
     keys = None if request.scope.kind == "all" else list(request.scope.keys)
     try:
-        plan = plan_index_run(ctx.vault, keys=keys)
+        with timing.phase("index.preflight"):
+            plan = plan_index_run(ctx.vault, keys=keys)
     except ValueError as exc:
         from paperforge.actions.runner import ActionError
         from paperforge.core.errors import ErrorCode
@@ -1089,6 +1091,34 @@ def _index_run_preflight(ctx: ActionContext, request: ActionRequest) -> Prefligh
                 else f"Incremental embeddings will promote papers to {plan['target_status']}"
             ),
         ),
+    )
+
+
+def index_run_describe_preflight(ctx: ActionContext, request: ActionRequest) -> PreflightResult:
+    """Metadata-only index.run availability for `action describe`.
+
+    Deliberately skips ``plan_index_run`` (a whole-library scan): describing the
+    action must not cost a full-library plan. Scope validation and the locked
+    plan re-check still run at submission time via ``_index_run_preflight``.
+    """
+    from paperforge.worker.asset_index import read_index
+
+    if not ctx.config:
+        return PreflightResult(
+            availability="unavailable",
+            availability_reason_code="action.config_missing",
+            availability_reason="Canonical configuration is missing — run `paperforge config init`",
+        )
+    if read_index(ctx.vault) is None:
+        return PreflightResult(
+            availability="unavailable",
+            availability_reason_code="action.library_index_missing",
+            availability_reason="formal-library.json is missing — run `paperforge sync --rebuild-index`",
+        )
+    return PreflightResult(
+        availability="available",
+        availability_reason_code="action.available",
+        availability_reason="Index action available; per-scope plan is computed at confirmation",
     )
 
 

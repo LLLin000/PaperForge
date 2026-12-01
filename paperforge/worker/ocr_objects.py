@@ -121,7 +121,7 @@ def _write_object_markdown(md: str, dst: Path) -> None:
 def _find_cached_page_image(page_cache_dir: Path | None, page_num: int) -> Path | None:
     if page_cache_dir is None:
         return None
-    for suffix in (".jpg", ".png"):
+    for suffix in (".png", ".jpg"):
         candidate = page_cache_dir / f"page_{page_num:03d}{suffix}"
         if candidate.exists():
             return candidate
@@ -148,36 +148,195 @@ def _resolve_object_crop_pdf_path(
         if candidate.exists():
             return candidate
     return None
-class PageRenderContext:
-    """In-memory page image cache for a single rebuild session.
+_BYTES_PER_PIXEL = 3  # MuPDF pixmaps below are rendered as RGB (csRGB, no alpha).
 
-    Each unique page is rendered at most once via get_pixmap, converted to
-    a PIL Image, and reused across all crop tasks on that page. No full-page
+# Absolute per-page pixel cap: mirrors the migration safety cap so one huge
+# page can never force a whole-page allocation; oversized pages fall through
+# to the existing PDF clip path. ponytail: fixed cap, raise only with streaming compare.
+_MAX_PAGE_PIXELS = 100_000_000
+
+# Default single-task in-memory budget (~64 MiB). The daemon aggregate policy
+# owns the cross-worker total; this caps one rebuild session. Several typical
+# pages fit; a single page no worker should rasterize whole is refused.
+_DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+
+
+def render_workers_default() -> int:
+    """Parallel render workers; ``PAPERFORGE_RENDER_WORKERS`` overrides (0/1 = off).
+
+    Default is conservative (<= 4, at most half the cores) because the daemon's
+    raster budget counts jobs, not processes. Pixels are identical to the
+    in-process path (same MuPDF, matrix and colorspace).
+    """
+    raw = os.environ.get("PAPERFORGE_RENDER_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 0
+    return max(1, min(4, (os.cpu_count() or 2) // 2))
+
+
+_WORKER_DOCS: dict[str, Any] = {}
+
+
+def _render_page_worker(pdf_path: str, page_num: int, width: int, height: int):
+    """Process-pool worker: render one page to raw RGB bytes (no PIL pickling)."""
+    import pymupdf
+
+    doc = _WORKER_DOCS.get(pdf_path)
+    if doc is None:
+        doc = _WORKER_DOCS[pdf_path] = pymupdf.open(pdf_path)
+    page = doc[page_num - 1]
+    rect = page.rect
+    mat = pymupdf.Matrix(width / rect.width, height / rect.height)
+    pix = page.get_pixmap(matrix=mat, colorspace=pymupdf.csRGB, alpha=False)
+    return page_num, width, height, pix.width, pix.height, bytes(pix.samples)
+
+
+class PageRenderContext:
+    """Byte-bounded in-memory page image cache for a single rebuild session.
+
+    Each unique page is rendered at the OCR/page dimensions on first
+    access, returns cached image on subsequent calls. No full-page
     JPG is written to disk.
 
     Thread-safe for serialized page rendering (lock-guarded) and read-only
-    PIL crop reuse across threads.
+    PIL crop reuse across threads. Bounded by pixel bytes (RGB), not entry
+    count: entries are evicted oldest-first until both the entry cap and
+    the byte budget hold. A single page larger than the whole budget is
+    refused without allocating so callers fall through to the existing
+    PDF clip path; evicted images can be rendered again on next access.
+
+    ``prefetch`` optionally renders several pages in parallel processes; the
+    in-flight page count never exceeds ``max_entries`` so the byte budget holds.
     """
-    def __init__(self, pdf_doc):
+    def __init__(self, pdf_doc, max_entries: int = 4, max_bytes: int = _DEFAULT_MAX_BYTES):
         self._doc = pdf_doc
-        self._images: dict[int, Image.Image] = {}
+        self._images: dict[tuple[int, int, int], Image.Image] = {}
+        self._entry_bytes: dict[tuple[int, int, int], int] = {}
+        self._bytes = 0
         self._lock = threading.Lock()
+        self._pool = None
+        try:
+            self._max_entries = max(1, int(max_entries))
+        except (TypeError, ValueError):
+            self._max_entries = 4
+        try:
+            self._max_bytes = max(1, int(max_bytes))
+        except (TypeError, ValueError):
+            self._max_bytes = _DEFAULT_MAX_BYTES
+
+    @property
+    def max_bytes(self) -> int:
+        return self._max_bytes
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
+
+    @property
+    def cache_bytes(self) -> int:
+        with self._lock:
+            return self._bytes
+
+    def _store(self, key: tuple[int, int, int], img) -> None:
+        entry_bytes = img.width * img.height * _BYTES_PER_PIXEL
+        if entry_bytes <= self._max_bytes:
+            self._images[key] = img
+            self._entry_bytes[key] = entry_bytes
+            self._bytes += entry_bytes
+            while len(self._images) > self._max_entries or self._bytes > self._max_bytes:
+                oldest = next(iter(self._images))
+                self._images.pop(oldest)
+                self._bytes -= self._entry_bytes.pop(oldest, 0)
+
+    def prefetch(self, requests, workers: int | None = None) -> int:
+        """Render missing ``(page, width, height)`` requests in parallel.
+
+        Returns the number of pages newly cached. Falls back silently (0) when
+        parallelism is off, the PDF has no path, or anything fails — callers
+        still get the normal lazy render. At most ``max_entries`` pages (and
+        at most what fits the byte budget) are in flight at once.
+        """
+        from PIL import Image as PILImage
+
+        n_workers = render_workers_default() if workers is None else int(workers)
+        path = getattr(self._doc, "name", None)
+        if n_workers <= 1 or self._doc is None or not path:
+            return 0
+        todo: list[tuple[int, int, int]] = []
+        with self._lock:
+            for page_num, w, h in requests:
+                try:
+                    page_num, w, h = int(page_num), int(w), int(h)
+                except (TypeError, ValueError):
+                    continue
+                key = (page_num, w, h)
+                if (
+                    w <= 0 or h <= 0 or key in todo or key in self._images
+                    or w * h > _MAX_PAGE_PIXELS or w * h * _BYTES_PER_PIXEL > self._max_bytes
+                    or not 1 <= page_num <= len(self._doc)
+                ):
+                    continue
+                todo.append(key)
+        if len(todo) < 2:
+            return 0
+        window = max(1, min(self._max_entries, self._max_bytes // max(1, max(w * h for _p, w, h in todo) * _BYTES_PER_PIXEL)))
+        todo = todo[:window]
+        if len(todo) < 2:
+            return 0
+        try:
+            if self._pool is None:
+                from concurrent.futures import ProcessPoolExecutor
+
+                self._pool = ProcessPoolExecutor(max_workers=min(n_workers, window))
+            futures = [self._pool.submit(_render_page_worker, str(path), p, w, h) for p, w, h in todo]
+            done = 0
+            for fut in futures:
+                p, w, h, pw, ph, data = fut.result()
+                img = PILImage.frombytes("RGB", (pw, ph), data)
+                with self._lock:
+                    if (p, w, h) not in self._images:
+                        self._store((p, w, h), img)
+                        done += 1
+            return done
+        except Exception:  # noqa: BLE001 — parallel render is an optimisation only
+            self.close()
+            return 0
+
+    def close(self) -> None:
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # noqa: BLE001
+                pass
 
     def get_page_image(self, page_num: int, page_width: int, page_height: int):
         """Return a PIL Image for the given 1-indexed page number.
 
         Renders the page at the OCR/page dimensions on first access,
-        returns cached image on subsequent calls.
+        returns cached image on subsequent calls. Returns None without
+        allocating when the whole page exceeds the byte budget (callers
+        use the existing PDF clip path instead).
         """
         from PIL import Image as PILImage
 
-        cached = self._images.get(page_num)
-        if cached is not None:
-            return cached
+        try:
+            width, height = int(page_width), int(page_height)
+        except (TypeError, ValueError):
+            return None
+        if width <= 0 or height <= 0:
+            return None
+        if width * height > _MAX_PAGE_PIXELS or width * height * _BYTES_PER_PIXEL > self._max_bytes:
+            return None
+
+        key = (page_num, width, height)
 
         with self._lock:
-            cached = self._images.get(page_num)
-            if cached is not None:
+            if (cached := self._images.pop(key, None)) is not None:
+                self._images[key] = cached
                 return cached
 
             if self._doc is None or page_num < 1 or page_num > len(self._doc):
@@ -190,12 +349,12 @@ class PageRenderContext:
             try:
                 page = self._doc[page_num - 1]
                 rect = page.rect
-                zoom_x = (page_width / rect.width) if page_width > 0 else 2.0
-                zoom_y = (page_height / rect.height) if page_height > 0 else 2.0
+                zoom_x = (width / rect.width) if width > 0 else 2.0
+                zoom_y = (height / rect.height) if height > 0 else 2.0
                 mat = pymupdf.Matrix(zoom_x, zoom_y)
                 pix = page.get_pixmap(matrix=mat, colorspace=pymupdf.csRGB, alpha=False)
                 img = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                self._images[page_num] = img
+                self._store(key, img)
                 return img
             except Exception:
                 return None
@@ -235,13 +394,17 @@ def _crop_asset_from_pdf(
     page_render_context: PageRenderContext | None = None,
     use_disk_page_cache: bool = True,
     return_result: bool = False,
+    page_image_provider: Callable[[int], Path | None] | None = None,
 ) -> bool | CropResult:
     """Crop an asset while retaining the legacy bool return by default.
 
     ``return_result=True`` is used by object materialization to persist the
     existing seam's failure stage/reason without changing crop behavior.
+    ``page_image_provider`` is a lazy persisted provider-image fallback
+    (first OCR only): consulted only when the PDF cannot deliver the page
+    and no rotation applies, so pages with no other source still crop while
+    pages the PDF serves never fetch. Rebuild passes none (stays offline).
     """
-
     def finish(result: CropResult) -> bool | CropResult:
         return result if return_result else result.success
 
@@ -256,6 +419,25 @@ def _crop_asset_from_pdf(
         with contextlib.suppress(Exception):
             dst.unlink()
 
+    def _provider_image_result() -> CropResult | None:
+        """Lazy persisted provider-image fallback; None when unavailable."""
+        if rotation_deg or page_image_provider is None:
+            return None
+        try:
+            fallback_path = page_image_provider(page_num)
+        except Exception:
+            return None
+        if fallback_path is None:
+            return None
+        try:
+            from paperforge.worker.ocr import crop_block_asset
+        except ImportError:
+            return CropResult(False, "crop", "crop_dependency_missing")
+        try:
+            ok = crop_block_asset(fallback_path, list(numeric_bbox), dst)
+        except Exception:
+            return CropResult(False, "crop", "crop_failed")
+        return CropResult(bool(ok), "materialize" if ok else "crop", "success" if ok else "crop_failed")
     # ── 1. In-memory PageRenderContext path ──
     if (
         page_render_context is not None
@@ -274,28 +456,8 @@ def _crop_asset_from_pdf(
                 return finish(CropResult(False, "crop", "crop_write_failed"))
         # fall through if page rendering failed
 
-    # ── 1b. Out-of-range page fallback ──
-    # Rebuild mode renders from the PDF so it stays deterministic, but an OCR
-    # page can exceed the PDF page count (a supplement replaced the main file).
-    # In that case an existing cached page image is better evidence than a
-    # silently missing asset.
-    if not use_disk_page_cache and page_cache_dir is not None and not rotation_deg:
-        cached_page_image = _find_cached_page_image(page_cache_dir, page_num)
-        if cached_page_image is not None:
-            try:
-                from paperforge.worker.ocr import crop_block_asset
-            except ImportError:
-                return finish(CropResult(False, "crop", "crop_dependency_missing"))
-            try:
-                ok = crop_block_asset(cached_page_image, list(numeric_bbox), dst)
-            except Exception:
-                return finish(CropResult(False, "crop", "crop_failed"))
-            return finish(
-                CropResult(bool(ok), "materialize" if ok else "crop", "success" if ok else "crop_failed")
-            )
-
-    # ── 2. Disk page cache path (only when use_disk_page_cache=True) ──
-    if use_disk_page_cache and page_cache_dir is not None and not rotation_deg:
+    # Historical page raster is a fallback even for offline rebuild.
+    if page_cache_dir is not None and not rotation_deg:
         cached_page_image = _find_cached_page_image(page_cache_dir, page_num)
         if cached_page_image is not None:
             try:
@@ -317,13 +479,25 @@ def _crop_asset_from_pdf(
         try:
             doc = pdf_doc_provider()
         except Exception:
+            _fb = _provider_image_result()
+            if _fb is not None:
+                return finish(_fb)
             return finish(CropResult(False, "pdf_open", "pdf_provider_failed"))
         if doc is None:
+            _fb = _provider_image_result()
+            if _fb is not None:
+                return finish(_fb)
             return finish(CropResult(False, "pdf_open", "pdf_not_available"))
     if doc is None:
         if pdf_path is None:
+            _fb = _provider_image_result()
+            if _fb is not None:
+                return finish(_fb)
             return finish(CropResult(False, "pdf_open", "pdf_not_available"))
         if not pdf_path.exists():
+            _fb = _provider_image_result()
+            if _fb is not None:
+                return finish(_fb)
             return finish(CropResult(False, "pdf_open", "pdf_not_found"))
         try:
             import pymupdf
@@ -332,6 +506,9 @@ def _crop_asset_from_pdf(
         try:
             created_doc = pymupdf.open(str(pdf_path))
         except Exception:
+            _fb = _provider_image_result()
+            if _fb is not None:
+                return finish(_fb)
             return finish(CropResult(False, "pdf_open", "pdf_open_failed"))
         doc = created_doc
 
@@ -364,7 +541,8 @@ def _crop_asset_from_pdf(
                 except ImportError:
                     return finish(CropResult(False, "page_render", "page_render_dependency_missing"))
                 try:
-                    page_image_path = page_cache_dir / f"page_{page_num:03d}.jpg"
+                    # Unified local PDF page raster format: always .png (.jpg is reserved for provider downloads).
+                    page_image_path = page_cache_dir / f"page_{page_num:03d}.png"
                     rendered = render_pdf_page_cached(
                         doc,
                         page_num,
@@ -387,6 +565,9 @@ def _crop_asset_from_pdf(
             return finish(CropResult(False, "crop", "crop_dependency_missing"))
         try:
             if page_num < 1 or page_num > len(doc):
+                _fb = _provider_image_result()
+                if _fb is not None:
+                    return finish(_fb)
                 return finish(CropResult(False, "crop", "page_out_of_range"))
             page = doc[page_num - 1]
             pdf_rect = page.rect
@@ -400,7 +581,10 @@ def _crop_asset_from_pdf(
             )
             zoom = 4.0
             mat = pymupdf.Matrix(zoom, zoom)
-            pix = page.get_pixmap(matrix=mat, clip=rect)
+            try:
+                pix = page.get_pixmap(matrix=mat, clip=rect)
+            except Exception:
+                return finish(_provider_image_result() or CropResult(False, "crop", "crop_failed"))
             dst.parent.mkdir(parents=True, exist_ok=True)
             if rotation_deg:
                 import io
@@ -471,6 +655,7 @@ def _write_figure_object_task(
     use_disk_page_cache: bool = False,
     asset_dir: Path,
     render_dir: Path,
+    page_image_provider: Callable[[int], Path | None] | None = None,
 ) -> dict[str, Any]:
     """Extract crop and write markdown for one figure/cluster object."""
     fig_id = data["fig_id"]
@@ -504,6 +689,7 @@ def _write_figure_object_task(
                 page_render_context=page_render_context,
                 use_disk_page_cache=use_disk_page_cache,
                 return_result=True,
+                page_image_provider=page_image_provider,
             )
         )
         attempts.append(result)
@@ -543,6 +729,7 @@ def _write_table_object_task(
     use_disk_page_cache: bool = False,
     asset_dir: Path,
     render_dir: Path,
+    page_image_provider: Callable[[int], Path | None] | None = None,
 ) -> dict[str, Any]:
     """Extract crop and write markdown for one table object."""
     tbl_id = data["tbl_id"]
@@ -573,6 +760,7 @@ def _write_table_object_task(
                 page_render_context=page_render_context,
                 use_disk_page_cache=use_disk_page_cache,
                 return_result=True,
+                page_image_provider=page_image_provider,
             )
         )
         attempts.append(result)
@@ -611,6 +799,7 @@ def _write_orphan_object_task(
     use_disk_page_cache: bool = False,
     asset_dir: Path,
     render_dir: Path,
+    page_image_provider: Callable[[int], Path | None] | None = None,
 ) -> dict[str, Any]:
     """Extract crop and write markdown for one orphan object."""
     orphan_id = data["orphan_id"]
@@ -638,6 +827,7 @@ def _write_orphan_object_task(
                     page_render_context=page_render_context,
                     use_disk_page_cache=use_disk_page_cache,
                     return_result=True,
+                    page_image_provider=page_image_provider,
                 )
             )
         )
@@ -1222,12 +1412,15 @@ def extract_and_write_objects(
     structured_blocks: list[dict] | None = None,
     use_disk_page_cache: bool = True,
     dry_run: bool = False,
+    page_image_provider: Callable[[int], Path | None] | None = None,
 ) -> dict[str, Any] | None:
     """Materialize figure/table objects transactionally.
 
     Collision or write failures abort before any target is replaced; staged
     outputs are committed only after the whole manifest validates. ``dry_run``
-    returns the manifest without touching the filesystem.
+    returns the manifest without touching the filesystem. ``page_image_provider``
+    is the lazy persisted provider-image fallback (first OCR only); rebuild
+    omits it and stays offline.
     """
     figure_inventory = figure_inventory if isinstance(figure_inventory, dict) else {}
     table_inventory = table_inventory if isinstance(table_inventory, dict) else {}
@@ -1302,52 +1495,79 @@ def extract_and_write_objects(
         records: list[dict[str, Any]] = []
         try:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = []
-                for task_type, data in tasks:
+                def _submit(task_type: str, data: dict[str, Any]):
                     if task_type == "figure":
-                        futures.append(
-                            executor.submit(
-                                _write_figure_object_task,
-                                data,
-                                pdf_path=pdf_path,
-                                page_cache_dir=page_cache_dir,
-                                page_render_context=page_render_ctx,
-                                use_disk_page_cache=use_disk_page_cache,
-                                asset_dir=stage_assets / "figures",
-                                render_dir=stage_render / "figures",
-                            )
+                        return executor.submit(
+                            _write_figure_object_task,
+                            data,
+                            pdf_path=pdf_path,
+                            page_cache_dir=page_cache_dir,
+                            page_render_context=page_render_ctx,
+                            use_disk_page_cache=use_disk_page_cache,
+                            asset_dir=stage_assets / "figures",
+                            render_dir=stage_render / "figures",
+                            page_image_provider=page_image_provider,
                         )
-                    elif task_type == "table":
-                        futures.append(
-                            executor.submit(
-                                _write_table_object_task,
-                                data,
-                                pdf_path=pdf_path,
-                                page_cache_dir=page_cache_dir,
-                                page_render_context=page_render_ctx,
-                                use_disk_page_cache=use_disk_page_cache,
-                                asset_dir=stage_assets / "tables",
-                                render_dir=stage_render / "tables",
-                            )
+                    if task_type == "table":
+                        return executor.submit(
+                            _write_table_object_task,
+                            data,
+                            pdf_path=pdf_path,
+                            page_cache_dir=page_cache_dir,
+                            page_render_context=page_render_ctx,
+                            use_disk_page_cache=use_disk_page_cache,
+                            asset_dir=stage_assets / "tables",
+                            render_dir=stage_render / "tables",
+                            page_image_provider=page_image_provider,
                         )
-                    elif task_type == "orphan":
-                        futures.append(
-                            executor.submit(
-                                _write_orphan_object_task,
-                                data,
-                                pdf_path=pdf_path,
-                                page_cache_dir=page_cache_dir,
-                                page_render_context=page_render_ctx,
-                                use_disk_page_cache=use_disk_page_cache,
-                                asset_dir=stage_assets / "orphans",
-                                render_dir=stage_render / "figures",
-                            )
+                    if task_type == "orphan":
+                        return executor.submit(
+                            _write_orphan_object_task,
+                            data,
+                            pdf_path=pdf_path,
+                            page_cache_dir=page_cache_dir,
+                            page_render_context=page_render_ctx,
+                            use_disk_page_cache=use_disk_page_cache,
+                            asset_dir=stage_assets / "orphans",
+                            render_dir=stage_render / "figures",
+                            page_image_provider=page_image_provider,
                         )
-                for future in as_completed(futures):
-                    record = future.result()
-                    if isinstance(record, dict):
-                        records.append(record)
+                    return None
+
+                def _page_key(data: dict[str, Any]) -> tuple[int, int, int]:
+                    try:
+                        return int(data["page"]), int(data["page_width"]), int(data["page_height"])
+                    except (KeyError, TypeError, ValueError):
+                        return (0, 0, 0)
+
+                # Parallel prefetch only when a render context exists and workers>1;
+                # otherwise a single window with the original submission order.
+                windows: list[list[tuple[str, dict[str, Any]]]] = [list(tasks)]
+                if page_render_ctx is not None and render_workers_default() > 1 and len(tasks) > 1:
+                    ordered = sorted(tasks, key=lambda td: _page_key(td[1]))
+                    windows = []
+                    cur: list[tuple[str, dict[str, Any]]] = []
+                    cur_pages: set[tuple[int, int, int]] = set()
+                    for item in ordered:
+                        k = _page_key(item[1])
+                        if k not in cur_pages and len(cur_pages) >= page_render_ctx.max_entries:
+                            windows.append(cur)
+                            cur, cur_pages = [], set()
+                        cur.append(item)
+                        cur_pages.add(k)
+                    if cur:
+                        windows.append(cur)
+                for window in windows:
+                    if page_render_ctx is not None and len(windows) > 1:
+                        page_render_ctx.prefetch([_page_key(d) for _t, d in window])
+                    futures = [f for f in (_submit(tt, dd) for tt, dd in window) if f is not None]
+                    for future in as_completed(futures):
+                        record = future.result()
+                        if isinstance(record, dict):
+                            records.append(record)
         finally:
+            if page_render_ctx is not None:
+                page_render_ctx.close()
             if doc is not None:
                 with contextlib.suppress(Exception):
                     doc.close()

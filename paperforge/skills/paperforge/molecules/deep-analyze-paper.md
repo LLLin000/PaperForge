@@ -42,76 +42,25 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 如果已有唯一 KEY，直接进入 Step 0。
 
-### Step 0: paper-context with StructureTree
+### Step 0: Board-first 入口（唯一默认入口，不预加载完整历史 Context）
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  paper-context <zotero_key> --structure --json
-```
+1. 调用 `paperforge_brief(paper_key=<KEY>)` 确认 `capabilities.safe_read` / `safe_write` 与活跃作业 `hints`。
+2. 调用 **`paperforge_paper_board(paper_key=<KEY>)`** 获取单篇状态板：
+   - **Tier 1（唯一事实底座）**：索引/OCR 状态、StructureTree 章节导航地图、图表清单与页码范围；若 OCR 尚未完成，提示用户先运行索引/OCR 后停止。
+   - **Tier 2（用户信号）**：若 Board 显示存在 `user_annotations.questions` 或用户高亮，仅按 ID 调 `paperforge_pull` 拉取用户疑问正文，Pass 2/3 必须逐条回原文核实并回应。
+   - **Tier 3（折叠指针，不默认展开）**：`living_memory` / `prior_notes` / 旧 AI 批注只记录为 `recheck_targets`；**禁止在精读开始前全量展开历史总结**，避免历史 AI 结论污染本次独立判断。
+3. **事实读取统一走 Tier 1 原文工具**：
+   - 按章节/页码分页读原文：`paperforge_read_paper(paper_key=<KEY>, pages="...", with_anchors=true)`；
+   - 单篇定向查证：`paperforge_retrieve(query="...", paper=<KEY>)`；
+   - Pass 2 逐图核查：`paperforge_view_pdf(paper_key=<KEY>, object_id="figure_001")`（或按 `page` / `bbox` 看原图）。
 
-检查返回 JSON：
+**StructureTree 导航规则：**
+- StructureTree 是**导航地图，不是全文内容替代品**。用于确定章节父子关系、`document_order` 与判断 evidence 所在章节；若暂不可用（`structure_available = false`），按 `paperforge_read_paper` 分页通读与单篇 `retrieve` 继续，不终止精读。
+- **不要硬编码英文章节标题**，优先识别 Methods / Results / Discussion 语义角色（如 Materials and Methods / Experimental / Findings 等变体）。
 
-- `ok: false` → 报告 `error.message`，停止
-- `data.paper.ocr_status != "done"` → "OCR 未完成，请先运行 paperforge ocr"，停止
-- `data.paper.analyze != true` → "analyze 未开启，请在 formal note frontmatter 中设为 true"，停止
-
-**检查 structure：**
-
-```text
-data.structure == null → 章节树暂不可用
-  → 继续原有 fulltext + pf_deep.py 工作流
-  → 不使用 node/path 导航
-  → 不终止精读
-  → structure_available = false
-```
-
-data.structure 非 null 时，读取 StructureTree：
-
-```text
-data.structure.version   — 结构版本（与检索结果中的 structure_version 对照）
-data.structure.nodes[]   — 章节导航地图
-
-每个 node 包含：
-  node_id               — 节点 ID
-  parent_id             — 父节点 ID（null = root）
-  title                 — 章节标题
-  path                  — 章节路径数组
-  depth                 — 深度
-  own_block_count       — 本节点包含的 block 数
-  page_span             — 跨页范围
-  document_order        — 文档内顺序
-structure_available = true
-```
-
-StructureTree 是**导航地图，不是全文内容替代品**。用于确定章节父子关系、document order、判断 evidence 所在章节。
-
-**不要硬编码英文章节标题。** 优先识别 Methods / Results / Discussion 语义角色；
-找不到标准标题时，按 `document_order` 和 `path` 判断。很多论文使用 Materials and Methods、Experimental、Findings 等变体。
-详细内容仍由 `pf_deep.py prepare`、fulltext、figure/table 素材、chart-reading atom 提供。
-
-**检查 living_memory 与 user_annotations（来自内置 PDF 批注器与记忆层）：**
-
-- 若 `data.living_memory.facets` 非空：先读取既有各维度记忆，使本次精读在前置认知基础上纵深验证，而非机械重复；
-- 若 `data.user_annotations.total > 0`：
-  - `user_annotations.questions` 为用户在阅读 PDF 时标记的疑问批注，Pass 2/3 **必须**逐条回到原文核实并在 `#### 遗留问题` 或对应章节给出明确回答
-  - `user_annotations.highlights`（含 `evidence`、`method`、`quote` 及框选截图 `embed_wikilink`）可作为优先关注锚点与直接证据候选，但仍须对照原文核实页码与上下文
-
-**检查 prior_notes：**
-
-- 如果存在 `data.prior_notes`，逐条看 `verified` 字段
-- `verified: false` 的条目记入 recheck_targets，精读时必须回原文复核
-- `verified: true` → 可作为已核过的历史记录和复查优先级；**仍不能脱离原文直接回答事实问题**（见 SKILL.md §5 Reading-Log Safety Rule）
-
-**记录关键路径与隐藏约束：**
-
-- `data.paper.note_path`
-- `data.paper.fulltext_path`（位于 `.paperforge/ocr/<KEY>/fulltext.md` 或 `<system_dir>/PaperForge/ocr/<KEY>/fulltext.md`，仅作机器只读来源；**禁止修改 fulltext.md 或提示用户在 fulltext.md 上写批注**，用户批注统一在 Obsidian 内置 PDF 阅读器完成后写入旁路 `annotations.jsonl`）
-- 正式笔记中的图表图片嵌入使用工作区独立命名格式 `![[<KEY>_figure_001.jpg]]` / `![[<KEY>_table_001.jpg]]`
-- `data.structure.version`（仅当 structure 非 null）
-- `data.structure.nodes`（仅当 structure 非 null）
-- `structure_available`
-- `user_annotations`
-- `recheck_targets`
+**兼容回退（仅按需调用，非默认步骤）：**
+- 仅当需要通过旧 `pf_deep.py prepare/write` 脚本写入 Obsidian formal note（需获取 `note_path`、`analyze` 开关），或处于无 MCP/Board 的纯终端环境时，才按需执行一次 `paperforge paper-context <zotero_key> --json` 获取路径与 `analyze` 标志；严禁把其中的 `living_memory` / `prior_notes` 直接当作原文事实，也禁止修改或提示用户在 `.paperforge/ocr/<KEY>/fulltext.md` 上写批注。
+- 正式笔记中的图表图片嵌入使用工作区独立命名格式 `![[<KEY>_figure_001.jpg]]` / `![[<KEY>_table_001.jpg]]`。
 
 ---
 

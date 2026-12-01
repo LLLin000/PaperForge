@@ -495,6 +495,7 @@ export interface VaultUpgradePlanDto {
   manifest_state?: {
     heal_pending?: boolean;
     post_upgrade_sync_pending?: boolean;
+    ocr_page_cache_audit_pending?: boolean;
   };
   rollback_available: boolean;
   category_a_auto: VaultUpgradeItemDto[];
@@ -1931,6 +1932,86 @@ export class PaperForgeClient {
     }
   }
 
+  async storageReport(refresh = false): Promise<Record<string, unknown>> {
+    const argv = ["storage", "report", "--json"];
+    if (refresh) argv.splice(2, 0, "--refresh");
+    if (refresh) this.invalidateCache();
+    return this._cachedRead("storage:report", 30000, async () =>
+      this._executePfResult<Record<string, unknown>>(argv, {
+        timeoutMs: 120000,
+      })
+    );
+  }
+
+  async storageCompact(
+    apply = false,
+    force = false
+  ): Promise<Record<string, unknown>> {
+    const argv = ["storage", "compact", "--json"];
+    if (apply) argv.splice(2, 0, "--apply");
+    if (force) argv.splice(2, 0, "--force");
+    try {
+      return await this._executePfResult<Record<string, unknown>>(argv, {
+        timeoutMs: 300000,
+      });
+    } finally {
+      if (apply) this.invalidateCache();
+    }
+  }
+
+  async storageTrashPurge(opts: {
+    group?: string;
+    trashIds?: string[];
+    all?: boolean;
+    yes: boolean;
+  }): Promise<Record<string, unknown>> {
+    const argv = ["storage", "trash-purge"];
+    if (opts.all) argv.push("--all");
+    if (opts.group) argv.push("--group", opts.group);
+    if (Array.isArray(opts.trashIds)) {
+      for (const id of opts.trashIds) {
+        if (id) argv.push("--trash-id", id);
+      }
+    }
+    if (opts.yes) argv.push("--yes");
+    argv.push("--json");
+    try {
+      return await this._executePfResult<Record<string, unknown>>(argv, {
+        timeoutMs: 120000,
+      });
+    } finally {
+      this.invalidateCache();
+    }
+  }
+
+  async storageTrashRestore(trashId: string): Promise<Record<string, unknown>> {
+    try {
+      return await this._executePfResult<Record<string, unknown>>(
+        ["storage", "trash-restore", "--trash-id", trashId, "--json"],
+        { timeoutMs: 60000 }
+      );
+    } finally {
+      this.invalidateCache();
+    }
+  }
+
+  async storageCacheQuarantine(
+    apply = false,
+    refresh = false
+  ): Promise<Record<string, unknown>> {
+    const argv = ["storage", "cache-quarantine"];
+    if (apply) argv.push("--apply");
+    if (refresh) argv.push("--refresh");
+    argv.push("--json");
+    try {
+      return await this._executePfResult<Record<string, unknown>>(argv, {
+        timeoutMs: 300000,
+      });
+    } finally {
+      if (apply) this.invalidateCache();
+    }
+  }
+
   /** #174 RC: ChromaDB -> sqlite-vec backend migration. */
   async embedMigrate(): Promise<unknown> {
     try {
@@ -2202,13 +2283,51 @@ export class PaperForgeClient {
    * Uses buildActionArgv(req) as the single authoritative argv constructor,
    * preserving scope, keys, confirm, and follow flags across both branches.
    *
+   * `index.run` resolves its static execution_mode from the cached
+   * `action list` rows: `action describe index.run` runs a full-library
+   * preflight (AllScope plan) backend-side, so it must never sit between
+   * confirmation and dispatch. A missing list entry fails closed here;
+   * every other action still uses `describeAction` unchanged.
+   *
    * Mutation: NEVER deduplicated. Bumps epoch on completion.
    */
   async runAction(
     req: ActionRequest,
     streamOptions?: StreamOptions
   ): Promise<ActionRunResult> {
-    const desc = await this.describeAction(req.action_id);
+    // ponytail: index.run-only static seam; non-index actions keep describe.
+    let desc: ActionDescriptor | undefined;
+    if (req.action_id === "index.run") {
+      const actions = await this.listActions();
+      desc = actions.find((a) => a.action_id === "index.run");
+      if (!desc?.execution_mode) {
+        traceRecord({
+          ts: Date.now(),
+          kind: "error",
+          op: "action.index.run",
+          ok: false,
+          code: "action.unavailable",
+        });
+        return {
+          ok: false,
+          payload: {
+            ok: false,
+            action_id: req.action_id,
+            availability: "unavailable",
+            availability_reason:
+              "index.run descriptor missing from action list",
+            error: {
+              code: "action.unavailable",
+              message: "index.run descriptor missing from action list",
+              details: {},
+            },
+          },
+          exitCode: 1,
+        };
+      }
+    } else {
+      desc = await this.describeAction(req.action_id);
+    }
     const localBusy =
       desc?.execution_mode === "stream" && this.isOperationActive();
     if (
@@ -3083,6 +3202,7 @@ export class PaperForgeClient {
     priorityKey?: string;
     limit?: number;
     backfillOcr?: boolean;
+    pageCacheAuditOnly?: boolean;
   }): Promise<VaultUpgradeHealResultDto> {
     const argv = ["upgrade", "--heal", "--json"];
     if (opts?.priorityKey) argv.push("--priority-key", opts.priorityKey);
@@ -3090,6 +3210,7 @@ export class PaperForgeClient {
       argv.push("--limit", String(opts.limit));
     }
     if (opts?.backfillOcr) argv.push("--backfill-ocr");
+    if (opts?.pageCacheAuditOnly) argv.push("--page-cache-audit-only");
     try {
       return await this._executePfResult<VaultUpgradeHealResultDto>(argv, {
         timeoutMs: 300000,

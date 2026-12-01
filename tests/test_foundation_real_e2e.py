@@ -510,6 +510,19 @@ def test_e2e_pdf_replacement_invalidates_full_index_and_rust_surfaces(tmp_path: 
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
     assert plan_index_run(vault, keys=["K_REP"])["already_indexed_keys"] == ["K_REP"]
 
+    # A failed publication can leave all old-looking files and vectors present.
+    from paperforge.config import paperforge_paths
+    from paperforge.worker.ocr_hash import clear_result_hash_pending, create_result_hash_pending
+
+    paper_dir = paperforge_paths(vault)["ocr"] / "K_REP"
+    create_result_hash_pending(paper_dir)
+    pending_board = _stdio_exec(bin_path, vault, ["paper-board", "K_REP", "--json"])["data"]
+    pending_base = _stdio_exec(bin_path, vault, ["memory-card", "base-snapshot", "--json"])["data"]
+    assert pending_board["tier1_inventory"]["index_status"] == "needs_repair"
+    assert pending_base["rows"]["K_REP"]["index_status"] == "needs_repair"
+    assert get_base_table_snapshot(vault)["rows"]["K_REP"]["index_status"] == "needs_repair"
+    clear_result_hash_pending(paper_dir)
+
     # Mutate PDF content on disk
     pdf_path = vault / "Resources" / "Literature" / "Ortho" / "K_REP - Study" / "K_REP.pdf"
     pdf_path.write_bytes(_make_valid_pdf_bytes("K_REP completely replaced version 2"))

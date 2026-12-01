@@ -22,6 +22,7 @@ import {
   patchEntryWorkflowState,
 } from "../constants";
 import { t } from "../i18n";
+import type { ActiveBackgroundTask } from "../main";
 import { formatHumanError } from "../services/feedback";
 import { classifyError } from "../services/python-bridge";
 import {
@@ -32,6 +33,7 @@ import { getDisclosureState, toggleDisclosureState } from "../utils/disclosure";
 import { checkOrphanState } from "./modals";
 import { orchestrateFromSync } from "../services/next-actions-bridge";
 import {
+  type BaseTableSnapshotDto,
   type MemoryHistoryEntryDto,
   type PaperMemoryCardDto,
   type PaperVersionInfoDTO,
@@ -78,6 +80,7 @@ export class PaperForgeStatusView extends ItemView {
   _currentPaperEntry: Record<string, any> | null = null;
   _currentFilePath: string | null = null;
   _cachedItems: any[] | null = null;
+  private _baseSnapshot: BaseTableSnapshotDto | null = null;
   _modeSubscribers: { event: string; ref: any }[] = [];
 
   _getClient(): PaperForgeClient | null {
@@ -86,6 +89,17 @@ export class PaperForgeStatusView extends ItemView {
       return plugin.getClient();
     }
     return null;
+  }
+
+  private _snapshotHost():
+    | {
+        getBaseSnapshotCache?: () => BaseTableSnapshotDto | null;
+        refreshBaseSnapshot?: () => Promise<BaseTableSnapshotDto | null>;
+      }
+    | undefined {
+    return (
+      this.app as App & { plugins?: { plugins?: Record<string, object> } }
+    ).plugins?.plugins?.paperforge;
   }
 
   _resolvePython(): { path: string; args: string[] } | null {
@@ -204,6 +218,9 @@ export class PaperForgeStatusView extends ItemView {
     this._modeSubscribers = [];
     this._leafChangeTimer = null;
     this._setupEventSubscriptions();
+    const host = this._snapshotHost();
+    this._baseSnapshot = host?.getBaseSnapshotCache?.() ?? null;
+    if (!this._baseSnapshot) void host?.refreshBaseSnapshot?.();
     this._fetchVersion();
     void this._bootstrapDashboard();
 
@@ -481,13 +498,7 @@ export class PaperForgeStatusView extends ItemView {
           plugins?: Record<
             string,
             {
-              getActiveBackgroundTasks?: () => Array<{
-                kind: "sync" | "ocr" | "embed" | "heal";
-                label: string;
-                current?: number;
-                total?: number;
-                key?: string;
-              }>;
+              getActiveBackgroundTasks?: () => ActiveBackgroundTask[];
               openPaperPdf?: (key: string) => Promise<void>;
               openOcrDiagnostic?: (key?: string) => void;
             }
@@ -505,7 +516,7 @@ export class PaperForgeStatusView extends ItemView {
       row.createEl("span", { cls: "pf-activity-strip-dot" });
       row.createEl("span", {
         cls: "pf-activity-strip-label",
-        text: task.label,
+        text: task.kind === "index" ? task.phase || task.label : task.label,
       });
       if (
         typeof task.current === "number" &&
@@ -717,8 +728,15 @@ export class PaperForgeStatusView extends ItemView {
     const entry =
       this._getCachedIndex().find((item: any) => item.zotero_key === key) ||
       null;
-    // No frontmatter overlay: the cached entry is already the Python DTO.
-    return entry;
+    const row = this._baseSnapshot?.rows[key];
+    return entry && row
+      ? {
+          ...entry,
+          index_status: row.index_status ?? entry.index_status,
+          valid_vector_count:
+            row.valid_vector_count ?? entry.valid_vector_count,
+        }
+      : entry;
   }
 
   _patchCachedEntry(key: string, patch: any) {
@@ -1100,7 +1118,16 @@ export class PaperForgeStatusView extends ItemView {
     const view = this._contentEl.createEl("div", {
       cls: "paperforge-global-view",
     });
-    const items = this._getCachedIndex();
+    const library = view.createEl("div", { cls: "pf-library-snapshot-host" });
+    this._renderLibrarySnapshot(library);
+    this._renderGlobalControls(view);
+  }
+
+  private _renderLibrarySnapshot(view: HTMLElement): void {
+    view.empty();
+    const items = this._baseSnapshot
+      ? Object.values(this._baseSnapshot.rows)
+      : this._getCachedIndex();
     const totalPapers = items.length;
     let pdfReady = 0,
       ocrDone = 0,
@@ -1196,6 +1223,9 @@ export class PaperForgeStatusView extends ItemView {
         text: parts.join(" · "),
       });
     }
+  }
+
+  private _renderGlobalControls(view: HTMLElement): void {
     const statusSection = view.createEl("div", {
       cls: "paperforge-system-status",
     });
@@ -5326,14 +5356,51 @@ export class PaperForgeStatusView extends ItemView {
       if (!this.containerEl?.isConnected) return;
       this._renderGlobalActivityStrip();
       this._renderUpgradeBanner();
-      const changed = (payload as { changedKeys?: string[] } | undefined)
-        ?.changedKeys;
+      const state = payload as
+        | {
+            changedKeys?: string[];
+            assetsChanged?: boolean;
+            snapshot?: BaseTableSnapshotDto | null;
+          }
+        | undefined;
+      // Progress can carry a paper key, but it is not an asset publication.
+      if (state?.assetsChanged === false) return;
+      const changed = state?.changedKeys;
       if (Array.isArray(changed) && changed.length > 0) {
         for (const k of changed) {
           this._memoryCardCache.delete(k);
         }
       } else {
         this._memoryCardCache.clear();
+      }
+      if (state?.assetsChanged && state.snapshot) {
+        const previous = this._baseSnapshot?.rows;
+        const rows = state.snapshot.rows;
+        this._baseSnapshot = state.snapshot;
+        const rowChanged = (key: string) => {
+          const a = previous?.[key];
+          const b = rows[key];
+          return (
+            a?.index_status !== b?.index_status ||
+            a?.has_pdf !== b?.has_pdf ||
+            a?.ocr_status !== b?.ocr_status ||
+            a?.deep_reading_status !== b?.deep_reading_status ||
+            a?.valid_vector_count !== b?.valid_vector_count
+          );
+        };
+        if (this._currentMode === "global") {
+          const library = this._contentEl?.querySelector<HTMLElement>(
+            ".pf-library-snapshot-host"
+          );
+          if (library) this._renderLibrarySnapshot(library);
+        } else if (
+          this._currentMode === "paper" &&
+          this._currentPaperKey &&
+          rowChanged(this._currentPaperKey)
+        ) {
+          void this._refreshCurrentMode();
+          return;
+        }
       }
       if (
         this._currentMode === "paper" &&

@@ -842,9 +842,14 @@ fn inspect_ocr_asset_core(
     }
 
     let db_st = db_ocr_status.trim().to_ascii_lowercase();
-    if meta_derived_stale
-        || matches!(meta_status.as_str(), "failed" | "error" | "done_incomplete")
-        || matches!(db_st.as_str(), "failed" | "error" | "done_incomplete")
+    let meta_terminal = matches!(meta_status.as_str(), "done" | "done_degraded");
+    let db_terminal = matches!(db_st.as_str(), "done" | "done_degraded");
+    let projection_stale = meta_terminal && !db_st.is_empty() && !db_terminal;
+    if result_hash_pending
+        || meta_derived_stale
+        || projection_stale
+        || matches!(meta_status.as_str(), "failed" | "error" | "fatal_error" | "done_incomplete")
+        || matches!(db_st.as_str(), "failed" | "error" | "fatal_error" | "done_incomplete")
     {
         return (
             OcrAssetValidity {
@@ -986,6 +991,8 @@ pub(crate) fn probe_ocr_asset_summary_readonly(
             meta_corrupt = true;
         }
     }
+    // A complete-looking set of files is not usable until its publisher commits.
+    meta_derived_stale |= ocr_dir.join("index").join("result-hash.pending").exists();
 
     let pdf_probe = if stored_fp.starts_with("sha256:") {
         if let Some((pp, meta)) = pdf_with_meta {
@@ -2281,13 +2288,19 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
     } else {
         resolved.ocr_status.as_str()
     };
-    let index_status = derive_index_status(
-        resolved.has_pdf,
-        effective_ocr_status,
-        effective_body_cnt,
-        effective_vec_cnt,
-        has_blocks_structured,
-    );
+    // Match Base: a recorded PDF with no readable file and no usable OCR
+    // is not an actionable repair. Preserve metadata that recorded the PDF.
+    let index_status = if resolved.has_pdf && resolved.pdf_path.is_none() && !has_blocks_structured {
+        "no_pdf"
+    } else {
+        derive_index_status(
+            resolved.has_pdf,
+            effective_ocr_status,
+            effective_body_cnt,
+            effective_vec_cnt,
+            has_blocks_structured,
+        )
+    };
 
     let structure_valid = validity.usable;
     let structure_tree = if structure_valid {
@@ -3739,5 +3752,48 @@ pub fn try_handle_paper_board_cli(vault: &Path, argv: &[String]) -> Option<(i32,
             let err = pf_err(sub, code, &msg, json!({}), &[]);
             Some((1, format!("{err}\n"), String::new()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_ocr_asset_flags_projection_stale_when_meta_done_and_db_lags() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-proj-stale-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ocr_dir = tmp.join("PAPER1");
+        let idx_dir = ocr_dir.join("index");
+        let struc_dir = ocr_dir.join("structure");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&struc_dir).unwrap();
+        fs::write(idx_dir.join("result-hash.txt"), "sha256:abc123\n").unwrap();
+        fs::write(idx_dir.join("structure-tree.json"), r#"{"nodes":[]}"#).unwrap();
+        fs::write(struc_dir.join("blocks.structured.jsonl"), "{}\n").unwrap();
+        fs::write(ocr_dir.join("fulltext.md"), "# Fulltext\n").unwrap();
+        fs::write(
+            ocr_dir.join("meta.json"),
+            r#"{"ocr_status":"done","page_count":3}"#,
+        )
+        .unwrap();
+
+        let in_sync = inspect_ocr_asset_summary_fast(&ocr_dir, "done");
+        assert!(in_sync.usable);
+        assert!(!in_sync.derived_stale);
+
+        for lagging in ["pending", "unknown", "fatal_error"] {
+            let stale = inspect_ocr_asset_summary_fast(&ocr_dir, lagging);
+            assert_eq!(stale.state, "stale", "db_ocr_status={lagging}");
+            assert!(!stale.usable, "db_ocr_status={lagging}");
+            assert!(stale.derived_stale, "db_ocr_status={lagging}");
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

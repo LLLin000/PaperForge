@@ -39,6 +39,14 @@ Never add a text listing of inner_text below a figure image. The bbox expansion 
 
 The `apply_object_writebacks` seam is where figure/table ownership claims are stamped onto blocks. Test through this interface: if the claim is wrong, the problem is in the scoring or the inventory, not in the writeback. Tests should assert on `block["_object_owner_id"]` and `block["_object_association_reason"]` after writeback runs.
 
+### 5. Balance storage, memory, and runtime performance
+
+During every design and implementation decision, explicitly weigh **disk storage footprint**, **memory usage**, and **runtime performance (speed)** against the concrete feature requirement, and choose the optimal trade-off rather than optimizing one axis blindly.
+
+- **Storage**: Do not persist redundant or cheaply regenerable artifacts (e.g., keep PDF page renders in memory instead of duplicating disk caches, unify artifact formats, and pair every cache/backup/DB table with a clear lifecycle and reclamation path).
+- **Memory**: Keep working sets, batch windows, and worker pools bounded — never load full-vault corpora or unbounded image/vector buffers into RAM when streaming or chunking suffices.
+- **Performance**: Keep interactive paths (UI reads, preflight/describe, Base snapshots) free of full-library scans; prefer incremental/scoped updates over full rebuilds; and validate speed trade-offs with real wall-clock timings on a realistic corpus rather than guessing.
+
 ---
 
 ## Execution Rules

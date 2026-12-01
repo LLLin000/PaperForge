@@ -75,8 +75,8 @@ $PYTHON -m paperforge --vault "$VAULT" \
 不展开 object 的正文引用——discover 只返回候选，图表上下文由 `read-known-paper` 或
 `find-supporting-evidence` 中的 Object Context Resolution Protocol 处理。
 
-用户选中某篇后，由 `read-known-paper` 获取完整 metadata。
-只有用户选中某篇后，才进入 `read-known-paper` 并调用 paper-context。
+用户选中某篇后，由 `read-known-paper` 走 Board-first（`brief → board → read_paper`）获取完整信息。
+只有用户选中某篇后，才进入 `read-known-paper` 并调用 paper-context 取指针与结构树。
 ### Step 5: 等待用户选择
 
 展示后不要自己决定下一步。等用户说：
