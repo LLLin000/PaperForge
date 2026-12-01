@@ -18820,3 +18820,400 @@ body.theme-dark.pf-theme-obsidian,
 .pf-sb-index-bar .is-repair {
   background: var(--text-error, #dc2626);
 }
+
+/* ── Settings: Storage & Trash (UIKit-native flat integration using --pf-* tokens) ── */
+.pf-storage-section {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--pf-border, var(--background-modifier-border));
+}
+
+.pf-storage-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pf-storage-section .pf-kit-section-header {
+  align-items: center;
+  margin-bottom: 2px;
+}
+
+.pf-storage-section .pf-kit-section-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pf-storage-section .pf-kit-section-header-title {
+  margin: 0;
+  line-height: 1.3;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.pf-storage-section .pf-kit-btn--ghost {
+  box-shadow: none;
+  background: transparent;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  height: auto;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.pf-storage-section .pf-kit-btn--ghost:hover {
+  background: var(--background-modifier-hover);
+}
+
+.pf-storage-section .pf-kit-hold {
+  box-shadow: none;
+  height: auto;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  background: transparent;
+}
+
+.pf-storage-section .pf-kit-hold.pf-kit-hold--danger {
+  color: var(--pf-danger, var(--text-error, #c94a5a));
+  border-color: color-mix(
+    in srgb,
+    var(--pf-danger, var(--text-error, #c94a5a)) 38%,
+    transparent
+  );
+}
+
+.pf-storage-stacked-bar {
+  display: flex;
+  height: 10px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--pf-elevated, var(--background-secondary));
+  gap: 2px;
+}
+
+.pf-storage-seg {
+  height: 100%;
+  transition: width 160ms var(--pf-ease-out, ease);
+}
+
+.pf-storage-seg:first-child {
+  border-top-left-radius: 999px;
+  border-bottom-left-radius: 999px;
+}
+.pf-storage-seg:last-child {
+  border-top-right-radius: 999px;
+  border-bottom-right-radius: 999px;
+}
+
+.pf-storage-seg.is-library {
+  background: var(--pf-accent, #3b6fd8);
+}
+.pf-storage-seg.is-cache {
+  background: var(--pf-warning, #c47f17);
+}
+.pf-storage-seg.is-backups {
+  background: var(--pf-cat-2, #2b9d8f);
+}
+.pf-storage-seg.is-trash {
+  background: var(--pf-danger, #c94a5a);
+}
+
+.pf-storage-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: 12px;
+}
+
+.pf-storage-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pf-storage-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.pf-storage-dot.is-library {
+  background: var(--pf-accent, #3b6fd8);
+}
+.pf-storage-dot.is-cache {
+  background: var(--pf-warning, #c47f17);
+}
+.pf-storage-dot.is-backups {
+  background: var(--pf-cat-2, #2b9d8f);
+}
+.pf-storage-dot.is-trash {
+  background: var(--pf-danger, #c94a5a);
+}
+
+.pf-storage-legend-name {
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-storage-legend-val {
+  color: var(--pf-text, var(--text-normal));
+  font-weight: 600;
+}
+
+.pf-storage-paper-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 6px;
+  font-size: 12px;
+}
+
+.pf-storage-paper-total {
+  color: var(--pf-text-muted, var(--text-muted));
+  margin-right: 4px;
+}
+
+.pf-storage-state-btn {
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  box-shadow: none;
+  height: auto;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pf-storage-state-btn:hover {
+  border-color: var(--pf-border-strong, var(--background-modifier-border));
+}
+
+.pf-storage-key-drawer {
+  padding: 8px 10px;
+  border-radius: var(--pf-radius-control, 6px);
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--pf-elevated, var(--background-secondary));
+  font-size: 11.5px;
+}
+
+.pf-storage-key-drawer.is-hidden {
+  display: none;
+}
+
+.pf-storage-key-drawer-title {
+  color: var(--pf-text-muted, var(--text-muted));
+  margin-bottom: 4px;
+}
+
+.pf-storage-key-drawer code {
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.pf-storage-actions {
+  border-top: 1px solid var(--pf-border, var(--background-modifier-border));
+  margin-top: 4px;
+}
+
+.pf-storage-opt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 11px 0;
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+}
+
+.pf-storage-opt-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.pf-storage-opt-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pf-text, var(--text-normal));
+  margin-bottom: 2px;
+}
+
+.pf-storage-opt-desc {
+  font-size: 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+  line-height: 1.45;
+}
+
+.pf-storage-progress {
+  padding: 10px 0 8px;
+}
+
+.pf-storage-progress.is-hidden {
+  display: none;
+}
+
+.pf-storage-progress-text {
+  font-size: 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+  margin-bottom: 6px;
+}
+
+.pf-storage-progress-track {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--pf-elevated, var(--background-secondary));
+  overflow: hidden;
+}
+
+.pf-storage-progress-fill {
+  position: absolute;
+  top: 0;
+  left: -35%;
+  width: 35%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--pf-accent, var(--interactive-accent));
+  animation: pf-storage-indeterminate 1.25s ease-in-out infinite;
+}
+
+@keyframes pf-storage-indeterminate {
+  0% {
+    left: -35%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
+.pf-trash-section {
+  margin-top: 6px;
+}
+
+.pf-trash-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.pf-trash-filter-chip {
+  padding: 2px 10px;
+  height: auto;
+  box-shadow: none;
+  border-radius: 999px;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 11.5px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.pf-trash-filter-chip.is-active {
+  background: var(--pf-elevated, var(--background-secondary));
+  color: var(--pf-text, var(--text-normal));
+  font-weight: 600;
+}
+
+.pf-trash-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 236px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  border-radius: var(--pf-radius-panel, 8px);
+  background: var(--pf-surface, var(--background-primary));
+  padding: 4px;
+}
+
+.pf-trash-list .pf-kit-list-item {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  height: auto;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: var(--pf-radius-control, 6px);
+  box-shadow: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 10px;
+  overflow: hidden;
+}
+
+.pf-trash-list .pf-kit-list-item:hover {
+  background: var(--background-modifier-hover);
+  box-shadow: none;
+}
+
+.pf-trash-list .pf-kit-list-item-start {
+  flex-shrink: 0;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-trash-list .pf-kit-list-item-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pf-trash-list .pf-kit-list-item-title,
+.pf-trash-list .pf-kit-list-item-sub {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-trash-list .pf-kit-list-item-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-trash-list .pf-kit-list-item-sub {
+  font-size: 11px;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-trash-list .pf-kit-list-item-end {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pf-trash-list .pf-kit-list-item-end button {
+  box-shadow: none;
+  height: auto;
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+.pf-trash-more {
+  padding: 6px 10px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-storage-dev-note {
+  margin-top: 8px;
+  color: var(--pf-text-muted, var(--text-muted));
+  word-break: break-all;
+}

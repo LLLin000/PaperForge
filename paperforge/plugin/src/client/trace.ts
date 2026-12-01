@@ -146,10 +146,28 @@ const SUBCOMMANDS_BY_COMMAND: Record<string, Record<string, true>> = {
   auth: { status: true, set: true },
   memory: { status: true, "restore-backup": true, build: true, rebuild: true },
   embed: { status: true, build: true, resume: true },
-  versions: { list: true, show: true, backups: true, paths: true, restore: true },
+  versions: {
+    list: true,
+    show: true,
+    backups: true,
+    paths: true,
+    restore: true,
+  },
   note: { "set-flag": true },
   ocr: { list: true },
-  render: { audit: true, reconcile: true, "promote-r": true, "accept-proposal": true },
+  render: {
+    audit: true,
+    reconcile: true,
+    "promote-r": true,
+    "accept-proposal": true,
+  },
+  storage: {
+    report: true,
+    compact: true,
+    "trash-purge": true,
+    "trash-restore": true,
+    "cache-quarantine": true,
+  },
 };
 
 /** Command identity for a trace record: the fixed command token, plus the

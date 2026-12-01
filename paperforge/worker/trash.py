@@ -263,3 +263,49 @@ def purge_trash(vault: Path, *, older_than_days: int | None = None) -> int:
         except OSError as exc:
             logger.warning("trash purge: failed to remove %s: %s", stamp_dir, exc)
     return purged
+
+def purge_trash_records(vault: Path, trash_ids: list[str]) -> dict[str, Any]:
+    """Permanently delete only the named trash records (fail-closed).
+
+    Unlike ``purge_trash`` (whole stamp dirs), this removes exactly the
+    ``<trash>/<stamp>/<id>`` record directories whose ids are listed, so the UI
+    can purge one *group* (e.g. regenerable page rasters) and leave the rest.
+    Every directory must resolve strictly inside the trash root at depth 2 and
+    must not be a link; anything else is skipped and reported.
+    """
+    root = trash_root(vault)
+    result: dict[str, Any] = {"purged": 0, "bytes": 0, "skipped": [], "disk_free_delta": 0}
+    if not root.exists():
+        return result
+    root_resolved = root.resolve()
+    wanted = {str(i) for i in trash_ids}
+    free0 = shutil.disk_usage(root_resolved).free
+    for record in list_trash(vault):
+        tid = str(record.get("trash_id"))
+        if tid not in wanted:
+            continue
+        trash_path = Path(str(record.get("trash_path") or ""))
+        try:
+            if trash_path.is_symlink():
+                raise DangerousPathError("trash_path is a link")
+            record_dir = trash_path.resolve().parent
+            if (
+                record_dir == root_resolved
+                or root_resolved not in record_dir.parents
+                or record_dir.parent == root_resolved
+            ):
+                raise DangerousPathError("record directory is not <trash>/<stamp>/<id>")
+            nbytes = sum(f.stat().st_size for f in record_dir.rglob("*") if f.is_file())
+            shutil.rmtree(record_dir)
+            result["purged"] += 1
+            result["bytes"] += nbytes
+            stamp_dir = record_dir.parent
+            try:
+                if stamp_dir != root_resolved and not any(stamp_dir.iterdir()):
+                    stamp_dir.rmdir()
+            except OSError:
+                pass
+        except (OSError, DangerousPathError) as exc:
+            result["skipped"].append({"trash_id": tid, "reason": str(exc)})
+    result["disk_free_delta"] = shutil.disk_usage(root_resolved).free - free0
+    return result
