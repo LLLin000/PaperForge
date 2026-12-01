@@ -560,12 +560,65 @@ def extract_asset_geom_features(
     ], dtype=np.float32)
 
 
-def _pair_geom_features(
+def extract_table_asset_geom_features(
+    asset: dict[str, Any],
+    page_blocks: list[dict[str, Any]],
+    vlayout: PageVectorLayout | None = None,
+) -> Any:
+    """Single source of truth for Image-Table semantic head (14-dim geom + PDF vector rules)."""
+    import numpy as np
+
+    fpw, fph = infer_page_dims(page_blocks or [asset])
+    x0, y0, x1, y1 = norm_box(asset, fpw, fph)
+    w, h = max(1e-5, x1 - x0), max(1e-5, y1 - y0)
+    area = w * h
+    aspect = min(10.0, w / h)
+
+    min_tbl_dist = 2.0
+    min_fig_dist = 2.0
+    tbl_cap_above = 0.0
+    for ob in page_blocks:
+        if _is_raw_asset(ob) or str(ob.get("raw_label") or "").lower() == "table":
+            continue
+        otxt = str(ob.get("text") or "").strip()
+        if not otxt:
+            continue
+        ox0, oy0, ox1, oy1 = norm_box(ob, fpw, fph)
+        gx = max(0.0, max(x0, ox0) - min(x1, ox1))
+        gy = max(0.0, max(y0, oy0) - min(y1, oy1))
+        d = math.hypot(gx, gy)
+        if RE_TBL_CAP.match(otxt) and not RE_BODY_VERB_AFTER_FIG.match(otxt):
+            if d < min_tbl_dist:
+                min_tbl_dist = d
+            if oy1 <= y0 + 0.03 and d <= 0.12:
+                tbl_cap_above = 1.0
+        elif RE_FIG_CAP.match(otxt) and not RE_BODY_VERB_AFTER_FIG.match(otxt):
+            if d < min_fig_dist:
+                min_fig_dist = d
+
+    has_vl = 1.0 if vlayout is not None else 0.0
+    h_rule_cnt = float(vlayout.count_h_rules_in_box((x0, y0, x1, y1))) if vlayout is not None else 0.0
+    in_tbl_band = 1.0 if (vlayout is not None and vlayout.overlaps_table_band((x0, y0, x1, y1))) else 0.0
+
+    return np.array([
+        x0, y0, x1, y1, w, h, area, aspect,
+        min(2.0, min_tbl_dist),
+        min(2.0, min_fig_dist),
+        tbl_cap_above,
+        has_vl,
+        min(10.0, h_rule_cnt),
+        in_tbl_band,
+    ], dtype=np.float32)
+
+
+def extract_pair_geom_features(
     bi: dict[str, Any],
     bj: dict[str, Any],
     page_blocks: list[dict[str, Any]],
     asset_blocks: list[dict[str, Any]],
+    blueprint: DocumentBlueprint | None = None,
 ) -> Any:
+    """Single source of truth for Seams 2-4 pair features (50 dims: 42 geom/lex + 8 PDF style/Blueprint)."""
     import numpy as np
 
     fpw, fph = infer_page_dims(page_blocks or [bi, bj])
@@ -633,6 +686,26 @@ def _pair_geom_features(
     ends_period = 1.0 if txt.endswith(".") else 0.0
     is_long_prose = 1.0 if (tlen >= 120 and not is_fig_pref and not is_tbl_pref) else 0.0
 
+    # 8 Authoritative PDF native typography + Blueprint features for block bi
+    st_i = extract_pdf_style(bi)
+    has_style_i = 1.0 if st_i["has_style"] else 0.0
+    if st_i["rel_override"] is not None:
+        fs_ratio_i = max(0.4, min(2.5, float(st_i["rel_override"])))
+    elif st_i["font_size"] is not None and blueprint is not None and blueprint.has_body_style and blueprint.body_font_size:
+        fs_ratio_i = max(0.4, min(2.5, st_i["font_size"] / blueprint.body_font_size))
+    else:
+        fs_ratio_i = 1.0
+    is_bold_i = 1.0 if st_i["is_bold"] else 0.0
+    is_italic_i = 1.0 if st_i["is_italic"] else 0.0
+    matches_body_i = 1.0 if (blueprint is not None and blueprint.matches_body_style(bi)) else 0.0
+    matches_cap_i = 1.0 if (blueprint is not None and blueprint.matches_caption_style(bi)) else 0.0
+    same_fam_body_i = (
+        1.0
+        if (blueprint is not None and blueprint.body_font_family and st_i["font_family"] == blueprint.body_font_family)
+        else 0.0
+    )
+    cap_distinct = 1.0 if (blueprint is not None and blueprint.caption_style_distinct_from_body) else 0.0
+
     return np.array([
         ax0, ay0, ax1, ay1, aw, ah,
         bx0, by0, bx1, by1, bw, bh,
@@ -644,7 +717,12 @@ def _pair_geom_features(
         is_fig_pref, is_tbl_pref, is_panel_let, has_axis_tok, has_math, ends_period, is_long_prose,
         1.0 if ay0 >= by1 - 0.02 else 0.0,
         1.0 if ay1 <= by0 + 0.02 else 0.0,
+        has_style_i, fs_ratio_i, is_bold_i, is_italic_i,
+        matches_body_i, matches_cap_i, same_fam_body_i, cap_distinct,
     ], dtype=np.float32)
+
+
+_pair_geom_features = extract_pair_geom_features
 
 
 class HybridOCRArbiter:
@@ -783,7 +861,10 @@ class HybridOCRArbiter:
 
         store = self._bundle["store"]
         asset_blocks = [b for b in page_blocks if _is_raw_asset(b)] or [pairs[0][1]]
-        xg = np.vstack([_pair_geom_features(bi, bj, page_blocks, asset_blocks) for bi, bj in pairs]).astype(np.float32)
+        xg = np.vstack([
+            extract_pair_geom_features(bi, bj, page_blocks, asset_blocks, blueprint=self._blueprint)
+            for bi, bj in pairs
+        ]).astype(np.float32)
 
         feat_chw = self._get_page_feature_map(page)
         if feat_chw is not None:
@@ -816,9 +897,13 @@ class HybridOCRArbiter:
             raw_vis = np.hstack([vi, vu]).astype(np.float32)
             pca_proj = (raw_vis - store[f"{task_name}__pca_mean"]) @ store[f"{task_name}__pca_components"].T
             xc = np.hstack([cos_ij[:, None], l2_ij[:, None], pca_proj]).astype(np.float32)
-            return [float(p) for p in _numpy_lgbm_predict_proba(f"{task_name}_vis", store, np.hstack([xg, xc]))]
+            expected_g = int(store.get(f"{task_name}__geom_dim", np.array([42]))[0])
+            xg_use = xg[:, :expected_g] if xg.shape[1] > expected_g else xg
+            return [float(p) for p in _numpy_lgbm_predict_proba(f"{task_name}_vis", store, np.hstack([xg_use, xc]))]
 
-        return [float(p) for p in _numpy_lgbm_predict_proba(f"{task_name}_geom", store, xg)]
+        expected_g = int(store.get(f"{task_name}__geom_dim", np.array([42]))[0])
+        xg_use = xg[:, :expected_g] if xg.shape[1] > expected_g else xg
+        return [float(p) for p in _numpy_lgbm_predict_proba(f"{task_name}_geom", store, xg_use)]
 
     def score_same_figure_pairs_batch(
         self, page: int, pairs: list[tuple[dict, dict]], page_blocks: list[dict]
@@ -931,6 +1016,32 @@ class HybridOCRArbiter:
             return [float(p) for p in _numpy_lgbm_predict_proba("asset_real_fig_vis", store, X)]
         return [float(p) for p in _numpy_lgbm_predict_proba("asset_real_fig_geom", store, xg)]
 
+    def score_assets_is_table_batch(
+        self,
+        page: int,
+        assets: list[dict],
+        page_blocks: list[dict],
+        vlayout: PageVectorLayout | None = None,
+    ) -> list[float] | None:
+        """Score P(image asset is actually an image-based table) using same ONNX backbone + PDF vector rules."""
+        if not assets or self._bundle is None or self.mode == "off":
+            return None
+        store = self._bundle["store"]
+        if "asset_is_table_geom__roots" not in store:
+            return None
+        import numpy as np
+
+        vl = vlayout if vlayout is not None else self.get_page_vector_layout(page)
+        xg = np.vstack([extract_table_asset_geom_features(a, page_blocks, vl) for a in assets]).astype(np.float32)
+        feat_chw = self._get_page_feature_map(page)
+        if feat_chw is not None and "asset_is_table_vis__roots" in store:
+            fpw, fph = infer_page_dims(page_blocks or assets)
+            boxes = [norm_box(a, fpw, fph) for a in assets]
+            vecs = _numpy_roi_align_mean(feat_chw, boxes)
+            pca_proj = (vecs - store["asset_is_table__pca_mean"]) @ store["asset_is_table__pca_components"].T
+            return [float(p) for p in _numpy_lgbm_predict_proba("asset_is_table_vis", store, np.hstack([xg, pca_proj]))]
+        return [float(p) for p in _numpy_lgbm_predict_proba("asset_is_table_geom", store, xg)]
+
     def arbitrate_ambiguous_roles(self, structured_blocks: list[dict]) -> list[dict[str, Any]]:
         """Seam 1: Layer 0 global deterministic facts + PDF style authority + Style-Cluster pooled MLP."""
         if self._bundle is None or self.mode == "off" or not structured_blocks:
@@ -1003,17 +1114,6 @@ class HybridOCRArbiter:
                 _emit(b, old_role, "noise", 0.99, "blueprint_repeating_chrome", render_default=False, index_default=False)
                 continue
 
-            # (0b) PDF native vector header/footer rule authority (lazy per-page, only for margin unknowns)
-            if old_role == "unknown_structural" and self._pdf_path is not None:
-                if pg not in page_dims_cache:
-                    page_dims_cache[pg] = infer_page_dims([x for x in structured_blocks if int(x.get("page") or 1) == pg])
-                nb = norm_box(b, *page_dims_cache[pg])
-                if nb[3] <= 0.14 or nb[1] >= 0.86:
-                    vlayout = self.get_page_vector_layout(pg)
-                    if vlayout is not None and (vlayout.is_above_header_rule(nb) or vlayout.is_below_footer_rule(nb)):
-                        _emit(b, old_role, "noise", 0.97, "blueprint_vector_chrome_rule", render_default=False, index_default=False)
-                        continue
-
             # (1) Provider authority for equations & empty-text chrome images
             if old_role == "unknown_structural":
                 if rl_low in ("header_image", "footer_image"):
@@ -1028,6 +1128,16 @@ class HybridOCRArbiter:
                 if key in bp.formula_connector_keys:
                     _emit(b, old_role, "body_paragraph", 0.96, "blueprint_formula_connector")
                     continue
+                # (1a) PDF native vector header/footer rule authority (lazy, text-only margin unknowns)
+                if rl_low in ("text", "header", "footer", "number", "aside_text") and self._pdf_path is not None:
+                    if pg not in page_dims_cache:
+                        page_dims_cache[pg] = infer_page_dims([x for x in structured_blocks if int(x.get("page") or 1) == pg])
+                    nb = norm_box(b, *page_dims_cache[pg])
+                    if nb[3] <= 0.14 or nb[1] >= 0.86:
+                        vlayout = self.get_page_vector_layout(pg)
+                        if vlayout is not None and (vlayout.is_above_header_rule(nb) or vlayout.is_below_footer_rule(nb)):
+                            _emit(b, old_role, "noise", 0.97, "blueprint_vector_chrome_rule", render_default=False, index_default=False)
+                            continue
 
             txt = str(b.get("text") or "").strip()
             if not txt:

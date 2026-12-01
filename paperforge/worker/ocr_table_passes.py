@@ -211,6 +211,40 @@ class TableSamePagePass:
                     same_pg_parent.setdefault("consumed_block_ids", []).append(record["caption_block_id"])
                     record["status"] = "matched"
                     continue
+            # Batch 3 Image-Table rescue: when a formal table caption has NO HTML table on its page,
+            # inspect unowned image assets with PDF three-line vector rules + visual asset_is_table head.
+            if arb_hybrid and not page_assets and record["formal_table_number"] is not None:
+                from .ocr_blueprint import infer_page_dims, norm_box
+
+                pg_all = [b for b in state.corpus.blocks if int(b.get("page", 0) or 0) == caption_page]
+                cand_imgs = [
+                    b for b in pg_all
+                    if str(b.get("raw_label", "") or "").lower() in ("image", "figure", "chart")
+                    and str(b.get("role", "") or "") in ("media_asset", "figure_asset")
+                    and not b.get("_non_body_media")
+                    and state.ledger.owner_of_asset(page=caption_page, block_id=b.get("block_id")) is None
+                ]
+                if cand_imgs:
+                    get_vl = getattr(arbiter, "get_page_vector_layout", None)
+                    vl = get_vl(caption_page) if callable(get_vl) else None
+                    score_tbl_fn = getattr(arbiter, "score_assets_is_table_batch", None)
+                    tbl_probs = score_tbl_fn(caption_page, cand_imgs, pg_all, vlayout=vl) if callable(score_tbl_fn) else None
+                    fpw, fph = infer_page_dims(pg_all)
+                    rescued_imgs: list[tuple[int, dict]] = []
+                    for ci, img_blk in enumerate(cand_imgs):
+                        p_tbl = float(tbl_probs[ci]) if (tbl_probs and ci < len(tbl_probs)) else 0.0
+                        nb = norm_box(img_blk, fpw, fph)
+                        has_vec_tbl = bool(vl is not None and (vl.overlaps_table_band(nb) or vl.count_h_rules_in_box(nb) >= 2))
+                        # Avoid stealing an image already matched to a formal Figure N unless vector rules confirm table
+                        if str(img_blk.get("role") or "") == "figure_asset" and not (has_vec_tbl and p_tbl >= 0.70):
+                            continue
+                        if p_tbl >= 0.72 or (has_vec_tbl and p_tbl >= 0.45):
+                            img_blk["asset_family_hint"] = "table_like"
+                            img_blk["asset_family_confidence"] = round(max(p_tbl, 0.75 if has_vec_tbl else p_tbl), 4)
+                            img_blk["asset_family_evidence"] = ["arbiter_image_table"] + (["pdf_vector_table_band"] if has_vec_tbl else [])
+                            rescued_imgs.append((-(ci + 1), img_blk))
+                    if rescued_imgs:
+                        page_assets = rescued_imgs
             scored = ocr_tables._score_candidate_assets(page_assets, caption, is_continuation=record["is_continuation"])
             scored.sort(key=lambda item: item[2].get("score", 0.0), reverse=True)
             record["candidate_assets"] = [

@@ -750,6 +750,54 @@ def test_batch2_vector_layout_citations_viterbi_and_split_paragraphs() -> None:
     assert len(plans) == 1 and plans[0][2] == "cross_page_citation_anchor"
 
 
+def test_batch3_pair_pdf_style_features_and_image_table_rescue() -> None:
+    from paperforge.worker.ocr_arbiter import extract_pair_geom_features
+    from paperforge.worker.ocr_blueprint import build_document_blueprint, build_page_vector_layout_from_drawings
+    from paperforge.worker.ocr_tables import build_table_inventory
+
+    # 1. 50-dim pair features include PDF style & Blueprint matches
+    body_sig = {"font_size_median": 10.0, "font_family_norm": "times", "bold": False, "italic": False}
+    cap_sig = {"font_size_median": 8.5, "font_family_norm": "arial", "bold": True, "italic": False}
+    body_b = {"block_id": "b1", "page": 2, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 100, 900, 300], "page_width": 1200, "page_height": 1600, "span_signature": body_sig, "text": "Long body paragraph describing baseline characteristics across all enrolled patients in our cohort."}
+    cap_b = {"block_id": "c1", "page": 2, "raw_label": "figure_title", "role": "figure_caption", "bbox": [80, 820, 900, 880], "page_width": 1200, "page_height": 1600, "span_signature": cap_sig, "text": "Figure 1. Representative immunohistochemistry staining across groups."}
+    img_b = {"block_id": "a1", "page": 2, "raw_label": "image", "role": "figure_asset", "bbox": [80, 350, 900, 800], "page_width": 1200, "page_height": 1600, "text": ""}
+    bp = build_document_blueprint([body_b, cap_b, img_b])
+
+    f_body = extract_pair_geom_features(body_b, img_b, [body_b, cap_b, img_b], [img_b], blueprint=bp)
+    f_cap = extract_pair_geom_features(cap_b, img_b, [body_b, cap_b, img_b], [img_b], blueprint=bp)
+    assert f_body.shape == (50,) and f_cap.shape == (50,)
+    assert f_body[46] == 1.0 and f_body[47] == 0.0  # matches_body=1, matches_cap=0
+    assert f_cap[46] == 0.0 and f_cap[47] == 1.0    # matches_body=0, matches_cap=1
+
+    # 2. Real bundle asset_is_table head runs cleanly
+    arb = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    try:
+        vl = build_page_vector_layout_from_drawings(
+            page=4,
+            drawings=[
+                {"rect": (50.0, 200.0, 550.0, 201.0)},
+                {"rect": (50.0, 230.0, 550.0, 231.0)},
+                {"rect": (50.0, 480.0, 550.0, 481.0)},
+            ],
+            page_w=600.0,
+            page_h=800.0,
+        )
+        tcap = {"block_id": "tc1", "page": 4, "raw_label": "table_title", "role": "table_caption", "bbox": [100, 340, 1100, 390], "page_width": 1200, "page_height": 1600, "text": "Table 2. Baseline demographic characteristics of the study cohort."}
+        timg = {"block_id": "ti1", "page": 4, "raw_label": "image", "role": "media_asset", "bbox": [100, 400, 1100, 960], "page_width": 1200, "page_height": 1600, "text": ""}
+        probs = arb.score_assets_is_table_batch(4, [timg], [tcap, timg], vlayout=vl)
+        assert probs is not None and len(probs) == 1 and probs[0] >= 0.72
+
+        # 3. TableSamePagePass rescues image-based table using vector rules + asset_is_table head
+        arb._vector_cache[4] = vl
+        tinv = build_table_inventory([tcap, timg], arbiter=arb)
+        assert len(tinv["tables"]) == 1
+        assert tinv["tables"][0]["asset_block_id"] == "ti1"
+        assert len(tinv["unmatched_captions"]) == 0
+    finally:
+        arb.close()
+
+
+
 
 
 

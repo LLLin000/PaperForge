@@ -153,27 +153,27 @@ class PageVectorLayout:
         """True if a wide horizontal/vertical PDF vector rule strictly separates box_a and box_b."""
         ax0, ay0, ax1, ay1 = box_a
         bx0, by0, bx1, by1 = box_b
-        # Vertical separation (one above the other) with horizontal rule between them
+        # Vertical separation (one above the other) with wide page/column horizontal rule between them
         top_y1 = min(ay1, by1)
         bot_y0 = max(ay0, by0)
-        if bot_y0 > top_y1 + 0.002:
+        if bot_y0 > top_y1 + 0.004:
             ux0, ux1 = min(ax0, bx0), max(ax1, bx1)
             uw = max(1e-4, ux1 - ux0)
             for rx0, ry, rx1 in self.h_rules:
                 if top_y1 <= ry <= bot_y0:
                     ov = max(0.0, min(ux1, rx1) - max(ux0, rx0))
-                    if ov / uw >= 0.45 and (rx1 - rx0) >= 0.25:
+                    if ov / uw >= 0.55 and (rx1 - rx0) >= 0.50:
                         return True
-        # Horizontal separation (side by side) with vertical column divider between them
+        # Horizontal separation (side by side) with tall vertical column divider between them
         left_x1 = min(ax1, bx1)
         right_x0 = max(ax0, bx0)
-        if right_x0 > left_x1 + 0.002:
+        if right_x0 > left_x1 + 0.004:
             uy0, uy1 = min(ay0, by0), max(ay1, by1)
             uh = max(1e-4, uy1 - uy0)
             for rx, ry0, ry1 in self.v_rules:
                 if left_x1 <= rx <= right_x0:
                     ov = max(0.0, min(uy1, ry1) - max(uy0, ry0))
-                    if ov / uh >= 0.45 and (ry1 - ry0) >= 0.15:
+                    if ov / uh >= 0.55 and (ry1 - ry0) >= 0.35:
                         return True
         return False
 

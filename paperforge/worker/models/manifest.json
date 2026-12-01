@@ -7,11 +7,11 @@
       "sha256": "7f2884c50281511216a8f3b83707e8c2520661943977cc6237e8d0c423e292ca"
     },
     "ocr_arbiter_heads.npz": {
-      "size_bytes": 602445,
-      "sha256": "1d5613f3c987c3f6de24647bc995bc0c59d619d20ad2e1feb5781b6c0243399f"
+      "size_bytes": 636491,
+      "sha256": "2ed5218d13a69f01c36921be05a26eb6c993d57c384a563cdd06eb12cf4c6562"
     }
   },
-  "total_size_kb": 1699.2,
+  "total_size_kb": 1732.4,
   "training_corpus": {
     "role_train_papers": 50,
     "role_eval_unseen_journals": 22,
@@ -34,39 +34,47 @@
         "other"
       ]
     },
-    "onnx_cpu_median_ms_per_page": 18.9,
-    "onnx_cpu_p95_ms_per_page": 48.8,
+    "onnx_cpu_median_ms_per_page": 17.2,
+    "onnx_cpu_p95_ms_per_page": 40.6,
     "same_figure": {
       "v3_f1": 0.908,
-      "geom_gbdt_f1": 0.9476,
-      "vis_gbdt_f1": 0.9452,
-      "vis_gbdt_prec": 0.9103,
-      "vis_gbdt_rec": 0.9829,
-      "late_fusion_04_06_f1": 0.9466
+      "geom_gbdt_f1": 0.949,
+      "vis_gbdt_f1": 0.9457,
+      "vis_gbdt_prec": 0.9108,
+      "vis_gbdt_rec": 0.9834,
+      "late_fusion_04_06_f1": 0.9503
     },
     "inner_text": {
       "v3_f1": 0.486,
-      "geom_gbdt_f1": 0.8048,
-      "vis_gbdt_f1": 0.8108,
-      "vis_gbdt_prec": 0.7542,
-      "vis_gbdt_rec": 0.8766,
-      "late_fusion_04_06_f1": 0.7912
+      "geom_gbdt_f1": 0.8088,
+      "vis_gbdt_f1": 0.8215,
+      "vis_gbdt_prec": 0.757,
+      "vis_gbdt_rec": 0.898,
+      "late_fusion_04_06_f1": 0.8039
     },
     "caption_match": {
       "v3_f1": 0.8258,
-      "geom_gbdt_f1": 0.8042,
-      "vis_gbdt_f1": 0.8219,
-      "vis_gbdt_prec": 0.9241,
-      "vis_gbdt_rec": 0.74,
-      "late_fusion_04_06_f1": 0.8281,
+      "geom_gbdt_f1": 0.8075,
+      "vis_gbdt_f1": 0.8197,
+      "vis_gbdt_prec": 0.9284,
+      "vis_gbdt_rec": 0.7338,
+      "late_fusion_04_06_f1": 0.8297,
       "multifig_v3_f1": 0.8136,
-      "multifig_late_fusion_f1": 0.879
+      "multifig_late_fusion_f1": 0.8898
     },
     "asset_real_fig": {
       "geom_f1": 0.9718,
       "vis_f1": 0.9825,
       "neg_chrome_recall_at_025": 0.7556,
       "neg_chrome_prec_at_025": 0.9444
+    },
+    "asset_is_table": {
+      "n_train": 994,
+      "n_eval": 592,
+      "geom_f1": 0.9209,
+      "vis_f1": 0.9353,
+      "vis_prec_at_072": 0.9846,
+      "vis_rec_at_072": 0.8767
     }
   }
 }
