@@ -95,15 +95,15 @@ _RE_LEADING_SEC_NUM = re.compile(
     r"^\s*(?:\d+(?:\.\d+){0,3}\.?|[IVX]{1,4}\.|[A-Z]\.|第[一二三四五六七八九十\d]+[章节篇]|[一二三四五六七八九十]+[、.])\s+"
 )
 _RE_DEST_FIG_EXPLICIT = re.compile(
-    r"^(?:(?:link_)?l?fig(?:ure)?(?:\.caption)?[\._-]?|[a-z0-9]+-fig-)0*(\d{1,2})$",
+    r"^(?:(?:link_)?l?fig(?:ure)?[\._-]?|[a-z0-9]+-fig-)0*(\d{1,2})$",
     re.I,
 )
 _RE_DEST_TBL_EXPLICIT = re.compile(
-    r"^(?:(?:link_)?l?tab(?:le)?(?:\.caption)?[\._-]?|[a-z0-9]+-tbl-)0*(\d{1,2})$",
+    r"^(?:(?:link_)?l?tab(?:le)?[\._-]?|[a-z0-9]+-tbl-)0*(\d{1,2})$",
     re.I,
 )
-_RE_DEST_FIG_ELSEVIER = re.compile(r"^f0\d{3}(?:_\d+)?$", re.I)
-_RE_DEST_TBL_ELSEVIER = re.compile(r"^t0\d{3}(?:_\d+)?$", re.I)
+_RE_DEST_FIG_ELSEVIER = re.compile(r"^(?:f|fig)0\d{3}(?:_\d+)?$", re.I)
+_RE_DEST_TBL_ELSEVIER = re.compile(r"^(?:t|tab)0\d{3}(?:_\d+)?$", re.I)
 _RE_DEST_REF = re.compile(r"^(?:b0\d{3}(?:_\d+)?|CR\d+|(?:bib|ref|cite)[\._-]?\w+)$", re.I)
 
 
@@ -191,6 +191,13 @@ def parse_pdf_native_hints_raw(
         key_s = str(name or "").strip()
         if not key_s:
             continue
+        # Check Elsevier 4-digit 5-step IDs (f0005 / fig0005 / t0005 / tab0005) BEFORE explicit 1-based regex!
+        if _RE_DEST_FIG_ELSEVIER.match(key_s):
+            fig_dest_pages.add(pg1)
+            continue
+        if _RE_DEST_TBL_ELSEVIER.match(key_s):
+            table_dest_pages.add(pg1)
+            continue
         mf = _RE_DEST_FIG_EXPLICIT.match(key_s)
         if mf:
             fnum = int(mf.group(1))
@@ -205,14 +212,15 @@ def parse_pdf_native_hints_raw(
                 table_anchor_pages.setdefault(tnum, pg1)
                 table_dest_pages.add(pg1)
             continue
-        if _RE_DEST_FIG_ELSEVIER.match(key_s):
-            fig_dest_pages.add(pg1)
-            continue
-        if _RE_DEST_TBL_ELSEVIER.match(key_s):
-            table_dest_pages.add(pg1)
-            continue
         if _RE_DEST_REF.match(key_s) and pg1 >= max(2, max_pg // 2):
             ref_dest_pages.append(pg1)
+
+    # Anti-pollution sanity gate: if all extracted explicit IDs are multiples of 5 (e.g. 5, 10, 15),
+    # it is a 5-step publisher internal counter, not 1-based printed figure/table numbers.
+    if len(fig_anchor_pages) >= 2 and all(k % 5 == 0 for k in fig_anchor_pages):
+        fig_anchor_pages.clear()
+    if len(table_anchor_pages) >= 2 and all(k % 5 == 0 for k in table_anchor_pages):
+        table_anchor_pages.clear()
 
     ref_anchor_page = min(ref_dest_pages) if len(ref_dest_pages) >= 3 else None
 

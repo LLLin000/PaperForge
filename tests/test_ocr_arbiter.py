@@ -831,17 +831,21 @@ def test_pdf_native_hints_anti_pollution_guards_and_xy_cut_plus() -> None:
     hints_op = parse_pdf_native_hints_raw(toc_opaque, {}, {}, total_pages=6)
     assert hints_op.toc_entries == ()
 
-    # 3. Named destinations across publishers + Elsevier 5-step safety + 0-indexed -> 1-indexed
+    # 3. Named destinations across publishers + Elsevier 5-step safety + LaTeX figure.caption.N exclusion
     raw_dests = {
         "lFig1": {"page": 2},                   # Springer -> p3
         "adfm75665-fig-0002": {"page": 4},      # Wiley -> p5
-        "figure.caption.3": {"page": 6},        # LaTeX -> p7
+        "figure.3": {"page": 6},                # LaTeX direct figure -> p7
+        "figure.caption.7": {"page": 6},        # LaTeX hyperref internal float counter -> MUST NOT map as Fig 7!
         "f0010_4175": {"page": 3},              # Elsevier 5-step -> page set ONLY, NOT fig #10!
+        "fig0005": {"page": 1},                 # Elsevier 4-digit 5-step -> MUST NOT map as Fig 5!
         "link_tab1": {"page": 1},               # Table 1 -> p2
         "b0005": {"page": 7}, "b0010": {"page": 7}, "b0015": {"page": 8},  # Refs -> p8
     }
     hints_d = parse_pdf_native_hints_raw([], raw_dests, {}, total_pages=10)
     assert hints_d.fig_anchor_pages == {1: 3, 2: 5, 3: 7}
+    assert 5 not in hints_d.fig_anchor_pages
+    assert 7 not in hints_d.fig_anchor_pages
     assert 10 not in hints_d.fig_anchor_pages
     assert 4 in hints_d.fig_dest_pages
     assert hints_d.table_anchor_pages == {1: 2}
