@@ -1491,7 +1491,14 @@ def _cluster_semantic_page_assets(
                     batch_scores[dec_idx] = float(p_val)
 
     if arb_hybrid and len(page_assets) >= 2:
+        from .ocr_blueprint import infer_page_dims, norm_box
         from .ocr_pairing_solver import solve_correlation_clustering
+
+        vlayout = None
+        get_vl = getattr(arbiter, "get_page_vector_layout", None)
+        if callable(get_vl):
+            vlayout = get_vl(page_no)
+        fpw, fph = infer_page_dims(page_blocks or page_assets) if vlayout is not None else (1200.0, 1600.0)
 
         corr_scores: dict[tuple[int, int], float] = {}
         hard_cuts: set[tuple[int, int]] = set()
@@ -1499,8 +1506,11 @@ def _cluster_semantic_page_assets(
             if has_sep:
                 hard_cuts.add((i, j))
                 continue
-            p_same = batch_scores.get(dec_idx)
             a, b = page_assets[i], page_assets[j]
+            if vlayout is not None and vlayout.has_separator_between(norm_box(a, fpw, fph), norm_box(b, fpw, fph)):
+                hard_cuts.add((i, j))
+                continue
+            p_same = batch_scores.get(dec_idx)
             if p_same is not None:
                 if rule_merge and p_same < 0.20:
                     arbiter.record_shadow_event({
@@ -4021,11 +4031,15 @@ def build_figure_inventory_vnext(
         from .ocr_figures import _extract_figure_number as _extract_fig_num_fn
         from .ocr_pairing_solver import plan_cross_page_completeness_matches
 
+        get_bp = getattr(arbiter, "get_blueprint", None)
+        bp_obj = get_bp() if callable(get_bp) else None
+        fig_mentions = getattr(bp_obj, "fig_mention_pages", None) if bp_obj is not None else None
         plans = plan_cross_page_completeness_matches(
             result["matched_figures"],
             result["unmatched_legends"],
             result["unmatched_assets"],
             extract_figure_number=_extract_fig_num_fn,
+            fig_mention_pages=fig_mentions,
         )
         if plans:
             claimed_leg_keys: set[tuple[int, str]] = set()
@@ -4046,6 +4060,7 @@ def build_figure_inventory_vnext(
                     "figure_number": fnum,
                     "legend_block_id": leg.get("block_id"),
                     "legend_page": leg_page,
+                    "asset_pages": [ast_page],
                     "page": ast_page,
                     "text": leg_text,
                     "matched_assets": [_project_asset_record(a) for a in ast_list],

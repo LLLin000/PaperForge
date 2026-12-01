@@ -170,6 +170,74 @@ class PrimarySamePagePass:
                         },
                     )
                 )
+        # On multi-figure pages in hybrid mode, resolve globally optimal 1-to-1
+        # assignment with reading-order figure-number monotonicity so Fig. 2 / Fig. 3
+        # never cross-pair greedily.
+        if arb_hybrid and len(proposals) >= 2:
+            from .ocr_pairing_solver import solve_optimal_bipartite_assignment
+
+            by_pg: dict[int, list[ClaimProposal]] = {}
+            for prop in proposals:
+                pg = prop.legends[0].page
+                by_pg.setdefault(pg, []).append(prop)
+
+            optimized: list[ClaimProposal] = []
+            for pg, pg_props in by_pg.items():
+                leg_ids = list(dict.fromkeys(str(p.legends[0].block_id) for p in pg_props))
+                grp_ids = list(dict.fromkeys(str(p.groups[0].group_id) for p in pg_props))
+                if len(leg_ids) < 2 or len(grp_ids) < 2:
+                    optimized.extend(pg_props)
+                    continue
+
+                # Reading-order rank of candidate groups (top-to-bottom, left-to-right)
+                grp_y: dict[str, tuple[float, float]] = {}
+                for g in state.candidate_index.candidate_groups:
+                    if _resource_page(g) == pg:
+                        cb = g.get("cluster_bbox") or [0, 0, 0, 0]
+                        grp_y[str(g.get("group_id"))] = (float(cb[1]), float(cb[0]))
+                sorted_grps = sorted(grp_ids, key=lambda gid: grp_y.get(gid, (0.0, 0.0)))
+                grp_rank = {gid: idx for idx, gid in enumerate(sorted_grps)}
+
+                # Ascending figure-number rank for numbered legends on this page
+                leg_fnum: dict[str, int | None] = {}
+                for p in pg_props:
+                    lid = str(p.legends[0].block_id)
+                    if lid not in leg_fnum:
+                        leg_fnum[lid] = p.figure_no
+                numbered_lids = sorted(
+                    (lid for lid, fn in leg_fnum.items() if fn is not None),
+                    key=lambda lid: int(leg_fnum[lid] or 0),
+                )
+                leg_rank = {lid: idx for idx, lid in enumerate(numbered_lids)}
+                can_check_mono = len(numbered_lids) == len(leg_ids) and len(leg_ids) == len(grp_ids)
+
+                l_idx_map = {lid: i for i, lid in enumerate(leg_ids)}
+                g_idx_map = {gid: j for j, gid in enumerate(grp_ids)}
+                weights: dict[tuple[int, int], float] = {}
+                prop_by_pair: dict[tuple[int, int], ClaimProposal] = {}
+                for p in pg_props:
+                    lid = str(p.legends[0].block_id)
+                    gid = str(p.groups[0].group_id)
+                    i, j = l_idx_map[lid], g_idx_map[gid]
+                    w = float(p.confidence)
+                    if can_check_mono:
+                        dr = abs(leg_rank[lid] - grp_rank[gid])
+                        w += 0.05 if dr == 0 else -0.06 * dr
+                    if (i, j) not in weights or w > weights[(i, j)]:
+                        weights[(i, j)] = w
+                        prop_by_pair[(i, j)] = p
+
+                chosen = solve_optimal_bipartite_assignment(
+                    len(leg_ids), len(grp_ids), weights, min_weight=0.25
+                )
+                for i, j, _ in chosen:
+                    p = prop_by_pair[(i, j)]
+                    ev = list((p.diagnostics or {}).get("evidence") or [])
+                    if "bipartite_monotonic_assignment" not in ev:
+                        ev.append("bipartite_monotonic_assignment")
+                    p.diagnostics["evidence"] = ev
+                    optimized.append(p)
+            return optimized
         return proposals
 
     def _materialize_match(self, state, proposal):

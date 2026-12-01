@@ -71,6 +71,221 @@ _RE_FORMULA_CONNECTOR = re.compile(
     r"^\s*(?:and|or|where|with|for|when|if|then|thus|hence|here|such\s+that|subject\s+to|in\s+which|[,;:=])\s*[,;:]?\s*$",
     re.I,
 )
+_RE_IN_TEXT_FIG_MENTION = re.compile(
+    r"\b(?:fig(?:ure|\.|s\.)?\s*[sS]?(\d{1,2})(?:\s*[a-zA-Z])?|图\s*(\d{1,2}))\b",
+    re.I,
+)
+_RE_IN_TEXT_TBL_MENTION = re.compile(
+    r"\b(?:tables?|tbl\.?)\s*[sS]?(\d{1,2})\b|表\s*(\d{1,2})",
+    re.I,
+)
+_MACRO_ZONES = ("FRONTMATTER", "ABSTRACT", "BODY", "REFERENCES", "BACKMATTER")
+_MACRO_TRANSITION_LOGP = {
+    # (prev_zone, cur_zone): log-prob transition weight (monotone academic paper flow)
+    ("FRONTMATTER", "FRONTMATTER"): 0.0,
+    ("FRONTMATTER", "ABSTRACT"): -0.4,
+    ("FRONTMATTER", "BODY"): -0.8,
+    ("FRONTMATTER", "REFERENCES"): -6.0,
+    ("FRONTMATTER", "BACKMATTER"): -6.0,
+    ("ABSTRACT", "FRONTMATTER"): -3.5,
+    ("ABSTRACT", "ABSTRACT"): 0.0,
+    ("ABSTRACT", "BODY"): -0.3,
+    ("ABSTRACT", "REFERENCES"): -5.5,
+    ("ABSTRACT", "BACKMATTER"): -5.5,
+    ("BODY", "FRONTMATTER"): -7.0,
+    ("BODY", "ABSTRACT"): -5.5,
+    ("BODY", "BODY"): 0.0,
+    ("BODY", "REFERENCES"): -0.6,
+    ("BODY", "BACKMATTER"): -1.2,
+    ("REFERENCES", "FRONTMATTER"): -8.0,
+    ("REFERENCES", "ABSTRACT"): -8.0,
+    ("REFERENCES", "BODY"): -3.0,
+    ("REFERENCES", "REFERENCES"): 0.0,
+    ("REFERENCES", "BACKMATTER"): -0.8,
+    ("BACKMATTER", "FRONTMATTER"): -8.0,
+    ("BACKMATTER", "ABSTRACT"): -8.0,
+    ("BACKMATTER", "BODY"): -3.5,
+    ("BACKMATTER", "REFERENCES"): -2.5,
+    ("BACKMATTER", "BACKMATTER"): 0.0,
+}
+
+
+@dataclass(frozen=True)
+class PageVectorLayout:
+    """Normalized PDF native vector rules/frames for a single page (pure stdlib)."""
+
+    page: int
+    h_rules: tuple[tuple[float, float, float], ...] = ()  # (x0, y, x1)
+    v_rules: tuple[tuple[float, float, float], ...] = ()  # (x, y0, y1)
+    box_frames: tuple[tuple[float, float, float, float], ...] = ()  # (x0, y0, x1, y1)
+    three_line_table_bands: tuple[tuple[float, float, float, float], ...] = ()
+    header_rule_y: float | None = None
+    footer_rule_y: float | None = None
+
+    def count_h_rules_in_box(self, box: tuple[float, float, float, float], min_rel_w: float = 0.55) -> int:
+        x0, y0, x1, y1 = box
+        bw = max(1e-4, x1 - x0)
+        cnt = 0
+        for rx0, ry, rx1 in self.h_rules:
+            if y0 - 0.015 <= ry <= y1 + 0.015:
+                ov = max(0.0, min(x1, rx1) - max(x0, rx0))
+                if ov / bw >= min_rel_w:
+                    cnt += 1
+        return cnt
+
+    def overlaps_table_band(self, box: tuple[float, float, float, float], min_iou: float = 0.25) -> bool:
+        x0, y0, x1, y1 = box
+        ba = max(1e-6, (x1 - x0) * (y1 - y0))
+        for tx0, ty0, tx1, ty1 in self.three_line_table_bands:
+            ox = max(0.0, min(x1, tx1) - max(x0, tx0))
+            oy = max(0.0, min(y1, ty1) - max(y0, ty0))
+            inter = ox * oy
+            if inter <= 0:
+                continue
+            ta = max(1e-6, (tx1 - tx0) * (ty1 - ty0))
+            if inter / min(ba, ta) >= min_iou:
+                return True
+        return False
+
+    def has_separator_between(
+        self, box_a: tuple[float, float, float, float], box_b: tuple[float, float, float, float]
+    ) -> bool:
+        """True if a wide horizontal/vertical PDF vector rule strictly separates box_a and box_b."""
+        ax0, ay0, ax1, ay1 = box_a
+        bx0, by0, bx1, by1 = box_b
+        # Vertical separation (one above the other) with horizontal rule between them
+        top_y1 = min(ay1, by1)
+        bot_y0 = max(ay0, by0)
+        if bot_y0 > top_y1 + 0.002:
+            ux0, ux1 = min(ax0, bx0), max(ax1, bx1)
+            uw = max(1e-4, ux1 - ux0)
+            for rx0, ry, rx1 in self.h_rules:
+                if top_y1 <= ry <= bot_y0:
+                    ov = max(0.0, min(ux1, rx1) - max(ux0, rx0))
+                    if ov / uw >= 0.45 and (rx1 - rx0) >= 0.25:
+                        return True
+        # Horizontal separation (side by side) with vertical column divider between them
+        left_x1 = min(ax1, bx1)
+        right_x0 = max(ax0, bx0)
+        if right_x0 > left_x1 + 0.002:
+            uy0, uy1 = min(ay0, by0), max(ay1, by1)
+            uh = max(1e-4, uy1 - uy0)
+            for rx, ry0, ry1 in self.v_rules:
+                if left_x1 <= rx <= right_x0:
+                    ov = max(0.0, min(uy1, ry1) - max(uy0, ry0))
+                    if ov / uh >= 0.45 and (ry1 - ry0) >= 0.15:
+                        return True
+        return False
+
+    def is_above_header_rule(self, box: tuple[float, float, float, float]) -> bool:
+        return self.header_rule_y is not None and box[3] <= self.header_rule_y + 0.006
+
+    def is_below_footer_rule(self, box: tuple[float, float, float, float]) -> bool:
+        return self.footer_rule_y is not None and box[1] >= self.footer_rule_y - 0.006
+
+
+def build_page_vector_layout_from_drawings(
+    page: int,
+    drawings: list[dict[str, Any]],
+    page_w: float,
+    page_h: float,
+) -> PageVectorLayout:
+    """Distill PyMuPDF `get_cdrawings()` / `get_drawings()` into structural rules & table bands."""
+    pw = max(1.0, float(page_w))
+    ph = max(1.0, float(page_h))
+    raw_h: list[tuple[float, float, float]] = []
+    raw_v: list[tuple[float, float, float]] = []
+    raw_boxes: list[tuple[float, float, float, float]] = []
+
+    for d in drawings:
+        rect = d.get("rect")
+        if rect is None:
+            continue
+        if hasattr(rect, "x0"):
+            rx0, ry0, rx1, ry1 = float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1)
+        elif isinstance(rect, (list, tuple)) and len(rect) >= 4:
+            rx0, ry0, rx1, ry1 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+        else:
+            continue
+        x0 = max(0.0, min(1.0, rx0 / pw))
+        y0 = max(0.0, min(1.0, ry0 / ph))
+        x1 = max(x0, min(1.0, rx1 / pw))
+        y1 = max(y0, min(1.0, ry1 / ph))
+        w, h = x1 - x0, y1 - y0
+        if w >= 0.18 and h <= 0.008:
+            raw_h.append((x0, 0.5 * (y0 + y1), x1))
+        elif h >= 0.15 and w <= 0.008:
+            raw_v.append((0.5 * (x0 + x1), y0, y1))
+        elif 0.22 <= w <= 0.96 and 0.035 <= h <= 0.85:
+            if d.get("fill") is not None or d.get("color") is not None:
+                raw_boxes.append((x0, y0, x1, y1))
+
+    # Deduplicate horizontal rules by (y_bin, x0_bin, x1_bin)
+    h_dedup: dict[tuple[int, int, int], tuple[float, float, float]] = {}
+    for x0, y, x1 in raw_h:
+        key = (round(y * 250), round(x0 * 40), round(x1 * 40))
+        prev = h_dedup.get(key)
+        if prev is None or (x1 - x0) > (prev[2] - prev[0]):
+            h_dedup[key] = (x0, y, x1)
+    h_rules = tuple(sorted(h_dedup.values(), key=lambda t: (t[1], t[0])))
+
+    v_dedup: dict[tuple[int, int, int], tuple[float, float, float]] = {}
+    for x, y0, y1 in raw_v:
+        key = (round(x * 250), round(y0 * 40), round(y1 * 40))
+        prev = v_dedup.get(key)
+        if prev is None or (y1 - y0) > (prev[2] - prev[1]):
+            v_dedup[key] = (x, y0, y1)
+    v_rules = tuple(sorted(v_dedup.values(), key=lambda t: (t[0], t[1])))
+
+    header_rule_y: float | None = None
+    footer_rule_y: float | None = None
+    for x0, y, x1 in h_rules:
+        if (x1 - x0) >= 0.55:
+            if 0.03 <= y <= 0.13:
+                header_rule_y = y if header_rule_y is None else max(header_rule_y, y)
+            elif 0.87 <= y <= 0.97:
+                footer_rule_y = y if footer_rule_y is None else min(footer_rule_y, y)
+
+    # Detect three-line academic table bands: >=2 wide x-aligned horizontal rules inside body area
+    body_h = [r for r in h_rules if (r[2] - r[0]) >= 0.28 and 0.08 <= r[1] <= 0.92]
+    bands: list[tuple[float, float, float, float]] = []
+    used_idx: set[int] = set()
+    for i, (x0, y0, x1) in enumerate(body_h):
+        if i in used_idx:
+            continue
+        group_idxs = [i]
+        gx0, gy0, gx1, gy1 = x0, y0, x1, y0
+        for j in range(i + 1, len(body_h)):
+            if j in used_idx:
+                continue
+            bx0, by, bx1 = body_h[j]
+            if by - gy1 > 0.45:
+                break
+            ov_x = max(0.0, min(gx1, bx1) - max(gx0, bx0))
+            min_w = max(1e-4, min(gx1 - gx0, bx1 - bx0))
+            if ov_x / min_w >= 0.72:
+                group_idxs.append(j)
+                gx0, gx1 = min(gx0, bx0), max(gx1, bx1)
+                gy1 = by
+        if len(group_idxs) >= 2 and 0.04 <= (gy1 - gy0) <= 0.80:
+            used_idx.update(group_idxs)
+            bands.append((gx0, gy0, gx1, gy1))
+
+    # Deduplicate box frames
+    box_dedup: dict[tuple[int, int, int, int], tuple[float, float, float, float]] = {}
+    for bx in raw_boxes:
+        key = (round(bx[0] * 30), round(bx[1] * 30), round(bx[2] * 30), round(bx[3] * 30))
+        box_dedup.setdefault(key, bx)
+
+    return PageVectorLayout(
+        page=page,
+        h_rules=h_rules,
+        v_rules=v_rules,
+        box_frames=tuple(box_dedup.values()),
+        three_line_table_bands=tuple(bands),
+        header_rule_y=header_rule_y,
+        footer_rule_y=footer_rule_y,
+    )
 
 
 def infer_page_dims(blocks: list[dict[str, Any]]) -> tuple[float, float]:
@@ -221,8 +436,25 @@ class DocumentBlueprint:
     cluster_by_key: dict[tuple[int, str], tuple[float | None, str, bool, bool, bool]] = field(default_factory=dict)
     cluster_page_spread: dict[tuple[float | None, str, bool, bool, bool], int] = field(default_factory=dict)
     cluster_role_priors: dict[tuple[float | None, str, bool, bool, bool], tuple[int, list[float]]] = field(default_factory=dict)
+    fig_mention_pages: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    table_mention_pages: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    macro_zone_by_key: dict[tuple[int, str], str] = field(default_factory=dict)
+    split_continuation_prev: dict[tuple[int, str], tuple[int, str]] = field(default_factory=dict)
     total_pages: int = 1
     ref_start_page: int | None = None
+
+    def first_fig_mention_page(self, fig_num: int) -> int | None:
+        pgs = self.fig_mention_pages.get(int(fig_num))
+        return pgs[0] if pgs else None
+
+    def first_table_mention_page(self, tbl_num: int) -> int | None:
+        pgs = self.table_mention_pages.get(int(tbl_num))
+        return pgs[0] if pgs else None
+
+    def macro_zone_for(self, block: dict[str, Any]) -> str:
+        pg = int(block.get("page") or 1)
+        bid = str(block.get("block_id") or "")
+        return self.macro_zone_by_key.get((pg, bid), "BODY")
 
     def matches_body_style(self, block: dict[str, Any]) -> bool:
         if not self.has_body_style or self.body_font_size is None:
@@ -476,7 +708,52 @@ def build_document_blueprint(structured_blocks: list[dict[str, Any]]) -> Documen
             denom = float(tot + len(ROLE_CLASSES))
             cluster_role_priors[cid] = (tot, [(c + 1.0) / denom for c in cnts])
 
-    return DocumentBlueprint(
+    # 4. In-text citation anchors (which pages mention Fig. N / Table N in running prose)
+    fig_mentions_raw: dict[int, set[int]] = defaultdict(set)
+    tbl_mentions_raw: dict[int, set[int]] = defaultdict(set)
+    for b in structured_blocks:
+        role = str(b.get("role") or "")
+        rl = str(b.get("raw_label") or "").lower()
+        if role in ("figure_caption", "table_caption", "reference_item", "noise", "page_header", "page_footer"):
+            continue
+        if rl in ("image", "figure", "chart", "table", "header", "footer", "number", "reference", "reference_content"):
+            continue
+        txt = str(b.get("text") or "").strip()
+        if len(txt) < 25:
+            continue
+        pg = int(b.get("page") or 1)
+        if ref_start_page is not None and pg > ref_start_page and role not in ("body_paragraph", "backmatter_body"):
+            continue
+        # Skip formal caption beginnings even if still unpromoted
+        is_cap_start = bool(
+            (RE_FIG_CAP.match(txt) or RE_TBL_CAP.match(txt)) and not RE_BODY_VERB_AFTER_FIG.match(txt)
+        )
+        scan_txt = txt[24:] if is_cap_start else txt
+        for m in _RE_IN_TEXT_FIG_MENTION.finditer(scan_txt):
+            num_s = m.group(1) or m.group(2)
+            if num_s and num_s.isdigit():
+                n = int(num_s)
+                if 1 <= n <= 40:
+                    fig_mentions_raw[n].add(pg)
+        for m in _RE_IN_TEXT_TBL_MENTION.finditer(scan_txt):
+            num_s = m.group(1) or m.group(2)
+            if num_s and num_s.isdigit():
+                n = int(num_s)
+                if 1 <= n <= 30:
+                    tbl_mentions_raw[n].add(pg)
+
+    fig_mention_pages = {n: tuple(sorted(pgs)) for n, pgs in fig_mentions_raw.items()}
+    table_mention_pages = {n: tuple(sorted(pgs)) for n, pgs in tbl_mentions_raw.items()}
+
+    # 5. Full-document 1D Viterbi macro zone decoding (FRONTMATTER -> ABSTRACT -> BODY -> REFERENCES -> BACKMATTER)
+    macro_zone_by_key = decode_macro_zones(
+        structured_blocks,
+        chrome_keys=chrome_keys,
+        total_pages=total_pages,
+        ref_start_page=ref_start_page,
+    )
+
+    bp = DocumentBlueprint(
         repeating_chrome_keys=frozenset(chrome_keys),
         non_figure_icon_keys=frozenset(icon_keys),
         formula_connector_keys=frozenset(formula_conn),
@@ -495,9 +772,162 @@ def build_document_blueprint(structured_blocks: list[dict[str, Any]]) -> Documen
         cluster_by_key=cluster_by_key,
         cluster_page_spread=cluster_page_spread,
         cluster_role_priors=cluster_role_priors,
+        fig_mention_pages=fig_mention_pages,
+        table_mention_pages=table_mention_pages,
+        macro_zone_by_key=macro_zone_by_key,
         total_pages=total_pages,
         ref_start_page=ref_start_page,
     )
+    bp.split_continuation_prev = detect_split_paragraph_continuations(structured_blocks, bp)
+    return bp
+
+
+def decode_macro_zones(
+    structured_blocks: list[dict[str, Any]],
+    *,
+    chrome_keys: set[tuple[int, str]] | frozenset[tuple[int, str]] = frozenset(),
+    total_pages: int = 1,
+    ref_start_page: int | None = None,
+) -> dict[tuple[int, str], str]:
+    """1D Viterbi decoder over the 5 monotone academic paper macro zones (<0.5 ms)."""
+    n_blocks = len(structured_blocks)
+    if n_blocks == 0:
+        return {}
+    n_states = len(_MACRO_ZONES)
+    dp = [[-1e9] * n_states for _ in range(n_blocks)]
+    back = [[0] * n_states for _ in range(n_blocks)]
+    max_pg = max(1, total_pages)
+
+    def _emission(b: dict[str, Any], idx: int) -> list[float]:
+        pg = int(b.get("page") or 1)
+        bid = str(b.get("block_id") or "")
+        role = str(b.get("role") or "")
+        rc = str(b.get("role_candidate") or role)
+        rl = str(b.get("raw_label") or "").lower()
+        txt = str(b.get("text") or "").strip()
+        pg_ratio = pg / max_pg
+        e = [0.0, 0.0, 0.0, 0.0, 0.0]  # FRONTMATTER, ABSTRACT, BODY, REFERENCES, BACKMATTER
+        if (pg, bid) in chrome_keys or role in ("noise", "page_header", "page_footer"):
+            return e  # neutral observation so running chrome never triggers zone switches
+        if rl in ("doc_title",) or role in ("paper_title", "authors", "affiliation", "frontmatter_noise"):
+            e[0] += 3.5
+        if rl == "abstract" or role in ("abstract_heading", "abstract_body") or rc in ("abstract_heading", "abstract_body"):
+            e[1] += 4.0 if pg <= 2 else 0.5
+        if re.match(r"^\s*(?:abstract|summary|lay\s+summary|摘要|摘\s*要)\b", txt, re.I) and len(txt) <= 40 and pg <= 2:
+            e[1] += 3.5
+        if re.match(r"^\s*(?:1\.?\s+)?(?:introduction|background|引言|前言)\s*$", txt, re.I):
+            e[2] += 4.5
+        if role in ("section_heading", "subsection_heading", "sub_subsection_heading", "body_paragraph"):
+            e[2] += 1.2
+        if role in ("reference_heading", "reference_item") or rl in ("reference", "reference_content"):
+            e[3] += 4.5
+        if re.match(r"^\s*(?:references|bibliography|参考文献)\s*$", txt, re.I):
+            e[3] += 5.0
+        if role in ("backmatter_heading", "backmatter_body", "backmatter_boundary_heading", "author_bio", "author_bio_asset"):
+            e[4] += 3.5
+        if re.match(r"^\s*(?:appendix|supplementary|supporting\s+information|acknowledg|author\s+contributions|conflict|competing\s+interests|funding|data\s+availability)\b", txt, re.I) and len(txt) <= 80:
+            e[4] += 2.5 if pg_ratio >= 0.55 else 0.5
+        # Soft positional priors
+        if pg == 1 and idx < min(12, n_blocks):
+            e[0] += 0.8
+            e[3] -= 3.0
+            e[4] -= 2.5
+        elif pg >= 3:
+            e[0] -= 3.0
+            e[1] -= 2.0
+        if ref_start_page is not None:
+            if pg < ref_start_page:
+                e[3] -= 2.0
+            elif pg > ref_start_page:
+                e[2] -= 0.4
+        return e
+
+    em0 = _emission(structured_blocks[0], 0)
+    init_bias = [0.6, 0.0, -0.3, -4.0, -4.0]
+    for s in range(n_states):
+        dp[0][s] = em0[s] + init_bias[s]
+
+    for t in range(1, n_blocks):
+        em = _emission(structured_blocks[t], t)
+        prev_dp = dp[t - 1]
+        for s in range(n_states):
+            zs = _MACRO_ZONES[s]
+            best_v = -1e18
+            best_p = 0
+            for p in range(n_states):
+                v = prev_dp[p] + _MACRO_TRANSITION_LOGP[(_MACRO_ZONES[p], zs)]
+                if v > best_v:
+                    best_v = v
+                    best_p = p
+            dp[t][s] = best_v + em[s]
+            back[t][s] = best_p
+
+    best_last = max(range(n_states), key=lambda s: dp[n_blocks - 1][s])
+    states = [0] * n_blocks
+    states[n_blocks - 1] = best_last
+    for t in range(n_blocks - 2, -1, -1):
+        states[t] = back[t + 1][states[t + 1]]
+
+    out: dict[tuple[int, str], str] = {}
+    for b, st_i in zip(structured_blocks, states):
+        pg = int(b.get("page") or 1)
+        bid = str(b.get("block_id") or "")
+        out[(pg, bid)] = _MACRO_ZONES[st_i]
+    return out
+
+
+def detect_split_paragraph_continuations(
+    structured_blocks: list[dict[str, Any]],
+    blueprint: DocumentBlueprint,
+) -> dict[tuple[int, str], tuple[int, str]]:
+    """Detect body paragraphs split across page/column breaks or floating figures/tables.
+
+    Returns mapping `(cont_page, cont_block_id) -> (prev_page, prev_block_id)`.
+    Requires:
+      - Both blocks are body prose (`body_paragraph`) and match body typography (if available);
+      - Previous block does NOT end with sentence-ending punctuation (`.?!。？！:`);
+      - Continuation block starts with a lowercase letter, hyphenated continuation, or CJK char
+        without list/heading prefix;
+      - Only floating objects/chrome (figures, tables, captions, headers, footers) sit between them,
+        within at most 1 page jump.
+    """
+    cont_map: dict[tuple[int, str], tuple[int, str]] = {}
+    last_body: tuple[int, str, dict[str, Any]] | None = None
+    _FLOAT_OR_CHROME = frozenset({
+        "noise", "page_header", "page_footer", "figure_asset", "media_asset",
+        "figure_caption", "figure_caption_candidate", "figure_inner_text",
+        "table_html", "table_asset", "table_caption", "table_caption_candidate",
+        "table_note", "footnote", "display_formula", "formula_number",
+    })
+    for b in structured_blocks:
+        pg = int(b.get("page") or 1)
+        bid = str(b.get("block_id") or "")
+        role = str(b.get("role") or "")
+        rc = str(b.get("role_candidate") or role)
+        if (pg, bid) in blueprint.repeating_chrome_keys or role in _FLOAT_OR_CHROME or rc in _FLOAT_OR_CHROME:
+            continue
+        if role not in ("body_paragraph", "abstract_body") and rc not in ("body_paragraph", "abstract_body"):
+            last_body = None
+            continue
+        txt = str(b.get("text") or "").strip()
+        if len(txt) < 20:
+            last_body = None
+            continue
+        if last_body is not None:
+            prev_pg, prev_bid, prev_b = last_body
+            prev_txt = str(prev_b.get("text") or "").strip()
+            if (
+                0 <= (pg - prev_pg) <= 1
+                and prev_txt
+                and prev_txt[-1] not in ".?!。？！:;\"”’)"
+                and (txt[0].islower() or prev_txt.endswith("-") or (ord(txt[0]) >= 0x4E00 and not RE_H1_NUM.match(txt)))
+                and not RE_FIG_CAP.match(txt)
+                and not RE_TBL_CAP.match(txt)
+                and (not blueprint.has_body_style or (blueprint.matches_body_style(prev_b) and blueprint.matches_body_style(b)))
+            ):
+                cont_map[(pg, bid)] = (prev_pg, prev_bid)
+        last_body = (pg, bid, b)
+    return cont_map
 
 
 def infer_authoritative_heading_level(

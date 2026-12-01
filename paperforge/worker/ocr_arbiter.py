@@ -36,7 +36,9 @@ from paperforge.worker.ocr_blueprint import (
     RE_TOP_LEVEL_ANCHOR,
     ROLE_CLASSES,
     DocumentBlueprint,
+    PageVectorLayout,
     build_document_blueprint,
+    build_page_vector_layout_from_drawings,
     extract_pdf_style,
     infer_authoritative_heading_level,
     infer_page_dims,
@@ -668,6 +670,7 @@ class HybridOCRArbiter:
             self.mode = "off"
         self.has_vision = bool(self._bundle and self._bundle.get("has_vision"))
         self._feat_cache: OrderedDict[int, Any] = OrderedDict()
+        self._vector_cache: OrderedDict[int, PageVectorLayout | None] = OrderedDict()
         self._fitz_doc: Any = None
         self._blueprint: DocumentBlueprint | None = None
         self._shadow_events: list[dict[str, Any]] = []
@@ -679,6 +682,34 @@ class HybridOCRArbiter:
 
     def get_blueprint(self) -> DocumentBlueprint | None:
         return self._blueprint
+
+    def get_page_vector_layout(self, page_num: int) -> PageVectorLayout | None:
+        """Lazily extract & cache PDF native vector rules/table bands for one page (<2 ms)."""
+        if page_num in self._vector_cache:
+            self._vector_cache.move_to_end(page_num)
+            return self._vector_cache[page_num]
+        if self._pdf_path is None or not self._pdf_path.is_file():
+            self._vector_cache[page_num] = None
+            return None
+        layout: PageVectorLayout | None = None
+        try:
+            import fitz
+
+            if self._fitz_doc is None:
+                self._fitz_doc = fitz.open(str(self._pdf_path))
+            if 1 <= page_num <= len(self._fitz_doc):
+                pg = self._fitz_doc[page_num - 1]
+                get_cd = getattr(pg, "get_cdrawings", None)
+                drawings = get_cd() if callable(get_cd) else pg.get_drawings()
+                layout = build_page_vector_layout_from_drawings(
+                    page_num, drawings, float(pg.rect.width), float(pg.rect.height)
+                )
+        except Exception:
+            layout = None
+        self._vector_cache[page_num] = layout
+        while len(self._vector_cache) > 32:
+            self._vector_cache.popitem(last=False)
+        return layout
 
     def _get_page_feature_map(self, page: int) -> Any | None:
         if not self.has_vision or self._bundle is None:
@@ -941,6 +972,16 @@ class HybridOCRArbiter:
                 b["render_default"] = render_default
                 b["index_default"] = index_default
 
+        _RE_NON_IMRAD_HEAD = re.compile(
+            r"^\s*(?:lay\s+summary|graphical\s+abstract|highlights|key\s+points|"
+            r"nomenclature|abbreviations|glossary|clinical\s+significance|"
+            r"significance\s+statement|anatomical\s+study|case\s+presentation|"
+            r"supporting\s+information|supplementary\s+(?:material|data|information)|"
+            r"research\s+in\s+context|author\s+summary)\s*$",
+            re.I,
+        )
+        page_dims_cache: dict[int, tuple[float, float]] = {}
+
         # ── Pass 1A: Layer 0 Global Deterministic Facts & PDF Native Style Authority ──
         for b in structured_blocks:
             old_role = str(b.get("role") or "")
@@ -950,11 +991,28 @@ class HybridOCRArbiter:
             bid = str(b.get("block_id") or "")
             key = (pg, bid)
             rl_low = str(b.get("raw_label") or "").lower()
+            macro_zone = bp.macro_zone_for(b)
+
+            # Stamp non-destructive split-paragraph continuation link
+            prev_cont = bp.split_continuation_prev.get(key)
+            if prev_cont is not None and self.mode == "hybrid":
+                b["_continues_prev_paragraph"] = [prev_cont[0], prev_cont[1]]
 
             # (0) Cross-page repeating chrome (running headers / rotated journal watermarks)
             if key in bp.repeating_chrome_keys and old_role in ("unknown_structural", "body_paragraph", "footnote", "figure_caption_candidate"):
                 _emit(b, old_role, "noise", 0.99, "blueprint_repeating_chrome", render_default=False, index_default=False)
                 continue
+
+            # (0b) PDF native vector header/footer rule authority (lazy per-page, only for margin unknowns)
+            if old_role == "unknown_structural" and self._pdf_path is not None:
+                if pg not in page_dims_cache:
+                    page_dims_cache[pg] = infer_page_dims([x for x in structured_blocks if int(x.get("page") or 1) == pg])
+                nb = norm_box(b, *page_dims_cache[pg])
+                if nb[3] <= 0.14 or nb[1] >= 0.86:
+                    vlayout = self.get_page_vector_layout(pg)
+                    if vlayout is not None and (vlayout.is_above_header_rule(nb) or vlayout.is_below_footer_rule(nb)):
+                        _emit(b, old_role, "noise", 0.97, "blueprint_vector_chrome_rule", render_default=False, index_default=False)
+                        continue
 
             # (1) Provider authority for equations & empty-text chrome images
             if old_role == "unknown_structural":
@@ -977,9 +1035,22 @@ class HybridOCRArbiter:
             lower = txt.lower()
             st = extract_pdf_style(b)
 
-            # (1b) Deterministic standard top-level section anchor rescue for unknown_structural
+            # (1b) Deterministic standard top-level & non-IMRAD section anchor rescue
             if old_role == "unknown_structural" and RE_TOP_LEVEL_ANCHOR.match(txt) and len(txt) <= 80:
                 _emit(b, old_role, "section_heading", 0.97, "blueprint_standard_section_anchor")
+                continue
+            if (
+                old_role in ("unknown_structural", "body_paragraph")
+                and macro_zone in ("FRONTMATTER", "ABSTRACT", "BODY")
+                and _RE_NON_IMRAD_HEAD.match(txt)
+                and not txt.endswith(".")
+            ):
+                _emit(b, old_role, infer_authoritative_heading_level(txt, st, bp, str(b.get("seed_role") or "")), 0.95, "viterbi_non_imrad_heading_rescue")
+                continue
+
+            # (1c) 1D Viterbi macro-zone guard: spurious abstract_heading deep in BODY/REFERENCES
+            if old_role == "abstract_heading" and pg >= 3 and macro_zone in ("BODY", "REFERENCES"):
+                _emit(b, old_role, "section_heading" if len(txt) <= 40 else "body_paragraph", 0.94, "viterbi_spurious_abstract_guard")
                 continue
 
             # (2) Elsevier spaced "A B S T R A C T" / "ARTICLE INFO" frontmatter normalization
@@ -1075,10 +1146,14 @@ class HybridOCRArbiter:
 
             new_role: str | None = None
             reason = ""
+            key_b = (int(b.get("page") or 1), str(b.get("block_id") or ""))
+            macro_zone_b = bp.macro_zone_for(b)
             if old_role == "unknown_structural":
                 if (
                     pred_cls == "heading"
                     and len(txt) <= 120
+                    and key_b not in bp.split_continuation_prev
+                    and not (macro_zone_b == "REFERENCES" and not RE_H1_NUM.match(txt) and not RE_TOP_LEVEL_ANCHOR.match(txt))
                     and not _RE_NON_HEADING_GUARD.search(txt)
                     and not (len(txt) > 45 and txt.endswith(":"))
                 ):
@@ -1106,6 +1181,7 @@ class HybridOCRArbiter:
 
     def close(self) -> None:
         self._feat_cache.clear()
+        self._vector_cache.clear()
         self._blueprint = None
         if self._fitz_doc is not None:
             try:

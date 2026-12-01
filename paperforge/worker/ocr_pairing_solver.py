@@ -171,17 +171,16 @@ def plan_cross_page_completeness_matches(
     unmatched_assets: list[dict[str, Any]],
     *,
     extract_figure_number,
+    fig_mention_pages: dict[int, tuple[int, ...]] | None = None,
 ) -> list[tuple[dict[str, Any], list[dict[str, Any]], str]]:
     """Document-wide figure-number conservation matcher for cross-page gaps.
 
-    Handles two high-precision whole-document conservation patterns:
-      1. Adjacent-page unique gap: missing figure N has a numbered unmatched
-         legend on page `p` and an adjacent page (`p-1` or `p+1`) holds unowned
-         scientific figure assets with NO competing unmatched legend on that page.
-      2. Trailing figure-pages bundle (e.g. ACS 'Just Accepted' manuscripts):
-         multiple unmatched numbered legends appear sequentially before trailing
-         pure-figure pages containing an equal or ordered count of unowned
-         figure pages (1 page -> 1 missing figure in ascending figure order).
+    Handles three high-precision whole-document conservation patterns:
+      1. Adjacent-page unique gap (ordered by in-text citation proximity when available).
+      2. Trailing pure-figure pages bundle matching remaining missing legends in order.
+      3. In-text citation-proximity optimal bipartite assignment for remaining unique
+         missing figures whose first body mention sits within <=2 pages of an unowned
+         figure page (with no competing unmatched legend on that asset page).
     """
     matched_nums: set[int] = set()
     for m in matched_figures:
@@ -205,7 +204,7 @@ def plan_cross_page_completeness_matches(
     if not missing_by_num or not unmatched_assets:
         return []
 
-    # Group unowned real figure assets by page (skip tiny icons <1% page area)
+    # Group unowned real figure assets by page (skip tiny icons <1.5% page area)
     assets_by_page: dict[int, list[dict[str, Any]]] = {}
     for a in unmatched_assets:
         if a.get("_non_body_media") or a.get("_excluded_from_figure_inventory"):
@@ -223,16 +222,22 @@ def plan_cross_page_completeness_matches(
     if not assets_by_page:
         return []
 
+    mentions = fig_mention_pages or {}
     plans: list[tuple[dict[str, Any], list[dict[str, Any]], str]] = []
     used_pages: set[int] = set()
     used_nums: set[int] = set()
 
-    # Pattern 1: Adjacent-page unique conservation (p+1 preferred, then p-1)
+    # Pattern 1: Adjacent-page unique conservation (citation-proximity ordered when known, else p+1 then p-1)
     unmatched_leg_pages = {int(l.get("page") or l.get("page_num") or 0) for l in missing_by_num.values()}
     for fnum in sorted(missing_by_num):
         leg = missing_by_num[fnum]
         lpg = int(leg.get("page") or leg.get("page_num") or 0)
-        for cand_pg in (lpg + 1, lpg - 1):
+        m_pgs = mentions.get(fnum) or ()
+        first_m = m_pgs[0] if m_pgs else None
+        cand_order = [lpg + 1, lpg - 1]
+        if first_m is not None:
+            cand_order.sort(key=lambda cpg: (abs(cpg - first_m), 0 if cpg > lpg else 1))
+        for cand_pg in cand_order:
             if cand_pg in assets_by_page and cand_pg not in used_pages and cand_pg not in unmatched_leg_pages:
                 plans.append((leg, assets_by_page[cand_pg], "cross_page_completeness_adjacent"))
                 used_pages.add(cand_pg)
@@ -248,6 +253,31 @@ def plan_cross_page_completeness_matches(
             for fnum, pg in zip(rem_nums, trailing_pages):
                 plans.append((missing_by_num[fnum], assets_by_page[pg], "cross_page_completeness_trailing"))
                 used_pages.add(pg)
+                used_nums.add(fnum)
+
+    # Pattern 3: Citation-proximity global bipartite matching for remaining unique missing figures
+    rem_nums = [n for n in sorted(missing_by_num) if n not in used_nums and mentions.get(n)]
+    rem_pages = sorted(pg for pg in assets_by_page if pg not in used_pages and pg not in unmatched_leg_pages)
+    if rem_nums and rem_pages:
+        weights: dict[tuple[int, int], float] = {}
+        for i, fnum in enumerate(rem_nums):
+            lpg = int(missing_by_num[fnum].get("page") or 0)
+            m_pgs = mentions[fnum]
+            for j, apg in enumerate(rem_pages):
+                dist_m = min(abs(apg - mp) for mp in m_pgs)
+                dist_l = abs(apg - lpg)
+                if dist_m <= 1 and dist_l <= 3:
+                    w = 1.0 / (1.0 + 0.55 * dist_m + 0.20 * dist_l)
+                    weights[(i, j)] = w
+        if weights:
+            chosen = solve_optimal_bipartite_assignment(
+                len(rem_nums), len(rem_pages), weights, min_weight=0.45
+            )
+            for i, j, _ in chosen:
+                fnum = rem_nums[i]
+                apg = rem_pages[j]
+                plans.append((missing_by_num[fnum], assets_by_page[apg], "cross_page_citation_anchor"))
+                used_pages.add(apg)
                 used_nums.add(fnum)
 
     return plans

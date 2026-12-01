@@ -692,6 +692,65 @@ def test_cross_page_figure_asset_page_never_pollutes_legend_page() -> None:
     assert "_object_owner_id" not in by_pk[(8, "12")]
 
 
+def test_batch2_vector_layout_citations_viterbi_and_split_paragraphs() -> None:
+    from paperforge.worker.ocr_blueprint import (
+        build_document_blueprint,
+        build_page_vector_layout_from_drawings,
+    )
+    from paperforge.worker.ocr_pairing_solver import plan_cross_page_completeness_matches
+
+    # 1. PDF native vector layout: header rule, three-line table band, horizontal separator
+    drawings = [
+        {"rect": (50.0, 60.0, 550.0, 61.0)},    # header separator rule (y=0.075)
+        {"rect": (60.0, 200.0, 540.0, 201.0)},  # table top rule (y=0.25)
+        {"rect": (60.0, 230.0, 540.0, 231.0)},  # table header mid rule (y=0.288)
+        {"rect": (60.0, 420.0, 540.0, 421.0)},  # table bottom rule (y=0.525)
+        {"rect": (50.0, 740.0, 550.0, 741.0)},  # footer rule (y=0.925)
+    ]
+    vl = build_page_vector_layout_from_drawings(page=3, drawings=drawings, page_w=600.0, page_h=800.0)
+    assert vl.header_rule_y is not None and 0.07 <= vl.header_rule_y <= 0.08
+    assert vl.footer_rule_y is not None and 0.92 <= vl.footer_rule_y <= 0.93
+    assert vl.is_above_header_rule((0.1, 0.03, 0.5, 0.06))
+    assert vl.is_below_footer_rule((0.1, 0.94, 0.5, 0.97))
+    assert len(vl.three_line_table_bands) == 1
+    assert vl.count_h_rules_in_box((0.1, 0.24, 0.9, 0.53)) == 3
+    assert vl.overlaps_table_band((0.1, 0.25, 0.9, 0.52))
+    assert vl.has_separator_between((0.1, 0.10, 0.9, 0.22), (0.1, 0.55, 0.9, 0.70))
+
+    # 2. In-text citation anchors + 1D Viterbi macro zones + split paragraph continuation
+    body_sig = {"font_size_median": 10.0, "font_family_norm": "times", "bold": False, "italic": False}
+    blocks = [
+        {"block_id": "t0", "page": 1, "raw_label": "doc_title", "role": "paper_title", "bbox": [80, 80, 900, 140], "text": "Novel Scaffold Design"},
+        {"block_id": "a0", "page": 1, "raw_label": "paragraph_title", "role": "unknown_structural", "bbox": [80, 180, 300, 210], "text": "Lay Summary"},
+        {"block_id": "a1", "page": 1, "raw_label": "abstract", "role": "abstract_body", "bbox": [80, 220, 900, 360], "span_signature": body_sig, "text": "This study investigates scaffold mechanics in detail across cohorts."},
+        {"block_id": "h1", "page": 2, "raw_label": "paragraph_title", "role": "section_heading", "bbox": [80, 100, 300, 130], "text": "Introduction"},
+        {"block_id": "b1", "page": 2, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 150, 900, 400], "span_signature": body_sig, "text": "As shown in Fig. 2 and Table 1, the biomechanical stiffness increased significantly across all groups and"},
+        {"block_id": "img1", "page": 2, "raw_label": "image", "role": "figure_asset", "bbox": [80, 420, 900, 900], "text": ""},
+        {"block_id": "b2", "page": 3, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 120, 900, 350], "span_signature": body_sig, "text": "remained stable over 12 weeks of cyclic physiological loading in vivo."},
+        {"block_id": "r0", "page": 5, "raw_label": "paragraph_title", "role": "reference_heading", "bbox": [80, 100, 300, 130], "text": "References"},
+        {"block_id": "r1", "page": 5, "raw_label": "reference_content", "role": "reference_item", "bbox": [80, 140, 900, 200], "text": "1. Smith et al. Nature 2023; 10:1-8."},
+    ]
+    bp = build_document_blueprint(blocks)
+    assert bp.first_fig_mention_page(2) == 2
+    assert bp.first_table_mention_page(1) == 2
+    assert bp.macro_zone_for(blocks[0]) == "FRONTMATTER"
+    assert bp.macro_zone_for(blocks[2]) == "ABSTRACT"
+    assert bp.macro_zone_for(blocks[4]) == "BODY"
+    assert bp.macro_zone_for(blocks[8]) == "REFERENCES"
+    assert bp.split_continuation_prev.get((3, "b2")) == (2, "b1")
+
+    # 3. Citation-anchor cross-page completeness resolves non-adjacent gap
+    plans = plan_cross_page_completeness_matches(
+        matched_figures=[{"figure_number": 1, "page": 2}],
+        unmatched_legends=[{"block_id": "l2", "page": 5, "text": "Figure 2. Biomechanical stiffness profiles across all experimental groups."}],
+        unmatched_assets=[{"block_id": "a2", "page": 3, "bbox": [100, 100, 900, 800], "page_width": 1200, "page_height": 1600}],
+        extract_figure_number=lambda s: 2 if "2" in s else None,
+        fig_mention_pages={2: (2, 3)},
+    )
+    assert len(plans) == 1 and plans[0][2] == "cross_page_citation_anchor"
+
+
+
 
 
 
