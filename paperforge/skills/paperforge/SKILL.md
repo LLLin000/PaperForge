@@ -76,7 +76,7 @@ PaperForge 将文献、阅读痕迹、工作过程、方法论和产物
 1. `paperforge_brief(paper_key=<KEY>)` → 拿 `capabilities` 与 `hints`（阻塞/作业状态）；
 2. `paperforge_paper_board(paper_key=<KEY>)` → 单篇轻状态板：Tier 1 索引状态/结构树/图表清单、Tier 2 用户信号、Tier 3 折叠指针（只看指针，不展开）；
 3. 事实断言必须回 Tier 1 原文：`paperforge_read_paper(paper_key=<KEY>, with_anchors=true)` 分页读原文，图表/版面疑点按需 `paperforge_view_pdf` 核对；
-4. `paperforge_pull` 仅按 ID 懒加载 Board 上已折叠的 facet/annotation/log/object；`paperforge_paper_context` 仅用于取 `user_annotations` / `living_memory` 指针与结构树，不作为证据来源。
+4. `paperforge_pull` 仅按 ID 懒加载 Board 上已折叠的 facet/annotation/log/object。**禁止在 `paperforge_paper_board` 之后默认再调用 `paperforge_paper_context`**；`paperforge_paper_context` 仅作为无 MCP/Board 时的兼容回退，或旧 `pf_deep.py` 明确需要路径字段时按需调用，且绝不作为证据来源。
 
 - **记忆只做导航，不做证据**：`living_memory` / 旧 AI 批注 / `reading_log` 只能决定优先复查什么（记入 `recheck_targets`），任何事实回答都必须标注已回 Tier 1 原文复核（见 §5）。
 - **单篇范围钉死**：`paperforge_retrieve` 使用 `paper=<KEY>`；`paperforge_read_paper` 使用 `paper_key=<KEY>`。检索回退也必须保留同一论文范围；KEY 非法或未知时停止，不降级为全库检索。
