@@ -84,15 +84,37 @@ def _inventory_claimed_roles(
         families.setdefault(key, set()).add(family)
 
     for figure in (figure_inventory or {}).get("matched_figures", []) or []:
-        page = figure.get("page", 0)
-        _claim(page, figure.get("legend_block_id"), "figure_caption", "figure")
+        legend_page = figure.get("legend_page") or figure.get("page", 0)
+        _claim(legend_page, figure.get("legend_block_id"), "figure_caption", "figure")
+        matched_assets = figure.get("matched_assets") or []
+        asset_pages = [p for p in (figure.get("asset_pages") or []) if p is not None]
+        default_asset_page = asset_pages[0] if len(asset_pages) == 1 else figure.get("page", 0)
+        claimed_asset_ids: set[str] = set()
+        for asset in matched_assets:
+            if not isinstance(asset, dict):
+                continue
+            bid = asset.get("block_id")
+            if bid is None or bid == "":
+                continue
+            ap = asset.get("page") or default_asset_page
+            _claim(ap, bid, "figure_asset", "figure")
+            claimed_asset_ids.add(str(bid))
         for block_id in figure.get("asset_block_ids") or []:
-            _claim(page, block_id, "figure_asset", "figure")
+            if block_id is None or block_id == "" or str(block_id) in claimed_asset_ids:
+                continue
+            _claim(default_asset_page, block_id, "figure_asset", "figure")
     for table in (table_inventory or {}).get("tables", []) or []:
         page = table.get("page", 0)
         _claim(page, table.get("caption_block_id"), "table_caption", "table")
         if table.get("has_asset"):
-            _claim(page, table.get("asset_block_id"), "table_html", "table")
+            tbl_asset_page = table.get("asset_page")
+            if tbl_asset_page is None:
+                segs = table.get("segments") or []
+                if segs and isinstance(segs[0], dict) and segs[0].get("page"):
+                    tbl_asset_page = segs[0].get("page")
+                else:
+                    tbl_asset_page = page
+            _claim(tbl_asset_page, table.get("asset_block_id"), "table_html", "table")
 
     counts: dict[tuple[int, str], int] = {}
     for row in rows:

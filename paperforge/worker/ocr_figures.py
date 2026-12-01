@@ -6751,12 +6751,15 @@ def attach_ownership_conflicts(figure_inventory: dict, table_inventory: dict) ->
 def write_back_figure_roles(inventory: dict, structured_blocks: list[dict]) -> None:
     """Update structured block roles for matched figures from media_asset to figure_asset."""
     for figure in inventory.get("matched_figures", []):
+        asset_pages = [p for p in (figure.get("asset_pages") or []) if p is not None]
+        default_page = asset_pages[0] if len(asset_pages) == 1 else figure.get("page")
         for asset in figure.get("matched_assets", []):
             asset_bid = asset.get("block_id")
             if not asset_bid:
                 continue
+            asset_page = asset.get("page") or default_page
             for block in structured_blocks:
-                if block.get("block_id") == asset_bid and block.get("page") == figure.get("page"):
+                if block.get("block_id") == asset_bid and block.get("page") == asset_page:
                     if block.get("role") in {"media_asset", "figure_asset"}:
                         block["role"] = "figure_asset"
                     break
@@ -6915,16 +6918,31 @@ def _figure_region_bbox(mf: dict) -> list[float] | None:
     return None
 
 
+def _figure_asset_page(mf: dict) -> int:
+    """Resolve the physical page where a matched figure's image assets live."""
+    matched = mf.get("matched_assets") or []
+    for asset in matched:
+        if isinstance(asset, dict) and asset.get("page") is not None:
+            return int(asset.get("page") or 0)
+    asset_pages = [int(p) for p in (mf.get("asset_pages") or []) if p is not None]
+    if asset_pages:
+        return asset_pages[0]
+    return int(mf.get("page", 0) or 0)
+
+
 def _matched_asset_keys(mf: dict) -> set[tuple[int, str]]:
     keys: set[tuple[int, str]] = set()
-    page = int(mf.get("page", 0) or 0)
+    default_page = _figure_asset_page(mf)
+    seen_ids: set[str] = set()
     for asset in mf.get("matched_assets", []):
         bid = asset.get("block_id")
         if bid is not None:
-            keys.add((page, str(bid)))
+            ap = int(asset.get("page") or default_page)
+            keys.add((ap, str(bid)))
+            seen_ids.add(str(bid))
     for bid in mf.get("asset_block_ids", []):
-        if bid is not None:
-            keys.add((page, str(bid)))
+        if bid is not None and str(bid) not in seen_ids:
+            keys.add((default_page, str(bid)))
     return keys
 
 
@@ -6935,8 +6953,8 @@ def tag_figure_contained_text(
     pages = {b.get("page") for b in blocks if b.get("page") is not None}
     matched_by_page: dict[int, list[dict]] = {}
     for mf in matched_figures:
-        p = mf.get("page")
-        if p is not None:
+        p = _figure_asset_page(mf)
+        if p:
             matched_by_page.setdefault(p, []).append(mf)
     for page in sorted(pages):
         page_blocks = [b for b in blocks if b.get("page") == page]

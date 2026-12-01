@@ -622,5 +622,76 @@ def test_phase2_solvers_micro_icons_asset_head_and_multitable_bipartite() -> Non
         arb.close()
 
 
+def test_cross_page_figure_asset_page_never_pollutes_legend_page() -> None:
+    """Regression for 3ZVVGILX p8: when a figure's assets live on p7 and its
+    continuation legend lives on p8 (page=8, legend_page=8, asset_pages=[7]),
+    neither _inventory_claimed_roles, write_back_figure_roles, nor
+    apply_object_writebacks/tag_figure_contained_text may overwrite p8 blocks
+    sharing the same block_id or falling inside p7's cluster_bbox.
+    """
+    from paperforge.worker.ocr_figures import write_back_figure_roles
+    from paperforge.worker.ocr_post_match_normalize import _inventory_claimed_roles
+
+    blocks = [
+        {
+            "block_id": "11", "page": 7, "raw_label": "image", "role": "media_asset",
+            "bbox": [100, 100, 1000, 1200], "page_width": 1200, "page_height": 1600, "text": "",
+        },
+        {
+            "block_id": "2", "page": 8, "raw_label": "paragraph_title", "role": "figure_caption",
+            "bbox": [110, 200, 300, 225], "page_width": 1200, "page_height": 1600,
+            "text": "Figure 3. Continued",
+        },
+        {
+            "block_id": "11", "page": 8, "raw_label": "paragraph_title", "role": "subsection_heading",
+            "bbox": [110, 700, 600, 730], "page_width": 1200, "page_height": 1600,
+            "text": "Fabrication and evaluation of 3D scaffolds",
+        },
+        {
+            "block_id": "12", "page": 8, "raw_label": "text", "role": "body_paragraph",
+            "bbox": [110, 740, 760, 1150], "page_width": 1200, "page_height": 1600,
+            "text": "To achieve integrated remodeling of cartilage and subchondral bone, we designed a scaffold.",
+        },
+    ]
+    fig_inv = {
+        "matched_figures": [
+            {
+                "figure_id": "figure_3",
+                "page": 8,
+                "legend_page": 8,
+                "legend_block_id": "2",
+                "asset_pages": [7],
+                "asset_block_ids": ["11"],
+                "cluster_bbox": [100, 100, 1000, 1200],
+                "matched_assets": [
+                    {"block_id": "11", "page": 7, "bbox": [100, 100, 1000, 1200]},
+                ],
+            }
+        ]
+    }
+
+    claimed, _ = _inventory_claimed_roles(blocks, fig_inv, {"tables": []})
+    assert claimed.get((7, "11")) == "figure_asset"
+    assert claimed.get((8, "2")) == "figure_caption"
+    assert (8, "11") not in claimed
+
+    write_back_figure_roles(fig_inv, blocks)
+    by_pk = {(b["page"], b["block_id"]): b for b in blocks}
+    assert by_pk[(7, "11")]["role"] == "figure_asset"
+    assert by_pk[(8, "11")]["role"] == "subsection_heading"
+
+    apply_object_writebacks(
+        structured_blocks=blocks,
+        figure_inventory=fig_inv,
+        table_inventory={"tables": []},
+    )
+    assert by_pk[(7, "11")]["_object_owner_id"] == "figure_3"
+    assert by_pk[(8, "11")]["role"] == "subsection_heading"
+    assert "_object_owner_id" not in by_pk[(8, "11")]
+    assert by_pk[(8, "12")]["role"] == "body_paragraph"
+    assert "_object_owner_id" not in by_pk[(8, "12")]
+
+
+
 
 

@@ -45,6 +45,10 @@ PROTECTED_ROLES = frozenset({
     "reference_item",
     "reference_heading",
     "section_heading",
+    "subsection_heading",
+    "sub_subsection_heading",
+    "abstract_heading",
+    "display_formula",
     "paper_title",
     "authors",
     "author_bio",
@@ -53,6 +57,19 @@ PROTECTED_ROLES = frozenset({
     "table_caption",
     "figure_caption",
 })
+
+
+def _resolve_figure_asset_page(fig: dict, asset: dict | None = None) -> int:
+    """Resolve the physical page of a figure asset (handles cross-page figures)."""
+    if isinstance(asset, dict) and asset.get("page") is not None:
+        return int(asset.get("page") or 0)
+    for a in fig.get("matched_assets") or []:
+        if isinstance(a, dict) and a.get("page") is not None:
+            return int(a.get("page") or 0)
+    asset_pages = [int(p) for p in (fig.get("asset_pages") or []) if p is not None]
+    if asset_pages:
+        return asset_pages[0]
+    return int(fig.get("page", 0) or 0)
 
 @dataclass(frozen=True)
 class ObjectOwnershipClaim:
@@ -117,7 +134,7 @@ def _side_adjacent_evidence(
     if len(bbox) < 4 or len(figure_bbox) < 4:
         return 0.0, 0.0
     page = int(block.get("page", 0) or 0)
-    if page != int(figure.get("page", 0) or 0):
+    if page != _resolve_figure_asset_page(figure):
         return 0.0, 0.0
     y_overlap = max(0, min(bbox[3], figure_bbox[3]) - max(bbox[1], figure_bbox[1]))
     horizontal_gap = min(abs(figure_bbox[0] - bbox[2]), abs(bbox[0] - figure_bbox[2]))
@@ -295,7 +312,7 @@ def apply_object_writebacks(
         fig_consumed: list[str] = []
         for asset in fig.get("matched_assets", []):
             asset_bid = str(asset.get("block_id", ""))
-            fig_page = int(fig.get("page", 0) or 0)
+            fig_page = _resolve_figure_asset_page(fig, asset)
             block = block_by_page_and_id.get((fig_page, asset_bid))
             if block is None:
                 continue
@@ -333,7 +350,14 @@ def apply_object_writebacks(
         table_id = str(tbl.get("table_id", ""))
         tbl_consumed: list[str] = []
         asset_bid = str(tbl.get("asset_block_id", ""))
-        tbl_page = int(tbl.get("page", 0) or 0)
+        tbl_asset_page = tbl.get("asset_page")
+        if tbl_asset_page is None:
+            segs = tbl.get("segments") or []
+            if segs and isinstance(segs[0], dict) and segs[0].get("page"):
+                tbl_asset_page = segs[0].get("page")
+            else:
+                tbl_asset_page = tbl.get("page", 0)
+        tbl_page = int(tbl_asset_page or 0)
         block = block_by_page_and_id.get((tbl_page, asset_bid))
         if block is not None and not block.get("_object_writeback_phase"):
             block["role"] = "table_html"
@@ -372,7 +396,7 @@ def apply_object_writebacks(
     # --- Contained figure text — route through ownership evidence ---
     for fig in figure_inventory.get("matched_figures", []):
         figure_id = str(fig.get("figure_id", ""))
-        fig_page = int(fig.get("page", 0) or 0)
+        fig_page = _resolve_figure_asset_page(fig)
         region = fig.get("cluster_bbox")
         if not region or len(region) < 4:
             # Fallback: union bbox from matched_assets
@@ -485,7 +509,7 @@ def apply_object_writebacks(
     # --- Side-adjacent & Seam 4 arbiter figure text claims ---
     for fig in figure_inventory.get("matched_figures", []):
         figure_id = str(fig.get("figure_id", ""))
-        fig_page = int(fig.get("page", 0) or 0)
+        fig_page = _resolve_figure_asset_page(fig)
         fig_region = fig.get("cluster_bbox") or fig.get("asset_bbox")
         if not fig_region or len(fig_region) < 4:
             _abbs = [

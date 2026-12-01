@@ -80,7 +80,21 @@ def run_association_stage(
         post_ref_bio_cleanup(figures, structured, ref_start_page=ref_start_page)
         prune_figure_inventory_after_bio(figures)
 
-    # Phase 2 visual asset semantic filter: prune decorative badges & author portraits from unmatched_assets
+    if arbiter is None:
+        tables = build_table_inventory(structured)
+    else:
+        try:
+            tables = build_table_inventory(structured, arbiter=arbiter)
+        except TypeError as exc:
+            if "arbiter" not in str(exc):
+                raise
+            tables = build_table_inventory(structured)
+    # Reader synthesis consumes the inventory after conflict arbitration.
+    resolve_media_asset_conflicts(figures, tables, structured=structured)
+
+    # Phase 2 visual asset semantic filter: prune decorative badges & author portraits
+    # from unmatched_assets AFTER table inventory + conflict resolution so no table
+    # candidate can be hidden from build_table_inventory.
     if (
         arbiter is not None
         and getattr(arbiter, "mode", "off") == "hybrid"
@@ -130,17 +144,6 @@ def run_association_stage(
                     if (int(ua.get("page", ua.get("page_num", 0)) or 0), str(ua.get("block_id", ""))) not in pruned_keys
                 ]
 
-    if arbiter is None:
-        tables = build_table_inventory(structured)
-    else:
-        try:
-            tables = build_table_inventory(structured, arbiter=arbiter)
-        except TypeError as exc:
-            if "arbiter" not in str(exc):
-                raise
-            tables = build_table_inventory(structured)
-    # Reader synthesis consumes the inventory after conflict arbitration.
-    resolve_media_asset_conflicts(figures, tables, structured=structured)
     attach_ownership_conflicts(figures, tables)
     reader_payload = synthesize_reader_figures(figures, structured_blocks=structured)
     return ObjectStageResult(figures=figures, tables=tables, reader_payload=reader_payload)

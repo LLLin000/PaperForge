@@ -52,6 +52,9 @@ class PrimarySamePagePass:
                 continue
             page_groups = [g for g in state.candidate_index.candidate_groups if _resource_page(g) == page]
             is_complex_page = len(page_groups) >= 2 or _numbered_count_by_page.get(page, 0) >= 2
+            cand_evals: list[tuple[dict, dict, bool, float]] = []
+            batch_items: list[tuple[dict, list[dict]]] = []
+            batch_indices: list[int] = []
             for group in page_groups:
                 # Multiple short numbered captions cannot claim an entire shared
                 # multi-asset cluster; let GroupSequentialPass split it by asset.
@@ -80,51 +83,67 @@ class PrimarySamePagePass:
                 )
                 v3_matched = score.get("decision") == "matched"
                 v3_conf = float(score.get("score", 0.0))
+                eval_idx = len(cand_evals)
+                cand_evals.append((group, score, v3_matched, v3_conf))
+                if arb_active and is_complex_page and (v3_matched or v3_conf >= 0.25):
+                    batch_indices.append(eval_idx)
+                    batch_items.append((legend, group.get("media_blocks", [])))
+
+            p_vis_by_idx: dict[int, float] = {}
+            if batch_items:
+                batch_fn = getattr(arbiter, "score_caption_match_groups_batch", None)
+                if callable(batch_fn):
+                    res_list = batch_fn(page, batch_items, _page_blocks_map.get(page, []))
+                    if res_list:
+                        for eval_idx, pv in zip(batch_indices, res_list):
+                            if pv is not None:
+                                p_vis_by_idx[eval_idx] = float(pv)
+                else:
+                    for eval_idx, (lg, mbs) in zip(batch_indices, batch_items):
+                        pv = arbiter.score_caption_match_group(page, lg, mbs, _page_blocks_map.get(page, []))
+                        if pv is not None:
+                            p_vis_by_idx[eval_idx] = float(pv)
+
+            for eval_idx, (group, score, v3_matched, v3_conf) in enumerate(cand_evals):
                 final_matched = v3_matched
                 final_conf = v3_conf
                 extra_evidence: list[str] = []
 
-                if arb_active and is_complex_page and (v3_matched or v3_conf >= 0.25):
-                    p_vis = arbiter.score_caption_match_group(
-                        page,
-                        legend,
-                        group.get("media_blocks", []),
-                        _page_blocks_map.get(page, []),
-                    )
-                    if p_vis is not None:
-                        fused = round(0.40 * v3_conf + 0.60 * p_vis, 4)
-                        if v3_matched and p_vis < 0.15 and len(page_groups) >= 2:
-                            arbiter.record_shadow_event({
-                                "seam": "seam2_caption_match",
-                                "page": page,
-                                "legend_block_id": legend.get("block_id"),
-                                "group_id": group.get("group_id"),
-                                "action": "veto_match",
-                                "v3_conf": round(v3_conf, 4),
-                                "p_vis": round(p_vis, 4),
-                                "applied": arb_hybrid,
-                            })
-                            if arb_hybrid:
-                                final_matched = False
-                        elif v3_matched:
-                            if arb_hybrid:
-                                final_conf = fused
-                                extra_evidence.append("arbiter_late_fusion")
-                        elif not v3_matched and p_vis >= 0.80 and v3_conf >= 0.25:
-                            arbiter.record_shadow_event({
-                                "seam": "seam2_caption_match",
-                                "page": page,
-                                "legend_block_id": legend.get("block_id"),
-                                "group_id": group.get("group_id"),
-                                "action": "rescue_match",
-                                "v3_conf": round(v3_conf, 4),
-                                "p_vis": round(p_vis, 4),
-                                "applied": arb_hybrid,
-                            })
-                            if arb_hybrid:
-                                final_matched = True
-                                final_conf = fused
-                                extra_evidence.append("arbiter_caption_rescue")
+                if eval_idx in p_vis_by_idx:
+                    p_vis = p_vis_by_idx[eval_idx]
+                    fused = round(0.40 * v3_conf + 0.60 * p_vis, 4)
+                    if v3_matched and p_vis < 0.15 and len(page_groups) >= 2:
+                        arbiter.record_shadow_event({
+                            "seam": "seam2_caption_match",
+                            "page": page,
+                            "legend_block_id": legend.get("block_id"),
+                            "group_id": group.get("group_id"),
+                            "action": "veto_match",
+                            "v3_conf": round(v3_conf, 4),
+                            "p_vis": round(p_vis, 4),
+                            "applied": arb_hybrid,
+                        })
+                        if arb_hybrid:
+                            final_matched = False
+                    elif v3_matched:
+                        if arb_hybrid:
+                            final_conf = fused
+                            extra_evidence.append("arbiter_late_fusion")
+                    elif not v3_matched and p_vis >= 0.80 and v3_conf >= 0.25:
+                        arbiter.record_shadow_event({
+                            "seam": "seam2_caption_match",
+                            "page": page,
+                            "legend_block_id": legend.get("block_id"),
+                            "group_id": group.get("group_id"),
+                            "action": "rescue_match",
+                            "v3_conf": round(v3_conf, 4),
+                            "p_vis": round(p_vis, 4),
+                            "applied": arb_hybrid,
+                        })
+                        if arb_hybrid:
+                            final_matched = True
+                            final_conf = fused
+                            extra_evidence.append("arbiter_caption_rescue")
 
                 if not final_matched:
                     continue
