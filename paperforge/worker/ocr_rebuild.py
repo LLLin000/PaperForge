@@ -430,31 +430,44 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
         page_pdf_lines_by_page: dict[int, list[dict]],
         source_meta: dict,
         doc_structure,
+        source_pdf_path: Path | None = None,
     ) -> dict:
         """Build figure and table inventories, run bio passes, resolve conflicts."""
+        from paperforge.worker.ocr_arbiter import create_ocr_arbiter
         from paperforge.worker.ocr_figures import write_figure_inventory
         from paperforge.worker.ocr_object_stage import commit_object_roles, run_association_stage
         from paperforge.worker.ocr_tables import write_table_inventory
 
-        stage = run_association_stage(structured, page_pdf_lines_by_page=page_pdf_lines_by_page)
-        figure_inventory, table_inventory = stage.figures, stage.tables
-        reader_payload = stage.reader_payload
-        reader_figures_dir = paper_root / "structure"
-        reader_figures_dir.mkdir(parents=True, exist_ok=True)
-        write_json(reader_figures_dir / "reader_figures.json", reader_payload)
-
-        if normalize_mode == "seed_only":
-            from paperforge.worker.ocr_post_match_normalize import post_match_normalize
-
-            structured, doc_structure = post_match_normalize(
+        arbiter = create_ocr_arbiter(
+            pdf_path=source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None
+        )
+        try:
+            stage = run_association_stage(
                 structured,
-                figure_inventory,
-                table_inventory,
-                document_structure=doc_structure,
-                source_frontmatter_anchors=getattr(doc_structure, "source_frontmatter_anchors", None),
+                page_pdf_lines_by_page=page_pdf_lines_by_page,
+                arbiter=arbiter,
             )
+            figure_inventory, table_inventory = stage.figures, stage.tables
+            reader_payload = stage.reader_payload
+            reader_figures_dir = paper_root / "structure"
+            reader_figures_dir.mkdir(parents=True, exist_ok=True)
+            write_json(reader_figures_dir / "reader_figures.json", reader_payload)
 
-        commit_object_roles(structured, figure_inventory, table_inventory)
+            if normalize_mode == "seed_only":
+                from paperforge.worker.ocr_post_match_normalize import post_match_normalize
+
+                structured, doc_structure = post_match_normalize(
+                    structured,
+                    figure_inventory,
+                    table_inventory,
+                    document_structure=doc_structure,
+                    source_frontmatter_anchors=getattr(doc_structure, "source_frontmatter_anchors", None),
+                    arbiter=arbiter,
+                )
+
+            commit_object_roles(structured, figure_inventory, table_inventory, arbiter=arbiter)
+        finally:
+            arbiter.close()
         write_figure_inventory(artifacts.blocks_structured.parent / "figure_inventory.json", figure_inventory)
         write_table_inventory(artifacts.blocks_structured.parent / "table_inventory.json", table_inventory)
 
@@ -652,7 +665,9 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
     resolved = phase2_result["resolved"]
     source_meta = phase2_result["source_meta"]
 
-    phase3_result = _phase3_figure_tables(structured, page_pdf_lines_by_page, source_meta, doc_structure)
+    phase3_result = _phase3_figure_tables(
+        structured, page_pdf_lines_by_page, source_meta, doc_structure, source_pdf_path=source_pdf_path
+    )
     structured = phase3_result["structured"]
     doc_structure = phase3_result["doc_structure"]
     figure_inventory = phase3_result["figure_inventory"]

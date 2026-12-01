@@ -38,6 +38,10 @@ class PrimarySamePagePass:
                 _bbox = _b.get("bbox") or [0, 0, 0, 0]
                 _page_height_map[_bp] = max(_page_height_map.get(_bp, 0), _bbox[3])
 
+        arbiter = getattr(state, "arbiter", None)
+        arb_active = arbiter is not None and getattr(arbiter, "mode", "off") != "off"
+        arb_hybrid = arb_active and getattr(arbiter, "mode", "off") == "hybrid"
+
         for legend in state.candidate_index.deduped_legends:
             page = _resource_page(legend)
             if page is None:
@@ -47,6 +51,7 @@ class PrimarySamePagePass:
             if legend.get("_figure_continuation"):
                 continue
             page_groups = [g for g in state.candidate_index.candidate_groups if _resource_page(g) == page]
+            is_complex_page = len(page_groups) >= 2 or _numbered_count_by_page.get(page, 0) >= 2
             for group in page_groups:
                 # Multiple short numbered captions cannot claim an entire shared
                 # multi-asset cluster; let GroupSequentialPass split it by asset.
@@ -73,7 +78,55 @@ class PrimarySamePagePass:
                     page_blocks=_page_blocks_map.get(page, []),
                     page_numbered_legend_count=_numbered_count_by_page.get(page, 0),
                 )
-                if score.get("decision") != "matched":
+                v3_matched = score.get("decision") == "matched"
+                v3_conf = float(score.get("score", 0.0))
+                final_matched = v3_matched
+                final_conf = v3_conf
+                extra_evidence: list[str] = []
+
+                if arb_active and is_complex_page and (v3_matched or v3_conf >= 0.25):
+                    p_vis = arbiter.score_caption_match_group(
+                        page,
+                        legend,
+                        group.get("media_blocks", []),
+                        _page_blocks_map.get(page, []),
+                    )
+                    if p_vis is not None:
+                        fused = round(0.40 * v3_conf + 0.60 * p_vis, 4)
+                        if v3_matched and p_vis < 0.15 and len(page_groups) >= 2:
+                            arbiter.record_shadow_event({
+                                "seam": "seam2_caption_match",
+                                "page": page,
+                                "legend_block_id": legend.get("block_id"),
+                                "group_id": group.get("group_id"),
+                                "action": "veto_match",
+                                "v3_conf": round(v3_conf, 4),
+                                "p_vis": round(p_vis, 4),
+                                "applied": arb_hybrid,
+                            })
+                            if arb_hybrid:
+                                final_matched = False
+                        elif v3_matched:
+                            if arb_hybrid:
+                                final_conf = fused
+                                extra_evidence.append("arbiter_late_fusion")
+                        elif not v3_matched and p_vis >= 0.80 and v3_conf >= 0.25:
+                            arbiter.record_shadow_event({
+                                "seam": "seam2_caption_match",
+                                "page": page,
+                                "legend_block_id": legend.get("block_id"),
+                                "group_id": group.get("group_id"),
+                                "action": "rescue_match",
+                                "v3_conf": round(v3_conf, 4),
+                                "p_vis": round(p_vis, 4),
+                                "applied": arb_hybrid,
+                            })
+                            if arb_hybrid:
+                                final_matched = True
+                                final_conf = fused
+                                extra_evidence.append("arbiter_caption_rescue")
+
+                if not final_matched:
                     continue
                 figure_no = ocr_figures._extract_figure_number(str(legend.get("text", "")))
                 proposals.append(
@@ -89,11 +142,11 @@ class PrimarySamePagePass:
                             for bid in group.get("asset_block_ids", [])
                         ],
                         groups=[ResourceRef(kind="group", page=page, block_id=None, group_id=group.get("group_id"))],
-                        confidence=float(score.get("score", 0.0)),
+                        confidence=final_conf,
                         evidence_rank=1,
                         reason="same_page_primary",
                         diagnostics={
-                            "evidence": list(score.get("evidence", [])),
+                            "evidence": list(score.get("evidence", [])) + extra_evidence,
                             "legend_block_id": str(legend.get("block_id", "")),
                         },
                     )

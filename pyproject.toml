@@ -55,6 +55,10 @@ vector = [
 legacy-vector = [
     "chromadb>=0.5.0",
 ]
+ocr-arbiter = [
+    "numpy>=1.24.0",
+    "onnxruntime>=1.18.0",
+]
 
 [project.scripts]
 paperforge = "paperforge.cli:main"
@@ -87,6 +91,9 @@ paperforge = [
     "architecture_audit/collectors/*.js",
     "data/*.json",
     "schema/*.yaml",
+    "worker/models/*.json",
+    "worker/models/*.npz",
+    "worker/models/*.onnx",
 ]
 
 [tool.setuptools.exclude-package-data]

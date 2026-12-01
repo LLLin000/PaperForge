@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "bundle_version": "2026.12.01-v1",
+  "files": {
+    "mobilenetv3_small_s16.onnx": {
+      "size_bytes": 1137523,
+      "sha256": "7f2884c50281511216a8f3b83707e8c2520661943977cc6237e8d0c423e292ca"
+    },
+    "ocr_arbiter_heads.npz": {
+      "size_bytes": 563599,
+      "sha256": "f94f0ed45962973d4e9d137bc803859f264e20f38cc79414b67ad33a2300c704"
+    }
+  },
+  "total_size_kb": 1661.3,
+  "training_corpus": {
+    "role_train_papers": 50,
+    "role_eval_unseen_journals": 22,
+    "layout_train_pages": 200,
+    "layout_train_journals": 42,
+    "layout_eval_pages": 100,
+    "layout_eval_unseen_journals": 30,
+    "journal_overlap": 0
+  },
+  "unseen_journal_metrics": {
+    "seam1_block_role": {
+      "eval_macro_f1": 0.9639,
+      "numpy_parity_max_diff": 0.0,
+      "classes": [
+        "body",
+        "heading",
+        "figure_caption",
+        "table_caption",
+        "reference",
+        "other"
+      ]
+    },
+    "onnx_cpu_median_ms_per_page": 11.6,
+    "onnx_cpu_p95_ms_per_page": 37.5,
+    "same_figure": {
+      "v3_f1": 0.908,
+      "geom_gbdt_f1": 0.9476,
+      "vis_gbdt_f1": 0.9452,
+      "vis_gbdt_prec": 0.9103,
+      "vis_gbdt_rec": 0.9829,
+      "late_fusion_04_06_f1": 0.9466
+    },
+    "inner_text": {
+      "v3_f1": 0.486,
+      "geom_gbdt_f1": 0.8048,
+      "vis_gbdt_f1": 0.8108,
+      "vis_gbdt_prec": 0.7542,
+      "vis_gbdt_rec": 0.8766,
+      "late_fusion_04_06_f1": 0.7912
+    },
+    "caption_match": {
+      "v3_f1": 0.8258,
+      "geom_gbdt_f1": 0.8042,
+      "vis_gbdt_f1": 0.8219,
+      "vis_gbdt_prec": 0.9241,
+      "vis_gbdt_rec": 0.74,
+      "late_fusion_04_06_f1": 0.8281,
+      "multifig_v3_f1": 0.8136,
+      "multifig_late_fusion_f1": 0.879
+    }
+  }
+}

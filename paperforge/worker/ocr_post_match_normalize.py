@@ -136,6 +136,7 @@ def post_match_normalize(
     *,
     document_structure: DocumentStructure,
     source_frontmatter_anchors: dict | None = None,
+    arbiter: object | None = None,
 ) -> tuple[list[dict], DocumentStructure]:
     """Shadow normalize rows, commit final roles, run tail settlement."""
     live_rows = [dict(row) for row in rows]
@@ -188,6 +189,8 @@ def post_match_normalize(
             live_rows, paper_context["role_profiles"], shadow_doc
         )
     settle_tail_and_backmatter(structured_blocks=live_rows, document_structure=shadow_doc)
+    if arbiter is not None and getattr(arbiter, "mode", "off") != "off":
+        arbiter.arbitrate_ambiguous_roles(live_rows)
     if claimed_roles:
         _reassert_claimed_roles(live_rows, claimed_roles)
     _sync_render_index_defaults(live_rows)

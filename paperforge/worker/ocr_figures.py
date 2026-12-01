@@ -1393,6 +1393,8 @@ def _cluster_semantic_page_assets(
     page_blocks: list[dict],
     page_width: float,
     page_height: float,
+    *,
+    arbiter: Any = None,
 ) -> list[list[dict]]:
     if not page_assets:
         return []
@@ -1403,6 +1405,10 @@ def _cluster_semantic_page_assets(
     # ordinary side-by-side same-page figures do not collapse into one group.
     h_threshold = max(page_width * 0.03, 40.0)
     v_threshold = max(min(page_width, page_height) * 0.08, 40.0)
+    arb_active = arbiter is not None and getattr(arbiter, "mode", "off") != "off"
+    arb_hybrid = arb_active and getattr(arbiter, "mode", "off") == "hybrid"
+    rescue_h_cap = max(page_width * 0.14, 100.0)
+    rescue_v_cap = max(page_height * 0.10, 100.0)
     parent = list(range(len(page_assets)))
 
     def find(x):
@@ -1430,6 +1436,11 @@ def _cluster_semantic_page_assets(
             if h_gap <= h_threshold and v_gap <= v_threshold and not _has_text_separator(a, b, page_blocks):
                 same_column_neighbors.update((i, j))
 
+    # First pass: compute Layer 1 rule decisions & collect Seam 3 arbiter candidates for 1 vectorized batch call
+    pair_decisions: list[tuple[int, int, bool, bool]] = []
+    batch_indices: list[int] = []
+    batch_pairs: list[tuple[dict, dict]] = []
+    page_no = int(page_assets[0].get("page") or 0)
     for i in range(len(page_assets)):
         for j in range(i + 1, len(page_assets)):
             a, b = page_assets[i], page_assets[j]
@@ -1438,24 +1449,74 @@ def _cluster_semantic_page_assets(
 
             h_gap = max(0.0, bb[0] - ab[2], ab[0] - bb[2])
             v_gap = max(0.0, bb[1] - ab[3], ab[1] - bb[3])
-            if h_gap > h_threshold or v_gap > v_threshold:
-                continue
-            if _has_text_separator(a, b, page_blocks):
-                continue
+            has_sep = _has_text_separator(a, b, page_blocks)
 
-            # Keep a cross-column pair unless either asset belongs to a
-            # separate same-column panel stack.
             a_band = _column_band_id(ab, page_width)
             b_band = _column_band_id(bb, page_width)
-            if (
+            cross_col_stack_veto = (
                 h_gap > 0
                 and a_band is not None
                 and b_band is not None
                 and a_band != b_band
                 and (i in same_column_neighbors or j in same_column_neighbors)
-            ):
-                continue
+            )
+            rule_merge = (
+                h_gap <= h_threshold
+                and v_gap <= v_threshold
+                and not has_sep
+                and not cross_col_stack_veto
+            )
+            idx_in_list = len(pair_decisions)
+            pair_decisions.append((i, j, rule_merge, has_sep))
+            if arb_active and not has_sep and (rule_merge or (h_gap <= rescue_h_cap and v_gap <= rescue_v_cap)):
+                batch_indices.append(idx_in_list)
+                batch_pairs.append((a, b))
 
+    batch_scores: dict[int, float] = {}
+    if batch_pairs:
+        batch_fn = getattr(arbiter, "score_same_figure_pairs_batch", None)
+        if callable(batch_fn):
+            scores = batch_fn(page_no, batch_pairs, page_blocks)
+            if scores:
+                for dec_idx, p_val in zip(batch_indices, scores):
+                    batch_scores[dec_idx] = float(p_val)
+        else:
+            for dec_idx, (a, b) in zip(batch_indices, batch_pairs):
+                p_val = arbiter.score_same_figure_pair(page_no, a, b, page_blocks)
+                if p_val is not None:
+                    batch_scores[dec_idx] = float(p_val)
+
+    for dec_idx, (i, j, rule_merge, has_sep) in enumerate(pair_decisions):
+        should_merge = rule_merge
+        p_same = batch_scores.get(dec_idx)
+        if p_same is not None:
+            a, b = page_assets[i], page_assets[j]
+            if rule_merge and p_same < 0.20:
+                arbiter.record_shadow_event({
+                    "seam": "seam3_same_figure",
+                    "page": page_no,
+                    "asset_a": a.get("block_id"),
+                    "asset_b": b.get("block_id"),
+                    "action": "veto_merge",
+                    "p_same": round(p_same, 4),
+                    "applied": arb_hybrid,
+                })
+                if arb_hybrid:
+                    should_merge = False
+            elif not rule_merge and not has_sep and p_same >= 0.90:
+                arbiter.record_shadow_event({
+                    "seam": "seam3_same_figure",
+                    "page": page_no,
+                    "asset_a": a.get("block_id"),
+                    "asset_b": b.get("block_id"),
+                    "action": "rescue_merge",
+                    "p_same": round(p_same, 4),
+                    "applied": arb_hybrid,
+                })
+                if arb_hybrid:
+                    should_merge = True
+
+        if should_merge:
             union(i, j)
 
     clusters: dict[int, list[dict]] = {}
@@ -1473,6 +1534,7 @@ def _build_semantic_figure_groups_from_assets(
     all_blocks: list[dict],
     *,
     page_width: float = 1200,
+    arbiter: Any = None,
 ) -> list[dict]:
     # semantic groups are caption-independent; caption/text may only act as neutral separators
     # and caption count may not change topology.
@@ -1487,7 +1549,9 @@ def _build_semantic_figure_groups_from_assets(
     for page, page_media in by_page.items():
         page_blocks = [b for b in all_blocks if int(b.get("page", 0) or 0) == page]
         page_height = _estimate_page_height(page_blocks)
-        clusters = _cluster_semantic_page_assets(page_media, page_blocks, page_width, page_height)
+        clusters = _cluster_semantic_page_assets(
+            page_media, page_blocks, page_width, page_height, arbiter=arbiter
+        )
         page_groups: list[dict] = []
         for cluster in clusters:
             gt = "distance_cluster" if len(cluster) >= 2 else "single_asset"
@@ -1569,8 +1633,12 @@ def _build_candidate_figure_groups_from_assets(
     all_blocks: list[dict],
     legends: list[dict],
     page_width: float = 1200,
+    *,
+    arbiter: Any = None,
 ) -> list[dict]:
-    groups = _build_semantic_figure_groups_from_assets(assets, all_blocks, page_width=page_width)
+    groups = _build_semantic_figure_groups_from_assets(
+        assets, all_blocks, page_width=page_width, arbiter=arbiter
+    )
     groups_by_page: dict[int, list[dict]] = {}
     media_by_page: dict[int, list[dict]] = {}
     for group in groups:
@@ -3749,13 +3817,30 @@ def _suppress_ghost_matched_figures(
 
 
 def build_figure_inventory(
-    structured_blocks: list[dict], page_width: float = 1200, page_pdf_lines_by_page: dict[int, list[dict]] | None = None
+    structured_blocks: list[dict],
+    page_width: float = 1200,
+    page_pdf_lines_by_page: dict[int, list[dict]] | None = None,
+    *,
+    arbiter: Any = None,
 ) -> dict[str, Any]:
-    return build_figure_inventory_vnext(structured_blocks, page_width, page_pdf_lines_by_page)
+    if arbiter is None:
+        return build_figure_inventory_vnext(structured_blocks, page_width, page_pdf_lines_by_page)
+    try:
+        return build_figure_inventory_vnext(
+            structured_blocks, page_width, page_pdf_lines_by_page, arbiter=arbiter
+        )
+    except TypeError as exc:
+        if "arbiter" not in str(exc):
+            raise
+        return build_figure_inventory_vnext(structured_blocks, page_width, page_pdf_lines_by_page)
 
 
 def build_figure_inventory_vnext(
-    structured_blocks: list[dict], page_width: float = 1200, page_pdf_lines_by_page: dict[int, list[dict]] | None = None
+    structured_blocks: list[dict],
+    page_width: float = 1200,
+    page_pdf_lines_by_page: dict[int, list[dict]] | None = None,
+    *,
+    arbiter: Any = None,
 ) -> dict[str, Any]:
     from .ocr_figure_domain import FigureCandidateIndex, FigureCorpus
     from .ocr_figure_vnext_accounting_pass import FinalAccountingPass
@@ -3788,8 +3873,13 @@ def build_figure_inventory_vnext(
                         block["text"] = recovered
 
     corpus = FigureCorpus.from_blocks(structured_blocks, page_width=page_width)
-    candidate_index = FigureCandidateIndex.from_corpus(corpus)
-    state = FigurePipelineState(corpus=corpus, candidate_index=candidate_index, ledger=OwnershipLedger())
+    candidate_index = FigureCandidateIndex.from_corpus(corpus, arbiter=arbiter)
+    state = FigurePipelineState(
+        corpus=corpus,
+        candidate_index=candidate_index,
+        ledger=OwnershipLedger(),
+        arbiter=arbiter,
+    )
     state._match_pre_enricher = _enrich_figure_match_rotation
     from .ocr_pairing_framework import run_pairing_passes
 

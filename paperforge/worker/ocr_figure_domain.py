@@ -66,7 +66,7 @@ class FigureCandidateIndex:
     composite_parent_candidates: list[dict] = field(default_factory=list)
 
     @classmethod
-    def from_corpus(cls, corpus: FigureCorpus) -> FigureCandidateIndex:
+    def from_corpus(cls, corpus: FigureCorpus, *, arbiter: Any = None) -> FigureCandidateIndex:
         from . import ocr_figures
 
         formal_legends = [
@@ -87,6 +87,7 @@ class FigureCandidateIndex:
             corpus.blocks,
             formal_legends,
             page_width=corpus.page_width,
+            arbiter=arbiter,
         )
         competing_caption_pages = {
             int(leg.get("page"))

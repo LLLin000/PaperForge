@@ -1,0 +1,405 @@
+"""Unit & contract tests for the Layer 2 Neuro-Symbolic OCR Arbiter."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from paperforge.worker.ocr_arbiter import (
+    DEFAULT_MODELS_DIR,
+    HybridOCRArbiter,
+    NoOpArbiter,
+    _BUNDLE_CACHE,
+    create_ocr_arbiter,
+    resolve_arbiter_mode,
+)
+from paperforge.worker.ocr_document import DocumentStructure
+from paperforge.worker.ocr_figures import _cluster_semantic_page_assets, build_figure_inventory
+from paperforge.worker.ocr_object_writeback import apply_object_writebacks
+from paperforge.worker.ocr_post_match_normalize import post_match_normalize
+
+
+class _StubArbiter:
+    """Deterministic stub arbiter for testing all 4 seam contracts without I/O."""
+
+    def __init__(
+        self,
+        *,
+        mode: str = "hybrid",
+        same_figure_map: dict[tuple[str, str], float] | None = None,
+        caption_match_map: dict[tuple[str, str], float] | None = None,
+        inner_text_map: dict[str, float] | None = None,
+        role_decisions: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.mode = mode
+        self.has_vision = True
+        self._same = same_figure_map or {}
+        self._cap = caption_match_map or {}
+        self._inner = inner_text_map or {}
+        self._role_decisions = role_decisions or []
+        self.events: list[dict[str, Any]] = []
+
+    def score_same_figure_pair(
+        self, page: int, asset_a: dict, asset_b: dict, page_blocks: list[dict]
+    ) -> float | None:
+        a, b = str(asset_a.get("block_id")), str(asset_b.get("block_id"))
+        return self._same.get((a, b), self._same.get((b, a)))
+
+    def score_caption_match_group(
+        self, page: int, legend: dict, asset_blocks: list[dict], page_blocks: list[dict]
+    ) -> float | None:
+        lid = str(legend.get("block_id"))
+        vals = [self._cap[(lid, str(a.get("block_id")))] for a in asset_blocks if (lid, str(a.get("block_id"))) in self._cap]
+        return sum(vals) / len(vals) if vals else None
+
+    def score_inner_text_ownership(
+        self, page: int, text_block: dict, figure: dict, page_blocks: list[dict]
+    ) -> float | None:
+        return self._inner.get(str(text_block.get("block_id")))
+
+    def arbitrate_ambiguous_roles(self, structured_blocks: list[dict]) -> list[dict[str, Any]]:
+        applied = []
+        for spec in self._role_decisions:
+            for b in structured_blocks:
+                if str(b.get("block_id")) == str(spec["block_id"]):
+                    ev = dict(spec, applied=(self.mode == "hybrid"))
+                    self.events.append(ev)
+                    applied.append(ev)
+                    if self.mode == "hybrid":
+                        b["role"] = spec["new_role"]
+                        b["role_source"] = "ocr_arbiter_hybrid"
+        return applied
+
+    def record_shadow_event(self, event: dict[str, Any]) -> None:
+        self.events.append(event)
+
+    def drain_shadow_events(self) -> list[dict[str, Any]]:
+        out = list(self.events)
+        self.events.clear()
+        return out
+
+    def close(self) -> None:
+        pass
+
+
+# ── Mode & bundle integrity tests ──
+
+
+def test_resolve_arbiter_mode_variants(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PAPERFORGE_OCR_ARBITER", raising=False)
+    assert resolve_arbiter_mode() == "hybrid"
+    assert resolve_arbiter_mode("off") == "off"
+    assert resolve_arbiter_mode("0") == "off"
+    assert resolve_arbiter_mode("shadow") == "shadow"
+    assert resolve_arbiter_mode("hybrid") == "hybrid"
+
+    monkeypatch.setenv("PAPERFORGE_OCR_ARBITER", "shadow")
+    assert resolve_arbiter_mode() == "shadow"
+    assert isinstance(create_ocr_arbiter(mode="off"), NoOpArbiter)
+
+
+def test_shipped_model_bundle_loads_and_verifies_sha256() -> None:
+    manifest_path = DEFAULT_MODELS_DIR / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == 1
+    assert manifest["total_size_kb"] < 2048.0  # strict <2 MB budget
+
+    arb = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    try:
+        assert isinstance(arb, HybridOCRArbiter)
+        assert arb.mode == "hybrid"
+        assert arb.has_vision is False  # pure-NumPy geom fallback when ONNX disabled
+    finally:
+        arb.close()
+
+
+def test_corrupt_heads_checksum_fails_closed_to_noop(tmp_path: Path) -> None:
+    shutil.copytree(DEFAULT_MODELS_DIR, tmp_path / "models")
+    models_dir = tmp_path / "models"
+    # Tamper with manifest SHA-256 for heads archive
+    mf_path = models_dir / "manifest.json"
+    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+    mf["files"]["ocr_arbiter_heads.npz"]["sha256"] = "0" * 64
+    mf_path.write_text(json.dumps(mf), encoding="utf-8")
+
+    _BUNDLE_CACHE.clear()
+    arb = create_ocr_arbiter(mode="hybrid", models_dir=models_dir)
+    try:
+        assert isinstance(arb, NoOpArbiter)
+    finally:
+        arb.close()
+        _BUNDLE_CACHE.clear()
+
+
+def test_corrupt_onnx_checksum_degrades_to_geom_only(tmp_path: Path) -> None:
+    shutil.copytree(DEFAULT_MODELS_DIR, tmp_path / "models")
+    models_dir = tmp_path / "models"
+    mf_path = models_dir / "manifest.json"
+    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+    mf["files"]["mobilenetv3_small_s16.onnx"]["sha256"] = "f" * 64
+    mf_path.write_text(json.dumps(mf), encoding="utf-8")
+
+    _BUNDLE_CACHE.clear()
+    arb = create_ocr_arbiter(mode="hybrid", models_dir=models_dir, allow_onnx=True)
+    try:
+        assert isinstance(arb, HybridOCRArbiter)
+        assert arb.mode == "hybrid"
+        assert arb.has_vision is False
+    finally:
+        arb.close()
+        _BUNDLE_CACHE.clear()
+
+
+def test_real_bundle_geom_fallback_scores_all_three_pair_seams() -> None:
+    arb = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    try:
+        a1 = {"block_id": "1", "page": 3, "raw_label": "image", "role": "figure_asset", "bbox": [100, 100, 500, 400], "page_width": 1200, "page_height": 1600, "text": ""}
+        a2 = {"block_id": "2", "page": 3, "raw_label": "image", "role": "figure_asset", "bbox": [520, 100, 920, 400], "page_width": 1200, "page_height": 1600, "text": ""}
+        cap = {"block_id": "3", "page": 3, "raw_label": "figure_title", "role": "figure_caption", "bbox": [100, 420, 920, 500], "page_width": 1200, "page_height": 1600, "text": "Figure 1. Representative immunohistochemistry staining across groups."}
+        axis = {"block_id": "4", "page": 3, "raw_label": "text", "role": "body_paragraph", "bbox": [70, 200, 98, 260], "page_width": 1200, "page_height": 1600, "text": "Voltage (mV)"}
+        blocks = [a1, a2, cap, axis]
+
+        p_same = arb.score_same_figure_pair(3, a1, a2, blocks)
+        p_cap = arb.score_caption_match_group(3, cap, [a1, a2], blocks)
+        p_inner = arb.score_inner_text_ownership(
+            3, axis, {"figure_id": "figure_1", "page": 3, "matched_assets": [a1, a2]}, blocks
+        )
+        assert p_same is not None and 0.0 <= p_same <= 1.0
+        assert p_cap is not None and 0.0 <= p_cap <= 1.0
+        assert p_inner is not None and 0.0 <= p_inner <= 1.0
+        assert p_same > 0.5  # side-by-side panels with tiny gap
+        assert p_cap > 0.5  # formal Figure 1 caption directly below assets
+    finally:
+        arb.close()
+
+
+# ── Seam 1: Post-match ambiguous role arbitration ──
+
+
+def test_seam1_real_model_shadow_vs_hybrid_and_bio_guard() -> None:
+    blocks_base = [
+        {
+            "block_id": "1", "page": 1, "raw_label": "paragraph_title", "role": "section_heading",
+            "seed_role": "section_heading", "bbox": [100, 100, 600, 140], "page_width": 1200, "page_height": 1600,
+            "text": "3. Results",
+        },
+        {
+            "block_id": "2", "page": 3, "raw_label": "paragraph_title", "role": "unknown_structural",
+            "seed_role": "subsection_heading", "bbox": [100, 200, 620, 235], "page_width": 1200, "page_height": 1600,
+            "text": "3.2. Hypoxia-induced cellular apoptosis",
+            "span_metadata": {"relative_font_size": 1.15, "is_bold": True},
+        },
+        {
+            "block_id": "3", "page": 3, "raw_label": "text", "role": "unknown_structural",
+            "seed_role": "body_paragraph", "bbox": [100, 260, 1050, 420], "page_width": 1200, "page_height": 1600,
+            "text": "To investigate whether hypoxia modulates apoptotic signaling in primary hepatocytes, we measured caspase-3 cleavage and mitochondrial membrane potential across all four experimental cohorts using flow cytometry.",
+        },
+        {
+            "block_id": "4", "page": 10, "raw_label": "text", "role": "unknown_structural",
+            "seed_role": "body_paragraph", "bbox": [100, 1200, 1050, 1340], "page_width": 1200, "page_height": 1600,
+            "text": "Jane Doe received the Ph.D. degree in biomedical engineering from Stanford University in 2018. Her research interests include medical imaging.",
+        },
+    ]
+
+    # Shadow mode: zero mutation
+    shadow_blocks = [dict(b) for b in blocks_base]
+    arb_shadow = create_ocr_arbiter(mode="shadow", allow_onnx=False)
+    try:
+        events_shadow = arb_shadow.arbitrate_ambiguous_roles(shadow_blocks)
+        assert shadow_blocks[1]["role"] == "unknown_structural"
+        assert shadow_blocks[2]["role"] == "unknown_structural"
+        assert shadow_blocks[3]["role"] == "unknown_structural"
+        assert all(ev["applied"] is False for ev in events_shadow)
+    finally:
+        arb_shadow.close()
+
+    # Hybrid mode: rescues unknown heading & prose, respects Bio Guard on block 4
+    hybrid_blocks = [dict(b) for b in blocks_base]
+    arb_hybrid = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    try:
+        arb_hybrid.arbitrate_ambiguous_roles(hybrid_blocks)
+        assert hybrid_blocks[1]["role"] == "subsection_heading"
+        assert hybrid_blocks[2]["role"] == "body_paragraph"
+        assert hybrid_blocks[3]["role"] == "unknown_structural"  # Bio Guard blocked flip
+    finally:
+        arb_hybrid.close()
+
+
+def test_seam1_post_match_normalize_inventory_claim_outranks_arbiter() -> None:
+    """Layer 1 inventory claims must always outrank Layer 2 Seam 1 edits."""
+    rows = [
+        {
+            "block_id": "10", "page": 2, "raw_label": "figure_title", "role": "figure_caption",
+            "seed_role": "figure_caption", "bbox": [100, 500, 900, 560], "page_width": 1200, "page_height": 1600,
+            "text": "Figure 1 shows the architecture.",
+        },
+        {
+            "block_id": "11", "page": 2, "raw_label": "text", "role": "unknown_structural",
+            "seed_role": "subsection_heading", "bbox": [100, 600, 500, 635], "page_width": 1200, "page_height": 1600,
+            "text": "2.1. Dataset Preparation",
+        },
+    ]
+    fig_inv = {
+        "matched_figures": [
+            {"figure_id": "figure_1", "page": 2, "legend_block_id": "10", "matched_assets": []}
+        ]
+    }
+    stub = _StubArbiter(
+        mode="hybrid",
+        role_decisions=[
+            {"seam": "seam1_role", "block_id": "10", "old_role": "figure_caption", "new_role": "body_paragraph"},
+            {"seam": "seam1_role", "block_id": "11", "old_role": "unknown_structural", "new_role": "subsection_heading"},
+        ],
+    )
+    out_rows, _ = post_match_normalize(
+        rows,
+        fig_inv,
+        {"tables": []},
+        document_structure=DocumentStructure(),
+        arbiter=stub,
+    )
+    by_id = {r["block_id"]: r for r in out_rows}
+    # Block 10 was claimed by figure_inventory -> _reassert_claimed_roles restores figure_caption!
+    assert by_id["10"]["role"] == "figure_caption"
+    # Block 11 was unclaimed unknown_structural -> rescued cleanly!
+    assert by_id["11"]["role"] == "subsection_heading"
+
+
+# ── Seam 3: Multi-panel asset clustering ──
+
+
+def test_seam3_cluster_semantic_veto_and_rescue() -> None:
+    a1 = {"block_id": "a1", "page": 2, "raw_label": "image", "role": "figure_asset", "bbox": [100, 100, 500, 400]}
+    a2 = {"block_id": "a2", "page": 2, "raw_label": "image", "role": "figure_asset", "bbox": [520, 100, 920, 400]}
+    # By Layer 1 rule: h_gap=20 <= 40 -> merged into 1 cluster
+    assert len(_cluster_semantic_page_assets([a1, a2], [a1, a2], 1200.0, 1600.0)) == 1
+
+    # Shadow veto: still 1 cluster, but event recorded
+    stub_shadow = _StubArbiter(mode="shadow", same_figure_map={("a1", "a2"): 0.08})
+    clusters_shadow = _cluster_semantic_page_assets([a1, a2], [a1, a2], 1200.0, 1600.0, arbiter=stub_shadow)
+    assert len(clusters_shadow) == 1
+    assert any(e["action"] == "veto_merge" and e["applied"] is False for e in stub_shadow.events)
+
+    # Hybrid veto: split into 2 distinct figure clusters!
+    stub_hybrid = _StubArbiter(mode="hybrid", same_figure_map={("a1", "a2"): 0.08})
+    clusters_hybrid = _cluster_semantic_page_assets([a1, a2], [a1, a2], 1200.0, 1600.0, arbiter=stub_hybrid)
+    assert len(clusters_hybrid) == 2
+
+    # Hybrid rescue: wider gap (120px > 40px rule threshold), no text separator, high p_same -> merged!
+    a3 = {"block_id": "a3", "page": 2, "raw_label": "image", "role": "figure_asset", "bbox": [620, 100, 1020, 400]}
+    assert len(_cluster_semantic_page_assets([a1, a3], [a1, a3], 1200.0, 1600.0)) == 2
+    stub_rescue = _StubArbiter(mode="hybrid", same_figure_map={("a1", "a3"): 0.91})
+    assert len(_cluster_semantic_page_assets([a1, a3], [a1, a3], 1200.0, 1600.0, arbiter=stub_rescue)) == 1
+
+
+# ── Seam 2: Orthogonal caption matching on multi-figure pages ──
+
+
+def test_seam2_multifigure_caption_veto_and_late_fusion() -> None:
+    blocks = [
+        {"block_id": "a1", "page": 4, "raw_label": "image", "role": "figure_asset", "bbox": [80, 100, 540, 420], "page_width": 1200, "page_height": 1600, "text": ""},
+        {"block_id": "a2", "page": 4, "raw_label": "image", "role": "figure_asset", "bbox": [660, 100, 1120, 420], "page_width": 1200, "page_height": 1600, "text": ""},
+        {"block_id": "c1", "page": 4, "raw_label": "figure_title", "role": "figure_caption", "bbox": [80, 435, 540, 500], "page_width": 1200, "page_height": 1600, "text": "Figure 1. Left column experimental results."},
+        {"block_id": "c2", "page": 4, "raw_label": "figure_title", "role": "figure_caption", "bbox": [660, 435, 1120, 500], "page_width": 1200, "page_height": 1600, "text": "Figure 2. Right column validation curves."},
+    ]
+    stub = _StubArbiter(
+        mode="hybrid",
+        same_figure_map={("a1", "a2"): 0.05},
+        caption_match_map={
+            ("c1", "a1"): 0.95,
+            ("c1", "a2"): 0.05,
+            ("c2", "a2"): 0.94,
+            ("c2", "a1"): 0.04,
+        },
+    )
+    inv = build_figure_inventory(blocks, page_width=1200, arbiter=stub)
+    by_fig = {m["figure_number"]: m for m in inv["matched_figures"]}
+    assert by_fig[1]["asset_block_ids"] == ["a1"]
+    assert by_fig[2]["asset_block_ids"] == ["a2"]
+    assert "arbiter_late_fusion" in by_fig[1]["match_score"]["evidence"]
+
+
+# ── Seam 4: Inner-text ownership evidence contract (AGENTS.md Rules 3 & 4) ──
+
+
+def test_seam4_inner_text_veto_body_swallow_and_rescue_axis_label() -> None:
+    asset = {
+        "block_id": "a1", "page": 10, "raw_label": "image", "role": "figure_asset",
+        "bbox": [100, 100, 900, 700], "page_width": 1200, "page_height": 1600, "text": "",
+    }
+    swallowed_body = {
+        "block_id": "b17", "page": 10, "raw_label": "text", "role": "body_paragraph",
+        "bbox": [120, 520, 880, 660], "page_width": 1200, "page_height": 1600,
+        "text": "As demonstrated in our secondary cohort analysis, serum lactate levels normalized within six hours after resuscitation across all enrolled ICU patients.",
+    }
+    axis_label = {
+        "block_id": "b8", "page": 10, "raw_label": "text", "role": "body_paragraph",
+        # 52px left of asset x0=100 -> misses Layer 1 side-adjacent 40px cutoff, rescued by Seam 4!
+        "bbox": [18, 260, 48, 340], "page_width": 1200, "page_height": 1600,
+        "text": "Voltage (mV)",
+    }
+    formal_cap = {
+        "block_id": "c2", "page": 10, "raw_label": "text", "role": "body_paragraph",
+        "bbox": [100, 710, 900, 750], "page_width": 1200, "page_height": 1600,
+        "text": "Figure 2. Electrophysiological recordings.",
+    }
+
+    def _make_fig_inv() -> dict[str, Any]:
+        return {
+            "matched_figures": [
+                {
+                    "figure_id": "figure_1",
+                    "page": 10,
+                    "cluster_bbox": [100, 100, 900, 700],
+                    "matched_assets": [dict(asset)],
+                    "asset_block_ids": ["a1"],
+                }
+            ]
+        }
+
+    # Shadow mode: b17 still swallowed by contained rule, b8 not claimed, events recorded
+    blocks_shadow = [dict(asset), dict(swallowed_body), dict(axis_label), dict(formal_cap)]
+    stub_shadow = _StubArbiter(
+        mode="shadow",
+        inner_text_map={"b17": 0.05, "b8": 0.91, "c2": 0.99},
+    )
+    apply_object_writebacks(
+        structured_blocks=blocks_shadow,
+        figure_inventory=_make_fig_inv(),
+        table_inventory={"tables": []},
+        arbiter=stub_shadow,
+    )
+    by_id_s = {b["block_id"]: b for b in blocks_shadow}
+    assert by_id_s["b17"]["role"] == "figure_inner_text"
+    assert by_id_s["b8"]["role"] == "body_paragraph"
+    assert any(e["action"] == "veto_contained_swallow" and e["applied"] is False for e in stub_shadow.events)
+    assert any(e["action"] == "rescue_inner_text" and e["applied"] is False for e in stub_shadow.events)
+
+    # Hybrid mode: b17 rescued back to body, b8 claimed with ownership evidence, c2 protected!
+    blocks_hybrid = [dict(asset), dict(swallowed_body), dict(axis_label), dict(formal_cap)]
+    fig_inv_h = _make_fig_inv()
+    stub_hybrid = _StubArbiter(
+        mode="hybrid",
+        inner_text_map={"b17": 0.05, "b8": 0.91, "c2": 0.99},
+    )
+    apply_object_writebacks(
+        structured_blocks=blocks_hybrid,
+        figure_inventory=fig_inv_h,
+        table_inventory={"tables": []},
+        arbiter=stub_hybrid,
+    )
+    by_id_h = {b["block_id"]: b for b in blocks_hybrid}
+    assert by_id_h["b17"]["role"] == "body_paragraph"
+    assert "_object_owner_id" not in by_id_h["b17"]
+    assert by_id_h["b8"]["role"] == "figure_inner_text"
+    assert by_id_h["b8"]["_object_owner_id"] == "figure_1"
+    assert by_id_h["b8"]["_object_association_reason"] == "arbiter_inner_text"
+    assert "b8" in fig_inv_h["matched_figures"][0]["associated_text_block_ids"]
+    # Formal caption c2 must NEVER be swallowed as inner_text
+    assert by_id_h["c2"]["role"] == "body_paragraph"
+    assert "_object_owner_id" not in by_id_h["c2"]

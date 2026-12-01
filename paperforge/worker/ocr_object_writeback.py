@@ -6,12 +6,30 @@ object-adjacent text claims that were previously scattered across ocr.py.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from typing import Any
 
 from paperforge.worker.ocr_figures import (
     attach_ownership_conflicts,
     tag_figure_contained_text,
 )
+
+_RE_FORMAL_CAPTION_START = re.compile(
+    r"^\s*(?:fig(?:ure)?\.?|table|supplementary\s+(?:fig(?:ure)?\.?|table)|extended\s+data\s+fig(?:ure)?\.?)\s*[A-Z]?\d+",
+    re.I,
+)
+
+_INNER_TEXT_SKIP_ROLES = frozenset({
+    "figure_asset",
+    "figure_inner_text",
+    "media_asset",
+    "table_html",
+    "figure_caption",
+    "figure_caption_candidate",
+    "table_caption",
+    "table_caption_candidate",
+})
 
 PROTECTED_ROLES = frozenset({
     "reference_item",
@@ -227,7 +245,11 @@ def _score_side_adjacent_text_claim(
     )[0]
 
 def apply_object_writebacks(
-    *, structured_blocks: list[dict], figure_inventory: dict, table_inventory: dict
+    *,
+    structured_blocks: list[dict],
+    figure_inventory: dict,
+    table_inventory: dict,
+    arbiter: Any = None,
 ) -> dict:
     """Apply all post-inventory object writebacks to structured blocks.
 
@@ -240,13 +262,17 @@ def apply_object_writebacks(
     applied: list[dict] = []
     skipped: list[dict] = []
     consumed_block_ids: dict[str, list[str]] = {}
+    arb_active = arbiter is not None and getattr(arbiter, "mode", "off") != "off"
+    arb_hybrid = arb_active and getattr(arbiter, "mode", "off") == "hybrid"
 
     block_by_page_and_id: dict[tuple[int, str], dict] = {}
+    page_blocks_by_page: dict[int, list[dict]] = {}
     for b in structured_blocks:
         bid = b.get("block_id")
-        page = b.get("page", 0) or 0
+        page = int(b.get("page", 0) or 0)
+        page_blocks_by_page.setdefault(page, []).append(b)
         if bid is not None:
-            block_by_page_and_id[(int(page), str(bid))] = b
+            block_by_page_and_id[(page, str(bid))] = b
 
     # --- Figure asset writeback ---
     for fig in figure_inventory.get("matched_figures", []):
@@ -325,6 +351,7 @@ def apply_object_writebacks(
     attach_ownership_conflicts(figure_inventory, table_inventory)
 
     # --- Contained text tagging (bridging) ---
+    pre_contained_roles = {id(b): b.get("role") for b in structured_blocks}
     tag_figure_contained_text(structured_blocks, figure_inventory.get("matched_figures", []))
 
     # --- Contained figure text — route through ownership evidence ---
@@ -364,6 +391,42 @@ def apply_object_writebacks(
             bx1, by1, bx2, by2 = bbox[:4]
             if not (bx1 >= fx1 and by1 >= fy1 and bx2 <= fx2 and by2 <= fy2):
                 continue
+            # Seam 4 veto: prevent false swallowing of long body prose inside oversized figure boxes
+            if arb_active:
+                txt_contained = str(block.get("text") or "").strip()
+                if len(txt_contained) >= 60:
+                    p_inner = arbiter.score_inner_text_ownership(
+                        fig_page, block, fig, page_blocks_by_page.get(fig_page, [])
+                    )
+                    if p_inner is not None and p_inner < 0.20:
+                        arbiter.record_shadow_event({
+                            "seam": "seam4_inner_text",
+                            "page": fig_page,
+                            "block_id": bid,
+                            "figure_id": figure_id,
+                            "action": "veto_contained_swallow",
+                            "p_inner": round(p_inner, 4),
+                            "applied": arb_hybrid,
+                        })
+                        if arb_hybrid:
+                            block["_figure_contained"] = False
+                            for _own_key in (
+                                "_object_owner_family",
+                                "_object_owner_id",
+                                "_object_owner_role",
+                                "_object_association_reason",
+                                "_object_writeback_phase",
+                                "_object_consumed",
+                            ):
+                                block.pop(_own_key, None)
+                            restored_role = pre_contained_roles.get(id(block)) or "body_paragraph"
+                            if restored_role == "figure_inner_text":
+                                restored_role = "body_paragraph"
+                            block["role"] = restored_role
+                            block["render_default"] = True
+                            block["index_default"] = True
+                            skipped.append({"block_id": str(bid), "score": p_inner, "reason": "arbiter_veto_contained"})
+                            continue
             # Assign ownership
             block["role"] = "figure_inner_text"
             _mark_owned(
@@ -397,32 +460,131 @@ def apply_object_writebacks(
             })
             applied.append({"block_id": bid_str, "role": "figure_inner_text"})
 
-    # --- Side-adjacent figure text claims ---
+    # --- Side-adjacent & Seam 4 arbiter figure text claims ---
     for fig in figure_inventory.get("matched_figures", []):
         figure_id = str(fig.get("figure_id", ""))
-        for block in structured_blocks:
+        fig_page = int(fig.get("page", 0) or 0)
+        fig_region = fig.get("cluster_bbox") or fig.get("asset_bbox")
+        if not fig_region or len(fig_region) < 4:
+            _abbs = [
+                a.get("bbox", [0, 0, 0, 0])
+                for a in (fig.get("matched_assets") or [])
+                if len(a.get("bbox") or []) >= 4
+            ]
+            if _abbs:
+                fig_region = [
+                    min(b[0] for b in _abbs),
+                    min(b[1] for b in _abbs),
+                    max(b[2] for b in _abbs),
+                    max(b[3] for b in _abbs),
+                ]
+        same_page_blocks = page_blocks_by_page.get(fig_page, [])
+        # Pre-compute Layer 1 side-adjacent scores & collect Seam 4 candidates for 1 vectorized batch call
+        eval_rows: list[tuple[dict, float, float, str | None]] = []
+        arb_cand_indices: list[int] = []
+        arb_cand_blocks: list[dict] = []
+        for block in same_page_blocks:
             bid = block.get("block_id")
-            if bid is None:
-                continue
-            # Skip already-owned blocks
-            if block.get("_object_writeback_phase"):
+            if bid is None or block.get("_object_writeback_phase"):
                 continue
             score, coverage = _side_adjacent_evidence(
                 block,
                 fig,
-                page_blocks=structured_blocks,
+                page_blocks=same_page_blocks,
                 page_figures=figure_inventory.get("matched_figures", []),
             )
+            arb_kind: str | None = None
+            if arb_active:
+                if score >= 0.9:
+                    if len(str(block.get("text") or "").strip()) >= 60:
+                        arb_kind = "veto"
+                elif fig_region and len(fig_region) >= 4:
+                    role_s = str(block.get("role") or "")
+                    raw_lbl = str(block.get("raw_label") or "").lower()
+                    txt_cand = str(block.get("text") or "").strip()
+                    bb = block.get("bbox") or []
+                    if (
+                        txt_cand
+                        and len(txt_cand) <= 100
+                        and role_s not in PROTECTED_ROLES
+                        and role_s not in _INNER_TEXT_SKIP_ROLES
+                        and raw_lbl in ("text", "formula", "figure_title", "aside_text", "number", "")
+                        and not _RE_FORMAL_CAPTION_START.match(txt_cand)
+                        and len(bb) >= 4
+                    ):
+                        pw = float(block.get("page_width") or fig.get("page_width") or 1200.0)
+                        ph = float(block.get("page_height") or fig.get("page_height") or 1600.0)
+                        xg = max(0.0, max(float(bb[0]) - float(fig_region[2]), float(fig_region[0]) - float(bb[2])))
+                        yg = max(0.0, max(float(bb[1]) - float(fig_region[3]), float(fig_region[1]) - float(bb[3])))
+                        if xg <= max(120.0, pw * 0.12) and yg <= max(120.0, ph * 0.08):
+                            arb_kind = "rescue"
+            row_idx = len(eval_rows)
+            eval_rows.append((block, score, coverage, arb_kind))
+            if arb_kind is not None:
+                arb_cand_indices.append(row_idx)
+                arb_cand_blocks.append(block)
+
+        arb_scores: dict[int, float] = {}
+        if arb_cand_blocks:
+            batch_fn = getattr(arbiter, "score_inner_text_batch", None)
+            if callable(batch_fn):
+                scores = batch_fn(fig_page, arb_cand_blocks, fig, same_page_blocks)
+                if scores:
+                    for row_idx, p_val in zip(arb_cand_indices, scores):
+                        arb_scores[row_idx] = float(p_val)
+            else:
+                for row_idx, blk in zip(arb_cand_indices, arb_cand_blocks):
+                    p_val = arbiter.score_inner_text_ownership(fig_page, blk, fig, same_page_blocks)
+                    if p_val is not None:
+                        arb_scores[row_idx] = float(p_val)
+
+        for row_idx, (block, score, coverage, arb_kind) in enumerate(eval_rows):
+            bid = block.get("block_id")
+            claim_reason: str | None = None
+            claim_conf = score
+
             if score >= 0.9:
+                claim_reason = "side_adjacent"
+                p_inner = arb_scores.get(row_idx)
+                if arb_kind == "veto" and p_inner is not None and p_inner < 0.20:
+                    arbiter.record_shadow_event({
+                        "seam": "seam4_inner_text",
+                        "page": fig_page,
+                        "block_id": bid,
+                        "figure_id": figure_id,
+                        "action": "veto_side_adjacent_swallow",
+                        "p_inner": round(p_inner, 4),
+                        "applied": arb_hybrid,
+                    })
+                    if arb_hybrid:
+                        claim_reason = None
+                        skipped.append({"block_id": str(bid), "score": p_inner, "reason": "arbiter_veto_side_adjacent"})
+            elif arb_kind == "rescue":
+                p_inner = arb_scores.get(row_idx)
+                if p_inner is not None and p_inner >= 0.78:
+                    arbiter.record_shadow_event({
+                        "seam": "seam4_inner_text",
+                        "page": fig_page,
+                        "block_id": bid,
+                        "figure_id": figure_id,
+                        "action": "rescue_inner_text",
+                        "p_inner": round(p_inner, 4),
+                        "applied": arb_hybrid,
+                    })
+                    if arb_hybrid:
+                        claim_reason = "arbiter_inner_text"
+                        claim_conf = round(p_inner, 4)
+
+            if claim_reason is not None:
                 block["role"] = "figure_inner_text"
                 _mark_owned(
                     block,
                     family="figure",
                     owner_id=figure_id,
                     owner_role="inner_text",
-                    reason="side_adjacent",
+                    reason=claim_reason,
                 )
-                block["_object_association_reason"] = "side_adjacent"
+                block["_object_association_reason"] = claim_reason
                 bid_str = str(bid)
                 fig.setdefault("associated_text_block_ids", []).append(bid_str)
                 if bid_str not in fig.setdefault("consumed_block_ids", []):
@@ -432,8 +594,8 @@ def apply_object_writebacks(
                     owner_family="figure",
                     owner_id=figure_id,
                     owner_role="inner_text",
-                    association_reason="side_adjacent",
-                    confidence=score,
+                    association_reason=claim_reason,
+                    confidence=claim_conf,
                     source_phase="post_inventory",
                     source_block_ids=(bid_str,),
                 )

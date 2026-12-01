@@ -27,6 +27,7 @@ def run_association_stage(
     structured: list[dict],
     *,
     page_pdf_lines_by_page: dict[int, list[dict]] | None = None,
+    arbiter: object | None = None,
 ) -> ObjectStageResult:
     """Match figures/tables and resolve their conflicts. Mutates roles, not files."""
     from paperforge.worker.ocr_bio import (
@@ -44,7 +45,25 @@ def run_association_stage(
     )
     from paperforge.worker.ocr_tables import build_table_inventory
 
-    figures = build_figure_inventory(structured, page_pdf_lines_by_page=page_pdf_lines_by_page)
+    if arbiter is None:
+        figures = build_figure_inventory(
+            structured,
+            page_pdf_lines_by_page=page_pdf_lines_by_page,
+        )
+    else:
+        try:
+            figures = build_figure_inventory(
+                structured,
+                page_pdf_lines_by_page=page_pdf_lines_by_page,
+                arbiter=arbiter,
+            )
+        except TypeError as exc:
+            if "arbiter" not in str(exc):
+                raise
+            figures = build_figure_inventory(
+                structured,
+                page_pdf_lines_by_page=page_pdf_lines_by_page,
+            )
     # Early role promotion: the post-match stage must see figure_asset roles, and
     # the bio passes must see the promoted captions.
     write_back_figure_roles(figures, structured)
@@ -63,12 +82,39 @@ def run_association_stage(
     return ObjectStageResult(figures=figures, tables=tables, reader_payload=reader_payload)
 
 
-def commit_object_roles(structured: list[dict], figures: dict, tables: dict) -> None:
+def commit_object_roles(
+    structured: list[dict],
+    figures: dict,
+    tables: dict,
+    *,
+    arbiter: object | None = None,
+) -> None:
     """Apply the resolved ownership to block roles. `apply_object_writebacks` is
     the single consumer of object claims; the table role writeback is the table
     counterpart and must run after it."""
     from paperforge.worker.ocr_object_writeback import apply_object_writebacks
     from paperforge.worker.ocr_tables import write_back_table_roles
 
-    apply_object_writebacks(structured_blocks=structured, figure_inventory=figures, table_inventory=tables)
+    if arbiter is None:
+        apply_object_writebacks(
+            structured_blocks=structured,
+            figure_inventory=figures,
+            table_inventory=tables,
+        )
+    else:
+        try:
+            apply_object_writebacks(
+                structured_blocks=structured,
+                figure_inventory=figures,
+                table_inventory=tables,
+                arbiter=arbiter,
+            )
+        except TypeError as exc:
+            if "arbiter" not in str(exc):
+                raise
+            apply_object_writebacks(
+                structured_blocks=structured,
+                figure_inventory=figures,
+                table_inventory=tables,
+            )
     write_back_table_roles(tables, structured)
