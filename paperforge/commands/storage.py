@@ -48,8 +48,7 @@ def _run_compact(vault: Path, args: argparse.Namespace) -> int:
 
 
 def _run_trash_purge(vault: Path, args: argparse.Namespace) -> int:
-    from paperforge.services.storage_report import _trash_summary
-    from paperforge.worker.trash import purge_trash_records
+    from paperforge.worker.trash import list_trash, purge_trash_records
 
     json_output = bool(getattr(args, "json", False))
     confirmed = bool(getattr(args, "yes", False) or getattr(args, "confirm", False))
@@ -66,30 +65,23 @@ def _run_trash_purge(vault: Path, args: argparse.Namespace) -> int:
     group = getattr(args, "group", None)
     purge_all = bool(getattr(args, "all", False))
     trash_ids = list(getattr(args, "trash_id", None) or [])
+    all_records = list_trash(vault)
     if purge_all and not trash_ids:
-        from paperforge.worker.trash import list_trash
-
-        trash_ids = [str(r["trash_id"]) for r in list_trash(vault) if r.get("trash_id")]
+        trash_ids = [str(r["trash_id"]) for r in all_records if r.get("trash_id")]
     elif group and not trash_ids:
-        summary = _trash_summary(vault)
-        trash_ids = [
-            str(item["trash_id"])
-            for item in summary["items"]
-            if item.get("group") == group and item.get("trash_id")
-        ]
-        if summary.get("truncated"):
-            # Re-read full list when >500 items so group purge covers all matching records.
-            from paperforge.worker.trash import list_trash
-
-            trash_ids = []
-            for r in list_trash(vault):
-                op = str(r.get("operation") or "?")
-                g = "page_cache_quarantine" if "ocr_page_cache" in op else (
-                    op.split(":", 2)[0] + (":" + op.split(":")[1] if op.startswith("upgrade_quarantine:") else "")
-                )
-                if g == group and r.get("trash_id"):
-                    trash_ids.append(str(r["trash_id"]))
-    data = purge_trash_records(vault, trash_ids)
+        trash_ids = []
+        for r in all_records:
+            op = str(r.get("operation") or "?")
+            if "ocr_page_cache" in op:
+                g = "page_cache_quarantine"
+            elif op.startswith("upgrade_quarantine:"):
+                parts = op.split(":", 2)
+                g = parts[0] + (":" + parts[1] if len(parts) > 1 else "")
+            else:
+                g = op.split(":", 2)[0]
+            if g == group and r.get("trash_id"):
+                trash_ids.append(str(r["trash_id"]))
+    data = purge_trash_records(vault, trash_ids, records=all_records)
     return _emit("storage.trash_purge", data, json_output=json_output)
 
 

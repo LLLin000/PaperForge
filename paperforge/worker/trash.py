@@ -146,19 +146,48 @@ def list_trash(vault: Path) -> list[dict[str, Any]]:
     root = trash_root(vault)
     if not root.exists():
         return []
-    records: list[dict[str, Any]] = []
-    for stamp_dir in sorted(root.iterdir(), reverse=True):
-        if not stamp_dir.is_dir():
+    manifest_paths: list[Path] = []
+    try:
+        with os.scandir(root) as it:
+            stamp_dirs = sorted(
+                (e for e in it if e.is_dir(follow_symlinks=False)),
+                key=lambda e: e.name,
+                reverse=True,
+            )
+    except OSError:
+        return []
+    for stamp_ent in stamp_dirs:
+        try:
+            with os.scandir(stamp_ent.path) as it:
+                entry_dirs = sorted(
+                    (e for e in it if e.is_dir(follow_symlinks=False)),
+                    key=lambda e: e.name,
+                    reverse=True,
+                )
+        except OSError:
             continue
-        for entry in sorted(stamp_dir.iterdir(), reverse=True):
-            manifest = entry / MANIFEST_NAME
-            if not manifest.exists():
-                continue
-            try:
-                records.append(json.loads(manifest.read_text(encoding="utf-8")))
-            except Exception:  # noqa: BLE001 — corrupt manifest skipped
-                logger.warning("trash: unreadable manifest %s", manifest)
-    return records
+        for ent in entry_dirs:
+            manifest_paths.append(Path(ent.path) / MANIFEST_NAME)
+
+    def _read_one(manifest: Path) -> dict[str, Any] | None:
+        try:
+            with open(manifest, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else None
+        except FileNotFoundError:
+            return None
+        except Exception:  # noqa: BLE001 — corrupt manifest skipped
+            logger.warning("trash: unreadable manifest %s", manifest)
+            return None
+
+    if len(manifest_paths) >= 32:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            loaded = list(pool.map(_read_one, manifest_paths))
+    else:
+        loaded = [_read_one(mp) for mp in manifest_paths]
+    return [r for r in loaded if r is not None]
 
 
 def _validate_restore_paths(vault: Path, record: dict[str, Any]) -> tuple[Path, Path]:
@@ -264,7 +293,35 @@ def purge_trash(vault: Path, *, older_than_days: int | None = None) -> int:
             logger.warning("trash purge: failed to remove %s: %s", stamp_dir, exc)
     return purged
 
-def purge_trash_records(vault: Path, trash_ids: list[str]) -> dict[str, Any]:
+def _dir_size_fast(root: Path) -> int:
+    """Iterative os.scandir byte counter (avoids Path.rglob object overhead)."""
+    total = 0
+    stack = [str(root)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        if e.is_symlink():
+                            continue
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+def purge_trash_records(
+    vault: Path,
+    trash_ids: list[str],
+    *,
+    records: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Permanently delete only the named trash records (fail-closed).
 
     Unlike ``purge_trash`` (whole stamp dirs), this removes exactly the
@@ -279,8 +336,14 @@ def purge_trash_records(vault: Path, trash_ids: list[str]) -> dict[str, Any]:
         return result
     root_resolved = root.resolve()
     wanted = {str(i) for i in trash_ids}
+    if not wanted:
+        return result
     free0 = shutil.disk_usage(root_resolved).free
-    for record in list_trash(vault):
+    all_records = records if records is not None else list_trash(vault)
+
+    # Phase 1: fail-closed containment validation on every matching record.
+    targets: list[tuple[str, Path]] = []
+    for record in all_records:
         tid = str(record.get("trash_id"))
         if tid not in wanted:
             continue
@@ -295,17 +358,47 @@ def purge_trash_records(vault: Path, trash_ids: list[str]) -> dict[str, Any]:
                 or record_dir.parent == root_resolved
             ):
                 raise DangerousPathError("record directory is not <trash>/<stamp>/<id>")
-            nbytes = sum(f.stat().st_size for f in record_dir.rglob("*") if f.is_file())
-            shutil.rmtree(record_dir)
-            result["purged"] += 1
-            result["bytes"] += nbytes
-            stamp_dir = record_dir.parent
-            try:
-                if stamp_dir != root_resolved and not any(stamp_dir.iterdir()):
-                    stamp_dir.rmdir()
-            except OSError:
-                pass
+            targets.append((tid, record_dir))
         except (OSError, DangerousPathError) as exc:
             result["skipped"].append({"trash_id": tid, "reason": str(exc)})
+
+    def _delete_one(item: tuple[str, Path]) -> tuple[str, Path, int, str | None]:
+        tid, record_dir = item
+        try:
+            nbytes = _dir_size_fast(record_dir)
+            shutil.rmtree(record_dir)
+            return tid, record_dir.parent, nbytes, None
+        except OSError as exc:
+            return tid, record_dir.parent, 0, str(exc)
+
+    # Phase 2: delete validated record dirs (bounded 4-thread pool for large batches
+    # so NTFS unlink syscalls overlap while memory stays tiny).
+    touched_stamps: set[Path] = set()
+    if len(targets) >= 16:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            outcomes = list(pool.map(_delete_one, targets))
+    else:
+        outcomes = [_delete_one(item) for item in targets]
+
+    for tid, stamp_dir, nbytes, err in outcomes:
+        if err is not None:
+            result["skipped"].append({"trash_id": tid, "reason": err})
+        else:
+            result["purged"] += 1
+            result["bytes"] += nbytes
+            if stamp_dir != root_resolved:
+                touched_stamps.add(stamp_dir)
+
+    # Phase 3: prune each touched stamp directory ONCE (avoids O(N^2) iterdir per file).
+    for stamp_dir in touched_stamps:
+        try:
+            with os.scandir(stamp_dir) as it:
+                if next(it, None) is None:
+                    stamp_dir.rmdir()
+        except OSError:
+            pass
+
     result["disk_free_delta"] = shutil.disk_usage(root_resolved).free - free0
     return result

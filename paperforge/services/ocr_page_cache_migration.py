@@ -1123,6 +1123,72 @@ def quarantine_page_cache_candidate(vault: Path, engine: Path, candidate_id: str
         return {"quarantined": 0, "errors": [{"step": "quarantine", "error": message}], "accounting": _accounting(0)}
 
 
+def _verify_paper_apply_proof(
+    vault_str: str,
+    ocr_root_str: str,
+    key: str,
+    group: list[dict[str, Any]],
+) -> str | None:
+    """Read-only per-paper apply verification (top-level picklable helper).
+
+    Returns an error string on any validation/proof failure, or None when every
+    page in ``group`` is proven safe to quarantine.
+    """
+    vault_p = Path(vault_str)
+    paper_dir = Path(ocr_root_str) / key
+    meta = _read_json(paper_dir / "meta.json", paper_dir)
+    if not isinstance(meta, dict):
+        return "publish status unverified at apply time"
+    if str(meta.get("ocr_status", "") or "").strip().lower() not in TERMINAL_STATUS:
+        return "publish status unverified at apply time"
+    if meta.get("ocr_redo") is True or not _publish_ok(paper_dir):
+        return "publish status unverified at apply time"
+    pdf = _resolve_pdf(vault_p, _paper_pdf_locator(meta, paper_dir))
+    if pdf is None or str(pdf) != group[0]["pdf"]:
+        return "stale plan: PDF changed at apply time"
+    live_fp = _sha256_fp(pdf)
+    raw_ver = meta.get("raw_version")
+    current_fp = str(raw_ver.get("pdf_fingerprint", "") or "").strip() if isinstance(raw_ver, dict) else ""
+    if not current_fp or live_fp != current_fp or live_fp != group[0]["pdf_fingerprint"]:
+        return "stale plan: PDF changed at apply time"
+    try:
+        import pymupdf
+
+        doc = pymupdf.open(str(pdf))
+    except Exception as exc:  # noqa: BLE001
+        return f"PDF open failed at apply time: {exc}"
+    render_ctx: Any = None
+    try:
+        try:
+            from paperforge.worker.ocr_objects import PageRenderContext
+
+            render_ctx = PageRenderContext(doc, max_entries=1)
+        except ImportError:
+            render_ctx = None
+        for p in group:
+            if not 1 <= p["page"] <= len(doc):
+                return "stale plan: page out of range"
+            if p["width"] * p["height"] > _MAX_RENDER_PIXELS:
+                return f"render cap exceeded {p['file']}"
+            f = Path(p["file"])
+            if not _cache_page_provable(f, doc, p["page"], p["width"], p["height"], ctx=render_ctx):
+                return f"raster proof failed {p['file']}"
+            sig = _stat_sig(f)
+            if sig is None or sig["size"] != p["bytes"] or sig["mtime_ns"] != p["mtime_ns"]:
+                return f"stale plan: file changed at apply time {p['file']}"
+        return None
+    finally:
+        if render_ctx is not None:
+            try:
+                render_ctx.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            doc.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _quarantine_page_cache_locked(vault: Path, engine: Path, candidate_id: str) -> dict:
     errors: list[dict[str, str]] = []
     vault_p = Path(vault).expanduser().resolve()
@@ -1249,7 +1315,65 @@ def _quarantine_page_cache_locked(vault: Path, engine: Path, candidate_id: str) 
         by_paper: dict[str, list[dict[str, Any]]] = {}
         for p in pages:
             by_paper.setdefault(p["key"], []).append(p)
-        for key in sorted(by_paper):
+        sorted_keys = sorted(by_paper)
+        workers = _scan_workers()
+        if workers > 1 and len(sorted_keys) >= 8:
+            # Parallel bounded read-only raster proof across papers before moving
+            # any file; fail-closed if any paper fails verification or lock drops.
+            try:
+                from concurrent.futures import ProcessPoolExecutor
+
+                vault_s = str(vault_p)
+                ocr_root_s = str(ocr_root)
+                with ProcessPoolExecutor(max_workers=workers) as pool:
+                    futs = [
+                        (
+                            key,
+                            sorted(by_paper[key], key=lambda q: q["page"]),
+                            pool.submit(
+                                _verify_paper_apply_proof,
+                                vault_s,
+                                ocr_root_s,
+                                key,
+                                sorted(by_paper[key], key=lambda q: q["page"]),
+                            ),
+                        )
+                        for key in sorted_keys
+                    ]
+                    for key, _group, fut in futs:
+                        if not lock.owned():
+                            return _abort(f"quarantine:{cid}", "controller lock lost; refusing to continue")
+                        err = fut.result()
+                        if err is not None:
+                            return _abort(f"quarantine:{cid}", err)
+                for key in sorted_keys:
+                    group = sorted(by_paper[key], key=lambda q: q["page"])
+                    for p in group:
+                        if not lock.owned():
+                            return _abort(f"quarantine:{cid}", "controller lock lost; refusing to continue")
+                        f = Path(p["file"])
+                        sig = _stat_sig(f)
+                        if sig is None or sig["size"] != p["bytes"] or sig["mtime_ns"] != p["mtime_ns"]:
+                            return _abort(f"quarantine:{cid}", f"stale plan: file changed at apply time {p['file']}")
+                        try:
+                            rec = quarantine_move(
+                                f,
+                                vault=vault_p,
+                                allowed_root=vault_p,
+                                operation=f"upgrade_quarantine:{cid}",
+                                paper_key=key,
+                            )
+                        except Exception as exc:  # noqa: BLE001 — data stays in place
+                            return _abort(f"quarantine:{cid}:{key}/page_{p['page']:03d}.png", str(exc))
+                        if rec is None:
+                            return _abort(f"quarantine:{cid}", f"stale plan: target vanished {p['file']}")
+                        moved.append(rec)
+                        moved_bytes += int(p["bytes"])
+                sorted_keys = []
+            except Exception:  # noqa: BLE001 — fall back to serial path if pool cannot spawn
+                if moved:
+                    raise
+        for key in sorted_keys:
             group = sorted(by_paper[key], key=lambda q: q["page"])
             if not lock.owned():
                 return _abort(f"quarantine:{cid}", "controller lock lost; refusing to continue")
