@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -77,7 +78,7 @@ def prepare_legacy_payload(zotero_key: str, chunks: list[dict]) -> EmbeddingPayl
 
 def prepare_body_payload(zotero_key: str, body_units: list[dict]) -> EmbeddingPayload:
     current_hash = compute_body_units_hash(body_units)
-    texts = [u["unit_text"] for u in body_units]
+    texts = [body_outbound_text(u) for u in body_units]
     ids = [u["unit_id"] for u in body_units]
     metadatas = [
         {
@@ -101,19 +102,8 @@ def prepare_body_payload(zotero_key: str, body_units: list[dict]) -> EmbeddingPa
 
 def prepare_object_payload(zotero_key: str, object_units: list[dict]) -> EmbeddingPayload:
     current_hash = compute_object_units_hash(object_units)
-    texts = [
-        "\n".join(
-            x
-            for x in [
-                u.get("object_label", ""),
-                u.get("caption_text", ""),
-                u.get("nearby_body_text", ""),
-            ]
-            if x
-        )
-        for u in object_units
-    ]
     ids = [u["unit_id"] for u in object_units]
+    texts = [object_outbound_text(u) for u in object_units]
     metadatas = [
         {
             "paper_id": zotero_key,
@@ -134,6 +124,294 @@ def prepare_object_payload(zotero_key: str, object_units: list[dict]) -> Embeddi
         ids=ids,
         metadatas=metadatas,
     )
+
+
+def object_outbound_text(u: dict) -> str:
+    """Exact outbound text sent to the provider for one object unit.
+
+    Single source of truth shared by payload prep and reuse comparison —
+    reuse compares stored text against THIS, never a reconstruction.
+    """
+    return "\n".join(
+        x
+        for x in [
+            u.get("object_label", ""),
+            u.get("caption_text", ""),
+            u.get("nearby_body_text", ""),
+        ]
+        if x
+    )
+
+
+def body_outbound_text(u: dict) -> str:
+    """Exact outbound text sent to the provider for one body unit."""
+    return u.get("unit_text", "")
+
+
+_REUSE_META_COLS = {
+    "paperforge_fulltext": ("vec_fulltext_meta", None, None),
+    "paperforge_body": ("vec_body_meta", "body_units_hash", "retrieval_policy_version"),
+    "paperforge_objects": ("vec_objects_meta", "object_units_hash", "retrieval_policy_version"),
+}
+
+
+def read_stored_unit_rows(
+    conn: sqlite3.Connection, collection_name: str, paper_id: str
+) -> dict:
+    """Stored vector rows for one paper+collection: payload-id -> row dict.
+
+    Body/objects key by unit_id. Legacy fulltext has no unit_id column —
+    key by f"{paper_id}_{chunk_index}", the exact id scheme
+    prepare_legacy_payload emits. Fail-closed: unreadable layout
+    returns {} (caller treats as no reuse).
+    """
+    if collection_name not in _REUSE_META_COLS:
+        return {}
+    meta_table, _, _ = _REUSE_META_COLS[collection_name]
+    if collection_name == "paperforge_fulltext":
+        try:
+            rows = conn.execute(
+                f"SELECT rowid, chunk_index, text FROM {meta_table}"
+                " WHERE paper_id=?",
+                (paper_id,),
+            ).fetchall()
+        except Exception:
+            return {}
+        out: dict = {}
+        for r in rows:
+            try:
+                out[f"{paper_id}_{r['chunk_index']}"] = {
+                    "rowid": r["rowid"],
+                    "text": r["text"],
+                    "retrieval_policy_version": None,
+                }
+            except Exception:
+                continue
+        return out
+    try:
+        rows = conn.execute(
+            f"SELECT rowid, unit_id, text, retrieval_policy_version FROM {meta_table}"
+            " WHERE paper_id=?",
+            (paper_id,),
+        ).fetchall()
+    except Exception:
+        return {}
+    out: dict = {}
+    for r in rows:
+        try:
+            out[str(r["unit_id"])] = {
+                "rowid": r["rowid"],
+                "text": r["text"],
+                "retrieval_policy_version": r["retrieval_policy_version"],
+            }
+        except Exception:
+            continue
+    return out
+
+
+def read_stored_embedding(
+    conn: sqlite3.Connection, collection_name: str, rowid: int
+) -> list[float] | None:
+    """Fetch the stored embedding for one meta rowid. None = no reuse."""
+    if collection_name not in _VEC_TABLE_MAP:
+        return None
+    vec_table, _ = _VEC_TABLE_MAP[collection_name]
+    try:
+        row = conn.execute(
+            f'SELECT embedding FROM "{vec_table}" WHERE rowid=?', (rowid,)
+        ).fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    try:
+        raw = row[0]
+        # vec0 returns packed little-endian float32; plain tables store JSON.
+        vec = [x for (x,) in struct.iter_unpack('<f', raw)] if isinstance(raw, bytes) else json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(vec, list) or not vec:
+        return None
+    return vec
+
+
+def split_payload_for_reuse(
+    payload: EmbeddingPayload, conn: sqlite3.Connection, *, expected_dim: int = 0
+) -> tuple[EncodedPayload | None, EmbeddingPayload | None, list[str]]:
+    """Split one payload into reusable vs must-encode units.
+
+    Reuse requires ALL of: identical outbound text, identical preprocessing
+    policy version, finite stored embedding, matching dimension (when known).
+    Anything else fails closed to must-encode. Pure function over the
+    caller-owned connection — no commit, no delete.
+
+    The whole-payload unit hash is deliberately NOT compared per unit: it
+    fingerprints the entire unit set, so any sibling add/remove/change would
+    void every unit's reuse. Set membership is covered by the removed list;
+    content identity is covered by the exact-text match. Model/endpoint
+    identity is a caller precondition (the live build only reuses on a
+    compatible substrate; anything else routes through shadow).
+
+    Returns (reuse_encoded, pending_payload, removed_unit_ids).
+    """
+    paper_id = payload.metadatas[0].get("paper_id", "") if payload.metadatas else ""
+    stored = read_stored_unit_rows(conn, payload.collection_name, paper_id)
+    live_ids = set(payload.ids)
+    removed = [uid for uid in stored if uid not in live_ids]
+    reuse_idx: list[int] = []
+    reuse_vecs: list[list[float]] = []
+    pending_idx: list[int] = []
+    _, _, _policy_col = _REUSE_META_COLS.get(payload.collection_name, (None, None, None))
+    for i, uid in enumerate(payload.ids):
+        s = stored.get(str(uid))
+        if s is None:
+            pending_idx.append(i)
+            continue
+        meta = payload.metadatas[i]
+        if s.get("text") != payload.texts[i]:
+            pending_idx.append(i)
+            continue
+        # Legacy fulltext has no policy column (stored None): exact-text +
+        # dim/validity checks below are the whole gate. Body/objects must
+        # also match the preprocessing policy version.
+        if _policy_col is not None and s.get("retrieval_policy_version") != meta.get("retrieval_policy_version"):
+            pending_idx.append(i)
+            continue
+        vec = read_stored_embedding(conn, payload.collection_name, s["rowid"])
+        if vec is None:
+            pending_idx.append(i)
+            continue
+        if expected_dim and len(vec) != expected_dim:
+            pending_idx.append(i)
+            continue
+        try:
+            _validate_embeddings([vec], [payload.texts[i]])
+        except Exception:
+            pending_idx.append(i)
+            continue
+        reuse_idx.append(i)
+        reuse_vecs.append([float(x) for x in vec])
+    reuse: EncodedPayload | None = None
+    if reuse_idx:
+        reuse = EncodedPayload(
+            collection_name=payload.collection_name,
+            texts=[payload.texts[i] for i in reuse_idx],
+            ids=[payload.ids[i] for i in reuse_idx],
+            metadatas=[payload.metadatas[i] for i in reuse_idx],
+            embeddings=reuse_vecs,
+        )
+    pending: EmbeddingPayload | None = None
+    if pending_idx:
+        pending = EmbeddingPayload(
+            collection_name=payload.collection_name,
+            texts=[payload.texts[i] for i in pending_idx],
+            ids=[payload.ids[i] for i in pending_idx],
+            metadatas=[payload.metadatas[i] for i in pending_idx],
+        )
+    return reuse, pending, removed
+
+
+def _stored_key(meta_table: str, r: object, paper_id: str) -> str | None:
+    """Payload-id key for one stored meta row: unit_id, or
+    f"{paper_id}_{chunk_index}" for legacy fulltext (no unit_id column)."""
+    try:
+        if meta_table == "vec_fulltext_meta":
+            return f"{paper_id}_{r['chunk_index']}"  # type: ignore[index]
+        return str(r["unit_id"])  # type: ignore[index]
+    except Exception:
+        return None
+
+
+def publish_paper_vectors(
+    conn: sqlite3.Connection,
+    paper_id: str,
+    fresh: list[EncodedPayload],
+    live_ids_by_collection: dict[str, set[str]],
+) -> None:
+    """Atomically publish one paper's fresh vectors; reuse rows untouched.
+
+    Deletes only removed/changed rows (exact payload-id match — never a
+    paper-wide wipe, so reused rows survive), inserts fresh rows,
+    leaves reused rows byte-identical. No commit — caller owns the boundary.
+    """
+    ensure_vec_extension(conn)
+    for payload in fresh:
+        if payload.collection_name not in _VEC_TABLE_MAP:
+            raise ValueError(f"Unknown collection name: {payload.collection_name}")
+        vec_table, meta_table = _VEC_TABLE_MAP[payload.collection_name]
+        # Payload-id -> chunk_index for legacy fulltext (ids are
+        # f"{paper_id}_{chunk_index}"); body/objects match on unit_id.
+        pending_chunk_idx = {
+            payload.metadatas[k].get("chunk_index")
+            for k in range(len(payload.ids))
+        } if meta_table == "vec_fulltext_meta" else set()
+        pending_ids = set(payload.ids)
+        # Delete stale rows for units being replaced (exact id match —
+        # never a paper-wide wipe, so reused rows survive).
+        if meta_table == "vec_fulltext_meta":
+            for ci in pending_chunk_idx:
+                try:
+                    rowids = [
+                        r[0]
+                        for r in conn.execute(
+                            f"SELECT rowid FROM {meta_table} WHERE paper_id=? AND chunk_index=?",
+                            (paper_id, ci),
+                        ).fetchall()
+                    ]
+                except Exception:
+                    rowids = []
+                for (rid,) in [(r,) for r in rowids]:
+                    conn.execute(f"DELETE FROM {meta_table} WHERE rowid=?", (rid,))
+                    try:
+                        conn.execute(f'DELETE FROM "{vec_table}" WHERE rowid=?', (rid,))
+                    except Exception:
+                        pass
+        else:
+            for uid in pending_ids:
+                try:
+                    rowids = [
+                        r[0]
+                        for r in conn.execute(
+                            f"SELECT rowid FROM {meta_table} WHERE paper_id=? AND unit_id=?",
+                            (paper_id, uid),
+                        ).fetchall()
+                    ]
+                except Exception:
+                    rowids = []
+                for (rid,) in [(r,) for r in rowids]:
+                    conn.execute(f"DELETE FROM {meta_table} WHERE rowid=?", (rid,))
+                    try:
+                        conn.execute(f'DELETE FROM "{vec_table}" WHERE rowid=?', (rid,))
+                    except Exception:
+                        pass
+        write_encoded_payload_to_conn(conn, payload)
+    # Delete vectors for units that no longer exist (per collection).
+    for collection_name, live_ids in live_ids_by_collection.items():
+        if collection_name not in _VEC_TABLE_MAP:
+            continue
+        vec_table, meta_table = _VEC_TABLE_MAP[collection_name]
+        try:
+            if meta_table == "vec_fulltext_meta":
+                rows = conn.execute(
+                    f"SELECT rowid, chunk_index FROM {meta_table} WHERE paper_id=?", (paper_id,)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT rowid, unit_id FROM {meta_table} WHERE paper_id=?", (paper_id,)
+                ).fetchall()
+        except Exception:
+            continue
+        for r in rows:
+            uid = _stored_key(meta_table, r, paper_id)
+            if uid is None:
+                continue
+            rid = r["rowid"]
+            if uid not in live_ids:
+                conn.execute(f"DELETE FROM {meta_table} WHERE rowid=?", (rid,))
+                try:
+                    conn.execute(f'DELETE FROM "{vec_table}" WHERE rowid=?', (rid,))
+                except Exception:
+                    pass
 
 
 def _validate_embeddings(embeddings: list, texts: list) -> None:
