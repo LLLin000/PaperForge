@@ -145,6 +145,51 @@ def build_structure_tree(
     for n in root_nodes:
         _assign_intervals(n)
 
+    # Preserve emitted body/content blocks that precede the first heading
+    # (common in Nature/Science/Lancet/letter formats or when heading #1 is
+    # missed). Previously these blocks fell outside [heading_0.start, inf) and
+    # were silently omitted from StructureTree and body_units.
+    _NON_BODY_PREAMBLE_ROLES = frozenset(
+        {
+            "paper_title",
+            "authors",
+            "affiliation",
+            "frontmatter_noise",
+            "frontmatter_support",
+            "noise",
+            "reference_item",
+            "reference_heading",
+        }
+    )
+    first_heading_order = heading_events[0]["emitted_order"]
+    pre_body_events = [
+        e
+        for e in emitted_block_events
+        if e["emitted_order"] < first_heading_order
+        and e.get("emitted_as") != "heading"
+        and e.get("role", "") not in _NON_BODY_PREAMBLE_ROLES
+    ]
+    if pre_body_events:
+        pre_ids = [f"p{e['page']}:{str(e['block_id'])}" for e in pre_body_events]
+        pre_pages = [int(e["page"]) for e in pre_body_events if e.get("page") is not None]
+        first_page = min(pre_pages) if pre_pages else 1
+        last_page = max(pre_pages) if pre_pages else first_page
+        opening_node = {
+            "node_id": "sec:opening",
+            "kind": "section",
+            "title": "Opening",
+            "level": 2,
+            "block_id": pre_body_events[0]["block_id"],
+            "page": first_page,
+            "page_span": [first_page, last_page],
+            "synthetic": True,
+            "own_block_ids": pre_ids,
+            "subtree_block_ids": list(pre_ids),
+            "children": [],
+            "objects": [],
+        }
+        root_nodes.insert(0, opening_node)
+
     paper_id = structured_blocks[0].get("paper_id", "") if structured_blocks else ""
     return {"paper_id": paper_id, "nodes": root_nodes}
 
