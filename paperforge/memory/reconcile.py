@@ -83,15 +83,26 @@ def _meta_status(ocr_root: Path, key: str) -> str | None:
     return str(data.get("ocr_status", "") or "").strip().lower() if isinstance(data, dict) else None
 
 
+def _pf_dir(vault: Path) -> Path:
+    try:
+        from paperforge.config import paperforge_paths
+
+        return Path(paperforge_paths(Path(vault))["paperforge"])
+    except Exception:  # noqa: BLE001 — fallback when config is absent in isolated unit tests
+        return Path(vault) / ".paperforge"
+
+
+def _stale_marker_path(vault: Path) -> Path:
+    return _pf_dir(vault) / "indexes" / _STALE_MARKER
+
+
 def heal_after_publish(vault: Path, changed_keys: list[str] | None) -> dict[str, Any]:
     """Scoped heal run after a publish: touched keys + keys marked stale earlier.
 
     Cheap when nothing lags (one index read, one DB read, no writes). Writes
     happen only for rows that disagree, so it cannot widen a paid/remote run.
     """
-    from paperforge.worker._utils import pipeline_paths
-
-    scope = set(changed_keys or []) | set(_read_marker(_marker_path(pipeline_paths(Path(vault)))))
+    scope = set(changed_keys or []) | set(_read_marker(_stale_marker_path(vault)))
     if not scope:
         return {"checked": 0, "healed": []}
     report = reconcile_projection(vault, scope, dry_run=False)
@@ -107,7 +118,7 @@ def reconcile_projection(
     dry_run: bool = True,
 ) -> dict[str, Any]:
     """Compare index vs projection (and index vs ``meta.json``); heal when not dry-run."""
-    from paperforge.worker._utils import pipeline_paths
+    from paperforge.config import paperforge_paths
     from paperforge.worker.asset_index import read_index
 
     vault = Path(vault)
@@ -117,8 +128,6 @@ def reconcile_projection(
     rows = _db_rows(vault)
 
     try:
-        from paperforge.config import paperforge_paths
-
         ocr_root = Path(paperforge_paths(vault)["ocr"])
     except Exception:  # noqa: BLE001
         ocr_root = vault / ".paperforge" / "ocr"
@@ -146,25 +155,32 @@ def reconcile_projection(
             report["projection_stale"].append({"key": key, "db": list(row), "index": [idx_status, entry.get("lifecycle")]})
 
     if dry_run:
-        report["marked_stale"] = [k for k in _read_marker(_marker_path(pipeline_paths(vault))) if k in index]
+        report["marked_stale"] = [k for k in _read_marker(_stale_marker_path(vault)) if k in index]
         return report
 
     from paperforge.memory.refresh import refresh_paper
     from paperforge.worker.asset_index import refresh_index_entry
 
-    behind = {r["key"] for r in report["index_behind_meta"]}
-    marked = [k for k in _read_marker(_marker_path(pipeline_paths(vault))) if k in index and (keys is None or k in keys)]
+    behind = {r["key"]: r["meta"] for r in report["index_behind_meta"]}
+    marked = [k for k in _read_marker(_stale_marker_path(vault)) if k in index and (keys is None or k in keys)]
     report["marked_stale"] = marked
     todo = [r["key"] for r in report["projection_stale"]] + list(report["projection_missing"]) + sorted(behind) + marked
+    pf_paths = {"paperforge": _pf_dir(vault)}
     for key in dict.fromkeys(todo):
         try:
             if key in behind:
                 ok = refresh_index_entry(vault, key)  # rebuilds entry + projection
+                if ok is False:
+                    # Vault has no Zotero export for this key (e.g. direct/synthetic entry);
+                    # heal the SQLite projection directly from OCR-owned meta.json status.
+                    patched = dict(index[key])
+                    patched["ocr_status"] = behind[key]
+                    ok = refresh_paper(vault, patched)
             else:
                 ok = refresh_paper(vault, dict(index[key]))
             (report["healed"] if ok is not False else report["failed"]).append(key)
             if ok is not False:
-                clear_projection_stale(pipeline_paths(vault), key)
+                clear_projection_stale(pf_paths, key)
         except Exception as exc:  # noqa: BLE001 — report, never mask
             report["failed"].append(f"{key}: {exc}")
     if report["healed"]:

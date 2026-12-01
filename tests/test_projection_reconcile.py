@@ -11,9 +11,7 @@ def _patch(monkeypatch, tmp_path: Path, index_items, rows, meta=None):
     monkeypatch.setattr(ai, "read_index", lambda vault: {"items": index_items})
     monkeypatch.setattr(rc, "_db_rows", lambda vault: rows)
     monkeypatch.setattr(rc, "_meta_status", lambda root, key: (meta or {}).get(key))
-    monkeypatch.setattr(
-        "paperforge.worker._utils.pipeline_paths", lambda vault: {"paperforge": tmp_path / "pf"}
-    )
+    monkeypatch.setattr(rc, "_pf_dir", lambda vault: tmp_path / "pf")
 
 
 def test_dry_run_classifies_stale_missing_and_behind_meta(tmp_path: Path, monkeypatch) -> None:

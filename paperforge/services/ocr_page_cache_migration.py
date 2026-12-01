@@ -984,7 +984,7 @@ def page_cache_audit_pending(engine: Path) -> bool:
     try:
         # Also honour a legacy/vault-adjacent ocr dir when the engine
         # root itself doubles as the vault (tests); otherwise nothing to audit.
-        if not (engine_p / "ocr").is_dir() and not (engine_p / "System" / "PaperForge" / "ocr").is_dir():
+        if not (engine_p / "ocr").is_dir() and _resolve_ocr_root(engine_p) is None:
             return False
     except OSError:
         return False

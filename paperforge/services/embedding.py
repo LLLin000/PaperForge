@@ -1101,15 +1101,12 @@ def run_embedding_build(
                                     if _pend is not None:
                                         _pending_all.append(_pend)
                                 if not _pending_all:
-                                    # Pure reuse: no provider call. Publish
-                                    # removed-unit cleanup atomically; stored
-                                    # rows for identical units are untouched.
+                                    # Pure reuse: no provider call. The vec tables
+                                    # already exist (verified by split_payload_for_reuse),
+                                    # so avoid ensure_vec_tables() probing the remote API.
                                     _pub_conn = get_connection(_db_path)
                                     try:
                                         ensure_vec_extension(_pub_conn)
-                                        ensure_vec_tables(
-                                            _pub_conn, vault, allow_recreate=False
-                                        )
                                         ensure_schema(_pub_conn)
                                         publish_paper_vectors(
                                             _pub_conn, key, [], _live_ids_for_key
@@ -1134,7 +1131,7 @@ def run_embedding_build(
                                         }.get(_coll_name)
                                         if _ck:
                                             _expected_counts[_ck] += len(_ids)
-                                    _emit_paper_event(key, "succeeded" if resume else "noop")
+                                    _emit_paper_event(key, "noop")
                                     _mark(
                                         current=processed_count,
                                         paper_id=key,

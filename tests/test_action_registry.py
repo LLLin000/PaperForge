@@ -849,7 +849,9 @@ class TestEmbedActionStreamWire:
         from paperforge.embedding.builder import (
             get_body_units_for_embedding,
             get_object_units_for_embedding,
+            prepare_payloads_for_entry,
         )
+        from paperforge.embedding._config import get_api_model, get_effective_api_base_url
         from paperforge.memory.db import get_memory_db_path
         from paperforge.retrieval.manifest import (
             RETRIEVAL_POLICY_VERSION,
@@ -861,21 +863,35 @@ class TestEmbedActionStreamWire:
         b_hash = compute_body_units_hash(b_units)
         o_units = get_object_units_for_embedding(vault, "K1")
         o_hash = compute_object_units_hash(o_units)
+        payloads = prepare_payloads_for_entry(vault, "K1", bool(b_units), bool(o_units), b_units, o_units)
         conn = sqlite3.connect(str(get_memory_db_path(vault)))
         conn.enable_load_extension(True)
         sqlite_vec.load(conn)
         conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_body USING vec0(embedding float[1536])")
         conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_objects USING vec0(embedding float[1536])")
-        cur_b = conn.execute("INSERT INTO vec_body(embedding) VALUES (?)", (json.dumps([0.0] * 1536),))
+        conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS vec_fulltext USING vec0(embedding float[1536])")
+        conn.execute("INSERT OR REPLACE INTO build_state (key, value) VALUES ('model', ?)", (get_api_model(vault),))
         conn.execute(
-            "INSERT OR REPLACE INTO vec_body_meta (rowid, paper_id, unit_id, body_units_hash, retrieval_policy_version) VALUES (?, 'K1', 'K1-b1', ?, ?)",
-            (cur_b.lastrowid, b_hash, RETRIEVAL_POLICY_VERSION),
+            "INSERT OR REPLACE INTO build_state (key, value) VALUES ('vector_provider_endpoint', ?)",
+            (get_effective_api_base_url(vault),),
         )
-        cur_o = conn.execute("INSERT INTO vec_objects(embedding) VALUES (?)", (json.dumps([0.0] * 1536),))
-        conn.execute(
-            "INSERT OR REPLACE INTO vec_objects_meta (rowid, paper_id, unit_id, object_units_hash, retrieval_policy_version) VALUES (?, 'K1', 'K1-o1', ?, ?)",
-            (cur_o.lastrowid, o_hash, RETRIEVAL_POLICY_VERSION),
-        )
+        conn.execute("INSERT OR REPLACE INTO build_state (key, value) VALUES ('vector_identity_version', '1')")
+        conn.execute("INSERT OR REPLACE INTO build_state (key, value) VALUES ('vector_dimension', '1536')")
+        for pl in payloads:
+            if pl.collection_name == "paperforge_body":
+                for idx_i, (uid, txt) in enumerate(zip(pl.ids, pl.texts)):
+                    cur_b = conn.execute("INSERT INTO vec_body(embedding) VALUES (?)", (json.dumps([0.1] * 1536),))
+                    conn.execute(
+                        "INSERT OR REPLACE INTO vec_body_meta (rowid, paper_id, chunk_index, unit_id, text, body_units_hash, retrieval_policy_version) VALUES (?, 'K1', ?, ?, ?, ?, ?)",
+                        (cur_b.lastrowid, idx_i, uid, txt, b_hash, RETRIEVAL_POLICY_VERSION),
+                    )
+            elif pl.collection_name == "paperforge_objects":
+                for idx_i, (uid, txt) in enumerate(zip(pl.ids, pl.texts)):
+                    cur_o = conn.execute("INSERT INTO vec_objects(embedding) VALUES (?)", (json.dumps([0.1] * 1536),))
+                    conn.execute(
+                        "INSERT OR REPLACE INTO vec_objects_meta (rowid, paper_id, chunk_index, unit_id, text, object_units_hash, retrieval_policy_version) VALUES (?, 'K1', ?, ?, ?, ?, ?)",
+                        (cur_o.lastrowid, idx_i, uid, txt, o_hash, RETRIEVAL_POLICY_VERSION),
+                    )
         conn.commit()
         conn.close()
         monkeypatch.setenv("PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT", "test-token")
