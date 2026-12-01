@@ -172,10 +172,12 @@ def plan_cross_page_completeness_matches(
     *,
     extract_figure_number,
     fig_mention_pages: dict[int, tuple[int, ...]] | None = None,
+    pdf_fig_anchor_pages: dict[int, int] | None = None,
 ) -> list[tuple[dict[str, Any], list[dict[str, Any]], str]]:
     """Document-wide figure-number conservation matcher for cross-page gaps.
 
-    Handles three high-precision whole-document conservation patterns:
+    Handles four high-precision whole-document conservation patterns:
+      0. Publisher PDF Named Destination (`doc.resolve_names()`) exact page anchor.
       1. Adjacent-page unique gap (ordered by in-text citation proximity when available).
       2. Trailing pure-figure pages bundle matching remaining missing legends in order.
       3. In-text citation-proximity optimal bipartite assignment for remaining unique
@@ -223,13 +225,30 @@ def plan_cross_page_completeness_matches(
         return []
 
     mentions = fig_mention_pages or {}
+    pdf_anchors = pdf_fig_anchor_pages or {}
     plans: list[tuple[dict[str, Any], list[dict[str, Any]], str]] = []
     used_pages: set[int] = set()
     used_nums: set[int] = set()
 
-    # Pattern 1: Adjacent-page unique conservation (citation-proximity ordered when known, else p+1 then p-1)
     unmatched_leg_pages = {int(l.get("page") or l.get("page_num") or 0) for l in missing_by_num.values()}
+
+    # Pattern 0: Publisher PDF Named Destination exact page anchor (highest authority)
     for fnum in sorted(missing_by_num):
+        apg = pdf_anchors.get(fnum)
+        if (
+            apg is not None
+            and apg in assets_by_page
+            and apg not in used_pages
+            and apg not in unmatched_leg_pages
+        ):
+            plans.append((missing_by_num[fnum], assets_by_page[apg], "cross_page_pdf_named_dest"))
+            used_pages.add(apg)
+            used_nums.add(fnum)
+
+    # Pattern 1: Adjacent-page unique conservation (citation-proximity ordered when known, else p+1 then p-1)
+    for fnum in sorted(missing_by_num):
+        if fnum in used_nums:
+            continue
         leg = missing_by_num[fnum]
         lpg = int(leg.get("page") or leg.get("page_num") or 0)
         m_pgs = mentions.get(fnum) or ()

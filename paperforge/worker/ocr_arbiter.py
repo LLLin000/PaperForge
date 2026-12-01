@@ -37,8 +37,10 @@ from paperforge.worker.ocr_blueprint import (
     ROLE_CLASSES,
     DocumentBlueprint,
     PageVectorLayout,
+    PdfNativeHints,
     build_document_blueprint,
     build_page_vector_layout_from_drawings,
+    extract_pdf_native_hints_from_doc,
     extract_pdf_style,
     infer_authoritative_heading_level,
     infer_page_dims,
@@ -750,12 +752,29 @@ class HybridOCRArbiter:
         self._feat_cache: OrderedDict[int, Any] = OrderedDict()
         self._vector_cache: OrderedDict[int, PageVectorLayout | None] = OrderedDict()
         self._fitz_doc: Any = None
+        self._pdf_hints: PdfNativeHints | None = None
+        self._pdf_hints_loaded: bool = False
         self._blueprint: DocumentBlueprint | None = None
         self._shadow_events: list[dict[str, Any]] = []
 
+    def _ensure_pdf_hints(self) -> PdfNativeHints | None:
+        if self._pdf_hints_loaded:
+            return self._pdf_hints
+        self._pdf_hints_loaded = True
+        if self._pdf_path is not None and self._pdf_path.is_file():
+            try:
+                import fitz
+
+                if self._fitz_doc is None:
+                    self._fitz_doc = fitz.open(str(self._pdf_path))
+                self._pdf_hints = extract_pdf_native_hints_from_doc(self._fitz_doc)
+            except Exception:
+                self._pdf_hints = None
+        return self._pdf_hints
+
     def prepare_document(self, structured_blocks: list[dict]) -> DocumentBlueprint:
-        """Compute and cache Layer 0 DocumentBlueprint once for the entire paper."""
-        self._blueprint = build_document_blueprint(structured_blocks)
+        """Compute and cache Layer 0 DocumentBlueprint (with PDF native TOC/dest/xref hints) once per paper."""
+        self._blueprint = build_document_blueprint(structured_blocks, pdf_hints=self._ensure_pdf_hints())
         return self._blueprint
 
     def get_blueprint(self) -> DocumentBlueprint | None:
@@ -1050,7 +1069,7 @@ class HybridOCRArbiter:
 
         store = self._bundle["store"]
         vocab_index = self._bundle["vocab_index"]
-        bp = build_document_blueprint(structured_blocks)
+        bp = build_document_blueprint(structured_blocks, pdf_hints=self._ensure_pdf_hints())
         self._blueprint = bp
         decisions: list[dict[str, Any]] = []
 
@@ -1144,6 +1163,31 @@ class HybridOCRArbiter:
                 continue
             lower = txt.lower()
             st = extract_pdf_style(b)
+
+            # (1a-toc) Publisher-authored PDF TOC authority (anti-pollution verified: explicit numbering > TOC > style)
+            toc_role = bp.toc_heading_level_by_key.get(key)
+            if toc_role is not None and not _RE_NON_HEADING_GUARD.search(txt) and not _RE_BIO.search(txt):
+                if RE_H3_NUM.match(txt):
+                    resolved_toc_role = "sub_subsection_heading"
+                elif RE_H2_NUM.match(txt):
+                    resolved_toc_role = "subsection_heading"
+                elif RE_H1_NUM.match(txt) or RE_TOP_LEVEL_ANCHOR.match(txt):
+                    resolved_toc_role = "section_heading"
+                elif bp.toc_is_flat:
+                    resolved_toc_role = infer_authoritative_heading_level(txt, st, bp, str(b.get("seed_role") or ""))
+                else:
+                    resolved_toc_role = toc_role
+
+                if old_role in ("unknown_structural", "body_paragraph"):
+                    _emit(b, old_role, resolved_toc_role, 0.98, "pdf_toc_heading_rescue")
+                    continue
+                if (
+                    old_role in ("section_heading", "subsection_heading", "sub_subsection_heading")
+                    and not bp.toc_is_flat
+                    and resolved_toc_role != old_role
+                ):
+                    _emit(b, old_role, resolved_toc_role, 0.97, "pdf_toc_hierarchy_calibration")
+                    continue
 
             # (1b) Deterministic standard top-level & non-IMRAD section anchor rescue
             if old_role == "unknown_structural" and RE_TOP_LEVEL_ANCHOR.match(txt) and len(txt) <= 80:
@@ -1293,6 +1337,8 @@ class HybridOCRArbiter:
         self._feat_cache.clear()
         self._vector_cache.clear()
         self._blueprint = None
+        self._pdf_hints = None
+        self._pdf_hints_loaded = False
         if self._fitz_doc is not None:
             try:
                 self._fitz_doc.close()

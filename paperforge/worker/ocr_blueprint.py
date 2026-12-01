@@ -79,6 +79,206 @@ _RE_IN_TEXT_TBL_MENTION = re.compile(
     r"\b(?:tables?|tbl\.?)\s*[sS]?(\d{1,2})\b|表\s*(\d{1,2})",
     re.I,
 )
+_RE_TOC_OPAQUE_CODE = re.compile(r"^[a-zA-Z]{1,3}\d+[a-zA-Z]?$")
+_RE_TOC_NON_SECTION = re.compile(
+    r"^\s*(?:abstract|summary|lay\s+summary|keywords?|key\s+words?|references|bibliography|"
+    r"acknowledg(?:e)?ments?|author\s+contributions?|authors['’]?\s+contributions?|"
+    r"credit\s+authorship.*|author\s+details?|author\s+information|affiliations?|"
+    r"rights\s+and\s+permissions|about\s+this\s+article|competing\s+interests?|"
+    r"conflict\s+of\s+interest|funding|data\s+availability|ethics(?:\s+statement)?|"
+    r"supplementary.*|electronic\s+supplementary.*|appendix.*|supporting\s+information|"
+    r"(?:fig(?:ure|\.)?|table|tbl\.?)\s*[sS]?\d+.*|cover|"
+    r"中\s*文\s*摘\s*要|英\s*文\s*摘\s*要|摘\s*要|关\s*键\s*词|目\s*录|参\s*考\s*文\s*献|致\s*谢|附\s*录.*|缩\s*略\s*语.*|个\s*人\s*简\s*历)\s*$",
+    re.I,
+)
+_RE_LEADING_SEC_NUM = re.compile(
+    r"^\s*(?:\d+(?:\.\d+){0,3}\.?|[IVX]{1,4}\.|[A-Z]\.|第[一二三四五六七八九十\d]+[章节篇]|[一二三四五六七八九十]+[、.])\s+"
+)
+_RE_DEST_FIG_EXPLICIT = re.compile(
+    r"^(?:(?:link_)?l?fig(?:ure)?(?:\.caption)?[\._-]?|[a-z0-9]+-fig-)0*(\d{1,2})$",
+    re.I,
+)
+_RE_DEST_TBL_EXPLICIT = re.compile(
+    r"^(?:(?:link_)?l?tab(?:le)?(?:\.caption)?[\._-]?|[a-z0-9]+-tbl-)0*(\d{1,2})$",
+    re.I,
+)
+_RE_DEST_FIG_ELSEVIER = re.compile(r"^f0\d{3}(?:_\d+)?$", re.I)
+_RE_DEST_TBL_ELSEVIER = re.compile(r"^t0\d{3}(?:_\d+)?$", re.I)
+_RE_DEST_REF = re.compile(r"^(?:b0\d{3}(?:_\d+)?|CR\d+|(?:bib|ref|cite)[\._-]?\w+)$", re.I)
+
+
+@dataclass(frozen=True)
+class PdfNativeHints:
+    """Anti-pollution-validated native structural hints read from a PDF object tree (<1.5 ms).
+
+    Every field is sanitized against real multi-publisher quirks (single-root title
+    wrappers, flat/opaque TOCs, Elsevier 5-step IDs, 0-indexed dest pages, and large
+    reused figure xrefs) before entering Layer 0 `DocumentBlueprint`.
+    """
+
+    toc_entries: tuple[tuple[int, str, int], ...] = ()  # (eff_level 1..3, clean_title, 1-based page)
+    toc_is_flat: bool = False
+    fig_anchor_pages: dict[int, int] = field(default_factory=dict)  # explicit fig_num -> 1-based page
+    table_anchor_pages: dict[int, int] = field(default_factory=dict)  # explicit tbl_num -> 1-based page
+    fig_dest_pages: frozenset[int] = field(default_factory=frozenset)  # all valid fig dest pages (incl. Elsevier)
+    table_dest_pages: frozenset[int] = field(default_factory=frozenset)
+    ref_anchor_page: int | None = None
+    repeating_small_xref_boxes: dict[int, tuple[tuple[float, float, float, float], ...]] = field(default_factory=dict)
+
+
+def _norm_heading_match_text(text: str) -> str:
+    s = _RE_LEADING_SEC_NUM.sub("", str(text or "").strip())
+    s = re.sub(r"[^\w\u4e00-\u9fff]+", " ", s.lower()).strip()
+    return s
+
+
+def parse_pdf_native_hints_raw(
+    toc: list[Any] | None,
+    named_dests: dict[str, Any] | None,
+    xref_placements: dict[int, list[tuple[int, tuple[float, float, float, float], float]]] | None,
+    total_pages: int,
+) -> PdfNativeHints:
+    """Pure-stdlib sanitizer turning raw PyMuPDF TOC / named_dests / image xrefs into safe hints."""
+    max_pg = max(1, int(total_pages or 1))
+
+    # ── 1. Publisher TOC (`doc.get_toc()`) with 6 anti-pollution guards ──
+    clean_toc: list[tuple[int, str, int]] = []
+    toc_is_flat = False
+    raw_toc = [
+        (int(item[0]), str(item[1] or "").strip(), int(item[2]))
+        for item in (toc or [])
+        if isinstance(item, (list, tuple)) and len(item) >= 3 and str(item[1] or "").strip()
+    ]
+    if len(raw_toc) >= 2:
+        opaque_cnt = sum(1 for _, t, _ in raw_toc if _RE_TOC_OPAQUE_CODE.match(t))
+        bad_pg_cnt = sum(1 for _, _, pg in raw_toc if pg < 1 or pg > max_pg)
+        if opaque_cnt / len(raw_toc) <= 0.35 and bad_pg_cnt / len(raw_toc) <= 0.25:
+            # Guard: detect single-root paper-title wrapper (56/79 real medical PDFs!)
+            lvl1_entries = [t for t in raw_toc if t[0] == 1]
+            lvl2_entries = [t for t in raw_toc if t[0] == 2]
+            root_offset = 1 if (len(lvl1_entries) == 1 and lvl1_entries[0][2] == 1 and len(lvl2_entries) >= 2) else 0
+            eff_levels: set[int] = set()
+            for lvl, title, pg in raw_toc:
+                if pg < 1 or pg > max_pg or _RE_TOC_OPAQUE_CODE.match(title):
+                    continue
+                eff = lvl - root_offset
+                if eff < 1:
+                    continue  # paper title root wrapper
+                if _RE_TOC_NON_SECTION.match(title):
+                    continue
+                eff_clamped = min(3, eff)
+                eff_levels.add(eff_clamped)
+                clean_toc.append((eff_clamped, title, pg))
+            if len(clean_toc) >= 2 and eff_levels == {1}:
+                toc_is_flat = True
+
+    # ── 2. Named Destinations (`doc.resolve_names()`) with 5 anti-pollution guards ──
+    fig_anchor_pages: dict[int, int] = {}
+    table_anchor_pages: dict[int, int] = {}
+    fig_dest_pages: set[int] = set()
+    table_dest_pages: set[int] = set()
+    ref_dest_pages: list[int] = []
+
+    for name, info in (named_dests or {}).items():
+        if not isinstance(info, dict) or "page" not in info:
+            continue
+        try:
+            pg1 = int(info["page"]) + 1  # PyMuPDF resolve_names() is 0-indexed!
+        except (TypeError, ValueError):
+            continue
+        if pg1 < 1 or pg1 > max_pg:
+            continue
+        key_s = str(name or "").strip()
+        if not key_s:
+            continue
+        mf = _RE_DEST_FIG_EXPLICIT.match(key_s)
+        if mf:
+            fnum = int(mf.group(1))
+            if 1 <= fnum <= 40:
+                fig_anchor_pages.setdefault(fnum, pg1)
+                fig_dest_pages.add(pg1)
+            continue
+        mt = _RE_DEST_TBL_EXPLICIT.match(key_s)
+        if mt:
+            tnum = int(mt.group(1))
+            if 1 <= tnum <= 30:
+                table_anchor_pages.setdefault(tnum, pg1)
+                table_dest_pages.add(pg1)
+            continue
+        if _RE_DEST_FIG_ELSEVIER.match(key_s):
+            fig_dest_pages.add(pg1)
+            continue
+        if _RE_DEST_TBL_ELSEVIER.match(key_s):
+            table_dest_pages.add(pg1)
+            continue
+        if _RE_DEST_REF.match(key_s) and pg1 >= max(2, max_pg // 2):
+            ref_dest_pages.append(pg1)
+
+    ref_anchor_page = min(ref_dest_pages) if len(ref_dest_pages) >= 3 else None
+
+    # ── 3. Repeating Image XRef (ONLY small icons/logos; NEVER large body figures!) ──
+    rep_boxes_by_pg: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+    for _xr, places in (xref_placements or {}).items():
+        distinct_pgs = {p for p, _, _ in places}
+        if len(distinct_pgs) < 2:
+            continue
+        max_area = max((a for _, _, a in places), default=1.0)
+        all_in_margin = all((bb[3] <= 0.16 or bb[1] >= 0.84) for _, bb, _ in places)
+        # Strict area gate: never touch large reused scientific figures (e.g. 55ALSXAS 13.1% area!)
+        if max_area < 0.04 or (len(distinct_pgs) >= 3 and all_in_margin and max_area < 0.06):
+            for pg1, bb, _ in places:
+                if 1 <= pg1 <= max_pg:
+                    rep_boxes_by_pg[pg1].append(bb)
+
+    return PdfNativeHints(
+        toc_entries=tuple(clean_toc),
+        toc_is_flat=toc_is_flat,
+        fig_anchor_pages=fig_anchor_pages,
+        table_anchor_pages=table_anchor_pages,
+        fig_dest_pages=frozenset(fig_dest_pages),
+        table_dest_pages=frozenset(table_dest_pages),
+        ref_anchor_page=ref_anchor_page,
+        repeating_small_xref_boxes={pg: tuple(bxs) for pg, bxs in rep_boxes_by_pg.items()},
+    )
+
+
+def extract_pdf_native_hints_from_doc(fitz_doc: Any) -> PdfNativeHints:
+    """Extract sanitized PdfNativeHints from an already-open PyMuPDF document (~2-3 ms total).
+
+    Uses 2-step `pg.get_images(full=False)` -> `pg.get_image_rects(xref)` ONLY for xrefs
+    appearing on >=2 pages (~220x faster than scanning `pg.get_image_info` across all pages).
+    """
+    try:
+        n_pgs = len(fitz_doc)
+        if n_pgs <= 0:
+            return PdfNativeHints()
+        toc = fitz_doc.get_toc()
+        try:
+            names = fitz_doc.resolve_names()
+        except Exception:
+            names = {}
+        xref_pages: dict[int, set[int]] = defaultdict(set)
+        for pno in range(n_pgs):
+            for im in fitz_doc[pno].get_images(full=False):
+                xr = int(im[0] or 0)
+                if xr:
+                    xref_pages[xr].add(pno)
+        rep_xrefs = [xr for xr, pnos in xref_pages.items() if len(pnos) >= 2][:12]
+        xref_placements: dict[int, list[tuple[int, tuple[float, float, float, float], float]]] = defaultdict(list)
+        for xr in rep_xrefs:
+            for pno in sorted(xref_pages[xr]):
+                pg = fitz_doc[pno]
+                pw, ph = max(1.0, float(pg.rect.width)), max(1.0, float(pg.rect.height))
+                for r in pg.get_image_rects(xr):
+                    x0 = max(0.0, min(1.0, float(r.x0) / pw))
+                    y0 = max(0.0, min(1.0, float(r.y0) / ph))
+                    x1 = max(x0, min(1.0, float(r.x1) / pw))
+                    y1 = max(y0, min(1.0, float(r.y1) / ph))
+                    area = (x1 - x0) * (y1 - y0)
+                    xref_placements[xr].append((pno + 1, (x0, y0, x1, y1), area))
+        return parse_pdf_native_hints_raw(toc, names, xref_placements, total_pages=n_pgs)
+    except Exception:
+        return PdfNativeHints()
 _MACRO_ZONES = ("FRONTMATTER", "ABSTRACT", "BODY", "REFERENCES", "BACKMATTER")
 _MACRO_TRANSITION_LOGP = {
     # (prev_zone, cur_zone): log-prob transition weight (monotone academic paper flow)
@@ -440,6 +640,12 @@ class DocumentBlueprint:
     table_mention_pages: dict[int, tuple[int, ...]] = field(default_factory=dict)
     macro_zone_by_key: dict[tuple[int, str], str] = field(default_factory=dict)
     split_continuation_prev: dict[tuple[int, str], tuple[int, str]] = field(default_factory=dict)
+    toc_heading_level_by_key: dict[tuple[int, str], str] = field(default_factory=dict)
+    toc_is_flat: bool = False
+    pdf_fig_anchor_pages: dict[int, int] = field(default_factory=dict)
+    pdf_table_anchor_pages: dict[int, int] = field(default_factory=dict)
+    pdf_fig_dest_pages: frozenset[int] = field(default_factory=frozenset)
+    pdf_table_dest_pages: frozenset[int] = field(default_factory=frozenset)
     total_pages: int = 1
     ref_start_page: int | None = None
 
@@ -504,7 +710,11 @@ class DocumentBlueprint:
         return False
 
 
-def build_document_blueprint(structured_blocks: list[dict[str, Any]]) -> DocumentBlueprint:
+def build_document_blueprint(
+    structured_blocks: list[dict[str, Any]],
+    *,
+    pdf_hints: PdfNativeHints | None = None,
+) -> DocumentBlueprint:
     """Compute Layer 0 global document blueprint once per paper (<2 ms, pure stdlib)."""
     if not structured_blocks:
         return DocumentBlueprint()
@@ -745,7 +955,100 @@ def build_document_blueprint(structured_blocks: list[dict[str, Any]]) -> Documen
     fig_mention_pages = {n: tuple(sorted(pgs)) for n, pgs in fig_mentions_raw.items()}
     table_mention_pages = {n: tuple(sorted(pgs)) for n, pgs in tbl_mentions_raw.items()}
 
-    # 5. Full-document 1D Viterbi macro zone decoding (FRONTMATTER -> ABSTRACT -> BODY -> REFERENCES -> BACKMATTER)
+    # 5. Merge sanitized PDF Native Hints (TOC, named destinations, repeating small image xrefs)
+    toc_heading_level_by_key: dict[tuple[int, str], str] = {}
+    toc_is_flat = False
+    pdf_fig_anchor_pages: dict[int, int] = {}
+    pdf_table_anchor_pages: dict[int, int] = {}
+    pdf_fig_dest_pages: frozenset[int] = frozenset()
+    pdf_table_dest_pages: frozenset[int] = frozenset()
+
+    if pdf_hints is not None:
+        toc_is_flat = bool(pdf_hints.toc_is_flat)
+        pdf_fig_anchor_pages = dict(pdf_hints.fig_anchor_pages)
+        pdf_table_anchor_pages = dict(pdf_hints.table_anchor_pages)
+        pdf_fig_dest_pages = pdf_hints.fig_dest_pages
+        pdf_table_dest_pages = pdf_hints.table_dest_pages
+        if ref_start_page is None and pdf_hints.ref_anchor_page is not None:
+            ref_start_page = pdf_hints.ref_anchor_page
+
+        # (5a) Repeating small image xref -> exact integer logo/badge suppression (never large figures!)
+        if pdf_hints.repeating_small_xref_boxes:
+            for b in structured_blocks:
+                rl = str(b.get("raw_label") or "").lower()
+                role = str(b.get("role") or "")
+                if rl not in ("image", "figure", "chart") and role not in ("figure_asset", "media_asset"):
+                    continue
+                pg = int(b.get("page") or 1)
+                rep_boxes = pdf_hints.repeating_small_xref_boxes.get(pg)
+                if not rep_boxes:
+                    continue
+                fpw, fph = page_dims[pg]
+                bx0, by0, bx1, by1 = norm_box(b, fpw, fph)
+                b_area = max(0.0, (bx1 - bx0) * (by1 - by0))
+                if b_area >= 0.06:
+                    continue  # hard safety cap: never suppress a real body figure
+                for rx0, ry0, rx1, ry1 in rep_boxes:
+                    ox = max(0.0, min(bx1, rx1) - max(bx0, rx0))
+                    oy = max(0.0, min(by1, ry1) - max(by0, ry0))
+                    inter = ox * oy
+                    if inter <= 0:
+                        continue
+                    r_area = max(1e-6, (rx1 - rx0) * (ry1 - ry0))
+                    union = max(1e-6, b_area + r_area - inter)
+                    if (inter / union) >= 0.45 or (inter / max(1e-6, b_area)) >= 0.75:
+                        icon_keys.add((pg, str(b.get("block_id") or "")))
+                        break
+
+        # (5b) Publisher TOC -> exact high-precision block alignment (anti-pollution guarded!)
+        if pdf_hints.toc_entries:
+            from difflib import SequenceMatcher
+
+            _LVL_TO_ROLE = {
+                1: "section_heading",
+                2: "subsection_heading",
+                3: "sub_subsection_heading",
+            }
+            for eff_lvl, toc_title, toc_pg in pdf_hints.toc_entries:
+                norm_toc = _norm_heading_match_text(toc_title)
+                if len(norm_toc) < 2:
+                    continue
+                best_key: tuple[int, str] | None = None
+                best_sim = 0.0
+                for cand_pg in (toc_pg, toc_pg + 1, toc_pg - 1):
+                    if cand_pg not in by_page:
+                        continue
+                    for idx in by_page[cand_pg]:
+                        b = structured_blocks[idx]
+                        bid = str(b.get("block_id") or "")
+                        if (cand_pg, bid) in chrome_keys or (cand_pg, bid) in toc_heading_level_by_key:
+                            continue
+                        rl = str(b.get("raw_label") or "").lower()
+                        if rl in ("image", "figure", "chart", "table", "header", "footer", "number", "reference", "reference_content"):
+                            continue
+                        txt = str(b.get("text") or "").strip()
+                        if not txt or len(txt) > 140 or (len(txt) > 65 and txt.endswith(".")):
+                            continue
+                        if RE_FIG_CAP.match(txt) or RE_TBL_CAP.match(txt):
+                            continue
+                        norm_blk = _norm_heading_match_text(txt)
+                        if not norm_blk:
+                            continue
+                        if norm_blk == norm_toc:
+                            sim = 1.0
+                        elif len(norm_toc) >= 6 and abs(len(norm_blk) - len(norm_toc)) <= max(4, int(len(norm_toc) * 0.2)):
+                            sim = SequenceMatcher(None, norm_toc, norm_blk).ratio()
+                        else:
+                            sim = 0.0
+                        if sim >= 0.90 and sim > best_sim:
+                            best_sim = sim
+                            best_key = (cand_pg, bid)
+                    if best_key is not None:
+                        break  # prefer exact TOC page over +/-1 page
+                if best_key is not None:
+                    toc_heading_level_by_key[best_key] = _LVL_TO_ROLE.get(eff_lvl, "subsection_heading")
+
+    # 6. Full-document 1D Viterbi macro zone decoding (FRONTMATTER -> ABSTRACT -> BODY -> REFERENCES -> BACKMATTER)
     macro_zone_by_key = decode_macro_zones(
         structured_blocks,
         chrome_keys=chrome_keys,
@@ -775,6 +1078,12 @@ def build_document_blueprint(structured_blocks: list[dict[str, Any]]) -> Documen
         fig_mention_pages=fig_mention_pages,
         table_mention_pages=table_mention_pages,
         macro_zone_by_key=macro_zone_by_key,
+        toc_heading_level_by_key=toc_heading_level_by_key,
+        toc_is_flat=toc_is_flat,
+        pdf_fig_anchor_pages=pdf_fig_anchor_pages,
+        pdf_table_anchor_pages=pdf_table_anchor_pages,
+        pdf_fig_dest_pages=pdf_fig_dest_pages,
+        pdf_table_dest_pages=pdf_table_dest_pages,
         total_pages=total_pages,
         ref_start_page=ref_start_page,
     )
@@ -968,3 +1277,130 @@ def infer_authoritative_heading_level(
     if seed_role in ("section_heading", "subsection_heading", "sub_subsection_heading"):
         return seed_role
     return "subsection_heading"
+
+
+def xy_cut_plus_order(
+    blocks: list[dict[str, Any]],
+    page_width: float,
+    page_height: float = 0.0,
+) -> list[dict[str, Any]]:
+    """XY-Cut++ hierarchical-mask reading order for multi-column/spanning/sidebar pages (<0.5 ms).
+
+    Four-phase pure-geometry algorithm:
+      1. Pre-mask cross-layout spanning elements (wide titles, spanning abstracts/figures/tables)
+         so they never bridge across and hide column gutters.
+      2. Split non-spanning blocks into horizontal bands separated by spanning elements.
+      3. Recursively apply density-adaptive XY-Cut within each band (prioritizing clean vertical
+         column gutters so multi-column & sidebar text stays strictly left-to-right column-major).
+      4. Re-insert spanning elements in exact vertical order between bands; blocks without valid
+         bboxes keep their original relative positions safely at the front.
+    """
+    if len(blocks) <= 1:
+        return list(blocks)
+
+    no_bbox: list[dict[str, Any]] = []
+    indexed: list[tuple[int, float, float, float, float, dict[str, Any]]] = []
+    max_x, max_y = float(page_width or 0.0), float(page_height or 0.0)
+    for orig_i, b in enumerate(blocks):
+        bb = b.get("bbox") or b.get("block_bbox")
+        if isinstance(bb, (list, tuple)) and len(bb) >= 4 and float(bb[2]) > float(bb[0]) and float(bb[3]) > float(bb[1]):
+            x0, y0, x1, y1 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+            max_x = max(max_x, x1)
+            max_y = max(max_y, y1)
+            indexed.append((orig_i, x0, y0, x1, y1, b))
+        else:
+            no_bbox.append(b)
+    if len(indexed) <= 1:
+        return no_bbox + [t[5] for t in indexed]
+
+    pw = max(1.0, max_x)
+    ph = max(1.0, max_y)
+    min_x_gap = max(4.0, pw * 0.012)
+    min_y_gap = max(3.0, ph * 0.008)
+
+    def _find_cuts(
+        items: list[tuple[int, float, float, float, float, dict[str, Any]]],
+        axis: str,
+        min_gap: float,
+    ) -> list[list[tuple[int, float, float, float, float, dict[str, Any]]]]:
+        if len(items) <= 1:
+            return [items]
+        lo_i, hi_i = (1, 3) if axis == "x" else (2, 4)
+        s_items = sorted(items, key=lambda t: (t[lo_i], t[hi_i], t[0]))
+        groups: list[list[tuple[int, float, float, float, float, dict[str, Any]]]] = [[s_items[0]]]
+        cur_max = s_items[0][hi_i]
+        for it in s_items[1:]:
+            if it[lo_i] - cur_max >= min_gap:
+                groups.append([it])
+                cur_max = it[hi_i]
+            else:
+                groups[-1].append(it)
+                if it[hi_i] > cur_max:
+                    cur_max = it[hi_i]
+        return groups
+
+    def _recursive_xy(
+        items: list[tuple[int, float, float, float, float, dict[str, Any]]],
+        depth: int = 0,
+    ) -> list[dict[str, Any]]:
+        if len(items) <= 1:
+            return [t[5] for t in items]
+        if depth > 14:
+            return [t[5] for t in sorted(items, key=lambda t: (t[2], t[1], t[0]))]
+
+        # Prioritize vertical column splitting when clean column gutters exist
+        v_groups = _find_cuts(items, "x", min_x_gap)
+        if len(v_groups) >= 2:
+            out: list[dict[str, Any]] = []
+            for vg in v_groups:
+                out.extend(_recursive_xy(vg, depth + 1))
+            return out
+
+        h_groups = _find_cuts(items, "y", min_y_gap)
+        if len(h_groups) >= 2:
+            out = []
+            for hg in h_groups:
+                out.extend(_recursive_xy(hg, depth + 1))
+            return out
+
+        return [t[5] for t in sorted(items, key=lambda t: (t[2], t[1], t[0]))]
+
+    # Phase 1: Pre-mask full-width spanning elements ONLY when narrower column blocks exist
+    narrow_cnt = sum(1 for _, x0, _, x1, _, _ in indexed if (x1 - x0) < pw * 0.52)
+    spanning: list[tuple[int, float, float, float, float, dict[str, Any]]] = []
+    regular: list[tuple[int, float, float, float, float, dict[str, Any]]] = []
+    if narrow_cnt >= 2:
+        for it in indexed:
+            _, x0, _, x1, _, _ = it
+            w = x1 - x0
+            crosses_mid = x0 < pw * 0.44 and x1 > pw * 0.56
+            if w >= pw * 0.58 and crosses_mid:
+                spanning.append(it)
+            else:
+                regular.append(it)
+    else:
+        regular = indexed
+
+    if not spanning:
+        return no_bbox + _recursive_xy(regular)
+
+    # Phase 2 & 4: Partition regular blocks into vertical bands around spanning anchors
+    spanning.sort(key=lambda t: (t[2], t[1], t[0]))
+    bands: list[list[tuple[int, float, float, float, float, dict[str, Any]]]] = [[] for _ in range(len(spanning) + 1)]
+    for it in regular:
+        y_mid = 0.5 * (it[2] + it[4])
+        placed = len(spanning)
+        for s_idx, sp in enumerate(spanning):
+            sp_mid = 0.5 * (sp[2] + sp[4])
+            if y_mid < sp_mid:
+                placed = s_idx
+                break
+        bands[placed].append(it)
+
+    ordered: list[dict[str, Any]] = list(no_bbox)
+    for b_idx, band_items in enumerate(bands):
+        if band_items:
+            ordered.extend(_recursive_xy(band_items))
+        if b_idx < len(spanning):
+            ordered.append(spanning[b_idx][5])
+    return ordered

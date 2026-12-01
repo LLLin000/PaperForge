@@ -283,12 +283,20 @@ class TableAdjacentPagePass:
         from . import ocr_tables
 
         report = PassReport(pass_name=self.name)
+        arbiter = getattr(state, "arbiter", None)
+        arb_hybrid = arbiter is not None and getattr(arbiter, "mode", "off") == "hybrid"
+        bp_obj = arbiter.get_blueprint() if (arb_hybrid and callable(getattr(arbiter, "get_blueprint", None))) else None
+        pdf_tbl_anchors = getattr(bp_obj, "pdf_table_anchor_pages", None) or {}
         for record in state.candidate_index.caption_records:
             if record.get("status") != "pending":
                 continue
             caption = record["caption"]
             caption_page = int(caption.get("page", 0) or 0)
+            ftn = record.get("formal_table_number")
+            anchor_pg = pdf_tbl_anchors.get(int(ftn)) if (ftn is not None and pdf_tbl_anchors) else None
             candidate_pages = [caption_page - 1, caption_page, caption_page + 1]
+            if anchor_pg is not None and anchor_pg >= 1 and anchor_pg not in candidate_pages:
+                candidate_pages.append(anchor_pg)
             all_candidates = []
             for page in candidate_pages:
                 if page < 1:
@@ -304,6 +312,9 @@ class TableAdjacentPagePass:
 
             for _, asset, score_dict in all_candidates:
                 a_page = int(asset.get("page", 0) or 0)
+                if anchor_pg is not None and a_page == anchor_pg:
+                    score_dict["score"] = min(score_dict.get("score", 0.0) + 0.12, 1.0)
+                    score_dict.setdefault("evidence", []).append("pdf_named_dest_table_anchor")
                 if a_page == caption_page - 1:
                     ab = asset.get("bbox") or [0, 0, 0, 0]
                     cb = caption.get("bbox") or [0, 0, 0, 0]

@@ -4034,12 +4034,14 @@ def build_figure_inventory_vnext(
         get_bp = getattr(arbiter, "get_blueprint", None)
         bp_obj = get_bp() if callable(get_bp) else None
         fig_mentions = getattr(bp_obj, "fig_mention_pages", None) if bp_obj is not None else None
+        pdf_fig_anchors = getattr(bp_obj, "pdf_fig_anchor_pages", None) if bp_obj is not None else None
         plans = plan_cross_page_completeness_matches(
             result["matched_figures"],
             result["unmatched_legends"],
             result["unmatched_assets"],
             extract_figure_number=_extract_fig_num_fn,
             fig_mention_pages=fig_mentions,
+            pdf_fig_anchor_pages=pdf_fig_anchors,
         )
         if plans:
             claimed_leg_keys: set[tuple[int, str]] = set()

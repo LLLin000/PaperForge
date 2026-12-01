@@ -797,6 +797,103 @@ def test_batch3_pair_pdf_style_features_and_image_table_rescue() -> None:
         arb.close()
 
 
+def test_pdf_native_hints_anti_pollution_guards_and_xy_cut_plus() -> None:
+    """Verify all multi-publisher anti-pollution guards for TOC, named dests, repeating
+    image xrefs, and XY-Cut++ reading order discovered in the 133-PDF vault census.
+    """
+    from paperforge.worker.ocr_blueprint import (
+        build_document_blueprint,
+        parse_pdf_native_hints_raw,
+        xy_cut_plus_order,
+    )
+    from paperforge.worker.ocr_pairing_solver import plan_cross_page_completeness_matches
+
+    # 1. Single-root paper-title wrapper TOC (71% of medical PDFs, e.g. 23T2B8ZX)
+    toc_wrapped = [
+        [1, "Predictive findings on MRI in osteoarthritis", 1],
+        [2, "Abstract", 1],
+        [2, "Materials and methods", 2],
+        [3, "Design", 2],
+        [3, "Signs on MRI", 2],
+        [2, "References", 6],
+    ]
+    hints_w = parse_pdf_native_hints_raw(toc_wrapped, {}, {}, total_pages=8)
+    assert not hints_w.toc_is_flat
+    # Root title + Abstract + References excluded; lvl 2 -> 1 (H1), lvl 3 -> 2 (H2)!
+    assert hints_w.toc_entries == (
+        (1, "Materials and methods", 2),
+        (2, "Design", 2),
+        (2, "Signs on MRI", 2),
+    )
+
+    # 2. Opaque-code TOC (e.g. 5QLLVFFG: s1, s2, f1, s3A) MUST be rejected completely
+    toc_opaque = [[1, "s1", 1], [1, "s2", 2], [1, "f1", 3], [1, "s3A", 4]]
+    hints_op = parse_pdf_native_hints_raw(toc_opaque, {}, {}, total_pages=6)
+    assert hints_op.toc_entries == ()
+
+    # 3. Named destinations across publishers + Elsevier 5-step safety + 0-indexed -> 1-indexed
+    raw_dests = {
+        "lFig1": {"page": 2},                   # Springer -> p3
+        "adfm75665-fig-0002": {"page": 4},      # Wiley -> p5
+        "figure.caption.3": {"page": 6},        # LaTeX -> p7
+        "f0010_4175": {"page": 3},              # Elsevier 5-step -> page set ONLY, NOT fig #10!
+        "link_tab1": {"page": 1},               # Table 1 -> p2
+        "b0005": {"page": 7}, "b0010": {"page": 7}, "b0015": {"page": 8},  # Refs -> p8
+    }
+    hints_d = parse_pdf_native_hints_raw([], raw_dests, {}, total_pages=10)
+    assert hints_d.fig_anchor_pages == {1: 3, 2: 5, 3: 7}
+    assert 10 not in hints_d.fig_anchor_pages
+    assert 4 in hints_d.fig_dest_pages
+    assert hints_d.table_anchor_pages == {1: 2}
+    assert hints_d.ref_anchor_page == 8
+
+    # 4. Repeating image xref: small logo (<4%) suppressed, large reused figure (13%, 55ALSXAS) KEPT!
+    xref_placements = {
+        42: [(1, (0.05, 0.02, 0.15, 0.08), 0.006), (2, (0.05, 0.02, 0.15, 0.08), 0.006)],
+        176: [(5, (0.10, 0.13, 0.85, 0.30), 0.128), (33, (0.10, 0.13, 0.85, 0.30), 0.128)],
+    }
+    hints_x = parse_pdf_native_hints_raw([], {}, xref_placements, total_pages=35)
+    assert 1 in hints_x.repeating_small_xref_boxes and 2 in hints_x.repeating_small_xref_boxes
+    assert 5 not in hints_x.repeating_small_xref_boxes and 33 not in hints_x.repeating_small_xref_boxes
+
+    # 5. End-to-end Blueprint merge: TOC aligns short heading "Design", skips long body sentence
+    blocks = [
+        {"block_id": "h1", "page": 2, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 100, 300, 130], "page_width": 1200, "page_height": 1600, "text": "Design"},
+        {"block_id": "b1", "page": 2, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 150, 900, 300], "page_width": 1200, "page_height": 1600, "text": "Design of the prospective multicenter study included 240 patients enrolled between 2020 and 2024."},
+        {"block_id": "logo", "page": 1, "raw_label": "image", "role": "media_asset", "bbox": [60, 32, 180, 128], "page_width": 1200, "page_height": 1600, "text": ""},
+    ]
+    merged_hints = parse_pdf_native_hints_raw(toc_wrapped, raw_dests, xref_placements, total_pages=35)
+    bp = build_document_blueprint(blocks, pdf_hints=merged_hints)
+    assert bp.toc_heading_level_by_key.get((2, "h1")) == "subsection_heading"
+    assert (2, "b1") not in bp.toc_heading_level_by_key
+    assert (1, "logo") in bp.non_figure_icon_keys
+
+    # Pattern 0 PDF named destination closes cross-page figure even across non-adjacent pages
+    plans = plan_cross_page_completeness_matches(
+        matched_figures=[],
+        unmatched_legends=[{"block_id": "l2", "page": 2, "text": "Figure 2. Histological staining of bilayer hydrogel constructs."}],
+        unmatched_assets=[{"block_id": "a2", "page": 5, "bbox": [100, 100, 900, 800], "page_width": 1200, "page_height": 1600}],
+        extract_figure_number=lambda s: 2 if "2" in s else None,
+        pdf_fig_anchor_pages=bp.pdf_fig_anchor_pages,
+    )
+    assert len(plans) == 1 and plans[0][2] == "cross_page_pdf_named_dest"
+
+    # 6. XY-Cut++: full-width title (even slightly right-shifted x_center!) + upper 2-col + mid spanning fig + lower 2-col
+    page_blks = [
+        {"block_id": "lower_r", "bbox": [620, 1100, 1120, 1400]},
+        {"block_id": "upper_r", "bbox": [620, 260, 1120, 560]},
+        {"block_id": "mid_fig", "bbox": [100, 620, 1120, 980]},
+        {"block_id": "title",   "bbox": [140, 80, 1140, 180]},  # x_center=640 > 600 midpoint!
+        {"block_id": "lower_l", "bbox": [80, 1100, 560, 1400]},
+        {"block_id": "upper_l", "bbox": [80, 260, 560, 560]},
+    ]
+    ordered = xy_cut_plus_order(page_blks, page_width=1200, page_height=1600)
+    assert [b["block_id"] for b in ordered] == [
+        "title", "upper_l", "upper_r", "mid_fig", "lower_l", "lower_r",
+    ]
+
+
+
 
 
 
