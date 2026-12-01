@@ -117,7 +117,7 @@ import {
 import { dumpTrace, setTraceEnabled } from "./client/trace";
 
 export interface ActiveBackgroundTask {
-  kind: "sync" | "ocr" | "embed" | "heal" | "runtime";
+  kind: "sync" | "ocr" | "embed" | "heal" | "runtime" | "index";
   label: string;
   phase?: string;
   detail?: string;
@@ -126,6 +126,22 @@ export interface ActiveBackgroundTask {
   total?: number;
   key?: string;
   jobId?: string;
+}
+
+/** Stage labels for a daemon `index.run` job, reusing existing i18n strings. */
+function formatIndexTaskPhase(phase?: string | null): string {
+  switch (String(phase ?? "").trim()) {
+    case "ocr":
+      return t("activity_ocr") || "Parsing fulltext";
+    case "derived_rebuild":
+      return t("ocr_activity_rebuild") || "Rebuilding OCR derived artifacts…";
+    case "memory":
+      return t("action_memory_build") || "Build memory index";
+    case "embedding":
+      return t("activity_embed") || "Building embeddings";
+    default:
+      return t("index_status_indexing") || "Indexing";
+  }
 }
 
 export default class PaperForgePlugin extends Plugin {
@@ -143,11 +159,27 @@ export default class PaperForgePlugin extends Plugin {
   private _embedProgress = { current: 0, total: 0, key: "" };
   private _embedStderr = "";
   private _ocrRunning = false;
+  /** Renderer-local fallback covers an `index.run` (not a bare `ocr.run`) while true. */
+  private _indexRunLocal = false;
+  // ponytail: daemon phase events carry no counts, so remember the last projected
+  // (phase, current, total) per index job to omit the previous stage's stale denominator.
+  private _indexStageByJob = new Map<
+    string,
+    {
+      phase: string;
+      current: number;
+      total: number;
+      waitingForProgress: boolean;
+    }
+  >();
   _memoryStatusText: string | null = null;
   _ocrProgress = { current: 0, total: 1, key: "" };
   private _settingTab: PaperForgeSettingTab | null = null;
   private _baseSnapshotCache: BaseTableSnapshotDto | null = null;
   private _lastStateSeq = -1;
+  private _baseReadId = 0;
+  private _baseAppliedReadId = 0;
+  private _refreshAssetsOnReconnect = false;
   private _stateSeqWatcher: fs.FSWatcher | null = null;
   private _stateSeqTimer: ReturnType<typeof setTimeout> | null = null;
   private _agentPresence: AgentPresenceSnapshotDto | null = null;
@@ -163,6 +195,7 @@ export default class PaperForgePlugin extends Plugin {
   private _upgradePlanLoaded = false;
   private _syncAfterHealVault: string | null = null;
   private _healResumeAttempted = false;
+  private _pageCacheAuditAttempted = false;
   private _postUpgradeSyncAttempted = false;
   private _upgradeBannerDismissedForSession = false;
   private _quarantinedBinDir: string | null = null;
@@ -406,10 +439,19 @@ export default class PaperForgePlugin extends Plugin {
     data?: Record<string, unknown>;
   }): void {
     if (ev.event === "daemon.disconnected") {
+      this._refreshAssetsOnReconnect = true;
       if (this._daemonJobs && this._daemonJobs.size > 0) {
         this._daemonJobs.clear();
         this._emitStateChanged?.();
         this._refreshSettingTabIfOpen?.();
+      }
+      return;
+    }
+    if (ev.event === "daemon.connected") {
+      if (this._refreshAssetsOnReconnect && !this._unloaded) {
+        this._refreshAssetsOnReconnect = false;
+        this._client?.invalidateCache();
+        void this.refreshBaseSnapshot();
       }
       return;
     }
@@ -551,9 +593,8 @@ export default class PaperForgePlugin extends Plugin {
       return;
     }
     if (ev.event === "state.changed") {
-      const seq = Number(ev.data?.seq ?? -1);
-      if (seq > 0 && seq !== this._lastStateSeq) {
-        this._lastStateSeq = seq;
+      const seq = ev.data?.seq;
+      if (typeof seq === "number" && seq >= 0 && seq !== this._lastStateSeq) {
         this._client?.invalidateCache();
         void this.refreshBaseSnapshot().catch(() => undefined);
       }
@@ -624,6 +665,25 @@ export default class PaperForgePlugin extends Plugin {
         ) {
           this._postUpgradeSyncAttempted = true;
           this._maybeAutoSync(vaultBase);
+        } else if (
+          plan.manifest_state?.heal_pending !== true &&
+          plan.manifest_state?.ocr_page_cache_audit_pending === true &&
+          !this.isHealing() &&
+          !this._pageCacheAuditAttempted
+        ) {
+          this._pageCacheAuditAttempted = true;
+          const client = this.getClient();
+          void client
+            .daemonSubmitJob("upgrade.heal", {
+              argv: ["upgrade", "--heal", "--page-cache-audit-only", "--json"],
+            })
+            .then(async (sub) => {
+              if (sub?.reason === "rpc_unavailable") {
+                await client.vaultUpgradeHeal({ pageCacheAuditOnly: true });
+                await this.refreshUpgradePlan();
+              }
+            })
+            .catch(() => undefined);
         }
       }
       return plan;
@@ -1068,6 +1128,7 @@ export default class PaperForgePlugin extends Plugin {
         return;
       }
       this._ocrRunning = true;
+      this._indexRunLocal = false;
       this._ocrProgress = { current: 0, total: 1, key: "" };
       this._settingTab?.display();
       this._emitStateChanged();
@@ -1143,12 +1204,14 @@ export default class PaperForgePlugin extends Plugin {
           new Notice(t("ocr_failed_notice") + ": " + detail, 8000);
         }
         this._ocrRunning = false;
+        this._indexRunLocal = false;
         this._emitStateChanged();
         this._refreshSettingTabIfOpen();
         const vaultPath = (this.app.vault.adapter as any).basePath as string;
         this._autoSync(vaultPath);
       })().catch((error: Error) => {
         this._ocrRunning = false;
+        this._indexRunLocal = false;
         this._emitStateChanged();
         new Notice(
           t("ocr_failed_notice") +
@@ -1244,6 +1307,7 @@ export default class PaperForgePlugin extends Plugin {
         return;
       }
       this._ocrRunning = true;
+      this._indexRunLocal = true;
       this._ocrProgress = {
         current: 0,
         total: Math.max(1, snapshot.kind === "papers" ? cleanKeys.length : 1),
@@ -1298,12 +1362,28 @@ export default class PaperForgePlugin extends Plugin {
           new Notice(`${t("ocr_failed_notice")}: ${detail}`, 8000);
         }
         this._ocrRunning = false;
+        this._indexRunLocal = false;
         this._emitStateChanged();
         this._refreshSettingTabIfOpen();
-        const vaultPath = (this.app.vault.adapter as any).basePath as string;
-        this._autoSync(vaultPath);
+        const data = result.payload?.data;
+        const changed =
+          data && typeof data === "object" && "changed_keys" in data
+            ? data.changed_keys
+            : undefined;
+        if (
+          Array.isArray(changed) &&
+          changed.length > 0 &&
+          changed.every(
+            (key) => typeof key === "string" && key.trim().length > 0
+          )
+        ) {
+          // The worker may publish even when cancelled or partially failed.
+          this.getClient().invalidateCache();
+          void this.refreshBaseSnapshot();
+        }
       })().catch((error: Error) => {
         this._ocrRunning = false;
+        this._indexRunLocal = false;
         this._emitStateChanged();
         new Notice(
           `${t("ocr_failed_notice")}: ${formatHumanError(error, "ocr_error_notice")}`,
@@ -2297,27 +2377,60 @@ export default class PaperForgePlugin extends Plugin {
   /** Zero-idle shared background activity projection for Companion / Base UI strips. */
   getActiveBackgroundTasks(): ActiveBackgroundTask[] {
     const tasks: ActiveBackgroundTask[] = [];
+    const stageByJob = (this._indexStageByJob ??= new Map());
+    for (const jid of [...stageByJob.keys()]) {
+      if (!this._daemonJobs.has(jid)) stageByJob.delete(jid);
+    }
     for (const dj of this._daemonJobs.values()) {
       const isRuntimeJob = dj.kind.startsWith("runtime.");
+      const isIndexJob = dj.kind === "index.run" || dj.kind === "index";
       const mappedKind: ActiveBackgroundTask["kind"] =
         dj.kind === "upgrade.heal"
           ? "heal"
           : isRuntimeJob
             ? "runtime"
-            : dj.kind === "ocr"
-              ? "ocr"
-              : dj.kind === "embed"
-                ? "embed"
-                : "sync";
+            : isIndexJob
+              ? "index"
+              : dj.kind === "ocr"
+                ? "ocr"
+                : dj.kind === "embed"
+                  ? "embed"
+                  : "sync";
       if (mappedKind !== "heal" && tasks.some((x) => x.kind === mappedKind)) {
         continue;
       }
       const tot = dj.total > 0 ? dj.total : undefined;
       const cur = dj.total > 0 ? dj.current : undefined;
-      const livePhase =
-        mappedKind === "sync" || mappedKind === "runtime"
-          ? formatLiveTaskPhase(dj.kind, dj.phase, cur, tot, dj.item_id)
-          : undefined;
+      let livePhase: string | undefined;
+      let showCounts = tot !== undefined;
+      if (mappedKind === "sync" || mappedKind === "runtime") {
+        livePhase = formatLiveTaskPhase(
+          dj.kind,
+          dj.phase,
+          cur,
+          tot,
+          dj.item_id
+        );
+      } else if (mappedKind === "index") {
+        livePhase = formatIndexTaskPhase(dj.phase);
+        // Daemon phase events carry no counts, so a phase change with identical
+        // counts means the new stage has not reported yet — omit the stale denominator.
+        const phaseNow = String(dj.phase ?? "");
+        const prev = stageByJob.get(dj.job_id);
+        const waitingForProgress = Boolean(
+          prev &&
+          prev.current === dj.current &&
+          prev.total === dj.total &&
+          (prev.phase !== phaseNow || prev.waitingForProgress)
+        );
+        showCounts = showCounts && !waitingForProgress;
+        stageByJob.set(dj.job_id, {
+          phase: phaseNow,
+          current: dj.current,
+          total: dj.total,
+          waitingForProgress,
+        });
+      }
       tasks.push({
         kind: mappedKind,
         label:
@@ -2325,16 +2438,21 @@ export default class PaperForgePlugin extends Plugin {
             ? t("main_activity_heal")
             : mappedKind === "runtime"
               ? t("activity_runtime_updating") || "Updating compute engine"
-              : mappedKind === "ocr"
-                ? t("activity_ocr") || "Parsing fulltext"
-                : mappedKind === "embed"
-                  ? t("activity_embed") || "Building embeddings"
-                  : t("activity_syncing") || "Syncing library",
+              : mappedKind === "index"
+                ? t("index_status_indexing") || "Indexing"
+                : mappedKind === "ocr"
+                  ? t("activity_ocr") || "Parsing fulltext"
+                  : mappedKind === "embed"
+                    ? t("activity_embed") || "Building embeddings"
+                    : t("activity_syncing") || "Syncing library",
         phase: livePhase,
         startedAt: dj.started_at > 0 ? dj.started_at * 1000 : undefined,
-        current: cur,
-        total: tot,
-        key: dj.item_id || undefined,
+        current: showCounts ? cur : undefined,
+        total: showCounts ? tot : undefined,
+        key:
+          mappedKind === "index" && !showCounts
+            ? undefined
+            : dj.item_id || undefined,
         jobId: dj.job_id,
       });
     }
@@ -2352,11 +2470,19 @@ export default class PaperForgePlugin extends Plugin {
         startedAt: this._syncStartedAt ?? undefined,
       });
     }
-    if (this._ocrRunning || this.getClient().isOperationActive()) {
+    // The daemon-claimed index run already projects above; only the renderer-local
+    // fallback covers it when the daemon is absent. True OCR/sync fallbacks stay.
+    const daemonClaimsIndex = tasks.some((x) => x.kind === "index");
+    if (
+      (this._ocrRunning || this.getClient().isOperationActive()) &&
+      !(daemonClaimsIndex && this._indexRunLocal)
+    ) {
       const prog = this._ocrProgress;
       tasks.push({
-        kind: "ocr",
-        label: t("activity_ocr") || "Parsing fulltext",
+        kind: this._indexRunLocal ? "index" : "ocr",
+        label: this._indexRunLocal
+          ? t("index_status_indexing") || "Indexing"
+          : t("activity_ocr") || "Parsing fulltext",
         current: prog?.total > 0 ? prog.current : undefined,
         total: prog?.total > 0 ? prog.total : undefined,
         key: prog?.key || undefined,
@@ -2384,7 +2510,10 @@ export default class PaperForgePlugin extends Plugin {
     }
   }
 
-  private _emitStateChanged(changedKeys: string[] = []): void {
+  private _emitStateChanged(
+    changedKeys: string[] = [],
+    assetsChanged = false
+  ): void {
     this._updateStatusBar();
     void this.refreshAgentPresence();
     const ws = (
@@ -2396,6 +2525,7 @@ export default class PaperForgePlugin extends Plugin {
       ws.trigger("paperforge:state-changed", {
         snapshot: this._baseSnapshotCache,
         changedKeys,
+        assetsChanged,
       });
     }
   }
@@ -2942,13 +3072,17 @@ export default class PaperForgePlugin extends Plugin {
   async refreshBaseSnapshot(
     changedKeys: string[] = []
   ): Promise<BaseTableSnapshotDto | null> {
+    const readId = ++this._baseReadId;
     try {
       const snap = await this.getClient().getBaseTableSnapshot();
+      if (this._unloaded || readId < this._baseAppliedReadId)
+        return this._baseSnapshotCache;
+      this._baseAppliedReadId = readId;
       this._baseSnapshotCache = snap;
       if (typeof snap?.seq === "number") {
         this._lastStateSeq = snap.seq;
       }
-      this._emitStateChanged(changedKeys);
+      this._emitStateChanged(changedKeys, true);
       return snap;
     } catch {
       return this._baseSnapshotCache;
@@ -3035,18 +3169,13 @@ export default class PaperForgePlugin extends Plugin {
         this._stateSeqTimer = null;
         try {
           if (!fs.existsSync(seqFile)) return;
-          const raw = JSON.parse(fs.readFileSync(seqFile, "utf-8")) as {
+          const { seq } = JSON.parse(fs.readFileSync(seqFile, "utf-8")) as {
             seq?: unknown;
-            changed_keys?: unknown;
           };
-          const nextSeq = typeof raw.seq === "number" ? raw.seq : -1;
-          if (nextSeq > 0 && nextSeq === this._lastStateSeq) return;
-          if (nextSeq > 0) this._lastStateSeq = nextSeq;
-          const changedKeys = Array.isArray(raw.changed_keys)
-            ? raw.changed_keys.map((k) => String(k))
-            : [];
+          if (typeof seq !== "number" || seq === this._lastStateSeq) return;
+          // The last-write-only signal cannot describe every changed row.
           this.getClient().invalidateCache();
-          void this.refreshBaseSnapshot(changedKeys);
+          void this.refreshBaseSnapshot();
         } catch {
           // Ignore transient partial/locked read during atomic replace
         }

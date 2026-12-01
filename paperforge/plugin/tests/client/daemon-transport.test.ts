@@ -349,9 +349,11 @@ describe("NodeProcessTransport warm daemon & scoped invalidation", () => {
     const health = await client.daemonHealth();
     expect(health?.ok).toBe(true);
     expect(health?.heavy_modules_loaded).toEqual([]);
-    expect(receivedEvents).toHaveLength(1);
-    expect(receivedEvents[0].event).toBe("task.updated");
-    expect(receivedEvents[0].data?.job_id).toBe("job_123");
+    // The first RPC reply additionally emits a synthetic daemon.connected.
+    const pushed = receivedEvents.filter((e) => e.event === "task.updated");
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0].data?.job_id).toBe("job_123");
+    expect(receivedEvents.map((e) => e.event)).toContain("daemon.connected");
 
     unsub();
     transport.shutdownDaemon();

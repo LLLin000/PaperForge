@@ -208,8 +208,9 @@ describe("ADR-016: AsterLab UX Contract Alignment", () => {
     const openPaperPdf = vi.fn().mockResolvedValue(undefined);
     const openOcrDiagnostic = vi.fn();
     let tasks: Array<{
-      kind: "sync" | "ocr" | "embed";
+      kind: "sync" | "ocr" | "embed" | "index";
       label: string;
+      phase?: string;
       current?: number;
       total?: number;
       key?: string;
@@ -254,9 +255,10 @@ describe("ADR-016: AsterLab UX Contract Alignment", () => {
         key: "KEY_PROC",
       },
     ];
-    (
-      view as unknown as { _renderGlobalActivityStrip: () => void }
-    )._renderGlobalActivityStrip();
+    const renderActivity = Reflect.get(view, "_renderGlobalActivityStrip");
+    if (typeof renderActivity !== "function")
+      throw new Error("Activity renderer not available");
+    renderActivity.call(view);
 
     expect(strip.children.length).toBe(1);
     expect(strip.textContent).toContain("正在解析全文");
@@ -267,6 +269,81 @@ describe("ADR-016: AsterLab UX Contract Alignment", () => {
     ) as HTMLButtonElement;
     jumpBtn.click();
     expect(openOcrDiagnostic).toHaveBeenCalledWith("KEY_PROC");
+
+    tasks = [
+      {
+        kind: "index",
+        label: "Indexing",
+        phase: "Building embeddings",
+        current: 3,
+        total: 7,
+      },
+    ];
+    renderActivity.call(view);
+    expect(strip.children.length).toBe(1);
+    expect(strip.textContent).toContain("Building embeddings");
+    expect(strip.textContent).toContain("3/7");
+    expect(strip.textContent).not.toContain("Indexing");
+  });
+
+  it("updates the open sidebar from native rows, not progress or partial key hints", () => {
+    const callbacks = new Map<string, (payload?: unknown) => void>();
+    const dashboardStats = vi.fn();
+    const view = new PaperForgeStatusView({} as never);
+    (view as unknown as { app: unknown }).app = {
+      plugins: {
+        plugins: {
+          paperforge: {
+            getClient: () => ({
+              dashboardStats,
+              credentialAvailable: async () => false,
+            }),
+          },
+        },
+      },
+      vault: { adapter: {} },
+      workspace: {
+        on: (event: string, callback: (payload?: unknown) => void) => {
+          callbacks.set(event, callback);
+          return {};
+        },
+      },
+    };
+    document.body.append(view.containerEl);
+    try {
+      view._buildPanel();
+      view._currentMode = "global";
+      view._cachedItems = [
+        { zotero_key: "A", has_pdf: true, index_status: "needs_repair" },
+        { zotero_key: "B", has_pdf: true, index_status: "pdf_only" },
+      ];
+      view._renderGlobalMode();
+      view._setupEventSubscriptions();
+      const summary = () =>
+        view.containerEl.querySelector(
+          '[data-pf-testid="sidebar-index-summary"]'
+        );
+      const initial = summary();
+      expect(initial?.textContent).toContain("待修复 1");
+      const publish = callbacks.get("paperforge:state-changed")!;
+      const snapshot = {
+        seq: 5,
+        rows: {
+          A: { has_pdf: true, index_status: "indexed_text_only" },
+          B: { has_pdf: true, index_status: "pdf_only" },
+        },
+      };
+      publish({ assetsChanged: false, changedKeys: ["A"], snapshot });
+      publish({ assetsChanged: false, changedKeys: ["A"], snapshot });
+      expect(summary()).toBe(initial);
+      publish({ assetsChanged: true, changedKeys: ["B"], snapshot });
+      expect(summary()?.textContent).toContain("已 OCR 1");
+      expect(summary()?.textContent).toContain("仅 PDF 1");
+      expect(summary()?.textContent).not.toContain("待修复");
+      expect(dashboardStats).not.toHaveBeenCalled();
+    } finally {
+      view.containerEl.remove();
+    }
   });
 
   it("shows recoverable inline banner with cause + action instead of silent toast on failure", async () => {

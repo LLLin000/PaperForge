@@ -1007,6 +1007,7 @@ export class NodeProcessTransport implements Transport {
         if (!rpc) continue;
         session.pending.delete(rpcId);
         if (rpc.timer) clearTimeout(rpc.timer);
+        const firstReply = !session.settledAny;
         session.settledAny = true;
 
         const code = typeof msg.exit_code === "number" ? msg.exit_code : 0;
@@ -1023,6 +1024,10 @@ export class NodeProcessTransport implements Transport {
           err.stdout = stdout;
           rpc.reject(err);
         }
+        // An RPC reply confirms the transport even when the command failed.
+        if (firstReply && this._daemon === session) {
+          this._emitDaemonEvent({ event: "daemon.connected" });
+        }
       }
     });
 
@@ -1034,7 +1039,8 @@ export class NodeProcessTransport implements Transport {
 
     const failPending = (reason: string): void => {
       executeChildRegistry.delete(child);
-      if (this._daemon === session) {
+      const wasActive = this._daemon === session;
+      if (wasActive) {
         this._daemon = null;
       }
       for (const [id, rpc] of session.pending.entries()) {
@@ -1058,10 +1064,11 @@ export class NodeProcessTransport implements Transport {
           stderr: reason,
         });
       }
-      this._emitDaemonEvent({
-        event: "daemon.disconnected",
-        data: { reason },
-      });
+      if (wasActive)
+        this._emitDaemonEvent({
+          event: "daemon.disconnected",
+          data: { reason },
+        });
     };
 
     child.on("close", (code: number | null) => {
