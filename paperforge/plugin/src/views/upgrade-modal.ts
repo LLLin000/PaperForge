@@ -1201,11 +1201,17 @@ export function renderStorageMigrationMaintenanceSection(
                 new Notice(t("upgrade_maint_rollback_done"));
                 onUpdated();
               } else {
+                const detail =
+                  res.reason === "unsupported_hybrid_layout_snapshot"
+                    ? "此快照不支持自动回滚，当前文献库未被修改。"
+                    : (res.reason ?? t("upgrade_maint_rollback_missing"));
                 new Notice(
-                  t("upgrade_maint_rollback_unable").replace(
-                    "{detail}",
-                    res.reason ?? t("upgrade_maint_rollback_missing")
-                  ),
+                  res.reason === "unsupported_hybrid_layout_snapshot"
+                    ? detail
+                    : t("upgrade_maint_rollback_unable").replace(
+                        "{detail}",
+                        detail
+                      ),
                   8000
                 );
                 rbBtn.disabled = false;

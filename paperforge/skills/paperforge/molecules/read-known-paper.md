@@ -93,15 +93,10 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 如"实验设计是什么"、"结果如何支持结论"、"Methods 和 Results 是否一致"：
 
-第一次调用加载 StructureTree：
+直接复用阶段 A 中 `paperforge_paper_board(paper_key=<KEY>)` 已返回的 Tier 1 `StructureTree` 导航地图（**不再调用 `paper-context --structure`**），再做单篇深度检索或按页读原文：
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  paper-context <KEY> --structure --json
-```
-
-缓存 `structure.nodes`（session 内不清除）。然后：
-
+- MCP 首选：`paperforge_retrieve(query="<question>", paper=<KEY>, deep=true)` 或 `paperforge_read_paper(paper_key=<KEY>, pages="<目标页码>", with_anchors=true)`；
+- CLI 回退：
 ```bash
 $PYTHON -m paperforge --vault "$VAULT" \
   retrieve "<question>" --paper <KEY> --deep --json
@@ -131,14 +126,7 @@ $PYTHON -m paperforge --vault "$VAULT" \
 - 同一 session 同一图不重复补查
 #### 总结型 / 整篇问题
 
-需要完整全文：
-
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  paper-context <KEY> --structure --json
-```
-
-读取完整 fulltext（使用 paper-context 返回的 `fulltext_path`），做全文分析。
+基于 `paperforge_paper_board(paper_key=<KEY>)` 的 StructureTree 导航地图，使用 `paperforge_read_paper(paper_key=<KEY>, pages="1-...", with_anchors=true)` 分页通读原文并按需调用 `paperforge_view_pdf` 核对关键图表（**不再默认调用 `paper-context --structure`**；仅无 MCP 时回退读取全文）。
 
 ---
 

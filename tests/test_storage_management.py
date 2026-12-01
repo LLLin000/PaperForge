@@ -131,7 +131,20 @@ def test_db_compaction_checks_all_tables_and_digests(tmp_path: Path) -> None:
     res = db_compaction.compact_database(vault, apply=True, force=True)
     assert res["applied"] is True
     assert res["counts"]["custom_user_notes"] == 1
-    assert "papers" in res["digests"]
+    assert res["content_hashes"]["papers"].startswith("sha256:")
+
+    # Cryptographic content hash must distinguish equal-length different payloads.
+    c1 = sqlite3.connect(":memory:")
+    c1.execute("CREATE TABLE paper_memory_cards (id INTEGER PRIMARY KEY, content TEXT)")
+    c1.execute("INSERT INTO paper_memory_cards VALUES (1, 'aaaa')")
+    c2 = sqlite3.connect(":memory:")
+    c2.execute("CREATE TABLE paper_memory_cards (id INTEGER PRIMARY KEY, content TEXT)")
+    c2.execute("INSERT INTO paper_memory_cards VALUES (1, 'bbbb')")
+    assert db_compaction._table_content_sha256(c1, "paper_memory_cards") != db_compaction._table_content_sha256(
+        c2, "paper_memory_cards"
+    )
+    c1.close()
+    c2.close()
 
 
 def test_db_compaction_swap_failure_honest_rollback_ok(tmp_path: Path, monkeypatch) -> None:
@@ -145,11 +158,34 @@ def test_db_compaction_swap_failure_honest_rollback_ok(tmp_path: Path, monkeypat
     res = db_compaction.compact_database(vault, apply=True, force=True)
     assert res["applied"] is False
     assert res["rollback_ok"] is True
+    assert res["rollback_integrity_ok"] is True
     assert res["reason"].startswith("swap_failed_rolled_back:")
     assert db_path.exists()
     conn = sqlite3.connect(str(db_path))
     assert conn.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 2
     conn.close()
+
+
+def test_db_compaction_swap_failure_detects_corrupt_restored_db(tmp_path: Path, monkeypatch) -> None:
+    from paperforge.worker import trash as worker_trash
+
+    vault = _make_vault(tmp_path)
+    db_path = vault / ".paperforge" / "indexes" / "paperforge.db"
+
+    def _boom_replace(_src, _dst):
+        raise OSError("simulated replace failure")
+
+    def _corrupt_restore(_vault, _tid):
+        db_path.write_bytes(b"not-a-valid-sqlite-database")
+        return db_path
+
+    monkeypatch.setattr(db_compaction.os, "replace", _boom_replace)
+    monkeypatch.setattr(worker_trash, "restore_trash", _corrupt_restore)
+    res = db_compaction.compact_database(vault, apply=True, force=True)
+    assert res["applied"] is False
+    assert res["rollback_ok"] is False
+    assert res["rollback_integrity_ok"] is False
+    assert res["reason"].startswith("swap_failed_rollback_incomplete:")
 
 
 def test_db_compaction_swap_failure_honest_rollback_incomplete(tmp_path: Path, monkeypatch) -> None:

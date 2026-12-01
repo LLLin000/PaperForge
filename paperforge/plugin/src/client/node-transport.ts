@@ -1630,6 +1630,7 @@ export class NodeProcessTransport implements Transport {
 
     let ack: {
       accepted?: boolean;
+      deduplicated?: boolean;
       reason?: string;
       error?: string;
       job_id?: string;
@@ -1650,6 +1651,20 @@ export class NodeProcessTransport implements Transport {
 
     if (!ack.accepted) {
       session.streams.delete(streamId);
+      // Duplicate submission for an already-running job with the same plan_token:
+      // surface cleanly as deduplicated (attached to existing job_id) instead of
+      // raising a protocolFailure error to the user.
+      if (ack.deduplicated) {
+        return {
+          ok: true,
+          exitCode: 0,
+          cancelled: false,
+          events,
+          deduplicated: true,
+          jobId: ack.job_id,
+          traceId: ack.trace_id,
+        };
+      }
       return {
         ok: false,
         exitCode: -1,

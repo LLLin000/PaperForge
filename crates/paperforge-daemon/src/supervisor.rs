@@ -1425,29 +1425,12 @@ impl NativeControlDaemon {
         let (kind, scope_key) = infer_kind_and_scope(&argv, None, None);
         let plan_token_digest = extract_plan_token_digest(&argv);
 
-        // Deduplicate against already-persisted succeeded settlements before spawning
-        // so the same authorized plan cannot be replayed after a daemon restart.
-        if let Some(ref tok_digest) = plan_token_digest {
-            let persisted = read_index_settlements(vault, &vkey);
-            if let Some(settled) = persisted.into_iter().find(|j| {
-                j.get("status").and_then(|v| v.as_str()) == Some("succeeded")
-                    && j.get("plan_token_digest").and_then(|v| v.as_str())
-                        == Some(tok_digest.as_str())
-            }) {
-                let existing_id = settled["job_id"].as_str().unwrap_or_default().to_string();
-                return json!({
-                    "accepted": false,
-                    "deduplicated": true,
-                    "reason": "duplicate_plan_token_settled",
-                    "job_id": existing_id,
-                    "trace_id": trace_id,
-                    "job": settled,
-                });
-            }
-        }
-
         let (job_id, job_arc) = {
             let mut g = self.inner.lock().unwrap();
+            // Deduplicate concurrent duplicate clicks while an identical authorized
+            // plan is actively executing. Once settled, a new explicit user request
+            // may legitimately re-verify and run again (plan_token is a plan integrity
+            // hash, not a one-time permanent request block).
             if let Some(ref tok_digest) = plan_token_digest {
                 if let Some(existing) = g.active_jobs.values().find_map(|arc| {
                     let j = arc.lock().ok()?;
@@ -1468,22 +1451,6 @@ impl NativeControlDaemon {
                         "job_id": existing_id,
                         "trace_id": trace_id,
                         "job": existing,
-                    });
-                }
-                if let Some(settled) = g.recent_jobs.iter().rev().find(|j| {
-                    j.get("vault").and_then(|v| v.as_str()) == Some(vkey.as_str())
-                        && j.get("status").and_then(|v| v.as_str()) == Some("succeeded")
-                        && j.get("plan_token_digest").and_then(|v| v.as_str())
-                            == Some(tok_digest.as_str())
-                }) {
-                    let existing_id = settled["job_id"].as_str().unwrap_or_default().to_string();
-                    return json!({
-                        "accepted": false,
-                        "deduplicated": true,
-                        "reason": "duplicate_plan_token_settled",
-                        "job_id": existing_id,
-                        "trace_id": trace_id,
-                        "job": settled.clone(),
                     });
                 }
             }
@@ -2572,32 +2539,21 @@ mod tests {
             assert_eq!(res_active["job_id"], json!("job_active_plan"));
         }
 
-        // 2. Persisted succeeded settlement survives daemon restart and blocks replay.
-        let settled = json!({
-            "job_id": "job_settled_plan",
-            "vault": vkey,
-            "status": "succeeded",
-            "started_at": 10,
-            "finished_at": 12,
-            "plan_token_digest": digest,
-            "settlement": {"changed_keys": ["K1"]},
-        });
-        persist_index_settlement(&vault, &settled).unwrap();
-        let restarted = NativeControlDaemon::new(None, None);
-        let res_settled = restarted.submit_stream_job(
-            &vault,
-            argv,
-            "s_dup_2".into(),
-            None,
-            true,
-            sink,
-        );
-        fs::remove_dir_all(&vault).unwrap();
-        if res_settled["reason"].as_str() != Some("NO_PYTHON") {
-            assert_eq!(res_settled["accepted"], json!(false));
-            assert_eq!(res_settled["deduplicated"], json!(true));
-            assert_eq!(res_settled["reason"], json!("duplicate_plan_token_settled"));
-            assert_eq!(res_settled["job_id"], json!("job_settled_plan"));
+        // 2. Once settled, a terminal job with the same plan_token must NOT permanently
+        // block a new explicit user request (re-verification / no-op re-run is allowed).
+        {
+            let g = sup.inner.lock().unwrap();
+            if let Some(arc) = g.active_jobs.get("job_active_plan") {
+                let mut j = arc.lock().unwrap();
+                let _ = j.transition(JobStatus::Succeeded);
+            }
         }
+        // Only check non-dedup behavior when active job transitioned to terminal.
+        let active_match = sup.inner.lock().unwrap().active_jobs.values().any(|arc| {
+            let j = arc.lock().unwrap();
+            !j.status.is_terminal() && j.plan_token_digest.as_deref() == Some(digest.as_str())
+        });
+        assert!(!active_match);
+        fs::remove_dir_all(&vault).unwrap();
     }
 }

@@ -6,10 +6,10 @@
 
 ## 核心原则
 
-1. **Read-Before-Speak（先读后答，避免失忆与重复）**
-   在回答或继续讨论之前，通过 `paper-context <KEY> --json` 查看 `data.living_memory.facets`（或直接运行 `paperforge memory-card get <KEY> --json`）。
-   - 如果此前已沉淀了方法参数、硬伤或课题联想，应在当前讨论中**自然衔接并深化**，而不是重新泛泛概括。
-   - **安全红线**：`living_memory` 反映历史认知沉淀；若被挑战或涉及精确数值，须对照原文/图表核实后修订（`refine`）。
+1. **Board-first 按分面懒加载（先看指针、按需 Pull，避免全量加载污染上下文）**
+   在更新记忆前，先看 `paperforge_paper_board(paper_key=<KEY>)` 返回的 Tier 3 `living_memory` 折叠指针；仅对本次准备演化的目标 `facet`，调用 `paperforge_pull(paper_key=<KEY>, kind="memory", id="<facet>")` 拉取该分面的既有内容（**不再默认调用完整 `paper-context` 或全量 `memory-card get`**）。
+   - 如果该分面此前已沉淀了方法参数、硬伤或课题联想，在核对 Tier 1 原文后**自然衔接并深化**，而不是重新泛泛概括。
+   - **安全红线**：`living_memory` 反映历史认知沉淀；任何数值与事实主张必须对照 Tier 1 原文/图表核实后再修订（`refine`）。
 
 2. **Refine-Don't-Append（提炼覆盖，而非无限追加聊天记录）**
    每次讨论有新收获时，将“原有该维度记忆 + 本次新验证洞见”**重写融合成一段紧凑的高信息密度摘要**（建议每维度 2–6 句话，上限 4000 字符），严禁把原始 Q&A 对话整段贴入。
@@ -32,18 +32,19 @@
 
 ## 执行步骤
 
-### 1. 读取现有记忆卡片
+### 1. 按分面读取现有记忆（MCP-First）
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" memory-card get <KEY> --json
-```
+1. 先从本会话已获取的 `paperforge_paper_board(paper_key=<KEY>)` 查看 Tier 3 哪些 `facet` 已有记录；
+2. 仅对本次需要融合更新的 `facet`，调用 `paperforge_pull(paper_key=<KEY>, kind="memory", id="<facet>")` 拉取该分面原文；若目标分面尚未建立，则直接写入。
 
-若本会话此前已执行过 `paper-context <KEY> --json`，可直接复用其返回的 `data.living_memory`。
+> CLI 回退（仅无 MCP 环境）：`$PYTHON -m paperforge --vault "$VAULT" memory-card get <KEY> --json`。
 
 ### 2. 融合更新有实质增量的维度
 
 仅更新在本次交流/精读/PDF 批注中**产生了新洞见、新参数或纠正了旧认知**的维度：
 
+- **MCP 首选**：调用 `paperforge_memory_refine(paper_key=<KEY>, facet="<facet>", content="...")`；
+- **CLI 回退**：
 ```bash
 $PYTHON -m paperforge --vault "$VAULT" memory-card refine <KEY> \
   --facet <idea_logic|methods_params|research_craft|critique_limits|my_connection> \
