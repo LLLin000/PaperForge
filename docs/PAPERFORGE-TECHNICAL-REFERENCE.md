@@ -3,7 +3,7 @@
 
 # PaperForge 全量技术参考手册（Compiled Technical Reference）
 
-> **版本**：`2.0.17` | **章节数**：`15` | **分册指纹**：`sha256:a7f5d665c6a46b34`
+> **版本**：`2.0.17` | **章节数**：`15` | **分册指纹**：`sha256:d9b8a8e5e3414a07`
 >
 > 本文档由 `scripts/build_technical_reference.py` 从 `docs/handbook/01`–`14` 自动汇编而成，供维护者与 AI Agent 作为单文件全景检索底本使用。所有结构、字段、CLI、Probe、Action 与 SQLite Schema 均有自动化同步门禁 `tests/test_technical_docs_sync.py` 与源码双向锁定。
 
@@ -2041,7 +2041,7 @@ stateDiagram-v2
 首次识别完成（`state == "done"`）调用 `postprocess_ocr_result()`，而本地重建（`ocr rebuild` / `ocr.rebuild_derived`）调用 `_rebuild_one_paper()`。两者**共享同一条产物生成链**：
 
 1. 创建 `index/result-hash.pending`。
-2. （仅首次解析）保存 `json/result.json`、`raw/raw_meta.json`、`raw/source_metadata.json`，生成原始块并运行 PDF 回填，写入 `canonical/blocks.raw.jsonl`。
+2. （仅首次解析）保存 `json/result.json`、`raw/raw_meta.json`、`raw/source_metadata.json`，调用 `build_raw_blocks_for_result_lines()` 生成原始块，接着运行 PDF 回填并写入 `canonical/blocks.raw.jsonl`。
 3. （重建入口 Phase 1）读取 `canonical/blocks.raw.jsonl`，清理重叠的回填块（`_BACKFILL_OVERLAP_REJECT_THRESHOLD = 0.8`），校验 `span_pdf_fingerprint` 与 `MIN_SPAN_BACKFILL_COVERAGE = 0.90`，若过期或缺失则单次打开源 PDF 补全 `span_metadata` 并提取供图匹配使用的 `page_pdf_lines_by_page`。
 4. 进入 V3 结构化 → Pre-Match → 图表配对 → Post-Match → 写回 → 对象裁剪 → 渲染 → 健康报告 → 索引/结构树构建（详见 [Chapter 08](#chapter-08)）。
 5. 写入版本元数据，同步工作区可视化资产，原子发布 `index/result-hash.txt` 并清除 `index/result-hash.pending`。不在发布过程中清理历史页图。

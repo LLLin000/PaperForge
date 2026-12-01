@@ -57,8 +57,8 @@
       "204:paperforge.lineage:_resolve_canonical_pdf"
     ],
     "paperforge.services.embedding": [
-      "1292:paperforge.embedding.substrate:_has_any_rows",
-      "1387:paperforge.embedding.build_state:_dict_to_build_state",
+      "1299:paperforge.embedding.substrate:_has_any_rows",
+      "1394:paperforge.embedding.build_state:_dict_to_build_state",
       "235:paperforge.lineage:_vec_dimension_from_ddl",
       "359:paperforge.embedding._config",
       "55:paperforge.worker._progress",

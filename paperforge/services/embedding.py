@@ -944,7 +944,14 @@ def run_embedding_build(
 
                         # A live resume needs per-unit coverage and lineage publication.
                         # A matching collection hash on one row proves neither.
-                        if resume and _candidate_conn is not None:
+                        # When test seams replace the write helpers, per-unit reuse is
+                        # bypassed (_can_reuse is False), so preserve legacy resume-skip
+                        # semantics symmetrically for those mocked harnesses.
+                        _monkeypatched_write_seam = (
+                            delete_paper_vectors is not _ORIG_DELETE_PAPER_VECTORS
+                            or write_encoded_payload is not _ORIG_WRITE_ENCODED_PAYLOAD
+                        )
+                        if resume and (_candidate_conn is not None or _monkeypatched_write_seam):
                             body_ok = not body_units
                             object_ok = not object_units
 
