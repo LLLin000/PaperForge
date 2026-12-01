@@ -45,6 +45,12 @@ def run_association_stage(
     )
     from paperforge.worker.ocr_tables import build_table_inventory
 
+    if arbiter is not None and getattr(arbiter, "mode", "off") != "off":
+        get_bp = getattr(arbiter, "get_blueprint", None)
+        prep_fn = getattr(arbiter, "prepare_document", None)
+        if callable(prep_fn) and (not callable(get_bp) or get_bp() is None):
+            prep_fn(structured)
+
     if arbiter is None:
         figures = build_figure_inventory(
             structured,
@@ -94,6 +100,12 @@ def commit_object_roles(
     counterpart and must run after it."""
     from paperforge.worker.ocr_object_writeback import apply_object_writebacks
     from paperforge.worker.ocr_tables import write_back_table_roles
+
+    if arbiter is not None and getattr(arbiter, "mode", "off") != "off":
+        get_bp = getattr(arbiter, "get_blueprint", None)
+        prep_fn = getattr(arbiter, "prepare_document", None)
+        if callable(prep_fn) and (not callable(get_bp) or get_bp() is None):
+            prep_fn(structured)
 
     if arbiter is None:
         apply_object_writebacks(

@@ -7,11 +7,11 @@
       "sha256": "7f2884c50281511216a8f3b83707e8c2520661943977cc6237e8d0c423e292ca"
     },
     "ocr_arbiter_heads.npz": {
-      "size_bytes": 563599,
-      "sha256": "f94f0ed45962973d4e9d137bc803859f264e20f38cc79414b67ad33a2300c704"
+      "size_bytes": 565107,
+      "sha256": "910de4391040f41ab6e938d172de9c2183a27336cd8c3af9c663d337b08eb5c7"
     }
   },
-  "total_size_kb": 1661.3,
+  "total_size_kb": 1662.7,
   "training_corpus": {
     "role_train_papers": 50,
     "role_eval_unseen_journals": 22,
@@ -23,7 +23,7 @@
   },
   "unseen_journal_metrics": {
     "seam1_block_role": {
-      "eval_macro_f1": 0.9639,
+      "eval_macro_f1": 0.9611,
       "numpy_parity_max_diff": 0.0,
       "classes": [
         "body",
@@ -34,8 +34,8 @@
         "other"
       ]
     },
-    "onnx_cpu_median_ms_per_page": 11.6,
-    "onnx_cpu_p95_ms_per_page": 37.5,
+    "onnx_cpu_median_ms_per_page": 15.7,
+    "onnx_cpu_p95_ms_per_page": 43.3,
     "same_figure": {
       "v3_f1": 0.908,
       "geom_gbdt_f1": 0.9476,

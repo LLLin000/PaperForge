@@ -80,12 +80,19 @@ class FigureCandidateIndex:
     def from_corpus(cls, corpus: FigureCorpus, *, arbiter: Any = None) -> FigureCandidateIndex:
         from . import ocr_figures
 
+        bp = None
+        if arbiter is not None and getattr(arbiter, "mode", "off") == "hybrid":
+            get_bp = getattr(arbiter, "get_blueprint", None)
+            if callable(get_bp):
+                bp = get_bp()
+
         formal_legends = [
             b
             for b in corpus.raw_legends
             if ocr_figures._is_formal_legend(
                 str(b.get("text", "")), b, corpus.page_width
             )
+            and not (bp is not None and bp.is_body_prose_masquerading_as_caption(b))
         ]
 
         # 1. Sub-panel micro-label filter (e.g. "Fig5.a", "Fig5.b", "Fig6. a"):

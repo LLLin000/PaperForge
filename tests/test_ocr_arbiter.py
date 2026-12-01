@@ -518,3 +518,44 @@ def test_p0_chinese_table_micro_label_split_caption_and_bio_prune() -> None:
     assert fig_inv["unmatched_legends"] == []
 
 
+def test_document_blueprint_chrome_formula_connectors_and_body_style_sharing() -> None:
+    """Layer 0 DocumentBlueprint detects repeating chrome, formula connectors, and shares body style."""
+    from paperforge.worker.ocr_blueprint import build_document_blueprint
+
+    blocks = [
+        # Repeating rotated watermark across 4 pages -> deterministic noise
+        {"block_id": "w1", "page": 1, "raw_label": "aside_text", "role": "unknown_structural", "bbox": [10, 400, 35, 1100], "page_width": 1200, "page_height": 1600, "text": "Journal of Orthopaedic Translation 42 (2023) 73-81"},
+        {"block_id": "w2", "page": 2, "raw_label": "aside_text", "role": "unknown_structural", "bbox": [10, 400, 35, 1100], "page_width": 1200, "page_height": 1600, "text": "Journal of Orthopaedic Translation 42 (2023) 73-81"},
+        {"block_id": "w3", "page": 3, "raw_label": "aside_text", "role": "unknown_structural", "bbox": [10, 400, 35, 1100], "page_width": 1200, "page_height": 1600, "text": "Journal of Orthopaedic Translation 42 (2023) 73-81"},
+        {"block_id": "w4", "page": 4, "raw_label": "aside_text", "role": "unknown_structural", "bbox": [10, 400, 35, 1100], "page_width": 1200, "page_height": 1600, "text": "Journal of Orthopaedic Translation 42 (2023) 73-81"},
+        # Formula connector "where" sandwiched between equations -> deterministic body_paragraph
+        {"block_id": "eq1", "page": 2, "raw_label": "display_formula", "role": "display_formula", "bbox": [100, 300, 700, 360], "page_width": 1200, "page_height": 1600, "text": "$$ a = b + c $$"},
+        {"block_id": "conn1", "page": 2, "raw_label": "text", "role": "unknown_structural", "bbox": [100, 370, 180, 395], "page_width": 1200, "page_height": 1600, "text": "where"},
+        # Body paragraphs (10pt Times) & distinct caption style (8pt Helvetica)
+        {"block_id": "b1", "page": 2, "raw_label": "text", "role": "body_paragraph", "bbox": [100, 500, 1000, 620], "page_width": 1200, "page_height": 1600, "text": "Biomechanical loading significantly enhanced chondrocyte proliferation and matrix synthesis in all experimental groups across time points.", "span_signature": {"font_size_median": 10.0, "font_family_norm": "Times", "bold": False, "italic": False}},
+        {"block_id": "cap1", "page": 3, "raw_label": "figure_title", "role": "figure_caption", "bbox": [100, 600, 1000, 660], "page_width": 1200, "page_height": 1600, "text": "Figure 1. Representative histology staining of articular cartilage at 4 weeks.", "span_signature": {"font_size_median": 8.0, "font_family_norm": "Helvetica", "bold": False, "italic": False}},
+        # Inline body mention masquerading as figure_caption in 10pt Times body font!
+        {"block_id": "fake_cap", "page": 3, "raw_label": "figure_title", "role": "figure_caption_candidate", "bbox": [100, 700, 1000, 780], "page_width": 1200, "page_height": 1600, "text": "Fig. 6(a) presents Zeta potential measurements of an aqueous suspension across pH levels.", "span_signature": {"font_size_median": 10.0, "font_family_norm": "Times", "bold": False, "italic": False}},
+    ]
+    bp = build_document_blueprint(blocks)
+    assert (1, "w1") in bp.repeating_chrome_keys
+    assert (4, "w4") in bp.repeating_chrome_keys
+    assert (2, "conn1") in bp.formula_connector_keys
+    assert bp.caption_style_distinct_from_body is True
+    assert bp.is_body_prose_masquerading_as_caption(blocks[-1]) is True
+    assert bp.is_body_prose_masquerading_as_caption(blocks[-2]) is False
+
+    arb = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    try:
+        arb.arbitrate_ambiguous_roles(blocks)
+    finally:
+        arb.close()
+
+    by_id = {b["block_id"]: b for b in blocks}
+    assert by_id["w1"]["role"] == "noise"
+    assert by_id["w4"]["role"] == "noise"
+    assert by_id["conn1"]["role"] == "body_paragraph"
+    assert by_id["fake_cap"]["role"] == "body_paragraph"
+
+
+

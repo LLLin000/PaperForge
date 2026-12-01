@@ -274,6 +274,11 @@ def apply_object_writebacks(
     consumed_block_ids: dict[str, list[str]] = {}
     arb_active = arbiter is not None and getattr(arbiter, "mode", "off") != "off"
     arb_hybrid = arb_active and getattr(arbiter, "mode", "off") == "hybrid"
+    arb_bp = None
+    if arb_active:
+        get_bp = getattr(arbiter, "get_blueprint", None)
+        if callable(get_bp):
+            arb_bp = get_bp()
 
     block_by_page_and_id: dict[tuple[int, str], dict] = {}
     page_blocks_by_page: dict[int, list[dict]] = {}
@@ -408,8 +413,13 @@ def apply_object_writebacks(
                     p_inner = arbiter.score_inner_text_ownership(
                         fig_page, block, fig, page_blocks_by_page.get(fig_page, [])
                     )
-                    # Multi-sentence long prose (>=240 chars) carries strong textual authority
-                    veto_thr = 0.45 if (len(txt_contained) >= 240 and txt_contained.count(". ") >= 2) else 0.20
+                    # PDF body typography & multi-sentence prose carry strong textual authority
+                    if arb_bp is not None and arb_bp.matches_body_style(block):
+                        veto_thr = 0.60
+                    elif len(txt_contained) >= 240 and txt_contained.count(". ") >= 2:
+                        veto_thr = 0.45
+                    else:
+                        veto_thr = 0.20
                     if p_inner is not None and p_inner < veto_thr:
                         arbiter.record_shadow_event({
                             "seam": "seam4_inner_text",
@@ -560,7 +570,12 @@ def apply_object_writebacks(
                 claim_reason = "side_adjacent"
                 p_inner = arb_scores.get(row_idx)
                 txt_side = str(block.get("text") or "").strip()
-                veto_thr = 0.45 if (len(txt_side) >= 240 and txt_side.count(". ") >= 2) else 0.20
+                if arb_bp is not None and arb_bp.matches_body_style(block):
+                    veto_thr = 0.60
+                elif len(txt_side) >= 240 and txt_side.count(". ") >= 2:
+                    veto_thr = 0.45
+                else:
+                    veto_thr = 0.20
                 if arb_kind == "veto" and p_inner is not None and p_inner < veto_thr:
                     arbiter.record_shadow_event({
                         "seam": "seam4_inner_text",
