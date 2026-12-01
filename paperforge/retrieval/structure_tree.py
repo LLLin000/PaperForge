@@ -26,7 +26,19 @@ def build_structure_tree(
         # empty document (no blocks at all) still yields an empty tree and
         # stays incomplete. This keeps the state contract strict with NO
         # tree_empty exception.
-        block_ids = [b.get("block_id") for b in structured_blocks if b.get("block_id")]
+        # Ids MUST be page-qualified ("p{page}:{block_id}") exactly like the
+        # heading-tree path: unit builders look blocks up by that key, and bare
+        # ints silently yield zero body units. block_id 0 is a valid id; ids that
+        # already carry a "p<page>:" prefix are kept verbatim.
+        def _qualified(b: dict[str, Any]) -> str | None:
+            bid, page = b.get("block_id"), b.get("page")
+            if bid is None or bid == "":
+                return None
+            if isinstance(bid, str) and bid.startswith("p") and ":" in bid and bid[1 : bid.index(":")].isdigit():
+                return bid
+            return f"p{page}:{bid}" if page is not None else None
+
+        block_ids = [q for q in (_qualified(b) for b in structured_blocks) if q is not None]
         if block_ids:
             return {
                 "paper_id": paper_id,

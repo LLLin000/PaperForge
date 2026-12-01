@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from paperforge.config import ConfigError, load_config, paperforge_paths
+from paperforge.core import timing
 from paperforge.credentials import CredentialKey
 from paperforge.credentials import status as credential_status
 from paperforge.memory.builder import build_for_keys
@@ -478,6 +479,11 @@ def _ocr_artifact_status(
         fast_batch=fast_batch,
         strict_fingerprint=strict_fingerprint,
     )
+    if facts["usable"]:
+        from paperforge.worker.ocr_hash import has_result_hash_pending
+
+        if has_result_hash_pending(ocr_root / key):
+            return False, "stale"
     return bool(facts["usable"]), str(facts["state"])
 
 
@@ -722,10 +728,22 @@ def _assess_vector_compat(vault: Path) -> tuple[str, tuple[str, ...], bool, str,
         return "unknown", ("vector.substrate_check_failed",), True, "", ""
 
 
+def _normalize_scope_keys(keys: list[str] | tuple[str, ...] | set[str] | None) -> list[str] | None:
+    """Normalize an optional per-paper scope to a sorted key list (``None`` = whole vault)."""
+    if keys is None:
+        return None
+    return sorted({str(k).strip() for k in keys if str(k).strip()})
+
+
+def _scope_placeholders(scope: list[str] | None) -> str:
+    return "" if not scope else ",".join(["?"] * len(scope))
+
+
 def observe_vault_vector_truth(
     vault: Path,
     *,
     require_unit_join: bool = True,
+    keys: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> dict[str, Any]:
     """Observe real per-paper vector coverage & generation validity from ``paperforge.db``.
 
@@ -733,13 +751,31 @@ def observe_vault_vector_truth(
     backing rows in sqlite-vec shadow ``*_rowids`` tables, live ``body_units`` /
     ``object_units`` membership, ``lineage`` vs ``manifest`` generation match,
     and vector substrate identity compatibility.
+
+    ``keys`` optionally bounds per-paper SQL to the requested papers (planner
+    scope); substrate globals are always observed vault-wide. ``None`` keeps
+    the legacy whole-vault observation.
     """
+    scope = _normalize_scope_keys(keys)
+    if scope is not None and len(scope) > 900:
+        scope = None  # ponytail: huge explicit scope falls back to whole-vault scan; chunked IN-lists if this ever triggers
+    if scope is not None and not scope:
+        base = _assess_vector_compat(vault)
+        return {
+            "compat_state": _compat_state_str(base[0]),
+            "reasons": tuple(base[1]),
+            "has_any_rows": bool(base[2]),
+            "stored_model": str(base[3] or ""),
+            "current_model": str(base[4] or ""),
+            "papers": {},
+        }
     raw_compat = _assess_vector_compat(vault)
     compat_state = _compat_state_str(raw_compat[0])
     vec_reasons = tuple(raw_compat[1])
     vec_has_rows = bool(raw_compat[2])
     stored_model = str(raw_compat[3] or "")
     current_model = str(raw_compat[4] or "")
+    ph = _scope_placeholders(scope)
 
     db_path = get_memory_db_path(vault)
     if not db_path.is_file():
@@ -771,25 +807,41 @@ def observe_vault_vector_truth(
             ).fetchall()
         }
         if "body_units" in tables:
-            for paper_id, cnt in conn.execute(
-                "SELECT paper_id, COUNT(*) FROM body_units WHERE indexable = 1 GROUP BY paper_id"
-            ).fetchall():
+            sql = "SELECT paper_id, COUNT(*) FROM body_units WHERE indexable = 1"
+            params: list[str] = []
+            if scope is not None:
+                sql += f" AND paper_id IN ({ph})"
+                params.extend(scope)
+            sql += " GROUP BY paper_id"
+            for paper_id, cnt in conn.execute(sql, params).fetchall():
                 expected_body[str(paper_id)] = int(cnt or 0)
         if "object_units" in tables:
-            for paper_id, cnt in conn.execute(
-                "SELECT paper_id, COUNT(*) FROM object_units WHERE indexable = 1 GROUP BY paper_id"
-            ).fetchall():
+            sql = "SELECT paper_id, COUNT(*) FROM object_units WHERE indexable = 1"
+            params = []
+            if scope is not None:
+                sql += f" AND paper_id IN ({ph})"
+                params.extend(scope)
+            sql += " GROUP BY paper_id"
+            for paper_id, cnt in conn.execute(sql, params).fetchall():
                 expected_obj[str(paper_id)] = int(cnt or 0)
 
         if "vec_body_meta" in tables:
-            for paper_id, cnt in conn.execute(
-                "SELECT paper_id, COUNT(*) FROM vec_body_meta WHERE unit_id <> '' GROUP BY paper_id"
-            ).fetchall():
+            sql = "SELECT paper_id, COUNT(*) FROM vec_body_meta WHERE unit_id <> ''"
+            params = []
+            if scope is not None:
+                sql += f" AND paper_id IN ({ph})"
+                params.extend(scope)
+            sql += " GROUP BY paper_id"
+            for paper_id, cnt in conn.execute(sql, params).fetchall():
                 meta_body[str(paper_id)] = int(cnt or 0)
         if "vec_objects_meta" in tables:
-            for paper_id, cnt in conn.execute(
-                "SELECT paper_id, COUNT(*) FROM vec_objects_meta WHERE unit_id <> '' GROUP BY paper_id"
-            ).fetchall():
+            sql = "SELECT paper_id, COUNT(*) FROM vec_objects_meta WHERE unit_id <> ''"
+            params = []
+            if scope is not None:
+                sql += f" AND paper_id IN ({ph})"
+                params.extend(scope)
+            sql += " GROUP BY paper_id"
+            for paper_id, cnt in conn.execute(sql, params).fetchall():
                 meta_obj[str(paper_id)] = int(cnt or 0)
 
         # Require real sqlite-vec shadow rowid backing; bare metadata is NOT valid vectors.
@@ -803,9 +855,14 @@ def observe_vault_vector_truth(
                     if require_unit_join
                     else ""
                 )
-                + "WHERE m.unit_id <> '' GROUP BY m.paper_id"
+                + "WHERE m.unit_id <> ''"
             )
-            for paper_id, cnt in conn.execute(sql_body).fetchall():
+            params = []
+            if scope is not None:
+                sql_body += f" AND m.paper_id IN ({ph})"
+                params.extend(scope)
+            sql_body += " GROUP BY m.paper_id"
+            for paper_id, cnt in conn.execute(sql_body, params).fetchall():
                 valid_body_units[str(paper_id)] = int(cnt or 0)
 
         if {"vec_objects_meta", "vec_objects_rowids", "object_units"} <= tables:
@@ -818,9 +875,14 @@ def observe_vault_vector_truth(
                     if require_unit_join
                     else ""
                 )
-                + "WHERE m.unit_id <> '' GROUP BY m.paper_id"
+                + "WHERE m.unit_id <> ''"
             )
-            for paper_id, cnt in conn.execute(sql_obj).fetchall():
+            params = []
+            if scope is not None:
+                sql_obj += f" AND m.paper_id IN ({ph})"
+                params.extend(scope)
+            sql_obj += " GROUP BY m.paper_id"
+            for paper_id, cnt in conn.execute(sql_obj, params).fetchall():
                 valid_obj_units[str(paper_id)] = int(cnt or 0)
 
         if "build_state" in tables:
@@ -828,9 +890,16 @@ def observe_vault_vector_truth(
                 build_state[str(k_row)] = str(v_row or "")
 
         if "meta" in tables:
-            for k_row, v_row in conn.execute(
-                "SELECT key, value FROM meta WHERE key LIKE 'manifest:%'"
-            ).fetchall():
+            if scope is None:
+                man_rows = conn.execute(
+                    "SELECT key, value FROM meta WHERE key LIKE 'manifest:%'"
+                ).fetchall()
+            else:
+                man_rows = conn.execute(
+                    f"SELECT key, value FROM meta WHERE key LIKE 'manifest:%' AND key IN ({_scope_placeholders([f'manifest:{k}' for k in scope])})",
+                    [f"manifest:{k}" for k in scope],
+                ).fetchall()
+            for k_row, v_row in man_rows:
                 pid = str(k_row).removeprefix("manifest:")
                 try:
                     parsed = json.loads(str(v_row or ""))
@@ -840,10 +909,15 @@ def observe_vault_vector_truth(
                     continue
 
         if "lineage" in tables:
-            for pid, ident, d_from, emb_id in conn.execute(
+            sql = (
                 "SELECT paper_id, COALESCE(identity,''), COALESCE(derived_from,''), COALESCE(embedding_identity,'') "
                 "FROM lineage WHERE layer = 'vector'"
-            ).fetchall():
+            )
+            params = []
+            if scope is not None:
+                sql += f" AND paper_id IN ({ph})"
+                params.extend(scope)
+            for pid, ident, d_from, emb_id in conn.execute(sql, params).fetchall():
                 vec_lineage[str(pid)] = {
                     "identity": str(ident),
                     "derived_from": str(d_from),
@@ -946,13 +1020,6 @@ def observe_vault_vector_truth(
     }
 
 
-def _batch_read_db_counts(vault: Path) -> tuple[dict[str, int], dict[str, int]]:
-    """Read per-paper indexable body-unit and real valid vector counts in a single DB pass."""
-    truth = observe_vault_vector_truth(vault, require_unit_join=True)
-    body_counts = {k: int(p["expected_unit_count"]) for k, p in truth["papers"].items() if p["expected_unit_count"] > 0}
-    vec_counts = {k: int(p["valid_vector_count"]) for k, p in truth["papers"].items() if p["valid_vector_count"] > 0}
-    return body_counts, vec_counts
-
 
 def _extract_index_items(vault: Path, keys: list[str] | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Load canonical items and optionally validate/filter to requested ``keys``."""
@@ -977,21 +1044,27 @@ def _extract_index_items(vault: Path, keys: list[str] | None) -> tuple[list[dict
     return all_items, [by_key[k] for k in requested]
 
 
-def plan_index_run(
+def _plan_index_run_from_items(
     vault: Path,
-    keys: list[str] | None = None,
+    target_items: list[dict[str, Any]],
     *,
+    scope_kind: str,
     strict_fingerprint: bool = True,
 ) -> dict[str, Any]:
-    """Compute a dry-run incremental indexing plan without mutating disk or DB.
+    """Build the incremental index plan from already-extracted canonical items.
 
-    Asset validity gate runs strictly BEFORE product-status skip checks so replaced
-    PDFs or corrupt/stale OCR assets invalidate downstream memory/vectors even
-    when stale rows still sit in SQLite.
+    Shares one extraction/validation with the lock-held run path so a scoped
+    run reads ``formal-library.json`` once; authorization binding, provider
+    labels, and strict uncached fingerprinting are unchanged.
     """
-    _, target_items = _extract_index_items(vault, keys)
     ocr_root = paperforge_paths(vault)["ocr"]
-    vec_truth = observe_vault_vector_truth(vault, require_unit_join=True)
+    vec_truth = observe_vault_vector_truth(
+        vault,
+        require_unit_join=True,
+        keys=None
+        if scope_kind == "all"
+        else [str(e.get("zotero_key") or "") for e in target_items],
+    )
     db_papers = vec_truth["papers"]
     compat_state = str(vec_truth["compat_state"])
     vec_reasons = list(vec_truth["reasons"])
@@ -1066,6 +1139,10 @@ def plan_index_run(
         lineage_state = str(pt.get("lineage_state") or "unverified")
         manifest_ocr_hash = str(pt.get("manifest_ocr_hash") or "")
         pub_ocr_hash, pub_pending = _published_ocr_result_hash(ocr_root, key) if ocr_usable else ("", False)
+        if pub_pending and ocr_facts["source_identity"] == "matched" and ocr_facts["raw_asset"] == "valid":
+            # A failed worker may leave all derived files present but unpublished.
+            # Memory refuses that snapshot; retry the local publisher instead.
+            can_rebuild_derived = True
         ocr_hash_mismatch = bool(
             ocr_usable
             and (
@@ -1123,7 +1200,7 @@ def plan_index_run(
         if not has_pdf or pdf_file_missing:
             current_status = "no_pdf"
             no_pdf_keys.append(key)
-        elif not ocr_usable:
+        elif not ocr_usable or (pub_pending and can_rebuild_derived):
             # P0-01: Upstream asset invalidation MUST win over stale downstream DB rows.
             if ocr_state in {"pdf_replaced", "corrupt", "stale"} or can_rebuild_derived:
                 current_status = "needs_repair"
@@ -1196,6 +1273,8 @@ def plan_index_run(
                 "pdf_file_missing": pdf_file_missing,
                 "current_status": current_status,
                 "ocr_asset_state": ocr_state,
+                "published_ocr_hash": pub_ocr_hash,
+                "ocr_publish_pending": pub_pending,
                 "source_identity": str(ocr_facts["source_identity"]),
                 "raw_asset_state": str(ocr_facts["raw_asset"]),
                 "derived_asset_state": str(ocr_facts["derived_asset"]),
@@ -1250,7 +1329,7 @@ def plan_index_run(
         disclosure_parts.append("向量基底兼容性检查失败，本次将阻止未经验证的向量写入，仅保留全文索引。")
 
     plan_out: dict[str, Any] = {
-        "scope_kind": "all" if keys is None else "papers",
+        "scope_kind": scope_kind,
         "selected_keys": sorted(p["key"] for p in papers),
         "vault_id": auth_ctx["vault_id"],
         "config_version_hash": auth_ctx["config_version_hash"],
@@ -1293,6 +1372,27 @@ def plan_index_run(
     }
     plan_out["plan_token"] = compute_plan_token(plan_out)
     return plan_out
+
+
+def plan_index_run(
+    vault: Path,
+    keys: list[str] | None = None,
+    *,
+    strict_fingerprint: bool = True,
+) -> dict[str, Any]:
+    """Compute a dry-run incremental indexing plan without mutating disk or DB.
+
+    Asset validity gate runs strictly BEFORE product-status skip checks so replaced
+    PDFs or corrupt/stale OCR assets invalidate downstream memory/vectors even
+    when stale rows still sit in SQLite.
+    """
+    _, target_items = _extract_index_items(vault, keys)
+    return _plan_index_run_from_items(
+        vault,
+        target_items,
+        scope_kind="all" if keys is None else "papers",
+        strict_fingerprint=strict_fingerprint,
+    )
 
 
 def compute_plan_token(plan: dict[str, Any]) -> str:
@@ -1506,13 +1606,14 @@ def _settle_final_statuses(
     writer_busy: bool = False,
     embedding_skipped_unconfigured: bool = False,
     pdf_by_key: dict[str, Path | None] | None = None,
-) -> tuple[list[str], list[str], dict[str, str], dict[str, str]]:
-    """Compute honest 7-state per-paper terminal outcomes from verified on-disk/DB assets."""
+) -> tuple[list[str], list[str], dict[str, str], dict[str, str], list[str]]:
+    """Settle outcomes and detect changes in the observed asset state independently."""
     blocked_embed_set = set(embed_blocked or ())
     der_succ_set = set(derived_succeeded or ())
     der_fail_set = set(derived_failed or ())
     ocr_root = paperforge_paths(vault)["ocr"]
-    vec_truth = observe_vault_vector_truth(vault, require_unit_join=True)
+    _settle_scope = None if str(plan.get("scope_kind") or "all") == "all" else list(plan.get("selected_keys") or [])
+    vec_truth = observe_vault_vector_truth(vault, require_unit_join=True, keys=_settle_scope)
     db_papers = vec_truth["papers"]
     compat_ok = str(vec_truth.get("compat_state") or "") == "compatible"
 
@@ -1540,6 +1641,7 @@ def _settle_final_statuses(
 
     outcomes_by_key: dict[str, str] = {}
     final_status_by_key: dict[str, str] = {}
+    changed_keys: list[str] = []
     unverified_asset_failed: set[str] = set()
     writer_busy_partial: set[str] = set()
     for paper in plan["papers"]:
@@ -1572,6 +1674,18 @@ def _settle_final_statuses(
             retrieval_current and compat_ok and sem_ready_real
         )
         partial_text_safe = bool(has_ocr_now and not ocr_hash_mismatch and not lineage_stale)
+
+        if not lock_blocked and key in needs_pending_set and (
+            paper["ocr_asset_state"] != ocr_state
+            or paper["published_ocr_hash"] != pub_ocr_hash
+            or paper["ocr_publish_pending"] != pub_pending
+            or paper["index_generation"] != str(pt.get("index_generation") or "")
+            or paper["vector_identity"] != str(pt.get("vector_identity") or "")
+            or paper["lineage_state"] != str(pt.get("lineage_state") or "unverified")
+            or paper["valid_body_units"] != (int(pt.get("valid_body_units") or 0) if ocr_usable else 0)
+            or paper["valid_object_units"] != (int(pt.get("valid_object_units") or 0) if ocr_usable else 0)
+        ):
+            changed_keys.append(key)
 
         if key in no_pdf_set or not paper["has_pdf"]:
             outcomes_by_key[key] = "blocked"
@@ -1646,7 +1760,7 @@ def _settle_final_statuses(
         elif not embedding_configured or embedding_skipped_unconfigured:
             if retrieval_current:
                 outcomes_by_key[key] = "succeeded"
-                final_status_by_key[key] = "indexed_text_only"
+                final_status_by_key[key] = "indexed" if fully_indexed_real else "indexed_text_only"
             elif ocr_hash_mismatch or lineage_stale:
                 unverified_asset_failed.add(key)
                 outcomes_by_key[key] = "failed"
@@ -1677,7 +1791,26 @@ def _settle_final_statuses(
     failed_all = sorted(
         ocr_failed | der_fail_set | mem_failed | embed_failed | blocked_embed_set | unverified_asset_failed | writer_busy_partial
     )
-    return successful_all, failed_all, final_status_by_key, outcomes_by_key
+    return successful_all, failed_all, final_status_by_key, outcomes_by_key, sorted(changed_keys)
+
+
+def _notify_index_changes(vault: Path, changed_keys: list[str]) -> None:
+    # Heal any projection lag for the touched papers (and previously marked ones)
+    # BEFORE notifying, so listeners re-read a consistent index/DB pair.
+    try:
+        from paperforge.memory.reconcile import heal_after_publish
+
+        heal_after_publish(vault, changed_keys)
+    except Exception as exc:  # noqa: BLE001 — never fail the run on a heal pass
+        logger.warning("projection heal after index.run skipped: %s", exc)
+    if not changed_keys:
+        return
+    try:
+        from paperforge.services.state_signal import bump_state_seq
+
+        bump_state_seq(vault, reason="index.run", changed_keys=changed_keys)
+    except (OSError, RuntimeError, ValueError) as exc:
+        logger.debug("state_seq bump after index.run skipped: %s", exc)
 
 
 def run_index_pipeline(
@@ -1709,6 +1842,7 @@ def run_index_pipeline(
             "plan": {},
             "stages": {},
             "successful_keys": [],
+            "changed_keys": [],
             "already_current_keys": [],
             "partial_keys": [],
             "cancelled_keys": [],
@@ -1721,8 +1855,16 @@ def run_index_pipeline(
 
     try:
         # P0-05 / P1-R6: Compute/re-compute strict uncached plan inside the exclusive index lock.
-        all_items, _ = _extract_index_items(vault, keys)
-        plan = plan_index_run(vault, keys=keys, strict_fingerprint=True)
+        # One shared extraction/validation feeds both the lock-held plan and
+        # pdf resolution, so a scoped run reads formal-library.json once.
+        all_items, target_items = _extract_index_items(vault, keys)
+        with timing.phase("index.plan"):
+            plan = _plan_index_run_from_items(
+                vault,
+                target_items,
+                scope_kind="all" if keys is None else "papers",
+                strict_fingerprint=True,
+            )
         pdf_by_key: dict[str, Path | None] = {
             str(it.get("zotero_key") or ""): (
                 _resolve_entry_pdf(vault, it) if it.get("has_pdf") or it.get("pdf_path") else None
@@ -1745,21 +1887,23 @@ def run_index_pipeline(
             der_f: set[str] | None = None,
             extra: dict[str, Any] | None = None,
         ) -> dict[str, Any]:
-            s_all, f_all, f_status, outcomes = _settle_final_statuses(
-                vault,
-                plan,
-                ocr_s or set(),
-                set(),
-                set(),
-                ocr_f or set(),
-                set(),
-                set(),
-                derived_succeeded=der_s,
-                derived_failed=der_f,
-                lock_blocked=lock_blocked,
-                writer_busy=writer_busy_flag,
-                pdf_by_key=pdf_by_key,
-            )
+            with timing.phase("index.settle"):
+                s_all, f_all, f_status, outcomes, changed = _settle_final_statuses(
+                    vault,
+                    plan,
+                    ocr_s or set(),
+                    set(),
+                    set(),
+                    ocr_f or set(),
+                    set(),
+                    set(),
+                    derived_succeeded=der_s,
+                    derived_failed=der_f,
+                    lock_blocked=lock_blocked,
+                    writer_busy=writer_busy_flag,
+                    pdf_by_key=pdf_by_key,
+                )
+            _notify_index_changes(vault, changed)
             res: dict[str, Any] = {
                 "ok": False,
                 "error_code": error_code,
@@ -1767,6 +1911,7 @@ def run_index_pipeline(
                 "plan": plan,
                 "stages": stages_map or {},
                 "successful_keys": s_all,
+                "changed_keys": changed,
                 "already_current_keys": sorted(k for k, o in outcomes.items() if o == "already_current"),
                 "partial_keys": sorted(k for k, o in outcomes.items() if o == "partial"),
                 "cancelled_keys": sorted(k for k, o in outcomes.items() if o == "cancelled"),
@@ -1835,11 +1980,12 @@ def run_index_pipeline(
         elif needs_ocr:
             if hooks is not None and hooks.phase is not None:
                 hooks.phase("ocr")
-            ocr_res = (
-                ocr_runner(vault, needs_ocr)
-                if ocr_runner is not None
-                else _run_default_ocr_stage(vault, needs_ocr, hooks)
-            )
+            with timing.phase("index.ocr"):
+                ocr_res = (
+                    ocr_runner(vault, needs_ocr)
+                    if ocr_runner is not None
+                    else _run_default_ocr_stage(vault, needs_ocr, hooks)
+                )
             ocr_succeeded = set(ocr_res.get("succeeded", []))
             ocr_failed = set(ocr_res.get("failed", []))
             stages["ocr"] = {
@@ -1866,11 +2012,12 @@ def run_index_pipeline(
         elif needs_derived:
             if hooks is not None and hooks.phase is not None:
                 hooks.phase("derived_rebuild")
-            der_res = (
-                derived_rebuild_runner(vault, needs_derived)
-                if derived_rebuild_runner is not None
-                else _run_default_derived_rebuild_stage(vault, needs_derived, hooks)
-            )
+            with timing.phase("index.derived_rebuild"):
+                der_res = (
+                    derived_rebuild_runner(vault, needs_derived)
+                    if derived_rebuild_runner is not None
+                    else _run_default_derived_rebuild_stage(vault, needs_derived, hooks)
+                )
             derived_succeeded = set(der_res.get("succeeded", []))
             derived_failed = set(der_res.get("failed", []))
             stages["derived_rebuild"] = {
@@ -1918,11 +2065,12 @@ def run_index_pipeline(
             elif memory_targets:
                 if hooks is not None and hooks.phase is not None:
                     hooks.phase("memory")
-                mem_res = (
-                    memory_runner(vault, memory_targets)
-                    if memory_runner is not None
-                    else _run_default_memory_stage(vault, memory_targets)
-                )
+                with timing.phase("index.memory"):
+                    mem_res = (
+                        memory_runner(vault, memory_targets)
+                        if memory_runner is not None
+                        else _run_default_memory_stage(vault, memory_targets)
+                    )
                 mem_succeeded = set(mem_res.get("succeeded", memory_targets if mem_res.get("ok", True) else []))
                 mem_failed = set(mem_res.get("failed", []))
                 stages["memory"] = {
@@ -1964,17 +2112,18 @@ def run_index_pipeline(
             elif embed_targets and (plan["embedding_configured"] or embed_runner is not None):
                 if hooks is not None and hooks.phase is not None:
                     hooks.phase("embedding")
-                emb_res = (
-                    embed_runner(vault, embed_targets)
-                    if embed_runner is not None
-                    else _run_default_embed_stage(
-                        vault,
-                        all_items,
-                        embed_targets,
-                        hooks,
-                        force_rebuild=bool(plan.get("vector_rebuild_required") and keys is None),
+                with timing.phase("index.embedding"):
+                    emb_res = (
+                        embed_runner(vault, embed_targets)
+                        if embed_runner is not None
+                        else _run_default_embed_stage(
+                            vault,
+                            all_items,
+                            embed_targets,
+                            hooks,
+                            force_rebuild=bool(plan.get("vector_rebuild_required") and keys is None),
+                        )
                     )
-                )
                 embed_succeeded = set(emb_res.get("succeeded", embed_targets if emb_res.get("ok", True) else []))
                 embed_failed = set(emb_res.get("failed", []))
                 stages["embedding"] = {
@@ -1999,23 +2148,24 @@ def run_index_pipeline(
                 db_writer_lock.__exit__(None, None, None)
 
         emb_unconf = stages.get("embedding", {}).get("status") == "skipped_unconfigured"
-        successful_all, failed_all, final_status_by_key, outcomes_by_key = _settle_final_statuses(
-            vault,
-            plan,
-            ocr_succeeded,
-            mem_succeeded,
-            embed_succeeded,
-            ocr_failed,
-            mem_failed,
-            embed_failed,
-            derived_succeeded=derived_succeeded,
-            derived_failed=derived_failed,
-            embed_blocked=embed_blocked,
-            cancelled=cancelled,
-            cancelled_stage=cancelled_stage,
-            embedding_skipped_unconfigured=emb_unconf,
-            pdf_by_key=pdf_by_key,
-        )
+        with timing.phase("index.settle"):
+            successful_all, failed_all, final_status_by_key, outcomes_by_key, changed = _settle_final_statuses(
+                vault,
+                plan,
+                ocr_succeeded,
+                mem_succeeded,
+                embed_succeeded,
+                ocr_failed,
+                mem_failed,
+                embed_failed,
+                derived_succeeded=derived_succeeded,
+                derived_failed=derived_failed,
+                embed_blocked=embed_blocked,
+                cancelled=cancelled,
+                cancelled_stage=cancelled_stage,
+                embedding_skipped_unconfigured=emb_unconf,
+                pdf_by_key=pdf_by_key,
+            )
 
         # A runner that exited cleanly but left no verified vectors is not a
         # stage success: reflect the per-paper verdict in the stage report.
@@ -2040,12 +2190,7 @@ def run_index_pipeline(
                     ),
                 }
 
-        try:
-            from paperforge.services.state_signal import bump_state_seq
-
-            bump_state_seq(vault, reason="index.run", changed_keys=successful_all)
-        except (OSError, RuntimeError, ValueError) as exc:
-            logger.debug("state_seq bump after index.run skipped: %s", exc)
+        _notify_index_changes(vault, changed)
 
         already_current_keys = sorted(k for k, o in outcomes_by_key.items() if o == "already_current")
         partial_keys = sorted(k for k, o in outcomes_by_key.items() if o == "partial")
@@ -2059,6 +2204,7 @@ def run_index_pipeline(
             "plan": plan,
             "stages": stages,
             "successful_keys": successful_all,
+            "changed_keys": changed,
             "already_current_keys": already_current_keys,
             "partial_keys": partial_keys,
             "cancelled_keys": cancelled_keys,

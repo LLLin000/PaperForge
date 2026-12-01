@@ -5,6 +5,7 @@ import re
 import sqlite3
 import threading
 from pathlib import Path
+from urllib.parse import quote
 
 from paperforge.config import paperforge_paths
 
@@ -18,6 +19,11 @@ def get_memory_db_path(vault: Path) -> Path:
     if not index_path:
         raise FileNotFoundError("index path not configured")
     return index_path.parent / "paperforge.db"
+
+def _sqlite_readonly_uri(db_path: Path) -> str:
+    """Build a sqlite URI that keeps UNC authorities in the path."""
+    path = quote(db_path.as_posix(), safe="/:\\")
+    return "file://" + path if path.startswith("//") else "file:" + path
 
 
 class WriterLock:
@@ -88,7 +94,7 @@ def get_connection(db_path: Path, read_only: bool = False) -> sqlite3.Connection
         read_only: If True, open in read-only mode (for queries).
     """
     if read_only:
-        uri = "file:" + db_path.as_posix() + "?mode=ro"
+        uri = _sqlite_readonly_uri(db_path) + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
     else:
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,7 +126,7 @@ def quarantine_corrupt_db(db_path: Path) -> Path | None:
     corrupt = False
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        conn = sqlite3.connect(_sqlite_readonly_uri(db_path) + "?mode=ro", uri=True)
         conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
     except sqlite3.DatabaseError:
         corrupt = True

@@ -457,3 +457,32 @@ def test_upload_file_disappears_is_blocked_not_nopdf(tmp_path, monkeypatch) -> N
     assert meta["ocr_status"] == "blocked", meta
     assert meta["error_stage"] == "source", meta
     assert rc == 1, "blocked is a settled FAILURE terminal -> rc 1"
+
+
+def test_submission_records_uploaded_pdf_identity_before_provider_call(tmp_path, monkeypatch) -> None:
+    from hashlib import sha256
+
+    import pymupdf
+
+    key = "AAAA1111"
+    source = tmp_path / "source.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page()
+        doc.save(source)
+    rows = [{"zotero_key": key, "has_pdf": True, "pdf_path": "source.pdf"}]
+    vault, ocr_mod, _ = _run_ocr_harness(
+        tmp_path, monkeypatch, rows=rows, meta_for={key: {"zotero_key": key, "ocr_status": "pending"}},
+    )
+    monkeypatch.setattr("paperforge.pdf_resolver.resolve_pdf_path", lambda *a, **k: str(source))
+    monkeypatch.setattr(ocr_mod, "_resolve_zotero_data_dir", lambda _v: None)
+    submitted = []
+
+    def capture(*args, **kwargs):
+        meta = _read_meta(vault, key)
+        payload = kwargs["files"]["file"].read()
+        submitted.append((meta.get("submission_state"), meta.get("submission_pdf_fingerprint"), payload))
+        raise FileNotFoundError("stop after observing submission intent")
+
+    monkeypatch.setattr(ocr_mod.requests, "post", capture)
+    assert ocr_mod.run_ocr(vault) == 1
+    assert submitted == [("submitting", "sha256:" + sha256(source.read_bytes()).hexdigest(), source.read_bytes())]
