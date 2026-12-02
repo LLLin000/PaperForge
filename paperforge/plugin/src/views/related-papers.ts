@@ -45,6 +45,25 @@ function relationTypeLabel(type: string): string {
   }
 }
 
+function bridgeRoleLabel(role: string): string {
+  switch (role) {
+    case "citation_context":
+      return t("rel_role_citation_context");
+    case "results":
+      return t("rel_role_results");
+    case "discussion":
+      return t("rel_role_discussion");
+    case "methods":
+      return t("rel_role_methods");
+    case "introduction":
+      return t("rel_role_introduction");
+    case "abstract":
+      return t("rel_role_abstract");
+    default:
+      return t("rel_role_body");
+  }
+}
+
 function createSvgEl<K extends keyof SVGElementTagNameMap>(
   tag: K,
   attrs: Record<string, string | number>
@@ -301,6 +320,12 @@ export function renderRelatedPapersPanel(
         cls: "pf-rel-bridge-label",
         text: t("rel_bridge_label"),
       });
+      if (bridge.bridge_role) {
+        bridgeHead.createSpan({
+          cls: `pf-rel-role pf-rel-role-${bridge.bridge_role}`,
+          text: bridgeRoleLabel(bridge.bridge_role),
+        });
+      }
       const tier = bridge.status?.localization_tier || "L0";
       bridgeHead.createSpan({
         cls: `pf-rel-tier pf-rel-tier-${tier.toLowerCase()} pf-tnum`,

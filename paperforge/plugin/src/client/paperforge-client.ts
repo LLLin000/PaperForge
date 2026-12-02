@@ -1172,6 +1172,7 @@ export interface EvidenceResultDto extends SearchResult {
   pdf_anchor?: EvidencePdfAnchorDto;
   retrieval_scores?: EvidenceRetrievalScoresDto;
   status?: EvidenceQualityStatusDto;
+  bridge_role?: string;
   score?: number;
   main_note_path?: string;
   note_path?: string;

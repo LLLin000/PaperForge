@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -22,9 +23,13 @@ from paperforge.retrieval.evidence import build_evidence_contract
 from paperforge.retrieval.relations import (
     compute_normalized_centroid,
     detect_citation_mention,
+    extract_normalized_doi,
     l2_distance_to_cosine,
+    match_reference_lines_against_catalog,
+    normalize_title_key,
     parse_json_str_list,
     score_and_build_relation_graph,
+    select_layered_bridge_hits,
 )
 from paperforge.services.index_pipeline import batch_check_ocr_invalidated
 
@@ -112,6 +117,113 @@ def _fetch_center_reference_texts(conn: sqlite3.Connection, zotero_key: str) -> 
         return texts
     except Exception:
         return []
+
+
+def _extract_ref_lines_from_blocks(blocks_path: Path) -> list[str]:
+    """Read reference_item texts from blocks.structured.jsonl with minimal parsing."""
+    if not blocks_path.exists():
+        return []
+    lines: list[str] = []
+    try:
+        raw = blocks_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    for row in raw.splitlines():
+        if '"reference_item"' not in row:
+            continue
+        try:
+            obj = json.loads(row)
+        except ValueError:
+            continue
+        if obj.get("role") == "reference_item":
+            txt = str(obj.get("text") or "").strip()
+            if txt:
+                lines.append(txt)
+    return lines
+
+
+def _discover_closed_set_ref_citations(
+    conn: sqlite3.Connection,
+    ocr_dir: Path,
+    center: dict[str, Any],
+    bounded_candidate_keys: list[str],
+    *,
+    max_incoming: int = 45,
+) -> tuple[set[str], set[str]]:
+    """Return ``(outgoing_cited_keys, incoming_citing_keys)`` via closed-set DOI/title match."""
+    center_key = center["zotero_key"]
+    doi_to_key: dict[str, str] = {}
+    title_to_key: dict[str, str] = {}
+    try:
+        for zkey, doi, title in conn.execute("SELECT zotero_key, doi, title FROM papers").fetchall():
+            if not zkey or zkey == center_key:
+                continue
+            d = extract_normalized_doi(doi)
+            if d:
+                doi_to_key[d] = zkey
+            tk = normalize_title_key(title)
+            if tk:
+                title_to_key[tk] = zkey
+    except Exception:
+        return set(), set()
+
+    # 1. Outgoing citations from center's own reference_item blocks
+    center_blocks = ocr_dir / center_key / "structure" / "blocks.structured.jsonl"
+    center_refs = _extract_ref_lines_from_blocks(center_blocks)
+    outgoing_keys = match_reference_lines_against_catalog(
+        center_refs,
+        doi_to_key=doi_to_key,
+        title_to_key=title_to_key,
+        self_key=center_key,
+    )
+
+    # 2. Incoming citations from bounded top candidates
+    incoming_keys: set[str] = set()
+    center_doi = extract_normalized_doi(center.get("doi"))
+    center_title_key = normalize_title_key(center.get("title"))
+    words = [w for w in re.findall(r"[a-z0-9\u4e00-\u9fff]{4,}", (center.get("title") or "").lower())]
+    probe_phrase = " ".join(words[:3]) if len(words) >= 3 else ""
+
+    if not center_doi and not center_title_key:
+        return outgoing_keys, incoming_keys
+
+    single_doi = {center_doi: center_key} if center_doi else {}
+    single_title = {center_title_key: center_key} if center_title_key else {}
+
+    for cand_key in bounded_candidate_keys[:max_incoming]:
+        if not cand_key or cand_key == center_key:
+            continue
+        bp = ocr_dir / cand_key / "structure" / "blocks.structured.jsonl"
+        if not bp.exists():
+            continue
+        try:
+            raw = bp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        low = raw.lower()
+        if not ((center_doi and center_doi in low) or (probe_phrase and probe_phrase in low)):
+            continue
+        ref_lines: list[str] = []
+        for row in raw.splitlines():
+            if '"reference_item"' not in row:
+                continue
+            try:
+                obj = json.loads(row)
+            except ValueError:
+                continue
+            if obj.get("role") == "reference_item":
+                txt = str(obj.get("text") or "").strip()
+                if txt:
+                    ref_lines.append(txt)
+        if match_reference_lines_against_catalog(
+            ref_lines,
+            doi_to_key=single_doi,
+            title_to_key=single_title,
+            self_key=cand_key,
+        ):
+            incoming_keys.add(cand_key)
+
+    return outgoing_keys, incoming_keys
 
 
 def find_related_papers(
@@ -251,6 +363,24 @@ def find_related_papers(
         except Exception:
             pass
 
+        # 3b. Closed-set reference_item citation discovery (center outgoing + bounded top candidates incoming)
+        ranked_probe_keys = sorted(
+            candidate_keys,
+            key=lambda k: -(
+                (sum(sorted(cand_sem.get(k, []), reverse=True)[:2]) / max(1, min(2, len(cand_sem.get(k, [])))))
+                if cand_sem.get(k)
+                else cand_lex.get(k, 0.0)
+            ),
+        )
+        outgoing_ref_cited_keys, incoming_ref_citing_keys = _discover_closed_set_ref_citations(
+            conn,
+            ocr_dir,
+            center,
+            ranked_probe_keys,
+            max_incoming=25,
+        )
+        candidate_keys.update(outgoing_ref_cited_keys)
+
         if not candidate_keys:
             return score_and_build_relation_graph(
                 center=center,
@@ -294,14 +424,14 @@ def find_related_papers(
             else:
                 sem_sim = None
 
-            cites_center = detect_citation_mention(
+            cites_center = (zkey in incoming_ref_citing_keys) or detect_citation_mention(
                 target_title=center.get("title"),
                 target_doi=center.get("doi"),
                 target_first_author=center.get("first_author"),
                 target_year=center.get("year"),
                 candidate_texts=cand_texts.get(zkey, []),
             )
-            cited_by_center = detect_citation_mention(
+            cited_by_center = (zkey in outgoing_ref_cited_keys) or detect_citation_mention(
                 target_title=cand_meta.get("title"),
                 target_doi=cand_meta.get("doi"),
                 target_first_author=cand_meta.get("first_author"),
@@ -329,7 +459,7 @@ def find_related_papers(
             mode=mode,
         )
 
-        # Stage 2: Check asset validity and ground bridge_evidence ONLY on top-K winners
+        # Stage 2: Check asset validity and run layered bridge_evidence ONLY on top-K winners
         winner_keys = [item["zotero_key"] for item in result["related"]]
         if winner_keys:
             invalidated_map = batch_check_ocr_invalidated(
@@ -344,48 +474,84 @@ def find_related_papers(
                 inv_entry = invalidated_map.get(zkey)
                 is_invalid = bool(inv_entry[0]) if isinstance(inv_entry, tuple) else bool(inv_entry)
                 item["asset_status"] = "hold" if is_invalid else "ready"
-                if include_evidence and not is_invalid and cand_hits.get(zkey):
-                    seen_units: set[str] = set()
-                    raw_hits = sorted(
-                        cand_hits[zkey],
-                        key=lambda h: -float(h.get("score") or 0.0),
-                    )
-                    bridge_evidence: list[dict[str, Any]] = []
-                    for raw_hit in raw_hits:
-                        uid = str(raw_hit.get("unit_id") or "")
-                        if not uid or uid in seen_units:
-                            continue
-                        seen_units.add(uid)
-                        enriched = dict(raw_hit)
-                        enriched.update(
-                            enrich_retrieval_hit(
+                if not include_evidence or is_invalid:
+                    continue
+
+                raw_pool = list(cand_hits.get(zkey, []))
+                # If this paper cites center via reference_item, probe its body for citation-context sentences
+                if item["signals"].get("cites_center") and center.get("first_author"):
+                    surname = center["first_author"].split(",")[0].split()[-1]
+                    if len(surname) >= 2 and center.get("year"):
+                        try:
+                            ctx_hits = _bm25_search(
                                 conn,
+                                [f"{surname} {center['year']}"],
+                                limit=3,
                                 paper_id=zkey,
-                                source_kind=raw_hit.get("source") or "body",
-                                unit_id=uid,
                             )
+                            for ch in ctx_hits:
+                                raw_pool.append(
+                                    {
+                                        "paper_id": zkey,
+                                        "unit_id": ch.get("unit_id") or "",
+                                        "source": ch.get("source") or "body",
+                                        "text": ch.get("text") or "",
+                                        "score": 0.92,
+                                        "bm25_score": float(ch.get("bm25_score") or 0.0),
+                                    }
+                                )
+                        except Exception:
+                            pass
+
+                if not raw_pool:
+                    continue
+
+                seen_units: set[str] = set()
+                enriched_candidates: list[dict[str, Any]] = []
+                for raw_hit in sorted(raw_pool, key=lambda h: -float(h.get("score") or 0.0)):
+                    uid = str(raw_hit.get("unit_id") or "")
+                    if not uid or uid in seen_units:
+                        continue
+                    seen_units.add(uid)
+                    enriched = dict(raw_hit)
+                    enriched.update(
+                        enrich_retrieval_hit(
+                            conn,
+                            paper_id=zkey,
+                            source_kind=raw_hit.get("source") or "body",
+                            unit_id=uid,
                         )
-                        if grounding_cache is not None:
-                            grounding = resolve_hit_grounding(
-                                ocr_dir,
-                                enriched,
-                                query=center.get("title", ""),
-                                cache=grounding_cache,
-                            )
-                            if grounding:
-                                enriched.update(grounding)
-                        contract = build_evidence_contract(enriched).to_dict()
-                        enriched.pop("_resolved_asset_status", None)
-                        enriched["evidence_type"] = contract["evidence_type"]
-                        enriched["source_block_ids"] = contract["source_block_ids"]
-                        enriched["pdf_anchor"] = contract["pdf_anchor"]
-                        enriched["retrieval_scores"] = contract["retrieval_scores"]
-                        enriched["status"] = contract["status"]
-                        if contract.get("page_span") and not enriched.get("page_span"):
-                            enriched["page_span"] = contract["page_span"]
-                        bridge_evidence.append(enriched)
-                        if len(bridge_evidence) >= 2:
-                            break
-                    item["bridge_evidence"] = bridge_evidence
+                    )
+                    enriched_candidates.append(enriched)
+                    if len(enriched_candidates) >= 6:
+                        break
+
+                selected_hits = select_layered_bridge_hits(
+                    enriched_candidates,
+                    center=center,
+                    max_hits=2,
+                )
+                bridge_evidence: list[dict[str, Any]] = []
+                for enriched in selected_hits:
+                    if grounding_cache is not None:
+                        grounding = resolve_hit_grounding(
+                            ocr_dir,
+                            enriched,
+                            query=center.get("title", ""),
+                            cache=grounding_cache,
+                        )
+                        if grounding:
+                            enriched.update(grounding)
+                    contract = build_evidence_contract(enriched).to_dict()
+                    enriched.pop("_resolved_asset_status", None)
+                    enriched["evidence_type"] = contract["evidence_type"]
+                    enriched["source_block_ids"] = contract["source_block_ids"]
+                    enriched["pdf_anchor"] = contract["pdf_anchor"]
+                    enriched["retrieval_scores"] = contract["retrieval_scores"]
+                    enriched["status"] = contract["status"]
+                    if contract.get("page_span") and not enriched.get("page_span"):
+                        enriched["page_span"] = contract["page_span"]
+                    bridge_evidence.append(enriched)
+                item["bridge_evidence"] = bridge_evidence
 
         return result

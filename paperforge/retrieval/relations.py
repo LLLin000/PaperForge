@@ -383,3 +383,178 @@ def score_and_build_relation_graph(
             "semantic_edges": sum(1 for e in edges if "semantic" in e["types"]),
         },
     }
+
+
+_RE_DOI_FIND = re.compile(r"10\.\d{4,9}/[^\s,;)\]>\"'\\]+", re.IGNORECASE)
+_RE_QUANT_SIGNAL = re.compile(
+    r"(?:p\s*[<=>]\s*0\.\d|\b\d+(?:\.\d+)?\s*(?:hz|khz|mhz|mt|mg|μg|ug|ml|mm|cm|nm|%|weeks?|days?|months?|years?)\b|\bauc\b|\bci\b|±)",
+    re.IGNORECASE,
+)
+_RE_BOILERPLATE = re.compile(
+    r"(?:\bethic(?:s|al)\s+(?:approval|committee|board)\b|\binformed\s+consent\b|\bconflict(?:s)?\s+of\s+interest\b|\bfunding\b|\bgrant\s+(?:no|number)\b|\bdata\s+availability\b|\bauthor\s+contributions\b|\bdemographics?\s+and\s+(?:general\s+)?characteristics\b.{0,40}\btable\s*1\b|\bstatistical\s+analysis\s+(?:was|were)\s+performed\s+using\b)",
+    re.IGNORECASE,
+)
+
+
+def extract_normalized_doi(raw: str | None) -> str:
+    """Normalize a DOI string for closed-set matching; return '' if < 8 chars."""
+    d = (raw or "").strip().lower()
+    for pref in ("https://doi.org/", "http://dx.doi.org/", "http://doi.org/", "doi:"):
+        if d.startswith(pref):
+            d = d[len(pref) :].strip()
+    d = d.rstrip(".,;)")
+    return d if len(d) >= 8 else ""
+
+
+def normalize_title_key(title: str | None, max_len: int = 55) -> str:
+    """Normalize a paper title into a prefix key; return '' if < 32 chars."""
+    norm = _normalize_title_snippet(title)
+    if len(norm) < 32:
+        return ""
+    return norm[:max_len]
+
+
+def match_reference_lines_against_catalog(
+    ref_lines: Sequence[str],
+    *,
+    doi_to_key: dict[str, str],
+    title_to_key: dict[str, str],
+    self_key: str,
+) -> set[str]:
+    """Match reference-item strings against a closed-set vault DOI/title catalog."""
+    matched: set[str] = set()
+    if not ref_lines or (not doi_to_key and not title_to_key):
+        return matched
+
+    for raw in ref_lines:
+        if not raw:
+            continue
+        low = raw.lower()
+        if doi_to_key:
+            for m in _RE_DOI_FIND.finditer(low):
+                d = m.group(0).rstrip(".,;)")
+                tgt = doi_to_key.get(d)
+                if tgt and tgt != self_key:
+                    matched.add(tgt)
+        if title_to_key:
+            norm = _normalize_title_snippet(low)
+            if len(norm) >= 35:
+                for prefix, tgt in title_to_key.items():
+                    if tgt != self_key and prefix in norm:
+                        matched.add(tgt)
+    return matched
+
+
+def classify_bridge_role(
+    section_path: str | None,
+    section_title: str | None,
+    text: str | None = None,
+    *,
+    is_citation_context: bool = False,
+) -> str:
+    """Classify a bridge passage into an IMRaD / citation-context role."""
+    if is_citation_context:
+        return "citation_context"
+    label = f"{section_path or ''} {section_title or ''}".strip().lower()
+    if any(k in label for k in ("result", "finding", "outcome", "结果", "发现")):
+        return "results"
+    if any(k in label for k in ("discuss", "conclusion", "limitation", "implication", "讨论", "结论", "局限")):
+        return "discussion"
+    if any(
+        k in label
+        for k in (
+            "method", "material", "protocol", "patient", "cohort", "procedure",
+            "experimental", "statistical", "方法", "材料", "实验", "对象",
+        )
+    ):
+        return "methods"
+    if any(k in label for k in ("intro", "background", "rationale", "引言", "背景", "前言")):
+        return "introduction"
+    if any(k in label for k in ("abstract", "summary", "摘要")):
+        return "abstract"
+    return "body"
+
+
+def is_boilerplate_passage(text: str | None, section_title: str | None = None) -> bool:
+    """Return True only for pure template/housekeeping snippets lacking quantitative signals."""
+    body = (text or "").strip()
+    if not body:
+        return True
+    if _RE_QUANT_SIGNAL.search(body):
+        return False
+    combined = f"{section_title or ''} {body}"
+    return bool(_RE_BOILERPLATE.search(combined))
+
+
+def select_layered_bridge_hits(
+    raw_hits: Sequence[dict[str, Any]],
+    *,
+    center: dict[str, Any],
+    max_hits: int = 2,
+) -> list[dict[str, Any]]:
+    """Select up to ``max_hits`` bridge passages inside one winning paper without touching global ranking."""
+    if not raw_hits or max_hits <= 0:
+        return []
+
+    seen_units: set[str] = set()
+    annotated: list[dict[str, Any]] = []
+    for hit in sorted(raw_hits, key=lambda h: -float(h.get("score") or 0.0)):
+        uid = str(hit.get("unit_id") or "")
+        if not uid or uid in seen_units:
+            continue
+        seen_units.add(uid)
+        txt = str(hit.get("text") or hit.get("chunk_text") or hit.get("caption_text") or "")
+        sec_path = hit.get("section_path")
+        sec_path_str = (
+            " / ".join(str(p) for p in sec_path)
+            if isinstance(sec_path, list)
+            else str(sec_path or "")
+        )
+        sec_title = str(hit.get("section_title") or hit.get("heading") or "")
+        is_cit = detect_citation_mention(
+            target_title=center.get("title"),
+            target_doi=center.get("doi"),
+            target_first_author=center.get("first_author"),
+            target_year=center.get("year"),
+            candidate_texts=[txt],
+        )
+        role = classify_bridge_role(sec_path_str, sec_title, txt, is_citation_context=is_cit)
+        item = dict(hit)
+        item["bridge_role"] = role
+        item["_is_boilerplate"] = False if is_cit else is_boilerplate_passage(txt, sec_title)
+        annotated.append(item)
+
+    if not annotated:
+        return []
+
+    cit_hits = [h for h in annotated if h["bridge_role"] == "citation_context"]
+    substantive = [h for h in annotated if h["bridge_role"] != "citation_context" and not h["_is_boilerplate"]]
+    boilerplate = [h for h in annotated if h["bridge_role"] != "citation_context" and h["_is_boilerplate"]]
+    pool = cit_hits + substantive + boilerplate
+
+    chosen: list[dict[str, Any]] = []
+    first = dict(pool[0])
+    first.pop("_is_boilerplate", None)
+    chosen.append(first)
+
+    if max_hits > 1 and len(pool) > 1:
+        first_role = first["bridge_role"]
+        first_uid = str(first.get("unit_id") or "")
+        rest = [h for h in pool[1:] if str(h.get("unit_id") or "") != first_uid]
+        if rest:
+            runner_up_score = float(rest[0].get("score") or 0.0)
+            diverse = next(
+                (
+                    h
+                    for h in rest
+                    if h["bridge_role"] != first_role
+                    and not h["_is_boilerplate"]
+                    and (runner_up_score - float(h.get("score") or 0.0)) <= 0.15
+                ),
+                None,
+            )
+            second = dict(diverse if diverse is not None else rest[0])
+            second.pop("_is_boilerplate", None)
+            chosen.append(second)
+
+    return chosen[:max_hits]

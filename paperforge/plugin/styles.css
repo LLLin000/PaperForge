@@ -19906,3 +19906,48 @@ body.theme-dark.pf-theme-obsidian,
   display: inline-flex;
   align-items: center;
 }
+
+.paperforge-related-section .pf-rel-role {
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--background-primary);
+  color: var(--pf-text-muted, var(--text-muted));
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+}
+
+.paperforge-related-section .pf-rel-role-citation_context {
+  background: color-mix(in srgb, var(--color-orange, #d97706) 14%, transparent);
+  color: var(--color-orange, #d97706);
+  border-color: color-mix(
+    in srgb,
+    var(--color-orange, #d97706) 30%,
+    transparent
+  );
+}
+
+.paperforge-related-section .pf-rel-role-results {
+  background: color-mix(in srgb, var(--color-green, #16a34a) 14%, transparent);
+  color: var(--color-green, #16a34a);
+  border-color: color-mix(
+    in srgb,
+    var(--color-green, #16a34a) 28%,
+    transparent
+  );
+}
+
+.paperforge-related-section .pf-rel-role-methods,
+.paperforge-related-section .pf-rel-role-discussion {
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 12%,
+    transparent
+  );
+  color: var(--pf-accent, var(--text-accent));
+  border-color: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 28%,
+    transparent
+  );
+}

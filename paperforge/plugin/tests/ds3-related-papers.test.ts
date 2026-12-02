@@ -98,6 +98,7 @@ const SAMPLE_GRAPH: RelatedPapersResponseDto = {
           unit_id: "PEER01:u1",
           text: "Following Smith (2024), 75 Hz stimulation improved matrix synthesis.",
           section_title: "Methods",
+          bridge_role: "citation_context",
           pdf_anchor: {
             status: "exact",
             page: 3,
@@ -201,6 +202,7 @@ describe("DS-3 Related Papers UI", () => {
     expect(root.textContent).toContain("0.86");
     expect(root.textContent).toContain("p.3");
     expect(root.textContent).toContain("L3_exact");
+    expect(root.querySelector(".pf-rel-role-citation_context")).not.toBeNull();
 
     const btns = Array.from(
       root.querySelectorAll(".pf-rel-actions .pf-rel-btn")
