@@ -371,3 +371,60 @@ def test_closed_set_reference_matching_and_layered_bridge_selection(tmp_path: Pa
     assert p_rel["signals"]["cited_by_center"] is True
     assert p_rel["signals"]["citation"] == 1.0
     assert p_rel["bridge_evidence"][0]["bridge_role"] == "citation_context"
+
+
+def test_verified_vs_suspected_citation_classification() -> None:
+    from paperforge.retrieval.relations import (
+        classify_citation_mention,
+        score_and_build_relation_graph,
+    )
+
+    # Surname + year only -> suspected (not verified!)
+    lvl_susp = classify_citation_mention(
+        target_title="Pulsed Electromagnetic Fields Accelerate Osteochondral Repair",
+        target_doi="10.1000/pemf.2024",
+        target_first_author="Smith, Jane",
+        target_year=2024,
+        candidate_texts=["As reported earlier (Smith, 2024), outcomes improved."],
+    )
+    assert lvl_susp == "suspected"
+
+    # DOI or full title -> verified
+    lvl_ver = classify_citation_mention(
+        target_title="Pulsed Electromagnetic Fields Accelerate Osteochondral Repair",
+        target_doi="10.1000/pemf.2024",
+        target_first_author="Smith, Jane",
+        target_year=2024,
+        candidate_texts=["See DOI 10.1000/pemf.2024 for details."],
+    )
+    assert lvl_ver == "verified"
+
+    graph = score_and_build_relation_graph(
+        center={"zotero_key": "C1", "title": "Center", "year": 2024},
+        candidates=[
+            {
+                "zotero_key": "P_VER",
+                "title": "Verified Paper",
+                "semantic_sim": 0.70,
+                "cites_center": True,
+                "cited_by_center": False,
+                "citation_confidence": "verified",
+            },
+            {
+                "zotero_key": "P_SUSP",
+                "title": "Suspected Paper",
+                "semantic_sim": 0.70,
+                "cites_center": True,
+                "cited_by_center": False,
+                "citation_confidence": "suspected",
+            },
+        ],
+    )
+    by_key = {item["zotero_key"]: item for item in graph["related"]}
+    assert "citation" in by_key["P_VER"]["relation_types"]
+    assert by_key["P_VER"]["primary_type"] == "citation"
+    assert "suspected_citation" in by_key["P_SUSP"]["relation_types"]
+    assert "citation" not in by_key["P_SUSP"]["relation_types"]
+    assert by_key["P_SUSP"]["primary_type"] == "semantic"
+    assert by_key["P_SUSP"]["signals"]["citation"] == 0.35
+    assert by_key["P_SUSP"]["signals"]["citation_confidence"] == "suspected"

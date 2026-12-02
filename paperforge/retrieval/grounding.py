@@ -496,7 +496,7 @@ def _resolve_body_grounding(
         non_noise = [b for b in page_blks if str(b.get("role") or "").strip().lower() not in _NOISE_ROLES]
         candidates.extend(non_noise if non_noise else page_blks)
 
-    verified: list[tuple[float, float, int, int, str, list[float]]] = []
+    verified: list[tuple[float, float, bool, int, int, str, list[float]]] = []
     for blk in candidates:
         btxt = str(blk.get("text") or "").strip()
         if not btxt:
@@ -511,7 +511,8 @@ def _resolve_body_grounding(
 
         bfold = _fold_text(btxt)
         btok = _text_tokens(btxt)
-        if len(bfold) >= 24 and (bfold[:80] in unit_fold or unit_fold[:80] in bfold):
+        is_verbatim = bool(len(bfold) >= 24 and (bfold[:80] in unit_fold or unit_fold[:80] in bfold))
+        if is_verbatim:
             unit_align = 1.0
         elif len(btok) >= 2 and unit_tokens:
             unit_align = len(btok & unit_tokens) / len(btok)
@@ -523,17 +524,25 @@ def _resolve_body_grounding(
         q_ov = (len(btok & query_tokens) / len(query_tokens)) if query_tokens else 0.0
         bid = str(blk.get("block_id") or "").strip()
         anchor_id = f"p{page}:{bid}" if bid else f"p{page}:body"
-        verified.append((q_ov, unit_align, len(btok), page, anchor_id, nr))
+        verified.append((q_ov, unit_align, is_verbatim, len(btok), page, anchor_id, nr))
 
     if not verified:
         return {}
 
-    verified.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    best_q, best_u, _, best_page, best_aid, best_rect = verified[0]
+    verified.sort(key=lambda item: (item[0], item[1], int(item[2]), item[3]), reverse=True)
+    best_q, best_u, best_verbatim, _, best_page, best_aid, best_rect = verified[0]
+
+    has_close_competitor = any(
+        aid != best_aid
+        and abs(u_ov - best_u) <= 0.08
+        and abs(q_ov - best_q) <= 0.10
+        for q_ov, u_ov, _v, _lt, _p, aid, _nr in verified[1:]
+    )
+    is_exact = bool(best_verbatim or (best_u >= 0.85 and not has_close_competitor))
 
     rects = [best_rect]
     block_ids = [best_aid]
-    for q_ov, _u, _lt, page, aid, nr in verified[1:]:
+    for q_ov, _u, _v, _lt, page, aid, nr in verified[1:]:
         if page == best_page and aid != best_aid and best_q > 0.0 and q_ov >= 0.5 * best_q:
             rects.append(nr)
             block_ids.append(aid)
@@ -545,10 +554,10 @@ def _resolve_body_grounding(
     return {
         "source_block_ids": block_ids,
         "pdf_anchor": {
-            "status": "resolved",
+            "status": "resolved" if is_exact else "candidate",
             "page": best_page,
             "rects": rects,
-            "grounding_tier": "exact",
+            "grounding_tier": "exact" if is_exact else "candidate",
             "anchor_id": block_ids[0],
             "confidence": conf,
         },

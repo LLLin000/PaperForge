@@ -19768,6 +19768,16 @@ body.theme-dark.pf-theme-obsidian,
   stroke-opacity: 0.78;
 }
 
+.paperforge-related-section .pf-rel-edge-suspected {
+  stroke: color-mix(
+    in srgb,
+    var(--color-orange, #d97706) 65%,
+    var(--text-muted)
+  );
+  stroke-opacity: 0.52;
+  stroke-dasharray: 2.5 3;
+}
+
 .paperforge-related-section
   .pf-rel-svg.has-selection
   .pf-rel-edge:not(.is-selected) {
@@ -19866,6 +19876,22 @@ body.theme-dark.pf-theme-obsidian,
     var(--background-primary)
   );
   stroke: var(--color-orange, #d97706);
+}
+
+.paperforge-related-section
+  .pf-rel-node-spoke.is-suspected
+  .pf-rel-node-circle-spoke {
+  fill: color-mix(
+    in srgb,
+    var(--color-orange, #d97706) 10%,
+    var(--background-primary)
+  );
+  stroke: color-mix(
+    in srgb,
+    var(--color-orange, #d97706) 70%,
+    var(--text-muted)
+  );
+  stroke-dasharray: 2.5 2;
 }
 
 .paperforge-related-section
@@ -20018,6 +20044,21 @@ body.theme-dark.pf-theme-obsidian,
     var(--color-orange, #d97706) 30%,
     transparent
   );
+}
+
+.paperforge-related-section .pf-rel-tag-suspected_citation {
+  background: color-mix(in srgb, var(--color-orange, #d97706) 8%, transparent);
+  color: color-mix(
+    in srgb,
+    var(--color-orange, #d97706) 80%,
+    var(--text-muted)
+  );
+  border-color: color-mix(
+    in srgb,
+    var(--color-orange, #d97706) 24%,
+    transparent
+  );
+  border-style: dashed;
 }
 
 .paperforge-related-section .pf-rel-tag-semantic {

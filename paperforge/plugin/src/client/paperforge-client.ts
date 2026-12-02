@@ -1183,6 +1183,7 @@ export interface RelatedPaperSignalDto {
   semantic: number;
   lexical: number;
   citation: number;
+  citation_confidence?: string;
   cites_center: boolean;
   cited_by_center: boolean;
   metadata: number;

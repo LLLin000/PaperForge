@@ -21,8 +21,8 @@ from paperforge.memory.db import ensure_vec_extension, get_memory_db_path, open_
 from paperforge.retrieval import PaperOcrGroundingCache, resolve_hit_grounding
 from paperforge.retrieval.evidence import build_evidence_contract
 from paperforge.retrieval.relations import (
+    classify_citation_mention,
     compute_normalized_centroid,
-    detect_citation_mention,
     extract_normalized_doi,
     l2_distance_to_cosine,
     match_reference_lines_against_catalog,
@@ -424,19 +424,34 @@ def find_related_papers(
             else:
                 sem_sim = None
 
-            cites_center = (zkey in incoming_ref_citing_keys) or detect_citation_mention(
-                target_title=center.get("title"),
-                target_doi=center.get("doi"),
-                target_first_author=center.get("first_author"),
-                target_year=center.get("year"),
-                candidate_texts=cand_texts.get(zkey, []),
+            in_level = (
+                "verified"
+                if (zkey in incoming_ref_citing_keys)
+                else classify_citation_mention(
+                    target_title=center.get("title"),
+                    target_doi=center.get("doi"),
+                    target_first_author=center.get("first_author"),
+                    target_year=center.get("year"),
+                    candidate_texts=cand_texts.get(zkey, []),
+                )
             )
-            cited_by_center = (zkey in outgoing_ref_cited_keys) or detect_citation_mention(
-                target_title=cand_meta.get("title"),
-                target_doi=cand_meta.get("doi"),
-                target_first_author=cand_meta.get("first_author"),
-                target_year=cand_meta.get("year"),
-                candidate_texts=center_ref_texts,
+            out_level = (
+                "verified"
+                if (zkey in outgoing_ref_cited_keys)
+                else classify_citation_mention(
+                    target_title=cand_meta.get("title"),
+                    target_doi=cand_meta.get("doi"),
+                    target_first_author=cand_meta.get("first_author"),
+                    target_year=cand_meta.get("year"),
+                    candidate_texts=center_ref_texts,
+                )
+            )
+            cites_center = in_level != "none"
+            cited_by_center = out_level != "none"
+            citation_confidence = (
+                "verified"
+                if "verified" in (in_level, out_level)
+                else ("suspected" if "suspected" in (in_level, out_level) else "none")
             )
 
             candidates_payload.append(
@@ -446,6 +461,7 @@ def find_related_papers(
                     "lexical_sim": cand_lex.get(zkey, 0.0),
                     "cites_center": cites_center,
                     "cited_by_center": cited_by_center,
+                    "citation_confidence": citation_confidence,
                     "asset_status": "ready",
                     "bridge_evidence": [],
                 }

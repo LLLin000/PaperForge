@@ -186,16 +186,24 @@ def build_evidence_contract(hit: dict[str, Any]) -> EvidenceResult:
 
     fallback_page = anchor_page or (page_span[0] if page_span and page_span[0] >= 1 else None)
     if isinstance(raw_anchor, dict) and anchor_rects and fallback_page:
+        raw_tier = str(raw_anchor.get("grounding_tier") or "exact").strip().lower()
+        is_exact_anchor = raw_tier == "exact"
         pdf_anchor = PdfAnchor(
-            status="resolved",
+            status="resolved" if is_exact_anchor else "candidate",
             page=fallback_page,
             rects=anchor_rects,
-            grounding_tier=str(raw_anchor.get("grounding_tier") or "exact"),
+            grounding_tier="exact" if is_exact_anchor else "candidate",
             anchor_id=str(raw_anchor.get("anchor_id") or (source_block_ids[0] if source_block_ids else "")),
-            confidence=float(raw_anchor.get("confidence") or 1.0),
+            confidence=float(raw_anchor.get("confidence") or (1.0 if is_exact_anchor else 0.7)),
         )
-        grounding_status = "exact"
-        localization_tier = "L3_exact"
+        if is_exact_anchor:
+            grounding_status = "exact"
+            localization_tier = "L3_exact"
+        else:
+            grounding_status = "candidate"
+            localization_tier = "L2_page"
+            if "candidate_block_grounding" not in quality_hints:
+                quality_hints.append("candidate_block_grounding")
     elif fallback_page:
         pdf_anchor = PdfAnchor(
             status="page_fallback",
