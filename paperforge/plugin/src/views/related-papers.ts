@@ -119,7 +119,7 @@ function renderHubSpokeSvg(
     createSvgEl("circle", {
       cx,
       cy,
-      r: 19,
+      r: 21,
       class: "pf-rel-node-circle-center",
     })
   );

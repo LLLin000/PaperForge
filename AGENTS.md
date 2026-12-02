@@ -73,6 +73,11 @@ One logical change per commit. A logical change is: a bug fix, a feature, a refa
 
 Record user-visible behavior changes in the release notes and keep the public documentation aligned with the shipped command surface.
 
+### 6. UI visual verification & outcome summaries
+
+- **UI changes require screenshots**: Whenever a task adds or modifies Obsidian plugin UI, layout, or styling, render real `@2x` screenshots (Light + Dark themes and key interactive states using the actual `styles.css` and view components), inspect them visually before finishing, fix any layout/contrast/clipping defects, and include the screenshots in the final response.
+- **Outcome-first summaries**: Every final summary must explicitly state both **what was changed** (components/capabilities) and **what concrete user-visible effect / UX behavior it achieves** — never stop at a bare file list or test counts.
+
 ---
 
 ## Agent skills

@@ -19671,7 +19671,7 @@ body.theme-dark.pf-theme-obsidian,
 
 .paperforge-related-section .pf-rel-node-label-center {
   fill: var(--text-on-accent, #ffffff);
-  font-size: 8.5px;
+  font-size: 7.5px;
   font-weight: 600;
 }
 
@@ -19790,7 +19790,7 @@ body.theme-dark.pf-theme-obsidian,
 
 .paperforge-related-section .pf-rel-tag-citation {
   background: color-mix(in srgb, var(--color-orange, #d97706) 14%, transparent);
-  color: var(--color-orange, #b45309);
+  color: var(--color-orange, #d97706);
   border-color: color-mix(
     in srgb,
     var(--color-orange, #d97706) 30%,
@@ -19848,7 +19848,7 @@ body.theme-dark.pf-theme-obsidian,
 
 .paperforge-related-section .pf-rel-tier-l3 {
   background: color-mix(in srgb, var(--color-green, #16a34a) 16%, transparent);
-  color: var(--color-green, #15803d);
+  color: var(--color-green, #16a34a);
 }
 
 .paperforge-related-section .pf-rel-tier-l2 {
