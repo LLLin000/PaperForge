@@ -422,6 +422,11 @@ const LANG: Record<string, Record<string, string>> = {
     rel_role_introduction: "Intro",
     rel_role_abstract: "Abstract",
     rel_role_body: "Body",
+    rel_graph_axis_earlier: "Earlier",
+    rel_graph_axis_later: "Newer",
+    rel_graph_legend_citation: "Citation",
+    rel_graph_legend_semantic: "Semantic",
+    rel_graph_legend_center: "Current",
     // ── Installation Navigation (Issue #77) ──
     md_select_installation: "Foundation",
     md_select_library: "Library",
@@ -2611,6 +2616,11 @@ const LANG: Record<string, Record<string, string>> = {
     rel_role_introduction: "引言",
     rel_role_abstract: "摘要",
     rel_role_body: "正文",
+    rel_graph_axis_earlier: "早期基础",
+    rel_graph_axis_later: "后续演进",
+    rel_graph_legend_citation: "引文",
+    rel_graph_legend_semantic: "语义",
+    rel_graph_legend_center: "当前",
     // ── 控制中心重设计 (#83–#93) ──
     cc_module_foundation: "基础环境",
     cc_module_agent: "Agent 集成",
