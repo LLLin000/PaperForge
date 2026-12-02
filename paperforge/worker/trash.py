@@ -183,8 +183,13 @@ def list_trash(vault: Path) -> list[dict[str, Any]]:
     if len(manifest_paths) >= 32:
         from concurrent.futures import ThreadPoolExecutor
 
+        def _read_batch(batch: list[Path]) -> list[dict[str, Any] | None]:
+            return [_read_one(mp) for mp in batch]
+
+        batches = [manifest_paths[i : i + 32] for i in range(0, len(manifest_paths), 32)]
         with ThreadPoolExecutor(max_workers=8) as pool:
-            loaded = list(pool.map(_read_one, manifest_paths))
+            futs = [pool.submit(_read_batch, b) for b in batches]
+            loaded = [r for f in futs for r in f.result()]
     else:
         loaded = [_read_one(mp) for mp in manifest_paths]
     return [r for r in loaded if r is not None]
@@ -377,8 +382,15 @@ def purge_trash_records(
     if len(targets) >= 16:
         from concurrent.futures import ThreadPoolExecutor
 
+        def _delete_batch(
+            batch: list[tuple[str, Path]],
+        ) -> list[tuple[str, Path, int, str | None]]:
+            return [_delete_one(item) for item in batch]
+
+        batches = [targets[i : i + 16] for i in range(0, len(targets), 16)]
         with ThreadPoolExecutor(max_workers=4) as pool:
-            outcomes = list(pool.map(_delete_one, targets))
+            futs = [pool.submit(_delete_batch, b) for b in batches]
+            outcomes = [res for f in futs for res in f.result()]
     else:
         outcomes = [_delete_one(item) for item in targets]
 
