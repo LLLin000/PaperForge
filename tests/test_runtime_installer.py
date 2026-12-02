@@ -512,4 +512,15 @@ def test_append_installer_log_only_writes_existing_log(tmp_path: Path) -> None:
     assert log_file.read_text(encoding="utf-8") == "header\ndetail line\n"
 
 
+def test_is_minimum_python_bounds_supported_versions(tmp_path: Path, monkeypatch) -> None:
+    versions = iter([(3, 10, 12), (3, 11, 9), (3, 14, 0), (3, 15, 2)])
+    monkeypatch.setattr(runtime_installer, "_probe_version", lambda *a, **kw: next(versions))
+
+    assert runtime_installer._is_minimum_python("py310", cwd=tmp_path) is False
+    assert runtime_installer._is_minimum_python("py311", cwd=tmp_path) is True
+    assert runtime_installer._is_minimum_python("py314", cwd=tmp_path) is True
+    assert runtime_installer._is_minimum_python("py315", cwd=tmp_path) is False
+
+
+
 

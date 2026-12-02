@@ -408,7 +408,7 @@ export function paperforgeEnrichedEnv(): Record<string, string | undefined> {
       (home ? path.join(home, "AppData", "Local") : "");
     const programFiles =
       env.ProgramFiles || process.env.ProgramFiles || "C:\\Program Files";
-    for (const ver of ["Python313", "Python312", "Python311"]) {
+    for (const ver of ["Python314", "Python313", "Python312", "Python311"]) {
       if (localAppData) {
         const pyDir = path.join(localAppData, "Programs", "Python", ver);
         tailExtras.push(pyDir, path.join(pyDir, "Scripts"));
@@ -458,6 +458,9 @@ export interface NodeProcessTransportOptions {
 }
 
 /** Interpreter names to probe, most specific first. */
+export const MIN_SUPPORTED_PYTHON_MINOR = 11;
+export const MAX_SUPPORTED_PYTHON_MINOR = 14;
+
 export function basePythonCandidates(
   platform: NodeJS.Platform = process.platform
 ): string[] {
@@ -584,8 +587,9 @@ export class NodeProcessTransport implements Transport {
     const probes: Array<{ cmd: string; preArgs: string[] }> =
       basePythonCandidates().map((cmd) => ({ cmd, preArgs: [] }));
     if (process.platform === "win32") {
-      // If `py` defaults to an older Python (<3.11), probe explicit 3.11+ py launcher tags.
+      // If `py` defaults to an unsupported Python (<3.11 or >=3.15), probe explicit 3.11–3.14 py launcher tags.
       probes.push(
+        { cmd: "py", preArgs: ["-3.14"] },
         { cmd: "py", preArgs: ["-3.13"] },
         { cmd: "py", preArgs: ["-3.12"] },
         { cmd: "py", preArgs: ["-3.11"] }
@@ -601,7 +605,14 @@ export class NodeProcessTransport implements Transport {
           env: probeEnv,
         });
         const match = /Python\s+(\d+)\.(\d+)/.exec(String(out));
-        if (!match || Number(match[1]) < 3 || Number(match[2]) < 11) continue;
+        if (
+          !match ||
+          Number(match[1]) !== 3 ||
+          Number(match[2]) < MIN_SUPPORTED_PYTHON_MINOR ||
+          Number(match[2]) > MAX_SUPPORTED_PYTHON_MINOR
+        ) {
+          continue;
+        }
         try {
           const exe = String(
             this._execFileSyncFn(

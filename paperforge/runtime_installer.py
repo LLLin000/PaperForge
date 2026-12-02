@@ -41,6 +41,7 @@ from paperforge.runtime_uv import (
 )
 
 MIN_PYTHON = (3, 11)
+MAX_PYTHON_EXCLUSIVE = (3, 15)
 # The `vector` extra installs exactly these; `chromadb` is the opt-in
 # `legacy-vector` extra and must never be required of a managed runtime
 # (the same split as paperforge.setup.runtime.VECTOR_CAPABILITY_IMPORTS).
@@ -216,7 +217,7 @@ def _probe_version(python: str, *, cwd: Path) -> tuple[int, ...] | None:
 
 def _is_minimum_python(python: str, *, cwd: Path) -> bool:
     version = _probe_version(python, cwd=cwd)
-    return version is not None and version >= MIN_PYTHON
+    return version is not None and MIN_PYTHON <= version < MAX_PYTHON_EXCLUSIVE
 
 
 def _managed_python(venv_dir: Path) -> Path:
@@ -633,7 +634,7 @@ def _install_runtime_locked(
         )
     if python_source == "system" and not _is_minimum_python(base_python_resolved, cwd=runtime_dir):
         raise RuntimeInstallError(
-            "runtime.python_too_old", "The selected Python interpreter is older than 3.11.", base_python_resolved
+            "runtime.python_too_old", "The selected Python interpreter must be Python 3.11–3.14.", base_python_resolved
         )
 
     if not force and wheel is None:
