@@ -52,6 +52,7 @@ class OCRMaintenanceRow:
     pipeline_version: str = ""
     has_meta: bool = False
     meta_unreadable: bool = False
+    derived_stale: bool = False
     def __post_init__(self) -> None:
         df = self.compute_display_fields(
             status=self.status, health_overall=self.health,
@@ -200,6 +201,7 @@ class OCRMaintenanceRow:
             "fulltext_drift_reason": self.fulltext_drift_reason,
             "fulltext_path": _safe_str(self.fulltext_path),
             "structured_content_hash": _safe_str(self.structured_content_hash),
+            "derived_stale": bool(self.derived_stale),
         }
 
 
@@ -398,6 +400,9 @@ def collect_maintenance_rows(
     from paperforge.worker._utils import pipeline_paths
     from paperforge.worker.asset_index import read_index
     from paperforge.worker.ocr_artifacts import artifact_paths_for_root
+    from paperforge.worker.ocr_versions import expected_derived_payload, is_derived_asset_stale
+
+    expected_derived = expected_derived_payload()
 
     paths = pipeline_paths(vault)
     ocr_root = paths["ocr"]
@@ -515,6 +520,11 @@ def collect_maintenance_rows(
         row.pipeline_version = str(meta.get("ocr_pipeline_version") or "")
         row.has_meta = meta_exists
         row.meta_unreadable = meta_unreadable
+        row.derived_stale = (
+            is_derived_asset_stale(meta, expected_derived=expected_derived)
+            if (meta_exists and not meta_unreadable)
+            else meta_unreadable
+        )
         if include_drift:
             drift_state = get_fulltext_drift_state(
                 artifacts.compat_fulltext, meta.get("machine_fulltext_hash")

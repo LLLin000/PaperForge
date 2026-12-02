@@ -283,19 +283,58 @@ def _ocr_rebuild_derived_preflight(ctx: ActionContext, request: ActionRequest) -
     )
 
 
+def _resolve_rebuild_workers(key_count: int) -> int:
+    """Return bounded worker count for local derived OCR rebuild."""
+    import os
+
+    raw = os.environ.get("PAPERFORGE_REBUILD_WORKERS", "").strip()
+    if raw:
+        try:
+            return min(8, max(0, int(raw)))
+        except ValueError:
+            pass
+    if key_count <= 2:
+        return 0
+    return min(4, max(1, (os.cpu_count() or 2) // 2))
+
+
 def _ocr_rebuild_derived_handler(ctx: ActionContext, request: ActionRequest) -> PFResult:
-    """#168/T7 P0-1: local derived-layer rebuild with stream hooks."""
+    """#168/T7 P0-1: local derived-layer rebuild with stream hooks (resumable & stale-first)."""
     from paperforge import __version__ as PF_VERSION
     from paperforge.core.errors import ErrorCode
     from paperforge.core.result import PFError, PFResult
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
 
+    already_current = 0
     if request.scope.kind == "all":
-        # #169 corrective: all-scope must resolve the rebuildable keys —
-        # passing [] would silently rebuild zero papers.
+        # #169 corrective: all-scope resolves rebuildable keys; DS-4 filters to
+        # stale/degraded papers first so stopping and resuming skips completed ones.
         from paperforge.worker.ocr_maintenance import collect_maintenance_rows
 
-        keys = [r.key for r in collect_maintenance_rows(ctx.vault) if r.can_rebuild]
+        rows = collect_maintenance_rows(ctx.vault, include_drift=False)
+        rebuildable = [r for r in rows if r.can_rebuild]
+        keys = [
+            r.key
+            for r in rebuildable
+            if r.derived_stale
+            or r.display_action == "rebuild_result"
+            or r.status == "done_incomplete"
+        ]
+        already_current = max(0, len(rebuildable) - len(keys))
+        if not keys:
+            return PFResult(
+                ok=True,
+                command="action run",
+                version=PF_VERSION,
+                data={
+                    "rebuilt": [],
+                    "failed": [],
+                    "skipped": [],
+                    "already_current": already_current,
+                    "resumable": True,
+                },
+                successful_keys=None,
+            )
     else:
         keys = list(request.scope.keys)
 
@@ -316,7 +355,7 @@ def _ocr_rebuild_derived_handler(ctx: ActionContext, request: ActionRequest) -> 
         result = run_derived_rebuild_for_keys(
             ctx.vault,
             keys,
-            parallel=0,
+            parallel=_resolve_rebuild_workers(len(keys)),
             on_progress=_on_progress if hooks is not None else None,
             stop_check=hooks.is_stopped if hooks is not None else None,
         )
@@ -340,6 +379,8 @@ def _ocr_rebuild_derived_handler(ctx: ActionContext, request: ActionRequest) -> 
         "rebuilt": success,
         "failed": failed,
         "skipped": [s.get("key") for s in skipped],
+        "already_current": already_current,
+        "resumable": True,
     }
     if cancelled:
         data["exit_code"] = 130

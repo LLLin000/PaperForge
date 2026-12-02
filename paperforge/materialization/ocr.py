@@ -241,7 +241,7 @@ def is_old_pipeline(paper_dir: Path, meta: Any = None) -> bool:
     than the current one — the product may be structurally fine (current)
     or incomplete, but the version fact is part of the state machine."""
     try:
-        from paperforge.worker.ocr_versions import OCR_PIPELINE_VERSION
+        from paperforge.worker.ocr_versions import is_derived_asset_stale
     except Exception:  # noqa: BLE001
         return False
     if meta is META_MISSING:
@@ -250,8 +250,11 @@ def is_old_pipeline(paper_dir: Path, meta: Any = None) -> bool:
         meta = read_meta(paper_dir)
     if not meta:
         return False
-    v = str(meta.get("ocr_pipeline_version", "") or "")
-    return bool(v) and v != OCR_PIPELINE_VERSION
+    if meta.get("derived_stale") is True:
+        return True
+    if isinstance(meta.get("derived_version"), dict) or str(meta.get("ocr_pipeline_version", "") or ""):
+        return is_derived_asset_stale(meta)
+    return False
 
 
 def top_state(paper_dir: Path | None, meta: Any = None) -> str | None:
