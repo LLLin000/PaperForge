@@ -427,6 +427,11 @@ def inspect_ocr_asset_facts(
     stored_fp = str(raw_ver.get("pdf_fingerprint") or "").strip()
     result_json_hash = str(raw_ver.get("result_json_hash") or "").strip()
     derived_stale = bool(isinstance(meta, dict) and meta.get("derived_stale") is True)
+    derived_version_stale = False
+    if isinstance(meta, dict):
+        from paperforge.worker.ocr_versions import is_derived_asset_stale
+
+        derived_version_stale = bool(is_derived_asset_stale(meta))
     meta_status = str(meta.get("ocr_status") or "").strip().lower() if isinstance(meta, dict) else ""
 
     cur_fp = ""
@@ -498,6 +503,13 @@ def inspect_ocr_asset_facts(
         "state": state,
         "usable": usable,
         "can_rebuild_derived": can_rebuild_derived,
+        "derived_version_stale": derived_version_stale,
+        "can_upgrade_derived": bool(
+            source_identity != "replaced"
+            and raw_asset == "valid"
+            and derived_version_stale
+            and derived_asset == "valid"
+        ),
         "meta_present": meta_exists,
         "blocks_valid": blocks_valid,
         "tree_valid": tree_valid,

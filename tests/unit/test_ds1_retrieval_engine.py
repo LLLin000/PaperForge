@@ -407,3 +407,62 @@ def test_standard_retrieve_uses_ds1a_r6_and_batch_invalidation_matches(tmp_path:
                     assert m0["paper_id"] == "P1"
                     assert m0["zotero_key"] == "P1"
                     assert m0["status"]["localization_tier"] == "L2_page"
+
+
+def test_grounding_strict_exact_vs_candidate_tier(tmp_path: Path) -> None:
+    from paperforge.retrieval.evidence import build_evidence_contract
+    from paperforge.retrieval.grounding import resolve_hit_grounding
+
+    ocr_root = tmp_path / "ocr"
+    sdir = ocr_root / "P_STRICT" / "structure"
+    sdir.mkdir(parents=True)
+    blocks = [
+        {
+            "page": 2,
+            "block_id": 1,
+            "role": "body",
+            "page_width": 1000,
+            "page_height": 1000,
+            "bbox": [100, 100, 450, 200],
+            "text": "Daily 75 Hz pulsed electromagnetic stimulation accelerated osteochondral repair in rabbits.",
+        },
+        {
+            "page": 2,
+            "block_id": 2,
+            "role": "body",
+            "page_width": 1000,
+            "page_height": 1000,
+            "bbox": [100, 220, 450, 320],
+            "text": "Daily 75 Hz pulsed electromagnetic stimulation accelerated osteochondral repair in rats.",
+        },
+    ]
+    (sdir / "blocks.structured.jsonl").write_text(
+        "\n".join(json.dumps(b) for b in blocks) + "\n", encoding="utf-8"
+    )
+
+    # 1. Verbatim unique match -> L3_exact
+    hit_exact = {
+        "paper_id": "P_STRICT",
+        "unit_id": "P_STRICT:u1",
+        "source": "body",
+        "text": "Daily 75 Hz pulsed electromagnetic stimulation accelerated osteochondral repair in rabbits.",
+        "page_span": [2, 2],
+    }
+    hit_exact.update(resolve_hit_grounding(ocr_root, hit_exact, query="75 Hz rabbits"))
+    ev_exact = build_evidence_contract(hit_exact).to_dict()
+    assert ev_exact["status"]["grounding_status"] == "exact"
+    assert ev_exact["status"]["localization_tier"] == "L3_exact"
+
+    # 2. Ambiguous token-overlap match without verbatim hit -> candidate (L2_page, never L3_exact)
+    hit_cand = {
+        "paper_id": "P_STRICT",
+        "unit_id": "P_STRICT:u2",
+        "source": "body",
+        "text": "Electromagnetic stimulation at 75 Hz accelerated repair across animal models.",
+        "page_span": [2, 2],
+    }
+    hit_cand.update(resolve_hit_grounding(ocr_root, hit_cand, query="75 Hz"))
+    ev_cand = build_evidence_contract(hit_cand).to_dict()
+    assert ev_cand["status"]["grounding_status"] == "candidate"
+    assert ev_cand["status"]["localization_tier"] == "L2_page"
+    assert "candidate_block_grounding" in ev_cand["status"]["quality_hints"]

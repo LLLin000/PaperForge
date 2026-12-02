@@ -30,6 +30,8 @@ function relationTypeLabel(type: string): string {
   switch (type) {
     case "citation":
       return t("rel_type_citation");
+    case "suspected_citation":
+      return t("rel_type_suspected_citation");
     case "semantic":
       return t("rel_type_semantic");
     case "collection":
@@ -475,6 +477,8 @@ function renderHubSpokeSvg(
   for (const node of sortedForEdges) {
     const { x, y, r, item } = node;
     const isCitation = item.relation_types.includes("citation");
+    const isSuspected =
+      !isCitation && item.relation_types.includes("suspected_citation");
     const isSelected = selectedKey === item.zotero_key;
     const citedByCenter = Boolean(item.signals?.cited_by_center);
 
@@ -497,7 +501,11 @@ function renderHubSpokeSvg(
       d: pathD,
       class: [
         "pf-rel-edge",
-        isCitation ? "pf-rel-edge-citation" : "pf-rel-edge-semantic",
+        isCitation
+          ? "pf-rel-edge-citation"
+          : isSuspected
+            ? "pf-rel-edge-suspected"
+            : "pf-rel-edge-semantic",
         isSelected ? "is-selected" : "",
       ]
         .filter(Boolean)
@@ -522,13 +530,15 @@ function renderHubSpokeSvg(
   for (const { x, y, r, item } of sortedForNodes) {
     const isSelected = selectedKey === item.zotero_key;
     const isCitation = item.relation_types.includes("citation");
+    const isSuspected =
+      !isCitation && item.relation_types.includes("suspected_citation");
     const hasBridge = (item.bridge_evidence?.length ?? 0) > 0;
 
     const g = createSvgEl("g", {
       class: [
         "pf-rel-node",
         "pf-rel-node-spoke",
-        isCitation ? "is-citation" : "",
+        isCitation ? "is-citation" : isSuspected ? "is-suspected" : "",
         isSelected ? "is-selected" : "",
       ]
         .filter(Boolean)

@@ -15,6 +15,8 @@ def run(args: argparse.Namespace) -> int:
     json_output = bool(getattr(args, "json", False))
     do_rollback = bool(getattr(args, "rollback", False))
     do_heal = bool(getattr(args, "heal", False))
+    do_refresh_assets = bool(getattr(args, "refresh_assets", False))
+    do_reset_backoff = bool(getattr(args, "reset_backoff", False))
     audit_only = bool(getattr(args, "page_cache_audit_only", False))
     raw_apply = bool(getattr(args, "apply", False))
     raw_dry_run = bool(getattr(args, "dry_run", False))
@@ -34,7 +36,7 @@ def run(args: argparse.Namespace) -> int:
     zotero_selected_collections = getattr(args, "zotero_selected_collections", None)
     zotero_data_dir = getattr(args, "zotero_data_dir", None)
 
-    if audit_only and (not do_heal or do_rollback or raw_apply or raw_dry_run or raw_plan):
+    if audit_only and (not do_heal or do_rollback or raw_apply or raw_dry_run or raw_plan or do_refresh_assets):
         msg = "--page-cache-audit-only requires --heal without other upgrade modes."
         err_result = PFResult(
             ok=False, command="upgrade", version=__version__,
@@ -43,7 +45,16 @@ def run(args: argparse.Namespace) -> int:
         print(err_result.to_json() if json_output else f"upgrade error: {msg}")
         return 2
 
-    if fast_cutover and not raw_apply and not raw_dry_run and not raw_plan and not do_rollback and not do_heal:
+    if do_reset_backoff and not do_refresh_assets:
+        msg = "--reset-backoff requires --refresh-assets."
+        err_result = PFResult(
+            ok=False, command="upgrade", version=__version__,
+            error=PFError(code=ErrorCode.VALIDATION_ERROR, message=msg),
+        )
+        print(err_result.to_json() if json_output else f"upgrade error: {msg}")
+        return 2
+
+    if fast_cutover and not raw_apply and not raw_dry_run and not raw_plan and not do_rollback and not do_heal and not do_refresh_assets:
         msg = "--fast-cutover requires --apply. Use --apply --fast-cutover to execute cutover."
         err_result = PFResult(
             ok=False,
@@ -65,6 +76,18 @@ def run(args: argparse.Namespace) -> int:
     try:
         if do_rollback:
             data = rollback_vault_upgrade(vault)
+        elif do_refresh_assets:
+            from paperforge.services.background_maintenance import (
+                DEFAULT_MAX_PAPERS,
+                run_background_asset_maintenance,
+            )
+
+            data = run_background_asset_maintenance(
+                vault,
+                max_papers=heal_limit or DEFAULT_MAX_PAPERS,
+                dry_run=raw_dry_run or raw_plan,
+                reset_backoff=do_reset_backoff,
+            )
         elif do_heal:
             data = heal_vault_progressive(
                 vault,
@@ -117,7 +140,7 @@ def run(args: argparse.Namespace) -> int:
     if json_output:
         print(result.to_json())
     else:
-        if do_rollback or do_heal:
+        if do_rollback or do_heal or do_refresh_assets:
             print(f"upgrade: {data}")
             return 0
         plan = data if not apply_changes else data.get("post_check", {})

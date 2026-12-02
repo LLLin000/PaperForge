@@ -119,6 +119,13 @@ def ocr_doctor(
                 logger.debug("best-effort ocr_doctor cache write skipped: %s", exc)
         return res
 
+    if not live and os.environ.get("PAPERFORGE_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        return {
+            "level": 3,
+            "passed": True,
+            "message": "Offline mode: remote reachability check skipped.",
+        }
+
     try:
         resp = requests.post(
             job_url,

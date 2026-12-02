@@ -216,6 +216,38 @@ describe("DS-3 Related Papers UI", () => {
     expect(onOpenBridgeSplit).toHaveBeenCalledTimes(1);
   });
 
+  it("distinguishes suspected_citation from verified citation in SVG and badges", () => {
+    const root = document.createElement("div");
+    renderRelatedPapersPanel(root, {
+      data: {
+        ...SAMPLE_GRAPH,
+        related: [
+          {
+            ...SAMPLE_GRAPH.related[0],
+            zotero_key: "SUSP01",
+            primary_type: "semantic",
+            relation_types: ["semantic", "suspected_citation"],
+            signals: {
+              ...SAMPLE_GRAPH.related[0].signals,
+              citation: 0.35,
+              citation_confidence: "suspected",
+            },
+          },
+        ],
+      },
+      loading: false,
+      error: null,
+      selectedKey: null,
+      onSelectPaper: () => {},
+      onOpenRelatedNote: () => {},
+      onJumpToBridgeEvidence: () => {},
+    });
+
+    expect(root.querySelector(".pf-rel-edge-suspected")).not.toBeNull();
+    expect(root.querySelector(".pf-rel-edge-citation")).toBeNull();
+    expect(root.querySelector(".pf-rel-tag-suspected_citation")).not.toBeNull();
+  });
+
   it("wires ev-explore-related button in evidence-list", () => {
     const root = document.createElement("div");
     const onExploreRelated = vi.fn();

@@ -134,21 +134,23 @@ def _normalize_title_snippet(title: str | None) -> str:
     return cleaned.strip()
 
 
-def detect_citation_mention(
+def classify_citation_mention(
     *,
     target_title: str | None,
     target_doi: str | None,
     target_first_author: str | None,
     target_year: int | str | None,
     candidate_texts: Sequence[str],
-) -> bool:
-    """Return True if any candidate text explicitly mentions the target paper.
+) -> str:
+    """Classify citation evidence strength across ``candidate_texts``.
 
-    Matches via normalized DOI, ``Surname ... Year`` proximity, or a >=24-char
-    normalized title substring. Pure regex/string matching, no network calls.
+    Returns:
+      - ``"verified"``: normalized DOI (>=8 chars) or normalized title (>=24 chars) match.
+      - ``"suspected"``: only ``Surname ... Year`` proximity regex match.
+      - ``"none"``: no match.
     """
     if not candidate_texts:
-        return False
+        return "none"
 
     doi_clean = (target_doi or "").strip().lower()
     if doi_clean.startswith("https://doi.org/"):
@@ -168,17 +170,39 @@ def detect_citation_mention(
     title_norm = _normalize_title_snippet(target_title)
     title_probe = title_norm[:64] if len(title_norm) >= 24 else ""
 
+    saw_suspected = False
     for raw_text in candidate_texts:
         if not raw_text:
             continue
         lower = raw_text.lower()
         if doi_clean and len(doi_clean) >= 8 and doi_clean in lower:
-            return True
-        if author_year_re is not None and author_year_re.search(raw_text):
-            return True
+            return "verified"
         if title_probe and title_probe in _normalize_title_snippet(raw_text):
-            return True
-    return False
+            return "verified"
+        if author_year_re is not None and author_year_re.search(raw_text):
+            saw_suspected = True
+    return "suspected" if saw_suspected else "none"
+
+
+def detect_citation_mention(
+    *,
+    target_title: str | None,
+    target_doi: str | None,
+    target_first_author: str | None,
+    target_year: int | str | None,
+    candidate_texts: Sequence[str],
+) -> bool:
+    """Return True if any candidate text explicitly mentions the target paper."""
+    return (
+        classify_citation_mention(
+            target_title=target_title,
+            target_doi=target_doi,
+            target_first_author=target_first_author,
+            target_year=target_year,
+            candidate_texts=candidate_texts,
+        )
+        != "none"
+    )
 
 
 def _metadata_affinity(
@@ -254,12 +278,19 @@ def score_and_build_relation_graph(
 
         cites_center = bool(cand.get("cites_center"))
         cited_by_center = bool(cand.get("cited_by_center"))
-        if cites_center and cited_by_center:
-            cit_score = 1.0
-        elif cites_center or cited_by_center:
-            cit_score = 0.85
+        raw_conf = str(cand.get("citation_confidence") or "").strip().lower()
+        if raw_conf in ("verified", "suspected", "none"):
+            cit_conf = raw_conf
+        else:
+            cit_conf = "verified" if (cites_center or cited_by_center) else "none"
+
+        if cit_conf == "verified" and (cites_center or cited_by_center):
+            cit_score = 1.0 if (cites_center and cited_by_center) else 0.85
+        elif cit_conf == "suspected" and (cites_center or cited_by_center):
+            cit_score = 0.35
         else:
             cit_score = 0.0
+            cit_conf = "none"
 
         meta_score, meta_tags = _metadata_affinity(center, cand)
 
@@ -268,7 +299,7 @@ def score_and_build_relation_graph(
         else:
             total = 0.50 * lex_score + 0.30 * cit_score + 0.20 * meta_score
 
-        if total < min_score and cit_score == 0.0:
+        if total < min_score and cit_conf != "verified":
             continue
 
         rel_types: list[str] = []
@@ -276,8 +307,10 @@ def score_and_build_relation_graph(
             rel_types.append("semantic")
         elif not has_semantic and lex_score >= 0.25:
             rel_types.append("lexical")
-        if cit_score > 0.0:
+        if cit_conf == "verified":
             rel_types.append("citation")
+        elif cit_conf == "suspected":
+            rel_types.append("suspected_citation")
         for tag in meta_tags:
             if tag not in rel_types:
                 rel_types.append(tag)
@@ -286,7 +319,7 @@ def score_and_build_relation_graph(
 
         primary_type = (
             "citation"
-            if cit_score > 0.0
+            if cit_conf == "verified"
             else ("semantic" if "semantic" in rel_types else rel_types[0])
         )
 
@@ -307,6 +340,7 @@ def score_and_build_relation_graph(
                     "semantic": round(sem_score, 4),
                     "lexical": round(lex_score, 4),
                     "citation": round(cit_score, 4),
+                    "citation_confidence": cit_conf,
                     "cites_center": cites_center,
                     "cited_by_center": cited_by_center,
                     "metadata": round(meta_score, 4),

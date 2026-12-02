@@ -171,3 +171,66 @@ def test_follow_auto_inline_respects_local_vs_destructive_and_remote_gates() -> 
     assert reb_inline is True and reb_reason == ""
     assert mem_inline is False and mem_reason == "chain.destructive"
     assert emb_inline is False and emb_reason == "chain.remote_spend"
+
+
+def test_w1_fixes_noop_yellow_empty_reasons_and_onnx_convergence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from paperforge.ocr_diagnostics import ocr_doctor
+    from paperforge.services.index_pipeline import inspect_ocr_asset_facts
+    from paperforge.worker.ocr_rebuild import _apply_post_rebuild_version_flags
+
+    vault = tmp_path / "vault"
+    ocr_root = vault / ".paperforge" / "ocr"
+    pdir = ocr_root / "K_YEL"
+    (pdir / "canonical").mkdir(parents=True)
+    (pdir / "structure").mkdir(parents=True)
+    (pdir / "index").mkdir(parents=True)
+    (pdir / "canonical" / "blocks.raw.jsonl").write_text('{"text":"ok"}\n', encoding="utf-8")
+    (pdir / "structure" / "blocks.structured.jsonl").write_text('{"text":"ok"}\n', encoding="utf-8")
+    (pdir / "index" / "structure-tree.json").write_text('{"nodes":[]}', encoding="utf-8")
+    (pdir / "fulltext.md").write_text("# Ok\n", encoding="utf-8")
+    (pdir / "meta.json").write_text(
+        json.dumps({"ocr_status": "done", "ocr_pipeline_version": "2.0.0"}),
+        encoding="utf-8",
+    )
+
+    # 1. index_pipeline aligns derived_version_stale while keeping healthy paper usable=True
+    facts = inspect_ocr_asset_facts(ocr_root, "K_YEL", verify_pdf_fingerprint=False)
+    assert facts["usable"] is True
+    assert facts["derived_version_stale"] is True
+    assert facts["can_upgrade_derived"] is True
+
+    # 2. Empty-reason yellow health with derived_stale=False is NOT re-rebuilt on No-op
+    ctx = ActionContext(vault=vault, config={"schema_version": 2}, paths={})
+
+    class _YellowRow:
+        key = "K_YEL"
+        status = "done"
+        display_action = "rebuild_result"
+        degraded_reasons: list[str] = []
+        derived_stale = False
+        can_rebuild = True
+
+    monkeypatch.setattr(
+        "paperforge.worker.ocr_maintenance.collect_maintenance_rows",
+        lambda v, include_drift=False: [_YellowRow()],
+    )
+    res_noop = _ocr_rebuild_derived_handler(
+        ctx, ActionRequest(action_id="ocr.rebuild_derived", scope=AllScope())
+    )
+    assert res_noop.ok is True
+    assert res_noop.data["rebuilt"] == []
+    assert res_noop.data["already_current"] == 1
+
+    # 3. ONNX degradation convergence: arbiter_degraded_only prevents infinite re-prompt loop
+    expected = expected_derived_payload()
+    geom_id = {**expected, "arbiter_backend": "numpy_geom"}
+    rebuilt_meta = _apply_post_rebuild_version_flags({}, arbiter_identity=geom_id)
+    assert is_derived_asset_stale(rebuilt_meta, expected_derived=expected) is False
+
+    # 4. PAPERFORGE_OFFLINE=1 skips remote requests.post cleanly
+    monkeypatch.setenv("PAPERFORGE_CREDENTIAL_OCR__DEFAULT", "tok")
+    monkeypatch.setenv("PAPERFORGE_OFFLINE", "1")
+    doc = ocr_doctor(config=None, live=False)
+    assert doc["passed"] is True
