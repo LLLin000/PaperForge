@@ -1001,12 +1001,52 @@ def _partition_by_reference_zone(
     return {"pre_ref": pre_ref, "reference": reference, "post_ref": post_ref}
 
 
+_PROTECTED_NON_REF_ROLES = frozenset(
+    {
+        "noise",
+        "page_header",
+        "page_footer",
+        "frontmatter_noise",
+        "figure_caption",
+        "table_caption",
+        "figure_asset",
+        "table_html",
+        "figure_inner_text",
+        "backmatter_body",
+        "backmatter_heading",
+        "backmatter_heading_candidate",
+        "backmatter_boundary_heading",
+    }
+)
+_RE_NON_REF_CAPTION = re.compile(r"^(?:fig\.|figure\s+\d|table\s+\d)", re.IGNORECASE)
+_RE_NON_REF_BIO = re.compile(
+    r"(?:\breceived\s+(?:his|her|their)\s+(?:Ph\.?D|M\.?D|B\.?S|master|bachelor)\b"
+    r"|\bis\s+currently\s+pursuing\s+(?:his|her|their)\b)",
+    re.IGNORECASE,
+)
+_RE_REF_YEAR_OR_DOI = re.compile(r"(?:\b(?:19|20)\d{2}\b|10\.\d{4,9}/)", re.IGNORECASE)
+
+
+def _looks_like_non_ref_prose(block: dict) -> bool:
+    """Return True if a block inside the reference partition is clearly non-reference prose/caption/bio."""
+    txt = str(block.get("text") or block.get("block_content") or "").strip()
+    if not txt:
+        return True
+    if _RE_NON_REF_CAPTION.match(txt) or _RE_NON_REF_BIO.search(txt):
+        return True
+    if len(txt) > 450 and not _RE_REF_YEAR_OR_DOI.search(txt):
+        return True
+    return False
+
+
 def _normalize_reference_roles_from_partition(blocks: list[dict], partition: dict) -> None:
     ref_blocks = partition.get("reference", [])
     for block in ref_blocks:
         role = block.get("role") or ""
         seed_role = block.get("seed_role") or ""
         if role in {"reference_heading", "reference_item"}:
+            continue
+        if role in _PROTECTED_NON_REF_ROLES or seed_role in _PROTECTED_NON_REF_ROLES:
             continue
         if seed_role in {"reference_heading", "reference_item"}:
             block["role"] = seed_role
@@ -1024,6 +1064,8 @@ def _normalize_reference_roles_from_partition(blocks: list[dict], partition: dic
                     reason="reference partition block normalized to reference_item",
                 )
         elif seed_role in {"backmatter_heading_candidate", "backmatter_heading", "backmatter_boundary_heading"}:
+            continue
+        elif _looks_like_non_ref_prose(block):
             continue
         else:
             old_role = block.get("role")

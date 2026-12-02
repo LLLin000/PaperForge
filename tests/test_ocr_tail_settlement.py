@@ -118,3 +118,32 @@ def test_tail_settlement_report_accumulates_operations() -> None:
 
     assert report.promoted_backmatter_heading_ids == ["h1"]
     assert report.converted_to_backmatter_body_ids == ["b1"]
+
+
+def test_normalize_reference_roles_protects_non_ref_roles_and_prose():
+    from paperforge.worker.ocr_document import _normalize_reference_roles_from_partition
+
+    blocks = [
+        {"block_id": "n1", "role": "noise", "seed_role": "noise", "text": "2401264 (26 of 39)"},
+        {"block_id": "c1", "role": "figure_caption", "seed_role": "figure_caption", "text": "Figure 6: Electron micrographs."},
+        {"block_id": "b1", "role": "body_paragraph", "seed_role": "body_paragraph", "text": "Eli J. Curry received his Ph.D. in Biomedical Engineering in 2020."},
+        {
+            "block_id": "p1",
+            "role": "body_paragraph",
+            "seed_role": "body_paragraph",
+            "text": " ".join(["Long discussion prose without citation metadata."] * 14),
+        },
+        {
+            "block_id": "r1",
+            "role": "body_paragraph",
+            "seed_role": "body_paragraph",
+            "text": "Smith J, Doe A. Electromagnetic stimulation in cartilage repair. Biomaterials. 2024;45:112-120.",
+        },
+    ]
+    _normalize_reference_roles_from_partition(blocks, {"reference": blocks})
+
+    assert blocks[0]["role"] == "noise"
+    assert blocks[1]["role"] == "figure_caption"
+    assert blocks[2]["role"] == "body_paragraph"
+    assert blocks[3]["role"] == "body_paragraph"
+    assert blocks[4]["role"] == "reference_item"
