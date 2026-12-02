@@ -19234,7 +19234,7 @@ body.theme-dark.pf-theme-obsidian,
   border: 1px solid var(--pf-border, var(--background-modifier-border));
 }
 
-.pf-ev-scope-btn {
+.paperforge-search-results .pf-ev-scope-btn {
   border: none;
   background: transparent;
   color: var(--pf-text-muted, var(--text-muted));
@@ -19251,7 +19251,7 @@ body.theme-dark.pf-theme-obsidian,
     color 140ms var(--pf-ease-out, ease-out);
 }
 
-.pf-ev-scope-btn.is-active {
+.paperforge-search-results .pf-ev-scope-btn.is-active {
   background: var(--pf-surface, var(--background-primary));
   color: var(--pf-text, var(--text-normal));
   box-shadow: var(--pf-btn-lift, 0 1px 2px rgba(0, 0, 0, 0.08));
@@ -19409,13 +19409,13 @@ body.theme-dark.pf-theme-obsidian,
   border-left-color: var(--pf-accent, var(--interactive-accent));
 }
 
-.pf-ev-expand-btn {
+.paperforge-search-results .pf-ev-expand-btn {
   align-self: flex-start;
   border: none;
   background: transparent;
   color: var(--pf-accent, var(--interactive-accent));
   font-size: 11.5px;
-  padding: 0 2px;
+  padding: 2px 4px;
   height: auto;
   box-shadow: none;
   cursor: pointer;
@@ -19426,7 +19426,7 @@ body.theme-dark.pf-theme-obsidian,
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  padding-top: 2px;
+  padding-top: 4px;
   border-top: 1px solid var(--pf-border, var(--background-modifier-border));
 }
 
@@ -19495,7 +19495,12 @@ body.theme-dark.pf-theme-obsidian,
 .pf-pdf-evidence-focus-box {
   position: absolute;
   border: 2px solid var(--pf-accent, var(--interactive-accent));
-  background: var(--pf-accent-soft, rgba(91, 69, 201, 0.14));
+  background: rgba(91, 69, 201, 0.14);
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent, #5b45c9)) 14%,
+    transparent
+  );
   border-radius: 4px;
   box-sizing: border-box;
   animation: pf-ev-focus-pulse 1.2s var(--pf-ease-out, ease-out);
