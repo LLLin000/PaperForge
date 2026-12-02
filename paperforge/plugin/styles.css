@@ -19430,9 +19430,11 @@ body.theme-dark.pf-theme-obsidian,
   border-top: 1px solid var(--pf-border, var(--background-modifier-border));
 }
 
-.paperforge-search-results .pf-ev-action-btn {
+.paperforge-search-results .pf-ev-action-btn,
+.pf-ev-actions .pf-ev-action-btn {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 4px;
   border: none;
   background: transparent;
@@ -19450,7 +19452,8 @@ body.theme-dark.pf-theme-obsidian,
     color 140ms var(--pf-ease-out, ease-out);
 }
 
-.paperforge-search-results .pf-ev-action-btn:hover {
+.paperforge-search-results .pf-ev-action-btn:hover,
+.pf-ev-actions .pf-ev-action-btn:hover {
   background: var(--pf-accent-soft, rgba(91, 69, 201, 0.1));
   color: var(--pf-accent, var(--interactive-accent));
 }
