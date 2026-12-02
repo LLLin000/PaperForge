@@ -115,17 +115,28 @@ def is_derived_asset_stale(
     """Return True when a paper's derived OCR artifacts lag the current local pipeline.
 
     Preserves backward compatibility for minimal synthetic test fixtures that only
-    stamp ``ocr_pipeline_version`` without a ``derived_version`` block.
+    stamp ``ocr_pipeline_version`` without a ``derived_version`` block. Also avoids
+    infinite re-prompt loops when a host runtime persistently degrades ONNX to
+    ``numpy_geom`` for the exact same bundle/runtime signature.
     """
     if not isinstance(meta, dict) or not meta:
         return True
-    if meta.get("derived_stale") is True:
-        return True
     if meta.get("ocr_pipeline_version") != OCR_PIPELINE_VERSION:
         return True
+    expected = expected_derived if expected_derived is not None else expected_derived_payload()
     stored_derived = meta.get("derived_version")
+    if meta.get("arbiter_degraded_only") is True:
+        cur_sig = f"{expected.get('arbiter_bundle_version', '')}:{expected.get('arbiter_backend', '')}"
+        if meta.get("arbiter_degraded_runtime_sig") == cur_sig:
+            if isinstance(stored_derived, dict) and all(
+                stored_derived.get(k) == v
+                for k, v in expected.items()
+                if k != "arbiter_backend"
+            ):
+                return False
+    if meta.get("derived_stale") is True:
+        return True
     if isinstance(stored_derived, dict):
-        expected = expected_derived if expected_derived is not None else expected_derived_payload()
         for key, expected_val in expected.items():
             if stored_derived.get(key) != expected_val:
                 return True

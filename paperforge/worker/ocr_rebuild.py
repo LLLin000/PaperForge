@@ -133,6 +133,19 @@ def _apply_post_rebuild_version_flags(
     updated["ocr_pipeline_version"] = OCR_PIPELINE_VERSION
     updated["derived_version"] = effective_derived
     updated["derived_stale"] = (effective_derived != expected_derived)
+    non_backend_eq = {
+        k: v for k, v in effective_derived.items() if k != "arbiter_backend"
+    } == {
+        k: v for k, v in expected_derived.items() if k != "arbiter_backend"
+    }
+    degraded_only = bool(effective_derived != expected_derived and non_backend_eq)
+    updated["arbiter_degraded_only"] = degraded_only
+    if degraded_only:
+        updated["arbiter_degraded_runtime_sig"] = (
+            f"{expected_derived.get('arbiter_bundle_version', '')}:{expected_derived.get('arbiter_backend', '')}"
+        )
+    else:
+        updated.pop("arbiter_degraded_runtime_sig", None)
     updated["version_state_updated_at"] = datetime.datetime.now().isoformat()
 
     if vault is not None and key is not None:

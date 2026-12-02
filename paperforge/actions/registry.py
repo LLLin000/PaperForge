@@ -317,8 +317,8 @@ def _ocr_rebuild_derived_handler(ctx: ActionContext, request: ActionRequest) -> 
             r.key
             for r in rebuildable
             if r.derived_stale
-            or r.display_action == "rebuild_result"
             or r.status == "done_incomplete"
+            or (r.display_action == "rebuild_result" and bool(r.degraded_reasons))
         ]
         already_current = max(0, len(rebuildable) - len(keys))
         if not keys:
