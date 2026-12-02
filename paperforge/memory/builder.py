@@ -1113,8 +1113,8 @@ def _invalidate_unit_vectors(
                 conn.execute("DELETE FROM vec_body_meta WHERE rowid=?", (rid,))
                 try:
                     conn.execute('DELETE FROM "vec_body" WHERE rowid=?', (rid,))
-                except Exception:
-                    pass
+                except sqlite3.DatabaseError as exc:
+                    logger.debug("vec_body cleanup skipped for %s (rowid=%s): %s", key, rid, exc)
         for uid in stale_obj:
             try:
                 rowids = [
@@ -1130,8 +1130,8 @@ def _invalidate_unit_vectors(
                 conn.execute("DELETE FROM vec_objects_meta WHERE rowid=?", (rid,))
                 try:
                     conn.execute('DELETE FROM "vec_objects" WHERE rowid=?', (rid,))
-                except Exception:
-                    pass
+                except sqlite3.DatabaseError as exc:
+                    logger.debug("vec_objects cleanup skipped for %s (rowid=%s): %s", key, rid, exc)
     except Exception:
         # Selective path failed (missing tables/extension) — wipe the paper's
         # vectors so nothing stale survives. Re-encode cost, never stale reads.
@@ -1141,8 +1141,8 @@ def _invalidate_unit_vectors(
             for t in ("vec_body_meta", "vec_objects_meta", "vec_fulltext_meta"):
                 try:
                     conn.execute(f"DELETE FROM {t} WHERE paper_id=?", (key,))
-                except Exception:
-                    pass
+                except sqlite3.DatabaseError as exc:
+                    logger.debug("%s cleanup skipped for %s: %s", t, key, exc)
 
 def _rebuild_paper_units(conn: sqlite3.Connection, key: str, paper_dir: Path,
                           tree_path: Path, blocks_path: Path,
