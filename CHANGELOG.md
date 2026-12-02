@@ -6,6 +6,12 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+---
+
+## [2.0.18] - 2026-12-03
+
+### Deep Search, Related Paper Network, Neuro-Symbolic OCR, Local Asset Upgrade & Background Maintenance
+
 - **v2.1 Release Candidate Final Closure (FC-01 to FC-04)**: Unified persistent ONNX `numpy_geom` runtime degradation handling across `ocr_versions.is_runtime_degraded_only()` and `index_pipeline.inspect_ocr_asset_facts()` (`usable=True`, `runtime_degraded=True`); hardened `background_maintenance.py` with two-stage `ocr_rebuild` → `pending_memory_sync` settlement (retries failed SQLite/FTS5 sync without re-running OCR) and cooperative per-paper `VaultOperationLock` yield; upgraded Obsidian plugin idle maintenance to continuous 5-paper progressive batching with stall-stop and foreground preemption; and tightened `L3_exact` grounding against duplicate verbatim blocks and unverified secondary rects.
 
 - **v2.1 Release Readiness — Real-Vault Upgrade & State Consistency (W1)**: Validated local asset upgrade on a 972-paper real vault copy (0 remote OCR/Embedding calls, 88.8% vector reuse, 0 note/annotation loss, true `noop` re-runs), fixed `index_pipeline.py` `derived_version_stale` parity with `is_derived_asset_stale()`, prevented `numpy_geom` ONNX fallback rebuild loops via `arbiter_degraded_only`, and respected `PAPERFORGE_OFFLINE=1` in `ocr_doctor(live=False)`.
