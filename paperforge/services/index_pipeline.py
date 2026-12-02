@@ -426,12 +426,16 @@ def inspect_ocr_asset_facts(
     raw_ver = meta.get("raw_version") if isinstance(meta, dict) and isinstance(meta.get("raw_version"), dict) else {}
     stored_fp = str(raw_ver.get("pdf_fingerprint") or "").strip()
     result_json_hash = str(raw_ver.get("result_json_hash") or "").strip()
-    derived_stale = bool(isinstance(meta, dict) and meta.get("derived_stale") is True)
+    runtime_degraded = False
     derived_version_stale = False
     if isinstance(meta, dict):
-        from paperforge.worker.ocr_versions import is_derived_asset_stale
+        from paperforge.worker.ocr_versions import is_derived_asset_stale, is_runtime_degraded_only
 
+        runtime_degraded = bool(is_runtime_degraded_only(meta))
         derived_version_stale = bool(is_derived_asset_stale(meta))
+    derived_flag_stale = bool(
+        isinstance(meta, dict) and meta.get("derived_stale") is True and not runtime_degraded
+    )
     meta_status = str(meta.get("ocr_status") or "").strip().lower() if isinstance(meta, dict) else ""
 
     cur_fp = ""
@@ -473,7 +477,7 @@ def inspect_ocr_asset_facts(
         derived_asset = "corrupt"
     elif not (blocks_valid and tree_valid and fulltext_valid):
         derived_asset = "missing"
-    elif derived_stale or meta_status in {"failed", "error", "done_incomplete"}:
+    elif derived_flag_stale or meta_status in {"failed", "error", "done_incomplete"}:
         derived_asset = "stale"
     else:
         derived_asset = "valid"
@@ -503,6 +507,7 @@ def inspect_ocr_asset_facts(
         "state": state,
         "usable": usable,
         "can_rebuild_derived": can_rebuild_derived,
+        "runtime_degraded": runtime_degraded,
         "derived_version_stale": derived_version_stale,
         "can_upgrade_derived": bool(
             source_identity != "replaced"

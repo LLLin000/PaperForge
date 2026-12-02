@@ -260,3 +260,133 @@ def test_w3_cli_refresh_assets_and_reset_backoff_guard(tmp_path: Path) -> None:
     bad_payload = json.loads(proc_bad.stdout)
     assert bad_payload["ok"] is False
     assert "--refresh-assets" in bad_payload["error"]["message"]
+
+
+def test_fc02_memory_sync_failure_recovers_without_rerunning_ocr(tmp_path: Path) -> None:
+    """FC-02: if build_for_keys fails after OCR rebuild, status is not completed and retry runs ONLY memory sync."""
+    _init_vault(tmp_path)
+    stale = {"M01", "M02"}
+    ocr_calls: list[str] = []
+    mem_calls: list[list[str]] = []
+
+    def _collect(_vault: Path, *, include_drift: bool = False):
+        return _fake_rows(sorted(stale), stale=True)
+
+    def _rebuild(_vault: Path, key: str) -> dict:
+        ocr_calls.append(key)
+        stale.discard(key)
+        return {"key": key, "status": "ok"}
+
+    def _fail_mem(_vault: Path, keys: list[str]) -> dict:
+        mem_calls.append(list(keys))
+        raise RuntimeError("sqlite locked")
+
+    with (
+        patch("paperforge.worker.ocr_maintenance.collect_maintenance_rows", side_effect=_collect),
+        patch("paperforge.services.background_maintenance._rebuild_derived_for_key", side_effect=_rebuild),
+        patch("paperforge.memory.builder.build_for_keys", side_effect=_fail_mem),
+        patch("paperforge.services.background_maintenance.bump_state_seq"),
+    ):
+        r1 = run_background_asset_maintenance(tmp_path, max_papers=5, now_ts=1000.0)
+
+    assert r1["status"] == "partial"
+    assert r1["rebuilt"] == ["M01", "M02"]
+    assert r1["memory_synced"] == []
+    assert r1["pending_memory_sync"] == ["M01", "M02"]
+    assert r1["memory_sync"]["ok"] is False
+    assert r1["remaining_stale"] == 2
+    assert ocr_calls == ["M01", "M02"]
+
+    # Within 300s backoff: noop, no OCR or memory sync attempted
+    with (
+        patch("paperforge.worker.ocr_maintenance.collect_maintenance_rows", side_effect=_collect),
+        patch("paperforge.services.background_maintenance._rebuild_derived_for_key", side_effect=_rebuild),
+        patch("paperforge.memory.builder.build_for_keys", return_value={"built": 2}) as mock_mem,
+    ):
+        r_cool = run_background_asset_maintenance(tmp_path, max_papers=5, now_ts=1100.0)
+    assert r_cool["status"] == "noop"
+    assert len(r_cool["skipped_backoff"]) == 2
+    mock_mem.assert_not_called()
+
+    # After backoff expires: ONLY build_for_keys runs, zero redundant OCR calls
+    ocr_calls.clear()
+    with (
+        patch("paperforge.worker.ocr_maintenance.collect_maintenance_rows", side_effect=_collect),
+        patch("paperforge.services.background_maintenance._rebuild_derived_for_key", side_effect=_rebuild),
+        patch("paperforge.memory.builder.build_for_keys", return_value={"built": 2}) as mock_mem_ok,
+        patch("paperforge.services.background_maintenance.bump_state_seq"),
+    ):
+        r2 = run_background_asset_maintenance(tmp_path, max_papers=5, now_ts=1400.0)
+        r3 = run_background_asset_maintenance(tmp_path, max_papers=5, now_ts=1410.0)
+
+    assert r2["status"] == "completed"
+    assert r2["rebuilt"] == []
+    assert r2["memory_synced"] == ["M01", "M02"]
+    assert r2["pending_memory_sync"] == []
+    assert r2["remaining_stale"] == 0
+    assert ocr_calls == []
+    mock_mem_ok.assert_called_once_with(tmp_path.resolve(), ["M01", "M02"])
+    assert r3["status"] == "noop"
+
+
+def test_fc03_yields_mid_batch_when_foreground_lock_arrives(tmp_path: Path) -> None:
+    """FC-03: if a foreground op acquires the vault lock mid-batch, stop immediately and preserve progress."""
+    from paperforge.services.vault_engine import VaultOperationConflictError
+
+    _init_vault(tmp_path)
+    stale = {"Y01", "Y02", "Y03"}
+    ocr_calls: list[str] = []
+    lock_attempts = {"count": 0}
+
+    class _PreemptingLock:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            lock_attempts["count"] += 1
+            # Attempt 1: initial scan; Attempt 2: paper Y01; Attempt 3: foreground arrives before Y02
+            if lock_attempts["count"] >= 3:
+                raise VaultOperationConflictError("busy", operation="sync", holder_pid=9999)
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    def _collect(_vault: Path, *, include_drift: bool = False):
+        return _fake_rows(sorted(stale), stale=True)
+
+    def _rebuild(_vault: Path, key: str) -> dict:
+        ocr_calls.append(key)
+        stale.discard(key)
+        return {"key": key, "status": "ok"}
+
+    with (
+        patch("paperforge.services.background_maintenance.VaultOperationLock", _PreemptingLock),
+        patch("paperforge.worker.ocr_maintenance.collect_maintenance_rows", side_effect=_collect),
+        patch("paperforge.services.background_maintenance._rebuild_derived_for_key", side_effect=_rebuild),
+        patch("paperforge.memory.builder.build_for_keys") as mock_mem,
+    ):
+        r1 = run_background_asset_maintenance(tmp_path, max_papers=5, now_ts=2000.0)
+
+    assert r1["status"] == "deferred_busy"
+    assert r1["yielded_mid_batch"] is True
+    assert r1["conflicting_operation"] == "sync"
+    assert r1["rebuilt"] == ["Y01"]
+    assert r1["pending_memory_sync"] == ["Y01"]
+    assert ocr_calls == ["Y01"]
+    mock_mem.assert_not_called()
+
+    # Next idle slice syncs Y01 and rebuilds+syncs Y02, Y03 without re-running OCR on Y01
+    with (
+        patch("paperforge.worker.ocr_maintenance.collect_maintenance_rows", side_effect=_collect),
+        patch("paperforge.services.background_maintenance._rebuild_derived_for_key", side_effect=_rebuild),
+        patch("paperforge.memory.builder.build_for_keys", return_value={"built": 3}) as mock_mem2,
+        patch("paperforge.services.background_maintenance.bump_state_seq"),
+    ):
+        r2 = run_background_asset_maintenance(tmp_path, max_papers=5, now_ts=2050.0)
+
+    assert r2["status"] == "completed"
+    assert r2["rebuilt"] == ["Y02", "Y03"]
+    assert r2["memory_synced"] == ["Y01", "Y02", "Y03"]
+    assert r2["pending_memory_sync"] == []
+    mock_mem2.assert_called_once_with(tmp_path.resolve(), ["Y01", "Y02", "Y03"])

@@ -107,6 +107,32 @@ def expected_derived_payload(
     }
 
 
+def is_runtime_degraded_only(
+    meta: dict | None,
+    *,
+    expected_derived: dict | None = None,
+) -> bool:
+    """Return True when a paper's only difference from current derived versions is
+    persistent host ONNX degradation to ``numpy_geom`` for the same runtime sig.
+    """
+    if not isinstance(meta, dict) or not meta:
+        return False
+    if meta.get("arbiter_degraded_only") is not True:
+        return False
+    if meta.get("ocr_pipeline_version") != OCR_PIPELINE_VERSION:
+        return False
+    expected = expected_derived if expected_derived is not None else expected_derived_payload()
+    cur_sig = f"{expected.get('arbiter_bundle_version', '')}:{expected.get('arbiter_backend', '')}"
+    if meta.get("arbiter_degraded_runtime_sig") != cur_sig:
+        return False
+    stored_derived = meta.get("derived_version")
+    return isinstance(stored_derived, dict) and all(
+        stored_derived.get(k) == v
+        for k, v in expected.items()
+        if k != "arbiter_backend"
+    )
+
+
 def is_derived_asset_stale(
     meta: dict | None,
     *,
@@ -124,16 +150,9 @@ def is_derived_asset_stale(
     if meta.get("ocr_pipeline_version") != OCR_PIPELINE_VERSION:
         return True
     expected = expected_derived if expected_derived is not None else expected_derived_payload()
+    if is_runtime_degraded_only(meta, expected_derived=expected):
+        return False
     stored_derived = meta.get("derived_version")
-    if meta.get("arbiter_degraded_only") is True:
-        cur_sig = f"{expected.get('arbiter_bundle_version', '')}:{expected.get('arbiter_backend', '')}"
-        if meta.get("arbiter_degraded_runtime_sig") == cur_sig:
-            if isinstance(stored_derived, dict) and all(
-                stored_derived.get(k) == v
-                for k, v in expected.items()
-                if k != "arbiter_backend"
-            ):
-                return False
     if meta.get("derived_stale") is True:
         return True
     if isinstance(stored_derived, dict):

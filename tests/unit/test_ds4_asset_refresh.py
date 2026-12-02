@@ -234,3 +234,54 @@ def test_w1_fixes_noop_yellow_empty_reasons_and_onnx_convergence(
     monkeypatch.setenv("PAPERFORGE_OFFLINE", "1")
     doc = ocr_doctor(config=None, live=False)
     assert doc["passed"] is True
+
+
+def test_fc01_runtime_degraded_only_keeps_assets_usable_in_index_pipeline(tmp_path: Path) -> None:
+    """FC-01: persistent ONNX numpy_geom fallback must not mark valid assets unusable."""
+    from paperforge.services.index_pipeline import inspect_ocr_asset_facts
+    from paperforge.worker.ocr_versions import expected_derived_payload
+
+    expected = expected_derived_payload()
+    cur_sig = f"{expected.get('arbiter_bundle_version', '')}:{expected.get('arbiter_backend', '')}"
+    pdir = tmp_path / ".paperforge" / "ocr" / "P_DEG"
+    (pdir / "json").mkdir(parents=True, exist_ok=True)
+    (pdir / "structure").mkdir(parents=True, exist_ok=True)
+    (pdir / "index").mkdir(parents=True, exist_ok=True)
+    (pdir / "json" / "result.json").write_text('{"pages": []}', encoding="utf-8")
+    (pdir / "structure" / "blocks.structured.jsonl").write_text(
+        json.dumps({"page": 1, "block_id": 1, "role": "body", "text": "ok"}) + "\n",
+        encoding="utf-8",
+    )
+    (pdir / "index" / "structure-tree.json").write_text('{"nodes": []}', encoding="utf-8")
+    (pdir / "fulltext.md").write_text("# Title\n\nBody\n", encoding="utf-8")
+
+    degraded_meta = {
+        "ocr_status": "done",
+        "ocr_pipeline_version": expected["ocr_pipeline_version"],
+        "derived_version": {**expected, "arbiter_backend": "numpy_geom"},
+        "derived_stale": True,
+        "arbiter_degraded_only": True,
+        "arbiter_degraded_runtime_sig": cur_sig,
+    }
+    (pdir / "meta.json").write_text(json.dumps(degraded_meta), encoding="utf-8")
+
+    ocr_root = tmp_path / ".paperforge" / "ocr"
+    facts = inspect_ocr_asset_facts(ocr_root, "P_DEG", verify_pdf_fingerprint=False)
+    assert facts["usable"] is True
+    assert facts["derived_asset"] == "valid"
+    assert facts["runtime_degraded"] is True
+    assert facts["derived_version_stale"] is False
+    assert facts["can_upgrade_derived"] is False
+
+    # Non-degraded derived_stale=True must still be flagged unusable/stale
+    stale_meta = {
+        "ocr_status": "done",
+        "ocr_pipeline_version": expected["ocr_pipeline_version"],
+        "derived_version": expected,
+        "derived_stale": True,
+    }
+    (pdir / "meta.json").write_text(json.dumps(stale_meta), encoding="utf-8")
+    stale_facts = inspect_ocr_asset_facts(ocr_root, "P_DEG", verify_pdf_fingerprint=False)
+    assert stale_facts["usable"] is False
+    assert stale_facts["derived_asset"] == "stale"
+    assert stale_facts["runtime_degraded"] is False
