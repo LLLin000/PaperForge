@@ -3148,8 +3148,10 @@ fn execute_mcp_tool_with_meta(
                     None => return (Ok(tool_err("`paper` must be a string when provided.")), Some(vault), None),
                 },
             };
+            let has_python = NativeControlDaemon::resolve_python_exe().is_some();
+            let force_rust_bm25 = !has_python && deep_flag;
             if let Some(native_res) =
-                try_retrieve_bm25_native(&vault, query, limit, paper_opt.as_deref(), dom_opt, deep_flag)
+                try_retrieve_bm25_native(&vault, query, limit, paper_opt.as_deref(), dom_opt, force_rust_bm25)
             {
                 match native_res {
                     Ok(data) => Ok(tool_ok(pf_ok("retrieve", data))),

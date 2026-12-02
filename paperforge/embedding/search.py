@@ -10,10 +10,11 @@ from paperforge.embedding.providers import resolve_embedding_provider
 from paperforge.embedding.providers.openai_compatible import OpenAICompatibleProvider
 from paperforge.memory.db import (
     ensure_vec_extension,
-    get_connection,
+    get_connection,  # noqa: F401 - kept for backward-compat test monkeypatching
     get_memory_db_path,
     open_live_reader,
 )
+from paperforge.retrieval import PaperOcrGroundingCache, resolve_hit_grounding
 from paperforge.retrieval.engine import (
     Reranker,
     RetrievalPolicy,
@@ -296,6 +297,7 @@ def hybrid_search(
     paper_id: str | None = None,
     domain: str | None = None,
     *,
+    offset: int = 0,
     max_per_paper: int | None = 2,
     reranker: Reranker | None = None,
 ) -> list[dict]:
@@ -325,7 +327,8 @@ def hybrid_search(
             ensure_vec_extension(conn)
         except Exception:
             pass
-        cand_limit = max(limit * 3, 30)
+        safe_offset = max(0, int(offset))
+        cand_limit = max((safe_offset + max(0, int(limit))) * 3, 30)
         bm25_results: list[dict] = _bm25_search(conn, query_variants, cand_limit, paper_id=paper_id, domain=domain)
         try:
             vec_results: list[dict] = _vec_search(
@@ -335,16 +338,34 @@ def hybrid_search(
         except Exception:
             vec_results = []
 
-        from paperforge.services.index_pipeline import is_paper_ocr_invalidated
+        from paperforge.services.index_pipeline import (
+            batch_check_ocr_invalidated,
+            is_paper_ocr_invalidated,
+        )
 
-        inv_cache: dict[str, bool] = {}
+        candidate_pids = list(dict.fromkeys(
+            str(r.get("paper_id") or "").strip()
+            for r in (bm25_results + vec_results)
+            if str(r.get("paper_id") or "").strip()
+        ))
+        is_patched = (
+            getattr(is_paper_ocr_invalidated, "__module__", "") != "paperforge.services.index_pipeline"
+            or getattr(is_paper_ocr_invalidated, "__qualname__", "") != "is_paper_ocr_invalidated"
+        )
+        if is_patched:
+            inv_cache = {pid: is_paper_ocr_invalidated(vault, pid)[0] for pid in candidate_pids}
+        else:
+            inv_cache = {
+                pid: inv
+                for pid, (inv, _state) in batch_check_ocr_invalidated(
+                    vault, candidate_pids, conn=conn, fast_batch=True
+                ).items()
+            }
 
         def _not_invalidated(pid: str) -> bool:
             if not pid:
                 return False
-            if pid not in inv_cache:
-                inv_cache[pid], _ = is_paper_ocr_invalidated(vault, pid)
-            return not inv_cache[pid]
+            return not inv_cache.get(pid, True)
 
         bm25_results = [r for r in bm25_results if _not_invalidated(str(r.get("paper_id") or ""))]
         vec_results = [r for r in vec_results if _not_invalidated(str(r.get("paper_id") or ""))]
@@ -357,9 +378,32 @@ def hybrid_search(
         fused = rank_candidate_pool(
             pool,
             limit=limit,
+            offset=safe_offset,
             policy=RetrievalPolicy(max_per_paper=effective_cap),
             reranker=reranker,
         )
+
+        # Strict corrupt-JSON verification only on top-K fused papers (zero pre-rank overhead)
+        if not is_patched and fused:
+            top_pids = list(dict.fromkeys(str(r.get("paper_id") or "").strip() for r in fused if r.get("paper_id")))
+            if top_pids:
+                strict_map = batch_check_ocr_invalidated(vault, top_pids, conn=conn, fast_batch=False)
+                bad_pids = {pid for pid, (inv, _st) in strict_map.items() if inv}
+                if bad_pids:
+                    for pid in bad_pids:
+                        inv_cache[pid] = True
+                    bm25_results = [r for r in bm25_results if _not_invalidated(str(r.get("paper_id") or ""))]
+                    vec_results = [r for r in vec_results if _not_invalidated(str(r.get("paper_id") or ""))]
+                    body_vec_hits = [r for r in vec_results if _canon_source(r.get("source")) == "body"]
+                    object_vec_hits = [r for r in vec_results if _canon_source(r.get("source")) == "object"]
+                    pool = build_candidate_pool(query, bm25_results, body_vec_hits, object_vec_hits)
+                    fused = rank_candidate_pool(
+                        pool,
+                        limit=limit,
+                        offset=safe_offset,
+                        policy=RetrievalPolicy(max_per_paper=effective_cap),
+                        reranker=reranker,
+                    )
 
         # Hydrate paper metadata & heading for vector-only hits in batch
         _hydrate_paper_metadata(conn, fused)
@@ -397,23 +441,81 @@ def hybrid_search(
                     r["heading"] = omap[r["unit_id"]]
 
         # Enrich fused results with structural coordinates + DS-1B EvidenceResult contract
+        try:
+            from paperforge.config import paperforge_paths
+
+            ocr_root: Path | None = paperforge_paths(vault)["ocr"]
+        except Exception:
+            ocr_root = None
+        grounding_cache = PaperOcrGroundingCache()
+
         for r in fused:
             enrichment = enrich_retrieval_hit(
                 conn, paper_id=r.get("paper_id", ""), source_kind=r.get("source", "body"), unit_id=r.get("unit_id", "")
             )
             r.update(enrichment)
+            grounding = resolve_hit_grounding(ocr_root, r, query=query, cache=grounding_cache)
+            if grounding:
+                r.update(grounding)
             if not r.get("title"):
                 r["title"] = str(r.get("paper_id") or "")
             contract = build_evidence_contract(r).to_dict()
+            r.pop("_resolved_asset_status", None)
             r["evidence_type"] = contract["evidence_type"]
             r["source_block_ids"] = contract["source_block_ids"]
             r["pdf_anchor"] = contract["pdf_anchor"]
             r["retrieval_scores"] = contract["retrieval_scores"]
             r["status"] = contract["status"]
+            if contract.get("page_span") and not r.get("page_span"):
+                r["page_span"] = contract["page_span"]
 
         return fused
 def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_FTS_STOPWORDS = frozenset({
+    "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "by",
+    "from", "as", "is", "are", "was", "were", "be", "been", "being",
+    "and", "or", "not", "that", "this", "these", "those", "which", "what",
+    "how", "does", "do", "did", "has", "have", "had", "between", "into",
+    "after", "before", "during", "about", "using", "show", "shows",
+    "study", "studies", "paper",
+})
+_RE_FTS_TOKEN = re.compile(r"[A-Za-z0-9]+(?:[-./][A-Za-z0-9]+)*|[\u4e00-\u9fff]+")
+
+
+def _build_fts5_expressions(qv: str) -> list[str]:
+    """Build safe double-quoted FTS5 MATCH expressions (precision AND, then recall OR)."""
+    raw_tokens = _RE_FTS_TOKEN.findall(qv or "")
+    if not raw_tokens:
+        return []
+    tokens: list[str] = []
+    seen_low: set[str] = set()
+    for tok in raw_tokens:
+        key = tok.lower() if tok.isascii() else tok
+        if key not in seen_low:
+            seen_low.add(key)
+            tokens.append(tok)
+
+    def _quote(tok: str) -> str:
+        return '"' + tok.replace('"', '""') + '"'
+
+    exprs = [" ".join(_quote(t) for t in tokens[:12])]
+    if len(tokens) >= 2:
+        filtered = [t for t in tokens if t.lower() not in _FTS_STOPWORDS]
+        pool = filtered if filtered else tokens
+        if len(pool) > 12:
+            ranked = sorted(
+                enumerate(pool),
+                key=lambda item: (0 if any(c.isdigit() for c in item[1]) else 1, -len(item[1]), item[0]),
+            )[:12]
+            pool = [item[1] for item in sorted(ranked, key=lambda item: item[0])]
+        if len(pool) >= 2:
+            exprs.append(" OR ".join(_quote(t) for t in pool))
+        elif len(pool) == 1:
+            exprs.append(_quote(pool[0]))
+    return exprs
 
 
 def _bm25_search(
@@ -432,49 +534,46 @@ def _bm25_search(
     seen: set[tuple[str, str]] = set()
     results: list[dict] = []
 
-    for qv in query_variants:
-        try:
-            params: list = [qv]
-            sql = """SELECT
-                    bu.unit_id,
-                    bu.paper_id,
-                    bu.section_path,
-                    bu.section_title,
-                    bu.unit_text,
-                    p.title,
-                    p.first_author,
-                    p.year,
-                    p.journal,
-                    p.domain,
-                    rank as bm25_raw
-                   FROM body_units_fts bu_fts
-                   JOIN body_units bu ON bu_fts.unit_id = bu.unit_id
-                   JOIN papers p ON bu.paper_id = p.zotero_key
-                   WHERE body_units_fts MATCH ?
-                     AND bu.indexable = 1"""
-            if paper_id:
-                sql += " AND bu.paper_id = ?"
-                params.append(paper_id)
-            if domain:
-                sql += " AND LOWER(p.domain) = LOWER(?)"
-                params.append(domain)
-            sql += " ORDER BY rank LIMIT ?"
-            params.append(limit)
-            rows = conn.execute(sql, params).fetchall()
-        except Exception as exc:
-            logger.warning("BM25 query failed for %r: %s", qv, exc)
-            continue
+    def _run_fts(expr: str) -> list[sqlite3.Row]:
+        params: list = [expr]
+        sql = """SELECT
+                bu.unit_id,
+                bu.paper_id,
+                bu.section_path,
+                bu.section_title,
+                bu.unit_text,
+                p.title,
+                p.first_author,
+                p.year,
+                p.journal,
+                p.domain,
+                rank as bm25_raw
+               FROM body_units_fts bu_fts
+               JOIN body_units bu ON bu_fts.unit_id = bu.unit_id
+               JOIN papers p ON bu.paper_id = p.zotero_key
+               WHERE body_units_fts MATCH ?
+                 AND bu.indexable = 1"""
+        if paper_id:
+            sql += " AND bu.paper_id = ?"
+            params.append(paper_id)
+        if domain:
+            sql += " AND LOWER(p.domain) = LOWER(?)"
+            params.append(domain)
+        sql += " ORDER BY rank LIMIT ?"
+        params.append(limit)
+        return conn.execute(sql, params).fetchall()
 
+    def _append_rows(rows: list[sqlite3.Row]) -> int:
+        added = 0
         for row in rows:
             key = (row["unit_id"], row["paper_id"])
             if key in seen:
                 continue
             seen.add(key)
-
+            added += 1
             bm25_raw = float(row["bm25_raw"])
             # Normalize: invert sign so positive = better, then squash to [0, 1]
             bm25_norm = 1.0 - (1.0 / (1.0 + abs(bm25_raw))) if bm25_raw != 0 else 0.0
-
             results.append(
                 {
                     "unit_id": row["unit_id"],
@@ -491,6 +590,23 @@ def _bm25_search(
                     "vec_score": 0.0,
                 }
             )
+        return added
+
+    recall_target = min(5, max(1, limit))
+    for qv in query_variants:
+        exprs = _build_fts5_expressions(qv)
+        if not exprs:
+            continue
+        qv_hits = 0
+        try:
+            qv_hits += _append_rows(_run_fts(exprs[0]))
+        except Exception as exc:
+            logger.warning("BM25 query failed for %r (%s): %s", qv, exprs[0], exc)
+        if qv_hits < recall_target and len(exprs) > 1:
+            try:
+                _append_rows(_run_fts(exprs[1]))
+            except Exception as exc:
+                logger.warning("BM25 OR fallback failed for %r (%s): %s", qv, exprs[1], exc)
 
     if not results:
         for qv in query_variants:

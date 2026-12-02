@@ -10,16 +10,20 @@ from paperforge.core.errors import ErrorCode
 from paperforge.core.result import PFError, PFResult
 
 
-def _invoke_search_fn(fn, *pos, domain: str | None = None, **kwargs):
-    """Call *fn* while forwarding ``domain`` only when *fn* accepts it (keeps test mocks working)."""
+def _invoke_search_fn(fn, *pos, domain: str | None = None, offset: int = 0, **kwargs):
+    """Call *fn* while forwarding ``domain`` and ``offset`` only when *fn* accepts them."""
     try:
         params = inspect.signature(fn).parameters
         accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
         if domain and (accepts_kw or "domain" in params):
             kwargs["domain"] = domain
+        if offset and (accepts_kw or "offset" in params):
+            kwargs["offset"] = offset
     except (TypeError, ValueError):
         if domain:
             kwargs["domain"] = domain
+        if offset:
+            kwargs["offset"] = offset
     return fn(*pos, **kwargs)
 
 # Lazy-loaded by run(); declared here so callers/tests can patch either this
@@ -112,10 +116,34 @@ def _check_paper_scope_locked(conn, paper_key: str, allow_bm25_only: bool) -> di
     return None
 
 
+def _filter_hybrid_readable(vault: Path, raw_chunks: list[dict], limit: int) -> list[dict]:
+    """Apply #159 §6 reader gate while permitting BM25-only hits when vectors are absent."""
+    from paperforge.reader_gate import filter_readable
+
+    vec_used = [c for c in raw_chunks if float(c.get("vec_score") or 0.0) > 0.0]
+    bm25_only = [c for c in raw_chunks if float(c.get("vec_score") or 0.0) <= 0.0]
+    vec_allowed = filter_readable(vault, vec_used, require_vector=True)
+    allowed_ids = {id(c) for c in vec_allowed}
+    for c in vec_used:
+        if id(c) not in allowed_ids and float(c.get("bm25_score") or 0.0) > 0.0:
+            bm25_only.append({
+                **c,
+                "vec_score": 0.0,
+                "score": round(float(c["bm25_score"]), 4),
+            })
+    bm25_allowed = filter_readable(vault, bm25_only, require_vector=False)
+    return sorted(
+        vec_allowed + bm25_allowed,
+        key=lambda r: float(r.get("score") or 0.0),
+        reverse=True,
+    )[:limit]
+
+
 def run(args: argparse.Namespace) -> int:
     vault = args.vault_path
     query = args.query
     limit = args.limit or 5
+    offset = max(0, int(getattr(args, "offset", 0) or 0))
     deep = getattr(args, "deep", False)
     paper_key = getattr(args, "paper", None)
     domain = getattr(args, "domain", None) or None
@@ -167,29 +195,9 @@ def run(args: argparse.Namespace) -> int:
         try:
             hybrid_fn = hybrid_search if callable(hybrid_search) else _embedding_search.hybrid_search
             raw_chunks = _invoke_search_fn(
-                hybrid_fn, vault, query, limit=limit, paper_id=paper_key, domain=domain
+                hybrid_fn, vault, query, limit=limit, paper_id=paper_key, domain=domain, offset=offset
             )
-            # #159 §6 reader gate: never serve a mismatched/unknown chain, while
-            # permitting BM25-only hits when vectors are not built.
-            from paperforge.reader_gate import filter_readable
-
-            vec_used = [c for c in raw_chunks if float(c.get("vec_score") or 0.0) > 0.0]
-            bm25_only = [c for c in raw_chunks if float(c.get("vec_score") or 0.0) <= 0.0]
-            vec_allowed = filter_readable(vault, vec_used, require_vector=True)
-            allowed_ids = {id(c) for c in vec_allowed}
-            for c in vec_used:
-                if id(c) not in allowed_ids and float(c.get("bm25_score") or 0.0) > 0.0:
-                    bm25_only.append({
-                        **c,
-                        "vec_score": 0.0,
-                        "score": round(float(c["bm25_score"]), 4),
-                    })
-            bm25_allowed = filter_readable(vault, bm25_only, require_vector=False)
-            raw_chunks = sorted(
-                vec_allowed + bm25_allowed,
-                key=lambda r: float(r.get("score") or 0.0),
-                reverse=True,
-            )[:limit]
+            raw_chunks = _filter_hybrid_readable(vault, raw_chunks, limit)
         except Exception as e:
             result = PFResult(
                 ok=False,
@@ -227,7 +235,7 @@ def run(args: argparse.Namespace) -> int:
         _output(args, result, query)
         return 0
 
-    # ── Standard vector retrieve ──────────────────────────────────
+    # ── Standard retrieve (unified onto DS-1A R6 unless legacy merge_retrieve is patched) ──
     status = get_embed_status(vault)
     valid_total = status.get("valid_total_chunks", 0)
     healthy = bool(status.get("healthy", True)) and not bool(status.get("corrupted", False))
@@ -255,15 +263,39 @@ def run(args: argparse.Namespace) -> int:
             print(f"Error: {result.error.message}", file=sys.stderr)
         return 1
 
+    merge_is_patched = (
+        callable(merge_retrieve)
+        or getattr(_embedding_search.merge_retrieve, "__qualname__", "") != "merge_retrieve"
+        or getattr(_embedding_search.merge_retrieve, "__module__", "") != "paperforge.embedding.search"
+    )
     try:
-        merge_fn = merge_retrieve if callable(merge_retrieve) else _embedding_search.merge_retrieve
-        chunks = _invoke_search_fn(
-            merge_fn, vault, query, limit=limit, expand=args.expand, paper_id=paper_key, domain=domain
-        )
-        # #159 §6 reader gate: never serve a mismatched/unknown chain.
-        from paperforge.reader_gate import filter_readable
+        if merge_is_patched:
+            merge_fn = merge_retrieve if callable(merge_retrieve) else _embedding_search.merge_retrieve
+            chunks = _invoke_search_fn(
+                merge_fn, vault, query, limit=limit, expand=args.expand, paper_id=paper_key, domain=domain
+            )
+            from paperforge.reader_gate import filter_readable
 
-        chunks = filter_readable(vault, chunks, require_vector=True)
+            chunks = filter_readable(vault, chunks, require_vector=True)
+            route_explanation: dict = {"primary_arm": "vector_retrieve", "compatibility_mode": False}
+        else:
+            hybrid_fn = hybrid_search if callable(hybrid_search) else _embedding_search.hybrid_search
+            chunks = _invoke_search_fn(
+                hybrid_fn, vault, query, limit=limit, paper_id=paper_key, domain=domain, offset=offset
+            )
+            chunks = _filter_hybrid_readable(vault, chunks, limit)
+            from paperforge.retrieval.engine import detect_query_intent
+
+            detected_intent = (
+                chunks[0].get("query_intent") if chunks else None
+            ) or detect_query_intent(query)
+            route_explanation = {
+                "primary_arm": "vector_retrieve",
+                "engine": "ds1a_r6",
+                "query_intent": detected_intent,
+                "hybrid": True,
+                "compatibility_mode": False,
+            }
     except Exception as e:
         result = PFResult(
             ok=False,
@@ -282,7 +314,7 @@ def run(args: argparse.Namespace) -> int:
         "query": query,
         "matches": matches,
         "count": len(matches),
-        "route_explanation": {"primary_arm": "vector_retrieve", "compatibility_mode": False},
+        "route_explanation": route_explanation,
     }
     if paper_key:
         data["scoped_paper"] = paper_key
@@ -298,6 +330,7 @@ def _normalize_matches(chunks: list[dict], source_prefix: str = "") -> list[dict
         zkey = c.get("paper_id", c.get("zotero_key", ""))
         base_source = source_prefix or c.get("source", "vector")
         match = {
+            "paper_id": zkey,
             "zotero_key": zkey,
             "unit_id": c.get("unit_id", ""),
             "source_kind": c.get("source_kind", c.get("source", "vector")),

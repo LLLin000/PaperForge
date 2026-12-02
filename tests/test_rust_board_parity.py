@@ -527,6 +527,7 @@ def test_p1_04_rust_python_read_exact_parity_tables_headings_and_page_bounds(tmp
 def test_p0_r1_p1_r1_pdf_replacement_invalidates_all_rust_and_python_consumers(
     tmp_path: Path, monkeypatch
 ) -> None:
+    import hashlib
     import os
     import struct
     import pymupdf as fitz
@@ -909,6 +910,7 @@ def test_p0_r3_p1_r1_partial_and_object_vector_4_consumer_parity(
 
 
 def test_p0_r4_r5_and_p1_r5_rust_python_parity(tmp_path: Path, monkeypatch) -> None:
+    import hashlib
     import os
     import struct
     from paperforge.commands.read import _collect_anchored_content, _read_full_or_pages
@@ -979,6 +981,9 @@ def test_p0_r4_r5_and_p1_r5_rust_python_parity(tmp_path: Path, monkeypatch) -> N
     )
     blocks_path = ocr_dir / "structure" / "blocks.structured.jsonl"
     blocks_path.write_text(blocks_payload, encoding="utf-8")
+    (ocr_dir / "canonical").mkdir(parents=True, exist_ok=True)
+    (ocr_dir / "canonical" / "blocks.raw.jsonl").write_text(blocks_payload, encoding="utf-8")
+    raw_blocks_hash = "sha256:" + hashlib.sha256(blocks_payload.encode("utf-8")).hexdigest()
     tree_path = ocr_dir / "index" / "structure-tree.json"
     tree_payload = tree_path.read_text(encoding="utf-8")
     (ocr_dir / "structure" / "table_inventory.json").write_text(
@@ -999,11 +1004,13 @@ def test_p0_r4_r5_and_p1_r5_rust_python_parity(tmp_path: Path, monkeypatch) -> N
     (ocr_dir / "meta.json").write_text(
         json.dumps(
             {
+                "zotero_key": "PAR_R3",
                 "ocr_status": "done",
                 "page_count": 1,
                 "derived_stale": False,
                 "raw_version": {
                     "pdf_fingerprint": compute_pdf_fingerprint(pdf_path),
+                    "raw_blocks_hash": raw_blocks_hash,
                     "result_json_hash": "sha256:raw_different_namespace",
                 },
             }
@@ -1045,6 +1052,10 @@ def test_p0_r4_r5_and_p1_r5_rust_python_parity(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr("paperforge.services.index_pipeline._is_embedding_configured", lambda _v: True)
     env = dict(os.environ)
     env["PAPERFORGE_RUST_E2E_FORCE"] = "1"
+    env["PAPERFORGE_PYTHON_EXE"] = sys.executable
+    env["OPENAI_API_KEY"] = ""
+    env["PAPERFORGE_EMBEDDING_API_KEY"] = ""
+    env["PAPERFORGE_EMBEDDING_BASE_URL"] = "http://127.0.0.1:1/v1"
 
     def _stdio(argv: list[str]) -> dict:
         out = subprocess.run(
@@ -1074,6 +1085,9 @@ def test_p0_r4_r5_and_p1_r5_rust_python_parity(tmp_path: Path, monkeypatch) -> N
         assert src["semantic_compatibility_mode"] == "legacy_unverified"
     assert rs_board["body_units_count"] > 0
     assert rs_board["index_status"] == "indexed"
+
+    # Re-materialize retrieval manifest for P0-R5 (#159 §6 reader_gate requires current retrieval manifest)
+    build_for_keys(vault, keys=["PAR_R3"])
 
     def _call_mcp_retrieve() -> tuple[list[dict], list[dict]]:
         mcp_reqs = "\n".join(
@@ -1191,6 +1205,10 @@ def test_rc1_persistent_stat_cache_and_nonblocking_base_snapshot(tmp_path: Path)
 
     env = dict(os.environ)
     env["PAPERFORGE_RUST_E2E_FORCE"] = "1"
+    env["PAPERFORGE_PYTHON_EXE"] = sys.executable
+    env["OPENAI_API_KEY"] = ""
+    env["PAPERFORGE_EMBEDDING_API_KEY"] = ""
+    env["PAPERFORGE_EMBEDDING_BASE_URL"] = "http://127.0.0.1:1/v1"
     env["PAPERFORGE_CACHE_DIR"] = str(cache_dir)
 
     def _fresh_daemon_base_snapshot() -> dict:

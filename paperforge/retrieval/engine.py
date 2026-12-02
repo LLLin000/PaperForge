@@ -13,8 +13,20 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 _RE_CJK = re.compile(r"[\u4e00-\u9fff]")
+_UNIT_ALT = (
+    r"mg/mL|μg/mL|µg/mL|ug/mL|ng/mL|mg/kg|U/mL|W/cm2|V/cm|Vp-p|h/day|"
+    r"mM|μM|µM|uM|nM|mg|μg|µg|ug|ng|pg|kg|g|mL|μL|µL|uL|L|IU|"
+    r"mT|T|Hz|kHz|MHz|kPa|MPa|GPa|Pa|mV|V|mA|μA|µA|uA|Gy|°C|"
+    r"nm|μm|µm|um|mm|cm|months?|years?|weeks?|days?|hours?|min|ms|h|s|%"
+)
+_RE_PARAM_PAIR = re.compile(
+    rf"(?<![0-9.])(\d+(?:\.\d+)?)\s*({_UNIT_ALT})(?![A-Za-z0-9_])",
+    re.I,
+)
+_RE_PARAM_CODE = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2,}-\d+(?:-\d+)?|\d+L/\d+G)(?![A-Za-z0-9])", re.I)
+_RE_BARE_NUM = re.compile(r"(?<![0-9.])(\d+(?:\.\d+)?)(?![0-9.])")
 _RE_PARAM = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:mT|Hz|kHz|MHz|kPa|MPa|Pa|mV|Vp-p|V/cm|mg/mL|mm|cm|months?|years?|weeks?|min|h/day|%)\b"
+    rf"(?<![0-9.])\d+(?:\.\d+)?\s*(?:{_UNIT_ALT})(?![A-Za-z0-9_])"
     r"|[A-Z]{2,}-\d+(?:-\d+)?|\d+L/\d+G",
     re.I,
 )
@@ -23,25 +35,76 @@ _RE_OBJ_INTENT = re.compile(
     r"|[图表]|示意图|汇总表|曲线|森林图",
     re.I,
 )
-_RE_NUM_TOKEN = re.compile(r"\b\d+(?:\.\d+)?\b|[A-Za-z]+-\d+(?:-\d+)?")
 
 _INTENT_WEIGHTS: dict[str, tuple[float, float, float]] = {
     "cjk": (0.2, 1.6, 0.9),
     "obj_cjk": (0.2, 0.7, 1.8),
+    "param_cjk": (0.6, 1.4, 0.7),
     "object": (0.6, 0.8, 1.8),
+    "obj_param": (1.1, 0.8, 1.7),
     "param": (1.6, 0.9, 0.5),
     "general": (0.8, 1.3, 0.7),
 }
 
 
+def _norm_units_text(text: str) -> str:
+    return (text or "").replace("μ", "u").replace("µ", "u").lower()
+
+
+def _extract_param_patterns(query: str) -> list[re.Pattern[str]]:
+    """Build boundary-aware parameter/unit regexes (distinguishes 5 vs 50, mg vs ug)."""
+    q = query or ""
+    if not q.strip():
+        return []
+    patterns: list[re.Pattern[str]] = []
+    consumed: list[tuple[int, int]] = []
+
+    def _is_consumed(start: int, end: int) -> bool:
+        return any(cs <= start and end <= ce for cs, ce in consumed)
+
+    for m in _RE_PARAM_PAIR.finditer(q):
+        num = m.group(1)
+        unit = _norm_units_text(m.group(2))
+        consumed.append((m.start(), m.end()))
+        if unit == "%":
+            pat = rf"(?<![0-9.]){re.escape(num)}\s*%"
+        elif unit == "°c":
+            pat = rf"(?<![0-9.]){re.escape(num)}\s*(?:°\s*c|deg\s*c)(?![a-z0-9_])"
+        else:
+            pat = rf"(?<![0-9.]){re.escape(num)}\s*{re.escape(unit)}(?![a-z0-9_])"
+        patterns.append(re.compile(pat))
+
+    for m in _RE_PARAM_CODE.finditer(q):
+        if _is_consumed(m.start(), m.end()):
+            continue
+        code = m.group(1).lower()
+        consumed.append((m.start(), m.end()))
+        patterns.append(re.compile(rf"(?<![a-z0-9]){re.escape(code)}(?![a-z0-9])"))
+
+    for m in _RE_BARE_NUM.finditer(q):
+        if _is_consumed(m.start(), m.end()):
+            continue
+        num = m.group(1)
+        patterns.append(re.compile(rf"(?<![0-9.]){re.escape(num)}(?![0-9.])"))
+
+    return patterns
+
+
 def detect_query_intent(query: str) -> str:
     """Detect retrieval intent strictly from the raw query string (zero LLM)."""
     q = query or ""
-    if _RE_CJK.search(q):
-        return "obj_cjk" if _RE_OBJ_INTENT.search(q) else "cjk"
-    if _RE_OBJ_INTENT.search(q):
-        return "object"
-    if _RE_PARAM.search(q) or len(re.findall(r"\b\d+(?:\.\d+)?\b", q)) >= 2:
+    has_cjk = bool(_RE_CJK.search(q))
+    has_obj = bool(_RE_OBJ_INTENT.search(q))
+    has_param = bool(_RE_PARAM.search(q)) or len(_RE_BARE_NUM.findall(q)) >= 2
+    if has_cjk:
+        if has_obj:
+            return "obj_cjk"
+        if has_param:
+            return "param_cjk"
+        return "cjk"
+    if has_obj:
+        return "obj_param" if has_param else "object"
+    if has_param:
         return "param"
     return "general"
 
@@ -169,8 +232,17 @@ class RuleReranker:
         self.policy = policy or RetrievalPolicy()
         self.query_intent = query_intent
 
-    def rerank(self, query: str, candidates: list[dict[str, Any]], *, limit: int) -> list[dict[str, Any]]:
-        if not candidates:
+    def rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        limit: int,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        safe_offset = max(0, int(offset))
+        safe_limit = max(0, int(limit))
+        if not candidates or safe_limit == 0:
             return []
 
         w_bm25, w_body, w_obj = (
@@ -179,7 +251,7 @@ class RuleReranker:
             else (1.0, 1.0, 1.0)
         )
         k = self.policy.rrf_k
-        num_tokens = [t.lower() for t in _RE_NUM_TOKEN.findall(query or "")]
+        param_patterns = _extract_param_patterns(query)
 
         scored: list[tuple[float, dict[str, Any]]] = []
         for cand in candidates:
@@ -198,10 +270,10 @@ class RuleReranker:
             max_vec = max(float(cand.get("body_vec_score") or 0.0), float(cand.get("object_vec_score") or 0.0))
             if max_vec > 0.0:
                 bonus += self.policy.cosine_calib_weight * max_vec
-            if num_tokens and self.query_intent == "param":
-                low_txt = str(cand.get("text") or "").lower()
-                matched = sum(1 for nt in num_tokens if nt in low_txt)
-                bonus += self.policy.param_match_bonus * (matched / len(num_tokens))
+            if param_patterns:
+                low_txt = _norm_units_text(str(cand.get("text") or ""))
+                matched = sum(1 for pat in param_patterns if pat.search(low_txt))
+                bonus += self.policy.param_match_bonus * (matched / len(param_patterns))
 
             rank_score = rrf + bonus
             ent = dict(cand)
@@ -214,6 +286,7 @@ class RuleReranker:
             reverse=True,
         )
         ordered = [pair[1] for pair in scored]
+        window = safe_offset + safe_limit
 
         # Scene-aware paper diversity (enabled for cross-paper exploration; None disables for single-paper reading)
         if self.policy.max_per_paper is not None and self.policy.max_per_paper > 0:
@@ -223,7 +296,7 @@ class RuleReranker:
             per_paper: dict[str, int] = defaultdict(int)
             for item in ordered:
                 pid = str(item.get("paper_id") or "")
-                if len(top_diverse) < limit and pid and per_paper[pid] >= cap:
+                if len(top_diverse) < window and pid and per_paper[pid] >= cap:
                     deferred.append(item)
                 else:
                     top_diverse.append(item)
@@ -231,17 +304,17 @@ class RuleReranker:
                         per_paper[pid] += 1
             ordered = top_diverse + deferred
 
-        final = ordered[:limit]
+        windowed = ordered[:window]
         # Calibrate monotonic display score in [0, 1] preserving exact R6 order
         # while honoring BM25-only raw confidence when no vectors participated.
-        has_any_vec = any(float(x.get("vec_score") or 0.0) > 0.0 for x in final)
+        has_any_vec = any(float(x.get("vec_score") or 0.0) > 0.0 for x in windowed)
         if not has_any_vec:
-            for item in final:
+            for item in windowed:
                 item["score"] = round(float(item.get("bm25_score") or 0.0), 4)
                 item.pop("_r6_rank_score", None)
         else:
-            max_r6 = max((float(x.get("_r6_rank_score") or 0.0) for x in final), default=1.0) or 1.0
-            for idx, item in enumerate(final):
+            max_r6 = max((float(x.get("_r6_rank_score") or 0.0) for x in windowed), default=1.0) or 1.0
+            for idx, item in enumerate(windowed):
                 raw_r6 = float(item.pop("_r6_rank_score", 0.0))
                 ev_floor = max(float(item.get("vec_score") or 0.0), float(item.get("bm25_score") or 0.0))
                 rel = raw_r6 / max_r6
@@ -249,23 +322,34 @@ class RuleReranker:
                 display = min(1.0, max(0.0, 0.85 * rel + 0.15 * min(1.0, ev_floor) - idx * 1e-4))
                 item["score"] = round(display, 4)
 
-        return final
+        return windowed[safe_offset:window]
 
 
 def rank_candidate_pool(
     pool: CandidatePool,
     *,
     limit: int = 10,
+    offset: int = 0,
     policy: RetrievalPolicy | None = None,
     reranker: Reranker | None = None,
 ) -> list[dict[str, Any]]:
     """Rank a CandidatePool using RuleReranker (R6) and optional DS-5 Reranker."""
     active_policy = policy or RetrievalPolicy()
+    safe_offset = max(0, int(offset))
+    safe_limit = max(0, int(limit))
+    if safe_limit == 0:
+        return []
+    if reranker is None:
+        return RuleReranker(active_policy, query_intent=pool.query_intent).rerank(
+            pool.query,
+            pool.unified_candidates,
+            limit=safe_limit,
+            offset=safe_offset,
+        )
     rule_ranked = RuleReranker(active_policy, query_intent=pool.query_intent).rerank(
         pool.query,
         pool.unified_candidates,
-        limit=max(limit, len(pool.unified_candidates)) if reranker is not None else limit,
+        limit=max(safe_offset + safe_limit, len(pool.unified_candidates)),
     )
-    if reranker is not None:
-        return reranker.rerank(pool.query, rule_ranked, limit=limit)
-    return rule_ranked[:limit]
+    reranked = reranker.rerank(pool.query, rule_ranked, limit=safe_offset + safe_limit)
+    return reranked[safe_offset : safe_offset + safe_limit]

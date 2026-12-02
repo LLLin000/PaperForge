@@ -43,7 +43,8 @@ class EvidenceQualityStatus:
 
     structure_status: str = "unresolved"  # "resolved" | "sectionless" | "unresolved"
     asset_status: str = "not_applicable"  # "matched" | "hold" | "unverified" | "not_applicable"
-    grounding_status: str = "unresolved"  # "exact" | "page_fallback" | "unresolved"
+    grounding_status: str = "unresolved"  # "exact" | "page_fallback" | "section_only" | "unresolved"
+    localization_tier: str = "L0_unresolved"  # "L3_exact" | "L2_page" | "L1_section" | "L0_unresolved"
     quality_hints: list[str] = field(default_factory=list)
 
 
@@ -148,8 +149,11 @@ def build_evidence_contract(hit: dict[str, Any]) -> EvidenceResult:
         structure_status = "unresolved"
 
     # Asset status (never fabricate HOLD bindings)
+    explicit_asset_status = str(hit.get("_resolved_asset_status") or "").strip().lower()
     if evidence_type == "body":
         asset_status = "not_applicable"
+    elif explicit_asset_status in ("matched", "hold", "unverified"):
+        asset_status = explicit_asset_status
     else:
         hints_low = " ".join(h.lower() for h in quality_hints)
         if (
@@ -163,37 +167,54 @@ def build_evidence_contract(hit: dict[str, Any]) -> EvidenceResult:
         else:
             asset_status = "unverified"
 
-    # PDF Anchor (exact rects -> page_fallback -> unresolved)
+    # PDF Anchor (L3_exact -> L2_page -> L1_section -> L0_unresolved)
     raw_anchor = hit.get("pdf_anchor")
-    if isinstance(raw_anchor, dict) and raw_anchor.get("rects"):
-        rects = [[float(c) for c in r[:4]] for r in (raw_anchor.get("rects") or []) if len(r) >= 4]
-        page_num = int(raw_anchor["page"]) if raw_anchor.get("page") else (page_span[0] if page_span else None)
-        if rects and page_num:
-            pdf_anchor = PdfAnchor(
-                status="resolved",
-                page=page_num,
-                rects=rects,
-                grounding_tier=str(raw_anchor.get("grounding_tier") or "exact"),
-                anchor_id=str(raw_anchor.get("anchor_id") or (source_block_ids[0] if source_block_ids else "")),
-                confidence=float(raw_anchor.get("confidence") or 1.0),
-            )
-            grounding_status = "exact"
-        else:
-            pdf_anchor = PdfAnchor()
-            grounding_status = "unresolved"
-    elif page_span and page_span[0] >= 1:
+    anchor_page: int | None = None
+    anchor_rects: list[list[float]] = []
+    if isinstance(raw_anchor, dict):
+        anchor_rects = [
+            [float(c) for c in r[:4]]
+            for r in (raw_anchor.get("rects") or [])
+            if isinstance(r, (list, tuple)) and len(r) >= 4
+        ]
+        try:
+            raw_p = int(raw_anchor["page"]) if raw_anchor.get("page") else 0
+        except (TypeError, ValueError):
+            raw_p = 0
+        if raw_p >= 1:
+            anchor_page = raw_p
+
+    fallback_page = anchor_page or (page_span[0] if page_span and page_span[0] >= 1 else None)
+    if isinstance(raw_anchor, dict) and anchor_rects and fallback_page:
+        pdf_anchor = PdfAnchor(
+            status="resolved",
+            page=fallback_page,
+            rects=anchor_rects,
+            grounding_tier=str(raw_anchor.get("grounding_tier") or "exact"),
+            anchor_id=str(raw_anchor.get("anchor_id") or (source_block_ids[0] if source_block_ids else "")),
+            confidence=float(raw_anchor.get("confidence") or 1.0),
+        )
+        grounding_status = "exact"
+        localization_tier = "L3_exact"
+    elif fallback_page:
         pdf_anchor = PdfAnchor(
             status="page_fallback",
-            page=page_span[0],
+            page=fallback_page,
             rects=[],
             grounding_tier="page_fallback",
             anchor_id=source_block_ids[0] if source_block_ids else "",
             confidence=0.0,
         )
         grounding_status = "page_fallback"
+        localization_tier = "L2_page"
+    elif section_path or section_title.strip():
+        pdf_anchor = PdfAnchor()
+        grounding_status = "section_only"
+        localization_tier = "L1_section"
     else:
         pdf_anchor = PdfAnchor()
         grounding_status = "unresolved"
+        localization_tier = "L0_unresolved"
 
     channels = _coerce_str_list(hit.get("channels"))
     retrieval_scores = RetrievalScores(
@@ -225,6 +246,7 @@ def build_evidence_contract(hit: dict[str, Any]) -> EvidenceResult:
             structure_status=structure_status,
             asset_status=asset_status,
             grounding_status=grounding_status,
+            localization_tier=localization_tier,
             quality_hints=quality_hints,
         ),
     )
