@@ -122,17 +122,18 @@ def test_tail_settlement_report_accumulates_operations() -> None:
 
 def test_normalize_reference_roles_protects_non_ref_roles_and_prose():
     from paperforge.worker.ocr_document import _normalize_reference_roles_from_partition
+    from paperforge.worker.ocr_signatures import _detect_marker_type
+
+    assert _detect_marker_type("4 weeks. The degradation rate increased.") == "none"
+    assert _detect_marker_type("2401264 (26 of 39)") == "short_fragment"
+    assert _detect_marker_type("(2026) 9:371") == "short_fragment"
+    assert _detect_marker_type("1. Smith J. Biomaterials 2024.") == "reference_numeric_dot"
+    assert _detect_marker_type("(1) Bassett C. A. Fracture repair.") == "reference_numeric_parenthesis"
 
     blocks = [
         {"block_id": "n1", "role": "noise", "seed_role": "noise", "text": "2401264 (26 of 39)"},
         {"block_id": "c1", "role": "figure_caption", "seed_role": "figure_caption", "text": "Figure 6: Electron micrographs."},
-        {"block_id": "b1", "role": "body_paragraph", "seed_role": "body_paragraph", "text": "Eli J. Curry received his Ph.D. in Biomedical Engineering in 2020."},
-        {
-            "block_id": "p1",
-            "role": "body_paragraph",
-            "seed_role": "body_paragraph",
-            "text": " ".join(["Long discussion prose without citation metadata."] * 14),
-        },
+        {"block_id": "h1", "role": "subsection_heading", "seed_role": "subsection_heading", "text": "Appendix A. Supplementary data"},
         {
             "block_id": "r1",
             "role": "body_paragraph",
@@ -144,6 +145,5 @@ def test_normalize_reference_roles_protects_non_ref_roles_and_prose():
 
     assert blocks[0]["role"] == "noise"
     assert blocks[1]["role"] == "figure_caption"
-    assert blocks[2]["role"] == "body_paragraph"
-    assert blocks[3]["role"] == "body_paragraph"
-    assert blocks[4]["role"] == "reference_item"
+    assert blocks[2]["role"] == "subsection_heading"
+    assert blocks[3]["role"] == "reference_item"

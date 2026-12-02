@@ -1012,31 +1012,15 @@ _PROTECTED_NON_REF_ROLES = frozenset(
         "figure_asset",
         "table_html",
         "figure_inner_text",
+        "section_heading",
+        "subsection_heading",
+        "sub_subsection_heading",
         "backmatter_body",
         "backmatter_heading",
         "backmatter_heading_candidate",
         "backmatter_boundary_heading",
     }
 )
-_RE_NON_REF_CAPTION = re.compile(r"^(?:fig\.|figure\s+\d|table\s+\d)", re.IGNORECASE)
-_RE_NON_REF_BIO = re.compile(
-    r"(?:\breceived\s+(?:his|her|their)\s+(?:Ph\.?D|M\.?D|B\.?S|master|bachelor)\b"
-    r"|\bis\s+currently\s+pursuing\s+(?:his|her|their)\b)",
-    re.IGNORECASE,
-)
-_RE_REF_YEAR_OR_DOI = re.compile(r"(?:\b(?:19|20)\d{2}\b|10\.\d{4,9}/)", re.IGNORECASE)
-
-
-def _looks_like_non_ref_prose(block: dict) -> bool:
-    """Return True if a block inside the reference partition is clearly non-reference prose/caption/bio."""
-    txt = str(block.get("text") or block.get("block_content") or "").strip()
-    if not txt:
-        return True
-    if _RE_NON_REF_CAPTION.match(txt) or _RE_NON_REF_BIO.search(txt):
-        return True
-    if len(txt) > 450 and not _RE_REF_YEAR_OR_DOI.search(txt):
-        return True
-    return False
 
 
 def _normalize_reference_roles_from_partition(blocks: list[dict], partition: dict) -> None:
@@ -1064,8 +1048,6 @@ def _normalize_reference_roles_from_partition(blocks: list[dict], partition: dic
                     reason="reference partition block normalized to reference_item",
                 )
         elif seed_role in {"backmatter_heading_candidate", "backmatter_heading", "backmatter_boundary_heading"}:
-            continue
-        elif _looks_like_non_ref_prose(block):
             continue
         else:
             old_role = block.get("role")
@@ -5688,6 +5670,12 @@ def normalize_document_structure(
         "media_asset",
         "table_caption",
         "table_html",
+        "noise",
+        "page_header",
+        "page_footer",
+        "frontmatter_noise",
+        "author_bio",
+        "author_bio_asset",
     }
     _IMAGE_MEDIA_RAW_LABELS = {"image", "figure", "chart"}
     for block in blocks:
