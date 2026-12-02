@@ -58,6 +58,7 @@ $PYTHON -m paperforge --vault "$VAULT" \
 - 零结果 → 报告"本文未检索到相关内容"
 - 不能再 search 其他论文
 - 引用作答前必须用 `paperforge_read_paper(with_anchors=true)` 回查原文锚点；`living_memory` 只做导航。
+- 若命中 `status.asset_status == "hold"`，提示资产待刷新而不直接引用；优先采信 `status.localization_tier` 为 `L3`（Exact）或 `L2`（Page）的 `pdf_anchor` 证据，需要更多候选时用 `--offset` / `paperforge_retrieve(offset=...)` 翻页，需要跨篇扩展时调用 `paperforge_related(paper=<KEY>)`。
 
 单事实问题（"用了多少 Hz"、"样本量多少"）直接用 `retrieve --paper KEY`。
 不需要加载整篇 fulltext.md，不需要 StructureTree。

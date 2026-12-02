@@ -3,7 +3,7 @@
 
 # PaperForge 全量技术参考手册（Compiled Technical Reference）
 
-> **版本**：`2.0.17` | **章节数**：`15` | **分册指纹**：`sha256:d9b8a8e5e3414a07`
+> **版本**：`2.0.17` | **章节数**：`15` | **分册指纹**：`sha256:166b757e0a2a63b7`
 >
 > 本文档由 `scripts/build_technical_reference.py` 从 `docs/handbook/01`–`14` 自动汇编而成，供维护者与 AI Agent 作为单文件全景检索底本使用。所有结构、字段、CLI、Probe、Action 与 SQLite Schema 均有自动化同步门禁 `tests/test_technical_docs_sync.py` 与源码双向锁定。
 
@@ -866,7 +866,7 @@ sequenceDiagram
 | `repair`   | `--fix`, `--fix-paths`, `--json`                                                                                                                             | 修复笔记与 OCR 元数据分歧或失联 PDF 路径                     |
 | `note`     | `set-flag` (`--key`, `--field`, `--value true\|false`, `--json`)                                                                                             | Python 权威改写笔记 Frontmatter 开关（`do_ocr` / `analyze`） |
 
-##### 5.2.4 记忆底座、向量检索、阅读记录与智能体（19 个）
+##### 5.2.4 记忆底座、向量检索、阅读记录与智能体（20 个）
 
 | 顶层子命令      | 子动作 / 关键选项                                                                                                                   | 说明                                                   |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
@@ -874,6 +874,7 @@ sequenceDiagram
 | `embed`         | `build [--force\|--resume] [--stream] [--json]\|status [--probe] [--json]\|migrate [--json]`                                        | 向量索引构建（支持显式 `--stream` 流模式）、探针与迁移 |
 | `search`        | `query`, `--json`, `--limit`, `--domain`, `--year-from`, `--year-to`, `--ocr`, `--deep`, `--lifecycle`, `--next-step`, `--evidence` | FTS5 元数据检索                                        |
 | `retrieve`      | `query`, `--json`, `--limit`, `--deep`, `--expand\|--no-expand`, `--paper`                                                          | 正文与图表语义混合检索（BM25 ∪ vec0）                  |
+| `related`       | `key`, `--limit`, `--mode`, `--no-bridge`, `--json`                                                                                 | 文献关联网络发现（语义质心 k-NN + 闭集引文边 + 分层桥接证据） |
 | `query-plan`    | `query`, `--intent discover\|locate\|content\|known-paper`, `--json`                                                                | 检索意图唯一路由器                                     |
 | `inspect`       | `query`, `--json`                                                                                                                   | 单论文 6 阶段端到端瓶颈诊断（只读 `?mode=ro`）         |
 | `paper-status`  | `query`, `--json`                                                                                                                   | 查询单篇论文状态                                       |
@@ -2369,6 +2370,7 @@ flowchart TD
 3. **写回保护角色列表（`PROTECTED_ROLES`）与重复身份守卫**：`ocr_object_writeback.py` 的侧邻文本评分严格排除 `reference_item`、`section_heading`、`paper_title`、`authors`、`footnote`、`table_caption`、`figure_caption` 等 10 类受保护角色与词数 `>80` 的长段；`ocr_post_match_normalize.py::_inventory_claimed_roles()` 遇到同一 `(page, block_id)` 在输入中重复出现（`duplicate_identity`）或同时被图、表认领（`contested_ownership`）时拒绝锁定并记录 `_post_match_role_ambiguous`。
 4. **物化舞台事务日志与符号链接防护（`ocr_objects.py`）**：`extract_and_write_objects()` 先在 `.materialization-stage-*` 中生成并校验全部文件非空且完整，再写入 `.materialization-journal.json`（`status="committing"`），逐个将旧目标移至 `.materialization-backup-<token>` 并迁移新目录。在此期间通过 `_preserve_unmanaged()` 保留非托管文件（遇符号链接则抛出 `MaterializationCommitError` 中止），任何异常立即逆序回滚；若上次进程在中途崩溃，下次调用开头由 `_recover_materialization_journal()` 自动还原。
 5. **检索读时门控（`reader_gate.py::filter_readable`）**：仅当某篇论文在探针结果中存在且 `retrieval in ("current", "incomplete")`，且当 `require_vector=True` 时 `vector in ("current", "incomplete")` 才允许放行检索结果；未知、缺失或血缘不匹配论文一律静默丢弃，防止过时结构树或错误图注污染 AI 回答。
+6. **参考文献分区边界与 Seam 1 MLP 联合裁决（`ocr_signatures.py` + `ocr_document.py` + `ocr_arbiter.py`）**：952 篇实库审计发现过宽的数字标记正则（`^\s*(\d+)\.?\s`）、分区默认覆盖与 `backmatter_body_normalization` 曾将页脚/正文/图注/标题误吞为 `reference_item` 或将真文献抹成 `backmatter_body`，同时 `Pass 1B` 此前只接管 `unknown_structural` 与可疑图注而未让 `seam1_role` MLP 复审参考文献边界。现已收紧 `ocr_signatures.py` 数字编号/年份正则、在 `_PROTECTED_NON_REF_ROLES` / `_BACKMATTER_NON_BODY_ROLES` 保护已有合法角色，并在 `ocr_arbiter.py` Pass 1B 将存在信号冲突的 `reference_item` 与 `REFERENCES` 区内被降级的 `reference_content` 统一交由 `seam1_role` MLP + 1D Viterbi 裁决。
 
 ---
 
@@ -2724,6 +2726,7 @@ flowchart TD
 | `paperforge/retrieval/units.py`                                                              | 正文与对象单元切分 `build_body_units()`（`max_tokens=1000`）、`build_object_units()`                                                    | `tests/test_layer4_units_and_fts.py`                                                                                  |
 | `paperforge/retrieval/manifest.py`                                                           | 定义 `RETRIEVAL_POLICY_VERSION = "l4.body.v3"` 与 `build_paper_manifest()`                                                              | `tests/test_layer4_units_and_fts.py`                                                                                  |
 | `paperforge/retrieval/gateway.py`                                                            | Layer 4 意图路由器 `route_gateway()`（4 种网关意图分发）                                                                                | `tests/test_layer4_gateway_commands.py`                                                                               |
+| `paperforge/retrieval/relations.py` & `paperforge/embedding/relations.py`                    | DS-3 关联网络引擎：`compute_normalized_centroid()`、闭集 `reference_item` 引文匹配、`select_layered_bridge_hits()`、`find_related_papers()` | `tests/unit/test_ds3_relations.py`                                                                                    |
 | `paperforge/query_planning.py`                                                               | 信号分类与路由计划 `classify_signals()`、`build_query_plan()`、`enrich_query_plan_with_runtime()`                                       | `tests/test_query_plan.py`                                                                                            |
 | `paperforge/lineage.py` & `paperforge/reader_gate.py`                                        | 内容寻址血缘计算与读时门控 `filter_readable()`                                                                                          | `tests/unit/test_hybrid_retrieval_union.py`、`tests/test_x14_loop_closure.py`                                         |
 | `paperforge/commands/search.py` / `retrieve.py` / `query_plan.py` / `embed.py` / `memory.py` | CLI 薄适配层，解析参数并输出 `PFResult`                                                                                                 | `tests/test_layer4_gateway_commands.py`、`tests/test_query_plan.py`、`tests/harness/test_e06_memory_schema_repair.py` |
@@ -2999,7 +3002,8 @@ stateDiagram-v2
 | `paperforge embed status`              | `[--probe]` `[--json]`                                                                                                                                        | 观察 `effective_vector_db`；`--probe` 额外执行 `vec_body` 的 `k=1` 零向量 KNN 探测                                                    |
 | `paperforge embed migrate`             | `[--json]`                                                                                                                                                    | 纯本地将历史 ChromaDB 集合向量拷贝迁入 `vec0` 表                                                                                      |
 | `paperforge search <query>`            | `[--limit N]` `[--domain D]` `[--year-from Y]` `[--year-to Y]` `[--ocr ...]` `[--deep ...]` `[--lifecycle ...]` `[--next-step ...]` `[--evidence]` `[--json]` | 元数据 FTS5 检索（3 级安全降级）；`--evidence` 输出 `evidence_status: "metadata_only"`                                                |
-| `paperforge retrieve <query>`          | `[--limit N]` `[--deep]` `[--expand \| --no-expand]` `[--paper KEY]` `[--json]`                                                                               | 标准纯向量检索（`merge_retrieve`）或 `--deep` 混合检索（`hybrid_search`）；低置信度（Top5 通用片段 `>= 3` 或最高分 `< 0.62`）追加警告 |
+| `paperforge retrieve <query>`          | `[--limit N]` `[--offset M]` `[--deep]` `[--expand \| --no-expand]` `[--paper KEY]` `[--json]`                                                                | 标准纯向量检索（`merge_retrieve`）或 `--deep` 混合检索（R6 融合 + DS-1B `EvidenceResult`）；支持 `--offset` 分页 |
+| `paperforge related <paper>`           | `[--limit N]` `[--min-score F]` `[--mode hybrid\|bm25]` `[--no-evidence]` `[--json]`                                                                          | 零新表本地语义质心 k-NN + 闭集 `reference_item` 引文 + 元数据关联图谱与分层 `bridge_evidence`                   |
 | `paperforge query-plan <query>`        | `--intent {discover,locate,content,known-paper}` `[--json]`                                                                                                   | 信号分类并结合 `get_embed_status` 与 OCR 证据可用性输出检索路由计划                                                                   |
 | `paperforge paper-lookup`              | `<query> \| --from-path PATH` `[--limit N]` `[--json]`                                                                                                        | Layer 4 文献识别或 Vault 相对路径反查规范身份                                                                                         |
 | `paperforge content-discovery <query>` | `[--limit N]` `[--json]`                                                                                                                                      | 优先检索 `body_units_fts`（经 `filter_readable` 门控），无索引时回退 `paper_fts`                                                      |
@@ -3502,6 +3506,7 @@ flowchart TD
 - **Reading-Log Safety Rule**：`prior_notes` 只能决定优先复核目标，**绝不允许仅凭 reading-log 回答事实性问题**；须回原文/图表复核，推翻则写入校正记录。
 - **Paper Context 优先门禁**：进入 `read-known-paper` 或 `deep-analyze-paper` 前必须先执行 `paper-context`，且优先排查 `user_annotations.questions` 并参考 `living_memory.facets`。
 - **Object Context Resolution Protocol**：当 `retrieve` 返回 `source_kind: "object"` 且 `structure_resolved: false` 时属正常现象；仅当 caption 不足以回答问题时，在同一 `--paper <KEY>` 作用域下最多执行 1 次 contextual `retrieve` 补查正文引用（每次对话同对象最多 1 次，单问题最多 2 个对象）。
+- **DS-1B 证据契约与 DS-3 关联扩展**：`retrieve` / `paperforge_retrieve` 返回 `pdf_anchor`、`status.localization_tier`（`L3`/`L2`/`L1`/`L0`）及 `status.asset_status`，命中 `"hold"` 时须提示资产待重建；从单篇核心文献向外扩展综述/证据池时，可直接调用第 15 个 MCP 工具 `paperforge_related`（CLI `paperforge related`）获取关联文献与分层 `bridge_evidence`。
 
 #### 4.3 Deep-Reading 三阶段精读与终结闭环
 

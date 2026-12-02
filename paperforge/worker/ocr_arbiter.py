@@ -1311,9 +1311,14 @@ class HybridOCRArbiter:
             txt = str(b.get("text") or "").strip()
             if not txt:
                 continue
+            rl_low = str(b.get("raw_label") or "").lower()
             if role == "unknown_structural":
                 candidate_indices.append(idx)
             elif role in ("figure_caption", "table_caption", "figure_caption_candidate", "table_caption_candidate") and RE_BODY_VERB_AFTER_FIG.match(txt):
+                candidate_indices.append(idx)
+            elif role == "reference_item" and (rl_low not in ("reference", "reference_content") or bp.macro_zone_for(b) != "REFERENCES"):
+                candidate_indices.append(idx)
+            elif role in ("body_paragraph", "backmatter_body") and rl_low == "reference_content" and bp.macro_zone_for(b) == "REFERENCES":
                 candidate_indices.append(idx)
         if not candidate_indices:
             return decisions
@@ -1326,6 +1331,7 @@ class HybridOCRArbiter:
         X_lex = _tfidf_svd_transform(cand_texts, vocab_index, store["seam1_idf"], store["seam1_svd_components"])
         probs = _numpy_mlp_predict_proba("seam1_role", store, np.hstack([X_struct, X_lex]))
 
+        ref_cls_idx = _ROLE_CLASSES.index("reference")
         for row_k, blk_idx in enumerate(candidate_indices):
             b = structured_blocks[blk_idx]
             old_role = str(b.get("role") or "")
@@ -1342,34 +1348,63 @@ class HybridOCRArbiter:
             pred_id = int(np.argmax(p_vec))
             pred_cls = _ROLE_CLASSES[pred_id]
             conf = float(p_vec[pred_id])
-            if conf < 0.90 or _RE_BIO.search(txt):
-                continue
+            p_ref = float(p_vec[ref_cls_idx])
+            rl_low = str(b.get("raw_label") or "").lower()
+            macro_zone_b = bp.macro_zone_for(b)
 
             new_role: str | None = None
             reason = ""
+            eff_conf = conf
             key_b = (int(b.get("page") or 1), str(b.get("block_id") or ""))
-            macro_zone_b = bp.macro_zone_for(b)
-            if old_role == "unknown_structural":
-                if (
-                    pred_cls == "heading"
-                    and len(txt) <= 120
-                    and key_b not in bp.split_continuation_prev
-                    and not (macro_zone_b == "REFERENCES" and not RE_H1_NUM.match(txt) and not RE_TOP_LEVEL_ANCHOR.match(txt))
-                    and not _RE_NON_HEADING_GUARD.search(txt)
-                    and not (len(txt) > 45 and txt.endswith(":"))
-                ):
-                    new_role = infer_authoritative_heading_level(txt, cand_styles[row_k], bp, str(b.get("seed_role") or ""))
-                    reason = "arbiter_unknown_heading_rescue"
-                elif pred_cls == "body" and len(txt) >= 80 and not _RE_NON_HEADING_GUARD.search(txt):
+
+            if old_role in ("body_paragraph", "backmatter_body"):
+                if rl_low == "reference_content" and macro_zone_b == "REFERENCES" and p_ref >= 0.35 and pred_cls in ("reference", "body"):
+                    new_role = "reference_item"
+                    reason = "arbiter_viterbi_reference_rescue"
+                    eff_conf = p_ref
+            elif old_role == "reference_item":
+                if pred_cls == "body" and conf >= 0.90 and p_ref < 0.10 and not _RE_BIO.search(txt):
                     new_role = "body_paragraph"
-                    reason = "arbiter_unknown_body_rescue"
+                    reason = "arbiter_false_reference_to_body"
+                elif pred_cls in ("figure_caption", "table_caption") and conf >= 0.90 and p_ref < 0.10 and not _RE_BIO.search(txt):
+                    new_role = pred_cls
+                    reason = "arbiter_false_reference_to_caption"
+                elif (
+                    pred_cls == "other"
+                    and conf >= 0.85
+                    and p_ref < 0.15
+                    and str(b.get("seed_role") or "") in ("noise", "page_header", "page_footer", "frontmatter_noise")
+                ):
+                    new_role = str(b.get("seed_role"))
+                    reason = "arbiter_false_reference_to_noise"
+            elif old_role == "unknown_structural":
+                if pred_cls == "reference" and (
+                    conf >= 0.90 or (rl_low == "reference_content" and macro_zone_b == "REFERENCES" and p_ref >= 0.55)
+                ):
+                    new_role = "reference_item"
+                    reason = "arbiter_unknown_reference_rescue"
+                    eff_conf = max(conf, p_ref)
+                elif conf >= 0.90 and not _RE_BIO.search(txt):
+                    if (
+                        pred_cls == "heading"
+                        and len(txt) <= 120
+                        and key_b not in bp.split_continuation_prev
+                        and not (macro_zone_b == "REFERENCES" and not RE_H1_NUM.match(txt) and not RE_TOP_LEVEL_ANCHOR.match(txt))
+                        and not _RE_NON_HEADING_GUARD.search(txt)
+                        and not (len(txt) > 45 and txt.endswith(":"))
+                    ):
+                        new_role = infer_authoritative_heading_level(txt, cand_styles[row_k], bp, str(b.get("seed_role") or ""))
+                        reason = "arbiter_unknown_heading_rescue"
+                    elif pred_cls == "body" and len(txt) >= 80 and not _RE_NON_HEADING_GUARD.search(txt):
+                        new_role = "body_paragraph"
+                        reason = "arbiter_unknown_body_rescue"
             elif old_role in ("figure_caption", "table_caption", "figure_caption_candidate", "table_caption_candidate"):
-                if pred_cls == "body" and RE_BODY_VERB_AFTER_FIG.match(txt) and not b.get("_object_owner_id"):
+                if conf >= 0.90 and not _RE_BIO.search(txt) and pred_cls == "body" and RE_BODY_VERB_AFTER_FIG.match(txt) and not b.get("_object_owner_id"):
                     new_role = "body_paragraph"
                     reason = "arbiter_false_caption_veto"
 
             if new_role and new_role != old_role:
-                _emit(b, old_role, new_role, conf, reason)
+                _emit(b, old_role, new_role, eff_conf, reason)
         return decisions
 
     def record_shadow_event(self, event: dict[str, Any]) -> None:

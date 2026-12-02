@@ -1108,9 +1108,149 @@ export interface SearchOptions {
 
 export interface RetrieveOptions {
   limit?: number;
+  offset?: number;
   deep?: boolean;
   paper?: string;
+  domain?: string;
   expand?: boolean;
+}
+
+export type EvidenceLocalizationTier =
+  | "L3_exact"
+  | "L2_page"
+  | "L1_section"
+  | "L0_unresolved";
+
+export type EvidenceType = "body" | "figure" | "table" | "object";
+
+export interface EvidencePdfAnchorDto {
+  status: string;
+  page: number | null;
+  rects: number[][];
+  grounding_tier: string;
+  anchor_id: string;
+  confidence: number;
+}
+
+export interface EvidenceRetrievalScoresDto {
+  final_score: number;
+  rrf_score: number;
+  bm25_score: number;
+  vec_score: number;
+  body_vec_score: number;
+  object_vec_score: number;
+  channels: string[];
+  query_intent: string;
+}
+
+export interface EvidenceQualityStatusDto {
+  structure_status: string;
+  asset_status: string;
+  grounding_status: string;
+  localization_tier: EvidenceLocalizationTier;
+  quality_hints: string[];
+}
+
+export interface EvidenceResultDto extends SearchResult {
+  paper_id?: string;
+  zotero_key?: string;
+  unit_id?: string;
+  evidence_type?: EvidenceType;
+  title?: string;
+  first_author?: string;
+  year?: string | number;
+  journal?: string;
+  domain?: string;
+  text?: string;
+  caption_text?: string;
+  object_label?: string;
+  section_title?: string;
+  heading?: string;
+  structure_path?: string[];
+  page_span?: number[];
+  source_block_ids?: string[];
+  pdf_anchor?: EvidencePdfAnchorDto;
+  retrieval_scores?: EvidenceRetrievalScoresDto;
+  status?: EvidenceQualityStatusDto;
+  bridge_role?: string;
+  score?: number;
+  main_note_path?: string;
+  note_path?: string;
+  has_pdf?: boolean;
+}
+
+export interface RelatedPaperSignalDto {
+  semantic: number;
+  lexical: number;
+  citation: number;
+  cites_center: boolean;
+  cited_by_center: boolean;
+  metadata: number;
+}
+
+export interface RelatedPaperDto {
+  zotero_key: string;
+  citation_key: string;
+  title: string;
+  year?: number | string | null;
+  journal?: string;
+  first_author?: string;
+  doi?: string;
+  domain?: string;
+  score: number;
+  primary_type: string;
+  relation_types: string[];
+  signals: RelatedPaperSignalDto;
+  asset_status: string;
+  bridge_evidence: EvidenceResultDto[];
+}
+
+export interface RelationGraphNodeDto {
+  id: string;
+  zotero_key: string;
+  citation_key: string;
+  title: string;
+  year?: number | string | null;
+  journal?: string;
+  first_author?: string;
+  domain?: string;
+  is_center: boolean;
+  score: number;
+  primary_type?: string;
+  relation_types?: string[];
+}
+
+export interface RelationGraphEdgeDto {
+  source: string;
+  target: string;
+  weight: number;
+  primary_type: string;
+  types: string[];
+  cites_center: boolean;
+  cited_by_center: boolean;
+}
+
+export interface RelatedPapersResponseDto {
+  center: RelationGraphNodeDto;
+  related: RelatedPaperDto[];
+  graph: {
+    nodes: RelationGraphNodeDto[];
+    edges: RelationGraphEdgeDto[];
+  };
+  summary: {
+    mode: string;
+    candidate_count: number;
+    returned_count: number;
+    citation_edges: number;
+    semantic_edges: number;
+  };
+}
+
+export interface RelatedPapersOptions {
+  limit?: number;
+  minScore?: number;
+  mode?: "hybrid" | "bm25";
+  includeEvidence?: boolean;
 }
 
 /** Machine fields a structured PFResult rejection carries on its Error.
@@ -2649,6 +2789,27 @@ export class PaperForgeClient {
     ]);
   }
 
+  async relatedPapers(
+    paperKey: string,
+    options?: RelatedPapersOptions
+  ): Promise<RelatedPapersResponseDto> {
+    const cleanKey = paperKey.trim();
+    const args: string[] = ["related", cleanKey, "--json"];
+    if (typeof options?.limit === "number") {
+      args.push("--limit", String(Math.max(1, Math.min(30, options.limit))));
+    }
+    if (typeof options?.minScore === "number") {
+      args.push("--min-score", String(options.minScore));
+    }
+    if (options?.mode) {
+      args.push("--mode", options.mode);
+    }
+    if (options?.includeEvidence === false) {
+      args.push("--no-evidence");
+    }
+    return this._executePfResult<RelatedPapersResponseDto>(args);
+  }
+
   async search(
     query: string,
     options?: number | SearchOptions
@@ -2675,23 +2836,30 @@ export class PaperForgeClient {
   async retrieve(
     query: string,
     options?: number | RetrieveOptions
-  ): Promise<SearchResult[]> {
+  ): Promise<EvidenceResultDto[]> {
     const opts: RetrieveOptions =
       typeof options === "number" ? { limit: options } : (options ?? {});
     const limit = opts.limit ?? 5;
+    const offset =
+      typeof opts.offset === "number" && opts.offset > 0
+        ? Math.floor(opts.offset)
+        : 0;
     const deep = Boolean(opts.deep);
     const paper = opts.paper?.trim() || "";
+    const domain = opts.domain?.trim() || "";
     const expand = opts.expand !== false;
     const cleanQuery = query.trim();
-    const cacheKey = `retrieve:${cleanQuery}:${limit}:${deep}:${paper}:${expand}`;
+    const cacheKey = `retrieve:${cleanQuery}:${limit}:${offset}:${deep}:${paper}:${domain}:${expand}`;
     return this._cachedRead(cacheKey, 30000, async () => {
       const argv = ["retrieve", cleanQuery, "--limit", String(limit)];
+      if (offset > 0) argv.push("--offset", String(offset));
       if (deep) argv.push("--deep");
       if (paper) argv.push("--paper", paper);
+      if (domain) argv.push("--domain", domain);
       if (!expand) argv.push("--no-expand");
       argv.push("--json");
       const data = await this._executePfResult<unknown>(argv);
-      return unwrapMatches({ data });
+      return unwrapMatches({ data }) as EvidenceResultDto[];
     });
   }
 

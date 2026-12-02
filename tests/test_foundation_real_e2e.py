@@ -635,7 +635,7 @@ def test_e2e_mcp_plan_bound_auth_and_real_managed_job(tmp_path: Path) -> None:
             {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1.0"}},
         )
         tools_resp = rpc("tools/list", {})
-        assert len(tools_resp["result"]["tools"]) == 14
+        assert len(tools_resp["result"]["tools"]) == 15
 
         board_resp = rpc("tools/call", {"name": "paperforge_paper_board", "arguments": {"paper_key": "K_MCP"}})
         board_data = json.loads(board_resp["result"]["content"][0]["text"])["data"]

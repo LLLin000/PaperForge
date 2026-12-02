@@ -37,6 +37,7 @@ import {
   type MemoryHistoryEntryDto,
   type PaperMemoryCardDto,
   type PaperVersionInfoDTO,
+  type RelatedPapersResponseDto,
   type VersionEntryDTO,
 } from "../client/paperforge-client";
 import { diffFulltext } from "../services/version-diff";
@@ -55,6 +56,13 @@ import {
   bindObsidianHoverPreview,
   openUnifiedPaperContextMenu,
 } from "./paper-interactions";
+import {
+  formatEvidenceCitation,
+  renderEvidenceList,
+  type EvidenceFilterKind,
+  type NormalizedEvidenceHit,
+} from "./evidence-list";
+import { renderRelatedPapersPanel } from "./related-papers";
 
 // ── Interface for plugin ref used by static open ──
 
@@ -150,6 +158,10 @@ export class PaperForgeStatusView extends ItemView {
   _searchResults: unknown[] | null = null;
   _searchActiveIndex: number = -1;
   _searchDeep = false;
+  _searchEvidenceFilter: EvidenceFilterKind = "all";
+  _searchScopePaperOnly = false;
+  _searchHasMore = false;
+  _searchLoadingMore = false;
   _onKeyDown: ((e: KeyboardEvent) => void) | null = null;
   private _resolvedFileCache = new Map<
     string,
@@ -162,6 +174,10 @@ export class PaperForgeStatusView extends ItemView {
   >();
   private _overviewTextCache = new Map<string, string>();
   private _memoryCardCache = new Map<string, PaperMemoryCardDto>();
+  private _relatedCache = new Map<string, RelatedPapersResponseDto>();
+  private _relatedSelectedKey: string | null = null;
+  private _relatedBodyEl: HTMLElement | null = null;
+  private _relatedExpanded = false;
   private _scrollOffsets = new Map<string, number>();
   private _dirtyOnReveal = false;
   private _pendingRevealLeaf: WorkspaceLeaf | null = null;
@@ -1907,7 +1923,200 @@ export class PaperForgeStatusView extends ItemView {
         }
       })();
     });
+    this._renderRelatedPapersSection(view, key);
     this.renderSearchSection(view);
+  }
+
+  private _renderRelatedPapersSection(
+    parent: HTMLElement,
+    paperKey: string
+  ): void {
+    const section = parent.createDiv({ cls: "paperforge-related-section" });
+    const header = section.createEl("button", {
+      cls: "pf-rel-header-btn",
+      attr: { type: "button", "aria-expanded": "false" },
+    });
+    const chevEl = header.createSpan({ cls: "pf-rel-chevron" });
+    setPfIcon(chevEl, "chevron-right", 14);
+    const iconEl = header.createSpan({ cls: "pf-rel-header-icon" });
+    setPfIcon(iconEl, "layers", 14);
+    header.createSpan({
+      cls: "pf-rel-header-title",
+      text: t("rel_section_title"),
+    });
+    const hintEl = header.createSpan({
+      cls: "pf-rel-header-hint",
+      text: t("rel_section_toggle_hint"),
+    });
+
+    const body = section.createDiv({ cls: "pf-rel-body" });
+    this._relatedBodyEl = body;
+
+    let expanded = this._relatedExpanded;
+    const syncDisclosure = (open: boolean) => {
+      expanded = open;
+      this._relatedExpanded = open;
+      header.setAttr("aria-expanded", open ? "true" : "false");
+      chevEl.empty();
+      setPfIcon(chevEl, open ? "chevron-down" : "chevron-right", 14);
+      body.style.display = open ? "block" : "none";
+      hintEl.style.display = open ? "none" : "inline";
+    };
+
+    const loadAndRender = (forceReload = false) => {
+      const cached = !forceReload
+        ? this._relatedCache.get(paperKey)
+        : undefined;
+      if (cached) {
+        this._renderRelatedPanelBound(body, paperKey, cached, false, null);
+        return;
+      }
+      const client = this._getClient();
+      if (!client) return;
+      this._renderRelatedPanelBound(body, paperKey, null, true, null);
+      void client
+        .relatedPapers(paperKey, { limit: 10 })
+        .then((res) => {
+          this._setBoundedCache(this._relatedCache, paperKey, res);
+          if (res.related.length > 0 && !this._relatedSelectedKey) {
+            this._relatedSelectedKey = res.related[0].zotero_key;
+          }
+          this._renderRelatedPanelBound(body, paperKey, res, false, null);
+        })
+        .catch((err: unknown) => {
+          this._renderRelatedPanelBound(
+            body,
+            paperKey,
+            null,
+            false,
+            formatHumanError(err)
+          );
+        });
+    };
+
+    syncDisclosure(expanded);
+    if (expanded) {
+      loadAndRender(false);
+    }
+
+    header.addEventListener("click", () => {
+      const next = !expanded;
+      syncDisclosure(next);
+      if (next) {
+        loadAndRender(false);
+      }
+    });
+  }
+
+  private _renderRelatedPanelBound(
+    body: HTMLElement,
+    paperKey: string,
+    data: RelatedPapersResponseDto | null,
+    loading: boolean,
+    error: string | null
+  ): void {
+    const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
+      "paperforge"
+    ] as
+      | {
+          openPaperPdf?: (
+            key: string,
+            opts?: Record<string, unknown>
+          ) => Promise<void>;
+          openPaperSplitReading?: (
+            key: string,
+            notePath?: string,
+            pdfOpts?: Record<string, unknown>
+          ) => Promise<void>;
+        }
+      | undefined;
+    renderRelatedPapersPanel(body, {
+      data,
+      loading,
+      error,
+      selectedKey: this._relatedSelectedKey,
+      onSelectPaper: (zkey) => {
+        this._relatedSelectedKey = zkey;
+        if (data) {
+          this._renderRelatedPanelBound(body, paperKey, data, false, null);
+        }
+      },
+      onOpenRelatedNote: (paper) => {
+        void this._openSearchResultByKey(null, paper.zotero_key, false);
+      },
+      onJumpToBridgeEvidence: (paper, ev) => {
+        if (!pfPlugin?.openPaperPdf) return;
+        const page = ev.pdf_anchor?.page ?? undefined;
+        const rects = ev.pdf_anchor?.rects;
+        const focusLabel =
+          ev.section_title || (page !== undefined ? `p.${page}` : undefined);
+        void pfPlugin.openPaperPdf(paper.zotero_key, {
+          page,
+          focusRects: rects && rects.length > 0 ? rects : undefined,
+          focusLabel,
+        });
+      },
+      onOpenBridgeSplit:
+        typeof pfPlugin?.openPaperSplitReading === "function"
+          ? (paper, ev) => {
+              const page = ev.pdf_anchor?.page ?? undefined;
+              const rects = ev.pdf_anchor?.rects;
+              const focusLabel =
+                ev.section_title ||
+                (page !== undefined ? `p.${page}` : undefined);
+              void pfPlugin.openPaperSplitReading?.(
+                paper.zotero_key,
+                undefined,
+                page !== undefined
+                  ? {
+                      page,
+                      focusRects: rects && rects.length > 0 ? rects : undefined,
+                      focusLabel,
+                    }
+                  : undefined
+              );
+            }
+          : undefined,
+      onRetry: () => {
+        this._relatedCache.delete(paperKey);
+        const client = this._getClient();
+        if (!client) return;
+        this._renderRelatedPanelBound(body, paperKey, null, true, null);
+        void client
+          .relatedPapers(paperKey, { limit: 10 })
+          .then((res) => {
+            this._setBoundedCache(this._relatedCache, paperKey, res);
+            this._renderRelatedPanelBound(body, paperKey, res, false, null);
+          })
+          .catch((err: unknown) => {
+            this._renderRelatedPanelBound(
+              body,
+              paperKey,
+              null,
+              false,
+              formatHumanError(err)
+            );
+          });
+      },
+    });
+  }
+
+  private async _openRelatedPapersForKey(paperKey: string): Promise<void> {
+    if (!paperKey) return;
+    if (this._relatedBodyEl && this._currentPaperKey === paperKey) {
+      const parentSection = this._relatedBodyEl.closest(
+        ".paperforge-related-section"
+      );
+      const header = parentSection?.querySelector(
+        ".pf-rel-header-btn"
+      ) as HTMLElement | null;
+      if (header && header.getAttribute("aria-expanded") !== "true") {
+        header.click();
+      }
+      parentSection?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return;
+    }
+    await this._openSearchResultByKey(null, paperKey, false);
   }
 
   /* ── Living Paper Memory Card: evolving faceted insights ── */
@@ -4586,6 +4795,9 @@ export class PaperForgeStatusView extends ItemView {
     if (!query) return;
     const generation = ++this._searchGeneration;
     this._searchDeep = isDeep;
+    this._searchEvidenceFilter = "all";
+    this._searchHasMore = false;
+    this._searchLoadingMore = false;
 
     // Set searching state immediately
     this._searchState = "searching";
@@ -4655,11 +4867,19 @@ export class PaperForgeStatusView extends ItemView {
       : Promise.resolve();
 
     try {
+      const scopedPaper =
+        isDeep && this._searchScopePaperOnly && this._currentPaperKey
+          ? this._currentPaperKey
+          : undefined;
       const results = isDeep
-        ? await client.retrieve(query, { deep: true })
+        ? await client.retrieve(
+            query,
+            scopedPaper ? { deep: true, paper: scopedPaper } : { deep: true }
+          )
         : await client.search(query);
       if (generation !== this._searchGeneration) return;
       this._searchResults = results;
+      this._searchHasMore = isDeep && results.length >= 5;
       this._searchState = results.length > 0 ? "results" : "empty";
       this._renderSearchState();
     } catch (err: unknown) {
@@ -4726,8 +4946,236 @@ export class PaperForgeStatusView extends ItemView {
     }
   }
 
+  async loadMoreSearchResults(): Promise<void> {
+    if (!this._searchDeep || this._searchLoadingMore || !this._searchResults) {
+      return;
+    }
+    const client = this._getClient();
+    if (!client) return;
+    const raw = (
+      this._searchRequestInput ||
+      this._searchQuery ||
+      this._searchInput?.value ||
+      ""
+    ).trim();
+    const query = raw.replace(/^@\s*/, "").trim();
+    if (!query) return;
+
+    const generation = this._searchGeneration;
+    this._searchLoadingMore = true;
+    this._renderSearchState();
+
+    try {
+      const scopedPaper =
+        this._searchScopePaperOnly && this._currentPaperKey
+          ? this._currentPaperKey
+          : undefined;
+      const nextBatch = await client.retrieve(query, {
+        deep: true,
+        limit: 10,
+        offset: this._searchResults.length,
+        ...(scopedPaper ? { paper: scopedPaper } : {}),
+      });
+      if (generation !== this._searchGeneration) return;
+      const seen = new Set(
+        this._searchResults.map((item) => {
+          if (!item || typeof item !== "object") return "";
+          const rec = item as Record<string, unknown>;
+          return String(
+            rec["unit_id"] ||
+              rec["id"] ||
+              `${rec["zotero_key"] || rec["paper_id"] || ""}:${rec["text"] || ""}`
+          );
+        })
+      );
+      for (const hit of nextBatch) {
+        if (!hit || typeof hit !== "object") continue;
+        const rec = hit as Record<string, unknown>;
+        const dedupKey = String(
+          rec["unit_id"] ||
+            rec["id"] ||
+            `${rec["zotero_key"] || rec["paper_id"] || ""}:${rec["text"] || ""}`
+        );
+        if (dedupKey && seen.has(dedupKey)) continue;
+        if (dedupKey) seen.add(dedupKey);
+        this._searchResults.push(hit);
+      }
+      this._searchHasMore = nextBatch.length >= 10;
+    } catch {
+      // Keep already-loaded hits intact on pagination error
+      this._searchHasMore = false;
+    } finally {
+      if (generation === this._searchGeneration) {
+        this._searchLoadingMore = false;
+        this._renderSearchState();
+      }
+    }
+  }
+
+  private _resolveEvidenceNotePath(hit: NormalizedEvidenceHit): string | null {
+    let resolvedPath = hit.mainNotePath || hit.notePath;
+    if (!resolvedPath && hit.paperKey) {
+      const cachedIndex = this._getCachedIndex();
+      const entry = cachedIndex.find(
+        (item: unknown) =>
+          item !== null &&
+          typeof item === "object" &&
+          "zotero_key" in item &&
+          (item as Record<string, unknown>).zotero_key === hit.paperKey
+      );
+      if (entry && typeof entry === "object") {
+        const e = entry as Record<string, unknown>;
+        resolvedPath =
+          typeof e["main_note_path"] === "string" && e["main_note_path"]
+            ? e["main_note_path"]
+            : typeof e["note_path"] === "string" && e["note_path"]
+              ? e["note_path"]
+              : null;
+      }
+    }
+    return resolvedPath;
+  }
+
   _renderSearchResultsList(results: unknown[], isDeep: boolean) {
     if (!this._searchResultsEl) return;
+
+    if (isDeep) {
+      const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
+        "paperforge"
+      ];
+      const activeQuery = (
+        this._searchRequestInput ||
+        this._searchQuery ||
+        this._searchInput?.value ||
+        ""
+      ).trim();
+
+      renderEvidenceList(this._searchResultsEl, {
+        results,
+        query: activeQuery,
+        activeIndex: this._searchActiveIndex,
+        filter: this._searchEvidenceFilter,
+        scopePaperKey: this._currentPaperKey || null,
+        scopePaperOnly: this._searchScopePaperOnly,
+        hasMore: this._searchHasMore,
+        loadingMore: this._searchLoadingMore,
+        resolveNotePath: (hit) => this._resolveEvidenceNotePath(hit),
+        onJumpToPdf: (hit, resolvedPath) => {
+          if (hit.paperKey && typeof pfPlugin?.openPaperPdf === "function") {
+            const focusLabel =
+              hit.objectLabel ||
+              hit.sectionBreadcrumb ||
+              (hit.page !== null ? `p.${hit.page}` : undefined);
+            void pfPlugin.openPaperPdf(hit.paperKey, {
+              page: hit.page ?? undefined,
+              focusRects: hit.rects.length > 0 ? hit.rects : undefined,
+              focusLabel,
+            });
+            return;
+          }
+          void this._openSearchResultByKey(resolvedPath, hit.paperKey, false);
+        },
+        onOpenNote: (hit, resolvedPath, mod) => {
+          void this._openSearchResultByKey(resolvedPath, hit.paperKey, mod);
+        },
+        onOpenSplit:
+          typeof pfPlugin?.openPaperSplitReading === "function"
+            ? (hit, resolvedPath) => {
+                const focusLabel =
+                  hit.objectLabel ||
+                  hit.sectionBreadcrumb ||
+                  (hit.page !== null ? `p.${hit.page}` : undefined);
+                void pfPlugin.openPaperSplitReading(
+                  hit.paperKey,
+                  resolvedPath || undefined,
+                  hit.page !== null
+                    ? {
+                        page: hit.page,
+                        focusRects:
+                          hit.rects.length > 0 ? hit.rects : undefined,
+                        focusLabel,
+                      }
+                    : undefined
+                );
+              }
+            : undefined,
+        onExploreRelated: (hit) => {
+          void this._openRelatedPapersForKey(hit.paperKey);
+        },
+        onCopyCitation: (hit, resolvedPath) => {
+          const cite = formatEvidenceCitation(hit, resolvedPath);
+          if (
+            typeof navigator !== "undefined" &&
+            navigator.clipboard?.writeText
+          ) {
+            void navigator.clipboard.writeText(cite).catch(() => undefined);
+          }
+          new Notice(t("ev_citation_copied"), 2500);
+        },
+        onFilterChange: (nextFilter) => {
+          this._searchEvidenceFilter = nextFilter;
+          this._searchActiveIndex = -1;
+          this._renderSearchState();
+        },
+        onScopeChange: (paperOnly) => {
+          if (this._searchScopePaperOnly === paperOnly) return;
+          this._searchScopePaperOnly = paperOnly;
+          if ((this._searchInput?.value || "").trim()) {
+            void this.executeSearch(true);
+          } else {
+            this._renderSearchState();
+          }
+        },
+        onLoadMore: () => {
+          void this.loadMoreSearchResults();
+        },
+        onHoverBind: (card, resolvedPath) => {
+          bindObsidianHoverPreview(this.app, card, "paperforge", resolvedPath);
+        },
+        onContextMenu: (ev, hit, resolvedPath) => {
+          if (!hit.paperKey) return;
+          openUnifiedPaperContextMenu(ev, {
+            key: hit.paperKey,
+            title: hit.title,
+            notePath: resolvedPath,
+            hasPdf: hit.hasPdf,
+            onOpenNote: () =>
+              void this._openSearchResultByKey(
+                resolvedPath,
+                hit.paperKey,
+                false
+              ),
+            onOpenPdf: () =>
+              void pfPlugin?.openPaperPdf?.(
+                hit.paperKey,
+                hit.page !== null
+                  ? {
+                      page: hit.page,
+                      focusRects: hit.rects.length > 0 ? hit.rects : undefined,
+                    }
+                  : undefined
+              ),
+            onOpenSplit:
+              typeof pfPlugin?.openPaperSplitReading === "function"
+                ? () =>
+                    void pfPlugin.openPaperSplitReading(
+                      hit.paperKey,
+                      resolvedPath || undefined
+                    )
+                : undefined,
+            onRunOcr:
+              typeof pfPlugin?.requestOcrRun === "function"
+                ? () =>
+                    void pfPlugin.requestOcrRun({
+                      kind: "papers",
+                      keys: [hit.paperKey],
+                    })
+                : undefined,
+          });
+        },
+      });
+      return;
+    }
 
     // Container already has role="listbox" set by _renderSearchState
     // Add aria-live polite for live updates

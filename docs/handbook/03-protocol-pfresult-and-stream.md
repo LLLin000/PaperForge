@@ -235,7 +235,7 @@ sequenceDiagram
 | `repair`   | `--fix`, `--fix-paths`, `--json`                                                                                                                             | 修复笔记与 OCR 元数据分歧或失联 PDF 路径                     |
 | `note`     | `set-flag` (`--key`, `--field`, `--value true\|false`, `--json`)                                                                                             | Python 权威改写笔记 Frontmatter 开关（`do_ocr` / `analyze`） |
 
-#### 5.2.4 记忆底座、向量检索、阅读记录与智能体（19 个）
+#### 5.2.4 记忆底座、向量检索、阅读记录与智能体（20 个）
 
 | 顶层子命令      | 子动作 / 关键选项                                                                                                                   | 说明                                                   |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
@@ -243,6 +243,7 @@ sequenceDiagram
 | `embed`         | `build [--force\|--resume] [--stream] [--json]\|status [--probe] [--json]\|migrate [--json]`                                        | 向量索引构建（支持显式 `--stream` 流模式）、探针与迁移 |
 | `search`        | `query`, `--json`, `--limit`, `--domain`, `--year-from`, `--year-to`, `--ocr`, `--deep`, `--lifecycle`, `--next-step`, `--evidence` | FTS5 元数据检索                                        |
 | `retrieve`      | `query`, `--json`, `--limit`, `--deep`, `--expand\|--no-expand`, `--paper`                                                          | 正文与图表语义混合检索（BM25 ∪ vec0）                  |
+| `related`       | `key`, `--limit`, `--mode`, `--no-bridge`, `--json`                                                                                 | 文献关联网络发现（语义质心 k-NN + 闭集引文边 + 分层桥接证据） |
 | `query-plan`    | `query`, `--intent discover\|locate\|content\|known-paper`, `--json`                                                                | 检索意图唯一路由器                                     |
 | `inspect`       | `query`, `--json`                                                                                                                   | 单论文 6 阶段端到端瓶颈诊断（只读 `?mode=ro`）         |
 | `paper-status`  | `query`, `--json`                                                                                                                   | 查询单篇论文状态                                       |

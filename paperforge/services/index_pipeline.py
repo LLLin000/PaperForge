@@ -9,7 +9,7 @@ import sqlite3
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from paperforge.config import ConfigError, load_config, paperforge_paths
 from paperforge.core import timing
@@ -287,30 +287,61 @@ def _has_recoverable_raw_ocr(
     return _inspect_raw_ocr_asset(paper_dir, meta) == "valid"
 
 
+_OCR_CACHE_CAP = 2048
+_OCR_META_CACHE: dict[tuple[str, int, int], dict[str, Any] | None] = {}
+_OCR_STRUCT_CACHE: dict[tuple[str, int, int, str], tuple[bool, bool]] = {}
+_PDF_FP_MEM_CACHE: dict[tuple[str, int, int], str] = {}
+
+
 def _read_ocr_meta_dict(paper_dir: Path) -> tuple[bool, dict[str, Any] | None]:
     """Read `meta.json` returning ``(exists, parsed_dict_or_None_on_corrupt)``."""
     meta_path = paper_dir / "meta.json"
     if not meta_path.is_file():
         return False, None
     try:
+        st = meta_path.stat()
+        ck = (str(meta_path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return True, None
+    if ck in _OCR_META_CACHE:
+        cached = _OCR_META_CACHE[ck]
+        return True, (dict(cached) if cached is not None else None)
+    try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         logger.debug("failed to parse meta.json at %s: %s", meta_path, exc)
+        if len(_OCR_META_CACHE) >= _OCR_CACHE_CAP:
+            _OCR_META_CACHE.clear()
+        _OCR_META_CACHE[ck] = None
         return True, None
-    if not isinstance(meta, dict):
-        return True, None
-    return True, meta
+    parsed = meta if isinstance(meta, dict) else None
+    if len(_OCR_META_CACHE) >= _OCR_CACHE_CAP:
+        _OCR_META_CACHE.clear()
+    _OCR_META_CACHE[ck] = parsed
+    return True, (dict(parsed) if parsed is not None else None)
 
 
 def _cached_pdf_fingerprint(pdf_path: Path) -> str:
-    """Compute SHA-256 fingerprint via persistent ``stat_cache_v1`` with racy-git protection."""
+    """Compute SHA-256 fingerprint via bounded memory cache + persistent ``stat_cache_v1``."""
     from paperforge.core.stat_cache import cached_sha256_hex
 
+    try:
+        st = pdf_path.stat()
+        ck = (str(pdf_path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return "unknown"
+    if ck in _PDF_FP_MEM_CACHE:
+        return _PDF_FP_MEM_CACHE[ck]
     try:
         digest = cached_sha256_hex(pdf_path)
     except OSError:
         return "unknown"
-    return f"sha256:{digest}" if digest else "unknown"
+    fp = f"sha256:{digest}" if digest else "unknown"
+    if fp != "unknown":
+        if len(_PDF_FP_MEM_CACHE) >= _OCR_CACHE_CAP:
+            _PDF_FP_MEM_CACHE.clear()
+        _PDF_FP_MEM_CACHE[ck] = fp
+    return fp
 
 
 def _inspect_blocks_file(blocks_path: Path, *, fast_batch: bool) -> tuple[bool, bool]:
@@ -318,12 +349,16 @@ def _inspect_blocks_file(blocks_path: Path, *, fast_batch: bool) -> tuple[bool, 
     if not blocks_path.is_file():
         return False, False
     try:
-        if blocks_path.stat().st_size <= 0:
+        st = blocks_path.stat()
+        if st.st_size <= 0:
             return False, True
+        ck = (str(blocks_path), int(st.st_mtime_ns), int(st.st_size), "blocks")
     except OSError:
         return False, True
     if fast_batch:
         return True, False
+    if ck in _OCR_STRUCT_CACHE:
+        return _OCR_STRUCT_CACHE[ck]
     try:
         any_block = False
         for line in blocks_path.read_text(encoding="utf-8").splitlines():
@@ -332,11 +367,17 @@ def _inspect_blocks_file(blocks_path: Path, *, fast_batch: bool) -> tuple[bool, 
                 continue
             parsed = json.loads(stripped)
             if not isinstance(parsed, dict):
-                return False, True
+                res = (False, True)
+                break
             any_block = True
-        return (True, False) if any_block else (False, True)
+        else:
+            res = (True, False) if any_block else (False, True)
     except (OSError, UnicodeDecodeError, ValueError):
-        return False, True
+        res = (False, True)
+    if len(_OCR_STRUCT_CACHE) >= _OCR_CACHE_CAP:
+        _OCR_STRUCT_CACHE.clear()
+    _OCR_STRUCT_CACHE[ck] = res
+    return res
 
 
 def _inspect_tree_file(tree_path: Path, *, fast_batch: bool) -> tuple[bool, bool]:
@@ -344,19 +385,28 @@ def _inspect_tree_file(tree_path: Path, *, fast_batch: bool) -> tuple[bool, bool
     if not tree_path.is_file():
         return False, False
     try:
-        if tree_path.stat().st_size <= 0:
+        st = tree_path.stat()
+        if st.st_size <= 0:
             return False, True
+        ck = (str(tree_path), int(st.st_mtime_ns), int(st.st_size), "tree")
     except OSError:
         return False, True
     if fast_batch:
         return True, False
+    if ck in _OCR_STRUCT_CACHE:
+        return _OCR_STRUCT_CACHE[ck]
     try:
         tree_val = json.loads(tree_path.read_text(encoding="utf-8"))
         if not isinstance(tree_val, dict) or not isinstance(tree_val.get("nodes"), list):
-            return False, True
-        return True, False
+            res = (False, True)
+        else:
+            res = (True, False)
     except (OSError, UnicodeDecodeError, ValueError):
-        return False, True
+        res = (False, True)
+    if len(_OCR_STRUCT_CACHE) >= _OCR_CACHE_CAP:
+        _OCR_STRUCT_CACHE.clear()
+    _OCR_STRUCT_CACHE[ck] = res
+    return res
 
 
 def inspect_ocr_asset_facts(
@@ -367,6 +417,7 @@ def inspect_ocr_asset_facts(
     verify_pdf_fingerprint: bool = True,
     fast_batch: bool = False,
     strict_fingerprint: bool = False,
+    check_raw_asset: bool = True,
 ) -> dict[str, Any]:
     """Inspect source identity, raw OCR asset, and derived artifacts as 3 explicit axes."""
     paper_dir = ocr_root / key
@@ -398,8 +449,8 @@ def inspect_ocr_asset_facts(
     else:
         source_identity = "unknown"
 
-    # Axis 2: Raw asset integrity
-    raw_asset = _inspect_raw_ocr_asset(paper_dir, meta)
+    # Axis 2: Raw asset integrity (optional on retrieval fast-path)
+    raw_asset = _inspect_raw_ocr_asset(paper_dir, meta) if check_raw_asset else "skipped"
 
     # Axis 3: Derived structural & display artifacts
     blocks_valid, blocks_corrupt = _inspect_blocks_file(paper_dir / "structure" / "blocks.structured.jsonl", fast_batch=fast_batch)
@@ -634,6 +685,92 @@ def is_paper_ocr_invalidated(
     ):
         return False, "incomplete_no_fulltext"
     return not bool(facts["usable"]), str(facts["state"])
+
+
+def batch_check_ocr_invalidated(
+    vault: Path,
+    paper_keys: Iterable[str],
+    *,
+    conn: sqlite3.Connection | None = None,
+    allow_incomplete_no_fulltext: bool = False,
+    fast_batch: bool = False,
+) -> dict[str, tuple[bool, str]]:
+    """Batch version of :func:`is_paper_ocr_invalidated` using one config + DB query."""
+    unique_keys = list(dict.fromkeys(str(k).strip() for k in paper_keys if str(k).strip()))
+    if not unique_keys:
+        return {}
+    try:
+        ocr_root = paperforge_paths(vault)["ocr"]
+    except Exception:  # noqa: BLE001
+        return {k: (False, "unverified") for k in unique_keys}
+
+    out: dict[str, tuple[bool, str]] = {}
+    existing_keys: list[str] = []
+    for k in unique_keys:
+        if not (ocr_root / k).is_dir():
+            if _is_legacy_db_only_compatible(vault, k):
+                out[k] = (False, "legacy_db_only")
+            else:
+                out[k] = (True, "missing")
+        else:
+            existing_keys.append(k)
+
+    if not existing_keys:
+        return out
+
+    pdf_rows: dict[str, tuple[str, str]] = {}
+    own_conn: sqlite3.Connection | None = None
+    active_conn = conn
+    try:
+        if active_conn is None:
+            db_path = get_memory_db_path(vault)
+            if db_path.is_file():
+                own_conn = get_connection(db_path, read_only=True)
+                active_conn = own_conn
+        if active_conn is not None:
+            placeholders = ",".join("?" for _ in existing_keys)
+            rows = active_conn.execute(
+                f"SELECT zotero_key, pdf_path, paper_root FROM papers WHERE zotero_key IN ({placeholders})",
+                existing_keys,
+            ).fetchall()
+            for row in rows:
+                pdf_rows[str(row[0])] = (str(row[1] or ""), str(row[2] or ""))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("batch pdf lookup for OCR invalidation failed: %s", exc)
+    finally:
+        if own_conn is not None:
+            own_conn.close()
+
+    for k in existing_keys:
+        resolved_pdf: Path | None = None
+        if k in pdf_rows:
+            raw_pdf, raw_root = pdf_rows[k]
+            resolved_pdf = _resolve_entry_pdf(
+                vault,
+                {"zotero_key": k, "pdf_path": raw_pdf, "paper_root": raw_root},
+            )
+        facts = inspect_ocr_asset_facts(
+            ocr_root,
+            k,
+            pdf_path=resolved_pdf,
+            fast_batch=fast_batch,
+            strict_fingerprint=False,
+            check_raw_asset=False,
+        )
+        if (
+            allow_incomplete_no_fulltext
+            and not facts["usable"]
+            and facts["state"] == "missing"
+            and facts["source_identity"] != "replaced"
+            and facts["blocks_valid"]
+            and facts["tree_valid"]
+            and not facts["fulltext_valid"]
+        ):
+            out[k] = (False, "incomplete_no_fulltext")
+        else:
+            out[k] = (not bool(facts["usable"]), str(facts["state"]))
+
+    return out
 
 
 def _has_fresh_ocr_artifacts(ocr_root: Path, key: str, pdf_path: Path | None = None) -> bool:

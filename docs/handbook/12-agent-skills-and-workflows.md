@@ -184,6 +184,7 @@ flowchart TD
 - **Reading-Log Safety Rule**：`prior_notes` 只能决定优先复核目标，**绝不允许仅凭 reading-log 回答事实性问题**；须回原文/图表复核，推翻则写入校正记录。
 - **Paper Context 优先门禁**：进入 `read-known-paper` 或 `deep-analyze-paper` 前必须先执行 `paper-context`，且优先排查 `user_annotations.questions` 并参考 `living_memory.facets`。
 - **Object Context Resolution Protocol**：当 `retrieve` 返回 `source_kind: "object"` 且 `structure_resolved: false` 时属正常现象；仅当 caption 不足以回答问题时，在同一 `--paper <KEY>` 作用域下最多执行 1 次 contextual `retrieve` 补查正文引用（每次对话同对象最多 1 次，单问题最多 2 个对象）。
+- **DS-1B 证据契约与 DS-3 关联扩展**：`retrieve` / `paperforge_retrieve` 返回 `pdf_anchor`、`status.localization_tier`（`L3`/`L2`/`L1`/`L0`）及 `status.asset_status`，命中 `"hold"` 时须提示资产待重建；从单篇核心文献向外扩展综述/证据池时，可直接调用第 15 个 MCP 工具 `paperforge_related`（CLI `paperforge related`）获取关联文献与分层 `bridge_evidence`。
 
 ### 4.3 Deep-Reading 三阶段精读与终结闭环
 

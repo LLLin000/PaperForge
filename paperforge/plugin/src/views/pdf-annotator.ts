@@ -83,6 +83,8 @@ export interface PdfAnnotatorOpenState {
   paperKey: string;
   page?: number;
   annId?: string;
+  focusRects?: number[][];
+  focusLabel?: string;
 }
 
 interface PdfPluginHost {
@@ -306,6 +308,13 @@ export class PaperForgePdfView extends ItemView {
   private _resizeObserver: ResizeObserver | null = null;
   private _stateRef: EventRef | null = null;
   private _loadVersion = 0;
+  private _evidenceFocus: {
+    page: number;
+    rects: number[][];
+    label?: string;
+  } | null = null;
+  private _evidenceFocusTimer: ReturnType<typeof setTimeout> | null = null;
+  private _evidenceFocusFadeTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: PdfPluginHost) {
     super(leaf);
@@ -378,14 +387,29 @@ export class PaperForgePdfView extends ItemView {
     const raw = (state ?? {}) as Partial<PdfAnnotatorOpenState>;
     const nextKey = String(raw.paperKey ?? "").trim();
     const samePaper = nextKey && nextKey === this._state.paperKey && this._doc;
+    const focusRects = Array.isArray(raw.focusRects)
+      ? raw.focusRects
+      : undefined;
+    const focusLabel =
+      typeof raw.focusLabel === "string" && raw.focusLabel.trim()
+        ? raw.focusLabel.trim()
+        : undefined;
     this._state = {
       paperKey: nextKey,
       page: typeof raw.page === "number" ? raw.page : undefined,
       annId: raw.annId ? String(raw.annId) : undefined,
+      focusRects,
+      focusLabel,
     };
     await super.setState(state, result);
     if (samePaper && this._state.page) {
-      this.scrollToPage(this._state.page, this._state.annId);
+      if (focusRects && focusRects.length > 0) {
+        this.focusEvidenceAnchor(this._state.page, focusRects, focusLabel);
+      } else {
+        this.scrollToPage(this._state.page, this._state.annId);
+      }
+      this._state.focusRects = undefined;
+      this._state.focusLabel = undefined;
       return;
     }
     await this._loadAndRender();
@@ -552,6 +576,7 @@ export class PaperForgePdfView extends ItemView {
   }
 
   async onClose(): Promise<void> {
+    this._clearEvidenceFocus();
     if (this._searchDebounceTimer) {
       clearTimeout(this._searchDebounceTimer);
       this._searchDebounceTimer = null;
@@ -805,6 +830,7 @@ export class PaperForgePdfView extends ItemView {
   private async _loadAndRender(): Promise<void> {
     const version = ++this._loadVersion;
     const root = this.contentEl;
+    this._clearEvidenceFocus();
     this._teardownDocument();
     root.empty();
     root.addClass("pf-pdf-view");
@@ -879,7 +905,17 @@ export class PaperForgePdfView extends ItemView {
     await this._mountPages();
     void this._loadTocOutline();
     if (this._state.page) {
-      this.scrollToPage(this._state.page, this._state.annId);
+      if (this._state.focusRects && this._state.focusRects.length > 0) {
+        this.focusEvidenceAnchor(
+          this._state.page,
+          this._state.focusRects,
+          this._state.focusLabel
+        );
+        this._state.focusRects = undefined;
+        this._state.focusLabel = undefined;
+      } else {
+        this.scrollToPage(this._state.page, this._state.annId);
+      }
     } else if (this._state.annId) {
       const target = this._annotations.find(
         (a) => a.ann_id === this._state.annId
@@ -2186,6 +2222,16 @@ export class PaperForgePdfView extends ItemView {
         pageEl.insertBefore(canvas, overlayLayer);
       } else {
         pageEl.appendChild(canvas);
+      }
+      if (this._evidenceFocus?.page === pageNumber) {
+        this._renderEvidenceFocusForPage(pageNumber);
+        if (this._evidenceFocus.rects[0] && pageEl.clientHeight > 0) {
+          this.scrollToPage(
+            pageNumber,
+            undefined,
+            this._evidenceFocus.rects[0]
+          );
+        }
       }
       if (oldCanvas && oldCanvas !== canvas) {
         oldCanvas.width = 0;
@@ -4819,6 +4865,97 @@ export class PaperForgePdfView extends ItemView {
         });
     });
     menu.showAtMouseEvent(ev);
+  }
+
+  private _clearEvidenceFocus(): void {
+    if (this._evidenceFocusTimer) {
+      clearTimeout(this._evidenceFocusTimer);
+      this._evidenceFocusTimer = null;
+    }
+    if (this._evidenceFocusFadeTimer) {
+      clearTimeout(this._evidenceFocusFadeTimer);
+      this._evidenceFocusFadeTimer = null;
+    }
+    this._evidenceFocus = null;
+    this._pageEls.forEach((pageEl) => {
+      pageEl.querySelector(".pf-pdf-evidence-focus-layer")?.remove();
+    });
+  }
+
+  private _renderEvidenceFocusForPage(pageNumber: number): void {
+    const pageEl = this._pageEls.get(pageNumber);
+    if (!pageEl) return;
+    pageEl.querySelector(".pf-pdf-evidence-focus-layer")?.remove();
+    if (!this._evidenceFocus || this._evidenceFocus.page !== pageNumber) {
+      return;
+    }
+    const layer = pageEl.createDiv({
+      cls: "pf-pdf-evidence-focus-layer",
+      attr: { "data-pf-testid": "pdf-evidence-focus-layer" },
+    });
+    let firstBoxRect: number[] | null = null;
+    for (const raw of this._evidenceFocus.rects) {
+      if (!Array.isArray(raw) || raw.length < 4) continue;
+      const x0 = Math.max(0, Math.min(1, Number(raw[0])));
+      const y0 = Math.max(0, Math.min(1, Number(raw[1])));
+      const x1 = Math.max(0, Math.min(1, Number(raw[2])));
+      const y1 = Math.max(0, Math.min(1, Number(raw[3])));
+      if (!(x1 > x0 && y1 > y0)) continue;
+      if (!firstBoxRect) firstBoxRect = [x0, y0, x1, y1];
+      const box = layer.createDiv({
+        cls: "pf-pdf-evidence-focus-box",
+        attr: { "data-pf-testid": "pdf-evidence-focus-box" },
+      });
+      box.style.left = `${(x0 * 100).toFixed(3)}%`;
+      box.style.top = `${(y0 * 100).toFixed(3)}%`;
+      box.style.width = `${((x1 - x0) * 100).toFixed(3)}%`;
+      box.style.height = `${((y1 - y0) * 100).toFixed(3)}%`;
+    }
+    if (firstBoxRect && this._evidenceFocus.label) {
+      const tag = layer.createEl("span", {
+        cls: "pf-pdf-evidence-focus-tag",
+        text: this._evidenceFocus.label,
+      });
+      tag.style.left = `${(firstBoxRect[0] * 100).toFixed(3)}%`;
+      tag.style.top = `${Math.max(0, firstBoxRect[1] * 100 - 2.6).toFixed(3)}%`;
+    }
+  }
+
+  public focusEvidenceAnchor(
+    page: number,
+    rects?: number[][],
+    label?: string
+  ): void {
+    this._clearEvidenceFocus();
+    const validRects = (rects ?? []).filter(
+      (r) =>
+        Array.isArray(r) &&
+        r.length >= 4 &&
+        Number.isFinite(r[0]) &&
+        Number.isFinite(r[1]) &&
+        Number.isFinite(r[2]) &&
+        Number.isFinite(r[3]) &&
+        r[2] > r[0] &&
+        r[3] > r[1]
+    );
+    this.scrollToPage(page, undefined, validRects[0]);
+    if (validRects.length === 0) return;
+
+    this._evidenceFocus = {
+      page,
+      rects: validRects,
+      label: label?.trim() || undefined,
+    };
+    this._renderEvidenceFocusForPage(page);
+    this._evidenceFocusFadeTimer = setTimeout(() => {
+      const pageEl = this._pageEls.get(page);
+      pageEl
+        ?.querySelector(".pf-pdf-evidence-focus-layer")
+        ?.classList.add("is-fading");
+    }, 2800);
+    this._evidenceFocusTimer = setTimeout(() => {
+      this._clearEvidenceFocus();
+    }, 3300);
   }
 
   public scrollToPage(

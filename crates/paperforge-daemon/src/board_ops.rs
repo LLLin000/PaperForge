@@ -3088,6 +3088,98 @@ fn tokenize_fts_terms(q: &str) -> Vec<String> {
     tokens
 }
 
+fn build_rust_bm25_match_json(
+    unit_id: String,
+    paper_id: String,
+    section_path: String,
+    text: String,
+    page_span: Value,
+    title: String,
+    citation_key: String,
+    domain: String,
+    score: f64,
+    source: &str,
+) -> Value {
+    let page = page_span
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_i64())
+        .filter(|&p| p >= 1);
+    let (anchor_status, grounding_status, localization_tier) = if let Some(p) = page {
+        (
+            json!({
+                "status": "page_fallback",
+                "page": p,
+                "rects": [],
+                "grounding_tier": "page_fallback",
+                "anchor_id": "",
+                "confidence": 0.0,
+            }),
+            "page_fallback",
+            "L2_page",
+        )
+    } else if !section_path.trim().is_empty() {
+        (
+            json!({
+                "status": "unresolved",
+                "page": Value::Null,
+                "rects": [],
+                "grounding_tier": "unresolved",
+                "anchor_id": "",
+                "confidence": 0.0,
+            }),
+            "section_only",
+            "L1_section",
+        )
+    } else {
+        (
+            json!({
+                "status": "unresolved",
+                "page": Value::Null,
+                "rects": [],
+                "grounding_tier": "unresolved",
+                "anchor_id": "",
+                "confidence": 0.0,
+            }),
+            "unresolved",
+            "L0_unresolved",
+        )
+    };
+    let structure_status = if !section_path.trim().is_empty() {
+        "resolved"
+    } else if !text.trim().is_empty() {
+        "sectionless"
+    } else {
+        "unresolved"
+    };
+    let rounded = (score * 10000.0).round() / 10000.0;
+    json!({
+        "unit_id": unit_id,
+        "paper_id": paper_id,
+        "zotero_key": paper_id,
+        "evidence_type": "body",
+        "section_path": section_path,
+        "text": text,
+        "page_span": page_span,
+        "source_block_ids": [],
+        "pdf_anchor": anchor_status,
+        "status": {
+            "structure_status": structure_status,
+            "asset_status": "not_applicable",
+            "grounding_status": grounding_status,
+            "localization_tier": localization_tier,
+            "quality_hints": [],
+        },
+        "title": title,
+        "citation_key": citation_key,
+        "domain": domain,
+        "score": rounded,
+        "bm25_score": rounded,
+        "vec_score": 0.0,
+        "source": source,
+    })
+}
+
 fn run_body_fts_query(
     conn: &Connection,
     fts_expr: &str,
@@ -3126,20 +3218,18 @@ fn run_body_fts_query(
             let page_raw = r.get::<_, String>(4).unwrap_or_else(|_| "[]".into());
             let page_span: Value = serde_json::from_str(&page_raw).unwrap_or_else(|_| json!([]));
             let score = r.get::<_, f64>(8).unwrap_or(0.0).max(0.0);
-            Ok(json!({
-                "unit_id": r.get::<_, String>(0)?,
-                "paper_id": r.get::<_, String>(1)?,
-                "section_path": r.get::<_, String>(2)?,
-                "text": r.get::<_, String>(3)?,
-                "page_span": page_span,
-                "title": r.get::<_, String>(5)?,
-                "citation_key": r.get::<_, String>(6)?,
-                "domain": r.get::<_, String>(7)?,
-                "score": (score * 10000.0).round() / 10000.0,
-                "bm25_score": (score * 10000.0).round() / 10000.0,
-                "vec_score": 0.0,
-                "source": "deep_bm25",
-            }))
+            Ok(build_rust_bm25_match_json(
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                page_span,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                score,
+                "deep_bm25",
+            ))
         })
         .ok()?;
     Some(rows.flatten().collect())
@@ -3196,20 +3286,18 @@ fn run_body_like_query(
     let Ok(rows) = st.query_map(params_from_iter(params), |r| {
         let page_raw = r.get::<_, String>(4).unwrap_or_else(|_| "[]".into());
         let page_span: Value = serde_json::from_str(&page_raw).unwrap_or_else(|_| json!([]));
-        Ok(json!({
-            "unit_id": r.get::<_, String>(0)?,
-            "paper_id": r.get::<_, String>(1)?,
-            "section_path": r.get::<_, String>(2)?,
-            "text": r.get::<_, String>(3)?,
-            "page_span": page_span,
-            "title": r.get::<_, String>(5)?,
-            "citation_key": r.get::<_, String>(6)?,
-            "domain": r.get::<_, String>(7)?,
-            "score": 0.5,
-            "bm25_score": 0.5,
-            "vec_score": 0.0,
-            "source": "deep_like",
-        }))
+        Ok(build_rust_bm25_match_json(
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            page_span,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            0.5,
+            "deep_like",
+        ))
     }) else {
         return Vec::new();
     };

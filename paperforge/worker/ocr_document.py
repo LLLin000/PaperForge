@@ -1001,12 +1001,36 @@ def _partition_by_reference_zone(
     return {"pre_ref": pre_ref, "reference": reference, "post_ref": post_ref}
 
 
+_PROTECTED_NON_REF_ROLES = frozenset(
+    {
+        "noise",
+        "page_header",
+        "page_footer",
+        "frontmatter_noise",
+        "figure_caption",
+        "table_caption",
+        "figure_asset",
+        "table_html",
+        "figure_inner_text",
+        "section_heading",
+        "subsection_heading",
+        "sub_subsection_heading",
+        "backmatter_body",
+        "backmatter_heading",
+        "backmatter_heading_candidate",
+        "backmatter_boundary_heading",
+    }
+)
+
+
 def _normalize_reference_roles_from_partition(blocks: list[dict], partition: dict) -> None:
     ref_blocks = partition.get("reference", [])
     for block in ref_blocks:
         role = block.get("role") or ""
         seed_role = block.get("seed_role") or ""
         if role in {"reference_heading", "reference_item"}:
+            continue
+        if role in _PROTECTED_NON_REF_ROLES or seed_role in _PROTECTED_NON_REF_ROLES:
             continue
         if seed_role in {"reference_heading", "reference_item"}:
             block["role"] = seed_role
@@ -5646,6 +5670,12 @@ def normalize_document_structure(
         "media_asset",
         "table_caption",
         "table_html",
+        "noise",
+        "page_header",
+        "page_footer",
+        "frontmatter_noise",
+        "author_bio",
+        "author_bio_asset",
     }
     _IMAGE_MEDIA_RAW_LABELS = {"image", "figure", "chart"}
     for block in blocks:

@@ -16,7 +16,7 @@ OCR_PIPELINE_VERSION = "2.1.0"
 EXPECTED_OCR_PROVIDER = "PaddleOCR"
 EXPECTED_OCR_RAW_SCHEMA_VERSION = "2.0.0"
 EXPECTED_CANONICAL_BLOCK_VERSION = "2.0.0"
-EXPECTED_STRUCTURE_VERSION = "2.1.0"
+EXPECTED_STRUCTURE_VERSION = "2.2.0"
 EXPECTED_METADATA_RESOLVER_VERSION = "2.0.0"
 EXPECTED_ASSET_EXTRACTOR_VERSION = "2.0.0"
 EXPECTED_RENDERER_VERSION = "2.2.0"
@@ -105,6 +105,31 @@ def expected_derived_payload(
         "doctor_version": EXPECTED_DOCTOR_VERSION,
         **identity,
     }
+
+
+def is_derived_asset_stale(
+    meta: dict | None,
+    *,
+    expected_derived: dict | None = None,
+) -> bool:
+    """Return True when a paper's derived OCR artifacts lag the current local pipeline.
+
+    Preserves backward compatibility for minimal synthetic test fixtures that only
+    stamp ``ocr_pipeline_version`` without a ``derived_version`` block.
+    """
+    if not isinstance(meta, dict) or not meta:
+        return True
+    if meta.get("derived_stale") is True:
+        return True
+    if meta.get("ocr_pipeline_version") != OCR_PIPELINE_VERSION:
+        return True
+    stored_derived = meta.get("derived_version")
+    if isinstance(stored_derived, dict):
+        expected = expected_derived if expected_derived is not None else expected_derived_payload()
+        for key, expected_val in expected.items():
+            if stored_derived.get(key) != expected_val:
+                return True
+    return False
 
 
 def classify_legacy_ocr_state(

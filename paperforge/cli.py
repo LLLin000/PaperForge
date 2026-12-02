@@ -376,6 +376,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_retrieve.add_argument("query", help="Search query")
     p_retrieve.add_argument("--json", action="store_true")
     p_retrieve.add_argument("--limit", type=int, default=5)
+    p_retrieve.add_argument("--offset", type=int, default=0, help="Pagination offset into ranked results")
     p_retrieve.add_argument("--deep", action="store_true", help="Enable @ Deep Search mode with query rewrite + hybrid retrieval (BM25 + vec0)")
     p_retrieve.add_argument(
         "--expand", dest="expand", action="store_true", default=True, help="Enable context expansion (default: True)"
@@ -550,6 +551,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_qp.add_argument("query", help="User query to classify")
     p_qp.add_argument("--intent", choices=["discover", "locate", "content", "known-paper"], required=True, help="Retrieval intent (known-paper is an alias for locate)")
     p_qp.add_argument("--json", action="store_true", help="Output as JSON")
+
+    p_rel = sub.add_parser("related", help="Find related papers (semantic centroid + citation + metadata) and bridge evidence")
+    p_rel.add_argument("paper", help="Target paper zotero_key, citation_key, or DOI")
+    p_rel.add_argument("--limit", type=int, default=10, help="Max related papers (1-30)")
+    p_rel.add_argument("--min-score", type=float, default=0.15, help="Minimum relation score threshold")
+    p_rel.add_argument("--mode", choices=["hybrid", "bm25"], default="hybrid", help="Relation scoring mode")
+    p_rel.add_argument("--no-evidence", action="store_true", help="Skip DS-1B bridge_evidence attachment")
+    p_rel.add_argument("--json", action="store_true", help="Output as JSON")
 
     p_search = sub.add_parser("search", help="Metadata FTS search across indexed paper fields")
     p_search.add_argument("query", help="Search query for title/abstract/author/journal/domain/collection metadata")
@@ -1298,7 +1307,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
     # Resolve/import worker modules only for commands that actually need them.
     lightweight_commands = {
         "paths", "sync", "ocr", "status", "deep-reading", "deep-finalize",
-        "context", "repair", "dashboard", "memory", "embed", "retrieve",
+        "context", "repair", "dashboard", "memory", "embed", "retrieve", "related",
         "query-plan", "prune", "paper-status", "paper-context", "reading-log",
         "project-log", "search", "agent-context", "runtime-health", "doctor",
         "setup", "selection-sync", "index-refresh", "base-refresh", "read",
@@ -1590,6 +1599,11 @@ def _run_cli(argv: list[str] | None = None) -> int:
 
     if args.command == "query-plan":
         from paperforge.commands.query_plan import run
+
+        return run(args)
+
+    if args.command == "related":
+        from paperforge.commands.related import run
 
         return run(args)
 

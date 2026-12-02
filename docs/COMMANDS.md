@@ -16,7 +16,8 @@
 | 检索意图规划 | `paperforge query-plan "<query>" --intent locate\|discover\|content --json` | 按意图路由至 `paper-context` / `search` / `retrieve` |
 | 单篇论文完整上下文 | `paperforge paper-context <KEY> [--structure] --json` | 含元数据、章节树、`user_annotations` 与 `living_memory` |
 | 元数据全文搜索（FTS5） | `paperforge search "<query>" --json` | 跨标题、摘要、作者、期刊检索（不要求 OCR） |
-| 正文混合语义检索 | `paperforge retrieve "<query>" [--deep] [--paper <KEY>] --json` | BM25 + `sqlite-vec`（`vec0`）全并集 RRF（无向量时回退 BM25） |
+| 正文混合语义检索 | `paperforge retrieve "<query>" [--deep] [--paper <KEY>] [--offset <M>] --json` | BM25 + `sqlite-vec`（`vec0`）全并集 R6 融合（无向量时回退 BM25） |
+| 关联文献网络发现 | `paperforge related "<paper>" [--limit <N>] [--mode hybrid\|bm25] --json` | 本地语义质心 + 闭集引文 + 元数据关联图谱与分层桥接证据 |
 | Zotero 同步与索引重建 | `paperforge sync [--dry-run] [--prune] --json` | 直连 `zotero.sqlite`（或 BBT 导出）生成笔记与 Base |
 | 统一增量索引 | `paperforge index [--key <KEY> ...] [--all] [--dry-run] [--confirm --plan-token <TOK>] [--json]` | 单篇/批量增量执行 `OCR → 本地派生重建 → 结构化记忆 → Embedding`；含远端上传时须同时提供 `--confirm` 与 `--plan-token`（防计划漂移） |
 | 单篇 6 阶段只读诊断 | `paperforge inspect <KEY\|DOI\|title> --json` | SQLite `?mode=ro` 只读排查全链路瓶颈 |
@@ -42,7 +43,7 @@ paperforge-daemon install-runtime [--action install|update|repair] [--expected-v
 
 ### MCP Server 工具清单（`paperforge-daemon --mcp`）
 
-`--mcp` 模式向 Claude Code、Cursor、Codex、OpenCode 等客户端暴露 **14 个原生工具**：
+`--mcp` 模式向 Claude Code、Cursor、Codex、OpenCode 等客户端暴露 **15 个原生工具**：
 
 | MCP 工具名 | 用途 | 关键参数 |
 | :--- | :--- | :--- |
@@ -54,7 +55,8 @@ paperforge-daemon install-runtime [--action install|update|repair] [--expected-v
 | `paperforge_paper_context` | 读取单篇论文完整上下文包、批注与记忆卡片 | `key`, `structure?` |
 | `paperforge_read_paper` | 干净分页读取论文正文与 `[p.N·anchor_id]` 锚点（兼容未 OCR PDF） | `paper_key`, `pages?`, `section?`, `with_anchors?` |
 | `paperforge_view_pdf` | 视觉检视论文图表或 PDF 指定页/归一化区域 | `paper_key`, `object_id?`, `page?`, `region?` |
-| `paperforge_retrieve` | 正文混合语义/BM25 证据检索（支持 `deep=true` 全并集） | `query`, `paper?`, `deep?`, `limit?` |
+| `paperforge_retrieve` | 正文混合语义/BM25 证据检索（支持 `deep=true` 全并集与 `offset` 分页） | `query`, `paper?`, `deep?`, `limit?`, `offset?` |
+| `paperforge_related` | 发现单篇文献的语义/引文/元数据关联网络与 `bridge_evidence` | `paper`, `limit?`, `min_score?`, `mode?`, `no_evidence?` |
 | `paperforge_annotate_batch` | 批量校验并原子写入 Agent PDF 批注（支持 `dry_run`/`strict`） | `paper_key`, `items`, `lens?`, `dry_run?`, `strict?` |
 | `paperforge_annotations` | 查询或管理侧车批注（`list` / `adopt` / `clear_agent` / `delete`） | `paper_key`, `action`, `ann_id?`, `lens?` |
 | `paperforge_memory_refine` | 原位演进论文 Living Paper Memory Card 指定认知维度 | `paper_key`, `facet`, `content` |
@@ -131,12 +133,21 @@ paperforge retrieve "<query>" --limit <N> --json
 paperforge retrieve "<query>" --paper <KEY> --json
 paperforge retrieve "<query>" --deep --json                # 全并集混合检索（BM25 + sqlite-vec；无向量时回退 BM25）
 paperforge retrieve "<query>" --paper <KEY> --deep --json  # 单篇混合检索
+paperforge retrieve "<query>" --offset 10 --limit 10 --json # 翻页检索
 paperforge retrieve "<query>" --expand --json              # 扩展邻接上下文单元（默认开启，可用 --no-expand 关闭）
+```
+
+### `paperforge related`
+
+```bash
+paperforge related <KEY|citation_key|DOI> --json
+paperforge related <KEY> --limit 10 --mode hybrid --json   # 语义质心 + 闭集引文 + 元数据关联网络
+paperforge related <KEY> --mode bm25 --no-evidence --json  # 无向量回退模式（跳过桥接证据）
 ```
 
 ---
 
-## Python CLI 全量命令参考（50 个顶层子命令）
+## Python CLI 全量命令参考（51 个顶层子命令）
 
 > 全局参数：`paperforge [--vault <VAULT_DIR>] <subcommand> ...`
 

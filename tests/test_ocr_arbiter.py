@@ -1091,3 +1091,30 @@ def test_effective_vs_expected_arbiter_runtime_identity(monkeypatch: pytest.Monk
 
 
 
+
+
+def test_seam1_mlp_and_viterbi_reference_boundary_adjudication() -> None:
+    """Seam 1 MLP + 1D Viterbi rescues dropped references and vetoes false reference_item promotions."""
+    blocks = [
+        {"block_id": "h1", "page": 1, "raw_label": "doc_title", "role": "paper_title", "bbox": [80, 60, 900, 120], "page_width": 1200, "page_height": 1600, "text": "Electromagnetic Cartilage Repair"},
+        {"block_id": "b1", "page": 2, "raw_label": "text", "role": "body_paragraph", "bbox": [80, 180, 900, 340], "page_width": 1200, "page_height": 1600, "text": "Pulsed electromagnetic fields significantly improved cartilage glycosaminoglycan synthesis across all treated defects at 4 weeks."},
+        # False reference_item (actually prose discussion paragraph)
+        {"block_id": "false_ref_body", "page": 3, "raw_label": "text", "role": "reference_item", "bbox": [80, 200, 900, 420], "page_width": 1200, "page_height": 1600, "text": "1) Energy conversion efficiency: Nanofiber-based devices typically rely on external mechanical forces to activate the piezoelectric effect, resulting in relatively low conversion efficiency across all tested conditions."},
+        # False reference_item (actually figure caption)
+        {"block_id": "false_ref_cap", "page": 3, "raw_label": "figure_title", "role": "reference_item", "bbox": [80, 450, 900, 540], "page_width": 1200, "page_height": 1600, "text": "Figure 6: Electron micrographs of crystal morphologies and intracellular organization of magnetosomes found in bacteria."},
+        # References section with a demoted reference_content + unknown_structural reference
+        {"block_id": "rh", "page": 4, "raw_label": "paragraph_title", "role": "reference_heading", "bbox": [80, 100, 300, 130], "page_width": 1200, "page_height": 1600, "text": "References"},
+        {"block_id": "r1", "page": 4, "raw_label": "reference_content", "role": "body_paragraph", "bbox": [80, 150, 900, 210], "page_width": 1200, "page_height": 1600, "text": "1. Richardson SM, Hoyland JA, Mobasheri A. Mesenchymal stem cells in regenerative medicine. J Cell Physiol 2010;222:23-32."},
+        {"block_id": "r2", "page": 4, "raw_label": "reference_content", "role": "unknown_structural", "bbox": [80, 220, 900, 280], "page_width": 1200, "page_height": 1600, "text": "2. Curie J, Curie P. Developpement par compression de l'electricite polaire dans les cristaux. Bull Soc Min France 1880;3:90-93."},
+    ]
+    arb = create_ocr_arbiter(mode="hybrid", allow_onnx=False)
+    try:
+        arb.arbitrate_ambiguous_roles(blocks)
+    finally:
+        arb.close()
+
+    by_id = {b["block_id"]: b for b in blocks}
+    assert by_id["false_ref_body"]["role"] == "body_paragraph"
+    assert by_id["false_ref_cap"]["role"] == "figure_caption"
+    assert by_id["r1"]["role"] == "reference_item"
+    assert by_id["r2"]["role"] == "reference_item"

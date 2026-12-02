@@ -6,7 +6,12 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from paperforge.worker.ocr_versions import OCR_PIPELINE_VERSION
+from paperforge.worker.ocr_versions import (
+    EXPECTED_STRUCTURE_VERSION,
+    OCR_PIPELINE_VERSION,
+    expected_derived_payload,
+    is_derived_asset_stale,
+)
 from paperforge.probes.envelope import (_load_pf_config, build_action_primary, build_envelope, CAPABILITY_OPTIONAL, CAPABILITY_REQUIRED, SAFETY_SAFE, TTL_OCR, USER_STATE_ACTION_REQUIRED, USER_STATE_DETECTION_FAILED, USER_STATE_NOT_ENABLED, USER_STATE_READY, USER_STATE_SETUP_REQUIRED)
 
 logger = logging.getLogger(__name__)
@@ -76,8 +81,33 @@ def probe_ocr(vault: Path, lineage: dict[str, Any] | None = None) -> dict[str, A
     # #148: the envelope keeps the pipeline-version summary on every
     # rows-bearing path; the per-paper detail lives in `ocr pipeline-versions`.
     papers_on_current, papers_stale = ocr_pipeline_version_summary(vault, rows)
+    _expected_derived = expected_derived_payload()
+    _rebuildable_stale = sum(
+        1
+        for r in rows
+        if getattr(r, "can_rebuild", False)
+        and (
+            getattr(r, "derived_stale", False)
+            or getattr(r, "meta_unreadable", False)
+            or (
+                getattr(r, "has_meta", False)
+                and getattr(r, "pipeline_version", None) != OCR_PIPELINE_VERSION
+            )
+        )
+    )
     _pipeline_summary = {
         "total": len(rows), "on_current": papers_on_current, "stale": papers_stale,
+    }
+    _asset_refresh = {
+        "local_rebuildable": _rebuildable_stale,
+        "total_stale": papers_stale,
+        "total_papers": len(rows),
+        "zero_ocr_cost": True,
+        "resumable": True,
+        "vector_reuse_enabled": True,
+        "pipeline_version": OCR_PIPELINE_VERSION,
+        "structure_version": EXPECTED_STRUCTURE_VERSION,
+        "arbiter_backend": _expected_derived.get("arbiter_backend", "noop"),
     }
     historical_activity = {
         "current": sum(getattr(r, "status", "") in ("done", "done_degraded") for r in rows),
@@ -89,6 +119,7 @@ def probe_ocr(vault: Path, lineage: dict[str, Any] | None = None) -> dict[str, A
     def _wrap(*args, **kwargs):
         env = _build_envelope(*args, **kwargs)
         env["pipeline_version_summary"] = _pipeline_summary
+        env["asset_refresh"] = _asset_refresh
         if historical_activity["unsettled"]:
             env["historical_activity"] = historical_activity
         return env
@@ -384,9 +415,10 @@ def ocr_pipeline_version_summary(vault: Path, rows) -> tuple[int, int]:
     from paperforge.config import paperforge_paths
     from paperforge.core.io import read_json
 
-    # Count papers on/stale relative to the current OCR pipeline version.
+    # Count papers on/stale relative to the current OCR pipeline & derived versions.
     papers_on_current = 0
     papers_stale = 0
+    expected = expected_derived_payload()
     ocr_root = paperforge_paths(vault).get("ocr")
     if ocr_root and ocr_root.exists():
         for r in rows:
@@ -397,6 +429,13 @@ def ocr_pipeline_version_summary(vault: Path, rows) -> tuple[int, int]:
                 if getattr(r, "meta_unreadable", False):
                     logger.warning("unreadable OCR meta for %s; counted as stale", r.key)
                     papers_stale += 1
+                    continue
+                row_stale = getattr(r, "derived_stale", None)
+                if row_stale is not None:
+                    if row_stale:
+                        papers_stale += 1
+                    else:
+                        papers_on_current += 1
                     continue
                 paper_version = getattr(r, "pipeline_version", None) or None
                 if paper_version == OCR_PIPELINE_VERSION:
@@ -409,11 +448,10 @@ def ocr_pipeline_version_summary(vault: Path, rows) -> tuple[int, int]:
             if meta_path.exists():
                 try:
                     meta = read_json(meta_path)
-                    paper_version = meta.get("ocr_pipeline_version")
-                    if paper_version == OCR_PIPELINE_VERSION:
-                        papers_on_current += 1
-                    else:
+                    if is_derived_asset_stale(meta, expected_derived=expected):
                         papers_stale += 1
+                    else:
+                        papers_on_current += 1
                 except Exception:
                     # Count it as stale rather than dropping it: an unreadable
                     # meta is a paper we cannot vouch for, not a non-paper.

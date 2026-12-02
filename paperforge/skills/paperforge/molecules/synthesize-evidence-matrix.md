@@ -22,8 +22,8 @@
 
 ### Step 1: 解析候选文献集合
 
-1. 若用户未给出明确的 `<zotero_key>` 列表，通过 `query-plan` + `search --json` / `retrieve --deep --json` / `context --collection` 收集候选文献集合。
-2. 展示候选清单与各篇 `fulltext_available` 状态，候选题过多（> 20）时请用户收窄后再做横向精比，不静默丢弃。
+1. 若用户未给出明确的 `<zotero_key>` 列表，通过 `query-plan` + `search --json` / `retrieve --deep --json` / `context --collection` 收集候选文献集合；若用户从单篇种子文献出发做横向扩展，可调用 `related <KEY> --json` / `paperforge_related(paper=<KEY>)` 获取关联文献与 `bridge_evidence`。
+2. 展示候选清单与各篇 `fulltext_available` 状态，候选题过多（> 20）时请用户收窄后再做横向精比，不静默丢弃。过滤或标注 `status.asset_status == "hold"` 的陈旧命中，优先以 `pdf_anchor`（`L3`/`L2`）标注物理页码。
 
 ### Step 2: 逐篇抽取可核验上下文
 

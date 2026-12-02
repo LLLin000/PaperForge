@@ -56,8 +56,8 @@ _REFERENCE_PATTERN = re.compile(
 )
 
 _REFERENCE_NUMERIC_BRACKET_PATTERN = re.compile(r"^\s*\[(\d+)\]")
-_REFERENCE_NUMERIC_DOT_PATTERN = re.compile(r"^\s*(\d+)\.?\s")
-_REFERENCE_NUMERIC_PAREN_PATTERN = re.compile(r"^\s*(?:\((\d+)\)|(\d+)\))\s")
+_REFERENCE_NUMERIC_DOT_PATTERN = re.compile(r"^\s*(\d{1,4})(?:\.\s|\s+[A-Z])")
+_REFERENCE_NUMERIC_PAREN_PATTERN = re.compile(r"^\s*(?:\((?!19\d\d\)|20\d\d\))(\d{1,4})\)|(\d{1,4})\))\s")
 
 _PANEL_LABEL_PATTERN = re.compile(
     r"^\(?[A-Za-z]\)?[\.:]?$",
