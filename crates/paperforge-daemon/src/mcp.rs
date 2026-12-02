@@ -1851,8 +1851,26 @@ pub fn mcp_tools_list() -> Value {
                         "paper": { "type": "string", "description": "Optional canonical Zotero key, citation_key, or DOI scoping retrieval to a single paper; omitted searches the whole library." },
                         "vault": { "type": "string" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                        "offset": { "type": "integer", "minimum": 0, "description": "Optional pagination offset into ranked results." },
                         "deep": { "type": "boolean" },
                         "domain": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "paperforge_related",
+                "description": "Discover related papers for a target paper using local centroid k-NN, citation mentions, and metadata affinity, returning a hub-and-spoke graph with DS-1B bridge_evidence.",
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["paper"],
+                    "properties": {
+                        "paper": { "type": "string", "description": "Target paper zotero_key, citation_key, or DOI." },
+                        "vault": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
+                        "min_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "mode": { "type": "string", "enum": ["hybrid", "bm25"] },
+                        "no_evidence": { "type": "boolean" }
                     }
                 }
             }),
@@ -3119,6 +3137,11 @@ fn execute_mcp_tool_with_meta(
                 .and_then(|v| v.as_i64())
                 .map(|n| n.clamp(1, 50) as usize)
                 .unwrap_or(5);
+            let offset = args
+                .get("offset")
+                .and_then(|v| v.as_i64())
+                .map(|n| n.max(0) as usize)
+                .unwrap_or(0);
             let deep_flag = args.get("deep").and_then(|v| v.as_bool()).unwrap_or(false);
             let dom_opt = args
                 .get("domain")
@@ -3150,8 +3173,9 @@ fn execute_mcp_tool_with_meta(
             };
             let has_python = NativeControlDaemon::resolve_python_exe().is_some();
             let force_rust_bm25 = !has_python && deep_flag;
-            if let Some(native_res) =
-                try_retrieve_bm25_native(&vault, query, limit, paper_opt.as_deref(), dom_opt, force_rust_bm25)
+            if let Some(native_res) = (offset == 0)
+                .then(|| try_retrieve_bm25_native(&vault, query, limit, paper_opt.as_deref(), dom_opt, force_rust_bm25))
+                .flatten()
             {
                 match native_res {
                     Ok(data) => Ok(tool_ok(pf_ok("retrieve", data))),
@@ -3162,6 +3186,10 @@ fn execute_mcp_tool_with_meta(
                 if args.get("limit").is_some() {
                     argv.push("--limit".into());
                     argv.push(limit.to_string());
+                }
+                if offset > 0 {
+                    argv.push("--offset".into());
+                    argv.push(offset.to_string());
                 }
                 if deep_flag {
                     argv.push("--deep".into());
@@ -3176,6 +3204,63 @@ fn execute_mcp_tool_with_meta(
                 argv.push(query.to_string());
                 Ok(call_python_tool(daemon, &vault, &argv, None))
             }
+        }
+        "paperforge_related" => {
+            let paper = args
+                .get("paper")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if paper.is_empty() {
+                return (Ok(tool_err("`paper` is required.")), Some(vault), None);
+            }
+            if let Err(e) = validate_no_nul(paper, "paper") {
+                return (Ok(tool_err(&e)), Some(vault), None);
+            }
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_i64())
+                .map(|n| n.clamp(1, 30) as usize)
+                .unwrap_or(10);
+            let min_score = args
+                .get("min_score")
+                .and_then(|v| v.as_f64())
+                .map(|v| v.clamp(0.0, 1.0))
+                .unwrap_or(0.15);
+            let mode = match args.get("mode") {
+                None => "hybrid",
+                Some(v) => match v.as_str() {
+                    Some("hybrid") => "hybrid",
+                    Some("bm25") => "bm25",
+                    _ => {
+                        return (
+                            Ok(tool_err("`mode` must be 'hybrid' or 'bm25'.")),
+                            Some(vault),
+                            None,
+                        )
+                    }
+                },
+            };
+            let no_evidence = args
+                .get("no_evidence")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut argv = vec![
+                "related".to_string(),
+                "--json".to_string(),
+                "--limit".to_string(),
+                limit.to_string(),
+                "--min-score".to_string(),
+                format!("{min_score:.4}"),
+                "--mode".to_string(),
+                mode.to_string(),
+            ];
+            if no_evidence {
+                argv.push("--no-evidence".to_string());
+            }
+            argv.push("--".to_string());
+            argv.push(paper.to_string());
+            Ok(call_python_tool(daemon, &vault, &argv, None))
         }
         "paperforge_annotate_batch" => {
             let dry_run = args

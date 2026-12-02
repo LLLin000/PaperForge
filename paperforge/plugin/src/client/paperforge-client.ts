@@ -1178,6 +1178,80 @@ export interface EvidenceResultDto extends SearchResult {
   has_pdf?: boolean;
 }
 
+export interface RelatedPaperSignalDto {
+  semantic: number;
+  lexical: number;
+  citation: number;
+  cites_center: boolean;
+  cited_by_center: boolean;
+  metadata: number;
+}
+
+export interface RelatedPaperDto {
+  zotero_key: string;
+  citation_key: string;
+  title: string;
+  year?: number | string | null;
+  journal?: string;
+  first_author?: string;
+  doi?: string;
+  domain?: string;
+  score: number;
+  primary_type: string;
+  relation_types: string[];
+  signals: RelatedPaperSignalDto;
+  asset_status: string;
+  bridge_evidence: EvidenceResultDto[];
+}
+
+export interface RelationGraphNodeDto {
+  id: string;
+  zotero_key: string;
+  citation_key: string;
+  title: string;
+  year?: number | string | null;
+  journal?: string;
+  first_author?: string;
+  domain?: string;
+  is_center: boolean;
+  score: number;
+  primary_type?: string;
+  relation_types?: string[];
+}
+
+export interface RelationGraphEdgeDto {
+  source: string;
+  target: string;
+  weight: number;
+  primary_type: string;
+  types: string[];
+  cites_center: boolean;
+  cited_by_center: boolean;
+}
+
+export interface RelatedPapersResponseDto {
+  center: RelationGraphNodeDto;
+  related: RelatedPaperDto[];
+  graph: {
+    nodes: RelationGraphNodeDto[];
+    edges: RelationGraphEdgeDto[];
+  };
+  summary: {
+    mode: string;
+    candidate_count: number;
+    returned_count: number;
+    citation_edges: number;
+    semantic_edges: number;
+  };
+}
+
+export interface RelatedPapersOptions {
+  limit?: number;
+  minScore?: number;
+  mode?: "hybrid" | "bm25";
+  includeEvidence?: boolean;
+}
+
 /** Machine fields a structured PFResult rejection carries on its Error.
  * Only the backend `error.code` and PFResult `data` (e.g. vector_state) —
  * never argv/stdout/stderr/query/text. Narrow with `in` before reading. */
@@ -2712,6 +2786,27 @@ export class PaperForgeClient {
       record.paper_id,
       "--json",
     ]);
+  }
+
+  async relatedPapers(
+    paperKey: string,
+    options?: RelatedPapersOptions
+  ): Promise<RelatedPapersResponseDto> {
+    const cleanKey = paperKey.trim();
+    const args: string[] = ["related", cleanKey, "--json"];
+    if (typeof options?.limit === "number") {
+      args.push("--limit", String(Math.max(1, Math.min(30, options.limit))));
+    }
+    if (typeof options?.minScore === "number") {
+      args.push("--min-score", String(options.minScore));
+    }
+    if (options?.mode) {
+      args.push("--mode", options.mode);
+    }
+    if (options?.includeEvidence === false) {
+      args.push("--no-evidence");
+    }
+    return this._executePfResult<RelatedPapersResponseDto>(args);
   }
 
   async search(

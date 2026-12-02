@@ -37,6 +37,7 @@ import {
   type MemoryHistoryEntryDto,
   type PaperMemoryCardDto,
   type PaperVersionInfoDTO,
+  type RelatedPapersResponseDto,
   type VersionEntryDTO,
 } from "../client/paperforge-client";
 import { diffFulltext } from "../services/version-diff";
@@ -61,6 +62,7 @@ import {
   type EvidenceFilterKind,
   type NormalizedEvidenceHit,
 } from "./evidence-list";
+import { renderRelatedPapersPanel } from "./related-papers";
 
 // ── Interface for plugin ref used by static open ──
 
@@ -172,6 +174,10 @@ export class PaperForgeStatusView extends ItemView {
   >();
   private _overviewTextCache = new Map<string, string>();
   private _memoryCardCache = new Map<string, PaperMemoryCardDto>();
+  private _relatedCache = new Map<string, RelatedPapersResponseDto>();
+  private _relatedSelectedKey: string | null = null;
+  private _relatedBodyEl: HTMLElement | null = null;
+  private _relatedExpanded = false;
   private _scrollOffsets = new Map<string, number>();
   private _dirtyOnReveal = false;
   private _pendingRevealLeaf: WorkspaceLeaf | null = null;
@@ -1917,7 +1923,200 @@ export class PaperForgeStatusView extends ItemView {
         }
       })();
     });
+    this._renderRelatedPapersSection(view, key);
     this.renderSearchSection(view);
+  }
+
+  private _renderRelatedPapersSection(
+    parent: HTMLElement,
+    paperKey: string
+  ): void {
+    const section = parent.createDiv({ cls: "paperforge-related-section" });
+    const header = section.createEl("button", {
+      cls: "pf-rel-header-btn",
+      attr: { type: "button", "aria-expanded": "false" },
+    });
+    const chevEl = header.createSpan({ cls: "pf-rel-chevron" });
+    setPfIcon(chevEl, "chevron-right", 14);
+    const iconEl = header.createSpan({ cls: "pf-rel-header-icon" });
+    setPfIcon(iconEl, "layers", 14);
+    header.createSpan({
+      cls: "pf-rel-header-title",
+      text: t("rel_section_title"),
+    });
+    const hintEl = header.createSpan({
+      cls: "pf-rel-header-hint",
+      text: t("rel_section_toggle_hint"),
+    });
+
+    const body = section.createDiv({ cls: "pf-rel-body" });
+    this._relatedBodyEl = body;
+
+    let expanded = this._relatedExpanded;
+    const syncDisclosure = (open: boolean) => {
+      expanded = open;
+      this._relatedExpanded = open;
+      header.setAttr("aria-expanded", open ? "true" : "false");
+      chevEl.empty();
+      setPfIcon(chevEl, open ? "chevron-down" : "chevron-right", 14);
+      body.style.display = open ? "block" : "none";
+      hintEl.style.display = open ? "none" : "inline";
+    };
+
+    const loadAndRender = (forceReload = false) => {
+      const cached = !forceReload
+        ? this._relatedCache.get(paperKey)
+        : undefined;
+      if (cached) {
+        this._renderRelatedPanelBound(body, paperKey, cached, false, null);
+        return;
+      }
+      const client = this._getClient();
+      if (!client) return;
+      this._renderRelatedPanelBound(body, paperKey, null, true, null);
+      void client
+        .relatedPapers(paperKey, { limit: 10 })
+        .then((res) => {
+          this._setBoundedCache(this._relatedCache, paperKey, res);
+          if (res.related.length > 0 && !this._relatedSelectedKey) {
+            this._relatedSelectedKey = res.related[0].zotero_key;
+          }
+          this._renderRelatedPanelBound(body, paperKey, res, false, null);
+        })
+        .catch((err: unknown) => {
+          this._renderRelatedPanelBound(
+            body,
+            paperKey,
+            null,
+            false,
+            formatHumanError(err)
+          );
+        });
+    };
+
+    syncDisclosure(expanded);
+    if (expanded) {
+      loadAndRender(false);
+    }
+
+    header.addEventListener("click", () => {
+      const next = !expanded;
+      syncDisclosure(next);
+      if (next) {
+        loadAndRender(false);
+      }
+    });
+  }
+
+  private _renderRelatedPanelBound(
+    body: HTMLElement,
+    paperKey: string,
+    data: RelatedPapersResponseDto | null,
+    loading: boolean,
+    error: string | null
+  ): void {
+    const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
+      "paperforge"
+    ] as
+      | {
+          openPaperPdf?: (
+            key: string,
+            opts?: Record<string, unknown>
+          ) => Promise<void>;
+          openPaperSplitReading?: (
+            key: string,
+            notePath?: string,
+            pdfOpts?: Record<string, unknown>
+          ) => Promise<void>;
+        }
+      | undefined;
+    renderRelatedPapersPanel(body, {
+      data,
+      loading,
+      error,
+      selectedKey: this._relatedSelectedKey,
+      onSelectPaper: (zkey) => {
+        this._relatedSelectedKey = zkey;
+        if (data) {
+          this._renderRelatedPanelBound(body, paperKey, data, false, null);
+        }
+      },
+      onOpenRelatedNote: (paper) => {
+        void this._openSearchResultByKey(null, paper.zotero_key, false);
+      },
+      onJumpToBridgeEvidence: (paper, ev) => {
+        if (!pfPlugin?.openPaperPdf) return;
+        const page = ev.pdf_anchor?.page ?? undefined;
+        const rects = ev.pdf_anchor?.rects;
+        const focusLabel =
+          ev.section_title || (page !== undefined ? `p.${page}` : undefined);
+        void pfPlugin.openPaperPdf(paper.zotero_key, {
+          page,
+          focusRects: rects && rects.length > 0 ? rects : undefined,
+          focusLabel,
+        });
+      },
+      onOpenBridgeSplit:
+        typeof pfPlugin?.openPaperSplitReading === "function"
+          ? (paper, ev) => {
+              const page = ev.pdf_anchor?.page ?? undefined;
+              const rects = ev.pdf_anchor?.rects;
+              const focusLabel =
+                ev.section_title ||
+                (page !== undefined ? `p.${page}` : undefined);
+              void pfPlugin.openPaperSplitReading?.(
+                paper.zotero_key,
+                undefined,
+                page !== undefined
+                  ? {
+                      page,
+                      focusRects: rects && rects.length > 0 ? rects : undefined,
+                      focusLabel,
+                    }
+                  : undefined
+              );
+            }
+          : undefined,
+      onRetry: () => {
+        this._relatedCache.delete(paperKey);
+        const client = this._getClient();
+        if (!client) return;
+        this._renderRelatedPanelBound(body, paperKey, null, true, null);
+        void client
+          .relatedPapers(paperKey, { limit: 10 })
+          .then((res) => {
+            this._setBoundedCache(this._relatedCache, paperKey, res);
+            this._renderRelatedPanelBound(body, paperKey, res, false, null);
+          })
+          .catch((err: unknown) => {
+            this._renderRelatedPanelBound(
+              body,
+              paperKey,
+              null,
+              false,
+              formatHumanError(err)
+            );
+          });
+      },
+    });
+  }
+
+  private async _openRelatedPapersForKey(paperKey: string): Promise<void> {
+    if (!paperKey) return;
+    if (this._relatedBodyEl && this._currentPaperKey === paperKey) {
+      const parentSection = this._relatedBodyEl.closest(
+        ".paperforge-related-section"
+      );
+      const header = parentSection?.querySelector(
+        ".pf-rel-header-btn"
+      ) as HTMLElement | null;
+      if (header && header.getAttribute("aria-expanded") !== "true") {
+        header.click();
+      }
+      parentSection?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return;
+    }
+    await this._openSearchResultByKey(null, paperKey, false);
   }
 
   /* ── Living Paper Memory Card: evolving faceted insights ── */
@@ -4900,6 +5099,9 @@ export class PaperForgeStatusView extends ItemView {
                 );
               }
             : undefined,
+        onExploreRelated: (hit) => {
+          void this._openRelatedPapersForKey(hit.paperKey);
+        },
         onCopyCitation: (hit, resolvedPath) => {
           const cite = formatEvidenceCitation(hit, resolvedPath);
           if (

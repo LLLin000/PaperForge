@@ -19532,3 +19532,377 @@ body.theme-dark.pf-theme-obsidian,
     box-shadow: 0 0 0 0 rgba(91, 69, 201, 0);
   }
 }
+
+/* ── DS-3: Related Papers Network (AsterLab Tokens, Scoped) ── */
+.paperforge-related-section {
+  margin: 12px 0;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  border-radius: var(--pf-radius-panel, 10px);
+  background: var(--pf-surface, var(--background-secondary));
+  overflow: hidden;
+}
+
+.paperforge-related-section .pf-rel-header-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.paperforge-related-section .pf-rel-header-btn:hover {
+  background: var(--background-modifier-hover);
+}
+
+.paperforge-related-section .pf-rel-chevron,
+.paperforge-related-section .pf-rel-header-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.paperforge-related-section .pf-rel-header-hint {
+  margin-left: auto;
+  font-size: var(--font-ui-smaller);
+  font-weight: 400;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.paperforge-related-section .pf-rel-body {
+  padding: 0 14px 14px;
+  border-top: 1px solid var(--pf-border, var(--background-modifier-border));
+}
+
+.paperforge-related-section .pf-rel-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+}
+
+.paperforge-related-section .pf-rel-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 10px;
+  font-size: var(--font-ui-small);
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.paperforge-related-section .pf-rel-state-error {
+  color: var(--text-error);
+}
+
+.paperforge-related-section .pf-rel-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.paperforge-related-section .pf-rel-summary-pill,
+.paperforge-related-section .pf-rel-mode-pill {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 12%,
+    transparent
+  );
+  color: var(--pf-accent, var(--text-accent));
+}
+
+.paperforge-related-section .pf-rel-mode-pill {
+  background: var(--background-primary);
+  color: var(--pf-text-muted, var(--text-muted));
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+}
+
+.paperforge-related-section .pf-rel-graph-wrap {
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  border-radius: 10px;
+  background: var(--background-primary);
+  padding: 6px;
+}
+
+.paperforge-related-section .pf-rel-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 210px;
+}
+
+.paperforge-related-section .pf-rel-edge {
+  stroke: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 35%,
+    transparent
+  );
+  transition:
+    stroke 140ms ease,
+    stroke-opacity 140ms ease;
+}
+
+.paperforge-related-section .pf-rel-edge-citation {
+  stroke: color-mix(in srgb, var(--color-orange, #d97706) 65%, transparent);
+  stroke-dasharray: 4 2;
+}
+
+.paperforge-related-section .pf-rel-edge.is-selected {
+  stroke: var(--pf-accent, var(--interactive-accent));
+  stroke-opacity: 1;
+}
+
+.paperforge-related-section .pf-rel-node-circle-center {
+  fill: var(--pf-accent, var(--interactive-accent));
+  stroke: var(--background-primary);
+  stroke-width: 2;
+}
+
+.paperforge-related-section .pf-rel-node-label-center {
+  fill: var(--text-on-accent, #ffffff);
+  font-size: 8.5px;
+  font-weight: 600;
+}
+
+.paperforge-related-section .pf-rel-node-spoke {
+  cursor: pointer;
+}
+
+.paperforge-related-section .pf-rel-node-circle-spoke {
+  fill: var(--background-secondary);
+  stroke: var(--pf-accent, var(--interactive-accent));
+  stroke-width: 1.5;
+  transition:
+    fill 120ms ease,
+    r 120ms ease;
+}
+
+.paperforge-related-section
+  .pf-rel-node-spoke.is-citation
+  .pf-rel-node-circle-spoke {
+  stroke: var(--color-orange, #d97706);
+}
+
+.paperforge-related-section
+  .pf-rel-node-spoke.is-selected
+  .pf-rel-node-circle-spoke {
+  fill: var(--pf-accent, var(--interactive-accent));
+}
+
+.paperforge-related-section .pf-rel-node-label {
+  fill: var(--text-muted);
+  font-size: 8.5px;
+  font-weight: 500;
+}
+
+.paperforge-related-section .pf-rel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.paperforge-related-section .pf-rel-card {
+  padding: 10px 12px;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  border-radius: 10px;
+  background: var(--background-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.paperforge-related-section .pf-rel-card.is-selected {
+  border-color: var(--pf-accent, var(--interactive-accent));
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 5%,
+    var(--background-primary)
+  );
+}
+
+.paperforge-related-section .pf-rel-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.paperforge-related-section .pf-rel-score {
+  flex-shrink: 0;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 14%,
+    transparent
+  );
+  color: var(--pf-accent, var(--text-accent));
+}
+
+.paperforge-related-section .pf-rel-title-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.paperforge-related-section .pf-rel-title-btn:hover {
+  color: var(--pf-accent, var(--text-accent));
+}
+
+.paperforge-related-section .pf-rel-meta {
+  font-size: var(--font-ui-smaller);
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.paperforge-related-section .pf-rel-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.paperforge-related-section .pf-rel-tag {
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+}
+
+.paperforge-related-section .pf-rel-tag-citation {
+  background: color-mix(in srgb, var(--color-orange, #d97706) 14%, transparent);
+  color: var(--color-orange, #b45309);
+  border-color: color-mix(
+    in srgb,
+    var(--color-orange, #d97706) 30%,
+    transparent
+  );
+}
+
+.paperforge-related-section .pf-rel-tag-semantic {
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 12%,
+    transparent
+  );
+  color: var(--pf-accent, var(--text-accent));
+  border-color: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 28%,
+    transparent
+  );
+}
+
+.paperforge-related-section .pf-rel-bridge {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--background-secondary);
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.paperforge-related-section .pf-rel-bridge-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.paperforge-related-section .pf-rel-bridge-icon {
+  display: inline-flex;
+  color: var(--pf-accent, var(--text-accent));
+}
+
+.paperforge-related-section .pf-rel-bridge-label {
+  font-weight: 600;
+  color: var(--text-normal);
+}
+
+.paperforge-related-section .pf-rel-tier {
+  padding: 0 5px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.paperforge-related-section .pf-rel-tier-l3 {
+  background: color-mix(in srgb, var(--color-green, #16a34a) 16%, transparent);
+  color: var(--color-green, #15803d);
+}
+
+.paperforge-related-section .pf-rel-tier-l2 {
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 14%,
+    transparent
+  );
+  color: var(--pf-accent, var(--text-accent));
+}
+
+.paperforge-related-section .pf-rel-tier-l1,
+.paperforge-related-section .pf-rel-tier-l0 {
+  background: var(--background-primary);
+  color: var(--text-muted);
+}
+
+.paperforge-related-section .pf-rel-page {
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.paperforge-related-section .pf-rel-bridge-snippet {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.paperforge-related-section .pf-rel-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.paperforge-related-section .pf-rel-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.paperforge-related-section .pf-rel-btn:hover {
+  background: var(--background-modifier-hover);
+  border-color: var(--pf-accent, var(--interactive-accent));
+}
+
+.paperforge-related-section .pf-rel-btn-icon {
+  display: inline-flex;
+  align-items: center;
+}

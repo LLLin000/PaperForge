@@ -1904,7 +1904,7 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .unwrap();
-        assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 15);
 
         let lib_resp = mcp::process_mcp_message(
             &daemon,
@@ -2616,7 +2616,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(tool_names.len(), 14);
+        assert_eq!(tool_names.len(), 15);
         for expected in [
             "paperforge_brief",
             "paperforge_search",
@@ -2627,6 +2627,7 @@ mod tests {
             "paperforge_read_paper",
             "paperforge_view_pdf",
             "paperforge_retrieve",
+            "paperforge_related",
             "paperforge_annotate_batch",
             "paperforge_annotations",
             "paperforge_memory_refine",
@@ -3376,6 +3377,62 @@ mod tests {
         let unknown = parse_data(&call(9, json!({ "query": "validation patients", "paper": "NOPE01" })));
         assert_eq!(unknown["ok"], false);
         assert!(!unknown.to_string().contains("validation patients."));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_related_fail_closed_validation_and_retrieve_offset_schema() {
+        let tmp = std::env::temp_dir().join("pf_mcp_related_validation");
+        let _ = fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        fs::create_dir_all(vault.join(".paperforge/db")).unwrap();
+        let daemon = NativeControlDaemon::new(None, None);
+        let mut session = Some(mcp::McpSessionTracker::start(Some(&vault), &json!({})));
+        let _ = mcp::process_mcp_message_with_session(
+            &daemon,
+            Some(&vault),
+            &mut session,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+        );
+        let list = mcp::process_mcp_message_with_session(
+            &daemon,
+            Some(&vault),
+            &mut session,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        )
+        .unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let retrieve_tool = tools
+            .iter()
+            .find(|t| t["name"] == "paperforge_retrieve")
+            .unwrap();
+        assert!(retrieve_tool["inputSchema"]["properties"]["offset"].is_object());
+        let related_tool = tools
+            .iter()
+            .find(|t| t["name"] == "paperforge_related")
+            .unwrap();
+        assert_eq!(related_tool["inputSchema"]["required"], json!(["paper"]));
+
+        for (id, args) in [
+            (3, json!({ "paper": "" })),
+            (4, json!({ "paper": "   " })),
+            (5, json!({ "paper": "KEY1\0" })),
+            (6, json!({ "paper": "KEY1", "mode": "invalid_mode" })),
+        ] {
+            let resp = mcp::process_mcp_message_with_session(
+                &daemon,
+                Some(&vault),
+                &mut session,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "paperforge_related", "arguments": args }
+                }),
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], true, "id={id}");
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

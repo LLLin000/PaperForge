@@ -405,16 +405,31 @@ search "<query>" --evidence --json
 ### `retrieve` — 正文内容检索
 
 ```text
-retrieve "<query>" [--paper KEY] [--deep] [--limit N] --json
-  → data.matches[]: zotero_key, unit_id, source_kind, structure_resolved,
+retrieve "<query>" [--paper KEY] [--deep] [--limit N] [--offset M] --json
+  → data.matches[] / data.evidence[] (DS-1B EvidenceResult):
+    zotero_key, unit_id, source_kind, structure_resolved,
     node_id, structure_path, section_title, section_level, part_ordinal,
     text, score,
+    pdf_anchor (page, rects, grounding_tier, status, anchor_id, confidence),
+    status (localization_tier: L3|L2|L1|L0, asset_status: ready|hold),
     object_kind, object_label, caption_text（仅 object）
-    page_span（存在时）
 
 --paper KEY: 限定到单篇论文
+--offset M: 跳过前 M 条排序结果用于翻页
 --deep: 全并集混合检索模式（FTS5 BM25 + body/object 向量融合），适用于需要跨章节关联的查询；未构建向量索引时仍可安全回退到 BM25 检索
 ```
+
+- 质量守卫：若 `status.asset_status == "hold"`，标注 OCR 资产待重建，不将该命中作为精确原文引用；仅 `localization_tier == "L3"` 或 `"L2"` 可直接用于 `paperforge_view_pdf` / PDF 页内高亮跳转。
+
+### `related` / `paperforge_related` — 论文关联网络发现（DS-3）
+
+```text
+related "<paper>" [--limit N] [--min-score F] [--mode hybrid|bm25] --json
+MCP: paperforge_related(paper=KEY, limit=10, mode="hybrid")
+  → data.center, data.related[] (score, primary_type, relation_types, signals, bridge_evidence[]), data.graph{nodes, edges}
+```
+
+用于从一篇核心论文向外扩展（同质方法、直接引文、同领域/集合关联）并获取跨篇 `bridge_evidence`。
 
 ### `query-plan` — 检索规划器
 

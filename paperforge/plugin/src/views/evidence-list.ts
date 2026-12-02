@@ -50,6 +50,7 @@ export interface RenderEvidenceListOptions {
     mod: boolean
   ) => void;
   onOpenSplit?: (hit: NormalizedEvidenceHit, notePath: string | null) => void;
+  onExploreRelated?: (hit: NormalizedEvidenceHit) => void;
   onCopyCitation: (hit: NormalizedEvidenceHit, notePath: string | null) => void;
   onFilterChange: (nextFilter: EvidenceFilterKind) => void;
   onScopeChange?: (paperOnly: boolean) => void;
@@ -589,6 +590,15 @@ export function renderEvidenceList(
         t("ev_action_split"),
         "ev-open-split",
         () => opts.onOpenSplit?.(hit, resolvedPath)
+      );
+    }
+    if (opts.onExploreRelated && hit.paperKey) {
+      addActionButton(
+        actions,
+        "layers",
+        t("ev_action_related"),
+        "ev-explore-related",
+        () => opts.onExploreRelated?.(hit)
       );
     }
     addActionButton(
