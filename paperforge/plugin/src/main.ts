@@ -2230,13 +2230,20 @@ export default class PaperForgePlugin extends Plugin {
   /** Open a paper inside the built-in Obsidian sidecar PDF annotator tab. */
   async openPaperPdf(
     paperKey: string,
-    opts?: { page?: number; annId?: string }
+    opts?: {
+      page?: number;
+      annId?: string;
+      focusRects?: number[][];
+      focusLabel?: string;
+    }
   ): Promise<void> {
     if (!paperKey) return;
     const state: PdfAnnotatorOpenState = {
       paperKey,
       page: opts?.page,
       annId: opts?.annId,
+      focusRects: opts?.focusRects,
+      focusLabel: opts?.focusLabel,
     };
     const existing = this.app.workspace
       .getLeavesOfType(VIEW_TYPE_PAPERFORGE_PDF)
@@ -2254,17 +2261,31 @@ export default class PaperForgePlugin extends Plugin {
     });
     await this.app.workspace.revealLeaf(leaf);
     if (existing && opts?.page && existing.view instanceof PaperForgePdfView) {
-      existing.view.scrollToPage(opts.page, opts.annId);
+      if (opts.focusRects && opts.focusRects.length > 0) {
+        existing.view.focusEvidenceAnchor(
+          opts.page,
+          opts.focusRects,
+          opts.focusLabel
+        );
+      } else {
+        existing.view.scrollToPage(opts.page, opts.annId);
+      }
     }
   }
 
   /** Open PDF reader side-by-side with its formal Markdown note in a vertical split. */
   async openPaperSplitReading(
     paperKey: string,
-    notePath?: string
+    notePath?: string,
+    pdfOpts?: {
+      page?: number;
+      annId?: string;
+      focusRects?: number[][];
+      focusLabel?: string;
+    }
   ): Promise<void> {
     if (!paperKey) return;
-    await this.openPaperPdf(paperKey);
+    await this.openPaperPdf(paperKey, pdfOpts);
     let targetPath =
       notePath ||
       this._baseSnapshotCache?.rows?.[paperKey]?.main_note_path ||

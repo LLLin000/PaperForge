@@ -55,6 +55,12 @@ import {
   bindObsidianHoverPreview,
   openUnifiedPaperContextMenu,
 } from "./paper-interactions";
+import {
+  formatEvidenceCitation,
+  renderEvidenceList,
+  type EvidenceFilterKind,
+  type NormalizedEvidenceHit,
+} from "./evidence-list";
 
 // ── Interface for plugin ref used by static open ──
 
@@ -150,6 +156,10 @@ export class PaperForgeStatusView extends ItemView {
   _searchResults: unknown[] | null = null;
   _searchActiveIndex: number = -1;
   _searchDeep = false;
+  _searchEvidenceFilter: EvidenceFilterKind = "all";
+  _searchScopePaperOnly = false;
+  _searchHasMore = false;
+  _searchLoadingMore = false;
   _onKeyDown: ((e: KeyboardEvent) => void) | null = null;
   private _resolvedFileCache = new Map<
     string,
@@ -4586,6 +4596,9 @@ export class PaperForgeStatusView extends ItemView {
     if (!query) return;
     const generation = ++this._searchGeneration;
     this._searchDeep = isDeep;
+    this._searchEvidenceFilter = "all";
+    this._searchHasMore = false;
+    this._searchLoadingMore = false;
 
     // Set searching state immediately
     this._searchState = "searching";
@@ -4655,11 +4668,19 @@ export class PaperForgeStatusView extends ItemView {
       : Promise.resolve();
 
     try {
+      const scopedPaper =
+        isDeep && this._searchScopePaperOnly && this._currentPaperKey
+          ? this._currentPaperKey
+          : undefined;
       const results = isDeep
-        ? await client.retrieve(query, { deep: true })
+        ? await client.retrieve(
+            query,
+            scopedPaper ? { deep: true, paper: scopedPaper } : { deep: true }
+          )
         : await client.search(query);
       if (generation !== this._searchGeneration) return;
       this._searchResults = results;
+      this._searchHasMore = isDeep && results.length >= 5;
       this._searchState = results.length > 0 ? "results" : "empty";
       this._renderSearchState();
     } catch (err: unknown) {
@@ -4726,8 +4747,233 @@ export class PaperForgeStatusView extends ItemView {
     }
   }
 
+  async loadMoreSearchResults(): Promise<void> {
+    if (!this._searchDeep || this._searchLoadingMore || !this._searchResults) {
+      return;
+    }
+    const client = this._getClient();
+    if (!client) return;
+    const raw = (
+      this._searchRequestInput ||
+      this._searchQuery ||
+      this._searchInput?.value ||
+      ""
+    ).trim();
+    const query = raw.replace(/^@\s*/, "").trim();
+    if (!query) return;
+
+    const generation = this._searchGeneration;
+    this._searchLoadingMore = true;
+    this._renderSearchState();
+
+    try {
+      const scopedPaper =
+        this._searchScopePaperOnly && this._currentPaperKey
+          ? this._currentPaperKey
+          : undefined;
+      const nextBatch = await client.retrieve(query, {
+        deep: true,
+        limit: 10,
+        offset: this._searchResults.length,
+        ...(scopedPaper ? { paper: scopedPaper } : {}),
+      });
+      if (generation !== this._searchGeneration) return;
+      const seen = new Set(
+        this._searchResults.map((item) => {
+          if (!item || typeof item !== "object") return "";
+          const rec = item as Record<string, unknown>;
+          return String(
+            rec["unit_id"] ||
+              rec["id"] ||
+              `${rec["zotero_key"] || rec["paper_id"] || ""}:${rec["text"] || ""}`
+          );
+        })
+      );
+      for (const hit of nextBatch) {
+        if (!hit || typeof hit !== "object") continue;
+        const rec = hit as Record<string, unknown>;
+        const dedupKey = String(
+          rec["unit_id"] ||
+            rec["id"] ||
+            `${rec["zotero_key"] || rec["paper_id"] || ""}:${rec["text"] || ""}`
+        );
+        if (dedupKey && seen.has(dedupKey)) continue;
+        if (dedupKey) seen.add(dedupKey);
+        this._searchResults.push(hit);
+      }
+      this._searchHasMore = nextBatch.length >= 10;
+    } catch {
+      // Keep already-loaded hits intact on pagination error
+      this._searchHasMore = false;
+    } finally {
+      if (generation === this._searchGeneration) {
+        this._searchLoadingMore = false;
+        this._renderSearchState();
+      }
+    }
+  }
+
+  private _resolveEvidenceNotePath(hit: NormalizedEvidenceHit): string | null {
+    let resolvedPath = hit.mainNotePath || hit.notePath;
+    if (!resolvedPath && hit.paperKey) {
+      const cachedIndex = this._getCachedIndex();
+      const entry = cachedIndex.find(
+        (item: unknown) =>
+          item !== null &&
+          typeof item === "object" &&
+          "zotero_key" in item &&
+          (item as Record<string, unknown>).zotero_key === hit.paperKey
+      );
+      if (entry && typeof entry === "object") {
+        const e = entry as Record<string, unknown>;
+        resolvedPath =
+          typeof e["main_note_path"] === "string" && e["main_note_path"]
+            ? e["main_note_path"]
+            : typeof e["note_path"] === "string" && e["note_path"]
+              ? e["note_path"]
+              : null;
+      }
+    }
+    return resolvedPath;
+  }
+
   _renderSearchResultsList(results: unknown[], isDeep: boolean) {
     if (!this._searchResultsEl) return;
+
+    if (isDeep) {
+      const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
+        "paperforge"
+      ];
+      const activeQuery = (
+        this._searchRequestInput ||
+        this._searchQuery ||
+        this._searchInput?.value ||
+        ""
+      ).trim();
+
+      renderEvidenceList(this._searchResultsEl, {
+        results,
+        query: activeQuery,
+        activeIndex: this._searchActiveIndex,
+        filter: this._searchEvidenceFilter,
+        scopePaperKey: this._currentPaperKey || null,
+        scopePaperOnly: this._searchScopePaperOnly,
+        hasMore: this._searchHasMore,
+        loadingMore: this._searchLoadingMore,
+        resolveNotePath: (hit) => this._resolveEvidenceNotePath(hit),
+        onJumpToPdf: (hit, resolvedPath) => {
+          if (hit.paperKey && typeof pfPlugin?.openPaperPdf === "function") {
+            const focusLabel =
+              hit.objectLabel ||
+              hit.sectionBreadcrumb ||
+              (hit.page !== null ? `p.${hit.page}` : undefined);
+            void pfPlugin.openPaperPdf(hit.paperKey, {
+              page: hit.page ?? undefined,
+              focusRects: hit.rects.length > 0 ? hit.rects : undefined,
+              focusLabel,
+            });
+            return;
+          }
+          void this._openSearchResultByKey(resolvedPath, hit.paperKey, false);
+        },
+        onOpenNote: (hit, resolvedPath, mod) => {
+          void this._openSearchResultByKey(resolvedPath, hit.paperKey, mod);
+        },
+        onOpenSplit:
+          typeof pfPlugin?.openPaperSplitReading === "function"
+            ? (hit, resolvedPath) => {
+                const focusLabel =
+                  hit.objectLabel ||
+                  hit.sectionBreadcrumb ||
+                  (hit.page !== null ? `p.${hit.page}` : undefined);
+                void pfPlugin.openPaperSplitReading(
+                  hit.paperKey,
+                  resolvedPath || undefined,
+                  hit.page !== null
+                    ? {
+                        page: hit.page,
+                        focusRects:
+                          hit.rects.length > 0 ? hit.rects : undefined,
+                        focusLabel,
+                      }
+                    : undefined
+                );
+              }
+            : undefined,
+        onCopyCitation: (hit, resolvedPath) => {
+          const cite = formatEvidenceCitation(hit, resolvedPath);
+          if (
+            typeof navigator !== "undefined" &&
+            navigator.clipboard?.writeText
+          ) {
+            void navigator.clipboard.writeText(cite).catch(() => undefined);
+          }
+          new Notice(t("ev_citation_copied"), 2500);
+        },
+        onFilterChange: (nextFilter) => {
+          this._searchEvidenceFilter = nextFilter;
+          this._searchActiveIndex = -1;
+          this._renderSearchState();
+        },
+        onScopeChange: (paperOnly) => {
+          if (this._searchScopePaperOnly === paperOnly) return;
+          this._searchScopePaperOnly = paperOnly;
+          if ((this._searchInput?.value || "").trim()) {
+            void this.executeSearch(true);
+          } else {
+            this._renderSearchState();
+          }
+        },
+        onLoadMore: () => {
+          void this.loadMoreSearchResults();
+        },
+        onHoverBind: (card, resolvedPath) => {
+          bindObsidianHoverPreview(this.app, card, "paperforge", resolvedPath);
+        },
+        onContextMenu: (ev, hit, resolvedPath) => {
+          if (!hit.paperKey) return;
+          openUnifiedPaperContextMenu(ev, {
+            key: hit.paperKey,
+            title: hit.title,
+            notePath: resolvedPath,
+            hasPdf: hit.hasPdf,
+            onOpenNote: () =>
+              void this._openSearchResultByKey(
+                resolvedPath,
+                hit.paperKey,
+                false
+              ),
+            onOpenPdf: () =>
+              void pfPlugin?.openPaperPdf?.(
+                hit.paperKey,
+                hit.page !== null
+                  ? {
+                      page: hit.page,
+                      focusRects: hit.rects.length > 0 ? hit.rects : undefined,
+                    }
+                  : undefined
+              ),
+            onOpenSplit:
+              typeof pfPlugin?.openPaperSplitReading === "function"
+                ? () =>
+                    void pfPlugin.openPaperSplitReading(
+                      hit.paperKey,
+                      resolvedPath || undefined
+                    )
+                : undefined,
+            onRunOcr:
+              typeof pfPlugin?.requestOcrRun === "function"
+                ? () =>
+                    void pfPlugin.requestOcrRun({
+                      kind: "papers",
+                      keys: [hit.paperKey],
+                    })
+                : undefined,
+          });
+        },
+      });
+      return;
+    }
 
     // Container already has role="listbox" set by _renderSearchState
     // Add aria-live polite for live updates
