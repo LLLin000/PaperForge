@@ -203,7 +203,7 @@ async function clickTestId(testid: string): Promise<void> {
 
 /** Everything the runtime journey reports about itself, for failure output. */
 async function dumpRuntimeState(): Promise<Record<string, unknown>> {
-  return await browser.executeObsidian(async ({ app }) => {
+  const state = await browser.executeObsidian(async ({ app }) => {
     const plugin = app.plugins.plugins["paperforge"] as unknown as {
       manifest?: { version?: string };
       getManagedRuntime?: () => { readPointer(): unknown };
@@ -228,6 +228,21 @@ async function dumpRuntimeState(): Promise<Record<string, unknown>> {
       manifest_version: plugin?.manifest?.version ?? null,
     };
   });
+  let installer_log_tail: string | null = null;
+  try {
+    const logPath = path.join(
+      RUNTIME_HOME,
+      ".paperforge",
+      "runtime",
+      "installer.log"
+    );
+    if (existsSync(logPath)) {
+      installer_log_tail = readFileSync(logPath, "utf8").slice(-4096);
+    }
+  } catch {
+    installer_log_tail = null;
+  }
+  return { ...state, installer_log_tail };
 }
 
 async function openVaultFile(filePath: string): Promise<void> {
@@ -244,7 +259,7 @@ async function openVaultFile(filePath: string): Promise<void> {
 /** Wait for a runtime-journey outcome; on timeout report the observed state
  * instead of a bare "Timeout" (the state is what makes the next run cheap). */
 async function waitForOutcome(
-  check: () => Promise<boolean>,
+  check: () => Promise<boolean | { failed: string }>,
   options: {
     timeoutMs: number;
     label: string;
@@ -252,12 +267,26 @@ async function waitForOutcome(
     caseId: string;
   }
 ): Promise<void> {
+  let fatalFailure: string | null = null;
   try {
-    await browser.waitUntil(check, {
-      timeout: options.timeoutMs,
-      interval: 1000,
-      timeoutMsg: options.label,
-    });
+    await browser.waitUntil(
+      async () => {
+        const res = await check();
+        if (typeof res === "object" && res !== null && "failed" in res) {
+          fatalFailure = res.failed;
+          return true;
+        }
+        return res;
+      },
+      {
+        timeout: options.timeoutMs,
+        interval: 1000,
+        timeoutMsg: options.label,
+      }
+    );
+    if (fatalFailure !== null) {
+      throw new Error(fatalFailure);
+    }
   } catch (error) {
     const state = await dumpRuntimeState();
     appendEvidence(options.evidence, {
@@ -378,9 +407,9 @@ describe("PaperForge real-host gate", function () {
           };
         });
         if (status.operation === "failed") {
-          throw new Error(
-            `first-use setup failed: ${status.feedback ?? status.reason_code}`
-          );
+          return {
+            failed: `first-use setup failed: ${status.feedback ?? status.reason_code}`,
+          };
         }
         return status.ready;
       },
@@ -506,9 +535,9 @@ describe("PaperForge real-host gate", function () {
           beforeRoot
         );
         if (status.operation === "failed") {
-          throw new Error(
-            `reinstall failed: ${status.feedback ?? ""} :: ${status.detail ?? ""}`
-          );
+          return {
+            failed: `reinstall failed: ${status.feedback ?? ""} :: ${status.detail ?? ""}`,
+          };
         }
         return status.ready;
       },
