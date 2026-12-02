@@ -184,6 +184,11 @@ def select_papers_for_derived_rebuild(papers: list[dict]) -> list[str]:
 
 
 
+def rebuild_derived_for_key(vault: Path, key: str) -> dict:
+    """Public single-paper local derived rebuild entrypoint."""
+    return _rebuild_one_paper(vault, key)
+
+
 def _rebuild_one_paper(vault: Path, key: str) -> dict:
     """Rebuild derived artifacts for a single paper. Module-level for pickle.
 

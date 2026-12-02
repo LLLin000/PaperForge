@@ -196,6 +196,7 @@ export default class PaperForgePlugin extends Plugin {
   private _syncAfterHealVault: string | null = null;
   private _healResumeAttempted = false;
   private _pageCacheAuditAttempted = false;
+  private _bgAssetRefreshAttempted = false;
   private _postUpgradeSyncAttempted = false;
   private _upgradeBannerDismissedForSession = false;
   private _quarantinedBinDir: string | null = null;
@@ -682,6 +683,22 @@ export default class PaperForgePlugin extends Plugin {
                 await client.vaultUpgradeHeal({ pageCacheAuditOnly: true });
                 await this.refreshUpgradePlan();
               }
+            })
+            .catch(() => undefined);
+        } else if (
+          plan.manifest_state?.heal_pending !== true &&
+          !this.isHealing() &&
+          !this._autoSyncRunning &&
+          !this._bgAssetRefreshAttempted &&
+          (this._daemonJobs?.size ?? 0) === 0 &&
+          ((plan.summary?.ocr_atoms?.backfill_from_result_json ?? 0) > 0 ||
+            (plan.summary?.ocr_atoms?.total ?? 0) >
+              (plan.summary?.ocr_atoms?.current ?? 0))
+        ) {
+          this._bgAssetRefreshAttempted = true;
+          void this.getClient()
+            .daemonSubmitJob("upgrade.heal", {
+              argv: ["upgrade", "--refresh-assets", "--limit", "5", "--json"],
             })
             .catch(() => undefined);
         }

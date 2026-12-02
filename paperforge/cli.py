@@ -968,6 +968,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_upgrade.add_argument("--fast-cutover", action="store_true", help="Perform O(1) <3s structural cutover and defer per-paper healing")
     p_upgrade.add_argument("--defer-heavy-dirs", action="store_true", help="Defer heavy indexed ocr/trash subdirs during Phase-1 fast cutover for zero UI freeze")
     p_upgrade.add_argument("--heal", action="store_true", help="Run background/JIT progressive healing batch")
+    p_upgrade.add_argument("--refresh-assets", action="store_true", help="Run bounded low-priority local background asset maintenance with failure backoff (zero remote cost)")
+    p_upgrade.add_argument("--reset-backoff", action="store_true", help="With --refresh-assets, clear previous background failure backoff and circuit breakers")
     p_upgrade.add_argument("--page-cache-audit-only", action="store_true", help="With --heal, prepare a page-cache cleanup preview without running other migrations")
     p_upgrade.add_argument("--priority-key", metavar="KEY", help="Prioritize one paper key for JIT healing")
     p_upgrade.add_argument("--limit", type=int, help="Max workspaces per progressive healing batch")
