@@ -865,21 +865,13 @@ def _reorder_tail_run_fifo(
 
 
 def _sort_blocks_by_column(blocks: list[dict], page_width: int) -> list[dict]:
-    """Sort blocks on a page into natural reading order (left col then right
-    col, top to bottom within each column), using bbox x/y positions.
+    """Sort blocks on a page into natural reading order using XY-Cut++ hierarchical
+    mask ordering (handles spanning titles/figures, 2/3-column layouts, and sidebars).
     Blocks without bbox data are left in their original relative order.
     """
-    midpoint = page_width / 2
+    from paperforge.worker.ocr_blueprint import xy_cut_plus_order
 
-    def _column_key(block: dict) -> tuple[int, int, int]:
-        bbox = block.get("bbox") or block.get("block_bbox")
-        if bbox and len(bbox) >= 4:
-            x_center = (bbox[0] + bbox[2]) / 2
-            col = 0 if x_center < midpoint else 1
-            return (col, bbox[1], bbox[0])
-        return (0, 0, 0)
-
-    return sorted(blocks, key=_column_key)
+    return xy_cut_plus_order(blocks, float(page_width or 0))
 
 
 

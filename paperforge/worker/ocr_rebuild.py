@@ -111,19 +111,28 @@ def _update_span_validity_meta(
     return updated
 
 
-def _apply_post_rebuild_version_flags(meta: dict, vault: Path | None = None, key: str | None = None) -> dict:
+def _apply_post_rebuild_version_flags(
+    meta: dict,
+    vault: Path | None = None,
+    key: str | None = None,
+    *,
+    arbiter_identity: dict[str, str] | None = None,
+) -> dict:
     """Update version state flags after a derived-layer rebuild.
 
-    - derived_stale becomes False (derived artifacts are now current)
+    - derived_stale becomes False when effective identity matches expected identity
+      (or True if runtime degraded relative to expected, e.g. ONNX -> numpy_geom)
     - raw_upgradable is preserved (only raw OCR can clear this)
     - version_state_updated_at is refreshed
     - structured_content_hash / mtime / size are stored when vault+key provided
     """
     from paperforge.worker.ocr_versions import OCR_PIPELINE_VERSION, compute_structured_hash, expected_derived_payload
     updated = dict(meta)
+    effective_derived = expected_derived_payload(arbiter_identity=arbiter_identity)
+    expected_derived = expected_derived_payload()
     updated["ocr_pipeline_version"] = OCR_PIPELINE_VERSION
-    updated["derived_version"] = expected_derived_payload()
-    updated["derived_stale"] = False
+    updated["derived_version"] = effective_derived
+    updated["derived_stale"] = (effective_derived != expected_derived)
     updated["version_state_updated_at"] = datetime.datetime.now().isoformat()
 
     if vault is not None and key is not None:
@@ -430,31 +439,45 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
         page_pdf_lines_by_page: dict[int, list[dict]],
         source_meta: dict,
         doc_structure,
+        source_pdf_path: Path | None = None,
     ) -> dict:
         """Build figure and table inventories, run bio passes, resolve conflicts."""
+        from paperforge.worker.ocr_arbiter import create_ocr_arbiter
         from paperforge.worker.ocr_figures import write_figure_inventory
         from paperforge.worker.ocr_object_stage import commit_object_roles, run_association_stage
         from paperforge.worker.ocr_tables import write_table_inventory
 
-        stage = run_association_stage(structured, page_pdf_lines_by_page=page_pdf_lines_by_page)
-        figure_inventory, table_inventory = stage.figures, stage.tables
-        reader_payload = stage.reader_payload
-        reader_figures_dir = paper_root / "structure"
-        reader_figures_dir.mkdir(parents=True, exist_ok=True)
-        write_json(reader_figures_dir / "reader_figures.json", reader_payload)
-
-        if normalize_mode == "seed_only":
-            from paperforge.worker.ocr_post_match_normalize import post_match_normalize
-
-            structured, doc_structure = post_match_normalize(
+        arbiter = create_ocr_arbiter(
+            pdf_path=source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None
+        )
+        effective_arbiter_identity = arbiter.runtime_identity()
+        try:
+            stage = run_association_stage(
                 structured,
-                figure_inventory,
-                table_inventory,
-                document_structure=doc_structure,
-                source_frontmatter_anchors=getattr(doc_structure, "source_frontmatter_anchors", None),
+                page_pdf_lines_by_page=page_pdf_lines_by_page,
+                arbiter=arbiter,
             )
+            figure_inventory, table_inventory = stage.figures, stage.tables
+            reader_payload = stage.reader_payload
+            reader_figures_dir = paper_root / "structure"
+            reader_figures_dir.mkdir(parents=True, exist_ok=True)
+            write_json(reader_figures_dir / "reader_figures.json", reader_payload)
 
-        commit_object_roles(structured, figure_inventory, table_inventory)
+            if normalize_mode == "seed_only":
+                from paperforge.worker.ocr_post_match_normalize import post_match_normalize
+
+                structured, doc_structure = post_match_normalize(
+                    structured,
+                    figure_inventory,
+                    table_inventory,
+                    document_structure=doc_structure,
+                    source_frontmatter_anchors=getattr(doc_structure, "source_frontmatter_anchors", None),
+                    arbiter=arbiter,
+                )
+
+            commit_object_roles(structured, figure_inventory, table_inventory, arbiter=arbiter)
+        finally:
+            arbiter.close()
         write_figure_inventory(artifacts.blocks_structured.parent / "figure_inventory.json", figure_inventory)
         write_table_inventory(artifacts.blocks_structured.parent / "table_inventory.json", table_inventory)
 
@@ -471,6 +494,7 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
             # artifact already holds the committed ones.
             "structured": structured,
             "doc_structure": doc_structure,
+            "effective_arbiter_identity": effective_arbiter_identity,
         }
 
     # ── Phase 4: objects, render, health ──
@@ -598,6 +622,7 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
         rendered: "RenderOutput",
         span_meta_patch: dict,
         health_overall: str = "unknown",
+        effective_arbiter_identity: dict[str, str] | None = None,
     ) -> None:
         """Rebuild indexes, apply version flags, write meta.json."""
         from paperforge.worker.ocr_index import build_role_indexes, write_role_index
@@ -619,7 +644,12 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
 
         meta = ocr_meta
         meta.update(span_meta_patch)
-        meta = _apply_post_rebuild_version_flags(meta, vault=vault, key=key)
+        meta = _apply_post_rebuild_version_flags(
+            meta,
+            vault=vault,
+            key=key,
+            arbiter_identity=effective_arbiter_identity,
+        )
         meta["ocr_status"] = "done"
 
         from paperforge.worker.ocr_render import write_render_outputs
@@ -652,12 +682,15 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
     resolved = phase2_result["resolved"]
     source_meta = phase2_result["source_meta"]
 
-    phase3_result = _phase3_figure_tables(structured, page_pdf_lines_by_page, source_meta, doc_structure)
+    phase3_result = _phase3_figure_tables(
+        structured, page_pdf_lines_by_page, source_meta, doc_structure, source_pdf_path=source_pdf_path
+    )
     structured = phase3_result["structured"]
     doc_structure = phase3_result["doc_structure"]
     figure_inventory = phase3_result["figure_inventory"]
     table_inventory = phase3_result["table_inventory"]
     reader_payload = phase3_result["reader_payload"]
+    effective_arbiter_identity = phase3_result.get("effective_arbiter_identity")
 
     # ── Backup current render before overwriting ──
     from paperforge.worker.ocr_versions import backup_render_before_rebuild
@@ -668,7 +701,14 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
         reader_payload, doc_structure, ocr_meta, source_pdf_path,
     )
 
-    _phase5_finalize(resolved, structured, rendered, span_meta_patch, health_overall=health_overall)
+    _phase5_finalize(
+        resolved,
+        structured,
+        rendered,
+        span_meta_patch,
+        health_overall=health_overall,
+        effective_arbiter_identity=effective_arbiter_identity,
+    )
 
     # #126: verified success — publish the canonical hash, then clear the
     # publication marker (commit point). Missing artifacts leave the marker.

@@ -591,6 +591,12 @@ def build_document_abstract_span(blocks: list[dict], context: dict) -> dict:
             continue
         break
     body_ids.extend(leading_body_ids)
+    abstract_chars = sum(
+        len(str(b.get("text", "") or "").strip())
+        for b in blocks[:heading_index]
+        if _artifact_block_id(b, duplicate_ids) in set(leading_body_ids)
+    )
+    _HEADING_ROLES = frozenset({"section_heading", "subsection_heading", "sub_subsection_heading"})
     accepted_inside_abstract = {"abstract_body", "body_paragraph", "section_heading", "subsection_heading"}
     _EXCLUDED_FRONTMATTER_SEED_ROLES = frozenset(
         {
@@ -619,42 +625,141 @@ def build_document_abstract_span(blocks: list[dict], context: dict) -> dict:
         {
             "background",
             "objective",
+            "objectives",
             "methods",
+            "method",
             "results",
             "conclusions",
+            "conclusion",
             "purpose",
+            "purposes",
+            "questions/purposes",
+            "questions / purposes",
+            "aim",
+            "aims",
+            "context",
+            "importance",
+            "relevance",
+            "meaning",
             "design",
             "setting",
             "patients",
             "participants",
             "intervention",
+            "interventions",
             "measurements",
             "main outcome measures",
             "findings",
             "interpretation",
+            "limitations",
+            "trial registration",
+            "summary",
+            "significance",
+            "overview",
+            "rationale",
             "introduction",
+            "目的",
+            "方法",
+            "结果",
+            "结论",
+            "背景",
         }
     )
+    _LEADING_SECTION_PREFIX_RE = re.compile(
+        r"^(?:(?:[ivxlcdm]{1,5}|\d+(?:\.\d+){0,3})[\.\):]?\s+|第[一二三四五六七八九十百\d]+[章节部分]\s*)",
+        re.IGNORECASE,
+    )
+    _INTRO_LIKE_PREFIXES = ("introduction", "前言", "引言", "绪论")
+    _NON_ABSTRACT_HEADINGS = frozenset(
+        {
+            "references",
+            "bibliography",
+            "acknowledgements",
+            "acknowledgments",
+            "contents",
+            "table of contents",
+            "affiliations",
+            "associated content",
+            "materials and methods",
+            "patients and methods",
+            "experimental",
+            "experimental section",
+            "discussion",
+            "key issues",
+            "nomenclature",
+            "abbreviations",
+            "目录",
+            "材料与方法",
+            "对象与方法",
+            "资料与方法",
+            "研究对象",
+            "研究方法",
+            "讨论",
+            "参考文献",
+            "致谢",
+        }
+    )
+    _ABSTRACT_MAX_PAGE_SPAN = 1  # legitimate abstracts stay within [heading_page, heading_page + 1]
+    _ABSTRACT_SOFT_CHAR_LIMIT = 4500
+    _ABSTRACT_HARD_CHAR_LIMIT = 6000
+    seen_structured_subhead = False
+    seen_conclusions_in_abstract = False
+
     for block in blocks[heading_index + 1 :]:
         block_id = _artifact_block_id(block, duplicate_ids)
         if block_id == body_start_id or block.get("block_id") == body_start_id:
             stop_reason = "body_start"
             break
-        text = str(block.get("text", "") or "").strip().lower()
-        intro_text = text.lstrip("0123456789. ")
+        block_page = int(block.get("page", 0) or 0)
+        if heading_page > 0 and block_page > 0 and block_page > heading_page + _ABSTRACT_MAX_PAGE_SPAN:
+            stop_reason = "page_limit"
+            break
+        raw_text = str(block.get("text", "") or "").strip()
+        text = raw_text.lower()
         seed_role = block.get("seed_role", "")
+        if seed_role in {"reference_heading", "reference_item"}:
+            stop_reason = "reference_zone"
+            break
+        if body_ids and seed_role in {"figure_caption", "table_caption"}:
+            stop_reason = "object_caption"
+            break
+        if body_ids and text in {"case report", "case presentation", "case description", "clinical case"}:
+            stop_reason = "section_heading"
+            break
         if seed_role in _EXCLUDED_FRONTMATTER_SEED_ROLES:
             excluded.append(block_id)
             continue
         if text.startswith(_EXCLUDED_FRONTMATTER_PREFIXES):
             excluded.append(block_id)
             continue
-        if block.get("seed_role") in {"section_heading", "subsection_heading"} and intro_text.startswith(
-            "introduction"
-        ):
-            stop_reason = "intro_like_heading"
-            break
-        if text.startswith(("keywords", "key words")):
+        if seed_role in _HEADING_ROLES:
+            stripped_heading = _LEADING_SECTION_PREFIX_RE.sub("", text).strip()
+            has_section_prefix = bool(_LEADING_SECTION_PREFIX_RE.match(text))
+            is_structured_subhead = any(
+                text == h or text.startswith(f"{h}:") or text.startswith(f"{h} ")
+                for h in _STRUCTURED_ABSTRACT_HEADS
+            )
+            if stripped_heading.startswith(_INTRO_LIKE_PREFIXES):
+                stop_reason = "intro_like_heading"
+                break
+            # BMC-style journals open the main body with a "Background" heading
+            # right after an already-complete abstract (either after "Conclusions"
+            # or after a substantial unstructured abstract block).
+            if stripped_heading == "background" and body_ids and (
+                seen_conclusions_in_abstract or (not seen_structured_subhead and abstract_chars >= 500)
+            ):
+                stop_reason = "intro_like_heading"
+                break
+            if stripped_heading in _NON_ABSTRACT_HEADINGS or text in _NON_ABSTRACT_HEADINGS:
+                stop_reason = "section_heading"
+                break
+            if has_section_prefix and not is_structured_subhead:
+                stop_reason = "numbered_section_heading"
+                break
+            if body_ids and not is_structured_subhead and block_id not in main_ids:
+                stop_reason = "section_heading"
+                break
+        if text.startswith(("keywords", "key words", "关键词", "关键字")):
             stop_reason = "keywords"
             break
         if text.startswith("highlights"):
@@ -664,16 +769,30 @@ def build_document_abstract_span(blocks: list[dict], context: dict) -> dict:
             excluded.append(block_id)
             continue
         if any(text.startswith(h) for h in _STRUCTURED_ABSTRACT_HEADS):
-            if block.get("seed_role") in {"section_heading", "subsection_heading", "abstract_body", "body_paragraph"}:
+            if seed_role in {"section_heading", "subsection_heading", "abstract_body", "body_paragraph"}:
+                if body_ids and abstract_chars >= _ABSTRACT_HARD_CHAR_LIMIT:
+                    stop_reason = "char_limit"
+                    break
+                if seed_role in _HEADING_ROLES:
+                    seen_structured_subhead = True
+                if text.startswith(("conclusion", "结论")):
+                    seen_conclusions_in_abstract = True
                 body_ids.append(block_id)
+                abstract_chars += len(raw_text)
                 continue
             stop_reason = "structured_abstract_head"
             break
-        block_page = int(block.get("page", 0) or 0)
         if main_ids and heading_page == 1 and block_page == heading_page and block_id not in main_ids:
             continue
-        if block.get("seed_role") in accepted_inside_abstract:
+        if seed_role in accepted_inside_abstract:
+            if body_ids and (
+                abstract_chars >= _ABSTRACT_HARD_CHAR_LIMIT
+                or (abstract_chars >= _ABSTRACT_SOFT_CHAR_LIMIT and seed_role != "abstract_body")
+            ):
+                stop_reason = "char_limit"
+                break
             body_ids.append(block_id)
+            abstract_chars += len(raw_text)
     return {
         "heading_block_id": _artifact_block_id(blocks[heading_index], duplicate_ids),
         "body_block_ids": body_ids,

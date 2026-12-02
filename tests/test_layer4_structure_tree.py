@@ -175,6 +175,58 @@ def test_rendered_order_differs_from_structured_order():
     emitted = [_e(0, "b3", page=1), _e(1, "b1", page=1), _e(2, "b2", page=1)]
     structured = [{"paper_id": "P006"}]
     tree = build_structure_tree(heading_events, emitted, structured)
-    assert "p1:b3" not in tree["nodes"][0]["subtree_block_ids"]
-    assert "p1:b1" in tree["nodes"][0]["subtree_block_ids"]
-    assert "p1:b2" in tree["nodes"][0]["subtree_block_ids"]
+    opening = next(n for n in tree["nodes"] if n["node_id"] == "sec:opening")
+    results = next(n for n in tree["nodes"] if n["title"] == "Results")
+    assert opening["synthetic"] is True
+    assert opening["own_block_ids"] == ["p1:b3"]
+    assert "p1:b3" not in results["subtree_block_ids"]
+    assert "p1:b1" in results["subtree_block_ids"]
+    assert "p1:b2" in results["subtree_block_ids"]
+
+
+def test_pre_heading_body_blocks_yield_opening_node_and_body_units():
+    """Body blocks emitted before the first heading (e.g. Nature/letter format)
+    must be preserved in a synthetic opening node rather than silently dropped."""
+    from paperforge.retrieval.units import build_body_units
+
+    heading_events = [_h(3, 2, "Results", page=2, block_id="h1")]
+    emitted = [
+        _e(0, "t0", role="paper_title", page=1),
+        _e(1, "b1", role="body_paragraph", page=1),
+        _e(2, "b2", role="body_paragraph", page=2),
+        _e(3, "h1", role="section_heading", page=2, emitted_as="heading"),
+        _e(4, "b3", role="body_paragraph", page=2),
+    ]
+    structured = [
+        {"paper_id": "NAT01", "page": 1, "block_id": "t0", "role": "paper_title", "text": "Title"},
+        {"paper_id": "NAT01", "page": 1, "block_id": "b1", "role": "body_paragraph", "text": "Opening intro paragraph."},
+        {"paper_id": "NAT01", "page": 2, "block_id": "b2", "role": "body_paragraph", "text": "Second intro paragraph."},
+        {"paper_id": "NAT01", "page": 2, "block_id": "h1", "role": "section_heading", "text": "Results"},
+        {"paper_id": "NAT01", "page": 2, "block_id": "b3", "role": "body_paragraph", "text": "Results body."},
+    ]
+    tree = build_structure_tree(heading_events, emitted, structured)
+    assert [n["node_id"] for n in tree["nodes"]] == ["sec:opening", "sec:p2:h1"]
+    opening = tree["nodes"][0]
+    assert opening["synthetic"] is True
+    assert opening["page_span"] == [1, 2]
+    assert opening["own_block_ids"] == ["p1:b1", "p2:b2"]  # paper_title excluded
+
+    units = build_body_units(tree=tree, structured_blocks=structured)
+    joined = " ".join(u["unit_text"] for u in units)
+    assert "Opening intro paragraph." in joined
+    assert "Second intro paragraph." in joined
+    assert "Results body." in joined
+
+
+def test_non_body_frontmatter_before_first_heading_does_not_create_opening_node():
+    heading_events = [_h(2, 2, "Introduction", page=1, block_id="h1")]
+    emitted = [
+        _e(0, "t0", role="paper_title", page=1),
+        _e(1, "a1", role="authors", page=1),
+        _e(2, "h1", role="section_heading", page=1, emitted_as="heading"),
+        _e(3, "b1", role="body_paragraph", page=1),
+    ]
+    structured = [{"paper_id": "STD01"}]
+    tree = build_structure_tree(heading_events, emitted, structured)
+    assert len(tree["nodes"]) == 1
+    assert tree["nodes"][0]["title"] == "Introduction"

@@ -498,3 +498,29 @@ def test_install_lock_reclaims_dead_pid_and_blocks_live_pid(tmp_path: Path, monk
         lock_file.unlink(missing_ok=True)
 
 
+def test_append_installer_log_only_writes_existing_log(tmp_path: Path) -> None:
+    rdir = pointer_dir(tmp_path)
+    rdir.mkdir(parents=True, exist_ok=True)
+    log_file = rdir / "installer.log"
+
+    # Standalone CLI calls should not create a stray installer.log.
+    runtime_installer.append_installer_log("ignored line", home=tmp_path)
+    assert not log_file.exists()
+
+    log_file.write_text("header\n", encoding="utf-8")
+    runtime_installer.append_installer_log("detail line", home=tmp_path)
+    assert log_file.read_text(encoding="utf-8") == "header\ndetail line\n"
+
+
+def test_is_minimum_python_bounds_supported_versions(tmp_path: Path, monkeypatch) -> None:
+    versions = iter([(3, 10, 12), (3, 11, 9), (3, 14, 0), (3, 15, 2)])
+    monkeypatch.setattr(runtime_installer, "_probe_version", lambda *a, **kw: next(versions))
+
+    assert runtime_installer._is_minimum_python("py310", cwd=tmp_path) is False
+    assert runtime_installer._is_minimum_python("py311", cwd=tmp_path) is True
+    assert runtime_installer._is_minimum_python("py314", cwd=tmp_path) is True
+    assert runtime_installer._is_minimum_python("py315", cwd=tmp_path) is False
+
+
+
+

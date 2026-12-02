@@ -129,6 +129,97 @@ def test_abstract_span_stops_at_intro_like_heading_without_body_start_id() -> No
     assert span["stop_reason"] == "intro_like_heading"
 
 
+def test_abstract_span_stops_at_roman_numeral_intro_and_non_abstract_headings() -> None:
+    """5QLLVFFG regression: Roman numeral 'I. INTRODUCTION' and 'AFFILIATIONS' must
+    terminate abstract_span instead of swallowing subsequent pages."""
+    from paperforge.worker.ocr_structural_gate import build_document_abstract_span
+
+    blocks = [
+        {"page": 1, "block_id": 1, "seed_role": "abstract_heading", "text": "ABSTRACT"},
+        {"page": 1, "block_id": 2, "seed_role": "body_paragraph", "text": "Concise abstract summary."},
+        {"page": 1, "block_id": 3, "seed_role": "section_heading", "text": "I. INTRODUCTION"},
+        {"page": 1, "block_id": 4, "seed_role": "body_paragraph", "text": "Main introduction paragraph."},
+        {"page": 2, "block_id": 5, "seed_role": "section_heading", "text": "II. METHODS"},
+        {"page": 2, "block_id": 6, "seed_role": "body_paragraph", "text": "Methods body."},
+    ]
+    span = build_document_abstract_span(blocks, {})
+    assert span["body_block_ids"] == [2]
+    assert span["stop_reason"] == "intro_like_heading"
+
+
+def test_abstract_span_stops_at_cjk_headings_and_keywords() -> None:
+    """5PGVEBY5 regression: CJK '前言' / '目录' / '关键词' must terminate abstract_span."""
+    from paperforge.worker.ocr_structural_gate import build_document_abstract_span
+
+    blocks = [
+        {"page": 5, "block_id": 1, "seed_role": "abstract_heading", "text": "ABSTRACT"},
+        {"page": 5, "block_id": 2, "seed_role": "abstract_body", "text": "English abstract text."},
+        {"page": 5, "block_id": 3, "seed_role": "body_paragraph", "text": "关键词：骨折；深度学习"},
+        {"page": 6, "block_id": 4, "seed_role": "section_heading", "text": "前言"},
+        {"page": 6, "block_id": 5, "seed_role": "body_paragraph", "text": "正文第一段。"},
+    ]
+    span = build_document_abstract_span(blocks, {})
+    assert span["body_block_ids"] == [2]
+    assert span["stop_reason"] == "keywords"
+
+    blocks_no_kw = [b for b in blocks if b["block_id"] != 3]
+    span2 = build_document_abstract_span(blocks_no_kw, {})
+    assert span2["body_block_ids"] == [2]
+    assert span2["stop_reason"] == "intro_like_heading"
+
+
+def test_abstract_span_enforces_page_span_and_char_limits_while_allowing_two_page_wrap() -> None:
+    """Legitimate 2-page abstract wrap (p1->p2) is preserved, while runaway
+    spans past heading_page + 1 or >4500 chars are bounded fail-closed."""
+    from paperforge.worker.ocr_structural_gate import build_document_abstract_span
+
+    blocks = [
+        {"page": 1, "block_id": 1, "seed_role": "abstract_heading", "text": "Abstract"},
+        {"page": 1, "block_id": 2, "seed_role": "body_paragraph", "text": "Page 1 abstract text."},
+        {"page": 2, "block_id": 3, "seed_role": "body_paragraph", "text": "Page 2 abstract continuation."},
+        {"page": 3, "block_id": 4, "seed_role": "body_paragraph", "text": "Page 3 main body without heading."},
+    ]
+    span = build_document_abstract_span(blocks, {})
+    assert span["body_block_ids"] == [2, 3]
+    assert span["stop_reason"] == "page_limit"
+
+    long_blocks = [
+        {"page": 1, "block_id": 1, "seed_role": "abstract_heading", "text": "Abstract"},
+        {"page": 1, "block_id": 2, "seed_role": "body_paragraph", "text": "A" * 4600},
+        {"page": 1, "block_id": 3, "seed_role": "body_paragraph", "text": "Swallowed body after char cap."},
+    ]
+    span_cap = build_document_abstract_span(long_blocks, {})
+    assert span_cap["body_block_ids"] == [2]
+    assert span_cap["stop_reason"] == "char_limit"
+
+
+def test_abstract_span_stops_at_bmc_background_heading_and_object_caption() -> None:
+    """BMC journals open the main body with 'Background' after 'Conclusions:'
+    or an unstructured abstract; abstracts must also never jump across figure captions."""
+    from paperforge.worker.ocr_structural_gate import build_document_abstract_span
+
+    bmc_blocks = [
+        {"page": 1, "block_id": 1, "seed_role": "abstract_heading", "text": "Abstract"},
+        {"page": 1, "block_id": 2, "seed_role": "abstract_body", "text": "Background: Short study background."},
+        {"page": 1, "block_id": 3, "seed_role": "abstract_body", "text": "Conclusions: Clear clinical conclusion."},
+        {"page": 1, "block_id": 4, "seed_role": "section_heading", "text": "Background"},
+        {"page": 1, "block_id": 5, "seed_role": "body_paragraph", "text": "Main body opening paragraph."},
+    ]
+    span = build_document_abstract_span(bmc_blocks, {})
+    assert span["body_block_ids"] == [2, 3]
+    assert span["stop_reason"] == "intro_like_heading"
+
+    cap_blocks = [
+        {"page": 1, "block_id": 1, "seed_role": "abstract_heading", "text": "Abstract"},
+        {"page": 1, "block_id": 2, "seed_role": "abstract_body", "text": "Abstract body text."},
+        {"page": 2, "block_id": 3, "seed_role": "figure_caption", "text": "Figure 1. Representative MRI."},
+        {"page": 2, "block_id": 4, "seed_role": "body_paragraph", "text": "Body text after Figure 1."},
+    ]
+    span2 = build_document_abstract_span(cap_blocks, {})
+    assert span2["body_block_ids"] == [2]
+    assert span2["stop_reason"] == "object_caption"
+
+
 def test_reference_zone_adapter_excludes_tail_after_boundary() -> None:
     from paperforge.worker.ocr_structural_gate import build_verified_reference_zone_from_artifacts
 

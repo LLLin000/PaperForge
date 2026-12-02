@@ -263,6 +263,27 @@ describe("external runtime installer launcher", () => {
   );
 
   it.runIf(process.platform === "win32")(
+    "skips unsupported Python 3.15+ (no onnxruntime wheels) and selects supported 3.11-3.14",
+    () => {
+      const execFileSyncFn = vi.fn((cmd: string, args: string[]) => {
+        if (cmd === "py" && args[0] === "--version") return "Python 3.15.2";
+        if (cmd === "python" && args[0] === "--version") return "Python 3.11.9";
+        if (cmd === "python" && args[0] === "-c") {
+          return "C:\\hostedtoolcache\\windows\\Python\\3.11.9\\x64\\python.exe";
+        }
+        throw new Error("missing");
+      }) as never;
+      const transport = new NodeProcessTransport({
+        vaultPath: "C:\\vault",
+        execFileSyncFn,
+      });
+      expect(transport.discoverBasePython()).toBe(
+        "C:\\hostedtoolcache\\windows\\Python\\3.11.9\\x64\\python.exe"
+      );
+    }
+  );
+
+  it.runIf(process.platform === "win32")(
     "PF-RT-002: real Windows cmd.exe returns non-zero and prints failed marker (never finished) when Step 2 fails",
     () => {
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pf-cmd-step2-"));

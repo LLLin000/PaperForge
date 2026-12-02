@@ -2361,6 +2361,7 @@ def postprocess_ocr_result(
     )
     write_resolved_metadata(metadata_dir / "resolved_metadata.json", resolved)
 
+    from paperforge.worker.ocr_arbiter import create_ocr_arbiter
     from paperforge.worker.ocr_object_stage import commit_object_roles, run_association_stage
 
     # Figure matching uses PDF text lines as evidence; rebuild computes them in
@@ -2375,26 +2376,36 @@ def postprocess_ocr_result(
         except Exception:  # missing/corrupt PDF must not fail OCR
             page_pdf_lines_by_page = {}
 
-    stage = run_association_stage(structured, page_pdf_lines_by_page=page_pdf_lines_by_page or None)
-    figure_inventory, table_inventory = stage.figures, stage.tables
-    reader_payload = stage.reader_payload
-    reader_figures_dir = ocr_root / "structure"
-    reader_figures_dir.mkdir(parents=True, exist_ok=True)
-    write_json(reader_figures_dir / "reader_figures.json", reader_payload)
-
-    # --- Phase 2: object writeback (after post-match commits roles) ---
-    if _ocr_pipeline_v3_enabled():
-        from paperforge.worker.ocr_post_match_normalize import post_match_normalize
-
-        structured, doc_structure = post_match_normalize(
+    arbiter = create_ocr_arbiter(pdf_path=source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None)
+    effective_arbiter_identity = arbiter.runtime_identity()
+    try:
+        stage = run_association_stage(
             structured,
-            figure_inventory,
-            table_inventory,
-            document_structure=doc_structure,
-            source_frontmatter_anchors=getattr(doc_structure, "source_frontmatter_anchors", None),
+            page_pdf_lines_by_page=page_pdf_lines_by_page or None,
+            arbiter=arbiter,
         )
+        figure_inventory, table_inventory = stage.figures, stage.tables
+        reader_payload = stage.reader_payload
+        reader_figures_dir = ocr_root / "structure"
+        reader_figures_dir.mkdir(parents=True, exist_ok=True)
+        write_json(reader_figures_dir / "reader_figures.json", reader_payload)
 
-    commit_object_roles(structured, figure_inventory, table_inventory)
+        # --- Phase 2: object writeback (after post-match commits roles) ---
+        if _ocr_pipeline_v3_enabled():
+            from paperforge.worker.ocr_post_match_normalize import post_match_normalize
+
+            structured, doc_structure = post_match_normalize(
+                structured,
+                figure_inventory,
+                table_inventory,
+                document_structure=doc_structure,
+                source_frontmatter_anchors=getattr(doc_structure, "source_frontmatter_anchors", None),
+                arbiter=arbiter,
+            )
+
+        commit_object_roles(structured, figure_inventory, table_inventory, arbiter=arbiter)
+    finally:
+        arbiter.close()
     write_figure_inventory(
         artifacts.blocks_structured.parent / "figure_inventory.json",
         figure_inventory,
@@ -2573,6 +2584,7 @@ def postprocess_ocr_result(
         result_json_hash=result_hash,
         ocr_model=ocr_model,
         raw_blocks_hash=raw_blocks_hash,
+        arbiter_identity=effective_arbiter_identity,
     )
     meta["raw_version"] = version_payload["raw_version"]
     meta["derived_version"] = version_payload["derived_version"]

@@ -79,7 +79,7 @@
       "705:paperforge.embedding._config:_read_plugin_settings"
     ],
     "paperforge.worker.ocr": [
-      "3174:paperforge.lineage:_resolve_canonical_pdf"
+      "3186:paperforge.lineage:_resolve_canonical_pdf"
     ],
     "paperforge.worker.prune": [
       "235:paperforge.embedding.vectors:_delete_paper_vectors_locked"

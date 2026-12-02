@@ -51,9 +51,15 @@ vector = [
     "openai>=1.0.0",
     "socksio>=1.0.0",
     "sqlite-vec>=0.1.0",
+    "numpy>=1.24.0",
+    "onnxruntime>=1.18.0; python_version < '3.15'",
 ]
 legacy-vector = [
     "chromadb>=0.5.0",
+]
+ocr-arbiter = [
+    "numpy>=1.24.0",
+    "onnxruntime>=1.18.0; python_version < '3.15'",
 ]
 
 [project.scripts]
@@ -87,6 +93,9 @@ paperforge = [
     "architecture_audit/collectors/*.js",
     "data/*.json",
     "schema/*.yaml",
+    "worker/models/*.json",
+    "worker/models/*.npz",
+    "worker/models/*.onnx",
 ]
 
 [tool.setuptools.exclude-package-data]

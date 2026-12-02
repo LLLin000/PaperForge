@@ -641,6 +641,27 @@ jobs:
               sys.exit(1)
           print(f"runtime journey VERIFIED: {', '.join(expected.values())} @ {version}")
           PY
+      - name: Capture runtime installer log on failure
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          mkdir -p paperforge/plugin/test/evidence
+          for candidate in "$HOME/.paperforge/runtime/installer.log" "$USERPROFILE/.paperforge/runtime/installer.log"; do
+            if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+              cp "$candidate" paperforge/plugin/test/evidence/installer.log
+              echo "=== installer.log (tail 120) ==="
+              tail -n 120 "$candidate"
+              break
+            fi
+          done
+          if [ -f paperforge/plugin/test/evidence/a01-first-use.json ]; then
+            echo "=== a01-first-use.json ==="
+            cat paperforge/plugin/test/evidence/a01-first-use.json
+          fi
+          echo "=== runtime dir & python ==="
+          ls -la "$HOME/.paperforge/runtime" 2>/dev/null || true
+          which python 2>/dev/null || true
+          py --list 2>/dev/null || true
       - name: Preserve first-failure Obsidian evidence
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

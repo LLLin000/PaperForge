@@ -1823,6 +1823,7 @@ def _run_runtime_command(args: argparse.Namespace) -> int:
     from paperforge import __version__
     from paperforge.runtime_installer import (
         RuntimeInstallError,
+        append_installer_log,
         inspect_runtime,
         install_runtime,
     )
@@ -1852,6 +1853,10 @@ def _run_runtime_command(args: argparse.Namespace) -> int:
             # user action; callers read the structured state to decide.
             return 0
 
+        if not json_output:
+            append_installer_log(
+                f"[PaperForge] runtime {action} start: python={sys.executable} expected={expected_version}"
+            )
         result = install_runtime(
             expected_version=expected_version,
             min_engine_version=min_engine_version,
@@ -1867,6 +1872,12 @@ def _run_runtime_command(args: argparse.Namespace) -> int:
             print(f"paperforge: {result.paperforge_version}")
         return 0
     except RuntimeInstallError as exc:
+        if action != "status" and not json_output:
+            detail_tail = (exc.detail or "").strip()[-800:]
+            append_installer_log(
+                f"[PaperForge] runtime {action} failed ({exc.code}): {exc.message}"
+                + (f"\n{detail_tail}" if detail_tail else "")
+            )
         if json_output:
             print(json.dumps(exc.to_dict(), ensure_ascii=False, indent=2))
         else:
@@ -1874,6 +1885,14 @@ def _run_runtime_command(args: argparse.Namespace) -> int:
             if exc.detail:
                 print(exc.detail, file=sys.stderr)
         return 1
+    except Exception:
+        if action != "status" and not json_output:
+            import traceback
+
+            append_installer_log(
+                f"[PaperForge] runtime {action} crashed:\n" + traceback.format_exc()[-800:]
+            )
+        raise
 
 
 # ---------------------------------------------------------------------------

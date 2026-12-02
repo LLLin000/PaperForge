@@ -101,6 +101,8 @@ class FigurePipelineState:
     completeness: dict = field(default_factory=dict)
     # Hook set by domain code (e.g., figures) to enrich match_records before storing.
     _match_pre_enricher: Callable | None = None
+    # Optional Layer 2 neuro-symbolic OCR arbiter (off / shadow / hybrid).
+    arbiter: object | None = None
 
     def accept_match(self, proposal: ClaimProposal, match_record: dict) -> None:
         if self._match_pre_enricher is not None:

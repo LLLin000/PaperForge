@@ -45,6 +45,7 @@ def build_version_payload(
     result_json_hash: str,
     ocr_model: str,
     raw_blocks_hash: str = "",
+    arbiter_identity: dict[str, str] | None = None,
 ) -> dict:
     from paperforge.worker.ocr_versions import OCR_PIPELINE_VERSION, expected_derived_payload, expected_raw_payload
     return {
@@ -56,7 +57,7 @@ def build_version_payload(
             "raw_blocks_hash": raw_blocks_hash,
         },
         "derived_version": {
-            **expected_derived_payload(),
+            **expected_derived_payload(arbiter_identity=arbiter_identity),
         },
     }
 

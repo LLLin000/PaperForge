@@ -261,12 +261,13 @@ def build_structured_blocks(
                 "frontmatter_noise",
                 "non_body_insert",
                 "structured_insert",
+                "formula_number",
                 "ocr_raw_error",
             }:
                 render_default = False
             if role.role in {
                 "noise", "frontmatter_noise", "table_html",
-                "non_body_insert", "structured_insert", "ocr_raw_error",
+                "non_body_insert", "structured_insert", "formula_number", "ocr_raw_error",
             }:
                 index_default = False
             row = {
@@ -396,6 +397,7 @@ def build_structured_blocks(
                 "non_body_insert",
                 "structured_insert",
                 "author_bio_asset",
+                "formula_number",
                 "ocr_raw_error",
             }:
                 row["render_default"] = False
@@ -403,7 +405,7 @@ def build_structured_blocks(
             if role in {
                 "noise", "frontmatter_noise", "table_html",
                 "non_body_insert", "structured_insert", "author_bio_asset",
-                "ocr_raw_error",
+                "formula_number", "ocr_raw_error",
             }:
                 row["index_default"] = False
 

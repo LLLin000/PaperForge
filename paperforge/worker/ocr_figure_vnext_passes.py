@@ -38,6 +38,10 @@ class PrimarySamePagePass:
                 _bbox = _b.get("bbox") or [0, 0, 0, 0]
                 _page_height_map[_bp] = max(_page_height_map.get(_bp, 0), _bbox[3])
 
+        arbiter = getattr(state, "arbiter", None)
+        arb_active = arbiter is not None and getattr(arbiter, "mode", "off") != "off"
+        arb_hybrid = arb_active and getattr(arbiter, "mode", "off") == "hybrid"
+
         for legend in state.candidate_index.deduped_legends:
             page = _resource_page(legend)
             if page is None:
@@ -47,6 +51,10 @@ class PrimarySamePagePass:
             if legend.get("_figure_continuation"):
                 continue
             page_groups = [g for g in state.candidate_index.candidate_groups if _resource_page(g) == page]
+            is_complex_page = len(page_groups) >= 2 or _numbered_count_by_page.get(page, 0) >= 2
+            cand_evals: list[tuple[dict, dict, bool, float]] = []
+            batch_items: list[tuple[dict, list[dict]]] = []
+            batch_indices: list[int] = []
             for group in page_groups:
                 # Multiple short numbered captions cannot claim an entire shared
                 # multi-asset cluster; let GroupSequentialPass split it by asset.
@@ -73,7 +81,71 @@ class PrimarySamePagePass:
                     page_blocks=_page_blocks_map.get(page, []),
                     page_numbered_legend_count=_numbered_count_by_page.get(page, 0),
                 )
-                if score.get("decision") != "matched":
+                v3_matched = score.get("decision") == "matched"
+                v3_conf = float(score.get("score", 0.0))
+                eval_idx = len(cand_evals)
+                cand_evals.append((group, score, v3_matched, v3_conf))
+                if arb_active and is_complex_page and (v3_matched or v3_conf >= 0.25):
+                    batch_indices.append(eval_idx)
+                    batch_items.append((legend, group.get("media_blocks", [])))
+
+            p_vis_by_idx: dict[int, float] = {}
+            if batch_items:
+                batch_fn = getattr(arbiter, "score_caption_match_groups_batch", None)
+                if callable(batch_fn):
+                    res_list = batch_fn(page, batch_items, _page_blocks_map.get(page, []))
+                    if res_list:
+                        for eval_idx, pv in zip(batch_indices, res_list):
+                            if pv is not None:
+                                p_vis_by_idx[eval_idx] = float(pv)
+                else:
+                    for eval_idx, (lg, mbs) in zip(batch_indices, batch_items):
+                        pv = arbiter.score_caption_match_group(page, lg, mbs, _page_blocks_map.get(page, []))
+                        if pv is not None:
+                            p_vis_by_idx[eval_idx] = float(pv)
+
+            for eval_idx, (group, score, v3_matched, v3_conf) in enumerate(cand_evals):
+                final_matched = v3_matched
+                final_conf = v3_conf
+                extra_evidence: list[str] = []
+
+                if eval_idx in p_vis_by_idx:
+                    p_vis = p_vis_by_idx[eval_idx]
+                    fused = round(0.40 * v3_conf + 0.60 * p_vis, 4)
+                    if v3_matched and p_vis < 0.15 and len(page_groups) >= 2:
+                        arbiter.record_shadow_event({
+                            "seam": "seam2_caption_match",
+                            "page": page,
+                            "legend_block_id": legend.get("block_id"),
+                            "group_id": group.get("group_id"),
+                            "action": "veto_match",
+                            "v3_conf": round(v3_conf, 4),
+                            "p_vis": round(p_vis, 4),
+                            "applied": arb_hybrid,
+                        })
+                        if arb_hybrid:
+                            final_matched = False
+                    elif v3_matched:
+                        if arb_hybrid:
+                            final_conf = fused
+                            extra_evidence.append("arbiter_late_fusion")
+                    elif not v3_matched and p_vis >= 0.80 and v3_conf >= 0.25:
+                        arbiter.record_shadow_event({
+                            "seam": "seam2_caption_match",
+                            "page": page,
+                            "legend_block_id": legend.get("block_id"),
+                            "group_id": group.get("group_id"),
+                            "action": "rescue_match",
+                            "v3_conf": round(v3_conf, 4),
+                            "p_vis": round(p_vis, 4),
+                            "applied": arb_hybrid,
+                        })
+                        if arb_hybrid:
+                            final_matched = True
+                            final_conf = fused
+                            extra_evidence.append("arbiter_caption_rescue")
+
+                if not final_matched:
                     continue
                 figure_no = ocr_figures._extract_figure_number(str(legend.get("text", "")))
                 proposals.append(
@@ -89,15 +161,83 @@ class PrimarySamePagePass:
                             for bid in group.get("asset_block_ids", [])
                         ],
                         groups=[ResourceRef(kind="group", page=page, block_id=None, group_id=group.get("group_id"))],
-                        confidence=float(score.get("score", 0.0)),
+                        confidence=final_conf,
                         evidence_rank=1,
                         reason="same_page_primary",
                         diagnostics={
-                            "evidence": list(score.get("evidence", [])),
+                            "evidence": list(score.get("evidence", [])) + extra_evidence,
                             "legend_block_id": str(legend.get("block_id", "")),
                         },
                     )
                 )
+        # On multi-figure pages in hybrid mode, resolve globally optimal 1-to-1
+        # assignment with reading-order figure-number monotonicity so Fig. 2 / Fig. 3
+        # never cross-pair greedily.
+        if arb_hybrid and len(proposals) >= 2:
+            from .ocr_pairing_solver import solve_optimal_bipartite_assignment
+
+            by_pg: dict[int, list[ClaimProposal]] = {}
+            for prop in proposals:
+                pg = prop.legends[0].page
+                by_pg.setdefault(pg, []).append(prop)
+
+            optimized: list[ClaimProposal] = []
+            for pg, pg_props in by_pg.items():
+                leg_ids = list(dict.fromkeys(str(p.legends[0].block_id) for p in pg_props))
+                grp_ids = list(dict.fromkeys(str(p.groups[0].group_id) for p in pg_props))
+                if len(leg_ids) < 2 or len(grp_ids) < 2:
+                    optimized.extend(pg_props)
+                    continue
+
+                # Reading-order rank of candidate groups (top-to-bottom, left-to-right)
+                grp_y: dict[str, tuple[float, float]] = {}
+                for g in state.candidate_index.candidate_groups:
+                    if _resource_page(g) == pg:
+                        cb = g.get("cluster_bbox") or [0, 0, 0, 0]
+                        grp_y[str(g.get("group_id"))] = (float(cb[1]), float(cb[0]))
+                sorted_grps = sorted(grp_ids, key=lambda gid: grp_y.get(gid, (0.0, 0.0)))
+                grp_rank = {gid: idx for idx, gid in enumerate(sorted_grps)}
+
+                # Ascending figure-number rank for numbered legends on this page
+                leg_fnum: dict[str, int | None] = {}
+                for p in pg_props:
+                    lid = str(p.legends[0].block_id)
+                    if lid not in leg_fnum:
+                        leg_fnum[lid] = p.figure_no
+                numbered_lids = sorted(
+                    (lid for lid, fn in leg_fnum.items() if fn is not None),
+                    key=lambda lid: int(leg_fnum[lid] or 0),
+                )
+                leg_rank = {lid: idx for idx, lid in enumerate(numbered_lids)}
+                can_check_mono = len(numbered_lids) == len(leg_ids) and len(leg_ids) == len(grp_ids)
+
+                l_idx_map = {lid: i for i, lid in enumerate(leg_ids)}
+                g_idx_map = {gid: j for j, gid in enumerate(grp_ids)}
+                weights: dict[tuple[int, int], float] = {}
+                prop_by_pair: dict[tuple[int, int], ClaimProposal] = {}
+                for p in pg_props:
+                    lid = str(p.legends[0].block_id)
+                    gid = str(p.groups[0].group_id)
+                    i, j = l_idx_map[lid], g_idx_map[gid]
+                    w = float(p.confidence)
+                    if can_check_mono:
+                        dr = abs(leg_rank[lid] - grp_rank[gid])
+                        w += 0.05 if dr == 0 else -0.06 * dr
+                    if (i, j) not in weights or w > weights[(i, j)]:
+                        weights[(i, j)] = w
+                        prop_by_pair[(i, j)] = p
+
+                chosen = solve_optimal_bipartite_assignment(
+                    len(leg_ids), len(grp_ids), weights, min_weight=0.25
+                )
+                for i, j, _ in chosen:
+                    p = prop_by_pair[(i, j)]
+                    ev = list((p.diagnostics or {}).get("evidence") or [])
+                    if "bipartite_monotonic_assignment" not in ev:
+                        ev.append("bipartite_monotonic_assignment")
+                    p.diagnostics["evidence"] = ev
+                    optimized.append(p)
+            return optimized
         return proposals
 
     def _materialize_match(self, state, proposal):
