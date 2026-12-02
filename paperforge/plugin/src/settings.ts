@@ -25,6 +25,7 @@ import {
   matchEmbeddingPresetId,
   renderDomainModePreview,
 } from "./views/domain-preview";
+import { renderAssetUpgradeCard } from "./views/asset-upgrade-card";
 import {
   evaluateZoteroImportScope,
   type ZoteroScopeEvaluation,
@@ -2471,80 +2472,61 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const pipelineVersion = env.pipeline_version;
     const lastPipelineVersion = env.last_pipeline_version;
     const staleCount = env.pipeline_version_summary?.stale ?? 0;
-    const updateAvailable = staleCount > 0;
+    const localUpgradeCount =
+      env.asset_refresh?.local_rebuildable ?? staleCount;
+    const totalPapers =
+      env.asset_refresh?.total_papers ??
+      (env.pipeline_version_summary as any)?.total ??
+      0;
+    const updateAvailable = localUpgradeCount > 0;
     const isRunning = env.activity_state === "running";
 
     if (isRunning) {
       // ── State: Running ──
-      renderStatusBadge(body, "checking", t("ocr_state_running"));
       const progress = this.plugin._ocrProgress;
-      const card = body.createDiv({ cls: "pf-ocr-progress-card" });
-      if (progress?.total) {
-        const label = t("ocr_progress")
-          .replace("{current}", String(progress.current))
-          .replace("{total}", String(progress.total));
-        const scope = progress.key ? " \u2014 " + progress.key : "";
-        card.createEl("span", {
-          cls: "pf-detail-progress",
-          text: t("ocr_state_running") + " " + label + scope,
-        });
-        const bar = card.createDiv({ cls: "pf-activity-bar" });
-        const pct = Math.round((progress.current / progress.total) * 100);
-        bar.createDiv({
-          cls: "pf-activity-bar-fill",
-          attr: {
-            style: `width: ${pct}%`,
-            role: "progressbar",
-            "aria-valuenow": String(progress.current),
-            "aria-valuemin": "1",
-            "aria-valuemax": String(progress.total),
-          },
-        });
-      }
-      // Client-owned cooperative Stop (#07 step 3): the shared
-      // PaperForgeClient owns the single active operation.
       const client = this.getClient();
-      if (
+      const canStop =
         typeof client?.isOperationActive === "function" &&
-        client.isOperationActive()
-      ) {
-        const stop = card.createEl("button", {
-          cls: "pf-action-btn mod-warning",
-          text: t("ocr_stop_batch"),
-        });
-        stop.addEventListener("click", () => client.cancelActiveOperation());
-      }
+        client.isOperationActive();
+      renderAssetUpgradeCard(body, {
+        isRunning: true,
+        localRebuildable: localUpgradeCount,
+        totalPapers,
+        pipelineVersion,
+        progress: progress
+          ? {
+              current: Number(progress.current ?? 0),
+              total: Number(progress.total ?? Math.max(1, localUpgradeCount)),
+              key: String(progress.key ?? ""),
+            }
+          : null,
+        canStop,
+        onStop: () => client?.cancelActiveOperation(),
+      });
     } else if (updateAvailable) {
-      // ── State: Update Available ──
-      const versionLabel = pipelineVersion
-        ? t("ocr_state_update_available").replace("{version}", pipelineVersion)
-        : t("ocr_state_update_available").replace("{version}", "");
-      renderStatusBadge(body, "action_required", versionLabel);
-      body.createEl("p", {
-        text: t("ocr_state_update_description"),
-        cls: "setting-item-description",
-      });
-      body.createEl("p", {
-        text: t("ocr_state_update_safety"),
-        cls: "setting-item-description",
-      });
-      // Primary action with confirmation modal
-      const reExtractBtn = body.createEl("button", {
-        cls: "pf-action-btn mod-warning",
-        text: t("ocr_action_re_extract"),
-      });
-      reExtractBtn.addEventListener("click", () => {
-        new PaperForgeConfirmModal(
-          this.app,
-          {
-            title: t("ocr_modal_title"),
-            effectLabel:
-              t("ocr_modal_description") + " " + t("ocr_state_update_safety"),
-            confirmLabel: t("ocr_action_re_extract"),
-            cancelLabel: t("maintenance_confirm_cancel"),
-          },
-          () => this._dispatchOcrAction("rebuild")
-        ).open();
+      // ── State: Local Asset Upgrade Available (DS-4, zero OCR cost) ──
+      renderAssetUpgradeCard(body, {
+        isRunning: false,
+        localRebuildable: localUpgradeCount,
+        totalPapers,
+        pipelineVersion,
+        onStartUpgrade: () => {
+          new PaperForgeConfirmModal(
+            this.app,
+            {
+              title: t("ocr_local_upgrade_modal_title"),
+              effectLabel: t("ocr_local_upgrade_modal_body")
+                .replace("{stale}", String(localUpgradeCount))
+                .replace("{version}", pipelineVersion || "latest"),
+              confirmLabel: t("ocr_local_upgrade_btn").replace(
+                "{stale}",
+                String(localUpgradeCount)
+              ),
+              cancelLabel: t("maintenance_confirm_cancel"),
+            },
+            () => this._dispatchOcrAction("rebuild")
+          ).open();
+        },
       });
     } else if (env.user_state === "ready") {
       // ── State: Ready ──
@@ -4943,7 +4925,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const completeNotice: Record<string, string> = {
       run: t("ocr_run_complete"),
-      rebuild: t("ocr_rebuild_complete"),
+      rebuild: t("ocr_local_upgrade_complete"),
     };
 
     // #99 owner decision: redo is internal-only — the registry has no
@@ -4956,6 +4938,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       action_id: actionId,
       scope: { kind: "all" },
       confirm: actionId,
+      ...(mode === "rebuild" ? { follow: "auto" } : {}),
     };
     let sawCancelled = false;
     const failedKeys: string[] = [];

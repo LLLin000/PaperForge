@@ -1201,6 +1201,20 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_modal_description:
       "This will re-run OCR on all papers using the latest pipeline version.",
     ocr_state_running: "Re-extracting\u2026",
+    ocr_local_upgrade_title:
+      "Local asset upgrade available ({stale} / {total})",
+    ocr_local_upgrade_desc:
+      "Recomputes document structure, reference boundaries, and retrieval units from local raw OCR. Zero OCR API cost, no PDF re-upload, and unchanged paragraphs automatically reuse existing vectors.",
+    ocr_local_upgrade_btn: "Upgrade locally ({stale})",
+    ocr_local_upgrade_modal_title: "Local Asset Upgrade",
+    ocr_local_upgrade_modal_body:
+      "Locally refreshes {stale} paper(s) using the latest parser (v{version}) and refreshes the local search index automatically. Zero OCR API cost; you can stop anytime and resume later.",
+    ocr_local_upgrade_pill_free: "Zero OCR cost",
+    ocr_local_upgrade_pill_resume: "Resumable",
+    ocr_local_upgrade_pill_reuse: "Vector reuse",
+    ocr_local_upgrade_running: "Upgrading local assets\u2026",
+    ocr_local_upgrade_complete:
+      "Local asset upgrade complete; search index refreshed.",
     // ── Smart Retrieval new state UX (Issue #104) ──
     sr_state_disabled: "Smart Retrieval is not enabled",
     sr_state_db_missing: "Memory database has not been built yet",
@@ -3182,6 +3196,18 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_modal_title: "全部重新 OCR",
     ocr_modal_description: "这将使用最新流水线版本对所有论文重新运行 OCR。",
     ocr_state_running: "正在重新提取\u2026",
+    ocr_local_upgrade_title: "可本地无痛升级 {stale} / {total} 篇文献",
+    ocr_local_upgrade_desc:
+      "基于本地已保存的原始 OCR 重算文档结构、参考文献边界与检索单元。零 OCR 费用，无需重新上传 PDF；未变段落自动复用已有向量，支持随时暂停并断点续跑。",
+    ocr_local_upgrade_btn: "本地无痛升级（{stale} 篇）",
+    ocr_local_upgrade_modal_title: "本地无痛升级文献资产",
+    ocr_local_upgrade_modal_body:
+      "将使用最新解析规则（v{version}）在本地增量更新 {stale} 篇文献并自动刷新检索索引。零 OCR 费用，可随时暂停并在下次续跑。",
+    ocr_local_upgrade_pill_free: "零 OCR 费用",
+    ocr_local_upgrade_pill_resume: "支持断点续跑",
+    ocr_local_upgrade_pill_reuse: "向量自动复用",
+    ocr_local_upgrade_running: "正在本地升级文献资产\u2026",
+    ocr_local_upgrade_complete: "本地资产升级完成，检索索引已同步刷新。",
     // ── 智能检索新状态 UX (Issue #104) ──
     sr_state_disabled: "智能检索未启用",
     sr_state_db_missing: "记忆数据库尚未构建",

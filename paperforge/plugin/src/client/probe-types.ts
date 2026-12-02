@@ -102,7 +102,23 @@ export interface ProbeEnvelope {
   /* #97: OCR pipeline version fields (from Python backend) */
   pipeline_version?: string;
   last_pipeline_version?: string;
-  pipeline_version_summary?: { stale?: number };
+  pipeline_version_summary?: {
+    total?: number;
+    on_current?: number;
+    stale?: number;
+  };
+  /** DS-4 unified local asset refresh summary (zero OCR API cost, resumable). */
+  asset_refresh?: {
+    local_rebuildable: number;
+    total_stale: number;
+    total_papers: number;
+    zero_ocr_cost: boolean;
+    resumable: boolean;
+    vector_reuse_enabled: boolean;
+    pipeline_version?: string;
+    structure_version?: string;
+    arbiter_backend?: string;
+  };
   /** Saved OCR evidence only; never establishes local worker ownership. */
   historical_activity?: { current: number; total: number; unsettled: number };
   items?: MaintenanceItem[];
