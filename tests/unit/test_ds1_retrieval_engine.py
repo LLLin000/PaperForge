@@ -466,3 +466,108 @@ def test_grounding_strict_exact_vs_candidate_tier(tmp_path: Path) -> None:
     assert ev_cand["status"]["grounding_status"] == "candidate"
     assert ev_cand["status"]["localization_tier"] == "L2_page"
     assert "candidate_block_grounding" in ev_cand["status"]["quality_hints"]
+
+
+def test_fc04_duplicate_verbatim_degrades_to_candidate_and_exact_rects_must_verify(
+    tmp_path: Path,
+) -> None:
+    """FC-04: duplicate verbatim blocks degrade to candidate; exact never attaches unverified rects."""
+    from paperforge.retrieval import resolve_hit_grounding
+
+    ocr_root = tmp_path / ".paperforge" / "ocr"
+
+    # Case A: Two identical verbatim blocks on page 2 -> must NOT claim L3_exact
+    sdir_dup = ocr_root / "P_DUP" / "structure"
+    sdir_dup.mkdir(parents=True, exist_ok=True)
+    dup_text = "Daily 75 Hz pulsed electromagnetic stimulation accelerated osteochondral repair in rabbits."
+    (sdir_dup / "blocks.structured.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "page": 2,
+                        "block_id": 1,
+                        "role": "body",
+                        "page_width": 1000,
+                        "page_height": 1000,
+                        "bbox": [100, 100, 450, 200],
+                        "text": dup_text,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "page": 2,
+                        "block_id": 2,
+                        "role": "body",
+                        "page_width": 1000,
+                        "page_height": 1000,
+                        "bbox": [100, 300, 450, 400],
+                        "text": dup_text,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    hit_dup = {
+        "paper_id": "P_DUP",
+        "unit_id": "P_DUP:u1",
+        "source": "body",
+        "text": dup_text,
+        "page_span": [2, 2],
+    }
+    hit_dup.update(resolve_hit_grounding(ocr_root, hit_dup, query="75 Hz rabbits"))
+    ev_dup = build_evidence_contract(hit_dup).to_dict()
+    assert ev_dup["status"]["grounding_status"] == "candidate"
+    assert ev_dup["status"]["localization_tier"] == "L2_page"
+
+    # Case B: One exact verbatim block + one query-only neighbor block (unit_align < 0.85)
+    # Exact anchor must keep ONLY the verified exact rect and NOT attach the neighbor rect.
+    sdir_rect = ocr_root / "P_RECT" / "structure"
+    sdir_rect.mkdir(parents=True, exist_ok=True)
+    exact_text = "Pulsed electromagnetic field therapy at 75 Hz significantly increased COL2A1 and SOX9 expression."
+    neighbor_text = "75 Hz pulsed electromagnetic field therapy was also noted in supplementary discussion notes about unrelated cytokines."
+    (sdir_rect / "blocks.structured.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "page": 4,
+                        "block_id": 1,
+                        "role": "body",
+                        "page_width": 1000,
+                        "page_height": 1000,
+                        "bbox": [100, 100, 450, 200],
+                        "text": exact_text,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "page": 4,
+                        "block_id": 2,
+                        "role": "body",
+                        "page_width": 1000,
+                        "page_height": 1000,
+                        "bbox": [100, 400, 450, 500],
+                        "text": neighbor_text,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    hit_rect = {
+        "paper_id": "P_RECT",
+        "unit_id": "P_RECT:u1",
+        "source": "body",
+        "text": exact_text,
+        "page_span": [4, 4],
+    }
+    hit_rect.update(resolve_hit_grounding(ocr_root, hit_rect, query="75 Hz pulsed electromagnetic field therapy"))
+    ev_rect = build_evidence_contract(hit_rect).to_dict()
+    assert ev_rect["status"]["grounding_status"] == "exact"
+    assert ev_rect["status"]["localization_tier"] == "L3_exact"
+    assert len(ev_rect["pdf_anchor"]["rects"]) == 1
+    assert hit_rect["source_block_ids"] == ["p4:1"]

@@ -196,7 +196,12 @@ export default class PaperForgePlugin extends Plugin {
   private _syncAfterHealVault: string | null = null;
   private _healResumeAttempted = false;
   private _pageCacheAuditAttempted = false;
-  private _bgAssetRefreshAttempted = false;
+  private _bgAssetRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private _bgAssetRefreshInFlight = false;
+  private _bgAssetRefreshLastStaleCount: number | null = null;
+  private _bgAssetRefreshStallCount = 0;
+  private _bgAssetRefreshStopped = false;
+  private _bgAssetRefreshHasRun = false;
   private _postUpgradeSyncAttempted = false;
   private _upgradeBannerDismissedForSession = false;
   private _quarantinedBinDir: string | null = null;
@@ -468,6 +473,9 @@ export default class PaperForgePlugin extends Plugin {
           job.status === "cancelling";
         if (isActive) {
           this._daemonJobs.set(job.job_id, job);
+          if (job.kind !== "upgrade.heal") {
+            this._clearBgAssetRefreshTimer();
+          }
         } else {
           this._daemonJobs.delete(job.job_id);
         }
@@ -539,6 +547,7 @@ export default class PaperForgePlugin extends Plugin {
           if (isActive) {
             this._scheduleThrottledSettingsRefresh();
           } else {
+            this._bgAssetRefreshInFlight = false;
             const nextVault = this._syncAfterHealVault;
             this._syncAfterHealVault = null;
             void this.refreshUpgradePlan?.();
@@ -688,25 +697,129 @@ export default class PaperForgePlugin extends Plugin {
         } else if (
           plan.manifest_state?.heal_pending !== true &&
           !this.isHealing() &&
-          !this._autoSyncRunning &&
-          !this._bgAssetRefreshAttempted &&
-          (this._daemonJobs?.size ?? 0) === 0 &&
-          ((plan.summary?.ocr_atoms?.backfill_from_result_json ?? 0) > 0 ||
-            (plan.summary?.ocr_atoms?.total ?? 0) >
-              (plan.summary?.ocr_atoms?.current ?? 0))
+          !this._autoSyncRunning
         ) {
-          this._bgAssetRefreshAttempted = true;
-          void this.getClient()
-            .daemonSubmitJob("upgrade.heal", {
-              argv: ["upgrade", "--refresh-assets", "--limit", "5", "--json"],
-            })
-            .catch(() => undefined);
+          const staleLocalCount = this._countStaleLocalOcrAssets(plan);
+          if (staleLocalCount > 0) {
+            this._scheduleBgAssetRefresh(
+              staleLocalCount,
+              this._bgAssetRefreshHasRun ? 15000 : 0
+            );
+          } else {
+            this._bgAssetRefreshStopped = true;
+            this._clearBgAssetRefreshTimer();
+          }
         }
       }
       return plan;
     } catch {
       return this._upgradePlanCache;
     }
+  }
+
+  private _clearBgAssetRefreshTimer(): void {
+    if (this._bgAssetRefreshTimer) {
+      clearTimeout(this._bgAssetRefreshTimer);
+      this._bgAssetRefreshTimer = null;
+    }
+  }
+
+  private _hasForegroundDaemonJob(): boolean {
+    if (this._autoSyncRunning || this.isHealing()) return true;
+    for (const dj of this._daemonJobs?.values() ?? []) {
+      if (
+        (dj.status === "running" ||
+          dj.status === "queued" ||
+          dj.status === "cancelling") &&
+        dj.kind !== "upgrade.heal"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private _countStaleLocalOcrAssets(
+    plan:
+      | {
+          summary?: {
+            ocr_atoms?: {
+              total?: number;
+              current?: number;
+              backfill_from_result_json?: number;
+            };
+          };
+        }
+      | null
+      | undefined
+  ): number {
+    const atoms = plan?.summary?.ocr_atoms;
+    if (!atoms) return 0;
+    const backfill = Math.max(0, Number(atoms.backfill_from_result_json ?? 0));
+    const versionLag = Math.max(
+      0,
+      Number(atoms.total ?? 0) - Number(atoms.current ?? 0)
+    );
+    return Math.max(backfill, versionLag);
+  }
+
+  private _scheduleBgAssetRefresh(staleCount: number, delayMs = 15000): void {
+    if (staleCount <= 0) {
+      this._bgAssetRefreshStopped = true;
+      this._clearBgAssetRefreshTimer();
+      return;
+    }
+    if (
+      this._unloaded ||
+      this._bgAssetRefreshStopped ||
+      this._bgAssetRefreshInFlight ||
+      this._hasForegroundDaemonJob()
+    ) {
+      return;
+    }
+    if (
+      this._bgAssetRefreshLastStaleCount !== null &&
+      staleCount >= this._bgAssetRefreshLastStaleCount
+    ) {
+      this._bgAssetRefreshStallCount += 1;
+      if (this._bgAssetRefreshStallCount >= 2) {
+        this._bgAssetRefreshStopped = true;
+        this._clearBgAssetRefreshTimer();
+        return;
+      }
+    } else {
+      this._bgAssetRefreshStallCount = 0;
+    }
+    this._bgAssetRefreshLastStaleCount = staleCount;
+    this._clearBgAssetRefreshTimer();
+    this._bgAssetRefreshTimer = setTimeout(
+      () => {
+        this._bgAssetRefreshTimer = null;
+        if (
+          this._unloaded ||
+          this._bgAssetRefreshStopped ||
+          this._bgAssetRefreshInFlight ||
+          this._hasForegroundDaemonJob()
+        ) {
+          return;
+        }
+        this._bgAssetRefreshHasRun = true;
+        this._bgAssetRefreshInFlight = true;
+        void this.getClient()
+          .daemonSubmitJob("upgrade.heal", {
+            argv: ["upgrade", "--refresh-assets", "--limit", "5", "--json"],
+          })
+          .then((sub) => {
+            if (!sub?.accepted) {
+              this._bgAssetRefreshInFlight = false;
+            }
+          })
+          .catch(() => {
+            this._bgAssetRefreshInFlight = false;
+          });
+      },
+      Math.max(0, delayMs)
+    );
   }
 
   /** Bidirectionally reconcile cached daemon jobs against live daemon.health (prune zombies + restore live backend jobs after reconnect). */
@@ -3786,6 +3899,7 @@ export default class PaperForgePlugin extends Plugin {
 
   onunload() {
     this._unloaded = true;
+    this._clearBgAssetRefreshTimer();
     this._closeStatusPopover();
     if (this._statusBarHeartbeat) {
       clearInterval(this._statusBarHeartbeat);
