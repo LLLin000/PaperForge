@@ -658,6 +658,10 @@ jobs:
             echo "=== a01-first-use.json ==="
             cat paperforge/plugin/test/evidence/a01-first-use.json
           fi
+          echo "=== runtime dir & python ==="
+          ls -la "$HOME/.paperforge/runtime" 2>/dev/null || true
+          which python 2>/dev/null || true
+          py --list 2>/dev/null || true
       - name: Preserve first-failure Obsidian evidence
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

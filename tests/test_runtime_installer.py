@@ -498,3 +498,18 @@ def test_install_lock_reclaims_dead_pid_and_blocks_live_pid(tmp_path: Path, monk
         lock_file.unlink(missing_ok=True)
 
 
+def test_append_installer_log_only_writes_existing_log(tmp_path: Path) -> None:
+    rdir = pointer_dir(tmp_path)
+    rdir.mkdir(parents=True, exist_ok=True)
+    log_file = rdir / "installer.log"
+
+    # Standalone CLI calls should not create a stray installer.log.
+    runtime_installer.append_installer_log("ignored line", home=tmp_path)
+    assert not log_file.exists()
+
+    log_file.write_text("header\n", encoding="utf-8")
+    runtime_installer.append_installer_log("detail line", home=tmp_path)
+    assert log_file.read_text(encoding="utf-8") == "header\ndetail line\n"
+
+
+

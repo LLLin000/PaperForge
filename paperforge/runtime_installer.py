@@ -84,6 +84,18 @@ class RuntimeInstallResult:
         }
 
 
+def append_installer_log(message: str, *, home: Path | None = None) -> None:
+    """Append a line to an existing installer.log (no-op if the plugin did not create one)."""
+    log_path = pointer_dir(home) / "installer.log"
+    if not log_path.is_file():
+        return
+    try:
+        with log_path.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(message.rstrip("\r\n") + "\n")
+    except OSError:
+        pass
+
+
 def parse_python_version(output: str) -> tuple[int, ...] | None:
     match = _PYTHON_VERSION_RE.search(output)
     if not match:
