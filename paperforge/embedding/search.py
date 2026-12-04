@@ -379,37 +379,45 @@ def hybrid_search(
                 return False
             return not inv_cache.get(pid, True)
 
-        bm25_results = [r for r in bm25_results if _not_invalidated(str(r.get("paper_id") or ""))]
-        vec_results = [r for r in vec_results if _not_invalidated(str(r.get("paper_id") or ""))]
-        obj_lex_results = [r for r in obj_lex_results if _not_invalidated(str(r.get("paper_id") or ""))]
-
-        body_vec_hits = (
-            []
-            if ev_filter == "object"
-            else [r for r in vec_results if _canon_source(r.get("source")) == "body"]
-        )
-        object_vec_hits = (
-            []
-            if ev_filter == "body"
-            else [r for r in vec_results if _canon_source(r.get("source")) == "object"]
-        )
-        if obj_lex_results:
-            seen_obj = {(str(r.get("paper_id") or ""), str(r.get("unit_id") or "")) for r in object_vec_hits}
-            for o_hit in obj_lex_results:
-                key = (str(o_hit.get("paper_id") or ""), str(o_hit.get("unit_id") or ""))
-                if key not in seen_obj:
-                    seen_obj.add(key)
-                    object_vec_hits.append(o_hit)
-        pool = build_candidate_pool(query, bm25_results, body_vec_hits, object_vec_hits)
-        # Single-paper scoped reading disables per-paper diversity cap
         effective_cap = None if paper_id else max_per_paper
-        fused = rank_candidate_pool(
-            pool,
-            limit=limit,
-            offset=safe_offset,
-            policy=RetrievalPolicy(max_per_paper=effective_cap),
-            reranker=reranker,
-        )
+
+        def _build_and_rank() -> list[dict]:
+            nonlocal bm25_results, vec_results, obj_lex_results
+            bm25_results = [r for r in bm25_results if _not_invalidated(str(r.get("paper_id") or ""))]
+            vec_results = [r for r in vec_results if _not_invalidated(str(r.get("paper_id") or ""))]
+            obj_lex_results = [r for r in obj_lex_results if _not_invalidated(str(r.get("paper_id") or ""))]
+
+            body_vec_hits = (
+                []
+                if ev_filter == "object"
+                else [r for r in vec_results if _canon_source(r.get("source")) == "body"]
+            )
+            object_vec_hits = (
+                []
+                if ev_filter == "body"
+                else [r for r in vec_results if _canon_source(r.get("source")) == "object"]
+            )
+            if obj_lex_results:
+                seen_obj = {
+                    (str(r.get("paper_id") or ""), str(r.get("unit_id") or ""))
+                    for r in object_vec_hits
+                }
+                for o_hit in obj_lex_results:
+                    key = (str(o_hit.get("paper_id") or ""), str(o_hit.get("unit_id") or ""))
+                    if key not in seen_obj:
+                        seen_obj.add(key)
+                        object_vec_hits.append(o_hit)
+            pool = build_candidate_pool(query, bm25_results, body_vec_hits, object_vec_hits)
+            # Single-paper scoped reading disables per-paper diversity cap
+            return rank_candidate_pool(
+                pool,
+                limit=limit,
+                offset=safe_offset,
+                policy=RetrievalPolicy(max_per_paper=effective_cap),
+                reranker=reranker,
+            )
+
+        fused = _build_and_rank()
 
         # Strict corrupt-JSON verification only on top-K fused papers (zero pre-rank overhead)
         if not is_patched and fused:
@@ -420,18 +428,7 @@ def hybrid_search(
                 if bad_pids:
                     for pid in bad_pids:
                         inv_cache[pid] = True
-                    bm25_results = [r for r in bm25_results if _not_invalidated(str(r.get("paper_id") or ""))]
-                    vec_results = [r for r in vec_results if _not_invalidated(str(r.get("paper_id") or ""))]
-                    body_vec_hits = [r for r in vec_results if _canon_source(r.get("source")) == "body"]
-                    object_vec_hits = [r for r in vec_results if _canon_source(r.get("source")) == "object"]
-                    pool = build_candidate_pool(query, bm25_results, body_vec_hits, object_vec_hits)
-                    fused = rank_candidate_pool(
-                        pool,
-                        limit=limit,
-                        offset=safe_offset,
-                        policy=RetrievalPolicy(max_per_paper=effective_cap),
-                        reranker=reranker,
-                    )
+                    fused = _build_and_rank()
 
         # Hydrate paper metadata & heading for vector-only hits in batch
         _hydrate_paper_metadata(conn, fused)
