@@ -175,9 +175,37 @@ def _mix_stat_identity(stats: Sequence[os.stat_result]) -> int:
 
 @contextlib.contextmanager
 def batch_stat_cache() -> Iterator[None]:
-    """Defer SQLite commits across a batch of stat-cache writes on this thread."""
+    """Preload stat-cache tables and defer SQLite commits on this thread."""
     depth = getattr(_THREAD_STATE, "batch_depth", 0)
     _THREAD_STATE.batch_depth = depth + 1
+    if depth == 0:
+        _THREAD_STATE.batch_resolved = {}
+        _THREAD_STATE.batch_stats = {}
+        _THREAD_STATE.batch_db_key = None
+        _THREAD_STATE.batch_hashes = None
+        _THREAD_STATE.batch_verdicts = None
+        if not _is_stat_cache_bypassed():
+            try:
+                db_path = _stat_cache_db_path()
+                if db_path.is_file():
+                    resolved_db = str(db_path.resolve())
+                    _THREAD_STATE.batch_db_key = resolved_db
+                    conn = _db_connect()
+                    _THREAD_STATE.batch_hashes = {
+                        str(r[0]): (int(r[1]), int(r[2]), int(r[3]), str(r[4]))
+                        for r in conn.execute(
+                            "SELECT cache_key, size_bytes, mtime_ns, ctime_ns, sha256 FROM file_stat_hashes"
+                        )
+                    }
+                    _THREAD_STATE.batch_verdicts = {
+                        str(r[0]): (int(r[1]), int(r[2]), int(r[3]), str(r[4]))
+                        for r in conn.execute(
+                            "SELECT cache_key, size_bytes, mtime_ns, ctime_ns, verdict FROM file_stat_verdicts"
+                        )
+                    }
+            except (sqlite3.Error, OSError):
+                _THREAD_STATE.batch_hashes = None
+                _THREAD_STATE.batch_verdicts = None
     try:
         yield
     finally:
@@ -194,6 +222,11 @@ def batch_stat_cache() -> Iterator[None]:
                         except sqlite3.Error:
                             pass
                 dirty.clear()
+            _THREAD_STATE.batch_resolved = None
+            _THREAD_STATE.batch_stats = None
+            _THREAD_STATE.batch_db_key = None
+            _THREAD_STATE.batch_hashes = None
+            _THREAD_STATE.batch_verdicts = None
 
 
 def _maybe_commit(conn: sqlite3.Connection, db_key: str) -> None:
@@ -208,6 +241,17 @@ def _maybe_commit(conn: sqlite3.Connection, db_key: str) -> None:
 
 
 def _db_get(key: str, sig: tuple[int, int, int], *, table: str = "file_stat_hashes", val_col: str = "sha256") -> str | None:
+    if getattr(_THREAD_STATE, "batch_depth", 0) > 0:
+        preloaded = (
+            getattr(_THREAD_STATE, "batch_verdicts", None)
+            if table == "file_stat_verdicts"
+            else getattr(_THREAD_STATE, "batch_hashes", None)
+        )
+        if preloaded is not None:
+            row = preloaded.get(key)
+            if row is not None and row[:3] == sig:
+                return row[3]
+            return None
     try:
         db_path = _stat_cache_db_path()
         if not db_path.is_file():
@@ -226,8 +270,20 @@ def _db_get(key: str, sig: tuple[int, int, int], *, table: str = "file_stat_hash
 
 
 def _db_put(key: str, sig: tuple[int, int, int], val: str, *, table: str = "file_stat_hashes", val_col: str = "sha256") -> None:
+    if getattr(_THREAD_STATE, "batch_depth", 0) > 0:
+        preloaded = (
+            getattr(_THREAD_STATE, "batch_verdicts", None)
+            if table == "file_stat_verdicts"
+            else getattr(_THREAD_STATE, "batch_hashes", None)
+        )
+        if preloaded is not None:
+            preloaded[key] = (sig[0], sig[1], sig[2], val)
     try:
-        db_key = str(_stat_cache_db_path().resolve())
+        db_key = getattr(_THREAD_STATE, "batch_db_key", None) if getattr(_THREAD_STATE, "batch_depth", 0) > 0 else None
+        if not db_key:
+            db_key = str(_stat_cache_db_path().resolve())
+            if getattr(_THREAD_STATE, "batch_depth", 0) > 0:
+                _THREAD_STATE.batch_db_key = db_key
         conn = _db_connect()
         conn.execute(
             f"""
@@ -242,6 +298,36 @@ def _db_put(key: str, sig: tuple[int, int, int], val: str, *, table: str = "file
         pass
 
 
+def _batch_resolve_and_stat(raw: Path | str) -> tuple[Path, os.stat_result | None]:
+    """Resolve and stat *raw*, memoized per batch when not bypassed."""
+    in_batch = getattr(_THREAD_STATE, "batch_depth", 0) > 0 and not _is_stat_cache_bypassed()
+    if in_batch:
+        raw_key = str(raw)
+        res_map: dict[str, Path] | None = getattr(_THREAD_STATE, "batch_resolved", None)
+        st_map: dict[str, os.stat_result | None] | None = getattr(_THREAD_STATE, "batch_stats", None)
+        resolved = res_map.get(raw_key) if res_map is not None else None
+        if resolved is None:
+            resolved = Path(raw).resolve()
+            if res_map is not None:
+                res_map[raw_key] = resolved
+        r_key = str(resolved)
+        if st_map is not None and r_key in st_map:
+            return resolved, st_map[r_key]
+        try:
+            st: os.stat_result | None = resolved.stat()
+        except OSError:
+            st = None
+        if st_map is not None:
+            st_map[r_key] = st
+        return resolved, st
+    resolved = Path(raw).resolve()
+    try:
+        st = resolved.stat()
+    except OSError:
+        st = None
+    return resolved, st
+
+
 def _stream_sha256_hex(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -252,10 +338,11 @@ def _stream_sha256_hex(path: Path) -> str:
 
 def cached_sha256_hex(path: Path) -> str:
     """Return SHA-256 hex digest for *path*, backed by a racy-git-safe stat cache."""
-    resolved = Path(path).resolve()
     if _is_stat_cache_bypassed():
+        return _stream_sha256_hex(Path(path).resolve())
+    resolved, st = _batch_resolve_and_stat(path)
+    if st is None:
         return _stream_sha256_hex(resolved)
-    st = resolved.stat()
     now_ns = time.time_ns()
     is_racy = abs(now_ns - st.st_mtime_ns) < RACY_WINDOW_NS
     sig = (int(st.st_size), int(st.st_mtime_ns), _mix_stat_identity((st,)))
@@ -279,14 +366,16 @@ def cached_sha256_hex(path: Path) -> str:
 
 def cached_concat_sha256_hex(paths: Sequence[Path]) -> str | None:
     """Return SHA-256 over the exact concatenation of *paths*, or ``None`` if any is missing."""
+    import stat as _stat_mod
+
     resolved_paths: list[Path] = []
     stats: list[os.stat_result] = []
     for raw in paths:
-        resolved = Path(raw).resolve()
-        if not resolved.is_file():
+        resolved, st = _batch_resolve_and_stat(raw)
+        if st is None or not _stat_mod.S_ISREG(st.st_mode):
             return None
         resolved_paths.append(resolved)
-        stats.append(resolved.stat())
+        stats.append(st)
 
     now_ns = time.time_ns()
     bypass = _is_stat_cache_bypassed()
@@ -332,14 +421,16 @@ def cached_stat_verdict(
     """Return a stat-cached string/None verdict for *paths*, guarded by RACY_WINDOW_NS."""
     if _is_stat_cache_bypassed():
         return compute()
+    import stat as _stat_mod
+
     resolved_paths: list[Path] = []
     stats: list[os.stat_result] = []
     for raw in paths:
-        resolved = Path(raw).resolve()
-        if not resolved.is_file():
+        resolved, st = _batch_resolve_and_stat(raw)
+        if st is None or not _stat_mod.S_ISREG(st.st_mode):
             return compute()
         resolved_paths.append(resolved)
-        stats.append(resolved.stat())
+        stats.append(st)
 
     now_ns = time.time_ns()
     all_non_racy = all(abs(now_ns - st.st_mtime_ns) >= RACY_WINDOW_NS for st in stats)

@@ -176,3 +176,25 @@ def test_bypass_stat_cache_forces_recompute(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setenv("PAPERFORGE_BYPASS_STAT_CACHE", "1")
     assert cached_stat_verdict([target], "strict_ns", compute) == "call_3"
     assert calls == 3
+
+
+
+def test_batch_stat_cache_preload_and_write_visibility(tmp_path: Path):
+    target = tmp_path / "batch_preload.json"
+    target.write_text("hello-batch", encoding="utf-8")
+    _age_file(target, 20.0)
+
+    # Populate persistent cache outside batch
+    h1 = cached_sha256_hex(target)
+    clear_memory_cache()
+
+    # Inside batch_stat_cache(), preload serves hit without touching SQLite per-get,
+    # and new writes within the same batch are immediately visible.
+    other = tmp_path / "batch_new.json"
+    other.write_text("new-in-batch", encoding="utf-8")
+    _age_file(other, 20.0)
+    with batch_stat_cache():
+        assert cached_sha256_hex(target) == h1
+        h2 = cached_sha256_hex(other)
+        clear_memory_cache()
+        assert cached_sha256_hex(other) == h2

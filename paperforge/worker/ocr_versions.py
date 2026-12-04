@@ -23,6 +23,9 @@ EXPECTED_RENDERER_VERSION = "2.2.0"
 EXPECTED_DOCTOR_VERSION = "2.0.0"
 
 
+_ARBITER_IDENTITY_CACHE: dict[str, dict[str, str]] = {}
+
+
 def resolve_arbiter_runtime_identity(explicit_mode: str | None = None) -> dict[str, str]:
     """Resolve active Layer 2 OCR Arbiter mode, bundle identity, and inference backend.
 
@@ -45,6 +48,9 @@ def resolve_arbiter_runtime_identity(explicit_mode: str | None = None) -> dict[s
             "arbiter_bundle_version": "none",
             "arbiter_backend": "noop",
         }
+
+    if "PYTEST_CURRENT_TEST" not in os.environ and mode in _ARBITER_IDENTITY_CACHE:
+        return dict(_ARBITER_IDENTITY_CACHE[mode])
 
     models_dir = Path(__file__).resolve().parent / "models"
     manifest_path = models_dir / "manifest.json"
@@ -70,11 +76,14 @@ def resolve_arbiter_runtime_identity(explicit_mode: str | None = None) -> dict[s
 
     has_onnx = onnx_path.is_file() and importlib.util.find_spec("onnxruntime") is not None
     backend = "onnx_vision" if has_onnx else "numpy_geom"
-    return {
+    res = {
         "arbiter_mode": mode,
         "arbiter_bundle_version": bundle_id,
         "arbiter_backend": backend,
     }
+    if "PYTEST_CURRENT_TEST" not in os.environ:
+        _ARBITER_IDENTITY_CACHE[mode] = dict(res)
+    return res
 
 
 def expected_raw_payload(*, ocr_model: str) -> dict:

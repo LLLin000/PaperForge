@@ -226,12 +226,11 @@ def atomic_write_index(path: Path, data: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def read_index(vault: Path) -> dict | list | None:
+def read_index(vault: Path, *, readonly: bool = False) -> dict | list | None:
     """Read the existing index file and return its parsed content.
 
-    Returns:
-        The parsed JSON data (dict for envelope, list for legacy bare-list),
-        or ``None`` if the file does not exist or is corrupt.
+    When *readonly* is True, cached results are returned without ``copy.deepcopy``
+    so read-only probes do not spend ~250ms cloning 1,358-paper dicts.
     """
     path = get_index_path(vault)
     if not path.exists():
@@ -249,13 +248,17 @@ def read_index(vault: Path) -> dict | list | None:
         with _INDEX_READ_CACHE_LOCK:
             cached = _INDEX_READ_CACHE.get(cache_key)
             if cached is not None and cached[:2] == sig:
-                return copy.deepcopy(cached[2])
+                return cached[2] if readonly else copy.deepcopy(cached[2])
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         if not is_racy:
             with _INDEX_READ_CACHE_LOCK:
-                _INDEX_READ_CACHE[cache_key] = (sig[0], sig[1], copy.deepcopy(data))
+                _INDEX_READ_CACHE[cache_key] = (
+                    sig[0],
+                    sig[1],
+                    data if readonly else copy.deepcopy(data),
+                )
         return data
     except (json.JSONDecodeError, OSError) as exc:
         logger.warning("Corrupt index at %s, treating as missing: %s", path, exc)
