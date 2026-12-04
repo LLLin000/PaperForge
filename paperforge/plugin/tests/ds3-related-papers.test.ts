@@ -199,9 +199,13 @@ describe("DS-3 Related Papers UI", () => {
     spoke.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     expect(onSelectPaper).toHaveBeenCalledWith("PEER01");
 
-    expect(root.textContent).toContain("0.86");
+    expect(
+      root.querySelector(".pf-rel-card-head")?.getAttribute("data-rel-score")
+    ).toBe("0.86");
     expect(root.textContent).toContain("p.3");
-    expect(root.textContent).toContain("L3_exact");
+    expect(
+      root.querySelector('.pf-rel-tier[data-tier="L3_exact"]')
+    ).not.toBeNull();
     expect(root.querySelector(".pf-rel-role-citation_context")).not.toBeNull();
 
     const btns = Array.from(

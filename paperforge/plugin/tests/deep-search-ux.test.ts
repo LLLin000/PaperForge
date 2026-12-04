@@ -190,8 +190,11 @@ describe("Deep Search & Narrow Split-PDF UX", () => {
     await Promise.resolve();
     expect(retrieveSpy).toHaveBeenCalledWith("75 Hz PEMF", { deep: true });
 
-    // Toggling back to M restores metadata mode
-    toggle.click();
+    // Switching back to Papers segment restores metadata mode
+    const papersBtn = host.querySelector(
+      '[data-pf-testid="dash-search-mode-papers"]'
+    ) as HTMLButtonElement;
+    papersBtn.click();
     expect(statusView._searchMode).toBe("M");
     vi.useRealTimers();
   });

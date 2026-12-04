@@ -31,6 +31,8 @@ export interface NormalizedEvidenceHit {
   score: number | null;
   channels: string[];
   queryIntent: string;
+  matchedSnippet?: string;
+  matchedQuery?: string;
 }
 
 export interface RenderEvidenceListOptions {
@@ -42,6 +44,8 @@ export interface RenderEvidenceListOptions {
   scopePaperOnly: boolean;
   hasMore: boolean;
   loadingMore: boolean;
+  alwaysShowFilter?: boolean;
+  collectedUnitIds?: Set<string>;
   resolveNotePath: (hit: NormalizedEvidenceHit) => string | null;
   onJumpToPdf: (hit: NormalizedEvidenceHit, notePath: string | null) => void;
   onOpenNote: (
@@ -52,6 +56,8 @@ export interface RenderEvidenceListOptions {
   onOpenSplit?: (hit: NormalizedEvidenceHit, notePath: string | null) => void;
   onExploreRelated?: (hit: NormalizedEvidenceHit) => void;
   onCopyCitation: (hit: NormalizedEvidenceHit, notePath: string | null) => void;
+  onToggleCollect?: (hit: NormalizedEvidenceHit) => void;
+  onSelectCard?: (hit: NormalizedEvidenceHit, index: number) => void;
   onFilterChange: (nextFilter: EvidenceFilterKind) => void;
   onScopeChange?: (paperOnly: boolean) => void;
   onLoadMore?: () => void;
@@ -291,18 +297,134 @@ export function formatEvidenceCitation(
   return `> "${clipped}" — ${citeTag}`;
 }
 
-function appendHighlightedExcerpt(
-  el: HTMLElement,
-  text: string,
-  cleanQuery: string
-): void {
-  const terms = cleanQuery
+function extractSearchTerms(cleanQuery: string): string[] {
+  return cleanQuery
     .replace(/^@\s*/, "")
     .trim()
     .split(/\s+/)
     .map((w) => w.trim())
     .filter((w) => w.length >= 2)
-    .slice(0, 5);
+    .slice(0, 6);
+}
+
+/**
+ * Extract a query-centered excerpt window so matches deep inside long units
+ * (e.g. char 900) are immediately visible on the collapsed evidence card.
+ */
+export function buildMatchedExcerptWindow(
+  text: string,
+  query: string,
+  maxLen = 240
+): { snippet: string; truncated: boolean } {
+  const clean = (text || "").trim();
+  if (clean.length <= maxLen) {
+    return { snippet: clean, truncated: false };
+  }
+  const terms = extractSearchTerms(query).map((t) => t.toLowerCase());
+  if (terms.length === 0) {
+    return { snippet: `${clean.slice(0, maxLen)}...`, truncated: true };
+  }
+
+  const lower = clean.toLowerCase();
+  const positions: Array<{ pos: number; termIdx: number }> = [];
+  terms.forEach((term, termIdx) => {
+    let from = 0;
+    let hits = 0;
+    while (from < lower.length && hits < 8) {
+      const idx = lower.indexOf(term, from);
+      if (idx === -1) break;
+      positions.push({ pos: idx, termIdx });
+      from = idx + Math.max(1, term.length);
+      hits++;
+    }
+  });
+
+  if (positions.length === 0) {
+    return { snippet: `${clean.slice(0, maxLen)}...`, truncated: true };
+  }
+
+  // Score candidate windows anchored slightly before each match to maximize distinct query terms
+  let bestStart = Math.max(0, positions[0].pos - Math.floor(maxLen * 0.25));
+  let bestDistinct = -1;
+  for (const anchor of positions) {
+    const start = Math.max(
+      0,
+      Math.min(clean.length - maxLen, anchor.pos - Math.floor(maxLen * 0.25))
+    );
+    const end = start + maxLen;
+    const distinct = new Set<number>();
+    for (const p of positions) {
+      if (p.pos >= start && p.pos < end) distinct.add(p.termIdx);
+    }
+    if (distinct.size > bestDistinct) {
+      bestDistinct = distinct.size;
+      bestStart = start;
+    }
+  }
+
+  // Snap start forward to whitespace boundary if inside a word
+  if (
+    bestStart > 0 &&
+    /\w/.test(clean[bestStart]) &&
+    /\w/.test(clean[bestStart - 1])
+  ) {
+    const nextSpace = clean.indexOf(" ", bestStart);
+    if (nextSpace !== -1 && nextSpace - bestStart < 24) {
+      bestStart = nextSpace + 1;
+    }
+  }
+  const bestEnd = Math.min(clean.length, bestStart + maxLen);
+  const prefix = bestStart > 0 ? "…" : "";
+  const suffix = bestEnd < clean.length ? "..." : "";
+  return {
+    snippet: `${prefix}${clean.slice(bestStart, bestEnd).trim()}${suffix}`,
+    truncated: true,
+  };
+}
+
+export function formatCollectedComparisonMarkdown(
+  hits: NormalizedEvidenceHit[],
+  resolveNotePath: (hit: NormalizedEvidenceHit) => string | null = () => null
+): string {
+  const lines = [
+    "| 论文 / 来源 | 章节与定位 | 关键证据 |",
+    "| --- | --- | --- |",
+  ];
+  for (const hit of hits) {
+    const note = resolveNotePath(hit);
+    const target = note
+      ? note.replace(/\.md$/i, "")
+      : hit.paperKey || hit.title;
+    const authorYear =
+      [hit.firstAuthor, hit.year].filter(Boolean).join(" ") ||
+      hit.paperKey ||
+      hit.title;
+    const paperCell = `[[${target}|${authorYear}]]`;
+    const locParts = [
+      (hit.evidenceType !== "body" && hit.objectLabel) || hit.sectionBreadcrumb,
+      hit.page !== null ? `p.${hit.page}` : "",
+    ].filter(Boolean);
+    const locCell = locParts.join(" · ") || "—";
+    const rawExcerpt = hit.matchedSnippet || hit.excerpt;
+    const excerptClean = rawExcerpt
+      .replace(/\s+/g, " ")
+      .replace(/\|/g, "\\|")
+      .trim();
+    const clipped =
+      excerptClean.length > 260
+        ? `${excerptClean.slice(0, 257)}...`
+        : excerptClean;
+    lines.push(`| ${paperCell} | ${locCell} | ${clipped || "—"} |`);
+  }
+  return lines.join("\n");
+}
+
+function appendHighlightedExcerpt(
+  el: HTMLElement,
+  text: string,
+  cleanQuery: string
+): void {
+  const terms = extractSearchTerms(cleanQuery).slice(0, 5);
   if (terms.length === 0) {
     el.textContent = text;
     return;
@@ -424,12 +546,16 @@ export function renderEvidenceList(
     text: "@",
   });
 
-  // Type filter bar (shown when both body and object hits exist, or filter is active)
+  // Type filter bar (always shown in Evidence mode when requested, or when mixed/filtered)
   const bodyCount = normalizedAll.filter(
     (h) => h.evidenceType === "body"
   ).length;
   const objCount = normalizedAll.length - bodyCount;
-  if ((bodyCount > 0 && objCount > 0) || opts.filter !== "all") {
+  if (
+    opts.alwaysShowFilter ||
+    (bodyCount > 0 && objCount > 0) ||
+    opts.filter !== "all"
+  ) {
     const filterBar = container.createDiv({
       cls: "pf-ev-filter-bar",
       attr: { "data-pf-testid": "ev-filter-bar" },
@@ -446,7 +572,7 @@ export function renderEvidenceList(
     for (const sp of specs) {
       const pill = filterBar.createEl("button", {
         cls: `pf-ev-filter-pill pf-tnum${opts.filter === sp.id ? " is-active" : ""}`,
-        text: `${sp.label} ${sp.count}`,
+        text: opts.alwaysShowFilter ? sp.label : `${sp.label} ${sp.count}`,
         attr: {
           type: "button",
           "data-pf-testid": `ev-filter-${sp.id}`,
@@ -471,6 +597,19 @@ export function renderEvidenceList(
         opts.filter === "body" ? t("ev_filter_body") : t("ev_filter_objects")
       ),
     });
+    if (opts.hasMore && opts.onLoadMore) {
+      const moreRow = container.createDiv({ cls: "pf-ev-load-more-row" });
+      const moreBtn = moreRow.createEl("button", {
+        cls: "pf-ev-load-more-btn",
+        text: opts.loadingMore ? t("ev_loading_more") : t("ev_load_more"),
+        attr: {
+          type: "button",
+          "data-pf-testid": "ev-load-more",
+          ...(opts.loadingMore ? { disabled: "true" } : {}),
+        },
+      });
+      moreBtn.addEventListener("click", () => opts.onLoadMore?.());
+    }
     return;
   }
 
@@ -495,68 +634,49 @@ export function renderEvidenceList(
     });
     if (isActive) card.addClass("active");
 
-    // 1. Head row: icon + title + honest localization badge
-    const head = card.createDiv({ cls: "pf-ev-card-head" });
-    const iconSpan = head.createSpan({ cls: "pf-ev-type-icon" });
-    setPfIcon(iconSpan, isObj ? "layout-grid" : "file-text", 13);
-    head.createEl("div", {
-      cls: "paperforge-search-result-title pf-ev-card-title",
-      text: hit.title,
-    });
-    const loc = locBadgeInfo(hit);
-    head.createEl("span", {
-      cls: loc.cls,
-      text: loc.text,
-      attr: { "data-pf-testid": "ev-loc-badge" },
-    });
-
-    // 2. Meta & breadcrumb row
-    const meta = card.createEl("div", {
-      cls: "paperforge-search-result-meta pf-ev-card-meta",
-    });
-    if (hit.firstAuthor) {
-      meta.createEl("span", {
-        cls: "paperforge-search-result-author",
-        text: hit.firstAuthor,
-      });
-    }
-    if (hit.year) {
-      meta.createEl("span", {
-        cls: "paperforge-search-result-year pf-tnum",
-        text: hit.year,
-      });
-    }
-    const crumb =
-      (isObj && hit.objectLabel) || hit.sectionBreadcrumb || hit.objectLabel;
-    if (crumb) {
-      meta.createEl("span", {
-        cls: "paperforge-search-result-section pf-ev-breadcrumb pf-tnum",
-        text: crumb,
-      });
-    }
-    if (hit.assetStatus === "hold") {
-      meta.createEl("span", {
-        cls: "pf-ev-hold-badge",
-        text: t("ev_hold_badge"),
-        attr: { "data-pf-testid": "ev-hold-badge" },
-      });
-    }
+    // 1. Evidence-First Eyebrow: type icon + section/object breadcrumb + hold + localization badge
+    const eyebrow = card.createDiv({ cls: "pf-ev-card-eyebrow" });
     if (hit.score !== null) {
       const scoreTitleParts = [`${t("dash_score")}${hit.score.toFixed(3)}`];
       if (hit.channels.length > 0) {
         scoreTitleParts.push(hit.channels.join("+"));
       }
-      meta.createEl("span", {
-        cls: "paperforge-search-result-score pf-tnum",
-        text: `rel ${hit.score.toFixed(2)}`,
-        attr: { title: scoreTitleParts.join(" · ") },
+      eyebrow.setAttr("title", scoreTitleParts.join(" · "));
+    }
+    const eyebrowLeft = eyebrow.createDiv({ cls: "pf-ev-card-eyebrow-left" });
+    const iconSpan = eyebrowLeft.createSpan({ cls: "pf-ev-type-icon" });
+    setPfIcon(iconSpan, isObj ? "layout-grid" : "file-text", 13);
+    const crumb =
+      (isObj && hit.objectLabel) || hit.sectionBreadcrumb || hit.objectLabel;
+    if (crumb) {
+      eyebrowLeft.createEl("span", {
+        cls: "paperforge-search-result-section pf-ev-breadcrumb pf-tnum",
+        text: crumb,
       });
     }
+    if (hit.assetStatus === "hold") {
+      eyebrowLeft.createEl("span", {
+        cls: "pf-ev-hold-badge",
+        text: t("ev_hold_badge"),
+        attr: { "data-pf-testid": "ev-hold-badge" },
+      });
+    }
+    const loc = locBadgeInfo(hit);
+    eyebrow.createEl("span", {
+      cls: loc.cls,
+      text: loc.text,
+      attr: { "data-pf-testid": "ev-loc-badge" },
+    });
 
-    // 3. Readable excerpt with inline expand/collapse
+    // 2. Hero Excerpt: query-centered window with inline expand/collapse
     if (hit.excerpt) {
       const MAX_COLLAPSED = 240;
-      const needsExpand = hit.excerpt.length > MAX_COLLAPSED;
+      const win = buildMatchedExcerptWindow(
+        hit.excerpt,
+        opts.query,
+        MAX_COLLAPSED
+      );
+      const needsExpand = win.truncated;
       let expanded = false;
       const snipEl = card.createEl("div", {
         cls: `pf-ev-excerpt${isObj ? " is-object" : ""}`,
@@ -564,10 +684,7 @@ export function renderEvidenceList(
       });
       const renderExcerptText = () => {
         snipEl.empty();
-        const shown =
-          !needsExpand || expanded
-            ? hit.excerpt
-            : `${hit.excerpt.slice(0, MAX_COLLAPSED)}...`;
+        const shown = !needsExpand || expanded ? hit.excerpt : win.snippet;
         appendHighlightedExcerpt(snipEl, shown, opts.query);
       };
       renderExcerptText();
@@ -587,7 +704,38 @@ export function renderEvidenceList(
       }
     }
 
-    // 4. Reading interaction footer
+    // 3. Attribution row: paper title + author/year/journal
+    const attrib = card.createDiv({ cls: "pf-ev-card-attribution" });
+    attrib.createEl("div", {
+      cls: "paperforge-search-result-title pf-ev-card-title",
+      text: hit.title,
+    });
+    const metaParts = [hit.firstAuthor, hit.year, hit.journal].filter(Boolean);
+    if (metaParts.length > 0) {
+      const meta = attrib.createEl("div", {
+        cls: "paperforge-search-result-meta pf-ev-card-meta",
+      });
+      if (hit.firstAuthor) {
+        meta.createEl("span", {
+          cls: "paperforge-search-result-author",
+          text: hit.firstAuthor,
+        });
+      }
+      if (hit.year) {
+        meta.createEl("span", {
+          cls: "paperforge-search-result-year pf-tnum",
+          text: hit.year,
+        });
+      }
+      if (hit.journal) {
+        meta.createEl("span", {
+          cls: "pf-ev-card-journal",
+          text: hit.journal,
+        });
+      }
+    }
+
+    // 4. Reading & collection interaction footer
     const actions = card.createDiv({ cls: "pf-ev-actions" });
     if (hit.page !== null) {
       addActionButton(
@@ -606,6 +754,17 @@ export function renderEvidenceList(
         "ev-open-split",
         () => opts.onOpenSplit?.(hit, resolvedPath)
       );
+    }
+    if (opts.onToggleCollect) {
+      const isCollected = Boolean(opts.collectedUnitIds?.has(hit.unitId));
+      const collectBtn = addActionButton(
+        actions,
+        isCollected ? "check" : "plus",
+        isCollected ? t("ev_action_collected") : t("ev_action_collect"),
+        "ev-collect-btn",
+        () => opts.onToggleCollect?.(hit)
+      );
+      if (isCollected) collectBtn.addClass("is-collected");
     }
     if (opts.onExploreRelated && hit.paperKey) {
       addActionButton(
@@ -634,6 +793,10 @@ export function renderEvidenceList(
 
     // Card click / keyboard / hover / context menu
     const triggerPrimary = (mod: boolean) => {
+      if (opts.onSelectCard && !mod) {
+        opts.onSelectCard(hit, i);
+        return;
+      }
       if (!mod && hit.page !== null) {
         opts.onJumpToPdf(hit, resolvedPath);
       } else {

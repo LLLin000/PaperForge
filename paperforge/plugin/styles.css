@@ -20435,3 +20435,289 @@ body.theme-dark.pf-theme-obsidian,
   padding-top: 4px;
   border-top: 1px dashed var(--pf-border, var(--background-modifier-border));
 }
+
+/* ── Deep Search Evidence-First UX & Inline Comparison ── */
+
+.paperforge-search-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pf-search-mode-segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: 8px;
+  border-radius: var(--pf-radius, 8px);
+  background: var(--background-secondary);
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+}
+
+.pf-search-seg-btn {
+  padding: 6px 10px;
+  border-radius: calc(var(--pf-radius, 8px) - 2px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+  transition:
+    background 140ms ease,
+    color 140ms ease,
+    border-color 140ms ease;
+}
+
+.pf-search-seg-btn:hover {
+  color: var(--text-normal);
+}
+
+.pf-search-seg-btn.is-active {
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-weight: 600;
+  border-color: var(--pf-border, var(--background-modifier-border));
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.pf-search-seg-btn.is-active.deep {
+  color: var(--pf-accent, var(--text-accent));
+  border-color: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 45%,
+    var(--pf-border, var(--background-modifier-border))
+  );
+}
+
+.pf-ev-card-eyebrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.pf-ev-card-eyebrow .pf-ev-tier {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pf-ev-card-eyebrow-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.pf-ev-card-attribution {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--pf-border, var(--background-modifier-border));
+}
+
+.pf-ev-card-journal {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.pf-ev-action-btn.is-collected {
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 14%,
+    var(--background-primary)
+  );
+  border-color: var(--pf-accent, var(--interactive-accent));
+  color: var(--pf-accent, var(--text-accent));
+  font-weight: 600;
+}
+
+.pf-ev-basket-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: var(--pf-radius, 8px);
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent)) 10%,
+    var(--background-secondary)
+  );
+  border: 1px solid
+    color-mix(
+      in srgb,
+      var(--pf-accent, var(--interactive-accent)) 35%,
+      var(--pf-border, var(--background-modifier-border))
+    );
+}
+
+.pf-ev-basket-summary {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-normal);
+}
+
+.pf-ev-basket-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pf-ev-basket-actions .pf-ev-action-btn {
+  padding: 3px 9px;
+  font-size: 11.5px;
+  border-radius: var(--pf-radius, 6px);
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--background-primary);
+  color: var(--text-normal);
+  cursor: pointer;
+}
+
+.pf-rel-more-bridges-btn {
+  margin-top: 4px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--background-secondary);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.pf-rel-more-bridges-btn:hover {
+  color: var(--text-normal);
+  border-color: var(--pf-accent, var(--interactive-accent));
+}
+
+.pf-rel-extra-bridges {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* ── Inline Companion Comparison Drawer & Single-Paper OCR Diagnostic Modal ── */
+
+.pf-ev-compare-drawer {
+  margin-bottom: 12px;
+  padding: 10px;
+  border-radius: var(--pf-radius, 6px);
+  background: var(--background-secondary);
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+}
+
+.pf-ev-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.pf-ev-compare-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: var(--pf-radius, 6px);
+  background: var(--pf-surface, var(--background-primary));
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+}
+
+.pf-ev-compare-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pf-ev-compare-paper {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--pf-accent, var(--text-accent));
+}
+
+.pf-ev-compare-rm {
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pf-ev-compare-rm:hover {
+  color: var(--text-normal);
+}
+
+.pf-ev-compare-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-ev-compare-excerpt {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--pf-text, var(--text-normal));
+  padding: 4px 8px;
+  border-left: 2px solid var(--pf-accent, var(--interactive-accent));
+  background: var(--pf-elevated, var(--background-secondary));
+  border-radius: 0 var(--pf-radius, 6px) var(--pf-radius, 6px) 0;
+}
+
+.pf-ev-compare-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.pf-ev-action-btn.is-active {
+  background: var(--pf-accent, var(--interactive-accent));
+  border-color: var(--pf-accent, var(--interactive-accent));
+  color: var(--text-on-accent, #ffffff);
+  font-weight: 600;
+}
+
+.pf-ocr-diag-modal h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.pf-ocr-diag-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pf-ocr-diag-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-ocr-diag-meta,
+.pf-ocr-diag-stats,
+.pf-ocr-diag-hint {
+  font-size: 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-ocr-diag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}

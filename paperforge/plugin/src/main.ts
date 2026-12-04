@@ -81,11 +81,13 @@ import {
 import { PaperForgeSettingTab } from "./settings";
 import { orchestrateFromSync } from "./services/next-actions-bridge";
 import { PaperForgeStatusView } from "./views/dashboard";
-import { OcrWorkspaceView } from "./views/ocr-workspace";
 import { PaperForgeBasesView } from "./views/paperforge-base-view";
 import { PaperForgeQuickSwitcherModal } from "./views/quick-switcher";
 import { openVaultFileSafely } from "./views/paper-interactions";
 import { PaperForgeGalleryView } from "./views/ui-gallery";
+import { DeepSearchSessionStore } from "./views/deep-search-session";
+import { OcrPaperDiagnosticModal } from "./views/ocr-diagnostic-modal";
+import { OcrWorkspaceView, VersionRestoreModal } from "./views/ocr-workspace";
 import {
   PaperForgePdfView,
   type PdfAnnotatorOpenState,
@@ -183,6 +185,7 @@ export default class PaperForgePlugin extends Plugin {
   private _stateSeqWatcher: fs.FSWatcher | null = null;
   private _stateSeqTimer: ReturnType<typeof setTimeout> | null = null;
   private _agentPresence: AgentPresenceSnapshotDto | null = null;
+  readonly deepSearchSession = new DeepSearchSessionStore();
   private _agentPresenceInFlight: Promise<AgentPresenceSnapshotDto | null> | null =
     null;
   private _agentSessionsWatcher: fs.FSWatcher | null = null;
@@ -1709,11 +1712,6 @@ export default class PaperForgePlugin extends Plugin {
       },
     });
     this.addCommand({
-      id: "paperforge-ocr-workspace",
-      name: t("cmd_ocr_workspace") || "Open OCR Workspace",
-      callback: () => OcrWorkspaceView.open(this as any),
-    });
-    this.addCommand({
       id: "open-ui-gallery",
       name: t("cmd_open_ui_gallery") || "Open UI Gallery & Design System",
       callback: () => {
@@ -3054,8 +3052,8 @@ export default class PaperForgePlugin extends Plugin {
     mkBtn(isZh ? "伴读面板" : "Companion", "pf-status-companion", () => {
       void PaperForgeStatusView.open(this as any);
     });
-    mkBtn(isZh ? "OCR 工作台" : "OCR Workspace", "pf-status-ocr", () => {
-      void OcrWorkspaceView.open(this as any);
+    mkBtn(isZh ? "文献库" : "Literature Hub", "pf-status-hub", () => {
+      void this.openLiteratureBase();
     });
     mkBtn(isZh ? "插件设置" : "Settings", "pf-status-settings", () => {
       this.openSettingsControlCenter();
@@ -3286,7 +3284,73 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   openOcrDiagnostic(paperKey?: string): void {
-    void (OcrWorkspaceView.open as any)(this, paperKey);
+    if (!paperKey) {
+      void this.openLiteratureBase();
+      return;
+    }
+    const client = this.getClient();
+    new OcrPaperDiagnosticModal(this.app, {
+      paperKey,
+      getClient: () => client,
+      onLocalRebuild: async (k) => {
+        await this.requestOcrRebuildDerived(k);
+      },
+      onRerunOcr: async (k) => {
+        await this.requestOcrRun({ kind: "papers", keys: [k] });
+      },
+      onOpenNote: (k) => {
+        void openVaultFileSafely(this.app, { zoteroKey: k });
+      },
+      onOpenVersions: (k) => {
+        void this._openPaperVersionsModal(k);
+      },
+    }).open();
+  }
+
+  async requestOcrRebuildDerived(paperKey: string): Promise<void> {
+    const client = this.getClient();
+    if (client.isOperationActive()) {
+      new Notice(t("ocr_already_running") || "OCR operation already running");
+      return;
+    }
+    try {
+      const result = await client.runAction({
+        action_id: "ocr.rebuild_derived",
+        scope: { kind: "papers", keys: [paperKey] },
+        follow: "auto",
+      });
+      client.invalidateCache();
+      if (result.ok) {
+        new Notice(t("action_ocr_rebuild_derived") || "Rebuilt OCR output");
+      } else {
+        const msg =
+          (result.payload as { error?: { message?: string } } | undefined)
+            ?.error?.message ?? `exit code ${result.exitCode}`;
+        new Notice(`${t("ocr_error_notice") || "OCR error"}: ${msg}`, 6000);
+      }
+      this._emitStateChanged();
+    } catch (err: unknown) {
+      new Notice(err instanceof Error ? err.message : String(err), 6000);
+    }
+  }
+
+  private async _openPaperVersionsModal(paperKey: string): Promise<void> {
+    const client = this.getClient();
+    try {
+      const info = await client.versionsShow(paperKey);
+      new VersionRestoreModal(
+        this.app,
+        paperKey,
+        info.versions,
+        info.current_label,
+        info.current_path,
+        (label) => client.versionsRestore(paperKey, label),
+        () => this._emitStateChanged(),
+        () => client.versionsResetLive(paperKey)
+      ).open();
+    } catch (err: unknown) {
+      new Notice(err instanceof Error ? err.message : String(err), 4000);
+    }
   }
 
   async openLiteratureBase(): Promise<void> {
@@ -3724,13 +3788,6 @@ export default class PaperForgePlugin extends Plugin {
         category: t("cmd_cat_library") || "Library",
         icon: "layers" as const,
         run: () => void this.openLiteratureBase(),
-      },
-      {
-        id: "paperforge-ocr-workspace",
-        title: t("cmd_ocr_workspace") || "Open OCR Workspace",
-        category: "OCR",
-        icon: "file-text" as const,
-        run: () => void OcrWorkspaceView.open(this as any),
       },
       {
         id: "open-ui-gallery",

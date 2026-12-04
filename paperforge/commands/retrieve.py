@@ -10,8 +10,18 @@ from paperforge.core.errors import ErrorCode
 from paperforge.core.result import PFError, PFResult
 
 
-def _invoke_search_fn(fn, *pos, domain: str | None = None, offset: int = 0, **kwargs):
-    """Call *fn* while forwarding ``domain`` and ``offset`` only when *fn* accepts them."""
+def _invoke_search_fn(
+    fn,
+    *pos,
+    domain: str | None = None,
+    offset: int = 0,
+    evidence_type: str | None = None,
+    **kwargs,
+):
+    """Call *fn* while forwarding optional args only when *fn* accepts them."""
+    ev_type = (evidence_type or "").strip().lower()
+    if ev_type == "all":
+        ev_type = ""
     try:
         params = inspect.signature(fn).parameters
         accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -19,11 +29,15 @@ def _invoke_search_fn(fn, *pos, domain: str | None = None, offset: int = 0, **kw
             kwargs["domain"] = domain
         if offset and (accepts_kw or "offset" in params):
             kwargs["offset"] = offset
+        if ev_type and (accepts_kw or "evidence_type" in params):
+            kwargs["evidence_type"] = ev_type
     except (TypeError, ValueError):
         if domain:
             kwargs["domain"] = domain
         if offset:
             kwargs["offset"] = offset
+        if ev_type:
+            kwargs["evidence_type"] = ev_type
     return fn(*pos, **kwargs)
 
 # Lazy-loaded by run(); declared here so callers/tests can patch either this
@@ -147,6 +161,9 @@ def run(args: argparse.Namespace) -> int:
     deep = getattr(args, "deep", False)
     paper_key = getattr(args, "paper", None)
     domain = getattr(args, "domain", None) or None
+    evidence_type = (getattr(args, "evidence_type", None) or "all").strip().lower()
+    if evidence_type not in ("all", "body", "object"):
+        evidence_type = "all"
 
     # Paper-scoped availability check (applies to both deep and standard paths)
     if paper_key:
@@ -195,7 +212,14 @@ def run(args: argparse.Namespace) -> int:
         try:
             hybrid_fn = hybrid_search if callable(hybrid_search) else _embedding_search.hybrid_search
             raw_chunks = _invoke_search_fn(
-                hybrid_fn, vault, query, limit=limit, paper_id=paper_key, domain=domain, offset=offset
+                hybrid_fn,
+                vault,
+                query,
+                limit=limit,
+                paper_id=paper_key,
+                domain=domain,
+                offset=offset,
+                evidence_type=evidence_type,
             )
             raw_chunks = _filter_hybrid_readable(vault, raw_chunks, limit)
         except Exception as e:
@@ -231,6 +255,8 @@ def run(args: argparse.Namespace) -> int:
             data["scoped_paper"] = paper_key
         if domain:
             data["domain"] = domain
+        if evidence_type != "all":
+            data["evidence_type"] = evidence_type
         result = _build_result(query, data, matches, vault)
         _output(args, result, query)
         return 0
@@ -281,7 +307,14 @@ def run(args: argparse.Namespace) -> int:
         else:
             hybrid_fn = hybrid_search if callable(hybrid_search) else _embedding_search.hybrid_search
             chunks = _invoke_search_fn(
-                hybrid_fn, vault, query, limit=limit, paper_id=paper_key, domain=domain, offset=offset
+                hybrid_fn,
+                vault,
+                query,
+                limit=limit,
+                paper_id=paper_key,
+                domain=domain,
+                offset=offset,
+                evidence_type=evidence_type,
             )
             chunks = _filter_hybrid_readable(vault, chunks, limit)
             from paperforge.retrieval.engine import detect_query_intent

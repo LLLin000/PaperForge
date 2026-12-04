@@ -180,7 +180,6 @@ describe("Obsidian Command Palette Registration", () => {
       for (const expectedId of [
         "paperforge-status-panel",
         "paperforge-open-literature-base",
-        "paperforge-ocr-workspace",
         "open-ui-gallery",
         "paperforge-quick-switcher",
         "paperforge-insert-citation",
@@ -197,6 +196,8 @@ describe("Obsidian Command Palette Registration", () => {
       ]) {
         expect(registeredIds).toContain(expectedId);
       }
+      expect(registeredIds).not.toContain("paperforge-ocr-workspace");
+      expect(registeredIds).not.toContain("open-deep-search-workspace");
 
       const regIds = plugin
         .getCommandRegistry()
@@ -278,9 +279,13 @@ describe("Obsidian Command Palette Registration", () => {
     const runAction = vi.fn(async () => ({
       ok: false,
       exitCode: 2,
-      payload: { error: { code: "action.scope_invalid", message: "bad scope" } },
+      payload: {
+        error: { code: "action.scope_invalid", message: "bad scope" },
+      },
     }));
-    const plugin = Object.create(PaperForgePlugin.prototype) as PaperForgePlugin & {
+    const plugin = Object.create(
+      PaperForgePlugin.prototype
+    ) as PaperForgePlugin & {
       getClient: () => unknown;
       app: unknown;
       _embedProgress: { current: number; total: number; key: string };
@@ -305,26 +310,37 @@ describe("Obsidian Command Palette Registration", () => {
     const notices = vi
       .mocked(obsidianMod.Notice)
       .mock.calls.map((c) => String(c[0]));
-    expect(notices.some((m) => m.includes("Vector build complete"))).toBe(false);
-    expect(notices.some((m) => m.includes("bad scope") || m.includes("failed"))).toBe(
-      true
+    expect(notices.some((m) => m.includes("Vector build complete"))).toBe(
+      false
     );
+    expect(
+      notices.some((m) => m.includes("bad scope") || m.includes("failed"))
+    ).toBe(true);
   });
 
-  it("PF-UI-007 / PF-RT-006: forwards paperKey in openOcrDiagnostic and tracks runtime.repair in isRuntimeUpdating", async () => {
-    const { OcrWorkspaceView } = await import("../src/views/ocr-workspace");
-    const openSpy = vi
-      .spyOn(OcrWorkspaceView, "open")
-      .mockResolvedValue(undefined as never);
+  it("PF-UI-007 / PF-RT-006: routes openOcrDiagnostic(key) to single-paper modal & no-key to Literature Base, and tracks runtime.repair", async () => {
+    const { OcrPaperDiagnosticModal } =
+      await import("../src/views/ocr-diagnostic-modal");
+    const modalOpenSpy = vi
+      .spyOn(OcrPaperDiagnosticModal.prototype, "open")
+      .mockImplementation(() => undefined);
     try {
-      const plugin = Object.create(PaperForgePlugin.prototype) as PaperForgePlugin;
+      const plugin = Object.create(
+        PaperForgePlugin.prototype
+      ) as PaperForgePlugin;
+      (plugin as any).getClient = () => ({ queryOcrPapers: vi.fn() });
+      (plugin as any).openLiteratureBase = vi.fn();
       plugin.openOcrDiagnostic("KEY_DIAG_9");
-      expect(openSpy).toHaveBeenCalledWith(plugin, "KEY_DIAG_9");
+      expect(modalOpenSpy).toHaveBeenCalledTimes(1);
+      plugin.openOcrDiagnostic();
+      expect((plugin as any).openLiteratureBase).toHaveBeenCalledTimes(1);
     } finally {
-      openSpy.mockRestore();
+      modalOpenSpy.mockRestore();
     }
 
-    const plugin2 = Object.create(PaperForgePlugin.prototype) as PaperForgePlugin & {
+    const plugin2 = Object.create(
+      PaperForgePlugin.prototype
+    ) as PaperForgePlugin & {
       _daemonJobs: Map<string, unknown>;
       _emitStateChanged: () => void;
       _refreshSettingTabIfOpen: () => void;
@@ -347,7 +363,11 @@ describe("Obsidian Command Palette Registration", () => {
     expect(plugin2.isRuntimeUpdating()).toBe(true);
     plugin2._handleDaemonPushEvent({
       event: "task.updated",
-      data: { job_id: "job_rep_1", kind: "runtime.repair", status: "succeeded" },
+      data: {
+        job_id: "job_rep_1",
+        kind: "runtime.repair",
+        status: "succeeded",
+      },
     });
     expect(plugin2.isRuntimeUpdating()).toBe(false);
   });
