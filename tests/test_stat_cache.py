@@ -10,6 +10,9 @@ import pytest
 
 from paperforge.core.stat_cache import (
     batch_stat_cache,
+    bypass_stat_cache,
+    cached_concat_sha256_hex,
+    cached_sha256_hex,
     cached_stat_verdict,
     clear_memory_cache,
     reset_stat_cache_connections,
@@ -108,3 +111,68 @@ def test_batch_stat_cache_defers_commit_and_persists_all(tmp_path: Path):
         assert cached_stat_verdict([f], "batch_ns", _recompute) == "clean"
     assert calls == 5
     assert recompute_calls == 0
+
+
+def test_atomic_replace_preserving_size_and_mtime_invalidates_all_caches(tmp_path: Path):
+    """Backup restore / sync-tool replacement with identical size & mtime_ns must miss via ctime_ns/inode."""
+    target = tmp_path / "payload.json"
+    other = tmp_path / "other.json"
+    target.write_bytes(b"AAAA_BBBB_1111")
+    other.write_bytes(b"HEADER")
+    fixed_ns = time.time_ns() - 20_000_000_000  # 20s ago (non-racy)
+    os.utime(target, ns=(fixed_ns, fixed_ns))
+    os.utime(other, ns=(fixed_ns, fixed_ns))
+
+    digest1 = cached_sha256_hex(target)
+    concat1 = cached_concat_sha256_hex([other, target])
+    verdict_calls = 0
+
+    def compute_verdict():
+        nonlocal verdict_calls
+        verdict_calls += 1
+        return target.read_text(encoding="ascii")
+
+    assert cached_stat_verdict([other, target], "replace_ns", compute_verdict) == "AAAA_BBBB_1111"
+    assert verdict_calls == 1
+
+    # Replace target via atomic rename with exact same byte length and identical mtime_ns
+    staging = tmp_path / "payload.json.tmp"
+    staging.write_bytes(b"AAAA_BBBB_2222")
+    os.utime(staging, ns=(fixed_ns, fixed_ns))
+    os.replace(staging, target)
+
+    # Force SQLite check as well by clearing memory cache
+    clear_memory_cache()
+    digest2 = cached_sha256_hex(target)
+    concat2 = cached_concat_sha256_hex([other, target])
+    verdict2 = cached_stat_verdict([other, target], "replace_ns", compute_verdict)
+
+    assert digest2 != digest1
+    assert concat2 != concat1
+    assert verdict2 == "AAAA_BBBB_2222"
+    assert verdict_calls == 2
+
+
+def test_bypass_stat_cache_forces_recompute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    target = tmp_path / "strict.json"
+    target.write_text("v1", encoding="utf-8")
+    _age_file(target, 20.0)
+
+    calls = 0
+
+    def compute():
+        nonlocal calls
+        calls += 1
+        return f"call_{calls}"
+
+    assert cached_stat_verdict([target], "strict_ns", compute) == "call_1"
+    assert cached_stat_verdict([target], "strict_ns", compute) == "call_1"
+    assert calls == 1
+
+    with bypass_stat_cache():
+        assert cached_stat_verdict([target], "strict_ns", compute) == "call_2"
+        assert calls == 2
+
+    monkeypatch.setenv("PAPERFORGE_BYPASS_STAT_CACHE", "1")
+    assert cached_stat_verdict([target], "strict_ns", compute) == "call_3"
+    assert calls == 3

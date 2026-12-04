@@ -145,6 +145,35 @@ atexit.register(reset_stat_cache_connections)
 
 
 @contextlib.contextmanager
+def bypass_stat_cache() -> Iterator[None]:
+    """Force fresh stat/hash/verdict computation without reading or writing cache."""
+    depth = getattr(_THREAD_STATE, "bypass_depth", 0)
+    _THREAD_STATE.bypass_depth = depth + 1
+    try:
+        yield
+    finally:
+        _THREAD_STATE.bypass_depth = depth
+
+
+def _is_stat_cache_bypassed() -> bool:
+    return getattr(_THREAD_STATE, "bypass_depth", 0) > 0 or (
+        os.environ.get("PAPERFORGE_BYPASS_STAT_CACHE", "").strip() == "1"
+    )
+
+
+def _mix_stat_identity(stats: Sequence[os.stat_result]) -> int:
+    """Compute a 62-bit fingerprint over size, mtime_ns, ctime_ns, and inode."""
+    h = hashlib.sha256()
+    for st in stats:
+        part = (
+            f"{int(st.st_size)}:{int(st.st_mtime_ns)}:"
+            f"{int(getattr(st, 'st_ctime_ns', 0))}:{int(getattr(st, 'st_ino', 0))}|"
+        )
+        h.update(part.encode("ascii"))
+    return int.from_bytes(h.digest()[:8], "big") & ((1 << 62) - 1)
+
+
+@contextlib.contextmanager
 def batch_stat_cache() -> Iterator[None]:
     """Defer SQLite commits across a batch of stat-cache writes on this thread."""
     depth = getattr(_THREAD_STATE, "batch_depth", 0)
@@ -224,10 +253,12 @@ def _stream_sha256_hex(path: Path) -> str:
 def cached_sha256_hex(path: Path) -> str:
     """Return SHA-256 hex digest for *path*, backed by a racy-git-safe stat cache."""
     resolved = Path(path).resolve()
+    if _is_stat_cache_bypassed():
+        return _stream_sha256_hex(resolved)
     st = resolved.stat()
     now_ns = time.time_ns()
     is_racy = abs(now_ns - st.st_mtime_ns) < RACY_WINDOW_NS
-    sig = (int(st.st_size), int(st.st_mtime_ns), int(getattr(st, "st_ctime_ns", 0)))
+    sig = (int(st.st_size), int(st.st_mtime_ns), _mix_stat_identity((st,)))
     key = str(resolved)
 
     if not is_racy:
@@ -258,16 +289,12 @@ def cached_concat_sha256_hex(paths: Sequence[Path]) -> str | None:
         stats.append(resolved.stat())
 
     now_ns = time.time_ns()
-    all_non_racy = all(abs(now_ns - st.st_mtime_ns) >= RACY_WINDOW_NS for st in stats)
+    bypass = _is_stat_cache_bypassed()
+    all_non_racy = (not bypass) and all(abs(now_ns - st.st_mtime_ns) >= RACY_WINDOW_NS for st in stats)
 
     # Pack all constituent stat stamps into a deterministic single key + aggregate sig.
     composite_key = _COMPOSITE_PREFIX + "|".join(str(p) for p in resolved_paths)
-    total_size = sum(int(st.st_size) for st in stats)
-    max_mtime = max((int(st.st_mtime_ns) for st in stats), default=0)
-    mix_ctime = 0
-    for st in stats:
-        mix_ctime = (mix_ctime * 1315423911 + int(st.st_mtime_ns) + int(st.st_size)) & ((1 << 62) - 1)
-    agg_sig = (total_size, max_mtime, mix_ctime)
+    agg_sig = _aggregate_stat_sig(stats)
 
     if all_non_racy:
         cached = _mem_get(composite_key, agg_sig)
@@ -294,10 +321,7 @@ def cached_concat_sha256_hex(paths: Sequence[Path]) -> str | None:
 def _aggregate_stat_sig(stats: Sequence[os.stat_result]) -> tuple[int, int, int]:
     total_size = sum(int(st.st_size) for st in stats)
     max_mtime = max((int(st.st_mtime_ns) for st in stats), default=0)
-    mix_ctime = 0
-    for st in stats:
-        mix_ctime = (mix_ctime * 1315423911 + int(st.st_mtime_ns) + int(st.st_size)) & ((1 << 62) - 1)
-    return (total_size, max_mtime, mix_ctime)
+    return (total_size, max_mtime, _mix_stat_identity(stats))
 
 
 def cached_stat_verdict(
@@ -306,6 +330,8 @@ def cached_stat_verdict(
     compute: Callable[[], str | None],
 ) -> str | None:
     """Return a stat-cached string/None verdict for *paths*, guarded by RACY_WINDOW_NS."""
+    if _is_stat_cache_bypassed():
+        return compute()
     resolved_paths: list[Path] = []
     stats: list[os.stat_result] = []
     for raw in paths:
