@@ -87,6 +87,14 @@ import { PaperForgeQuickSwitcherModal } from "./views/quick-switcher";
 import { openVaultFileSafely } from "./views/paper-interactions";
 import { PaperForgeGalleryView } from "./views/ui-gallery";
 import {
+  DeepSearchSessionStore,
+  type WorkspaceInspectorTab,
+} from "./views/deep-search-session";
+import {
+  DEEP_SEARCH_WORKSPACE_VIEW_TYPE,
+  PaperForgeDeepSearchWorkspaceView,
+} from "./views/deep-search-workspace";
+import {
   PaperForgePdfView,
   type PdfAnnotatorOpenState,
 } from "./views/pdf-annotator";
@@ -183,6 +191,7 @@ export default class PaperForgePlugin extends Plugin {
   private _stateSeqWatcher: fs.FSWatcher | null = null;
   private _stateSeqTimer: ReturnType<typeof setTimeout> | null = null;
   private _agentPresence: AgentPresenceSnapshotDto | null = null;
+  readonly deepSearchSession = new DeepSearchSessionStore();
   private _agentPresenceInFlight: Promise<AgentPresenceSnapshotDto | null> | null =
     null;
   private _agentSessionsWatcher: fs.FSWatcher | null = null;
@@ -1598,6 +1607,25 @@ export default class PaperForgePlugin extends Plugin {
       (leaf) => new PaperForgeGalleryView(leaf, this)
     );
 
+    this.registerView(
+      DEEP_SEARCH_WORKSPACE_VIEW_TYPE,
+      (leaf) =>
+        new PaperForgeDeepSearchWorkspaceView(leaf, {
+          getClient: () => this.getClient(),
+          getSession: () => this.deepSearchSession,
+          openPaperPdf: (paperKey, loc) => this.openPaperPdf(paperKey, loc),
+          openPaperSplitReading: (paperKey, notePath, loc) =>
+            this.openPaperSplitReading(paperKey, notePath, loc),
+          openPaperNote: async (notePath, paperKey, mod) => {
+            await openVaultFileSafely(this.app, {
+              filePath: notePath,
+              zoteroKey: paperKey,
+              mod,
+            });
+          },
+        })
+    );
+
     const regBases = (
       this as unknown as {
         registerBasesView?: (
@@ -1718,6 +1746,13 @@ export default class PaperForgePlugin extends Plugin {
       name: t("cmd_open_ui_gallery") || "Open UI Gallery & Design System",
       callback: () => {
         void this.openUiGallery();
+      },
+    });
+    this.addCommand({
+      id: "open-deep-search-workspace",
+      name: t("search_open_workspace") || "Open Deep Search Workspace",
+      callback: () => {
+        void this.openDeepSearchWorkspace();
       },
     });
     this.addCommand({
@@ -3868,6 +3903,27 @@ export default class PaperForgePlugin extends Plugin {
 
   async openUiGallery(): Promise<void> {
     await PaperForgeGalleryView.open(this as any);
+  }
+
+  async openDeepSearchWorkspace(
+    initialTab?: WorkspaceInspectorTab
+  ): Promise<PaperForgeDeepSearchWorkspaceView | null> {
+    const existing = this.app.workspace.getLeavesOfType(
+      DEEP_SEARCH_WORKSPACE_VIEW_TYPE
+    );
+    const leaf = existing[0] ?? this.app.workspace.getLeaf("tab");
+    if (!leaf) return null;
+    await leaf.setViewState({
+      type: DEEP_SEARCH_WORKSPACE_VIEW_TYPE,
+      active: true,
+    });
+    await this.app.workspace.revealLeaf(leaf);
+    const view = leaf.view;
+    if (view instanceof PaperForgeDeepSearchWorkspaceView) {
+      if (initialTab) view.setActiveTab(initialTab);
+      return view;
+    }
+    return null;
   }
 
   async updateNoteProperty(

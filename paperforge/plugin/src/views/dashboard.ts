@@ -57,12 +57,14 @@ import {
   openUnifiedPaperContextMenu,
 } from "./paper-interactions";
 import {
+  formatCollectedComparisonMarkdown,
   formatEvidenceCitation,
   getExactFocusRects,
   renderEvidenceList,
   type EvidenceFilterKind,
   type NormalizedEvidenceHit,
 } from "./evidence-list";
+import { DeepSearchSessionStore } from "./deep-search-session";
 import { renderRelatedPapersPanel } from "./related-papers";
 
 // ── Interface for plugin ref used by static open ──
@@ -165,6 +167,8 @@ export class PaperForgeStatusView extends ItemView {
   _searchScopePaperOnly = false;
   _searchHasMore = false;
   _searchLoadingMore = false;
+  _searchModePapersEl: HTMLButtonElement | null = null;
+  private _localDeepSearchSession = new DeepSearchSessionStore();
   _onKeyDown: ((e: KeyboardEvent) => void) | null = null;
   private _resolvedFileCache = new Map<
     string,
@@ -4232,7 +4236,57 @@ export class PaperForgeStatusView extends ItemView {
 
   /* ── Search Section ── */
 
+  private _getSession(): DeepSearchSessionStore {
+    const pfPlugin = (
+      this.app as unknown as
+        | {
+            plugins?: {
+              plugins?: Record<
+                string,
+                { deepSearchSession?: DeepSearchSessionStore }
+              >;
+            };
+          }
+        | undefined
+    )?.plugins?.plugins?.["paperforge"];
+    if (pfPlugin?.deepSearchSession instanceof DeepSearchSessionStore) {
+      return pfPlugin.deepSearchSession;
+    }
+    return this._localDeepSearchSession;
+  }
+
+  private _syncToSession(): void {
+    const s = this._getSession();
+    s.state.query = this._searchQuery;
+    s.state.requestInput = this._searchRequestInput;
+    s.state.mode = this._searchMode === "@" ? "evidence" : "papers";
+    s.state.pinnedDeep = this._searchModePinnedDeep;
+    s.state.filter = this._searchEvidenceFilter;
+    s.state.scopePaperOnly = this._searchScopePaperOnly;
+    s.state.results = this._searchResults;
+    s.state.hasMore = this._searchHasMore;
+  }
+
+  private _restoreFromSession(): void {
+    const s = this._getSession().state;
+    if (!this._searchQuery && s.query) this._searchQuery = s.query;
+    if (!this._searchRequestInput && s.requestInput) {
+      this._searchRequestInput = s.requestInput;
+    }
+    if (this._searchResults === null && s.results !== null) {
+      this._searchMode = s.mode === "evidence" ? "@" : "M";
+      this._searchModePinnedDeep = s.pinnedDeep;
+      this._searchDeep = s.mode === "evidence" || s.pinnedDeep;
+      this._searchEvidenceFilter = s.filter;
+      this._searchScopePaperOnly = s.scopePaperOnly;
+      this._searchResults = s.results;
+      this._searchHasMore = s.hasMore;
+      this._searchState = s.results.length > 0 ? "results" : "empty";
+    }
+  }
+
   renderSearchSection(view: HTMLElement) {
+    this._restoreFromSession();
     this._searchContainer = view.createEl("div", {
       cls: "paperforge-search-section",
     });
@@ -4243,33 +4297,83 @@ export class PaperForgeStatusView extends ItemView {
       cls: "pf-label",
       text: t("dash_search"),
     });
-    const inputRow = this._searchContainer.createEl("div", {
-      cls: "paperforge-search-input-row",
+    const wsBtn = header.createEl("button", {
+      cls: "pf-search-ws-btn",
+      text: t("search_open_workspace"),
+      attr: {
+        type: "button",
+        "data-pf-testid": "dash-open-workspace",
+      },
     });
+    wsBtn.addEventListener("click", () => {
+      const pfPlugin = (
+        this.app as unknown as
+          | {
+              plugins?: {
+                plugins?: Record<
+                  string,
+                  {
+                    openDeepSearchWorkspace?: (
+                      tab?: string
+                    ) => Promise<unknown>;
+                  }
+                >;
+              };
+            }
+          | undefined
+      )?.plugins?.plugins?.["paperforge"];
+      void pfPlugin?.openDeepSearchWorkspace?.();
+    });
+
     const initDeep =
       this._searchModePinnedDeep ||
       this._searchQuery.trim().startsWith("@") ||
       this._searchMode === "@";
-    const modeBadge = inputRow.createEl("button", {
-      cls: initDeep ? "paperforge-search-mode deep" : "paperforge-search-mode",
-      text: initDeep ? "@" : "M",
+
+    const segGroup = this._searchContainer.createDiv({
+      cls: "pf-search-mode-segmented",
+      attr: { role: "tablist" },
+    });
+    const papersBtn = segGroup.createEl("button", {
+      cls: `pf-search-seg-btn${!initDeep ? " is-active" : ""}`,
+      text: t("search_tab_papers"),
       attr: {
         type: "button",
-        "data-pf-testid": "dash-search-mode-toggle",
-        "aria-pressed": initDeep ? "true" : "false",
-        title:
-          t("nav_close") === "关闭"
-            ? "切换检索模式：M 元数据快速筛选 / @ 全文与图表混合深检"
-            : "Toggle search mode: M metadata filter / @ hybrid deep search",
+        role: "tab",
+        "data-pf-testid": "dash-search-mode-papers",
+        "aria-pressed": !initDeep ? "true" : "false",
       },
     }) as HTMLButtonElement;
+    const modeBadge = segGroup.createEl("button", {
+      cls: `pf-search-seg-btn${initDeep ? " is-active deep" : ""}`,
+      text: t("search_tab_evidence"),
+      attr: {
+        type: "button",
+        role: "tab",
+        "data-pf-testid": "dash-search-mode-toggle",
+        "aria-pressed": initDeep ? "true" : "false",
+      },
+    }) as HTMLButtonElement;
+    this._searchModePapersEl = papersBtn;
     this._searchModeBadgeEl = modeBadge;
-    modeBadge.addEventListener("click", () => {
-      const nextDeep = this._searchMode !== "@";
+
+    const inputRow = this._searchContainer.createEl("div", {
+      cls: "paperforge-search-input-row",
+    });
+    const modeIndicator = inputRow.createSpan({
+      cls: initDeep ? "paperforge-search-mode deep" : "paperforge-search-mode",
+      text: initDeep ? "@" : "M",
+      attr: { "aria-hidden": "true" },
+    });
+    const applyModeUi = (nextDeep: boolean, focusInput = false) => {
       this._searchModePinnedDeep = nextDeep;
       this._searchMode = nextDeep ? "@" : "M";
       this._searchDeep = nextDeep;
-      modeBadge.setText(nextDeep ? "@" : "M");
+      modeIndicator.setText(nextDeep ? "@" : "M");
+      modeIndicator.toggleClass("deep", nextDeep);
+      papersBtn.toggleClass("is-active", !nextDeep);
+      papersBtn.setAttribute("aria-pressed", !nextDeep ? "true" : "false");
+      modeBadge.toggleClass("is-active", nextDeep);
       modeBadge.toggleClass("deep", nextDeep);
       modeBadge.setAttribute("aria-pressed", nextDeep ? "true" : "false");
       if (this._searchInput) {
@@ -4279,20 +4383,26 @@ export class PaperForgeStatusView extends ItemView {
           this._searchQuery = stripped;
         }
         this._searchInput.placeholder = nextDeep
-          ? t("retrieval_search_placeholder_deep")
-          : t("retrieval_search_placeholder");
-        this._searchInput.focus();
+          ? t("search_placeholder_evidence")
+          : t("search_placeholder_papers");
+        if (focusInput) this._searchInput.focus();
       }
+      this._syncToSession();
       this._syncSearchEnterHint();
-      if ((this._searchInput?.value || "").trim()) {
+      if (focusInput && (this._searchInput?.value || "").trim()) {
         void this.executeSearch(nextDeep);
       }
-    });
+    };
+    papersBtn.addEventListener("click", () => applyModeUi(false, true));
+    modeBadge.addEventListener("click", () => applyModeUi(true, true));
+
     this._searchInput = inputRow.createEl("input", {
       cls: "paperforge-search-input",
       attr: {
         type: "text",
-        placeholder: "Search papers... (@ for deep search)",
+        placeholder: initDeep
+          ? t("search_placeholder_evidence")
+          : t("search_placeholder_papers"),
       },
     }) as HTMLInputElement;
     this._searchInput.value = this._searchQuery;
@@ -4327,8 +4437,8 @@ export class PaperForgeStatusView extends ItemView {
 
     // Update placeholder from i18n on init
     this._searchInput.placeholder = initDeep
-      ? t("retrieval_search_placeholder_deep")
-      : t("retrieval_search_placeholder");
+      ? t("search_placeholder_evidence")
+      : t("search_placeholder_papers");
 
     // #356: focus-scoped Ctrl+Enter. The input node is re-created on every
     // re-render, so first detach the PREVIOUS binding (listeners + any push
@@ -4341,21 +4451,28 @@ export class PaperForgeStatusView extends ItemView {
       const isDeep = this._searchModePinnedDeep || val.startsWith("@");
       if (isDeep) {
         this._searchMode = "@";
-        modeBadge.setText("@");
+        modeIndicator.setText("@");
+        modeIndicator.addClass("deep");
+        papersBtn.removeClass("is-active");
+        papersBtn.setAttribute("aria-pressed", "false");
+        modeBadge.addClass("is-active");
         modeBadge.addClass("deep");
         modeBadge.setAttribute("aria-pressed", "true");
         if (this._searchInput)
-          this._searchInput.placeholder = t(
-            "retrieval_search_placeholder_deep"
-          );
+          this._searchInput.placeholder = t("search_placeholder_evidence");
       } else {
         this._searchMode = "M";
-        modeBadge.setText("M");
+        modeIndicator.setText("M");
+        modeIndicator.removeClass("deep");
+        papersBtn.addClass("is-active");
+        papersBtn.setAttribute("aria-pressed", "true");
+        modeBadge.removeClass("is-active");
         modeBadge.removeClass("deep");
         modeBadge.setAttribute("aria-pressed", "false");
         if (this._searchInput)
-          this._searchInput.placeholder = t("retrieval_search_placeholder");
+          this._searchInput.placeholder = t("search_placeholder_papers");
       }
+      this._syncToSession();
       // Cancel pending debounce
       clearTimeout(this._searchTimer);
       // Reset results & show idle when input cleared
@@ -4365,6 +4482,7 @@ export class PaperForgeStatusView extends ItemView {
         this._searchState = "idle";
         this._searchResults = null;
         this._searchActiveIndex = -1;
+        this._syncToSession();
         this._renderSearchState();
         return;
       }
@@ -4391,6 +4509,8 @@ export class PaperForgeStatusView extends ItemView {
         this._searchState = "idle";
         this._searchResults = null;
         this._searchActiveIndex = -1;
+        this._searchRequestInput = "";
+        this._syncToSession();
         this._renderSearchState();
         return;
       }
@@ -4443,7 +4563,14 @@ export class PaperForgeStatusView extends ItemView {
       }
     });
     const searchInput = this._searchInput;
-    if (searchInput && this._searchQuery.trim()) {
+    if (
+      searchInput &&
+      this._searchResults !== null &&
+      this._searchState !== "idle"
+    ) {
+      searchInput.value = this._searchQuery;
+      this._renderSearchState();
+    } else if (searchInput && this._searchQuery.trim()) {
       searchInput.value = this._searchQuery;
       searchInput.dispatchEvent(new Event("input", { bubbles: true }));
       if (this._searchTimer) {
@@ -4891,7 +5018,11 @@ export class PaperForgeStatusView extends ItemView {
     this._searchQuery = this._searchInput.value;
     const raw = this._searchQuery.trim();
     if (!raw) return;
+    const prevReq = this._searchRequestInput;
     this._searchRequestInput = raw;
+    if (prevReq !== raw) {
+      this._searchEvidenceFilter = "all";
+    }
 
     // Request mode is captured once: forced deep (Ctrl+Enter, one-shot, never
     // sticky), the normalized `@` input-mode prefix, or the raw `@` prefix.
@@ -4901,7 +5032,6 @@ export class PaperForgeStatusView extends ItemView {
     if (!query) return;
     const generation = ++this._searchGeneration;
     this._searchDeep = isDeep;
-    this._searchEvidenceFilter = "all";
     this._searchHasMore = false;
     this._searchLoadingMore = false;
 
@@ -4978,15 +5108,19 @@ export class PaperForgeStatusView extends ItemView {
           ? this._currentPaperKey
           : undefined;
       const results = isDeep
-        ? await client.retrieve(
-            query,
-            scopedPaper ? { deep: true, paper: scopedPaper } : { deep: true }
-          )
+        ? await client.retrieve(query, {
+            deep: true,
+            ...(scopedPaper ? { paper: scopedPaper } : {}),
+            ...(this._searchEvidenceFilter !== "all"
+              ? { evidenceType: this._searchEvidenceFilter }
+              : {}),
+          })
         : await client.search(query);
       if (generation !== this._searchGeneration) return;
       this._searchResults = results;
       this._searchHasMore = isDeep && results.length >= 5;
       this._searchState = results.length > 0 ? "results" : "empty";
+      this._syncToSession();
       this._renderSearchState();
     } catch (err: unknown) {
       if (generation !== this._searchGeneration) return;
@@ -5081,6 +5215,9 @@ export class PaperForgeStatusView extends ItemView {
         limit: 10,
         offset: this._searchResults.length,
         ...(scopedPaper ? { paper: scopedPaper } : {}),
+        ...(this._searchEvidenceFilter !== "all"
+          ? { evidenceType: this._searchEvidenceFilter }
+          : {}),
       });
       if (generation !== this._searchGeneration) return;
       const seen = new Set(
@@ -5156,15 +5293,70 @@ export class PaperForgeStatusView extends ItemView {
         ""
       ).trim();
 
+      const session = this._getSession();
+      if (session.collected.size > 0) {
+        const basketBar = this._searchResultsEl.createDiv({
+          cls: "pf-ev-basket-bar",
+          attr: { "data-pf-testid": "ev-basket-bar" },
+        });
+        basketBar.createSpan({
+          cls: "pf-ev-basket-summary",
+          text: t("ev_basket_summary").replace(
+            "{n}",
+            String(session.collected.size)
+          ),
+        });
+        const basketActions = basketBar.createDiv({
+          cls: "pf-ev-basket-actions",
+        });
+        const compareBtn = basketActions.createEl("button", {
+          cls: "pf-ev-action-btn",
+          text: t("ev_basket_compare"),
+          attr: { type: "button", "data-pf-testid": "ev-basket-compare" },
+        });
+        compareBtn.addEventListener("click", () => {
+          void pfPlugin?.openDeepSearchWorkspace?.("compare");
+        });
+        const copyMdBtn = basketActions.createEl("button", {
+          cls: "pf-ev-action-btn",
+          text: t("ev_basket_copy_md"),
+          attr: { type: "button", "data-pf-testid": "ev-basket-copy-md" },
+        });
+        copyMdBtn.addEventListener("click", () => {
+          const md = formatCollectedComparisonMarkdown(
+            session.getCollectedList(),
+            (hit) => this._resolveEvidenceNotePath(hit)
+          );
+          if (
+            typeof navigator !== "undefined" &&
+            navigator.clipboard?.writeText
+          ) {
+            void navigator.clipboard.writeText(md).catch(() => undefined);
+          }
+          new Notice(t("ev_basket_copied"), 2500);
+        });
+        const clearBtn = basketActions.createEl("button", {
+          cls: "pf-ev-action-btn",
+          text: t("ev_basket_clear"),
+          attr: { type: "button", "data-pf-testid": "ev-basket-clear" },
+        });
+        clearBtn.addEventListener("click", () => {
+          session.clearCollected();
+          this._renderSearchState();
+        });
+      }
+
       renderEvidenceList(this._searchResultsEl, {
         results,
         query: activeQuery,
         activeIndex: this._searchActiveIndex,
         filter: this._searchEvidenceFilter,
+        alwaysShowFilter: true,
         scopePaperKey: this._currentPaperKey || null,
         scopePaperOnly: this._searchScopePaperOnly,
         hasMore: this._searchHasMore,
         loadingMore: this._searchLoadingMore,
+        collectedUnitIds: session.getCollectedIds(),
         resolveNotePath: (hit) => this._resolveEvidenceNotePath(hit),
         onJumpToPdf: (hit, resolvedPath) => {
           if (hit.paperKey && typeof pfPlugin?.openPaperPdf === "function") {
@@ -5217,10 +5409,20 @@ export class PaperForgeStatusView extends ItemView {
           }
           new Notice(t("ev_citation_copied"), 2500);
         },
+        onToggleCollect: (hit) => {
+          session.toggleCollect(hit);
+          this._renderSearchState();
+        },
         onFilterChange: (nextFilter) => {
+          if (this._searchEvidenceFilter === nextFilter) return;
           this._searchEvidenceFilter = nextFilter;
           this._searchActiveIndex = -1;
-          this._renderSearchState();
+          this._syncToSession();
+          if ((this._searchInput?.value || this._searchQuery || "").trim()) {
+            void this.executeSearch(true);
+          } else {
+            this._renderSearchState();
+          }
         },
         onScopeChange: (paperOnly) => {
           if (this._searchScopePaperOnly === paperOnly) return;

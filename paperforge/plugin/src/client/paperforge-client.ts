@@ -1113,6 +1113,7 @@ export interface RetrieveOptions {
   paper?: string;
   domain?: string;
   expand?: boolean;
+  evidenceType?: "all" | "body" | "object";
 }
 
 export type EvidenceLocalizationTier =
@@ -2849,8 +2850,12 @@ export class PaperForgeClient {
     const paper = opts.paper?.trim() || "";
     const domain = opts.domain?.trim() || "";
     const expand = opts.expand !== false;
+    const evidenceType =
+      opts.evidenceType && opts.evidenceType !== "all"
+        ? opts.evidenceType
+        : "all";
     const cleanQuery = query.trim();
-    const cacheKey = `retrieve:${cleanQuery}:${limit}:${offset}:${deep}:${paper}:${domain}:${expand}`;
+    const cacheKey = `retrieve:${cleanQuery}:${limit}:${offset}:${deep}:${paper}:${domain}:${expand}:${evidenceType}`;
     return this._cachedRead(cacheKey, 30000, async () => {
       const argv = ["retrieve", cleanQuery, "--limit", String(limit)];
       if (offset > 0) argv.push("--offset", String(offset));
@@ -2858,6 +2863,7 @@ export class PaperForgeClient {
       if (paper) argv.push("--paper", paper);
       if (domain) argv.push("--domain", domain);
       if (!expand) argv.push("--no-expand");
+      if (evidenceType !== "all") argv.push("--evidence-type", evidenceType);
       argv.push("--json");
       const data = await this._executePfResult<unknown>(argv);
       return unwrapMatches({ data }) as EvidenceResultDto[];

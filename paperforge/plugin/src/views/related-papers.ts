@@ -66,6 +66,19 @@ function bridgeRoleLabel(role: string): string {
   }
 }
 
+function friendlyTierLabel(tier: string): string {
+  switch (tier) {
+    case "L3_exact":
+      return t("rel_tier_exact");
+    case "L2_page":
+      return t("rel_tier_page");
+    case "L1_section":
+      return t("rel_tier_section");
+    default:
+      return tier;
+  }
+}
+
 function createSvgEl<K extends keyof SVGElementTagNameMap>(
   tag: K,
   attrs: Record<string, string | number>
@@ -726,10 +739,12 @@ export function renderRelatedPapersPanel(
       attr: { "data-paper-key": item.zotero_key },
     });
 
-    const header = card.createDiv({ cls: "pf-rel-card-head" });
-    header.createSpan({
-      cls: "pf-rel-score pf-tnum",
-      text: item.score.toFixed(2),
+    const header = card.createDiv({
+      cls: "pf-rel-card-head",
+      attr: {
+        title: `${t("dash_score")}${item.score.toFixed(2)}`,
+        "data-rel-score": item.score.toFixed(2),
+      },
     });
     const titleBtn = header.createEl("button", {
       cls: "pf-rel-title-btn",
@@ -759,10 +774,14 @@ export function renderRelatedPapersPanel(
       });
     }
 
-    // Top bridge evidence snippet
-    const bridge = item.bridge_evidence?.[0];
-    if (bridge) {
-      const bridgeBox = card.createDiv({ cls: "pf-rel-bridge" });
+    const renderBridgeEntry = (
+      host: HTMLElement,
+      ev: EvidenceResultDto,
+      isPrimary: boolean
+    ) => {
+      const bridgeBox = host.createDiv({
+        cls: `pf-rel-bridge${isPrimary ? "" : " is-extra"}`,
+      });
       const bridgeHead = bridgeBox.createDiv({ cls: "pf-rel-bridge-head" });
       setPfIcon(
         bridgeHead.createSpan({ cls: "pf-rel-bridge-icon" }),
@@ -773,25 +792,26 @@ export function renderRelatedPapersPanel(
         cls: "pf-rel-bridge-label",
         text: t("rel_bridge_label"),
       });
-      if (bridge.bridge_role) {
+      if (ev.bridge_role) {
         bridgeHead.createSpan({
-          cls: `pf-rel-role pf-rel-role-${bridge.bridge_role}`,
-          text: bridgeRoleLabel(bridge.bridge_role),
+          cls: `pf-rel-role pf-rel-role-${ev.bridge_role}`,
+          text: bridgeRoleLabel(ev.bridge_role),
         });
       }
-      const tier = bridge.status?.localization_tier || "L0";
+      const tier = ev.status?.localization_tier || "L0";
       bridgeHead.createSpan({
         cls: `pf-rel-tier pf-rel-tier-${tier.toLowerCase()} pf-tnum`,
-        text: tier,
+        text: friendlyTierLabel(tier),
+        attr: { "data-tier": tier },
       });
-      if (typeof bridge.pdf_anchor?.page === "number") {
+      if (typeof ev.pdf_anchor?.page === "number") {
         bridgeHead.createSpan({
           cls: "pf-rel-page pf-tnum",
-          text: `p.${bridge.pdf_anchor.page}`,
+          text: `p.${ev.pdf_anchor.page}`,
         });
       }
 
-      const snippetText = (bridge.text || bridge.caption_text || "").trim();
+      const snippetText = (ev.text || ev.caption_text || "").trim();
       if (snippetText) {
         bridgeBox.createDiv({
           cls: "pf-rel-bridge-snippet",
@@ -799,6 +819,48 @@ export function renderRelatedPapersPanel(
             snippetText.length > 180
               ? `${snippetText.slice(0, 177)}...`
               : snippetText,
+        });
+      }
+      if (!isPrimary && typeof ev.pdf_anchor?.page === "number") {
+        const extraJump = bridgeBox.createEl("button", {
+          cls: "pf-rel-btn pf-rel-extra-jump",
+          text: t("rel_jump_pdf"),
+          attr: { type: "button" },
+        });
+        extraJump.addEventListener("click", () =>
+          opts.onJumpToBridgeEvidence(item, ev)
+        );
+      }
+    };
+
+    // Top bridge evidence + expandable additional reasons
+    const bridges = item.bridge_evidence || [];
+    const bridge = bridges[0];
+    if (bridge) {
+      renderBridgeEntry(card, bridge, true);
+      if (bridges.length > 1) {
+        const extraWrap = card.createDiv({ cls: "pf-rel-extra-bridges" });
+        extraWrap.style.display = "none";
+        for (let bi = 1; bi < bridges.length; bi++) {
+          renderBridgeEntry(extraWrap, bridges[bi], false);
+        }
+        let expanded = false;
+        const moreBtn = card.createEl("button", {
+          cls: "pf-rel-more-bridges-btn",
+          text: t("rel_more_bridges").replace(
+            "{n}",
+            String(bridges.length - 1)
+          ),
+          attr: { type: "button", "data-pf-testid": "rel-more-bridges" },
+        });
+        moreBtn.addEventListener("click", () => {
+          expanded = !expanded;
+          extraWrap.style.display = expanded ? "flex" : "none";
+          moreBtn.setText(
+            expanded
+              ? t("rel_hide_bridges")
+              : t("rel_more_bridges").replace("{n}", String(bridges.length - 1))
+          );
         });
       }
     }
