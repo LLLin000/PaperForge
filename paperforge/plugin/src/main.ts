@@ -3292,6 +3292,9 @@ export default class PaperForgePlugin extends Plugin {
     new OcrPaperDiagnosticModal(this.app, {
       paperKey,
       getClient: () => client,
+      onLocalRebuild: async (k) => {
+        await this.requestOcrRebuildDerived(k);
+      },
       onRerunOcr: async (k) => {
         await this.requestOcrRun({ kind: "papers", keys: [k] });
       },
@@ -3302,6 +3305,32 @@ export default class PaperForgePlugin extends Plugin {
         void this._openPaperVersionsModal(k);
       },
     }).open();
+  }
+
+  async requestOcrRebuildDerived(paperKey: string): Promise<void> {
+    const client = this.getClient();
+    if (client.isOperationActive()) {
+      new Notice(t("ocr_already_running") || "OCR operation already running");
+      return;
+    }
+    try {
+      const result = await client.runAction({
+        action_id: "ocr.rebuild_derived",
+        scope: { kind: "papers", keys: [paperKey] },
+      });
+      client.invalidateCache();
+      if (result.ok) {
+        new Notice(t("action_ocr_rebuild_derived") || "Rebuilt OCR output");
+      } else {
+        const msg =
+          (result.payload as { error?: { message?: string } } | undefined)
+            ?.error?.message ?? `exit code ${result.exitCode}`;
+        new Notice(`${t("ocr_error_notice") || "OCR error"}: ${msg}`, 6000);
+      }
+      this._emitStateChanged();
+    } catch (err: unknown) {
+      new Notice(err instanceof Error ? err.message : String(err), 6000);
+    }
   }
 
   private async _openPaperVersionsModal(paperKey: string): Promise<void> {

@@ -1,10 +1,15 @@
-import type {
-  EvidenceFilterKind,
-  NormalizedEvidenceHit,
+import {
+  buildMatchedExcerptWindow,
+  type EvidenceFilterKind,
+  type NormalizedEvidenceHit,
 } from "./evidence-list";
 
 export type SearchWorkflowMode = "papers" | "evidence";
 
+/**
+ * In-memory plugin-runtime search session state shared across Companion
+ * remounts while Obsidian is running (not persisted across app restarts).
+ */
 export interface DeepSearchSessionState {
   query: string;
   requestInput: string;
@@ -12,6 +17,7 @@ export interface DeepSearchSessionState {
   pinnedDeep: boolean;
   filter: EvidenceFilterKind;
   scopePaperOnly: boolean;
+  scopePaperKey: string | null;
   results: unknown[] | null;
   hasMore: boolean;
   scrollTop: number;
@@ -26,6 +32,7 @@ export class DeepSearchSessionStore {
     pinnedDeep: false,
     filter: "all",
     scopePaperOnly: false,
+    scopePaperKey: null,
     results: null,
     hasMore: false,
     scrollTop: 0,
@@ -52,7 +59,7 @@ export class DeepSearchSessionStore {
     }
   }
 
-  toggleCollect(hit: NormalizedEvidenceHit): boolean {
+  toggleCollect(hit: NormalizedEvidenceHit, query = ""): boolean {
     const key =
       hit.unitId ||
       `${hit.paperKey}:${hit.page ?? 0}:${hit.excerpt.slice(0, 32)}`;
@@ -62,7 +69,15 @@ export class DeepSearchSessionStore {
       this.notify();
       return false;
     }
-    this.collected.set(key, hit);
+    const cleanQuery = query.trim();
+    const matchedSnippet = cleanQuery
+      ? buildMatchedExcerptWindow(hit.excerpt, cleanQuery, 240).snippet
+      : hit.matchedSnippet;
+    this.collected.set(key, {
+      ...hit,
+      ...(matchedSnippet ? { matchedSnippet } : {}),
+      ...(cleanQuery ? { matchedQuery: cleanQuery } : {}),
+    });
     this.notify();
     return true;
   }

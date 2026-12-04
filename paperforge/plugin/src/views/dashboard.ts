@@ -165,9 +165,11 @@ export class PaperForgeStatusView extends ItemView {
   _searchDeep = false;
   _searchEvidenceFilter: EvidenceFilterKind = "all";
   _searchScopePaperOnly = false;
+  _searchScopedPaperKey: string | null = null;
   _searchHasMore = false;
   _searchLoadingMore = false;
   _searchModePapersEl: HTMLButtonElement | null = null;
+  _searchModeIndicatorEl: HTMLSpanElement | null = null;
   private _localDeepSearchSession = new DeepSearchSessionStore();
   _onKeyDown: ((e: KeyboardEvent) => void) | null = null;
   private _resolvedFileCache = new Map<
@@ -4263,8 +4265,12 @@ export class PaperForgeStatusView extends ItemView {
     s.state.pinnedDeep = this._searchModePinnedDeep;
     s.state.filter = this._searchEvidenceFilter;
     s.state.scopePaperOnly = this._searchScopePaperOnly;
+    s.state.scopePaperKey = this._searchScopedPaperKey;
     s.state.results = this._searchResults;
     s.state.hasMore = this._searchHasMore;
+    if (this._searchResultsEl) {
+      s.state.scrollTop = this._searchResultsEl.scrollTop;
+    }
   }
 
   private _restoreFromSession(): void {
@@ -4279,6 +4285,7 @@ export class PaperForgeStatusView extends ItemView {
       this._searchDeep = s.mode === "evidence" || s.pinnedDeep;
       this._searchEvidenceFilter = s.filter;
       this._searchScopePaperOnly = s.scopePaperOnly;
+      this._searchScopedPaperKey = s.scopePaperKey;
       this._searchResults = s.results;
       this._searchHasMore = s.hasMore;
       this._searchState = s.results.length > 0 ? "results" : "empty";
@@ -4338,6 +4345,7 @@ export class PaperForgeStatusView extends ItemView {
       text: initDeep ? "@" : "M",
       attr: { "aria-hidden": "true" },
     });
+    this._searchModeIndicatorEl = modeIndicator;
     const applyModeUi = (nextDeep: boolean, focusInput = false) => {
       this._searchModePinnedDeep = nextDeep;
       this._searchMode = nextDeep ? "@" : "M";
@@ -4389,6 +4397,15 @@ export class PaperForgeStatusView extends ItemView {
     this._searchResultsEl = this._searchContainer.createEl("div", {
       cls: "paperforge-search-results",
     });
+    this._searchResultsEl.addEventListener(
+      "scroll",
+      () => {
+        if (this._searchResultsEl) {
+          this._getSession().state.scrollTop = this._searchResultsEl.scrollTop;
+        }
+      },
+      { passive: true }
+    );
     const records = this._searchContainer.createEl("section", {
       cls: "paperforge-record-search",
     });
@@ -4543,6 +4560,9 @@ export class PaperForgeStatusView extends ItemView {
     ) {
       searchInput.value = this._searchQuery;
       this._renderSearchState();
+      if (this._searchResultsEl) {
+        this._searchResultsEl.scrollTop = this._getSession().state.scrollTop;
+      }
     } else if (searchInput && this._searchQuery.trim()) {
       searchInput.value = this._searchQuery;
       searchInput.dispatchEvent(new Event("input", { bubbles: true }));
@@ -4665,8 +4685,19 @@ export class PaperForgeStatusView extends ItemView {
     const rawVal = (this._searchInput?.value || this._searchQuery || "").trim();
     const syncDeep =
       this._searchDeep || this._searchMode === "@" || rawVal.startsWith("@");
+    if (this._searchModeIndicatorEl) {
+      this._searchModeIndicatorEl.setText(syncDeep ? "@" : "M");
+      this._searchModeIndicatorEl.toggleClass("deep", syncDeep);
+    }
+    if (this._searchModePapersEl) {
+      this._searchModePapersEl.toggleClass("is-active", !syncDeep);
+      this._searchModePapersEl.setAttribute(
+        "aria-pressed",
+        !syncDeep ? "true" : "false"
+      );
+    }
     if (this._searchModeBadgeEl) {
-      this._searchModeBadgeEl.setText(syncDeep ? "@" : "M");
+      this._searchModeBadgeEl.toggleClass("is-active", syncDeep);
       this._searchModeBadgeEl.toggleClass("deep", syncDeep);
       this._searchModeBadgeEl.setAttribute(
         "aria-pressed",
@@ -5080,6 +5111,7 @@ export class PaperForgeStatusView extends ItemView {
         isDeep && this._searchScopePaperOnly && this._currentPaperKey
           ? this._currentPaperKey
           : undefined;
+      this._searchScopedPaperKey = scopedPaper ?? null;
       const results = isDeep
         ? await client.retrieve(query, {
             deep: true,
@@ -5179,10 +5211,9 @@ export class PaperForgeStatusView extends ItemView {
     this._renderSearchState();
 
     try {
-      const scopedPaper =
-        this._searchScopePaperOnly && this._currentPaperKey
-          ? this._currentPaperKey
-          : undefined;
+      const scopedPaper = this._searchScopePaperOnly
+        ? this._searchScopedPaperKey || this._currentPaperKey || undefined
+        : undefined;
       const nextBatch = await client.retrieve(query, {
         deep: true,
         limit: 10,
@@ -5361,9 +5392,10 @@ export class PaperForgeStatusView extends ItemView {
             card.createDiv({
               cls: "pf-ev-compare-excerpt",
               text:
-                hit.excerpt.length > 220
+                hit.matchedSnippet ||
+                (hit.excerpt.length > 220
                   ? `${hit.excerpt.slice(0, 217)}...`
-                  : hit.excerpt,
+                  : hit.excerpt),
             });
             const cardActs = card.createDiv({ cls: "pf-ev-compare-actions" });
             const jumpBtn = cardActs.createEl("button", {
@@ -5463,7 +5495,7 @@ export class PaperForgeStatusView extends ItemView {
           new Notice(t("ev_citation_copied"), 2500);
         },
         onToggleCollect: (hit) => {
-          session.toggleCollect(hit);
+          session.toggleCollect(hit, activeQuery);
           this._renderSearchState();
         },
         onFilterChange: (nextFilter) => {

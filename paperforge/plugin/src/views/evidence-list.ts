@@ -31,6 +31,8 @@ export interface NormalizedEvidenceHit {
   score: number | null;
   channels: string[];
   queryIntent: string;
+  matchedSnippet?: string;
+  matchedQuery?: string;
 }
 
 export interface RenderEvidenceListOptions {
@@ -403,7 +405,8 @@ export function formatCollectedComparisonMarkdown(
       hit.page !== null ? `p.${hit.page}` : "",
     ].filter(Boolean);
     const locCell = locParts.join(" · ") || "—";
-    const excerptClean = hit.excerpt
+    const rawExcerpt = hit.matchedSnippet || hit.excerpt;
+    const excerptClean = rawExcerpt
       .replace(/\s+/g, " ")
       .replace(/\|/g, "\\|")
       .trim();
