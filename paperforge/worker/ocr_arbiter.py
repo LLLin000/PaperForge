@@ -49,6 +49,16 @@ from paperforge.worker.ocr_blueprint import (
 
 logger = logging.getLogger(__name__)
 
+
+def _import_pymupdf():
+    """Import pymupdf without triggering the deprecated `fitz` stdout warning."""
+    try:
+        import pymupdf
+        return pymupdf
+    except ImportError:  # pragma: no cover
+        import fitz
+        return fitz
+
 # ── Constants shared with export_ocr_arbiter_bundle.py (zero train/serve skew) ──
 
 _MODELS_DIR = Path(__file__).resolve().parent / "models"
@@ -772,7 +782,7 @@ class HybridOCRArbiter:
         self._pdf_hints_loaded = True
         if self._pdf_path is not None and self._pdf_path.is_file():
             try:
-                import fitz
+                fitz = _import_pymupdf()
 
                 if self._fitz_doc is None:
                     self._fitz_doc = fitz.open(str(self._pdf_path))
@@ -817,7 +827,7 @@ class HybridOCRArbiter:
             return None
         layout: PageVectorLayout | None = None
         try:
-            import fitz
+            fitz = _import_pymupdf()
 
             if self._fitz_doc is None:
                 self._fitz_doc = fitz.open(str(self._pdf_path))
@@ -875,7 +885,7 @@ class HybridOCRArbiter:
 
     def _render_pdf_page_rgb(self, page_num: int, target_w: int = 384, target_h: int = 512) -> Any | None:
         try:
-            import fitz
+            fitz = _import_pymupdf()
             import numpy as np
             from PIL import Image
 

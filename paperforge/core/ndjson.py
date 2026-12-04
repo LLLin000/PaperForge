@@ -22,8 +22,28 @@ The frozen #137 protocol event vocabulary across Python and TypeScript:
 
 from __future__ import annotations
 
+import contextlib
 import json
-from typing import Any
+import sys
+from collections.abc import Iterator
+from typing import Any, TextIO
+
+_STREAM_OUT: TextIO | None = None
+
+
+@contextlib.contextmanager
+def isolate_ndjson_stdout() -> Iterator[None]:
+    """Keep NDJSON frames on the real stdout while sending stray print()s to stderr."""
+    global _STREAM_OUT
+    prev_stream = _STREAM_OUT
+    prev_stdout = sys.stdout
+    _STREAM_OUT = prev_stdout
+    sys.stdout = sys.stderr
+    try:
+        yield
+    finally:
+        sys.stdout = prev_stdout
+        _STREAM_OUT = prev_stream
 
 
 def emit(event: str, operation: str, **fields: Any) -> None:
@@ -34,7 +54,9 @@ def emit(event: str, operation: str, **fields: Any) -> None:
         "operation": operation,
         **fields,
     }
-    print(json.dumps(payload, ensure_ascii=False), flush=True)
+    target = _STREAM_OUT if _STREAM_OUT is not None else sys.stdout
+    target.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    target.flush()
 
 
 def emit_start(operation: str, total: int | None = None, scope: Any = None) -> None:
