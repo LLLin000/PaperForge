@@ -72,6 +72,15 @@ describe("NodeProcessTransport timeout protection for active daemon work", () =>
       nativeDaemonPath: "C:\\bin\\paperforge-daemon.exe",
       spawnFn: spawnFn as unknown as typeof import("node:child_process").spawn,
     });
+    vi.spyOn(
+      transport as unknown as { _resolveDaemonTarget: () => Promise<unknown> },
+      "_resolveDaemonTarget"
+    ).mockResolvedValue({
+      path: "/fake/paperforge-daemon",
+      args: [],
+      nativeBin: "/fake/paperforge-daemon",
+      pythonWorkerExe: null,
+    });
 
     const shutdownSpy = vi.spyOn(transport, "shutdownDaemon");
 
