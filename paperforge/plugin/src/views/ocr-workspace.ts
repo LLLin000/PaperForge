@@ -201,7 +201,9 @@ export class OcrWorkspaceView extends ItemView {
   }
 
   private _scrollSelectedRowIntoView(paperKey: string): void {
-    const container = this.containerEl?.children?.[1] as HTMLElement | undefined;
+    const container = this.containerEl?.children?.[1] as
+      | HTMLElement
+      | undefined;
     if (!container) return;
     const escaped =
       typeof CSS !== "undefined" && typeof CSS.escape === "function"
@@ -581,6 +583,12 @@ export class OcrWorkspaceView extends ItemView {
     meta.createEl("span", { text: `${pct}%` });
     if (showLocal && this.progress.itemStatus) {
       meta.createEl("span", { text: this.progress.itemStatus });
+    }
+    if (showLocal) {
+      act.createEl("div", {
+        cls: "pf-bg-safe-hint",
+        text: t("bg_safe_close_hint"),
+      });
     }
   }
 

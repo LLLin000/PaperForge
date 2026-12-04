@@ -334,10 +334,16 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_search_idle_hint: "Type a keyword or @ to search paper content",
     retrieval_searching_metadata: "Searching metadata...",
     retrieval_searching_deep: "Deep searching...",
+    retrieval_searching_deep_hint:
+      "Searching full text & figures (you can keep editing the query)...",
+    retrieval_deep_enter_hint: "Press Enter to run deep search",
     retrieval_search_cancel: "Cancel",
     retrieval_results_count: "{n} result(s)",
     retrieval_empty: "No matching papers found.",
     retrieval_empty_tips: "Try broader terms or use @ deep search.",
+    retrieval_empty_deep: "No matching passages or figures found.",
+    retrieval_empty_tips_deep:
+      "Try broader concepts, shorter keywords, or switch between Library and This Paper.",
     retrieval_vectors_not_built: "Vector index not built",
     retrieval_vectors_not_built_desc:
       "Build vectors to enable @ deep search with semantic matching.",
@@ -1209,7 +1215,9 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_local_upgrade_btn: "Upgrade locally ({stale})",
     ocr_local_upgrade_modal_title: "Local Asset Upgrade",
     ocr_local_upgrade_modal_body:
-      "Locally refreshes {stale} paper(s) using the latest parser (v{version}) and refreshes the local search index automatically. Zero OCR API cost; you can stop anytime and resume later.",
+      "Locally refreshes {stale} paper(s) using the latest parser (v{version}) and refreshes the local search index automatically. Zero OCR API cost; runs in the background so you can safely close this window and continue reading or searching.",
+    bg_safe_close_hint:
+      "Running in the background — you can safely close this view and continue reading or searching. Progress stays in the status bar, and you can pause & resume anytime.",
     ocr_local_upgrade_pill_free: "Zero OCR cost",
     ocr_local_upgrade_pill_resume: "Resumable",
     ocr_local_upgrade_pill_reuse: "Vector reuse",
@@ -2558,10 +2566,16 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_search_idle_hint: "输入关键词搜索论文，或以 @ 开头搜索论文内容",
     retrieval_searching_metadata: "搜索元数据中...",
     retrieval_searching_deep: "深度搜索中...",
+    retrieval_searching_deep_hint:
+      "正在跨全文与图表检索并定位原文（可直接修改检索词重搜）…",
+    retrieval_deep_enter_hint: "按 Enter 执行深度检索",
     retrieval_search_cancel: "取消",
     retrieval_results_count: "{n} 个结果",
     retrieval_empty: "未找到匹配的论文。",
     retrieval_empty_tips: "尝试更宽泛的关键词，或使用 @ 深度搜索论文内容。",
+    retrieval_empty_deep: "未找到匹配的论文片段或图表。",
+    retrieval_empty_tips_deep:
+      "可尝试更宽泛的概念词、精简检索词，或切换「全库 / 本篇」范围。",
     retrieval_vectors_not_built: "向量索引未构建",
     retrieval_vectors_not_built_desc: "构建向量索引以启用 @ 深度语义搜索。",
     retrieval_open_vector_settings: "打开向量设置",
@@ -3204,7 +3218,9 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_local_upgrade_btn: "本地无痛升级（{stale} 篇）",
     ocr_local_upgrade_modal_title: "本地无痛升级文献资产",
     ocr_local_upgrade_modal_body:
-      "将使用最新解析规则（v{version}）在本地增量更新 {stale} 篇文献并自动刷新检索索引。零 OCR 费用，可随时暂停并在下次续跑。",
+      "将使用最新解析规则（v{version}）在本地增量更新 {stale} 篇文献并自动刷新检索索引。零 OCR 费用；任务在后台持续运行，可安全关闭此窗口继续阅读与检索，支持随时暂停并在下次续跑。",
+    bg_safe_close_hint:
+      "后台持续运行中：可安全关闭此窗口继续阅读与检索，进度保留在右下角状态栏；支持随时暂停并断点续跑。",
     ocr_local_upgrade_pill_free: "零 OCR 费用",
     ocr_local_upgrade_pill_resume: "支持断点续跑",
     ocr_local_upgrade_pill_reuse: "向量自动复用",

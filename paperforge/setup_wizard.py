@@ -94,7 +94,7 @@ class EnvChecker:
 
     def check_dependencies(self) -> CheckResult:
         r = CheckResult("Python 依赖")
-        required = {"requests": "requests", "pymupdf": "fitz", "PIL": "PIL"}
+        required = {"requests": "requests", "pymupdf": "pymupdf", "PIL": "PIL"}
         missing = []
         for pkg, import_name in required.items():
             try:

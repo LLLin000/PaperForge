@@ -492,6 +492,9 @@ interface PendingDaemonRpc {
   resolve: (stdout: string) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout> | null;
+  op?: string;
+  jobKind?: string;
+  jobId?: string;
 }
 
 interface ActiveDaemonStream {
@@ -512,6 +515,7 @@ interface DaemonSession {
   settledAny: boolean;
   pending: Map<number, PendingDaemonRpc>;
   streams: Map<string, ActiveDaemonStream>;
+  activeJobKinds: Map<string, string>;
 }
 
 export class NodeProcessTransport implements Transport {
@@ -902,6 +906,7 @@ export class NodeProcessTransport implements Transport {
       settledAny: false,
       pending: new Map(),
       streams: new Map(),
+      activeJobKinds: new Map(),
     };
     this._daemon = session;
 
@@ -1010,6 +1015,29 @@ export class NodeProcessTransport implements Transport {
                 ? (msg.data as Record<string, unknown>)
                 : {},
           };
+          if (pushEv.event === "task.updated" && pushEv.data) {
+            const jid =
+              typeof pushEv.data.job_id === "string" ? pushEv.data.job_id : "";
+            const kind =
+              typeof pushEv.data.kind === "string" ? pushEv.data.kind : "";
+            const status =
+              typeof pushEv.data.status === "string" ? pushEv.data.status : "";
+            if (jid) {
+              if (
+                status === "running" ||
+                status === "queued" ||
+                status === "cancelling"
+              ) {
+                session.activeJobKinds.set(jid, kind);
+              } else if (
+                status === "succeeded" ||
+                status === "failed" ||
+                status === "cancelled"
+              ) {
+                session.activeJobKinds.delete(jid);
+              }
+            }
+          }
           this._emitDaemonEvent(pushEv);
           continue;
         }
@@ -1025,6 +1053,7 @@ export class NodeProcessTransport implements Transport {
         const stdout = typeof msg.stdout === "string" ? msg.stdout : "";
         const stderr = typeof msg.stderr === "string" ? msg.stderr : "";
         if (code === 0) {
+          this._syncActiveJobsFromRpc(session, rpc, stdout);
           rpc.resolve(stdout);
         } else {
           const err = new Error(
@@ -1183,12 +1212,21 @@ export class NodeProcessTransport implements Transport {
             `PaperForge daemon RPC timed out after ${timeoutMs}ms`
           ) as Error & { timedOut: boolean };
           timeoutErr.timedOut = true;
-          this.shutdownDaemon();
+          if (!this._hasProtectedDaemonWork(session)) {
+            this.shutdownDaemon();
+          }
           reject(timeoutErr);
         }, timeoutMs);
       }
 
-      session.pending.set(id, { resolve, reject, timer });
+      session.pending.set(id, {
+        resolve,
+        reject,
+        timer,
+        op: typeof payload.op === "string" ? payload.op : undefined,
+        jobKind: typeof payload.kind === "string" ? payload.kind : undefined,
+        jobId: typeof payload.job_id === "string" ? payload.job_id : undefined,
+      });
       try {
         session.child.stdin?.write(line);
       } catch (err) {
@@ -1197,6 +1235,97 @@ export class NodeProcessTransport implements Transport {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  private _isProtectedJobKind(kind: string): boolean {
+    return (
+      kind === "sync" ||
+      kind === "ocr" ||
+      kind === "embed" ||
+      kind === "index" ||
+      kind === "upgrade.heal" ||
+      kind.startsWith("runtime.") ||
+      kind.startsWith("ocr.") ||
+      kind.startsWith("embed.") ||
+      kind.startsWith("index.") ||
+      kind.startsWith("memory.") ||
+      kind.startsWith("upgrade.") ||
+      kind.startsWith("background.")
+    );
+  }
+
+  private _syncActiveJobsFromRpc(
+    session: DaemonSession,
+    rpc: PendingDaemonRpc,
+    stdout: string
+  ): void {
+    if (
+      rpc.op !== "job.submit" &&
+      rpc.op !== "job.list" &&
+      rpc.op !== "job.cancel"
+    ) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(stdout) as Record<string, unknown>;
+      if (rpc.op === "job.submit" && parsed?.accepted) {
+        const job = parsed.job as Record<string, unknown> | undefined;
+        const jid = typeof job?.job_id === "string" ? job.job_id : "";
+        const kind = typeof job?.kind === "string" ? job.kind : "";
+        const status = typeof job?.status === "string" ? job.status : "running";
+        if (
+          jid &&
+          kind &&
+          (status === "running" ||
+            status === "queued" ||
+            status === "cancelling")
+        ) {
+          session.activeJobKinds.set(jid, kind);
+        }
+      } else if (rpc.op === "job.list" && Array.isArray(parsed?.active)) {
+        session.activeJobKinds.clear();
+        for (const item of parsed.active) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const jid = typeof rec.job_id === "string" ? rec.job_id : "";
+          const kind = typeof rec.kind === "string" ? rec.kind : "";
+          if (jid && kind) {
+            session.activeJobKinds.set(jid, kind);
+          }
+        }
+      } else if (
+        rpc.op === "job.cancel" &&
+        rpc.jobId &&
+        parsed?.ok &&
+        parsed?.status === "cancelled"
+      ) {
+        session.activeJobKinds.delete(rpc.jobId);
+      }
+    } catch {
+      // Non-JSON RPC payload; ignore sync
+    }
+  }
+
+  private _hasProtectedDaemonWork(session: DaemonSession): boolean {
+    if (session.streams.size > 0) return true;
+    for (const kind of session.activeJobKinds.values()) {
+      if (this._isProtectedJobKind(kind)) {
+        return true;
+      }
+    }
+    for (const rpc of session.pending.values()) {
+      if (
+        rpc.op === "job.submit" &&
+        rpc.jobKind &&
+        this._isProtectedJobKind(rpc.jobKind)
+      ) {
+        return true;
+      }
+      if (rpc.op && rpc.op.startsWith("runtime.")) {
+        return true;
+      }
+    }
+    return false;
   }
 
   shutdownDaemon(force = false): void {
@@ -1349,13 +1478,22 @@ export class NodeProcessTransport implements Transport {
             `PaperForge command timed out after ${timeout}ms: ${argv.join(" ")}`
           ) as Error & { timedOut: boolean };
           timeoutErr.timedOut = true;
-          // Kill the warm daemon so the wedged in-process request cannot leak state.
-          this.shutdownDaemon();
+          // Kill the warm daemon so the wedged in-process request cannot leak state,
+          // UNLESS a protected background job (runtime.*/ocr/embed/stream) is active.
+          if (!this._hasProtectedDaemonWork(session)) {
+            this.shutdownDaemon();
+          }
           reject(timeoutErr);
         }, timeout);
       }
 
-      session.pending.set(id, { resolve, reject, timer });
+      session.pending.set(id, {
+        resolve,
+        reject,
+        timer,
+        op: "execute",
+        jobKind: argv.find((a) => this._isProtectedJobKind(a)),
+      });
       try {
         session.child.stdin?.write(payload);
       } catch (err) {

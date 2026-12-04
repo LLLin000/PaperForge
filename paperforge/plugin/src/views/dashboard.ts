@@ -58,6 +58,7 @@ import {
 } from "./paper-interactions";
 import {
   formatEvidenceCitation,
+  getExactFocusRects,
   renderEvidenceList,
   type EvidenceFilterKind,
   type NormalizedEvidenceHit,
@@ -154,7 +155,9 @@ export class PaperForgeStatusView extends ItemView {
   _searchGeneration = 0;
   _searchState: string = "idle";
   _searchMode: "M" | "@" = "M";
+  _searchModePinnedDeep = false;
   _searchModeBadgeEl: HTMLButtonElement | null = null;
+  _searchEnterHintEl: HTMLElement | null = null;
   _searchResults: unknown[] | null = null;
   _searchActiveIndex: number = -1;
   _searchDeep = false;
@@ -314,6 +317,7 @@ export class PaperForgeStatusView extends ItemView {
     this._searchGeneration++;
     this._searchContainer = null;
     this._searchInput = null;
+    this._searchEnterHintEl = null;
     this._searchResultsEl = null;
     this._recordResultsEl = null;
     this._searchState = "idle";
@@ -1847,6 +1851,7 @@ export class PaperForgeStatusView extends ItemView {
     }
     this._renderPaperOverviewCard(view, entry);
     this._renderLivingMemoryCard(view, key);
+    this.renderSearchSection(view);
     if (
       entry.next_step === "ready" &&
       (entry.deep_reading_status === "done" ||
@@ -1924,7 +1929,6 @@ export class PaperForgeStatusView extends ItemView {
       })();
     });
     this._renderRelatedPapersSection(view, key);
-    this.renderSearchSection(view);
   }
 
   private _renderRelatedPapersSection(
@@ -2048,11 +2052,20 @@ export class PaperForgeStatusView extends ItemView {
         if (!pfPlugin?.openPaperPdf) return;
         const page = ev.pdf_anchor?.page ?? undefined;
         const rects = ev.pdf_anchor?.rects;
+        const anchorQuality = String(
+          (ev.pdf_anchor as { quality?: unknown } | undefined)?.quality ?? ""
+        ).toLowerCase();
+        const isExactBridge =
+          ev.localization_tier === "L3_exact" &&
+          anchorQuality !== "candidate" &&
+          anchorQuality !== "coarse" &&
+          anchorQuality !== "page_only";
         const focusLabel =
           ev.section_title || (page !== undefined ? `p.${page}` : undefined);
         void pfPlugin.openPaperPdf(paper.zotero_key, {
           page,
-          focusRects: rects && rects.length > 0 ? rects : undefined,
+          focusRects:
+            isExactBridge && rects && rects.length > 0 ? rects : undefined,
           focusLabel,
         });
       },
@@ -2061,6 +2074,15 @@ export class PaperForgeStatusView extends ItemView {
           ? (paper, ev) => {
               const page = ev.pdf_anchor?.page ?? undefined;
               const rects = ev.pdf_anchor?.rects;
+              const anchorQuality = String(
+                (ev.pdf_anchor as { quality?: unknown } | undefined)?.quality ??
+                  ""
+              ).toLowerCase();
+              const isExactBridge =
+                ev.localization_tier === "L3_exact" &&
+                anchorQuality !== "candidate" &&
+                anchorQuality !== "coarse" &&
+                anchorQuality !== "page_only";
               const focusLabel =
                 ev.section_title ||
                 (page !== undefined ? `p.${page}` : undefined);
@@ -2070,7 +2092,10 @@ export class PaperForgeStatusView extends ItemView {
                 page !== undefined
                   ? {
                       page,
-                      focusRects: rects && rects.length > 0 ? rects : undefined,
+                      focusRects:
+                        isExactBridge && rects && rects.length > 0
+                          ? rects
+                          : undefined,
                       focusLabel,
                     }
                   : undefined
@@ -4222,7 +4247,9 @@ export class PaperForgeStatusView extends ItemView {
       cls: "paperforge-search-input-row",
     });
     const initDeep =
-      this._searchQuery.trim().startsWith("@") || this._searchMode === "@";
+      this._searchModePinnedDeep ||
+      this._searchQuery.trim().startsWith("@") ||
+      this._searchMode === "@";
     const modeBadge = inputRow.createEl("button", {
       cls: initDeep ? "paperforge-search-mode deep" : "paperforge-search-mode",
       text: initDeep ? "@" : "M",
@@ -4239,17 +4266,24 @@ export class PaperForgeStatusView extends ItemView {
     this._searchModeBadgeEl = modeBadge;
     modeBadge.addEventListener("click", () => {
       const nextDeep = this._searchMode !== "@";
+      this._searchModePinnedDeep = nextDeep;
       this._searchMode = nextDeep ? "@" : "M";
       this._searchDeep = nextDeep;
       modeBadge.setText(nextDeep ? "@" : "M");
       modeBadge.toggleClass("deep", nextDeep);
       modeBadge.setAttribute("aria-pressed", nextDeep ? "true" : "false");
       if (this._searchInput) {
+        if (!nextDeep && this._searchInput.value.trim().startsWith("@")) {
+          const stripped = this._searchInput.value.replace(/^\s*@\s*/, "");
+          this._searchInput.value = stripped;
+          this._searchQuery = stripped;
+        }
         this._searchInput.placeholder = nextDeep
           ? t("retrieval_search_placeholder_deep")
           : t("retrieval_search_placeholder");
         this._searchInput.focus();
       }
+      this._syncSearchEnterHint();
       if ((this._searchInput?.value || "").trim()) {
         void this.executeSearch(nextDeep);
       }
@@ -4262,6 +4296,12 @@ export class PaperForgeStatusView extends ItemView {
       },
     }) as HTMLInputElement;
     this._searchInput.value = this._searchQuery;
+    this._searchEnterHintEl = this._searchContainer.createEl("div", {
+      cls: "paperforge-search-enter-hint",
+      text: t("retrieval_deep_enter_hint"),
+      attr: { "data-pf-testid": "dash-search-enter-hint" },
+    });
+    this._searchEnterHintEl.style.display = "none";
     this._searchContainer.createEl("h3", { text: t("record_papers") });
     this._searchResultsEl = this._searchContainer.createEl("div", {
       cls: "paperforge-search-results",
@@ -4286,7 +4326,9 @@ export class PaperForgeStatusView extends ItemView {
     });
 
     // Update placeholder from i18n on init
-    this._searchInput.placeholder = t("retrieval_search_placeholder");
+    this._searchInput.placeholder = initDeep
+      ? t("retrieval_search_placeholder_deep")
+      : t("retrieval_search_placeholder");
 
     // #356: focus-scoped Ctrl+Enter. The input node is re-created on every
     // re-render, so first detach the PREVIOUS binding (listeners + any push
@@ -4296,10 +4338,12 @@ export class PaperForgeStatusView extends ItemView {
     this._searchInput.addEventListener("input", () => {
       this._searchQuery = this._searchInput?.value ?? "";
       const val = (this._searchInput?.value || "").trim();
-      if (val.startsWith("@")) {
+      const isDeep = this._searchModePinnedDeep || val.startsWith("@");
+      if (isDeep) {
         this._searchMode = "@";
         modeBadge.setText("@");
         modeBadge.addClass("deep");
+        modeBadge.setAttribute("aria-pressed", "true");
         if (this._searchInput)
           this._searchInput.placeholder = t(
             "retrieval_search_placeholder_deep"
@@ -4308,6 +4352,7 @@ export class PaperForgeStatusView extends ItemView {
         this._searchMode = "M";
         modeBadge.setText("M");
         modeBadge.removeClass("deep");
+        modeBadge.setAttribute("aria-pressed", "false");
         if (this._searchInput)
           this._searchInput.placeholder = t("retrieval_search_placeholder");
       }
@@ -4323,12 +4368,13 @@ export class PaperForgeStatusView extends ItemView {
         this._renderSearchState();
         return;
       }
-      // Debounced metadata search for non-@ queries
-      if (!val.startsWith("@")) {
+      // Debounced metadata search only when not in Deep Search mode
+      if (!isDeep) {
         this._searchTimer = setTimeout(() => {
           this.executeSearch();
         }, 200);
       }
+      this._syncSearchEnterHint();
     });
 
     // Keyboard: Enter triggers search, Escape clears, arrows navigate, Ctrl+Enter forces CLI
@@ -4500,6 +4546,15 @@ export class PaperForgeStatusView extends ItemView {
     this._releaseCtrlEnterScope();
   };
 
+  _syncSearchEnterHint(): void {
+    if (!this._searchEnterHintEl) return;
+    const rawVal = (this._searchInput?.value || this._searchQuery || "").trim();
+    const isDeepMode = this._searchMode === "@" || rawVal.startsWith("@");
+    const show =
+      isDeepMode && rawVal.length > 0 && this._searchState === "idle";
+    this._searchEnterHintEl.style.display = show ? "block" : "none";
+  }
+
   _renderSearchState() {
     if (!this._searchResultsEl) return;
     this._searchResultsEl.empty();
@@ -4518,6 +4573,7 @@ export class PaperForgeStatusView extends ItemView {
         syncDeep ? "true" : "false"
       );
     }
+    this._syncSearchEnterHint();
     const state = this._searchState;
 
     switch (state) {
@@ -4528,17 +4584,29 @@ export class PaperForgeStatusView extends ItemView {
       }
       case "searching": {
         const isDeep = this._searchDeep;
-        this._searchResultsEl.createEl("div", {
+        const loadingEl = this._searchResultsEl.createEl("div", {
           cls: "paperforge-search-loading",
-          text: isDeep
-            ? t("retrieval_searching_deep")
-            : t("retrieval_searching_metadata"),
         });
-        this._searchResultsEl.setAttr("aria-live", "polite");
-        // Disable input during deep search
-        if (isDeep && this._searchInput) {
-          this._searchInput.disabled = true;
+        if (isDeep) {
+          loadingEl.createEl("div", {
+            cls: "pf-search-loading-title",
+            text: t("retrieval_searching_deep"),
+          });
+          loadingEl.createEl("div", {
+            cls: "pf-search-loading-hint",
+            text: t("retrieval_searching_deep_hint"),
+          });
+          for (let i = 0; i < 2; i++) {
+            const sk = loadingEl.createEl("div", {
+              cls: "pf-search-skeleton-card",
+            });
+            sk.createEl("div", { cls: "pf-search-skeleton-line is-short" });
+            sk.createEl("div", { cls: "pf-search-skeleton-line" });
+          }
+        } else {
+          loadingEl.setText(t("retrieval_searching_metadata"));
         }
+        this._searchResultsEl.setAttr("aria-live", "polite");
         break;
       }
       case "results": {
@@ -4559,16 +4627,54 @@ export class PaperForgeStatusView extends ItemView {
         break;
       }
       case "empty": {
+        if (this._searchDeep && this._currentPaperKey) {
+          const header = this._searchResultsEl.createEl("div", {
+            cls: "paperforge-search-results-header",
+          });
+          header.createEl("span", {
+            text: t("retrieval_results_count")
+              .replace("{n}", "0")
+              .replace("{s}", "s"),
+          });
+          const headerRight = header.createDiv({ cls: "pf-ev-header-right" });
+          const scopeGroup = headerRight.createDiv({
+            cls: "pf-ev-scope-toggle",
+          });
+          const allBtn = scopeGroup.createEl("button", {
+            cls: `pf-ev-scope-btn${!this._searchScopePaperOnly ? " is-active" : ""}`,
+            text: t("ev_scope_library"),
+            attr: { type: "button", "data-pf-testid": "ev-scope-all" },
+          });
+          const paperBtn = scopeGroup.createEl("button", {
+            cls: `pf-ev-scope-btn${this._searchScopePaperOnly ? " is-active" : ""}`,
+            text: t("ev_scope_paper"),
+            attr: { type: "button", "data-pf-testid": "ev-scope-paper" },
+          });
+          allBtn.addEventListener("click", () => {
+            this._searchScopePaperOnly = false;
+            void this.executeSearch(true);
+          });
+          paperBtn.addEventListener("click", () => {
+            this._searchScopePaperOnly = true;
+            void this.executeSearch(true);
+          });
+        }
         const emptyEl = this._searchResultsEl.createEl("div", {
           cls: "paperforge-search-empty",
         });
         emptyEl.setAttr("role", "alert");
         emptyEl.createEl("div", {
-          text: t("retrieval_empty"),
+          text: t(
+            this._searchDeep ? "retrieval_empty_deep" : "retrieval_empty"
+          ),
         });
         emptyEl.createEl("div", {
           cls: "paperforge-search-empty-tips",
-          text: t("retrieval_empty_tips"),
+          text: t(
+            this._searchDeep
+              ? "retrieval_empty_tips_deep"
+              : "retrieval_empty_tips"
+          ),
         });
         break;
       }
@@ -5068,7 +5174,7 @@ export class PaperForgeStatusView extends ItemView {
               (hit.page !== null ? `p.${hit.page}` : undefined);
             void pfPlugin.openPaperPdf(hit.paperKey, {
               page: hit.page ?? undefined,
-              focusRects: hit.rects.length > 0 ? hit.rects : undefined,
+              focusRects: getExactFocusRects(hit),
               focusLabel,
             });
             return;
@@ -5091,8 +5197,7 @@ export class PaperForgeStatusView extends ItemView {
                   hit.page !== null
                     ? {
                         page: hit.page,
-                        focusRects:
-                          hit.rects.length > 0 ? hit.rects : undefined,
+                        focusRects: getExactFocusRects(hit),
                         focusLabel,
                       }
                     : undefined
@@ -5151,7 +5256,7 @@ export class PaperForgeStatusView extends ItemView {
                 hit.page !== null
                   ? {
                       page: hit.page,
-                      focusRects: hit.rects.length > 0 ? hit.rects : undefined,
+                      focusRects: getExactFocusRects(hit),
                     }
                   : undefined
               ),

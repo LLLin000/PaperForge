@@ -217,6 +217,7 @@ def run_dispatch(args: argparse.Namespace) -> int:
     spec = ACTION_REGISTRY.get(action_id)
     is_stream = force_stream or (json_output and (spec is not None and spec.execution_mode == "stream"))
 
+    stream_ctx = None
     execution_hooks = None
     if is_stream:
         from paperforge.core.cancellation import make_cancellation_token
@@ -228,8 +229,11 @@ def run_dispatch(args: argparse.Namespace) -> int:
             emit_progress,
             emit_start,
             emit_terminal,
+            isolate_ndjson_stdout,
         )
 
+        stream_ctx = isolate_ndjson_stdout()
+        stream_ctx.__enter__()
         total = len(request.scope.keys) if request.scope.kind == "papers" else None
         emit_start(action_id, total=total, scope=request.scope.kind)
         _is_stopped, restore = make_cancellation_token()
@@ -254,79 +258,82 @@ def run_dispatch(args: argparse.Namespace) -> int:
             return None
 
     try:
-        result = run_action(
-            request,
-            context,
-            confirmed_action_id=confirmed,
-            execution_hooks=execution_hooks,
-        )
-    except ActionError as exc:
-        result = _error_result("action run", exc.code, str(exc), data=exc.data)
-        if emit_structured:
-            if is_stream:
-                emit_terminal("error", action_id, result)
+        try:
+            result = run_action(
+                request,
+                context,
+                confirmed_action_id=confirmed,
+                execution_hooks=execution_hooks,
+            )
+        except ActionError as exc:
+            result = _error_result("action run", exc.code, str(exc), data=exc.data)
+            if emit_structured:
+                if is_stream:
+                    emit_terminal("error", action_id, result)
+                else:
+                    print(result.to_json())
             else:
-                print(result.to_json())
-        else:
-            print(result.error.message if result.error else str(exc), file=sys.stderr)
+                print(result.error.message if result.error else str(exc), file=sys.stderr)
+            restore()
+            return exc.exit_code
+        except KeyboardInterrupt as exc:
+            from paperforge.actions.runner import cancelled_result
+
+            result = cancelled_result("action run", str(exc))
+            if emit_structured:
+                if is_stream:
+                    emit_terminal("cancelled", action_id, result)
+                else:
+                    print(result.to_json())
+            else:
+                print("cancelled", file=sys.stderr)
+            restore()
+            return EXIT_CANCELLED
+
         restore()
-        return exc.exit_code
-    except KeyboardInterrupt as exc:
-        from paperforge.actions.runner import cancelled_result
+        if result.error is not None and result.error.code == ErrorCode.ACTION_CANCELLED:
+            if emit_structured:
+                if is_stream:
+                    emit_terminal("cancelled", action_id, result)
+                else:
+                    print(result.to_json())
+            else:
+                print("cancelled", file=sys.stderr)
+            return EXIT_CANCELLED
 
-        result = cancelled_result("action run", str(exc))
+        # X14: a directly dispatched reconcile action settles the same W2
+        # last-attempt record as the follow-up chain (which shares
+        # ``reconcile.settle_attempt``), so the re-emission gate cannot be bypassed
+        # by invoking the action directly.  Only reconcile-derivable actions have a
+        # record worth writing; anything else would be dead state.
+        from paperforge.reconcile import RECONCILE_ACTIONS, settle_attempt
+
+        if action_id in RECONCILE_ACTIONS:
+            settle_attempt(
+                context.vault,
+                action_id=action_id,
+                scope=request.scope,
+                ok=bool(result.ok),
+                error_code=(result.error.code if result.error is not None else ""),
+            )
+
+        if result.ok and follow == "auto":
+            _run_descendants(args, request, context, result)
+
         if emit_structured:
             if is_stream:
-                emit_terminal("cancelled", action_id, result)
+                emit_terminal("result" if result.ok else "error", action_id, result)
             else:
                 print(result.to_json())
         else:
-            print("cancelled", file=sys.stderr)
-        restore()
-        return EXIT_CANCELLED
-
-    restore()
-    if result.error is not None and result.error.code == ErrorCode.ACTION_CANCELLED:
-        if emit_structured:
-            if is_stream:
-                emit_terminal("cancelled", action_id, result)
+            if result.ok:
+                print(f"ok: {action_id}")
             else:
-                print(result.to_json())
-        else:
-            print("cancelled", file=sys.stderr)
-        return EXIT_CANCELLED
-
-    # X14: a directly dispatched reconcile action settles the same W2
-    # last-attempt record as the follow-up chain (which shares
-    # ``reconcile.settle_attempt``), so the re-emission gate cannot be bypassed
-    # by invoking the action directly.  Only reconcile-derivable actions have a
-    # record worth writing; anything else would be dead state.
-    from paperforge.reconcile import RECONCILE_ACTIONS, settle_attempt
-
-    if action_id in RECONCILE_ACTIONS:
-        settle_attempt(
-            context.vault,
-            action_id=action_id,
-            scope=request.scope,
-            ok=bool(result.ok),
-            error_code=(result.error.code if result.error is not None else ""),
-        )
-
-
-    if result.ok and follow == "auto":
-        _run_descendants(args, request, context, result)
-
-    if emit_structured:
-        if is_stream:
-            emit_terminal("result" if result.ok else "error", action_id, result)
-        else:
-            print(result.to_json())
-    else:
-        if result.ok:
-            print(f"ok: {action_id}")
-        else:
-            print(f"error: {result.error.message if result.error else 'unknown'}", file=sys.stderr)
-    return 0 if result.ok else 1
+                print(f"error: {result.error.message if result.error else 'unknown'}", file=sys.stderr)
+        return 0 if result.ok else 1
+    finally:
+        if stream_ctx is not None:
+            stream_ctx.__exit__(None, None, None)
 
 def _run_descendants(args: argparse.Namespace, request: ActionRequest, context, root_result) -> None:
     """#167 P0-1: follow auto governs descendants only — after a successful

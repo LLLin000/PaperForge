@@ -359,25 +359,34 @@ def _file_condition(path: Path) -> str | None:
     try:
         if path.stat().st_size == 0:
             return "empty"
-        text = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return "unreadable"
     except OSError:
         return "permission"
-    parsed = 0
-    for line in text.splitlines():
-        if not line.strip():
-            continue
+
+    def _compute() -> str | None:
         try:
-            json.loads(line)
-            parsed += 1
-        except json.JSONDecodeError:
-            if parsed > 0:
-                return "partial"
-            return "invalid"
-    if parsed == 0:
-        return "empty"
-    return None  # every row parsed
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return "unreadable"
+        except OSError:
+            return "permission"
+        parsed = 0
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                json.loads(line)
+                parsed += 1
+            except json.JSONDecodeError:
+                if parsed > 0:
+                    return "partial"
+                return "invalid"
+        if parsed == 0:
+            return "empty"
+        return None  # every row parsed
+
+    from paperforge.core.stat_cache import cached_stat_verdict
+
+    return cached_stat_verdict([path], "jsonl_cond_v1", _compute)
 
 
 def raw_state(paper_dir: Path) -> str | None:
@@ -415,19 +424,24 @@ def _blocks_state(paper_dir: Path) -> str | None:
     # shape: the first non-blank line must be a BLOCK object (dict with an
     # identity field) — `["not a block"]` or a bare number parses as JSON
     # but is not a block.  Whole-file validation stays in doctor.
-    try:
-        with blocks.open(encoding="utf-8") as fh:
-            for line in fh:
-                if line.strip():
-                    obj = json.loads(line)
-                    if not isinstance(obj, dict):
-                        return BLOCKS_INVALID
-                    if not any(k in obj for k in ("block_id", "page", "role", "raw_order")):
-                        return BLOCKS_INVALID
-                    break
-    except Exception:  # noqa: BLE001
-        return BLOCKS_INVALID
-    return None
+    def _compute_shape() -> str | None:
+        try:
+            with blocks.open(encoding="utf-8") as fh:
+                for line in fh:
+                    if line.strip():
+                        obj = json.loads(line)
+                        if not isinstance(obj, dict):
+                            return BLOCKS_INVALID
+                        if not any(k in obj for k in ("block_id", "page", "role", "raw_order")):
+                            return BLOCKS_INVALID
+                        break
+        except Exception:  # noqa: BLE001
+            return BLOCKS_INVALID
+        return None
+
+    from paperforge.core.stat_cache import cached_stat_verdict
+
+    return cached_stat_verdict([blocks], "blocks_shape_v1", _compute_shape)
 
 
 def _tree_block_refs(tree: dict) -> set[str]:
@@ -454,31 +468,37 @@ def tree_blocks_consistency(paper_dir: Path) -> str | None:
     blocks = paper_dir / "structure" / "blocks.structured.jsonl"
     if not blocks.exists():
         return None  # blocks state is judged separately
-    block_ids: set[str] = set()
-    try:
-        for line in blocks.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            obj = json.loads(line)
-            page = obj.get("page")
-            bid = obj.get("block_id")
-            if page is not None and bid is not None:
-                block_ids.add(f"p{page}:{bid}")
-    except Exception:  # noqa: BLE001 — unreadable blocks judged separately
-        return None
     tree = paper_dir / "index" / "structure-tree.json"
     if not tree.exists():
         return None
-    try:
-        data = json.loads(tree.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001 — tree state judged separately
+
+    def _compute() -> str | None:
+        block_ids: set[str] = set()
+        try:
+            for line in blocks.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                page = obj.get("page")
+                bid = obj.get("block_id")
+                if page is not None and bid is not None:
+                    block_ids.add(f"p{page}:{bid}")
+        except Exception:  # noqa: BLE001 — unreadable blocks judged separately
+            return None
+        try:
+            data = json.loads(tree.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 — tree state judged separately
+            return None
+        if not isinstance(data, dict):
+            return None
+        dangling = _tree_block_refs(data) - block_ids
+        if dangling:
+            return TREE_INCONSISTENT
         return None
-    if not isinstance(data, dict):
-        return None
-    dangling = _tree_block_refs(data) - block_ids
-    if dangling:
-        return TREE_INCONSISTENT
-    return None
+
+    from paperforge.core.stat_cache import cached_stat_verdict
+
+    return cached_stat_verdict([blocks, tree], "tree_blocks_v1", _compute)
 
 
 def _tree_state(paper_dir: Path) -> str | None:
@@ -487,31 +507,37 @@ def _tree_state(paper_dir: Path) -> str | None:
         return TREE_MISSING
     if tree.is_dir():
         return TREE_NOT_FILE
-    try:
-        data = json.loads(tree.read_text(encoding="utf-8"))
-    except PermissionError:
-        return TREE_PERMISSION
-    except OSError:
-        return TREE_PERMISSION
-    except UnicodeDecodeError:
-        return TREE_UNREADABLE
-    except json.JSONDecodeError:
-        # Truncated/partial JSON is INVALID for a single-JSON file — there
-        # is no meaningful "partial" state (see contract §5 #6).
-        return TREE_INVALID
-    except Exception:  # noqa: BLE001 — structure
-        return TREE_INVALID
-    # shape: root dict + nodes list of dicts; empty list is valid shape
-    if not isinstance(data, dict):
-        return TREE_INVALID
-    nodes = data.get("nodes")
-    if not isinstance(nodes, list):
-        return TREE_INVALID
-    if not all(isinstance(n, dict) for n in nodes[:5]):
-        return TREE_INVALID
-    if not nodes:
-        return TREE_EMPTY
-    return None
+
+    def _compute() -> str | None:
+        try:
+            data = json.loads(tree.read_text(encoding="utf-8"))
+        except PermissionError:
+            return TREE_PERMISSION
+        except OSError:
+            return TREE_PERMISSION
+        except UnicodeDecodeError:
+            return TREE_UNREADABLE
+        except json.JSONDecodeError:
+            # Truncated/partial JSON is INVALID for a single-JSON file — there
+            # is no meaningful "partial" state (see contract §5 #6).
+            return TREE_INVALID
+        except Exception:  # noqa: BLE001 — structure
+            return TREE_INVALID
+        # shape: root dict + nodes list of dicts; empty list is valid shape
+        if not isinstance(data, dict):
+            return TREE_INVALID
+        nodes = data.get("nodes")
+        if not isinstance(nodes, list):
+            return TREE_INVALID
+        if not all(isinstance(n, dict) for n in nodes[:5]):
+            return TREE_INVALID
+        if not nodes:
+            return TREE_EMPTY
+        return None
+
+    from paperforge.core.stat_cache import cached_stat_verdict
+
+    return cached_stat_verdict([tree], "tree_state_v1", _compute)
 
 
 def _role_index_state(paper_dir: Path) -> str | None:
@@ -520,21 +546,27 @@ def _role_index_state(paper_dir: Path) -> str | None:
         return ROLE_INDEX_MISSING
     if role.is_dir():
         return ROLE_INDEX_NOT_FILE
-    try:
-        data = json.loads(role.read_text(encoding="utf-8"))
-    except PermissionError:
-        return ROLE_INDEX_PERMISSION
-    except OSError:
-        return ROLE_INDEX_PERMISSION
-    except UnicodeDecodeError:
-        return ROLE_INDEX_UNREADABLE
-    except json.JSONDecodeError:
-        return ROLE_INDEX_INVALID
-    except Exception:  # noqa: BLE001
-        return ROLE_INDEX_INVALID
-    if not isinstance(data, dict) or not any(isinstance(v, list) for v in data.values()):
-        return ROLE_INDEX_INVALID
-    return None
+
+    def _compute() -> str | None:
+        try:
+            data = json.loads(role.read_text(encoding="utf-8"))
+        except PermissionError:
+            return ROLE_INDEX_PERMISSION
+        except OSError:
+            return ROLE_INDEX_PERMISSION
+        except UnicodeDecodeError:
+            return ROLE_INDEX_UNREADABLE
+        except json.JSONDecodeError:
+            return ROLE_INDEX_INVALID
+        except Exception:  # noqa: BLE001
+            return ROLE_INDEX_INVALID
+        if not isinstance(data, dict) or not any(isinstance(v, list) for v in data.values()):
+            return ROLE_INDEX_INVALID
+        return None
+
+    from paperforge.core.stat_cache import cached_stat_verdict
+
+    return cached_stat_verdict([role], "role_index_v1", _compute)
 
 
 def _published_state(paper_dir: Path) -> str | None:

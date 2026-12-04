@@ -7,6 +7,8 @@ while guarding against sub-second filesystem timestamp ambiguity ("racy-git"
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import hashlib
 import os
 import sqlite3
@@ -14,16 +16,19 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 #: Never trust cached mtime/size for files modified within the last 2 seconds.
 RACY_WINDOW_NS = 2_000_000_000
 _MEMORY_MAX_ENTRIES = 8192
 _COMPOSITE_PREFIX = "concat::"
+_NONE_SENTINEL = "__NONE__"
 
 _LOCK = threading.Lock()
 _MEM_CACHE: OrderedDict[str, tuple[int, int, int, str]] = OrderedDict()
+_THREAD_STATE = threading.local()
+_POOLED_CONNS: list[sqlite3.Connection] = []
 
 
 def resolve_user_cache_dir() -> Path:
@@ -67,10 +72,7 @@ def _mem_put(key: str, sig: tuple[int, int, int], digest: str) -> None:
             _MEM_CACHE.popitem(last=False)
 
 
-def _db_connect() -> sqlite3.Connection:
-    db_path = _stat_cache_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=2.0)
+def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute(
@@ -84,23 +86,138 @@ def _db_connect() -> sqlite3.Connection:
         );
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS file_stat_verdicts (
+            cache_key TEXT PRIMARY KEY,
+            size_bytes INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            ctime_ns INTEGER NOT NULL,
+            verdict TEXT NOT NULL
+        );
+        """
+    )
+
+
+def _get_thread_conns() -> dict[str, sqlite3.Connection]:
+    conns = getattr(_THREAD_STATE, "conns", None)
+    if conns is None:
+        conns = {}
+        _THREAD_STATE.conns = conns
+    return conns
+
+
+def _db_connect() -> sqlite3.Connection:
+    db_path = _stat_cache_db_path().resolve()
+    key = str(db_path)
+    conns = _get_thread_conns()
+    conn = conns.get(key)
+    if conn is not None:
+        try:
+            conn.execute("SELECT 1")
+            return conn
+        except sqlite3.Error:
+            conns.pop(key, None)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=2.0)
+    _init_schema(conn)
+    conns[key] = conn
+    with _LOCK:
+        _POOLED_CONNS.append(conn)
     return conn
 
 
-def _db_get(key: str, sig: tuple[int, int, int]) -> str | None:
+def reset_stat_cache_connections() -> None:
+    """Close all pooled SQLite connections (safe for Windows temp-dir cleanup)."""
+    conns = getattr(_THREAD_STATE, "conns", None)
+    if conns is not None:
+        conns.clear()
+    with _LOCK:
+        for conn in _POOLED_CONNS:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        _POOLED_CONNS.clear()
+
+
+atexit.register(reset_stat_cache_connections)
+
+
+@contextlib.contextmanager
+def bypass_stat_cache() -> Iterator[None]:
+    """Force fresh stat/hash/verdict computation without reading or writing cache."""
+    depth = getattr(_THREAD_STATE, "bypass_depth", 0)
+    _THREAD_STATE.bypass_depth = depth + 1
+    try:
+        yield
+    finally:
+        _THREAD_STATE.bypass_depth = depth
+
+
+def _is_stat_cache_bypassed() -> bool:
+    return getattr(_THREAD_STATE, "bypass_depth", 0) > 0 or (
+        os.environ.get("PAPERFORGE_BYPASS_STAT_CACHE", "").strip() == "1"
+    )
+
+
+def _mix_stat_identity(stats: Sequence[os.stat_result]) -> int:
+    """Compute a 62-bit fingerprint over size, mtime_ns, ctime_ns, and inode."""
+    h = hashlib.sha256()
+    for st in stats:
+        part = (
+            f"{int(st.st_size)}:{int(st.st_mtime_ns)}:"
+            f"{int(getattr(st, 'st_ctime_ns', 0))}:{int(getattr(st, 'st_ino', 0))}|"
+        )
+        h.update(part.encode("ascii"))
+    return int.from_bytes(h.digest()[:8], "big") & ((1 << 62) - 1)
+
+
+@contextlib.contextmanager
+def batch_stat_cache() -> Iterator[None]:
+    """Defer SQLite commits across a batch of stat-cache writes on this thread."""
+    depth = getattr(_THREAD_STATE, "batch_depth", 0)
+    _THREAD_STATE.batch_depth = depth + 1
+    try:
+        yield
+    finally:
+        _THREAD_STATE.batch_depth = depth
+        if depth == 0:
+            dirty = getattr(_THREAD_STATE, "dirty_keys", None)
+            if dirty:
+                conns = _get_thread_conns()
+                for k in list(dirty):
+                    conn = conns.get(k)
+                    if conn is not None:
+                        try:
+                            conn.commit()
+                        except sqlite3.Error:
+                            pass
+                dirty.clear()
+
+
+def _maybe_commit(conn: sqlite3.Connection, db_key: str) -> None:
+    if getattr(_THREAD_STATE, "batch_depth", 0) > 0:
+        dirty = getattr(_THREAD_STATE, "dirty_keys", None)
+        if dirty is None:
+            dirty = set()
+            _THREAD_STATE.dirty_keys = dirty
+        dirty.add(db_key)
+    else:
+        conn.commit()
+
+
+def _db_get(key: str, sig: tuple[int, int, int], *, table: str = "file_stat_hashes", val_col: str = "sha256") -> str | None:
     try:
         db_path = _stat_cache_db_path()
         if not db_path.is_file():
             return None
         conn = _db_connect()
-        try:
-            row = conn.execute(
-                "SELECT size_bytes, mtime_ns, ctime_ns, sha256 "
-                "FROM file_stat_hashes WHERE cache_key = ?",
-                (key,),
-            ).fetchone()
-        finally:
-            conn.close()
+        row = conn.execute(
+            f"SELECT size_bytes, mtime_ns, ctime_ns, {val_col} "
+            f"FROM {table} WHERE cache_key = ?",
+            (key,),
+        ).fetchone()
         if row and (int(row[0]), int(row[1]), int(row[2])) == sig:
             return str(row[3])
     except (sqlite3.Error, OSError):
@@ -108,21 +225,19 @@ def _db_get(key: str, sig: tuple[int, int, int]) -> str | None:
     return None
 
 
-def _db_put(key: str, sig: tuple[int, int, int], digest: str) -> None:
+def _db_put(key: str, sig: tuple[int, int, int], val: str, *, table: str = "file_stat_hashes", val_col: str = "sha256") -> None:
     try:
+        db_key = str(_stat_cache_db_path().resolve())
         conn = _db_connect()
-        try:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO file_stat_hashes
-                    (cache_key, size_bytes, mtime_ns, ctime_ns, sha256)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (key, sig[0], sig[1], sig[2], digest),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        conn.execute(
+            f"""
+            INSERT OR REPLACE INTO {table}
+                (cache_key, size_bytes, mtime_ns, ctime_ns, {val_col})
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (key, sig[0], sig[1], sig[2], val),
+        )
+        _maybe_commit(conn, db_key)
     except (sqlite3.Error, OSError):
         pass
 
@@ -138,10 +253,12 @@ def _stream_sha256_hex(path: Path) -> str:
 def cached_sha256_hex(path: Path) -> str:
     """Return SHA-256 hex digest for *path*, backed by a racy-git-safe stat cache."""
     resolved = Path(path).resolve()
+    if _is_stat_cache_bypassed():
+        return _stream_sha256_hex(resolved)
     st = resolved.stat()
     now_ns = time.time_ns()
     is_racy = abs(now_ns - st.st_mtime_ns) < RACY_WINDOW_NS
-    sig = (int(st.st_size), int(st.st_mtime_ns), int(getattr(st, "st_ctime_ns", 0)))
+    sig = (int(st.st_size), int(st.st_mtime_ns), _mix_stat_identity((st,)))
     key = str(resolved)
 
     if not is_racy:
@@ -172,16 +289,12 @@ def cached_concat_sha256_hex(paths: Sequence[Path]) -> str | None:
         stats.append(resolved.stat())
 
     now_ns = time.time_ns()
-    all_non_racy = all(abs(now_ns - st.st_mtime_ns) >= RACY_WINDOW_NS for st in stats)
+    bypass = _is_stat_cache_bypassed()
+    all_non_racy = (not bypass) and all(abs(now_ns - st.st_mtime_ns) >= RACY_WINDOW_NS for st in stats)
 
     # Pack all constituent stat stamps into a deterministic single key + aggregate sig.
     composite_key = _COMPOSITE_PREFIX + "|".join(str(p) for p in resolved_paths)
-    total_size = sum(int(st.st_size) for st in stats)
-    max_mtime = max((int(st.st_mtime_ns) for st in stats), default=0)
-    mix_ctime = 0
-    for st in stats:
-        mix_ctime = (mix_ctime * 1315423911 + int(st.st_mtime_ns) + int(st.st_size)) & ((1 << 62) - 1)
-    agg_sig = (total_size, max_mtime, mix_ctime)
+    agg_sig = _aggregate_stat_sig(stats)
 
     if all_non_racy:
         cached = _mem_get(composite_key, agg_sig)
@@ -203,6 +316,51 @@ def cached_concat_sha256_hex(paths: Sequence[Path]) -> str | None:
         _mem_put(composite_key, agg_sig, hex_digest)
         _db_put(composite_key, agg_sig, hex_digest)
     return hex_digest
+
+
+def _aggregate_stat_sig(stats: Sequence[os.stat_result]) -> tuple[int, int, int]:
+    total_size = sum(int(st.st_size) for st in stats)
+    max_mtime = max((int(st.st_mtime_ns) for st in stats), default=0)
+    return (total_size, max_mtime, _mix_stat_identity(stats))
+
+
+def cached_stat_verdict(
+    paths: Sequence[Path],
+    namespace: str,
+    compute: Callable[[], str | None],
+) -> str | None:
+    """Return a stat-cached string/None verdict for *paths*, guarded by RACY_WINDOW_NS."""
+    if _is_stat_cache_bypassed():
+        return compute()
+    resolved_paths: list[Path] = []
+    stats: list[os.stat_result] = []
+    for raw in paths:
+        resolved = Path(raw).resolve()
+        if not resolved.is_file():
+            return compute()
+        resolved_paths.append(resolved)
+        stats.append(resolved.stat())
+
+    now_ns = time.time_ns()
+    all_non_racy = all(abs(now_ns - st.st_mtime_ns) >= RACY_WINDOW_NS for st in stats)
+    cache_key = f"verdict::{namespace}::" + "|".join(str(p) for p in resolved_paths)
+    agg_sig = _aggregate_stat_sig(stats)
+
+    if all_non_racy:
+        cached = _mem_get(cache_key, agg_sig)
+        if cached is not None:
+            return None if cached == _NONE_SENTINEL else cached
+        cached = _db_get(cache_key, agg_sig, table="file_stat_verdicts", val_col="verdict")
+        if cached is not None:
+            _mem_put(cache_key, agg_sig, cached)
+            return None if cached == _NONE_SENTINEL else cached
+
+    verdict = compute()
+    if all_non_racy:
+        encoded = _NONE_SENTINEL if verdict is None else str(verdict)
+        _mem_put(cache_key, agg_sig, encoded)
+        _db_put(cache_key, agg_sig, encoded, table="file_stat_verdicts", val_col="verdict")
+    return verdict
 
 
 def clear_memory_cache() -> None:

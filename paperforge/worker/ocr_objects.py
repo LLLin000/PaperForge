@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import multiprocessing
 import os
 import re
+import sys
 import tempfile
 import threading
 from collections.abc import Callable
@@ -165,8 +167,9 @@ def render_workers_default() -> int:
     """Parallel render workers; ``PAPERFORGE_RENDER_WORKERS`` overrides (0/1 = off).
 
     Default is conservative (<= 4, at most half the cores) because the daemon's
-    raster budget counts jobs, not processes. Pixels are identical to the
-    in-process path (same MuPDF, matrix and colorspace).
+    raster budget counts jobs, not processes. Never spawn a nested process pool
+    from inside a batch rebuild worker or on Windows spawn hosts where process
+    startup outweighs in-process MuPDF rendering.
     """
     raw = os.environ.get("PAPERFORGE_RENDER_WORKERS", "").strip()
     if raw:
@@ -174,6 +177,15 @@ def render_workers_default() -> int:
             return max(0, int(raw))
         except ValueError:
             return 0
+    if os.environ.get("PAPERFORGE_IN_REBUILD_WORKER") == "1":
+        return 1
+    try:
+        if multiprocessing.current_process().name != "MainProcess":
+            return 1
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        return 1
     return max(1, min(4, (os.cpu_count() or 2) // 2))
 
 

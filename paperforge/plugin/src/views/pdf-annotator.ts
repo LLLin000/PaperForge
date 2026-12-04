@@ -213,6 +213,7 @@ export class PaperForgePdfView extends ItemView {
   private _lastViewportWidth = 0;
   private _currentPage = 1;
   private _sidebarOpen = true;
+  private _sidebarUserToggled = false;
   private _sidebarTab: SidebarTab = "annotations";
   private _markupOpen = false;
   private _activeTool: MarkupTool = "select";
@@ -550,6 +551,11 @@ export class PaperForgePdfView extends ItemView {
       const w = this.contentEl?.clientWidth || 0;
       if (w > 0) {
         this.contentEl.classList.toggle("is-narrow", w <= 680);
+        if (w <= 560 && !this._sidebarUserToggled && this._sidebarOpen) {
+          this._sidebarOpen = false;
+          this._syncChromeState();
+          this._revokeThumbUrls();
+        }
         if (this._fitWidth && Math.abs(w - this._lastViewportWidth) > 8) {
           this._lastViewportWidth = w;
           if (this._resizeFitTimer) clearTimeout(this._resizeFitTimer);
@@ -942,6 +948,7 @@ export class PaperForgePdfView extends ItemView {
       active: this._sidebarOpen,
     });
     this._sideToggleBtn.addEventListener("click", () => {
+      this._sidebarUserToggled = true;
       this._sidebarOpen = !this._sidebarOpen;
       this._syncChromeState();
       if (!this._sidebarOpen) {
@@ -1249,6 +1256,10 @@ export class PaperForgePdfView extends ItemView {
       },
       { passive: false }
     );
+    const initialWidth = this.contentEl?.clientWidth || 0;
+    if (initialWidth > 0 && initialWidth <= 560 && !this._sidebarUserToggled) {
+      this._sidebarOpen = false;
+    }
     this._syncChromeState();
     this._renderSidebarBody();
   }

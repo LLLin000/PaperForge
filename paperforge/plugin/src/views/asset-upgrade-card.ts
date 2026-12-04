@@ -72,6 +72,11 @@ export function renderAssetUpgradeCard(
       },
     });
 
+    card.createEl("div", {
+      cls: "pf-bg-safe-hint",
+      text: t("bg_safe_close_hint"),
+    });
+
     if (opts.canStop && opts.onStop) {
       const actions = card.createDiv({ cls: "pf-asset-upgrade-actions" });
       const stopBtn = actions.createEl("button", {
