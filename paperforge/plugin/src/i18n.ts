@@ -334,10 +334,16 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_search_idle_hint: "Type a keyword or @ to search paper content",
     retrieval_searching_metadata: "Searching metadata...",
     retrieval_searching_deep: "Deep searching...",
+    retrieval_searching_deep_hint:
+      "Searching full text & figures (you can keep editing the query)...",
+    retrieval_deep_enter_hint: "Press Enter to run deep search",
     retrieval_search_cancel: "Cancel",
     retrieval_results_count: "{n} result(s)",
     retrieval_empty: "No matching papers found.",
     retrieval_empty_tips: "Try broader terms or use @ deep search.",
+    retrieval_empty_deep: "No matching passages or figures found.",
+    retrieval_empty_tips_deep:
+      "Try broader concepts, shorter keywords, or switch between Library and This Paper.",
     retrieval_vectors_not_built: "Vector index not built",
     retrieval_vectors_not_built_desc:
       "Build vectors to enable @ deep search with semantic matching.",
@@ -2560,10 +2566,16 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_search_idle_hint: "输入关键词搜索论文，或以 @ 开头搜索论文内容",
     retrieval_searching_metadata: "搜索元数据中...",
     retrieval_searching_deep: "深度搜索中...",
+    retrieval_searching_deep_hint:
+      "正在跨全文与图表检索并定位原文（可直接修改检索词重搜）…",
+    retrieval_deep_enter_hint: "按 Enter 执行深度检索",
     retrieval_search_cancel: "取消",
     retrieval_results_count: "{n} 个结果",
     retrieval_empty: "未找到匹配的论文。",
     retrieval_empty_tips: "尝试更宽泛的关键词，或使用 @ 深度搜索论文内容。",
+    retrieval_empty_deep: "未找到匹配的论文片段或图表。",
+    retrieval_empty_tips_deep:
+      "可尝试更宽泛的概念词、精简检索词，或切换「全库 / 本篇」范围。",
     retrieval_vectors_not_built: "向量索引未构建",
     retrieval_vectors_not_built_desc: "构建向量索引以启用 @ 深度语义搜索。",
     retrieval_open_vector_settings: "打开向量设置",

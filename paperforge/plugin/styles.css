@@ -4626,11 +4626,62 @@ body.pf-theme-obsidian,
   font-size: 11px;
 }
 
+.paperforge-search-enter-hint {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .paperforge-search-loading {
   text-align: center;
-  padding: 20px;
+  padding: 16px 8px;
   color: var(--text-muted);
   font-size: 13px;
+}
+
+.pf-search-loading-title {
+  font-weight: 500;
+  color: var(--text-normal);
+  margin-bottom: 4px;
+}
+
+.pf-search-loading-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 12px;
+}
+
+.pf-search-skeleton-card {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background: var(--background-secondary);
+}
+
+.pf-search-skeleton-line {
+  height: 10px;
+  border-radius: 4px;
+  background: var(--background-modifier-border);
+  animation: pf-skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+.pf-search-skeleton-line + .pf-search-skeleton-line {
+  margin-top: 8px;
+}
+
+.pf-search-skeleton-line.is-short {
+  width: 55%;
+}
+
+@keyframes pf-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.9;
+  }
 }
 
 .paperforge-search-error {
@@ -12737,6 +12788,17 @@ input[type="checkbox"].pf-switch:checked::after {
   flex-wrap: wrap;
   gap: 6px;
   padding: 6px 8px !important;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.pf-pdf-view.is-narrow .pf-pdf-markup-bar,
+.pf-gallery-canvas.is-narrow .pf-pdf-view .pf-pdf-markup-bar {
+  height: auto !important;
+  min-height: 36px !important;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 8px !important;
   max-width: 100%;
   box-sizing: border-box;
 }
