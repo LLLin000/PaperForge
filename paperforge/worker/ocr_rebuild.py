@@ -786,27 +786,46 @@ def _rebuild_one_paper(vault: Path, key: str) -> dict:
     except Exception:  # noqa: BLE001 — version-payload repair is best-effort
         pass
     return {"key": key, "status": "ok"}
+def _init_rebuild_worker() -> None:
+    """Mark child workers so nested page-render process pools stay disabled."""
+    import os
+
+    os.environ["PAPERFORGE_IN_REBUILD_WORKER"] = "1"
+
+
 def _run_parallel_rebuild(
     vault: Path, keys: list[str], workers: int,
     on_progress: Callable[[str], None] | None = None,
     stop_check: Callable[[], bool] | None = None,
 ) -> list[dict]:
-    """Run rebuild in parallel using a chunked process pool.
+    """Run rebuild in parallel using a bounded sliding-window process pool.
 
-    #126 (G5): work is submitted in chunks of `workers` so stop_check can
-    take effect between chunks; in-flight futures always finish.
+    Keeps up to `workers` futures active without chunk-barrier stalls while
+    honoring `stop_check` before every new submission; in-flight futures finish.
     """
-    from concurrent.futures import ProcessPoolExecutor, as_completed
+    from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 
     results: list[dict] = []
-    with ProcessPoolExecutor(max_workers=workers) as executor:
-        for start in range(0, len(keys), workers):
-            if stop_check is not None and stop_check():
+    key_iter = iter(keys)
+    pending: dict = {}
+
+    with ProcessPoolExecutor(max_workers=workers, initializer=_init_rebuild_worker) as executor:
+        while True:
+            while len(pending) < workers:
+                if stop_check is not None and stop_check():
+                    break
+                try:
+                    k = next(key_iter)
+                except StopIteration:
+                    break
+                pending[executor.submit(_rebuild_one_paper, vault, k)] = k
+
+            if not pending:
                 break
-            chunk = keys[start:start + workers]
-            futures = {executor.submit(_rebuild_one_paper, vault, k): k for k in chunk}
-            for future in as_completed(futures):
-                key = futures[future]
+
+            done_futs, _ = wait(pending.keys(), return_when=FIRST_COMPLETED)
+            for future in done_futs:
+                key = pending.pop(future)
                 try:
                     result = future.result()
                     results.append(result)
@@ -815,6 +834,9 @@ def _run_parallel_rebuild(
                     results.append(result)
                 if on_progress is not None:
                     on_progress(key, result)
+
+            if stop_check is not None and stop_check() and not pending:
+                break
     return results
 
 
