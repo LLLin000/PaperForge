@@ -644,7 +644,10 @@ def _probe_lineage(
 
 def probe_lineage(vault: Path) -> dict[str, Any]:
     """Full-library lineage observation, including residual carriers."""
-    return _probe_lineage(vault)
+    from paperforge.core.stat_cache import batch_stat_cache
+
+    with batch_stat_cache():
+        return _probe_lineage(vault)
 
 
 def observe_lineage_papers(
