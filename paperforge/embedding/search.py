@@ -300,6 +300,7 @@ def hybrid_search(
     offset: int = 0,
     max_per_paper: int | None = 2,
     reranker: Reranker | None = None,
+    evidence_type: str | None = None,
 ) -> list[dict]:
     """Hybrid search: 3-channel recall (BM25 + Body Vec + Object Vec) with DS-1A R6 ranking.
 
@@ -329,7 +330,12 @@ def hybrid_search(
             pass
         safe_offset = max(0, int(offset))
         cand_limit = max((safe_offset + max(0, int(limit))) * 3, 30)
-        bm25_results: list[dict] = _bm25_search(conn, query_variants, cand_limit, paper_id=paper_id, domain=domain)
+        ev_filter = (evidence_type or "all").strip().lower()
+        bm25_results: list[dict] = (
+            []
+            if ev_filter == "object"
+            else _bm25_search(conn, query_variants, cand_limit, paper_id=paper_id, domain=domain)
+        )
         try:
             vec_results: list[dict] = _vec_search(
                 conn, vault, query, cand_limit, paper_id=paper_id,
@@ -338,6 +344,12 @@ def hybrid_search(
         except Exception:
             vec_results = []
 
+        obj_lex_results: list[dict] = (
+            []
+            if ev_filter == "body"
+            else _object_lexical_search(conn, query_variants, cand_limit, paper_id=paper_id, domain=domain)
+        )
+
         from paperforge.services.index_pipeline import (
             batch_check_ocr_invalidated,
             is_paper_ocr_invalidated,
@@ -345,7 +357,7 @@ def hybrid_search(
 
         candidate_pids = list(dict.fromkeys(
             str(r.get("paper_id") or "").strip()
-            for r in (bm25_results + vec_results)
+            for r in (bm25_results + vec_results + obj_lex_results)
             if str(r.get("paper_id") or "").strip()
         ))
         is_patched = (
@@ -369,9 +381,25 @@ def hybrid_search(
 
         bm25_results = [r for r in bm25_results if _not_invalidated(str(r.get("paper_id") or ""))]
         vec_results = [r for r in vec_results if _not_invalidated(str(r.get("paper_id") or ""))]
+        obj_lex_results = [r for r in obj_lex_results if _not_invalidated(str(r.get("paper_id") or ""))]
 
-        body_vec_hits = [r for r in vec_results if _canon_source(r.get("source")) == "body"]
-        object_vec_hits = [r for r in vec_results if _canon_source(r.get("source")) == "object"]
+        body_vec_hits = (
+            []
+            if ev_filter == "object"
+            else [r for r in vec_results if _canon_source(r.get("source")) == "body"]
+        )
+        object_vec_hits = (
+            []
+            if ev_filter == "body"
+            else [r for r in vec_results if _canon_source(r.get("source")) == "object"]
+        )
+        if obj_lex_results:
+            seen_obj = {(str(r.get("paper_id") or ""), str(r.get("unit_id") or "")) for r in object_vec_hits}
+            for o_hit in obj_lex_results:
+                key = (str(o_hit.get("paper_id") or ""), str(o_hit.get("unit_id") or ""))
+                if key not in seen_obj:
+                    seen_obj.add(key)
+                    object_vec_hits.append(o_hit)
         pool = build_candidate_pool(query, bm25_results, body_vec_hits, object_vec_hits)
         # Single-paper scoped reading disables per-paper diversity cap
         effective_cap = None if paper_id else max_per_paper
@@ -672,6 +700,93 @@ def _bm25_search(
                     }
                 )
 
+    results.sort(key=lambda r: r["bm25_score"], reverse=True)
+    return results[:limit]
+
+
+def _object_lexical_search(
+    conn: sqlite3.Connection,
+    query_variants: list[str],
+    limit: int,
+    paper_id: str | None = None,
+    domain: str | None = None,
+) -> list[dict]:
+    """Lexical caption/context recall over ``object_units`` (figures & tables)."""
+    seen: set[tuple[str, str]] = set()
+    results: list[dict] = []
+    for qv in query_variants:
+        tokens = [tok for tok in re.findall(r"[\w\u4e00-\u9fff]+", qv) if len(tok) >= 2]
+        if not tokens:
+            raw = qv.strip()
+            tokens = [raw] if raw else []
+        if not tokens:
+            continue
+        like_clauses = []
+        params: list = []
+        for tok in tokens:
+            pat = f"%{_escape_like(tok)}%"
+            like_clauses.append(
+                "(LOWER(ou.caption_text) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(ou.nearby_body_text) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(ou.object_label) LIKE LOWER(?) ESCAPE '\\')"
+            )
+            params.extend([pat, pat, pat])
+        sql = f"""SELECT
+                ou.unit_id,
+                ou.paper_id,
+                ou.object_kind,
+                ou.object_label,
+                ou.caption_text,
+                ou.nearby_body_text,
+                ou.section_path,
+                p.title,
+                p.first_author,
+                p.year,
+                p.journal,
+                p.domain
+               FROM object_units ou
+               JOIN papers p ON ou.paper_id = p.zotero_key
+               WHERE ou.indexable = 1 AND ({" AND ".join(like_clauses)})"""
+        if paper_id:
+            sql += " AND ou.paper_id = ?"
+            params.append(paper_id)
+        if domain:
+            sql += " AND LOWER(p.domain) = LOWER(?)"
+            params.append(domain)
+        sql += " LIMIT ?"
+        params.append(limit)
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except Exception as exc:
+            logger.debug("Object lexical search failed for %r: %s", qv, exc)
+            continue
+        lex_score = round(min(0.88, 0.45 + 0.1 * len(tokens)), 4)
+        for row in rows:
+            key = (row["unit_id"], row["paper_id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            caption = (row["caption_text"] or "").strip()
+            nearby = (row["nearby_body_text"] or "").strip()
+            results.append(
+                {
+                    "unit_id": row["unit_id"],
+                    "paper_id": row["paper_id"],
+                    "source": "object",
+                    "object_kind": row["object_kind"],
+                    "object_label": row["object_label"],
+                    "caption_text": caption,
+                    "title": row["title"],
+                    "first_author": row["first_author"],
+                    "year": row["year"],
+                    "journal": row["journal"],
+                    "domain": row["domain"],
+                    "text": caption or nearby,
+                    "heading": row["object_label"],
+                    "bm25_score": lex_score,
+                    "vec_score": 0.0,
+                }
+            )
     results.sort(key=lambda r: r["bm25_score"], reverse=True)
     return results[:limit]
 

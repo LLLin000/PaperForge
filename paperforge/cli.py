@@ -384,6 +384,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_retrieve.add_argument("--no-expand", dest="expand", action="store_false", help="Disable context expansion")
     p_retrieve.add_argument("--paper", help="Scope retrieval to a single paper by zotero key")
     p_retrieve.add_argument("--domain", help="Scope retrieval to a single domain")
+    p_retrieve.add_argument(
+        "--evidence-type",
+        choices=("all", "body", "object"),
+        default="all",
+        help="Filter whole-library retrieval to body passages, figure/table objects, or all",
+    )
 
     # Render-layer consistency audit (read-only V1)
     p_render = sub.add_parser("render", help="Audit rendered paper artifacts")
