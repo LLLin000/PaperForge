@@ -12770,8 +12770,12 @@ input[type="checkbox"].pf-switch:checked::after {
 
 .pf-pdf-view.is-narrow .pf-pdf-sidebar,
 .pf-gallery-canvas.is-narrow .pf-pdf-view .pf-pdf-sidebar {
-  width: 152px;
-  min-width: 132px;
+  width: 136px;
+  min-width: 120px;
+}
+
+.pf-pdf-sidebar-empty {
+  overflow-wrap: anywhere;
 }
 
 .pf-gallery-canvas.is-narrow .pf-pdf-page {
@@ -20360,4 +20364,12 @@ body.theme-dark.pf-theme-obsidian,
   border-radius: 999px;
   background: var(--pf-accent, var(--interactive-accent));
   transition: width 180ms var(--pf-ease-out, ease);
+}
+
+.pf-bg-safe-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--pf-text-muted, var(--text-muted));
+  padding-top: 4px;
+  border-top: 1px dashed var(--pf-border, var(--background-modifier-border));
 }

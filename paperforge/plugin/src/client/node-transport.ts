@@ -512,6 +512,7 @@ interface DaemonSession {
   settledAny: boolean;
   pending: Map<number, PendingDaemonRpc>;
   streams: Map<string, ActiveDaemonStream>;
+  activeJobKinds: Map<string, string>;
 }
 
 export class NodeProcessTransport implements Transport {
@@ -902,6 +903,7 @@ export class NodeProcessTransport implements Transport {
       settledAny: false,
       pending: new Map(),
       streams: new Map(),
+      activeJobKinds: new Map(),
     };
     this._daemon = session;
 
@@ -1010,6 +1012,29 @@ export class NodeProcessTransport implements Transport {
                 ? (msg.data as Record<string, unknown>)
                 : {},
           };
+          if (pushEv.event === "task.updated" && pushEv.data) {
+            const jid =
+              typeof pushEv.data.job_id === "string" ? pushEv.data.job_id : "";
+            const kind =
+              typeof pushEv.data.kind === "string" ? pushEv.data.kind : "";
+            const status =
+              typeof pushEv.data.status === "string" ? pushEv.data.status : "";
+            if (jid) {
+              if (
+                status === "running" ||
+                status === "queued" ||
+                status === "cancelling"
+              ) {
+                session.activeJobKinds.set(jid, kind);
+              } else if (
+                status === "succeeded" ||
+                status === "failed" ||
+                status === "cancelled"
+              ) {
+                session.activeJobKinds.delete(jid);
+              }
+            }
+          }
           this._emitDaemonEvent(pushEv);
           continue;
         }
@@ -1183,7 +1208,9 @@ export class NodeProcessTransport implements Transport {
             `PaperForge daemon RPC timed out after ${timeoutMs}ms`
           ) as Error & { timedOut: boolean };
           timeoutErr.timedOut = true;
-          this.shutdownDaemon();
+          if (!this._hasProtectedDaemonWork(session)) {
+            this.shutdownDaemon();
+          }
           reject(timeoutErr);
         }, timeoutMs);
       }
@@ -1197,6 +1224,23 @@ export class NodeProcessTransport implements Transport {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  private _hasProtectedDaemonWork(session: DaemonSession): boolean {
+    if (session.streams.size > 0) return true;
+    for (const kind of session.activeJobKinds.values()) {
+      if (
+        kind === "runtime.install" ||
+        kind === "runtime.update" ||
+        kind === "runtime.repair" ||
+        kind === "ocr" ||
+        kind === "embed" ||
+        kind === "upgrade.heal"
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   shutdownDaemon(force = false): void {
@@ -1349,8 +1393,11 @@ export class NodeProcessTransport implements Transport {
             `PaperForge command timed out after ${timeout}ms: ${argv.join(" ")}`
           ) as Error & { timedOut: boolean };
           timeoutErr.timedOut = true;
-          // Kill the warm daemon so the wedged in-process request cannot leak state.
-          this.shutdownDaemon();
+          // Kill the warm daemon so the wedged in-process request cannot leak state,
+          // UNLESS a protected background job (runtime.*/ocr/embed/stream) is active.
+          if (!this._hasProtectedDaemonWork(session)) {
+            this.shutdownDaemon();
+          }
           reject(timeoutErr);
         }, timeout);
       }

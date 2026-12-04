@@ -1209,7 +1209,9 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_local_upgrade_btn: "Upgrade locally ({stale})",
     ocr_local_upgrade_modal_title: "Local Asset Upgrade",
     ocr_local_upgrade_modal_body:
-      "Locally refreshes {stale} paper(s) using the latest parser (v{version}) and refreshes the local search index automatically. Zero OCR API cost; you can stop anytime and resume later.",
+      "Locally refreshes {stale} paper(s) using the latest parser (v{version}) and refreshes the local search index automatically. Zero OCR API cost; runs in the background so you can safely close this window and continue reading or searching.",
+    bg_safe_close_hint:
+      "Running in the background — you can safely close this view and continue reading or searching. Progress stays in the status bar, and you can pause & resume anytime.",
     ocr_local_upgrade_pill_free: "Zero OCR cost",
     ocr_local_upgrade_pill_resume: "Resumable",
     ocr_local_upgrade_pill_reuse: "Vector reuse",
@@ -3204,7 +3206,9 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_local_upgrade_btn: "本地无痛升级（{stale} 篇）",
     ocr_local_upgrade_modal_title: "本地无痛升级文献资产",
     ocr_local_upgrade_modal_body:
-      "将使用最新解析规则（v{version}）在本地增量更新 {stale} 篇文献并自动刷新检索索引。零 OCR 费用，可随时暂停并在下次续跑。",
+      "将使用最新解析规则（v{version}）在本地增量更新 {stale} 篇文献并自动刷新检索索引。零 OCR 费用；任务在后台持续运行，可安全关闭此窗口继续阅读与检索，支持随时暂停并在下次续跑。",
+    bg_safe_close_hint:
+      "后台持续运行中：可安全关闭此窗口继续阅读与检索，进度保留在右下角状态栏；支持随时暂停并断点续跑。",
     ocr_local_upgrade_pill_free: "零 OCR 费用",
     ocr_local_upgrade_pill_resume: "支持断点续跑",
     ocr_local_upgrade_pill_reuse: "向量自动复用",

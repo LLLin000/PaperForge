@@ -635,6 +635,39 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   async refreshUpgradePlan(): Promise<VaultUpgradePlanDto | null> {
+    if (this.isRuntimeUpdating() || this.isDaemonUpdating()) {
+      return this._upgradePlanCache;
+    }
+    try {
+      const ptr = readRuntimePointer();
+      const minVer = (
+        this.manifest as { minEngineVersion?: string } | undefined
+      )?.minEngineVersion;
+      if (
+        ptr?.paperforgeVersion &&
+        minVer &&
+        ptr.paperforgeVersion !== minVer
+      ) {
+        const pa = ptr.paperforgeVersion
+          .split(".")
+          .map((n) => parseInt(n, 10) || 0);
+        const pb = minVer.split(".").map((n) => parseInt(n, 10) || 0);
+        const len = Math.max(pa.length, pb.length);
+        let cmp = 0;
+        for (let i = 0; i < len; i++) {
+          const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+          if (d !== 0) {
+            cmp = d;
+            break;
+          }
+        }
+        if (cmp < 0) {
+          return this._upgradePlanCache;
+        }
+      }
+    } catch {
+      // Ignore pointer parse errors and let normal probe/upgrade path handle it
+    }
     try {
       const plan = await this.getClient().vaultUpgradePlan();
       this._upgradePlanCache = plan;
@@ -2621,12 +2654,14 @@ export default class PaperForgePlugin extends Plugin {
         startedAt: this._syncStartedAt ?? undefined,
       });
     }
-    // The daemon-claimed index run already projects above; only the renderer-local
-    // fallback covers it when the daemon is absent. True OCR/sync fallbacks stay.
+    // The daemon-claimed index/ocr run already projects above; only the
+    // renderer-local fallback covers it when the daemon is absent.
     const daemonClaimsIndex = tasks.some((x) => x.kind === "index");
+    const daemonClaimsOcr = tasks.some((x) => x.kind === "ocr");
     if (
       (this._ocrRunning || this.getClient().isOperationActive()) &&
-      !(daemonClaimsIndex && this._indexRunLocal)
+      !(daemonClaimsIndex && this._indexRunLocal) &&
+      !(daemonClaimsOcr && !this._indexRunLocal)
     ) {
       const prog = this._ocrProgress;
       tasks.push({

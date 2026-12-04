@@ -1216,9 +1216,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       typeof this.plugin.getUpgradePlanCache === "function"
         ? this.plugin.getUpgradePlanCache()
         : null;
+    const runtimeBusy =
+      Boolean(this.plugin.isRuntimeUpdating?.()) ||
+      Boolean(this.plugin.isDaemonUpdating?.());
     if (
       !cachedUpgradePlan &&
       !this._upgradePlanRequestedThisSession &&
+      !runtimeBusy &&
       typeof this.plugin.refreshUpgradePlan === "function"
     ) {
       this._upgradePlanRequestedThisSession = true;
@@ -2478,30 +2482,77 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       env.asset_refresh?.total_papers ??
       (env.pipeline_version_summary as any)?.total ??
       0;
+    const activeOcrTask =
+      typeof (
+        this.plugin as unknown as {
+          getActiveTasks?: () => Array<{
+            kind: string;
+            current?: number;
+            total?: number;
+            key?: string;
+            jobId?: string;
+          }>;
+        }
+      ).getActiveTasks === "function"
+        ? (
+            this.plugin as unknown as {
+              getActiveTasks: () => Array<{
+                kind: string;
+                current?: number;
+                total?: number;
+                key?: string;
+                jobId?: string;
+              }>;
+            }
+          )
+            .getActiveTasks()
+            .find((task) => task.kind === "ocr")
+        : undefined;
     const updateAvailable = localUpgradeCount > 0;
-    const isRunning = env.activity_state === "running";
+    const isRunning =
+      env.activity_state === "running" || Boolean(activeOcrTask);
 
     if (isRunning) {
       // ── State: Running ──
       const progress = this.plugin._ocrProgress;
+      const mergedProgress =
+        activeOcrTask &&
+        typeof activeOcrTask.total === "number" &&
+        activeOcrTask.total > 0
+          ? {
+              current: Number(activeOcrTask.current ?? 0),
+              total: Number(activeOcrTask.total),
+              key: String(activeOcrTask.key ?? progress?.key ?? ""),
+            }
+          : progress
+            ? {
+                current: Number(progress.current ?? 0),
+                total: Number(progress.total ?? Math.max(1, localUpgradeCount)),
+                key: String(progress.key ?? ""),
+              }
+            : null;
       const client = this.getClient();
       const canStop =
-        typeof client?.isOperationActive === "function" &&
-        client.isOperationActive();
+        (typeof client?.isOperationActive === "function" &&
+          client.isOperationActive()) ||
+        Boolean(activeOcrTask?.jobId);
       renderAssetUpgradeCard(body, {
         isRunning: true,
         localRebuildable: localUpgradeCount,
         totalPapers,
         pipelineVersion,
-        progress: progress
-          ? {
-              current: Number(progress.current ?? 0),
-              total: Number(progress.total ?? Math.max(1, localUpgradeCount)),
-              key: String(progress.key ?? ""),
-            }
-          : null,
+        progress: mergedProgress,
         canStop,
-        onStop: () => client?.cancelActiveOperation(),
+        onStop: () => {
+          if (
+            activeOcrTask?.jobId &&
+            typeof client?.daemonCancelJob === "function"
+          ) {
+            void client.daemonCancelJob(activeOcrTask.jobId);
+          } else {
+            client?.cancelActiveOperation();
+          }
+        },
       });
     } else if (updateAvailable) {
       // ── State: Local Asset Upgrade Available (DS-4, zero OCR cost) ──
