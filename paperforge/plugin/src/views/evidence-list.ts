@@ -175,7 +175,12 @@ export function normalizeEvidenceHit(
   const spanPageNum =
     ps.length > 0 && Number(ps[0]) >= 1 ? Math.floor(Number(ps[0])) : null;
   const page = anchorPageNum ?? spanPageNum;
-  const rects = anchor ? normalizeRects(anchor["rects"]) : [];
+  const anchorQuality = asStr(anchor?.["quality"]).toLowerCase();
+  const isCandidateQuality =
+    anchorQuality === "candidate" ||
+    anchorQuality === "coarse" ||
+    anchorQuality === "page_only";
+  const rawRects = anchor ? normalizeRects(anchor["rects"]) : [];
 
   const statusObj =
     rec["status"] && typeof rec["status"] === "object"
@@ -190,7 +195,7 @@ export function normalizeEvidenceHit(
     rawTier === "L0_unresolved"
   ) {
     localizationTier = rawTier;
-  } else if (page !== null && rects.length > 0) {
+  } else if (page !== null && rawRects.length > 0 && !isCandidateQuality) {
     localizationTier = "L3_exact";
   } else if (page !== null) {
     localizationTier = "L2_page";
@@ -199,6 +204,8 @@ export function normalizeEvidenceHit(
   } else {
     localizationTier = "L0_unresolved";
   }
+  const rects =
+    localizationTier === "L3_exact" && !isCandidateQuality ? rawRects : [];
 
   const assetStatus = asStr(statusObj?.["asset_status"]) || "not_applicable";
   const structureStatus =
@@ -243,6 +250,14 @@ export function normalizeEvidenceHit(
     channels,
     queryIntent,
   };
+}
+
+export function getExactFocusRects(
+  hit: Pick<NormalizedEvidenceHit, "localizationTier" | "rects">
+): number[][] | undefined {
+  return hit.localizationTier === "L3_exact" && hit.rects.length > 0
+    ? hit.rects
+    : undefined;
 }
 
 export function formatEvidenceCitation(

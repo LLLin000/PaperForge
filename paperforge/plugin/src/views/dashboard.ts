@@ -58,6 +58,7 @@ import {
 } from "./paper-interactions";
 import {
   formatEvidenceCitation,
+  getExactFocusRects,
   renderEvidenceList,
   type EvidenceFilterKind,
   type NormalizedEvidenceHit,
@@ -154,6 +155,7 @@ export class PaperForgeStatusView extends ItemView {
   _searchGeneration = 0;
   _searchState: string = "idle";
   _searchMode: "M" | "@" = "M";
+  _searchModePinnedDeep = false;
   _searchModeBadgeEl: HTMLButtonElement | null = null;
   _searchEnterHintEl: HTMLElement | null = null;
   _searchResults: unknown[] | null = null;
@@ -2050,11 +2052,20 @@ export class PaperForgeStatusView extends ItemView {
         if (!pfPlugin?.openPaperPdf) return;
         const page = ev.pdf_anchor?.page ?? undefined;
         const rects = ev.pdf_anchor?.rects;
+        const anchorQuality = String(
+          (ev.pdf_anchor as { quality?: unknown } | undefined)?.quality ?? ""
+        ).toLowerCase();
+        const isExactBridge =
+          ev.localization_tier === "L3_exact" &&
+          anchorQuality !== "candidate" &&
+          anchorQuality !== "coarse" &&
+          anchorQuality !== "page_only";
         const focusLabel =
           ev.section_title || (page !== undefined ? `p.${page}` : undefined);
         void pfPlugin.openPaperPdf(paper.zotero_key, {
           page,
-          focusRects: rects && rects.length > 0 ? rects : undefined,
+          focusRects:
+            isExactBridge && rects && rects.length > 0 ? rects : undefined,
           focusLabel,
         });
       },
@@ -2063,6 +2074,15 @@ export class PaperForgeStatusView extends ItemView {
           ? (paper, ev) => {
               const page = ev.pdf_anchor?.page ?? undefined;
               const rects = ev.pdf_anchor?.rects;
+              const anchorQuality = String(
+                (ev.pdf_anchor as { quality?: unknown } | undefined)?.quality ??
+                  ""
+              ).toLowerCase();
+              const isExactBridge =
+                ev.localization_tier === "L3_exact" &&
+                anchorQuality !== "candidate" &&
+                anchorQuality !== "coarse" &&
+                anchorQuality !== "page_only";
               const focusLabel =
                 ev.section_title ||
                 (page !== undefined ? `p.${page}` : undefined);
@@ -2072,7 +2092,10 @@ export class PaperForgeStatusView extends ItemView {
                 page !== undefined
                   ? {
                       page,
-                      focusRects: rects && rects.length > 0 ? rects : undefined,
+                      focusRects:
+                        isExactBridge && rects && rects.length > 0
+                          ? rects
+                          : undefined,
                       focusLabel,
                     }
                   : undefined
@@ -4224,7 +4247,9 @@ export class PaperForgeStatusView extends ItemView {
       cls: "paperforge-search-input-row",
     });
     const initDeep =
-      this._searchQuery.trim().startsWith("@") || this._searchMode === "@";
+      this._searchModePinnedDeep ||
+      this._searchQuery.trim().startsWith("@") ||
+      this._searchMode === "@";
     const modeBadge = inputRow.createEl("button", {
       cls: initDeep ? "paperforge-search-mode deep" : "paperforge-search-mode",
       text: initDeep ? "@" : "M",
@@ -4241,6 +4266,7 @@ export class PaperForgeStatusView extends ItemView {
     this._searchModeBadgeEl = modeBadge;
     modeBadge.addEventListener("click", () => {
       const nextDeep = this._searchMode !== "@";
+      this._searchModePinnedDeep = nextDeep;
       this._searchMode = nextDeep ? "@" : "M";
       this._searchDeep = nextDeep;
       modeBadge.setText(nextDeep ? "@" : "M");
@@ -4300,7 +4326,9 @@ export class PaperForgeStatusView extends ItemView {
     });
 
     // Update placeholder from i18n on init
-    this._searchInput.placeholder = t("retrieval_search_placeholder");
+    this._searchInput.placeholder = initDeep
+      ? t("retrieval_search_placeholder_deep")
+      : t("retrieval_search_placeholder");
 
     // #356: focus-scoped Ctrl+Enter. The input node is re-created on every
     // re-render, so first detach the PREVIOUS binding (listeners + any push
@@ -4310,10 +4338,12 @@ export class PaperForgeStatusView extends ItemView {
     this._searchInput.addEventListener("input", () => {
       this._searchQuery = this._searchInput?.value ?? "";
       const val = (this._searchInput?.value || "").trim();
-      if (val.startsWith("@")) {
+      const isDeep = this._searchModePinnedDeep || val.startsWith("@");
+      if (isDeep) {
         this._searchMode = "@";
         modeBadge.setText("@");
         modeBadge.addClass("deep");
+        modeBadge.setAttribute("aria-pressed", "true");
         if (this._searchInput)
           this._searchInput.placeholder = t(
             "retrieval_search_placeholder_deep"
@@ -4322,6 +4352,7 @@ export class PaperForgeStatusView extends ItemView {
         this._searchMode = "M";
         modeBadge.setText("M");
         modeBadge.removeClass("deep");
+        modeBadge.setAttribute("aria-pressed", "false");
         if (this._searchInput)
           this._searchInput.placeholder = t("retrieval_search_placeholder");
       }
@@ -4337,8 +4368,8 @@ export class PaperForgeStatusView extends ItemView {
         this._renderSearchState();
         return;
       }
-      // Debounced metadata search for non-@ queries
-      if (!val.startsWith("@")) {
+      // Debounced metadata search only when not in Deep Search mode
+      if (!isDeep) {
         this._searchTimer = setTimeout(() => {
           this.executeSearch();
         }, 200);
@@ -5143,7 +5174,7 @@ export class PaperForgeStatusView extends ItemView {
               (hit.page !== null ? `p.${hit.page}` : undefined);
             void pfPlugin.openPaperPdf(hit.paperKey, {
               page: hit.page ?? undefined,
-              focusRects: hit.rects.length > 0 ? hit.rects : undefined,
+              focusRects: getExactFocusRects(hit),
               focusLabel,
             });
             return;
@@ -5166,8 +5197,7 @@ export class PaperForgeStatusView extends ItemView {
                   hit.page !== null
                     ? {
                         page: hit.page,
-                        focusRects:
-                          hit.rects.length > 0 ? hit.rects : undefined,
+                        focusRects: getExactFocusRects(hit),
                         focusLabel,
                       }
                     : undefined
@@ -5226,7 +5256,7 @@ export class PaperForgeStatusView extends ItemView {
                 hit.page !== null
                   ? {
                       page: hit.page,
-                      focusRects: hit.rects.length > 0 ? hit.rects : undefined,
+                      focusRects: getExactFocusRects(hit),
                     }
                   : undefined
               ),

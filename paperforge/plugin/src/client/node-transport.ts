@@ -492,6 +492,9 @@ interface PendingDaemonRpc {
   resolve: (stdout: string) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout> | null;
+  op?: string;
+  jobKind?: string;
+  jobId?: string;
 }
 
 interface ActiveDaemonStream {
@@ -1050,6 +1053,7 @@ export class NodeProcessTransport implements Transport {
         const stdout = typeof msg.stdout === "string" ? msg.stdout : "";
         const stderr = typeof msg.stderr === "string" ? msg.stderr : "";
         if (code === 0) {
+          this._syncActiveJobsFromRpc(session, rpc, stdout);
           rpc.resolve(stdout);
         } else {
           const err = new Error(
@@ -1215,7 +1219,14 @@ export class NodeProcessTransport implements Transport {
         }, timeoutMs);
       }
 
-      session.pending.set(id, { resolve, reject, timer });
+      session.pending.set(id, {
+        resolve,
+        reject,
+        timer,
+        op: typeof payload.op === "string" ? payload.op : undefined,
+        jobKind: typeof payload.kind === "string" ? payload.kind : undefined,
+        jobId: typeof payload.job_id === "string" ? payload.job_id : undefined,
+      });
       try {
         session.child.stdin?.write(line);
       } catch (err) {
@@ -1226,17 +1237,91 @@ export class NodeProcessTransport implements Transport {
     });
   }
 
+  private _isProtectedJobKind(kind: string): boolean {
+    return (
+      kind === "sync" ||
+      kind === "ocr" ||
+      kind === "embed" ||
+      kind === "index" ||
+      kind === "upgrade.heal" ||
+      kind.startsWith("runtime.") ||
+      kind.startsWith("ocr.") ||
+      kind.startsWith("embed.") ||
+      kind.startsWith("index.") ||
+      kind.startsWith("memory.") ||
+      kind.startsWith("upgrade.") ||
+      kind.startsWith("background.")
+    );
+  }
+
+  private _syncActiveJobsFromRpc(
+    session: DaemonSession,
+    rpc: PendingDaemonRpc,
+    stdout: string
+  ): void {
+    if (
+      rpc.op !== "job.submit" &&
+      rpc.op !== "job.list" &&
+      rpc.op !== "job.cancel"
+    ) {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(stdout) as Record<string, unknown>;
+      if (rpc.op === "job.submit" && parsed?.accepted) {
+        const job = parsed.job as Record<string, unknown> | undefined;
+        const jid = typeof job?.job_id === "string" ? job.job_id : "";
+        const kind = typeof job?.kind === "string" ? job.kind : "";
+        const status = typeof job?.status === "string" ? job.status : "running";
+        if (
+          jid &&
+          kind &&
+          (status === "running" ||
+            status === "queued" ||
+            status === "cancelling")
+        ) {
+          session.activeJobKinds.set(jid, kind);
+        }
+      } else if (rpc.op === "job.list" && Array.isArray(parsed?.active)) {
+        session.activeJobKinds.clear();
+        for (const item of parsed.active) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const jid = typeof rec.job_id === "string" ? rec.job_id : "";
+          const kind = typeof rec.kind === "string" ? rec.kind : "";
+          if (jid && kind) {
+            session.activeJobKinds.set(jid, kind);
+          }
+        }
+      } else if (
+        rpc.op === "job.cancel" &&
+        rpc.jobId &&
+        parsed?.ok &&
+        parsed?.status === "cancelled"
+      ) {
+        session.activeJobKinds.delete(rpc.jobId);
+      }
+    } catch {
+      // Non-JSON RPC payload; ignore sync
+    }
+  }
+
   private _hasProtectedDaemonWork(session: DaemonSession): boolean {
     if (session.streams.size > 0) return true;
     for (const kind of session.activeJobKinds.values()) {
+      if (this._isProtectedJobKind(kind)) {
+        return true;
+      }
+    }
+    for (const rpc of session.pending.values()) {
       if (
-        kind === "runtime.install" ||
-        kind === "runtime.update" ||
-        kind === "runtime.repair" ||
-        kind === "ocr" ||
-        kind === "embed" ||
-        kind === "upgrade.heal"
+        rpc.op === "job.submit" &&
+        rpc.jobKind &&
+        this._isProtectedJobKind(rpc.jobKind)
       ) {
+        return true;
+      }
+      if (rpc.op && rpc.op.startsWith("runtime.")) {
         return true;
       }
     }
@@ -1402,7 +1487,13 @@ export class NodeProcessTransport implements Transport {
         }, timeout);
       }
 
-      session.pending.set(id, { resolve, reject, timer });
+      session.pending.set(id, {
+        resolve,
+        reject,
+        timer,
+        op: "execute",
+        jobKind: argv.find((a) => this._isProtectedJobKind(a)),
+      });
       try {
         session.child.stdin?.write(payload);
       } catch (err) {

@@ -134,6 +134,225 @@ describe("NodeProcessTransport timeout protection for active daemon work", () =>
 
     vi.useRealTimers();
   });
+
+  it("protects daemon when job.submit is in-flight or accepted before task.updated arrives", async () => {
+    vi.useFakeTimers();
+    const fakeChild = makeFakeDaemonChild();
+    const transport = new NodeProcessTransport({
+      vaultPath: "D:\\vault",
+      useDaemon: true,
+      nativeDaemonPath: "C:\\bin\\paperforge-daemon.exe",
+      spawnFn: vi.fn(
+        () => fakeChild
+      ) as unknown as typeof import("node:child_process").spawn,
+    });
+    vi.spyOn(
+      transport as unknown as { _resolveDaemonTarget: () => Promise<unknown> },
+      "_resolveDaemonTarget"
+    ).mockResolvedValue({
+      path: "/fake/paperforge-daemon",
+      args: [],
+      nativeBin: "/fake/paperforge-daemon",
+      pythonWorkerExe: null,
+    });
+    const shutdownSpy = vi.spyOn(transport, "shutdownDaemon");
+    const tInternal = transport as unknown as {
+      _rpcOnce: (p: Record<string, unknown>, t: number) => Promise<string>;
+    };
+
+    // Submit a background OCR job (id=1) — still in-flight, no task.updated yet
+    const submitPromise = tInternal._rpcOnce(
+      { op: "job.submit", kind: "ocr" },
+      5000
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    shutdownSpy.mockClear();
+
+    // Concurrent probe (id=2) times out while job.submit is in-flight
+    const probe1 = tInternal._rpcOnce({ op: "probe" }, 400).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(500);
+    await probe1;
+    expect(shutdownSpy).not.toHaveBeenCalled();
+
+    // Daemon acknowledges job.submit (id=1) BEFORE any task.updated push arrives
+    fakeChild.stdout!.emit(
+      "data",
+      JSON.stringify({
+        id: 1,
+        exit_code: 0,
+        stdout: JSON.stringify({
+          accepted: true,
+          job: { job_id: "ocr_9", kind: "ocr", status: "queued" },
+        }),
+        stderr: "",
+      }) + "\n"
+    );
+    await submitPromise;
+
+    // Subsequent probe timeout is still protected via job.submit response hydration
+    const probe2 = tInternal._rpcOnce({ op: "probe" }, 400).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(500);
+    await probe2;
+    expect(shutdownSpy).not.toHaveBeenCalled();
+
+    vi.useRealTimers();
+  });
+
+  it("hydrates active background jobs on reconnect via job.list", async () => {
+    vi.useFakeTimers();
+    const fakeChild = makeFakeDaemonChild();
+    const transport = new NodeProcessTransport({
+      vaultPath: "D:\\vault",
+      useDaemon: true,
+      nativeDaemonPath: "C:\\bin\\paperforge-daemon.exe",
+      spawnFn: vi.fn(
+        () => fakeChild
+      ) as unknown as typeof import("node:child_process").spawn,
+    });
+    vi.spyOn(
+      transport as unknown as { _resolveDaemonTarget: () => Promise<unknown> },
+      "_resolveDaemonTarget"
+    ).mockResolvedValue({
+      path: "/fake/paperforge-daemon",
+      args: [],
+      nativeBin: "/fake/paperforge-daemon",
+      pythonWorkerExe: null,
+    });
+    const shutdownSpy = vi.spyOn(transport, "shutdownDaemon");
+    const tInternal = transport as unknown as {
+      _rpcOnce: (p: Record<string, unknown>, t: number) => Promise<string>;
+    };
+
+    const listPromise = tInternal._rpcOnce(
+      { op: "job.list", include_recent: false },
+      5000
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    shutdownSpy.mockClear();
+
+    fakeChild.stdout!.emit(
+      "data",
+      JSON.stringify({
+        id: 1,
+        exit_code: 0,
+        stdout: JSON.stringify({
+          active: [{ job_id: "bg_42", kind: "index.run", status: "running" }],
+          recent: [],
+        }),
+        stderr: "",
+      }) + "\n"
+    );
+    await listPromise;
+
+    const probeErr = tInternal._rpcOnce({ op: "probe" }, 400).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(500);
+    await probeErr;
+    expect(shutdownSpy).not.toHaveBeenCalled();
+
+    vi.useRealTimers();
+  });
+
+  it("protects active Index/OCR stream on concurrent RPC timeout and settles cooperative cancel cleanly", async () => {
+    vi.useFakeTimers();
+    const fakeChild = makeFakeDaemonChild();
+    const transport = new NodeProcessTransport({
+      vaultPath: "D:\\vault",
+      useDaemon: true,
+      nativeDaemonPath: "C:\\bin\\paperforge-daemon.exe",
+      spawnFn: vi.fn(
+        () => fakeChild
+      ) as unknown as typeof import("node:child_process").spawn,
+    });
+    vi.spyOn(
+      transport as unknown as { _resolveDaemonTarget: () => Promise<unknown> },
+      "_resolveDaemonTarget"
+    ).mockResolvedValue({
+      path: "/fake/paperforge-daemon",
+      args: [],
+      nativeBin: "/fake/paperforge-daemon",
+      pythonWorkerExe: null,
+    });
+    const shutdownSpy = vi.spyOn(transport, "shutdownDaemon");
+    const tInternal = transport as unknown as {
+      _rpcOnce: (p: Record<string, unknown>, t: number) => Promise<string>;
+      _streamViaDaemon: (
+        target: {
+          path: string;
+          args: string[];
+          nativeBin?: string | null;
+          pythonWorkerExe?: string | null;
+        },
+        argv: string[],
+        options: unknown,
+        queue: { push: (ev: unknown) => void; finish: () => void },
+        registerCancel: (cancelFn: () => void) => void
+      ) => Promise<{ cancelled: boolean }>;
+    };
+
+    let cancelFn: (() => void) | undefined;
+    const streamPromise = tInternal._streamViaDaemon(
+      {
+        path: "/fake/paperforge-daemon",
+        args: [],
+        nativeBin: "/fake/paperforge-daemon",
+        pythonWorkerExe: null,
+      },
+      ["action", "run", "index.run"],
+      undefined,
+      { push: () => undefined, finish: () => undefined },
+      (fn) => {
+        cancelFn = fn;
+      }
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    shutdownSpy.mockClear();
+
+    const stdinMock = fakeChild.stdin as unknown as {
+      write: ReturnType<typeof vi.fn>;
+    };
+    const sentReq = JSON.parse(
+      String(stdinMock.write.mock.calls[0]?.[0] ?? "{}")
+    ) as { stream_id?: string };
+    const streamId = sentReq.stream_id!;
+
+    // Ack job.stream (id=1)
+    fakeChild.stdout!.emit(
+      "data",
+      JSON.stringify({
+        id: 1,
+        exit_code: 0,
+        stdout: JSON.stringify({ accepted: true, job_id: "idx_1" }),
+        stderr: "",
+      }) + "\n"
+    );
+    await Promise.resolve();
+
+    // Concurrent RPC timeout must NOT kill the active stream
+    const probeErr = tInternal._rpcOnce({ op: "probe" }, 400).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(500);
+    await probeErr;
+    expect(shutdownSpy).not.toHaveBeenCalled();
+
+    // Trigger cooperative cancellation and emit daemon stream.end
+    expect(cancelFn).toBeTypeOf("function");
+    cancelFn!();
+    fakeChild.stdout!.emit(
+      "data",
+      JSON.stringify({
+        event: "stream.end",
+        stream_id: streamId,
+        exit_code: 130,
+        cancelled: true,
+      }) + "\n"
+    );
+    const outcome = await streamPromise;
+    expect(outcome.cancelled).toBe(true);
+
+    vi.useRealTimers();
+  });
 });
 
 describe("renderAssetUpgradeCard running state background hint", () => {
