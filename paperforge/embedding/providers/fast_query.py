@@ -169,6 +169,11 @@ def _http_encode_single(base_url: str, api_key: str, model: str, dimensions: int
 def encode_query_fast(vault: Path, query: str) -> list[float]:
     """Encode a single search query using bounded LRU cache + stdlib HTTP POST."""
     provider_type = get_provider_type(vault).strip().lower() or "openai_sdk"
+    if provider_type == "onnx_local":
+        from paperforge.embedding.providers.onnx_local import OnnxLocalEmbeddingProvider
+
+        dims = get_api_dimensions(vault) or 768
+        return OnnxLocalEmbeddingProvider(vault, dimension=dims, mode="interactive").encode_single(query)
     if provider_type not in ("openai_sdk", "openai", "requests"):
         from paperforge.embedding.providers import resolve_embedding_provider
         from paperforge.embedding.providers.openai_compatible import OpenAICompatibleProvider
