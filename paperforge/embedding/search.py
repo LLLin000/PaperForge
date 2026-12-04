@@ -317,13 +317,28 @@ def hybrid_search(
     # P1-3: encode the query BEFORE taking the reader lock — a slow provider
     # call must not hold .read.lock (it stalls other queries and can exceed
     # the publish barrier's 10s timeout).
-    try:
-        query_embedding = resolve_embedding_provider(
-            vault, default_cls=OpenAICompatibleProvider
-        ).encode_single(query)
-    except Exception:
-        query_embedding = None
-    with open_live_reader(vault, db_path) as conn:
+    is_provider_patched = (
+        getattr(resolve_embedding_provider, "__module__", "") != "paperforge.embedding.providers"
+        or getattr(OpenAICompatibleProvider, "__module__", "") != "paperforge.embedding.providers.openai_compatible"
+    )
+    query_embedding = None
+    if not is_provider_patched:
+        try:
+            from paperforge.embedding.providers.fast_query import encode_query_fast
+
+            query_embedding = encode_query_fast(vault, query)
+        except Exception:
+            query_embedding = None
+    if query_embedding is None:
+        try:
+            query_embedding = resolve_embedding_provider(
+                vault, default_cls=OpenAICompatibleProvider
+            ).encode_single(query)
+        except Exception:
+            query_embedding = None
+    from paperforge.core.stat_cache import batch_stat_cache
+
+    with batch_stat_cache(), open_live_reader(vault, db_path) as conn:
         try:
             ensure_vec_extension(conn)
         except Exception:
