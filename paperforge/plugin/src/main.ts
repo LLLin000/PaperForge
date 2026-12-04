@@ -3317,6 +3317,7 @@ export default class PaperForgePlugin extends Plugin {
       const result = await client.runAction({
         action_id: "ocr.rebuild_derived",
         scope: { kind: "papers", keys: [paperKey] },
+        follow: "auto",
       });
       client.invalidateCache();
       if (result.ok) {

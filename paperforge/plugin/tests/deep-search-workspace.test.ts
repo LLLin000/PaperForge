@@ -15,6 +15,7 @@ import {
 } from "../src/views/ocr-diagnostic-modal";
 import { renderRelatedPapersPanel } from "../src/views/related-papers";
 import { PaperForgeStatusView } from "../src/views/dashboard";
+import PaperForgePlugin from "../src/main";
 import type { PaperForgeClient } from "../src/client/paperforge-client";
 
 beforeAll(() => {
@@ -652,5 +653,27 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
     expect(rerunBtn.classList.contains("mod-cta")).toBe(false);
     localBtn.click();
     expect(onLocalRebuild).toHaveBeenCalledWith("K2");
+  });
+
+  it("passes follow=auto in requestOcrRebuildDerived so local repair syncs downstream index", async () => {
+    const runAction = vi.fn().mockResolvedValue({ ok: true, exitCode: 0 });
+    const invalidateCache = vi.fn();
+    const plugin = Object.create(
+      PaperForgePlugin.prototype
+    ) as PaperForgePlugin;
+    (plugin as any).getClient = () => ({
+      isOperationActive: () => false,
+      runAction,
+      invalidateCache,
+    });
+    (plugin as any)._emitStateChanged = vi.fn();
+
+    await plugin.requestOcrRebuildDerived("KEY_1");
+    expect(runAction).toHaveBeenCalledWith({
+      action_id: "ocr.rebuild_derived",
+      scope: { kind: "papers", keys: ["KEY_1"] },
+      follow: "auto",
+    });
+    expect(invalidateCache).toHaveBeenCalled();
   });
 });
