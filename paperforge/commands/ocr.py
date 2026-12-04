@@ -686,25 +686,30 @@ def _run_ocr_list(vault: Path, json_output: bool = False, output_file: str | Non
             print(payload)
         return 0
 
-    rows = collect_maintenance_rows(vault)
-    if keys is not None:
-        keys_set = set(keys)
-        rows = [r for r in rows if r.key in keys_set]
+    from paperforge.core.stat_cache import batch_stat_cache
 
-    if json_output:
-        dicts = []
-        for r in rows:
-            d = r.to_dict()
-            need, _reason = _needs_derived_rebuild(vault, r.key)
-            d["needs_derived_rebuild"] = need
-            dicts.append(d)
-        payload = _json.dumps(dicts, ensure_ascii=False, default=str)
-        if output_file:
-            Path(output_file).write_text(payload, encoding="utf-8")
-            print(f"Wrote {len(rows)} rows to {output_file}")
-        else:
-            print(payload)
-        return 0
+    with batch_stat_cache():
+        try:
+            rows = collect_maintenance_rows(vault, keys=keys)
+        except TypeError:
+            rows = collect_maintenance_rows(vault)
+        if keys:
+            key_set = set(keys)
+            rows = [r for r in rows if r.key in key_set]
+        if json_output:
+            dicts = []
+            for r in rows:
+                d = r.to_dict()
+                need, _reason = _needs_derived_rebuild(vault, r.key)
+                d["needs_derived_rebuild"] = need
+                dicts.append(d)
+            payload = _json.dumps(dicts, ensure_ascii=False, default=str)
+            if output_file:
+                Path(output_file).write_text(payload, encoding="utf-8")
+                print(f"Wrote {len(rows)} rows to {output_file}")
+            else:
+                print(payload)
+            return 0
     # Terminal table output (unchanged)
     if not rows:
         print("No OCR papers found.")

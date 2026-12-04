@@ -394,6 +394,7 @@ def collect_maintenance_rows(
     vault: Path,
     *,
     include_drift: bool = True,
+    keys: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> list[OCRMaintenanceRow]:
     """Read canonical papers plus existing OCR evidence without creating artifacts."""
     from paperforge.pdf_resolver import resolve_pdf_path
@@ -406,14 +407,18 @@ def collect_maintenance_rows(
 
     paths = pipeline_paths(vault)
     ocr_root = paths["ocr"]
-    index = read_index(vault)
+    index = read_index(vault, readonly=True)
     items = index.get("items", []) if isinstance(index, dict) else (index or [])
     canonical = {item["zotero_key"]: item for item in items if item.get("zotero_key")}
     existing = {p.name for p in ocr_root.iterdir() if p.is_dir()} if ocr_root.is_dir() else set()
     vault_resolved = Path(vault).resolve()
     rows: list[OCRMaintenanceRow] = []
 
-    for key in sorted(existing | canonical.keys()):
+    target_keys = existing | canonical.keys()
+    if keys is not None:
+        target_keys = target_keys & set(keys)
+
+    for key in sorted(target_keys):
         entry = canonical.get(key, {})
         artifacts = artifact_paths_for_root(ocr_root, key)
         meta_path = artifacts.meta_json

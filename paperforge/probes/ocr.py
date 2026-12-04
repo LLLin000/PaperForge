@@ -18,6 +18,13 @@ logger = logging.getLogger(__name__)
 
 def probe_ocr(vault: Path, lineage: dict[str, Any] | None = None) -> dict[str, Any]:
     """Probe the OCR module using canonical maintenance rows and env config."""
+    from paperforge.core.stat_cache import batch_stat_cache
+
+    with batch_stat_cache():
+        return _probe_ocr_impl(vault, lineage=lineage)
+
+
+def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[str, Any]:
     data, err = _load_pf_config(vault)
     if data is None:
         if err == "corrupt":

@@ -331,7 +331,10 @@ def _canonical_pdf_map(
 
     wanted = set(keys) if keys is not None else None
     try:
-        envelope = read_index(vault)
+        try:
+            envelope = read_index(vault, readonly=True)
+        except TypeError:
+            envelope = read_index(vault)
         items = envelope.get("items") if isinstance(envelope, dict) else (envelope or [])
         resolved: dict[str, Path] = {}
         for item in items or []:
@@ -497,7 +500,16 @@ def _probe_lineage(
         body_units_map = bulk["body_units_map"]
         object_units_map = bulk["object_units_map"]
         integrity_cache: dict[str, dict[str, str]] = {}
+        from paperforge.core.stat_cache import cached_stat_verdict
         from paperforge.materialization.ocr import META_MISSING, read_meta
+        from paperforge.worker.ocr_versions import OCR_PIPELINE_VERSION, expected_derived_payload
+
+        _exp_derived = expected_derived_payload()
+        _verdict_ns = (
+            f"lineage_ocr_v2::{OCR_PIPELINE_VERSION}:"
+            f"{_exp_derived.get('arbiter_bundle_version', '')}:"
+            f"{_exp_derived.get('arbiter_backend', '')}"
+        )
 
         for key in keys:
             # #162 corrective: each layer observes (state, identity) so the
@@ -505,13 +517,88 @@ def _probe_lineage(
             # enum-only propagation misses the normal publish transitions.
             _ocr_dir = (ocr_root / key) if ocr_root is not None else None
             _canonical_pdf = canonical_pdfs.get(key)
-            # meta.json is read ONCE per paper for the whole observation —
-            # lifecycle, detail, version, and execution all consume it.
-            _raw_meta = read_meta(_ocr_dir) if _ocr_dir is not None else None
-            _meta = _raw_meta if _raw_meta is not None else META_MISSING
-            ocr_state, ocr_identity = _probe_ocr_state(
-                _ocr_dir, canonical_pdf=_canonical_pdf, meta=_meta
-            )
+
+            def _compute_ocr_bundle() -> tuple[str, str | None, str | None, dict | None, bool]:
+                # meta.json is read ONCE per paper for the whole observation —
+                # lifecycle, detail, version, and execution all consume it.
+                _raw_meta = read_meta(_ocr_dir) if _ocr_dir is not None else None
+                _meta = _raw_meta if _raw_meta is not None else META_MISSING
+                _ost, _oid = _probe_ocr_state(
+                    _ocr_dir, canonical_pdf=_canonical_pdf, meta=_meta
+                )
+                _odet = (
+                    None
+                    if _ost == "current"
+                    else _ocr_detail(_ocr_dir, canonical_pdf=_canonical_pdf, meta=_meta)
+                )
+                _oexec = _ocr_execution_detail(_ocr_dir, meta=_meta)
+                _ovold = bool(_ocr_version_old(_ocr_dir, meta=_meta))
+                return (_ost, _oid, _odet, _oexec, _ovold)
+
+            if _ocr_dir is not None and _canonical_pdf is not None:
+                _watch_paths = (
+                    _ocr_dir / "meta.json",
+                    _ocr_dir / "canonical" / "blocks.raw.jsonl",
+                    _ocr_dir / "structure" / "blocks.structured.jsonl",
+                    _ocr_dir / "index" / "structure-tree.json",
+                    _ocr_dir / "index" / "role-index.json",
+                    _canonical_pdf,
+                )
+                _cached_bundle = cached_stat_verdict(
+                    _watch_paths,
+                    _verdict_ns,
+                    lambda: json.dumps(_compute_ocr_bundle(), separators=(",", ":")),
+                )
+                if _cached_bundle is not None:
+                    try:
+                        _parsed = json.loads(_cached_bundle)
+                        if isinstance(_parsed, list) and len(_parsed) == 5:
+                            (
+                                ocr_state,
+                                ocr_identity,
+                                _ocr_detail_val,
+                                _ocr_exec_val,
+                                _ocr_version_old_val,
+                            ) = (
+                                str(_parsed[0]),
+                                _parsed[1],
+                                _parsed[2],
+                                _parsed[3],
+                                bool(_parsed[4]),
+                            )
+                        else:
+                            (
+                                ocr_state,
+                                ocr_identity,
+                                _ocr_detail_val,
+                                _ocr_exec_val,
+                                _ocr_version_old_val,
+                            ) = _compute_ocr_bundle()
+                    except (ValueError, TypeError):
+                        (
+                            ocr_state,
+                            ocr_identity,
+                            _ocr_detail_val,
+                            _ocr_exec_val,
+                            _ocr_version_old_val,
+                        ) = _compute_ocr_bundle()
+                else:
+                    (
+                        ocr_state,
+                        ocr_identity,
+                        _ocr_detail_val,
+                        _ocr_exec_val,
+                        _ocr_version_old_val,
+                    ) = _compute_ocr_bundle()
+            else:
+                (
+                    ocr_state,
+                    ocr_identity,
+                    _ocr_detail_val,
+                    _ocr_exec_val,
+                    _ocr_version_old_val,
+                ) = _compute_ocr_bundle()
+
             retrieval_state, retrieval_identity = _probe_retrieval_state(
                 conn,
                 key,
@@ -531,16 +618,6 @@ def _probe_lineage(
                 has_lineage_table,
                 _papers_with_vec=papers_with_vec,
                 _vec_lineage_map=vec_lineage_map,
-            )
-            # A `current` paper's fine-grained WHY is provably None: current
-            # requires a verified provenance, and detail() returns exactly
-            # the provenance verdict last.  Skipping avoids re-reading the
-            # artifact chain AND re-hashing the canonical PDF/raw for every
-            # current paper (the dominant probe cost on a full library).
-            _ocr_detail_val = (
-                None
-                if ocr_state == "current"
-                else _ocr_detail(_ocr_dir, canonical_pdf=_canonical_pdf, meta=_meta)
             )
             integrity_facts = (
                 integrity_cache[key]
@@ -565,7 +642,7 @@ def _probe_lineage(
                 # not_started / ran_but_empty / tree_missing / tree_empty.
                 "details": {
                     "ocr": _ocr_detail_val,
-                    "ocr_execution": _ocr_execution_detail(_ocr_dir, meta=_meta),
+                    "ocr_execution": _ocr_exec_val,
                     "retrieval": (
                         "manifest_missing"
                         if retrieval_state in ("missing", "incomplete")
@@ -594,7 +671,7 @@ def _probe_lineage(
                 # Flags are non-failure facts (ADR-0002): a pipeline version
                 # difference is not a materialization defect.
                 "flags": {
-                    "version_old": bool(_ocr_version_old(_ocr_dir, meta=_meta)),
+                    "version_old": _ocr_version_old_val,
                 },
             }
             papers[key] = state
@@ -660,7 +737,10 @@ def observe_lineage_papers(
     Unknown keys are absent from ``papers`` so callers can classify them as
     ``paper.not_found`` without fabricating lineage state.
     """
-    return _probe_lineage(vault, requested_keys=keys, include_library=False)
+    from paperforge.core.stat_cache import batch_stat_cache
+
+    with batch_stat_cache():
+        return _probe_lineage(vault, requested_keys=keys, include_library=False)
 
 
 def _orphans_from_residuals(res: dict[str, Any]) -> dict[str, Any]:
@@ -913,7 +993,10 @@ def _paper_keys(vault: Path, db_path: Path) -> list[str]:
     from paperforge.worker.asset_index import read_index
 
     try:
-        index = read_index(vault)
+        try:
+            index = read_index(vault, readonly=True)
+        except TypeError:
+            index = read_index(vault)
         items = index.get("items") if isinstance(index, dict) else index
         keys = [
             it.get("zotero_key", "")
@@ -1157,7 +1240,10 @@ def _resolve_canonical_pdf(vault: Path, paper_dir: Path | None) -> Path | None:
 
         from paperforge.worker.asset_index import read_index
 
-        envelope = read_index(vault)
+        try:
+            envelope = read_index(vault, readonly=True)
+        except TypeError:
+            envelope = read_index(vault)
         items = envelope.get("items") if isinstance(envelope, dict) else (envelope or [])
         hit = next((i for i in items or [] if i.get("zotero_key") == key), None)
         if not hit:
