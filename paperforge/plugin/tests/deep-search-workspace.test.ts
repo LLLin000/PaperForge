@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "obsidian-test-mocks/jest-setup";
 import { describe, it, expect, vi, beforeAll, beforeEach } from "vitest";
-import type { WorkspaceLeaf } from "obsidian";
+import type { App, WorkspaceLeaf } from "obsidian";
 import {
   buildMatchedExcerptWindow,
   formatCollectedComparisonMarkdown,
@@ -9,7 +9,7 @@ import {
   renderEvidenceList,
 } from "../src/views/evidence-list";
 import { DeepSearchSessionStore } from "../src/views/deep-search-session";
-import { PaperForgeDeepSearchWorkspaceView } from "../src/views/deep-search-workspace";
+import { OcrPaperDiagnosticModal } from "../src/views/ocr-diagnostic-modal";
 import { renderRelatedPapersPanel } from "../src/views/related-papers";
 import { PaperForgeStatusView } from "../src/views/dashboard";
 import type { PaperForgeClient } from "../src/client/paperforge-client";
@@ -362,67 +362,118 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
     expect(extra.style.display).toBe("flex");
   });
 
-  it("switches across detail, compare, and related tabs in DeepSearchWorkspaceView", async () => {
+  it("toggles inline Companion comparison drawer, removes items, and persists state", async () => {
     const session = new DeepSearchSessionStore();
-    const rawHit = {
+    const rawHit1 = {
       unit_id: "u-ws-1",
       zotero_key: "K9",
       title: "Cartilage Mechanical Loading",
-      authors: "Chen",
+      first_author: "Chen",
       year: 2023,
       section_path: "Results",
       page: 7,
       text: "Mechanical compression upregulated SOX9 expression.",
     };
-    const hit = normalizeEvidenceHit(rawHit);
-    session.state.mode = "evidence";
-    session.state.query = "SOX9";
-    session.state.results = [rawHit];
-    session.toggleCollect(hit);
+    const rawHit2 = {
+      unit_id: "u-ws-2",
+      zotero_key: "K10",
+      title: "PEMF Cartilage Repair",
+      first_author: "Smith",
+      year: 2024,
+      section_path: "Methods",
+      page: 4,
+      text: "75 Hz PEMF increased COL2A1.",
+    };
+    session.toggleCollect(normalizeEvidenceHit(rawHit1));
+    session.toggleCollect(normalizeEvidenceHit(rawHit2));
 
-    const view = new PaperForgeDeepSearchWorkspaceView({} as WorkspaceLeaf, {
-      getClient: () =>
-        ({
-          retrieve: vi.fn().mockResolvedValue([rawHit]),
-          relatedPapers: vi.fn().mockResolvedValue({
-            center: {
-              id: "K9",
-              zotero_key: "K9",
-              citation_key: "chen2023",
-              title: "Cartilage Mechanical Loading",
-              year: 2023,
-              first_author: "Chen",
-              is_center: true,
-              score: 1.0,
-            },
-            related: [],
-            graph: { nodes: [], edges: [] },
-          }),
-        }) as unknown as PaperForgeClient,
-      getSession: () => session,
-    });
-    await view.onOpen();
+    const mockApp = {
+      scope: undefined,
+      keymap: undefined,
+      plugins: { plugins: { paperforge: { deepSearchSession: session } } },
+    };
+    const view = new PaperForgeStatusView({} as WorkspaceLeaf);
+    (view as any).app = mockApp;
+    (view as any)._getClient = () =>
+      ({
+        retrieve: vi.fn().mockResolvedValue([rawHit1, rawHit2]),
+        search: vi.fn().mockResolvedValue([]),
+        readingRecords: vi.fn().mockResolvedValue({ matches: [] }),
+      }) as unknown as PaperForgeClient;
+
+    const host = document.createElement("div");
+    view.renderSearchSection(host);
+    const evBtn = host.querySelector(
+      '[data-pf-testid="dash-search-mode-toggle"]'
+    ) as HTMLButtonElement;
+    evBtn.click();
+    const input = host.querySelector(
+      ".paperforge-search-input"
+    ) as HTMLInputElement;
+    input.value = "SOX9";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    await view.executeSearch(true);
 
     expect(
-      view.contentEl.querySelectorAll('[data-pf-testid="evidence-card"]').length
+      host.querySelector('[data-pf-testid="ev-compare-drawer"]')
+    ).toBeNull();
+
+    const compareBtn = host.querySelector(
+      '[data-pf-testid="ev-basket-compare"]'
+    ) as HTMLButtonElement;
+    compareBtn.click();
+
+    const drawer = host.querySelector(
+      '[data-pf-testid="ev-compare-drawer"]'
+    ) as HTMLElement;
+    expect(drawer).toBeTruthy();
+    expect(
+      drawer.querySelectorAll('[data-pf-testid="ev-compare-card"]').length
+    ).toBe(2);
+    expect(drawer.textContent).toContain("SOX9");
+
+    // Removing one card updates the inline drawer
+    const rmBtn = drawer.querySelector(
+      ".pf-ev-compare-rm"
+    ) as HTMLButtonElement;
+    rmBtn.click();
+    expect(
+      host.querySelectorAll('[data-pf-testid="ev-compare-card"]').length
     ).toBe(1);
+    expect(session.state.compareExpanded).toBe(true);
+  });
 
-    const compareTab = view.contentEl.querySelector(
-      '[data-pf-testid="dsw-tab-compare"]'
-    ) as HTMLButtonElement;
-    compareTab.click();
-    expect(view.contentEl.querySelector(".pf-dsw-compare-grid")).toBeTruthy();
-    expect(view.contentEl.textContent).toContain("SOX9");
-
-    const relatedTab = view.contentEl.querySelector(
-      '[data-pf-testid="dsw-tab-related"]'
-    ) as HTMLButtonElement;
-    relatedTab.click();
+  it("renders single-paper OcrPaperDiagnosticModal and triggers onRerunOcr", async () => {
+    const queryOcrPapers = vi.fn().mockResolvedValue([
+      {
+        key: "KEY_DIAG_9",
+        title: "PEMF Cartilage Trial",
+        status: "failed",
+        health: "needs_repair",
+        pages: 10,
+        figures: 4,
+        tables: 2,
+      },
+    ]);
+    const onRerunOcr = vi.fn();
+    const modal = new OcrPaperDiagnosticModal({} as App, {
+      paperKey: "KEY_DIAG_9",
+      getClient: () => ({ queryOcrPapers }) as unknown as PaperForgeClient,
+      onRerunOcr,
+    });
+    modal.onOpen();
     await Promise.resolve();
-    expect(
-      view.contentEl
-        .querySelector('[data-pf-testid="dsw-tab-related"]')
-        ?.classList.contains("is-active")
-    ).toBe(true);
+    await Promise.resolve();
+
+    expect(queryOcrPapers).toHaveBeenCalledWith(["KEY_DIAG_9"]);
+    expect(modal.contentEl.textContent).toContain("PEMF Cartilage Trial");
+    expect(modal.contentEl.textContent).toContain("10 pages");
+
+    const rerunBtn = modal.contentEl.querySelector(
+      '[data-pf-testid="ocr-diag-rerun"]'
+    ) as HTMLButtonElement;
+    expect(rerunBtn).toBeTruthy();
+    rerunBtn.click();
+    expect(onRerunOcr).toHaveBeenCalledWith("KEY_DIAG_9");
   });
 });

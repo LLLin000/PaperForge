@@ -4,7 +4,6 @@ import type {
 } from "./evidence-list";
 
 export type SearchWorkflowMode = "papers" | "evidence";
-export type WorkspaceInspectorTab = "detail" | "compare" | "related";
 
 export interface DeepSearchSessionState {
   query: string;
@@ -16,8 +15,7 @@ export interface DeepSearchSessionState {
   results: unknown[] | null;
   hasMore: boolean;
   scrollTop: number;
-  selectedUnitId: string | null;
-  activeTab: WorkspaceInspectorTab;
+  compareExpanded: boolean;
 }
 
 export class DeepSearchSessionStore {
@@ -31,8 +29,7 @@ export class DeepSearchSessionStore {
     results: null,
     hasMore: false,
     scrollTop: 0,
-    selectedUnitId: null,
-    activeTab: "detail",
+    compareExpanded: false,
   };
 
   collected: Map<string, NormalizedEvidenceHit> = new Map();
@@ -61,6 +58,7 @@ export class DeepSearchSessionStore {
       `${hit.paperKey}:${hit.page ?? 0}:${hit.excerpt.slice(0, 32)}`;
     if (this.collected.has(key)) {
       this.collected.delete(key);
+      if (this.collected.size === 0) this.state.compareExpanded = false;
       this.notify();
       return false;
     }
@@ -71,13 +69,15 @@ export class DeepSearchSessionStore {
 
   removeCollected(unitId: string): void {
     if (this.collected.delete(unitId)) {
+      if (this.collected.size === 0) this.state.compareExpanded = false;
       this.notify();
     }
   }
 
   clearCollected(): void {
-    if (this.collected.size > 0) {
+    if (this.collected.size > 0 || this.state.compareExpanded) {
       this.collected.clear();
+      this.state.compareExpanded = false;
       this.notify();
     }
   }

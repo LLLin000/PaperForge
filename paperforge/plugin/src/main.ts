@@ -81,19 +81,13 @@ import {
 import { PaperForgeSettingTab } from "./settings";
 import { orchestrateFromSync } from "./services/next-actions-bridge";
 import { PaperForgeStatusView } from "./views/dashboard";
-import { OcrWorkspaceView } from "./views/ocr-workspace";
 import { PaperForgeBasesView } from "./views/paperforge-base-view";
 import { PaperForgeQuickSwitcherModal } from "./views/quick-switcher";
 import { openVaultFileSafely } from "./views/paper-interactions";
 import { PaperForgeGalleryView } from "./views/ui-gallery";
-import {
-  DeepSearchSessionStore,
-  type WorkspaceInspectorTab,
-} from "./views/deep-search-session";
-import {
-  DEEP_SEARCH_WORKSPACE_VIEW_TYPE,
-  PaperForgeDeepSearchWorkspaceView,
-} from "./views/deep-search-workspace";
+import { DeepSearchSessionStore } from "./views/deep-search-session";
+import { OcrPaperDiagnosticModal } from "./views/ocr-diagnostic-modal";
+import { OcrWorkspaceView, VersionRestoreModal } from "./views/ocr-workspace";
 import {
   PaperForgePdfView,
   type PdfAnnotatorOpenState,
@@ -1607,25 +1601,6 @@ export default class PaperForgePlugin extends Plugin {
       (leaf) => new PaperForgeGalleryView(leaf, this)
     );
 
-    this.registerView(
-      DEEP_SEARCH_WORKSPACE_VIEW_TYPE,
-      (leaf) =>
-        new PaperForgeDeepSearchWorkspaceView(leaf, {
-          getClient: () => this.getClient(),
-          getSession: () => this.deepSearchSession,
-          openPaperPdf: (paperKey, loc) => this.openPaperPdf(paperKey, loc),
-          openPaperSplitReading: (paperKey, notePath, loc) =>
-            this.openPaperSplitReading(paperKey, notePath, loc),
-          openPaperNote: async (notePath, paperKey, mod) => {
-            await openVaultFileSafely(this.app, {
-              filePath: notePath,
-              zoteroKey: paperKey,
-              mod,
-            });
-          },
-        })
-    );
-
     const regBases = (
       this as unknown as {
         registerBasesView?: (
@@ -1737,22 +1712,10 @@ export default class PaperForgePlugin extends Plugin {
       },
     });
     this.addCommand({
-      id: "paperforge-ocr-workspace",
-      name: t("cmd_ocr_workspace") || "Open OCR Workspace",
-      callback: () => OcrWorkspaceView.open(this as any),
-    });
-    this.addCommand({
       id: "open-ui-gallery",
       name: t("cmd_open_ui_gallery") || "Open UI Gallery & Design System",
       callback: () => {
         void this.openUiGallery();
-      },
-    });
-    this.addCommand({
-      id: "open-deep-search-workspace",
-      name: t("search_open_workspace") || "Open Deep Search Workspace",
-      callback: () => {
-        void this.openDeepSearchWorkspace();
       },
     });
     this.addCommand({
@@ -3089,8 +3052,8 @@ export default class PaperForgePlugin extends Plugin {
     mkBtn(isZh ? "伴读面板" : "Companion", "pf-status-companion", () => {
       void PaperForgeStatusView.open(this as any);
     });
-    mkBtn(isZh ? "OCR 工作台" : "OCR Workspace", "pf-status-ocr", () => {
-      void OcrWorkspaceView.open(this as any);
+    mkBtn(isZh ? "文献库" : "Literature Hub", "pf-status-hub", () => {
+      void this.openLiteratureBase();
     });
     mkBtn(isZh ? "插件设置" : "Settings", "pf-status-settings", () => {
       this.openSettingsControlCenter();
@@ -3321,7 +3284,43 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   openOcrDiagnostic(paperKey?: string): void {
-    void (OcrWorkspaceView.open as any)(this, paperKey);
+    if (!paperKey) {
+      void this.openLiteratureBase();
+      return;
+    }
+    const client = this.getClient();
+    new OcrPaperDiagnosticModal(this.app, {
+      paperKey,
+      getClient: () => client,
+      onRerunOcr: async (k) => {
+        await this.requestOcrRun({ kind: "papers", keys: [k] });
+      },
+      onOpenNote: (k) => {
+        void openVaultFileSafely(this.app, { zoteroKey: k });
+      },
+      onOpenVersions: (k) => {
+        void this._openPaperVersionsModal(k);
+      },
+    }).open();
+  }
+
+  private async _openPaperVersionsModal(paperKey: string): Promise<void> {
+    const client = this.getClient();
+    try {
+      const info = await client.versionsShow(paperKey);
+      new VersionRestoreModal(
+        this.app,
+        paperKey,
+        info.versions,
+        info.current_label,
+        info.current_path,
+        (label) => client.versionsRestore(paperKey, label),
+        () => this._emitStateChanged(),
+        () => client.versionsResetLive(paperKey)
+      ).open();
+    } catch (err: unknown) {
+      new Notice(err instanceof Error ? err.message : String(err), 4000);
+    }
   }
 
   async openLiteratureBase(): Promise<void> {
@@ -3761,13 +3760,6 @@ export default class PaperForgePlugin extends Plugin {
         run: () => void this.openLiteratureBase(),
       },
       {
-        id: "paperforge-ocr-workspace",
-        title: t("cmd_ocr_workspace") || "Open OCR Workspace",
-        category: "OCR",
-        icon: "file-text" as const,
-        run: () => void OcrWorkspaceView.open(this as any),
-      },
-      {
         id: "open-ui-gallery",
         title: t("cmd_open_ui_gallery") || "Open UI Gallery & Design System",
         category: t("cmd_cat_appearance") || "Appearance",
@@ -3903,27 +3895,6 @@ export default class PaperForgePlugin extends Plugin {
 
   async openUiGallery(): Promise<void> {
     await PaperForgeGalleryView.open(this as any);
-  }
-
-  async openDeepSearchWorkspace(
-    initialTab?: WorkspaceInspectorTab
-  ): Promise<PaperForgeDeepSearchWorkspaceView | null> {
-    const existing = this.app.workspace.getLeavesOfType(
-      DEEP_SEARCH_WORKSPACE_VIEW_TYPE
-    );
-    const leaf = existing[0] ?? this.app.workspace.getLeaf("tab");
-    if (!leaf) return null;
-    await leaf.setViewState({
-      type: DEEP_SEARCH_WORKSPACE_VIEW_TYPE,
-      active: true,
-    });
-    await this.app.workspace.revealLeaf(leaf);
-    const view = leaf.view;
-    if (view instanceof PaperForgeDeepSearchWorkspaceView) {
-      if (initialTab) view.setActiveTab(initialTab);
-      return view;
-    }
-    return null;
   }
 
   async updateNoteProperty(

@@ -2629,19 +2629,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         });
       }
     }
-    // Option B: Advanced OCR Workspace stays accessible here under Settings -> OCR.
     const ocrActionRow = body.createDiv({ cls: "pf-module-action-row" });
-    renderActionButton(ocrActionRow, {
-      label:
-        (t("md_ocr_workspace_advanced") ||
-          t("md_ocr_workspace") ||
-          "Advanced OCR Workspace") + " \u2197",
-      variant: "secondary",
-      onClick: () =>
-        (this.app as any).workspace.getLeaf().setViewState({
-          type: "paperforge-ocr-workspace",
-        } as any),
-    });
     if (!isRunning) {
       renderActionButton(ocrActionRow, {
         label: t("ocr_configure_credential"),

@@ -4297,33 +4297,6 @@ export class PaperForgeStatusView extends ItemView {
       cls: "pf-label",
       text: t("dash_search"),
     });
-    const wsBtn = header.createEl("button", {
-      cls: "pf-search-ws-btn",
-      text: t("search_open_workspace"),
-      attr: {
-        type: "button",
-        "data-pf-testid": "dash-open-workspace",
-      },
-    });
-    wsBtn.addEventListener("click", () => {
-      const pfPlugin = (
-        this.app as unknown as
-          | {
-              plugins?: {
-                plugins?: Record<
-                  string,
-                  {
-                    openDeepSearchWorkspace?: (
-                      tab?: string
-                    ) => Promise<unknown>;
-                  }
-                >;
-              };
-            }
-          | undefined
-      )?.plugins?.plugins?.["paperforge"];
-      void pfPlugin?.openDeepSearchWorkspace?.();
-    });
 
     const initDeep =
       this._searchModePinnedDeep ||
@@ -5310,12 +5283,15 @@ export class PaperForgeStatusView extends ItemView {
           cls: "pf-ev-basket-actions",
         });
         const compareBtn = basketActions.createEl("button", {
-          cls: "pf-ev-action-btn",
-          text: t("ev_basket_compare"),
+          cls: `pf-ev-action-btn${session.state.compareExpanded ? " is-active" : ""}`,
+          text: session.state.compareExpanded
+            ? t("ev_basket_hide_compare")
+            : t("ev_basket_compare"),
           attr: { type: "button", "data-pf-testid": "ev-basket-compare" },
         });
         compareBtn.addEventListener("click", () => {
-          void pfPlugin?.openDeepSearchWorkspace?.("compare");
+          session.state.compareExpanded = !session.state.compareExpanded;
+          this._renderSearchState();
         });
         const copyMdBtn = basketActions.createEl("button", {
           cls: "pf-ev-action-btn",
@@ -5344,6 +5320,83 @@ export class PaperForgeStatusView extends ItemView {
           session.clearCollected();
           this._renderSearchState();
         });
+
+        if (session.state.compareExpanded) {
+          const drawer = this._searchResultsEl.createDiv({
+            cls: "pf-ev-compare-drawer",
+            attr: { "data-pf-testid": "ev-compare-drawer" },
+          });
+          const grid = drawer.createDiv({ cls: "pf-ev-compare-grid" });
+          for (const hit of session.getCollectedList()) {
+            const card = grid.createDiv({
+              cls: "pf-ev-compare-card",
+              attr: { "data-pf-testid": "ev-compare-card" },
+            });
+            const head = card.createDiv({ cls: "pf-ev-compare-head" });
+            const loc = [
+              hit.firstAuthor,
+              hit.year,
+              hit.objectLabel || hit.sectionBreadcrumb,
+              hit.page !== null ? `p.${hit.page}` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            head.createSpan({
+              cls: "pf-ev-compare-paper",
+              text: loc || hit.paperKey,
+            });
+            const rmBtn = head.createEl("button", {
+              cls: "pf-ev-compare-rm",
+              text: "×",
+              attr: { type: "button", title: "Remove" },
+            });
+            rmBtn.addEventListener("click", () => {
+              session.removeCollected(hit.unitId);
+              this._renderSearchState();
+            });
+            card.createDiv({
+              cls: "pf-ev-compare-title",
+              text: hit.title,
+            });
+            card.createDiv({
+              cls: "pf-ev-compare-excerpt",
+              text:
+                hit.excerpt.length > 220
+                  ? `${hit.excerpt.slice(0, 217)}...`
+                  : hit.excerpt,
+            });
+            const cardActs = card.createDiv({ cls: "pf-ev-compare-actions" });
+            const jumpBtn = cardActs.createEl("button", {
+              cls: "pf-ev-action-btn",
+              text:
+                hit.page !== null
+                  ? t("ev_action_jump_pdf")
+                  : t("ev_action_note"),
+              attr: { type: "button" },
+            });
+            jumpBtn.addEventListener("click", () => {
+              const resolvedPath = this._resolveEvidenceNotePath(hit);
+              if (
+                hit.page !== null &&
+                hit.paperKey &&
+                typeof pfPlugin?.openPaperPdf === "function"
+              ) {
+                void pfPlugin.openPaperPdf(hit.paperKey, {
+                  page: hit.page,
+                  focusRects: getExactFocusRects(hit),
+                  focusLabel:
+                    hit.objectLabel || hit.sectionBreadcrumb || `p.${hit.page}`,
+                });
+              } else {
+                void this._openSearchResultByKey(
+                  resolvedPath,
+                  hit.paperKey,
+                  false
+                );
+              }
+            });
+          }
+        }
       }
 
       renderEvidenceList(this._searchResultsEl, {
