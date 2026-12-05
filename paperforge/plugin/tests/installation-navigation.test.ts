@@ -2953,4 +2953,121 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       openSpy.mockRestore();
     }
   });
+
+  it("keeps Step 2 open when Zotero folders are unselected and persists ['*'] when explicit-all is chosen", async () => {
+    const app = {
+      vault: { adapter: { basePath: "/vault" } },
+    } as unknown as App;
+    const setupSpy = vi.fn(() => ({
+      outcome: Promise.resolve({ ok: true }),
+      cancel: vi.fn(),
+    }));
+    const configSetSpy = vi.fn().mockResolvedValue(undefined);
+    const syncSpy = vi.fn().mockResolvedValue({ ok: true });
+    const client = {
+      probe: vi.fn(async () => createUnknownEnvelope("library")),
+      setup: setupSpy,
+      configList: vi.fn(async () => ({
+        fields: [
+          {
+            key: "system_dir",
+            value: ".paperforge",
+            stored_value: ".paperforge",
+          },
+          {
+            key: "resources_dir",
+            value: "Resources",
+            stored_value: "Resources",
+          },
+          {
+            key: "literature_dir",
+            value: "Literature",
+            stored_value: "Literature",
+          },
+          { key: "base_dir", value: "Bases", stored_value: "Bases" },
+          {
+            key: "zotero_data_dir",
+            value: "/zotero/data",
+            stored_value: "/zotero/data",
+          },
+          {
+            key: "zotero_source_mode",
+            value: "sqlite",
+            stored_value: "sqlite",
+          },
+          {
+            key: "domain_mode",
+            value: "per_collection",
+            stored_value: "per_collection",
+          },
+          { key: "journal_metrics_mode", value: "auto", stored_value: "auto" },
+          {
+            key: "zotero_selected_collections",
+            value: "[]",
+            stored_value: "[]",
+          },
+        ],
+      })),
+      configSet: configSetSpy,
+      sync: syncSpy,
+    };
+    const plugin = {
+      settings: {
+        _setup_complete: false,
+        system_dir: ".paperforge",
+        resources_dir: "Resources",
+        literature_dir: "Literature",
+        base_dir: "Bases",
+        zotero_data_dir: "/zotero/data",
+        zotero_source_mode: "sqlite",
+        domain_mode: "per_collection",
+        zotero_selected_collections: [] as string[],
+        agent_platform: "opencode",
+      },
+      manifest: { version: "2.0.19" },
+      saveSettings: vi.fn().mockResolvedValue(undefined),
+      getClient: () => client,
+      readPaperforgeJson: () => ({}),
+    };
+    const tab = new PaperForgeSettingTab(app as App, plugin as any);
+    (tab as any)._setupStage = 2;
+    (tab as any)._zoteroDetectData = {
+      found: true,
+      zotero_dir: "/zotero/data",
+      total_papers: 100,
+      collections: [
+        { key: "C1", name: "Cardiology", item_count: 60, top_level: true },
+        { key: "C2", name: "Oncology", item_count: 40, top_level: true },
+      ],
+    };
+
+    const host = document.createElement("div");
+    (tab as any)._renderSetupStageLibrary(host);
+    const steps = host.querySelectorAll(".pf-setup-flow-step");
+    expect(steps[1].getAttribute("data-state")).toBe("current");
+    expect(host.textContent).not.toContain("Sync entire library");
+    expect(host.textContent).not.toContain("· 同步全库");
+
+    // Attempting to apply while unselected blocks sync and keeps Step 2 open
+    (tab as any)._applyLibraryConfiguration();
+    expect(setupSpy).not.toHaveBeenCalled();
+    expect(syncSpy).not.toHaveBeenCalled();
+    expect((tab as any)._setupOpenStep).toBe("scope");
+
+    // Choosing explicit all ['*'] marks Step 2 done, shows full-library summary, and writes '["*"]'
+    plugin.settings.zotero_selected_collections = ["*"];
+    (tab as any)._setupOpenStep = null;
+    host.innerHTML = "";
+    (tab as any)._renderSetupStageLibrary(host);
+    const stepsAfter = host.querySelectorAll(".pf-setup-flow-step");
+    expect(stepsAfter[1].getAttribute("data-state")).toBe("done");
+    expect(stepsAfter[1].textContent).toContain("Sync entire library");
+
+    (tab as any)._applyLibraryConfiguration();
+    await vi.waitFor(() => expect(syncSpy).toHaveBeenCalledOnce());
+    expect(configSetSpy).toHaveBeenCalledWith(
+      "zotero_selected_collections",
+      '["*"]'
+    );
+  });
 });

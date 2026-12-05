@@ -522,5 +522,40 @@ def test_is_minimum_python_bounds_supported_versions(tmp_path: Path, monkeypatch
     assert runtime_installer._is_minimum_python("py315", cwd=tmp_path) is False
 
 
+def test_install_runtime_prefers_uv_when_base_python_exists(tmp_path: Path, monkeypatch) -> None:
+    runtime_dir = pointer_dir(tmp_path)
+    managed_py = runtime_dir / "python" / "cpython-3.12" / ("python.exe" if os.name == "nt" else "bin/python3")
+    managed_py.parent.mkdir(parents=True, exist_ok=True)
+    managed_py.write_bytes(b"uv-py")
+
+    monkeypatch.setattr(runtime_installer, "discover_base_python", lambda *a, **kw: str(managed_py))
+    monkeypatch.setattr(runtime_installer, "discover_uv", lambda *a, **kw: "uv-test")
+
+    def fake_uv_venv(uv_exe: str, candidate_dir: Path, *, python=None, runtime_dir: Path, run_fn=None):
+        py = candidate_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        py.parent.mkdir(parents=True, exist_ok=True)
+        py.write_bytes(b"venv-py")
+        return subprocess.CompletedProcess([uv_exe], 0, "", "")
+
+    uv_specs: list[str] = []
+    monkeypatch.setattr(runtime_installer, "uv_create_venv", fake_uv_venv)
+    monkeypatch.setattr(
+        runtime_installer,
+        "uv_pip_install",
+        lambda uv_exe, py, spec, *, runtime_dir, no_deps=False, find_links=None, run_fn=None: uv_specs.append(spec)
+        or subprocess.CompletedProcess([uv_exe], 0, "", ""),
+    )
+    monkeypatch.setattr(runtime_installer, "_fresh_verify", lambda py, *, cwd=None: (True, "2.0.19", None))
+    monkeypatch.setattr(runtime_installer, "_vector_imports_ok", lambda py, *, cwd=None: True)
+
+    res = runtime_installer.install_runtime(expected_version="2.0.19", home=tmp_path)
+    assert res.ok is True
+    assert uv_specs == ["paperforge[vector]==2.0.19"]
+    ptr = read_pointer(home=tmp_path)
+    assert ptr is not None
+    assert ptr.get("installer_backend") == "uv"
+    assert ptr.get("python_source") == "uv_managed"
+
+
 
 

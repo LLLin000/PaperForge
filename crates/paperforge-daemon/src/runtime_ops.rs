@@ -639,6 +639,121 @@ fn candidate_release_tags(clean_tag: &str, pep440: &str) -> Vec<String> {
     tags
 }
 
+fn find_checksum_by_prefix(
+    checksums_text: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Option<(String, String)> {
+    for line in checksums_text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(raw_name) = parts.next() else { continue };
+        let hex = hash.trim().to_ascii_lowercase();
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let fname = raw_name
+            .trim_start_matches('*')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("");
+        if fname.starts_with(prefix) && fname.ends_with(suffix) {
+            return Some((fname.to_string(), hex));
+        }
+    }
+    None
+}
+
+fn fetch_official_release_checksums_text(
+    tags: &[String],
+    cancel_flag: Option<&AtomicBool>,
+    proxy_override: Option<&str>,
+) -> Option<(String, String)> {
+    // Trust anchor: checksums.txt MUST come exclusively from official github.com,
+    // NEVER from third-party mirrors (ghfast.top / gh-proxy.com).
+    for tag in tags {
+        if is_cancelled(cancel_flag) {
+            return None;
+        }
+        let url = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/checksums.txt");
+        if let Ok(bytes) =
+            http_get_bytes_cancellable_with_proxy(&url, 20, MAX_CHECKSUMS_BYTES, cancel_flag, proxy_override)
+        {
+            if let Ok(txt) = std::str::from_utf8(&bytes) {
+                return Some((tag.clone(), txt.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn ensure_verified_release_wheel(
+    wheel_dir: &Path,
+    verified_tag: &str,
+    wheel_name: &str,
+    expected_sha: &str,
+    log_path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+    explicit_proxy: Option<&str>,
+    prefer_cn: bool,
+) -> Result<(), String> {
+    let wheel_file = wheel_dir.join(wheel_name);
+    if wheel_file.is_file() {
+        let valid_cached = fs::read(&wheel_file)
+            .ok()
+            .is_some_and(|existing| {
+                is_valid_wheel_zip(&existing) && sha256_lower(&existing) == expected_sha
+            });
+        if valid_cached {
+            return Ok(());
+        }
+        append_log(
+            log_path,
+            &format!("[PaperForge] Removing unverified or corrupt cached wheel {wheel_name}"),
+        );
+        let _ = fs::remove_file(&wheel_file);
+    }
+
+    let w_direct = format!(
+        "https://github.com/{GITHUB_REPO}/releases/download/{verified_tag}/{wheel_name}"
+    );
+    for wu in github_candidate_urls_with_pref(&w_direct, prefer_cn) {
+        if is_cancelled(cancel_flag) {
+            return Err("Runtime job cancelled".into());
+        }
+        append_log(log_path, &format!("[PaperForge] Downloading wheel {wu} ..."));
+        if let Ok(bytes) = http_get_bytes_cancellable_with_proxy(
+            &wu,
+            60,
+            MAX_ARCHIVE_BYTES,
+            cancel_flag,
+            explicit_proxy,
+        ) {
+            let actual_sha = sha256_lower(&bytes);
+            if actual_sha != expected_sha {
+                append_log(
+                    log_path,
+                    &format!(
+                        "[PaperForge] Wheel SHA-256 mismatch for {wu}: got {actual_sha}, want {expected_sha}"
+                    ),
+                );
+                continue;
+            }
+            if !is_valid_wheel_zip(&bytes) {
+                append_log(
+                    log_path,
+                    &format!("[PaperForge] Wheel ZIP integrity check failed for {wu}"),
+                );
+                continue;
+            }
+            if atomic_write_bytes(&wheel_file, &bytes).is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn fetch_official_release_checksum(
     tags: &[String],
     asset_name: &str,
@@ -1079,74 +1194,41 @@ where
         on_phase("downloading_wheel", 3, 5);
         if !pep440.is_empty() && !clean_tag.is_empty() {
             let wheel_name = format!("paperforge-{pep440}-py3-none-any.whl");
-            let wheel_file = wheel_dir.join(&wheel_name);
             let tags = candidate_release_tags(clean_tag, &pep440);
-            let official_checksum =
-                fetch_official_release_checksum(&tags, &wheel_name, cancel_flag, explicit_proxy);
-
-            if wheel_file.is_file() {
-                let valid_cached = fs::read(&wheel_file)
-                    .ok()
-                    .is_some_and(|existing| {
-                        is_valid_wheel_zip(&existing)
-                            && official_checksum
-                                .as_ref()
-                                .is_some_and(|(_, exp)| sha256_lower(&existing) == *exp)
-                    });
-                if !valid_cached {
-                    append_log(
+            if let Some((verified_tag, checksums_text)) =
+                fetch_official_release_checksums_text(&tags, cancel_flag, explicit_proxy)
+            {
+                if let Some(expected_sha) = parse_checksum_for_asset(&checksums_text, &wheel_name) {
+                    ensure_verified_release_wheel(
+                        &wheel_dir,
+                        &verified_tag,
+                        &wheel_name,
+                        &expected_sha,
                         &log_path,
-                        &format!("[PaperForge] Removing unverified or corrupt cached wheel {wheel_name}"),
-                    );
-                    let _ = fs::remove_file(&wheel_file);
+                        cancel_flag,
+                        explicit_proxy,
+                        prefer_cn,
+                    )?;
                 }
-            }
-
-            if !wheel_file.is_file() {
-                if let Some((verified_tag, expected_sha)) = official_checksum {
-                    let w_direct = format!(
-                        "https://github.com/{GITHUB_REPO}/releases/download/{verified_tag}/{wheel_name}"
-                    );
-                    for wu in github_candidate_urls_with_pref(&w_direct, prefer_cn) {
-                        if is_cancelled(cancel_flag) {
-                            return Err("Runtime job cancelled".into());
-                        }
-                        append_log(&log_path, &format!("[PaperForge] Downloading wheel {wu} ..."));
-                        if let Ok(bytes) = http_get_bytes_cancellable_with_proxy(
-                            &wu,
-                            60,
-                            MAX_ARCHIVE_BYTES,
-                            cancel_flag,
-                            explicit_proxy,
-                        ) {
-                            let actual_sha = sha256_lower(&bytes);
-                            if actual_sha != expected_sha {
-                                append_log(
-                                    &log_path,
-                                    &format!(
-                                        "[PaperForge] Wheel SHA-256 mismatch for {wu}: got {actual_sha}, want {expected_sha}"
-                                    ),
-                                );
-                                continue;
-                            }
-                            if !is_valid_wheel_zip(&bytes) {
-                                append_log(
-                                    &log_path,
-                                    &format!("[PaperForge] Wheel ZIP integrity check failed for {wu}"),
-                                );
-                                continue;
-                            }
-                            if atomic_write_bytes(&wheel_file, &bytes).is_ok() {
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    append_log(
+                if let Some((ocr_wheel_name, ocr_expected_sha)) =
+                    find_checksum_by_prefix(&checksums_text, "paperforge_ocr-", ".whl")
+                {
+                    ensure_verified_release_wheel(
+                        &wheel_dir,
+                        &verified_tag,
+                        &ocr_wheel_name,
+                        &ocr_expected_sha,
                         &log_path,
-                        "[PaperForge] Authoritative GitHub checksums.txt unavailable; skipping wheel pre-cache.",
-                    );
+                        cancel_flag,
+                        explicit_proxy,
+                        prefer_cn,
+                    )?;
                 }
+            } else {
+                append_log(
+                    &log_path,
+                    "[PaperForge] Authoritative GitHub checksums.txt unavailable; skipping wheel pre-cache.",
+                );
             }
         }
 
@@ -1258,8 +1340,9 @@ pub fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        matches_no_proxy, parse_mac_scutil_proxy_output, parse_windows_reg_proxy_output,
-        resolve_proxy_for_url_with_lookup, resolve_proxy_from_lookup,
+        find_checksum_by_prefix, matches_no_proxy, parse_mac_scutil_proxy_output,
+        parse_windows_reg_proxy_output, resolve_proxy_for_url_with_lookup,
+        resolve_proxy_from_lookup,
     };
 
     #[test]
@@ -1323,5 +1406,22 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             _ => None,
         });
         assert_eq!(proxied.as_deref(), Some("http://127.0.0.1:7897"));
+    }
+
+    #[test]
+    fn find_checksum_by_prefix_extracts_companion_ocr_wheel() {
+        let txt = "\
+abcd1234  main.js
+f6ba76d9cf9f55c1b3a63745983de4a2347147c4f0a0b7a91e5b3a842d03d216  paperforge_ocr-0.1.1-py3-none-any.whl
+deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef  paperforge-2.0.19-py3-none-any.whl
+";
+        assert_eq!(
+            find_checksum_by_prefix(txt, "paperforge_ocr-", ".whl"),
+            Some((
+                "paperforge_ocr-0.1.1-py3-none-any.whl".to_string(),
+                "f6ba76d9cf9f55c1b3a63745983de4a2347147c4f0a0b7a91e5b3a842d03d216".to_string()
+            ))
+        );
+        assert_eq!(find_checksum_by_prefix(txt, "missing-", ".whl"), None);
     }
 }
