@@ -106,8 +106,12 @@ def test_normal_pdf_text_only_never_touches_pages(tmp_path: Path) -> None:
     assert _page_files(ocr_dir) == []
 
 
-def test_media_crop_preserved_without_whole_page_files(tmp_path: Path) -> None:
+def test_media_crop_preserved_without_whole_page_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from paperforge.worker.ocr import postprocess_ocr_result
+
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
 
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -130,6 +134,8 @@ def test_missing_pdf_provider_fallback_persists_for_offline_rebuild(
 
     import paperforge.worker.ocr as ocr_mod
     from paperforge.worker.ocr import postprocess_ocr_result
+
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
 
     vault = tmp_path / "vault"
     vault.mkdir()
@@ -316,6 +322,8 @@ def test_legacy_existing_output_needs_no_page_source(tmp_path: Path) -> None:
 
 def test_debug_opt_in_writes_full_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from paperforge.worker.ocr import postprocess_ocr_result
+
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
 
     canonical_test_config(tmp_path)
     _make_pdf(tmp_path / "source.pdf")

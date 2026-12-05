@@ -246,6 +246,7 @@ def _assert_all_eight_host_consumers(
 
 
 def test_resolve_ocr_engine_seam(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("paperforge_ocr")
     from paperforge.integrations.pfocr import engine
 
     monkeypatch.delenv("PAPERFORGE_OCR_ENGINE", raising=False)
@@ -274,7 +275,7 @@ def test_resolve_ocr_engine_seam(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_ocr_engine_lock_matches_installed_package() -> None:
-    import paperforge_ocr
+    paperforge_ocr = pytest.importorskip("paperforge_ocr")
 
     from paperforge.integrations.pfocr import load_ocr_engine_lock
 
@@ -295,7 +296,7 @@ def test_pfocr_full_host_consumers_e2e_and_rebuild_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import paperforge_ocr
+    paperforge_ocr = pytest.importorskip("paperforge_ocr")
 
     from paperforge.core.io import read_json
     from paperforge.integrations.pfocr import adapter
@@ -455,6 +456,7 @@ def test_legacy_engine_isolation_smoke(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pytest.importorskip("paperforge_ocr")
     from paperforge.core.io import read_json
     from paperforge.integrations.pfocr import adapter
     from paperforge.worker import ocr as worker_ocr
