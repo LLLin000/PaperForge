@@ -3,7 +3,7 @@
 
 # PaperForge 全量技术参考手册（Compiled Technical Reference）
 
-> **版本**：`2.0.18` | **章节数**：`15` | **分册指纹**：`sha256:166b757e0a2a63b7`
+> **版本**：`2.0.18` | **章节数**：`15` | **分册指纹**：`sha256:deafac8ad07556b9`
 >
 > 本文档由 `scripts/build_technical_reference.py` 从 `docs/handbook/01`–`14` 自动汇编而成，供维护者与 AI Agent 作为单文件全景检索底本使用。所有结构、字段、CLI、Probe、Action 与 SQLite Schema 均有自动化同步门禁 `tests/test_technical_docs_sync.py` 与源码双向锁定。
 
@@ -406,7 +406,7 @@ CI 门禁 `scripts/check_module_graph.py --check` 对 `paperforge/` 下所有 `.
 
 ### 3. 磁盘文件、数据库表与协议 JSON 字段字典
 
-#### 3.1 `FIELD_SPECS` 全量配置字段字典（共 22 个字段）
+#### 3.1 `FIELD_SPECS` 全量配置字段字典（共 23 个字段）
 
 下表逐项核对自 `paperforge/config.py` 的 `FIELD_SPECS` 元组（`writable` 默认值均为 `True`）：
 
@@ -426,6 +426,7 @@ CI 门禁 `scripts/check_module_graph.py --check` 对 `paperforge/` 下所有 `.
 | `paddleocr_job_url`       | `("paddleocr_job_url",)`             | `"string"`   | `"https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"` | `"PADDLEOCR_JOB_URL"`            | `()`                         | `False`       | `False`          |
 | `paddleocr_model`         | `("paddleocr_model",)`               | `"string"`   | `"PaddleOCR-VL-1.6"`                                   | `"PADDLEOCR_MODEL"`              | `()`                         | `False`       | `False`          |
 | `embedding_profile`       | `("embedding_profile",)`             | `"string"`   | `"default"`                                            | `"PAPERFORGE_EMBEDDING_PROFILE"` | `()`                         | `False`       | `False`          |
+| `local_embedding_enabled` | `("local_embedding_enabled",)`       | `"boolean"`  | `False`                                                | `"PAPERFORGE_LOCAL_EMBEDDING_ENABLED"` | `()`                   | `False`       | `False`          |
 | `vector_db_provider_type` | `("vector_db_provider_type",)`       | `"enum"`     | `"openai_sdk"`                                         | `"VECTOR_DB_PROVIDER_TYPE"`      | `("openai_sdk", "requests")` | `False`       | `False`          |
 | `vector_db_api_base`      | `("vector_db_api_base",)`            | `"string"`   | `""`                                                   | `"VECTOR_DB_API_BASE"`           | `()`                         | `True`        | `False`          |
 | `vector_db_api_model`     | `("vector_db_api_model",)`           | `"string"`   | `"text-embedding-3-small"`                             | `"VECTOR_DB_API_MODEL"`          | `()`                         | `False`       | `False`          |
@@ -866,12 +867,13 @@ sequenceDiagram
 | `repair`   | `--fix`, `--fix-paths`, `--json`                                                                                                                             | 修复笔记与 OCR 元数据分歧或失联 PDF 路径                     |
 | `note`     | `set-flag` (`--key`, `--field`, `--value true\|false`, `--json`)                                                                                             | Python 权威改写笔记 Frontmatter 开关（`do_ocr` / `analyze`） |
 
-##### 5.2.4 记忆底座、向量检索、阅读记录与智能体（20 个）
+##### 5.2.4 记忆底座、向量检索、阅读记录与智能体（21 个）
 
 | 顶层子命令      | 子动作 / 关键选项                                                                                                                   | 说明                                                   |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
 | `memory`        | `build [--key ...] [--json]\|status [--json]\|restore-backup [--json]`                                                              | SQLite `paperforge.db` 底座构建与备份恢复              |
 | `embed`         | `build [--force\|--resume] [--stream] [--json]\|status [--probe] [--json]\|migrate [--json]`                                        | 向量索引构建（支持显式 `--stream` 流模式）、探针与迁移 |
+| `embed-model`   | `status [--json]\|install [--json]`                                                                                                 | 本地 ONNX 嵌入模型状态检查与后台下载安装               |
 | `search`        | `query`, `--json`, `--limit`, `--domain`, `--year-from`, `--year-to`, `--ocr`, `--deep`, `--lifecycle`, `--next-step`, `--evidence` | FTS5 元数据检索                                        |
 | `retrieve`      | `query`, `--json`, `--limit`, `--deep`, `--expand\|--no-expand`, `--paper`                                                          | 正文与图表语义混合检索（BM25 ∪ vec0）                  |
 | `related`       | `key`, `--limit`, `--mode`, `--no-bridge`, `--json`                                                                                 | 文献关联网络发现（语义质心 k-NN + 闭集引文边 + 分层桥接证据） |
