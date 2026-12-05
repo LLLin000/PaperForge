@@ -935,6 +935,29 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (effectiveZoteroDir && !settings.zotero_data_dir?.trim()) {
       settings.zotero_data_dir = effectiveZoteroDir;
     }
+
+    const detCols = this._zoteroDetectData?.collections ?? [];
+    const detTopCols = detCols.filter((c) => c.top_level !== false);
+    const setupSelectableCols = detTopCols.length > 0 ? detTopCols : detCols;
+    const setupScopeEval = evaluateZoteroImportScope({
+      totalPapers: this._zoteroDetectData?.total_papers ?? 0,
+      collections: setupSelectableCols,
+      selected: settings.zotero_selected_collections,
+    });
+    if (
+      settings.zotero_source_mode !== "bbt" &&
+      setupScopeEval.requiresFolderChoice
+    ) {
+      this._setupOperation = "failed";
+      this._setupPhase = "idle";
+      this._setupOpenStep = "scope";
+      this._setupFeedback =
+        t("nav_close") === "关闭"
+          ? "请先在第 2 步勾选要同步的 Zotero 课题文件夹，或勾选底部「导入整个 Zotero 文库」。"
+          : 'Please select Zotero folders in Step 2 (or check "Import entire Zotero library") before syncing.';
+      this.display();
+      return;
+    }
     const paths: Record<string, string | undefined> = {
       zotero_data_dir: effectiveZoteroDir || settings.zotero_data_dir,
       system_dir: settings.system_dir,
@@ -1055,20 +1078,31 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
 
         // Save Zotero direct SQLite & Domain preferences alongside folder paths
+        const effectiveCollections: string[] =
+          settings.zotero_source_mode === "bbt"
+            ? Array.isArray(settings.zotero_selected_collections)
+              ? settings.zotero_selected_collections
+              : []
+            : setupScopeEval.explicitAll ||
+                (!setupScopeEval.requiresFolderChoice &&
+                  setupScopeEval.selectedKeys.length === 0)
+              ? ["*"]
+              : setupScopeEval.selectedKeys;
+        if (settings.zotero_source_mode !== "bbt") {
+          settings.zotero_selected_collections = effectiveCollections;
+        }
         const extraKeys: Array<[string, string]> = [
           ["zotero_source_mode", settings.zotero_source_mode || "sqlite"],
           ["domain_mode", settings.domain_mode || "per_collection"],
           ["journal_metrics_mode", settings.journal_metrics_mode || "auto"],
-          [
-            "zotero_selected_collections",
-            Array.isArray(settings.zotero_selected_collections)
-              ? JSON.stringify(settings.zotero_selected_collections)
-              : "",
-          ],
+          ["zotero_selected_collections", JSON.stringify(effectiveCollections)],
         ];
         for (const [k, v] of extraKeys) {
           const existing = listed.fields.find((f) => f.key === k);
-          if (existing && String(existing.stored_value ?? "") !== v) {
+          const storedNorm = Array.isArray(existing?.stored_value)
+            ? JSON.stringify(existing.stored_value)
+            : String(existing?.stored_value ?? "");
+          if (existing && storedNorm !== v) {
             await client.configSet(k, v).catch(() => undefined);
           }
         }
@@ -9651,7 +9685,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       (!!zotero && fs.existsSync(zotero));
     const bbtFiles = this._listBbtExports(exportsDir);
     const useLegacyBbt = settings.zotero_source_mode === "bbt";
-    const scopeOk = useLegacyBbt ? bbtFiles.length > 0 : zoteroOk;
+    const detectedCols = this._zoteroDetectData?.collections ?? [];
+    const detectedTopCols = detectedCols.filter((c) => c.top_level !== false);
+    const selectableSetupCols =
+      detectedTopCols.length > 0 ? detectedTopCols : detectedCols;
+    const scopeEval = evaluateZoteroImportScope({
+      totalPapers: this._zoteroDetectData?.total_papers ?? 0,
+      collections: selectableSetupCols,
+      selected: settings.zotero_selected_collections,
+    });
+    const scopeOk = useLegacyBbt
+      ? bbtFiles.length > 0
+      : zoteroOk && !scopeEval.requiresFolderChoice;
     const libReady = env.user_state === "ready";
     const running = this._setupOperation === "running";
     const isZh = t("nav_close") === "关闭";
@@ -9753,13 +9798,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   : (settings.domain_mode === "unified"
                       ? t("settings_zotero_mode_flat")
                       : t("settings_zotero_mode_topic")) +
-                    (Array.isArray(settings.zotero_selected_collections) &&
-                    settings.zotero_selected_collections.length > 0
-                      ? t("settings_zotero_selected_cols").replace(
+                    (scopeEval.explicitAll ||
+                    (!scopeEval.requiresFolderChoice &&
+                      scopeEval.selectedKeys.length === 0)
+                      ? t("settings_zotero_all_cols")
+                      : t("settings_zotero_selected_cols").replace(
                           "{count}",
-                          String(settings.zotero_selected_collections.length)
-                        )
-                      : t("settings_zotero_all_cols"))
+                          String(scopeEval.selectedKeys.length)
+                        ))
                 : [
                     settings.literature_dir || "Literature",
                     settings.resources_dir || "Resources",
@@ -9871,12 +9917,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         const curMode =
           settings.domain_mode === "unified" ? "unified" : "per_collection";
 
+        let scopeContinueBtn: HTMLButtonElement | null = null;
         const redrawPreview = () => {
           const sc = evaluateZoteroImportScope({
             totalPapers: paperCnt,
             collections: listToShow,
             selected: settings.zotero_selected_collections,
           });
+          if (scopeContinueBtn) {
+            scopeContinueBtn.disabled =
+              !useLegacyBbt && sc.requiresFolderChoice;
+          }
           const pickedCols =
             sc.selectedKeys.length > 0
               ? listToShow.filter((c) => sc.selectedKeys.includes(c.key))
@@ -10061,6 +10112,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               }
             });
         }
+
+        const scopeActions = body.createDiv({ cls: "pf-setup-step-actions" });
+        scopeContinueBtn = scopeActions.createEl("button", {
+          cls: "pf-btn pf-btn-primary",
+          text: isZh ? "确认并继续下一步" : "Continue to Step 3",
+          attr: { type: "button", "data-pf-testid": "setup-scope-continue" },
+        }) as HTMLButtonElement;
+        scopeContinueBtn.disabled =
+          !useLegacyBbt && scopeEval.requiresFolderChoice;
+        scopeContinueBtn.addEventListener("click", () => {
+          this._setupOpenStep = "verify";
+          this.display();
+        });
       } else {
         body.createEl("p", {
           cls: "caption",

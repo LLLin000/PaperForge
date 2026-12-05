@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import uuid
+import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -410,8 +411,17 @@ def _resolve_companion_wheel(
         return None, None
     expected_sha = str(lock.get("wheel_sha256") or "").strip().lower() or None
 
+    wheel_cache = uv_wheel_cache_dir(runtime_dir)
+    cached_whl = wheel_cache / wheel_filename
+    if cached_whl.is_file():
+        valid = True
+        if expected_sha:
+            actual = hashlib.sha256(cached_whl.read_bytes()).hexdigest().lower()
+            valid = hmac.compare_digest(actual, expected_sha)
+        if valid and zipfile.is_zipfile(cached_whl):
+            return cached_whl, wheel_cache
+
     if should_fetch_release_wheels:
-        wheel_cache = uv_wheel_cache_dir(runtime_dir)
         fetched = download_companion_release_wheel(
             norm_ver,
             wheel_filename,
@@ -451,6 +461,10 @@ def _record_pointer_ocr_engine_version(home: Path | None, ocr_engine_version: st
 
 def _base_interpreter_candidates(preferred: str | None) -> list[str]:
     candidates = [preferred] if preferred else []
+    if not preferred and getattr(sys, "base_prefix", sys.prefix) != sys.prefix:
+        base_exe = getattr(sys, "_base_executable", None)
+        if isinstance(base_exe, str) and base_exe and Path(base_exe).is_file():
+            candidates.append(base_exe)
     candidates.append(sys.executable)
     candidates.extend(["py", "python"] if os.name == "nt" else ["python3", "python"])
     seen: set[str] = set()
@@ -709,9 +723,24 @@ def _install_runtime_locked(
 
     uv_exe = discover_uv(runtime_dir) if allow_uv else None
     python_source = "system"
-    installer_backend = "pip"
+    use_uv_backend = bool(
+        uv_exe
+        and (
+            (_pip_install is _ORIG_PIP_INSTALL and _run is _ORIG_RUN)
+            or uv_pip_install is not _ORIG_UV_PIP_INSTALL
+        )
+    )
+    installer_backend = "uv" if use_uv_backend else "pip"
 
     base_python_resolved = discover_base_python(base_python, cwd=runtime_dir)
+    if base_python_resolved:
+        try:
+            resolved_py = Path(base_python_resolved).resolve()
+            managed_py_root = (runtime_dir / "python").resolve()
+            if managed_py_root in resolved_py.parents:
+                python_source = "uv_managed"
+        except OSError:
+            pass
     if not base_python_resolved and allow_uv:
         uv_exe = uv_exe or ensure_uv(runtime_dir, allow_download=True)
         if uv_exe:
@@ -852,6 +881,32 @@ def _install_runtime_locked(
                         "Failed to create the PaperForge candidate environment.",
                         (created.stderr or created.stdout or "")[-500:],
                     )
+
+        if fast_patched and _probe_ocr_engine_version(str(candidate_python), cwd=runtime_dir) is None:
+            companion_whl, companion_find_links = _resolve_companion_wheel(
+                norm_ver,
+                runtime_dir,
+                local_wheel=wheel,
+                should_fetch_release_wheels=should_fetch_release_wheels,
+            )
+            if companion_whl is not None:
+                if installer_backend == "uv" and uv_exe:
+                    comp_res = uv_pip_install(
+                        uv_exe,
+                        candidate_python,
+                        str(companion_whl),
+                        runtime_dir=runtime_dir,
+                        find_links=companion_find_links,
+                    )
+                else:
+                    comp_res = _pip_install_command(
+                        candidate_python,
+                        str(companion_whl),
+                        cwd=runtime_dir,
+                        find_links=companion_find_links,
+                    )
+                if comp_res.returncode == 0:
+                    actions.append("ocr_companion_installed")
 
         if not fast_patched:
             companion_whl, companion_find_links = _resolve_companion_wheel(

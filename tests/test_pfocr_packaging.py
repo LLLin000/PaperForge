@@ -341,3 +341,47 @@ assert load_ocr_engine_lock()["package"] == "paperforge-ocr"
         check=False,
     )
     assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+
+def test_resolve_companion_wheel_uses_verified_cache_when_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import zipfile
+
+    from paperforge import runtime_installer
+    from paperforge.runtime_uv import uv_wheel_cache_dir
+
+    runtime_dir = tmp_path / "runtime"
+    wheel_cache = uv_wheel_cache_dir(runtime_dir)
+    wheel_cache.mkdir(parents=True, exist_ok=True)
+    cached_whl = wheel_cache / "paperforge_ocr-0.1.1-py3-none-any.whl"
+    with zipfile.ZipFile(cached_whl, "w") as zf:
+        zf.writestr("paperforge_ocr/__init__.py", "__version__ = '0.1.1'\n")
+    expected_sha = hashlib.sha256(cached_whl.read_bytes()).hexdigest()
+
+    monkeypatch.setattr(
+        runtime_installer,
+        "_safe_load_ocr_lock",
+        lambda: {"wheel_filename": cached_whl.name, "wheel_sha256": expected_sha},
+    )
+
+    whl, fl = runtime_installer._resolve_companion_wheel(
+        "2.0.19",
+        runtime_dir,
+        local_wheel=None,
+        should_fetch_release_wheels=False,
+    )
+    assert whl == cached_whl
+    assert fl == wheel_cache
+
+    # Corrupt cache fails closed (rejected)
+    cached_whl.write_bytes(b"tampered")
+    whl_bad, fl_bad = runtime_installer._resolve_companion_wheel(
+        "2.0.19",
+        runtime_dir,
+        local_wheel=None,
+        should_fetch_release_wheels=False,
+    )
+    assert (whl_bad, fl_bad) == (None, None)
