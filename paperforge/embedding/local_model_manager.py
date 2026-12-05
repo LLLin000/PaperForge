@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import time
@@ -136,14 +137,94 @@ def get_local_model_status(model_dir: Path | None = None) -> dict[str, Any]:
     }
 
 
+def _prefer_cn_mirror() -> bool:
+    flag = os.environ.get("PAPERFORGE_PREFER_CN_MIRROR", "").strip().lower()
+    if flag in {"1", "true", "yes"}:
+        return True
+    if flag in {"0", "false", "no"}:
+        return False
+    for key in ("LC_ALL", "LANG"):
+        if os.environ.get(key, "").strip().lower().startswith("zh"):
+            return True
+    try:
+        if getattr(time.localtime(), "tm_gmtoff", None) == 28800:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _build_opener() -> urllib.request.OpenerDirector | None:
+    proxy = os.environ.get("PAPERFORGE_PROXY", "").strip()
+    if not proxy:
+        return None
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    )
+
+
+def _open_url(req: urllib.request.Request, *, timeout: float) -> Any:
+    opener = _build_opener()
+    if opener is not None:
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _resolve_endpoints(endpoints: tuple[str, ...] | list[str] | None) -> list[str]:
     if endpoints:
         return [str(ep).rstrip("/") for ep in endpoints if str(ep).strip()]
     env_ep = os.environ.get("HF_ENDPOINT", "").strip().rstrip("/")
-    defaults = ["https://huggingface.co", "https://hf-mirror.com"]
+    defaults = (
+        ["https://hf-mirror.com", "https://huggingface.co"]
+        if _prefer_cn_mirror()
+        else ["https://huggingface.co", "https://hf-mirror.com"]
+    )
     if env_ep:
         return [env_ep] + [ep for ep in defaults if ep != env_ep]
     return defaults
+
+
+def _rank_endpoints_fast(endpoints: list[str], *, timeout: float = 3.0) -> list[str]:
+    """Concurrently probe endpoints with a short HEAD timeout and order fastest-first."""
+    if len(endpoints) <= 1:
+        return list(endpoints)
+
+    def _probe(ep: str) -> tuple[str, float]:
+        url = f"{ep}/{LOCAL_ONNX_HF_REPO}/resolve/main/tokenizer.json"
+        req = urllib.request.Request(
+            url,
+            method="HEAD",
+            headers={"User-Agent": "PaperForge/2.0 (local-onnx-probe)"},
+        )
+        t0 = time.monotonic()
+        with _open_url(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if status and int(status) >= 400:
+                raise RuntimeError(f"HTTP {status}")
+        return ep, time.monotonic() - t0
+
+    fast: list[tuple[float, int, str]] = []
+    slow: list[tuple[int, str]] = []
+    idx_map = {ep: i for i, ep in enumerate(endpoints)}
+    with ThreadPoolExecutor(max_workers=len(endpoints)) as ex:
+        futs = {ex.submit(_probe, ep): ep for ep in endpoints}
+        for fut in as_completed(futs):
+            ep = futs[fut]
+            try:
+                _, elapsed = fut.result()
+                fast.append((elapsed, idx_map[ep], ep))
+            except Exception:  # noqa: BLE001 — keep failed endpoint at tail as fallback
+                slow.append((idx_map[ep], ep))
+    fast.sort(key=lambda x: (x[0], x[1]))
+    slow.sort(key=lambda x: x[0])
+    return [x[2] for x in fast] + [x[1] for x in slow]
+
+
+def _parse_content_range_total(header_val: str | None) -> int:
+    if not header_val or "/" not in header_val:
+        return 0
+    tail = header_val.rsplit("/", 1)[-1].strip()
+    return int(tail) if tail.isdigit() else 0
 
 
 def _download_one_artifact(
@@ -154,41 +235,65 @@ def _download_one_artifact(
     emit_progress: Callable[[int, int], None],
 ) -> int:
     part = dest.with_name(f".{dest.name}.part")
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "PaperForge/2.0 (local-onnx-installer)"},
-    )
-    downloaded_this = 0
-    last_emit_t = time.monotonic()
-    last_emit_bytes = 0
-    with urllib.request.urlopen(req, timeout=30.0) as resp:
-        hdr_len = resp.headers.get("Content-Length")
-        this_len = int(hdr_len) if hdr_len and str(hdr_len).isdigit() else 0
-        total_bytes = max(est_total_bytes, prior_bytes + this_len)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with part.open("wb") as fh:
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                downloaded_this += len(chunk)
-                now = time.monotonic()
-                if now - last_emit_t >= 0.45 or (downloaded_this - last_emit_bytes) >= 2 * 1024 * 1024:
-                    emit_progress(prior_bytes + downloaded_this, total_bytes)
-                    last_emit_t = now
-                    last_emit_bytes = downloaded_this
-            fh.flush()
-            os.fsync(fh.fileno())
-    if downloaded_this == 0:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    for attempt in range(2):
+        existing_bytes = part.stat().st_size if part.is_file() else 0
+        headers = {"User-Agent": "PaperForge/2.0 (local-onnx-installer)"}
+        if existing_bytes > 0:
+            headers["Range"] = f"bytes={existing_bytes}-"
+        req = urllib.request.Request(url, headers=headers)
+        downloaded_this = 0
+        last_emit_t = time.monotonic()
+        last_emit_bytes = 0
         try:
-            part.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise RuntimeError(f"Empty download received from {url}")
-    os.replace(part, dest)
-    emit_progress(prior_bytes + downloaded_this, max(est_total_bytes, prior_bytes + downloaded_this))
-    return downloaded_this
+            with _open_url(req, timeout=30.0) as resp:
+                status = int(getattr(resp, "status", 200) or 200)
+                resumed = status == 206 and existing_bytes > 0
+                base_offset = existing_bytes if resumed else 0
+                file_mode = "ab" if resumed else "wb"
+
+                hdr_len = resp.headers.get("Content-Length")
+                rem_len = int(hdr_len) if hdr_len and str(hdr_len).isdigit() else 0
+                cr_total = _parse_content_range_total(resp.headers.get("Content-Range"))
+                artifact_total = cr_total if cr_total > 0 else (base_offset + rem_len)
+                total_bytes = max(est_total_bytes, prior_bytes + artifact_total)
+
+                if resumed:
+                    emit_progress(prior_bytes + base_offset, total_bytes)
+
+                with part.open(file_mode) as fh:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        downloaded_this += len(chunk)
+                        now = time.monotonic()
+                        if now - last_emit_t >= 0.45 or (downloaded_this - last_emit_bytes) >= 2 * 1024 * 1024:
+                            emit_progress(prior_bytes + base_offset + downloaded_this, total_bytes)
+                            last_emit_t = now
+                            last_emit_bytes = downloaded_this
+                    fh.flush()
+                    os.fsync(fh.fileno())
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and attempt == 0 and part.is_file():
+                part.unlink(missing_ok=True)
+                continue
+            raise
+
+        final_size = part.stat().st_size if part.is_file() else 0
+        if final_size == 0:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError(f"Empty download received from {url}")
+        os.replace(part, dest)
+        emit_progress(prior_bytes + final_size, max(est_total_bytes, prior_bytes + final_size))
+        return final_size
+
+    raise RuntimeError(f"Failed to download {url}")
 
 
 def install_local_model(
@@ -232,7 +337,7 @@ def install_local_model(
             progress_cb(state)
 
     _emit(0, est_total)
-    resolved_eps = _resolve_endpoints(endpoints)
+    resolved_eps = _rank_endpoints_fast(_resolve_endpoints(endpoints))
 
     try:
         downloaded_acc = 0
@@ -244,12 +349,14 @@ def install_local_model(
                 continue
 
             last_err: Exception | None = None
-            for ep in resolved_eps:
+            for ep in list(resolved_eps):
                 url = f"{ep}/{LOCAL_ONNX_HF_REPO}/resolve/main/{hf_rel}"
                 try:
                     n_bytes = _download_one_artifact(url, dest, downloaded_acc, est_total, _emit)
                     downloaded_acc += n_bytes
                     last_err = None
+                    if resolved_eps and resolved_eps[0] != ep:
+                        resolved_eps = [ep] + [e for e in resolved_eps if e != ep]
                     break
                 except Exception as exc:  # noqa: BLE001 — try failover endpoint
                     last_err = exc

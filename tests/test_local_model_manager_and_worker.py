@@ -10,6 +10,10 @@ import pytest
 
 from paperforge.config import load_config
 from paperforge.embedding.local_model_manager import (
+    _build_opener,
+    _download_one_artifact,
+    _rank_endpoints_fast,
+    _resolve_endpoints,
     get_local_model_status,
     install_local_model,
 )
@@ -140,3 +144,79 @@ def test_local_query_worker_jsonl_and_idle_timeout(tmp_path: Path) -> None:
     assert lines[1]["exit_code"] == 0
     assert json.loads(lines[1]["stdout"])["data"]["query"] == "PEMF"
     assert lines[2]["shutdown"] is True
+
+
+def test_cn_mirror_preference_and_fast_ranking(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.setenv("PAPERFORGE_PREFER_CN_MIRROR", "1")
+    eps = _resolve_endpoints(None)
+    assert eps[0] == "https://hf-mirror.com"
+    assert eps[1] == "https://huggingface.co"
+
+    monkeypatch.setenv("HF_ENDPOINT", "https://custom-hf.example")
+    eps_custom = _resolve_endpoints(None)
+    assert eps_custom[0] == "https://custom-hf.example"
+
+    class _HeadResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+    def _fake_urlopen(req, timeout=3.0):
+        if req.full_url.startswith("https://dead.example"):
+            raise OSError("timeout")
+        return _HeadResp()
+
+    with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        ranked = _rank_endpoints_fast(["https://dead.example", "https://fast.example"], timeout=1.0)
+    assert ranked[0] == "https://fast.example"
+    assert ranked[1] == "https://dead.example"
+
+
+def test_http_range_resume_and_proxy_opener(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dest = tmp_path / "model_int8.onnx"
+    part = tmp_path / ".model_int8.onnx.part"
+    part.write_bytes(b"HEADER-")
+    seen_ranges: list[str] = []
+
+    class _RangeResp:
+        def __init__(self, status: int, payload: bytes, cr: str = "") -> None:
+            self.status = status
+            self._buf = io.BytesIO(payload)
+            self.headers = {"Content-Length": str(len(payload))}
+            if cr:
+                self.headers["Content-Range"] = cr
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+    def _fake_urlopen(req, timeout=30.0):
+        seen_ranges.append(str(req.get_header("Range") or ""))
+        return _RangeResp(206, b"BODY", cr="bytes 7-10/11")
+
+    with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+        total = _download_one_artifact(
+            "https://hf-mirror.com/repo/resolve/main/model_int8.onnx",
+            dest,
+            0,
+            11,
+            lambda *_a: None,
+        )
+
+    assert seen_ranges == ["bytes=7-"]
+    assert total == 11
+    assert dest.read_bytes() == b"HEADER-BODY"
+    assert not part.exists()
+
+    monkeypatch.setenv("PAPERFORGE_PROXY", "http://127.0.0.1:7890")
+    assert _build_opener() is not None
