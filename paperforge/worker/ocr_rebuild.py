@@ -56,6 +56,9 @@ def _resolve_source_pdf_for_rebuild(vault: Path, key: str, meta: dict) -> Path |
     return None
 
 
+resolve_source_pdf_for_rebuild = _resolve_source_pdf_for_rebuild
+
+
 def _is_text_like_raw_block(block: dict) -> bool:
     raw_label = str(block.get("raw_label") or "")
     text = str(block.get("text") or "").strip()
@@ -1000,6 +1003,9 @@ def _enrich_meta_from_paper_note(vault: Path, key: str, meta_path: Path) -> None
                     write_json(meta_path, meta)
     except Exception:
         pass
+
+
+enrich_meta_from_paper_note = _enrich_meta_from_paper_note
 
 
 def backfill_from_result(vault: Path, key: str) -> dict:

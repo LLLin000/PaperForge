@@ -23,13 +23,12 @@ from paperforge_ocr import (
     project_bundle,
 )
 from paperforge_ocr.ir.geometry import CoordinateSpace
-from paperforge_ocr.providers.preparsed import _is_paddleocr_payload
 from paperforge_ocr.runtime.errors import BundleCorruptionError
 
+from paperforge.config import paperforge_paths
 from paperforge.core.io import read_json, write_json, write_json_atomic, write_text_atomic
 from paperforge.pdf_resolver import resolve_source_pdf
 from paperforge.render_audit import audit_paper, write_audit_failure_report
-from paperforge.worker._utils import pipeline_paths
 from paperforge.worker.ocr_artifacts import (
     artifact_paths_for_root,
     build_version_payload,
@@ -139,6 +138,23 @@ def _normalize_raw_source(all_results: Any) -> tuple[Any, str]:
     ):
         return normalized, "paddleocr"
     return normalized, "preparsed"
+
+
+def _is_paddleocr_payload(payload: Any) -> bool:
+    """Return True when *payload* matches PaddleOCR's layoutParsingResults/prunedResult shape."""
+    if isinstance(payload, Mapping):
+        return bool(
+            "layoutParsingResults" in payload
+            or "prunedResult" in payload
+            or isinstance(payload.get("result"), Mapping)
+            and "layoutParsingResults" in payload["result"]
+            or isinstance(payload.get("data"), Mapping)
+            and "layoutParsingResults" in payload["data"]
+        )
+    if isinstance(payload, Sequence) and not isinstance(payload, (str, bytes)) and payload:
+        first = payload[0]
+        return isinstance(first, Mapping) and _is_paddleocr_payload(first)
+    return False
 
 
 def _vault_rel_posix(path: Path, vault_root: Path) -> str:
@@ -411,7 +427,7 @@ def _populate_meta_common(
     now_iso: str,
     raw_version: dict[str, Any],
 ) -> None:
-    paths = pipeline_paths(vault)
+    paths = paperforge_paths(vault)
     vault_root = paths["vault"]
     fulltext_path = ocr_root / "fulltext.md"
     result_path = ocr_root / "json" / "result.json"
@@ -473,7 +489,7 @@ def postprocess_with_pfocr(
     preserve_raw_result: bool = False,
 ) -> tuple[int, str, str, str, dict]:
     """Post-process OCR results through ``paperforge_ocr`` into PaperForge layout."""
-    paths = pipeline_paths(vault)
+    paths = paperforge_paths(vault)
     ocr_root = paths["ocr"] / key
     artifacts = artifact_paths_for_root(paths["ocr"], key)
     json_dir = ocr_root / "json"
@@ -626,12 +642,12 @@ def rebuild_derived_with_pfocr(vault: Path, key: str) -> dict[str, Any]:
     """Rebuild derived OCR artifacts for one paper via ``paperforge_ocr``."""
     from paperforge.worker.ocr import validate_ocr_meta
     from paperforge.worker.ocr_rebuild import (
-        _enrich_meta_from_paper_note,
-        _resolve_source_pdf_for_rebuild,
         backfill_from_result,
+        enrich_meta_from_paper_note,
+        resolve_source_pdf_for_rebuild,
     )
 
-    paths = pipeline_paths(vault)
+    paths = paperforge_paths(vault)
     ocr_root_parent = paths["ocr"]
     artifacts = artifact_paths_for_root(ocr_root_parent, key)
     paper_root = artifacts.paper_root
@@ -654,10 +670,10 @@ def rebuild_derived_with_pfocr(vault: Path, key: str) -> dict[str, Any]:
     create_result_hash_pending(paper_root)
 
     ocr_meta: dict[str, Any] = read_json(artifacts.meta_json) if artifacts.meta_json.exists() else {}
-    source_pdf_path = _resolve_source_pdf_for_rebuild(vault, key, ocr_meta)
+    source_pdf_path = resolve_source_pdf_for_rebuild(vault, key, ocr_meta)
     pdf_arg = source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None
 
-    _enrich_meta_from_paper_note(vault, key, artifacts.source_metadata)
+    enrich_meta_from_paper_note(vault, key, artifacts.source_metadata)
     if artifacts.source_metadata.exists():
         source_meta = read_json(artifacts.source_metadata)
     else:
