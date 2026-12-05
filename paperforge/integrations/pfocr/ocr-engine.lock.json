@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "repo": "LLLin000/PaperForge-ocr",
   "tag": "v0.1.0",
-  "commit_sha": "c6661745f0c83115ced214c53e5bdcce73629f35",
+  "commit_sha": "0f8b7102fe418f374e9a04345cbeb8794cce553a",
   "wheel_filename": "paperforge_ocr-0.1.0-py3-none-any.whl",
   "compat_protocol": "v2",
   "model_bundle_version": "2026.12.05-v2-depolluted",
-  "wheel_sha256": "f023936dea573d9959c047ee6468144d95fd99066838e4121833aa6168cc992e"
+  "wheel_sha256": "1b3054ae91af8d9038652321d9db257c7eba491a3282e329481c83fb7fc2cda6"
 }

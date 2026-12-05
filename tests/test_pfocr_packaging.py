@@ -303,3 +303,41 @@ def test_publish_workflow_gate3_bundles_and_verifies_companion_wheel() -> None:
     assert '"${WHEEL}[vector]" "${OCR_WHEEL}"' in verify_run
     assert "python -I -c" in verify_run
     assert "import paperforge, paperforge_ocr" in verify_run
+
+
+def test_pfocr_engine_and_installer_import_when_paperforge_ocr_missing() -> None:
+    """Importing pfocr.engine or runtime_installer must never crash if paperforge_ocr is absent."""
+    import subprocess
+    import sys
+
+    script = """
+import sys
+from importlib.abc import MetaPathFinder
+
+class _BlockPfocrFinder(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "paperforge_ocr" or fullname.startswith("paperforge_ocr."):
+            raise ModuleNotFoundError("No module named 'paperforge_ocr'")
+        return None
+
+sys.meta_path.insert(0, _BlockPfocrFinder())
+
+from paperforge.integrations.pfocr.engine import (
+    is_pfocr_available,
+    load_ocr_engine_lock,
+    resolve_ocr_engine,
+)
+import paperforge.core.versioning
+import paperforge.runtime_installer
+
+assert is_pfocr_available() is False
+assert resolve_ocr_engine() == "legacy"
+assert load_ocr_engine_lock()["package"] == "paperforge-ocr"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
