@@ -220,3 +220,20 @@ def test_http_range_resume_and_proxy_opener(tmp_path: Path, monkeypatch: pytest.
 
     monkeypatch.setenv("PAPERFORGE_PROXY", "http://127.0.0.1:7890")
     assert _build_opener() is not None
+
+
+def test_config_allows_local_uri_for_vector_db_api_base(tmp_path: Path) -> None:
+    from paperforge.config import ConfigError, bootstrap_config, load_config, set_config
+
+    bootstrap_config(tmp_path)
+    set_config(tmp_path, "vector_db_provider_type", "onnx_local")
+    set_config(tmp_path, "vector_db_api_base", "local://onnx/gte-multilingual-base")
+    set_config(tmp_path, "local_embedding_enabled", "true")
+    snap = load_config(tmp_path)
+    assert snap.values["vector_db_api_base"].value == "local://onnx/gte-multilingual-base"
+    assert snap.values["local_embedding_enabled"].value is True
+
+    with pytest.raises(ConfigError):
+        set_config(tmp_path, "vector_db_api_base", "local://")
+    with pytest.raises(ConfigError):
+        set_config(tmp_path, "paddleocr_job_url", "local://onnx/gte-multilingual-base")

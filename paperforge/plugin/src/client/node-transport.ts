@@ -1237,7 +1237,8 @@ export class NodeProcessTransport implements Transport {
     });
   }
 
-  private _isProtectedJobKind(kind: string): boolean {
+  private _isProtectedJobKind(kind: unknown): boolean {
+    if (typeof kind !== "string") return false;
     return (
       kind === "sync" ||
       kind === "ocr" ||

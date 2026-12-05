@@ -365,6 +365,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _runtimeStatusVersion: string | null = null;
   private _runtimeStatusLoading = false;
   private _runtimePollTimer: ReturnType<typeof setInterval> | null = null;
+  private _localEmbedPollTimer: ReturnType<typeof setInterval> | null = null;
   private _runtimeStatusWatchdog: ReturnType<typeof setTimeout> | null = null;
   private _liveActivityTimer: ReturnType<typeof setInterval> | null = null;
   private _liveElapsedEl: HTMLElement | null = null;
@@ -1752,6 +1753,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       clearInterval(this._runtimePollTimer);
       this._runtimePollTimer = null;
     }
+    if (this._localEmbedPollTimer) {
+      clearInterval(this._localEmbedPollTimer);
+      this._localEmbedPollTimer = null;
+    }
     this._daemonDrivenRuntimeInstall = false;
     this._pendingRuntimeRestartAfterDaemonSwap = null;
     this._setupPhase = "idle";
@@ -2953,19 +2958,74 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       });
     };
 
+    const stopPolling = () => {
+      if (this._localEmbedPollTimer) {
+        clearInterval(this._localEmbedPollTimer);
+        this._localEmbedPollTimer = null;
+      }
+    };
+
+    const startPolling = () => {
+      if (
+        this._localEmbedPollTimer ||
+        typeof cli?.getLocalEmbedStatus !== "function"
+      ) {
+        return;
+      }
+      this._localEmbedPollTimer = setInterval(() => {
+        if (!toggle.checked || !statusHost.isConnected) {
+          stopPolling();
+          return;
+        }
+        void cli.getLocalEmbedStatus?.().then((st) => {
+          if (!toggle.checked || !statusHost.isConnected) {
+            stopPolling();
+            return;
+          }
+          paintStatus(st);
+          if (st?.status === "ready" || st?.status === "error") {
+            stopPolling();
+          }
+        });
+      }, 1500);
+    };
+
     paintStatus(null);
     if (isLocalEnabled && typeof cli?.getLocalEmbedStatus === "function") {
-      void cli.getLocalEmbedStatus().then((st) => paintStatus(st));
+      void cli.getLocalEmbedStatus().then((st) => {
+        paintStatus(st);
+        if (
+          st &&
+          (st.status === "not_installed" || st.status === "downloading")
+        ) {
+          startPolling();
+        }
+      });
     }
 
     toggle.addEventListener("change", () => {
       const nextOn = toggle.checked;
+      const prevProvider = settings.vector_db_provider_type || "openai_sdk";
+      const prevBase = settings.vector_db_api_base || "";
+      const prevModel = settings.vector_db_api_model || "";
       settings.local_embedding_enabled = nextOn;
       if (nextOn) {
         settings.vector_db_provider_type = "onnx_local";
         settings.vector_db_api_base = "local://onnx/gte-multilingual-base";
         settings.vector_db_api_model = "onnx-community/gte-multilingual-base";
+        paintStatus({
+          enabled: true,
+          provider_type: "onnx_local",
+          status: "downloading",
+          model_id: "gte-multilingual-base-int8",
+          total_bytes: 345 * 1024 * 1024,
+          downloaded_bytes: 0,
+          progress_pct: 0,
+          error: "",
+          active_ep: "",
+        });
       } else if (settings.vector_db_provider_type === "onnx_local") {
+        stopPolling();
         settings.vector_db_provider_type = "openai_sdk";
       }
       void this.plugin.saveSettings?.();
@@ -2984,13 +3044,42 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             await cli?.configSet?.("local_embedding_enabled", "true");
             const st = (await cli?.getLocalEmbedStatus?.()) ?? null;
             paintStatus(st);
+            if (
+              !st ||
+              st.status === "not_installed" ||
+              st.status === "downloading"
+            ) {
+              startPolling();
+            }
           } else {
+            stopPolling();
             await cli?.configSet?.("local_embedding_enabled", "false");
             await cli?.configSet?.("vector_db_provider_type", "openai_sdk");
             paintStatus(null);
           }
-        } catch {
-          // Best-effort config sync
+        } catch (err) {
+          stopPolling();
+          if (nextOn) {
+            toggle.checked = false;
+            settings.local_embedding_enabled = false;
+            settings.vector_db_provider_type = prevProvider;
+            settings.vector_db_api_base = prevBase;
+            settings.vector_db_api_model = prevModel;
+            void this.plugin.saveSettings?.();
+            toggle.checked = true;
+            paintStatus({
+              enabled: false,
+              provider_type: prevProvider,
+              status: "error",
+              model_id: "gte-multilingual-base-int8",
+              total_bytes: 0,
+              downloaded_bytes: 0,
+              progress_pct: 0,
+              error: err instanceof Error ? err.message : String(err),
+              active_ep: "",
+            });
+            toggle.checked = false;
+          }
         }
       })();
     });
@@ -10836,6 +10925,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (this._runtimePollTimer) {
       clearInterval(this._runtimePollTimer);
       this._runtimePollTimer = null;
+    }
+    if (this._localEmbedPollTimer) {
+      clearInterval(this._localEmbedPollTimer);
+      this._localEmbedPollTimer = null;
     }
     if (this._liveActivityTimer) {
       clearInterval(this._liveActivityTimer);

@@ -488,6 +488,18 @@ fn validate_http_url(s: &str, key: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_vector_api_base(s: &str, key: &str) -> Result<(), String> {
+    if let Some(rest) = s.strip_prefix("local://") {
+        let trimmed = rest.trim();
+        let authority = trimmed.split('/').next().unwrap_or("");
+        if trimmed.is_empty() || s.contains('\0') || authority.is_empty() || authority.contains('@') {
+            return Err(format!("value for '{key}' must be a valid local:// or http(s) URL"));
+        }
+        return Ok(());
+    }
+    validate_http_url(s, key)
+}
+
 fn validate_profile_name(s: &str, key: &str) -> Result<(), String> {
     let bytes = s.as_bytes();
     if bytes.is_empty()
@@ -543,8 +555,10 @@ pub fn validate_scalar(spec: &FieldSpec, val: &Value) -> Result<Value, String> {
             if s.is_empty() && !spec.allow_empty {
                 return Err("must not be empty".into());
             }
-            if matches!(spec.key, "paddleocr_job_url" | "vector_db_api_base") && !s.is_empty() {
+            if spec.key == "paddleocr_job_url" && !s.is_empty() {
                 validate_http_url(s, spec.key)?;
+            } else if spec.key == "vector_db_api_base" && !s.is_empty() {
+                validate_vector_api_base(s, spec.key)?;
             } else if matches!(spec.key, "ocr_profile" | "embedding_profile") {
                 validate_profile_name(s, spec.key)?;
             }
@@ -1143,5 +1157,20 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
             Some((0, format!("{out}\n"), String::new()))
         }
         _ => None, // `config migrate` delegates to Python if available
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_api_base_accepts_local_uri_and_paddleocr_rejects_it() {
+        let vec_spec = FIELD_SPECS.iter().find(|s| s.key == "vector_db_api_base").unwrap();
+        let ocr_spec = FIELD_SPECS.iter().find(|s| s.key == "paddleocr_job_url").unwrap();
+        assert!(validate_scalar(vec_spec, &json!("local://onnx/gte-multilingual-base")).is_ok());
+        assert!(validate_scalar(vec_spec, &json!("https://api.openai.com/v1")).is_ok());
+        assert!(validate_scalar(vec_spec, &json!("local://")).is_err());
+        assert!(validate_scalar(ocr_spec, &json!("local://onnx/gte-multilingual-base")).is_err());
     }
 }

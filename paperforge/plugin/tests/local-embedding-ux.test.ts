@@ -262,4 +262,103 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     expect(host.textContent).not.toContain("Result for query-1");
     vi.useRealTimers();
   });
+
+  it("polls local download status to ready and rolls back toggle on configSet failure", async () => {
+    vi.useFakeTimers();
+    setLanguage("zh");
+    let pollCount = 0;
+    const configSet = vi.fn(async (k: string) => {
+      if (k === "vector_db_api_base") {
+        throw new Error("VALIDATION_ERROR: must be an http(s) URL");
+      }
+      return { ok: true };
+    });
+
+    // Case 1: configSet failure surfaces error & reverts toggle
+    const pluginFail = {
+      app: {},
+      settings: {
+        vector_db_provider_type: "openai_sdk",
+        local_embedding_enabled: false,
+        vector_db_api_base: "https://api.openai.com/v1",
+        vector_db_api_model: "text-embedding-3-small",
+      },
+      saveSettings: vi.fn(async () => undefined),
+      getClient: () => ({
+        configSet,
+        getLocalEmbedStatus: async () => null,
+      }),
+    };
+    const tabFail = new PaperForgeSettingTab({} as never, pluginFail as never);
+    const hostFail = document.createElement("div");
+    document.body.appendChild(hostFail);
+    (
+      tabFail as unknown as {
+        _renderLocalEmbeddingCard: (h: HTMLElement, z: boolean) => void;
+      }
+    )._renderLocalEmbeddingCard(hostFail, true);
+    const toggleFail = hostFail.querySelector(
+      '[data-pf-testid="local-embed-toggle"]'
+    ) as HTMLInputElement;
+    toggleFail.checked = true;
+    toggleFail.dispatchEvent(new Event("change"));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(toggleFail.checked).toBe(false);
+    expect(pluginFail.settings.local_embedding_enabled).toBe(false);
+    expect(
+      hostFail.querySelector('[data-pf-testid="local-embed-status-error"]')
+        ?.textContent
+    ).toContain("VALIDATION_ERROR");
+    hostFail.remove();
+
+    // Case 2: live polling transitions downloading -> ready and stops
+    const pluginPoll = {
+      app: {},
+      settings: {
+        vector_db_provider_type: "onnx_local",
+        local_embedding_enabled: true,
+      },
+      saveSettings: vi.fn(async () => undefined),
+      getClient: () => ({
+        getLocalEmbedStatus: async () => {
+          pollCount += 1;
+          return pollCount >= 2
+            ? {
+                status: "ready",
+                progress_pct: 100,
+                active_ep: "CPUExecutionProvider",
+              }
+            : {
+                status: "downloading",
+                progress_pct: 55,
+                downloaded_bytes: 180 * 1024 * 1024,
+                total_bytes: 340 * 1024 * 1024,
+              };
+        },
+      }),
+    };
+    const tabPoll = new PaperForgeSettingTab({} as never, pluginPoll as never);
+    const hostPoll = document.createElement("div");
+    document.body.appendChild(hostPoll);
+    (
+      tabPoll as unknown as {
+        _renderLocalEmbeddingCard: (h: HTMLElement, z: boolean) => void;
+      }
+    )._renderLocalEmbeddingCard(hostPoll, true);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(
+      hostPoll.querySelector(
+        '[data-pf-testid="local-embed-status-downloading"]'
+      )
+    ).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(1550);
+    expect(
+      hostPoll.querySelector('[data-pf-testid="local-embed-status-ready"]')
+    ).not.toBeNull();
+    const countAtReady = pollCount;
+    await vi.advanceTimersByTimeAsync(3200);
+    expect(pollCount).toBe(countAtReady);
+    hostPoll.remove();
+    vi.useRealTimers();
+  });
 });
