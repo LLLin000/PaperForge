@@ -53,6 +53,7 @@ vector = [
     "sqlite-vec>=0.1.0",
     "numpy>=1.24.0",
     "onnxruntime>=1.18.0; python_version < '3.15'",
+    "pypdfium2>=5.0",
 ]
 legacy-vector = [
     "chromadb>=0.5.0",
@@ -60,6 +61,7 @@ legacy-vector = [
 ocr-arbiter = [
     "numpy>=1.24.0",
     "onnxruntime>=1.18.0; python_version < '3.15'",
+    "pypdfium2>=5.0",
 ]
 
 [project.scripts]
@@ -92,6 +94,7 @@ paperforge = [
     "architecture_audit/fixtures/*.json",
     "architecture_audit/collectors/*.js",
     "data/*.json",
+    "integrations/pfocr/*.json",
     "schema/*.yaml",
     "worker/models/*.json",
     "worker/models/*.npz",
