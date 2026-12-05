@@ -192,6 +192,21 @@ def rebuild_derived_for_key(vault: Path, key: str) -> dict:
 def _rebuild_one_paper(vault: Path, key: str) -> dict:
     """Rebuild derived artifacts for a single paper. Module-level for pickle.
 
+    Dispatches to ``paperforge_ocr`` when ``resolve_ocr_engine() == "pfocr"``.
+    Returns dict with status ('ok', 'skipped', 'failed') and details.
+    """
+    from paperforge.integrations.pfocr.engine import resolve_ocr_engine
+
+    if resolve_ocr_engine() == "pfocr":
+        from paperforge.integrations.pfocr.adapter import rebuild_derived_with_pfocr
+
+        return rebuild_derived_with_pfocr(vault, key)
+    return _rebuild_one_paper_legacy(vault, key)
+
+
+def _rebuild_one_paper_legacy(vault: Path, key: str) -> dict:
+    """Legacy rebuild derived artifacts for a single paper. Module-level for pickle.
+
     Returns dict with status ('ok', 'skipped') and details.
     """
     from paperforge.worker._utils import pipeline_paths, read_jsonl

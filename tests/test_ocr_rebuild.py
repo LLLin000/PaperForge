@@ -118,6 +118,8 @@ def test_run_derived_rebuild_writes_structured_blocks_once(tmp_path: Path, monke
 
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
 
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+
     key = "TESTKEY1"
     paper_root = tmp_path / "System" / "PaperForge" / "ocr" / key
     (paper_root / "canonical").mkdir(parents=True)
@@ -262,6 +264,8 @@ def test_span_backfill_coverage_uses_only_eligible_text_like_blocks() -> None:
 def test_run_derived_rebuild_skips_span_backfill_when_valid(tmp_path: Path, monkeypatch) -> None:
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
 
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+
     key = "TESTKEY1"
     paper_root = tmp_path / "System" / "PaperForge" / "ocr" / key
     (paper_root / "canonical").mkdir(parents=True)
@@ -327,6 +331,8 @@ def test_run_derived_rebuild_records_unavailable_pdf_missing_without_rerun(tmp_p
     import json
 
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
+
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
 
     key = "TESTKEY1"
     paper_root = tmp_path / "System" / "PaperForge" / "ocr" / key
@@ -521,6 +527,8 @@ def test_run_derived_rebuild_for_keys_still_uses_public_build_figure_inventory(t
 
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
 
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+
     key = "TESTKEY1"
     paper_root = tmp_path / "System" / "PaperForge" / "ocr" / key
     (paper_root / "canonical").mkdir(parents=True)
@@ -587,6 +595,8 @@ def test_run_derived_rebuild_for_keys_still_uses_public_build_table_inventory(tm
     import json
 
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
+
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
 
     key = "TESTKEY1"
     paper_root = tmp_path / "System" / "PaperForge" / "ocr" / key

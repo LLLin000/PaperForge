@@ -1,0 +1,767 @@
+"""Host adapter projecting ``paperforge_ocr`` bundles into PaperForge vault contracts."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import shutil
+import tempfile
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+import paperforge_ocr
+from paperforge_ocr import (
+    BundleResult,
+    EngineOptions,
+    derive_document,
+    parse_document,
+    project_bundle,
+)
+from paperforge_ocr.ir.geometry import CoordinateSpace
+from paperforge_ocr.providers.preparsed import _is_paddleocr_payload
+from paperforge_ocr.runtime.errors import BundleCorruptionError
+
+from paperforge.core.io import read_json, write_json, write_json_atomic, write_text_atomic
+from paperforge.pdf_resolver import resolve_source_pdf
+from paperforge.render_audit import audit_paper, write_audit_failure_report
+from paperforge.worker._utils import pipeline_paths
+from paperforge.worker.ocr_artifacts import (
+    artifact_paths_for_root,
+    build_version_payload,
+    compute_json_hash,
+    compute_pdf_fingerprint,
+)
+from paperforge.worker.ocr_blocks import (
+    write_raw_blocks_jsonl,
+    write_structured_blocks_jsonl,
+)
+from paperforge.worker.ocr_errors import OCRPostprocessError
+from paperforge.worker.ocr_fulltext_state import (
+    atomic_replace_text,
+    compute_disk_fulltext_hash,
+    create_pre_rebuild_backup,
+    prune_pre_rebuild_backups,
+)
+from paperforge.worker.ocr_hash import (
+    clear_result_hash_pending,
+    create_result_hash_pending,
+    publish_ocr_result_hash,
+)
+from paperforge.worker.ocr_metadata import (
+    extract_frontmatter_candidates,
+    resolve_metadata,
+    write_resolved_metadata,
+)
+from paperforge.worker.ocr_versions import (
+    EXPECTED_OCR_RAW_SCHEMA_VERSION,
+    OCR_PIPELINE_VERSION,
+    backup_render_before_rebuild,
+    classify_version_state,
+    compute_structured_hash,
+    expected_derived_payload,
+    expected_raw_payload,
+    resolve_arbiter_runtime_identity,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _clear_bundle_dir(bundle_dir: Path, expected_parent: Path) -> None:
+    """Safely remove a paper-scoped ``.pfocr-bundle`` directory without silent errors."""
+    if bundle_dir.name != ".pfocr-bundle" or bundle_dir.parent != expected_parent:
+        raise ValueError(
+            f"Refusing to clear unexpected bundle directory: {bundle_dir} (expected under {expected_parent})"
+        )
+    if not bundle_dir.exists():
+        return
+    with contextlib.suppress(FileNotFoundError):
+        shutil.rmtree(bundle_dir)
+
+
+def _resolve_engine_options() -> EngineOptions:
+    raw_mode = os.environ.get("PAPERFORGE_OCR_ARBITER", "hybrid").strip().lower()
+    if raw_mode in {"0", "false", "no", "off", "disabled"}:
+        arbiter_mode: Literal["hybrid", "geom_only", "off"] = "off"
+    elif raw_mode in {"geom", "geom_only"}:
+        arbiter_mode = "geom_only"
+    else:
+        arbiter_mode = "hybrid"
+
+    raw_backend = os.environ.get("PAPERFORGE_OCR_PDF_BACKEND", "pdfium").strip().lower()
+    pdf_backend: Literal["pdfium", "pymupdf"] = "pymupdf" if raw_backend == "pymupdf" else "pdfium"
+    return EngineOptions(
+        arbiter_mode=arbiter_mode,
+        pdf_backend=pdf_backend,
+        materialize_assets=True,
+        export_markdown=True,
+    )
+
+
+def _normalize_raw_source(all_results: Any) -> tuple[Any, str]:
+    """Normalize PaddleOCR / preparsed input shapes and pick provider name."""
+    normalized = all_results
+    if (
+        isinstance(normalized, Mapping)
+        and "pages" in normalized
+        and "layoutParsingResults" not in normalized
+        and "prunedResult" not in normalized
+    ):
+        pages = normalized.get("pages")
+        if isinstance(pages, Sequence) and not isinstance(pages, (str, bytes)):
+            normalized = list(pages)
+    elif isinstance(normalized, Sequence) and not isinstance(normalized, (str, bytes)):
+        unwrapped: list[Any] = []
+        changed = False
+        for item in normalized:
+            if (
+                isinstance(item, Mapping)
+                and "pages" in item
+                and "layoutParsingResults" not in item
+                and "prunedResult" not in item
+                and isinstance(item.get("pages"), Sequence)
+            ):
+                unwrapped.extend(item["pages"])
+                changed = True
+            else:
+                unwrapped.append(item)
+        if changed:
+            normalized = unwrapped
+
+    if _is_paddleocr_payload(normalized) or (
+        isinstance(normalized, Sequence)
+        and not isinstance(normalized, (str, bytes))
+        and len(normalized) == 0
+    ):
+        return normalized, "paddleocr"
+    return normalized, "preparsed"
+
+
+def _vault_rel_posix(path: Path, vault_root: Path) -> str:
+    try:
+        return str(path.relative_to(vault_root)).replace("\\", "/")
+    except ValueError:
+        return str(path).replace("\\", "/")
+
+
+def _write_canonical_raw_blocks(
+    blocks_raw_path: Path,
+    bundle_result: BundleResult,
+    key: str,
+) -> list[dict[str, Any]]:
+    raw_doc = bundle_result.raw_document
+    rows: list[dict[str, Any]] = []
+    for rp in sorted(raw_doc.pages, key=lambda p: p.page):
+        pw = float(rp.width or 0.0)
+        ph = float(rp.height or 0.0)
+        for rb in rp.blocks:
+            bbox = (
+                rb.raw_bbox.to_list()
+                if rb.raw_bbox is not None
+                else rb.bbox.denormalize(CoordinateSpace.PROVIDER, pw or 1200.0, ph or 1600.0).to_list()
+            )
+            rows.append(
+                {
+                    "paper_id": key,
+                    "page": rp.page,
+                    "block_id": rb.block_id,
+                    "raw_label": rb.raw_label,
+                    "raw_order": rb.raw_order,
+                    "bbox": bbox,
+                    "text": rb.text,
+                    "page_width": pw,
+                    "page_height": ph,
+                    "source": "ocr_raw",
+                }
+            )
+    blocks_raw_path.parent.mkdir(parents=True, exist_ok=True)
+    write_raw_blocks_jsonl(blocks_raw_path, rows)
+    return rows
+
+
+def _replace_directory_clean(src: Path, dst: Path) -> None:
+    if dst.exists():
+        shutil.rmtree(dst)
+    if src.is_dir():
+        shutil.copytree(src, dst)
+    else:
+        dst.mkdir(parents=True, exist_ok=True)
+
+
+def _sync_structured_blocks(src_path: Path, dst_path: Path, key: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if src_path.is_file():
+        for line in src_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if isinstance(row, dict):
+                row["paper_id"] = key
+                rows.append(row)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    write_structured_blocks_jsonl(dst_path, rows)
+    return rows
+
+
+def _sync_role_index(src_path: Path, dst_path: Path, key: str) -> None:
+    data = read_json(src_path) if src_path.is_file() else {}
+    if not isinstance(data, dict):
+        data = {}
+    for val in data.values():
+        if isinstance(val, list):
+            for entry in val:
+                if isinstance(entry, dict):
+                    entry.setdefault("paper_id", entry.get("doc_id") or key)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(dst_path, data)
+
+
+def _sync_structure_tree(src_path: Path, dst_path: Path, key: str) -> None:
+    data = read_json(src_path) if src_path.is_file() else {"nodes": []}
+    if not isinstance(data, dict):
+        data = {"nodes": []}
+    data["paper_id"] = key
+    data.setdefault("doc_id", key)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(dst_path, data)
+
+
+def _sync_health_report(
+    src_path: Path,
+    dst_path: Path,
+    key: str,
+    degradations: tuple[str, ...],
+) -> dict[str, Any]:
+    report = read_json(src_path) if src_path.is_file() else {}
+    if not isinstance(report, dict):
+        report = {}
+    merged_degs = list(
+        dict.fromkeys(
+            str(d)
+            for d in [*(report.get("degradations") or ()), *degradations]
+            if str(d).strip()
+        )
+    )
+    report["degradations"] = merged_degs
+    report["degraded_reasons"] = list(merged_degs)
+    report.setdefault("doc_id", key)
+    report["paper_id"] = key
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(dst_path, report)
+    return report
+
+
+def _run_render_audit(ocr_root: Path, key: str) -> None:
+    try:
+        audit_result = audit_paper(ocr_root.parent, key, write_report=True)
+        if not isinstance(audit_result, dict):
+            raise TypeError("render consistency audit returned a non-object result")
+    except Exception as exc:  # noqa: BLE001 — diagnostics must not fail rendering
+        try:
+            write_audit_failure_report(ocr_root.parent, key, exc)
+        except Exception:  # noqa: BLE001 — stale-report cleanup is best effort
+            (ocr_root / "render" / "render.consistency.json").unlink(missing_ok=True)
+        logger.warning("render consistency audit unavailable for %s", ocr_root, exc_info=True)
+
+
+def _sync_workspace_assets(vault: Path, ocr_root: Path, key: str) -> None:
+    try:
+        from paperforge.lineage import workspace_dir_for_key
+        from paperforge.worker.asset_index import sync_workspace_visual_assets
+
+        ws_dir = workspace_dir_for_key(vault, key)
+        if ws_dir is not None and ws_dir.exists():
+            sync_workspace_visual_assets(ocr_root, ws_dir, key)
+    except Exception:  # noqa: BLE001 — workspace asset sync is best effort
+        pass
+
+
+def _compute_raw_blocks_sha256(blocks_raw_path: Path) -> str:
+    if not blocks_raw_path.is_file():
+        return ""
+    try:
+        return "sha256:" + hashlib.sha256(blocks_raw_path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _project_bundle_to_paperforge_dir(
+    bundle_dir: Path,
+    bundle_result: BundleResult,
+    ocr_root: Path,
+    key: str,
+    meta: dict[str, Any],
+    *,
+    vault: Path,
+    source_meta: dict[str, Any],
+    write_raw_blocks: bool,
+    rebuild_increment: bool,
+) -> dict[str, Any]:
+    """Project a ``paperforge_ocr`` bundle into PaperForge's ``ocr/<KEY>/`` layout."""
+    ocr_root.mkdir(parents=True, exist_ok=True)
+    now_utc = datetime.now(timezone.utc)
+
+    with tempfile.TemporaryDirectory(dir=ocr_root, prefix=".pfocr-stage-") as stage_tmp:
+        stage_dir = Path(stage_tmp)
+        project_bundle(
+            bundle_dir,
+            stage_dir,
+            format="obsidian",
+            mirror_root_markdown=True,
+        )
+
+        # 1. canonical/blocks.raw.jsonl
+        blocks_raw_path = ocr_root / "canonical" / "blocks.raw.jsonl"
+        if write_raw_blocks or not blocks_raw_path.exists():
+            _write_canonical_raw_blocks(blocks_raw_path, bundle_result, key)
+
+        # 2. structure/ (blocks.structured.jsonl + inventories + reader_figures)
+        structure_dir = ocr_root / "structure"
+        structure_dir.mkdir(parents=True, exist_ok=True)
+        structured_path = structure_dir / "blocks.structured.jsonl"
+        structured_rows = _sync_structured_blocks(
+            stage_dir / "derived" / "blocks.structured.jsonl",
+            structured_path,
+            key,
+        )
+        for fname in ("figure_inventory.json", "table_inventory.json", "reader_figures.json"):
+            src = stage_dir / "derived" / fname
+            if src.is_file():
+                write_json_atomic(structure_dir / fname, read_json(src))
+
+        # 3. metadata/resolved_metadata.json
+        metadata_dir = ocr_root / "metadata"
+        metadata_dir.mkdir(parents=True, exist_ok=True)
+        frontmatter_candidates = extract_frontmatter_candidates(structured_path)
+        resolved_meta = resolve_metadata(
+            source_meta,
+            frontmatter_candidates,
+            structured_blocks=structured_rows,
+        )
+        write_resolved_metadata(metadata_dir / "resolved_metadata.json", resolved_meta)
+
+        # 4. assets/
+        _replace_directory_clean(stage_dir / "assets", ocr_root / "assets")
+
+        # 5. render/ + root fulltext.md with drift backup
+        if rebuild_increment:
+            backup_render_before_rebuild(ocr_root)
+        _replace_directory_clean(stage_dir / "render", ocr_root / "render")
+
+        fulltext_src = stage_dir / "fulltext.md"
+        fulltext_md = fulltext_src.read_text(encoding="utf-8") if fulltext_src.is_file() else ""
+        user_fulltext = ocr_root / "fulltext.md"
+        backup_info = create_pre_rebuild_backup(user_fulltext, now_utc)
+        atomic_replace_text(user_fulltext, fulltext_md)
+        machine_hash = compute_disk_fulltext_hash(user_fulltext)
+        if backup_info:
+            meta["last_backup_at"], meta["last_backup_path"] = backup_info
+            prune_pre_rebuild_backups(user_fulltext.parent / "backups", keep=5)
+        meta["machine_fulltext_hash"] = machine_hash
+        if rebuild_increment:
+            meta["rebuild_count"] = int(meta.get("rebuild_count") or 0) + 1
+            meta["rebuild_finished_at"] = now_utc.isoformat()
+
+        # 6. health/ (ocr_health.json + decision_log.jsonl)
+        health_dir = ocr_root / "health"
+        health_dir.mkdir(parents=True, exist_ok=True)
+        health_report = _sync_health_report(
+            stage_dir / "quality" / "health.json",
+            health_dir / "ocr_health.json",
+            key,
+            bundle_result.degradations,
+        )
+        decisions_src = stage_dir / "derived" / "decisions.jsonl"
+        decisions_text = decisions_src.read_text(encoding="utf-8") if decisions_src.is_file() else ""
+        write_text_atomic(health_dir / "decision_log.jsonl", decisions_text)
+
+        # 7. index/ (role-index.json + structure-tree.json)
+        index_dir = ocr_root / "index"
+        index_dir.mkdir(parents=True, exist_ok=True)
+        _sync_role_index(stage_dir / "indexes" / "role-index.json", index_dir / "role-index.json", key)
+        _sync_structure_tree(
+            stage_dir / "indexes" / "structure-tree.json",
+            index_dir / "structure-tree.json",
+            key,
+        )
+
+    # 8. render/render.consistency.json
+    _run_render_audit(ocr_root, key)
+
+    meta["ocr_health_overall"] = health_report.get("overall", "unknown")
+    meta["pfocr_result_hash"] = bundle_result.result_hash
+    arb_ident = bundle_result.manifest.get("arbiter_identity")
+    if isinstance(arb_ident, Mapping):
+        meta["pfocr_bundle_version"] = str(arb_ident.get("arbiter_bundle_version") or "")
+    return health_report
+
+
+def _populate_meta_common(
+    meta: dict[str, Any],
+    *,
+    vault: Path,
+    ocr_root: Path,
+    key: str,
+    page_count: int,
+    now_iso: str,
+    raw_version: dict[str, Any],
+) -> None:
+    paths = pipeline_paths(vault)
+    vault_root = paths["vault"]
+    fulltext_path = ocr_root / "fulltext.md"
+    result_path = ocr_root / "json" / "result.json"
+    images_dir = ocr_root / "images"
+    structured_path = ocr_root / "structure" / "blocks.structured.jsonl"
+
+    host_arbiter_identity = resolve_arbiter_runtime_identity()
+    derived_payload = expected_derived_payload(arbiter_identity=host_arbiter_identity)
+
+    meta["zotero_key"] = key
+    meta["schema_version"] = 2
+    meta["ocr_pipeline_version"] = OCR_PIPELINE_VERSION
+    meta["ocr_engine"] = "paperforge-ocr"
+    meta["ocr_engine_version"] = paperforge_ocr.__version__
+    meta["normalize_mode"] = "seed_only"
+    meta["raw_version"] = raw_version
+    meta["derived_version"] = derived_payload
+
+    state = classify_version_state(
+        meta=meta,
+        expected_raw=expected_raw_payload(ocr_model=str(raw_version.get("ocr_model") or "unknown")),
+        expected_derived=expected_derived_payload(),
+    )
+    meta["raw_upgradable"] = state["raw_upgradable"]
+    meta["derived_stale"] = state["derived_stale"]
+    meta.pop("arbiter_degraded_only", None)
+    meta.pop("arbiter_degraded_runtime_sig", None)
+    meta["version_state_updated_at"] = now_iso
+    meta["updated_at"] = now_iso
+
+    if page_count > 0:
+        meta["page_count"] = page_count
+    rel_fulltext = _vault_rel_posix(fulltext_path, vault_root)
+    meta["markdown_path"] = rel_fulltext if page_count else ""
+    meta["fulltext_path"] = rel_fulltext
+    meta["fulltext_md_path"] = str(fulltext_path.resolve())
+    meta["json_path"] = _vault_rel_posix(result_path, vault_root)
+    meta.setdefault("assets_path", _vault_rel_posix(ocr_root / "assets", vault_root))
+    meta["legacy_images_path"] = _vault_rel_posix(images_dir, vault_root)
+    meta["path_map"] = {"structured_truth": "assets/", "legacy_compat": "images/"}
+
+    content_hash = compute_structured_hash(vault, key)
+    if content_hash is not None:
+        meta["structured_content_hash"] = content_hash
+        try:
+            st = structured_path.stat()
+            meta["structured_mtime"] = st.st_mtime
+            meta["structured_size"] = st.st_size
+        except OSError:
+            pass
+
+
+def postprocess_with_pfocr(
+    vault: Path,
+    key: str,
+    all_results: Any,
+    meta: dict | None = None,
+    *,
+    preserve_raw_result: bool = False,
+) -> tuple[int, str, str, str, dict]:
+    """Post-process OCR results through ``paperforge_ocr`` into PaperForge layout."""
+    paths = pipeline_paths(vault)
+    ocr_root = paths["ocr"] / key
+    artifacts = artifact_paths_for_root(paths["ocr"], key)
+    json_dir = ocr_root / "json"
+    images_dir = ocr_root / "images"
+    raw_result_path = artifacts.result_json
+
+    if meta is None:
+        meta = read_json(artifacts.meta_json) if artifacts.meta_json.exists() else {}
+
+    meta.setdefault("zotero_key", key)
+    meta.setdefault("schema_version", 2)
+    meta["normalize_mode"] = "seed_only"
+    meta["ocr_pipeline_version"] = OCR_PIPELINE_VERSION
+    meta["ocr_engine"] = "paperforge-ocr"
+    meta["ocr_engine_version"] = paperforge_ocr.__version__
+
+    source_pdf_path = resolve_source_pdf(vault, meta.get("source_pdf"))
+    pdf_fingerprint = compute_pdf_fingerprint(source_pdf_path) if source_pdf_path else "unknown"
+    preserve_existing_raw = preserve_raw_result and raw_result_path.exists()
+    prior_version = meta.get("raw_version")
+    if preserve_existing_raw:
+        expected_fp = prior_version.get("pdf_fingerprint") if isinstance(prior_version, dict) else None
+    else:
+        expected_fp = meta.get("submission_pdf_fingerprint")
+    if isinstance(expected_fp, str) and expected_fp.startswith("sha256:"):
+        if pdf_fingerprint == "unknown":
+            source_pdf_path = None
+            pdf_fingerprint = expected_fp
+        elif pdf_fingerprint != expected_fp:
+            raise OCRPostprocessError(
+                "source PDF replaced; refusing to bind OCR evidence to replacement bytes"
+            )
+
+    json_dir.mkdir(parents=True, exist_ok=True)
+    images_dir.mkdir(parents=True, exist_ok=True)
+    create_result_hash_pending(ocr_root)
+
+    if not preserve_existing_raw:
+        write_json(raw_result_path, all_results)
+
+    result_hash = compute_json_hash(all_results if isinstance(all_results, (list, dict)) else {"data": all_results})
+    now_iso = datetime.now(timezone.utc).isoformat()
+    raw_meta = {
+        "ocr_provider": meta.get("ocr_provider", "PaddleOCR"),
+        "ocr_model": meta.get("ocr_model", "PaddleOCR"),
+        "ocr_raw_schema_version": EXPECTED_OCR_RAW_SCHEMA_VERSION,
+        "created_at": now_iso,
+        "updated_at": now_iso,
+        "pdf_fingerprint": pdf_fingerprint,
+        "result_hash": result_hash,
+    }
+    artifacts.raw_meta.parent.mkdir(parents=True, exist_ok=True)
+    write_json(artifacts.raw_meta, raw_meta)
+
+    source_meta = {
+        "zotero_key": meta.get("zotero_key", key),
+        "source_pdf": meta.get("source_pdf", ""),
+        "title": meta.get("title", ""),
+        "authors": meta.get("authors", []),
+        "year": meta.get("year", 0),
+        "journal": meta.get("journal", ""),
+        "doi": meta.get("doi", ""),
+        "bbt_citekey": meta.get("bbt_citekey", ""),
+        "source": "zotero_bbt",
+    }
+    artifacts.source_metadata.parent.mkdir(parents=True, exist_ok=True)
+    write_json(artifacts.source_metadata, source_meta)
+
+    bundle_dir = ocr_root / ".pfocr-bundle"
+    if not preserve_existing_raw and bundle_dir.exists():
+        shutil.rmtree(bundle_dir)
+
+    normalized_source, provider_name = _normalize_raw_source(all_results)
+    options = _resolve_engine_options()
+    pdf_arg = source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None
+    try:
+        bundle_result = parse_document(
+            normalized_source,
+            bundle_dir=bundle_dir,
+            doc_id=key,
+            pdf_path=pdf_arg,
+            provider=provider_name,
+            options=options,
+        )
+    except BundleCorruptionError:
+        _clear_bundle_dir(bundle_dir, ocr_root)
+        bundle_result = parse_document(
+            normalized_source,
+            bundle_dir=bundle_dir,
+            doc_id=key,
+            pdf_path=pdf_arg,
+            provider=provider_name,
+            options=options,
+        )
+
+    _project_bundle_to_paperforge_dir(
+        bundle_dir,
+        bundle_result,
+        ocr_root,
+        key,
+        meta,
+        vault=vault,
+        source_meta=source_meta,
+        write_raw_blocks=True,
+        rebuild_increment=False,
+    )
+
+    page_num = len(bundle_result.raw_document.pages)
+    ocr_model = str(meta.get("ocr_model", meta.get("ocr_provider", "PaddleOCR")) or "PaddleOCR")
+    raw_blocks_hash = _compute_raw_blocks_sha256(artifacts.blocks_raw)
+    version_payload = build_version_payload(
+        pdf_fingerprint=pdf_fingerprint,
+        result_json_hash=result_hash,
+        ocr_model=ocr_model,
+        raw_blocks_hash=raw_blocks_hash,
+        arbiter_identity=resolve_arbiter_runtime_identity(),
+    )
+    _populate_meta_common(
+        meta,
+        vault=vault,
+        ocr_root=ocr_root,
+        key=key,
+        page_count=page_num,
+        now_iso=now_iso,
+        raw_version=version_payload["raw_version"],
+    )
+    meta["ocr_status"] = "done"
+    meta["error"] = ""
+    write_json(artifacts.meta_json, meta)
+
+    markdown_dir = ocr_root / "markdown"
+    if markdown_dir.exists():
+        shutil.rmtree(markdown_dir)
+
+    _sync_workspace_assets(vault, ocr_root, key)
+
+    if publish_ocr_result_hash(ocr_root) is not None:
+        clear_result_hash_pending(ocr_root)
+
+    return (
+        page_num,
+        meta["markdown_path"],
+        meta["json_path"],
+        meta["fulltext_md_path"],
+        meta,
+    )
+
+
+def rebuild_derived_with_pfocr(vault: Path, key: str) -> dict[str, Any]:
+    """Rebuild derived OCR artifacts for one paper via ``paperforge_ocr``."""
+    from paperforge.worker.ocr import validate_ocr_meta
+    from paperforge.worker.ocr_rebuild import (
+        _enrich_meta_from_paper_note,
+        _resolve_source_pdf_for_rebuild,
+        backfill_from_result,
+    )
+
+    paths = pipeline_paths(vault)
+    ocr_root_parent = paths["ocr"]
+    artifacts = artifact_paths_for_root(ocr_root_parent, key)
+    paper_root = artifacts.paper_root
+
+    if not paper_root.exists():
+        return {"key": key, "status": "skipped", "reason": "no_paper_dir"}
+    if not artifacts.blocks_raw.exists():
+        if artifacts.result_json.exists():
+            bf = backfill_from_result(vault, key)
+            if bf.get("backfill_status") == "done":
+                return {"key": key, "status": "ok", "via": "backfill_from_result"}
+            return {
+                "key": key,
+                "status": "failed",
+                "reason": str(bf.get("backfill_status") or "backfill_failed"),
+                "error": str(bf.get("error") or ""),
+            }
+        return {"key": key, "status": "skipped", "reason": "no_raw_blocks"}
+
+    create_result_hash_pending(paper_root)
+
+    ocr_meta: dict[str, Any] = read_json(artifacts.meta_json) if artifacts.meta_json.exists() else {}
+    source_pdf_path = _resolve_source_pdf_for_rebuild(vault, key, ocr_meta)
+    pdf_arg = source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None
+
+    _enrich_meta_from_paper_note(vault, key, artifacts.source_metadata)
+    if artifacts.source_metadata.exists():
+        source_meta = read_json(artifacts.source_metadata)
+    else:
+        source_meta = {
+            "zotero_key": ocr_meta.get("zotero_key", key),
+            "source_pdf": ocr_meta.get("source_pdf", ""),
+            "title": ocr_meta.get("title", ""),
+            "authors": ocr_meta.get("authors", []),
+            "year": ocr_meta.get("year", 0),
+            "journal": ocr_meta.get("journal", ""),
+            "doi": ocr_meta.get("doi", ""),
+            "bbt_citekey": ocr_meta.get("bbt_citekey", ""),
+            "source": "zotero_bbt",
+        }
+        artifacts.source_metadata.parent.mkdir(parents=True, exist_ok=True)
+        write_json(artifacts.source_metadata, source_meta)
+
+    bundle_dir = paper_root / ".pfocr-bundle"
+    options = _resolve_engine_options()
+    if (bundle_dir / "raw" / "raw_document.json").is_file():
+        try:
+            bundle_result = derive_document(
+                bundle_dir,
+                pdf_path=pdf_arg,
+                options=options,
+            )
+        except (BundleCorruptionError, OSError, ValueError):
+            _clear_bundle_dir(bundle_dir, paper_root)
+            bundle_result = parse_document(
+                artifacts.blocks_raw,
+                bundle_dir=bundle_dir,
+                doc_id=key,
+                pdf_path=pdf_arg,
+                provider="preparsed",
+                options=options,
+            )
+    else:
+        _clear_bundle_dir(bundle_dir, paper_root)
+        bundle_result = parse_document(
+            artifacts.blocks_raw,
+            bundle_dir=bundle_dir,
+            doc_id=key,
+            pdf_path=pdf_arg,
+            provider="preparsed",
+            options=options,
+        )
+
+    _project_bundle_to_paperforge_dir(
+        bundle_dir,
+        bundle_result,
+        paper_root,
+        key,
+        ocr_meta,
+        vault=vault,
+        source_meta=source_meta,
+        write_raw_blocks=False,
+        rebuild_increment=True,
+    )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    raw_blocks_hash = _compute_raw_blocks_sha256(artifacts.blocks_raw)
+    pdf_fingerprint = compute_pdf_fingerprint(pdf_arg) if pdf_arg else "unknown"
+    existing_rv = ocr_meta.get("raw_version")
+    if isinstance(existing_rv, dict) and existing_rv:
+        raw_version = dict(existing_rv)
+        if raw_blocks_hash:
+            raw_version["raw_blocks_hash"] = raw_blocks_hash
+        if pdf_fingerprint != "unknown":
+            raw_version["pdf_fingerprint"] = pdf_fingerprint
+    else:
+        ocr_model = str(ocr_meta.get("ocr_model", ocr_meta.get("ocr_provider", "PaddleOCR")) or "PaddleOCR")
+        result_hash = ""
+        if artifacts.result_json.exists():
+            try:
+                result_hash = compute_json_hash(read_json(artifacts.result_json))
+            except Exception:  # noqa: BLE001
+                result_hash = ""
+        raw_version = build_version_payload(
+            pdf_fingerprint=pdf_fingerprint,
+            result_json_hash=result_hash,
+            ocr_model=ocr_model,
+            raw_blocks_hash=raw_blocks_hash,
+            arbiter_identity=resolve_arbiter_runtime_identity(),
+        )["raw_version"]
+
+    page_count = int(ocr_meta.get("page_count") or 0) or len(bundle_result.raw_document.pages)
+    _populate_meta_common(
+        ocr_meta,
+        vault=vault,
+        ocr_root=paper_root,
+        key=key,
+        page_count=page_count,
+        now_iso=now_iso,
+        raw_version=raw_version,
+    )
+    ocr_meta["ocr_status"] = "done"
+    status, err = validate_ocr_meta({"ocr": ocr_root_parent}, ocr_meta)
+    ocr_meta["ocr_status"] = status
+    ocr_meta["error"] = err if err else ""
+    write_json(artifacts.meta_json, ocr_meta)
+
+    _sync_workspace_assets(vault, paper_root, key)
+
+    if publish_ocr_result_hash(paper_root) is not None:
+        clear_result_hash_pending(paper_root)
+
+    return {"key": key, "status": "ok"}
