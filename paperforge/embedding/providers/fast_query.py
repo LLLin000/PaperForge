@@ -29,6 +29,30 @@ from paperforge.embedding._config import (
 QUERY_EMBED_CACHE_MAX_ENTRIES = 256
 QUERY_EMBED_CACHE_TTL_S = 7 * 86400
 
+_WARM_LOCAL_PROVIDERS: dict[int, Any] = {}
+
+
+def get_warm_local_provider(vault: Path, *, dims: int = 768) -> Any:
+    """Return a cached OnnxLocalEmbeddingProvider inside the warm worker process."""
+    from paperforge.embedding.providers.onnx_local import OnnxLocalEmbeddingProvider
+
+    key = int(dims) if dims and dims > 0 else 768
+    prov = _WARM_LOCAL_PROVIDERS.get(key)
+    if prov is None:
+        prov = OnnxLocalEmbeddingProvider(vault, dimension=key, mode="interactive", idle_unload_s=300.0)
+        _WARM_LOCAL_PROVIDERS[key] = prov
+    return prov
+
+
+def unload_warm_local_providers() -> None:
+    """Release any cached warm ONNX providers."""
+    for prov in list(_WARM_LOCAL_PROVIDERS.values()):
+        try:
+            prov.unload()
+        except Exception:
+            pass
+    _WARM_LOCAL_PROVIDERS.clear()
+
 
 def _cache_db_path() -> Path:
     return resolve_user_cache_dir() / "query_embed_cache_v1.sqlite3"
@@ -170,9 +194,11 @@ def encode_query_fast(vault: Path, query: str) -> list[float]:
     """Encode a single search query using bounded LRU cache + stdlib HTTP POST."""
     provider_type = get_provider_type(vault).strip().lower() or "openai_sdk"
     if provider_type == "onnx_local":
+        dims = get_api_dimensions(vault) or 768
+        if os.environ.get("PAPERFORGE_WARM_ONNX", "").strip() == "1":
+            return get_warm_local_provider(vault, dims=dims).encode_single(query)
         from paperforge.embedding.providers.onnx_local import OnnxLocalEmbeddingProvider
 
-        dims = get_api_dimensions(vault) or 768
         return OnnxLocalEmbeddingProvider(vault, dimension=dims, mode="interactive").encode_single(query)
     if provider_type not in ("openai_sdk", "openai", "requests"):
         from paperforge.embedding.providers import resolve_embedding_provider

@@ -19,8 +19,8 @@ from paperforge.embedding.providers.hw_accel import create_ort_session
 
 _LOG = logging.getLogger(__name__)
 
-DEFAULT_LOCAL_MODEL_ID = "paperforge-gte-distill-int8"
-DEFAULT_IDLE_UNLOAD_S = 180.0
+DEFAULT_LOCAL_MODEL_ID = "gte-multilingual-base-int8"
+DEFAULT_IDLE_UNLOAD_S = 300.0
 DEFAULT_MAX_LENGTH = 512
 
 
@@ -149,6 +149,8 @@ class OnnxLocalEmbeddingProvider(EmbeddingProvider):
         )
         out_names = [o.name for o in sess.get_outputs()]
         self._output_name = "sentence_embedding" if "sentence_embedding" in out_names else out_names[0]
+        get_inputs_fn = getattr(sess, "get_inputs", None)
+        self._input_names = [inp.name for inp in get_inputs_fn()] if callable(get_inputs_fn) else []
         self._sess = sess
         self._tokenizer = tok
         self._active_ep = active_ep
@@ -161,7 +163,10 @@ class OnnxLocalEmbeddingProvider(EmbeddingProvider):
         encs = tok.encode_batch(texts)
         input_ids = np.array([e.ids for e in encs], dtype=np.int64)
         attn_mask = np.array([e.attention_mask for e in encs], dtype=np.int64)
-        raw = sess.run([self._output_name], {"input_ids": input_ids, "attention_mask": attn_mask})[0]
+        feed: dict[str, Any] = {"input_ids": input_ids, "attention_mask": attn_mask}
+        if "token_type_ids" in getattr(self, "_input_names", ()):
+            feed["token_type_ids"] = np.zeros_like(input_ids)
+        raw = sess.run([self._output_name], feed)[0]
         arr = np.asarray(raw, dtype=np.float32)
         if arr.ndim == 3:
             # Fallback CLS pooling when model emits token embeddings only

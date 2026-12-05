@@ -64,7 +64,7 @@ AGENT_PLATFORM_IDS = (
     "windsurf", "augment", "trae",
 )
 _VALID_AGENT_PLATFORMS = AGENT_PLATFORM_IDS
-_VALID_PROVIDER_TYPES = ("openai_sdk", "requests")
+_VALID_PROVIDER_TYPES = ("openai_sdk", "requests", "onnx_local")
 _VALID_ZOTERO_SOURCE_MODES = ("sqlite", "bbt")
 _VALID_DOMAIN_MODES = ("per_collection", "unified")
 _VALID_JOURNAL_METRICS_MODES = ("auto", "easyscholar", "local_only")
@@ -125,6 +125,8 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
               env="PADDLEOCR_MODEL"),
     FieldSpec("embedding_profile", ("embedding_profile",), "string", "default",
               env="PAPERFORGE_EMBEDDING_PROFILE"),
+    FieldSpec("local_embedding_enabled", ("local_embedding_enabled",), "boolean", False,
+              env="PAPERFORGE_LOCAL_EMBEDDING_ENABLED"),
     FieldSpec("vector_db_provider_type", ("vector_db_provider_type",), "enum", "openai_sdk",
               env="VECTOR_DB_PROVIDER_TYPE", choices=_VALID_PROVIDER_TYPES),
     FieldSpec("vector_db_api_base", ("vector_db_api_base",), "string", "",

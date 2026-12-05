@@ -47,7 +47,7 @@ pub const AGENT_PLATFORMS: &[&str] = &[
     "trae",
 ];
 
-pub const PROVIDER_TYPES: &[&str] = &["openai_sdk", "requests"];
+pub const PROVIDER_TYPES: &[&str] = &["openai_sdk", "requests", "onnx_local"];
 pub const ZOTERO_SOURCE_MODES: &[&str] = &["sqlite", "bbt"];
 pub const DOMAIN_MODES: &[&str] = &["per_collection", "unified"];
 pub const JOURNAL_METRICS_MODES: &[&str] = &["auto", "easyscholar", "local_only"];
@@ -216,6 +216,18 @@ pub const FIELD_SPECS: &[FieldSpec] = &[
         default_str: "default",
         default_bool: None,
         env_var: Some("PAPERFORGE_EMBEDDING_PROFILE"),
+        choices: &[],
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+    },
+    FieldSpec {
+        key: "local_embedding_enabled",
+        nested_vault_config: false,
+        value_type: "boolean",
+        default_str: "",
+        default_bool: Some(false),
+        env_var: Some("PAPERFORGE_LOCAL_EMBEDDING_ENABLED"),
         choices: &[],
         writable: true,
         allow_empty: false,
