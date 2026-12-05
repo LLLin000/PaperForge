@@ -365,6 +365,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _runtimeStatusVersion: string | null = null;
   private _runtimeStatusLoading = false;
   private _runtimePollTimer: ReturnType<typeof setInterval> | null = null;
+  private _localEmbedPollTimer: ReturnType<typeof setInterval> | null = null;
   private _runtimeStatusWatchdog: ReturnType<typeof setTimeout> | null = null;
   private _liveActivityTimer: ReturnType<typeof setInterval> | null = null;
   private _liveElapsedEl: HTMLElement | null = null;
@@ -1752,6 +1753,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       clearInterval(this._runtimePollTimer);
       this._runtimePollTimer = null;
     }
+    if (this._localEmbedPollTimer) {
+      clearInterval(this._localEmbedPollTimer);
+      this._localEmbedPollTimer = null;
+    }
     this._daemonDrivenRuntimeInstall = false;
     this._pendingRuntimeRestartAfterDaemonSwap = null;
     this._setupPhase = "idle";
@@ -2833,6 +2838,253 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     return { hubReady, hubDir, installCount };
   }
 
+  private _renderLocalEmbeddingCard(host: HTMLElement, isZh: boolean): void {
+    const settings = this.plugin.settings;
+    const isLocalEnabled =
+      Boolean(settings.local_embedding_enabled) &&
+      (settings.vector_db_provider_type || "").toLowerCase() === "onnx_local";
+
+    const card = host.createDiv({
+      cls: "pf-local-embed-card",
+      attr: { "data-pf-testid": "local-embed-card" },
+    });
+    const head = card.createDiv({ cls: "pf-local-embed-head" });
+    head.createEl("strong", {
+      cls: "pf-local-embed-title",
+      text: t("local_embed_title"),
+    });
+    const toggleWrap = head.createEl("label", { cls: "pf-local-embed-toggle" });
+    const toggle = toggleWrap.createEl("input", {
+      attr: {
+        type: "checkbox",
+        "data-pf-testid": "local-embed-toggle",
+        "aria-label": t("local_embed_title"),
+      },
+    }) as HTMLInputElement;
+    toggle.checked = isLocalEnabled;
+
+    const desc = card.createDiv({ cls: "pf-local-embed-desc" });
+    desc.createEl("div", { text: t("local_embed_desc_size") });
+    desc.createEl("div", { text: t("local_embed_desc_auto") });
+
+    const statusHost = card.createDiv({
+      cls: "pf-local-embed-status-host",
+      attr: { "data-pf-testid": "local-embed-status-host" },
+    });
+
+    const cli = this.getClient() as unknown as {
+      configSet?: (k: string, v: string) => Promise<unknown>;
+      getLocalEmbedStatus?: () => Promise<
+        import("./client/paperforge-client").LocalEmbedStatusDto | null
+      >;
+      retryAutoEmbed?: () => Promise<void>;
+    } | null;
+
+    const paintStatus = (
+      st: import("./client/paperforge-client").LocalEmbedStatusDto | null
+    ) => {
+      statusHost.empty();
+      if (!toggle.checked) {
+        statusHost.createDiv({
+          cls: "pf-local-embed-status is-disabled",
+          text: t("local_embed_status_disabled"),
+          attr: { "data-pf-testid": "local-embed-status-disabled" },
+        });
+        return;
+      }
+      if (!st || st.status === "not_installed") {
+        statusHost.createDiv({
+          cls: "pf-local-embed-status is-downloading",
+          text: t("local_embed_status_downloading")
+            .replace("{pct}", "0")
+            .replace("{dl}", "0")
+            .replace("{tot}", "325"),
+          attr: { "data-pf-testid": "local-embed-status-downloading" },
+        });
+        return;
+      }
+      if (st.status === "downloading") {
+        const dlMb = Math.round((st.downloaded_bytes || 0) / (1024 * 1024));
+        const totMb = Math.max(
+          1,
+          Math.round((st.total_bytes || 340 * 1024 * 1024) / (1024 * 1024))
+        );
+        const pct = Math.round(st.progress_pct || 0);
+        const box = statusHost.createDiv({
+          cls: "pf-local-embed-status is-downloading",
+          attr: { "data-pf-testid": "local-embed-status-downloading" },
+        });
+        box.createEl("div", {
+          text: t("local_embed_status_downloading")
+            .replace("{pct}", String(pct))
+            .replace("{dl}", String(dlMb))
+            .replace("{tot}", String(totMb)),
+        });
+        const bar = box.createDiv({ cls: "pf-local-embed-progress" });
+        const fill = bar.createDiv({ cls: "pf-local-embed-progress-fill" });
+        fill.style.width = `${Math.min(100, Math.max(4, pct))}%`;
+        return;
+      }
+      if (st.status === "error") {
+        const box = statusHost.createDiv({
+          cls: "pf-local-embed-status is-error",
+          attr: { "data-pf-testid": "local-embed-status-error", role: "alert" },
+        });
+        box.createEl("span", {
+          text: t("local_embed_status_error").replace(
+            "{err}",
+            st.error || (isZh ? "未知错误" : "Unknown error")
+          ),
+        });
+        const retryBtn = box.createEl("button", {
+          cls: "pf-local-embed-retry-btn",
+          text: t("local_embed_retry"),
+          attr: { type: "button", "data-pf-testid": "local-embed-retry-btn" },
+        });
+        retryBtn.addEventListener("click", () => {
+          void (async () => {
+            await cli?.retryAutoEmbed?.();
+            const refreshed = (await cli?.getLocalEmbedStatus?.()) ?? null;
+            paintStatus(refreshed);
+          })();
+        });
+        return;
+      }
+      const epLabel = st.active_ep || "CPUExecutionProvider";
+      statusHost.createDiv({
+        cls: "pf-local-embed-status is-ready",
+        text: t("local_embed_status_ready").replace("{ep}", epLabel),
+        attr: { "data-pf-testid": "local-embed-status-ready" },
+      });
+    };
+
+    const stopPolling = () => {
+      if (this._localEmbedPollTimer) {
+        clearInterval(this._localEmbedPollTimer);
+        this._localEmbedPollTimer = null;
+      }
+    };
+
+    const startPolling = () => {
+      if (
+        this._localEmbedPollTimer ||
+        typeof cli?.getLocalEmbedStatus !== "function"
+      ) {
+        return;
+      }
+      this._localEmbedPollTimer = setInterval(() => {
+        if (!toggle.checked || !statusHost.isConnected) {
+          stopPolling();
+          return;
+        }
+        void cli.getLocalEmbedStatus?.().then((st) => {
+          if (!toggle.checked || !statusHost.isConnected) {
+            stopPolling();
+            return;
+          }
+          paintStatus(st);
+          if (st?.status === "ready" || st?.status === "error") {
+            stopPolling();
+          }
+        });
+      }, 1500);
+    };
+
+    paintStatus(null);
+    if (isLocalEnabled && typeof cli?.getLocalEmbedStatus === "function") {
+      void cli.getLocalEmbedStatus().then((st) => {
+        paintStatus(st);
+        if (
+          st &&
+          (st.status === "not_installed" || st.status === "downloading")
+        ) {
+          startPolling();
+        }
+      });
+    }
+
+    toggle.addEventListener("change", () => {
+      const nextOn = toggle.checked;
+      const prevProvider = settings.vector_db_provider_type || "openai_sdk";
+      const prevBase = settings.vector_db_api_base || "";
+      const prevModel = settings.vector_db_api_model || "";
+      settings.local_embedding_enabled = nextOn;
+      if (nextOn) {
+        settings.vector_db_provider_type = "onnx_local";
+        settings.vector_db_api_base = "local://onnx/gte-multilingual-base";
+        settings.vector_db_api_model = "onnx-community/gte-multilingual-base";
+        paintStatus({
+          enabled: true,
+          provider_type: "onnx_local",
+          status: "downloading",
+          model_id: "gte-multilingual-base-int8",
+          total_bytes: 345 * 1024 * 1024,
+          downloaded_bytes: 0,
+          progress_pct: 0,
+          error: "",
+          active_ep: "",
+        });
+      } else if (settings.vector_db_provider_type === "onnx_local") {
+        stopPolling();
+        settings.vector_db_provider_type = "openai_sdk";
+      }
+      void this.plugin.saveSettings?.();
+      void (async () => {
+        try {
+          if (nextOn) {
+            await cli?.configSet?.("vector_db_provider_type", "onnx_local");
+            await cli?.configSet?.(
+              "vector_db_api_base",
+              "local://onnx/gte-multilingual-base"
+            );
+            await cli?.configSet?.(
+              "vector_db_api_model",
+              "onnx-community/gte-multilingual-base"
+            );
+            await cli?.configSet?.("local_embedding_enabled", "true");
+            const st = (await cli?.getLocalEmbedStatus?.()) ?? null;
+            paintStatus(st);
+            if (
+              !st ||
+              st.status === "not_installed" ||
+              st.status === "downloading"
+            ) {
+              startPolling();
+            }
+          } else {
+            stopPolling();
+            await cli?.configSet?.("local_embedding_enabled", "false");
+            await cli?.configSet?.("vector_db_provider_type", "openai_sdk");
+            paintStatus(null);
+          }
+        } catch (err) {
+          stopPolling();
+          if (nextOn) {
+            toggle.checked = false;
+            settings.local_embedding_enabled = false;
+            settings.vector_db_provider_type = prevProvider;
+            settings.vector_db_api_base = prevBase;
+            settings.vector_db_api_model = prevModel;
+            void this.plugin.saveSettings?.();
+            toggle.checked = true;
+            paintStatus({
+              enabled: false,
+              provider_type: prevProvider,
+              status: "error",
+              model_id: "gte-multilingual-base-int8",
+              total_bytes: 0,
+              downloaded_bytes: 0,
+              progress_pct: 0,
+              error: err instanceof Error ? err.message : String(err),
+              active_ep: "",
+            });
+            toggle.checked = false;
+          }
+        }
+      })();
+    });
+  }
+
   private _buildLocalOnboardingPrompt(
     vaultBase: string,
     binPath: string,
@@ -3579,7 +3831,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
 
     // ── Configuration (single collapsible section) ──
+    const isZhMem = t("nav_close") === "关闭";
     const cfgOpen = !apiKeyConfigured;
+    this._renderLocalEmbeddingCard(body, isZhMem);
     const cfgSection = body.createDiv({ cls: "pf-sr-cfg" });
     const cfgHead = cfgSection.createDiv({ cls: "pf-sr-cfg-head" });
     cfgHead.createEl("span", {
@@ -3598,7 +3852,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       cfgIcon.textContent = open ? "\u25b6" : "\u25bc";
     });
 
-    const isZhMem = t("nav_close") === "关闭";
     // Preset selector at top of Memory config (class pf-sr-cfg-select preserves .pf-sr-cfg-input count = 3)
     const presetRow = cfgBody.createDiv({ cls: "pf-sr-cfg-row" });
     presetRow.createEl("label", {
@@ -8580,9 +8833,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             });
         });
       } else if (this._setupExpressAiTab === "embed") {
+        this._renderLocalEmbeddingCard(pane, isZh);
         const matchedPreset = matchEmbeddingPresetId(
           settings.vector_db_api_base || "",
-          settings.vector_db_api_model || ""
+          settings.vector_db_api_model || "",
+          settings.vector_db_provider_type
         );
         const curP = this._expressCustomMode ? "custom" : matchedPreset;
         const activePreset =
@@ -8624,9 +8879,34 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             const cli = this.getClient() as unknown as {
               configSet?: (k: string, v: string) => Promise<unknown>;
             };
-            if (p.id !== "custom") {
+            if (p.id === "local_onnx") {
+              settings.vector_db_provider_type = "onnx_local";
+              settings.local_embedding_enabled = true;
               settings.vector_db_api_base = p.baseUrl;
               settings.vector_db_api_model = p.model;
+              void cli
+                ?.configSet?.("vector_db_provider_type", "onnx_local")
+                ?.catch(() => undefined);
+              void cli
+                ?.configSet?.("local_embedding_enabled", "true")
+                ?.catch(() => undefined);
+              void cli
+                ?.configSet?.("vector_db_api_base", p.baseUrl)
+                ?.catch(() => undefined);
+              void cli
+                ?.configSet?.("vector_db_api_model", p.model)
+                ?.catch(() => undefined);
+            } else if (p.id !== "custom") {
+              settings.vector_db_provider_type = "openai_sdk";
+              settings.local_embedding_enabled = false;
+              settings.vector_db_api_base = p.baseUrl;
+              settings.vector_db_api_model = p.model;
+              void cli
+                ?.configSet?.("vector_db_provider_type", "openai_sdk")
+                ?.catch(() => undefined);
+              void cli
+                ?.configSet?.("local_embedding_enabled", "false")
+                ?.catch(() => undefined);
               void cli
                 ?.configSet?.("vector_db_api_base", p.baseUrl)
                 ?.catch(() => undefined);
@@ -10645,6 +10925,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (this._runtimePollTimer) {
       clearInterval(this._runtimePollTimer);
       this._runtimePollTimer = null;
+    }
+    if (this._localEmbedPollTimer) {
+      clearInterval(this._localEmbedPollTimer);
+      this._localEmbedPollTimer = null;
     }
     if (this._liveActivityTimer) {
       clearInterval(this._liveActivityTimer);

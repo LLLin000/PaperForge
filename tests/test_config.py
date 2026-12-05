@@ -68,6 +68,7 @@ def test_field_specs_cover_documented_fields():
         "base_dir", "skill_dir", "command_dir", "zotero_data_dir",
         "agent_platform", "auto_analyze_after_ocr", "ocr_profile",
         "paddleocr_job_url", "paddleocr_model", "embedding_profile",
+        "local_embedding_enabled",
         "vector_db_provider_type", "vector_db_api_base", "vector_db_api_model",
         "vector_db_dimensions", "zotero_source_mode", "domain_mode",
         "zotero_selected_collections", "journal_metrics_mode",

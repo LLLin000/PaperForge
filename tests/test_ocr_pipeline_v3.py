@@ -24,6 +24,7 @@ def test_producer_pre_matches_before_inventory_and_writes_candidate_artifact(tmp
     rows = [{"block_id": "c1", "page": 1, "role": "body_paragraph", "seed_role": "body_paragraph"}]
     doc = SimpleNamespace(source_frontmatter_anchors=None)
 
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
     monkeypatch.setenv("OCR_PIPELINE_V3", "1")
     monkeypatch.setattr(ocr, "build_raw_blocks_for_result_lines", lambda *a, **k: [{"raw_label": "text"}])
     monkeypatch.setattr(ocr, "build_structured_blocks", lambda *a, **k: (rows, doc))
@@ -56,6 +57,7 @@ def test_producer_skips_pre_match_when_v3_is_disabled(tmp_path, monkeypatch) -> 
 
     canonical_test_config(tmp_path)
     calls = []
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
     monkeypatch.setenv("OCR_PIPELINE_V3", "0")
     monkeypatch.setattr(ocr, "build_raw_blocks_for_result_lines", lambda *a, **k: [{"raw_label": "text"}])
     monkeypatch.setattr(

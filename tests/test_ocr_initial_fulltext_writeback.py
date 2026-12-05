@@ -42,6 +42,8 @@ def test_wikilink_pdf_is_available_to_postprocess_phases(tmp_path: Path, monkeyp
 
     from paperforge.worker.ocr import postprocess_ocr_result
 
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+
     vault = tmp_path / "vault"
     vault.mkdir()
     canonical_test_config(vault)

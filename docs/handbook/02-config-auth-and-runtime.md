@@ -71,7 +71,7 @@
 
 ## 3. 磁盘文件、数据库表与协议 JSON 字段字典
 
-### 3.1 `FIELD_SPECS` 全量配置字段字典（共 22 个字段）
+### 3.1 `FIELD_SPECS` 全量配置字段字典（共 23 个字段）
 
 下表逐项核对自 `paperforge/config.py` 的 `FIELD_SPECS` 元组（`writable` 默认值均为 `True`）：
 
@@ -91,6 +91,7 @@
 | `paddleocr_job_url`       | `("paddleocr_job_url",)`             | `"string"`   | `"https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"` | `"PADDLEOCR_JOB_URL"`            | `()`                         | `False`       | `False`          |
 | `paddleocr_model`         | `("paddleocr_model",)`               | `"string"`   | `"PaddleOCR-VL-1.6"`                                   | `"PADDLEOCR_MODEL"`              | `()`                         | `False`       | `False`          |
 | `embedding_profile`       | `("embedding_profile",)`             | `"string"`   | `"default"`                                            | `"PAPERFORGE_EMBEDDING_PROFILE"` | `()`                         | `False`       | `False`          |
+| `local_embedding_enabled` | `("local_embedding_enabled",)`       | `"boolean"`  | `False`                                                | `"PAPERFORGE_LOCAL_EMBEDDING_ENABLED"` | `()`                   | `False`       | `False`          |
 | `vector_db_provider_type` | `("vector_db_provider_type",)`       | `"enum"`     | `"openai_sdk"`                                         | `"VECTOR_DB_PROVIDER_TYPE"`      | `("openai_sdk", "requests")` | `False`       | `False`          |
 | `vector_db_api_base`      | `("vector_db_api_base",)`            | `"string"`   | `""`                                                   | `"VECTOR_DB_API_BASE"`           | `()`                         | `True`        | `False`          |
 | `vector_db_api_model`     | `("vector_db_api_model",)`           | `"string"`   | `"text-embedding-3-small"`                             | `"VECTOR_DB_API_MODEL"`          | `()`                         | `False`       | `False`          |

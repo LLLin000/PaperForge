@@ -54,6 +54,7 @@ PaperForge 的完整工程实现细节采用 **“15 篇专题源码核对分册
 | [Reconcile 扩展契约](RECONCILE-EXTENSION-CONTRACT.md)                                    | Reconcile 只读发现者与冻结变更通道约定                                  |
 | [版本迁移指南（v1.2 / v1.4）](MIGRATION-v1.2.md) & [v1.4 迁移](MIGRATION-v1.4.md)        | 历史版本目录布局与命令体系升级指南                                      |
 | [OCR 高危规则审计](ocr/high-risk-rule-audit.md) & [OCR 生产路由审计](ocr/route-audit.md) | 受自动化单测锁定的 OCR 规则边界与 10 阶段路由盘点                       |
+| [PaperForge-ocr 独立引擎与伴随打包说明](ocr/paperforge-ocr-engine.md)                 | 独立 OCR 引擎架构、5 层 IR、宿主适配、开关回滚与伴随 Wheel 打包运维说明 |
 | [维护者指南](maintainer-guide.md)                                                        | 仓库协作者发布与维护注意事项                                            |
 
 ---

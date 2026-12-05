@@ -371,6 +371,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_embed_models.add_argument("--base-url", help="Override endpoint base URL", default="")
     p_embed_models.add_argument("--json", action="store_true")
 
+    p_embed_model = sub.add_parser("embed-model", help="Manage stock local ONNX embedding model")
+    p_embed_model_sp = p_embed_model.add_subparsers(dest="embed_model_subcommand", required=True)
+    p_em_status = p_embed_model_sp.add_parser("status", help="Inspect local ONNX model installation status")
+    p_em_status.add_argument("--json", action="store_true")
+    p_em_install = p_embed_model_sp.add_parser("install", help="Download stock local ONNX model in background")
+    p_em_install.add_argument("--json", action="store_true")
+
 
     p_retrieve = sub.add_parser("retrieve", help="Semantic content retrieval across OCR fulltext")
     p_retrieve.add_argument("query", help="Search query")
@@ -1594,6 +1601,58 @@ def _run_cli(argv: list[str] | None = None) -> int:
         from paperforge.commands.embed import run
 
         return run(args)
+
+    if args.command == "embed-model":
+        from paperforge.embedding.local_model_manager import get_local_model_status, install_local_model
+
+        sub_em = getattr(args, "embed_model_subcommand", "status")
+        if sub_em == "status":
+            st = get_local_model_status()
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "command": "embed-model.status", "data": st}, ensure_ascii=False))
+            else:
+                print(f"status={st['status']} model={st['model_id']} progress={st['progress_pct']}%")
+            return 0
+        if sub_em == "install":
+            as_json = bool(getattr(args, "json", False))
+
+            def _emit_ndjson(state: dict) -> None:
+                if as_json:
+                    print(
+                        json.dumps({"event": "progress", "data": state}, ensure_ascii=False),
+                        flush=True,
+                    )
+
+            try:
+                res = install_local_model(progress_cb=_emit_ndjson)
+                if as_json:
+                    print(
+                        json.dumps(
+                            {"event": "result", "ok": True, "command": "embed-model.install", "data": res},
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
+                else:
+                    print(f"Installed {res['model_id']} ({res['status']})")
+                return 0
+            except Exception as exc:  # noqa: BLE001
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "error",
+                                "ok": False,
+                                "command": "embed-model.install",
+                                "error": str(exc),
+                            },
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
+                else:
+                    print(f"Failed to install local model: {exc}", file=sys.stderr)
+                return 1
 
     if args.command == "render":
         from paperforge.commands.render import run

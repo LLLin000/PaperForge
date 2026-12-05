@@ -235,19 +235,23 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
     input.dispatchEvent(new Event("input", { bubbles: true }));
     await view1.executeSearch(true);
 
-    expect(retrieveSpy).toHaveBeenCalledWith("histological score", {
-      deep: true,
-    });
+    expect(retrieveSpy).toHaveBeenCalledWith(
+      "histological score",
+      expect.objectContaining({ deep: true })
+    );
 
     const objFilter = host1.querySelector(
       '[data-pf-testid="ev-filter-object"]'
     ) as HTMLButtonElement;
     objFilter.click();
     await Promise.resolve();
-    expect(retrieveSpy).toHaveBeenLastCalledWith("histological score", {
-      deep: true,
-      evidenceType: "object",
-    });
+    expect(retrieveSpy).toHaveBeenLastCalledWith(
+      "histological score",
+      expect.objectContaining({
+        deep: true,
+        evidenceType: "object",
+      })
+    );
 
     // Remount into a fresh view sharing the session store
     const view2 = new PaperForgeStatusView({} as WorkspaceLeaf);

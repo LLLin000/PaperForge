@@ -5,6 +5,7 @@ from __future__ import annotations
 import email.parser
 import hashlib
 import importlib.metadata
+import json
 import platform
 import re
 import sys
@@ -126,12 +127,19 @@ def _normalize_req_spec(spec: str) -> str:
     return re.sub(r"\s+", "", base).lower()
 
 
-def compute_deps_lock_hash(pyproject_path: Path | None = None) -> str:
-    """Compute canonical 16-hex SHA-256 fingerprint of core + vector dependencies.
+def compute_deps_lock_hash(
+    pyproject_path: Path | None = None,
+    *,
+    ocr_lock_path: Path | None = None,
+) -> str:
+    """Compute canonical 16-hex SHA-256 fingerprint of core + vector + OCR lock dependencies.
 
     Reads ``pyproject.toml`` in a source checkout and falls back to installed
     distribution metadata (``importlib.metadata.requires('paperforge')``) so
     both wheel-installed runtimes and source checkouts produce identical hashes.
+    Also incorporates ``ocr-engine.lock.json`` ``(version, wheel_sha256)`` when
+    present so OCR engine bumps trigger a companion-wheel sync while non-OCR
+    PaperForge patches keep 0-byte OCR wheel cache reuse.
     """
     specs: set[str] = set()
     candidate = pyproject_path or (Path(__file__).resolve().parents[2] / "pyproject.toml")
@@ -169,6 +177,19 @@ def compute_deps_lock_hash(pyproject_path: Path | None = None) -> str:
 
     if not specs:
         return ""
+    lock_candidate = ocr_lock_path or (
+        Path(__file__).resolve().parents[1] / "integrations" / "pfocr" / "ocr-engine.lock.json"
+    )
+    if lock_candidate.is_file():
+        try:
+            lock_data = json.loads(lock_candidate.read_text(encoding="utf-8"))
+            if isinstance(lock_data, dict):
+                ocr_ver = str(lock_data.get("version") or "").strip().lower()
+                ocr_sha = str(lock_data.get("wheel_sha256") or "").strip().lower()
+                if ocr_ver or ocr_sha:
+                    specs.add(f"paperforge-ocr-lock:{ocr_ver}:{ocr_sha}")
+        except (OSError, ValueError):
+            pass
     joined = "\n".join(sorted(specs)).encode("utf-8")
     return hashlib.sha256(joined).hexdigest()[:16]
 

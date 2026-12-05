@@ -155,6 +155,10 @@ export class PaperForgeStatusView extends ItemView {
   _recordResultsEl: HTMLElement | null = null;
   _recordHistory = false;
   _searchGeneration = 0;
+  _searchAbortController: AbortController | null = null;
+  _searchSlowTimer: ReturnType<typeof setTimeout> | null = null;
+  _searchSlowCold = false;
+  _lastWarmupMs = 0;
   _searchState: string = "idle";
   _searchMode: "M" | "@" = "M";
   _searchModePinnedDeep = false;
@@ -315,11 +319,38 @@ export class PaperForgeStatusView extends ItemView {
     this._cachedStats = null;
   }
 
+  private _abortInFlightSearch(): void {
+    if (this._searchSlowTimer) {
+      clearTimeout(this._searchSlowTimer);
+      this._searchSlowTimer = null;
+    }
+    this._searchSlowCold = false;
+    if (this._searchAbortController) {
+      this._searchAbortController.abort();
+      this._searchAbortController = null;
+    }
+    const client = this._getClient() as unknown as {
+      cancelRetrieve?: () => Promise<void>;
+    } | null;
+    void client?.cancelRetrieve?.();
+  }
+
+  private _maybeWarmupLocalEmbed(): void {
+    const now = Date.now();
+    if (now - this._lastWarmupMs < 60_000) return;
+    this._lastWarmupMs = now;
+    const client = this._getClient() as unknown as {
+      warmupLocalEmbed?: () => Promise<void>;
+    } | null;
+    void client?.warmupLocalEmbed?.();
+  }
+
   private _resetSearchView(): void {
     if (this._searchInput) this._searchQuery = this._searchInput.value;
     this._unbindCtrlEnterInput();
     if (this._searchTimer) clearTimeout(this._searchTimer);
     this._searchTimer = undefined;
+    this._abortInFlightSearch();
     this._searchGeneration++;
     this._searchContainer = null;
     this._searchInput = null;
@@ -4370,6 +4401,7 @@ export class PaperForgeStatusView extends ItemView {
       }
       this._syncToSession();
       this._syncSearchEnterHint();
+      if (nextDeep) this._maybeWarmupLocalEmbed();
       if (focusInput && (this._searchInput?.value || "").trim()) {
         void this.executeSearch(nextDeep);
       }
@@ -4435,6 +4467,16 @@ export class PaperForgeStatusView extends ItemView {
     // tied to the stale node — its blur cannot be relied on), then bind
     // the new input. Exactly one push per focus lifetime; never stacked.
     this._bindCtrlEnterInput(this._searchInput);
+    this._searchInput.addEventListener("focus", () => {
+      const val = (this._searchInput?.value || "").trim();
+      if (
+        this._searchMode === "@" ||
+        this._searchModePinnedDeep ||
+        val.startsWith("@")
+      ) {
+        this._maybeWarmupLocalEmbed();
+      }
+    });
     this._searchInput.addEventListener("input", () => {
       this._searchQuery = this._searchInput?.value ?? "";
       const val = (this._searchInput?.value || "").trim();
@@ -4467,6 +4509,7 @@ export class PaperForgeStatusView extends ItemView {
       clearTimeout(this._searchTimer);
       // Reset results & show idle when input cleared
       if (!val) {
+        this._abortInFlightSearch();
         this._searchGeneration++;
         this._recordResultsEl?.empty();
         this._searchState = "idle";
@@ -4494,6 +4537,7 @@ export class PaperForgeStatusView extends ItemView {
           this._searchQuery = "";
           this._searchInput.blur();
         }
+        this._abortInFlightSearch();
         this._searchGeneration++;
         this._recordResultsEl?.empty();
         this._searchState = "idle";
@@ -4716,12 +4760,21 @@ export class PaperForgeStatusView extends ItemView {
       case "searching": {
         const isDeep = this._searchDeep;
         const loadingEl = this._searchResultsEl.createEl("div", {
-          cls: "paperforge-search-loading",
+          cls: `paperforge-search-loading${this._searchSlowCold ? " is-slow" : ""}`,
+          attr: { "data-pf-testid": "dash-search-loading" },
         });
         if (isDeep) {
-          loadingEl.createEl("div", {
+          const head = loadingEl.createDiv({ cls: "pf-search-loading-header" });
+          head.createSpan({
+            cls: "pf-search-spinner",
+            attr: { "aria-hidden": "true" },
+          });
+          head.createEl("div", {
             cls: "pf-search-loading-title",
-            text: t("retrieval_searching_deep"),
+            text: this._searchSlowCold
+              ? t("retrieval_searching_deep_cold")
+              : t("retrieval_searching_deep"),
+            attr: { "data-pf-testid": "dash-search-loading-title" },
           });
           loadingEl.createEl("div", {
             cls: "pf-search-loading-hint",
@@ -5034,16 +5087,29 @@ export class PaperForgeStatusView extends ItemView {
     const isDeep = forceDeep || this._searchMode === "@" || raw.startsWith("@");
     const query = isDeep ? raw.replace(/^@\s*/, "").trim() : raw;
     if (!query) return;
+    this._abortInFlightSearch();
     const generation = ++this._searchGeneration;
+    const abortCtrl = new AbortController();
+    this._searchAbortController = abortCtrl;
     this._searchDeep = isDeep;
     this._searchHasMore = false;
     this._searchLoadingMore = false;
 
-    // Set searching state immediately
+    // Set searching state immediately; escalate to animated cold-start hint after 250ms
     this._searchState = "searching";
     this._searchResults = null;
     this._searchActiveIndex = -1;
     this._renderSearchState();
+    if (isDeep) {
+      this._searchSlowTimer = setTimeout(() => {
+        if (generation !== this._searchGeneration || abortCtrl.signal.aborted)
+          return;
+        this._searchSlowCold = true;
+        if (this._searchState === "searching") {
+          this._renderSearchState();
+        }
+      }, 250);
+    }
 
     const client = this._getClient();
     if (!client) {
@@ -5115,20 +5181,38 @@ export class PaperForgeStatusView extends ItemView {
       const results = isDeep
         ? await client.retrieve(query, {
             deep: true,
+            signal: abortCtrl.signal,
             ...(scopedPaper ? { paper: scopedPaper } : {}),
             ...(this._searchEvidenceFilter !== "all"
               ? { evidenceType: this._searchEvidenceFilter }
               : {}),
           })
         : await client.search(query);
-      if (generation !== this._searchGeneration) return;
+      if (generation !== this._searchGeneration || abortCtrl.signal.aborted)
+        return;
+      if (this._searchSlowTimer) {
+        clearTimeout(this._searchSlowTimer);
+        this._searchSlowTimer = null;
+      }
+      this._searchSlowCold = false;
       this._searchResults = results;
       this._searchHasMore = isDeep && results.length >= 5;
       this._searchState = results.length > 0 ? "results" : "empty";
       this._syncToSession();
       this._renderSearchState();
     } catch (err: unknown) {
-      if (generation !== this._searchGeneration) return;
+      if (
+        generation !== this._searchGeneration ||
+        abortCtrl.signal.aborted ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        return;
+      }
+      if (this._searchSlowTimer) {
+        clearTimeout(this._searchSlowTimer);
+        this._searchSlowTimer = null;
+      }
+      this._searchSlowCold = false;
       // Machine-code-first mapping: the structured rejection carries
       // `code` + PFResult `data` (narrowed, never message/stdout text).
       // Missing Memory DB (PATH_NOT_FOUND) is not missing vectors, and a

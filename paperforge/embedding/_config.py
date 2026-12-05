@@ -17,6 +17,9 @@ from pathlib import Path
 from paperforge.config import ConfigError, load_config
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+LOCAL_ONNX_MODEL_ID = "gte-multilingual-base-int8"
+LOCAL_ONNX_HF_REPO = "onnx-community/gte-multilingual-base"
+LOCAL_ONNX_ENDPOINT = "local://onnx/gte-multilingual-base"
 
 
 def _snapshot_values(vault: Path) -> dict[str, str | bool]:
@@ -49,8 +52,16 @@ def get_api_base_url(vault: Path) -> str:
 
 def get_effective_api_base_url(vault: Path) -> str:
     """The endpoint the provider ACTUALLY uses — empty config means the
-    OpenAI default.  Identity comparison must use this, not the raw value."""
+    OpenAI default (or ``LOCAL_ONNX_ENDPOINT`` when provider_type is ``onnx_local``).
+    Identity comparison must use this, not the raw value."""
+    if get_provider_type(vault) == "onnx_local":
+        return LOCAL_ONNX_ENDPOINT
     return (get_api_base_url(vault) or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+
+
+def get_local_embedding_enabled(vault: Path) -> bool:
+    values = _snapshot_values(vault)
+    return bool(values.get("local_embedding_enabled", False))
 
 
 def get_api_model(vault: Path) -> str:

@@ -8,6 +8,16 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.19] - 2026-12-05
+
+### Local ONNX Embedding & Reranker + Standalone PaperForge-ocr v0.1.1 Integration
+
+- **Standalone `paperforge-ocr` (`v0.1.1`) Host Integration**: Routed OCR post-processing and derived rebuilds through the clean host adapter (`paperforge/integrations/pfocr/adapter.py`), pinned the companion wheel in `ocr-engine.lock.json`, wired fail-closed companion wheel staging and installation across `publish.yml` and `runtime_installer.py` / `runtime_uv.py`, and documented the decoupled OCR architecture in `docs/ocr/paperforge-ocr-engine.md`.
+- **Hardware-Adaptive Local ONNX Embedding & Opt-In Reranker**: Added `paperforge/embedding/providers/onnx_local.py`, `hw_accel.py`, `local_model_manager.py`, `local_query_worker.py`, and `paperforge/retrieval/onnx_reranker.py` supporting local `gte-multilingual-base-int8` embeddings and `bge-reranker-v2-m3-int8` cross-encoder reranking with CN mirror fast-ranking, HTTP Range resume, warm daemon query execution, and Rust daemon auto-embed watcher.
+- **Local ONNX Config Parity & Obsidian Settings UX**: Aligned `local://` endpoint validation in both Python (`paperforge/config.py`) and Rust (`crates/paperforge-daemon/src/config_ops.rs`), added live 1.5s download polling and error rollback in Obsidian Settings, and verified end-to-end on live desktop Obsidian `1.15.1`.
+
+---
+
 ## [2.0.18] - 2026-12-03
 
 ### Deep Search, Related Paper Network, Neuro-Symbolic OCR, Local Asset Upgrade & Background Maintenance

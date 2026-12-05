@@ -1,0 +1,11 @@
+{
+  "package": "paperforge-ocr",
+  "version": "0.1.1",
+  "repo": "LLLin000/PaperForge-ocr",
+  "tag": "v0.1.1",
+  "commit_sha": "2db7ca74d3af2a0c97a8fd9c90e77a58d27b2701",
+  "wheel_filename": "paperforge_ocr-0.1.1-py3-none-any.whl",
+  "compat_protocol": "v2",
+  "model_bundle_version": "2026.12.05-v2-depolluted",
+  "wheel_sha256": "f6ba76d9cf9f55c1b3a63745983de4a2347147c4f0a0b7a91e5b3a842d03d216"
+}

@@ -179,6 +179,38 @@ fn dispatch_request(
                 false,
             );
         }
+        "embed.warmup" => {
+            let d_warm = daemon.clone();
+            let vp_warm = vault_path.clone();
+            thread::spawn(move || {
+                let _ = d_warm.warmup_local_worker(vp_warm.as_deref());
+            });
+            return DispatchOutcome::Immediate(
+                json_ok_resp(id, json!({ "warming": true })),
+                false,
+            );
+        }
+        "retrieve.cancel" => {
+            let cancelled = daemon.cancel_retrieve(vault_path.as_deref());
+            return DispatchOutcome::Immediate(
+                json_ok_resp(id, json!({ "cancelled": cancelled })),
+                false,
+            );
+        }
+        "embed.model_status" => {
+            let payload = daemon.read_local_embed_status(vault_path.as_deref());
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
+        }
+        "embed.retry_auto" => {
+            if let Some(ref vp) = vault_path {
+                daemon.reset_auto_embed_circuit(vp);
+                daemon.maybe_trigger_auto_embed(vp);
+            }
+            return DispatchOutcome::Immediate(
+                json_ok_resp(id, json!({ "retried": true })),
+                false,
+            );
+        }
         "job.submit" => {
             let kind = req
                 .get("kind")
@@ -550,6 +582,16 @@ fn dispatch_request(
             );
         }
         if let Some((rc, out, err)) = try_handle_config_cli(vp, &argv) {
+            if rc == 0
+                && argv.get(1).map(|s| s.as_str()) == Some("set")
+                && matches!(
+                    argv.get(2).map(|s| s.as_str()),
+                    Some("local_embedding_enabled" | "vector_db_provider_type")
+                )
+            {
+                daemon.reset_auto_embed_circuit(vp);
+                daemon.maybe_trigger_auto_embed(vp);
+            }
             return DispatchOutcome::Immediate(
                 json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
                 false,
@@ -1085,6 +1127,7 @@ fn main() {
         let s_watch = stop.clone();
         let la_watch = last_activity_ms.clone();
         thread::spawn(move || {
+            let mut tick_count: u64 = 0;
             while !s_watch.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(1500));
                 if s_watch.load(Ordering::Relaxed) {
@@ -1093,6 +1136,12 @@ fn main() {
                 if !d_watch.check_parent_alive() {
                     d_watch.cancel_all_jobs(1000);
                     std::process::exit(0);
+                }
+                tick_count = tick_count.wrapping_add(1);
+                if tick_count % 10 == 0 {
+                    for vp in d_watch.cached_vault_paths() {
+                        d_watch.maybe_trigger_auto_embed(&vp);
+                    }
                 }
                 let is_busy =
                     inf_watch.load(Ordering::Relaxed) > 0 || d_watch.has_active_jobs();
@@ -1155,11 +1204,50 @@ fn main() {
                 let la = last_activity_ms.clone();
                 inf.fetch_add(1, Ordering::Relaxed);
                 thread::spawn(move || {
-                    let (rc, out, err) = d_worker.delegate_to_python(
-                        vault_path.as_deref(),
-                        &argv,
-                        stdin_text.as_deref(),
-                    );
+                    let is_retrieve = argv.first().map(|s| s.as_str()) == Some("retrieve");
+                    let (rc, out, err) = if is_retrieve {
+                        if let Some(ref vp) = vault_path {
+                            let seq = d_worker.begin_retrieve_slot(vp);
+                            let use_warm = crate::config_ops::load_canonical_config(vp)
+                                .ok()
+                                .and_then(|c| {
+                                    c.doc
+                                        .get("vector_db_provider_type")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s == "onnx_local")
+                                })
+                                .unwrap_or(false);
+                            if use_warm {
+                                if let Some(res) = d_worker.execute_warm_retrieve(vp, &argv, seq) {
+                                    res
+                                } else {
+                                    d_worker.delegate_to_python(
+                                        vault_path.as_deref(),
+                                        &argv,
+                                        stdin_text.as_deref(),
+                                    )
+                                }
+                            } else {
+                                d_worker.delegate_to_python(
+                                    vault_path.as_deref(),
+                                    &argv,
+                                    stdin_text.as_deref(),
+                                )
+                            }
+                        } else {
+                            d_worker.delegate_to_python(
+                                vault_path.as_deref(),
+                                &argv,
+                                stdin_text.as_deref(),
+                            )
+                        }
+                    } else {
+                        d_worker.delegate_to_python(
+                            vault_path.as_deref(),
+                            &argv,
+                            stdin_text.as_deref(),
+                        )
+                    };
                     inf.fetch_sub(1, Ordering::Relaxed);
                     la.store(start_instant.elapsed().as_millis() as u64, Ordering::Relaxed);
                     wf(json!({

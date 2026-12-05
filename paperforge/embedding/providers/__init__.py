@@ -38,10 +38,21 @@ def check_embedding_provider_prereqs(vault: Path) -> dict[str, Any]:
                 "fix": "Run: pip install requests",
             }
         return {"ok": True}
+    if provider_type == "onnx_local":
+        try:
+            import onnxruntime  # noqa: F401
+            import tokenizers  # noqa: F401
+        except ImportError as exc:
+            return {
+                "ok": False,
+                "error": f"Local ONNX dependency missing: {exc}",
+                "fix": 'Run: pip install "paperforge[vector]" tokenizers',
+            }
+        return {"ok": True}
     return {
         "ok": False,
         "error": f"Unsupported embedding provider type: {provider_type}",
-        "fix": "Set vector_db_provider_type to 'openai_sdk' or 'requests'",
+        "fix": "Set vector_db_provider_type to 'openai_sdk', 'requests', or 'onnx_local'",
     }
 
 
@@ -80,4 +91,10 @@ def resolve_embedding_provider(
         )
 
         return RequestsEmbeddingProvider(vault)
+    if provider_type == "onnx_local":
+        from paperforge.embedding._config import get_api_dimensions
+        from paperforge.embedding.providers.onnx_local import OnnxLocalEmbeddingProvider
+
+        dims = get_api_dimensions(vault) or 768
+        return OnnxLocalEmbeddingProvider(vault, dimension=dims, mode="background")
     raise ValueError(f"Unsupported embedding provider type: {provider_type}")

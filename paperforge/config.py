@@ -64,7 +64,7 @@ AGENT_PLATFORM_IDS = (
     "windsurf", "augment", "trae",
 )
 _VALID_AGENT_PLATFORMS = AGENT_PLATFORM_IDS
-_VALID_PROVIDER_TYPES = ("openai_sdk", "requests")
+_VALID_PROVIDER_TYPES = ("openai_sdk", "requests", "onnx_local")
 _VALID_ZOTERO_SOURCE_MODES = ("sqlite", "bbt")
 _VALID_DOMAIN_MODES = ("per_collection", "unified")
 _VALID_JOURNAL_METRICS_MODES = ("auto", "easyscholar", "local_only")
@@ -125,6 +125,8 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
               env="PADDLEOCR_MODEL"),
     FieldSpec("embedding_profile", ("embedding_profile",), "string", "default",
               env="PAPERFORGE_EMBEDDING_PROFILE"),
+    FieldSpec("local_embedding_enabled", ("local_embedding_enabled",), "boolean", False,
+              env="PAPERFORGE_LOCAL_EMBEDDING_ENABLED"),
     FieldSpec("vector_db_provider_type", ("vector_db_provider_type",), "enum", "openai_sdk",
               env="VECTOR_DB_PROVIDER_TYPE", choices=_VALID_PROVIDER_TYPES),
     FieldSpec("vector_db_api_base", ("vector_db_api_base",), "string", "",
@@ -305,6 +307,18 @@ def _validate_http_url(value: str, source_label: str) -> str | None:
     return None
 
 
+def _validate_vector_api_base(value: str, source_label: str) -> str | None:
+    if value.startswith("local://"):
+        rest = value[len("local://") :].strip()
+        if not rest or "\x00" in value:
+            return f"{source_label} local:// URI must include a non-empty target"
+        authority = rest.split("/", 1)[0]
+        if not authority or "@" in authority:
+            return f"{source_label} local:// URI must include a valid provider"
+        return None
+    return _validate_http_url(value, source_label)
+
+
 def _validate_vault_relative(value: str, source_label: str) -> str | None:
     if not value.strip():
         return f"{source_label} must not be empty"
@@ -336,9 +350,15 @@ def validate_field_value(spec: FieldSpec, value: object, source_label: str) -> t
             if err:
                 return None, err
         return value, None
-    if spec.key in ("paddleocr_job_url", "vector_db_api_base"):
+    if spec.key == "paddleocr_job_url":
         if value.strip():
             err = _validate_http_url(value, source_label)
+            if err:
+                return None, err
+        return value, None
+    if spec.key == "vector_db_api_base":
+        if value.strip():
+            err = _validate_vector_api_base(value, source_label)
             if err:
                 return None, err
         return value, None

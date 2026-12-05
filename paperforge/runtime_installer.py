@@ -8,6 +8,9 @@ published only after a fresh-process version and dependency check succeeds.
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import hmac
+import json
 import os
 import re
 import shutil
@@ -29,10 +32,12 @@ from paperforge.core.versioning import (
     normalize_release_version,
     runtime_abi_tag,
 )
+from paperforge.integrations.pfocr.engine import load_ocr_engine_lock
 from paperforge.runtime_pointer import pointer_dir, pointer_path, publish_pointer, read_pointer
 from paperforge.runtime_uv import (
     bootstrap_uv_python,
     discover_uv,
+    download_companion_release_wheel,
     download_release_wheel,
     ensure_uv,
     uv_create_venv,
@@ -235,14 +240,22 @@ _MIRROR_FALLBACKS = (
 
 
 def _pip_install_command(
-    venv_python: Path, spec: str, *, cwd: Path, no_deps: bool = False
+    venv_python: Path,
+    spec: str,
+    *,
+    cwd: Path,
+    no_deps: bool = False,
+    find_links: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     base = [str(venv_python), "-m", "pip", "install", "--default-timeout=60"]
     if no_deps:
         base.append("--no-deps")
-    wheel_cache = uv_wheel_cache_dir(cwd)
-    if wheel_cache.is_dir() and any(wheel_cache.glob("paperforge-*.whl")):
-        base.extend(["--find-links", str(wheel_cache)])
+    if find_links is not None and find_links.is_dir():
+        base.extend(["--find-links", str(find_links)])
+    else:
+        wheel_cache = uv_wheel_cache_dir(cwd)
+        if wheel_cache.is_dir() and any(wheel_cache.glob("paperforge*.whl")):
+            base.extend(["--find-links", str(wheel_cache)])
     result = _run([*base, spec], cwd=cwd, timeout=1800)
     if (
         result.returncode != 0
@@ -356,6 +369,86 @@ def _vector_imports_ok(python: str, *, cwd: Path) -> bool:
     return result.returncode == 0
 
 
+def _probe_ocr_engine_version(python: str, *, cwd: Path) -> str | None:
+    """Return installed ``paperforge_ocr.__version__`` in *python*, or ``None`` if absent."""
+    if _run is not _ORIG_RUN:
+        return None
+    try:
+        result = _run(
+            [python, "-I", "-c", "import paperforge_ocr; print(paperforge_ocr.__version__)"],
+            cwd=cwd,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    ver = (result.stdout or "").strip()
+    return ver or None
+
+
+def _safe_load_ocr_lock() -> dict[str, Any] | None:
+    try:
+        data = load_ocr_engine_lock()
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _resolve_companion_wheel(
+    norm_ver: str,
+    runtime_dir: Path,
+    *,
+    local_wheel: Path | None,
+    should_fetch_release_wheels: bool,
+) -> tuple[Path | None, Path | None]:
+    lock = _safe_load_ocr_lock()
+    if not lock:
+        return None, None
+    wheel_filename = str(lock.get("wheel_filename") or "").strip()
+    if not wheel_filename:
+        return None, None
+    expected_sha = str(lock.get("wheel_sha256") or "").strip().lower() or None
+
+    if should_fetch_release_wheels:
+        wheel_cache = uv_wheel_cache_dir(runtime_dir)
+        fetched = download_companion_release_wheel(
+            norm_ver,
+            wheel_filename,
+            wheel_cache,
+            expected_sha256=expected_sha,
+        )
+        if fetched is not None:
+            return fetched, wheel_cache
+        return None, None
+
+    if local_wheel is not None:
+        sibling = local_wheel.parent / wheel_filename
+        if sibling.is_file():
+            if expected_sha:
+                actual = hashlib.sha256(sibling.read_bytes()).hexdigest().lower()
+                if not hmac.compare_digest(actual, expected_sha):
+                    return None, None
+            return sibling, local_wheel.parent
+    return None, None
+
+
+def _record_pointer_ocr_engine_version(home: Path | None, ocr_engine_version: str) -> None:
+    ptr_file = pointer_path(home)
+    if not ptr_file.is_file():
+        return
+    try:
+        data = json.loads(ptr_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    data["ocr_engine_version"] = ocr_engine_version
+    tmp = ptr_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(str(tmp), str(ptr_file))
+
+
 def _base_interpreter_candidates(preferred: str | None) -> list[str]:
     candidates = [preferred] if preferred else []
     candidates.append(sys.executable)
@@ -443,6 +536,7 @@ def inspect_runtime(
         "deps_lock_matches": bool(
             target_deps_hash and pointer_deps_hash and pointer_deps_hash == target_deps_hash
         ),
+        "ocr_engine_version": pointer.get("ocr_engine_version") if pointer else None,
         "vector_ready": vector_ready,
         "system_python": discover_base_python(base_python, cwd=cwd),
         "uv_path": discover_uv(runtime_dir),
@@ -707,7 +801,7 @@ def _install_runtime_locked(
         full_spec = f"{wheel}[vector]" if wheel else f"paperforge[vector]=={norm_ver}"
         fast_patched = False
 
-        if (
+        should_fetch_release_wheels = bool(
             wheel is None
             and not os.environ.get("PIP_FIND_LINKS")
             and not os.environ.get("PIP_INDEX_URL")
@@ -715,7 +809,8 @@ def _install_runtime_locked(
             and _run is _ORIG_RUN
             and _pip_install is _ORIG_PIP_INSTALL
             and uv_pip_install is _ORIG_UV_PIP_INSTALL
-        ):
+        )
+        if should_fetch_release_wheels:
             download_release_wheel(norm_ver, uv_wheel_cache_dir(runtime_dir))
 
         if can_fast_patch and old_root is not None and _clone_site_packages_for_fast_patch(old_root, candidate):
@@ -759,6 +854,12 @@ def _install_runtime_locked(
                     )
 
         if not fast_patched:
+            companion_whl, companion_find_links = _resolve_companion_wheel(
+                norm_ver,
+                runtime_dir,
+                local_wheel=wheel,
+                should_fetch_release_wheels=should_fetch_release_wheels,
+            )
             try:
                 if installer_backend == "uv" and uv_exe:
                     pip = uv_pip_install(
@@ -782,6 +883,37 @@ def _install_runtime_locked(
                     (pip.stderr or pip.stdout or "")[-800:],
                 )
 
+            if companion_whl is not None:
+                try:
+                    if installer_backend == "uv" and uv_exe:
+                        comp_res = uv_pip_install(
+                            uv_exe,
+                            candidate_python,
+                            str(companion_whl),
+                            runtime_dir=runtime_dir,
+                            find_links=companion_find_links,
+                        )
+                    else:
+                        comp_res = _pip_install_command(
+                            candidate_python,
+                            str(companion_whl),
+                            cwd=runtime_dir,
+                            find_links=companion_find_links,
+                        )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise RuntimeInstallError(
+                        "runtime.pip_failed",
+                        "Failed to install PaperForge OCR companion engine into the candidate runtime.",
+                        str(exc),
+                    ) from exc
+                if comp_res.returncode != 0:
+                    raise RuntimeInstallError(
+                        "runtime.pip_failed",
+                        "Failed to install PaperForge OCR companion engine into the candidate runtime.",
+                        (comp_res.stderr or comp_res.stdout or "")[-800:],
+                    )
+                actions.append("ocr_companion_installed")
+
         verified, observed, detail = _fresh_verify(str(candidate_python), cwd=runtime_dir)
         if (
             not verified
@@ -800,6 +932,7 @@ def _install_runtime_locked(
                 ",".join(_VECTOR_IMPORTS),
             )
 
+        ocr_engine_version = _probe_ocr_engine_version(str(candidate_python), cwd=runtime_dir)
         publish_pointer(
             python_path=str(candidate_python.resolve()),
             environment_root=str(candidate.resolve()),
@@ -810,6 +943,8 @@ def _install_runtime_locked(
             runtime_abi=current_abi,
             home=home,
         )
+        if ocr_engine_version:
+            _record_pointer_ocr_engine_version(home, ocr_engine_version)
         if _sync_skill_hub_from_candidate(candidate, home=home):
             actions.append("skill_hub_synced")
         installed = True

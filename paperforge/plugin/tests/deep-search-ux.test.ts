@@ -188,7 +188,10 @@ describe("Deep Search & Narrow Split-PDF UX", () => {
       new KeyboardEvent("keydown", { key: "Enter", bubbles: true })
     );
     await Promise.resolve();
-    expect(retrieveSpy).toHaveBeenCalledWith("75 Hz PEMF", { deep: true });
+    expect(retrieveSpy).toHaveBeenCalledWith(
+      "75 Hz PEMF",
+      expect.objectContaining({ deep: true })
+    );
 
     // Switching back to Papers segment restores metadata mode
     const papersBtn = host.querySelector(

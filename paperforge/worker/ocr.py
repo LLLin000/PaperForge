@@ -2194,6 +2194,40 @@ def postprocess_ocr_result(
 ) -> tuple[int, str, str, str, dict]:
     """Post-process OCR results into derived artifacts + version payloads.
 
+    Dispatches to ``paperforge_ocr`` when ``resolve_ocr_engine() == "pfocr"``,
+    preserving the single-source-of-truth ``meta`` mutation contract.
+    """
+    from paperforge.integrations.pfocr.engine import resolve_ocr_engine
+
+    if resolve_ocr_engine() == "pfocr":
+        from paperforge.integrations.pfocr.adapter import postprocess_with_pfocr
+
+        return postprocess_with_pfocr(
+            vault,
+            key,
+            all_results,
+            meta=meta,
+            preserve_raw_result=preserve_raw_result,
+        )
+    return _postprocess_ocr_result_legacy(
+        vault,
+        key,
+        all_results,
+        meta=meta,
+        preserve_raw_result=preserve_raw_result,
+    )
+
+
+def _postprocess_ocr_result_legacy(
+    vault: Path,
+    key: str,
+    all_results: list[dict],
+    meta: dict | None = None,
+    *,
+    preserve_raw_result: bool = False,
+) -> tuple[int, str, str, str, dict]:
+    """Legacy post-process OCR results into derived artifacts + version payloads.
+
     Single-source-of-truth contract (2026-08-16): the caller passes its
     meta object (the one it will write back) so the raw_version /
     derived_version / pipeline_version payloads written here land in the

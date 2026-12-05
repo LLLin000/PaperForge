@@ -392,6 +392,12 @@ struct CachedBaseSnapshot {
     last_access: Instant,
 }
 
+struct WarmWorkerHandle {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+}
+
 struct InnerState {
     started_at: f64,
     parent_pid: Option<u32>,
@@ -408,6 +414,10 @@ struct InnerState {
     notices: VecDeque<Value>,
     active_jobs: HashMap<String, Arc<Mutex<JobRecord>>>,
     delegated_pids: HashMap<u32, String>,
+    active_retrieve_pids: HashMap<u32, String>,
+    latest_retrieve_seq: HashMap<String, u64>,
+    auto_embed_cooldowns: HashMap<String, Instant>,
+    auto_embed_failures: HashMap<String, u32>,
     recent_jobs: VecDeque<Value>,
     exclusive_barriers: HashMap<String, String>,
     followup_heal_priority: HashMap<String, String>,
@@ -416,6 +426,7 @@ struct InnerState {
 #[derive(Clone)]
 pub struct NativeControlDaemon {
     inner: Arc<Mutex<InnerState>>,
+    warm_worker: Arc<Mutex<Option<WarmWorkerHandle>>>,
 }
 
 impl NativeControlDaemon {
@@ -437,10 +448,15 @@ impl NativeControlDaemon {
                 notices: VecDeque::new(),
                 active_jobs: HashMap::new(),
                 delegated_pids: HashMap::new(),
+                active_retrieve_pids: HashMap::new(),
+                latest_retrieve_seq: HashMap::new(),
+                auto_embed_cooldowns: HashMap::new(),
+                auto_embed_failures: HashMap::new(),
                 recent_jobs: VecDeque::new(),
                 exclusive_barriers: HashMap::new(),
                 followup_heal_priority: HashMap::new(),
             })),
+            warm_worker: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -886,6 +902,7 @@ impl NativeControlDaemon {
             "sync" => Ok(vec!["sync".into(), "--json".into()]),
             "ocr" => Ok(vec!["ocr".into(), "--stream".into()]),
             "embed" => Ok(vec!["embed".into(), "build".into(), "--stream".into()]),
+            "embed.model_install" => Ok(vec!["embed-model".into(), "install".into(), "--json".into()]),
             "upgrade.heal" => {
                 let mut cmd = vec!["upgrade".into(), "--heal".into(), "--json".into()];
                 if let Some(pk) = priority_key.filter(|s| !s.is_empty()) {
@@ -1131,7 +1148,7 @@ impl NativeControlDaemon {
                     "barrier": barrier,
                 });
             }
-            let is_pipeline_group = matches!(kind, "index" | "ocr" | "embed" | "memory");
+            let is_pipeline_group = matches!(kind, "index" | "ocr" | "embed" | "memory" | "embed.model_install");
             let mut pipeline_conflict: Option<Value> = None;
             let mut coalesced: Option<(Value, Option<String>)> = None;
             for active in g.active_jobs.values() {
@@ -1154,7 +1171,7 @@ impl NativeControlDaemon {
                 }
                 if is_pipeline_group
                     && aj.vault == vkey
-                    && matches!(aj.kind.as_str(), "index" | "ocr" | "embed" | "memory")
+                    && matches!(aj.kind.as_str(), "index" | "ocr" | "embed" | "memory" | "embed.model_install")
                     && matches!(aj.status, JobStatus::Queued | JobStatus::Running)
                 {
                     pipeline_conflict = Some(aj.to_json());
@@ -1361,6 +1378,14 @@ impl NativeControlDaemon {
             daemon_clone.write_heartbeat(&v_path);
 
             if final_status == JobStatus::Failed {
+                if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
+                    {
+                        let mut g = daemon_clone.inner.lock().unwrap();
+                        let cnt = g.auto_embed_failures.entry(vault_str.clone()).or_insert(0);
+                        *cnt = cnt.saturating_add(1);
+                    }
+                    daemon_clone.persist_auto_embed_error(&v_path, &kind_str, &err_msg);
+                }
                 daemon_clone.push_notice_traced(
                     "warning",
                     &format!("job.{kind_str}.failed"),
@@ -1369,15 +1394,24 @@ impl NativeControlDaemon {
                     Some(&v_path),
                     Some(&tid_out),
                 );
-            } else if kind_str == "upgrade.heal" && final_status == JobStatus::Succeeded {
-                daemon_clone.push_notice_traced(
-                    "success",
-                    "job.upgrade.heal.done",
-                    "Background library organization completed",
-                    "",
-                    Some(&v_path),
-                    Some(&tid_out),
-                );
+            } else if final_status == JobStatus::Succeeded {
+                if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
+                    daemon_clone.inner.lock().unwrap().auto_embed_failures.insert(vault_str.clone(), 0);
+                    daemon_clone.clear_auto_embed_error(&v_path);
+                }
+                if kind_str == "upgrade.heal" {
+                    daemon_clone.push_notice_traced(
+                        "success",
+                        "job.upgrade.heal.done",
+                        "Background library organization completed",
+                        "",
+                        Some(&v_path),
+                        Some(&tid_out),
+                    );
+                }
+                if matches!(kind_str.as_str(), "ocr" | "index" | "sync" | "upgrade.heal" | "embed.model_install") {
+                    daemon_clone.maybe_trigger_auto_embed(&v_path);
+                }
             }
 
             if let Some(pk) = followup_prio {
@@ -1805,6 +1839,7 @@ impl NativeControlDaemon {
     }
 
     pub fn cancel_all_jobs(&self, grace_ms: u64) {
+        self.shutdown_warm_worker();
         let (ids, delegated): (Vec<String>, Vec<u32>) = {
             let g = self.inner.lock().unwrap();
             (
@@ -2058,6 +2093,7 @@ impl NativeControlDaemon {
         configure_worker_command(&mut cmd);
 
         let is_sync_cmd = argv.first().map(|s| s.as_str()) == Some("sync");
+        let is_retrieve_cmd = argv.first().map(|s| s.as_str()) == Some("retrieve");
         let vkey_str = vault.map(Self::norm_vault).unwrap_or_default();
         let sync_job_id = format!("cli_sync_{}_{}", std::process::id(), now_unix_secs());
         let sync_started_at = now_unix_secs();
@@ -2066,11 +2102,13 @@ impl NativeControlDaemon {
             Ok(mut child) => {
                 attach_child_to_job(&child);
                 let pid = child.id();
-                self.inner
-                    .lock()
-                    .unwrap()
-                    .delegated_pids
-                    .insert(pid, vkey_str.clone());
+                {
+                    let mut g = self.inner.lock().unwrap();
+                    g.delegated_pids.insert(pid, vkey_str.clone());
+                    if is_retrieve_cmd {
+                        g.active_retrieve_pids.insert(pid, vkey_str.clone());
+                    }
+                }
                 if let Some(secret_in) = stdin_text {
                     if let Some(mut sin) = child.stdin.take() {
                         let _ = sin.write_all(secret_in.as_bytes());
@@ -2188,7 +2226,11 @@ impl NativeControlDaemon {
                         Err(e) => (1, String::new(), format!("Python worker IO error: {e}")),
                     }
                 };
-                self.inner.lock().unwrap().delegated_pids.remove(&pid);
+                {
+                    let mut g = self.inner.lock().unwrap();
+                    g.delegated_pids.remove(&pid);
+                    g.active_retrieve_pids.remove(&pid);
+                }
                 res
             }
             Err(e) => (1, String::new(), format!("Failed to spawn Python worker: {e}")),
@@ -2201,6 +2243,558 @@ impl NativeControlDaemon {
             let _ = self.get_or_refresh_vault(v);
         }
         outcome
+    }
+
+    pub fn cached_vault_paths(&self) -> Vec<PathBuf> {
+        self.inner
+            .lock()
+            .unwrap()
+            .vault_lru
+            .iter()
+            .map(|e| PathBuf::from(&e.vault_key))
+            .collect()
+    }
+
+    pub fn local_model_dir() -> PathBuf {
+        if let Ok(explicit) = env::var("PAPERFORGE_ONNX_EMBED_DIR") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Ok(root) = env::var("PAPERFORGE_MODELS_DIR") {
+            let trimmed = root.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("gte-multilingual-base-int8");
+            }
+        }
+        let home = env::var("USERPROFILE")
+            .or_else(|_| env::var("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        home.join(".paperforge")
+            .join("models")
+            .join("gte-multilingual-base-int8")
+    }
+
+    pub fn begin_retrieve_slot(&self, vault: &Path) -> u64 {
+        let vkey = Self::norm_vault(vault);
+        let (seq, pids_to_kill) = {
+            let mut g = self.inner.lock().unwrap();
+            let entry = g.latest_retrieve_seq.entry(vkey.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            let seq = *entry;
+            let pids: Vec<u32> = g
+                .active_retrieve_pids
+                .iter()
+                .filter(|(_, vk)| *vk == &vkey)
+                .map(|(pid, _)| *pid)
+                .collect();
+            for pid in &pids {
+                g.active_retrieve_pids.remove(pid);
+            }
+            (seq, pids)
+        };
+        for pid in pids_to_kill {
+            kill_pid_tree(pid);
+        }
+        seq
+    }
+
+    pub fn is_retrieve_current(&self, vault: &Path, seq: u64) -> bool {
+        let vkey = Self::norm_vault(vault);
+        self.inner
+            .lock()
+            .unwrap()
+            .latest_retrieve_seq
+            .get(&vkey)
+            .copied()
+            .unwrap_or(0)
+            == seq
+    }
+
+    pub fn cancel_retrieve(&self, vault: Option<&Path>) -> usize {
+        let pids_to_kill = {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(v) = vault {
+                let vkey = Self::norm_vault(v);
+                let entry = g.latest_retrieve_seq.entry(vkey.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                let pids: Vec<u32> = g
+                    .active_retrieve_pids
+                    .iter()
+                    .filter(|(_, vk)| *vk == &vkey)
+                    .map(|(pid, _)| *pid)
+                    .collect();
+                for pid in &pids {
+                    g.active_retrieve_pids.remove(pid);
+                }
+                pids
+            } else {
+                for v in g.latest_retrieve_seq.values_mut() {
+                    *v = v.saturating_add(1);
+                }
+                let pids: Vec<u32> = g.active_retrieve_pids.keys().copied().collect();
+                g.active_retrieve_pids.clear();
+                pids
+            }
+        };
+        let n = pids_to_kill.len();
+        for pid in pids_to_kill {
+            kill_pid_tree(pid);
+        }
+        n
+    }
+
+    fn auto_embed_error_path(vault: &Path) -> PathBuf {
+        resolve_engine_dir(vault)
+            .join("indexes")
+            .join(".auto-embed-error.json")
+    }
+
+    pub fn persist_auto_embed_error(&self, vault: &Path, kind: &str, err_msg: &str) {
+        let path = Self::auto_embed_error_path(vault);
+        let payload = json!({
+            "kind": kind,
+            "error": err_msg,
+            "updated_at": now_unix_secs(),
+        });
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let _ = atomic_write_bytes(&path, &bytes);
+        }
+    }
+
+    pub fn clear_auto_embed_error(&self, vault: &Path) {
+        let path = Self::auto_embed_error_path(vault);
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn reset_auto_embed_circuit(&self, vault: &Path) {
+        let vkey = Self::norm_vault(vault);
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.auto_embed_failures.insert(vkey.clone(), 0);
+            g.auto_embed_cooldowns.remove(&vkey);
+        }
+        self.clear_auto_embed_error(vault);
+    }
+
+    pub fn read_local_embed_status(&self, vault: Option<&Path>) -> Value {
+        let model_dir = Self::local_model_dir();
+        let onnx_path = model_dir.join("model_int8.onnx");
+        let tok_path = model_dir.join("tokenizer.json");
+        let state_path = model_dir.join(".install-state.json");
+
+        let saved_state: Value = fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+
+        let files_ready = onnx_path.is_file()
+            && tok_path.is_file()
+            && fs::metadata(&onnx_path).map(|m| m.len() > 0).unwrap_or(false)
+            && fs::metadata(&tok_path).map(|m| m.len() > 0).unwrap_or(false);
+
+        let mut model_status = if files_ready {
+            "ready".to_string()
+        } else {
+            saved_state
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("not_installed")
+                .to_string()
+        };
+
+        let mut error_msg = if files_ready {
+            String::new()
+        } else {
+            saved_state
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+
+        let (enabled, provider_type, active_job_kind, auto_err) = if let Some(vp) = vault {
+            let cfg = crate::config_ops::load_canonical_config(vp).ok();
+            let en = cfg
+                .as_ref()
+                .and_then(|c| c.doc.get("local_embedding_enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let pt = cfg
+                .as_ref()
+                .and_then(|c| c.doc.get("vector_db_provider_type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("openai_sdk")
+                .to_string();
+            let vkey = Self::norm_vault(vp);
+            let active_k = {
+                let g = self.inner.lock().unwrap();
+                g.active_jobs
+                    .values()
+                    .find_map(|arc| {
+                        let j = arc.lock().ok()?;
+                        if j.vault == vkey
+                            && matches!(j.kind.as_str(), "embed" | "embed.model_install")
+                            && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+                        {
+                            Some(j.kind.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default()
+            };
+            let ae: String = fs::read_to_string(Self::auto_embed_error_path(vp))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+                .unwrap_or_default();
+            (en, pt, active_k, ae)
+        } else {
+            (false, "openai_sdk".to_string(), String::new(), String::new())
+        };
+
+        if !auto_err.is_empty() && error_msg.is_empty() {
+            error_msg = auto_err;
+            model_status = "error".to_string();
+        } else if active_job_kind == "embed.model_install" && !files_ready {
+            model_status = "downloading".to_string();
+        }
+
+        let total_bytes = if files_ready {
+            fs::metadata(&onnx_path).map(|m| m.len()).unwrap_or(0)
+                + fs::metadata(&tok_path).map(|m| m.len()).unwrap_or(0)
+        } else {
+            saved_state
+                .get("total_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        };
+        let downloaded_bytes = if files_ready {
+            total_bytes
+        } else {
+            saved_state
+                .get("downloaded_bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+        };
+        let progress_pct = if files_ready {
+            100.0
+        } else {
+            saved_state
+                .get("progress_pct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+        };
+
+        json!({
+            "enabled": enabled && provider_type == "onnx_local",
+            "provider_type": provider_type,
+            "status": model_status,
+            "model_id": "gte-multilingual-base-int8",
+            "model_dir": model_dir.to_string_lossy(),
+            "total_bytes": total_bytes,
+            "downloaded_bytes": downloaded_bytes,
+            "progress_pct": progress_pct,
+            "active_ep": saved_state.get("active_ep").and_then(|v| v.as_str()).unwrap_or(""),
+            "active_job_kind": active_job_kind,
+            "error": error_msg,
+        })
+    }
+
+    fn ensure_warm_worker_locked(slot: &mut Option<WarmWorkerHandle>) -> Option<&mut WarmWorkerHandle> {
+        if let Some(ref mut hw) = slot {
+            if let Ok(None) = hw.child.try_wait() {
+                return slot.as_mut();
+            }
+            let _ = hw.child.kill();
+            let _ = hw.child.wait();
+            *slot = None;
+        }
+        let py_exe = Self::resolve_python_exe()?;
+        let mut cmd = Command::new(py_exe);
+        cmd.args([
+            "-m",
+            "paperforge.embedding.local_query_worker",
+            "--idle-timeout",
+            "300",
+        ])
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        configure_worker_command(&mut cmd);
+        let mut child = cmd.spawn().ok()?;
+        attach_child_to_job(&child);
+        let stdin = child.stdin.take()?;
+        let stdout = BufReader::new(child.stdout.take()?);
+        *slot = Some(WarmWorkerHandle {
+            child,
+            stdin,
+            stdout,
+        });
+        slot.as_mut()
+    }
+
+    pub fn shutdown_warm_worker(&self) {
+        let mut slot = self.warm_worker.lock().unwrap();
+        if let Some(mut hw) = slot.take() {
+            let _ = hw.stdin.write_all(b"{\"cmd\":\"shutdown\"}\n");
+            let _ = hw.stdin.flush();
+            let _ = hw.child.kill();
+            let _ = hw.child.wait();
+        }
+    }
+
+    pub fn warmup_local_worker(&self, vault: Option<&Path>) -> Value {
+        let mut slot = self.warm_worker.lock().unwrap();
+        let Some(hw) = Self::ensure_warm_worker_locked(&mut slot) else {
+            return json!({ "ok": false, "reason": "NO_PYTHON" });
+        };
+        let req = json!({
+            "id": 0,
+            "cmd": "warmup",
+            "vault": vault.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        });
+        let line = format!("{req}\n");
+        if hw.stdin.write_all(line.as_bytes()).is_err() || hw.stdin.flush().is_err() {
+            let _ = hw.child.kill();
+            let _ = hw.child.wait();
+            *slot = None;
+            return json!({ "ok": false, "reason": "worker_write_failed" });
+        }
+        let mut resp_line = String::new();
+        if hw.stdout.read_line(&mut resp_line).is_err() || resp_line.trim().is_empty() {
+            let _ = hw.child.kill();
+            let _ = hw.child.wait();
+            *slot = None;
+            return json!({ "ok": false, "reason": "worker_read_failed" });
+        }
+        serde_json::from_str(&resp_line).unwrap_or_else(|_| json!({ "ok": true }))
+    }
+
+    pub fn execute_warm_retrieve(
+        &self,
+        vault: &Path,
+        argv: &[String],
+        seq: u64,
+    ) -> Option<(i32, String, String)> {
+        if !self.is_retrieve_current(vault, seq) {
+            let err = pf_err(
+                "retrieve",
+                "RETRIEVE_CANCELLED",
+                "Search superseded by a newer query.",
+                json!({ "cancelled": true }),
+                &[],
+            );
+            return Some((1, format!("{err}\n"), String::new()));
+        }
+        // Parse retrieve CLI flags into worker payload
+        let mut query = String::new();
+        let mut limit = 5i64;
+        let mut offset = 0i64;
+        let mut deep = false;
+        let mut expand = true;
+        let mut paper: Option<String> = None;
+        let mut domain: Option<String> = None;
+        let mut evidence_type = "all".to_string();
+        let mut as_json = false;
+        let mut i = 1usize;
+        while i < argv.len() {
+            let a = argv[i].as_str();
+            match a {
+                "--json" => as_json = true,
+                "--deep" => deep = true,
+                "--expand" => expand = true,
+                "--no-expand" => expand = false,
+                "--limit" if i + 1 < argv.len() => {
+                    limit = argv[i + 1].parse().unwrap_or(5);
+                    i += 1;
+                }
+                "--offset" if i + 1 < argv.len() => {
+                    offset = argv[i + 1].parse().unwrap_or(0);
+                    i += 1;
+                }
+                "--paper" if i + 1 < argv.len() => {
+                    paper = Some(argv[i + 1].clone());
+                    i += 1;
+                }
+                "--domain" if i + 1 < argv.len() => {
+                    domain = Some(argv[i + 1].clone());
+                    i += 1;
+                }
+                "--evidence-type" if i + 1 < argv.len() => {
+                    evidence_type = argv[i + 1].clone();
+                    i += 1;
+                }
+                _ if !a.starts_with('-') && query.is_empty() => {
+                    query = argv[i].clone();
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if !as_json || query.is_empty() {
+            return None;
+        }
+
+        let mut slot = self.warm_worker.lock().unwrap();
+        if !self.is_retrieve_current(vault, seq) {
+            let err = pf_err(
+                "retrieve",
+                "RETRIEVE_CANCELLED",
+                "Search superseded by a newer query.",
+                json!({ "cancelled": true }),
+                &[],
+            );
+            return Some((1, format!("{err}\n"), String::new()));
+        }
+        let hw = Self::ensure_warm_worker_locked(&mut slot)?;
+        let req = json!({
+            "id": seq,
+            "cmd": "retrieve",
+            "vault": vault.to_string_lossy(),
+            "query": query,
+            "limit": limit,
+            "offset": offset,
+            "deep": deep,
+            "expand": expand,
+            "paper": paper,
+            "domain": domain,
+            "evidence_type": evidence_type,
+            "json": true,
+        });
+        let line = format!("{req}\n");
+        if hw.stdin.write_all(line.as_bytes()).is_err() || hw.stdin.flush().is_err() {
+            let _ = hw.child.kill();
+            let _ = hw.child.wait();
+            *slot = None;
+            return None;
+        }
+        let mut resp_line = String::new();
+        if hw.stdout.read_line(&mut resp_line).is_err() || resp_line.trim().is_empty() {
+            let _ = hw.child.kill();
+            let _ = hw.child.wait();
+            *slot = None;
+            return None;
+        }
+        let parsed: Value = serde_json::from_str(&resp_line).ok()?;
+        let rc = parsed.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+        let out = parsed
+            .get("stdout")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let err = parsed
+            .get("stderr")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Some((rc, out, err))
+    }
+
+    pub fn maybe_trigger_auto_embed(&self, vault: &Path) {
+        let Ok(cfg) = crate::config_ops::load_canonical_config(vault) else {
+            return;
+        };
+        let enabled = cfg
+            .doc
+            .get("local_embedding_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let ptype = cfg
+            .doc
+            .get("vector_db_provider_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("openai_sdk");
+        if !enabled || ptype != "onnx_local" {
+            return;
+        }
+        if self.has_exclusive_barrier(vault).is_some() {
+            return;
+        }
+        let vkey = Self::norm_vault(vault);
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.auto_embed_failures.get(&vkey).copied().unwrap_or(0) >= 2 {
+                return;
+            }
+            if let Some(last) = g.auto_embed_cooldowns.get(&vkey) {
+                if last.elapsed() < Duration::from_secs(10) {
+                    return;
+                }
+            }
+            let busy = g.active_jobs.values().any(|arc| {
+                arc.lock()
+                    .map(|j| {
+                        j.vault == vkey
+                            && matches!(
+                                j.kind.as_str(),
+                                "index" | "ocr" | "embed" | "memory" | "embed.model_install"
+                            )
+                            && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+                    })
+                    .unwrap_or(false)
+            });
+            if busy {
+                return;
+            }
+            g.auto_embed_cooldowns.insert(vkey.clone(), Instant::now());
+        }
+
+        let model_dir = Self::local_model_dir();
+        let onnx_ok = model_dir.join("model_int8.onnx").is_file()
+            && fs::metadata(model_dir.join("model_int8.onnx"))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+        let tok_ok = model_dir.join("tokenizer.json").is_file()
+            && fs::metadata(model_dir.join("tokenizer.json"))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+        if !onnx_ok || !tok_ok {
+            let _ = self.submit_job(vault, "embed.model_install", None, None, false);
+            return;
+        }
+
+        let db_path = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+        let Some(conn) = open_readonly_db(&db_path) else {
+            return;
+        };
+        let ocr_done: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM papers WHERE ocr_status='done'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if ocr_done <= 0 {
+            return;
+        }
+        let embedded_papers: i64 = conn
+            .query_row(
+                "SELECT COUNT(DISTINCT paper_id) FROM vec_body_meta WHERE unit_id <> ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let stored_ep: String = conn
+            .query_row(
+                "SELECT value FROM build_state WHERE key='vector_provider_endpoint'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let ep_clean = stored_ep.trim_matches('"');
+        let needs_embed =
+            embedded_papers < ocr_done || ep_clean != "local://onnx/gte-multilingual-base";
+        if needs_embed {
+            let _ = self.submit_job(vault, "embed", None, None, false);
+        }
     }
 }
 
@@ -2554,6 +3148,66 @@ mod tests {
             !j.status.is_terminal() && j.plan_token_digest.as_deref() == Some(digest.as_str())
         });
         assert!(!active_match);
-        fs::remove_dir_all(&vault).unwrap();
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn retrieve_slot_superseding_and_cancel_semantics() {
+        let sup = NativeControlDaemon::new(None, None);
+        let v1 = PathBuf::from(r"D:\tmp\vault_a");
+        let v2 = PathBuf::from(r"D:\tmp\vault_b");
+
+        let s1 = sup.begin_retrieve_slot(&v1);
+        assert!(sup.is_retrieve_current(&v1, s1));
+
+        let s2 = sup.begin_retrieve_slot(&v1);
+        assert!(!sup.is_retrieve_current(&v1, s1));
+        assert!(sup.is_retrieve_current(&v1, s2));
+
+        // Cancelling v1 does not cancel v2
+        let sb = sup.begin_retrieve_slot(&v2);
+        sup.cancel_retrieve(Some(&v1));
+        assert!(!sup.is_retrieve_current(&v1, s2));
+        assert!(sup.is_retrieve_current(&v2, sb));
+
+        // Superseded execute_warm_retrieve returns RETRIEVE_CANCELLED immediately
+        let res = sup
+            .execute_warm_retrieve(
+                &v1,
+                &["retrieve".into(), "PEMF".into(), "--json".into()],
+                s2,
+            )
+            .unwrap();
+        assert_eq!(res.0, 1);
+        assert!(res.1.contains("RETRIEVE_CANCELLED"));
+    }
+
+    #[test]
+    fn read_local_embed_status_and_auto_error_circuit_reset() {
+        let vault = env::temp_dir().join(format!(
+            "pf-local-embed-st-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local"}"#,
+        )
+        .unwrap();
+
+        let sup = NativeControlDaemon::new(None, None);
+        sup.persist_auto_embed_error(&vault, "embed", "simulated failure");
+        let st_err = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st_err["enabled"], json!(true));
+        assert_eq!(st_err["provider_type"], json!("onnx_local"));
+        assert_eq!(st_err["status"], json!("error"));
+        assert_eq!(st_err["error"], json!("simulated failure"));
+
+        sup.reset_auto_embed_circuit(&vault);
+        let st_cleared = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st_cleared["error"], json!(""));
+
+        let _ = fs::remove_dir_all(&vault);
     }
 }

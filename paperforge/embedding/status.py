@@ -157,8 +157,23 @@ def get_embed_status_for_path(vault: Path, db_path: Path, *, probe: bool = False
             vector_state = "not_built"
 
     import importlib.util as _ilu
+    from paperforge.embedding._config import get_provider_type
 
-    return {
+    ptype = get_provider_type(vault).strip().lower() or "openai_sdk"
+    local_model_info = None
+    if ptype == "onnx_local":
+        from paperforge.embedding.local_model_manager import get_local_model_status
+
+        local_model_info = get_local_model_status()
+        vec_avail = (
+            _ilu.find_spec("onnxruntime") is not None
+            and _ilu.find_spec("tokenizers") is not None
+            and _ilu.find_spec("sqlite_vec") is not None
+        )
+    else:
+        vec_avail = _ilu.find_spec("openai") is not None and _ilu.find_spec("sqlite_vec") is not None
+
+    out = {
         "db_exists": exists,
         "chunk_count": chunk_count,
         "body_chunk_count": body_chunk_count,
@@ -166,7 +181,8 @@ def get_embed_status_for_path(vault: Path, db_path: Path, *, probe: bool = False
         "total_chunks": raw_total,
         "dimension": dimension,
         "model": model,
-        "mode": "api",
+        "mode": "local_onnx" if ptype == "onnx_local" else "api",
+        "provider_type": ptype,
         "healthy": healthy,
         "corrupted": not healthy,
         "error": error,
@@ -175,10 +191,11 @@ def get_embed_status_for_path(vault: Path, db_path: Path, *, probe: bool = False
         "valid_total_chunks": total_valid,
         "vector_state": vector_state,
         "identity_changed": identity_mismatch,
-        "vector_available": (
-            _ilu.find_spec("openai") is not None and _ilu.find_spec("sqlite_vec") is not None
-        ),
+        "vector_available": vec_avail,
     }
+    if local_model_info is not None:
+        out["local_model"] = local_model_info
+    return out
 
 
 def test_embedding_connection(vault: Path) -> dict[str, object]:

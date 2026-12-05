@@ -1114,6 +1114,21 @@ export interface RetrieveOptions {
   domain?: string;
   expand?: boolean;
   evidenceType?: "all" | "body" | "object";
+  signal?: AbortSignal;
+}
+
+export interface LocalEmbedStatusDto {
+  enabled: boolean;
+  provider_type: string;
+  status: "not_installed" | "downloading" | "ready" | "error";
+  model_id: string;
+  model_dir?: string;
+  total_bytes: number;
+  downloaded_bytes: number;
+  progress_pct: number;
+  active_ep: string;
+  active_job_kind?: string;
+  error: string;
 }
 
 export type EvidenceLocalizationTier =
@@ -2855,19 +2870,85 @@ export class PaperForgeClient {
         ? opts.evidenceType
         : "all";
     const cleanQuery = query.trim();
+    const signal = opts.signal;
+    if (signal?.aborted) {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      throw err;
+    }
     const cacheKey = `retrieve:${cleanQuery}:${limit}:${offset}:${deep}:${paper}:${domain}:${expand}:${evidenceType}`;
-    return this._cachedRead(cacheKey, 30000, async () => {
-      const argv = ["retrieve", cleanQuery, "--limit", String(limit)];
-      if (offset > 0) argv.push("--offset", String(offset));
-      if (deep) argv.push("--deep");
-      if (paper) argv.push("--paper", paper);
-      if (domain) argv.push("--domain", domain);
-      if (!expand) argv.push("--no-expand");
-      if (evidenceType !== "all") argv.push("--evidence-type", evidenceType);
-      argv.push("--json");
-      const data = await this._executePfResult<unknown>(argv);
-      return unwrapMatches({ data }) as EvidenceResultDto[];
+    const runFetch = () =>
+      this._cachedRead(cacheKey, 30000, async () => {
+        const argv = ["retrieve", cleanQuery, "--limit", String(limit)];
+        if (offset > 0) argv.push("--offset", String(offset));
+        if (deep) argv.push("--deep");
+        if (paper) argv.push("--paper", paper);
+        if (domain) argv.push("--domain", domain);
+        if (!expand) argv.push("--no-expand");
+        if (evidenceType !== "all") argv.push("--evidence-type", evidenceType);
+        argv.push("--json");
+        const data = await this._executePfResult<unknown>(argv);
+        return unwrapMatches({ data }) as EvidenceResultDto[];
+      });
+    if (!signal) {
+      return runFetch();
+    }
+    return new Promise<EvidenceResultDto[]>((resolve, reject) => {
+      const onAbort = () => {
+        void this.cancelRetrieve();
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      runFetch().then(
+        (res) => {
+          signal.removeEventListener("abort", onAbort);
+          if (!signal.aborted) resolve(res);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          if (!signal.aborted) reject(err);
+        }
+      );
     });
+  }
+
+  async warmupLocalEmbed(): Promise<void> {
+    if (typeof this._transport.rpc !== "function") return;
+    try {
+      await this._transport.rpc({ op: "embed.warmup" });
+    } catch {
+      // Best-effort silent warmup
+    }
+  }
+
+  async cancelRetrieve(): Promise<void> {
+    if (typeof this._transport.rpc !== "function") return;
+    try {
+      await this._transport.rpc({ op: "retrieve.cancel" });
+    } catch {
+      // Best-effort cancellation
+    }
+  }
+
+  async getLocalEmbedStatus(): Promise<LocalEmbedStatusDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const raw = await this._transport.rpc({ op: "embed.model_status" });
+      return JSON.parse(raw) as LocalEmbedStatusDto;
+    } catch {
+      return null;
+    }
+  }
+
+  async retryAutoEmbed(): Promise<void> {
+    if (typeof this._transport.rpc !== "function") return;
+    try {
+      await this._transport.rpc({ op: "embed.retry_auto" });
+    } catch {
+      // Surface via subsequent status refresh
+    }
   }
 
   /** `read` prints TEXT (no `--json`): the matched passage verbatim. */

@@ -126,9 +126,12 @@ def _parse_checksum_for_asset(checksums_text: str, asset_name: str) -> str | Non
         if len(parts) != 2:
             continue
         digest, fname = parts[0].strip().lower(), parts[1].strip().lstrip("*").lstrip("./")
-        if len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest):
-            if fname.rsplit("/", 1)[-1] == asset_name:
-                return digest
+        if (
+            len(digest) == 64
+            and all(ch in "0123456789abcdef" for ch in digest)
+            and fname.rsplit("/", 1)[-1] == asset_name
+        ):
+            return digest
     return None
 
 
@@ -174,6 +177,58 @@ def _fetch_official_release_checksum(
     return None
 
 
+def release_companion_wheel_urls(version: str, wheel_filename: str) -> list[str]:
+    """Return ordered GitHub Release + mirror URLs for a companion wheel on PaperForge's release."""
+    safe_name = _safe_wheel_filename(wheel_filename)
+    if safe_name is None:
+        return []
+    norm_ver = _normalize_wheel_version(version)
+    if not norm_ver:
+        return []
+    urls: list[str] = []
+    for tag in _candidate_release_tags(norm_ver):
+        direct = f"https://github.com/{PAPERFORGE_GITHUB_REPO}/releases/download/{tag}/{safe_name}"
+        urls.append(direct)
+        urls.append(f"{PAPERFORGE_RELEASE_MIRROR}/{direct}")
+    return urls
+
+
+def _cached_wheel_if_valid(dest: Path, expected_sha256: str) -> Path | None:
+    if not dest.exists():
+        return None
+    if _is_valid_wheel_file(dest):
+        actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
+        if hmac.compare_digest(actual, expected_sha256):
+            return dest
+    dest.unlink(missing_ok=True)
+    return None
+
+
+def _download_wheel_from_urls(
+    urls: list[str], dest: Path, expected_sha256: str, *, timeout: int = 45
+) -> Path | None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_whl = dest.with_suffix(".whl.tmp")
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "PaperForge-Installer/2.1"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_bytes = resp.read()
+            actual = hashlib.sha256(raw_bytes).hexdigest().lower()
+            if not hmac.compare_digest(actual, expected_sha256):
+                continue
+            if not _is_valid_wheel_bytes(raw_bytes):
+                continue
+            tmp_whl.write_bytes(raw_bytes)
+            os.replace(str(tmp_whl), str(dest))
+            return dest
+        except Exception:  # noqa: BLE001 — fall through to next mirror or PyPI fallback
+            if tmp_whl.exists():
+                tmp_whl.unlink(missing_ok=True)
+            continue
+    return None
+
+
 def download_release_wheel(version: str, wheel_dir: Path, *, timeout: int = 45) -> Path | None:
     """Fetch ``paperforge-<ver>-py3-none-any.whl`` directly from GitHub Release into *wheel_dir*.
 
@@ -195,33 +250,59 @@ def download_release_wheel(version: str, wheel_dir: Path, *, timeout: int = 45) 
         return None
 
     dest = wheel_dir / wheel_name
-    if dest.exists():
-        if _is_valid_wheel_file(dest):
-            actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
-            if hmac.compare_digest(actual, expected_sha256):
-                return dest
-        dest.unlink(missing_ok=True)
+    cached = _cached_wheel_if_valid(dest, expected_sha256)
+    if cached is not None:
+        return cached
+    return _download_wheel_from_urls(urls, dest, expected_sha256, timeout=timeout)
 
-    wheel_dir.mkdir(parents=True, exist_ok=True)
-    tmp_whl = dest.with_suffix(".whl.tmp")
-    for url in urls:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "PaperForge-Installer/2.1"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw_bytes = resp.read()
-            actual = hashlib.sha256(raw_bytes).hexdigest().lower()
-            if not hmac.compare_digest(actual, expected_sha256):
-                continue
-            if not _is_valid_wheel_bytes(raw_bytes):
-                continue
-            tmp_whl.write_bytes(raw_bytes)
-            os.replace(str(tmp_whl), str(dest))
-            return dest
-        except Exception:  # noqa: BLE001 — fall through to next mirror or PyPI fallback
-            if tmp_whl.exists():
-                tmp_whl.unlink(missing_ok=True)
-            continue
-    return None
+
+def download_companion_release_wheel(
+    version: str,
+    wheel_filename: str,
+    wheel_dir: Path,
+    *,
+    expected_sha256: str | None = None,
+    timeout: int = 45,
+) -> Path | None:
+    """Fetch a companion wheel (e.g. ``paperforge_ocr``) from PaperForge's GitHub Release.
+
+    Verifies authoritative GitHub Release ``checksums.txt`` SHA-256 (and
+    *expected_sha256* from ``ocr-engine.lock.json`` when supplied, failing closed
+    on any mismatch) plus full zip CRC integrity. Reuses a matching cached wheel
+    with zero network traffic when *expected_sha256* is pinned.
+    """
+    safe_name = _safe_wheel_filename(wheel_filename)
+    if safe_name is None:
+        return None
+
+    pinned_sha: str | None = None
+    if expected_sha256 is not None and expected_sha256.strip():
+        candidate_sha = expected_sha256.strip().lower()
+        if len(candidate_sha) != 64 or not all(ch in "0123456789abcdef" for ch in candidate_sha):
+            return None
+        pinned_sha = candidate_sha
+
+    dest = wheel_dir / safe_name
+    if pinned_sha is not None:
+        cached = _cached_wheel_if_valid(dest, pinned_sha)
+        if cached is not None:
+            return cached
+
+    urls = release_companion_wheel_urls(version, safe_name)
+    if not urls:
+        return None
+
+    norm_ver = _normalize_wheel_version(version)
+    official_sha = _fetch_official_release_checksum(norm_ver, safe_name, timeout=timeout)
+    if not official_sha:
+        return None
+    if pinned_sha is not None and not hmac.compare_digest(official_sha, pinned_sha):
+        return None
+
+    cached = _cached_wheel_if_valid(dest, official_sha)
+    if cached is not None:
+        return cached
+    return _download_wheel_from_urls(urls, dest, official_sha, timeout=timeout)
 
 
 def managed_uv_path(runtime_dir: Path) -> Path:
@@ -451,7 +532,7 @@ def uv_pip_install(
         base_cmd.append("--no-deps")
     if find_links is None:
         wheel_cache = uv_wheel_cache_dir(runtime_dir)
-        if wheel_cache.is_dir() and any(wheel_cache.glob("paperforge-*.whl")):
+        if wheel_cache.is_dir() and any(wheel_cache.glob("paperforge*.whl")):
             find_links = wheel_cache
     if find_links is not None and find_links.is_dir():
         base_cmd.extend(["--find-links", str(find_links)])

@@ -320,6 +320,22 @@ jobs:
           cache-dependency-path: paperforge/plugin/package-lock.json
       - name: Install package with test deps
         run: pip install -e ".[test,vector,legacy-vector]"
+      - name: Install locked companion paperforge-ocr wheel
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, subprocess, sys, urllib.request
+          from pathlib import Path
+          lock = json.loads(Path("paperforge/integrations/pfocr/ocr-engine.lock.json").read_text(encoding="utf-8"))
+          url = f"https://github.com/{lock['repo']}/releases/download/{lock['tag']}/{lock['wheel_filename']}"
+          dest = Path("/tmp") / lock["wheel_filename"]
+          urllib.request.urlretrieve(url, dest)
+          actual = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
+          expected = str(lock["wheel_sha256"]).lower()
+          assert actual == expected, f"SHA-256 mismatch: actual={actual} expected={expected}"
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", str(dest)])
+          print(f"Installed companion {lock['wheel_filename']} (sha256={actual[:12]}...)")
+          PY
       # The architecture-audit collector cases drive ts_collect.js, which
       # requires `typescript`; without it those cases fail for a reason
       # unrelated to the code under test.

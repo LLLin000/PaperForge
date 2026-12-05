@@ -348,10 +348,64 @@ jobs:
           echo "Using SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
           python -m build
 
+      - name: Stage companion paperforge-ocr wheel
+        env:
+          PFOCR_READ_TOKEN: ${{ secrets.PFOCR_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          LOCK_FILE="paperforge/integrations/pfocr/ocr-engine.lock.json"
+          eval "$(python - "$LOCK_FILE" <<'PY'
+          import json, shlex, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          for k in ("repo", "tag", "commit_sha", "wheel_filename", "wheel_sha256"):
+              print(f"PFOCR_{k.upper()}={shlex.quote(str(data.get(k) or '').strip())}")
+          PY
+          )"
+          DEST="dist/${PFOCR_WHEEL_FILENAME}"
+          DOWNLOAD_URL="https://github.com/${PFOCR_REPO}/releases/download/${PFOCR_TAG}/${PFOCR_WHEEL_FILENAME}"
+          STAGED=0
+          if [ -n "${PFOCR_READ_TOKEN:-}" ]; then
+            if GH_TOKEN="$PFOCR_READ_TOKEN" gh release download "$PFOCR_TAG" --repo "$PFOCR_REPO" -p "$PFOCR_WHEEL_FILENAME" -O "$DEST" 2>/dev/null; then
+              STAGED=1
+            fi
+          else
+            if curl -fsSL "$DOWNLOAD_URL" -o "$DEST" 2>/dev/null; then
+              STAGED=1
+            fi
+          fi
+          if [ "$STAGED" -eq 0 ]; then
+            echo "Companion release asset not yet available; building ${PFOCR_WHEEL_FILENAME} from ${PFOCR_REPO}@${PFOCR_COMMIT_SHA}..."
+            TMP_OCR_DIR="$(mktemp -d)"
+            trap 'rm -rf "$TMP_OCR_DIR"' EXIT
+            if [ -n "${PFOCR_READ_TOKEN:-}" ]; then
+              AUTH_B64=$(printf 'x-access-token:%s' "$PFOCR_READ_TOKEN" | base64 -w0)
+              git -c "http.extraheader=Authorization: Basic ${AUTH_B64}" clone --quiet "https://github.com/${PFOCR_REPO}.git" "$TMP_OCR_DIR/repo"
+            else
+              git clone --quiet "https://github.com/${PFOCR_REPO}.git" "$TMP_OCR_DIR/repo"
+            fi
+            git -C "$TMP_OCR_DIR/repo" checkout --quiet "$PFOCR_COMMIT_SHA"
+            python "$TMP_OCR_DIR/repo/scripts/build_release_wheel.py" --outdir "$TMP_OCR_DIR/out"
+            cp "$TMP_OCR_DIR/out/${PFOCR_WHEEL_FILENAME}" "$DEST"
+          fi
+          if [ ! -f "$DEST" ]; then
+            echo "::error::Missing staged companion wheel: $DEST"
+            exit 1
+          fi
+          ACTUAL_SHA="$(sha256sum "$DEST" | awk '{print tolower($1)}')"
+          if [ -n "$PFOCR_WHEEL_SHA256" ]; then
+            EXPECTED_SHA="$(printf '%s' "$PFOCR_WHEEL_SHA256" | tr '[:upper:]' '[:lower:]')"
+            if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+              echo "::error::Companion wheel SHA-256 mismatch for ${PFOCR_WHEEL_FILENAME}: actual=${ACTUAL_SHA} expected=${EXPECTED_SHA}"
+              exit 1
+            fi
+          fi
+          echo "Staged companion wheel: $DEST (sha256=${ACTUAL_SHA})"
+
       - name: Verify wheel hygiene and vector stack
         run: |
           set -euo pipefail
-          WHEEL="$(ls dist/*.whl | head -1)"
+          WHEEL="$(ls dist/paperforge-*.whl | head -1)"
+          OCR_WHEEL="$(ls dist/paperforge_ocr-*.whl | head -1)"
           python - "$WHEEL" <<'PY'
           import sys, zipfile
           wheel = sys.argv[1]
@@ -375,6 +429,7 @@ jobs:
                   "paperforge/plugin/manifest.json",
                   "paperforge/plugin/versions.json",
                   "paperforge/skills/paperforge/SKILL.md",
+                  "paperforge/integrations/pfocr/ocr-engine.lock.json",
               )
               missing = [r for r in required if r not in names]
               if missing:
@@ -382,9 +437,9 @@ jobs:
           print(f"Wheel hygiene verified ({len(names)} entries): {wheel}")
           PY
           python -m venv /tmp/paperforge-release-smoke
-          /tmp/paperforge-release-smoke/bin/python -m pip install --quiet "${WHEEL}[vector]"
+          /tmp/paperforge-release-smoke/bin/python -m pip install --quiet "${WHEEL}[vector]" "${OCR_WHEEL}"
           /tmp/paperforge-release-smoke/bin/python -I -c \
-            "import paperforge, openai, sqlite_vec; print('vector deps ok:', paperforge.__version__)"
+            "import paperforge, paperforge_ocr, openai, sqlite_vec; print('vector+ocr deps ok:', paperforge.__version__, paperforge_ocr.__version__)"
 
       # ── Gate 4: ONE GitHub Release with fail-closed checksums and idempotent retry.
       - name: Determine release type
