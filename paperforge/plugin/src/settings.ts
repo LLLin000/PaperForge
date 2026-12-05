@@ -2833,6 +2833,169 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     return { hubReady, hubDir, installCount };
   }
 
+  private _renderLocalEmbeddingCard(host: HTMLElement, isZh: boolean): void {
+    const settings = this.plugin.settings;
+    const isLocalEnabled =
+      Boolean(settings.local_embedding_enabled) &&
+      (settings.vector_db_provider_type || "").toLowerCase() === "onnx_local";
+
+    const card = host.createDiv({
+      cls: "pf-local-embed-card",
+      attr: { "data-pf-testid": "local-embed-card" },
+    });
+    const head = card.createDiv({ cls: "pf-local-embed-head" });
+    head.createEl("strong", {
+      cls: "pf-local-embed-title",
+      text: t("local_embed_title"),
+    });
+    const toggleWrap = head.createEl("label", { cls: "pf-local-embed-toggle" });
+    const toggle = toggleWrap.createEl("input", {
+      attr: {
+        type: "checkbox",
+        "data-pf-testid": "local-embed-toggle",
+        "aria-label": t("local_embed_title"),
+      },
+    }) as HTMLInputElement;
+    toggle.checked = isLocalEnabled;
+
+    const desc = card.createDiv({ cls: "pf-local-embed-desc" });
+    desc.createEl("div", { text: t("local_embed_desc_size") });
+    desc.createEl("div", { text: t("local_embed_desc_auto") });
+
+    const statusHost = card.createDiv({
+      cls: "pf-local-embed-status-host",
+      attr: { "data-pf-testid": "local-embed-status-host" },
+    });
+
+    const cli = this.getClient() as unknown as {
+      configSet?: (k: string, v: string) => Promise<unknown>;
+      getLocalEmbedStatus?: () => Promise<
+        import("./client/paperforge-client").LocalEmbedStatusDto | null
+      >;
+      retryAutoEmbed?: () => Promise<void>;
+    } | null;
+
+    const paintStatus = (
+      st: import("./client/paperforge-client").LocalEmbedStatusDto | null
+    ) => {
+      statusHost.empty();
+      if (!toggle.checked) {
+        statusHost.createDiv({
+          cls: "pf-local-embed-status is-disabled",
+          text: t("local_embed_status_disabled"),
+          attr: { "data-pf-testid": "local-embed-status-disabled" },
+        });
+        return;
+      }
+      if (!st || st.status === "not_installed") {
+        statusHost.createDiv({
+          cls: "pf-local-embed-status is-downloading",
+          text: t("local_embed_status_downloading")
+            .replace("{pct}", "0")
+            .replace("{dl}", "0")
+            .replace("{tot}", "325"),
+          attr: { "data-pf-testid": "local-embed-status-downloading" },
+        });
+        return;
+      }
+      if (st.status === "downloading") {
+        const dlMb = Math.round((st.downloaded_bytes || 0) / (1024 * 1024));
+        const totMb = Math.max(
+          1,
+          Math.round((st.total_bytes || 340 * 1024 * 1024) / (1024 * 1024))
+        );
+        const pct = Math.round(st.progress_pct || 0);
+        const box = statusHost.createDiv({
+          cls: "pf-local-embed-status is-downloading",
+          attr: { "data-pf-testid": "local-embed-status-downloading" },
+        });
+        box.createEl("div", {
+          text: t("local_embed_status_downloading")
+            .replace("{pct}", String(pct))
+            .replace("{dl}", String(dlMb))
+            .replace("{tot}", String(totMb)),
+        });
+        const bar = box.createDiv({ cls: "pf-local-embed-progress" });
+        const fill = bar.createDiv({ cls: "pf-local-embed-progress-fill" });
+        fill.style.width = `${Math.min(100, Math.max(4, pct))}%`;
+        return;
+      }
+      if (st.status === "error") {
+        const box = statusHost.createDiv({
+          cls: "pf-local-embed-status is-error",
+          attr: { "data-pf-testid": "local-embed-status-error", role: "alert" },
+        });
+        box.createEl("span", {
+          text: t("local_embed_status_error").replace(
+            "{err}",
+            st.error || (isZh ? "未知错误" : "Unknown error")
+          ),
+        });
+        const retryBtn = box.createEl("button", {
+          cls: "pf-local-embed-retry-btn",
+          text: t("local_embed_retry"),
+          attr: { type: "button", "data-pf-testid": "local-embed-retry-btn" },
+        });
+        retryBtn.addEventListener("click", () => {
+          void (async () => {
+            await cli?.retryAutoEmbed?.();
+            const refreshed = (await cli?.getLocalEmbedStatus?.()) ?? null;
+            paintStatus(refreshed);
+          })();
+        });
+        return;
+      }
+      const epLabel = st.active_ep || "CPUExecutionProvider";
+      statusHost.createDiv({
+        cls: "pf-local-embed-status is-ready",
+        text: t("local_embed_status_ready").replace("{ep}", epLabel),
+        attr: { "data-pf-testid": "local-embed-status-ready" },
+      });
+    };
+
+    paintStatus(null);
+    if (isLocalEnabled && typeof cli?.getLocalEmbedStatus === "function") {
+      void cli.getLocalEmbedStatus().then((st) => paintStatus(st));
+    }
+
+    toggle.addEventListener("change", () => {
+      const nextOn = toggle.checked;
+      settings.local_embedding_enabled = nextOn;
+      if (nextOn) {
+        settings.vector_db_provider_type = "onnx_local";
+        settings.vector_db_api_base = "local://onnx/gte-multilingual-base";
+        settings.vector_db_api_model = "onnx-community/gte-multilingual-base";
+      } else if (settings.vector_db_provider_type === "onnx_local") {
+        settings.vector_db_provider_type = "openai_sdk";
+      }
+      void this.plugin.saveSettings?.();
+      void (async () => {
+        try {
+          if (nextOn) {
+            await cli?.configSet?.("vector_db_provider_type", "onnx_local");
+            await cli?.configSet?.(
+              "vector_db_api_base",
+              "local://onnx/gte-multilingual-base"
+            );
+            await cli?.configSet?.(
+              "vector_db_api_model",
+              "onnx-community/gte-multilingual-base"
+            );
+            await cli?.configSet?.("local_embedding_enabled", "true");
+            const st = (await cli?.getLocalEmbedStatus?.()) ?? null;
+            paintStatus(st);
+          } else {
+            await cli?.configSet?.("local_embedding_enabled", "false");
+            await cli?.configSet?.("vector_db_provider_type", "openai_sdk");
+            paintStatus(null);
+          }
+        } catch {
+          // Best-effort config sync
+        }
+      })();
+    });
+  }
+
   private _buildLocalOnboardingPrompt(
     vaultBase: string,
     binPath: string,
@@ -3579,7 +3742,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
 
     // ── Configuration (single collapsible section) ──
+    const isZhMem = t("nav_close") === "关闭";
     const cfgOpen = !apiKeyConfigured;
+    this._renderLocalEmbeddingCard(body, isZhMem);
     const cfgSection = body.createDiv({ cls: "pf-sr-cfg" });
     const cfgHead = cfgSection.createDiv({ cls: "pf-sr-cfg-head" });
     cfgHead.createEl("span", {
@@ -3598,7 +3763,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       cfgIcon.textContent = open ? "\u25b6" : "\u25bc";
     });
 
-    const isZhMem = t("nav_close") === "关闭";
     // Preset selector at top of Memory config (class pf-sr-cfg-select preserves .pf-sr-cfg-input count = 3)
     const presetRow = cfgBody.createDiv({ cls: "pf-sr-cfg-row" });
     presetRow.createEl("label", {
@@ -8580,9 +8744,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             });
         });
       } else if (this._setupExpressAiTab === "embed") {
+        this._renderLocalEmbeddingCard(pane, isZh);
         const matchedPreset = matchEmbeddingPresetId(
           settings.vector_db_api_base || "",
-          settings.vector_db_api_model || ""
+          settings.vector_db_api_model || "",
+          settings.vector_db_provider_type
         );
         const curP = this._expressCustomMode ? "custom" : matchedPreset;
         const activePreset =
@@ -8624,9 +8790,34 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             const cli = this.getClient() as unknown as {
               configSet?: (k: string, v: string) => Promise<unknown>;
             };
-            if (p.id !== "custom") {
+            if (p.id === "local_onnx") {
+              settings.vector_db_provider_type = "onnx_local";
+              settings.local_embedding_enabled = true;
               settings.vector_db_api_base = p.baseUrl;
               settings.vector_db_api_model = p.model;
+              void cli
+                ?.configSet?.("vector_db_provider_type", "onnx_local")
+                ?.catch(() => undefined);
+              void cli
+                ?.configSet?.("local_embedding_enabled", "true")
+                ?.catch(() => undefined);
+              void cli
+                ?.configSet?.("vector_db_api_base", p.baseUrl)
+                ?.catch(() => undefined);
+              void cli
+                ?.configSet?.("vector_db_api_model", p.model)
+                ?.catch(() => undefined);
+            } else if (p.id !== "custom") {
+              settings.vector_db_provider_type = "openai_sdk";
+              settings.local_embedding_enabled = false;
+              settings.vector_db_api_base = p.baseUrl;
+              settings.vector_db_api_model = p.model;
+              void cli
+                ?.configSet?.("vector_db_provider_type", "openai_sdk")
+                ?.catch(() => undefined);
+              void cli
+                ?.configSet?.("local_embedding_enabled", "false")
+                ?.catch(() => undefined);
               void cli
                 ?.configSet?.("vector_db_api_base", p.baseUrl)
                 ?.catch(() => undefined);

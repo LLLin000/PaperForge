@@ -27,6 +27,21 @@ export interface EmbeddingProviderPreset {
 
 export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
   {
+    id: "local_onnx",
+    shortLabelZh: "本地内置 · 免费推荐",
+    shortLabelEn: "Local Built-in · Free",
+    labelZh: "本地内置多语言模型（~325 MB · 零费用 · 后台自动安装与更新）",
+    labelEn: "Local Built-in ONNX (~325 MB · Zero Cost · Auto-Install & Sync)",
+    traitZh:
+      "零 API 费用 · 自动下载并由后台自动维护索引 · 支持 CUDA/CoreML/DirectML/CPU 加速",
+    traitEn:
+      "Zero API cost · Auto-downloaded & auto-maintained in background · Hardware accelerated",
+    baseUrl: "local://onnx/gte-multilingual-base",
+    model: "onnx-community/gte-multilingual-base",
+    models: ["onnx-community/gte-multilingual-base"],
+    dimensionsHint: "768",
+  },
+  {
     id: "siliconflow",
     shortLabelZh: "硅基流动 · 推荐",
     shortLabelEn: "SiliconFlow · Recommended",
@@ -114,7 +129,14 @@ export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
   },
 ];
 
-export function matchEmbeddingPresetId(baseUrl: string, model: string): string {
+export function matchEmbeddingPresetId(
+  baseUrl: string,
+  model: string,
+  providerType?: string
+): string {
+  const pt = String(providerType || "")
+    .trim()
+    .toLowerCase();
   const b = String(baseUrl || "")
     .trim()
     .replace(/\/+$/, "")
@@ -122,6 +144,9 @@ export function matchEmbeddingPresetId(baseUrl: string, model: string): string {
   const m = String(model || "")
     .trim()
     .toLowerCase();
+  if (pt === "onnx_local" || b.startsWith("local://onnx")) {
+    return "local_onnx";
+  }
   if (!b && !m) return "siliconflow";
   if (
     !b &&

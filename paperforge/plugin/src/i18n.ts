@@ -334,8 +334,23 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_search_idle_hint: "Type a keyword or @ to search paper content",
     retrieval_searching_metadata: "Searching metadata...",
     retrieval_searching_deep: "Deep searching...",
+    retrieval_searching_deep_cold: "Waking up local model & searching...",
     retrieval_searching_deep_hint:
       "Searching full text & figures (you can keep editing the query)...",
+    local_embed_title: "Enable Local Semantic Embedding (Free & Offline)",
+    local_embed_desc_size:
+      "Downloads a ~325 MB multilingual model (gte-multilingual-base) automatically in the background. Zero API key or usage cost.",
+    local_embed_desc_auto:
+      "Once installed, new or rebuilt OCR papers are embedded automatically in the background; only errors are surfaced here.",
+    local_embed_status_disabled:
+      "Local embedding is off (enable above to auto-install & sync).",
+    local_embed_status_downloading:
+      "Downloading local model in background… {pct}% ({dl} / {tot} MB)",
+    local_embed_status_ready:
+      "Local model ready · Auto-maintaining in background ({ep})",
+    local_embed_status_error: "Local embedding error: {err}",
+    local_embed_retry: "Retry",
+    local_embed_cloud_toggle: "Or use Cloud / Custom Embedding API (Advanced)",
     retrieval_deep_enter_hint: "Press Enter to run deep search",
     retrieval_search_cancel: "Cancel",
     retrieval_results_count: "{n} result(s)",
@@ -2594,8 +2609,22 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_search_idle_hint: "输入关键词搜索论文，或以 @ 开头搜索论文内容",
     retrieval_searching_metadata: "搜索元数据中...",
     retrieval_searching_deep: "深度搜索中...",
+    retrieval_searching_deep_cold: "正在唤醒本地模型并检索证据…",
     retrieval_searching_deep_hint:
       "正在跨全文与图表检索并定位原文（可直接修改检索词重搜）…",
+    local_embed_title: "启用本地语义向量检索（免费离线 · 推荐）",
+    local_embed_desc_size:
+      "开启后将在后台自动下载约 325 MB 的多语言本地模型（gte-multilingual-base），无需 API Key，零使用成本。",
+    local_embed_desc_auto:
+      "安装完成后，新增或重建 OCR 文献将全自动在后台更新向量索引，无需手动干预；仅出现异常时会在此处准确提示状态与修复按钮。",
+    local_embed_status_disabled:
+      "未启用本地向量模型（开启上方开关即可自动下载并后台维护）。",
+    local_embed_status_downloading:
+      "正在后台下载本地模型… {pct}% ({dl} / {tot} MB)",
+    local_embed_status_ready: "本地模型已就绪 · 后台自动维护中（加速：{ep}）",
+    local_embed_status_error: "下载或自动向量化异常：{err}",
+    local_embed_retry: "重试",
+    local_embed_cloud_toggle: "或使用云端 / 自定义向量 API（高级）",
     retrieval_deep_enter_hint: "按 Enter 执行深度检索",
     retrieval_search_cancel: "取消",
     retrieval_results_count: "{n} 个结果",

@@ -142,6 +142,7 @@ export interface PaperForgeSettings {
   vector_db_api_model: string;
   vector_db_provider_type?: string;
   vector_db_dimensions?: string;
+  local_embedding_enabled?: boolean;
   zotero_source_mode?: "sqlite" | "bbt";
   domain_mode?: "per_collection" | "unified";
   zotero_selected_collections?: string[];
@@ -196,6 +197,7 @@ export const DEFAULT_SETTINGS: PaperForgeSettings = {
   vector_db_api_model: "text-embedding-3-small",
   vector_db_provider_type: "openai_sdk",
   vector_db_dimensions: "",
+  local_embedding_enabled: false,
   zotero_source_mode: "sqlite",
   domain_mode: "per_collection",
   zotero_selected_collections: [],

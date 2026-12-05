@@ -1,0 +1,265 @@
+import "obsidian-test-mocks/jest-setup";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { setLanguage, t } from "../src/i18n";
+import { PaperForgeSettingTab } from "../src/settings";
+import { PaperForgeStatusView } from "../src/views/dashboard";
+import {
+  EMBEDDING_PRESETS,
+  matchEmbeddingPresetId,
+} from "../src/views/domain-preview";
+
+beforeAll(() => {
+  const win = globalThis.document?.defaultView;
+  const proto = win?.HTMLElement?.prototype as unknown as Record<
+    string,
+    unknown
+  >;
+  if (!proto) return;
+  const polyfill = (key: string, fn: unknown) => {
+    if (!(key in proto)) proto[key] = fn;
+  };
+  polyfill("empty", function (this: HTMLElement) {
+    this.innerHTML = "";
+  });
+  polyfill("addClass", function (this: HTMLElement, ...cls: string[]) {
+    this.classList.add(...cls);
+  });
+  polyfill("removeClass", function (this: HTMLElement, ...cls: string[]) {
+    this.classList.remove(...cls);
+  });
+  polyfill(
+    "toggleClass",
+    function (this: HTMLElement, cls: string, force?: boolean) {
+      this.classList.toggle(cls, force);
+    }
+  );
+  polyfill("setText", function (this: HTMLElement, text: string) {
+    this.textContent = text;
+  });
+  polyfill(
+    "setAttr",
+    function (this: HTMLElement, attr: string, value: string) {
+      this.setAttribute(attr, value);
+      return this;
+    }
+  );
+  polyfill(
+    "createDiv",
+    function (this: HTMLElement, opts?: Record<string, unknown>) {
+      return (
+        this as unknown as {
+          createEl: (t: string, o?: Record<string, unknown>) => HTMLElement;
+        }
+      ).createEl("div", opts);
+    }
+  );
+  polyfill(
+    "createSpan",
+    function (this: HTMLElement, opts?: Record<string, unknown>) {
+      return (
+        this as unknown as {
+          createEl: (t: string, o?: Record<string, unknown>) => HTMLElement;
+        }
+      ).createEl("span", opts);
+    }
+  );
+});
+
+describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
+  it("registers local_onnx as the first preset and matches onnx_local configs", () => {
+    expect(EMBEDDING_PRESETS[0]?.id).toBe("local_onnx");
+    expect(
+      matchEmbeddingPresetId(
+        "local://onnx/gte-multilingual-base",
+        "onnx-community/gte-multilingual-base",
+        "onnx_local"
+      )
+    ).toBe("local_onnx");
+    expect(matchEmbeddingPresetId("", "", "onnx_local")).toBe("local_onnx");
+  });
+
+  it("renders opt-in ~325 MB disclosure, auto-maintenance status states, and error retry", async () => {
+    setLanguage("zh");
+    let currentStatus: Record<string, unknown> = {
+      enabled: true,
+      provider_type: "onnx_local",
+      status: "downloading",
+      model_id: "gte-multilingual-base-int8",
+      total_bytes: 340 * 1024 * 1024,
+      downloaded_bytes: 143 * 1024 * 1024,
+      progress_pct: 42,
+      active_ep: "",
+      error: "",
+    };
+    const retryAutoEmbed = vi.fn(async () => {
+      currentStatus = {
+        ...currentStatus,
+        status: "ready",
+        progress_pct: 100,
+        active_ep: "CUDAExecutionProvider",
+        error: "",
+      };
+    });
+    const configSet = vi.fn(async () => ({ ok: true }));
+
+    const plugin = {
+      app: {},
+      settings: {
+        vector_db_provider_type: "onnx_local",
+        local_embedding_enabled: true,
+        vector_db_api_base: "local://onnx/gte-multilingual-base",
+        vector_db_api_model: "onnx-community/gte-multilingual-base",
+      },
+      saveSettings: vi.fn(async () => undefined),
+      getClient: () => ({
+        configSet,
+        getLocalEmbedStatus: async () => currentStatus,
+        retryAutoEmbed,
+      }),
+    };
+    const tab = new PaperForgeSettingTab({} as never, plugin as never);
+    setLanguage({} as never, "zh");
+
+    // 1. Downloading state
+    const host1 = document.createElement("div");
+    (
+      tab as unknown as {
+        _renderLocalEmbeddingCard: (h: HTMLElement, z: boolean) => void;
+      }
+    )._renderLocalEmbeddingCard(host1, true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(host1.textContent).toContain("325 MB");
+    expect(host1.textContent).toContain("全自动在后台更新向量索引");
+    const dlEl = host1.querySelector(
+      '[data-pf-testid="local-embed-status-downloading"]'
+    );
+    expect(dlEl).not.toBeNull();
+    expect(dlEl?.textContent).toContain("42%");
+
+    // 2. Error state + Retry -> Ready (CUDA)
+    currentStatus = {
+      ...currentStatus,
+      status: "error",
+      error: "Network timeout downloading onnx",
+    };
+    const host2 = document.createElement("div");
+    (
+      tab as unknown as {
+        _renderLocalEmbeddingCard: (h: HTMLElement, z: boolean) => void;
+      }
+    )._renderLocalEmbeddingCard(host2, true);
+    await new Promise((r) => setTimeout(r, 15));
+    const errEl = host2.querySelector(
+      '[data-pf-testid="local-embed-status-error"]'
+    );
+    expect(errEl?.textContent).toContain("Network timeout downloading onnx");
+    const retryBtn = host2.querySelector(
+      '[data-pf-testid="local-embed-retry-btn"]'
+    ) as HTMLButtonElement;
+    expect(retryBtn).not.toBeNull();
+    retryBtn.click();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(retryAutoEmbed).toHaveBeenCalledTimes(1);
+    const readyEl = host2.querySelector(
+      '[data-pf-testid="local-embed-status-ready"]'
+    );
+    expect(readyEl?.textContent).toContain("CUDAExecutionProvider");
+  });
+
+  it("aborts prior rapid-fire searches, calls cancelRetrieve, keeps input enabled, and shows slow cold-start animation", async () => {
+    vi.useFakeTimers();
+    setLanguage({} as never, "zh");
+    const seenSignals: AbortSignal[] = [];
+    const cancelRetrieve = vi.fn(async () => undefined);
+    const warmupLocalEmbed = vi.fn(async () => undefined);
+
+    const retrieve = vi.fn(
+      (query: string, opts?: { signal?: AbortSignal }) =>
+        new Promise((resolve, reject) => {
+          if (opts?.signal) {
+            seenSignals.push(opts.signal);
+            opts.signal.addEventListener("abort", () => {
+              const e = new Error("Aborted");
+              e.name = "AbortError";
+              reject(e);
+            });
+          }
+          setTimeout(() => {
+            resolve([
+              {
+                paper_id: "FINALKEY",
+                zotero_key: "FINALKEY",
+                unit_id: "u1",
+                source_kind: "body",
+                retrieval_mode: "deep",
+                title: "Final Paper Title",
+                first_author: "Smith",
+                year: "2024",
+                journal: "Biomaterials",
+                text: `Result for ${query}`,
+                heading: "Methods",
+                structure_path: ["Methods"],
+                score: 0.9,
+              },
+            ]);
+          }, 450);
+        })
+    );
+
+    const clientMock = {
+      retrieve,
+      search: vi.fn(async () => []),
+      readingRecords: vi.fn(async () => ({ matches: [] })),
+      cancelRetrieve,
+      warmupLocalEmbed,
+    };
+    const statusView = new PaperForgeStatusView({} as never, {
+      app: { scope: undefined, keymap: undefined } as never,
+      getClient: () => clientMock as never,
+    });
+    (statusView as unknown as { app: unknown }).app = {
+      scope: undefined,
+      keymap: undefined,
+      plugins: { plugins: {} },
+    };
+    vi.spyOn(
+      statusView as unknown as { _getClient: () => unknown },
+      "_getClient"
+    ).mockReturnValue(clientMock);
+
+    const host = document.createElement("div");
+    statusView.renderSearchSection(host);
+    const input = statusView._searchInput!;
+    expect(input.disabled).toBe(false);
+
+    // Rapid-fire 8 searches back-to-back
+    for (let i = 1; i <= 8; i++) {
+      input.value = `@ query-${i}`;
+      void statusView.executeSearch(true);
+      expect(input.disabled).toBe(false);
+    }
+
+    // Prior 7 signals must all be aborted immediately
+    expect(seenSignals).toHaveLength(8);
+    for (let i = 0; i < 7; i++) {
+      expect(seenSignals[i]?.aborted).toBe(true);
+    }
+    expect(seenSignals[7]?.aborted).toBe(false);
+    expect(cancelRetrieve).toHaveBeenCalled();
+
+    // Advance 260ms (< 450ms resolve): slow cold-start spinner + text must appear
+    await vi.advanceTimersByTimeAsync(260);
+    const titleEl = host.querySelector(
+      '[data-pf-testid="dash-search-loading-title"]'
+    );
+    expect(titleEl?.textContent).toBe(t("retrieval_searching_deep_cold"));
+    expect(host.querySelector(".pf-search-spinner")).not.toBeNull();
+
+    // Advance past 450ms for final query to settle
+    await vi.advanceTimersByTimeAsync(250);
+    expect(statusView._searchState).toBe("results");
+    expect(host.textContent).toContain("Result for query-8");
+    expect(host.textContent).not.toContain("Result for query-1");
+    vi.useRealTimers();
+  });
+});
