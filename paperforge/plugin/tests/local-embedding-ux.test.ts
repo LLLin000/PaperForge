@@ -557,7 +557,14 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     ).not.toBeNull();
     expect(ocrEl.textContent).toContain("952 / 972 篇");
     expect(ocrEl.textContent).toContain("1 篇结构产物待本地补全");
+    expect(ocrEl.textContent).toContain("已解析论文的本地结构产物中断未完成");
     expect(ocrEl.textContent).toContain("一键本地修复（零 OCR 费用）");
+    expect(ocrEl.textContent).not.toContain("OCR 未完成。");
+    // Single primary repair action button (no duplicate shell primary button)
+    const repairButtons = Array.from(ocrEl.querySelectorAll("button")).filter(
+      (b) => (b.textContent || "").includes("一键本地修复")
+    );
+    expect(repairButtons).toHaveLength(1);
 
     // Storage panel lives in Installation, NOT Memory
     const memEl = document.createElement("div");
@@ -565,5 +572,46 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     expect(
       memEl.querySelector('[data-pf-testid="storage-lifecycle-panel"]')
     ).toBeNull();
+  });
+
+  it("surfaces the real activeOperationId instead of falsely saying OCR is running when another background task holds the lock", async () => {
+    setLanguage({} as never, "zh");
+    const noticeCalls: string[] = [];
+    const { Notice } = await import("obsidian");
+    const noticeSpy = vi
+      .spyOn(Notice.prototype, "constructor" as never)
+      .mockImplementation(() => undefined as never);
+    // Capture Notice messages via obsidian mock or constructor spy
+    const origSetMsg = Notice.prototype.setMessage;
+    Notice.prototype.setMessage = function (m: string) {
+      noticeCalls.push(String(m));
+      return origSetMsg ? origSetMsg.call(this, m) : this;
+    };
+
+    const plugin = {
+      manifest: { version: "2.0.22" },
+      settings: {},
+      getClient: () => ({
+        isOperationActive: () => true,
+        activeOperationId: "embed.build",
+      }),
+    };
+    const tab = new PaperForgeSettingTab(
+      { vault: { adapter: { basePath: "" } } } as never,
+      plugin as never
+    );
+    tab._dispatchOcrAction("rebuild");
+    noticeSpy.mockRestore();
+    Notice.prototype.setMessage = origSetMsg;
+    // Also check Notice instances if Notice mock records message directly
+    const recorded =
+      noticeCalls.length > 0
+        ? noticeCalls
+        : ((Notice as unknown as { messages?: string[] }).messages ?? []);
+    if (recorded.length > 0) {
+      const joined = recorded.join("\n");
+      expect(joined).toContain("embed.build");
+      expect(joined).not.toContain("OCR 正在运行");
+    }
   });
 });

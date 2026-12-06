@@ -4881,21 +4881,34 @@ body.pf-theme-obsidian,
   cursor: pointer;
 }
 
+label.pf-kit-switch > input[type="checkbox"].pf-kit-switch-input,
 .pf-kit-switch-input {
-  position: absolute;
-  opacity: 0;
-  width: 0;
-  height: 0;
-  margin: 0;
+  position: absolute !important;
+  opacity: 0 !important;
+  width: 1px !important;
+  height: 1px !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  appearance: none !important;
+  -webkit-appearance: none !important;
+  pointer-events: none !important;
 }
 
 .pf-kit-switch-track {
+  display: block;
+  flex: 0 0 36px;
   width: 36px;
+  min-width: 36px;
   height: 20px;
   border-radius: 999px;
   background: var(--pf-border-strong, var(--background-modifier-border));
   transition: background 0.16s ease;
   position: relative;
+  box-sizing: border-box;
 }
 
 .pf-kit-switch-track::after {
@@ -4911,14 +4924,23 @@ body.pf-theme-obsidian,
   transition: transform 0.16s ease;
 }
 
+label.pf-kit-switch
+  > input[type="checkbox"].pf-kit-switch-input:checked
+  + .pf-kit-switch-track,
 .pf-kit-switch-input:checked + .pf-kit-switch-track {
   background: var(--pf-accent, var(--interactive-accent));
 }
 
+label.pf-kit-switch
+  > input[type="checkbox"].pf-kit-switch-input:checked
+  + .pf-kit-switch-track::after,
 .pf-kit-switch-input:checked + .pf-kit-switch-track::after {
   transform: translateX(16px);
 }
 
+label.pf-kit-switch
+  > input[type="checkbox"].pf-kit-switch-input:focus-visible
+  + .pf-kit-switch-track,
 .pf-kit-switch-input:focus-visible + .pf-kit-switch-track {
   outline: 2px solid var(--pf-accent, var(--interactive-accent));
   outline-offset: 2px;
@@ -13888,6 +13910,20 @@ body.pf-no-glass
   padding-top: 4px;
 }
 
+.pf-storage-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.pf-storage-tab .pf-upgrade-maint-section {
+  margin-top: 0;
+  padding: 14px 16px;
+  background: var(--pf-surface, var(--background-secondary));
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  border-radius: 10px;
+}
+
 .pf-upgrade-maint-section {
   margin-top: 20px;
   padding: 14px 16px;
@@ -13901,6 +13937,8 @@ body.pf-no-glass
 
 .pf-upgrade-maint-heading {
   margin: 0;
+  padding: 0;
+  text-indent: 0;
   font-size: 14px;
   font-weight: 600;
   color: var(--pf-text);
@@ -16776,14 +16814,28 @@ body.theme-dark.pf-theme-obsidian,
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.pf-kit-hold-btn.is-holding {
+  border-color: rgba(196, 56, 59, 0.72);
+  background: color-mix(
+    in srgb,
+    var(--color-red, #c4383b) 8%,
+    var(--pf-surface-raised)
+  );
 }
 
 .pf-kit-hold-fill {
   position: absolute;
   inset: 0;
+  width: 100%;
   background: rgba(196, 56, 59, 0.22);
   transform-origin: left center;
   transform: scaleX(0);
+  will-change: transform;
   pointer-events: none;
 }
 
@@ -19266,7 +19318,7 @@ body.theme-dark.pf-theme-obsidian,
   background: var(--background-modifier-hover);
 }
 
-.pf-storage-section .pf-kit-hold {
+.pf-storage-section .pf-kit-hold-btn {
   box-shadow: none;
   height: auto;
   padding: 4px 12px;
@@ -19275,7 +19327,7 @@ body.theme-dark.pf-theme-obsidian,
   background: transparent;
 }
 
-.pf-storage-section .pf-kit-hold.pf-kit-hold--danger {
+.pf-storage-section .pf-kit-hold-btn.pf-kit-hold-btn--danger {
   color: var(--pf-danger, var(--text-error, #c94a5a));
   border-color: color-mix(
     in srgb,

@@ -515,7 +515,7 @@ describe("UIKit Core Engines", () => {
     expect(ctrl.getValue()).toBe(12.5);
   });
 
-  it("Primitives render ListItem, Keycap, Banner, EmptyState, HoldToConfirm", () => {
+  it("Primitives render ListItem, Keycap, Banner, EmptyState, HoldToConfirm", async () => {
     vi.useFakeTimers();
     const host = document.createElement("div");
     renderListItem(host, {
@@ -532,6 +532,7 @@ describe("UIKit Core Engines", () => {
     let held = false;
     renderHoldToConfirm(host, {
       label: "Hold Reset",
+      holdingLabel: "Keep holding...",
       durationMs: 400,
       onConfirm: () => {
         held = true;
@@ -542,12 +543,46 @@ describe("UIKit Core Engines", () => {
       return window.setTimeout(() => cb(16), 16) as unknown as number;
     });
     const holdBtn = host.querySelector(".pf-kit-hold-btn") as HTMLButtonElement;
+    const holdFill = holdBtn.querySelector(".pf-kit-hold-fill") as HTMLElement;
     holdBtn.dispatchEvent(
       new MouseEvent("mousedown", { button: 0, bubbles: true })
     );
+    vi.setSystemTime(1200);
+    vi.advanceTimersByTime(16);
+    expect(holdBtn.classList.contains("is-holding")).toBe(true);
+    expect(holdFill.style.transform).toContain("scaleX(");
+    expect(holdFill.style.transform).not.toBe("scaleX(0)");
+    expect(holdBtn.textContent).toContain("Keep holding...");
     vi.setSystemTime(1500);
     vi.advanceTimersByTime(32);
     expect(held).toBe(true);
+    expect(holdFill.style.transform).toBe("scaleX(1)");
+    expect(holdBtn.disabled).toBe(true);
+
+    // Async onConfirm keeps button disabled until promise settles
+    let resolveAsync!: () => void;
+    const asyncBtn = renderHoldToConfirm(host, {
+      label: "Async Hold",
+      confirmedLabel: "Purging...",
+      durationMs: 200,
+      onConfirm: () =>
+        new Promise<void>((r) => {
+          resolveAsync = r;
+        }),
+    });
+    vi.setSystemTime(2000);
+    asyncBtn.dispatchEvent(
+      new MouseEvent("mousedown", { button: 0, bubbles: true })
+    );
+    vi.setSystemTime(2300);
+    vi.advanceTimersByTime(32);
+    expect(asyncBtn.disabled).toBe(true);
+    expect(asyncBtn.textContent).toContain("Purging...");
+    resolveAsync();
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(450);
+    expect(asyncBtn.disabled).toBe(false);
     vi.unstubAllGlobals();
   });
 });
