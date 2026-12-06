@@ -8,6 +8,16 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.20] - 2026-12-06
+
+### Calm Local ONNX Build Management, Inline Zotero Folder Controls & Control Center UX Polish
+
+- **Calm Auto-Embed Policy & Persistent Pause/Resume (`crates/paperforge-daemon`)**: Prevented the daemon watch loop from ambushing users with unrequested cross-model or large-backlog (`> 20` papers) local ONNX full-library rebuilds; added persistent `.auto-embed-paused` state, `embed.pause_auto` / `embed.resume_auto` IPC ops, 60s cooldown/watch cadence, and rich build progress/estimate fields in `embed.model_status`.
+- **Local ONNX Build Safety & Performance (`paperforge/embedding`)**: Set `TOKENIZERS_PARALLELISM=false` before loading `tokenizers` to prevent multi-thread Rayon panics, serialized `onnx_local` embedding builds (`max_workers=1`) to eliminate `_lock` contention, tightened background CPU thread budgets, and stamped `vector_dimension` immediately in shadow `build_state`.
+- **Inline Library Workbench & Control Center Polish (`paperforge/plugin`)**: Replaced nested 3-step-inside-4-step Zotero folder setup friction with inline folder selection, rescan/retry controls, and Save & Sync directly inside the Library panel; added explicit Start/Pause/Resume controls in Semantic Retrieval, Status Bar popover, and Dashboard activity strip; and widened Control Center rows to eliminate mid-word title truncation.
+
+---
+
 ## [2.0.19] - 2026-12-05
 
 ### Local ONNX Embedding & Reranker + Standalone PaperForge-ocr v0.1.1 Integration
