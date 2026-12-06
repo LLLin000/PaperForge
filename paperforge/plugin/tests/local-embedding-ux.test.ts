@@ -614,4 +614,70 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
       expect(joined).not.toContain("OCR 正在运行");
     }
   });
+
+  it("shows local-offline green API status in Foundation, ignores non-memory active ops in Memory, and hides vec0 jargon", () => {
+    setLanguage({} as never, "zh");
+    const plugin = {
+      manifest: { version: "2.0.22" },
+      settings: {
+        _paddleocr_configured: true,
+        _vector_db_configured: false,
+        local_embedding_enabled: true,
+        vector_db_provider_type: "onnx_local",
+      },
+      saveSettings: vi.fn(async () => undefined),
+      getClient: () => ({
+        isOperationActive: () => true,
+        activeOperationId: "ocr.run",
+        cancelActiveOperation: vi.fn(),
+      }),
+    };
+    const tab = new PaperForgeSettingTab(
+      { vault: { adapter: { basePath: "" } } } as never,
+      plugin as never
+    );
+    (
+      tab as unknown as { _capabilityState: Record<string, unknown> }
+    )._capabilityState = {
+      installation: {
+        module: "installation",
+        user_state: "ready",
+        capability_state: "ready",
+        severity: "ok",
+        reason: { code: "installation.ready", text: "ok" },
+      },
+      memory: {
+        module: "memory",
+        user_state: "action_required",
+        capability_state: "needs_action",
+        severity: "warning",
+        reason: { code: "memory.vector_identity_changed", text: "changed" },
+        action: { primary: { action_id: "embed.build", scope_count: 1 } },
+        details: { build_state: { status: "idle" } },
+      },
+    };
+
+    const instEl = document.createElement("div");
+    tab._renderInstallationDetail(instEl, { inline: true });
+    expect(instEl.textContent).toContain("本地离线（无需 API Key）");
+    const openAiRow = Array.from(
+      instEl.querySelectorAll(".pf-config-row")
+    ).find((r) => (r.textContent || "").includes("OpenAI"));
+    expect(openAiRow).toBeTruthy();
+    expect(openAiRow?.querySelector(".pf-status-ok")).not.toBeNull();
+    expect(openAiRow?.querySelector(".pf-status-error")).toBeNull();
+
+    const memEl = document.createElement("div");
+    tab._renderMemoryDetail(memEl, { inline: true });
+    const infoCardText =
+      memEl.querySelector(".pf-sr-info-card")?.textContent || "";
+    expect(infoCardText).toContain("sqlite-vec 本地引擎");
+    expect(infoCardText).not.toContain("vec0");
+    // OCR is running, NOT memory — Memory must not show Stop button or duplicate build button
+    const buttons = Array.from(memEl.querySelectorAll("button")).map((b) =>
+      (b.textContent || "").trim()
+    );
+    expect(buttons).not.toContain("停止");
+    expect(buttons).not.toContain("构建向量索引");
+  });
 });

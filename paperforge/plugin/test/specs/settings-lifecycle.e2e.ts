@@ -1618,10 +1618,13 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
       const plugin = app.plugins.plugins["paperforge"] as unknown as {
         _settingTab: {
           containerEl: HTMLElement;
-          _handleCardNavigation(mod: string): void;
         };
       };
-      plugin._settingTab._handleCardNavigation("installation");
+      const storageTab =
+        plugin._settingTab.containerEl.querySelector<HTMLElement>(
+          '.pf-cc-topbar-tab[data-pf-tab="storage"]'
+        );
+      storageTab?.click();
       return Boolean(
         plugin._settingTab.containerEl.querySelector(
           '[data-pf-testid="vault-upgrade-rollback-btn"]'

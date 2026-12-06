@@ -1975,6 +1975,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // #173/C1: presence comes from the credential authority (auth status);
     // process-env checks in the browser are gone.
     const hasOpenai = !!this.plugin.settings._vector_db_configured;
+    const isLocalEmbed =
+      Boolean(this.plugin.settings.local_embedding_enabled) &&
+      (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
+        "onnx_local";
     addCheck(
       t("foundation_paddle_key"),
       hasPaddle
@@ -1985,11 +1989,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     addCheck(
       t("foundation_openai_key"),
-      hasOpenai
-        ? t("config_configured") || "Configured"
+      hasOpenai || isLocalEmbed
+        ? isLocalEmbed && !hasOpenai
+          ? t("cc_badge_ready") || "Ready"
+          : t("config_configured") || "Configured"
         : t("cc_badge_not_enabled") || "Not Set",
-      hasOpenai ? t("config_configured") : t("foundation_openai_missing"),
-      hasOpenai ? "pf-status-ok" : "pf-status-error"
+      hasOpenai
+        ? t("config_configured")
+        : isLocalEmbed
+          ? t("local_embed_api_key_local_na")
+          : t("foundation_openai_missing"),
+      hasOpenai || isLocalEmbed ? "pf-status-ok" : "pf-status-error"
     );
 
     // #173 corrective: explicit SecretStorage → keyring migration bridge.
@@ -4228,11 +4238,34 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._capabilityState?.memory ?? createUnknownEnvelope("memory");
     const body = containerEl.createDiv({ cls: "pf-module-body" });
     const reasonCode = env.reason?.code ?? "";
+    const isZhMem = t("nav_close") === "关闭";
+    const isLocalMem =
+      Boolean(this.plugin.settings.local_embedding_enabled) &&
+      (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
+        "onnx_local";
     const client = this.getClient();
     const isOperationActive =
       typeof client?.isOperationActive === "function" &&
       client.isOperationActive();
-    const isRunning = env.activity_state === "running" || isOperationActive;
+    const activeOpId =
+      typeof client?.activeOperationId === "string"
+        ? client.activeOperationId
+        : "";
+    const isMemoryOpActive =
+      isOperationActive &&
+      (!activeOpId || /^(embed|memory)\./.test(activeOpId));
+    const isRunning = env.activity_state === "running" || isMemoryOpActive;
+    const localCardHandledReasons = new Set([
+      "memory.vector_build_failed",
+      "memory.vector_build_interrupted",
+      "memory.vector_identity_changed",
+      "memory.vector_publish_pending",
+      "memory.db_missing",
+      "memory.index_stale",
+      "memory.config_missing",
+    ]);
+    const suppressTopBuildAction =
+      isLocalMem && !isRunning && localCardHandledReasons.has(reasonCode);
 
     // ── Status text: single source of truth ──
     let statusText: string | null = null;
@@ -4243,7 +4276,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     } else if (env.user_state === "ready") {
       statusText = t("md_retrieval_ready");
       statusClass = "pf-status-ok";
-    } else {
+    } else if (!suppressTopBuildAction) {
       statusText =
         this._localizeReason(reasonCode, t("cc_module_memory")) ??
         env.reason?.text ??
@@ -4256,7 +4289,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // ── Primary action button: single source of truth ──
     if (isRunning) {
-      if (isOperationActive) {
+      if (isMemoryOpActive) {
         renderActionButton(body, {
           label: t("retrieval_stop"),
           onClick: () => {
@@ -4264,27 +4297,26 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           },
         });
       }
-    } else if (
-      env.reason?.code === "memory.index_stale" &&
-      !env.action?.primary
-    ) {
-      // Index behind the database: ready with an ordinary rebuild action.
-      // A backend-named primary action still wins (the state machine owns
-      // the wording) — this is only the ready-with-notice shape.
-      renderActionButton(body, {
-        label: t("cc_action_rebuild_index") || "Rebuild index",
-        onClick: () =>
-          this._dispatchMemoryBuild("build", undefined, "memory.rebuild"),
-      });
-    } else if (
-      env.action?.primary &&
-      env.user_state !== "ready" &&
-      env.user_state !== "not_enabled"
-    ) {
-      renderActionButton(body, {
-        label: this._actionLabel(env.action.primary),
-        onClick: () => this._dispatchModuleAction("memory", env),
-      });
+    } else if (!suppressTopBuildAction) {
+      if (env.reason?.code === "memory.index_stale" && !env.action?.primary) {
+        // Index behind the database: ready with an ordinary rebuild action.
+        // A backend-named primary action still wins (the state machine owns
+        // the wording) — this is only the ready-with-notice shape.
+        renderActionButton(body, {
+          label: t("cc_action_rebuild_index") || "Rebuild index",
+          onClick: () =>
+            this._dispatchMemoryBuild("build", undefined, "memory.rebuild"),
+        });
+      } else if (
+        env.action?.primary &&
+        env.user_state !== "ready" &&
+        env.user_state !== "not_enabled"
+      ) {
+        renderActionButton(body, {
+          label: this._actionLabel(env.action.primary),
+          onClick: () => this._dispatchModuleAction("memory", env),
+        });
+      }
     }
     // ── Info card (read-only status): details-driven ──
     // Every row comes from env.details (backend authority, same probe that
@@ -4294,11 +4326,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const panelDetails = env.details ?? {};
     const bsStatus = (panelDetails.build_state?.status as string) ?? "idle";
     const dbStatus = this._memoryDbStatusText(env, bsStatus);
-    const backend = "vec0";
-    const isLocalMem =
-      Boolean(this.plugin.settings.local_embedding_enabled) &&
-      (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
-        "onnx_local";
+    const backend = isZhMem ? "sqlite-vec 本地引擎" : "sqlite-vec (Local)";
     const apiKeyConfigured = Boolean(panelDetails.api_key_configured);
     const apiKeyStatus = isLocalMem
       ? t("local_embed_api_key_local_na")
@@ -4319,7 +4347,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
 
     // ── Configuration (Local ONNX primary, Cloud API collapsed when local is on) ──
-    const isZhMem = t("nav_close") === "关闭";
     const cfgOpen = !isLocalMem && !apiKeyConfigured;
     this._renderLocalEmbeddingCard(body, isZhMem);
     const cfgSection = body.createDiv({ cls: "pf-sr-cfg" });
@@ -7686,7 +7713,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       text: t("settings_theme_desc"),
     });
     const themeSelect = themeBar.createEl("select", {
-      cls: "pf-cc-theme-select",
+      cls: "dropdown pf-select pf-cc-theme-select",
       attr: { "data-pf-testid": "settings-theme-mode" },
     }) as HTMLSelectElement;
     for (const [val, label] of [

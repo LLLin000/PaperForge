@@ -6601,7 +6601,6 @@ label.pf-kit-switch
   background: var(--background-modifier-hover);
 }
 .pf-cc-card-title,
-.pf-module-summary-header,
 .pf-maintenance-item-header {
   display: flex;
   align-items: center;
@@ -6609,6 +6608,15 @@ label.pf-kit-switch
   gap: 8px;
   border-radius: var(--setting-items-radius);
   background: var(--setting-items-background);
+}
+.pf-module-summary-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
 }
 .pf-cc-card-title {
   font-size: var(--font-ui-medium);
@@ -8032,11 +8040,11 @@ input.pf-ocr-ws-search-input::placeholder {
 .pf-config-right {
   display: flex;
   align-items: center;
-  gap: var(--size-4-2);
+  gap: var(--size-4-2, 8px);
   flex-shrink: 0;
 }
 .pf-config-value {
-  font-size: var(--font-ui-small);
+  font-size: var(--font-ui-small, 12px);
   color: var(--text-muted);
 }
 
@@ -8046,6 +8054,8 @@ input.pf-ocr-ws-search-input::placeholder {
   flex-shrink: 0;
   min-width: 1.2em;
   text-align: center;
+  font-size: var(--font-ui-small, 12px);
+  font-weight: 500;
 }
 .pf-config-right .pf-status-ok {
   color: var(--text-success);
@@ -11117,7 +11127,7 @@ input.pf-ocr-ws-search-input::placeholder {
     .pf-control-center,
     .pf-setup-journey
   )
-  input[type="checkbox"]:not(.pf-switch) {
+  input[type="checkbox"]:not(.pf-switch):not(.pf-kit-switch-input) {
   appearance: none;
   -webkit-appearance: none;
   width: 16px;
@@ -11144,7 +11154,7 @@ input.pf-ocr-ws-search-input::placeholder {
     .pf-control-center,
     .pf-setup-journey
   )
-  input[type="checkbox"]:not(.pf-switch):hover {
+  input[type="checkbox"]:not(.pf-switch):not(.pf-kit-switch-input):hover {
   border-color: var(--pf-text-subtle);
 }
 
@@ -11156,7 +11166,7 @@ input.pf-ocr-ws-search-input::placeholder {
     .pf-control-center,
     .pf-setup-journey
   )
-  input[type="checkbox"]:not(.pf-switch):checked {
+  input[type="checkbox"]:not(.pf-switch):not(.pf-kit-switch-input):checked {
   border-color: transparent;
   background-color: var(--pf-accent);
   background-image:
@@ -11171,7 +11181,9 @@ input.pf-ocr-ws-search-input::placeholder {
 }
 
 :is(.pf-base-view-root, .paperforge-status-panel, .pf-ocr-workspace)
-  input[type="checkbox"]:not(.pf-switch):indeterminate {
+  input[type="checkbox"]:not(.pf-switch):not(
+    .pf-kit-switch-input
+  ):indeterminate {
   border-color: transparent;
   background-color: var(--pf-accent);
   background-image:
@@ -11190,9 +11202,11 @@ input[type="checkbox"].pf-switch {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
-  width: 32px;
-  height: 18px;
-  margin: 0;
+  width: 32px !important;
+  height: 18px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  background-image: none !important;
   border-radius: 999px !important;
   border: 1px solid rgba(28, 27, 24, 0.1);
   background: rgba(120, 116, 108, 0.28);
@@ -11217,8 +11231,12 @@ input[type="checkbox"].pf-switch::after {
   left: 1px;
   width: 14px;
   height: 14px;
+  border: none !important;
   border-radius: 50%;
   background: #ffffff;
+  background-image: none !important;
+  -webkit-mask-image: none !important;
+  mask-image: none !important;
   box-shadow:
     0 1px 3px rgba(0, 0, 0, 0.22),
     0 0 1px rgba(0, 0, 0, 0.08);
@@ -11227,12 +11245,15 @@ input[type="checkbox"].pf-switch::after {
 
 input[type="checkbox"].pf-switch:checked {
   background: var(--pf-accent);
+  background-image: none !important;
   border-color: transparent;
   box-shadow: var(--pf-primary-lift);
 }
 
 input[type="checkbox"].pf-switch:checked::after {
   transform: translateX(14px);
+  -webkit-mask-image: none !important;
+  mask-image: none !important;
 }
 
 /* Custom macOS Pop-Up Selects */
@@ -13922,6 +13943,11 @@ body.pf-no-glass
   background: var(--pf-surface, var(--background-secondary));
   border: 1px solid var(--pf-border, var(--background-modifier-border));
   border-radius: 10px;
+}
+
+.pf-storage-tab .pf-upgrade-maint-section .setting-item {
+  border-top: none;
+  padding: 0;
 }
 
 .pf-upgrade-maint-section {
