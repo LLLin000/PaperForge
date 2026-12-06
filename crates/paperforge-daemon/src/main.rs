@@ -202,12 +202,35 @@ fn dispatch_request(
             return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
         }
         "embed.retry_auto" => {
-            if let Some(ref vp) = vault_path {
-                daemon.reset_auto_embed_circuit(vp);
-                daemon.maybe_trigger_auto_embed(vp);
-            }
+            let started = if let Some(ref vp) = vault_path {
+                daemon.resume_auto_embed(vp)
+            } else {
+                false
+            };
             return DispatchOutcome::Immediate(
-                json_ok_resp(id, json!({ "retried": true })),
+                json_ok_resp(id, json!({ "retried": true, "started": started })),
+                false,
+            );
+        }
+        "embed.pause_auto" => {
+            let cancelled = if let Some(ref vp) = vault_path {
+                daemon.pause_auto_embed(vp)
+            } else {
+                0
+            };
+            return DispatchOutcome::Immediate(
+                json_ok_resp(id, json!({ "paused": true, "cancelled": cancelled })),
+                false,
+            );
+        }
+        "embed.resume_auto" => {
+            let started = if let Some(ref vp) = vault_path {
+                daemon.resume_auto_embed(vp)
+            } else {
+                false
+            };
+            return DispatchOutcome::Immediate(
+                json_ok_resp(id, json!({ "started": started })),
                 false,
             );
         }
@@ -1138,7 +1161,7 @@ fn main() {
                     std::process::exit(0);
                 }
                 tick_count = tick_count.wrapping_add(1);
-                if tick_count % 10 == 0 {
+                if tick_count % 40 == 0 {
                     for vp in d_watch.cached_vault_paths() {
                         d_watch.maybe_trigger_auto_embed(&vp);
                     }

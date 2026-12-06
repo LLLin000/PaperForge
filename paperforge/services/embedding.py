@@ -791,11 +791,11 @@ def run_embedding_build(
             _start_fields["model"] = _resume_model
             _start_fields["vector_provider_endpoint"] = _resume_endpoint
             _start_fields["vector_identity_version"] = VECTOR_IDENTITY_VERSION
+            if _expected_dim and _expected_dim > 0: _start_fields["vector_dimension"] = str(_expected_dim)
         _mark(**_start_fields)
 
         try:
-            max_workers = PR9B_MAX_WORKERS
-            window_size = max_workers * 4
+            max_workers, window_size = _resolve_embed_worker_budget(vault)
 
             processed_count = _resume_base
             papers_embedded = 0
@@ -1652,3 +1652,16 @@ def run_embedding_build(
             _write_lock.__exit__(None, None, None)
             _write_lock = None
         _restore_stop()
+
+
+def _resolve_embed_worker_budget(vault: Path) -> tuple[int, int]:
+    """Return ``(max_workers, window_size)`` for the active embedding provider."""
+    try:
+        from paperforge.embedding.providers import get_provider_type
+
+        ptype = (get_provider_type(vault) or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        ptype = ""
+    if ptype == "onnx_local":
+        return 1, 2
+    return PR9B_MAX_WORKERS, PR9B_MAX_WORKERS * 4

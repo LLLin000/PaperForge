@@ -272,6 +272,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _zoteroDetectData: ZoteroDetectDto | null = null;
   private _zoteroDetectBusy = false;
   private _zoteroDetectRan = false;
+  private _zoteroDetectError: string | null = null;
   private _setupExpressMode = true;
   private _setupExpressAiOpen = false;
   private _setupExpressAiTab: "ocr" | "embed" | "easyscholar" = "ocr";
@@ -919,6 +920,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   private _applyLibraryConfiguration(opts?: {
     autoCompleteOnSuccess?: boolean;
+    stayInPlace?: boolean;
   }): void {
     if (this._setupOperation === "running") return;
     this._setupOperation = "running";
@@ -1170,9 +1172,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         this._setupOperation = "idle";
         this._setupPhase = "idle";
         this._setupFeedback = t("setup_library_configured");
-        if (opts?.autoCompleteOnSuccess) {
+        if (opts?.autoCompleteOnSuccess || opts?.stayInPlace) {
           this.plugin.settings._setup_complete = true;
           await this.plugin.saveSettings();
+        }
+        if (opts?.stayInPlace) {
+          this.activeTab = "module-detail";
+          this._selectedDetailModule = "library";
         }
         await (
           this.plugin as unknown as {
@@ -2383,7 +2389,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
   }
 
-  /** #88: Library module workbench. */
+  /** #88: Library module workbench with inline Zotero folder & sync controls. */
   _renderLibraryDetail(
     containerEl: HTMLElement,
     opts?: InlineRenderOpts
@@ -2393,6 +2399,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     const env =
       this._capabilityState?.library ?? createUnknownEnvelope("library");
+    const isZh = getActiveLang(this.app) === "zh";
+    this._maybeAutoDetectZotero();
+
     const body = containerEl.createDiv({ cls: "pf-module-body" });
     if (this._isVeteranUpgradePending()) {
       const gate = body.createDiv({
@@ -2473,27 +2482,247 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       text: this.plugin._lastSyncTime || t("metric_not_available"),
     });
 
-    body.createEl("h3", { text: t("md_configuration") });
-    renderConfigurationSummary(body, {
-      items: [
-        {
-          label: t("config_zotero_dir"),
-          value:
-            this.plugin.settings.zotero_data_dir || t("config_not_configured"),
-        },
-      ],
-      configuredLabel: t("config_configured"),
-      notConfiguredLabel: t("config_not_configured"),
-      onChangeLabel: t("config_change"),
-      onChange: () => {
-        if (
-          this._isVeteranUpgradePending() &&
-          this._openVeteranUpgradeModal()
-        ) {
-          return;
-        }
-        this._startSetupJourney(2);
+    // ── Inline Zotero Directory & Folder Scope Card (flat, zero nested wizard) ──
+    const settings = this.plugin.settings;
+    const inlineCard = body.createDiv({
+      cls: "pf-lib-inline-card",
+      attr: { "data-pf-testid": "library-inline-config" },
+    });
+    inlineCard.createEl("h3", {
+      cls: "pf-lib-inline-title",
+      text: t("library_zotero_folder_heading"),
+    });
+
+    if (this._setupFeedback) {
+      inlineCard.createEl("p", {
+        cls:
+          this._setupOperation === "failed" ? "pf-setup-warn" : "pf-setup-ok",
+        text: this._setupFeedback,
+      });
+    }
+    if (this._setupOperation === "failed" && this._setupFailureDetail) {
+      inlineCard.createEl("p", {
+        cls: "pf-setup-failure-detail",
+        text: this._setupFailureDetail,
+      });
+    }
+
+    const pathRow = inlineCard.createDiv({ cls: "pf-setup-path-row" });
+    const zInput = pathRow.createEl("input", {
+      cls: "pf-setup-input",
+      attr: {
+        type: "text",
+        placeholder: t("setup_step_zotero_placeholder"),
+        "data-pf-testid": "library-zotero-dir-input",
       },
+    }) as HTMLInputElement;
+    zInput.value =
+      settings.zotero_data_dir ||
+      (this._zoteroDetectData?.found
+        ? this._zoteroDetectData.zotero_dir || ""
+        : "");
+    const applyZDir = (dir: string) => {
+      settings.zotero_data_dir = dir.trim();
+      zInput.value = settings.zotero_data_dir;
+      void this.plugin.saveSettings();
+      this._maybeAutoDetectZotero(true);
+      this.display();
+    };
+    zInput.addEventListener("change", () => applyZDir(zInput.value));
+    pathRow
+      .createEl("button", {
+        cls: "pf-btn pf-btn-secondary",
+        text: t("setup_zotero_browse"),
+        attr: { type: "button" },
+      })
+      .addEventListener("click", () => {
+        void this._pickFolderPath(inlineCard).then((picked) => {
+          if (picked) applyZDir(picked);
+        });
+      });
+    const rescanBtn = pathRow.createEl("button", {
+      cls: "pf-btn pf-btn-secondary",
+      text: t("library_folders_retry"),
+      attr: { type: "button", "data-pf-testid": "library-rescan-zotero" },
+    }) as HTMLButtonElement;
+    rescanBtn.disabled = this._zoteroDetectBusy;
+    rescanBtn.addEventListener("click", () => {
+      this._maybeAutoDetectZotero(true);
+      this.display();
+    });
+
+    const allCols = this._zoteroDetectData?.collections ?? [];
+    const topCols = allCols.filter((c) => c.top_level !== false);
+    const listCols = topCols.length > 0 ? topCols : allCols;
+    const totalDetected = this._zoteroDetectData?.total_papers ?? 0;
+    const useLegacyBbt = settings.zotero_source_mode === "bbt";
+
+    if (!useLegacyBbt) {
+      if (listCols.length > 0) {
+        this._renderZoteroFolderScopeBox(inlineCard, {
+          isZh,
+          totalPapers: totalDetected,
+          collections: listCols,
+          settings,
+          onScopeChange: () => {
+            saveBtn.disabled =
+              this._setupOperation === "running" ||
+              evaluateZoteroImportScope({
+                totalPapers: totalDetected,
+                collections: listCols,
+                selected: settings.zotero_selected_collections,
+              }).requiresFolderChoice;
+          },
+        });
+      } else if (this._zoteroDetectBusy) {
+        inlineCard.createEl("p", {
+          cls: "setting-item-description",
+          text: t("settings_zotero_scanning_cols"),
+        });
+      } else {
+        const emptyRow = inlineCard.createDiv({
+          cls: "pf-lib-detect-empty-row",
+          attr: { "data-pf-testid": "library-detect-empty" },
+        });
+        emptyRow.createEl("span", {
+          cls: this._zoteroDetectError
+            ? "pf-setup-warn"
+            : "setting-item-description",
+          text: this._zoteroDetectError
+            ? t("library_folders_detect_error").replace(
+                "{err}",
+                this._zoteroDetectError
+              )
+            : t("settings_zotero_sync_all_hint"),
+        });
+        const retryBtn = emptyRow.createEl("button", {
+          cls: "pf-btn pf-btn-secondary",
+          text: t("library_folders_retry"),
+          attr: { type: "button", "data-pf-testid": "zotero-detect-retry-btn" },
+        });
+        retryBtn.addEventListener("click", () => {
+          this._maybeAutoDetectZotero(true);
+          this.display();
+        });
+      }
+
+      const modeGrid = inlineCard.createDiv({
+        cls: "pf-mode-choice-grid pf-lib-inline-mode-grid",
+      });
+      const curMode =
+        settings.domain_mode === "unified" ? "unified" : "per_collection";
+      const modeOpts: Array<{
+        id: "per_collection" | "unified";
+        title: string;
+        desc: string;
+      }> = [
+        {
+          id: "per_collection",
+          title: isZh ? "按 Zotero 顶级文件夹分专题" : "Group by top folders",
+          desc: isZh
+            ? "每个顶级文件夹对应一个专题分区"
+            : "Each top collection maps to a topic zone",
+        },
+        {
+          id: "unified",
+          title: isZh
+            ? "全部放一起 + Base 筛选"
+            : "Unified folder + Base filters",
+          desc: isZh
+            ? "不拆分子文件夹，在总表直接筛选"
+            : "All papers in one folder, slice in Base",
+        },
+      ];
+      const modeBtns: HTMLButtonElement[] = [];
+      for (const opt of modeOpts) {
+        const card = modeGrid.createEl("button", {
+          cls: `pf-mode-choice-card${curMode === opt.id ? " is-selected" : ""}`,
+          attr: { type: "button" },
+        });
+        modeBtns.push(card);
+        card.createEl("span", { cls: "pf-mode-choice-title", text: opt.title });
+        card.createEl("span", { cls: "pf-mode-choice-desc", text: opt.desc });
+        card.addEventListener("click", () => {
+          settings.domain_mode = opt.id;
+          settings.zotero_source_mode = "sqlite";
+          for (const b of modeBtns) b.classList.remove("is-selected");
+          card.classList.add("is-selected");
+          void this.plugin.saveSettings();
+        });
+      }
+    }
+
+    const actionRow = inlineCard.createDiv({ cls: "pf-lib-inline-actions" });
+    const saveBtn = actionRow.createEl("button", {
+      cls: "pf-btn pf-btn-primary",
+      text:
+        this._setupOperation === "running"
+          ? t("setup_library_syncing")
+          : t("library_save_and_sync"),
+      attr: { type: "button", "data-pf-testid": "library-save-sync-btn" },
+    }) as HTMLButtonElement;
+    const scopeCheck = evaluateZoteroImportScope({
+      totalPapers: totalDetected,
+      collections: listCols,
+      selected: settings.zotero_selected_collections,
+    });
+    saveBtn.disabled =
+      this._setupOperation === "running" ||
+      (!useLegacyBbt && listCols.length > 0 && scopeCheck.requiresFolderChoice);
+    saveBtn.addEventListener("click", () => {
+      this._applyLibraryConfiguration({
+        autoCompleteOnSuccess: true,
+        stayInPlace: true,
+      });
+    });
+
+    const syncNowBtn = actionRow.createEl("button", {
+      cls: "pf-btn pf-btn-secondary",
+      text: t("library_sync_now"),
+      attr: { type: "button", "data-pf-testid": "library-sync-now-btn" },
+    }) as HTMLButtonElement;
+    syncNowBtn.disabled = this._setupOperation === "running";
+    syncNowBtn.addEventListener("click", () => {
+      this._runManualSync();
+    });
+
+    const advDetails = inlineCard.createEl("details", {
+      cls: "pf-adv-inline-details",
+    });
+    advDetails.createEl("summary", { text: t("library_advanced_folders") });
+    const advBody = advDetails.createDiv({ cls: "pf-setup-folder-grid" });
+    for (const [key, labelKey, fallback] of [
+      ["literature_dir", "dir_notes", "Literature"],
+      ["resources_dir", "dir_resources", "Resources"],
+      ["base_dir", "dir_base", "Bases"],
+      ["system_dir", "dir_system", ".paperforge"],
+    ] as const) {
+      const f = advBody.createDiv({ cls: "pf-setup-field" });
+      f.createEl("label", { text: t(labelKey) });
+      const inp = f.createEl("input", {
+        cls: "pf-setup-input",
+        attr: { type: "text", placeholder: fallback },
+      }) as HTMLInputElement;
+      inp.value = String(
+        (settings as unknown as Record<string, unknown>)[key] || fallback
+      );
+      inp.addEventListener("change", () => {
+        (settings as unknown as Record<string, unknown>)[key] =
+          inp.value.trim() || fallback;
+        void this.plugin.saveSettings();
+      });
+    }
+    const bbtBtn = advDetails.createEl("button", {
+      cls: "pf-btn pf-btn-secondary",
+      text: useLegacyBbt
+        ? t("settings_zotero_switch_sqlite")
+        : t("settings_zotero_switch_bbt"),
+      attr: { type: "button" },
+    });
+    bbtBtn.addEventListener("click", () => {
+      settings.zotero_source_mode = useLegacyBbt ? "sqlite" : "bbt";
+      void this.plugin.saveSettings();
+      this.display();
     });
   }
 
@@ -2912,6 +3141,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         import("./client/paperforge-client").LocalEmbedStatusDto | null
       >;
       retryAutoEmbed?: () => Promise<void>;
+      pauseAutoEmbed?: () => Promise<{ paused: boolean; cancelled: number }>;
+      resumeAutoEmbed?: () => Promise<{ started: boolean }>;
     } | null;
 
     const paintStatus = (
@@ -2926,7 +3157,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         });
         return;
       }
-      if (!st || st.status === "not_installed") {
+      if (!st) {
+        statusHost.createDiv({
+          cls: "pf-local-embed-status is-downloading",
+          text: t("local_embed_status_checking"),
+          attr: { "data-pf-testid": "local-embed-status-checking" },
+        });
+        return;
+      }
+      if (st.status === "not_installed") {
         statusHost.createDiv({
           cls: "pf-local-embed-status is-downloading",
           text: t("local_embed_status_downloading")
@@ -2970,7 +3209,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             st.error || (isZh ? "未知错误" : "Unknown error")
           ),
         });
-        const retryBtn = box.createEl("button", {
+        const errBtns = box.createDiv({ cls: "pf-local-embed-err-actions" });
+        const retryBtn = errBtns.createEl("button", {
           cls: "pf-local-embed-retry-btn",
           text: t("local_embed_retry"),
           attr: { type: "button", "data-pf-testid": "local-embed-retry-btn" },
@@ -2980,8 +3220,23 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             await cli?.retryAutoEmbed?.();
             const refreshed = (await cli?.getLocalEmbedStatus?.()) ?? null;
             paintStatus(refreshed);
+            if (refreshed?.active_job_kind === "embed") startPolling();
           })();
         });
+        if (typeof cli?.pauseAutoEmbed === "function") {
+          const skipBtn = errBtns.createEl("button", {
+            cls: "pf-btn pf-btn-ghost pf-local-embed-skip-btn",
+            text: t("local_embed_skip_for_now"),
+            attr: { type: "button", "data-pf-testid": "local-embed-pause-btn" },
+          });
+          skipBtn.addEventListener("click", () => {
+            void (async () => {
+              await cli.pauseAutoEmbed?.();
+              const refreshed = (await cli.getLocalEmbedStatus?.()) ?? null;
+              paintStatus(refreshed);
+            })();
+          });
+        }
         return;
       }
       const epLabel = st.active_ep || "CPUExecutionProvider";
@@ -2990,6 +3245,107 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         text: t("local_embed_status_ready").replace("{ep}", epLabel),
         attr: { "data-pf-testid": "local-embed-status-ready" },
       });
+
+      // ── Vector Build Control Strip (calm, explicit, pauseable) ──
+      const isEmbedding = st.active_job_kind === "embed";
+      const pendingCnt = Number(st.pending_papers ?? 0);
+      const estMins = Math.max(1, Number(st.estimated_minutes ?? 1));
+      if (isEmbedding) {
+        const cur = Number(st.build_current ?? 0);
+        const tot = Math.max(1, Number(st.build_total ?? st.ocr_done ?? 1));
+        const pct = Math.min(100, Math.max(4, Math.round((cur / tot) * 100)));
+        const taskBar = statusHost.createDiv({
+          cls: "pf-local-embed-task-bar is-running",
+          attr: { "data-pf-testid": "local-embed-task-bar" },
+        });
+        const top = taskBar.createDiv({ cls: "pf-local-embed-task-top" });
+        top.createEl("span", {
+          text: t("local_embed_status_running")
+            .replace("{cur}", String(cur))
+            .replace("{tot}", String(tot)),
+        });
+        const pauseBtn = top.createEl("button", {
+          cls: "pf-btn pf-btn-secondary",
+          text: t("local_embed_pause_build"),
+          attr: { type: "button", "data-pf-testid": "local-embed-pause-btn" },
+        });
+        pauseBtn.addEventListener("click", () => {
+          void (async () => {
+            await cli?.pauseAutoEmbed?.();
+            stopPolling();
+            const refreshed = (await cli?.getLocalEmbedStatus?.()) ?? null;
+            paintStatus(refreshed);
+          })();
+        });
+        const bar = taskBar.createDiv({ cls: "pf-local-embed-progress" });
+        const fill = bar.createDiv({ cls: "pf-local-embed-progress-fill" });
+        fill.style.width = `${pct}%`;
+      } else if (st.paused && pendingCnt > 0) {
+        const taskBar = statusHost.createDiv({
+          cls: "pf-local-embed-task-bar is-paused",
+          attr: { "data-pf-testid": "local-embed-task-bar" },
+        });
+        taskBar.createEl("span", {
+          cls: "pf-local-embed-task-msg",
+          text: t("local_embed_status_paused").replace(
+            "{pending}",
+            String(pendingCnt)
+          ),
+        });
+        const resumeBtn = taskBar.createEl("button", {
+          cls: "pf-btn pf-btn-primary",
+          text: t("local_embed_resume_build"),
+          attr: { type: "button", "data-pf-testid": "local-embed-resume-btn" },
+        });
+        resumeBtn.addEventListener("click", () => {
+          void (async () => {
+            await cli?.resumeAutoEmbed?.();
+            const refreshed = (await cli?.getLocalEmbedStatus?.()) ?? null;
+            paintStatus(refreshed);
+            startPolling();
+          })();
+        });
+      } else if (st.needs_manual_rebuild) {
+        const taskBar = statusHost.createDiv({
+          cls: "pf-local-embed-task-bar is-confirm",
+          attr: { "data-pf-testid": "local-embed-task-bar" },
+        });
+        const tpl = st.is_model_switch
+          ? t("local_embed_rebuild_prompt_switch")
+          : t("local_embed_rebuild_prompt_backlog");
+        taskBar.createEl("span", {
+          cls: "pf-local-embed-task-msg",
+          text: tpl
+            .replace("{count}", String(pendingCnt))
+            .replace("{mins}", String(estMins)),
+        });
+        const btnRow = taskBar.createDiv({
+          cls: "pf-local-embed-task-actions",
+        });
+        const startBtn = btnRow.createEl("button", {
+          cls: "pf-btn pf-btn-primary",
+          text: t("local_embed_start_build"),
+          attr: { type: "button", "data-pf-testid": "local-embed-start-btn" },
+        });
+        startBtn.addEventListener("click", () => {
+          void (async () => {
+            await cli?.resumeAutoEmbed?.();
+            const refreshed = (await cli?.getLocalEmbedStatus?.()) ?? null;
+            paintStatus(refreshed);
+            startPolling();
+          })();
+        });
+      } else if (
+        st.ocr_done !== undefined &&
+        pendingCnt === 0 &&
+        !st.is_model_switch
+      ) {
+        statusHost.createDiv({
+          cls: "pf-local-embed-task-bar is-uptodate",
+          text: t("local_embed_status_uptodate"),
+          attr: { "data-pf-testid": "local-embed-task-bar" },
+        });
+      }
     };
 
     const stopPolling = () => {
@@ -3017,7 +3373,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             return;
           }
           paintStatus(st);
-          if (st?.status === "ready" || st?.status === "error") {
+          const stillBusy =
+            st?.status === "not_installed" ||
+            st?.status === "downloading" ||
+            st?.active_job_kind === "embed" ||
+            st?.active_job_kind === "embed.model_install";
+          if (!stillBusy && st) {
             stopPolling();
           }
         });
@@ -3030,7 +3391,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         paintStatus(st);
         if (
           st &&
-          (st.status === "not_installed" || st.status === "downloading")
+          (st.status === "not_installed" ||
+            st.status === "downloading" ||
+            st.active_job_kind === "embed" ||
+            st.active_job_kind === "embed.model_install")
         ) {
           startPolling();
         }
@@ -3047,17 +3411,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         settings.vector_db_provider_type = "onnx_local";
         settings.vector_db_api_base = "local://onnx/gte-multilingual-base";
         settings.vector_db_api_model = "onnx-community/gte-multilingual-base";
-        paintStatus({
-          enabled: true,
-          provider_type: "onnx_local",
-          status: "downloading",
-          model_id: "gte-multilingual-base-int8",
-          total_bytes: 345 * 1024 * 1024,
-          downloaded_bytes: 0,
-          progress_pct: 0,
-          error: "",
-          active_ep: "",
-        });
+        paintStatus(null);
       } else if (settings.vector_db_provider_type === "onnx_local") {
         stopPolling();
         settings.vector_db_provider_type = "openai_sdk";
@@ -3081,7 +3435,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             if (
               !st ||
               st.status === "not_installed" ||
-              st.status === "downloading"
+              st.status === "downloading" ||
+              st.active_job_kind === "embed" ||
+              st.active_job_kind === "embed.model_install"
             ) {
               startPolling();
             }
@@ -3847,10 +4203,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const bsStatus = (panelDetails.build_state?.status as string) ?? "idle";
     const dbStatus = this._memoryDbStatusText(env, bsStatus);
     const backend = "vec0";
+    const isLocalMem =
+      Boolean(this.plugin.settings.local_embedding_enabled) &&
+      (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
+        "onnx_local";
     const apiKeyConfigured = Boolean(panelDetails.api_key_configured);
-    const apiKeyStatus = apiKeyConfigured
-      ? t("api_key_set") || "Configured"
-      : t("api_key_missing") || "Not configured";
+    const apiKeyStatus = isLocalMem
+      ? t("local_embed_api_key_local_na")
+      : apiKeyConfigured
+        ? t("api_key_set") || "Configured"
+        : t("api_key_missing") || "Not configured";
 
     const infoCard = body.createDiv({ cls: "pf-sr-info-card" });
     const rows: [string, string][] = [
@@ -3864,15 +4226,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       row.createEl("span", { cls: "pf-sr-info-value", text: value });
     }
 
-    // ── Configuration (single collapsible section) ──
+    // ── Configuration (Local ONNX primary, Cloud API collapsed when local is on) ──
     const isZhMem = t("nav_close") === "关闭";
-    const cfgOpen = !apiKeyConfigured;
+    const cfgOpen = !isLocalMem && !apiKeyConfigured;
     this._renderLocalEmbeddingCard(body, isZhMem);
     const cfgSection = body.createDiv({ cls: "pf-sr-cfg" });
     const cfgHead = cfgSection.createDiv({ cls: "pf-sr-cfg-head" });
     cfgHead.createEl("span", {
       cls: "pf-sr-cfg-title",
-      text: t("sr_config_label") || "\u914d\u7f6e",
+      text: isLocalMem
+        ? t("local_embed_cloud_toggle")
+        : t("sr_config_label") || "\u914d\u7f6e",
     });
     const cfgIcon = cfgHead.createEl("span", {
       cls: "pf-sr-cfg-icon",
@@ -6618,6 +6982,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       foundationEnv = this._setupRequiredEnvelope();
     }
     const libraryEnv = envelopes["library"] ?? createUnknownEnvelope("library");
+    if (
+      !this._zoteroDetectData &&
+      !this._zoteroDetectBusy &&
+      (libraryEnv.user_state !== "ready" ||
+        Boolean(this.plugin.settings.zotero_data_dir))
+    ) {
+      this._maybeAutoDetectZotero();
+    }
     const pfState = this.plugin as unknown as {
       isDaemonUpdating?: () => boolean;
       isRuntimeUpdating?: () => boolean;
@@ -6814,7 +7186,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this._startSetupJourney(1, true);
           break;
         case "connect_zotero":
-          this._startSetupJourney(2);
+          if (foundationEnv.user_state === "ready") {
+            this._handleCardNavigation("library");
+          } else {
+            this._startSetupJourney(2);
+          }
           break;
         case "retry_sync":
           this._runManualSync();
@@ -6952,19 +7328,28 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
 
     const memEnv = envelopes["memory"] ?? createUnknownEnvelope("memory");
+    const isLocalMemOverview =
+      Boolean(this.plugin.settings.local_embedding_enabled) &&
+      (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
+        "onnx_local";
+    const memSentence = isLocalMemOverview
+      ? isZh
+        ? `本地离线模型（gte-multilingual-base）· ${this._getModuleConsequence("memory", memEnv)}`
+        : `Local offline model · ${this._getModuleConsequence("memory", memEnv)}`
+      : this.plugin.settings.vector_db_api_model
+        ? `${this.plugin.settings.vector_db_api_model} · ${this._getModuleConsequence("memory", memEnv)}`
+        : memEnv.user_state === "ready"
+          ? undefined
+          : isZh
+            ? "建立全文与图表语义关联，支持本地离线模型或云端 API（按需启用）"
+            : "Enable semantic fulltext search via local offline model or cloud API (optional)";
     this._renderOverviewNavRow(
       optList,
       "memory",
       t("cc_module_memory") ||
         (isZh ? "语义检索服务 (Embedding)" : "Smart Retrieval (Embedding)"),
       memEnv,
-      this.plugin.settings.vector_db_api_model
-        ? `${this.plugin.settings.vector_db_api_model} · ${this._getModuleConsequence("memory", memEnv)}`
-        : memEnv.user_state === "ready"
-          ? undefined
-          : isZh
-            ? "建立全文与图表语义关联，支持云端模型或本地 Ollama（按需启用）"
-            : "Enable semantic fulltext search across your library via cloud API or local Ollama (optional)"
+      memSentence
     );
 
     const agentEnv = this._getAgentPlaceholderEnvelope();
@@ -8421,6 +8806,29 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         },
       });
       scopeBoxEl = picker.boxEl;
+    } else if (!this._zoteroDetectBusy) {
+      const retryWrap = c1.createDiv({ cls: "pf-lib-detect-empty-row" });
+      retryWrap.createEl("span", {
+        cls: this._zoteroDetectError
+          ? "pf-setup-warn"
+          : "setting-item-description",
+        text: this._zoteroDetectError
+          ? t("library_folders_detect_error").replace(
+              "{err}",
+              this._zoteroDetectError
+            )
+          : t("settings_zotero_sync_all_hint"),
+      });
+      retryWrap
+        .createEl("button", {
+          cls: "pf-btn pf-btn-secondary",
+          text: t("library_folders_retry"),
+          attr: { type: "button", "data-pf-testid": "zotero-detect-retry-btn" },
+        })
+        .addEventListener("click", () => {
+          this._maybeAutoDetectZotero(true);
+          this.display();
+        });
     }
 
     // Seamless Engine Auto-Pipeline notice/progress inside Card 1
@@ -9627,12 +10035,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _maybeAutoDetectZotero(force = false): void {
-    const client = this.getClient?.();
+    const client = this._tryGetClient();
     if (!client || typeof client.zoteroDetect !== "function") return;
     if (this._zoteroDetectBusy) return;
     if (this._zoteroDetectRan && !force) return;
     this._zoteroDetectRan = true;
     this._zoteroDetectBusy = true;
+    this._zoteroDetectError = null;
     const hint = (this.plugin.settings.zotero_data_dir || "").trim();
     void client
       .zoteroDetect(hint || undefined)
@@ -9640,11 +10049,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         // Keep auto-detected Zotero path in memory only until the user
         // confirms setup/save so unconfigured vaults never leak a configured path.
         this._zoteroDetectData = res;
+        if (!res?.found && hint && fs.existsSync(hint)) {
+          this._zoteroDetectError =
+            t("nav_close") === "关闭"
+              ? "未在该目录检测到 zotero.sqlite"
+              : "No zotero.sqlite found in this folder";
+        }
       })
-      .catch(() => undefined)
+      .catch((err) => {
+        this._zoteroDetectError = this._formatSetupFailure(err);
+      })
       .finally(() => {
         this._zoteroDetectBusy = false;
-        this.display();
+        this.refreshIfOpen();
       });
   }
 
@@ -9957,12 +10374,35 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               onScopeChange: redrawPreview,
             });
           } else {
-            body.createEl("p", {
-              cls: "setting-item-description",
+            const emptyRow = body.createDiv({ cls: "pf-lib-detect-empty-row" });
+            emptyRow.createEl("span", {
+              cls: this._zoteroDetectError
+                ? "pf-setup-warn"
+                : "setting-item-description",
               text: this._zoteroDetectBusy
                 ? t("settings_zotero_scanning_cols")
-                : t("settings_zotero_sync_all_hint"),
+                : this._zoteroDetectError
+                  ? t("library_folders_detect_error").replace(
+                      "{err}",
+                      this._zoteroDetectError
+                    )
+                  : t("settings_zotero_sync_all_hint"),
             });
+            if (!this._zoteroDetectBusy) {
+              emptyRow
+                .createEl("button", {
+                  cls: "pf-btn pf-btn-secondary",
+                  text: t("library_folders_retry"),
+                  attr: {
+                    type: "button",
+                    "data-pf-testid": "zotero-detect-retry-btn",
+                  },
+                })
+                .addEventListener("click", () => {
+                  this._maybeAutoDetectZotero(true);
+                  this.display();
+                });
+            }
           }
 
           body.createEl("p", {

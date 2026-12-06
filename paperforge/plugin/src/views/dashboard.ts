@@ -558,6 +558,7 @@ export class PaperForgeStatusView extends ItemView {
               getActiveBackgroundTasks?: () => ActiveBackgroundTask[];
               openPaperPdf?: (key: string) => Promise<void>;
               openOcrDiagnostic?: (key?: string) => void;
+              pauseEmbedBuild?: () => Promise<void>;
             }
           >;
         };
@@ -583,6 +584,17 @@ export class PaperForgeStatusView extends ItemView {
         row.createEl("span", {
           cls: "pf-activity-strip-count pf-tnum",
           text: `${task.current}/${task.total}`,
+        });
+      }
+      if (task.kind === "embed" && plugin?.pauseEmbedBuild) {
+        const pauseBtn = row.createEl("button", {
+          cls: "pf-activity-strip-link",
+          type: "button",
+          text: t("status_pause_task"),
+          attr: { "data-pf-testid": "activity-pause-embed" },
+        });
+        pauseBtn.addEventListener("click", () => {
+          void plugin.pauseEmbedBuild?.();
         });
       }
       if (task.key) {

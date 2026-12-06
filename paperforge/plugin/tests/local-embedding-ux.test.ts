@@ -361,4 +361,151 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     hostPoll.remove();
     vi.useRealTimers();
   });
+
+  it("renders manual rebuild confirmation, running pause button, and paused resume button calmly", async () => {
+    setLanguage({} as never, "zh");
+    let statusObj: Record<string, unknown> = {
+      enabled: true,
+      provider_type: "onnx_local",
+      status: "ready",
+      model_ready: true,
+      active_ep: "CPUExecutionProvider",
+      active_job_kind: "",
+      pending_papers: 947,
+      ocr_done: 947,
+      is_model_switch: true,
+      needs_manual_rebuild: true,
+      paused: false,
+      estimated_minutes: 79,
+      error: "",
+    };
+    const pauseAutoEmbed = vi.fn(async () => {
+      statusObj = {
+        ...statusObj,
+        active_job_kind: "",
+        needs_manual_rebuild: false,
+        paused: true,
+      };
+      return { paused: true, cancelled: 1 };
+    });
+    const resumeAutoEmbed = vi.fn(async () => {
+      statusObj = {
+        ...statusObj,
+        active_job_kind: "embed",
+        build_current: 12,
+        build_total: 947,
+        needs_manual_rebuild: false,
+        paused: false,
+      };
+      return { started: true };
+    });
+
+    const plugin = {
+      settings: {
+        local_embedding_enabled: true,
+        vector_db_provider_type: "onnx_local",
+      },
+      saveSettings: vi.fn(async () => undefined),
+      getClient: () => ({
+        getLocalEmbedStatus: async () => statusObj,
+        pauseAutoEmbed,
+        resumeAutoEmbed,
+      }),
+    };
+    const tab = new PaperForgeSettingTab({} as never, plugin as never);
+    const host = document.createElement("div");
+    (
+      tab as unknown as {
+        _renderLocalEmbeddingCard: (h: HTMLElement, z: boolean) => void;
+      }
+    )._renderLocalEmbeddingCard(host, true);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const startBtn = host.querySelector(
+      '[data-pf-testid="local-embed-start-btn"]'
+    ) as HTMLButtonElement;
+    expect(startBtn).not.toBeNull();
+    expect(host.textContent).toContain("947");
+    expect(host.textContent).toContain("79");
+    startBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(resumeAutoEmbed).toHaveBeenCalledTimes(1);
+
+    const pauseBtn = host.querySelector(
+      '[data-pf-testid="local-embed-pause-btn"]'
+    ) as HTMLButtonElement;
+    expect(pauseBtn).not.toBeNull();
+    expect(host.textContent).toContain("12/947");
+    pauseBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pauseAutoEmbed).toHaveBeenCalledTimes(1);
+
+    const resumeBtn = host.querySelector(
+      '[data-pf-testid="local-embed-resume-btn"]'
+    ) as HTMLButtonElement;
+    expect(resumeBtn).not.toBeNull();
+    expect(host.textContent).toContain("已暂停本地向量构建");
+  });
+
+  it("renders inline Zotero folder picker and error retry button inside _renderLibraryDetail", async () => {
+    setLanguage({} as never, "zh");
+    const zoteroDetect = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("sqlite busy"))
+      .mockResolvedValueOnce({
+        found: true,
+        zotero_dir: "D:\\Zotero",
+        total_papers: 120,
+        collections: [
+          {
+            key: "COL1",
+            name: "骨科",
+            path: "骨科",
+            direct_item_count: 80,
+            item_count: 80,
+            top_level: true,
+          },
+        ],
+      });
+    const plugin = {
+      settings: {
+        zotero_data_dir: "D:\\Zotero",
+        zotero_source_mode: "sqlite",
+        zotero_selected_collections: ["COL1"],
+        domain_mode: "per_collection",
+        literature_dir: "Literature",
+        resources_dir: "Resources",
+        base_dir: "Bases",
+        system_dir: ".paperforge",
+      },
+      saveSettings: vi.fn(async () => undefined),
+      getClient: () => ({
+        zoteroDetect,
+      }),
+    };
+    const tab = new PaperForgeSettingTab(
+      { vault: { adapter: { basePath: "" } } } as never,
+      plugin as never
+    );
+    const el = document.createElement("div");
+    tab._renderLibraryDetail(el);
+    await new Promise((r) => setTimeout(r, 20));
+    // Re-render after failed detect shows error + retry button (did NOT latch _zoteroDetectRan=true)
+    const elErr = document.createElement("div");
+    tab._renderLibraryDetail(elErr);
+    const retryBtn = elErr.querySelector(
+      '[data-pf-testid="zotero-detect-retry-btn"]'
+    ) as HTMLButtonElement;
+    expect(retryBtn).not.toBeNull();
+    retryBtn.click();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(zoteroDetect).toHaveBeenCalledTimes(2);
+
+    const elOk = document.createElement("div");
+    tab._renderLibraryDetail(elOk);
+    expect(
+      elOk.querySelector('[data-pf-testid="zotero-folder-scope-box"]')
+    ).not.toBeNull();
+    expect(elOk.textContent).toContain("骨科");
+  });
 });

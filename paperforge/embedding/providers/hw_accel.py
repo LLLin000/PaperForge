@@ -36,7 +36,7 @@ def compute_thread_budget(
     # Estimate physical cores conservatively on SMT/HT laptops.
     phys_est = max(1, logical // 2) if logical >= 4 else logical
     if mode == "background":
-        return min(max(2, phys_est), 6) if logical >= 2 else 1
+        return min(max(2, phys_est // 2), 4) if logical >= 4 else (2 if logical >= 2 else 1)
     return min(max(2, phys_est + 2), 8) if logical >= 2 else 1
 
 

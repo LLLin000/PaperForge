@@ -341,16 +341,39 @@ const LANG: Record<string, Record<string, string>> = {
     local_embed_desc_size:
       "Downloads a ~325 MB multilingual model (gte-multilingual-base) automatically in the background. Zero API key or usage cost.",
     local_embed_desc_auto:
-      "Once installed, new or rebuilt OCR papers are embedded automatically in the background; only errors are surfaced here.",
+      "Once installed, new or rebuilt OCR papers are embedded automatically in the background; large or cross-model full rebuilds always ask you first.",
     local_embed_status_disabled:
       "Local embedding is off (enable above to auto-install & sync).",
+    local_embed_status_checking: "Checking local model & vector index status…",
     local_embed_status_downloading:
       "Downloading local model in background… {pct}% ({dl} / {tot} MB)",
-    local_embed_status_ready:
-      "Local model ready · Auto-maintaining in background ({ep})",
+    local_embed_status_ready: "Local model ready · Hardware: {ep}",
     local_embed_status_error: "Local embedding error: {err}",
     local_embed_retry: "Retry",
-    local_embed_cloud_toggle: "Or use Cloud / Custom Embedding API (Advanced)",
+    local_embed_skip_for_now: "Pause for now",
+    local_embed_start_build: "Start local build",
+    local_embed_pause_build: "Pause build",
+    local_embed_resume_build: "Resume build",
+    local_embed_rebuild_prompt_switch:
+      "Switched to local model: {count} OCR papers ready to re-index (~{mins} min on CPU, pause anytime).",
+    local_embed_rebuild_prompt_backlog:
+      "{count} OCR papers are waiting for local vectors (~{mins} min on CPU, pause anytime).",
+    local_embed_status_running: "Building local vectors: {cur}/{tot} papers",
+    local_embed_status_paused:
+      "Local vector build paused ({pending} papers pending) · Reading & keyword search unaffected",
+    local_embed_status_uptodate:
+      "✓ Local vectors up to date · New OCR papers auto-sync incrementally",
+    local_embed_api_key_local_na: "Local offline (no API key needed)",
+    local_embed_cloud_toggle: "Cloud / Custom Embedding API (Optional)",
+    library_folders_retry: "Rescan folders",
+    library_folders_detect_error: "Failed to scan Zotero folders: {err}",
+    library_save_and_sync: "Save & Sync",
+    library_sync_now: "Sync Now",
+    library_zotero_folder_heading: "Zotero Library & Sync Scope",
+    library_advanced_folders: "Advanced: Vault folders, BBT mode & EasyScholar",
+    status_pause_task: "Pause",
+    status_embed_paused_notice:
+      "Local vector build paused. You can resume anytime in Settings.",
     retrieval_deep_enter_hint: "Press Enter to run deep search",
     retrieval_search_cancel: "Cancel",
     retrieval_results_count: "{n} result(s)",
@@ -2616,15 +2639,38 @@ const LANG: Record<string, Record<string, string>> = {
     local_embed_desc_size:
       "开启后将在后台自动下载约 325 MB 的多语言本地模型（gte-multilingual-base），无需 API Key，零使用成本。",
     local_embed_desc_auto:
-      "安装完成后，新增或重建 OCR 文献将全自动在后台更新向量索引，无需手动干预；仅出现异常时会在此处准确提示状态与修复按钮。",
+      "安装完成后，新增或重建 OCR 文献将全自动在后台更新向量索引；全库或跨模型重建需您手动确认，随时可暂停，不卡顿日常使用。",
     local_embed_status_disabled:
       "未启用本地向量模型（开启上方开关即可自动下载并后台维护）。",
+    local_embed_status_checking: "正在检查本地模型与向量索引状态…",
     local_embed_status_downloading:
       "正在后台下载本地模型… {pct}% ({dl} / {tot} MB)",
-    local_embed_status_ready: "本地模型已就绪 · 后台自动维护中（加速：{ep}）",
+    local_embed_status_ready: "本地模型已就绪（运行设备：{ep}）",
     local_embed_status_error: "下载或自动向量化异常：{err}",
     local_embed_retry: "重试",
-    local_embed_cloud_toggle: "或使用云端 / 自定义向量 API（高级）",
+    local_embed_skip_for_now: "暂不构建",
+    local_embed_start_build: "开始本地构建",
+    local_embed_pause_build: "暂停构建",
+    local_embed_resume_build: "继续构建",
+    local_embed_rebuild_prompt_switch:
+      "已切换为本地模型，当前库有 {count} 篇已完成 OCR 的文献待生成本地向量（预计约 {mins} 分钟，随时可暂停）。",
+    local_embed_rebuild_prompt_backlog:
+      "当前有 {count} 篇已完成 OCR 的文献待生成本地向量（预计约 {mins} 分钟，随时可暂停）。",
+    local_embed_status_running: "正在生成本地向量：{cur}/{tot} 篇",
+    local_embed_status_paused:
+      "已暂停本地向量构建（待处理 {pending} 篇）· 不影响阅读与关键词检索",
+    local_embed_status_uptodate:
+      "✓ 本地向量已与当前文献库同步 · 新增 OCR 文献将自动增量更新",
+    local_embed_api_key_local_na: "本地离线（无需 API Key）",
+    local_embed_cloud_toggle: "云端 / 自定义向量 API（可选）",
+    library_folders_retry: "重新扫描文件夹",
+    library_folders_detect_error: "读取 Zotero 文件夹失败：{err}",
+    library_save_and_sync: "保存并同步",
+    library_sync_now: "立即同步",
+    library_zotero_folder_heading: "Zotero 连接与同步文件夹",
+    library_advanced_folders: "进阶设置：Vault 目录名、旧版 BBT 与 EasyScholar",
+    status_pause_task: "暂停",
+    status_embed_paused_notice: "已暂停本地向量构建，可随时在设置中继续。",
     retrieval_deep_enter_hint: "按 Enter 执行深度检索",
     retrieval_search_cancel: "取消",
     retrieval_results_count: "{n} 个结果",

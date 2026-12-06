@@ -1121,6 +1121,7 @@ export interface LocalEmbedStatusDto {
   enabled: boolean;
   provider_type: string;
   status: "not_installed" | "downloading" | "ready" | "error";
+  model_ready?: boolean;
   model_id: string;
   model_dir?: string;
   total_bytes: number;
@@ -1128,6 +1129,17 @@ export interface LocalEmbedStatusDto {
   progress_pct: number;
   active_ep: string;
   active_job_kind?: string;
+  active_job_id?: string;
+  build_current?: number;
+  build_total?: number;
+  paused?: boolean;
+  ocr_done?: number;
+  embedded_papers?: number;
+  pending_papers?: number;
+  is_model_switch?: boolean;
+  stored_endpoint?: string;
+  needs_manual_rebuild?: boolean;
+  estimated_minutes?: number;
   error: string;
 }
 
@@ -2948,6 +2960,30 @@ export class PaperForgeClient {
       await this._transport.rpc({ op: "embed.retry_auto" });
     } catch {
       // Surface via subsequent status refresh
+    }
+  }
+
+  async pauseAutoEmbed(): Promise<{ paused: boolean; cancelled: number }> {
+    if (typeof this._transport.rpc !== "function") {
+      return { paused: false, cancelled: 0 };
+    }
+    try {
+      const raw = await this._transport.rpc({ op: "embed.pause_auto" });
+      return JSON.parse(raw) as { paused: boolean; cancelled: number };
+    } catch {
+      return { paused: false, cancelled: 0 };
+    }
+  }
+
+  async resumeAutoEmbed(): Promise<{ started: boolean }> {
+    if (typeof this._transport.rpc !== "function") {
+      return { started: false };
+    }
+    try {
+      const raw = await this._transport.rpc({ op: "embed.resume_auto" });
+      return JSON.parse(raw) as { started: boolean };
+    } catch {
+      return { started: false };
     }
   }
 

@@ -40,6 +40,7 @@ def test_ep_priority_and_cpu_budget() -> None:
     ]
     bg = compute_thread_budget(mode="background", cpu_count=16)
     fg = compute_thread_budget(mode="interactive", cpu_count=16)
+    assert bg == 4
     assert 2 <= bg <= 6
     assert bg <= fg <= 8
 
@@ -211,3 +212,45 @@ def test_resolve_embedding_provider_onnx_local(monkeypatch, tmp_path: Path) -> N
     prov = resolve_embedding_provider(vault)
     assert isinstance(prov, OnnxLocalEmbeddingProvider)
     assert prov.dimension == 512
+
+
+def test_onnx_local_disables_tokenizers_parallelism(monkeypatch, tmp_path: Path) -> None:
+    import os
+
+    monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
+    model_dir = tmp_path / "m"
+    model_dir.mkdir()
+    (model_dir / "model_int8.onnx").write_bytes(b"fake")
+    (model_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    class FakeTokenizer:
+        @classmethod
+        def from_file(cls, _path: str):
+            return cls()
+
+        def enable_truncation(self, max_length: int) -> None:
+            pass
+
+        def token_to_id(self, _tok: str):
+            return 0
+
+        def enable_padding(self, pad_id: int, pad_token: str) -> None:
+            pass
+
+    class FakeSess:
+        def get_outputs(self):
+            return [types.SimpleNamespace(name="sentence_embedding")]
+
+        def get_inputs(self):
+            return []
+
+    monkeypatch.setitem(sys.modules, "tokenizers", types.SimpleNamespace(Tokenizer=FakeTokenizer))
+    monkeypatch.setattr(
+        "paperforge.embedding.providers.onnx_local.create_ort_session",
+        lambda *_a, **_kw: (FakeSess(), "CPUExecutionProvider"),
+    )
+
+    prov = OnnxLocalEmbeddingProvider(model_dir=model_dir, idle_unload_s=0)
+    with prov._lock:
+        prov._ensure_loaded_locked()
+    assert os.environ.get("TOKENIZERS_PARALLELISM") == "false"
