@@ -1964,7 +1964,7 @@ const LANG: Record<string, Record<string, string>> = {
       "Will sync your entire Zotero library (you can select specific collections anytime).",
     settings_zotero_switch_sqlite:
       "Switch back to direct zotero.sqlite mode (Recommended)",
-    settings_zotero_switch_bbt: "Switch to legacy Better BibTeX JSON mode",
+    settings_zotero_switch_bbt: "Switch to legacy JSON export mode",
     settings_ocr_adv_endpoint:
       "Advanced Endpoint Settings (most users keep the official default)",
     settings_ocr_save_test_btn: "Save & Test Connection",
@@ -3971,7 +3971,7 @@ const LANG: Record<string, Record<string, string>> = {
     settings_zotero_sync_all_hint:
       "将同步你的 Zotero 全部文献（稍后可随时勾选特定分类）。",
     settings_zotero_switch_sqlite: "切换回 zotero.sqlite 免插件直连（推荐）",
-    settings_zotero_switch_bbt: "切换为旧版 Better BibTeX JSON 模式",
+    settings_zotero_switch_bbt: "切换为旧版 JSON 导出兼容模式",
     settings_ocr_adv_endpoint:
       "高级接口设置（普通用户无需修改，默认使用官方接口）",
     settings_ocr_save_test_btn: "保存并测试连接",
