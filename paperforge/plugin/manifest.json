@@ -1,9 +1,9 @@
 {
   "id": "paperforge",
   "name": "PaperForge",
-  "version": "2.0.20",
+  "version": "2.0.21",
   "minAppVersion": "1.11.4",
-  "minEngineVersion": "2.0.20",
+  "minEngineVersion": "2.0.21",
   "description": "Zotero literature pipeline. Sync PDFs, run OCR, and read with AI-assisted deep reading.",
   "author": "Lin Zhaoxuan",
   "authorUrl": "https://github.com/LLLin000",

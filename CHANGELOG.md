@@ -8,6 +8,16 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.21] - 2026-12-06
+
+### Local ONNX OOM Prevention, Moved-Vault Trash Purge, Storage Relocation & OCR Clarity
+
+- **Local ONNX OOM Fix & Real Error Extraction**: Disabled ONNX Runtime `enable_cpu_mem_arena` in background mode (`hw_accel.py`), reduced background batch size to `4` with automatic `batch_size=1` OOM fallback (`onnx_local.py`), and updated Rust `summarize_stderr_line` (`supervisor.rs`) to surface the underlying `ERROR:` / `bad allocation` line rather than trailing `INFO:` logs.
+- **Trash Purge After Vault Copy/Rename**: Updated `list_trash` and `purge_trash_records` (`paperforge/worker/trash.py`) to resolve against the record's actual on-disk `.paperforge/trash/<stamp>/<id>` directory with fail-closed containment checks, fixing items reappearing after purge in copied vaults.
+- **Settings Architecture, OCR Clarity & UIKit Alignment (`paperforge/plugin`)**: Moved the Storage & Trash lifecycle panel from Memory (Embedding) to Installation (`基础环境`), fixed `存储空间` header vertical alignment, eliminated false `"配置 PaddleOCR 密钥"` prompts on already-configured vaults, added a 3-metric OCR status summary + zero-cost local repair banner on `ocr.incomplete`, and aligned the Local Embedding toggle/cards with UIKit pill switch & hairline tokens.
+
+---
+
 ## [2.0.20] - 2026-12-06
 
 ### Calm Local ONNX Build Management, Inline Zotero Folder Controls & Control Center UX Polish

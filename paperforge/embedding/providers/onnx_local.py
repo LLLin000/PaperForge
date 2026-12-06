@@ -59,7 +59,7 @@ class OnnxLocalEmbeddingProvider(EmbeddingProvider):
         model_id: str = DEFAULT_LOCAL_MODEL_ID,
         dimension: int = 768,
         max_length: int = DEFAULT_MAX_LENGTH,
-        batch_size: int = 8,
+        batch_size: int | None = None,
         mode: Literal["interactive", "background"] = "interactive",
         prefer_gpu: bool = True,
         idle_unload_s: float = DEFAULT_IDLE_UNLOAD_S,
@@ -69,7 +69,8 @@ class OnnxLocalEmbeddingProvider(EmbeddingProvider):
         self._model_id = model_id
         self._target_dim = int(dimension) if dimension and dimension > 0 else 768
         self._max_length = max(32, int(max_length))
-        self._batch_size = max(1, int(batch_size))
+        default_bs = 4 if mode == "background" else 8
+        self._batch_size = max(1, int(batch_size if batch_size is not None else default_bs))
         self._mode: Literal["interactive", "background"] = mode
         self._prefer_gpu = prefer_gpu
         self._idle_unload_s = float(idle_unload_s)
@@ -196,7 +197,28 @@ class OnnxLocalEmbeddingProvider(EmbeddingProvider):
                 out: list[list[float] | None] = [None] * n
                 for start in range(0, n, self._batch_size):
                     idxs = order[start : start + self._batch_size]
-                    batch_vecs = self._encode_batch_locked(sess, tok, [texts[i] for i in idxs])
+                    batch_texts = [texts[i] for i in idxs]
+                    try:
+                        batch_vecs = self._encode_batch_locked(sess, tok, batch_texts)
+                    except RuntimeError as exc:
+                        err_low = str(exc).lower()
+                        if len(batch_texts) > 1 and (
+                            "bad allocation" in err_low
+                            or "out of memory" in err_low
+                            or "oom" in err_low
+                        ):
+                            _LOG.warning(
+                                "ONNX batch OOM at batch_size=%d (%s); falling back to batch_size=1.",
+                                len(batch_texts),
+                                exc,
+                            )
+                            self._batch_size = 1
+                            batch_vecs = [
+                                self._encode_batch_locked(sess, tok, [txt])[0]
+                                for txt in batch_texts
+                            ]
+                        else:
+                            raise
                     for pos, vec in zip(idxs, batch_vecs):
                         out[pos] = vec
                 return [v for v in out if v is not None]

@@ -169,11 +169,28 @@ def list_trash(vault: Path) -> list[dict[str, Any]]:
         for ent in entry_dirs:
             manifest_paths.append(Path(ent.path) / MANIFEST_NAME)
 
+    root_resolved = root.resolve()
+
     def _read_one(manifest: Path) -> dict[str, Any] | None:
         try:
             with open(manifest, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            return data if isinstance(data, dict) else None
+            if not isinstance(data, dict):
+                return None
+            rec_dir = manifest.parent.resolve()
+            data["_record_dir"] = str(rec_dir)
+            tp = str(data.get("trash_path") or "").strip()
+            if tp:
+                tp_path = Path(tp)
+                try:
+                    in_root = tp_path.resolve().is_relative_to(root_resolved)
+                except OSError:
+                    in_root = False
+                if not in_root:
+                    rebased = rec_dir / tp_path.name
+                    if rebased.exists() or rebased.is_symlink():
+                        data["trash_path"] = str(rebased)
+            return data
         except FileNotFoundError:
             return None
         except Exception:  # noqa: BLE001 — corrupt manifest skipped
@@ -352,11 +369,18 @@ def purge_trash_records(
         tid = str(record.get("trash_id"))
         if tid not in wanted:
             continue
+        rec_dir_raw = str(record.get("_record_dir") or "").strip()
         trash_path = Path(str(record.get("trash_path") or ""))
         try:
-            if trash_path.is_symlink():
-                raise DangerousPathError("trash_path is a link")
-            record_dir = trash_path.resolve().parent
+            if rec_dir_raw:
+                rec_p = Path(rec_dir_raw)
+                if rec_p.is_symlink():
+                    raise DangerousPathError("record directory is a link")
+                record_dir = rec_p.resolve()
+            else:
+                if trash_path.is_symlink():
+                    raise DangerousPathError("trash_path is a link")
+                record_dir = trash_path.resolve().parent
             if (
                 record_dir == root_resolved
                 or root_resolved not in record_dir.parents

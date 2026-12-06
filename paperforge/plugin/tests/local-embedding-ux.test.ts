@@ -508,4 +508,62 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     ).not.toBeNull();
     expect(elOk.textContent).toContain("骨科");
   });
+
+  it("shows clear 3-row OCR summary & zero-cost repair banner on ocr.incomplete, and puts Storage inside Installation", () => {
+    setLanguage({} as never, "zh");
+    const plugin = {
+      manifest: { version: "2.0.21" },
+      settings: {
+        _paddleocr_configured: true,
+        local_embedding_enabled: true,
+        vector_db_provider_type: "onnx_local",
+      },
+      saveSettings: vi.fn(async () => undefined),
+      getClient: () => ({}),
+    };
+    const tab = new PaperForgeSettingTab(
+      { vault: { adapter: { basePath: "" } } } as never,
+      plugin as never
+    );
+    (
+      tab as unknown as { _capabilityState: Record<string, unknown> }
+    )._capabilityState = {
+      ocr: {
+        module: "ocr",
+        user_state: "action_required",
+        capability_state: "needs_action",
+        severity: "warning",
+        reason: { code: "ocr.incomplete", text: "1 incomplete" },
+        action: {
+          primary: { action_id: "ocr.rebuild_derived", scope_count: 1 },
+        },
+        pipeline_version: "2.1.0",
+        pipeline_version_summary: { total: 972, on_current: 952, stale: 0 },
+        asset_refresh: { local_rebuildable: 0, total_papers: 972 },
+      },
+      memory: {
+        module: "memory",
+        user_state: "ready",
+        capability_state: "ready",
+        severity: "ok",
+        reason: { code: "memory.ready", text: "ok" },
+        details: { build_state: { status: "idle" } },
+      },
+    };
+    const ocrEl = document.createElement("div");
+    tab._renderOcrDetail(ocrEl);
+    expect(
+      ocrEl.querySelector('[data-pf-testid="ocr-status-facts"]')
+    ).not.toBeNull();
+    expect(ocrEl.textContent).toContain("952 / 972 篇");
+    expect(ocrEl.textContent).toContain("1 篇结构产物待本地补全");
+    expect(ocrEl.textContent).toContain("一键本地修复（零 OCR 费用）");
+
+    // Storage panel lives in Installation, NOT Memory
+    const memEl = document.createElement("div");
+    tab._renderMemoryDetail(memEl);
+    expect(
+      memEl.querySelector('[data-pf-testid="storage-lifecycle-panel"]')
+    ).toBeNull();
+  });
 });
