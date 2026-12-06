@@ -206,3 +206,40 @@ class TestRestoreAndPurge:
         with pytest.raises(DangerousPathError):
             restore_trash(vault, "evil01")
         assert outside_src.exists()
+
+    def test_purge_trash_records_succeeds_after_vault_copy(self, tmp_path: Path) -> None:
+        """Copied/renamed vaults keep old absolute trash_path in manifest; purge must still delete local record."""
+        from paperforge.worker.trash import list_trash, purge_trash_records
+
+        vault = _vault(tmp_path)
+        rec_dir = vault / ".paperforge" / "trash" / "20261015T083800Z" / "moved01"
+        rec_dir.mkdir(parents=True)
+        payload = rec_dir / "old_paper"
+        payload.mkdir()
+        (payload / "note.md").write_text("stale", encoding="utf-8")
+        # Manifest still points to original pre-copy vault path
+        (rec_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "trash_id": "moved01",
+                    "operation": "library.prune",
+                    "original_path": str(tmp_path / "OriginalVault" / "old_paper"),
+                    "trash_path": str(
+                        tmp_path
+                        / "OriginalVault"
+                        / ".paperforge"
+                        / "trash"
+                        / "20261015T083800Z"
+                        / "moved01"
+                        / "old_paper"
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
+        records = list_trash(vault)
+        assert len(records) == 1
+        res = purge_trash_records(vault, ["moved01"], records=records)
+        assert res["purged"] == 1
+        assert res["skipped"] == []
+        assert not rec_dir.exists()

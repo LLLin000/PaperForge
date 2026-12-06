@@ -169,11 +169,31 @@ pub fn summarize_stderr_line(stderr: &str, rc: i32) -> String {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    for line in lines.iter().rev() {
-        if line.starts_with("Traceback (")
+    let is_noise = |line: &str| {
+        line.starts_with("Traceback (")
             || line.starts_with("File \"")
             || line.chars().all(|c| c == '^' || c == '~' || c == ' ')
-        {
+    };
+    let is_info_log = |line: &str| line.starts_with("INFO:") || line.starts_with("DEBUG:");
+    let is_error_like = |line: &str| {
+        let low = line.to_ascii_lowercase();
+        line.starts_with("ERROR:")
+            || low.contains("exception")
+            || low.contains("bad allocation")
+            || low.contains("traceback")
+            || low.contains("error:")
+            || low.contains("failed")
+    };
+    for line in lines.iter().rev() {
+        if is_noise(line) || is_info_log(line) {
+            continue;
+        }
+        if is_error_like(line) {
+            return line.chars().take(220).collect();
+        }
+    }
+    for line in lines.iter().rev() {
+        if is_noise(line) || is_info_log(line) {
             continue;
         }
         return line.chars().take(220).collect();
@@ -3489,5 +3509,13 @@ mod tests {
         assert!(!sup.is_auto_embed_paused(&vault));
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn summarize_stderr_line_prefers_real_error_over_trailing_info() {
+        let raw = "RuntimeError: [ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : bad allocation\nINFO:paperforge.services.embedding:Shadow build failed; candidate retained for resume; live DB untouched\n";
+        let summary = summarize_stderr_line(raw, 1);
+        assert!(summary.contains("bad allocation"), "got: {summary}");
+        assert!(!summary.starts_with("INFO:"), "got: {summary}");
     }
 }

@@ -162,6 +162,7 @@ import {
   renderBadge,
   renderEmptyState,
   renderHoldToConfirm,
+  renderInlineBanner,
   renderListItem,
   renderSectionHeader,
 } from "./uikit/primitives";
@@ -2170,6 +2171,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           );
       }
     }
+    this._renderStorageSection(body);
   }
 
   /** Render the Skills inventory for the selected agent platform. */
@@ -2780,6 +2782,71 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const isRunning =
       env.activity_state === "running" || Boolean(activeOcrTask);
 
+    const isZhOcr = t("nav_close") === "关闭";
+    const onCurrentCount = Number(
+      env.pipeline_version_summary?.on_current ?? 0
+    );
+    const pendingOcrCount = Math.max(
+      0,
+      totalPapers - onCurrentCount - localUpgradeCount
+    );
+    const incompleteCount =
+      env.reason?.code === "ocr.incomplete"
+        ? Math.max(1, Number(env.action?.primary?.scope_count ?? 1))
+        : 0;
+    if (totalPapers > 0 || env.user_state !== "setup_required") {
+      const facts = body.createDiv({
+        cls: "pf-module-facts pf-tnum",
+        attr: { "data-pf-testid": "ocr-status-facts" },
+      });
+      const r1 = facts.createDiv({ cls: "pf-module-fact" });
+      r1.createEl("span", { text: isZhOcr ? "已完成 OCR" : "OCR completed" });
+      r1.createEl("span", {
+        text:
+          pendingOcrCount > 0
+            ? isZhOcr
+              ? `${onCurrentCount} / ${totalPapers} 篇（另有 ${pendingOcrCount} 篇未解析）`
+              : `${onCurrentCount} / ${totalPapers} (${pendingOcrCount} pending)`
+            : isZhOcr
+              ? `${onCurrentCount} / ${totalPapers} 篇`
+              : `${onCurrentCount} / ${totalPapers}`,
+      });
+      const r2 = facts.createDiv({ cls: "pf-module-fact" });
+      r2.createEl("span", {
+        text: pipelineVersion
+          ? isZhOcr
+            ? `本地结构版本 (v${pipelineVersion})`
+            : `Structure version (v${pipelineVersion})`
+          : isZhOcr
+            ? "本地结构版本"
+            : "Structure version",
+      });
+      r2.createEl("span", {
+        text:
+          localUpgradeCount > 0
+            ? isZhOcr
+              ? `${localUpgradeCount} 篇可零费用本地升级`
+              : `${localUpgradeCount} upgradable (zero OCR cost)`
+            : isZhOcr
+              ? "全部最新"
+              : "Up to date",
+      });
+      const r3 = facts.createDiv({ cls: "pf-module-fact" });
+      r3.createEl("span", {
+        text: isZhOcr ? "结构完整性" : "Artifact integrity",
+      });
+      r3.createEl("span", {
+        text:
+          incompleteCount > 0
+            ? isZhOcr
+              ? `${incompleteCount} 篇结构产物待本地补全`
+              : `${incompleteCount} paper(s) need local repair`
+            : isZhOcr
+              ? "完整"
+              : "Complete",
+      });
+    }
+
     if (isRunning) {
       // ── State: Running ──
       const progress = this.plugin._ocrProgress;
@@ -2896,6 +2963,20 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ),
         });
       }
+    } else if (
+      env.user_state === "action_required" &&
+      env.reason?.code === "ocr.incomplete"
+    ) {
+      renderInlineBanner(body, {
+        tone: "warning",
+        message: isZhOcr
+          ? `OCR 识别已完成，仅 ${incompleteCount} 篇论文的本地结构产物需要补全（零 OCR 费用，不会重新识别 PDF）。`
+          : `OCR is already complete; ${incompleteCount} paper(s) only need local derived artifacts repaired (zero OCR cost).`,
+        actionLabel: isZhOcr
+          ? "一键本地修复（零 OCR 费用）"
+          : "Repair locally (Zero OCR cost)",
+        onAction: () => this._dispatchOcrAction("rebuild"),
+      });
     }
     const ocrActionRow = body.createDiv({ cls: "pf-module-action-row" });
     if (!isRunning) {
@@ -3116,8 +3197,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       cls: "pf-local-embed-title",
       text: t("local_embed_title"),
     });
-    const toggleWrap = head.createEl("label", { cls: "pf-local-embed-toggle" });
+    const toggleWrap = head.createEl("label", {
+      cls: "pf-kit-switch pf-local-embed-toggle",
+    });
     const toggle = toggleWrap.createEl("input", {
+      cls: "pf-kit-switch-input",
       attr: {
         type: "checkbox",
         "data-pf-testid": "local-embed-toggle",
@@ -3125,6 +3209,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       },
     }) as HTMLInputElement;
     toggle.checked = isLocalEnabled;
+    toggleWrap.createEl("span", {
+      cls: "pf-kit-switch-track",
+      attr: { "aria-hidden": "true" },
+    });
 
     const desc = card.createDiv({ cls: "pf-local-embed-desc" });
     desc.createEl("div", { text: t("local_embed_desc_size") });
@@ -4544,7 +4632,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         t("sr_impact_db_missing");
       impact.createEl("p", { text: impactText });
     }
-    this._renderStorageSection(body);
 
     // ── Advanced Status (collapsible, detailed diagnostics) ──
     const details = body.createEl("details", { cls: "pf-sr-diagnostics" });
@@ -5120,9 +5207,20 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                         );
                         if (!done) return;
                         const res = done.result;
-                        new Notice(
-                          `已清倒 ${Number(res.purged ?? 0)} 项（用时 ${done.elapsedSec.toFixed(1)}s），释放磁盘空间 ${fmtBytes(res.disk_free_delta || res.bytes)}`
-                        );
+                        const purgedCnt = Number(res.purged ?? 0);
+                        const skippedArr = Array.isArray(res.skipped)
+                          ? res.skipped
+                          : [];
+                        if (purgedCnt === 0 && skippedArr.length > 0) {
+                          new Notice(
+                            `未能清理 ${skippedArr.length} 项（请点击「重新计算」刷新后重试）`,
+                            6000
+                          );
+                        } else {
+                          new Notice(
+                            `已清倒 ${purgedCnt} 项（用时 ${done.elapsedSec.toFixed(1)}s），释放磁盘空间 ${fmtBytes(res.disk_free_delta || res.bytes)}`
+                          );
+                        }
                         await loadAndRender(true);
                       } catch (err) {
                         new Notice(
@@ -7317,17 +7415,42 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const optList = cc.createDiv({ cls: "pf-cc-module-list" });
     const ocrEnv = envelopes["ocr"] ?? createUnknownEnvelope("ocr");
+    const ocrUnconfigured =
+      !this.plugin.settings._paddleocr_configured &&
+      (ocrEnv.user_state === "setup_required" ||
+        ocrEnv.user_state === "not_enabled");
+    const ocrOnCur = Number(ocrEnv.pipeline_version_summary?.on_current ?? 0);
+    const ocrTot = Number(
+      ocrEnv.asset_refresh?.total_papers ??
+        ocrEnv.pipeline_version_summary?.total ??
+        0
+    );
+    const ocrLocalUp = Number(
+      ocrEnv.asset_refresh?.local_rebuildable ??
+        ocrEnv.pipeline_version_summary?.stale ??
+        0
+    );
+    const ocrSentence = ocrUnconfigured
+      ? isZh
+        ? "将 PDF 转为结构化章节与图表资产（每篇通常只需解析一次，按需启用）"
+        : "Convert PDFs into structured sections and figures (once per paper, optional)"
+      : ocrEnv.user_state === "action_required" &&
+          ocrEnv.reason?.code === "ocr.incomplete"
+        ? isZh
+          ? `已完成 ${ocrOnCur}/${ocrTot} 篇 · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} 篇结构产物待本地补全（零 OCR 费用）`
+          : `${ocrOnCur}/${ocrTot} parsed · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} need local repair`
+        : ocrTot > 0
+          ? isZh
+            ? `已解析 ${ocrOnCur}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}`
+            : `${ocrOnCur}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}`
+          : undefined;
     this._renderOverviewNavRow(
       optList,
       "ocr",
       t("cc_module_ocr") ||
         (isZh ? "文献解析服务 (OCR)" : "Document Parsing (OCR)"),
       ocrEnv,
-      ocrEnv.user_state === "ready"
-        ? undefined
-        : isZh
-          ? "将 PDF 转为结构化章节与图表资产（每篇通常只需解析一次，按需启用）"
-          : "Convert PDFs into structured sections and figures (once per paper, optional)"
+      ocrSentence
     );
 
     const memEnv = envelopes["memory"] ?? createUnknownEnvelope("memory");
@@ -7373,7 +7496,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         desc: string;
         targetMod: string;
       }> = [];
-      if (ocrEnv.user_state !== "ready") {
+      if (ocrUnconfigured) {
         nextTasks.push({
           id: "ocr",
           title: isZh

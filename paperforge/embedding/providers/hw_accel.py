@@ -74,6 +74,10 @@ def build_ort_session_options(
     so.intra_op_num_threads = compute_thread_budget(mode=mode, cpu_count=cpu_count)
     so.inter_op_num_threads = 1
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    if mode == "background":
+        # Prevent ONNX Runtime CPU memory arena from hoarding buffers across hundreds
+        # of papers and triggering `FusedMatMul ... bad allocation` OOM errors.
+        so.enable_cpu_mem_arena = False
     return so
 
 
