@@ -79,6 +79,7 @@ import {
   setCachedSystemProxy,
 } from "./services/system-proxy";
 import { PaperForgeSettingTab } from "./settings";
+import { renderActivityPopover } from "./views/activity-popover";
 import { orchestrateFromSync } from "./services/next-actions-bridge";
 import { PaperForgeStatusView } from "./views/dashboard";
 import { PaperForgeBasesView } from "./views/paperforge-base-view";
@@ -230,6 +231,9 @@ export default class PaperForgePlugin extends Plugin {
   }> = [];
   private _statusPopoverEl: HTMLElement | null = null;
   private _statusPopoverCleanup: (() => void) | null = null;
+  private _statusPopoverFilter: "all" | "alerts" = "all";
+  private _autoHealAttempted = false;
+  private _autoHealTimer: ReturnType<typeof setTimeout> | null = null;
   private _popoutWindows = new Set<Window>();
   private _localFiltersCache: Record<
     string,
@@ -2106,6 +2110,13 @@ export default class PaperForgePlugin extends Plugin {
             this._startupDaemonCheckPending = false;
           });
       }, 1500);
+
+      if (!this._autoHealTimer && !this._autoHealAttempted) {
+        this._autoHealTimer = setTimeout(() => {
+          this._autoHealTimer = null;
+          void this._maybeAutoHealIncompleteOcr();
+        }, 6000);
+      }
     };
 
     // Defer ALL heavy startup hydration until after Obsidian's layout is ready + idle
@@ -2574,6 +2585,140 @@ export default class PaperForgePlugin extends Plugin {
     }
   }
 
+  async resumeEmbedBuild(): Promise<void> {
+    try {
+      await this.getClient().resumeAutoEmbed();
+      this._updateStatusBar();
+      this._settingTab?.refreshIfOpen();
+      this._settingTab?._refreshAllReadModels({ background: true });
+    } catch (e) {
+      console.warn("PaperForge resumeEmbedBuild failed:", e);
+    }
+  }
+
+  async pauseAllBackgroundTasks(): Promise<void> {
+    const tasks = this.getActiveBackgroundTasks();
+    if (tasks.some((t) => t.kind === "embed")) {
+      await this.pauseEmbedBuild();
+    }
+    for (const t of tasks) {
+      if (t.kind === "ocr" && t.jobId) {
+        try {
+          await this.getClient().daemonCancelJob(t.jobId);
+        } catch (e) {
+          console.warn("PaperForge daemonCancelJob failed:", e);
+        }
+      }
+    }
+    this._updateStatusBar();
+  }
+
+  async triggerLocalOcrRepair(): Promise<void> {
+    const client = this.getClient();
+    if (client.isOperationActive()) {
+      const isZh = t("nav_close") === "关闭";
+      const activeId = client.activeOperationId || "";
+      new Notice(
+        isZh
+          ? `后台任务（${activeId || "运行中"}）正在占用，请稍候或暂停后再试。`
+          : `Background operation (${activeId || "active"}) is running. Wait or pause it first.`
+      );
+      return;
+    }
+    try {
+      const res = await client.runAction({
+        action_id: "ocr.rebuild_derived",
+        scope: { kind: "all" },
+        confirm: "ocr.rebuild_derived",
+        follow: "auto",
+      });
+      if (res.ok) {
+        const isZh = t("nav_close") === "关闭";
+        this._recordDaemonNotice(
+          "ocr.repair",
+          "info",
+          isZh
+            ? "已完成本地 OCR 结构产物修复（零 OCR 费用）"
+            : "Local OCR derived artifacts repaired (zero OCR cost)"
+        );
+        this._settingTab?._refreshAllReadModels({ background: true });
+        this._settingTab?.refreshIfOpen();
+      }
+    } catch (e) {
+      console.warn("PaperForge triggerLocalOcrRepair failed:", e);
+    }
+  }
+
+  /** Zero-cost automatic self-heal for small numbers (1–5) of interrupted local OCR artifacts. */
+  private async _maybeAutoHealIncompleteOcr(): Promise<void> {
+    if (this._autoHealAttempted || this._unloaded) return;
+    if (this.settings?._setup_complete === false) return;
+    const client = this.getClient();
+    if (
+      typeof client?.isOperationActive === "function" &&
+      client.isOperationActive()
+    ) {
+      return;
+    }
+    if (this.getActiveBackgroundTasks().length > 0) return;
+
+    const cachedOcr = (
+      this._settingTab as unknown as {
+        _capabilityState?: Record<
+          string,
+          {
+            reason?: { code?: string };
+            action?: { primary?: { action_id?: string; scope_count?: number } };
+          }
+        >;
+      } | null
+    )?._capabilityState?.ocr;
+    const env =
+      cachedOcr ??
+      (typeof client?.probe === "function"
+        ? await client.probe("ocr").catch(() => null)
+        : null);
+    if (!env || this._unloaded) return;
+    if (
+      env.reason?.code !== "ocr.incomplete" ||
+      env.action?.primary?.action_id !== "ocr.rebuild_derived"
+    ) {
+      return;
+    }
+    const count = Number(env.action?.primary?.scope_count ?? 0);
+    if (count <= 0 || count > 5) return;
+    if (
+      client.isOperationActive() ||
+      this.getActiveBackgroundTasks().length > 0
+    ) {
+      return;
+    }
+
+    this._autoHealAttempted = true;
+    try {
+      const res = await client.runAction({
+        action_id: "ocr.rebuild_derived",
+        scope: { kind: "all" },
+        confirm: "ocr.rebuild_derived",
+        follow: "auto",
+      });
+      if (res.ok && !this._unloaded) {
+        const isZh = t("nav_close") === "关闭";
+        this._recordDaemonNotice(
+          "ocr.self_heal",
+          "info",
+          isZh
+            ? `已自动补全 ${count} 篇中断的本地 OCR 结构产物（零费用）`
+            : `Auto-repaired ${count} interrupted local OCR artifact(s) (zero cost)`
+        );
+        this._settingTab?._refreshAllReadModels({ background: true });
+        this._settingTab?.refreshIfOpen();
+      }
+    } catch {
+      /* silent best-effort self-heal */
+    }
+  }
+
   /** Zero-idle shared background activity projection for Companion / Base UI strips. */
   getActiveBackgroundTasks(): ActiveBackgroundTask[] {
     const tasks: ActiveBackgroundTask[] = [];
@@ -2932,6 +3077,97 @@ export default class PaperForgePlugin extends Plugin {
     this._statusPopoverEl = null;
   }
 
+  private _refreshStatusPopoverIfOpen(): void {
+    const pop = this._statusPopoverEl;
+    if (!pop) return;
+    const isZh = t("nav_close") === "关闭";
+    const tasks = this.getActiveBackgroundTasks();
+    const paperCount = this._baseSnapshotCache?.rows
+      ? Object.keys(this._baseSnapshotCache.rows).length
+      : null;
+    const capState = (
+      this._settingTab as unknown as {
+        _capabilityState?: Record<
+          string,
+          {
+            reason?: { code?: string };
+            action?: { primary?: { scope_count?: number } };
+            details?: { build_state?: { status?: string } };
+          }
+        >;
+      } | null
+    )?._capabilityState;
+    const ocrEnv = capState?.ocr;
+    const ocrIncompleteCount =
+      ocrEnv?.reason?.code === "ocr.incomplete"
+        ? Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))
+        : 0;
+    const memStatus = String(
+      capState?.memory?.details?.build_state?.status ?? ""
+    );
+    const embedPaused =
+      memStatus === "paused" ||
+      memStatus === "interrupted" ||
+      memStatus === "failed";
+
+    renderActivityPopover(pop, {
+      isZh,
+      paperCount,
+      tasks,
+      syncErrorMessage: this._lastAutoSyncError?.message ?? null,
+      ocrIncompleteCount,
+      embedPaused,
+      feed: this._recentDaemonNotices,
+      feedFilter: this._statusPopoverFilter,
+      onFeedFilterChange: (next) => {
+        this._statusPopoverFilter = next;
+        this._refreshStatusPopoverIfOpen();
+      },
+      onPauseAll: () => {
+        void this.pauseAllBackgroundTasks();
+      },
+      onPauseEmbed: () => {
+        void this.pauseEmbedBuild();
+      },
+      onResumeEmbed: () => {
+        void this.resumeEmbedBuild();
+      },
+      onPauseOcr: (jid) => {
+        void this.getClient().daemonCancelJob(jid);
+      },
+      onRepairOcr: () => {
+        this._closeStatusPopover();
+        void this.triggerLocalOcrRepair();
+      },
+      onSyncNow: () => {
+        this._closeStatusPopover();
+        this.triggerManualSync();
+      },
+      onClearFeed: () => {
+        this._recentDaemonNotices = [];
+        this._lastAutoSyncError = null;
+        this._updateStatusBar();
+        this._closeStatusPopover();
+      },
+      onOpenCompanion: () => {
+        this._closeStatusPopover();
+        void PaperForgeStatusView.open(this as any);
+      },
+      onOpenHub: () => {
+        this._closeStatusPopover();
+        void this.openLiteratureBase();
+      },
+      onOpenSettings: (moduleId) => {
+        this._closeStatusPopover();
+        if (moduleId && this._settingTab) {
+          this._settingTab.activeTab = "module-detail";
+          this._settingTab._selectedDetailModule = moduleId;
+        }
+        this.openSettingsControlCenter();
+      },
+    });
+  }
+
   private _toggleStatusPopover(): void {
     if (this._statusPopoverEl) {
       this._closeStatusPopover();
@@ -2948,165 +3184,9 @@ export default class PaperForgePlugin extends Plugin {
     pop.setAttribute("data-pf-testid", "pf-status-popover");
     pop.setAttribute("role", "dialog");
 
-    const tasks = this.getActiveBackgroundTasks();
-    const notices = this._recentDaemonNotices;
-    const hasWarn = notices.some(
-      (n) => n.level === "error" || n.level === "warning"
-    );
-    const isZh = t("nav_close") === "关闭";
-
-    const head = doc.createElement("div");
-    head.className = "pf-status-popover-head";
-    const title = doc.createElement("span");
-    title.className = "pf-status-popover-title";
-    title.textContent = "PaperForge";
-    const pill = doc.createElement("span");
-    pill.className = `pf-status-popover-pill${
-      tasks.length > 0 ? " is-busy" : hasWarn ? " is-warn" : ""
-    }`;
-    pill.textContent =
-      tasks.length > 0
-        ? isZh
-          ? "后台任务中"
-          : "Working"
-        : hasWarn
-          ? isZh
-            ? `${notices.length} 项提醒`
-            : `${notices.length} alerts`
-          : isZh
-            ? "运行正常"
-            : "Healthy";
-    head.appendChild(title);
-    head.appendChild(pill);
-    pop.appendChild(head);
-
-    if (tasks.length > 0) {
-      const sec = doc.createElement("div");
-      sec.className = "pf-status-popover-section";
-      for (const task of tasks) {
-        const row = doc.createElement("div");
-        row.className = "pf-status-popover-row pf-status-popover-row--task";
-        const textSpan = doc.createElement("span");
-        textSpan.className = "pf-status-popover-task-text";
-        const prog =
-          typeof task.total === "number" && task.total > 0
-            ? ` (${task.current ?? 0}/${task.total})`
-            : "";
-        const elapsed =
-          typeof task.startedAt === "number" && task.startedAt > 0
-            ? ` · ${formatElapsedDuration(task.startedAt)}`
-            : "";
-        textSpan.textContent = `${task.phase || task.label}${prog}${elapsed}`;
-        row.appendChild(textSpan);
-        if (task.kind === "embed") {
-          const pauseBtn = doc.createElement("button");
-          pauseBtn.type = "button";
-          pauseBtn.className = "pf-btn pf-btn-ghost pf-status-task-pause";
-          pauseBtn.setAttribute("data-pf-testid", "pf-status-pause-embed");
-          pauseBtn.textContent = t("status_pause_task");
-          pauseBtn.addEventListener("click", () => {
-            void this.pauseEmbedBuild();
-            this._closeStatusPopover();
-          });
-          row.appendChild(pauseBtn);
-        } else if (task.kind === "ocr" && task.jobId) {
-          const jid = task.jobId;
-          const pauseBtn = doc.createElement("button");
-          pauseBtn.type = "button";
-          pauseBtn.className = "pf-btn pf-btn-ghost pf-status-task-pause";
-          pauseBtn.setAttribute("data-pf-testid", "pf-status-pause-ocr");
-          pauseBtn.textContent = t("status_pause_task");
-          pauseBtn.addEventListener("click", () => {
-            void this.getClient().daemonCancelJob(jid);
-            this._closeStatusPopover();
-          });
-          row.appendChild(pauseBtn);
-        }
-        sec.appendChild(row);
-      }
-      pop.appendChild(sec);
-    } else if (this._lastAutoSyncError) {
-      const sec = doc.createElement("div");
-      sec.className = "pf-status-popover-section";
-      const row = doc.createElement("div");
-      row.className = "pf-status-popover-row";
-      row.textContent = this._lastAutoSyncError.message;
-      sec.appendChild(row);
-      pop.appendChild(sec);
-    } else {
-      const count = this._baseSnapshotCache?.rows
-        ? Object.keys(this._baseSnapshotCache.rows).length
-        : null;
-      const sec = doc.createElement("div");
-      sec.className = "pf-status-popover-section";
-      const row = doc.createElement("div");
-      row.className = "pf-status-popover-row";
-      row.textContent =
-        count !== null
-          ? isZh
-            ? `已就绪 · 本地管理 ${count} 篇文献`
-            : `Ready · ${count} papers synced`
-          : isZh
-            ? "Rust 守护服务运行正常"
-            : "Local service ready";
-      sec.appendChild(row);
-      pop.appendChild(sec);
-    }
-
-    if (notices.length > 0) {
-      const nSec = doc.createElement("div");
-      nSec.className = "pf-status-popover-section";
-      for (const n of notices.slice(0, 3)) {
-        const row = doc.createElement("div");
-        row.className = "pf-status-popover-row";
-        row.textContent = n.message;
-        nSec.appendChild(row);
-      }
-      const clr = doc.createElement("button");
-      clr.type = "button";
-      clr.className = "pf-btn pf-btn-ghost";
-      clr.setAttribute("data-pf-testid", "pf-status-clear-notices");
-      clr.textContent = isZh ? "清空提醒" : "Clear alerts";
-      clr.addEventListener("click", () => {
-        this._recentDaemonNotices = [];
-        this._lastAutoSyncError = null;
-        this._updateStatusBar();
-        this._closeStatusPopover();
-      });
-      nSec.appendChild(clr);
-      pop.appendChild(nSec);
-    }
-
-    const actions = doc.createElement("div");
-    actions.className = "pf-status-popover-actions";
-    const mkBtn = (label: string, testId: string, onClick: () => void) => {
-      const b = doc.createElement("button");
-      b.type = "button";
-      b.className = "pf-btn pf-btn-secondary";
-      b.setAttribute("data-pf-testid", testId);
-      b.textContent = label;
-      b.addEventListener("click", () => {
-        this._closeStatusPopover();
-        onClick();
-      });
-      actions.appendChild(b);
-    };
-    mkBtn(isZh ? "立即同步" : "Sync now", "pf-status-sync", () => {
-      this.triggerManualSync();
-    });
-    mkBtn(isZh ? "伴读面板" : "Companion", "pf-status-companion", () => {
-      void PaperForgeStatusView.open(this as any);
-    });
-    mkBtn(isZh ? "文献库" : "Literature Hub", "pf-status-hub", () => {
-      void this.openLiteratureBase();
-    });
-    mkBtn(isZh ? "插件设置" : "Settings", "pf-status-settings", () => {
-      this.openSettingsControlCenter();
-    });
-    pop.appendChild(actions);
-
     doc.body.appendChild(pop);
     this._statusPopoverEl = pop;
+    this._refreshStatusPopoverIfOpen();
 
     const onDocDown = (ev: MouseEvent) => {
       const target = ev.target as Node | null;
@@ -3188,6 +3268,7 @@ export default class PaperForgePlugin extends Plugin {
       el.appendChild(this._agentStatusBarEl);
     }
     this._updateAgentStatusBar();
+    this._refreshStatusPopoverIfOpen();
   }
 
   private _setupEcosystemHooks(): void {
@@ -4049,6 +4130,10 @@ export default class PaperForgePlugin extends Plugin {
     if (this._startupDeferTimer) {
       clearTimeout(this._startupDeferTimer);
       this._startupDeferTimer = null;
+    }
+    if (this._autoHealTimer) {
+      clearTimeout(this._autoHealTimer);
+      this._autoHealTimer = null;
     }
     try {
       this._settingTab?.hide?.();

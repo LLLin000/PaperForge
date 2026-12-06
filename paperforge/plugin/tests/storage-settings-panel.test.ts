@@ -180,4 +180,93 @@ describe("Settings Storage & Lifecycle panel", () => {
     pill?.click();
     expect(host.textContent).toContain("NO_OCR_1, NO_OCR_2");
   });
+
+  it("renders dedicated Storage tab with merged migration maintenance & working hold-to-empty trash", async () => {
+    const storageTrashPurge = vi
+      .fn()
+      .mockResolvedValue({ purged: 1, bytes: 2048, disk_free_delta: 2048 });
+    const storageReport = vi.fn().mockResolvedValue({
+      summary: { total_bytes: 2048, total_human: "2.0 KB", categories: [] },
+      papers: { total: 1, states: { searchable: { count: 1, keys: [] } } },
+      trash: {
+        count: 1,
+        bytes: 2048,
+        items: [
+          {
+            trash_id: "t-hold-1",
+            paper_key: "HOLD1",
+            category: "other",
+            operation: "library.prune",
+            bytes: 2048,
+            timestamp: "20261206T000000Z",
+          },
+        ],
+      },
+      compaction: { reclaimable_bytes: 0, should_compact: false },
+    });
+    const reconcileVault = vi.fn().mockResolvedValue({ ok: true });
+    const mockClient = {
+      storageReport,
+      storageTrashPurge,
+      reconcileVault,
+    };
+    const app = {
+      vault: { adapter: { basePath: "D:/FakeVault" } },
+      workspace: {},
+    } as never;
+    const plugin = {
+      app,
+      settings: { language: "zh" },
+      manifest: { version: "2.0.22" },
+      getClient: () => mockClient,
+      getUpgradePlanCache: () => ({
+        schema_version: 2,
+        provenance: { state: "canonical", needs_upgrade: false },
+        rollback_available: true,
+        cleanup_candidates: [],
+      }),
+    } as never;
+
+    const tab = new PaperForgeSettingTab(app, plugin);
+    const host = attachObsidianDom(document.createElement("div"));
+    document.body.appendChild(host);
+    (
+      tab as unknown as { _renderStorageTab: (el: HTMLElement) => void }
+    )._renderStorageTab(host);
+
+    await vi.waitFor(() => {
+      expect(host.textContent).toContain("按住清倒回收站");
+    });
+
+    expect(
+      host.querySelector('[data-pf-testid="storage-migration-maintenance"]')
+    ).toBeTruthy();
+    expect(
+      host.querySelector('[data-pf-testid="reconcile-local-cache-section"]')
+    ).toBeTruthy();
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1000);
+      vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+        return window.setTimeout(() => cb(16), 16) as unknown as number;
+      });
+      const holdBtn = host.querySelector(
+        ".pf-kit-hold-btn"
+      ) as HTMLButtonElement;
+      expect(holdBtn).toBeTruthy();
+      holdBtn.dispatchEvent(
+        new MouseEvent("mousedown", { button: 0, bubbles: true })
+      );
+      vi.setSystemTime(2000);
+      vi.advanceTimersByTime(32);
+      expect(storageTrashPurge).toHaveBeenCalledWith({
+        all: true,
+        yes: true,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 });

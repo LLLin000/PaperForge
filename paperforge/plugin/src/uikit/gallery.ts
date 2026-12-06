@@ -19,6 +19,7 @@ import { PaperForgeStatusView } from "../views/dashboard";
 import { PaperForgePdfView } from "../views/pdf-annotator";
 import { OcrWorkspaceView, VersionRestoreModal } from "../views/ocr-workspace";
 import { PaperForgeSettingTab } from "../settings";
+import { renderActivityPopover } from "../views/activity-popover";
 import { PaperForgeOrphanModal } from "../views/modals";
 import { PaperForgeQuickSwitcherModal } from "../views/quick-switcher";
 import { renderDomainModePreview } from "../views/domain-preview";
@@ -1580,6 +1581,48 @@ export class PaperForgeGalleryController {
               _renderMemoryDetail: (c: HTMLElement) => void;
             }
           )._renderMemoryDetail(right.createDiv());
+          const actBox = right.createDiv({
+            cls: "pf-status-popover",
+            attr: { style: "position:static;margin-top:14px;width:100%;" },
+          });
+          renderActivityPopover(actBox, {
+            isZh: true,
+            paperCount: 972,
+            tasks: [
+              {
+                kind: "embed",
+                label: "构建向量索引",
+                phase: "向量索引",
+                current: 184,
+                total: 952,
+                startedAt: Date.now() - 42000,
+              },
+            ],
+            syncErrorMessage: null,
+            ocrIncompleteCount: 1,
+            embedPaused: false,
+            feed: [
+              {
+                id: "demo-1",
+                level: "info",
+                message: "已自动补全 1 篇中断的本地 OCR 结构产物（零费用）",
+                at: Date.now() - 60000,
+              },
+            ],
+            onPauseAll: () => ctx.toast.push({ message: "全部暂停（演示）" }),
+            onPauseEmbed: () =>
+              ctx.toast.push({ message: "已暂停向量构建（演示）" }),
+            onResumeEmbed: () =>
+              ctx.toast.push({ message: "已继续向量构建（演示）" }),
+            onPauseOcr: () => {},
+            onRepairOcr: () =>
+              ctx.toast.push({ message: "开始本地 OCR 修复（演示）" }),
+            onSyncNow: () => ctx.toast.push({ message: "开始同步（演示）" }),
+            onClearFeed: () => {},
+            onOpenCompanion: () => {},
+            onOpenHub: () => {},
+            onOpenSettings: () => {},
+          });
           ctx.registerCleanup(() => tabRight.hide());
         },
       },

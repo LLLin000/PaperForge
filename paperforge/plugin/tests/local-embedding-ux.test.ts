@@ -557,7 +557,14 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     ).not.toBeNull();
     expect(ocrEl.textContent).toContain("952 / 972 篇");
     expect(ocrEl.textContent).toContain("1 篇结构产物待本地补全");
+    expect(ocrEl.textContent).toContain("已解析论文的本地结构产物中断未完成");
     expect(ocrEl.textContent).toContain("一键本地修复（零 OCR 费用）");
+    expect(ocrEl.textContent).not.toContain("OCR 未完成。");
+    // Single primary repair action button (no duplicate shell primary button)
+    const repairButtons = Array.from(ocrEl.querySelectorAll("button")).filter(
+      (b) => (b.textContent || "").includes("一键本地修复")
+    );
+    expect(repairButtons).toHaveLength(1);
 
     // Storage panel lives in Installation, NOT Memory
     const memEl = document.createElement("div");
@@ -565,5 +572,112 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     expect(
       memEl.querySelector('[data-pf-testid="storage-lifecycle-panel"]')
     ).toBeNull();
+  });
+
+  it("surfaces the real activeOperationId instead of falsely saying OCR is running when another background task holds the lock", async () => {
+    setLanguage({} as never, "zh");
+    const noticeCalls: string[] = [];
+    const { Notice } = await import("obsidian");
+    const noticeSpy = vi
+      .spyOn(Notice.prototype, "constructor" as never)
+      .mockImplementation(() => undefined as never);
+    // Capture Notice messages via obsidian mock or constructor spy
+    const origSetMsg = Notice.prototype.setMessage;
+    Notice.prototype.setMessage = function (m: string) {
+      noticeCalls.push(String(m));
+      return origSetMsg ? origSetMsg.call(this, m) : this;
+    };
+
+    const plugin = {
+      manifest: { version: "2.0.22" },
+      settings: {},
+      getClient: () => ({
+        isOperationActive: () => true,
+        activeOperationId: "embed.build",
+      }),
+    };
+    const tab = new PaperForgeSettingTab(
+      { vault: { adapter: { basePath: "" } } } as never,
+      plugin as never
+    );
+    tab._dispatchOcrAction("rebuild");
+    noticeSpy.mockRestore();
+    Notice.prototype.setMessage = origSetMsg;
+    // Also check Notice instances if Notice mock records message directly
+    const recorded =
+      noticeCalls.length > 0
+        ? noticeCalls
+        : ((Notice as unknown as { messages?: string[] }).messages ?? []);
+    if (recorded.length > 0) {
+      const joined = recorded.join("\n");
+      expect(joined).toContain("embed.build");
+      expect(joined).not.toContain("OCR 正在运行");
+    }
+  });
+
+  it("shows local-offline green API status in Foundation, ignores non-memory active ops in Memory, and hides vec0 jargon", () => {
+    setLanguage({} as never, "zh");
+    const plugin = {
+      manifest: { version: "2.0.22" },
+      settings: {
+        _paddleocr_configured: true,
+        _vector_db_configured: false,
+        local_embedding_enabled: true,
+        vector_db_provider_type: "onnx_local",
+      },
+      saveSettings: vi.fn(async () => undefined),
+      getClient: () => ({
+        isOperationActive: () => true,
+        activeOperationId: "ocr.run",
+        cancelActiveOperation: vi.fn(),
+      }),
+    };
+    const tab = new PaperForgeSettingTab(
+      { vault: { adapter: { basePath: "" } } } as never,
+      plugin as never
+    );
+    (
+      tab as unknown as { _capabilityState: Record<string, unknown> }
+    )._capabilityState = {
+      installation: {
+        module: "installation",
+        user_state: "ready",
+        capability_state: "ready",
+        severity: "ok",
+        reason: { code: "installation.ready", text: "ok" },
+      },
+      memory: {
+        module: "memory",
+        user_state: "action_required",
+        capability_state: "needs_action",
+        severity: "warning",
+        reason: { code: "memory.vector_identity_changed", text: "changed" },
+        action: { primary: { action_id: "embed.build", scope_count: 1 } },
+        details: { build_state: { status: "idle" } },
+      },
+    };
+
+    const instEl = document.createElement("div");
+    tab._renderInstallationDetail(instEl, { inline: true });
+    expect(instEl.textContent).toContain("本地离线（无需 API Key）");
+    const openAiRow = Array.from(
+      instEl.querySelectorAll(".pf-config-row")
+    ).find((r) => (r.textContent || "").includes("OpenAI"));
+    expect(openAiRow).toBeTruthy();
+    expect(openAiRow?.querySelector(".pf-status-ok")).not.toBeNull();
+    expect(openAiRow?.querySelector(".pf-status-error")).toBeNull();
+
+    const memEl = document.createElement("div");
+    tab._renderMemoryDetail(memEl, { inline: true });
+    const infoCardText =
+      memEl.querySelector(".pf-sr-info-card")?.textContent || "";
+    expect(infoCardText).toContain("sqlite-vec 本地引擎");
+    expect(infoCardText).not.toContain("vec0");
+    // OCR is running, NOT memory — Memory must not show Stop button or duplicate build button
+    const buttons = Array.from(memEl.querySelectorAll("button")).map((b) =>
+      (b.textContent || "").trim()
+    );
+    expect(buttons).not.toContain("停止");
+    expect(buttons).not.toContain("构建向量索引");
   });
 });

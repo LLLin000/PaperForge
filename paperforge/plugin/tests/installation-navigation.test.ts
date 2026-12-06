@@ -2071,10 +2071,10 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       const navRows = root.querySelectorAll<HTMLElement>(".pf-cc-nav-row");
       expect(navRows).toHaveLength(5);
       expect(root.querySelector(".pf-cc-inline-drawer")).toBeNull();
-      // 4 clean topbar tabs: Overview, Modules, Appearance, Help
+      // 5 clean topbar tabs: Overview, Modules, Storage, Appearance, Help
       const topbarTabs =
         root.querySelectorAll<HTMLElement>(".pf-cc-topbar-tab");
-      expect(topbarTabs).toHaveLength(4);
+      expect(topbarTabs).toHaveLength(5);
 
       // Clicking OCR navigates cleanly to dedicated Module Detail page (ocr)
       const ocrRow = root.querySelector<HTMLElement>(
@@ -2083,6 +2083,14 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       ocrRow?.click();
       expect(tab.activeTab).toBe("module-detail");
       expect(tab._selectedDetailModule).toBe("ocr");
+
+      // Clicking Storage navigates cleanly to dedicated Storage tab
+      const storageTab = root.querySelector<HTMLElement>(
+        '.pf-cc-topbar-tab[data-pf-tab="storage"]'
+      );
+      storageTab?.click();
+      expect(tab.activeTab).toBe("storage");
+      expect(root.querySelector(".pf-storage-tab")).toBeTruthy();
 
       // Dedicated Appearance tab hosts theme/glass/motion controls away from Overview
       const appearanceTab = root.querySelector<HTMLElement>(

@@ -311,6 +311,20 @@ def _ocr_rebuild_derived_handler(ctx: ActionContext, request: ActionRequest) -> 
         # stale/degraded papers first so stopping and resuming skips completed ones.
         from paperforge.worker.ocr_maintenance import collect_maintenance_rows
 
+        lineage_incomplete: set[str] = set()
+        try:
+            from paperforge.lineage import probe_lineage
+
+            lin = probe_lineage(ctx.vault)
+            papers = lin.get("papers", {}) if isinstance(lin, dict) else {}
+            lineage_incomplete = {
+                str(k)
+                for k, s in papers.items()
+                if isinstance(s, dict) and str(s.get("ocr", "")) == "incomplete"
+            }
+        except Exception:  # noqa: BLE001 — lineage probe is advisory fallback
+            lineage_incomplete = set()
+
         rows = collect_maintenance_rows(ctx.vault, include_drift=False)
         rebuildable = [r for r in rows if r.can_rebuild]
         keys = [
@@ -319,6 +333,7 @@ def _ocr_rebuild_derived_handler(ctx: ActionContext, request: ActionRequest) -> 
             if r.derived_stale
             or r.status == "done_incomplete"
             or (r.display_action == "rebuild_result" and bool(r.degraded_reasons))
+            or r.key in lineage_incomplete
         ]
         already_current = max(0, len(rebuildable) - len(keys))
         if not keys:

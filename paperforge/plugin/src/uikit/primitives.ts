@@ -295,10 +295,11 @@ export function renderHoldToConfirm(
   parent: HTMLElement,
   opts: {
     label: string;
+    holdingLabel?: string;
     confirmedLabel?: string;
     durationMs?: number;
     tone?: "danger" | "accent";
-    onConfirm: () => void;
+    onConfirm: () => unknown;
   }
 ): HTMLButtonElement {
   const doc = parent.ownerDocument || document;
@@ -312,6 +313,7 @@ export function renderHoldToConfirm(
 
   const fill = doc.createElement("span");
   fill.className = "pf-kit-hold-fill";
+  fill.style.transform = "scaleX(0)";
   btn.appendChild(fill);
 
   const lbl = doc.createElement("span");
@@ -323,43 +325,111 @@ export function renderHoldToConfirm(
   let resetTimer: ReturnType<typeof setTimeout> | undefined;
   let startAt = 0;
   let active = false;
+  let capturedPointerId: number | null = null;
+
+  const resetVisual = () => {
+    btn.classList.remove("is-holding", "is-confirmed");
+    btn.disabled = false;
+    fill.style.transform = "scaleX(0)";
+    delete btn.dataset.holdProgress;
+    lbl.textContent = opts.label;
+  };
+
+  const releaseCapture = () => {
+    if (capturedPointerId !== null) {
+      try {
+        if (typeof btn.releasePointerCapture === "function") {
+          btn.releasePointerCapture(capturedPointerId);
+        }
+      } catch {}
+      capturedPointerId = null;
+    }
+  };
 
   const cancelHold = () => {
     if (!active) return;
     active = false;
     if (rafId) cancelAnimationFrame(rafId);
-    fill.style.width = "0%";
+    rafId = 0;
+    releaseCapture();
+    btn.classList.remove("is-holding");
+    fill.style.transform = "scaleX(0)";
+    delete btn.dataset.holdProgress;
+    lbl.textContent = opts.label;
   };
 
   const step = () => {
     if (!active) return;
     const elapsed = Date.now() - startAt;
-    const pct = Math.min(100, (elapsed / durationMs) * 100);
-    fill.style.width = `${pct}%`;
+    const ratio = Math.min(1, Math.max(0, elapsed / durationMs));
+    fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+    btn.dataset.holdProgress = String(Math.round(ratio * 100));
     if (elapsed >= durationMs) {
       active = false;
+      rafId = 0;
+      releaseCapture();
+      btn.classList.remove("is-holding");
       btn.classList.add("is-confirmed");
+      btn.disabled = true;
+      fill.style.transform = "scaleX(1)";
+      btn.dataset.holdProgress = "100";
       lbl.textContent = opts.confirmedLabel || "已确认";
-      opts.onConfirm();
       clearTimeout(resetTimer);
-      resetTimer = setTimeout(() => {
-        btn.classList.remove("is-confirmed");
-        fill.style.width = "0%";
-        lbl.textContent = opts.label;
-      }, 1200);
+      let res: unknown;
+      try {
+        res = opts.onConfirm();
+      } catch (err) {
+        resetVisual();
+        throw err;
+      }
+      if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+        void Promise.resolve(res).finally(() => {
+          clearTimeout(resetTimer);
+          resetTimer = setTimeout(resetVisual, 400);
+        });
+      } else {
+        resetTimer = setTimeout(resetVisual, 1200);
+      }
       return;
     }
     rafId = requestAnimationFrame(step);
   };
 
-  btn.addEventListener("mousedown", (ev) => {
-    if (ev.button !== 0) return;
+  const startHold = (pointerId?: number) => {
+    if (active || btn.disabled) return;
     active = true;
     startAt = Date.now();
+    btn.classList.add("is-holding");
+    if (opts.holdingLabel) {
+      lbl.textContent = opts.holdingLabel;
+    }
+    if (typeof pointerId === "number") {
+      capturedPointerId = pointerId;
+      try {
+        if (typeof btn.setPointerCapture === "function") {
+          btn.setPointerCapture(pointerId);
+        }
+      } catch {}
+    }
     rafId = requestAnimationFrame(step);
+  };
+
+  btn.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    startHold(ev.pointerId);
+  });
+  btn.addEventListener("pointerup", cancelHold);
+  btn.addEventListener("pointercancel", cancelHold);
+
+  btn.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) return;
+    startHold();
   });
   btn.addEventListener("mouseup", cancelHold);
-  btn.addEventListener("mouseleave", cancelHold);
+  btn.addEventListener("mouseleave", () => {
+    if (capturedPointerId === null) cancelHold();
+  });
+  btn.addEventListener("blur", cancelHold);
 
   parent.appendChild(btn);
   return btn;

@@ -229,6 +229,7 @@ const LANG: Record<string, Record<string, string>> = {
       "Not installed yet. Finish the preparation items below, then open the wizard.",
     tab_overview: "Overview",
     tab_modules: "Modules",
+    tab_storage: "Storage",
     tab_appearance: "Appearance",
     tab_help: "Help",
     cc_group_core: "Core Setup",
@@ -1077,7 +1078,7 @@ const LANG: Record<string, Record<string, string>> = {
     cc_action_set_config: "Set Config",
     cc_action_update: "Update",
     action_ocr_run: "Run OCR",
-    action_ocr_rebuild_derived: "Rebuild OCR output",
+    action_ocr_rebuild_derived: "Repair Locally (Zero OCR Cost)",
     action_ocr_report_issue: "Report OCR issue",
     action_memory_build: "Build memory index",
     action_embed_build: "Build vector index",
@@ -1104,7 +1105,7 @@ const LANG: Record<string, Record<string, string>> = {
     cc_reason_lineage_ocr_blocks_defect:
       "OCR block data is defective. Rebuilding is recommended.",
     cc_reason_lineage_ocr_derived_stale:
-      "OCR derived output is out of date. Rebuild it.",
+      "Local derived OCR artifacts can be upgraded locally at zero OCR cost.",
     cc_reason_lineage_ocr_missing: "No OCR output yet.",
     cc_reason_lineage_ocr_provenance_defect: "OCR provenance records disagree.",
     cc_reason_lineage_ocr_raw_defect: "The raw OCR output is defective.",
@@ -1124,15 +1125,17 @@ const LANG: Record<string, Record<string, string>> = {
     cc_reason_memory_vector_build_interrupted:
       "Vector build was interrupted and can resume.",
     cc_reason_memory_vector_identity_changed:
-      "The embedding configuration changed; rebuild the vectors.",
+      "Embedding model configuration changed; rebuild vector index to apply.",
     cc_reason_memory_vector_probe_failed: "The vector index probe failed.",
     cc_reason_memory_vector_publish_pending:
-      "The vector index publish is still pending.",
+      "Vector index build finished and is ready to activate (zero cost).",
     cc_reason_ocr_api_unreachable: "The OCR service cannot be reached.",
-    cc_reason_ocr_artifacts_stale: "OCR output is out of date.",
+    cc_reason_ocr_artifacts_stale:
+      "Newer local OCR structure version available (zero OCR cost upgrade).",
     cc_reason_ocr_blocks_missing: "OCR block data is missing.",
     cc_reason_ocr_failed: "OCR failed.",
-    cc_reason_ocr_incomplete: "OCR did not finish.",
+    cc_reason_ocr_incomplete:
+      "Some parsed papers need local derived artifacts repaired (zero OCR cost).",
     cc_reason_ocr_no_pdf: "No PDF is available for OCR.",
     cc_reason_ocr_pending: "Waiting for OCR.",
     cc_reason_ocr_probe_failed: "The OCR probe failed.",
@@ -2386,6 +2389,7 @@ const LANG: Record<string, Record<string, string>> = {
     setup_pending: "尚未安装，完成安装准备后点击安装向导",
     tab_overview: "概览",
     tab_modules: "模块配置",
+    tab_storage: "存储空间",
     tab_appearance: "外观",
     tab_help: "帮助",
     cc_group_core: "核心基础",
@@ -3155,7 +3159,7 @@ const LANG: Record<string, Record<string, string>> = {
     cc_action_probe: "检测",
     cc_action_set_config: "配置设置",
     action_ocr_run: "运行 OCR",
-    action_ocr_rebuild_derived: "重建 OCR 结果",
+    action_ocr_rebuild_derived: "一键本地修复（零 OCR 费用）",
     action_ocr_report_issue: "报告 OCR 问题",
     action_memory_build: "构建文本索引",
     action_embed_build: "构建向量索引",
@@ -3200,7 +3204,8 @@ const LANG: Record<string, Record<string, string>> = {
     cc_reason_library_orphans_present: "发现残留文献（已从 Zotero 删除）。",
     cc_reason_lineage_ocr_: "OCR 结果存在缺陷。",
     cc_reason_lineage_ocr_blocks_defect: "OCR 分块数据有缺陷，建议重建。",
-    cc_reason_lineage_ocr_derived_stale: "OCR 派生结果已过期，请重建。",
+    cc_reason_lineage_ocr_derived_stale:
+      "本地结构产物有新版本，可零费用本地重算。",
     cc_reason_lineage_ocr_missing: "还没有 OCR 结果。",
     cc_reason_lineage_ocr_provenance_defect: "OCR 来源记录不一致。",
     cc_reason_lineage_ocr_raw_defect: "OCR 原始输出有问题。",
@@ -3215,14 +3220,18 @@ const LANG: Record<string, Record<string, string>> = {
     cc_reason_memory_probe_failed: "记忆层检测失败。",
     cc_reason_memory_vector_build_failed: "向量构建失败。",
     cc_reason_memory_vector_build_interrupted: "向量构建被中断，可以继续。",
-    cc_reason_memory_vector_identity_changed: "嵌入配置已变化，请重建向量。",
+    cc_reason_memory_vector_identity_changed:
+      "语义模型配置已变更，需重建向量索引以生效。",
     cc_reason_memory_vector_probe_failed: "向量索引检测失败。",
-    cc_reason_memory_vector_publish_pending: "向量索引发布尚未完成。",
+    cc_reason_memory_vector_publish_pending:
+      "向量索引已构建完成，等待生效（点击即可零成本切换）。",
     cc_reason_ocr_api_unreachable: "OCR 服务无法连接。",
-    cc_reason_ocr_artifacts_stale: "OCR 结果已过期。",
+    cc_reason_ocr_artifacts_stale:
+      "部分论文的本地结构产物有新版本，可零 OCR 费用本地升级。",
     cc_reason_ocr_blocks_missing: "缺少 OCR 分块数据。",
     cc_reason_ocr_failed: "OCR 失败。",
-    cc_reason_ocr_incomplete: "OCR 未完成。",
+    cc_reason_ocr_incomplete:
+      "部分已解析论文的本地结构产物需要补全（零 OCR 费用，不会重新识别 PDF）。",
     cc_reason_ocr_no_pdf: "没有可用的 PDF，无法 OCR。",
     cc_reason_ocr_pending: "等待 OCR。",
     cc_reason_ocr_probe_failed: "OCR 检测失败。",
@@ -3458,7 +3467,7 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_tooltip_reextract:
       "从头重新 OCR 此论文（删除并重新生成全部 OCR 数据）。",
     ocr_ws_detail_restore_done: "已恢复备份 {label}",
-    next_action_memory_started: "内存索引重建已启动",
+    next_action_memory_started: "语义检索索引重建已启动",
     next_action_done: "后续动作已完成",
     next_action_refused: "后续动作已被拒绝",
     next_action_unknown: "未知后续动作已拒绝",

@@ -8,6 +8,18 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.22] - 2026-12-06
+
+### Switch CSS Cascade Fix, Hold-to-Confirm Trash Purge & Dedicated Storage Tab
+
+- **Pill Switch Fix Under Obsidian Checkbox Cascade**: Raised CSS specificity on `label.pf-kit-switch > input[type="checkbox"].pf-kit-switch-input` and locked `.pf-kit-switch-track` flex width so Obsidian's built-in checkbox sizing no longer squishes the switch track or overflows the thumb.
+- **Hold-to-Confirm Trash Purge Repair**: Updated `renderHoldToConfirm` (`paperforge/plugin/src/uikit/primitives.ts`) to animate `scaleX(...)` on `.pf-kit-hold-fill` instead of fighting `inset: 0` with `width`, added `pointerdown`/`setPointerCapture` + async promise disable locking, and fixed `.pf-storage-section .pf-kit-hold-btn` CSS selectors.
+- **Dedicated Top-Level Storage Tab (`存储空间`)**: Promoted Storage & Trash to a dedicated top-level Settings tab (`overview` · `module-detail` · `storage` · `appearance` · `help`) and merged `存储与迁移维护` and `重建本地索引与视图缓存` directly underneath it.
+- **Zero-Cost Local OCR Repair (`ocr.incomplete` / `publish_pending_stale`) & Clarity**: Included `probe_lineage` `incomplete` papers in `ocr.rebuild_derived` (`scope='all'`) so interrupted `publish_pending_stale` artifacts actually clear, added quiet startup auto-heal for 1–5 interrupted local artifacts, eliminated the duplicate primary button and contradictory `"OCR 未完成。"` copy on `ocr.incomplete`, and surfaced the true active background operation ID instead of falsely claiming `"OCR 正在运行。"` when embedding or sync holds the lock.
+- **UI Gallery-Aligned Unified Background Activity Center & 9-Page Settings Audit**: Upgraded the status bar popover (`activity-popover.ts`) into a 3-queue Activity Center (Zotero Sync, OCR, Embeddings) with determinate progress bars, global Pause All / Resume, filterable event feed (`全部` / `仅异常`), and quiet tertiary developer diagnostics.
+
+---
+
 ## [2.0.21] - 2026-12-06
 
 ### Local ONNX OOM Prevention, Moved-Vault Trash Purge, Storage Relocation & OCR Clarity

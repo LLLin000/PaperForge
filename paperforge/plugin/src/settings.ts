@@ -600,11 +600,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       });
     }
 
-    // Center: 4 focused pages — Overview, Modules, Appearance, Help
+    // Center: 5 focused pages — Overview, Modules, Storage, Appearance, Help
     const tabCenter = topbar.createDiv({ cls: "pf-cc-topbar-center" });
     const tabs = [
       { id: "overview", label: t("tab_overview") || "Overview" },
       { id: "module-detail", label: t("tab_modules") || "Modules" },
+      { id: "storage", label: t("tab_storage") || "Storage" },
       { id: "appearance", label: t("tab_appearance") || "Appearance" },
       { id: "help", label: t("tab_help") || "Help" },
     ];
@@ -663,6 +664,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._renderOverviewTab(tabContents.overview);
     } else if (this.activeTab === "module-detail") {
       this._renderModuleDetailTab(tabContents["module-detail"]);
+    } else if (this.activeTab === "storage") {
+      this._renderStorageTab(tabContents.storage);
     } else if (this.activeTab === "appearance") {
       this._renderAppearanceTab(tabContents.appearance);
     } else if (this.activeTab === "help") {
@@ -1972,6 +1975,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // #173/C1: presence comes from the credential authority (auth status);
     // process-env checks in the browser are gone.
     const hasOpenai = !!this.plugin.settings._vector_db_configured;
+    const isLocalEmbed =
+      Boolean(this.plugin.settings.local_embedding_enabled) &&
+      (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
+        "onnx_local";
     addCheck(
       t("foundation_paddle_key"),
       hasPaddle
@@ -1982,11 +1989,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     addCheck(
       t("foundation_openai_key"),
-      hasOpenai
-        ? t("config_configured") || "Configured"
+      hasOpenai || isLocalEmbed
+        ? isLocalEmbed && !hasOpenai
+          ? t("cc_badge_ready") || "Ready"
+          : t("config_configured") || "Configured"
         : t("cc_badge_not_enabled") || "Not Set",
-      hasOpenai ? t("config_configured") : t("foundation_openai_missing"),
-      hasOpenai ? "pf-status-ok" : "pf-status-error"
+      hasOpenai
+        ? t("config_configured")
+        : isLocalEmbed
+          ? t("local_embed_api_key_local_na")
+          : t("foundation_openai_missing"),
+      hasOpenai || isLocalEmbed ? "pf-status-ok" : "pf-status-error"
     );
 
     // #173 corrective: explicit SecretStorage → keyring migration bridge.
@@ -2082,96 +2095,94 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             .onClick(() => this._startSetupJourney(1))
         );
     }
+  }
 
-    // Deferred Storage Cleanup & Time-Machine Rollback (scoped inside Engine maintenance)
-    if (!opts?.inline) {
-      const cachedUpgradePlan =
-        typeof this.plugin.getUpgradePlanCache === "function"
-          ? this.plugin.getUpgradePlanCache()
-          : null;
-      if (cachedUpgradePlan && typeof this.plugin.getClient === "function") {
-        renderStorageMigrationMaintenanceSection(
-          body,
-          this.app,
-          this.getClient(),
-          cachedUpgradePlan,
-          () => {
-            void (async () => {
-              await this.plugin.refreshUpgradePlan?.();
-              this.display();
-            })();
-          },
-          () => {
-            this._openVeteranUpgradeModal();
-          }
-        );
-      }
+  /** Dedicated top-level Storage tab: disk usage, cache/DB cleanup, Trash, and migration maintenance. */
+  _renderStorageTab(containerEl: HTMLElement): void {
+    const wrap = containerEl.createDiv({ cls: "pf-storage-tab" });
+    this._renderStorageSection(wrap);
 
-      const reconcileClient =
-        typeof this.plugin.getClient === "function" ? this.getClient() : null;
-      if (
-        reconcileClient &&
-        typeof reconcileClient.reconcileVault === "function"
-      ) {
-        const isZhReconcile = t("nav_close") === "关闭";
-        const reconcileSection = body.createDiv({
-          cls: "pf-upgrade-maint-section",
-          attr: { "data-pf-testid": "reconcile-local-cache-section" },
-        });
-        new Setting(reconcileSection)
-          .setName(
-            isZhReconcile
-              ? "重建本地索引与视图缓存"
-              : "Rebuild Local Index Cache"
-          )
-          .setDesc(
-            isZhReconcile
-              ? "非破坏性同步 workspace_registry、衍生索引路径与默认视图模板，绝不修改您的笔记正文、批注或阅读记录。"
-              : "Non-destructively reconcile workspace_registry, derived index paths, and canonical Base views without modifying note bodies, annotations, or reading logs."
-          )
-          .addButton((btn) =>
-            btn
-              .setButtonText(
-                isZhReconcile
-                  ? "重建本地索引与视图缓存"
-                  : "Rebuild Local Index Cache"
-              )
-              .onClick(() => {
-                void (async () => {
-                  btn.setDisabled(true);
-                  try {
-                    await reconcileClient.reconcileVault(true);
-                    new Notice(
-                      isZhReconcile
-                        ? "本地索引与视图缓存已重建完成"
-                        : "Local index & view cache rebuilt"
-                    );
-                    const pluginCtl = this.plugin as unknown as {
-                      refreshBaseSnapshot?: () => Promise<unknown>;
-                      refreshUpgradePlan?: () => Promise<unknown>;
-                    };
-                    await pluginCtl
-                      .refreshBaseSnapshot?.()
-                      .catch(() => undefined);
-                    await pluginCtl
-                      .refreshUpgradePlan?.()
-                      .catch(() => undefined);
-                  } catch (err: unknown) {
-                    new Notice(
-                      (isZhReconcile
-                        ? "重建本地索引失败："
-                        : "Index rebuild failed: ") + formatHumanError(err),
-                      8000
-                    );
-                  } finally {
-                    btn.setDisabled(false);
-                  }
-                })();
-              })
-          );
-      }
+    const cachedUpgradePlan =
+      typeof this.plugin.getUpgradePlanCache === "function"
+        ? this.plugin.getUpgradePlanCache()
+        : null;
+    if (cachedUpgradePlan && typeof this.plugin.getClient === "function") {
+      renderStorageMigrationMaintenanceSection(
+        wrap,
+        this.app,
+        this.getClient(),
+        cachedUpgradePlan,
+        () => {
+          void (async () => {
+            await this.plugin.refreshUpgradePlan?.();
+            this.display();
+          })();
+        },
+        () => {
+          this._openVeteranUpgradeModal();
+        }
+      );
     }
-    this._renderStorageSection(body);
+
+    const reconcileClient =
+      typeof this.plugin.getClient === "function" ? this.getClient() : null;
+    if (
+      reconcileClient &&
+      typeof reconcileClient.reconcileVault === "function"
+    ) {
+      const isZhReconcile = t("nav_close") === "关闭";
+      const reconcileSection = wrap.createDiv({
+        cls: "pf-upgrade-maint-section",
+        attr: { "data-pf-testid": "reconcile-local-cache-section" },
+      });
+      new Setting(reconcileSection)
+        .setName(
+          isZhReconcile ? "重建本地索引与视图缓存" : "Rebuild Local Index Cache"
+        )
+        .setDesc(
+          isZhReconcile
+            ? "非破坏性同步 workspace_registry、衍生索引路径与默认视图模板，绝不修改您的笔记正文、批注或阅读记录。"
+            : "Non-destructively reconcile workspace_registry, derived index paths, and canonical Base views without modifying note bodies, annotations, or reading logs."
+        )
+        .addButton((btn) =>
+          btn
+            .setButtonText(
+              isZhReconcile
+                ? "重建本地索引与视图缓存"
+                : "Rebuild Local Index Cache"
+            )
+            .onClick(() => {
+              void (async () => {
+                btn.setDisabled(true);
+                try {
+                  await reconcileClient.reconcileVault(true);
+                  new Notice(
+                    isZhReconcile
+                      ? "本地索引与视图缓存已重建完成"
+                      : "Local index & view cache rebuilt"
+                  );
+                  const pluginCtl = this.plugin as unknown as {
+                    refreshBaseSnapshot?: () => Promise<unknown>;
+                    refreshUpgradePlan?: () => Promise<unknown>;
+                  };
+                  await pluginCtl
+                    .refreshBaseSnapshot?.()
+                    .catch(() => undefined);
+                  await pluginCtl.refreshUpgradePlan?.().catch(() => undefined);
+                } catch (err: unknown) {
+                  new Notice(
+                    (isZhReconcile
+                      ? "重建本地索引失败："
+                      : "Index rebuild failed: ") + formatHumanError(err),
+                    8000
+                  );
+                } finally {
+                  btn.setDisabled(false);
+                }
+              })();
+            })
+        );
+    }
   }
 
   /** Render the Skills inventory for the selected agent platform. */
@@ -2730,10 +2741,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   /** Render the OCR detail view (Issue #96: 3-state UX). */
   _renderOcrDetail(containerEl: HTMLElement, opts?: InlineRenderOpts): void {
-    if (!opts?.inline) {
-      this._renderModuleDetailShell(containerEl, "ocr");
-    }
     const env = this._capabilityState?.ocr ?? createUnknownEnvelope("ocr");
+    const isIncompleteOnly =
+      env.user_state === "action_required" &&
+      env.reason?.code === "ocr.incomplete";
+    if (!opts?.inline) {
+      this._renderModuleDetailShell(containerEl, "ocr", !isIncompleteOnly);
+    }
     const body = containerEl.createDiv({ cls: "pf-module-body" });
     body.createEl("h3", { text: t("md_ocr_status") });
     if (env.user_state === "detection_failed") {
@@ -2970,8 +2984,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       renderInlineBanner(body, {
         tone: "warning",
         message: isZhOcr
-          ? `OCR 识别已完成，仅 ${incompleteCount} 篇论文的本地结构产物需要补全（零 OCR 费用，不会重新识别 PDF）。`
-          : `OCR is already complete; ${incompleteCount} paper(s) only need local derived artifacts repaired (zero OCR cost).`,
+          ? `仅 ${incompleteCount} 篇已解析论文的本地结构产物中断未完成，点击修复仅在本地重算（零 OCR 费用，不会重新识别 PDF）。`
+          : `${incompleteCount} already-parsed paper(s) have interrupted local derived artifacts. Repair recomputes locally at zero OCR cost.`,
         actionLabel: isZhOcr
           ? "一键本地修复（零 OCR 费用）"
           : "Repair locally (Zero OCR cost)",
@@ -4224,11 +4238,34 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._capabilityState?.memory ?? createUnknownEnvelope("memory");
     const body = containerEl.createDiv({ cls: "pf-module-body" });
     const reasonCode = env.reason?.code ?? "";
+    const isZhMem = t("nav_close") === "关闭";
+    const isLocalMem =
+      Boolean(this.plugin.settings.local_embedding_enabled) &&
+      (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
+        "onnx_local";
     const client = this.getClient();
     const isOperationActive =
       typeof client?.isOperationActive === "function" &&
       client.isOperationActive();
-    const isRunning = env.activity_state === "running" || isOperationActive;
+    const activeOpId =
+      typeof client?.activeOperationId === "string"
+        ? client.activeOperationId
+        : "";
+    const isMemoryOpActive =
+      isOperationActive &&
+      (!activeOpId || /^(embed|memory)\./.test(activeOpId));
+    const isRunning = env.activity_state === "running" || isMemoryOpActive;
+    const localCardHandledReasons = new Set([
+      "memory.vector_build_failed",
+      "memory.vector_build_interrupted",
+      "memory.vector_identity_changed",
+      "memory.vector_publish_pending",
+      "memory.db_missing",
+      "memory.index_stale",
+      "memory.config_missing",
+    ]);
+    const suppressTopBuildAction =
+      isLocalMem && !isRunning && localCardHandledReasons.has(reasonCode);
 
     // ── Status text: single source of truth ──
     let statusText: string | null = null;
@@ -4239,7 +4276,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     } else if (env.user_state === "ready") {
       statusText = t("md_retrieval_ready");
       statusClass = "pf-status-ok";
-    } else {
+    } else if (!suppressTopBuildAction) {
       statusText =
         this._localizeReason(reasonCode, t("cc_module_memory")) ??
         env.reason?.text ??
@@ -4252,7 +4289,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // ── Primary action button: single source of truth ──
     if (isRunning) {
-      if (isOperationActive) {
+      if (isMemoryOpActive) {
         renderActionButton(body, {
           label: t("retrieval_stop"),
           onClick: () => {
@@ -4260,27 +4297,26 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           },
         });
       }
-    } else if (
-      env.reason?.code === "memory.index_stale" &&
-      !env.action?.primary
-    ) {
-      // Index behind the database: ready with an ordinary rebuild action.
-      // A backend-named primary action still wins (the state machine owns
-      // the wording) — this is only the ready-with-notice shape.
-      renderActionButton(body, {
-        label: t("cc_action_rebuild_index") || "Rebuild index",
-        onClick: () =>
-          this._dispatchMemoryBuild("build", undefined, "memory.rebuild"),
-      });
-    } else if (
-      env.action?.primary &&
-      env.user_state !== "ready" &&
-      env.user_state !== "not_enabled"
-    ) {
-      renderActionButton(body, {
-        label: this._actionLabel(env.action.primary),
-        onClick: () => this._dispatchModuleAction("memory", env),
-      });
+    } else if (!suppressTopBuildAction) {
+      if (env.reason?.code === "memory.index_stale" && !env.action?.primary) {
+        // Index behind the database: ready with an ordinary rebuild action.
+        // A backend-named primary action still wins (the state machine owns
+        // the wording) — this is only the ready-with-notice shape.
+        renderActionButton(body, {
+          label: t("cc_action_rebuild_index") || "Rebuild index",
+          onClick: () =>
+            this._dispatchMemoryBuild("build", undefined, "memory.rebuild"),
+        });
+      } else if (
+        env.action?.primary &&
+        env.user_state !== "ready" &&
+        env.user_state !== "not_enabled"
+      ) {
+        renderActionButton(body, {
+          label: this._actionLabel(env.action.primary),
+          onClick: () => this._dispatchModuleAction("memory", env),
+        });
+      }
     }
     // ── Info card (read-only status): details-driven ──
     // Every row comes from env.details (backend authority, same probe that
@@ -4290,11 +4326,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const panelDetails = env.details ?? {};
     const bsStatus = (panelDetails.build_state?.status as string) ?? "idle";
     const dbStatus = this._memoryDbStatusText(env, bsStatus);
-    const backend = "vec0";
-    const isLocalMem =
-      Boolean(this.plugin.settings.local_embedding_enabled) &&
-      (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
-        "onnx_local";
+    const backend = isZhMem ? "sqlite-vec 本地引擎" : "sqlite-vec (Local)";
     const apiKeyConfigured = Boolean(panelDetails.api_key_configured);
     const apiKeyStatus = isLocalMem
       ? t("local_embed_api_key_local_na")
@@ -4315,7 +4347,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
 
     // ── Configuration (Local ONNX primary, Cloud API collapsed when local is on) ──
-    const isZhMem = t("nav_close") === "关闭";
     const cfgOpen = !isLocalMem && !apiKeyConfigured;
     this._renderLocalEmbeddingCard(body, isZhMem);
     const cfgSection = body.createDiv({ cls: "pf-sr-cfg" });
@@ -5195,39 +5226,37 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             ? (slot) => {
                 renderHoldToConfirm(slot, {
                   label: "按住清倒回收站",
+                  holdingLabel: "继续按住以清倒…",
                   confirmedLabel: "清倒中…",
                   durationMs: 900,
                   tone: "danger",
-                  onConfirm: () => {
-                    void (async () => {
-                      try {
-                        const done = await runWithProgress(
-                          "正在清倒回收站",
-                          () => api.storageTrashPurge!({ all: true, yes: true })
-                        );
-                        if (!done) return;
-                        const res = done.result;
-                        const purgedCnt = Number(res.purged ?? 0);
-                        const skippedArr = Array.isArray(res.skipped)
-                          ? res.skipped
-                          : [];
-                        if (purgedCnt === 0 && skippedArr.length > 0) {
-                          new Notice(
-                            `未能清理 ${skippedArr.length} 项（请点击「重新计算」刷新后重试）`,
-                            6000
-                          );
-                        } else {
-                          new Notice(
-                            `已清倒 ${purgedCnt} 项（用时 ${done.elapsedSec.toFixed(1)}s），释放磁盘空间 ${fmtBytes(res.disk_free_delta || res.bytes)}`
-                          );
-                        }
-                        await loadAndRender(true);
-                      } catch (err) {
+                  onConfirm: async () => {
+                    try {
+                      const done = await runWithProgress("正在清倒回收站", () =>
+                        api.storageTrashPurge!({ all: true, yes: true })
+                      );
+                      if (!done) return;
+                      const res = done.result;
+                      const purgedCnt = Number(res.purged ?? 0);
+                      const skippedArr = Array.isArray(res.skipped)
+                        ? res.skipped
+                        : [];
+                      if (purgedCnt === 0 && skippedArr.length > 0) {
                         new Notice(
-                          `清倒失败：${err instanceof Error ? err.message : String(err)}`
+                          `未能清理 ${skippedArr.length} 项（请点击「重新计算」刷新后重试）`,
+                          6000
+                        );
+                      } else {
+                        new Notice(
+                          `已清倒 ${purgedCnt} 项（用时 ${done.elapsedSec.toFixed(1)}s），释放磁盘空间 ${fmtBytes(res.disk_free_delta || res.bytes)}`
                         );
                       }
-                    })();
+                      await loadAndRender(true);
+                    } catch (err) {
+                      new Notice(
+                        `清倒失败：${err instanceof Error ? err.message : String(err)}`
+                      );
+                    }
                   },
                 });
               }
@@ -5691,7 +5720,23 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     const client = this.getClient();
     if (client.isOperationActive()) {
-      new Notice(t("ocr_already_running"));
+      const activeOp = client.activeOperationId || "";
+      const isZhBusy = t("nav_close") === "关闭";
+      if (activeOp.startsWith("ocr.rebuild")) {
+        new Notice(
+          isZhBusy
+            ? "本地结构修复正在运行中，请稍候完成。"
+            : "Local artifact repair is already running."
+        );
+      } else if (activeOp.startsWith("ocr")) {
+        new Notice(t("ocr_already_running"));
+      } else {
+        new Notice(
+          isZhBusy
+            ? `当前有其他后台任务正在运行（${activeOp || "后台任务"}），请等待完成或暂停后再试。`
+            : `Another background task (${activeOp || "task"}) is running. Wait or pause it first.`
+        );
+      }
       return;
     }
 
@@ -7668,7 +7713,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       text: t("settings_theme_desc"),
     });
     const themeSelect = themeBar.createEl("select", {
-      cls: "pf-cc-theme-select",
+      cls: "dropdown pf-select pf-cc-theme-select",
       attr: { "data-pf-testid": "settings-theme-mode" },
     }) as HTMLSelectElement;
     for (const [val, label] of [
@@ -11511,7 +11556,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       | undefined;
     if (
       saved?.destination &&
-      ["overview", "help"].includes(saved.destination)
+      ["overview", "storage", "help"].includes(saved.destination)
     ) {
       this.activeTab = saved.destination;
       this._navMemory = { destination: saved.destination };
