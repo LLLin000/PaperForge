@@ -2556,6 +2556,24 @@ export default class PaperForgePlugin extends Plugin {
     void this.saveSettings();
   }
 
+  /** Pause background local vector build calmly without alarming errors. */
+  async pauseEmbedBuild(): Promise<void> {
+    try {
+      await this.getClient().pauseAutoEmbed();
+      for (const [jid, dj] of this._daemonJobs.entries()) {
+        if (dj.kind === "embed") {
+          this._daemonJobs.delete(jid);
+        }
+      }
+      this._updateStatusBar();
+      this._settingTab?.refreshIfOpen();
+      this._settingTab?._refreshAllReadModels({ background: true });
+      new Notice(t("status_embed_paused_notice"));
+    } catch (e) {
+      console.warn("PaperForge pauseEmbedBuild failed:", e);
+    }
+  }
+
   /** Zero-idle shared background activity projection for Companion / Base UI strips. */
   getActiveBackgroundTasks(): ActiveBackgroundTask[] {
     const tasks: ActiveBackgroundTask[] = [];
@@ -2967,7 +2985,9 @@ export default class PaperForgePlugin extends Plugin {
       sec.className = "pf-status-popover-section";
       for (const task of tasks) {
         const row = doc.createElement("div");
-        row.className = "pf-status-popover-row";
+        row.className = "pf-status-popover-row pf-status-popover-row--task";
+        const textSpan = doc.createElement("span");
+        textSpan.className = "pf-status-popover-task-text";
         const prog =
           typeof task.total === "number" && task.total > 0
             ? ` (${task.current ?? 0}/${task.total})`
@@ -2976,7 +2996,32 @@ export default class PaperForgePlugin extends Plugin {
           typeof task.startedAt === "number" && task.startedAt > 0
             ? ` · ${formatElapsedDuration(task.startedAt)}`
             : "";
-        row.textContent = `${task.phase || task.label}${prog}${elapsed}`;
+        textSpan.textContent = `${task.phase || task.label}${prog}${elapsed}`;
+        row.appendChild(textSpan);
+        if (task.kind === "embed") {
+          const pauseBtn = doc.createElement("button");
+          pauseBtn.type = "button";
+          pauseBtn.className = "pf-btn pf-btn-ghost pf-status-task-pause";
+          pauseBtn.setAttribute("data-pf-testid", "pf-status-pause-embed");
+          pauseBtn.textContent = t("status_pause_task");
+          pauseBtn.addEventListener("click", () => {
+            void this.pauseEmbedBuild();
+            this._closeStatusPopover();
+          });
+          row.appendChild(pauseBtn);
+        } else if (task.kind === "ocr" && task.jobId) {
+          const jid = task.jobId;
+          const pauseBtn = doc.createElement("button");
+          pauseBtn.type = "button";
+          pauseBtn.className = "pf-btn pf-btn-ghost pf-status-task-pause";
+          pauseBtn.setAttribute("data-pf-testid", "pf-status-pause-ocr");
+          pauseBtn.textContent = t("status_pause_task");
+          pauseBtn.addEventListener("click", () => {
+            void this.getClient().daemonCancelJob(jid);
+            this._closeStatusPopover();
+          });
+          row.appendChild(pauseBtn);
+        }
         sec.appendChild(row);
       }
       pop.appendChild(sec);

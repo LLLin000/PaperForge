@@ -129,6 +129,9 @@ class OnnxLocalEmbeddingProvider(EmbeddingProvider):
                 f"(expected {onnx_path.name} and {tok_path.name})."
             )
 
+        # Disable HuggingFace Rust `tokenizers` Rayon thread pool before loading so
+        # background ThreadPoolExecutor / Windows worker threads never panic.
+        os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
         from tokenizers import Tokenizer
 
         tok = Tokenizer.from_file(str(tok_path))

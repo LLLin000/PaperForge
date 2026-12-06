@@ -1412,6 +1412,11 @@ impl NativeControlDaemon {
                 if matches!(kind_str.as_str(), "ocr" | "index" | "sync" | "upgrade.heal" | "embed.model_install") {
                     daemon_clone.maybe_trigger_auto_embed(&v_path);
                 }
+                if kind_str == "embed" {
+                    daemon_clone.set_auto_embed_paused(&v_path, false);
+                }
+            } else if final_status == JobStatus::Cancelled && kind_str == "embed" {
+                daemon_clone.set_auto_embed_paused(&v_path, true);
             }
 
             if let Some(pk) = followup_prio {
@@ -2352,6 +2357,95 @@ impl NativeControlDaemon {
             .join(".auto-embed-error.json")
     }
 
+    fn auto_embed_paused_path(vault: &Path) -> PathBuf {
+        resolve_engine_dir(vault)
+            .join("indexes")
+            .join(".auto-embed-paused")
+    }
+
+    pub fn is_auto_embed_paused(&self, vault: &Path) -> bool {
+        Self::auto_embed_paused_path(vault).is_file()
+    }
+
+    pub fn set_auto_embed_paused(&self, vault: &Path, paused: bool) {
+        let path = Self::auto_embed_paused_path(vault);
+        if paused {
+            let payload = json!({
+                "paused": true,
+                "updated_at": now_unix_secs(),
+            });
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                let _ = atomic_write_bytes(&path, &bytes);
+            }
+        } else if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub fn pause_auto_embed(&self, vault: &Path) -> usize {
+        self.set_auto_embed_paused(vault, true);
+        let vkey = Self::norm_vault(vault);
+        let job_ids: Vec<String> = {
+            let g = self.inner.lock().unwrap();
+            g.active_jobs
+                .values()
+                .filter_map(|arc| {
+                    let j = arc.lock().ok()?;
+                    if j.vault == vkey
+                        && matches!(j.kind.as_str(), "embed" | "embed.model_install")
+                        && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+                    {
+                        Some(j.job_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let n = job_ids.len();
+        for jid in job_ids {
+            let _ = self.cancel_job(&jid, 1500, false);
+        }
+        n
+    }
+
+    pub fn resume_auto_embed(&self, vault: &Path) -> bool {
+        self.set_auto_embed_paused(vault, false);
+        self.reset_auto_embed_circuit(vault);
+        let Ok(cfg) = crate::config_ops::load_canonical_config(vault) else {
+            return false;
+        };
+        let enabled = cfg
+            .doc
+            .get("local_embedding_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let ptype = cfg
+            .doc
+            .get("vector_db_provider_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("openai_sdk");
+        if !enabled || ptype != "onnx_local" {
+            return false;
+        }
+        let model_dir = Self::local_model_dir();
+        let onnx_ok = model_dir.join("model_int8.onnx").is_file()
+            && fs::metadata(model_dir.join("model_int8.onnx"))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+        let tok_ok = model_dir.join("tokenizer.json").is_file()
+            && fs::metadata(model_dir.join("tokenizer.json"))
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+        let kind = if !onnx_ok || !tok_ok {
+            "embed.model_install"
+        } else {
+            "embed"
+        };
+        let res = self.submit_job(vault, kind, None, None, false);
+        res.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
     pub fn persist_auto_embed_error(&self, vault: &Path, kind: &str, err_msg: &str) {
         let path = Self::auto_embed_error_path(vault);
         let payload = json!({
@@ -2417,7 +2511,21 @@ impl NativeControlDaemon {
                 .to_string()
         };
 
-        let (enabled, provider_type, active_job_kind, auto_err) = if let Some(vp) = vault {
+        let (
+            enabled,
+            provider_type,
+            active_job_kind,
+            active_job_id,
+            active_cur,
+            active_tot,
+            auto_err,
+            paused,
+            ocr_done,
+            embedded_papers,
+            stored_endpoint,
+            db_cur,
+            db_tot,
+        ) = if let Some(vp) = vault {
             let cfg = crate::config_ops::load_canonical_config(vp).ok();
             let en = cfg
                 .as_ref()
@@ -2431,7 +2539,7 @@ impl NativeControlDaemon {
                 .unwrap_or("openai_sdk")
                 .to_string();
             let vkey = Self::norm_vault(vp);
-            let active_k = {
+            let (active_k, active_id, a_cur, a_tot) = {
                 let g = self.inner.lock().unwrap();
                 g.active_jobs
                     .values()
@@ -2441,21 +2549,94 @@ impl NativeControlDaemon {
                             && matches!(j.kind.as_str(), "embed" | "embed.model_install")
                             && matches!(j.status, JobStatus::Queued | JobStatus::Running)
                         {
-                            Some(j.kind.clone())
+                            Some((
+                                j.kind.clone(),
+                                j.job_id.clone(),
+                                j.current as i64,
+                                j.total as i64,
+                            ))
                         } else {
                             None
                         }
                     })
-                    .unwrap_or_default()
+                    .unwrap_or_else(|| (String::new(), String::new(), 0, 0))
             };
             let ae: String = fs::read_to_string(Self::auto_embed_error_path(vp))
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
                 .unwrap_or_default();
-            (en, pt, active_k, ae)
+            let paused = self.is_auto_embed_paused(vp);
+            let db_path = resolve_engine_dir(vp).join("indexes").join("paperforge.db");
+            let build_db_path = resolve_engine_dir(vp).join("indexes").join("paperforge.db.build");
+            let (ocr_d, emb_p, ep_s, b_cur, b_tot) = if let Some(conn) = open_readonly_db(&db_path) {
+                let od: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM papers WHERE ocr_status='done'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let ep: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(DISTINCT paper_id) FROM vec_body_meta WHERE unit_id <> ''",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let sep: String = conn
+                    .query_row(
+                        "SELECT value FROM build_state WHERE key='vector_provider_endpoint'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_default();
+                let sep_clean = sep.trim_matches('"').to_string();
+                let (mut cur_v, mut tot_v) = (0i64, 0i64);
+                let state_conn = if build_db_path.is_file() {
+                    open_readonly_db(&build_db_path)
+                } else {
+                    None
+                };
+                let target_conn = state_conn.as_ref().unwrap_or(&conn);
+                if let Ok(s) = target_conn.query_row::<String, _, _>(
+                    "SELECT value FROM build_state WHERE key='current'",
+                    [],
+                    |r| r.get(0),
+                ) {
+                    cur_v = s.trim().parse::<i64>().unwrap_or(0);
+                }
+                if let Ok(s) = target_conn.query_row::<String, _, _>(
+                    "SELECT value FROM build_state WHERE key='total'",
+                    [],
+                    |r| r.get(0),
+                ) {
+                    tot_v = s.trim().parse::<i64>().unwrap_or(0);
+                }
+                (od, ep, sep_clean, cur_v, tot_v)
+            } else {
+                (0, 0, String::new(), 0, 0)
+            };
+            (
+                en, pt, active_k, active_id, a_cur, a_tot, ae, paused, ocr_d, emb_p, ep_s, b_cur,
+                b_tot,
+            )
         } else {
-            (false, "openai_sdk".to_string(), String::new(), String::new())
+            (
+                false,
+                "openai_sdk".to_string(),
+                String::new(),
+                String::new(),
+                0,
+                0,
+                String::new(),
+                false,
+                0,
+                0,
+                String::new(),
+                0,
+                0,
+            )
         };
 
         if !auto_err.is_empty() && error_msg.is_empty() {
@@ -2491,10 +2672,41 @@ impl NativeControlDaemon {
                 .unwrap_or(0.0)
         };
 
+        let is_local_active = enabled && provider_type == "onnx_local";
+        let is_model_switch =
+            !stored_endpoint.is_empty() && stored_endpoint != "local://onnx/gte-multilingual-base";
+        let pending_papers = if ocr_done <= 0 {
+            0
+        } else if is_model_switch {
+            ocr_done
+        } else {
+            (ocr_done - embedded_papers).max(0)
+        };
+        let build_current = if active_tot > 0 { active_cur } else { db_cur };
+        let build_total = if active_tot > 0 {
+            active_tot
+        } else if db_tot > 0 {
+            db_tot
+        } else {
+            ocr_done
+        };
+        let needs_manual_rebuild = is_local_active
+            && files_ready
+            && active_job_kind != "embed"
+            && !paused
+            && ocr_done > 0
+            && (is_model_switch || pending_papers > 20);
+        let estimated_minutes = if pending_papers <= 0 {
+            0
+        } else {
+            ((pending_papers as f64) * 5.0 / 60.0).ceil().max(1.0) as i64
+        };
+
         json!({
-            "enabled": enabled && provider_type == "onnx_local",
+            "enabled": is_local_active,
             "provider_type": provider_type,
             "status": model_status,
+            "model_ready": files_ready,
             "model_id": "gte-multilingual-base-int8",
             "model_dir": model_dir.to_string_lossy(),
             "total_bytes": total_bytes,
@@ -2502,6 +2714,17 @@ impl NativeControlDaemon {
             "progress_pct": progress_pct,
             "active_ep": saved_state.get("active_ep").and_then(|v| v.as_str()).unwrap_or(""),
             "active_job_kind": active_job_kind,
+            "active_job_id": active_job_id,
+            "build_current": build_current,
+            "build_total": build_total,
+            "paused": paused,
+            "ocr_done": ocr_done,
+            "embedded_papers": embedded_papers,
+            "pending_papers": pending_papers,
+            "is_model_switch": is_model_switch,
+            "stored_endpoint": stored_endpoint,
+            "needs_manual_rebuild": needs_manual_rebuild,
+            "estimated_minutes": estimated_minutes,
             "error": error_msg,
         })
     }
@@ -2715,6 +2938,9 @@ impl NativeControlDaemon {
         if !enabled || ptype != "onnx_local" {
             return;
         }
+        if self.is_auto_embed_paused(vault) {
+            return;
+        }
         if self.has_exclusive_barrier(vault).is_some() {
             return;
         }
@@ -2725,7 +2951,7 @@ impl NativeControlDaemon {
                 return;
             }
             if let Some(last) = g.auto_embed_cooldowns.get(&vkey) {
-                if last.elapsed() < Duration::from_secs(10) {
+                if last.elapsed() < Duration::from_secs(60) {
                     return;
                 }
             }
@@ -2790,9 +3016,15 @@ impl NativeControlDaemon {
             )
             .unwrap_or_default();
         let ep_clean = stored_ep.trim_matches('"');
-        let needs_embed =
-            embedded_papers < ocr_done || ep_clean != "local://onnx/gte-multilingual-base";
-        if needs_embed {
+        let is_model_switch =
+            !ep_clean.is_empty() && ep_clean != "local://onnx/gte-multilingual-base";
+        let pending_papers = (ocr_done - embedded_papers).max(0);
+        const AUTO_EMBED_INCREMENTAL_MAX: i64 = 20;
+        // Never ambush users with a cross-model full rebuild or huge backlog on CPU;
+        // auto-embed only handles small incremental batches (<= 20 papers).
+        let needs_incremental_embed =
+            !is_model_switch && pending_papers > 0 && pending_papers <= AUTO_EMBED_INCREMENTAL_MAX;
+        if needs_incremental_embed {
             let _ = self.submit_job(vault, "embed", None, None, false);
         }
     }
@@ -3192,7 +3424,7 @@ mod tests {
         fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
         fs::write(
             vault.join("paperforge.json"),
-            r#"{"schema_version":2,"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local"}"#,
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local"}"#,
         )
         .unwrap();
 
@@ -3207,6 +3439,54 @@ mod tests {
         sup.reset_auto_embed_circuit(&vault);
         let st_cleared = sup.read_local_embed_status(Some(&vault));
         assert_eq!(st_cleared["error"], json!(""));
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn auto_embed_skips_cross_model_switch_and_respects_pause() {
+        let vault = env::temp_dir().join(format!(
+            "pf-auto-embed-gate-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local"}"#,
+        )
+        .unwrap();
+
+        let db_path = idx_dir.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+             CREATE TABLE vec_body_meta (paper_id TEXT, unit_id TEXT);
+             CREATE TABLE build_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+             INSERT INTO papers (zotero_key, ocr_status) VALUES ('P1', 'done'), ('P2', 'done');
+             INSERT INTO vec_body_meta (paper_id, unit_id) VALUES ('P1', 'u1'), ('P2', 'u1');
+             INSERT INTO build_state (key, value, updated_at) VALUES ('vector_provider_endpoint', '\"https://api.siliconflow.cn/v1\"', '2026-12-06');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let sup = NativeControlDaemon::new(None, None);
+        // Even if called repeatedly, cross-model switch must not auto-start
+        sup.maybe_trigger_auto_embed(&vault);
+        assert_eq!(sup.has_active_jobs(), false);
+
+        // Pause state persists on disk and can be toggled cleanly
+        assert!(!sup.is_auto_embed_paused(&vault));
+        assert_eq!(sup.pause_auto_embed(&vault), 0);
+        assert!(sup.is_auto_embed_paused(&vault));
+        let st_paused = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st_paused["paused"], json!(true));
+        assert_eq!(st_paused["is_model_switch"], json!(true));
+        assert_eq!(st_paused["pending_papers"], json!(2));
+
+        sup.set_auto_embed_paused(&vault, false);
+        assert!(!sup.is_auto_embed_paused(&vault));
 
         let _ = fs::remove_dir_all(&vault);
     }
