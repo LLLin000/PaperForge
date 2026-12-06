@@ -370,7 +370,7 @@ const LANG: Record<string, Record<string, string>> = {
     library_save_and_sync: "Save & Sync",
     library_sync_now: "Sync Now",
     library_zotero_folder_heading: "Zotero Library & Sync Scope",
-    library_advanced_folders: "Advanced: Vault folders, BBT mode & EasyScholar",
+    library_advanced_folders: "Advanced: Vault folders & legacy export mode",
     status_pause_task: "Pause",
     status_embed_paused_notice:
       "Local vector build paused. You can resume anytime in Settings.",
@@ -2668,7 +2668,7 @@ const LANG: Record<string, Record<string, string>> = {
     library_save_and_sync: "保存并同步",
     library_sync_now: "立即同步",
     library_zotero_folder_heading: "Zotero 连接与同步文件夹",
-    library_advanced_folders: "进阶设置：Vault 目录名、旧版 BBT 与 EasyScholar",
+    library_advanced_folders: "进阶设置：Vault 目录名与兼容导出模式",
     status_pause_task: "暂停",
     status_embed_paused_notice: "已暂停本地向量构建，可随时在设置中继续。",
     retrieval_deep_enter_hint: "按 Enter 执行深度检索",

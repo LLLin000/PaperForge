@@ -7186,7 +7186,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this._startSetupJourney(1, true);
           break;
         case "connect_zotero":
-          if (foundationEnv.user_state === "ready") {
+          if (
+            foundationEnv.user_state === "ready" &&
+            this.plugin.settings._setup_complete !== false
+          ) {
             this._handleCardNavigation("library");
           } else {
             this._startSetupJourney(2);
