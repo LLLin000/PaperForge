@@ -17,9 +17,20 @@ from pathlib import Path
 from paperforge.config import ConfigError, load_config
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+LOCAL_FAST_MODEL_ID = "potion-multilingual-128M"
+LOCAL_FAST_HF_REPO = "minishlab/potion-multilingual-128M"
+LOCAL_FAST_ENDPOINT = "local://onnx/potion-multilingual-128M"
+LOCAL_FAST_DIM = 256
+
 LOCAL_ONNX_MODEL_ID = "gte-multilingual-base-int8"
 LOCAL_ONNX_HF_REPO = "onnx-community/gte-multilingual-base"
 LOCAL_ONNX_ENDPOINT = "local://onnx/gte-multilingual-base"
+
+
+def is_fast_local_model(model_name: str | None) -> bool:
+    """Return True when *model_name* refers to the fast static Model2Vec engine."""
+    low = str(model_name or "").strip().lower()
+    return "potion" in low or "model2vec" in low
 
 
 def _snapshot_values(vault: Path) -> dict[str, str | bool]:
@@ -55,6 +66,12 @@ def get_effective_api_base_url(vault: Path) -> str:
     OpenAI default (or ``LOCAL_ONNX_ENDPOINT`` when provider_type is ``onnx_local``).
     Identity comparison must use this, not the raw value."""
     if get_provider_type(vault) == "onnx_local":
+        try:
+            model_name = get_api_model(vault)
+        except ConfigError:
+            model_name = ""
+        if is_fast_local_model(model_name):
+            return LOCAL_FAST_ENDPOINT
         return LOCAL_ONNX_ENDPOINT
     return (get_api_base_url(vault) or DEFAULT_OPENAI_BASE_URL).rstrip("/")
 

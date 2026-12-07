@@ -173,6 +173,55 @@ describe("PaperForgePdfView paper-board TOC integration (Wave 2B)", () => {
     ).toBeNull();
   });
 
+  it("derives relative TOC indentation from node.level even when tree depth is flat", async () => {
+    const { PaperForgePdfView } = await import("../src/views/pdf-annotator");
+    const paperBoard = vi.fn().mockResolvedValue({
+      tier1_inventory: {
+        structure_tree: {
+          nodes: [
+            { title: "Opening", page_span: [1, 2], depth: 1, level: 2 },
+            {
+              title: "Materials and methods",
+              page_span: [2, 2],
+              depth: 1,
+              level: 3,
+            },
+            { title: "Statistics", page_span: [4, 4], depth: 2, level: 4 },
+            { title: "Discussion", page_span: [7, 10], depth: 1, level: 2 },
+          ],
+        },
+        objects: [],
+      },
+    });
+    const view = new PaperForgePdfView(
+      {} as never,
+      {
+        getClient: () => ({ paperBoard }),
+        requestIndexRun: vi.fn(),
+      } as never
+    );
+    const sidebarBody = dom.window.document.createElement("div");
+    (view as unknown as Record<string, unknown>)._state = {
+      paperKey: "D3QUAEJW",
+    };
+    (view as unknown as Record<string, unknown>)._sidebarTab = "toc";
+    (view as unknown as Record<string, unknown>)._sidebarContentEl =
+      sidebarBody;
+
+    await (
+      view as unknown as { _loadTocOutline: () => Promise<void> }
+    )._loadTocOutline();
+    const rows = Array.from(
+      sidebarBody.querySelectorAll(".pf-pdf-toc-row:not(.pf-pdf-toc-obj-row)")
+    );
+    expect(rows.map((r) => r.className)).toEqual([
+      "pf-pdf-toc-row is-depth-0",
+      "pf-pdf-toc-row is-depth-1",
+      "pf-pdf-toc-row is-depth-2",
+      "pf-pdf-toc-row is-depth-0",
+    ]);
+  });
+
   it("falls back to PDF outline with non-blocking index hint when pdf_only and dispatches requestIndexRun", async () => {
     const paperBoard = vi.fn().mockResolvedValue({
       paper: { zotero_key: "K_PDF", index_status: "pdf_only" },

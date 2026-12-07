@@ -29,18 +29,48 @@ from paperforge.embedding._config import (
 QUERY_EMBED_CACHE_MAX_ENTRIES = 256
 QUERY_EMBED_CACHE_TTL_S = 7 * 86400
 
-_WARM_LOCAL_PROVIDERS: dict[int, Any] = {}
+_WARM_LOCAL_PROVIDERS: dict[tuple[str, int], Any] = {}
 
 
-def get_warm_local_provider(vault: Path, *, dims: int = 768) -> Any:
-    """Return a cached OnnxLocalEmbeddingProvider inside the warm worker process."""
-    from paperforge.embedding.providers.onnx_local import OnnxLocalEmbeddingProvider
+def get_warm_local_provider(
+    vault: Path, *, dims: int | None = None, model_name: str = ""
+) -> Any:
+    """Return a cached local embedding provider inside the warm worker process."""
+    from paperforge.embedding._config import (
+        LOCAL_FAST_DIM,
+        get_api_model,
+        is_fast_local_model,
+    )
 
-    key = int(dims) if dims and dims > 0 else 768
-    prov = _WARM_LOCAL_PROVIDERS.get(key)
+    eff_model = model_name
+    if not eff_model:
+        try:
+            eff_model = get_api_model(vault)
+        except Exception:  # noqa: BLE001
+            eff_model = ""
+    fast = is_fast_local_model(eff_model)
+    default_dim = LOCAL_FAST_DIM if fast else 768
+    key_dim = int(dims) if dims and dims > 0 else default_dim
+    cache_key = ("fast" if fast else "onnx", key_dim)
+    prov = _WARM_LOCAL_PROVIDERS.get(cache_key)
     if prov is None:
-        prov = OnnxLocalEmbeddingProvider(vault, dimension=key, mode="interactive", idle_unload_s=300.0)
-        _WARM_LOCAL_PROVIDERS[key] = prov
+        if fast:
+            from paperforge.embedding.providers.model2vec_local import (
+                Model2VecEmbeddingProvider,
+            )
+
+            prov = Model2VecEmbeddingProvider(
+                vault, dimension=key_dim, idle_unload_s=300.0
+            )
+        else:
+            from paperforge.embedding.providers.onnx_local import (
+                OnnxLocalEmbeddingProvider,
+            )
+
+            prov = OnnxLocalEmbeddingProvider(
+                vault, dimension=key_dim, mode="interactive", idle_unload_s=300.0
+            )
+        _WARM_LOCAL_PROVIDERS[cache_key] = prov
     return prov
 
 
@@ -194,9 +224,15 @@ def encode_query_fast(vault: Path, query: str) -> list[float]:
     """Encode a single search query using bounded LRU cache + stdlib HTTP POST."""
     provider_type = get_provider_type(vault).strip().lower() or "openai_sdk"
     if provider_type == "onnx_local":
-        dims = get_api_dimensions(vault) or 768
-        if os.environ.get("PAPERFORGE_WARM_ONNX", "").strip() == "1":
-            return get_warm_local_provider(vault, dims=dims).encode_single(query)
+        from paperforge.embedding._config import LOCAL_FAST_DIM, is_fast_local_model
+
+        model_name = get_api_model(vault)
+        fast = is_fast_local_model(model_name)
+        dims = get_api_dimensions(vault) or (LOCAL_FAST_DIM if fast else 768)
+        if fast or os.environ.get("PAPERFORGE_WARM_ONNX", "").strip() == "1":
+            return get_warm_local_provider(
+                vault, dims=dims, model_name=model_name
+            ).encode_single(query)
         from paperforge.embedding.providers.onnx_local import OnnxLocalEmbeddingProvider
 
         return OnnxLocalEmbeddingProvider(vault, dimension=dims, mode="interactive").encode_single(query)

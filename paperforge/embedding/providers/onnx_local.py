@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import weakref
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,12 +37,27 @@ def resolve_local_onnx_paths(
     *,
     model_dir: Path | None = None,
     model_id: str = DEFAULT_LOCAL_MODEL_ID,
+    prefer_gpu: bool = True,
 ) -> tuple[Path, Path]:
     """Resolve ``(onnx_model_path, tokenizer_json_path)`` for local inference."""
     env_dir = os.environ.get("PAPERFORGE_ONNX_EMBED_DIR", "").strip()
     root = model_dir or (Path(env_dir).expanduser().resolve() if env_dir else default_models_root() / model_id)
     tok_path = root / "tokenizer.json"
-    for name in ("model_int8.onnx", "paperforge_gte_distill_v2_int8.onnx", "paperforge_gte_distill_v1_int8.onnx", "model.onnx"):
+    has_gpu = False
+    if prefer_gpu:
+        try:
+            from paperforge.embedding.providers.hw_accel import detect_best_ort_providers
+
+            eps = detect_best_ort_providers(prefer_gpu=True)
+            has_gpu = bool(eps and eps[0] != "CPUExecutionProvider")
+        except Exception:  # noqa: BLE001
+            has_gpu = False
+    names = (
+        ("model_fp16.onnx", "model_int8.onnx", "paperforge_gte_distill_v2_int8.onnx", "paperforge_gte_distill_v1_int8.onnx", "model.onnx")
+        if has_gpu
+        else ("model_int8.onnx", "paperforge_gte_distill_v2_int8.onnx", "paperforge_gte_distill_v1_int8.onnx", "model_fp16.onnx", "model.onnx")
+    )
+    for name in names:
         cand = root / name
         if cand.is_file():
             return cand, tok_path
@@ -69,6 +85,7 @@ class OnnxLocalEmbeddingProvider(EmbeddingProvider):
         self._model_id = model_id
         self._target_dim = int(dimension) if dimension and dimension > 0 else 768
         self._max_length = max(32, int(max_length))
+        self._explicit_batch_size = batch_size is not None
         default_bs = 4 if mode == "background" else 8
         self._batch_size = max(1, int(batch_size if batch_size is not None else default_bs))
         self._mode: Literal["interactive", "background"] = mode
@@ -103,7 +120,14 @@ class OnnxLocalEmbeddingProvider(EmbeddingProvider):
         self._cancel_timer_locked()
         if self._idle_unload_s <= 0:
             return
-        timer = threading.Timer(self._idle_unload_s, self.unload)
+        self_ref = weakref.ref(self)
+
+        def _on_idle() -> None:
+            inst = self_ref()
+            if inst is not None:
+                inst.unload()
+
+        timer = threading.Timer(self._idle_unload_s, _on_idle)
         timer.daemon = True
         timer.start()
         self._unload_timer = timer
@@ -123,6 +147,7 @@ class OnnxLocalEmbeddingProvider(EmbeddingProvider):
         onnx_path, tok_path = resolve_local_onnx_paths(
             model_dir=self._model_dir,
             model_id=self._model_id,
+            prefer_gpu=self._prefer_gpu,
         )
         if not onnx_path.is_file() or not tok_path.is_file():
             raise FileNotFoundError(
@@ -158,6 +183,8 @@ class OnnxLocalEmbeddingProvider(EmbeddingProvider):
         self._sess = sess
         self._tokenizer = tok
         self._active_ep = active_ep
+        if not self._explicit_batch_size and active_ep != "CPUExecutionProvider":
+            self._batch_size = max(self._batch_size, 32)
         _LOG.debug("Loaded ONNX embedding %s on %s", onnx_path.name, active_ep)
         return sess, tok
 

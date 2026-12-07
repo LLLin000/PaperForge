@@ -918,6 +918,43 @@ def assess_ocr_bundle_atoms(paper_dir: Path, *, fast: bool = False) -> dict[str,
     else:
         salvage_action = "re_ocr_needed"
 
+    ocr_engine_version = str((meta_dict or {}).get("ocr_engine_version") or "")
+    raw_stage_versions = (meta_dict or {}).get("ocr_stage_versions")
+    stage_versions: dict[str, int] = (
+        {str(k): int(v) for k, v in raw_stage_versions.items()}
+        if isinstance(raw_stage_versions, dict)
+        else {}
+    )
+    try:
+        signal_flags = int((meta_dict or {}).get("ocr_signal_flags") or 0)
+    except (TypeError, ValueError):
+        signal_flags = 0
+
+    _SENTINEL_BIT = 1 << 52
+    if (signal_flags & _SENTINEL_BIT) == 0 or not stage_versions:
+        health_path = paper_dir / "health" / "ocr_health.json"
+        try:
+            if health_path.is_file() and health_path.stat().st_size <= 262144:
+                health_dict = json.loads(health_path.read_text(encoding="utf-8"))
+                if isinstance(health_dict, dict):
+                    if not ocr_engine_version and health_dict.get("ocr_engine_version"):
+                        ocr_engine_version = str(health_dict.get("ocr_engine_version") or "")
+                    if not stage_versions and isinstance(health_dict.get("stage_versions"), dict):
+                        stage_versions = {
+                            str(k): int(v) for k, v in health_dict["stage_versions"].items()
+                        }
+                    if (signal_flags & _SENTINEL_BIT) == 0:
+                        if health_dict.get("signal_flags") is not None:
+                            signal_flags = int(health_dict["signal_flags"])
+                        else:
+                            from paperforge.integrations.pfocr.engine import (
+                                derive_signal_flags_from_health,
+                            )
+
+                            signal_flags = derive_signal_flags_from_health(health_dict)
+        except Exception:  # noqa: BLE001 — best-effort enrichment
+            pass
+
     return {
         "zotero_key": paper_dir.name,
         "paper_dir": str(paper_dir),
@@ -932,6 +969,9 @@ def assess_ocr_bundle_atoms(paper_dir: Path, *, fast: bool = False) -> dict[str,
         "meta_ok": meta_ok,
         "ocr_status": str((meta_dict or {}).get("ocr_status") or ""),
         "pipeline_version": str((meta_dict or {}).get("ocr_pipeline_version") or ""),
+        "ocr_engine_version": ocr_engine_version,
+        "stage_versions_json": json.dumps(stage_versions, sort_keys=True),
+        "signal_flags": signal_flags,
         "derived_defects": derived_defects,
         "salvage_action": salvage_action,
     }

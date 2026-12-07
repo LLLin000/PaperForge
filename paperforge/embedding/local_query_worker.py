@@ -38,7 +38,8 @@ def _handle_command(req: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         t0 = time.perf_counter()
         vault_raw = str(req.get("vault") or "").strip()
         vault = Path(vault_raw) if vault_raw else Path.cwd()
-        dims = int(req.get("dimensions") or 768)
+        dims_raw = req.get("dimensions")
+        dims = int(dims_raw) if dims_raw not in (None, "", 0, "0") else None
         from paperforge.embedding.providers.fast_query import get_warm_local_provider
 
         prov = get_warm_local_provider(vault, dims=dims)
@@ -100,6 +101,18 @@ def run_worker_loop(
     stdout_stream: Any = None,
 ) -> int:
     os.environ["PAPERFORGE_WARM_ONNX"] = "1"
+    # Pre-import C-extension modules (numpy, tokenizers) on the main thread
+    # BEFORE spawning the stdin reader thread. On Windows, a background thread
+    # blocked inside sin.readline() can hold CRT/stdio or loader state that
+    # deadlocks lazy DLL imports (e.g. numpy._core._multiarray_umath).
+    try:
+        import numpy  # noqa: F401
+    except Exception:
+        pass
+    try:
+        import tokenizers  # noqa: F401
+    except Exception:
+        pass
     sin = stdin_stream or sys.stdin
     sout = stdout_stream or sys.stdout
 

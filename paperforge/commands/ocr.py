@@ -841,6 +841,7 @@ def _run_ocr_rebuild(
     dry_run: bool = False,
     resume: bool = False,
     parallel_workers: int = 4,
+    structure_only: bool = False,
 ) -> int:
     """Rebuild OCR-derived artifacts from existing raw blocks.
 
@@ -946,6 +947,7 @@ def _run_ocr_rebuild(
             parallel=parallel_workers,
             on_progress=_on_progress,
             stop_check=_stop_check,
+            structure_only=structure_only,
         )
     except Exception as exc:  # noqa: BLE001 — exactly-one error terminal
         from paperforge.core.ndjson import emit_terminal
@@ -1160,6 +1162,7 @@ def _run_ocr_dispatch(args, vault, json_output, ocr_action, keys, diagnose_only)
             dry_run=getattr(args, "dry_run", False),
             resume=getattr(args, "resume", False),
             parallel_workers=parallel_workers,
+            structure_only=bool(getattr(args, "structure_only", False)),
         )
 
     collection = str(getattr(args, "collection", "") or "").strip()

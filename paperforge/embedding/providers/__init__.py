@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +12,26 @@ from paperforge.embedding.providers.base import EmbeddingProvider
 __all__ = [
     "EmbeddingProvider",
     "check_embedding_provider_prereqs",
+    "clear_local_provider_cache",
     "resolve_embedding_provider",
 ]
+
+_LOCAL_PROVIDER_LOCK = threading.Lock()
+_LOCAL_PROVIDER_CACHE: dict[tuple[str, str, int], EmbeddingProvider] = {}
+
+
+def clear_local_provider_cache() -> None:
+    """Unload and clear process-wide cached local embedding providers (for tests)."""
+    with _LOCAL_PROVIDER_LOCK:
+        providers = list(_LOCAL_PROVIDER_CACHE.values())
+        _LOCAL_PROVIDER_CACHE.clear()
+    for p in providers:
+        unload_fn = getattr(p, "unload", None)
+        if callable(unload_fn):
+            try:
+                unload_fn()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def check_embedding_provider_prereqs(vault: Path) -> dict[str, Any]:
@@ -40,12 +59,21 @@ def check_embedding_provider_prereqs(vault: Path) -> dict[str, Any]:
         return {"ok": True}
     if provider_type == "onnx_local":
         try:
-            import onnxruntime  # noqa: F401
+            from paperforge.embedding._config import get_api_model, is_fast_local_model
+
+            is_fast = is_fast_local_model(get_api_model(vault))
+        except Exception:  # noqa: BLE001
+            is_fast = False
+        try:
+            import numpy  # noqa: F401
             import tokenizers  # noqa: F401
+
+            if not is_fast:
+                import onnxruntime  # noqa: F401
         except ImportError as exc:
             return {
                 "ok": False,
-                "error": f"Local ONNX dependency missing: {exc}",
+                "error": f"Local embedding dependency missing: {exc}",
                 "fix": 'Run: pip install "paperforge[vector]" tokenizers',
             }
         return {"ok": True}
@@ -92,9 +120,44 @@ def resolve_embedding_provider(
 
         return RequestsEmbeddingProvider(vault)
     if provider_type == "onnx_local":
-        from paperforge.embedding._config import get_api_dimensions
-        from paperforge.embedding.providers.onnx_local import OnnxLocalEmbeddingProvider
+        from paperforge.embedding._config import (
+            LOCAL_FAST_DIM,
+            get_api_dimensions,
+            get_api_model,
+            is_fast_local_model,
+        )
+
+        model_name = get_api_model(vault)
+        if is_fast_local_model(model_name):
+            from paperforge.embedding.providers.model2vec_local import (
+                Model2VecEmbeddingProvider,
+                resolve_fast_model_paths,
+            )
+
+            dims = get_api_dimensions(vault) or LOCAL_FAST_DIM
+            mat_path, _ = resolve_fast_model_paths()
+            cache_key = ("model2vec", str(mat_path), int(dims))
+            with _LOCAL_PROVIDER_LOCK:
+                cached = _LOCAL_PROVIDER_CACHE.get(cache_key)
+                if cached is None:
+                    cached = Model2VecEmbeddingProvider(vault, dimension=dims)
+                    _LOCAL_PROVIDER_CACHE[cache_key] = cached
+                return cached
+
+        from paperforge.embedding.providers.onnx_local import (
+            OnnxLocalEmbeddingProvider,
+            resolve_local_onnx_paths,
+        )
 
         dims = get_api_dimensions(vault) or 768
-        return OnnxLocalEmbeddingProvider(vault, dimension=dims, mode="background")
+        onnx_path, _ = resolve_local_onnx_paths()
+        cache_key = ("onnx", str(onnx_path), int(dims))
+        with _LOCAL_PROVIDER_LOCK:
+            cached = _LOCAL_PROVIDER_CACHE.get(cache_key)
+            if cached is None:
+                cached = OnnxLocalEmbeddingProvider(
+                    vault, dimension=dims, mode="background"
+                )
+                _LOCAL_PROVIDER_CACHE[cache_key] = cached
+            return cached
     raise ValueError(f"Unsupported embedding provider type: {provider_type}")

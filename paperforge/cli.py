@@ -302,6 +302,7 @@ def build_parser() -> argparse.ArgumentParser:
     rebuild_parser.add_argument("--dry-run", action="store_true", help="List papers that would be rebuilt without executing")
     rebuild_parser.add_argument("--resume", action="store_true", help="Skip papers already in checkpoint")
     rebuild_parser.add_argument("--stream", action="store_true", help="Emit #137 NDJSON progress stream")
+    rebuild_parser.add_argument("--structure-only", action="store_true", help="Fast rebuild skipping PDF rendering/asset cropping when assets exist")
     rebuild_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Output JSON")
     parallel_group = rebuild_parser.add_mutually_exclusive_group()
     parallel_group.add_argument("--parallel", type=int, nargs="?", const=4, default=4, metavar="N",
@@ -1131,7 +1132,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mc_ref = p_mc_sub.add_parser("refine", help="Synthesize/update one cognitive facet of a paper")
     p_mc_ref.add_argument("key", help="Canonical Zotero paper key")
-    p_mc_ref.add_argument("--facet", default="", help="Facet slug (e.g. idea_logic, methods_params, research_craft, critique_limits, my_connection)")
+    p_mc_ref.add_argument("--facet", default="", help="Facet slug (e.g. overview, idea_logic, methods_params, research_craft, critique_limits, my_connection)")
     p_mc_ref.add_argument("--content", default="", help="Synthesized refined memory text")
     p_mc_ref.add_argument("--input", default="", metavar="PATH", help="Read content or JSON {facet, content} from file path or '-' for stdin")
     p_mc_ref.add_argument("--json", action="store_true", help="Output JSON")
@@ -1603,11 +1604,21 @@ def _run_cli(argv: list[str] | None = None) -> int:
         return run(args)
 
     if args.command == "embed-model":
+        from paperforge.embedding._config import LOCAL_FAST_MODEL_ID, LOCAL_ONNX_MODEL_ID, get_api_model, is_fast_local_model
         from paperforge.embedding.local_model_manager import get_local_model_status, install_local_model
 
         sub_em = getattr(args, "embed_model_subcommand", "status")
+        vault_arg = getattr(args, "vault_path", None)
+        target_mid = LOCAL_FAST_MODEL_ID
+        if vault_arg is not None:
+            try:
+                cfg_m = get_api_model(Path(vault_arg))
+                if cfg_m and not is_fast_local_model(cfg_m) and "gte" in cfg_m.lower():
+                    target_mid = LOCAL_ONNX_MODEL_ID
+            except Exception:  # noqa: BLE001
+                pass
         if sub_em == "status":
-            st = get_local_model_status()
+            st = get_local_model_status(model_id=target_mid)
             if getattr(args, "json", False):
                 print(json.dumps({"ok": True, "command": "embed-model.status", "data": st}, ensure_ascii=False))
             else:
@@ -1624,7 +1635,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
                     )
 
             try:
-                res = install_local_model(progress_cb=_emit_ndjson)
+                res = install_local_model(model_id=target_mid, progress_cb=_emit_ndjson)
                 if as_json:
                     print(
                         json.dumps(

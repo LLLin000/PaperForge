@@ -342,9 +342,33 @@ def build_report(vault: Path) -> dict[str, Any]:
     return report
 
 
-def read_cached_report(vault: Path) -> dict[str, Any] | None:
+def invalidate_cached_report(vault: Path) -> None:
+    """Remove cached storage-report.json so subsequent reads re-scan disk."""
     try:
-        data = json.loads((_engine(Path(vault)) / REPORT_REL).read_text(encoding="utf-8"))
+        (_engine(Path(vault)) / REPORT_REL).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def read_cached_report(vault: Path) -> dict[str, Any] | None:
+    vault = Path(vault)
+    try:
+        data = json.loads((_engine(vault) / REPORT_REL).read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return None
-    return data if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION else None
+    if not (isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION):
+        return None
+    # Cross-check cached trash count against live trash directory so a stale
+    # report (e.g. after manual cleanup or vault copy) never shows phantom items.
+    cached_trash = data.get("trash")
+    if isinstance(cached_trash, dict):
+        try:
+            from paperforge.worker.trash import list_trash
+
+            cached_cnt = int(cached_trash.get("count") or 0)
+            live_cnt = len(list_trash(vault))
+            if cached_cnt != live_cnt:
+                return None
+        except Exception:  # noqa: BLE001
+            pass
+    return data

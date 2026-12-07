@@ -658,6 +658,28 @@ def _is_valid_bbox(bbox: list[float] | tuple[float, ...] | None) -> bool:
     )
 
 
+def _try_reuse_existing_asset(
+    existing_asset_dir: Path | None,
+    filename: str,
+    dest_path: Path,
+) -> bool:
+    """Reuse an already-materialized crop via hardlink (fallback copy2) without touching PDF."""
+    if existing_asset_dir is None:
+        return False
+    src_path = existing_asset_dir / filename
+    try:
+        if not src_path.is_file() or src_path.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src_path, dest_path)
+    except OSError:
+        shutil.copy2(src_path, dest_path)
+    return True
+
+
 def _write_figure_object_task(
     data: dict[str, Any],
     *,
@@ -668,6 +690,7 @@ def _write_figure_object_task(
     asset_dir: Path,
     render_dir: Path,
     page_image_provider: Callable[[int], Path | None] | None = None,
+    existing_asset_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Extract crop and write markdown for one figure/cluster object."""
     fig_id = data["fig_id"]
@@ -708,7 +731,10 @@ def _write_figure_object_task(
         was_cropped = result.success
         return was_cropped
 
-    if not attempt(crop_bbox):
+    if _try_reuse_existing_asset(existing_asset_dir, f"{fig_id}.jpg", asset_path_abs):
+        attempts.append(CropResult(success=True, stage="reused", reason="existing_asset_reused"))
+        was_cropped = True
+    elif not attempt(crop_bbox):
         for asset_info in data.get("matched_assets", []):
             if attempt(asset_info.get("bbox", [0, 0, 0, 0])):
                 break
@@ -742,6 +768,7 @@ def _write_table_object_task(
     asset_dir: Path,
     render_dir: Path,
     page_image_provider: Callable[[int], Path | None] | None = None,
+    existing_asset_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Extract crop and write markdown for one table object."""
     tbl_id = data["tbl_id"]
@@ -757,26 +784,30 @@ def _write_table_object_task(
     was_cropped = False
 
     if data.get("has_asset") and _is_valid_bbox(crop_bbox):
-        result = _coerce_crop_result(
-            _crop_asset_from_pdf(
-                pdf_path,
-                page,
-                crop_bbox,
-                asset_path_abs,
-                page_width=page_width,
-                page_height=page_height,
-                page_cache_dir=page_cache_dir,
-                pdf_doc=None,
-                pdf_doc_provider=None,
-                rotation_deg=rotation_deg,
-                page_render_context=page_render_context,
-                use_disk_page_cache=use_disk_page_cache,
-                return_result=True,
-                page_image_provider=page_image_provider,
+        if _try_reuse_existing_asset(existing_asset_dir, f"{tbl_id}.jpg", asset_path_abs):
+            attempts.append(CropResult(success=True, stage="reused", reason="existing_asset_reused"))
+            was_cropped = True
+        else:
+            result = _coerce_crop_result(
+                _crop_asset_from_pdf(
+                    pdf_path,
+                    page,
+                    crop_bbox,
+                    asset_path_abs,
+                    page_width=page_width,
+                    page_height=page_height,
+                    page_cache_dir=page_cache_dir,
+                    pdf_doc=None,
+                    pdf_doc_provider=None,
+                    rotation_deg=rotation_deg,
+                    page_render_context=page_render_context,
+                    use_disk_page_cache=use_disk_page_cache,
+                    return_result=True,
+                    page_image_provider=page_image_provider,
+                )
             )
-        )
-        attempts.append(result)
-        was_cropped = result.success
+            attempts.append(result)
+            was_cropped = result.success
 
     md = render_table_object_markdown({
         "table_id": tbl_id,
@@ -812,6 +843,7 @@ def _write_orphan_object_task(
     asset_dir: Path,
     render_dir: Path,
     page_image_provider: Callable[[int], Path | None] | None = None,
+    existing_asset_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Extract crop and write markdown for one orphan object."""
     orphan_id = data["orphan_id"]
@@ -824,25 +856,28 @@ def _write_orphan_object_task(
     attempts: list[CropResult] = []
 
     if _is_valid_bbox(bbox):
-        attempts.append(
-            _coerce_crop_result(
-                _crop_asset_from_pdf(
-                    pdf_path,
-                    page,
-                    bbox,
-                    asset_path_abs,
-                    page_width=page_width,
-                    page_height=page_height,
-                    page_cache_dir=page_cache_dir,
-                    pdf_doc=None,
-                    pdf_doc_provider=None,
-                    page_render_context=page_render_context,
-                    use_disk_page_cache=use_disk_page_cache,
-                    return_result=True,
-                    page_image_provider=page_image_provider,
+        if _try_reuse_existing_asset(existing_asset_dir, f"{orphan_id}.jpg", asset_path_abs):
+            attempts.append(CropResult(success=True, stage="reused", reason="existing_asset_reused"))
+        else:
+            attempts.append(
+                _coerce_crop_result(
+                    _crop_asset_from_pdf(
+                        pdf_path,
+                        page,
+                        bbox,
+                        asset_path_abs,
+                        page_width=page_width,
+                        page_height=page_height,
+                        page_cache_dir=page_cache_dir,
+                        pdf_doc=None,
+                        pdf_doc_provider=None,
+                        page_render_context=page_render_context,
+                        use_disk_page_cache=use_disk_page_cache,
+                        return_result=True,
+                        page_image_provider=page_image_provider,
+                    )
                 )
             )
-        )
 
     md = render_figure_object_markdown({
         "figure_id": orphan_id,
@@ -1425,6 +1460,7 @@ def extract_and_write_objects(
     use_disk_page_cache: bool = True,
     dry_run: bool = False,
     page_image_provider: Callable[[int], Path | None] | None = None,
+    reuse_existing_assets: bool = False,
 ) -> dict[str, Any] | None:
     """Materialize figure/table objects transactionally.
 
@@ -1495,7 +1531,11 @@ def extract_and_write_objects(
 
         doc = None
         page_render_ctx = None
-        if pdf_path and pdf_path.exists():
+        all_assets_reusable = bool(reuse_existing_assets) and all(
+            Path(p).is_file() and Path(p).stat().st_size > 0
+            for p in manifest["assets"]
+        )
+        if not all_assets_reusable and pdf_path and pdf_path.exists():
             try:
                 import pymupdf
 
@@ -1519,6 +1559,7 @@ def extract_and_write_objects(
                             asset_dir=stage_assets / "figures",
                             render_dir=stage_render / "figures",
                             page_image_provider=page_image_provider,
+                            existing_asset_dir=asset_root / "figures" if reuse_existing_assets else None,
                         )
                     if task_type == "table":
                         return executor.submit(
@@ -1531,6 +1572,7 @@ def extract_and_write_objects(
                             asset_dir=stage_assets / "tables",
                             render_dir=stage_render / "tables",
                             page_image_provider=page_image_provider,
+                            existing_asset_dir=asset_root / "tables" if reuse_existing_assets else None,
                         )
                     if task_type == "orphan":
                         return executor.submit(
@@ -1543,6 +1585,7 @@ def extract_and_write_objects(
                             asset_dir=stage_assets / "orphans",
                             render_dir=stage_render / "figures",
                             page_image_provider=page_image_provider,
+                            existing_asset_dir=asset_root / "orphans" if reuse_existing_assets else None,
                         )
                     return None
 

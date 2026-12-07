@@ -39,11 +39,14 @@ def _run_report(vault: Path, args: argparse.Namespace) -> int:
 
 def _run_compact(vault: Path, args: argparse.Namespace) -> int:
     from paperforge.services.db_compaction import compact_database
+    from paperforge.services.storage_report import invalidate_cached_report
 
     apply = bool(getattr(args, "apply", False))
     force = bool(getattr(args, "force", False))
     json_output = bool(getattr(args, "json", False))
     data = compact_database(vault, apply=apply, force=force)
+    if apply:
+        invalidate_cached_report(vault)
     return _emit("storage.compact", data, json_output=json_output)
 
 
@@ -82,6 +85,9 @@ def _run_trash_purge(vault: Path, args: argparse.Namespace) -> int:
             if g == group and r.get("trash_id"):
                 trash_ids.append(str(r["trash_id"]))
     data = purge_trash_records(vault, trash_ids, records=all_records)
+    from paperforge.services.storage_report import invalidate_cached_report
+
+    invalidate_cached_report(vault)
     return _emit("storage.trash_purge", data, json_output=json_output)
 
 
@@ -106,6 +112,9 @@ def _run_trash_restore(vault: Path, args: argparse.Namespace) -> int:
             json_output=json_output,
             error=PFError(code=ErrorCode.INTERNAL_ERROR, message=str(exc)),
         )
+    from paperforge.services.storage_report import invalidate_cached_report
+
+    invalidate_cached_report(vault)
     return _emit(
         "storage.trash_restore",
         {"trash_id": trash_id, "restored_path": str(restored)},
@@ -146,6 +155,9 @@ def _run_cache_quarantine(vault: Path, args: argparse.Namespace) -> int:
             json_output=json_output,
         )
     res = quarantine_page_cache_candidate(vault, engine, str(dto["id"]))
+    from paperforge.services.storage_report import invalidate_cached_report
+
+    invalidate_cached_report(vault)
     return _emit(
         "storage.cache_quarantine",
         {"applied": True, "candidate": dto, **res},

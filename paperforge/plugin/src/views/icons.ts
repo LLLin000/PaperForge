@@ -40,6 +40,7 @@ export type PfIconName =
   | "trash-2"
   | "quote"
   | "layers"
+  | "activity"
   | "play"
   | "wrench"
   | "stethoscope"
@@ -61,7 +62,8 @@ export type PfIconName =
   | "terminal"
   | "database"
   | "keyboard"
-  | "eye";
+  | "eye"
+  | "pin";
 
 interface IconNodeSpec {
   tag: "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon";
@@ -119,6 +121,12 @@ const ICON_PATHS: Record<PfIconName, IconNodeSpec[]> = {
       attrs: { d: "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" },
     },
     { tag: "path", attrs: { d: "M8 16H3v5" } },
+  ],
+  activity: [
+    {
+      tag: "polyline",
+      attrs: { points: "22 12 18 12 15 21 9 3 6 12 2 12" },
+    },
   ],
   check: [{ tag: "path", attrs: { d: "M20 6 9 17l-5-5" } }],
   "alert-triangle": [
@@ -498,6 +506,15 @@ const ICON_PATHS: Record<PfIconName, IconNodeSpec[]> = {
       },
     },
     { tag: "circle", attrs: { cx: "12", cy: "12", r: "3" } },
+  ],
+  pin: [
+    { tag: "line", attrs: { x1: "12", y1: "17", x2: "12", y2: "22" } },
+    {
+      tag: "path",
+      attrs: {
+        d: "M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z",
+      },
+    },
   ],
 };
 

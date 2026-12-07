@@ -1,11 +1,65 @@
 {
   "package": "paperforge-ocr",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "repo": "LLLin000/PaperForge-ocr",
-  "tag": "v0.1.1",
-  "commit_sha": "2db7ca74d3af2a0c97a8fd9c90e77a58d27b2701",
-  "wheel_filename": "paperforge_ocr-0.1.1-py3-none-any.whl",
+  "tag": "v0.1.2",
+  "commit_sha": "bed9531607a633d4c4d8f32920fe4f0764234791",
+  "wheel_filename": "paperforge_ocr-0.1.2-py3-none-any.whl",
   "compat_protocol": "v2",
   "model_bundle_version": "2026.12.05-v2-depolluted",
-  "wheel_sha256": "f6ba76d9cf9f55c1b3a63745983de4a2347147c4f0a0b7a91e5b3a842d03d216"
+  "wheel_sha256": "601878f96d2d6be0186f94673f05ff84033f5345f8e63cc39438454ae1252acb",
+  "manifest_schema_version": 1,
+  "stage_versions": {
+    "raw_ingest": 1,
+    "semantics": 2,
+    "figure_assoc": 2,
+    "table_assoc": 2,
+    "render": 1
+  },
+  "signal_bits": {
+    "HAS_UNMATCHED_FIG_LEGEND": 0,
+    "HAS_HELD_FIGURE": 1,
+    "HAS_UNMATCHED_TABLE_CAPTION": 2,
+    "HAS_HELD_TABLE": 3,
+    "HAS_LOW_CONF_TABLE": 4,
+    "HAS_MULTI_TABLE_PAGE": 5,
+    "HAS_ROMAN_NUMERAL_OBJECT": 6,
+    "HAS_CAPTION_GAP": 7,
+    "HAS_LAYOUT_ANOMALY": 8,
+    "HAS_ABSTRACT_GAP": 9,
+    "HAS_SIGNAL_FINGERPRINT": 52
+  },
+  "upgrade_rules": [
+    {
+      "id": "table_assoc_v2_page_aware_family",
+      "stage": "table_assoc",
+      "target_version": 2,
+      "cost": "derived_only",
+      "requires_tier0_truth": true,
+      "predicate_mode": "any",
+      "predicate_bits": [
+        "HAS_UNMATCHED_TABLE_CAPTION",
+        "HAS_HELD_TABLE",
+        "HAS_LOW_CONF_TABLE",
+        "HAS_MULTI_TABLE_PAGE"
+      ],
+      "summary_zh": "跨页多表关联与表格族匹配修复（零成本本地重算）",
+      "summary_en": "Page-aware multi-asset table association & table-family matching (zero-cost local rebuild)"
+    },
+    {
+      "id": "figure_assoc_v2_roman_numeral",
+      "stage": "figure_assoc",
+      "target_version": 2,
+      "cost": "derived_only",
+      "requires_tier0_truth": true,
+      "predicate_mode": "any",
+      "predicate_bits": [
+        "HAS_UNMATCHED_FIG_LEGEND",
+        "HAS_HELD_FIGURE",
+        "HAS_ROMAN_NUMERAL_OBJECT"
+      ],
+      "summary_zh": "罗马数字图注与缺失图表关联修复（零成本本地重算）",
+      "summary_en": "Roman-numeral & unmatched figure legend association recovery (zero-cost local rebuild)"
+    }
+  ]
 }

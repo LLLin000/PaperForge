@@ -204,6 +204,8 @@ export class PaperForgePdfView extends ItemView {
     caption: string;
   }> = [];
   private _boardHasStructure = false;
+  private _lazyStructureTriggeredKeys = new Set<string>();
+  private _structureReparsing = false;
   private _boardIndexStatus = "";
 
   private _scale = 1.25;
@@ -254,6 +256,7 @@ export class PaperForgePdfView extends ItemView {
   private _scrollHandler: (() => void) | null = null;
 
   private _renderedPages = new Set<number>();
+  private _pageRenderedScale = new Map<number, number>();
   private _renderingPages = new Set<number>();
   private _renderTasks = new Map<number, { cancel(): void }>();
   private _pageTexts = new Map<number, string>();
@@ -540,18 +543,25 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _recomputeFitWidthScale(): number {
-    const w = Math.max(420, (this._scrollEl?.clientWidth || 720) - 48);
+    const isNarrow = this.contentEl?.classList.contains("is-narrow") ?? false;
+    const pad = isNarrow ? 16 : 48;
+    const w = Math.max(
+      220,
+      (this._scrollEl?.clientWidth || this.contentEl?.clientWidth || 720) - pad
+    );
     const baseW =
       this._firstPageBaseWidth > 100 ? this._firstPageBaseWidth : 595;
-    return Math.max(0.6, Math.min(2.4, Math.round((w / baseW) * 100) / 100));
+    return Math.max(0.35, Math.min(2.4, Math.round((w / baseW) * 100) / 100));
   }
 
   private _bindNarrowObserver(): void {
     const updateNarrow = () => {
       const w = this.contentEl?.clientWidth || 0;
       if (w > 0) {
+        this.contentEl.classList.toggle("is-compact", w <= 920);
         this.contentEl.classList.toggle("is-narrow", w <= 680);
-        if (w <= 560 && !this._sidebarUserToggled && this._sidebarOpen) {
+        this.contentEl.classList.toggle("is-ultra-narrow", w <= 460);
+        if (w <= 640 && !this._sidebarUserToggled && this._sidebarOpen) {
           this._sidebarOpen = false;
           this._syncChromeState();
           this._revokeThumbUrls();
@@ -956,6 +966,20 @@ export class PaperForgePdfView extends ItemView {
       } else if (this._sidebarTab === "thumbs") {
         this._renderSidebarBody();
       }
+      if (
+        this._fitWidth &&
+        !this.contentEl?.classList.contains("is-narrow") &&
+        this._doc
+      ) {
+        requestAnimationFrame(() => {
+          if (!this._fitWidth || !this._doc) return;
+          const nextScale = this._recomputeFitWidthScale();
+          if (Math.abs(nextScale - this._scale) >= 0.03) {
+            this._scale = nextScale;
+            this._syncZoomAndRerender();
+          }
+        });
+      }
     });
 
     const docTitle = leftGroup.createEl("span", {
@@ -1252,12 +1276,35 @@ export class PaperForgePdfView extends ItemView {
       (ev: WheelEvent) => {
         if (!ev.ctrlKey && !ev.metaKey) return;
         ev.preventDefault();
-        this._handleWheelZoom(ev.deltaY < 0 ? 0.1 : -0.1);
+        if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
+        let dy = ev.deltaY;
+        if (ev.deltaMode === 1)
+          dy *= 16; // DOM_DELTA_LINE
+        else if (ev.deltaMode === 2) dy *= 100; // DOM_DELTA_PAGE
+        const clamped = Math.max(-120, Math.min(120, dy));
+        // Trackpad pinch emits high-frequency small pixel deltas (|dy| < 40);
+        // scale proportionally and gently (~0.45% per pixel) instead of jumping 10% per tick.
+        // Discrete mouse wheel notches (|dy| >= 40) step cleanly (~8% per notch).
+        const factor =
+          ev.deltaMode === 0 && Math.abs(clamped) < 40
+            ? Math.exp(-clamped * 0.0045)
+            : Math.exp(-Math.sign(clamped) * 0.08);
+        this._handleWheelZoomFactor(factor);
       },
       { passive: false }
     );
+    this._scrollEl.addEventListener("pointerdown", () => {
+      if (
+        this._sidebarOpen &&
+        this.contentEl?.classList.contains("is-narrow")
+      ) {
+        this._sidebarOpen = false;
+        this._syncChromeState();
+        this._revokeThumbUrls();
+      }
+    });
     const initialWidth = this.contentEl?.clientWidth || 0;
-    if (initialWidth > 0 && initialWidth <= 560 && !this._sidebarUserToggled) {
+    if (initialWidth > 0 && initialWidth <= 640 && !this._sidebarUserToggled) {
       this._sidebarOpen = false;
     }
     this._syncChromeState();
@@ -1265,10 +1312,19 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _handleWheelZoom(delta: number): void {
+    this._applyZoomPreviewScale(this._scale + delta);
+  }
+
+  private _handleWheelZoomFactor(factor: number): void {
+    if (!Number.isFinite(factor) || factor <= 0) return;
+    this._applyZoomPreviewScale(this._scale * factor);
+  }
+
+  private _applyZoomPreviewScale(targetScale: number): void {
     this._fitWidth = false;
     this._scale = Math.max(
       0.6,
-      Math.min(2.6, Math.round((this._scale + delta) * 100) / 100)
+      Math.min(2.6, Math.round(targetScale * 1000) / 1000)
     );
     if (this._zoomLabelEl) {
       this._zoomLabelEl.setText(`${Math.round(this._scale * 100)}%`);
@@ -1619,14 +1675,16 @@ export class PaperForgePdfView extends ItemView {
     this._syncChromeState();
     this._dismissSelectionBar();
     this._cancelAllRenderTasks();
+    this._renderingPages.clear();
     const scrollEl = this._scrollEl;
     const ratio =
       scrollEl && scrollEl.scrollHeight > 0
         ? scrollEl.scrollTop / scrollEl.scrollHeight
         : 0;
 
-    // Double-buffered zoom swap when pages are already mounted:
-    // keep old canvases CSS-scaled in place until new high-DPI canvases paint.
+    // Keep existing rendered canvases scaled cleanly via CSS during zoom.
+    // Only silently re-render offscreen when zooming in noticeably (> 1.18x)
+    // or shrinking past < 0.45x; zooming out keeps the sharper buffer intact.
     if (
       this._doc &&
       scrollEl &&
@@ -1640,7 +1698,8 @@ export class PaperForgePdfView extends ItemView {
         const vp = firstPage.getViewport({ scale: this._scale });
         const targetW = `${Math.max(300, Math.round(vp.width))}px`;
         const targetH = `${Math.max(400, Math.round(vp.height))}px`;
-        for (const pageEl of this._pageEls.values()) {
+        const pagesNeedingUpgrade: number[] = [];
+        for (const [p, pageEl] of this._pageEls.entries()) {
           pageEl.style.width = targetW;
           pageEl.style.height = targetH;
           const oldCanvas = pageEl.querySelector(
@@ -1649,20 +1708,40 @@ export class PaperForgePdfView extends ItemView {
           if (oldCanvas) {
             oldCanvas.style.width = targetW;
             oldCanvas.style.height = targetH;
-            oldCanvas.classList.add("is-stale-buffer");
+          }
+          if (this._renderedPages.has(p)) {
+            const renderedAt = this._pageRenderedScale.get(p) ?? this._scale;
+            const scaleRatio = renderedAt > 0 ? this._scale / renderedAt : 1;
+            if (scaleRatio > 1.18 || scaleRatio < 0.45) {
+              this._cancelPageRenderTask(p);
+              this._renderingPages.delete(p);
+              this._renderedPages.delete(p);
+              pagesNeedingUpgrade.push(p);
+            }
           }
         }
         if (scrollEl && ratio > 0 && scrollEl.scrollHeight > 0) {
           scrollEl.scrollTop = Math.round(ratio * scrollEl.scrollHeight);
         }
-        this._renderedPages.clear();
-        this._renderingPages.clear();
         const cur = Math.max(1, this._currentPage || 1);
         const total = this._doc?.numPages || 1;
-        await this._ensurePageRendered(cur);
+        const needSet = new Set(pagesNeedingUpgrade);
+        if (needSet.has(cur) || !this._renderedPages.has(cur)) {
+          await this._ensurePageRendered(cur);
+        }
         if (zoomGen !== this._zoomGen) return;
-        if (cur + 1 <= total) void this._ensurePageRendered(cur + 1);
-        if (cur - 1 >= 1) void this._ensurePageRendered(cur - 1);
+        if (
+          cur + 1 <= total &&
+          (needSet.has(cur + 1) || !this._renderedPages.has(cur + 1))
+        ) {
+          void this._ensurePageRendered(cur + 1);
+        }
+        if (
+          cur - 1 >= 1 &&
+          (needSet.has(cur - 1) || !this._renderedPages.has(cur - 1))
+        ) {
+          void this._ensurePageRendered(cur - 1);
+        }
       })();
       return;
     }
@@ -1962,6 +2041,7 @@ export class PaperForgePdfView extends ItemView {
     }
     this._cancelAllRenderTasks();
     this._renderedPages.clear();
+    this._pageRenderedScale.clear();
     this._renderingPages.clear();
     this._pageEls.clear();
     this._pageTextModels.clear();
@@ -1973,6 +2053,15 @@ export class PaperForgePdfView extends ItemView {
     const unscaledVp = firstPage.getViewport({ scale: 1 });
     if (unscaledVp?.width > 100) {
       this._firstPageBaseWidth = unscaledVp.width;
+    }
+    const availW = (this._scrollEl?.clientWidth || 0) - 16;
+    if (
+      !this._fitWidth &&
+      availW > 180 &&
+      this._firstPageBaseWidth * this._scale > availW
+    ) {
+      this._fitWidth = true;
+      this._fitWidthBtn?.classList.toggle("is-active", true);
     }
     if (this._fitWidth && this._scrollEl) {
       this._scale = this._recomputeFitWidthScale();
@@ -2091,6 +2180,7 @@ export class PaperForgePdfView extends ItemView {
       }
     }
     this._renderedPages.delete(pageNumber);
+    this._pageRenderedScale.delete(pageNumber);
   }
 
   private _evictDistantCanvases(centerPage: number): void {
@@ -2152,7 +2242,6 @@ export class PaperForgePdfView extends ItemView {
       if (oldCanvas) {
         oldCanvas.style.width = `${Math.round(viewport.width)}px`;
         oldCanvas.style.height = `${Math.round(viewport.height)}px`;
-        oldCanvas.classList.add("is-stale-buffer");
       }
 
       const doc = this._domDoc();
@@ -2273,6 +2362,7 @@ export class PaperForgePdfView extends ItemView {
       }
 
       this._renderedPages.add(pageNumber);
+      this._pageRenderedScale.set(pageNumber, this._scale);
       this._evictDistantCanvases(this._currentPage || pageNumber);
       this._renderPageOverlays(pageNumber, pageEl);
       if (this._sidebarOpen && this._sidebarTab === "thumbs") {
@@ -4077,6 +4167,11 @@ export class PaperForgePdfView extends ItemView {
           derived_stale?: boolean;
           structure_valid?: boolean;
           ocr_asset_state?: string;
+          ocr_upgrade?: {
+            available?: boolean;
+            lazy_structure_available?: boolean;
+            cost?: string;
+          };
           structure_tree?: {
             nodes?: Array<{
               title?: string;
@@ -4098,6 +4193,14 @@ export class PaperForgePdfView extends ItemView {
         const board = await client.paperBoard(this._state.paperKey);
         if (board) {
           const inv = board.tier1_inventory;
+          if (
+            inv?.ocr_upgrade?.lazy_structure_available === true &&
+            this._state.paperKey &&
+            !this._lazyStructureTriggeredKeys.has(this._state.paperKey)
+          ) {
+            this._lazyStructureTriggeredKeys.add(this._state.paperKey);
+            void this._triggerStructureReparse(this._state.paperKey, true);
+          }
           this._boardIndexStatus = String(
             inv?.index_status || board.paper?.index_status || ""
           );
@@ -4125,9 +4228,55 @@ export class PaperForgePdfView extends ItemView {
                   caption: String(o.caption || ""),
                 });
               }
+              const extractObjNum = (obj: {
+                id: string;
+                caption: string;
+              }): number => {
+                const capM = obj.caption.match(
+                  /(?:figure|fig\.?|table|tab\.?)\s*(?:S\.?\s*)?(\d+|[IVXLCDM]+)\b/i
+                );
+                if (capM) {
+                  const tok = capM[1];
+                  if (/^\d+$/.test(tok)) return Number(tok);
+                  const roman = tok.toUpperCase();
+                  const vals: Record<string, number> = {
+                    I: 1,
+                    V: 5,
+                    X: 10,
+                    L: 50,
+                    C: 100,
+                    D: 500,
+                    M: 1000,
+                  };
+                  let total = 0;
+                  let prev = 0;
+                  for (let i = roman.length - 1; i >= 0; i--) {
+                    const v = vals[roman[i]] ?? 0;
+                    total = v < prev ? total - v : total + v;
+                    prev = v;
+                  }
+                  if (total > 0) return total;
+                }
+                const idM = obj.id.match(/(?:_|p\d+:)(\d+)/i);
+                return idM ? Number(idM[1]) : Number.POSITIVE_INFINITY;
+              };
+              this._boardObjects.sort((a, b) => {
+                const rankA = a.kind === "table" ? 1 : 0;
+                const rankB = b.kind === "table" ? 1 : 0;
+                if (rankA !== rankB) return rankA - rankB;
+                const numA = extractObjNum(a);
+                const numB = extractObjNum(b);
+                if (numA !== numB) return numA - numB;
+                return a.page - b.page;
+              });
             }
             const rawNodes = inv?.structure_tree?.nodes;
             if (Array.isArray(rawNodes) && rawNodes.length > 0) {
+              const positiveLevels = rawNodes
+                .map((n: { level?: unknown }) => Number(n?.level || 0))
+                .filter((lvl: number) => Number.isFinite(lvl) && lvl > 0);
+              const minLevel =
+                positiveLevels.length > 0 ? Math.min(...positiveLevels) : 0;
               for (const node of rawNodes) {
                 const title = String(node?.title || "").trim();
                 if (!title) continue;
@@ -4138,7 +4287,15 @@ export class PaperForgePdfView extends ItemView {
                 const endPage = Array.isArray(node.page_span)
                   ? clampEndPage(page, node.page_span[1])
                   : undefined;
-                const depth = Math.max(0, Number(node.depth || 1) - 1);
+                const treeDepth = Math.max(0, Number(node.depth || 1) - 1);
+                const rawLevel = Number(
+                  (node as { level?: unknown }).level || 0
+                );
+                const levelDepth =
+                  rawLevel > 0 && minLevel > 0
+                    ? Math.max(0, rawLevel - minLevel)
+                    : 0;
+                const depth = Math.max(treeDepth, levelDepth);
                 items.push({
                   title,
                   page,
@@ -4220,21 +4377,94 @@ export class PaperForgePdfView extends ItemView {
     }
   }
 
+  private async _triggerStructureReparse(
+    key: string,
+    silent: boolean
+  ): Promise<void> {
+    if (this._structureReparsing) return;
+    const client = this.plugin.getClient();
+    this._structureReparsing = true;
+    this._renderSidebarBody();
+    try {
+      const res = await client.daemonRebuildPaperStructure(key, silent);
+      if (!res?.accepted) {
+        if (!silent) {
+          new Notice(t("pdf_toc_reparse_failed"));
+        }
+        return;
+      }
+      const jobId = res.job_id;
+      if (jobId) {
+        for (let i = 0; i < 70; i++) {
+          await new Promise<void>((r) => window.setTimeout(r, 350));
+          try {
+            const jobs = await client.daemonListJobs(true);
+            const stillRunning = Array.isArray(jobs?.active)
+              ? jobs.active.some((j) => j.job_id === jobId)
+              : false;
+            if (!stillRunning) break;
+          } catch {
+            break;
+          }
+        }
+      }
+      await this._loadTocOutline();
+      if (!silent) {
+        new Notice(t("pdf_toc_reparse_done"));
+      }
+    } catch {
+      if (!silent) {
+        new Notice(t("pdf_toc_reparse_failed"));
+      }
+    } finally {
+      this._structureReparsing = false;
+      this._renderSidebarBody();
+    }
+  }
+
   private _renderTocTab(container: HTMLElement): void {
     if (this._tocItems.length > 0) {
-      container.createDiv({
+      const headerRow = container.createDiv({
+        cls: "pf-pdf-toc-section-header",
+      });
+      headerRow.createDiv({
         cls: "pf-pdf-toc-section-label",
         text: this._boardHasStructure
           ? t("pdf_toc_sections_structured")
           : t("pdf_toc_sections_native"),
       });
+      if (this._boardHasStructure && this._state.paperKey) {
+        const reparseBtn = headerRow.createEl("button", {
+          cls: `pf-pdf-toc-reparse-btn${this._structureReparsing ? " is-loading" : ""}`,
+          type: "button",
+          attr: { "data-pf-testid": "pdf-toc-reparse-btn" },
+        });
+        reparseBtn.disabled = this._structureReparsing;
+        const iconSpan = reparseBtn.createEl("span", {
+          cls: "pf-pdf-toc-reparse-icon",
+        });
+        setPfIcon(iconSpan, "refresh-cw");
+        reparseBtn.createEl("span", {
+          text: this._structureReparsing
+            ? t("pdf_toc_reparse_running")
+            : t("pdf_toc_reparse_btn"),
+        });
+        reparseBtn.addEventListener("click", () => {
+          if (this._state.paperKey) {
+            void this._triggerStructureReparse(this._state.paperKey, false);
+          }
+        });
+      }
       const list = container.createDiv({ cls: "pf-pdf-toc-list" });
       for (const item of this._tocItems) {
+        const depthLevel = Math.min(Math.max(0, item.depth), 3);
         const row = list.createEl("button", {
-          cls: "pf-pdf-toc-row",
+          cls: `pf-pdf-toc-row is-depth-${depthLevel}`,
           type: "button",
         });
-        row.style.paddingLeft = `${10 + item.depth * 14}px`;
+        if (item.depth > 3) {
+          row.style.paddingLeft = `${10 + item.depth * 12}px`;
+        }
         row.createEl("span", { cls: "pf-pdf-toc-title", text: item.title });
         row.createEl("span", {
           cls: "pf-pdf-toc-page pf-tnum",

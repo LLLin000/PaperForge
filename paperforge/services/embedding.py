@@ -149,6 +149,7 @@ def select_embedding_candidates(vault: Path, keys: list[str] | None = None) -> d
     eligible: list[str] = []
     no_content: list[str] = []
     not_ready: list[str] = []
+    current_vectors: list[str] = []
     for key in keys if keys is not None else sorted(papers):
         state = papers.get(key, {})
         if state.get("retrieval") != "current":
@@ -157,7 +158,14 @@ def select_embedding_candidates(vault: Path, keys: list[str] | None = None) -> d
             no_content.append(key)
         else:
             eligible.append(key)
-    return {"eligible": eligible, "no_content": no_content, "not_ready": not_ready}
+            if state.get("vector") == "current":
+                current_vectors.append(key)
+    return {
+        "eligible": eligible,
+        "no_content": no_content,
+        "not_ready": not_ready,
+        "current_vectors": current_vectors,
+    }
 
 
 def _has_body_units_in_db(vault: Path, key: str) -> bool:
@@ -282,6 +290,35 @@ def _scoped_global_progress(
 _restore_db_from_backup = restore_db_from_backup
 
 
+_WRITER_LOCK_TIMEOUT_SECS = 5.0
+
+
+def _read_lock_holder_pid(vault: Path, db_path: Path) -> int:
+    """Best-effort read-only inspection of an active build's recorded PID."""
+    import sqlite3 as _sq
+
+    for path in (db_path.with_suffix(".db.build"), db_path):
+        if not path.exists():
+            continue
+        conn = None
+        try:
+            conn = _sq.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=0.5)
+            row = conn.execute("SELECT value FROM build_state WHERE key='pid'").fetchone()
+            if row and row[0]:
+                pid = int(str(row[0]).strip().strip('"') or 0)
+                if pid > 0:
+                    return pid
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return 0
+
+
 def _cancel_embed_build(json: bool, emit_events: bool, result_sink: dict[str, Any] | None) -> int:
     """The #137 `cancelled` terminal for an embed build and its exit code (130).
 
@@ -324,17 +361,15 @@ def run_embedding_build(
     )
     _eligible = set(_cand["eligible"])
     candidates = [e for e in items if e.get("zotero_key") in _eligible]
+    _all_eligible_total = len(candidates)
+    _current_vectors = set(_cand.get("current_vectors") or ())
+    _pre_skipped_current = 0
 
     # Resolve DB path unconditionally — shadow/force paths need it even when
     # resume is False (regression: was only assigned inside `if resume:`).
     _db_path = get_memory_db_path(vault)
 
     total = len(candidates)
-    if emit_events and not json:
-        # #137: structured-stream mode — stdout carries NDJSON events only.
-        from paperforge.core.ndjson import emit_start
-
-        emit_start("embed.build", total=total)
     if stop_check is not None:
         _is_stopped = stop_check
 
@@ -375,8 +410,36 @@ def run_embedding_build(
     # D2: writer lock acquired ONCE before ANY resume/model checks (they
     # open rw connections and may mutate schema), held through verify and
     # publish.  Released by the outer finally on every path.
-    _write_lock = WriterLock(vault)
-    _write_lock.__enter__()
+    from filelock import Timeout as _FileLockTimeout
+
+    _write_lock = WriterLock(vault, timeout=_WRITER_LOCK_TIMEOUT_SECS)
+    try:
+        _write_lock.__enter__()
+    except _FileLockTimeout:
+        holder_pid = _read_lock_holder_pid(vault, _db_path)
+        pid_note = f" (PID {holder_pid})" if holder_pid > 0 else ""
+        msg = (
+            f"Another embedding build{pid_note} is already running on this vault. "
+            "Please wait for it to finish or cancel it first."
+        )
+        busy_res = PFResult(
+            ok=False,
+            command="embed build",
+            version=PF_VERSION,
+            error=PFError(code=ErrorCode.ACTION_BUSY, message=msg),
+        )
+        if result_sink is not None:
+            result_sink["result"] = busy_res
+        if emit_events:
+            if json:
+                print(busy_res.to_json())
+            else:
+                from paperforge.core.ndjson import emit_terminal
+
+                emit_terminal("error", "embed.build", busy_res)
+                print(msg, file=sys.stderr)
+        _restore_stop()
+        return 1
     try:
         # #330: a stop that is already pending settles before the prepare step.
         # Substrate assessment, candidate recovery and the vec0 import that
@@ -409,10 +472,27 @@ def run_embedding_build(
         _candidate_path = _db_path.with_suffix(".db.build")
         _recover_candidate = False
         if resume and _candidate_path.exists():
-            from paperforge.embedding.substrate import candidate_is_healthy_with_rows
+            from paperforge.embedding.substrate import (
+                _candidate_identity_explicitly_mismatched,
+                candidate_is_healthy_with_rows,
+            )
 
             if candidate_is_healthy_with_rows(_candidate_path):
-                _recover_candidate = True
+                if _candidate_identity_explicitly_mismatched(vault, _candidate_path):
+                    logger.warning(
+                        "Shadow candidate at %s belongs to a different embedding model/endpoint; discarding it cleanly (live DB untouched).",
+                        _candidate_path,
+                    )
+                    if not json:
+                        print(
+                            "Discarding obsolete shadow build from previous model; live index remains intact.",
+                            file=sys.stderr,
+                        )
+                    ShadowBuild(
+                        BuildTarget(source_path=_db_path, vector_path=_candidate_path)
+                    ).cleanup_stale()
+                else:
+                    _recover_candidate = True
             else:
                 logger.warning(
                     "Unusable or corrupt shadow candidate detected at %s; cleaning up before rebuild",
@@ -636,6 +716,22 @@ def run_embedding_build(
         elif requires_shadow and not _recover_candidate:
             resume = False
 
+        _monkeypatched_write_seam = (
+            delete_paper_vectors is not _ORIG_DELETE_PAPER_VECTORS
+            or write_encoded_payload is not _ORIG_WRITE_ENCODED_PAYLOAD
+        )
+        if (
+            resume
+            and not requires_shadow
+            and not _force_rebuild
+            and _substrate.compatible
+            and not _monkeypatched_write_seam
+            and _current_vectors
+        ):
+            candidates = [e for e in candidates if e.get("zotero_key") not in _current_vectors]
+            _pre_skipped_current = _all_eligible_total - len(candidates)
+            total = len(candidates)
+
         if requires_shadow:
             # Maintenance mode message (D2b).
             if not json:
@@ -654,7 +750,10 @@ def run_embedding_build(
                 # no snapshot, no table clear.  recover() validates it has
                 # rows and enters BUILDING directly (a second building()
                 # call here would raise invalid transition).
-                _shadow.recover()
+                _shadow.recover(
+                    expected_model=_current_model,
+                    expected_endpoint=_current_endpoint,
+                )
                 _candidate_conn = _shadow.candidate_conn()
                 ensure_vec_extension(_candidate_conn)
                 ensure_schema(_candidate_conn)
@@ -792,6 +891,11 @@ def run_embedding_build(
             _start_fields["vector_provider_endpoint"] = _resume_endpoint
             _start_fields["vector_identity_version"] = VECTOR_IDENTITY_VERSION
             if _expected_dim and _expected_dim > 0: _start_fields["vector_dimension"] = str(_expected_dim)
+        if emit_events and not json:
+            # #137: structured-stream mode — stdout carries NDJSON events only.
+            from paperforge.core.ndjson import emit_start
+
+            emit_start("embed.build", total=total)
         _mark(**_start_fields)
 
         try:
@@ -799,7 +903,7 @@ def run_embedding_build(
 
             processed_count = _resume_base
             papers_embedded = 0
-            papers_skipped = 0
+            papers_skipped = _pre_skipped_current
             chunks_embedded = 0
             # #165/T4: papers whose vectors were genuinely regenerated this
             # run — resume-hash-skipped papers must NOT get lineage rewrites.
@@ -1495,8 +1599,9 @@ def run_embedding_build(
                 _scoped_global_progress(vault, items, _db_path)
             )
         else:
+            _final_total = _all_eligible_total if _pre_skipped_current > 0 else total
             _final_status, _final_current, _final_total, _final_message = (
-                "completed", total, total, ""
+                "completed", _final_total, _final_total, ""
             )
 
         _mark(

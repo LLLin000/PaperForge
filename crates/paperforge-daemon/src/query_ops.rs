@@ -1686,6 +1686,24 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                     && ent.path().is_dir()
             });
     let fast_cutover_count = auto_items.len();
+    let db_path = dot_pf.join("indexes").join("paperforge.db");
+    let conn_opt = open_readonly_db(&db_path);
+    let engine_manifest = crate::ocr_upgrade_eval::load_engine_upgrade_manifest(Some(vault));
+    let ocr_eval = crate::ocr_upgrade_eval::evaluate_vault_ocr_upgrades(
+        vault,
+        conn_opt.as_ref(),
+        &engine_manifest,
+    );
+    let ocr_engine_upgrades = json!({
+        "target_engine_version": ocr_eval.target_engine_version,
+        "target_stage_versions": ocr_eval.target_stage_versions,
+        "evaluated_papers": ocr_eval.evaluated_papers,
+        "upgradeable_count": ocr_eval.upgradeable_count,
+        "derived_only_count": ocr_eval.derived_only_count,
+        "cloud_ocr_count": ocr_eval.cloud_ocr_count,
+        "by_rule": ocr_eval.by_rule,
+        "candidates": ocr_eval.candidates,
+    });
     let out = pf_ok(
         "upgrade",
         json!({
@@ -1725,14 +1743,16 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                 "tamper_count": tamper_items.len(),
                 "cleanup_candidate_count": 0,
                 "cleanup_candidate_bytes": 0,
-                "ocr_atoms": {
-                    "total": 0,
-                    "current": 0,
-                    "rebuild_derived_local": 0,
-                    "backfill_from_result_json": 0,
-                    "re_ocr_needed": 0,
-                }
+                "ocr_atoms": ocr_eval.ocr_atoms,
+                "ocr_engine_upgrades": {
+                    "target_engine_version": ocr_engine_upgrades["target_engine_version"],
+                    "evaluated_papers": ocr_eval.evaluated_papers,
+                    "upgradeable_count": ocr_eval.upgradeable_count,
+                    "derived_only_count": ocr_eval.derived_only_count,
+                    "cloud_ocr_count": ocr_eval.cloud_ocr_count,
+                },
             },
+            "ocr_engine_upgrades": ocr_engine_upgrades,
             "category_a_auto": auto_items,
             "category_b_reconfig": [],
             "category_c_tamper": tamper_items,

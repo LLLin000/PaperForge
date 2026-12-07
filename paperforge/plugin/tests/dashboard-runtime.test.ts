@@ -985,8 +985,9 @@ describe("living paper memory card & research record search", () => {
           plugins: { plugins: { paperforge: { getClient: () => client } } },
         },
       });
-      view._contentEl = document.createElement("div");
-      document.body.append(view._contentEl);
+      view.containerEl = document.createElement("div");
+      document.body.append(view.containerEl);
+      view._buildPanel();
       view._currentPaperKey = "PAPER001";
       view._currentPaperEntry = { title: "Unrelated title" };
       view._renderPaperMode();
@@ -1046,11 +1047,13 @@ describe("living paper memory card & research record search", () => {
       });
       expect(modal.textContent).toContain("unknown");
       expect(
-        view._contentEl.querySelector(".paperforge-search-input")
+        view.containerEl.querySelector(".paperforge-search-input")
       ).not.toBeNull();
       view._searchInput!.value = "non-title-bridge-marker";
       await view.executeSearch();
-      const group = view._contentEl.querySelector(".paperforge-record-results");
+      const group = view.containerEl.querySelector(
+        ".paperforge-record-results"
+      );
       expect(group?.textContent).toContain("An exact saved observation");
       expect(group?.textContent).toContain("non-title-bridge-marker");
       expect(group?.textContent).toContain("PAPER001");
@@ -1069,7 +1072,7 @@ describe("living paper memory card & research record search", () => {
         () => expect(group!.textContent).toContain("No matching records"),
         { timeout: 10000 }
       );
-      const history = view._contentEl.querySelector<HTMLInputElement>(
+      const history = view.containerEl.querySelector<HTMLInputElement>(
         '.paperforge-record-search input[type="checkbox"]'
       )!;
       history.checked = true;

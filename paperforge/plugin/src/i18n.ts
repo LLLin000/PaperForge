@@ -340,7 +340,7 @@ const LANG: Record<string, Record<string, string>> = {
       "Searching full text & figures (you can keep editing the query)...",
     local_embed_title: "Enable Local Semantic Embedding (Free & Offline)",
     local_embed_desc_size:
-      "Downloads a ~325 MB multilingual model (gte-multilingual-base) automatically in the background. Zero API key or usage cost.",
+      "Downloads an ultra-fast ~270 MB multilingual model (potion-multilingual-128M) for 100x+ faster CPU indexing with automatic Stage-2 precision reranking. Zero API key or usage cost.",
     local_embed_desc_auto:
       "Once installed, new or rebuilt OCR papers are embedded automatically in the background; large or cross-model full rebuilds always ask you first.",
     local_embed_status_disabled:
@@ -362,6 +362,14 @@ const LANG: Record<string, Record<string, string>> = {
     local_embed_status_running: "Building local vectors: {cur}/{tot} papers",
     local_embed_status_paused:
       "Local vector build paused ({pending} papers pending) · Reading & keyword search unaffected",
+    local_embed_legacy_upgrade_title:
+      "Legacy local model detected (gte-multilingual-base)",
+    local_embed_legacy_upgrade_desc:
+      "You can keep resuming from your saved checkpoint, or upgrade to the fast engine (potion-multilingual-128M) to rebuild in ~1 min. Your downloaded gte model is automatically reused for Stage-2 precision reranking, and live search stays unaffected.",
+    local_embed_legacy_upgrade_btn: "Upgrade to Fast Engine (~1 min)",
+    local_embed_legacy_upgrading: "Switching to fast engine…",
+    local_embed_checkpoint_hint:
+      "Saved checkpoint {cur}/{tot} papers — resumes where it left off",
     local_embed_status_uptodate:
       "✓ Local vectors up to date · New OCR papers auto-sync incrementally",
     local_embed_api_key_local_na: "Local offline (no API key needed)",
@@ -1523,6 +1531,12 @@ const LANG: Record<string, Record<string, string>> = {
     living_memory_title: "Research Memory",
     living_memory_empty:
       "No research memory recorded yet — notes evolve as you annotate or discuss this paper.",
+    living_memory_records_title: "Reading Records",
+    living_memory_records_empty: "No reading records for this paper yet.",
+    search_orb_open: "Open Search",
+    search_orb_minimize: "Minimize",
+    search_orb_pin: "Pin open",
+    search_orb_unpin: "Unpin",
     pdf_ai_layer_toggle: "AI Guide",
     pdf_margin_rail_toggle: "Margin Notes",
     pdf_filter_mine: "Mine",
@@ -1900,6 +1914,10 @@ const LANG: Record<string, Record<string, string>> = {
     dash_proposal_accepted: "Accepted proposal {label}",
     dash_proposal_rejected: "Acceptance rejected: {reason}",
     dash_proposal_failed: "Acceptance failed: {detail}",
+    dash_facet_overview: "Paper Overview",
+    dash_facet_overview_empty:
+      "No overview yet — click to write or let your Agent summarize this paper.",
+    dash_facet_overview_add: "+ Write overview",
     dash_facet_idea_logic: "Research Idea & Logic",
     dash_facet_methods_params: "Methods & Key Parameters",
     dash_facet_research_craft: "Research Craft & Design",
@@ -2162,6 +2180,10 @@ const LANG: Record<string, Record<string, string>> = {
     setup_first_index_desc_free:
       "Free mode is ready: Zotero sync, PDF reader & annotations, and metadata search all work now. Enable indexing anytime under Settings → Research Compute.",
     pdf_toc_sections_structured: "Structured Outline",
+    pdf_toc_reparse_btn: "Reparse Structure",
+    pdf_toc_reparse_running: "Reparsing…",
+    pdf_toc_reparse_done: "Document structure updated.",
+    pdf_toc_reparse_failed: "Failed to reparse structure.",
     pdf_toc_sections_native: "PDF Outline",
     pdf_toc_objects_heading: "Figures & Tables",
     pdf_toc_index_hint:
@@ -2641,7 +2663,7 @@ const LANG: Record<string, Record<string, string>> = {
       "正在跨全文与图表检索并定位原文（可直接修改检索词重搜）…",
     local_embed_title: "启用本地语义向量检索（免费离线 · 推荐）",
     local_embed_desc_size:
-      "开启后将在后台自动下载约 325 MB 的多语言本地模型（gte-multilingual-base），无需 API Key，零使用成本。",
+      "开启后将在后台自动下载约 270 MB 的极速多语言本地引擎（potion-multilingual-128M），普通电脑也可秒级完成全库索引，并在检索时自动高精度精排，无需 API Key、零成本。",
     local_embed_desc_auto:
       "安装完成后，新增或重建 OCR 文献将全自动在后台更新向量索引；全库或跨模型重建需您手动确认，随时可暂停，不卡顿日常使用。",
     local_embed_status_disabled:
@@ -2663,6 +2685,14 @@ const LANG: Record<string, Record<string, string>> = {
     local_embed_status_running: "正在生成本地向量：{cur}/{tot} 篇",
     local_embed_status_paused:
       "已暂停本地向量构建（待处理 {pending} 篇）· 不影响阅读与关键词检索",
+    local_embed_legacy_upgrade_title:
+      "检测到旧版慢速本地模型 (gte-multilingual-base)",
+    local_embed_legacy_upgrade_desc:
+      "可继续保留当前断点续建；或一键升级到极速引擎（potion-multilingual-128M），全库重建仅需约 1 分钟，原有 gte 模型会自动保留用于检索精排，重建期间不影响当前检索。",
+    local_embed_legacy_upgrade_btn: "升级到极速引擎（~1 分钟重建）",
+    local_embed_legacy_upgrading: "正在切换到极速引擎…",
+    local_embed_checkpoint_hint:
+      "已保留断点 {cur}/{tot} 篇，点击继续将从断点续建",
     local_embed_status_uptodate:
       "✓ 本地向量已与当前文献库同步 · 新增 OCR 文献将自动增量更新",
     local_embed_api_key_local_na: "本地离线（无需 API Key）",
@@ -3588,9 +3618,15 @@ const LANG: Record<string, Record<string, string>> = {
     base_col_memory: "批注与记忆",
     base_col_actions: "操作",
     base_empty_hint: "当前筛选条件下暂无文献。",
-    living_memory_title: "研究认知记忆",
+    living_memory_title: "研究记忆",
     living_memory_empty:
       "尚未沉淀研究记忆 — 批注或在讨论中提炼观点后将按维度持续更新。",
+    living_memory_records_title: "阅读记录",
+    living_memory_records_empty: "暂未沉淀阅读记录。",
+    search_orb_open: "打开文献与证据检索",
+    search_orb_minimize: "收起",
+    search_orb_pin: "固定展开",
+    search_orb_unpin: "取消固定",
     pdf_ai_layer_toggle: "AI 导读标注",
     pdf_margin_rail_toggle: "页边批注栏",
     pdf_filter_mine: "我的",
@@ -3917,6 +3953,10 @@ const LANG: Record<string, Record<string, string>> = {
     dash_proposal_accepted: "已采纳提议 {label}",
     dash_proposal_rejected: "采纳被拒绝：{reason}",
     dash_proposal_failed: "采纳失败：{detail}",
+    dash_facet_overview: "文章概览",
+    dash_facet_overview_empty:
+      "尚未沉淀文章概览 — 点击填写，或由 Agent 精读后自动写入。",
+    dash_facet_overview_add: "+ 填写概览",
     dash_facet_idea_logic: "研究思路与逻辑链",
     dash_facet_methods_params: "实验技术与关键参数",
     dash_facet_research_craft: "研究技巧与巧思",
@@ -4169,6 +4209,10 @@ const LANG: Record<string, Record<string, string>> = {
     setup_first_index_desc_free:
       "你已启用免费基础模式：Zotero 同步、PDF 阅读批注与元数据检索均可直接使用；随时可在设置 → 科研计算服务中按需开启索引。",
     pdf_toc_sections_structured: "结构化目录",
+    pdf_toc_reparse_btn: "重新解析结构",
+    pdf_toc_reparse_running: "解析中…",
+    pdf_toc_reparse_done: "结构化目录已更新。",
+    pdf_toc_reparse_failed: "重新解析结构失败。",
     pdf_toc_sections_native: "PDF 原生大纲",
     pdf_toc_objects_heading: "图表目录",
     pdf_toc_index_hint: "建立索引后可自动解锁结构化章节目录与图表一键跳转",

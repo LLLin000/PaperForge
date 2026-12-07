@@ -423,6 +423,7 @@ def sync_ocr_catalog(
     vault: Path,
     *,
     keys: list[str] | None = None,
+    clear_upgrade_errors: bool = False,
 ) -> dict[str, Any]:
     """Assess OCR atom health (Tier-0 truth vs Tier-1 derived) and persist into ``ocr_catalog``."""
     from paperforge.materialization.ocr import assess_ocr_bundle_atoms
@@ -458,13 +459,36 @@ def sync_ocr_catalog(
             for rep in reports:
                 act = rep["salvage_action"]
                 counts[act] = counts.get(act, 0) + 1
+                if clear_upgrade_errors:
+                    err_update_sql = (
+                        "upgrade_error_class='', upgrade_error_code='', "
+                        "upgrade_error_msg='', upgrade_failed_sig='', upgrade_retry_count=0, "
+                    )
+                else:
+                    err_update_sql = ""
                 conn.execute(
-                    """
-                    INSERT OR REPLACE INTO ocr_catalog (
+                    f"""
+                    INSERT INTO ocr_catalog (
                         zotero_key, ocr_status, tier0_truth_intact, result_json_sha256,
                         has_blocks_raw, has_blocks_structured, has_fulltext,
-                        pipeline_version, salvage_action, derived_defects_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        pipeline_version, salvage_action, derived_defects_json,
+                        ocr_engine_version, stage_versions_json, signal_flags, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(zotero_key) DO UPDATE SET
+                        ocr_status = excluded.ocr_status,
+                        tier0_truth_intact = excluded.tier0_truth_intact,
+                        result_json_sha256 = excluded.result_json_sha256,
+                        has_blocks_raw = excluded.has_blocks_raw,
+                        has_blocks_structured = excluded.has_blocks_structured,
+                        has_fulltext = excluded.has_fulltext,
+                        pipeline_version = excluded.pipeline_version,
+                        salvage_action = excluded.salvage_action,
+                        derived_defects_json = excluded.derived_defects_json,
+                        ocr_engine_version = excluded.ocr_engine_version,
+                        stage_versions_json = excluded.stage_versions_json,
+                        signal_flags = excluded.signal_flags,
+                        {err_update_sql}
+                        updated_at = excluded.updated_at
                     """,
                     (
                         rep["zotero_key"],
@@ -477,6 +501,9 @@ def sync_ocr_catalog(
                         rep["pipeline_version"],
                         act,
                         json.dumps(rep["derived_defects"], ensure_ascii=False),
+                        str(rep.get("ocr_engine_version") or ""),
+                        str(rep.get("stage_versions_json") or "{}"),
+                        int(rep.get("signal_flags") or 0),
                         now,
                     ),
                 )
@@ -486,6 +513,65 @@ def sync_ocr_catalog(
 
     bump_state_seq(vault_root, reason="ocr_catalog.sync", changed_keys=[r["zotero_key"] for r in reports][:50])
     return {"total": len(reports), "counts": counts, "reports": reports}
+
+
+def record_ocr_upgrade_failures(
+    vault: Path,
+    failures: list[dict[str, Any]],
+    *,
+    target_sig: str,
+) -> int:
+    """Persist per-paper OCR upgrade failure taxonomy & quarantine signature into ``ocr_catalog``."""
+    if not failures:
+        return 0
+    from paperforge.memory.db import WriterLock, get_connection, get_memory_db_path
+    from paperforge.memory.schema import ensure_schema
+    from paperforge.services.state_signal import bump_state_seq
+
+    vault_root = Path(vault).expanduser().resolve()
+    db_path = get_memory_db_path(vault_root)
+    now = _utcnow_iso()
+    updated = 0
+    touched_keys: list[str] = []
+    with WriterLock(vault_root):
+        conn = get_connection(db_path)
+        try:
+            ensure_schema(conn)
+            for item in failures:
+                k = str(item.get("key") or "").strip()
+                if not k:
+                    continue
+                err_cls = str(item.get("error_class") or "permanent")[:48]
+                err_code = str(item.get("error_code") or "rebuild_failed")[:64]
+                err_msg = str(item.get("error_msg") or "")[:240]
+                conn.execute(
+                    """
+                    INSERT INTO ocr_catalog (
+                        zotero_key, upgrade_error_class, upgrade_error_code,
+                        upgrade_error_msg, upgrade_failed_sig, upgrade_retry_count, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(zotero_key) DO UPDATE SET
+                        upgrade_error_class = excluded.upgrade_error_class,
+                        upgrade_error_code = excluded.upgrade_error_code,
+                        upgrade_error_msg = excluded.upgrade_error_msg,
+                        upgrade_failed_sig = excluded.upgrade_failed_sig,
+                        upgrade_retry_count = CASE
+                            WHEN ocr_catalog.upgrade_failed_sig = excluded.upgrade_failed_sig
+                            THEN ocr_catalog.upgrade_retry_count + 1
+                            ELSE 1
+                        END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (k, err_cls, err_code, err_msg, target_sig, now),
+                )
+                updated += 1
+                touched_keys.append(k)
+            conn.commit()
+        finally:
+            conn.close()
+    if touched_keys:
+        bump_state_seq(vault_root, reason="ocr_catalog.quarantine", changed_keys=touched_keys[:50])
+    return updated
 
 
 def kv_get(vault: Path, key: str) -> Any | None:

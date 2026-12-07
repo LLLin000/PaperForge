@@ -423,13 +423,23 @@ def hybrid_search(
                         seen_obj.add(key)
                         object_vec_hits.append(o_hit)
             pool = build_candidate_pool(query, bm25_results, body_vec_hits, object_vec_hits)
+            effective_reranker = reranker
+            if effective_reranker is None and not is_provider_patched:
+                try:
+                    from paperforge.retrieval.onnx_reranker import (
+                        resolve_default_local_reranker,
+                    )
+
+                    effective_reranker = resolve_default_local_reranker(vault)
+                except Exception:  # noqa: BLE001
+                    effective_reranker = None
             # Single-paper scoped reading disables per-paper diversity cap
             return rank_candidate_pool(
                 pool,
                 limit=limit,
                 offset=safe_offset,
                 policy=RetrievalPolicy(max_per_paper=effective_cap),
-                reranker=reranker,
+                reranker=effective_reranker,
             )
 
         fused = _build_and_rank()

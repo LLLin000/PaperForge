@@ -192,22 +192,108 @@ def rebuild_derived_for_key(vault: Path, key: str) -> dict:
     return _rebuild_one_paper(vault, key)
 
 
-def _rebuild_one_paper(vault: Path, key: str) -> dict:
+def classify_rebuild_failure(result_or_exc: Any) -> tuple[str, str, str]:
+    """Classify a single-paper rebuild failure into 5 actionable categories.
+
+    Returns ``(error_class, error_code, error_msg)`` where ``error_class`` is one
+    of ``transient``, ``cache_corrupt``, ``source_missing``, ``user_drift``, or ``permanent``.
+    """
+    if isinstance(result_or_exc, BaseException):
+        exc = result_or_exc
+        msg = f"{type(exc).__name__}: {exc}"[:240]
+        low = msg.lower()
+        winerr = getattr(exc, "winerror", None)
+        errno_val = getattr(exc, "errno", None)
+        if (
+            isinstance(exc, (PermissionError, TimeoutError))
+            or winerr in (5, 32, 33)
+            or errno_val in (11, 13, 16)
+            or "database is locked" in low
+            or "busy" in low
+            or "sharing violation" in low
+        ):
+            return "transient", "io_or_lock_busy", msg
+        if (
+            type(exc).__name__ == "BundleCorruptionError"
+            or "jsondecodeerror" in low
+            or "bundle" in low and "corrupt" in low
+        ):
+            return "cache_corrupt", "bundle_corrupt", msg
+        if isinstance(exc, FileNotFoundError):
+            return "source_missing", "file_not_found", msg
+        return "permanent", type(exc).__name__, msg
+
+    if isinstance(result_or_exc, dict):
+        reason = str(result_or_exc.get("reason") or "")
+        err_msg = str(result_or_exc.get("error") or reason or "rebuild_failed")[:240]
+        if reason in ("no_paper_dir", "no_raw_blocks", "missing_result_json"):
+            return "source_missing", reason, err_msg
+        if reason in ("drift_protected", "user_drift"):
+            return "user_drift", reason, err_msg
+        if reason in ("bundle_corrupt", "json_invalid"):
+            return "cache_corrupt", reason, err_msg
+        if result_or_exc.get("error_class"):
+            return (
+                str(result_or_exc["error_class"]),
+                str(result_or_exc.get("error_code") or reason or "rebuild_failed"),
+                err_msg,
+            )
+        return "permanent", reason or "rebuild_failed", err_msg
+
+    return "permanent", "unknown_failure", str(result_or_exc)[:240]
+
+
+def _rebuild_one_paper(vault: Path, key: str, *, structure_only: bool = False) -> dict:
     """Rebuild derived artifacts for a single paper. Module-level for pickle.
 
     Dispatches to ``paperforge_ocr`` when ``resolve_ocr_engine() == "pfocr"``.
-    Returns dict with status ('ok', 'skipped', 'failed') and details.
+    Includes 1 automatic transient retry and never raises unhandled exceptions
+    so sibling papers in a batch are never blocked.
     """
+    import time as _time
     from paperforge.integrations.pfocr.engine import resolve_ocr_engine
 
-    if resolve_ocr_engine() == "pfocr":
-        from paperforge.integrations.pfocr.adapter import rebuild_derived_with_pfocr
+    use_pfocr = resolve_ocr_engine() == "pfocr"
+    last_res: dict | None = None
+    for attempt in range(2):
+        try:
+            if use_pfocr:
+                from paperforge.integrations.pfocr.adapter import rebuild_derived_with_pfocr
 
-        return rebuild_derived_with_pfocr(vault, key)
-    return _rebuild_one_paper_legacy(vault, key)
+                res = rebuild_derived_with_pfocr(vault, key, structure_only=structure_only)
+            else:
+                res = _rebuild_one_paper_legacy(vault, key, structure_only=structure_only)
+        except Exception as exc:  # noqa: BLE001 — isolate single-paper failures
+            err_cls, err_code, err_msg = classify_rebuild_failure(exc)
+            res = {
+                "key": key,
+                "status": "failed",
+                "reason": err_code,
+                "error": err_msg,
+                "error_class": err_cls,
+                "error_code": err_code,
+                "error_msg": err_msg,
+            }
+            if err_cls == "transient" and attempt == 0:
+                _time.sleep(1.0)
+                continue
+            return res
+
+        if isinstance(res, dict) and res.get("status") == "ok":
+            return res
+        err_cls, err_code, err_msg = classify_rebuild_failure(res)
+        last_res = dict(res) if isinstance(res, dict) else {"key": key, "status": "failed"}
+        last_res.setdefault("error_class", err_cls)
+        last_res.setdefault("error_code", err_code)
+        last_res.setdefault("error_msg", err_msg)
+        if err_cls == "transient" and attempt == 0:
+            _time.sleep(1.0)
+            continue
+        return last_res
+    return last_res or {"key": key, "status": "failed", "error_class": "permanent", "error_code": "unknown"}
 
 
-def _rebuild_one_paper_legacy(vault: Path, key: str) -> dict:
+def _rebuild_one_paper_legacy(vault: Path, key: str, *, structure_only: bool = False) -> dict:
     """Legacy rebuild derived artifacts for a single paper. Module-level for pickle.
 
     Returns dict with status ('ok', 'skipped') and details.
@@ -293,6 +379,13 @@ def _rebuild_one_paper_legacy(vault: Path, key: str) -> dict:
         source_pdf_path = _resolve_source_pdf_for_rebuild(vault, key, ocr_meta)
         span_meta_patch: dict[str, object] = {}
         page_pdf_lines_by_page: dict[int, list[dict]] = {}
+
+        if structure_only and any(b.get("span_metadata") for b in all_raw_blocks):
+            return {
+                "span_meta_patch": span_meta_patch,
+                "source_pdf_path": None,
+                "page_pdf_lines_by_page": page_pdf_lines_by_page,
+            }
 
         if not source_pdf_path or not source_pdf_path.exists():
             covered_count, eligible_count, coverage = _compute_span_backfill_coverage(all_raw_blocks)
@@ -571,6 +664,7 @@ def _rebuild_one_paper_legacy(vault: Path, key: str) -> dict:
             page_dimensions_by_page=page_dimensions_by_page,
             structured_blocks=structured,
             use_disk_page_cache=False,
+            reuse_existing_assets=structure_only,
         )
 
         if any(
@@ -815,6 +909,7 @@ def _run_parallel_rebuild(
     vault: Path, keys: list[str], workers: int,
     on_progress: Callable[[str], None] | None = None,
     stop_check: Callable[[], bool] | None = None,
+    structure_only: bool = False,
 ) -> list[dict]:
     """Run rebuild in parallel using a bounded sliding-window process pool.
 
@@ -836,7 +931,7 @@ def _run_parallel_rebuild(
                     k = next(key_iter)
                 except StopIteration:
                     break
-                pending[executor.submit(_rebuild_one_paper, vault, k)] = k
+                pending[executor.submit(_rebuild_one_paper, vault, k, structure_only=structure_only)] = k
 
             if not pending:
                 break
@@ -889,6 +984,7 @@ def run_derived_rebuild_for_keys(
     parallel: int = 4,
     on_progress: Callable[[str, dict] | None, None] | None = None,
     stop_check: Callable[[], bool] | None = None,
+    structure_only: bool = False,
 ) -> dict:
     """Run derived-layer rebuild for the given paper keys without raw OCR rerun.
 
@@ -917,22 +1013,69 @@ def run_derived_rebuild_for_keys(
 
     if workers > 0 and len(keys) > 1:
         results = _run_parallel_rebuild(vault, keys, workers,
-                                        on_progress=on_progress, stop_check=stop_check)
-        return _aggregate_rebuild_results(keys, results)
+                                        on_progress=on_progress, stop_check=stop_check,
+                                        structure_only=structure_only)
+        agg = _aggregate_rebuild_results(keys, results)
+    else:
+        results = []
+        keys_iter = progress_bar(keys, desc="OCR rebuild") if progress_bar else keys
+        for key in keys_iter:
+            if stop_check is not None and stop_check():
+                break
+            try:
+                result = _rebuild_one_paper(vault, key, structure_only=structure_only)
+            except Exception as exc:  # noqa: BLE001 — per-key failure is a result, not a crash
+                result = {"key": key, "status": "failed", "error": str(exc)}
+            results.append(result)
+            if on_progress is not None:
+                on_progress(key, result)
+        agg = _aggregate_rebuild_results(keys, results)
 
-    results: list[dict] = []
-    keys_iter = progress_bar(keys, desc="OCR rebuild") if progress_bar else keys
-    for key in keys_iter:
-        if stop_check is not None and stop_check():
-            break
+    success_keys = agg.get("success_keys") or []
+    if success_keys:
         try:
-            result = _rebuild_one_paper(vault, key)
-        except Exception as exc:  # noqa: BLE001 — per-key failure is a result, not a crash
-            result = {"key": key, "status": "failed", "error": str(exc)}
-        results.append(result)
-        if on_progress is not None:
-            on_progress(key, result)
-    return _aggregate_rebuild_results(keys, results)
+            from paperforge.services.vault_engine import sync_ocr_catalog
+
+            sync_ocr_catalog(vault, keys=list(success_keys), clear_upgrade_errors=True)
+        except Exception:  # noqa: BLE001 — catalog sync is best-effort
+            pass
+        try:
+            from paperforge.memory.builder import build_for_keys
+
+            build_for_keys(vault, list(success_keys))
+        except Exception:  # noqa: BLE001 — retrieval/manifest sync is best-effort
+            pass
+
+    failure_details: list[dict[str, Any]] = []
+    for item in agg.get("results") or ():
+        if not isinstance(item, dict):
+            continue
+        st = str(item.get("status") or "")
+        if st in ("failed", "skipped"):
+            err_cls, err_code, err_msg = classify_rebuild_failure(item)
+            failure_details.append(
+                {
+                    "key": item.get("key") or "",
+                    "status": st,
+                    "error_class": err_cls,
+                    "error_code": err_code,
+                    "error_msg": err_msg,
+                }
+            )
+    if failure_details:
+        try:
+            from paperforge.integrations.pfocr.engine import compute_target_upgrade_sig
+            from paperforge.services.vault_engine import record_ocr_upgrade_failures
+
+            record_ocr_upgrade_failures(
+                vault,
+                failure_details,
+                target_sig=compute_target_upgrade_sig(),
+            )
+        except Exception:  # noqa: BLE001 — failure recording is best-effort
+            pass
+    agg["failure_details"] = failure_details
+    return agg
 
 
 

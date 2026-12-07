@@ -6,9 +6,12 @@ _HEADING_NUMBER_PATTERN = re.compile(
     r"^\d+(?:\.\d+)*\.?\s+[A-Z]",
 )
 
+_FIGURE_ROMAN_TOKEN = r"(?-i:I{1,3}|IV|VI{0,3}|IX|X{1,3})"
+
 _FIGURE_PREFIX_PATTERN = re.compile(
-    r"^(?:Figure|Fig\.?|Supplementary\s+Figure|Supplementary\s+Fig\.?|"
-    r"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?)\s+\d+",
+    rf"^(?:Figure|Fig\.?|Supplementary\s+Figure|Supplementary\s+Fig\.?|"
+    rf"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?)\s+"
+    rf"(?:(?:\d+)|{_FIGURE_ROMAN_TOKEN}(?=\s*[\.\:\-–—]|\s+[A-Z]))",
     flags=re.IGNORECASE,
 )
 
@@ -167,13 +170,15 @@ def _extract_marker_signature(text: str) -> dict:
         result["kind"] = "heading"
     elif marker_type == "figure_number":
         _FIG_NUM_RE = re.compile(
-            r"(?:Figure|Fig\.?|Supplementary\s+Figure|Supplementary\s+Fig\.?|"
-            r"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?)\s+(\d+)",
+            rf"(?:Figure|Fig\.?|Supplementary\s+Figure|Supplementary\s+Fig\.?|"
+            rf"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?)\s+"
+            rf"(\d+|{_FIGURE_ROMAN_TOKEN})",
             re.IGNORECASE,
         )
         match = _FIG_NUM_RE.search(stripped)
         if match:
-            result["number"] = int(match.group(1))
+            tok = match.group(1)
+            result["number"] = int(tok) if tok.isdigit() else _roman_to_int(tok)
             result["raw_marker"] = match.group(0)
         result["kind"] = "figure"
     elif marker_type == "table_number":

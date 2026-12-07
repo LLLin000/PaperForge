@@ -82,7 +82,7 @@ def _clear_bundle_dir(bundle_dir: Path, expected_parent: Path) -> None:
         shutil.rmtree(bundle_dir)
 
 
-def _resolve_engine_options() -> EngineOptions:
+def _resolve_engine_options(*, materialize_assets: bool = True) -> EngineOptions:
     raw_mode = os.environ.get("PAPERFORGE_OCR_ARBITER", "hybrid").strip().lower()
     if raw_mode in {"0", "false", "no", "off", "disabled"}:
         arbiter_mode: Literal["hybrid", "geom_only", "off"] = "off"
@@ -96,7 +96,7 @@ def _resolve_engine_options() -> EngineOptions:
     return EngineOptions(
         arbiter_mode=arbiter_mode,
         pdf_backend=pdf_backend,
-        materialize_assets=True,
+        materialize_assets=materialize_assets,
         export_markdown=True,
     )
 
@@ -317,6 +317,7 @@ def _project_bundle_to_paperforge_dir(
     source_meta: dict[str, Any],
     write_raw_blocks: bool,
     rebuild_increment: bool,
+    preserve_existing_assets: bool = False,
 ) -> dict[str, Any]:
     """Project a ``paperforge_ocr`` bundle into PaperForge's ``ocr/<KEY>/`` layout."""
     ocr_root.mkdir(parents=True, exist_ok=True)
@@ -362,7 +363,8 @@ def _project_bundle_to_paperforge_dir(
         write_resolved_metadata(metadata_dir / "resolved_metadata.json", resolved_meta)
 
         # 4. assets/
-        _replace_directory_clean(stage_dir / "assets", ocr_root / "assets")
+        if not (preserve_existing_assets and (ocr_root / "assets").is_dir()):
+            _replace_directory_clean(stage_dir / "assets", ocr_root / "assets")
 
         # 5. render/ + root fulltext.md with drift backup
         if rebuild_increment:
@@ -411,6 +413,14 @@ def _project_bundle_to_paperforge_dir(
 
     meta["ocr_health_overall"] = health_report.get("overall", "unknown")
     meta["pfocr_result_hash"] = bundle_result.result_hash
+    stage_versions = health_report.get("stage_versions") or bundle_result.manifest.get("stage_versions")
+    if isinstance(stage_versions, Mapping):
+        meta["ocr_stage_versions"] = {str(k): int(v) for k, v in stage_versions.items()}
+    sig_flags = health_report.get("signal_flags")
+    if sig_flags is None:
+        sig_flags = bundle_result.manifest.get("signal_flags")
+    if sig_flags is not None:
+        meta["ocr_signal_flags"] = int(sig_flags)
     arb_ident = bundle_result.manifest.get("arbiter_identity")
     if isinstance(arb_ident, Mapping):
         meta["pfocr_bundle_version"] = str(arb_ident.get("arbiter_bundle_version") or "")
@@ -638,7 +648,7 @@ def postprocess_with_pfocr(
     )
 
 
-def rebuild_derived_with_pfocr(vault: Path, key: str) -> dict[str, Any]:
+def rebuild_derived_with_pfocr(vault: Path, key: str, *, structure_only: bool = False) -> dict[str, Any]:
     """Rebuild derived OCR artifacts for one paper via ``paperforge_ocr``."""
     from paperforge.worker.ocr import validate_ocr_meta
     from paperforge.worker.ocr_rebuild import (
@@ -692,12 +702,15 @@ def rebuild_derived_with_pfocr(vault: Path, key: str) -> dict[str, Any]:
         write_json(artifacts.source_metadata, source_meta)
 
     bundle_dir = paper_root / ".pfocr-bundle"
-    options = _resolve_engine_options()
+    has_existing_assets = (paper_root / "assets").is_dir()
+    skip_pdf_and_assets = bool(structure_only and has_existing_assets)
+    options = _resolve_engine_options(materialize_assets=not skip_pdf_and_assets)
+    effective_pdf = pdf_arg
     if (bundle_dir / "raw" / "raw_document.json").is_file():
         try:
             bundle_result = derive_document(
                 bundle_dir,
-                pdf_path=pdf_arg,
+                pdf_path=effective_pdf,
                 options=options,
             )
         except (BundleCorruptionError, OSError, ValueError):
@@ -706,7 +719,7 @@ def rebuild_derived_with_pfocr(vault: Path, key: str) -> dict[str, Any]:
                 artifacts.blocks_raw,
                 bundle_dir=bundle_dir,
                 doc_id=key,
-                pdf_path=pdf_arg,
+                pdf_path=effective_pdf,
                 provider="preparsed",
                 options=options,
             )
@@ -716,7 +729,7 @@ def rebuild_derived_with_pfocr(vault: Path, key: str) -> dict[str, Any]:
             artifacts.blocks_raw,
             bundle_dir=bundle_dir,
             doc_id=key,
-            pdf_path=pdf_arg,
+            pdf_path=effective_pdf,
             provider="preparsed",
             options=options,
         )
@@ -731,6 +744,7 @@ def rebuild_derived_with_pfocr(vault: Path, key: str) -> dict[str, Any]:
         source_meta=source_meta,
         write_raw_blocks=False,
         rebuild_increment=True,
+        preserve_existing_assets=skip_pdf_and_assets,
     )
 
     now_iso = datetime.now(timezone.utc).isoformat()

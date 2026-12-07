@@ -387,6 +387,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _agentPresenceCache: AgentPresenceSnapshotDto | null = null;
   private _agentPresenceProbedThisSession = false;
   private _agentPresenceWsRef: unknown = null;
+  private _ocrUpgradesCheckedThisOpen = false;
 
   /** #86: Five operational modules in display order with user-facing names. */
   private _getOverviewModules(): { id: string; label: string }[] {
@@ -458,6 +459,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   /** Re-render only when Settings modal is actually open (0 CPU/DOM churn in background). */
   refreshIfOpen(): void {
     if (!this._isOpen || this._displayInProgress) return;
+    // Never blow away the Storage tab while the user is holding a destructive
+    // confirm button or a storage maintenance op is in flight.
+    if (this.activeTab === "storage") {
+      if (
+        this._storageActiveOp ||
+        this.containerEl?.querySelector(
+          ".pf-kit-hold-btn.is-holding, .pf-kit-hold-btn.is-confirmed"
+        )
+      ) {
+        return;
+      }
+    }
     this.display();
   }
 
@@ -494,6 +507,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       );
     }
     this._refreshAgentPresenceOnce();
+    if (
+      !this._ocrUpgradesCheckedThisOpen &&
+      typeof this.plugin?.checkAndMaybeAutoUpgradeOcr === "function"
+    ) {
+      this._ocrUpgradesCheckedThisOpen = true;
+      void this.plugin.checkAndMaybeAutoUpgradeOcr({ autoStart: true });
+    }
     if (this.plugin?.settings?.language) {
       setLanguage(this.app, this.plugin.settings.language);
     }
@@ -599,6 +619,31 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         pfHost.openReleaseNotesModal?.();
       });
     }
+    const pfActivityHost = this.plugin as unknown as {
+      toggleActivityCenter?: (anchor?: HTMLElement) => void;
+      getActiveBackgroundTasks?: () => unknown[];
+    };
+    const actTasks = pfActivityHost.getActiveBackgroundTasks?.() ?? [];
+    const actBtn = brandLeft.createEl("button", {
+      cls: "pf-cc-topbar-activity",
+      type: "button",
+      attr: {
+        "data-pf-testid": "cc-open-activity",
+        title:
+          getActiveLang(this.app) === "zh"
+            ? "打开 PaperForge 后台活动中心"
+            : "Open PaperForge Background Activity Center",
+      },
+    });
+    actBtn.createEl("span", {
+      cls: `pf-sb-dot${actTasks.length > 0 ? " is-busy" : ""}`,
+    });
+    actBtn.createEl("span", {
+      text: getActiveLang(this.app) === "zh" ? "后台活动" : "Activity",
+    });
+    actBtn.addEventListener("click", () => {
+      pfActivityHost.toggleActivityCenter?.(actBtn);
+    });
 
     // Center: 5 focused pages — Overview, Modules, Storage, Appearance, Help
     const tabCenter = topbar.createDiv({ cls: "pf-cc-topbar-center" });
@@ -709,11 +754,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     rows.forEach((row) => {
       if (!q) {
+        row.classList.remove("pf-filter-hidden");
         row.style.display = "";
         return;
       }
       const txt = (row.textContent || "").toLowerCase();
-      row.style.display = txt.includes(q) ? "" : "none";
+      const match = txt.includes(q);
+      row.classList.toggle("pf-filter-hidden", !match);
+      row.style.display = match ? "" : "none";
     });
   }
   private _client: PaperForgeClient | null = null;
@@ -2757,15 +2805,29 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       });
     }
 
-    const pipelineVersion = env.pipeline_version;
+    const rustReport = this.plugin?._ocrUpgradesReport ?? null;
+    const ruleDetails = rustReport?.rule_summaries
+      ? (Object.values(rustReport.rule_summaries) as Array<{
+          id: string;
+          summary_zh?: string;
+          summary_en?: string;
+          count: number;
+        }>)
+      : undefined;
+    const pipelineVersion =
+      rustReport?.target_engine_version || env.pipeline_version;
     const lastPipelineVersion = env.last_pipeline_version;
     const staleCount = env.pipeline_version_summary?.stale ?? 0;
-    const localUpgradeCount =
-      env.asset_refresh?.local_rebuildable ?? staleCount;
-    const totalPapers =
+    const localUpgradeCount = Math.max(
+      env.asset_refresh?.local_rebuildable ?? staleCount,
+      rustReport?.derived_only_count ?? 0
+    );
+    const totalPapers = Math.max(
       env.asset_refresh?.total_papers ??
-      (env.pipeline_version_summary as any)?.total ??
-      0;
+        (env.pipeline_version_summary as any)?.total ??
+        0,
+      rustReport?.ocr_atoms?.total ?? 0
+    );
     const activeOcrTask =
       typeof (
         this.plugin as unknown as {
@@ -2792,9 +2854,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             .getActiveTasks()
             .find((task) => task.kind === "ocr")
         : undefined;
-    const updateAvailable = localUpgradeCount > 0;
+    const quarantinedItems = rustReport?.quarantined_items ?? [];
+    const needsReOcrCount = rustReport?.needs_re_ocr_count ?? 0;
+    const updateAvailable =
+      localUpgradeCount > 0 ||
+      quarantinedItems.length > 0 ||
+      needsReOcrCount > 0;
+    const autoUpgrading = Boolean(this.plugin?._ocrAutoUpgradeInFlight);
     const isRunning =
-      env.activity_state === "running" || Boolean(activeOcrTask);
+      env.activity_state === "running" ||
+      Boolean(activeOcrTask) ||
+      autoUpgrading;
 
     const isZhOcr = t("nav_close") === "关闭";
     const onCurrentCount = Number(
@@ -2864,10 +2934,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (isRunning) {
       // ── State: Running ──
       const progress = this.plugin._ocrProgress;
-      const mergedProgress =
-        activeOcrTask &&
-        typeof activeOcrTask.total === "number" &&
-        activeOcrTask.total > 0
+      const useOverallProgress =
+        autoUpgrading && progress && Number(progress.total ?? 0) > 0;
+      const mergedProgress = useOverallProgress
+        ? {
+            current: Number(progress.current ?? 0),
+            total: Number(progress.total),
+            key: String(progress.key ?? activeOcrTask?.key ?? ""),
+          }
+        : activeOcrTask &&
+            typeof activeOcrTask.total === "number" &&
+            activeOcrTask.total > 0
           ? {
               current: Number(activeOcrTask.current ?? 0),
               total: Number(activeOcrTask.total),
@@ -2882,6 +2959,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             : null;
       const client = this.getClient();
       const canStop =
+        autoUpgrading ||
         (typeof client?.isOperationActive === "function" &&
           client.isOperationActive()) ||
         Boolean(activeOcrTask?.jobId);
@@ -2890,9 +2968,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         localRebuildable: localUpgradeCount,
         totalPapers,
         pipelineVersion,
+        ruleDetails,
+        quarantinedItems,
+        needsReOcrCount,
         progress: mergedProgress,
         canStop,
         onStop: () => {
+          this.plugin?.pauseAutoOcrUpgrade?.();
           if (
             activeOcrTask?.jobId &&
             typeof client?.daemonCancelJob === "function"
@@ -2904,12 +2986,29 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         },
       });
     } else if (updateAvailable) {
-      // ── State: Local Asset Upgrade Available (DS-4, zero OCR cost) ──
+      // ── State: Local Asset Upgrade Available / Quarantine Summary (DS-4) ──
       renderAssetUpgradeCard(body, {
         isRunning: false,
         localRebuildable: localUpgradeCount,
         totalPapers,
         pipelineVersion,
+        ruleDetails,
+        quarantinedItems,
+        needsReOcrCount,
+        onRetryQuarantined: (keys) => {
+          const c = this.getClient();
+          if (typeof c?.daemonClearOcrQuarantine === "function") {
+            void c.daemonClearOcrQuarantine(keys).then(() => {
+              if (this.plugin) {
+                this.plugin._ocrAutoUpgradePausedByUser = false;
+              }
+              return this.plugin?.checkAndMaybeAutoUpgradeOcr?.({
+                autoStart: true,
+                forceRefresh: true,
+              });
+            });
+          }
+        },
         onStartUpgrade: () => {
           new PaperForgeConfirmModal(
             this.app,
@@ -2924,7 +3023,22 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               ),
               cancelLabel: t("maintenance_confirm_cancel"),
             },
-            () => this._dispatchOcrAction("rebuild")
+            () => {
+              if (this.plugin) {
+                this.plugin._ocrAutoUpgradePausedByUser = false;
+              }
+              if (
+                (rustReport?.derived_only_keys?.length ?? 0) > 0 &&
+                typeof this.plugin?.checkAndMaybeAutoUpgradeOcr === "function"
+              ) {
+                void this.plugin.checkAndMaybeAutoUpgradeOcr({
+                  autoStart: true,
+                  forceRefresh: true,
+                });
+              } else {
+                this._dispatchOcrAction("rebuild");
+              }
+            }
           ).open();
         },
       });
@@ -3250,6 +3364,62 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const paintStatus = (
       st: import("./client/paperforge-client").LocalEmbedStatusDto | null
     ) => {
+      if (toggle.checked && st?.status === "downloading") {
+        const existingDl = statusHost.querySelector<HTMLElement>(
+          '[data-pf-testid="local-embed-status-downloading"]'
+        );
+        const textSpan = existingDl?.querySelector<HTMLElement>(
+          '[data-pf-testid="local-embed-downloading-text"]'
+        );
+        const fillEl = existingDl?.querySelector<HTMLElement>(
+          ".pf-local-embed-progress-fill"
+        );
+        if (existingDl && textSpan && fillEl) {
+          const isLegacyGte =
+            Boolean(st.is_legacy_local_model) ||
+            String(settings.vector_db_api_model || "")
+              .toLowerCase()
+              .includes("gte-multilingual");
+          const fallbackBytes = (isLegacyGte ? 340 : 270) * 1024 * 1024;
+          const dlMb = Math.round((st.downloaded_bytes || 0) / (1024 * 1024));
+          const totMb = Math.max(
+            1,
+            Math.round((st.total_bytes || fallbackBytes) / (1024 * 1024))
+          );
+          const pct = Math.round(st.progress_pct || 0);
+          textSpan.textContent = t("local_embed_status_downloading")
+            .replace("{pct}", String(pct))
+            .replace("{dl}", String(dlMb))
+            .replace("{tot}", String(totMb));
+          fillEl.style.width = `${Math.min(100, Math.max(4, pct))}%`;
+          return;
+        }
+      }
+      if (
+        toggle.checked &&
+        st?.status === "ready" &&
+        st?.active_job_kind === "embed"
+      ) {
+        const existingRun = statusHost.querySelector<HTMLElement>(
+          '[data-pf-testid="local-embed-task-bar"].is-running'
+        );
+        const runText = existingRun?.querySelector<HTMLElement>(
+          '[data-pf-testid="local-embed-running-text"]'
+        );
+        const fillEl = existingRun?.querySelector<HTMLElement>(
+          ".pf-local-embed-progress-fill"
+        );
+        if (existingRun && runText && fillEl) {
+          const cur = Number(st.build_current ?? 0);
+          const tot = Math.max(1, Number(st.build_total ?? st.ocr_done ?? 1));
+          const pct = Math.min(100, Math.max(4, Math.round((cur / tot) * 100)));
+          runText.textContent = t("local_embed_status_running")
+            .replace("{cur}", String(cur))
+            .replace("{tot}", String(tot));
+          fillEl.style.width = `${pct}%`;
+          return;
+        }
+      }
       statusHost.empty();
       if (!toggle.checked) {
         statusHost.createDiv({
@@ -3268,21 +3438,33 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         return;
       }
       if (st.status === "not_installed") {
+        const isLegacyGte =
+          Boolean(st.is_legacy_local_model) ||
+          String(settings.vector_db_api_model || "")
+            .toLowerCase()
+            .includes("gte-multilingual");
+        const estMb = isLegacyGte ? "340" : "270";
         statusHost.createDiv({
           cls: "pf-local-embed-status is-downloading",
           text: t("local_embed_status_downloading")
             .replace("{pct}", "0")
             .replace("{dl}", "0")
-            .replace("{tot}", "325"),
+            .replace("{tot}", estMb),
           attr: { "data-pf-testid": "local-embed-status-downloading" },
         });
         return;
       }
       if (st.status === "downloading") {
+        const isLegacyGte =
+          Boolean(st.is_legacy_local_model) ||
+          String(settings.vector_db_api_model || "")
+            .toLowerCase()
+            .includes("gte-multilingual");
+        const fallbackBytes = (isLegacyGte ? 340 : 270) * 1024 * 1024;
         const dlMb = Math.round((st.downloaded_bytes || 0) / (1024 * 1024));
         const totMb = Math.max(
           1,
-          Math.round((st.total_bytes || 340 * 1024 * 1024) / (1024 * 1024))
+          Math.round((st.total_bytes || fallbackBytes) / (1024 * 1024))
         );
         const pct = Math.round(st.progress_pct || 0);
         const box = statusHost.createDiv({
@@ -3294,6 +3476,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             .replace("{pct}", String(pct))
             .replace("{dl}", String(dlMb))
             .replace("{tot}", String(totMb)),
+          attr: { "data-pf-testid": "local-embed-downloading-text" },
         });
         const bar = box.createDiv({ cls: "pf-local-embed-progress" });
         const fill = bar.createDiv({ cls: "pf-local-embed-progress-fill" });
@@ -3341,7 +3524,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
         return;
       }
-      const epLabel = st.active_ep || "CPUExecutionProvider";
+      const epLabel = st.reranker_ready
+        ? `${st.active_ep || "Model2Vec-CPU"} · 自动精度精排`
+        : st.active_ep || "CPUExecutionProvider";
       statusHost.createDiv({
         cls: "pf-local-embed-status is-ready",
         text: t("local_embed_status_ready").replace("{ep}", epLabel),
@@ -3351,7 +3536,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       // ── Vector Build Control Strip (calm, explicit, pauseable) ──
       const isEmbedding = st.active_job_kind === "embed";
       const pendingCnt = Number(st.pending_papers ?? 0);
-      const estMins = Math.max(1, Number(st.estimated_minutes ?? 1));
+      const isFastEngine = String(st.model_id || "")
+        .toLowerCase()
+        .includes("potion");
+      const estMins = isFastEngine
+        ? Math.max(1, Math.ceil(pendingCnt / 600))
+        : Math.max(1, Number(st.estimated_minutes ?? 1));
+      const hasSavedCheckpoint =
+        Boolean(st.shadow_matches_config) && Number(st.shadow_current ?? 0) > 0;
       if (isEmbedding) {
         const cur = Number(st.build_current ?? 0);
         const tot = Math.max(1, Number(st.build_total ?? st.ocr_done ?? 1));
@@ -3365,6 +3557,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           text: t("local_embed_status_running")
             .replace("{cur}", String(cur))
             .replace("{tot}", String(tot)),
+          attr: { "data-pf-testid": "local-embed-running-text" },
         });
         const pauseBtn = top.createEl("button", {
           cls: "pf-btn pf-btn-secondary",
@@ -3394,6 +3587,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             String(pendingCnt)
           ),
         });
+        if (hasSavedCheckpoint) {
+          taskBar.createEl("div", {
+            cls: "pf-local-embed-checkpoint-hint",
+            text: t("local_embed_checkpoint_hint")
+              .replace("{cur}", String(st.shadow_current ?? 0))
+              .replace("{tot}", String(st.shadow_total ?? st.ocr_done ?? 0)),
+            attr: { "data-pf-testid": "local-embed-checkpoint-hint" },
+          });
+        }
         const resumeBtn = taskBar.createEl("button", {
           cls: "pf-btn pf-btn-primary",
           text: t("local_embed_resume_build"),
@@ -3421,6 +3623,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             .replace("{count}", String(pendingCnt))
             .replace("{mins}", String(estMins)),
         });
+        if (hasSavedCheckpoint) {
+          taskBar.createEl("div", {
+            cls: "pf-local-embed-checkpoint-hint",
+            text: t("local_embed_checkpoint_hint")
+              .replace("{cur}", String(st.shadow_current ?? 0))
+              .replace("{tot}", String(st.shadow_total ?? st.ocr_done ?? 0)),
+            attr: { "data-pf-testid": "local-embed-checkpoint-hint" },
+          });
+        }
         const btnRow = taskBar.createDiv({
           cls: "pf-local-embed-task-actions",
         });
@@ -3446,6 +3657,72 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           cls: "pf-local-embed-task-bar is-uptodate",
           text: t("local_embed_status_uptodate"),
           attr: { "data-pf-testid": "local-embed-task-bar" },
+        });
+      }
+
+      const isLegacyLocalModel =
+        Boolean(st.is_legacy_local_model) ||
+        String(settings.vector_db_api_model || "")
+          .toLowerCase()
+          .includes("gte-multilingual");
+      if (isLegacyLocalModel) {
+        const upgBar = statusHost.createDiv({
+          cls: "pf-local-embed-upgrade-bar",
+          attr: { "data-pf-testid": "local-embed-upgrade-bar" },
+        });
+        upgBar.createEl("div", {
+          cls: "pf-local-embed-upgrade-title",
+          text: t("local_embed_legacy_upgrade_title"),
+        });
+        upgBar.createEl("div", {
+          cls: "pf-local-embed-upgrade-desc",
+          text: t("local_embed_legacy_upgrade_desc"),
+        });
+        const upgActions = upgBar.createDiv({
+          cls: "pf-local-embed-task-actions",
+        });
+        const upgBtn = upgActions.createEl("button", {
+          cls: "pf-btn pf-btn-primary",
+          text: t("local_embed_legacy_upgrade_btn"),
+          attr: {
+            type: "button",
+            "data-pf-testid": "local-embed-upgrade-fast-btn",
+          },
+        });
+        upgBtn.addEventListener("click", () => {
+          upgBtn.disabled = true;
+          upgBtn.textContent = t("local_embed_legacy_upgrading");
+          void (async () => {
+            try {
+              await cli?.pauseAutoEmbed?.();
+              settings.local_embedding_enabled = true;
+              settings.vector_db_provider_type = "onnx_local";
+              settings.vector_db_api_base =
+                "local://onnx/potion-multilingual-128M";
+              settings.vector_db_api_model =
+                "minishlab/potion-multilingual-128M";
+              await this.plugin.saveSettings?.();
+              await cli?.configSet?.("vector_db_provider_type", "onnx_local");
+              await cli?.configSet?.(
+                "vector_db_api_base",
+                "local://onnx/potion-multilingual-128M"
+              );
+              await cli?.configSet?.(
+                "vector_db_api_model",
+                "minishlab/potion-multilingual-128M"
+              );
+              await cli?.configSet?.("local_embedding_enabled", "true");
+              await cli?.resumeAutoEmbed?.();
+              const refreshed = (await cli?.getLocalEmbedStatus?.()) ?? null;
+              paintStatus(refreshed);
+              startPolling();
+            } finally {
+              if (upgBtn.isConnected) {
+                upgBtn.disabled = false;
+                upgBtn.textContent = t("local_embed_legacy_upgrade_btn");
+              }
+            }
+          })();
         });
       }
     };
@@ -3511,8 +3788,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       settings.local_embedding_enabled = nextOn;
       if (nextOn) {
         settings.vector_db_provider_type = "onnx_local";
-        settings.vector_db_api_base = "local://onnx/gte-multilingual-base";
-        settings.vector_db_api_model = "onnx-community/gte-multilingual-base";
+        settings.vector_db_api_base = "local://onnx/potion-multilingual-128M";
+        settings.vector_db_api_model = "minishlab/potion-multilingual-128M";
         paintStatus(null);
       } else if (settings.vector_db_provider_type === "onnx_local") {
         stopPolling();
@@ -3525,11 +3802,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             await cli?.configSet?.("vector_db_provider_type", "onnx_local");
             await cli?.configSet?.(
               "vector_db_api_base",
-              "local://onnx/gte-multilingual-base"
+              "local://onnx/potion-multilingual-128M"
             );
             await cli?.configSet?.(
               "vector_db_api_model",
-              "onnx-community/gte-multilingual-base"
+              "minishlab/potion-multilingual-128M"
             );
             await cli?.configSet?.("local_embedding_enabled", "true");
             const st = (await cli?.getLocalEmbedStatus?.()) ?? null;
@@ -3545,6 +3822,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             }
           } else {
             stopPolling();
+            await cli?.pauseAutoEmbed?.();
             await cli?.configSet?.("local_embedding_enabled", "false");
             await cli?.configSet?.("vector_db_provider_type", "openai_sdk");
             paintStatus(null);
@@ -3563,7 +3841,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               enabled: false,
               provider_type: prevProvider,
               status: "error",
-              model_id: "gte-multilingual-base-int8",
+              model_id: "potion-multilingual-128M",
               total_bytes: 0,
               downloaded_bytes: 0,
               progress_pct: 0,
@@ -3950,6 +4228,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._renderModuleDetailShell(containerEl, "agent");
     }
     this._refreshAgentPresenceOnce();
+    if (
+      !this._ocrUpgradesCheckedThisOpen &&
+      typeof this.plugin?.checkAndMaybeAutoUpgradeOcr === "function"
+    ) {
+      this._ocrUpgradesCheckedThisOpen = true;
+      void this.plugin.checkAndMaybeAutoUpgradeOcr({ autoStart: true });
+    }
     const body = containerEl.createDiv({ cls: "pf-module-body" });
 
     const current = this.plugin.settings.agent_platform || "opencode";
@@ -4273,10 +4558,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (isRunning) {
       statusText = env.activity_label ?? t("cc_activity_running");
       statusClass = "pf-status-ok";
-    } else if (env.user_state === "ready") {
+    } else if (
+      env.user_state === "ready" &&
+      !suppressTopBuildAction &&
+      !/rebuild|stale|identity|pending|missing/i.test(reasonCode)
+    ) {
       statusText = t("md_retrieval_ready");
       statusClass = "pf-status-ok";
-    } else if (!suppressTopBuildAction) {
+    } else if (!suppressTopBuildAction && env.user_state !== "ready") {
       statusText =
         this._localizeReason(reasonCode, t("cc_module_memory")) ??
         env.reason?.text ??
@@ -5225,14 +5514,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           trashCount > 0 && typeof api.storageTrashPurge === "function"
             ? (slot) => {
                 renderHoldToConfirm(slot, {
-                  label: "按住清倒回收站",
-                  holdingLabel: "继续按住以清倒…",
-                  confirmedLabel: "清倒中…",
+                  label: "按住清空回收站",
+                  holdingLabel: "继续按住以清空…",
+                  confirmedLabel: "清空中…",
                   durationMs: 900,
                   tone: "danger",
                   onConfirm: async () => {
                     try {
-                      const done = await runWithProgress("正在清倒回收站", () =>
+                      const done = await runWithProgress("正在清空回收站", () =>
                         api.storageTrashPurge!({ all: true, yes: true })
                       );
                       if (!done) return;
@@ -5246,15 +5535,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                           `未能清理 ${skippedArr.length} 项（请点击「重新计算」刷新后重试）`,
                           6000
                         );
+                      } else if (purgedCnt === 0) {
+                        new Notice("回收站已清空，正在刷新存储概况");
                       } else {
                         new Notice(
-                          `已清倒 ${purgedCnt} 项（用时 ${done.elapsedSec.toFixed(1)}s），释放磁盘空间 ${fmtBytes(res.disk_free_delta || res.bytes)}`
+                          `已清空 ${purgedCnt} 项（用时 ${done.elapsedSec.toFixed(1)}s），释放磁盘空间 ${fmtBytes(res.disk_free_delta || res.bytes)}`
                         );
                       }
                       await loadAndRender(true);
                     } catch (err) {
                       new Notice(
-                        `清倒失败：${err instanceof Error ? err.message : String(err)}`
+                        `清空失败：${err instanceof Error ? err.message : String(err)}`
                       );
                     }
                   },
@@ -5373,7 +5664,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           if (filtered.length > 60 || trash.truncated) {
             listHost.createDiv({
               cls: "pf-trash-more",
-              text: `仅展示前 60 项（共 ${trashCount} 项），可按住右上角「按住清倒回收站」一次性释放全部空间。`,
+              text: `仅展示前 60 项（共 ${trashCount} 项），可按住右上角「按住清空回收站」一次性释放全部空间。`,
             });
           }
         };
@@ -7464,31 +7755,44 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       !this.plugin.settings._paddleocr_configured &&
       (ocrEnv.user_state === "setup_required" ||
         ocrEnv.user_state === "not_enabled");
+    const rustOcrReport = this.plugin?._ocrUpgradesReport ?? null;
     const ocrOnCur = Number(ocrEnv.pipeline_version_summary?.on_current ?? 0);
-    const ocrTot = Number(
-      ocrEnv.asset_refresh?.total_papers ??
-        ocrEnv.pipeline_version_summary?.total ??
-        0
+    const ocrTot = Math.max(
+      Number(
+        ocrEnv.asset_refresh?.total_papers ??
+          ocrEnv.pipeline_version_summary?.total ??
+          0
+      ),
+      Number(rustOcrReport?.ocr_atoms?.total ?? 0)
     );
-    const ocrLocalUp = Number(
-      ocrEnv.asset_refresh?.local_rebuildable ??
-        ocrEnv.pipeline_version_summary?.stale ??
-        0
+    const ocrLocalUp = Math.max(
+      Number(
+        ocrEnv.asset_refresh?.local_rebuildable ??
+          ocrEnv.pipeline_version_summary?.stale ??
+          0
+      ),
+      Number(rustOcrReport?.derived_only_count ?? 0)
     );
+    const ocrAutoUpgrading = Boolean(this.plugin?._ocrAutoUpgradeInFlight);
+    const ocrProg = this.plugin?._ocrProgress;
     const ocrSentence = ocrUnconfigured
       ? isZh
         ? "将 PDF 转为结构化章节与图表资产（每篇通常只需解析一次，按需启用）"
         : "Convert PDFs into structured sections and figures (once per paper, optional)"
-      : ocrEnv.user_state === "action_required" &&
-          ocrEnv.reason?.code === "ocr.incomplete"
+      : ocrAutoUpgrading && ocrProg && ocrProg.total > 0
         ? isZh
-          ? `已完成 ${ocrOnCur}/${ocrTot} 篇 · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} 篇结构产物待本地补全（零 OCR 费用）`
-          : `${ocrOnCur}/${ocrTot} parsed · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} need local repair`
-        : ocrTot > 0
+          ? `正在自动本地升级 OCR（${ocrProg.current}/${ocrProg.total} · 零 OCR 费用）…`
+          : `Auto-upgrading local OCR (${ocrProg.current}/${ocrProg.total}, zero OCR cost)…`
+        : ocrEnv.user_state === "action_required" &&
+            ocrEnv.reason?.code === "ocr.incomplete"
           ? isZh
-            ? `已解析 ${ocrOnCur}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}`
-            : `${ocrOnCur}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}`
-          : undefined;
+            ? `已完成 ${ocrOnCur}/${ocrTot} 篇 · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} 篇结构产物待本地补全（零 OCR 费用）`
+            : `${ocrOnCur}/${ocrTot} parsed · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} need local repair`
+          : ocrTot > 0
+            ? isZh
+              ? `已解析 ${ocrOnCur}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}`
+              : `${ocrOnCur}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}`
+            : undefined;
     this._renderOverviewNavRow(
       optList,
       "ocr",
@@ -9491,6 +9795,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             this._expressFetchedModels = [];
             const cli = this.getClient() as unknown as {
               configSet?: (k: string, v: string) => Promise<unknown>;
+              pauseAutoEmbed?: () => Promise<unknown>;
             };
             if (p.id === "local_onnx") {
               settings.vector_db_provider_type = "onnx_local";
@@ -9510,6 +9815,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 ?.configSet?.("vector_db_api_model", p.model)
                 ?.catch(() => undefined);
             } else if (p.id !== "custom") {
+              void cli?.pauseAutoEmbed?.()?.catch(() => undefined);
               settings.vector_db_provider_type = "openai_sdk";
               settings.local_embedding_enabled = false;
               settings.vector_db_api_base = p.baseUrl;
@@ -9574,6 +9880,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             settings.vector_db_api_model = mSel.value;
             const cli = this.getClient() as unknown as {
               configSet?: (k: string, v: string) => Promise<unknown>;
+              pauseAutoEmbed?: () => Promise<unknown>;
             };
             void cli
               ?.configSet?.("vector_db_api_model", mSel.value)
@@ -11574,6 +11881,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    * resume the Setup Journey at the stage the user left. */
   hide(): void {
     this._isOpen = false;
+    this._ocrUpgradesCheckedThisOpen = false;
     this._agentPresenceProbedThisSession = false;
     if (this._agentPresenceWsRef) {
       const ws = (

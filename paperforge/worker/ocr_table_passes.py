@@ -535,6 +535,7 @@ class TableNotesAttachmentPass:
                             r["caption"]
                             for r in state.candidate_index.caption_records
                             if r["caption_block_id"] == table.get("caption_block_id")
+                            and int(r["caption"].get("page", 0) or 0) == int(table.get("page", 0) or 0)
                         ),
                         None,
                     )

@@ -3,6 +3,8 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import { setLanguage, t } from "../src/i18n";
 import { PaperForgeSettingTab } from "../src/settings";
 import { PaperForgeStatusView } from "../src/views/dashboard";
+import { PaperForgePdfView } from "../src/views/pdf-annotator";
+import { renderRelatedPapersPanel } from "../src/views/related-papers";
 import {
   EMBEDDING_PRESETS,
   matchEmbeddingPresetId,
@@ -128,7 +130,7 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
       }
     )._renderLocalEmbeddingCard(host1, true);
     await new Promise((r) => setTimeout(r, 15));
-    expect(host1.textContent).toContain("325 MB");
+    expect(host1.textContent).toContain("270 MB");
     expect(host1.textContent).toContain("全自动在后台更新向量索引");
     const dlEl = host1.querySelector(
       '[data-pf-testid="local-embed-status-downloading"]'
@@ -679,5 +681,591 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     );
     expect(buttons).not.toContain("停止");
     expect(buttons).not.toContain("构建向量索引");
+  });
+
+  it("renders checkpoint hint & 1-click upgrade to potion for legacy gte vaults, and pauses when toggled off", async () => {
+    setLanguage("zh");
+    const configSet = vi.fn(async () => ({ ok: true }));
+    const pauseAutoEmbed = vi.fn(async () => ({ paused: true, cancelled: 1 }));
+    const resumeAutoEmbed = vi.fn(async () => ({ started: true }));
+    const saveSettings = vi.fn(async () => undefined);
+    let currentModel = "onnx-community/gte-multilingual-base";
+
+    const getLocalEmbedStatus = vi.fn(async () => ({
+      enabled: true,
+      provider_type: "onnx_local",
+      status: "ready" as const,
+      model_ready: true,
+      model_id: currentModel.includes("potion")
+        ? "potion-multilingual-128M"
+        : "gte-multilingual-base-int8",
+      is_fast_engine: currentModel.includes("potion"),
+      is_legacy_local_model: !currentModel.includes("potion"),
+      shadow_matches_config: !currentModel.includes("potion"),
+      shadow_current: 328,
+      shadow_total: 947,
+      total_bytes: 340 * 1024 * 1024,
+      downloaded_bytes: 340 * 1024 * 1024,
+      progress_pct: 100,
+      active_ep: currentModel.includes("potion")
+        ? "Model2Vec-CPU"
+        : "CPUExecutionProvider",
+      active_job_kind: currentModel.includes("potion") ? "embed" : "",
+      paused: !currentModel.includes("potion"),
+      ocr_done: 947,
+      pending_papers: 947,
+      needs_manual_rebuild: false,
+      error: "",
+    }));
+
+    const plugin = {
+      app: {},
+      settings: {
+        vector_db_provider_type: "onnx_local",
+        local_embedding_enabled: true,
+        vector_db_api_base: "local://onnx/gte-multilingual-base",
+        vector_db_api_model: "onnx-community/gte-multilingual-base",
+      },
+      saveSettings,
+      getClient: () => ({
+        configSet,
+        getLocalEmbedStatus,
+        pauseAutoEmbed: async () => {
+          currentModel = "minishlab/potion-multilingual-128M";
+          return pauseAutoEmbed();
+        },
+        resumeAutoEmbed,
+      }),
+    };
+
+    const tab = new PaperForgeSettingTab({} as never, plugin as never);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    (
+      tab as unknown as {
+        _renderLocalEmbeddingCard: (h: HTMLElement, z: boolean) => void;
+      }
+    )._renderLocalEmbeddingCard(host, true);
+
+    await vi.waitFor(() => {
+      expect(
+        host.querySelector('[data-pf-testid="local-embed-checkpoint-hint"]')
+          ?.textContent
+      ).toContain("328/947");
+      expect(
+        host.querySelector('[data-pf-testid="local-embed-upgrade-bar"]')
+      ).not.toBeNull();
+    });
+
+    const upgBtn = host.querySelector(
+      '[data-pf-testid="local-embed-upgrade-fast-btn"]'
+    ) as HTMLButtonElement;
+    upgBtn.click();
+
+    await vi.waitFor(() => {
+      expect(pauseAutoEmbed).toHaveBeenCalled();
+      expect(configSet).toHaveBeenCalledWith(
+        "vector_db_api_base",
+        "local://onnx/potion-multilingual-128M"
+      );
+      expect(configSet).toHaveBeenCalledWith(
+        "vector_db_api_model",
+        "minishlab/potion-multilingual-128M"
+      );
+      expect(resumeAutoEmbed).toHaveBeenCalled();
+    });
+
+    const toggle = host.querySelector(
+      '[data-pf-testid="local-embed-toggle"]'
+    ) as HTMLInputElement;
+    toggle.checked = false;
+    toggle.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => {
+      expect(pauseAutoEmbed).toHaveBeenCalledTimes(2);
+      expect(configSet).toHaveBeenCalledWith(
+        "local_embedding_enabled",
+        "false"
+      );
+    });
+
+    host.remove();
+  });
+
+  it("updates activity strip counters surgically without recreating DOM nodes", () => {
+    setLanguage("zh");
+    let current = 865;
+    let key = "KEY1";
+    const stripEl = document.createElement("div");
+    const appMock = {
+      plugins: {
+        plugins: {
+          paperforge: {
+            getActiveBackgroundTasks: () => [
+              {
+                kind: "embed",
+                label: "正在构建语义向量",
+                current,
+                total: 947,
+                key,
+              },
+            ],
+            pauseEmbedBuild: vi.fn(async () => undefined),
+            openPaperPdf: vi.fn(async () => undefined),
+          },
+        },
+      },
+    };
+    const view = new PaperForgeStatusView({} as never, {
+      app: appMock as never,
+      getClient: () => ({}) as never,
+    });
+    (view as unknown as { app: unknown }).app = appMock;
+    view._activityStripEl = stripEl;
+
+    const renderStrip = () =>
+      (
+        view as unknown as { _renderGlobalActivityStrip: () => void }
+      )._renderGlobalActivityStrip();
+
+    renderStrip();
+    const firstRow = stripEl.querySelector(".pf-activity-strip-item");
+    const firstCount = stripEl.querySelector(".pf-activity-strip-count");
+    expect(firstRow).not.toBeNull();
+    expect(firstCount?.textContent).toBe("865/947");
+
+    current = 890;
+    key = "KEY2";
+    renderStrip();
+    const secondRow = stripEl.querySelector(".pf-activity-strip-item");
+    const secondCount = stripEl.querySelector(".pf-activity-strip-count");
+    expect(secondRow).toBe(firstRow);
+    expect(secondCount).toBe(firstCount);
+    expect(secondCount?.textContent).toBe("890/947");
+  });
+
+  it("preserves floating search orb & drawer DOM and query across _refreshCurrentMode", async () => {
+    const appMock = {
+      vault: {
+        getAbstractFileByPath: () => null,
+        adapter: { exists: async () => false },
+      },
+      workspace: {
+        getActiveFile: () => null,
+        on: () => ({}),
+      },
+    };
+    const view = new PaperForgeStatusView({} as never, {
+      app: appMock as never,
+      getClient: () => ({}) as never,
+    });
+    (view as unknown as { app: unknown }).app = appMock;
+    view._buildPanel();
+
+    const orb = view.containerEl.querySelector(
+      '[data-pf-testid="floating-search-orb"]'
+    ) as HTMLButtonElement | null;
+    const drawer = view.containerEl.querySelector(
+      '[data-pf-testid="floating-search-drawer"]'
+    ) as HTMLElement | null;
+    const pinBtn = view.containerEl.querySelector(
+      '[data-pf-testid="search-drawer-pin"]'
+    ) as HTMLButtonElement | null;
+    const badge = view.containerEl.querySelector(
+      '[data-pf-testid="floating-search-orb-badge"]'
+    ) as HTMLElement | null;
+
+    expect(orb).not.toBeNull();
+    expect(drawer).not.toBeNull();
+    expect(view._searchInput).not.toBeNull();
+    expect(view._searchResultsEl).not.toBeNull();
+
+    const initialInput = view._searchInput;
+    const initialResults = view._searchResultsEl;
+
+    orb!.click();
+    expect(drawer!.classList.contains("is-open")).toBe(true);
+
+    view._searchInput!.value = "@ biofilm CLSM";
+    view._searchQuery = "@ biofilm CLSM";
+    view._searchResults = [{ id: "1" }, { id: "2" }, { id: "3" }];
+    view._renderSearchState();
+    expect(badge?.textContent).toBe("3");
+    expect(badge?.classList.contains("is-hidden")).toBe(false);
+
+    view._currentMode = "global";
+    (view as unknown as { _renderGlobalMode: () => void })._renderGlobalMode =
+      vi.fn();
+    (
+      view as unknown as { _renderModeHeader: (m: string) => void }
+    )._renderModeHeader = vi.fn();
+    (
+      view as unknown as { _renderBackendBanner: () => void }
+    )._renderBackendBanner = vi.fn();
+    await view._refreshCurrentMode();
+
+    expect(view._searchInput).toBe(initialInput);
+    expect(view._searchResultsEl).toBe(initialResults);
+    expect(view._searchInput?.value).toBe("@ biofilm CLSM");
+
+    // Outside click auto-minimizes when unpinned, stays open when pinned
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    expect(drawer!.classList.contains("is-open")).toBe(false);
+
+    orb!.click();
+    pinBtn!.click();
+    document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    expect(drawer!.classList.contains("is-open")).toBe(true);
+  });
+
+  it("integrates per-paper reading records inside the unified living-memory-card", async () => {
+    const readingRecords = vi.fn(async () => ({
+      matches: [
+        {
+          id: "rec-1",
+          paper_id: "KEY42",
+          record_status: "active",
+          excerpt: "CLSM z-stack confirmed 3D biofilm thickness reduction.",
+          usage: "Methods comparator",
+          provenance: { status: "grounded" },
+        },
+      ],
+    }));
+    const client = {
+      getMemoryCard: vi.fn(async () => ({
+        paper_id: "KEY42",
+        facets: [
+          { facet: "claim", label: "Core Claim", content: "Reduces biofilm" },
+        ],
+      })),
+      readingRecords,
+    };
+    const appMock = {
+      vault: {
+        getAbstractFileByPath: () => null,
+        adapter: { exists: async () => false },
+      },
+      workspace: {
+        getActiveFile: () => null,
+        on: () => ({}),
+      },
+    };
+    const view = new PaperForgeStatusView({} as never, {
+      app: appMock as never,
+      getClient: () => client as never,
+    });
+    (view as unknown as { app: unknown }).app = appMock;
+    (view as unknown as { _getClient: () => unknown })._getClient = () =>
+      client;
+    view._currentPaperKey = "KEY42";
+
+    const host = document.createElement("div");
+    view._renderLivingMemoryCard(host, "KEY42");
+    await new Promise((r) => setTimeout(r, 20));
+
+    const card = host.querySelector('[data-pf-testid="living-memory-card"]');
+    const recBlock = card?.querySelector(
+      '[data-pf-testid="living-memory-records"]'
+    );
+    expect(card).not.toBeNull();
+    expect(recBlock).not.toBeNull();
+    expect(readingRecords).toHaveBeenCalledWith("KEY42", false);
+    expect(recBlock?.textContent).toContain("CLSM z-stack confirmed");
+  });
+
+  it("keeps existing rendered PDF canvas on zoom-out without clearing _renderedPages", async () => {
+    const fakePdfDoc = {
+      numPages: 1,
+      getPage: vi.fn(async () => ({
+        getViewport: ({ scale }: { scale: number }) => ({
+          width: 600 * scale,
+          height: 800 * scale,
+        }),
+      })),
+    };
+    const appMock = {
+      vault: { getAbstractFileByPath: () => null },
+      workspace: { on: () => ({}) },
+    };
+    const view = new PaperForgePdfView({} as never, {
+      app: appMock as never,
+      getClient: () => ({}) as never,
+    });
+    const priv = view as unknown as {
+      _doc: unknown;
+      _scrollEl: HTMLElement;
+      _pageEls: Map<number, HTMLElement>;
+      _renderedPages: Set<number>;
+      _pageRenderedScale: Map<number, number>;
+      _scale: number;
+      _currentPage: number;
+      _syncZoomAndRerender: () => void;
+    };
+    const scrollEl = document.createElement("div");
+    const pageEl = document.createElement("div");
+    const canvas = document.createElement("canvas");
+    canvas.className = "pf-pdf-canvas";
+    pageEl.appendChild(canvas);
+    scrollEl.appendChild(pageEl);
+
+    priv._doc = fakePdfDoc;
+    priv._scrollEl = scrollEl;
+    priv._pageEls = new Map([[1, pageEl]]);
+    priv._renderedPages = new Set([1]);
+    priv._pageRenderedScale = new Map([[1, 1.5]]);
+    priv._scale = 1.0;
+    priv._currentPage = 1;
+
+    priv._syncZoomAndRerender();
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(priv._renderedPages.has(1)).toBe(true);
+    expect(canvas.style.width).toBe("600px");
+    expect(canvas.style.height).toBe("800px");
+  });
+
+  it("defers metadata search during Chinese IME composition and does not steal focus on results", async () => {
+    vi.useFakeTimers();
+    try {
+      const appMock = {
+        vault: {
+          getAbstractFileByPath: () => null,
+          adapter: { exists: async () => false },
+        },
+        workspace: {
+          getActiveFile: () => null,
+          on: () => ({}),
+        },
+      };
+      const view = new PaperForgeStatusView({} as never, {
+        app: appMock as never,
+        getClient: () => ({}) as never,
+      });
+      (view as unknown as { app: unknown }).app = appMock;
+      const execSpy = vi.fn(async () => undefined);
+      (
+        view as unknown as { executeSearch: () => Promise<void> }
+      ).executeSearch = execSpy;
+      view._buildPanel();
+      document.body.appendChild(view.containerEl);
+
+      const input = view._searchInput!;
+      input.focus();
+
+      // Start Chinese IME composition: typing/Enter must not fire search
+      input.dispatchEvent(new Event("compositionstart"));
+      input.value = "shengwumo";
+      input.dispatchEvent(new Event("input"));
+      const imeEnter = new KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      });
+      Object.defineProperty(imeEnter, "isComposing", { value: true });
+      input.dispatchEvent(imeEnter);
+
+      await vi.advanceTimersByTimeAsync(300);
+      expect(execSpy).not.toHaveBeenCalled();
+
+      // Commit Chinese characters on compositionend -> triggers debounced search
+      input.value = "生物膜";
+      input.dispatchEvent(new Event("compositionend"));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(execSpy).toHaveBeenCalledTimes(1);
+
+      // Rendering results must NOT steal focus away from _searchInput
+      view._searchState = "results";
+      view._searchResults = [
+        {
+          zotero_key: "K1",
+          title: "Biofilm Imaging",
+          first_author: "Lin",
+          year: "2025",
+          journal: "PeerJ",
+        },
+      ];
+      view._renderSearchState();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(document.activeElement).toBe(input);
+      view.containerEl.remove();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("strips inline HTML tags from Related Papers titles", () => {
+    const host = document.createElement("div");
+    renderRelatedPapersPanel(host, {
+      data: {
+        summary: {
+          mode: "hybrid_centroid",
+          total: 1,
+          citation: 0,
+          semantic: 1,
+          metadata: 0,
+        },
+        center: { zotero_key: "C1", title: "Center Paper", year: 2024 },
+        related: [
+          {
+            zotero_key: "R1",
+            title:
+              "Anti-methicillin-resistant <i>staphylococcus aureus</i> and antibiofilm activity",
+            first_author: "Abiodun Ogunsile",
+            year: 2023,
+            journal: "PeerJ",
+            score: 0.91,
+            relation_types: ["semantic"],
+            bridges: [],
+          },
+        ],
+      } as never,
+      loading: false,
+      error: null,
+      selectedKey: null,
+      onSelectPaper: () => undefined,
+      onOpenRelatedNote: () => undefined,
+      onJumpToBridgeEvidence: () => undefined,
+    });
+    const btn = host.querySelector(".pf-rel-title-btn");
+    expect(btn?.textContent).toBe(
+      "Anti-methicillin-resistant staphylococcus aureus and antibiofilm activity"
+    );
+  });
+
+  it("sorts PDF TOC figures in natural ascending order and applies hierarchy depth classes", async () => {
+    const appMock = {
+      vault: { getAbstractFileByPath: () => null },
+      workspace: { on: () => ({}) },
+    };
+    const client = {
+      paperBoard: vi.fn(async () => ({
+        tier1_inventory: {
+          index_status: "indexed",
+          structure_valid: true,
+          derived_stale: false,
+          structure_tree: {
+            nodes: [
+              { title: "Introduction", depth: 1, page_span: [1, 2] },
+              { title: "Experimental Section", depth: 2, page_span: [2, 3] },
+            ],
+          },
+          objects: [
+            {
+              id: "figure_008",
+              kind: "figure",
+              page: 13,
+              caption: "Figure 8 Genes",
+            },
+            {
+              id: "figure_002",
+              kind: "figure",
+              page: 6,
+              caption: "Figure 2 Char",
+            },
+            {
+              id: "table_001",
+              kind: "table",
+              page: 5,
+              caption: "Table I Primers",
+            },
+            {
+              id: "figure_005",
+              kind: "figure",
+              page: 9,
+              caption: "Figure 5 MIC",
+            },
+          ],
+        },
+      })),
+    };
+    const view = new PaperForgePdfView({} as never, {
+      app: appMock as never,
+      getClient: () => client as never,
+    });
+    const priv = view as unknown as {
+      plugin: { getClient: () => unknown };
+      _state: { paperKey: string };
+      _doc: { numPages: number; getOutline: () => Promise<null> };
+      _loadTocOutline: () => Promise<void>;
+      _renderTocTab: (el: HTMLElement) => void;
+      _boardObjects: Array<{
+        id: string;
+        kind: string;
+        page: number;
+        caption: string;
+      }>;
+    };
+    priv.plugin = { getClient: () => client };
+    priv._state = { paperKey: "R8UMKBID" };
+    priv._doc = { numPages: 16, getOutline: async () => null };
+    await priv._loadTocOutline();
+
+    expect(priv._boardObjects.map((o) => o.id)).toEqual([
+      "figure_002",
+      "figure_005",
+      "figure_008",
+      "table_001",
+    ]);
+
+    const host = document.createElement("div");
+    priv._renderTocTab(host);
+    const tocRows = Array.from(
+      host.querySelectorAll(".pf-pdf-toc-row:not(.pf-pdf-toc-obj-row)")
+    );
+    expect(tocRows[0]?.classList.contains("is-depth-0")).toBe(true);
+    expect(tocRows[1]?.classList.contains("is-depth-1")).toBe(true);
+  });
+
+  it("scales trackpad pinch-to-zoom proportionally instead of jumping 10% per tick", async () => {
+    const appMock = {
+      vault: { getAbstractFileByPath: () => null },
+      workspace: { on: () => ({}) },
+    };
+    const view = new PaperForgePdfView({} as never, {
+      app: appMock as never,
+      getClient: () => ({}) as never,
+    });
+    (view as unknown as { app: unknown }).app = appMock;
+    (view as unknown as { contentEl: HTMLElement }).contentEl =
+      document.createElement("div");
+    const priv = view as unknown as {
+      _ctx: { page_count: number };
+      _buildChrome: () => void;
+      _scrollEl: HTMLElement;
+      _scale: number;
+      _committedScale: number;
+    };
+    priv._ctx = { page_count: 1 };
+    priv._buildChrome();
+    priv._scale = 1.0;
+    priv._committedScale = 1.0;
+
+    for (let i = 0; i < 5; i++) {
+      priv._scrollEl.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaY: -4,
+          deltaMode: 0,
+          ctrlKey: true,
+          cancelable: true,
+          bubbles: true,
+        })
+      );
+    }
+    // 5 gentle trackpad events should zoom ~9%, nowhere near +50% (1.5)
+    expect(priv._scale).toBeGreaterThan(1.07);
+    expect(priv._scale).toBeLessThan(1.12);
+
+    // Discrete mouse wheel notch steps ~8%
+    priv._scale = 1.0;
+    priv._scrollEl.dispatchEvent(
+      new WheelEvent("wheel", {
+        deltaY: -100,
+        deltaMode: 0,
+        ctrlKey: true,
+        cancelable: true,
+        bubbles: true,
+      })
+    );
+    expect(priv._scale).toBeGreaterThan(1.07);
+    expect(priv._scale).toBeLessThan(1.1);
   });
 });

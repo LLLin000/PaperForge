@@ -162,13 +162,15 @@ def get_embed_status_for_path(vault: Path, db_path: Path, *, probe: bool = False
     ptype = get_provider_type(vault).strip().lower() or "openai_sdk"
     local_model_info = None
     if ptype == "onnx_local":
-        from paperforge.embedding.local_model_manager import get_local_model_status
+        from paperforge.embedding._config import is_fast_local_model
+        from paperforge.embedding.local_model_manager import get_active_local_model_status
 
-        local_model_info = get_local_model_status()
+        local_model_info = get_active_local_model_status(vault)
+        is_fast = is_fast_local_model(model)
         vec_avail = (
-            _ilu.find_spec("onnxruntime") is not None
-            and _ilu.find_spec("tokenizers") is not None
+            _ilu.find_spec("tokenizers") is not None
             and _ilu.find_spec("sqlite_vec") is not None
+            and (is_fast or _ilu.find_spec("onnxruntime") is not None)
         )
     else:
         vec_avail = _ilu.find_spec("openai") is not None and _ilu.find_spec("sqlite_vec") is not None

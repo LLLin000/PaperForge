@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -78,7 +79,14 @@ class OnnxLocalReranker:
         self._cancel_timer_locked()
         if self._idle_unload_s <= 0:
             return
-        timer = threading.Timer(self._idle_unload_s, self.unload)
+        self_ref = weakref.ref(self)
+
+        def _on_timeout() -> None:
+            inst = self_ref()
+            if inst is not None:
+                inst.unload()
+
+        timer = threading.Timer(self._idle_unload_s, _on_timeout)
         timer.daemon = True
         timer.start()
         self._unload_timer = timer
@@ -182,3 +190,176 @@ class OnnxLocalReranker:
         )
         reranked = [{**item, "rerank_score": round(float(sc), 4)} for item, sc in paired]
         return (reranked + tail)[:safe_limit]
+
+
+class OnnxBiEncoderReranker:
+    """Stage-2 precision semantic reranker using local GTE-multilingual ONNX.
+
+    Scores only the top-K Stage-1 (BM25 + Model2Vec) candidates with length-capped
+    encoding (``max_length=256``), blending semantic cosine similarity (0.65)
+    with Stage-1 R6 score (0.35). Strictly fail-open.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_dir: Path | None = None,
+        model_id: str = "gte-multilingual-base-int8",
+        top_n: int | None = None,
+        max_length: int | None = None,
+        prefer_gpu: bool = True,
+        idle_unload_s: float = 180.0,
+    ) -> None:
+        self._model_dir = model_dir
+        self._model_id = model_id
+        self._explicit_top_n = top_n
+        self._explicit_max_length = max(64, int(max_length)) if max_length is not None else None
+        self._max_length = self._explicit_max_length if self._explicit_max_length is not None else 160
+        self._prefer_gpu = prefer_gpu
+        self._idle_unload_s = float(idle_unload_s)
+        self._provider: Any = None
+        self._lock = threading.Lock()
+
+    def _get_provider(self, *, has_gpu: bool = False) -> Any:
+        if self._provider is None:
+            from paperforge.embedding.providers.onnx_local import (
+                OnnxLocalEmbeddingProvider,
+            )
+
+            resolved_max_len = (
+                self._explicit_max_length
+                if self._explicit_max_length is not None
+                else (256 if has_gpu else 160)
+            )
+            self._max_length = resolved_max_len
+            self._provider = OnnxLocalEmbeddingProvider(
+                model_dir=self._model_dir,
+                model_id=self._model_id,
+                dimension=768,
+                max_length=resolved_max_len,
+                batch_size=32,
+                mode="interactive",
+                prefer_gpu=self._prefer_gpu,
+                idle_unload_s=self._idle_unload_s,
+            )
+        return self._provider
+
+    def rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(0, int(limit))
+        if safe_limit == 0 or not candidates:
+            return []
+        if len(candidates) == 1 or not str(query or "").strip():
+            return candidates[:safe_limit]
+
+        try:
+            from paperforge.embedding.providers.hw_accel import (
+                detect_best_ort_providers,
+            )
+
+            eps = detect_best_ort_providers(prefer_gpu=self._prefer_gpu)
+            has_gpu = bool(eps and eps[0] != "CPUExecutionProvider")
+        except Exception:  # noqa: BLE001
+            has_gpu = False
+
+        budget = (
+            self._explicit_top_n
+            if self._explicit_top_n is not None
+            else (28 if has_gpu else 8)
+        )
+        head_n = min(len(candidates), max(budget, safe_limit))
+        head = candidates[:head_n]
+        tail = candidates[head_n:]
+
+        docs = [
+            str(
+                c.get("text")
+                or c.get("chunk_text")
+                or c.get("caption_text")
+                or c.get("title")
+                or ""
+            )[:1200]
+            for c in head
+        ]
+        try:
+            import numpy as np
+
+            with self._lock:
+                prov = self._get_provider(has_gpu=has_gpu)
+                vecs = prov.encode([str(query), *docs])
+            arr = np.asarray(vecs, dtype=np.float32)
+            q_vec = arr[0]
+            d_vecs = arr[1:]
+            sims = (d_vecs @ q_vec).tolist()
+        except (FileNotFoundError, ImportError, RuntimeError, OSError, ValueError) as exc:
+            _LOG.warning("OnnxBiEncoderReranker unavailable (%s); preserving R6 order.", exc)
+            return candidates[:safe_limit]
+
+        sim_min, sim_max = min(sims), max(sims)
+        sim_span = max(sim_max - sim_min, 1e-6)
+        r6_raw = [float(c.get("score") or 0.0) for c in head]
+        r6_min, r6_max = min(r6_raw), max(r6_raw)
+        r6_span = max(r6_max - r6_min, 1e-6)
+
+        scored: list[tuple[dict[str, Any], float, float]] = []
+        for item, sim, r6 in zip(head, sims, r6_raw):
+            s_norm = (sim - sim_min) / sim_span
+            r_norm = (r6 - r6_min) / r6_span
+            blended = 0.65 * s_norm + 0.35 * r_norm
+            scored.append((item, blended, sim))
+
+        scored.sort(key=lambda x: x[1], reverse=True)
+        reranked = [
+            {
+                **item,
+                "rerank_score": round(float(blended), 4),
+                "semantic_rerank_sim": round(float(sim), 4),
+            }
+            for item, blended, sim in scored
+        ]
+        return (reranked + tail)[:safe_limit]
+
+
+_WARM_RERANKER_LOCK = threading.Lock()
+_WARM_CROSS_RERANKER: OnnxLocalReranker | None = None
+_WARM_BI_RERANKER: OnnxBiEncoderReranker | None = None
+
+
+def resolve_default_local_reranker(vault: Path) -> Any | None:
+    """Return a fail-open Stage-2 local reranker when artifacts are installed."""
+    if os.environ.get("PAPERFORGE_DISABLE_LOCAL_RERANK", "").strip() == "1":
+        return None
+    global _WARM_CROSS_RERANKER, _WARM_BI_RERANKER
+
+    ce_onnx, ce_tok = resolve_local_reranker_paths()
+    if ce_onnx.is_file() and ce_tok.is_file():
+        with _WARM_RERANKER_LOCK:
+            if _WARM_CROSS_RERANKER is None:
+                _WARM_CROSS_RERANKER = OnnxLocalReranker()
+            return _WARM_CROSS_RERANKER
+
+    try:
+        from paperforge.embedding._config import (
+            get_api_model,
+            get_provider_type,
+            is_fast_local_model,
+        )
+        from paperforge.embedding.providers.onnx_local import resolve_local_onnx_paths
+
+        if get_provider_type(vault).strip().lower() == "onnx_local" and is_fast_local_model(
+            get_api_model(vault)
+        ):
+            gte_onnx, gte_tok = resolve_local_onnx_paths()
+            if gte_onnx.is_file() and gte_tok.is_file():
+                with _WARM_RERANKER_LOCK:
+                    if _WARM_BI_RERANKER is None:
+                        _WARM_BI_RERANKER = OnnxBiEncoderReranker()
+                    return _WARM_BI_RERANKER
+    except Exception:  # noqa: BLE001
+        return None
+    return None

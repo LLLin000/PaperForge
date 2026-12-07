@@ -187,7 +187,7 @@ $PYTHON -m paperforge --vault "$VAULT" deep-finalize <zotero_key> --json
 ```
 
 确认返回 `ok: true` 后：
-1. 按 `atoms/update-paper-memory.md` 将本轮精读沉淀的关键内容分别融合更新至 `idea_logic`、`methods_params`、`research_craft`、`critique_limits`、`my_connection` 对应分面；
+1. 按 `atoms/update-paper-memory.md` 将本轮精读沉淀的关键内容分别融合更新至 `overview`、`idea_logic`、`methods_params`、`research_craft`、`critique_limits`、`my_connection` 对应分面；
 2. **同步精读洞见至 PDF 原页（推荐）**：当论文绑定了 PDF 且用户需要在阅读器内对照原文复核时，按 `annotate-paper-pdf.md`：
    - 用 `paperforge_read_paper(..., with_anchors=true)` 获取 `[p.N·anchor_id]` 并按需调用 `paperforge_view_pdf` 核对关键图表/表格；
    - 整理每个终点的样本量 $N$、分组/部位、划分/验证方式及主要指标，交叉核对摘要、方法、表格、结果与结论；
