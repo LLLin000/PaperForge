@@ -23,10 +23,13 @@ def test_lockfile_matches_upstream_pfocr_manifest() -> None:
     assert lock["signal_bits"]["HAS_SIGNAL_FINGERPRINT"] == 52
     assert len(lock["upgrade_rules"]) >= 2
 
-    upstream = (
-        Path(r"D:\L\AI\PaperForge-ocr\src\paperforge_ocr\engine_manifest.json")
-    )
-    if upstream.is_file():
+    try:
+        import paperforge_ocr
+
+        upstream = Path(paperforge_ocr.__file__).resolve().parent / "engine_manifest.json"
+    except Exception:
+        upstream = None
+    if upstream is not None and upstream.is_file():
         up_data = json.loads(upstream.read_text(encoding="utf-8"))
         assert lock["stage_versions"] == up_data["stage_versions"]
         assert lock["signal_bits"] == up_data["signal_bits"]
