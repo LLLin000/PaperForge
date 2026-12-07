@@ -931,7 +931,12 @@ def _run_parallel_rebuild(
                     k = next(key_iter)
                 except StopIteration:
                     break
-                pending[executor.submit(_rebuild_one_paper, vault, k, structure_only=structure_only)] = k
+                fut = (
+                    executor.submit(_rebuild_one_paper, vault, k, structure_only=True)
+                    if structure_only
+                    else executor.submit(_rebuild_one_paper, vault, k)
+                )
+                pending[fut] = k
 
             if not pending:
                 break
@@ -1023,7 +1028,11 @@ def run_derived_rebuild_for_keys(
             if stop_check is not None and stop_check():
                 break
             try:
-                result = _rebuild_one_paper(vault, key, structure_only=structure_only)
+                result = (
+                    _rebuild_one_paper(vault, key, structure_only=True)
+                    if structure_only
+                    else _rebuild_one_paper(vault, key)
+                )
             except Exception as exc:  # noqa: BLE001 — per-key failure is a result, not a crash
                 result = {"key": key, "status": "failed", "error": str(exc)}
             results.append(result)
@@ -1046,7 +1055,7 @@ def run_derived_rebuild_for_keys(
         except Exception:  # noqa: BLE001 — retrieval/manifest sync is best-effort
             pass
 
-    failure_details: list[dict[str, Any]] = []
+    failure_details: list[dict] = []
     for item in agg.get("results") or ():
         if not isinstance(item, dict):
             continue

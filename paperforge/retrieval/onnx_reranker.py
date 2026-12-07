@@ -344,7 +344,7 @@ def resolve_default_local_reranker(vault: Path) -> Any | None:
             return _WARM_CROSS_RERANKER
 
     try:
-        from paperforge.embedding._config import (
+        from paperforge.embedding import (
             get_api_model,
             get_provider_type,
             is_fast_local_model,

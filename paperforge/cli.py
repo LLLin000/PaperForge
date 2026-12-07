@@ -1604,7 +1604,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
         return run(args)
 
     if args.command == "embed-model":
-        from paperforge.embedding._config import LOCAL_FAST_MODEL_ID, LOCAL_ONNX_MODEL_ID, get_api_model, is_fast_local_model
+        from paperforge.embedding import LOCAL_FAST_MODEL_ID, LOCAL_ONNX_MODEL_ID, get_api_model, is_fast_local_model
         from paperforge.embedding.local_model_manager import get_local_model_status, install_local_model
 
         sub_em = getattr(args, "embed_model_subcommand", "status")

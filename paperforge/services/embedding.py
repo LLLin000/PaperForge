@@ -721,7 +721,8 @@ def run_embedding_build(
             or write_encoded_payload is not _ORIG_WRITE_ENCODED_PAYLOAD
         )
         if (
-            resume
+            keys is None
+            and resume
             and not requires_shadow
             and not _force_rebuild
             and _substrate.compatible
