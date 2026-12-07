@@ -100,6 +100,13 @@ def score_table_match(caption: dict, asset: dict, *, is_continuation: bool = Fal
         if same_page and asset_bbox[1] >= caption_bbox[3]:
             score += 0.25
             evidence.append("asset_below_caption")
+            ph = float(caption.get("page_height") or asset.get("page_height") or 1600.0)
+            gap = float(asset_bbox[1]) - float(caption_bbox[3])
+            gap_norm = gap / ph if ph > 10.0 else gap
+            if gap_norm > 0.12:
+                penalty = min(0.15, round((gap_norm - 0.12) * 0.5, 4))
+                score -= penalty
+                evidence.append("distant_below_caption")
         elif asset_page is not None and caption_page is not None and asset_page == caption_page - 1:
             caption_top = caption_bbox[1]
             asset_bottom = asset_bbox[3]
@@ -112,6 +119,16 @@ def score_table_match(caption: dict, asset: dict, *, is_continuation: bool = Fal
     if is_continuation and same_page:
         score += 0.15
         evidence.append("continuation_same_page")
+
+    asset_raw = str(asset.get("raw_label", "") or "").strip().lower()
+    asset_role = str(asset.get("role_candidate") or asset.get("role") or asset.get("seed_role") or "")
+    if (
+        asset.get("asset_family_hint") == "table_like"
+        or asset_raw in {"table", "table_image"}
+        or asset_role in {"table_html", "table_asset"}
+    ):
+        score += 0.15
+        evidence.append("table_family")
     score = max(0.0, min(1.0, score))
     if is_continuation and score >= 0.6:
         decision = "continuation"

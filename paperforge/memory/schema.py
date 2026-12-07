@@ -379,6 +379,14 @@ CREATE TABLE IF NOT EXISTS ocr_catalog (
     pipeline_version      TEXT NOT NULL DEFAULT '',
     salvage_action        TEXT NOT NULL DEFAULT '',
     derived_defects_json  TEXT NOT NULL DEFAULT '[]',
+    ocr_engine_version    TEXT NOT NULL DEFAULT '',
+    stage_versions_json   TEXT NOT NULL DEFAULT '{}',
+    signal_flags          INTEGER NOT NULL DEFAULT 0,
+    upgrade_error_class   TEXT NOT NULL DEFAULT '',
+    upgrade_error_code    TEXT NOT NULL DEFAULT '',
+    upgrade_error_msg     TEXT NOT NULL DEFAULT '',
+    upgrade_failed_sig    TEXT NOT NULL DEFAULT '',
+    upgrade_retry_count   INTEGER NOT NULL DEFAULT 0,
     updated_at            TEXT NOT NULL
 );
 """
@@ -482,6 +490,21 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     # CURRENT_SCHEMA_VERSION == 7 for retrieval substrate compatibility.
     conn.execute(CREATE_WORKSPACE_REGISTRY)
     conn.execute(CREATE_OCR_CATALOG)
+    existing_ocr_cols = {
+        str(r[1]) for r in conn.execute("PRAGMA table_info(ocr_catalog)").fetchall()
+    }
+    for col_name, col_def in (
+        ("ocr_engine_version", "TEXT NOT NULL DEFAULT ''"),
+        ("stage_versions_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("signal_flags", "INTEGER NOT NULL DEFAULT 0"),
+        ("upgrade_error_class", "TEXT NOT NULL DEFAULT ''"),
+        ("upgrade_error_code", "TEXT NOT NULL DEFAULT ''"),
+        ("upgrade_error_msg", "TEXT NOT NULL DEFAULT ''"),
+        ("upgrade_failed_sig", "TEXT NOT NULL DEFAULT ''"),
+        ("upgrade_retry_count", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col_name not in existing_ocr_cols:
+            conn.execute(f"ALTER TABLE ocr_catalog ADD COLUMN {col_name} {col_def}")
     conn.execute(CREATE_VAULT_KV)
     conn.execute(CREATE_ENGINE_JOBS)
     for idx_sql in ENGINE_INDEX_SQL:

@@ -116,6 +116,7 @@ import {
   type BaseTableSnapshotDto,
   type VaultUpgradePlanDto,
   type DaemonJobDto,
+  type OcrUpgradesReportDto,
 } from "./client";
 import { dumpTrace, setTraceEnabled } from "./client/trace";
 
@@ -213,6 +214,10 @@ export default class PaperForgePlugin extends Plugin {
   private _pendingReleaseNotesVersion: string | null = null;
   private _daemonUpdating = false;
   private _startupDaemonCheckPending = false;
+  _ocrAutoUpgradeInFlight = false;
+  _ocrAutoUpgradePausedByUser = false;
+  private _ocrAutoUpgradeAttemptedSig = "";
+  _ocrUpgradesReport: OcrUpgradesReportDto | null = null;
   private _syncStartedAt: number | null = null;
   private _statusBarHeartbeat: ReturnType<typeof setInterval> | null = null;
   private _settingTabRefreshThrottleTimer: ReturnType<
@@ -1574,8 +1579,15 @@ export default class PaperForgePlugin extends Plugin {
       startIndex
     ).open();
   }
+  private _onBeforeUnload = () => {
+    this._client?.shutdownTransport?.(true);
+  };
+
   async onload() {
     this._unloaded = false;
+    if (typeof window !== "undefined") {
+      window.addEventListener("beforeunload", this._onBeforeUnload);
+    }
     await this.loadSettings();
     this.applyUiThemeMode();
     // Diagnostic boundary trace (metadata only; see client/trace.ts).
@@ -2649,6 +2661,195 @@ export default class PaperForgePlugin extends Plugin {
     }
   }
 
+  pauseAutoOcrUpgrade(): void {
+    this._ocrAutoUpgradePausedByUser = true;
+  }
+
+  async checkAndMaybeAutoUpgradeOcr(opts?: {
+    autoStart?: boolean;
+    forceRefresh?: boolean;
+  }): Promise<OcrUpgradesReportDto | null> {
+    if (this._unloaded) return null;
+    const client = this.getClient();
+    if (typeof client?.daemonOcrUpgrades !== "function") {
+      return this._ocrUpgradesReport;
+    }
+    const report = await client.daemonOcrUpgrades().catch(() => null);
+    if (this._unloaded) return null;
+    if (report) {
+      this._ocrUpgradesReport = report;
+      this._settingTab?.refreshIfOpen();
+    }
+    if (!report || opts?.autoStart === false) {
+      return report;
+    }
+    if (this.settings?._setup_complete === false) return report;
+    if (this._ocrAutoUpgradeInFlight || this._ocrAutoUpgradePausedByUser) {
+      return report;
+    }
+    const keys = Array.isArray(report.derived_only_keys)
+      ? report.derived_only_keys.filter(Boolean)
+      : [];
+    if (report.derived_only_count <= 0 || keys.length === 0) {
+      return report;
+    }
+    if (
+      (typeof client.isOperationActive === "function" &&
+        client.isOperationActive() &&
+        (client.activeOperationId === "ocr.run" ||
+          client.activeOperationId === "ocr.rebuild_derived" ||
+          client.activeOperationId === "index.run")) ||
+      this.getActiveBackgroundTasks().some(
+        (task) => task.kind === "ocr" || task.kind === "index"
+      )
+    ) {
+      return report;
+    }
+
+    const sig = `${report.target_engine_version}:${report.derived_only_count}:${keys[0]}`;
+    if (!opts?.forceRefresh && this._ocrAutoUpgradeAttemptedSig === sig) {
+      return report;
+    }
+
+    this._ocrAutoUpgradeAttemptedSig = sig;
+    this._ocrAutoUpgradeInFlight = true;
+    const total = keys.length;
+    this._ocrProgress = { current: 0, total, key: keys[0] ?? "" };
+    this._settingTab?.refreshIfOpen();
+
+    const BATCH_SIZE = 50;
+    let completedBase = 0;
+    let succeededCount = 0;
+    let failedInRun = 0;
+    let consecutiveHardFailures = 0;
+    let cancelled = false;
+    try {
+      for (let i = 0; i < total; i += BATCH_SIZE) {
+        if (this._unloaded || this._ocrAutoUpgradePausedByUser) {
+          cancelled = true;
+          break;
+        }
+        const chunk = keys.slice(i, i + BATCH_SIZE);
+        const res = await client.runAction(
+          {
+            action_id: "ocr.rebuild_derived",
+            scope: { kind: "papers", keys: chunk },
+            confirm: "ocr.rebuild_derived",
+          },
+          {
+            onEvent: (ev) => {
+              if (ev.event === "cancelled") cancelled = true;
+              if (
+                ev.event === "start" ||
+                ev.event === "phase" ||
+                ev.event === "progress" ||
+                ev.event === "item_result"
+              ) {
+                const chunkCur = Number(ev.current ?? 0);
+                this._ocrProgress = {
+                  current: Math.min(total, completedBase + chunkCur),
+                  total,
+                  key: String(ev.item_id ?? this._ocrProgress.key ?? ""),
+                };
+                this._settingTab?.refreshIfOpen();
+              }
+            },
+          }
+        );
+        const payload = (res.payload ?? {}) as {
+          data?: { rebuilt?: string[]; failed?: string[]; skipped?: string[] };
+          rebuilt?: string[];
+          failed?: string[];
+          skipped?: string[];
+        };
+        const dataObj = payload.data ?? payload;
+        const rebuiltLen = Array.isArray(dataObj.rebuilt)
+          ? dataObj.rebuilt.length
+          : res.ok
+            ? chunk.length
+            : 0;
+        const failedLen = Array.isArray(dataObj.failed)
+          ? dataObj.failed.length
+          : 0;
+        const skippedLen = Array.isArray(dataObj.skipped)
+          ? dataObj.skipped.length
+          : 0;
+
+        succeededCount += rebuiltLen;
+        failedInRun += failedLen + skippedLen;
+        completedBase = Math.min(total, completedBase + chunk.length);
+        this._ocrProgress = {
+          current: completedBase,
+          total,
+          key: chunk[chunk.length - 1] ?? "",
+        };
+
+        if (
+          rebuiltLen > 0 &&
+          typeof client.daemonTriggerAutoEmbed === "function"
+        ) {
+          void client.daemonTriggerAutoEmbed();
+        }
+
+        if (res.cancelled || cancelled) {
+          cancelled = true;
+          break;
+        }
+        // Only abort on repeated hard transport/process failures where zero items ran.
+        if (
+          !res.ok &&
+          rebuiltLen === 0 &&
+          failedLen === 0 &&
+          skippedLen === 0
+        ) {
+          consecutiveHardFailures += 1;
+          if (consecutiveHardFailures >= 2) {
+            break;
+          }
+        } else {
+          consecutiveHardFailures = 0;
+        }
+      }
+
+      const refreshed = await client.daemonOcrUpgrades().catch(() => null);
+      if (refreshed) {
+        this._ocrUpgradesReport = refreshed;
+      }
+      if (!this._unloaded) {
+        const isZh = t("nav_close") === "关闭";
+        const qCount = Number(refreshed?.quarantined_count ?? failedInRun);
+        if (cancelled) {
+          this._recordDaemonNotice(
+            "ocr.auto_upgrade",
+            "info",
+            isZh
+              ? `已暂停 OCR 本地升级（已处理 ${completedBase}/${total} 篇，支持随时断点续升）`
+              : `Paused local OCR upgrade (${completedBase}/${total} processed, resumable)`
+          );
+        } else {
+          this._recordDaemonNotice(
+            "ocr.auto_upgrade",
+            qCount > 0 ? "warning" : "info",
+            isZh
+              ? qCount > 0
+                ? `已完成 ${succeededCount} 篇 OCR v${report.target_engine_version} 本地升级，${qCount} 篇已隔离待查看`
+                : `已完成 ${succeededCount} 篇文献 OCR v${report.target_engine_version} 零费用本地升级`
+              : qCount > 0
+                ? `Upgraded ${succeededCount} paper(s) to OCR v${report.target_engine_version}; ${qCount} quarantined`
+                : `Completed zero-cost OCR v${report.target_engine_version} upgrade for ${succeededCount} paper(s)`
+          );
+        }
+        this._settingTab?._refreshAllReadModels({ background: true });
+      }
+    } catch (e) {
+      console.warn("PaperForge checkAndMaybeAutoUpgradeOcr failed:", e);
+    } finally {
+      this._ocrAutoUpgradeInFlight = false;
+      this._settingTab?.refreshIfOpen();
+    }
+    return this._ocrUpgradesReport;
+  }
+
   /** Zero-cost automatic self-heal for small numbers (1–5) of interrupted local OCR artifacts. */
   private async _maybeAutoHealIncompleteOcr(): Promise<void> {
     if (this._autoHealAttempted || this._unloaded) return;
@@ -2776,6 +2977,10 @@ export default class PaperForgePlugin extends Plugin {
           waitingForProgress,
         });
       }
+      const useGlobalOcr =
+        mappedKind === "ocr" &&
+        this._ocrAutoUpgradeInFlight &&
+        this._ocrProgress.total > 0;
       tasks.push({
         kind: mappedKind,
         label:
@@ -2792,13 +2997,34 @@ export default class PaperForgePlugin extends Plugin {
                     : t("activity_syncing") || "Syncing library",
         phase: livePhase,
         startedAt: dj.started_at > 0 ? dj.started_at * 1000 : undefined,
-        current: showCounts ? cur : undefined,
-        total: showCounts ? tot : undefined,
+        current: useGlobalOcr
+          ? this._ocrProgress.current
+          : showCounts
+            ? cur
+            : undefined,
+        total: useGlobalOcr
+          ? this._ocrProgress.total
+          : showCounts
+            ? tot
+            : undefined,
         key:
           mappedKind === "index" && !showCounts
             ? undefined
-            : dj.item_id || undefined,
+            : (useGlobalOcr ? this._ocrProgress.key : dj.item_id) || undefined,
         jobId: dj.job_id,
+      });
+    }
+    if (
+      this._ocrAutoUpgradeInFlight &&
+      this._ocrProgress.total > 0 &&
+      !tasks.some((x) => x.kind === "ocr")
+    ) {
+      tasks.push({
+        kind: "ocr",
+        label: t("activity_ocr") || "Parsing fulltext",
+        current: this._ocrProgress.current,
+        total: this._ocrProgress.total,
+        key: this._ocrProgress.key || undefined,
       });
     }
     if (this._daemonUpdating && !tasks.some((x) => x.kind === "runtime")) {
@@ -3168,12 +3394,15 @@ export default class PaperForgePlugin extends Plugin {
     });
   }
 
-  private _toggleStatusPopover(): void {
+  toggleActivityCenter(anchorEl?: HTMLElement): void {
+    const anchor = anchorEl ?? this._statusBarEl;
     if (this._statusPopoverEl) {
+      const sameAnchor =
+        this._statusPopoverEl.dataset.pfAnchor ===
+        (anchor?.getAttribute("data-pf-testid") || "statusbar");
       this._closeStatusPopover();
-      return;
+      if (sameAnchor || !anchorEl) return;
     }
-    const anchor = this._statusBarEl;
     const doc =
       anchor?.ownerDocument ??
       (typeof document !== "undefined" ? document : null);
@@ -3183,6 +3412,21 @@ export default class PaperForgePlugin extends Plugin {
     pop.className = "pf-status-popover";
     pop.setAttribute("data-pf-testid", "pf-status-popover");
     pop.setAttribute("role", "dialog");
+    pop.dataset.pfAnchor =
+      anchor?.getAttribute("data-pf-testid") || "statusbar";
+
+    if (anchorEl && typeof anchorEl.getBoundingClientRect === "function") {
+      const rect = anchorEl.getBoundingClientRect();
+      const winW = doc.defaultView?.innerWidth ?? 1280;
+      const winH = doc.defaultView?.innerHeight ?? 800;
+      const popW = 368;
+      const left = Math.max(12, Math.min(rect.left, winW - popW - 12));
+      const top = Math.min(rect.bottom + 8, winH - 360);
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.max(12, Math.round(top))}px`;
+      pop.style.right = "auto";
+      pop.style.bottom = "auto";
+    }
 
     doc.body.appendChild(pop);
     this._statusPopoverEl = pop;
@@ -3191,7 +3435,13 @@ export default class PaperForgePlugin extends Plugin {
     const onDocDown = (ev: MouseEvent) => {
       const target = ev.target as Node | null;
       if (!target) return;
-      if (pop.contains(target) || anchor?.contains(target)) return;
+      if (
+        pop.contains(target) ||
+        anchor?.contains(target) ||
+        this._statusBarEl?.contains(target)
+      ) {
+        return;
+      }
       this._closeStatusPopover();
     };
     const onDocKey = (ev: KeyboardEvent) => {
@@ -3203,6 +3453,10 @@ export default class PaperForgePlugin extends Plugin {
       doc.removeEventListener("mousedown", onDocDown);
       doc.removeEventListener("keydown", onDocKey);
     };
+  }
+
+  private _toggleStatusPopover(): void {
+    this.toggleActivityCenter();
   }
 
   private _updateStatusBar(): void {
@@ -3278,8 +3532,14 @@ export default class PaperForgePlugin extends Plugin {
     ) {
       this._statusBarEl = this.addStatusBarItem();
       this._statusBarEl.addClass?.("pf-status-bar-item");
+      this._statusBarEl.setAttribute?.(
+        "title",
+        t("nav_close") === "关闭"
+          ? "PaperForge 后台活动中心（点击展开）"
+          : "PaperForge Background Activity Center (click to open)"
+      );
       this._statusBarEl.addEventListener("click", () => {
-        this._toggleStatusPopover();
+        this.toggleActivityCenter();
       });
       this._updateStatusBar();
     }
@@ -3855,6 +4115,16 @@ export default class PaperForgePlugin extends Plugin {
       },
     });
     this.addCommand({
+      id: "paperforge-open-activity-center",
+      name:
+        t("nav_close") === "关闭"
+          ? "打开后台活动中心"
+          : "Open Background Activity Center",
+      callback: () => {
+        this.toggleActivityCenter();
+      },
+    });
+    this.addCommand({
       id: "paperforge-cycle-theme",
       name:
         t("cmd_cycle_theme") ||
@@ -4117,6 +4387,9 @@ export default class PaperForgePlugin extends Plugin {
 
   onunload() {
     this._unloaded = true;
+    if (typeof window !== "undefined") {
+      window.removeEventListener("beforeunload", this._onBeforeUnload);
+    }
     this._clearBgAssetRefreshTimer();
     this._closeStatusPopover();
     if (this._statusBarHeartbeat) {

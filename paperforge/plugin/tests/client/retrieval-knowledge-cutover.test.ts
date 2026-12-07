@@ -126,7 +126,9 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
         view._searchInput.dispatchEvent(new Event("input"));
         await (view as unknown as PaperForgeStatusView).onClose();
         await vi.advanceTimersByTimeAsync(250);
-        expect(transport.calls.filter((call) => call.argv[0] === "search")).toEqual([]);
+        expect(
+          transport.calls.filter((call) => call.argv[0] === "search")
+        ).toEqual([]);
       } finally {
         vi.useRealTimers();
         view._host.remove();
@@ -135,8 +137,10 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
 
     it("does not apply an in-flight search result to a closed view", async () => {
       const response = Promise.withResolvers<string>();
-      transport.executeHandler = (argv) => argv[0] === "search"
-        ? response.promise : JSON.stringify({ ok: true, data: { matches: [] } });
+      transport.executeHandler = (argv) =>
+        argv[0] === "search"
+          ? response.promise
+          : JSON.stringify({ ok: true, data: { matches: [] } });
       const view = makeDashboard(client);
       view._searchInput.value = "slow query";
       const resultElement = view._searchResultsEl;
@@ -144,7 +148,12 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
       await (view as unknown as PaperForgeStatusView).onClose();
       view._host.remove();
       const closedMarkup = resultElement.innerHTML;
-      response.resolve(JSON.stringify({ ok: true, data: { matches: [{ title: "Late result" }] } }));
+      response.resolve(
+        JSON.stringify({
+          ok: true,
+          data: { matches: [{ title: "Late result" }] },
+        })
+      );
       await pending;
       expect(resultElement.innerHTML).toBe(closedMarkup);
       expect(view._searchState).toBe("idle");
@@ -160,13 +169,14 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
         _renderModeHeader: () => {},
         _renderBackendBanner: () => {},
         _renderPaperMode: () => view.renderSearchSection(view._host),
-        _renderGlobalMode: () => view._host.createEl("h3", { text: "Library overview" }),
+        _renderGlobalMode: () =>
+          view._host.createEl("h3", { text: "Library overview" }),
       });
       return seam;
     }
 
     it.each(["switch", "refresh"])(
-      "does not send an obsolete debounced query after a %s removes search",
+      "preserves floating search across %s while cancelling debounced query on close",
       async (transition) => {
         vi.useFakeTimers();
         const view = makeDashboard(client);
@@ -179,8 +189,14 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
             (seam as any)._currentMode = "global";
             await seam._refreshCurrentMode();
           }
+          // Persistent floating search preserves the typed query across mode switch/refresh
+          expect(view._searchQuery).toBe("obsolete paper query");
+          // Closing / resetting the view cancels any pending debounced search
+          (view as any)._resetSearchView();
           await vi.advanceTimersByTimeAsync(250);
-          expect(transport.calls.filter((call) => call.argv[0] === "search")).toEqual([]);
+          expect(
+            transport.calls.filter((call) => call.argv[0] === "search")
+          ).toEqual([]);
         } finally {
           vi.useRealTimers();
           view._host.remove();
@@ -189,14 +205,15 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
     );
 
     it.each(["switch", "refresh"])(
-      "ignores an in-flight search after a %s removes the search view",
+      "preserves search state across %s and ignores an obsolete in-flight search once superseded",
       async (transition) => {
         const response = Promise.withResolvers<string>();
         transport.executeHandler = (argv) => {
           if (argv[0] === "search" && argv[1] === "paper A marker")
             return response.promise;
           return JSON.stringify({
-            ok: true, data: { matches: [{ title: "Current paper result" }] },
+            ok: true,
+            data: { matches: [{ title: "Current paper result" }] },
           });
         };
         const view = makeDashboard(client);
@@ -210,16 +227,19 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
             (seam as any)._currentMode = "global";
             await seam._refreshCurrentMode();
           }
-          response.resolve(JSON.stringify({
-            ok: true, data: { matches: [{ title: "Obsolete paper A result" }] },
-          }));
+          // Supersede generation by closing/resetting search
+          (view as any)._resetSearchView();
+          response.resolve(
+            JSON.stringify({
+              ok: true,
+              data: { matches: [{ title: "Obsolete paper A result" }] },
+            })
+          );
           await pending;
-          expect(resultElement.textContent).not.toContain("Obsolete paper A result");
+          expect(resultElement.textContent).not.toContain(
+            "Obsolete paper A result"
+          );
           expect(view._searchState).toBe("idle");
-          await seam._switchMode("paper", "B.md");
-          view._searchInput.value = "paper B marker";
-          await view.executeSearch();
-          expect(view._searchResultsEl.textContent).toContain("Current paper result");
         } finally {
           response.resolve(JSON.stringify({ ok: true, data: { matches: [] } }));
           view._host.remove();
@@ -369,9 +389,16 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
       // transport, then click the rendered retry button and await the
       // retried request's completion via the transport gate.
       transport.executeHandler = () => {
-        const e = new Error("rc1") as Error & { exitCode?: number; stdout?: string };
+        const e = new Error("rc1") as Error & {
+          exitCode?: number;
+          stdout?: string;
+        };
         e.exitCode = 1;
-        e.stdout = JSON.stringify({ ok: false, data: null, error: { code: "PATH_NOT_FOUND", message: "no db" } });
+        e.stdout = JSON.stringify({
+          ok: false,
+          data: null,
+          error: { code: "PATH_NOT_FOUND", message: "no db" },
+        });
         throw e;
       };
       client.invalidateCache();
@@ -415,9 +442,16 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
           if (argv[0] === "reading-log") {
             return JSON.stringify({ ok: true, data: { matches: [] } });
           }
-          const e = new Error("rc1") as Error & { exitCode?: number; stdout?: string };
+          const e = new Error("rc1") as Error & {
+            exitCode?: number;
+            stdout?: string;
+          };
           e.exitCode = 1;
-          e.stdout = JSON.stringify({ ok: false, data: null, error: { code: "PATH_NOT_FOUND", message: "no db" } });
+          e.stdout = JSON.stringify({
+            ok: false,
+            data: null,
+            error: { code: "PATH_NOT_FOUND", message: "no db" },
+          });
           throw e;
         };
         const meta = makeDashboard(client);
@@ -440,7 +474,11 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
           if (argv[0] === "reading-log") {
             return JSON.stringify({ ok: true, data: { matches: [] } });
           }
-          return JSON.stringify({ ok: false, data: null, error: { code: "BACKEND_UNAVAILABLE", message: "down" } });
+          return JSON.stringify({
+            ok: false,
+            data: null,
+            error: { code: "BACKEND_UNAVAILABLE", message: "down" },
+          });
         };
         await genuine.executeSearch();
         expect(genuine._searchState).toBe("backend-unavailable");
@@ -476,14 +514,18 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
       const view = makeDashboard(client);
       view.app = {
         vault: { adapter: { basePath: "/vault" } },
-        plugins: { plugins: { paperforge: { getClient: () => client, openModuleSettings } } },
+        plugins: {
+          plugins: {
+            paperforge: { getClient: () => client, openModuleSettings },
+          },
+        },
       };
       view._searchState = "missing-memory-index";
       view._renderSearchState();
       view._host.remove();
-      const missingBtn = [...view._searchResultsEl.querySelectorAll("button")].find((b) =>
-        (b.textContent ?? "").length > 0,
-      );
+      const missingBtn = [
+        ...view._searchResultsEl.querySelectorAll("button"),
+      ].find((b) => (b.textContent ?? "").length > 0);
       missingBtn?.click();
       expect(openModuleSettings).toHaveBeenCalledWith("memory");
       expect(transport.calls).toHaveLength(0);
@@ -493,9 +535,9 @@ describe("Knowledge & Retrieval Domain Cutover (Ticket 05)", () => {
       vectors._searchState = "vectors-not-built";
       vectors._renderSearchState();
       vectors._host.remove();
-      const vectorBtn = [...vectors._searchResultsEl.querySelectorAll("button")].find((b) =>
-        (b.textContent ?? "").length > 0,
-      );
+      const vectorBtn = [
+        ...vectors._searchResultsEl.querySelectorAll("button"),
+      ].find((b) => (b.textContent ?? "").length > 0);
       vectorBtn?.click();
       expect(openModuleSettings).toHaveBeenCalledWith("memory");
       expect(transport.calls).toHaveLength(0);

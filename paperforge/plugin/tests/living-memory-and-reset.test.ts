@@ -263,13 +263,26 @@ describe("Living Paper Memory interactive controls & versionsResetLive", () => {
     view._currentPaperEntry = { title: "Interactive Memory Test" };
     view._renderPaperMode();
 
-    await vi.waitFor(() =>
+    // Legacy standalone overview card must be retired from _renderPaperMode
+    expect(
+      view._contentEl.querySelector(".paperforge-paper-overview")
+    ).toBeNull();
+
+    await vi.waitFor(() => {
+      expect(
+        view._contentEl.querySelector('[data-pf-testid="memory-overview-slot"]')
+      ).not.toBeNull();
+      expect(
+        view._contentEl.querySelector(
+          '[data-pf-testid="memory-facet-add-overview"]'
+        )
+      ).not.toBeNull();
       expect(
         view._contentEl.querySelector(
           '[data-pf-testid="memory-facet-add-idea_logic"]'
         )
-      ).not.toBeNull()
-    );
+      ).not.toBeNull();
+    });
 
     const addBtn = view._contentEl.querySelector<HTMLButtonElement>(
       '[data-pf-testid="memory-facet-add-idea_logic"]'

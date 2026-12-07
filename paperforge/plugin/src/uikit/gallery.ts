@@ -1376,6 +1376,7 @@ export class PaperForgeGalleryController {
               can_ocr: true,
             };
             v._buildPanel();
+            v._searchDockEl?.remove();
             v._currentMode = "global";
             v._renderModeHeader("global");
             v.renderSearchSection(v._contentEl);

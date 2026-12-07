@@ -8,6 +8,18 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.23] - 2026-12-07
+
+### Fast Model2Vec Local Embedding, OCR Version-Upgrade Engine & Typographic Heading Separation
+
+- **Fast Model2Vec Local Embedding & ONNX Reranker**: Added `potion-multilingual-128M` (Model2Vec, 256-dim) fast local embedding provider + ONNX reranker, with 1-click model download/switch, auto-triggered incremental embedding, and cross-model shadow rebuild handling.
+- **Research Memory Overview Slot**: Added a dedicated paper overview slot in Research Memory cards, replacing legacy fulltext-note overview discovery.
+- **OCR Engine Versioning, Quarantine & Parallel Pipeline**: Integrated `PaperForge-ocr` v0.1.2 `engine_manifest.json` stage-version & signal-bit evaluation (`table_assoc` v2 page-aware family matching, `figure_assoc` v2 Roman numeral recovery, `semantics` v2 typographic multi-font heading separation), Rust-native upgrade scan with per-paper failure quarantine and global batch progress, and non-conflicting OCR + Embedding parallel execution.
+- **Embedding Hash-Drift Closed Loop & Incremental Pre-Filter**: Synced `build_for_keys` immediately after OCR derived rebuilds, added Rust `query_vector_stale_papers` (`manifest:<KEY>.retrieval_identity` vs `lineage.derived_from`) to detect stale vectors, and pre-filtered `current_vectors` in `run_embedding_build(resume=True)` so incremental runs report and process only changed/missing papers.
+- **`--structure-only` Fast Rebuild, Lazy-on-Open Upgrade & UI Control**: Added `--structure-only` mode (skips PDF image cropping when assets exist), silent lazy structure upgrade on opening older `semantics` papers (with 30-min cooldown), and a **"重新解析结构 / Reparse Structure"** button in the PDF Reader structured outline header.
+
+---
+
 ## [2.0.22] - 2026-12-06
 
 ### Switch CSS Cascade Fix, Hold-to-Confirm Trash Purge & Dedicated Storage Tab

@@ -30,7 +30,7 @@ COMMANDS = {
         "purpose": "Read user PDF highlights/crops or apply non-destructive AI layer annotations in batch via 3-stage fuzzy PDF grounding",
     },
     "memory-card": {
-        "usage": "paperforge memory-card get|refine|history <zotero_key> [--facet idea_logic|methods_params|research_craft|critique_limits|my_connection] [--content TEXT] --json",
+        "usage": "paperforge memory-card get|refine|history <zotero_key> [--facet overview|idea_logic|methods_params|research_craft|critique_limits|my_connection] [--content TEXT] --json",
         "purpose": "Read and evolve the single-paper faceted Living Paper Memory Card across discussions",
     },
     "context": {

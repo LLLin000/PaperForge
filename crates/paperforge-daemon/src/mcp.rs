@@ -1953,7 +1953,7 @@ pub fn mcp_tools_list() -> Value {
                     "required": ["paper_key", "facet", "content"],
                     "properties": {
                         "paper_key": { "type": "string" },
-                        "facet": { "type": "string", "enum": ["idea_logic", "methods_params", "research_craft", "critique_limits", "my_connection"] },
+                        "facet": { "type": "string", "enum": ["overview", "idea_logic", "methods_params", "research_craft", "critique_limits", "my_connection"] },
                         "content": { "type": "string" },
                         "vault": { "type": "string" }
                     }
@@ -3523,6 +3523,7 @@ fn execute_mcp_tool_with_meta(
             if let Err(e) = validate_enum(
                 facet,
                 &[
+                    "overview",
                     "idea_logic",
                     "methods_params",
                     "research_craft",

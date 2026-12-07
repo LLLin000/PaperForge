@@ -19,6 +19,7 @@ from paperforge.worker.asset_index import read_index
 
 FACET_LABELS: OrderedDict[str, str] = OrderedDict(
     [
+        ("overview", "文章概览"),
         ("idea_logic", "研究思路与逻辑链"),
         ("methods_params", "实验技术与关键参数"),
         ("research_craft", "研究技巧与巧思"),

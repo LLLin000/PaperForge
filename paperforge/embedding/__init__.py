@@ -30,6 +30,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ChromaBackend": ("paperforge.embedding.backends", "ChromaBackend"),
     "VectorBackend": ("paperforge.embedding.backends", "VectorBackend"),
     "_preflight_check": ("paperforge.embedding.preflight", "_preflight_check"),
+    "LOCAL_FAST_MODEL_ID": ("paperforge.embedding._config", "LOCAL_FAST_MODEL_ID"),
+    "LOCAL_ONNX_MODEL_ID": ("paperforge.embedding._config", "LOCAL_ONNX_MODEL_ID"),
+    "get_api_model": ("paperforge.embedding._config", "get_api_model"),
+    "get_provider_type": ("paperforge.embedding._config", "get_provider_type"),
+    "is_fast_local_model": ("paperforge.embedding._config", "is_fast_local_model"),
 }
 
 
@@ -61,4 +66,9 @@ __all__ = [
     "retrieve_chunks",
     "write_vector_build_state",
     "_preflight_check",
+    "LOCAL_FAST_MODEL_ID",
+    "LOCAL_ONNX_MODEL_ID",
+    "get_api_model",
+    "get_provider_type",
+    "is_fast_local_model",
 ]

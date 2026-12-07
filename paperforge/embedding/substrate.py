@@ -129,6 +129,94 @@ def candidate_is_healthy_with_rows(candidate: Path) -> bool:
 _candidate_is_healthy_with_rows = candidate_is_healthy_with_rows
 
 
+def _norm_state_str(val: object) -> str:
+    s = str(val or "").strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1]
+    return s
+
+
+def candidate_matches_configured_identity(vault: Path, candidate: Path) -> bool:
+    """Return True iff *candidate*'s recorded build_state identity matches *vault* config.
+
+    Fail-closed: returns False on unreadable DBs or missing/mismatched
+    model/endpoint.
+    """
+    if not candidate.exists():
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        from paperforge.embedding._config import get_api_model, get_effective_api_base_url
+
+        want_model = _norm_state_str(get_api_model(vault))
+        want_ep = _norm_state_str(get_effective_api_base_url(vault))
+        if not want_model or not want_ep:
+            return False
+        conn = sqlite3.connect(f"file:{candidate.as_posix()}?mode=ro", uri=True)
+        bs = _read_build_state_ro(conn)
+        cand_model = _norm_state_str(bs.get("model", ""))
+        cand_ep = _norm_state_str(bs.get("vector_provider_endpoint", ""))
+        if not cand_model or not cand_ep:
+            return False
+        return cand_model == want_model and cand_ep == want_ep
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _candidate_identity_explicitly_mismatched(vault: Path, candidate: Path) -> bool:
+    """Return True only when *candidate* records an identity that differs from *vault* config."""
+    if not candidate.exists():
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        from paperforge.embedding._config import get_api_model, get_effective_api_base_url
+
+        want_model = _norm_state_str(get_api_model(vault))
+        want_ep = _norm_state_str(get_effective_api_base_url(vault))
+        if not want_model or not want_ep:
+            return False
+        conn = sqlite3.connect(f"file:{candidate.as_posix()}?mode=ro", uri=True)
+        bs = _read_build_state_ro(conn)
+        cand_model = _norm_state_str(bs.get("model", ""))
+        cand_ep = _norm_state_str(bs.get("vector_provider_endpoint", ""))
+        if not cand_model and not cand_ep:
+            return False
+        return (bool(cand_model) and cand_model != want_model) or (
+            bool(cand_ep) and cand_ep != want_ep
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _live_has_rows(live: Path) -> bool:
+    if not live.exists():
+        return False
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{live.as_posix()}?mode=ro", uri=True)
+        return _has_any_rows(conn)
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def effective_vector_db(vault: Path) -> Path:
     """Return the DB that holds the CURRENT vector truth.
 
@@ -137,13 +225,17 @@ def effective_vector_db(vault: Path) -> Path:
     interrupted/failed/in-flight shadow, the candidate is the ONLY place
     with real rows and a real build_state.  Every observer (substrate,
     build_state reads, embed status, probe) must look at the SAME file:
-    candidate when it is healthy AND has vector rows; live otherwise.
+    candidate when it is healthy AND has vector rows (unless it belongs to
+    a superseded model/endpoint while live already holds vectors); live
+    otherwise.
     """
     from paperforge.memory.db import get_memory_db_path
 
     live = get_memory_db_path(vault)
     candidate = live.with_suffix(".db.build")
     if _candidate_is_healthy_with_rows(candidate):
+        if _candidate_identity_explicitly_mismatched(vault, candidate) and _live_has_rows(live):
+            return live
         return candidate
     return live
 

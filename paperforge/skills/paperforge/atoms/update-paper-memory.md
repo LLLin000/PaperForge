@@ -20,13 +20,14 @@
 
 | `facet` 标识符 | 显示标签 | 记录重点 |
 |---|---|---|
+| `overview` | 文章概览 | 1–3 句话高密度总览本文核心科学问题、研究路径与主结论（将直接展示在 Obsidian 侧边栏顶部概览槽位） |
 | `idea_logic` | 研究思路与逻辑链 | 核心假说、论证骨架、关键实验跃迁与主要结论 |
 | `methods_params` | 实验技术与关键参数 | 模型/样本量、刺激参数/剂量/时间窗、测量指标、关键对照与复现坑点 |
 | `research_craft` | 研究技巧与巧思 | 实验设计巧妙之处、阴性/挽救对照思路、统计或图表呈现技巧 |
 | `critique_limits` | 硬伤、边界与存疑 | 样本/机制边界、逻辑跳跃、未解决的问题与审稿级质疑点 |
 | `my_connection` | 课题迁移与灵感 | 与用户当前研究课题、实验方案或潜在引用的具体关联 |
 
-> [!note] 若上述 5 个标准维度确实无法覆盖特殊主题，可使用 2–32 位小写字母/数字/下划线自定义 `facet`（如 `biomarker_panel`），优先复用标准 5 维度以保持 Obsidian 面板整洁。
+> [!note] 若上述 6 个标准维度确实无法覆盖特殊主题，可使用 2–32 位小写字母/数字/下划线自定义 `facet`（如 `biomarker_panel`），优先复用标准维度以保持 Obsidian 面板整洁。
 
 ---
 
@@ -47,7 +48,7 @@
 - **CLI 回退**：
 ```bash
 $PYTHON -m paperforge --vault "$VAULT" memory-card refine <KEY> \
-  --facet <idea_logic|methods_params|research_craft|critique_limits|my_connection> \
+  --facet <overview|idea_logic|methods_params|research_craft|critique_limits|my_connection> \
   --content "<融合旧认知与新发现的紧凑总结，关键数据标注 [p.X / Sec. Y / Fig. Z]>" \
   --json
 ```

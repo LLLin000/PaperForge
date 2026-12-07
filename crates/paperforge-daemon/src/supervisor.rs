@@ -438,9 +438,44 @@ struct InnerState {
     latest_retrieve_seq: HashMap<String, u64>,
     auto_embed_cooldowns: HashMap<String, Instant>,
     auto_embed_failures: HashMap<String, u32>,
+    auto_embed_settled: HashMap<String, (i64, i64, String)>,
     recent_jobs: VecDeque<Value>,
     exclusive_barriers: HashMap<String, String>,
     followup_heal_priority: HashMap<String, String>,
+    lazy_structure_cooldowns: HashMap<String, u64>,
+}
+
+struct LocalModelSpec {
+    model_id: String,
+    endpoint: String,
+    model_dir: PathBuf,
+    is_fast: bool,
+    est_sec_per_paper: f64,
+}
+
+impl LocalModelSpec {
+    fn files_ready_and_bytes(&self) -> (bool, u64) {
+        let tok_path = self.model_dir.join("tokenizer.json");
+        let tok_len = fs::metadata(&tok_path).map(|m| m.len()).unwrap_or(0);
+        let weight_candidates: &[&str] = if self.is_fast {
+            &["embeddings.fp16.npy", "model.safetensors"]
+        } else {
+            &["model_fp16.onnx", "model_int8.onnx"]
+        };
+        let mut weight_len = 0u64;
+        for name in weight_candidates {
+            let p = self.model_dir.join(name);
+            if p.is_file() {
+                let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                if sz > 0 {
+                    weight_len = sz;
+                    break;
+                }
+            }
+        }
+        let ready = tok_path.is_file() && tok_len > 0 && weight_len > 0;
+        (ready, if ready { tok_len + weight_len } else { 0 })
+    }
 }
 
 #[derive(Clone)]
@@ -472,9 +507,11 @@ impl NativeControlDaemon {
                 latest_retrieve_seq: HashMap::new(),
                 auto_embed_cooldowns: HashMap::new(),
                 auto_embed_failures: HashMap::new(),
+                auto_embed_settled: HashMap::new(),
                 recent_jobs: VecDeque::new(),
                 exclusive_barriers: HashMap::new(),
                 followup_heal_priority: HashMap::new(),
+                lazy_structure_cooldowns: HashMap::new(),
             })),
             warm_worker: Arc::new(Mutex::new(None)),
         }
@@ -921,7 +958,12 @@ impl NativeControlDaemon {
         match kind {
             "sync" => Ok(vec!["sync".into(), "--json".into()]),
             "ocr" => Ok(vec!["ocr".into(), "--stream".into()]),
-            "embed" => Ok(vec!["embed".into(), "build".into(), "--stream".into()]),
+            "embed" => Ok(vec![
+                "embed".into(),
+                "build".into(),
+                "--resume".into(),
+                "--stream".into(),
+            ]),
             "embed.model_install" => Ok(vec!["embed-model".into(), "install".into(), "--json".into()]),
             "upgrade.heal" => {
                 let mut cmd = vec!["upgrade".into(), "--heal".into(), "--json".into()];
@@ -1131,6 +1173,50 @@ impl NativeControlDaemon {
         Self::count_active_raster_locked(&self.inner.lock().unwrap().active_jobs)
     }
 
+    pub fn submit_structure_rebuild(&self, vault: &Path, key: &str, lazy: bool) -> Value {
+        let clean_key = key.trim().to_string();
+        if clean_key.is_empty() {
+            return json!({ "accepted": false, "reason": "invalid_key", "error": "empty paper key" });
+        }
+        let vkey = Self::norm_vault(vault);
+        let cd_key = format!("{}::{}", vkey, clean_key);
+        let now = now_unix_secs() as u64;
+        {
+            let mut g = self.inner.lock().unwrap();
+            if lazy {
+                if let Some(&prev) = g.lazy_structure_cooldowns.get(&cd_key) {
+                    if now.saturating_sub(prev) < 1800 {
+                        return json!({ "accepted": false, "reason": "cooldown" });
+                    }
+                }
+                for active in g.active_jobs.values() {
+                    let aj = active.lock().unwrap();
+                    if aj.vault == vkey
+                        && matches!(aj.status, JobStatus::Queued | JobStatus::Running)
+                        && matches!(aj.kind.as_str(), "ocr" | "index" | "upgrade.heal")
+                    {
+                        return json!({ "accepted": false, "reason": "busy_skipped" });
+                    }
+                }
+            }
+            g.lazy_structure_cooldowns.insert(cd_key, now);
+        }
+        self.submit_job(
+            vault,
+            "ocr.rebuild_structure",
+            Some(vec![
+                "ocr".to_string(),
+                "rebuild".to_string(),
+                clean_key.clone(),
+                "--structure-only".to_string(),
+                "--no-parallel".to_string(),
+                "--stream".to_string(),
+            ]),
+            Some(clean_key),
+            false,
+        )
+    }
+
     pub fn submit_job(
         &self,
 
@@ -1156,6 +1242,9 @@ impl NativeControlDaemon {
                 Err(e) => return json!({ "accepted": false, "reason": "invalid_kind", "error": e }),
             },
         };
+        if kind == "embed" {
+            self.reap_same_parent_orphan_daemon(vault);
+        }
         let (_, scope_key) = infer_kind_and_scope(&resolved_argv, Some(kind), priority_key.as_deref());
         let trace_id = self.next_trace_id(None);
 
@@ -1168,7 +1257,10 @@ impl NativeControlDaemon {
                     "barrier": barrier,
                 });
             }
-            let is_pipeline_group = matches!(kind, "index" | "ocr" | "embed" | "memory" | "embed.model_install");
+            let is_pipeline_group = matches!(
+                kind,
+                "index" | "ocr" | "ocr.rebuild_structure" | "embed" | "memory" | "embed.model_install"
+            );
             let mut pipeline_conflict: Option<Value> = None;
             let mut coalesced: Option<(Value, Option<String>)> = None;
             for active in g.active_jobs.values() {
@@ -1191,8 +1283,8 @@ impl NativeControlDaemon {
                 }
                 if is_pipeline_group
                     && aj.vault == vkey
-                    && matches!(aj.kind.as_str(), "index" | "ocr" | "embed" | "memory" | "embed.model_install")
                     && matches!(aj.status, JobStatus::Queued | JobStatus::Running)
+                    && pipeline_kinds_conflict(kind, aj.kind.as_str())
                 {
                     pipeline_conflict = Some(aj.to_json());
                     break;
@@ -1418,6 +1510,26 @@ impl NativeControlDaemon {
                 if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
                     daemon_clone.inner.lock().unwrap().auto_embed_failures.insert(vault_str.clone(), 0);
                     daemon_clone.clear_auto_embed_error(&v_path);
+                    if kind_str == "embed" {
+                        let db_p = resolve_engine_dir(&v_path).join("indexes").join("paperforge.db");
+                        if let Some(conn) = open_readonly_db(&db_p) {
+                            let elig = Self::query_eligible_embed_papers(&conn);
+                            let emb: i64 = conn
+                                .query_row(
+                                    "SELECT COUNT(DISTINCT paper_id) FROM vec_body_meta WHERE unit_id <> ''",
+                                    [],
+                                    |r| r.get(0),
+                                )
+                                .unwrap_or(0);
+                            let ep = Self::resolve_local_model_spec(Some(&v_path)).endpoint;
+                            daemon_clone
+                                .inner
+                                .lock()
+                                .unwrap()
+                                .auto_embed_settled
+                                .insert(vault_str.clone(), (elig, emb, ep));
+                        }
+                    }
                 }
                 if kind_str == "upgrade.heal" {
                     daemon_clone.push_notice_traced(
@@ -2280,8 +2392,16 @@ impl NativeControlDaemon {
             .collect()
     }
 
-    pub fn local_model_dir() -> PathBuf {
-        if let Ok(explicit) = env::var("PAPERFORGE_ONNX_EMBED_DIR") {
+    pub fn local_model_dir_for(model_id: &str) -> PathBuf {
+        let is_fast = model_id.to_ascii_lowercase().contains("potion");
+        if is_fast {
+            if let Ok(explicit) = env::var("PAPERFORGE_FAST_EMBED_DIR") {
+                let trimmed = explicit.trim();
+                if !trimmed.is_empty() {
+                    return PathBuf::from(trimmed);
+                }
+            }
+        } else if let Ok(explicit) = env::var("PAPERFORGE_ONNX_EMBED_DIR") {
             let trimmed = explicit.trim();
             if !trimmed.is_empty() {
                 return PathBuf::from(trimmed);
@@ -2290,16 +2410,110 @@ impl NativeControlDaemon {
         if let Ok(root) = env::var("PAPERFORGE_MODELS_DIR") {
             let trimmed = root.trim();
             if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("gte-multilingual-base-int8");
+                return PathBuf::from(trimmed).join(model_id);
             }
         }
         let home = env::var("USERPROFILE")
             .or_else(|_| env::var("HOME"))
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
-        home.join(".paperforge")
-            .join("models")
-            .join("gte-multilingual-base-int8")
+        home.join(".paperforge").join("models").join(model_id)
+    }
+
+    pub fn local_model_dir() -> PathBuf {
+        Self::local_model_dir_for("gte-multilingual-base-int8")
+    }
+
+    fn resolve_local_model_spec(vault: Option<&Path>) -> LocalModelSpec {
+        let mut is_legacy_gte = false;
+        if let Some(vp) = vault {
+            if let Ok(cfg) = crate::config_ops::load_canonical_config(vp) {
+                let model_str = cfg
+                    .doc
+                    .get("vector_db_api_model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let base_str = cfg
+                    .doc
+                    .get("vector_db_api_base")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if model_str.to_ascii_lowercase().contains("gte-multilingual")
+                    || base_str.to_ascii_lowercase().contains("gte-multilingual")
+                {
+                    is_legacy_gte = true;
+                }
+            }
+        }
+        if is_legacy_gte {
+            let model_id = "gte-multilingual-base-int8".to_string();
+            LocalModelSpec {
+                model_dir: Self::local_model_dir_for(&model_id),
+                model_id,
+                endpoint: "local://onnx/gte-multilingual-base".to_string(),
+                is_fast: false,
+                est_sec_per_paper: 5.0,
+            }
+        } else {
+            let model_id = "potion-multilingual-128M".to_string();
+            LocalModelSpec {
+                model_dir: Self::local_model_dir_for(&model_id),
+                model_id,
+                endpoint: "local://onnx/potion-multilingual-128M".to_string(),
+                is_fast: true,
+                est_sec_per_paper: 0.08,
+            }
+        }
+    }
+
+    fn reranker_ready() -> bool {
+        let rr_dir = Self::local_model_dir_for("paperforge-reranker-int8");
+        if rr_dir.join("model_int8.onnx").is_file() || rr_dir.join("model.onnx").is_file() {
+            return true;
+        }
+        let gte_dir = Self::local_model_dir_for("gte-multilingual-base-int8");
+        let gte_tok = gte_dir.join("tokenizer.json").is_file();
+        let gte_onnx = gte_dir.join("model_int8.onnx").is_file()
+            || gte_dir.join("model_fp16.onnx").is_file();
+        gte_tok && gte_onnx
+    }
+
+    fn reap_same_parent_orphan_daemon(&self, vault: &Path) {
+        let my_ppid = {
+            let g = self.inner.lock().unwrap();
+            g.parent_pid
+        };
+        let Some(ppid) = my_ppid else {
+            return;
+        };
+        let hb_path = resolve_engine_dir(vault)
+            .join("indexes")
+            .join(".daemon-state.json");
+        let Ok(raw) = fs::read_to_string(&hb_path) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            return;
+        };
+        let prev_pid = val.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let prev_ppid = val
+            .get("parent_pid")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        if prev_pid == 0 || prev_pid == std::process::id() || prev_ppid != ppid {
+            return;
+        }
+        if !is_pid_alive(prev_pid, None) {
+            return;
+        }
+        kill_pid_tree(prev_pid);
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+            if !is_pid_alive(prev_pid, None) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
     }
 
     pub fn begin_retrieve_slot(&self, vault: &Path) -> u64 {
@@ -2448,16 +2662,9 @@ impl NativeControlDaemon {
         if !enabled || ptype != "onnx_local" {
             return false;
         }
-        let model_dir = Self::local_model_dir();
-        let onnx_ok = model_dir.join("model_int8.onnx").is_file()
-            && fs::metadata(model_dir.join("model_int8.onnx"))
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
-        let tok_ok = model_dir.join("tokenizer.json").is_file()
-            && fs::metadata(model_dir.join("tokenizer.json"))
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
-        let kind = if !onnx_ok || !tok_ok {
+        let spec = Self::resolve_local_model_spec(Some(vault));
+        let (files_ready, _) = spec.files_ready_and_bytes();
+        let kind = if !files_ready {
             "embed.model_install"
         } else {
             "embed"
@@ -2485,20 +2692,72 @@ impl NativeControlDaemon {
         }
     }
 
+    fn query_eligible_embed_papers(conn: &rusqlite::Connection) -> i64 {
+        let manifest_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM build_state WHERE key LIKE 'retrieval_manifest:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if manifest_cnt > 0 {
+            if let Ok(cnt) = conn.query_row::<i64, _, _>(
+                "SELECT COUNT(DISTINCT p.zotero_key)
+                 FROM papers p
+                 JOIN build_state bs ON bs.key = 'retrieval_manifest:' || p.zotero_key
+                 WHERE p.ocr_status = 'done'
+                   AND (
+                     EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)
+                     OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)
+                   )",
+                [],
+                |r| r.get(0),
+            ) {
+                return cnt;
+            }
+        }
+        conn.query_row(
+            "SELECT COUNT(*) FROM papers WHERE ocr_status='done'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
+    fn query_vector_stale_papers(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(DISTINCT p.zotero_key)
+             FROM papers p
+             JOIN meta m ON m.key = 'manifest:' || p.zotero_key
+             JOIN lineage l ON l.paper_id = p.zotero_key AND l.layer = 'vector'
+             WHERE p.ocr_status = 'done'
+               AND json_extract(m.value, '$.retrieval_identity') IS NOT NULL
+               AND json_extract(m.value, '$.retrieval_identity') <> ''
+               AND COALESCE(l.derived_from, '') <> json_extract(m.value, '$.retrieval_identity')
+               AND (
+                 EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)
+                 OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)
+               )",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
     pub fn reset_auto_embed_circuit(&self, vault: &Path) {
         let vkey = Self::norm_vault(vault);
         {
             let mut g = self.inner.lock().unwrap();
             g.auto_embed_failures.insert(vkey.clone(), 0);
             g.auto_embed_cooldowns.remove(&vkey);
+            g.auto_embed_settled.remove(&vkey);
         }
         self.clear_auto_embed_error(vault);
     }
 
     pub fn read_local_embed_status(&self, vault: Option<&Path>) -> Value {
-        let model_dir = Self::local_model_dir();
-        let onnx_path = model_dir.join("model_int8.onnx");
-        let tok_path = model_dir.join("tokenizer.json");
+        let spec = Self::resolve_local_model_spec(vault);
+        let model_dir = spec.model_dir.clone();
         let state_path = model_dir.join(".install-state.json");
 
         let saved_state: Value = fs::read_to_string(&state_path)
@@ -2506,10 +2765,7 @@ impl NativeControlDaemon {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(Value::Null);
 
-        let files_ready = onnx_path.is_file()
-            && tok_path.is_file()
-            && fs::metadata(&onnx_path).map(|m| m.len() > 0).unwrap_or(false)
-            && fs::metadata(&tok_path).map(|m| m.len() > 0).unwrap_or(false);
+        let (files_ready, ready_bytes) = spec.files_ready_and_bytes();
 
         let mut model_status = if files_ready {
             "ready".to_string()
@@ -2542,9 +2798,15 @@ impl NativeControlDaemon {
             paused,
             ocr_done,
             embedded_papers,
+            stale_papers,
             stored_endpoint,
-            db_cur,
-            db_tot,
+            live_status,
+            live_total,
+            shadow_ep,
+            shadow_cur,
+            shadow_tot,
+            shadow_status,
+            shadow_pid,
         ) = if let Some(vp) = vault {
             let cfg = crate::config_ops::load_canonical_config(vp).ok();
             let en = cfg
@@ -2589,14 +2851,8 @@ impl NativeControlDaemon {
             let paused = self.is_auto_embed_paused(vp);
             let db_path = resolve_engine_dir(vp).join("indexes").join("paperforge.db");
             let build_db_path = resolve_engine_dir(vp).join("indexes").join("paperforge.db.build");
-            let (ocr_d, emb_p, ep_s, b_cur, b_tot) = if let Some(conn) = open_readonly_db(&db_path) {
-                let od: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM papers WHERE ocr_status='done'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
+            let (ocr_d, emb_p, stale_p, ep_s, lv_st, lv_tot) = if let Some(conn) = open_readonly_db(&db_path) {
+                let od = Self::query_eligible_embed_papers(&conn);
                 let ep: i64 = conn
                     .query_row(
                         "SELECT COUNT(DISTINCT paper_id) FROM vec_body_meta WHERE unit_id <> ''",
@@ -2604,6 +2860,7 @@ impl NativeControlDaemon {
                         |r| r.get(0),
                     )
                     .unwrap_or(0);
+                let sp = Self::query_vector_stale_papers(&conn);
                 let sep: String = conn
                     .query_row(
                         "SELECT value FROM build_state WHERE key='vector_provider_endpoint'",
@@ -2611,35 +2868,86 @@ impl NativeControlDaemon {
                         |r| r.get(0),
                     )
                     .unwrap_or_default();
-                let sep_clean = sep.trim_matches('"').to_string();
-                let (mut cur_v, mut tot_v) = (0i64, 0i64);
-                let state_conn = if build_db_path.is_file() {
-                    open_readonly_db(&build_db_path)
-                } else {
-                    None
-                };
-                let target_conn = state_conn.as_ref().unwrap_or(&conn);
-                if let Ok(s) = target_conn.query_row::<String, _, _>(
-                    "SELECT value FROM build_state WHERE key='current'",
-                    [],
-                    |r| r.get(0),
-                ) {
-                    cur_v = s.trim().parse::<i64>().unwrap_or(0);
-                }
-                if let Ok(s) = target_conn.query_row::<String, _, _>(
-                    "SELECT value FROM build_state WHERE key='total'",
-                    [],
-                    |r| r.get(0),
-                ) {
-                    tot_v = s.trim().parse::<i64>().unwrap_or(0);
-                }
-                (od, ep, sep_clean, cur_v, tot_v)
+                let l_st = conn
+                    .query_row::<String, _, _>(
+                        "SELECT value FROM build_state WHERE key='status'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_default()
+                    .trim()
+                    .trim_matches('"')
+                    .to_string();
+                let l_tot: i64 = conn
+                    .query_row::<String, _, _>(
+                        "SELECT value FROM build_state WHERE key='total'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .ok()
+                    .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok())
+                    .unwrap_or(0);
+                (od, ep, sp, sep.trim_matches('"').to_string(), l_st, l_tot)
             } else {
-                (0, 0, String::new(), 0, 0)
+                (0, 0, 0, String::new(), String::new(), 0)
+            };
+            let (sh_ep, sh_cur, sh_tot, sh_st, sh_pid) = if build_db_path.is_file() {
+                if let Some(sconn) = open_readonly_db(&build_db_path) {
+                    let s_ep = sconn
+                        .query_row::<String, _, _>(
+                            "SELECT value FROM build_state WHERE key='vector_provider_endpoint'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_default()
+                        .trim_matches('"')
+                        .to_string();
+                    let s_cur = sconn
+                        .query_row::<String, _, _>(
+                            "SELECT value FROM build_state WHERE key='current'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let s_tot = sconn
+                        .query_row::<String, _, _>(
+                            "SELECT value FROM build_state WHERE key='total'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let s_st = sconn
+                        .query_row::<String, _, _>(
+                            "SELECT value FROM build_state WHERE key='status'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_default()
+                        .trim_matches('"')
+                        .to_string();
+                    let s_pid = sconn
+                        .query_row::<String, _, _>(
+                            "SELECT value FROM build_state WHERE key='pid'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .and_then(|s| s.trim().trim_matches('"').parse::<u32>().ok())
+                        .unwrap_or(0);
+                    (s_ep, s_cur, s_tot, s_st, s_pid)
+                } else {
+                    (String::new(), 0, 0, String::new(), 0)
+                }
+            } else {
+                (String::new(), 0, 0, String::new(), 0)
             };
             (
-                en, pt, active_k, active_id, a_cur, a_tot, ae, paused, ocr_d, emb_p, ep_s, b_cur,
-                b_tot,
+                en, pt, active_k, active_id, a_cur, a_tot, ae, paused, ocr_d, emb_p, stale_p, ep_s,
+                lv_st, lv_tot, sh_ep, sh_cur, sh_tot, sh_st, sh_pid,
             )
         } else {
             (
@@ -2653,8 +2961,14 @@ impl NativeControlDaemon {
                 false,
                 0,
                 0,
+                0,
+                String::new(),
                 String::new(),
                 0,
+                String::new(),
+                0,
+                0,
+                String::new(),
                 0,
             )
         };
@@ -2667,8 +2981,7 @@ impl NativeControlDaemon {
         }
 
         let total_bytes = if files_ready {
-            fs::metadata(&onnx_path).map(|m| m.len()).unwrap_or(0)
-                + fs::metadata(&tok_path).map(|m| m.len()).unwrap_or(0)
+            ready_bytes
         } else {
             saved_state
                 .get("total_bytes")
@@ -2693,53 +3006,97 @@ impl NativeControlDaemon {
         };
 
         let is_local_active = enabled && provider_type == "onnx_local";
+        let shadow_matches_config = !shadow_ep.is_empty() && shadow_ep == spec.endpoint;
         let is_model_switch =
-            !stored_endpoint.is_empty() && stored_endpoint != "local://onnx/gte-multilingual-base";
+            !stored_endpoint.is_empty() && stored_endpoint != spec.endpoint;
         let pending_papers = if ocr_done <= 0 {
             0
         } else if is_model_switch {
             ocr_done
+        } else if stale_papers == 0
+            && live_status == "completed"
+            && live_total > 0
+            && embedded_papers >= live_total
+            && ocr_done <= embedded_papers
+        {
+            0
         } else {
-            (ocr_done - embedded_papers).max(0)
+            (ocr_done - embedded_papers).max(0) + stale_papers
         };
-        let build_current = if active_tot > 0 { active_cur } else { db_cur };
+        let build_current = if active_tot > 0 {
+            active_cur
+        } else if shadow_matches_config && shadow_tot > 0 {
+            shadow_cur
+        } else {
+            0
+        };
         let build_total = if active_tot > 0 {
             active_tot
-        } else if db_tot > 0 {
-            db_tot
+        } else if shadow_matches_config && shadow_tot > 0 {
+            shadow_tot
         } else {
             ocr_done
         };
+        let external_build_pid = if active_job_kind.is_empty()
+            && shadow_status == "running"
+            && shadow_pid > 0
+            && is_pid_alive(shadow_pid, None)
+        {
+            shadow_pid
+        } else {
+            0
+        };
+        let auto_embed_max: i64 = if spec.is_fast { 150 } else { 20 };
         let needs_manual_rebuild = is_local_active
             && files_ready
             && active_job_kind != "embed"
             && !paused
             && ocr_done > 0
-            && (is_model_switch || pending_papers > 20);
+            && (is_model_switch || pending_papers > auto_embed_max);
         let estimated_minutes = if pending_papers <= 0 {
             0
         } else {
-            ((pending_papers as f64) * 5.0 / 60.0).ceil().max(1.0) as i64
+            ((pending_papers as f64) * spec.est_sec_per_paper / 60.0)
+                .ceil()
+                .max(1.0) as i64
         };
+        let reranker_ready = Self::reranker_ready();
+        let active_ep = saved_state
+            .get("active_ep")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if spec.is_fast && files_ready {
+                "Model2Vec-CPU"
+            } else {
+                ""
+            });
 
         json!({
             "enabled": is_local_active,
             "provider_type": provider_type,
             "status": model_status,
             "model_ready": files_ready,
-            "model_id": "gte-multilingual-base-int8",
+            "model_id": spec.model_id,
+            "is_fast_engine": spec.is_fast,
+            "is_legacy_local_model": !spec.is_fast,
+            "reranker_ready": reranker_ready,
             "model_dir": model_dir.to_string_lossy(),
             "total_bytes": total_bytes,
             "downloaded_bytes": downloaded_bytes,
             "progress_pct": progress_pct,
-            "active_ep": saved_state.get("active_ep").and_then(|v| v.as_str()).unwrap_or(""),
+            "active_ep": active_ep,
             "active_job_kind": active_job_kind,
             "active_job_id": active_job_id,
             "build_current": build_current,
             "build_total": build_total,
+            "shadow_matches_config": shadow_matches_config,
+            "shadow_current": if shadow_matches_config { shadow_cur } else { 0 },
+            "shadow_total": if shadow_matches_config { shadow_tot } else { 0 },
+            "external_build_pid": external_build_pid,
             "paused": paused,
             "ocr_done": ocr_done,
             "embedded_papers": embedded_papers,
+            "stale_papers": stale_papers,
             "pending_papers": pending_papers,
             "is_model_switch": is_model_switch,
             "stored_endpoint": stored_endpoint,
@@ -2981,7 +3338,7 @@ impl NativeControlDaemon {
                         j.vault == vkey
                             && matches!(
                                 j.kind.as_str(),
-                                "index" | "ocr" | "embed" | "memory" | "embed.model_install"
+                                "index" | "embed" | "memory" | "embed.model_install"
                             )
                             && matches!(j.status, JobStatus::Queued | JobStatus::Running)
                     })
@@ -2993,16 +3350,9 @@ impl NativeControlDaemon {
             g.auto_embed_cooldowns.insert(vkey.clone(), Instant::now());
         }
 
-        let model_dir = Self::local_model_dir();
-        let onnx_ok = model_dir.join("model_int8.onnx").is_file()
-            && fs::metadata(model_dir.join("model_int8.onnx"))
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
-        let tok_ok = model_dir.join("tokenizer.json").is_file()
-            && fs::metadata(model_dir.join("tokenizer.json"))
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
-        if !onnx_ok || !tok_ok {
+        let spec = Self::resolve_local_model_spec(Some(vault));
+        let (files_ready, _) = spec.files_ready_and_bytes();
+        if !files_ready {
             let _ = self.submit_job(vault, "embed.model_install", None, None, false);
             return;
         }
@@ -3011,13 +3361,7 @@ impl NativeControlDaemon {
         let Some(conn) = open_readonly_db(&db_path) else {
             return;
         };
-        let ocr_done: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM papers WHERE ocr_status='done'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let ocr_done = Self::query_eligible_embed_papers(&conn);
         if ocr_done <= 0 {
             return;
         }
@@ -3028,6 +3372,7 @@ impl NativeControlDaemon {
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        let stale_papers = Self::query_vector_stale_papers(&conn);
         let stored_ep: String = conn
             .query_row(
                 "SELECT value FROM build_state WHERE key='vector_provider_endpoint'",
@@ -3036,14 +3381,47 @@ impl NativeControlDaemon {
             )
             .unwrap_or_default();
         let ep_clean = stored_ep.trim_matches('"');
-        let is_model_switch =
-            !ep_clean.is_empty() && ep_clean != "local://onnx/gte-multilingual-base";
-        let pending_papers = (ocr_done - embedded_papers).max(0);
-        const AUTO_EMBED_INCREMENTAL_MAX: i64 = 20;
-        // Never ambush users with a cross-model full rebuild or huge backlog on CPU;
-        // auto-embed only handles small incremental batches (<= 20 papers).
+        let is_model_switch = !ep_clean.is_empty() && ep_clean != spec.endpoint;
+        let live_status = conn
+            .query_row::<String, _, _>(
+                "SELECT value FROM build_state WHERE key='status'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default()
+            .trim()
+            .trim_matches('"')
+            .to_string();
+        let live_total: i64 = conn
+            .query_row::<String, _, _>(
+                "SELECT value FROM build_state WHERE key='total'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok())
+            .unwrap_or(0);
+        if !is_model_switch
+            && stale_papers == 0
+            && live_status == "completed"
+            && live_total > 0
+            && embedded_papers >= live_total
+            && ocr_done <= live_total
+        {
+            return;
+        }
+        if stale_papers == 0 {
+            let g = self.inner.lock().unwrap();
+            if g.auto_embed_settled.get(&vkey)
+                == Some(&(ocr_done, embedded_papers, spec.endpoint.clone()))
+            {
+                return;
+            }
+        }
+        let pending_papers = (ocr_done - embedded_papers).max(0) + stale_papers;
+        let auto_embed_max: i64 = if spec.is_fast { 150 } else { 20 };
         let needs_incremental_embed =
-            !is_model_switch && pending_papers > 0 && pending_papers <= AUTO_EMBED_INCREMENTAL_MAX;
+            !is_model_switch && pending_papers > 0 && pending_papers <= auto_embed_max;
         if needs_incremental_embed {
             let _ = self.submit_job(vault, "embed", None, None, false);
         }
@@ -3058,7 +3436,43 @@ fn vault_path_opt(vkey: &str) -> Option<&Path> {
     }
 }
 
+pub(crate) fn pipeline_kinds_conflict(incoming: &str, active: &str) -> bool {
+    match incoming {
+        // Full-vault index rebuild touches both OCR and vector tables -> exclusive over pipeline kinds.
+        "index" => matches!(
+            active,
+            "index" | "ocr" | "ocr.rebuild_structure" | "embed" | "memory" | "embed.model_install"
+        ),
+        // OCR writes per-paper ocr/<KEY>/ + ocr_catalog; Embedding writes body_units/vec_body -> parallel!
+        "ocr" => matches!(active, "ocr" | "ocr.rebuild_structure" | "index"),
+        "ocr.rebuild_structure" => matches!(active, "ocr" | "index" | "upgrade.heal"),
+        "embed" => matches!(active, "embed" | "index" | "memory" | "embed.model_install"),
+        "memory" => matches!(active, "memory" | "index" | "embed"),
+        "embed.model_install" => matches!(active, "embed.model_install" | "embed" | "index"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
+mod pipeline_conflict_tests {
+    use super::pipeline_kinds_conflict;
+
+    #[test]
+    fn ocr_and_embed_jobs_do_not_conflict_while_same_kind_and_index_do() {
+        assert!(!pipeline_kinds_conflict("ocr", "embed"));
+        assert!(!pipeline_kinds_conflict("embed", "ocr"));
+        assert!(!pipeline_kinds_conflict("ocr.rebuild_structure", "embed"));
+        assert!(!pipeline_kinds_conflict("embed", "ocr.rebuild_structure"));
+        assert!(!pipeline_kinds_conflict("ocr", "memory"));
+        assert!(pipeline_kinds_conflict("ocr", "ocr"));
+        assert!(pipeline_kinds_conflict("ocr.rebuild_structure", "ocr"));
+        assert!(pipeline_kinds_conflict("ocr.rebuild_structure", "index"));
+        assert!(pipeline_kinds_conflict("ocr", "index"));
+        assert!(pipeline_kinds_conflict("index", "ocr"));
+        assert!(pipeline_kinds_conflict("index", "embed"));
+        assert!(pipeline_kinds_conflict("embed", "embed"));
+    }
+}
 mod tests {
     use super::*;
 
@@ -3517,5 +3931,237 @@ mod tests {
         let summary = summarize_stderr_line(raw, 1);
         assert!(summary.contains("bad allocation"), "got: {summary}");
         assert!(!summary.starts_with("INFO:"), "got: {summary}");
+    }
+
+    #[test]
+    fn default_embed_argv_includes_resume_and_stream() {
+        let argv = NativeControlDaemon::default_argv_for_kind("embed", None, false).unwrap();
+        assert_eq!(argv, vec!["embed", "build", "--resume", "--stream"]);
+    }
+
+    #[test]
+    fn resolve_local_model_spec_respects_legacy_gte_and_fast_potion() {
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_model_spec_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let v_fast = base.join("fast");
+        let v_gte = base.join("gte");
+        fs::create_dir_all(&v_fast).unwrap();
+        fs::create_dir_all(&v_gte).unwrap();
+        fs::write(
+            v_fast.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local","vector_db_api_base":"local://onnx/potion-multilingual-128M","vector_db_api_model":"minishlab/potion-multilingual-128M"}"#,
+        )
+        .unwrap();
+        fs::write(
+            v_gte.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local","vector_db_api_base":"local://onnx/gte-multilingual-base","vector_db_api_model":"onnx-community/gte-multilingual-base"}"#,
+        )
+        .unwrap();
+
+        let sup = NativeControlDaemon::new(None, None);
+        let st_fast = sup.read_local_embed_status(Some(&v_fast));
+        assert_eq!(st_fast["model_id"], json!("potion-multilingual-128M"));
+        assert_eq!(st_fast["is_fast_engine"], json!(true));
+        assert_eq!(st_fast["is_legacy_local_model"], json!(false));
+
+        let st_gte = sup.read_local_embed_status(Some(&v_gte));
+        assert_eq!(st_gte["model_id"], json!("gte-multilingual-base-int8"));
+        assert_eq!(st_gte["is_fast_engine"], json!(false));
+        assert_eq!(st_gte["is_legacy_local_model"], json!(true));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn eligible_papers_excludes_unmanifested_ocr_done_and_prevents_rebuild_loop() {
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_elig_loop_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let vault = base.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        let mdir = base.join("models").join("potion-multilingual-128M");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("embeddings.fp16.npy"), b"ok").unwrap();
+        fs::write(mdir.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local","vector_db_api_base":"local://onnx/potion-multilingual-128M","vector_db_api_model":"minishlab/potion-multilingual-128M"}"#,
+        )
+        .unwrap();
+
+        let db_path = idx_dir.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE vec_body_meta (paper_id TEXT, unit_id TEXT);
+             CREATE TABLE build_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+             INSERT INTO papers VALUES ('P1','done'),('P2','done'),('P3','done'),('P4','done'),('P5','done');
+             INSERT INTO body_units VALUES ('P1:b0','P1',1),('P2:b0','P2',1),('P3:b0','P3',1),('P4:b0','P4',1),('P5:b0','P5',1);
+             INSERT INTO vec_body_meta VALUES ('P1','P1:b0'),('P2','P2:b0'),('P3','P3:b0');
+             INSERT INTO build_state VALUES ('retrieval_manifest:P1','{}','2026'),('retrieval_manifest:P2','{}','2026'),('retrieval_manifest:P3','{}','2026');
+             INSERT INTO build_state VALUES ('vector_provider_endpoint','local://onnx/potion-multilingual-128M','2026');",
+        )
+        .unwrap();
+        let elig = NativeControlDaemon::query_eligible_embed_papers(&conn);
+        assert_eq!(elig, 3);
+        drop(conn);
+
+        std::env::set_var("PAPERFORGE_FAST_EMBED_DIR", &mdir);
+        let sup = NativeControlDaemon::new(None, None);
+        let st = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st["ocr_done"], json!(3));
+        assert_eq!(st["embedded_papers"], json!(3));
+        assert_eq!(st["pending_papers"], json!(0));
+        assert_eq!(st["needs_manual_rebuild"], json!(false));
+
+        sup.maybe_trigger_auto_embed(&vault);
+        assert!(!sup.has_active_jobs());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_vector_lineage_triggers_pending_count() {
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_stale_vec_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let vault = base.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        let mdir = base.join("models").join("potion-multilingual-128M");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("embeddings.fp16.npy"), b"ok").unwrap();
+        fs::write(mdir.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local","vector_db_api_base":"local://onnx/potion-multilingual-128M","vector_db_api_model":"minishlab/potion-multilingual-128M"}"#,
+        )
+        .unwrap();
+
+        let db_path = idx_dir.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE vec_body_meta (paper_id TEXT, unit_id TEXT);
+             CREATE TABLE build_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE lineage (paper_id TEXT, layer TEXT, identity TEXT, derived_from TEXT, embedding_identity TEXT, updated_at TEXT);
+             INSERT INTO papers VALUES ('P1','done'),('P2','done');
+             INSERT INTO body_units VALUES ('P1:b0','P1',1),('P2:b0','P2',1);
+             INSERT INTO vec_body_meta VALUES ('P1','P1:b0'),('P2','P2:b0');
+             INSERT INTO build_state VALUES ('retrieval_manifest:P1','{}','2026'),('retrieval_manifest:P2','{}','2026');
+             INSERT INTO build_state VALUES ('vector_provider_endpoint','local://onnx/potion-multilingual-128M','2026');
+             INSERT INTO build_state VALUES ('status','\"completed\"','2026'),('total','\"2\"','2026');
+             INSERT INTO meta VALUES ('manifest:P1','{\"retrieval_identity\":\"new_hash_1\"}'),('manifest:P2','{\"retrieval_identity\":\"same_hash_2\"}');
+             INSERT INTO lineage VALUES ('P1','vector','v1','old_hash_1','e1','2026'),('P2','vector','v2','same_hash_2','e1','2026');",
+        )
+        .unwrap();
+        assert_eq!(NativeControlDaemon::query_vector_stale_papers(&conn), 1);
+        drop(conn);
+
+        std::env::set_var("PAPERFORGE_FAST_EMBED_DIR", &mdir);
+        let sup = NativeControlDaemon::new(None, None);
+        let st = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st["ocr_done"], json!(2));
+        assert_eq!(st["embedded_papers"], json!(2));
+        assert_eq!(st["stale_papers"], json!(1));
+        assert_eq!(st["pending_papers"], json!(1));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn settled_fingerprint_blocks_infinite_auto_embed_retrigger() {
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_settled_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let vault = base.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        let mdir = base.join("models").join("potion-multilingual-128M");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("embeddings.fp16.npy"), b"ok").unwrap();
+        fs::write(mdir.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local","vector_db_api_base":"local://onnx/potion-multilingual-128M","vector_db_api_model":"minishlab/potion-multilingual-128M"}"#,
+        )
+        .unwrap();
+
+        let db_path = idx_dir.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+             CREATE TABLE vec_body_meta (paper_id TEXT, unit_id TEXT);
+             CREATE TABLE build_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+             INSERT INTO papers VALUES ('P1','done'),('P2','done'),('P3','done');
+             INSERT INTO vec_body_meta VALUES ('P1','u1'),('P2','u1');
+             INSERT INTO build_state VALUES ('vector_provider_endpoint','local://onnx/potion-multilingual-128M','2026');",
+        )
+        .unwrap();
+        drop(conn);
+
+        std::env::set_var("PAPERFORGE_FAST_EMBED_DIR", &mdir);
+        let sup = NativeControlDaemon::new(None, None);
+        let vkey = NativeControlDaemon::norm_vault(&vault);
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.auto_embed_settled.insert(
+                vkey,
+                (3, 2, "local://onnx/potion-multilingual-128M".to_string()),
+            );
+        }
+        // Even though pending_papers == 1, settled fingerprint matches (3, 2) -> must NOT retrigger
+        sup.maybe_trigger_auto_embed(&vault);
+        assert!(!sup.has_active_jobs());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn structure_rebuild_lazy_respects_cooldown_and_busy_ocr() {
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_lazy_cd_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let sup = NativeControlDaemon::new(None, None);
+        let vkey = NativeControlDaemon::norm_vault(&vault);
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.lazy_structure_cooldowns
+                .insert(format!("{}::P1", vkey), now_unix_secs() as u64);
+        }
+        let cd_res = sup.submit_structure_rebuild(&vault, "P1", true);
+        assert_eq!(cd_res["accepted"], json!(false));
+        assert_eq!(cd_res["reason"], json!("cooldown"));
+
+        {
+            let mut g = sup.inner.lock().unwrap();
+            let rec = raster_test_record("j_ocr", "ocr", JobStatus::Running);
+            rec.lock().unwrap().vault = vkey.clone();
+            g.active_jobs.insert("j_ocr".to_string(), rec);
+        }
+        let busy_res = sup.submit_structure_rebuild(&vault, "P2", true);
+        assert_eq!(busy_res["accepted"], json!(false));
+        assert_eq!(busy_res["reason"], json!("busy_skipped"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

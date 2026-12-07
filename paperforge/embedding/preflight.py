@@ -14,11 +14,11 @@ def _preflight_check(vault: Path, settings: dict | None = None) -> dict:
     if not prereq.get("ok"):
         return prereq
 
-    # 2. Local ONNX provider requires zero API key; verify model artifacts instead.
+    # 2. Local provider requires zero API key; verify model artifacts instead.
     if get_provider_type(vault).strip().lower() == "onnx_local":
-        from paperforge.embedding.local_model_manager import get_local_model_status
+        from paperforge.embedding.local_model_manager import get_active_local_model_status
 
-        st = get_local_model_status()
+        st = get_active_local_model_status(vault)
         if st["status"] != "ready":
             detail = st.get("error") or f"status={st['status']}"
             return {

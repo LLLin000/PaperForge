@@ -19,6 +19,27 @@ _FIGURE_NUMBER_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 
+_FIGURE_ROMAN_NUMBER_PATTERN = re.compile(
+    r"(?:Figure|Fig\.?|Supplementary\s+Figure|Supplementary\s+Fig\.?|"
+    r"Extended\s+Data\s+Figure|Extended\s+Data\s+Fig\.?)"
+    r"\s+(?:(?P<prefix>(?-i:[A-Z]))(?:\s*\.\s*|\s+))?(?P<roman>(?-i:I{1,3}|IV|VI{0,3}|IX|X{1,3}))(?=\s*[\.\:\-–—]|\s+[A-Z])",
+    flags=re.IGNORECASE,
+)
+
+
+def _roman_figure_to_int(token: str) -> int | None:
+    vals = {"I": 1, "V": 5, "X": 10}
+    s = (token or "").strip().upper()
+    if not s or any(ch not in vals for ch in s):
+        return None
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        v = vals[ch]
+        total = total - v if v < prev else total + v
+        prev = v
+    return total if total > 0 else None
+
 _FRONTMATTER_VISUAL_VETO = (
     "graphical abstract",
     "table of contents",
@@ -158,6 +179,9 @@ def _extract_figure_number(text: str) -> int | None:
             return int(float(number_match.group(0))) if number_match else None
         except (ValueError, TypeError):
             pass
+    rm = _FIGURE_ROMAN_NUMBER_PATTERN.search(text)
+    if rm:
+        return _roman_figure_to_int(rm.group("roman"))
     return None
 
 
@@ -182,7 +206,8 @@ _FIGURE_DESCRIPTION_OPENING = re.compile(
 
 def _extract_figure_marker(text: str) -> dict:
     m = _FIGURE_NUMBER_PATTERN.search(text)
-    if not m:
+    rm = None if m else _FIGURE_ROMAN_NUMBER_PATTERN.search(text)
+    if not m and not rm:
         return {
             "namespace": "main",
             "number": None,
@@ -197,25 +222,33 @@ def _extract_figure_marker(text: str) -> dict:
             "has_s_prefix": False,
             "marker_text": "",
         }
-    prefix_raw = m.group("prefix")
+    active_m = m or rm
+    assert active_m is not None
+    prefix_raw = active_m.group("prefix")
     prefix = (prefix_raw or "").upper() or None
-    number_raw = m.group("number")
-    number_match = re.match(r"\d+(?:\.\d+)?", number_raw or "")
-    try:
-        number = int(float(number_match.group(0))) if number_match else None
-    except (ValueError, TypeError):
-        number = None
+    if m:
+        number_raw = m.group("number")
+        number_match = re.match(r"\d+(?:\.\d+)?", number_raw or "")
+        try:
+            number = int(float(number_match.group(0))) if number_match else None
+        except (ValueError, TypeError):
+            number = None
+        alpha_suffix = m.group("alpha_suffix") or ""
+    else:
+        roman_tok = rm.group("roman") if rm else ""
+        number = _roman_figure_to_int(roman_tok)
+        number_raw = str(number) if number is not None else roman_tok
+        alpha_suffix = ""
 
     namespace = _extract_figure_namespace(text, prefix)
 
-    alpha_suffix = m.group("alpha_suffix") or ""
     figure_label = f"{prefix or ''}{(number_raw or '').replace('–', '-').replace('—', '-')}{alpha_suffix}"
     marker_prefix = "Figure"
-    if re.search(r"supplementary", m.group(0), re.IGNORECASE):
+    if re.search(r"supplementary", active_m.group(0), re.IGNORECASE):
         marker_prefix = "Supplementary Figure"
-    elif re.search(r"extended\s+data", m.group(0), re.IGNORECASE):
+    elif re.search(r"extended\s+data", active_m.group(0), re.IGNORECASE):
         marker_prefix = "Extended Data Figure"
-    elif any(char in m.group(0) for char in "图圖ͼ"):
+    elif any(char in active_m.group(0) for char in "图圖ͼ"):
         marker_prefix = "图"
     return {
         "namespace": namespace,
@@ -229,7 +262,7 @@ def _extract_figure_marker(text: str) -> dict:
         "has_alpha_prefix": prefix is not None and prefix != "S",
         "raw_prefix": prefix or "",
         "has_s_prefix": prefix == "S",
-        "marker_text": m.group(0) or "",
+        "marker_text": active_m.group(0) or "",
     }
 
 

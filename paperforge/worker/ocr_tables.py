@@ -631,10 +631,18 @@ def build_table_inventory_legacy(structured_blocks: list[dict]) -> dict[str, Any
             }
         )
 
-    cap_block_ids_with_asset = {t["caption_block_id"] for t in tables if t["has_asset"]}
+    cap_keys_with_asset = {
+        (int(t.get("page", 0) or 0), str(t.get("caption_block_id", "")))
+        for t in tables
+        if t["has_asset"]
+    }
     for caption in captions:
-        if caption.get("block_id", "") not in cap_block_ids_with_asset:
-            already_listed = any(c.get("block_id", "") == caption.get("block_id", "") for c in unmatched_captions)
+        cap_key = (int(caption.get("page", 0) or 0), str(caption.get("block_id", "")))
+        if cap_key not in cap_keys_with_asset:
+            already_listed = any(
+                (int(c.get("page", 0) or 0), str(c.get("block_id", ""))) == cap_key
+                for c in unmatched_captions
+            )
             if not already_listed:
                 unmatched_captions.append(caption)
 

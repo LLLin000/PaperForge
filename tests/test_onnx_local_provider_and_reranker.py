@@ -204,6 +204,10 @@ def test_onnx_local_reranker_protocol_and_fail_open(monkeypatch, tmp_path: Path)
 def test_resolve_embedding_provider_onnx_local(monkeypatch, tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     vault.mkdir()
+    (vault / "paperforge.json").write_text(
+        '{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"vector_db_provider_type":"onnx_local","vector_db_api_model":"onnx-community/gte-multilingual-base"}',
+        encoding="utf-8",
+    )
     monkeypatch.setattr("paperforge.embedding.providers._config_provider", None, raising=False)
     monkeypatch.setattr("paperforge.embedding.providers.get_provider_type", lambda _v: "onnx_local")
     monkeypatch.setattr("paperforge.embedding._config.get_api_dimensions", lambda _v: 512)

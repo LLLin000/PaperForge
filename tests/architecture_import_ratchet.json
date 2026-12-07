@@ -33,7 +33,7 @@
       "572:paperforge.worker._utils",
       "573:paperforge.worker.ocr:_resolve_paddleocr_token",
       "732:paperforge.worker._utils",
-      "921:paperforge.worker._progress"
+      "922:paperforge.worker._progress"
     ],
     "paperforge.commands.prune": [
       "61:paperforge.lineage:_detect_residuals"
@@ -57,14 +57,15 @@
       "204:paperforge.lineage:_resolve_canonical_pdf"
     ],
     "paperforge.services.embedding": [
-      "1299:paperforge.embedding.substrate:_has_any_rows",
-      "1394:paperforge.embedding.build_state:_dict_to_build_state",
-      "235:paperforge.lineage:_vec_dimension_from_ddl",
-      "359:paperforge.embedding._config",
+      "1404:paperforge.embedding.substrate:_has_any_rows",
+      "1499:paperforge.embedding.build_state:_dict_to_build_state",
+      "243:paperforge.lineage:_vec_dimension_from_ddl",
+      "394:paperforge.embedding._config",
+      "475:paperforge.embedding.substrate:_candidate_identity_explicitly_mismatched",
       "55:paperforge.worker._progress",
-      "761:paperforge.embedding.build_state:_build_state_to_dict",
-      "761:paperforge.embedding.build_state:_default_state",
-      "761:paperforge.embedding.build_state:_dict_to_build_state"
+      "861:paperforge.embedding.build_state:_build_state_to_dict",
+      "861:paperforge.embedding.build_state:_default_state",
+      "861:paperforge.embedding.build_state:_dict_to_build_state"
     ],
     "paperforge.services.sync_service": [
       "633:paperforge.worker._domain",

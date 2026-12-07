@@ -102,4 +102,86 @@ describe("DS-4 Local Asset Upgrade Card", () => {
     stopBtn.click();
     expect(onStop).toHaveBeenCalledTimes(1);
   });
+
+  it("renders Rust upgrade rule summary pills in both idle and running states", () => {
+    setLanguage("zh");
+    const idleRoot = document.createElement("div");
+    renderAssetUpgradeCard(idleRoot, {
+      isRunning: false,
+      localRebuildable: 729,
+      totalPapers: 971,
+      pipelineVersion: "0.1.1",
+      ruleDetails: [
+        {
+          id: "table_assoc_v2_page_aware_family",
+          summary_zh: "跨页多表关联与表格族匹配修复",
+          count: 478,
+        },
+        {
+          id: "figure_assoc_v2_roman_numeral",
+          summary_zh: "罗马数字图注与缺失图表关联修复",
+          count: 524,
+        },
+      ],
+    });
+    expect(idleRoot.textContent).toContain("跨页多表关联与表格族匹配修复");
+    expect(idleRoot.textContent).toContain("478");
+    expect(idleRoot.textContent).toContain("罗马数字图注与缺失图表关联修复");
+    expect(idleRoot.textContent).toContain("524");
+
+    const runRoot = document.createElement("div");
+    renderAssetUpgradeCard(runRoot, {
+      isRunning: true,
+      localRebuildable: 729,
+      totalPapers: 971,
+      progress: { current: 50, total: 729, key: "D3QUAEJW" },
+      ruleDetails: [
+        {
+          id: "table_assoc_v2_page_aware_family",
+          summary_zh: "跨页多表关联与表格族匹配修复",
+          count: 478,
+        },
+      ],
+    });
+    expect(runRoot.textContent).toContain("50/729 — D3QUAEJW");
+    expect(runRoot.textContent).toContain("跨页多表关联与表格族匹配修复");
+    expect(runRoot.textContent).toContain("478");
+  });
+
+  it("renders quarantined papers drawer and triggers retry callback without blocking", () => {
+    setLanguage("zh");
+    const root = document.createElement("div");
+    const onRetry = vi.fn();
+    renderAssetUpgradeCard(root, {
+      isRunning: false,
+      localRebuildable: 0,
+      totalPapers: 971,
+      quarantinedItems: [
+        {
+          zotero_key: "5PQ7DI4W",
+          error_class: "permanent",
+          error_code: "layout_err",
+          error_msg: "ValueError: empty bbox",
+          retry_count: 1,
+          remediation_zh: "该文献版式触发结构重建异常，已隔离以免阻塞队列。",
+          remediation_en: "Quarantined layout error.",
+        },
+      ],
+      needsReOcrCount: 2,
+      onRetryQuarantined: onRetry,
+    });
+    const drawer = root.querySelector(
+      '[data-pf-testid="ocr-quarantine-details"]'
+    );
+    expect(drawer).not.toBeNull();
+    expect(root.textContent).toContain("5PQ7DI4W");
+    expect(root.textContent).toContain("ValueError: empty bbox");
+
+    const retryBtn = root.querySelector(
+      '[data-pf-testid="ocr-quarantine-retry-all"]'
+    ) as HTMLButtonElement;
+    expect(retryBtn).not.toBeNull();
+    retryBtn.click();
+    expect(onRetry).toHaveBeenCalledWith(["5PQ7DI4W"]);
+  });
 });

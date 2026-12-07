@@ -42,6 +42,7 @@ pub fn derive_index_status(
 
 fn facet_label_zh(slug: &str) -> &str {
     match slug {
+        "overview" => "文章概览",
         "idea_logic" => "研究思路与逻辑链",
         "methods_params" => "实验技术与关键参数",
         "research_craft" => "研究技巧与巧思",
@@ -1735,6 +1736,10 @@ fn load_compact_structure_tree(
                 .map(|a| a.as_slice())
                 .unwrap_or(&[]);
             let page_span = node.get("page_span").cloned().unwrap_or_else(|| json!([]));
+            let level = node
+                .get("level")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(depth as u64);
             let doc_order = out.len() + 1;
             out.push(json!({
                 "node_id": nid,
@@ -1742,6 +1747,7 @@ fn load_compact_structure_tree(
                 "title": title,
                 "path": cur_path,
                 "depth": depth,
+                "level": level,
                 "own_block_count": own_cnt,
                 "subtree_block_count": sub_cnt,
                 "child_count": children.len(),
@@ -1938,6 +1944,7 @@ pub(crate) fn load_memory_card_native(
     }
 
     let ordered_keys = [
+        "overview",
         "idea_logic",
         "methods_params",
         "research_craft",
@@ -2422,6 +2429,13 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
         })
         .collect();
 
+    let ocr_upgrade = crate::ocr_upgrade_eval::evaluate_paper_for_board(
+        conn_ref,
+        &resolved.zotero_key,
+        &resolved.ocr_dir,
+        Some(vault),
+    );
+
     Ok(json!({
         "native_rust": true,
         "paper": {
@@ -2464,6 +2478,7 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
             "index_generation": resolved.index_generation,
             "structure_tree": structure_tree,
             "objects": objects,
+            "ocr_upgrade": ocr_upgrade,
             "read_hint": "Call paperforge_read_paper(paper_key, pages=...) for [p.N·anchor_id] text or paperforge_view_pdf(paper_key, object_id/page) for visual inspection.",
         },
         "tier2_user_signals": {

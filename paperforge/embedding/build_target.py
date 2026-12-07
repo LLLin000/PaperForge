@@ -76,7 +76,13 @@ class ShadowBuild:
         self._require(self.NEW, "prepare")
         self.state = self.PREPARED
 
-    def recover(self) -> None:
+    def recover(
+        self,
+        *,
+        expected_dim: int = 0,
+        expected_model: str = "",
+        expected_endpoint: str = "",
+    ) -> None:
         """Resume an interrupted shadow build FROM the existing candidate.
 
         RC UX Seam: a crash/kill mid-shadow-build leaves the candidate file
@@ -99,7 +105,7 @@ class ShadowBuild:
                 raise BuildTargetError(
                     f"recover: candidate failed integrity check at {self.target.vector_path}"
                 )
-            from paperforge.embedding.substrate import _has_any_rows
+            from paperforge.embedding.substrate import _has_any_rows, _read_build_state_ro, _norm_state_str
 
             vec_loaded = False
             try:
@@ -113,10 +119,22 @@ class ShadowBuild:
                 raise BuildTargetError(
                     f"recover: candidate has no vector rows at {self.target.vector_path}"
                 )
+            if expected_model or expected_endpoint:
+                bs = _read_build_state_ro(conn)
+                cand_model = _norm_state_str(bs.get("model", ""))
+                cand_ep = _norm_state_str(bs.get("vector_provider_endpoint", ""))
+                if expected_model and cand_model and cand_model != expected_model:
+                    raise BuildTargetError(
+                        f"recover: candidate model mismatch ({cand_model} != {expected_model})"
+                    )
+                if expected_endpoint and cand_ep and cand_ep != expected_endpoint:
+                    raise BuildTargetError(
+                        f"recover: candidate endpoint mismatch ({cand_ep} != {expected_endpoint})"
+                    )
             if vec_loaded:
                 from paperforge.embedding.dim_detect import inspect_vector_layout
 
-                layout = inspect_vector_layout(conn)
+                layout = inspect_vector_layout(conn, expected_dim or None)
                 all_missing = len(layout.missing) >= len(layout.dimensions or ())
                 if layout.unreadable or (not all_missing and not layout.compatible):
                     raise BuildTargetError(

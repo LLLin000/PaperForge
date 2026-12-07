@@ -10,6 +10,7 @@ mod board_ops;
 mod brief;
 mod config_ops;
 mod mcp;
+mod ocr_upgrade_eval;
 mod platform;
 mod query_ops;
 mod runtime_ops;
@@ -492,6 +493,80 @@ fn dispatch_request(
                 }
             }
         }
+        "ocr.upgrades" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "ocr.upgrades requires 'vault'", 2),
+                    false,
+                );
+            };
+            let key_arg = req
+                .get("key")
+                .or_else(|| req.get("paper_key"))
+                .and_then(|v| v.as_str());
+            let data = ocr_upgrade_eval::handle_ocr_upgrades_native(vp, key_arg);
+            return DispatchOutcome::Immediate(
+                json_ok_resp(id, config_ops::pf_ok("ocr-upgrades", data)),
+                false,
+            );
+        }
+        "ocr.upgrade_clear_quarantine" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "ocr.upgrade_clear_quarantine requires 'vault'", 2),
+                    false,
+                );
+            };
+            let keys_vec: Vec<String> = req
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let keys_opt = if keys_vec.is_empty() {
+                None
+            } else {
+                Some(keys_vec.as_slice())
+            };
+            let data = ocr_upgrade_eval::clear_ocr_upgrade_quarantine_native(vp, keys_opt);
+            return DispatchOutcome::Immediate(
+                json_ok_resp(id, config_ops::pf_ok("ocr-upgrade-clear-quarantine", data)),
+                false,
+            );
+        }
+        "ocr.rebuild_structure" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "ocr.rebuild_structure requires 'vault'", 2),
+                    false,
+                );
+            };
+            let key_arg = req
+                .get("key")
+                .or_else(|| req.get("paper_key"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let lazy = req.get("lazy").and_then(|v| v.as_bool()).unwrap_or(false);
+            let res = daemon.submit_structure_rebuild(vp, key_arg, lazy);
+            return DispatchOutcome::Immediate(json_ok_resp(id, res), false);
+        }
+        "embed.trigger_auto" => {
+            let Some(vp) = vault_path.as_deref() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "embed.trigger_auto requires 'vault'", 2),
+                    false,
+                );
+            };
+            daemon.maybe_trigger_auto_embed(vp);
+            return DispatchOutcome::Immediate(
+                json_ok_resp(id, config_ops::pf_ok("embed-trigger-auto", json!({ "triggered": true }))),
+                false,
+            );
+        }
         _ => {}
     }
 
@@ -844,6 +919,7 @@ USAGE:\n\
 SUBCOMMANDS:\n\
   agent-brief        Session state-machine brief (--vault PATH, --paper KEY, --json)\n\
   paper-board        Lightweight Paper Board Tier1/2/3 JSON (--vault PATH, --key KEY)\n\
+  ocr-upgrades       Zero-Python OCR engine upgrade scan (--vault PATH, [--key KEY])\n\
   pull               Pull folded memory/annotations/reading_log by ID (--vault PATH, --key KEY, --kind KIND)\n\
   agent-sessions     Live Poki-style MCP agent presence (--vault PATH, --json)\n\
   agent-onboarding   Generate Agent MCP & Skill onboarding prompt (--vault PATH, --lang zh|en)\n\
@@ -914,7 +990,7 @@ fn main() {
     }
     if matches!(
         subcmd,
-        Some("agent-brief" | "paper-board" | "pull" | "agent-onboarding" | "mcp-config" | "mcp-install" | "mcp-check")
+        Some("agent-brief" | "paper-board" | "ocr-upgrades" | "pull" | "agent-onboarding" | "mcp-config" | "mcp-install" | "mcp-check")
     ) {
         let sub = subcmd.unwrap();
         let vault_arg = parse_cli_kv(&args, "--vault").map(PathBuf::from);
@@ -945,6 +1021,22 @@ fn main() {
                 match build_paper_board_native(&vp, &key) {
                     Ok(data) => (0, config_ops::pf_ok("paper-board", data)),
                     Err(msg) => (1, pf_err("paper-board", "PATH_NOT_FOUND", &msg, json!({}), &[])),
+                }
+            }
+            "ocr-upgrades" => {
+                let key = parse_cli_kv(&args, "--key");
+                if args.iter().any(|a| a == "--clear-quarantine") {
+                    let keys_vec: Vec<String> = key.into_iter().collect();
+                    let keys_opt = if keys_vec.is_empty() {
+                        None
+                    } else {
+                        Some(keys_vec.as_slice())
+                    };
+                    let data = ocr_upgrade_eval::clear_ocr_upgrade_quarantine_native(&vp, keys_opt);
+                    (0, config_ops::pf_ok("ocr-upgrade-clear-quarantine", data))
+                } else {
+                    let data = ocr_upgrade_eval::handle_ocr_upgrades_native(&vp, key.as_deref());
+                    (0, config_ops::pf_ok("ocr-upgrades", data))
                 }
             }
             "pull" => {

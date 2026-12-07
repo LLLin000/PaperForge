@@ -330,6 +330,7 @@ export function renderHoldToConfirm(
   const resetVisual = () => {
     btn.classList.remove("is-holding", "is-confirmed");
     btn.disabled = false;
+    btn.style.minWidth = "";
     fill.style.transform = "scaleX(0)";
     delete btn.dataset.holdProgress;
     lbl.textContent = opts.label;
@@ -353,6 +354,7 @@ export function renderHoldToConfirm(
     rafId = 0;
     releaseCapture();
     btn.classList.remove("is-holding");
+    btn.style.minWidth = "";
     fill.style.transform = "scaleX(0)";
     delete btn.dataset.holdProgress;
     lbl.textContent = opts.label;
@@ -399,6 +401,9 @@ export function renderHoldToConfirm(
     if (active || btn.disabled) return;
     active = true;
     startAt = Date.now();
+    if (btn.offsetWidth > 0) {
+      btn.style.minWidth = `${btn.offsetWidth}px`;
+    }
     btn.classList.add("is-holding");
     if (opts.holdingLabel) {
       lbl.textContent = opts.holdingLabel;

@@ -1063,6 +1063,14 @@ export function renderStorageMigrationMaintenanceSection(
       plan.cleanup_candidates.map((c: VaultCleanupCandidateDto) => c.id)
     );
     const listEl = section.createDiv({ cls: "pf-upgrade-cleanup-list" });
+    const baseBtnLabel = t("upgrade_maint_quarantine_btn");
+    let quarantineBtnRef: HTMLButtonElement | null = null;
+    const syncQuarantineBtnLabel = () => {
+      if (!quarantineBtnRef) return;
+      quarantineBtnRef.disabled = selected.size === 0;
+      quarantineBtnRef.textContent =
+        selected.size > 0 ? `${baseBtnLabel} (${selected.size})` : baseBtnLabel;
+    };
     for (const cand of plan.cleanup_candidates) {
       const row = listEl.createEl("label", { cls: "pf-upgrade-cleanup-row" });
       const cb = row.createEl("input", {
@@ -1073,6 +1081,7 @@ export function renderStorageMigrationMaintenanceSection(
       cb.addEventListener("change", () => {
         if (cb.checked) selected.add(cand.id);
         else selected.delete(cand.id);
+        syncQuarantineBtnLabel();
       });
       const info = row.createDiv({ cls: "pf-upgrade-cleanup-info" });
       info.createEl("span", {
@@ -1092,9 +1101,10 @@ export function renderStorageMigrationMaintenanceSection(
     const quarantineBtn = section.createEl("button", {
       cls: "pf-action-btn",
       type: "button",
-      text: t("upgrade_maint_quarantine_btn"),
+      text: `${baseBtnLabel} (${selected.size})`,
       attr: { "data-pf-testid": "cleanup-quarantine-btn" },
     });
+    quarantineBtnRef = quarantineBtn;
     const statusMsg = section.createDiv({
       cls: "pf-upgrade-maint-status",
       attr: { "aria-live": "polite", "data-pf-testid": "cleanup-status-msg" },

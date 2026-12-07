@@ -90,6 +90,13 @@ function createSvgEl<K extends keyof SVGElementTagNameMap>(
   return el;
 }
 
+function cleanDisplayTitle(raw: string): string {
+  return (raw || "")
+    .replace(/<\/?[a-z][^>]*>/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function truncateLabel(text: string, maxLen = 16): string {
   const clean = (text || "").trim();
   if (clean.length <= maxLen) return clean;
@@ -748,7 +755,11 @@ export function renderRelatedPapersPanel(
     });
     const titleBtn = header.createEl("button", {
       cls: "pf-rel-title-btn",
-      text: item.title || item.citation_key || item.zotero_key,
+      text:
+        cleanDisplayTitle(item.title || "") ||
+        item.citation_key ||
+        item.zotero_key,
+      attr: { type: "button" },
     });
     titleBtn.addEventListener("click", () =>
       opts.onSelectPaper(item.zotero_key)

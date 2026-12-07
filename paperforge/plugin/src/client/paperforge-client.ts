@@ -379,6 +379,11 @@ export interface PaperBoardDto {
     vector_metadata_count?: number;
     valid_vector_count?: number;
     semantic_ready?: boolean;
+    ocr_upgrade?: {
+      available?: boolean;
+      lazy_structure_available?: boolean;
+      cost?: string;
+    };
     structure_tree?: {
       version?: string;
       nodes?: Array<{
@@ -387,6 +392,7 @@ export interface PaperBoardDto {
         title?: string;
         path?: string[];
         depth?: number;
+        level?: number;
         page_span?: number[];
         document_order?: number;
       }>;
@@ -547,6 +553,63 @@ export interface VaultUpgradeRollbackResultDto {
   reason?: string;
   backup_dir?: string;
   restored?: string[];
+}
+
+export interface OcrUpgradeRuleSummaryDto {
+  id: string;
+  stage: string;
+  target_version: number;
+  cost: "derived_only" | "cloud_ocr" | string;
+  summary_zh?: string;
+  summary_en?: string;
+  count: number;
+}
+
+export interface OcrUpgradeStateCountsDto {
+  up_to_date: number;
+  upgradeable_local: number;
+  retry_pending: number;
+  quarantined: number;
+  needs_re_ocr: number;
+  cloud_upgrade_available: number;
+}
+
+export interface OcrQuarantinedPaperDto {
+  zotero_key: string;
+  error_class: string;
+  error_code: string;
+  error_msg: string;
+  retry_count: number;
+  failed_sig: string;
+  remediation_zh: string;
+  remediation_en: string;
+}
+
+export interface OcrUpgradesReportDto {
+  native_rust?: boolean;
+  scope?: "vault" | "paper" | string;
+  target_engine_version: string;
+  target_sig?: string;
+  target_stage_versions?: Record<string, number>;
+  evaluated_papers: number;
+  upgradeable_count: number;
+  derived_only_count: number;
+  cloud_ocr_count: number;
+  quarantined_count?: number;
+  needs_re_ocr_count?: number;
+  retry_pending_count?: number;
+  state_counts?: OcrUpgradeStateCountsDto;
+  by_rule?: Record<string, number>;
+  rule_summaries?: Record<string, OcrUpgradeRuleSummaryDto>;
+  derived_only_keys?: string[];
+  quarantined_items?: OcrQuarantinedPaperDto[];
+  ocr_atoms?: {
+    total: number;
+    current: number;
+    rebuild_derived_local: number;
+    backfill_from_result_json: number;
+    re_ocr_needed: number;
+  };
 }
 
 export interface DaemonJobDto {
@@ -1137,9 +1200,16 @@ export interface LocalEmbedStatusDto {
   embedded_papers?: number;
   pending_papers?: number;
   is_model_switch?: boolean;
+  is_fast_engine?: boolean;
+  is_legacy_local_model?: boolean;
+  shadow_matches_config?: boolean;
+  shadow_current?: number;
+  shadow_total?: number;
+  external_build_pid?: number;
   stored_endpoint?: string;
   needs_manual_rebuild?: boolean;
   estimated_minutes?: number;
+  reranker_ready?: boolean;
   error: string;
 }
 
@@ -3629,6 +3699,93 @@ export class PaperForgeClient {
     return JSON.parse(raw);
   }
 
+  async daemonOcrUpgrades(key?: string): Promise<OcrUpgradesReportDto | null> {
+    if (typeof this._transport.rpc !== "function") {
+      return null;
+    }
+    try {
+      const raw = await this._transport.rpc({
+        op: "ocr.upgrades",
+        ...(key ? { key } : {}),
+      });
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        data?: OcrUpgradesReportDto;
+      };
+      if (parsed?.ok && parsed.data) {
+        return parsed.data;
+      }
+    } catch {
+      // Non-blocking: fall back to probe summary when daemon RPC unavailable
+    }
+    return null;
+  }
+
+  async daemonClearOcrQuarantine(
+    keys?: string[]
+  ): Promise<{ cleared: number } | null> {
+    if (typeof this._transport.rpc !== "function") {
+      return null;
+    }
+    try {
+      const raw = await this._transport.rpc({
+        op: "ocr.upgrade_clear_quarantine",
+        ...(keys && keys.length > 0 ? { keys } : {}),
+      });
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        data?: { cleared?: number };
+      };
+      if (parsed?.ok) {
+        return { cleared: Number(parsed.data?.cleared ?? 0) };
+      }
+    } catch {
+      // Non-blocking fallback
+    }
+    return null;
+  }
+
+  async daemonTriggerAutoEmbed(): Promise<boolean> {
+    if (typeof this._transport.rpc !== "function") {
+      return false;
+    }
+    try {
+      const raw = await this._transport.rpc({
+        op: "embed.trigger_auto",
+      });
+      const parsed = JSON.parse(raw) as { ok?: boolean };
+      return Boolean(parsed?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  async daemonRebuildPaperStructure(
+    key: string,
+    lazy = false
+  ): Promise<{ accepted?: boolean; reason?: string; job_id?: string } | null> {
+    if (typeof this._transport.rpc !== "function") {
+      return null;
+    }
+    try {
+      const raw = await this._transport.rpc({
+        op: "ocr.rebuild_structure",
+        key,
+        lazy,
+      });
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        data?: { accepted?: boolean; reason?: string; job_id?: string };
+      };
+      if (parsed?.ok && parsed.data) {
+        return parsed.data;
+      }
+    } catch {
+      // Non-blocking fallback
+    }
+    return null;
+  }
+
   async daemonListNotices(
     includeAcked = false
   ): Promise<{ notices: DaemonNoticeDto[] }> {
@@ -3652,10 +3809,12 @@ export class PaperForgeClient {
     return Boolean(parsed?.acked);
   }
 
-  shutdownTransport(): void {
+  shutdownTransport(force = false): void {
     (
-      this._transport as unknown as { shutdownDaemon?: () => void }
-    )?.shutdownDaemon?.();
+      this._transport as unknown as {
+        shutdownDaemon?: (force?: boolean) => void;
+      }
+    )?.shutdownDaemon?.(force);
   }
 
   async shutdownTransportAsync(): Promise<void> {

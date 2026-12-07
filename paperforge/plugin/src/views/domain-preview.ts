@@ -30,16 +30,20 @@ export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
     id: "local_onnx",
     shortLabelZh: "本地内置 · 免费推荐",
     shortLabelEn: "Local Built-in · Free",
-    labelZh: "本地内置多语言模型（~325 MB · 零费用 · 后台自动安装与更新）",
-    labelEn: "Local Built-in ONNX (~325 MB · Zero Cost · Auto-Install & Sync)",
+    labelZh: "极速本地多语言引擎（~270 MB · 秒级全库索引 · 零费用）",
+    labelEn:
+      "Ultra-Fast Local Engine (~270 MB · Zero Cost · Auto-Install & Rerank)",
     traitZh:
-      "零 API 费用 · 自动下载并由后台自动维护索引 · 支持 CUDA/CoreML/DirectML/CPU 加速",
+      "零 API 费用 · 普通 CPU 也可 10 秒级完成全库索引 · 检索自动叠加高精度精排",
     traitEn:
-      "Zero API cost · Auto-downloaded & auto-maintained in background · Hardware accelerated",
-    baseUrl: "local://onnx/gte-multilingual-base",
-    model: "onnx-community/gte-multilingual-base",
-    models: ["onnx-community/gte-multilingual-base"],
-    dimensionsHint: "768",
+      "Zero API cost · 100x+ faster CPU indexing · Automatic Stage-2 precision reranking",
+    baseUrl: "local://onnx/potion-multilingual-128M",
+    model: "minishlab/potion-multilingual-128M",
+    models: [
+      "minishlab/potion-multilingual-128M",
+      "onnx-community/gte-multilingual-base",
+    ],
+    dimensionsHint: "256",
   },
   {
     id: "siliconflow",
