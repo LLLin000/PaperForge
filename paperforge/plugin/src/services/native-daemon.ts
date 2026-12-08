@@ -295,6 +295,7 @@ export interface ResolveNativeDaemonOptions {
   home?: string;
   platform?: NodeJS.Platform;
   arch?: string;
+  configDir?: string;
 }
 
 /**
@@ -321,10 +322,14 @@ export function resolveNativeDaemonBinary(
   if (process.env.PAPERFORGE_NATIVE_DAEMON_PATH) {
     candidates.push(process.env.PAPERFORGE_NATIVE_DAEMON_PATH);
   }
-  if (opts.vaultPath && process.env.PAPERFORGE_ALLOW_VAULT_DAEMON === "1") {
+  if (
+    opts.vaultPath &&
+    opts.configDir &&
+    process.env.PAPERFORGE_ALLOW_VAULT_DAEMON === "1"
+  ) {
     const pluginBinDir = path.join(
       opts.vaultPath,
-      ".obsidian",
+      opts.configDir,
       "plugins",
       "paperforge",
       "bin"

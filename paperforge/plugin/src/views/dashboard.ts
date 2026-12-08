@@ -1321,9 +1321,9 @@ export class PaperForgeStatusView extends ItemView {
       activeLeaf ??
       (
         this.app?.workspace as unknown as {
-          activeLeaf?: WorkspaceLeaf | null;
+          getMostRecentLeaf?: () => WorkspaceLeaf | null;
         }
-      )?.activeLeaf ??
+      )?.getMostRecentLeaf?.() ??
       null;
     const viewType = leaf?.view?.getViewType?.() ?? "";
     if (

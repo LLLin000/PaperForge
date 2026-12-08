@@ -713,18 +713,18 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
           bubbles: true,
         })
       );
-      expect(view._pagesStageEl.style.transform).toBe("");
+      expect(view._pagesStageEl.style.transform).not.toBe("");
+      expect(cancelSpy).not.toHaveBeenCalled();
+
+      // After 140ms debounce, crisp re-render commits, clears transform, resizes layout, and cancels stale render task
+      await vi.advanceTimersByTimeAsync(150);
+      await pendingP3;
       const page1AfterW = parseInt(
         (view.contentEl.querySelector('[data-page-number="1"]') as HTMLElement)
           .style.width,
         10
       );
       expect(page1AfterW).toBeGreaterThan(page1BeforeW);
-      expect(cancelSpy).not.toHaveBeenCalled();
-
-      // After 140ms debounce, crisp re-render commits and cancels stale render task
-      await vi.advanceTimersByTimeAsync(150);
-      await pendingP3;
       expect(cancelSpy).toHaveBeenCalled();
       expect(view._pagesStageEl.style.transform).toBe("");
 

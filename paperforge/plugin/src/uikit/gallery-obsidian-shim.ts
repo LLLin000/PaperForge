@@ -583,7 +583,14 @@ export const Keymap = {
 };
 
 export function setIcon(parent: HTMLElement, iconId: string): void {
-  parent.innerHTML = SVG_ICONS[iconId] || SVG_ICONS["file-text"];
+  const svg = SVG_ICONS[iconId] || SVG_ICONS["file-text"];
+  parent.textContent = "";
+  const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
+  if (doc.documentElement) {
+    parent.appendChild(
+      parent.ownerDocument.importNode(doc.documentElement, true)
+    );
+  }
 }
 
 export function setTooltip(el: HTMLElement, tooltip: string): void {
