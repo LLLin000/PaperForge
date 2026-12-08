@@ -41,6 +41,7 @@ Thumbs.db
 
 .vite/
 paperforge/plugin/node_modules/
+/main.js
 
 # Temp files
 .opencode/tmp/

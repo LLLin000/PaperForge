@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2018",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["paperforge/plugin/src/*"]
+    },
+    "lib": ["ES2018", "DOM"]
+  },
+  "include": ["paperforge/plugin/src/**/*.ts"],
+  "exclude": [
+    "node_modules",
+    "paperforge/plugin/node_modules",
+    "dist",
+    "build"
+  ]
+}

@@ -1,4 +1,5 @@
-import { App } from "obsidian";
+import * as obsidian from "obsidian";
+import type { App } from "obsidian";
 
 const LANG: Record<string, Record<string, string>> = {
   en: {
@@ -4249,9 +4250,19 @@ export function langFromApp(app: App): "zh" | "en" {
     }
   } catch {}
   try {
-    if (typeof localStorage !== "undefined") {
-      const l = localStorage.getItem("language");
-      if (l && String(l).startsWith("zh")) return "zh";
+    const gl = (obsidian as unknown as Record<string, unknown>)["getLanguage"];
+    if (typeof gl === "function") {
+      const l = (gl as () => unknown)();
+      if (typeof l === "string" && l.startsWith("zh")) return "zh";
+    }
+  } catch {}
+  try {
+    const appAny = app as unknown as {
+      loadLocalStorage?: (key: string) => unknown;
+    };
+    if (typeof appAny?.loadLocalStorage === "function") {
+      const l = appAny.loadLocalStorage("language");
+      if (typeof l === "string" && l.startsWith("zh")) return "zh";
     }
   } catch {}
   try {

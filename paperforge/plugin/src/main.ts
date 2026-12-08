@@ -51,6 +51,7 @@ import {
   ACTIONS,
   DEFAULT_SETTINGS,
   PaperForgeSettings,
+  resolveMinEngineVersion,
 } from "./constants";
 import { t, setLanguage } from "./i18n";
 import {
@@ -652,9 +653,7 @@ export default class PaperForgePlugin extends Plugin {
     }
     try {
       const ptr = readRuntimePointer();
-      const minVer = (
-        this.manifest as { minEngineVersion?: string } | undefined
-      )?.minEngineVersion;
+      const minVer = resolveMinEngineVersion(this.manifest);
       if (
         ptr?.paperforgeVersion &&
         minVer &&
@@ -1923,9 +1922,7 @@ export default class PaperForgePlugin extends Plugin {
 
     const pluginVersion = this.manifest?.version ?? "";
 
-    const minEngineVersion = (
-      this.manifest as { minEngineVersion?: string } | undefined
-    )?.minEngineVersion;
+    const minEngineVersion = resolveMinEngineVersion(this.manifest);
 
     const runStartupHydration = () => {
       if (this._unloaded || !vaultBase) return;

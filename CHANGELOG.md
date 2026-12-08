@@ -8,6 +8,17 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.25] - 2026-12-09
+
+### Obsidian Community Plugin Submission & Build Compliance Hotfix
+
+- **Root Build & TypeScript Project Entrypoints (`package.json`, `tsconfig.json`, `scripts/build_obsidian_plugin.mjs`)**: Added standard root `build` script (`npm run build`), root `package.json` TypeScript/Obsidian build dependencies (replacing banned `builtin-modules` with `node:module`'s `builtinModules`), and root `tsconfig.json` so Obsidian's build verification and ESLint scanner can parse and reproduce `main.js` cleanly from the repository root.
+- **Manifest, Storage & Async Lint Fixes (`manifest.json`, `constants.ts`, `i18n.ts`, `settings.ts`, `dashboard.ts`, `ocr-workspace.ts`, `pdf-rich-render.ts`)**: Removed non-standard `minEngineVersion` from `manifest.json` and injected build-time `PF_MIN_ENGINE_VERSION` via `package.json` + esbuild (`resolveMinEngineVersion`); replaced `localStorage.getItem("language")` with Obsidian `getLanguage()` / `app.loadLocalStorage("language")`; removed unused eslint-disable directive; and resolved Promise-handling lint issues (`no-misused-promises`).
+- **CSS Lint Cleanup (`styles.css`, `settings.ts`, `dashboard.ts`, `primitives.ts`)**: Eliminated duplicate `font-size`/`background` declarations, removed unsupported `column-gap` (`multicolumn`) and `text-indent` triggers, and replaced all 10 `:has(...)` selectors with explicit JS-toggled state classes (`.is-checked`, `.is-mode-paper`, `.is-mode-collection`, `.is-empty`, `.has-hover-end`).
+- **Release Provenance Attestations (`.github/workflows/publish.yml`)**: Added `attestations: write` permission and `actions/attest-build-provenance@v4.2.2` for `paperforge/plugin/main.js`, `manifest.json`, and `styles.css`.
+
+---
+
 ## [2.0.24] - 2026-12-08
 
 ### Desktop-Grade PDF Zoom & TOC Coordinate Jump, Obsidian Community Compliance & 4K Docs

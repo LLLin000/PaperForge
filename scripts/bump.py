@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FILES_TO_UPDATE = {
     "__init__": ROOT / "paperforge" / "__init__.py",
     "plugin_manifest": ROOT / "paperforge" / "plugin" / "manifest.json",
+    "plugin_package": ROOT / "paperforge" / "plugin" / "package.json",
+    "root_package": ROOT / "package.json",
     "root_manifest": ROOT / "manifest.json",
 }
 # versions.json is a map of released version -> minAppVersion; the version
