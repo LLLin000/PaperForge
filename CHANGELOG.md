@@ -8,6 +8,18 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.24] - 2026-12-08
+
+### Desktop-Grade PDF Zoom & TOC Coordinate Jump, Obsidian Community Compliance & 4K Docs
+
+- **Intra-Page TOC & Figure/Table Coordinate Jumping (`structure_tree.py`, `board_ops.rs`, `pdf-annotator.ts`)**: Persisted normalized `bbox_norm` on structure-tree nodes, added lazy `BlockBboxIndex` fallback in Rust `board_ops.rs` so existing papers resolve heading and figure/table coordinates with zero re-OCR, and implemented intra-page `y/x` scrolling (`28px` top margin, horizontal overflow alignment) with a non-overlapping margin pill + soft halo flash (`.pf-pdf-toc-jump-flash`).
+- **Desktop-Grade PDF Zoom, Scroll & Highlights (`pdf-annotator.ts` & `styles.css`)**: Added bounded viewport canvas pre-rendering (`MAX_RENDERED_CANVASES=9`, `CANVAS_KEEP_RADIUS=4`), zero-reflow CSS transform zoom preview with synchronous cursor-anchored commit (`25%–400%`, `Ctrl+Wheel` without scroll bounce, `Shift+Wheel` horizontal pan, clickable `100%` reset), visibility-hide render queue pruning, and `mix-blend-mode: multiply` highlight layering.
+- **Domain Resolution, Post-OCR Auto-Embed & Companion Polish**: Preferred live `note.domain` and non-generic domains over `"Literature"` across `paperforge-base-view.ts`, `query_ops.rs`, and `identity_resolver.py`; triggered incremental auto-embed immediately after OCR/index/rebuild in `supervisor.rs`; redesigned Collection sidebar KPIs; decluttered empty Research Memory overview slots; added `补全向量` CTA for `indexed_text_only`; distinguished local compute timeouts in `feedback.ts`; and surfaced active local model name (`potion-multilingual-128M`) in Settings Overview.
+- **Obsidian Community Plugin Review Compliance**: Replaced `innerHTML` with `DOMParser` in `gallery-obsidian-shim.ts`, removed hardcoded `".obsidian"` from `native-daemon.ts`, and replaced deprecated `workspace.activeLeaf` with `getMostRecentLeaf()` in `dashboard.ts`.
+- **4K Real-Obsidian Showcase & v2.0.24 Docs Sync**: Updated `README.md`, `README.en.md`, `README.zh.md` with 4 genuine `3840×2160` Obsidian captures and synced all active user, CLI, setup, troubleshooting, and upgrade guides.
+
+---
+
 ## [2.0.23] - 2026-12-07
 
 ### Fast Model2Vec Local Embedding, OCR Version-Upgrade Engine & Typographic Heading Separation
@@ -17,9 +29,6 @@ All notable changes to PaperForge.
 - **OCR Engine Versioning, Quarantine & Parallel Pipeline**: Integrated `PaperForge-ocr` v0.1.2 `engine_manifest.json` stage-version & signal-bit evaluation (`table_assoc` v2 page-aware family matching, `figure_assoc` v2 Roman numeral recovery, `semantics` v2 typographic multi-font heading separation), Rust-native upgrade scan with per-paper failure quarantine and global batch progress, and non-conflicting OCR + Embedding parallel execution.
 - **Embedding Hash-Drift Closed Loop & Incremental Pre-Filter**: Synced `build_for_keys` immediately after OCR derived rebuilds, added Rust `query_vector_stale_papers` (`manifest:<KEY>.retrieval_identity` vs `lineage.derived_from`) to detect stale vectors, and pre-filtered `current_vectors` in `run_embedding_build(resume=True)` so incremental runs report and process only changed/missing papers.
 - **`--structure-only` Fast Rebuild, Lazy-on-Open Upgrade & UI Control**: Added `--structure-only` mode (skips PDF image cropping when assets exist), silent lazy structure upgrade on opening older `semantics` papers (with 30-min cooldown), and a **"重新解析结构 / Reparse Structure"** button in the PDF Reader structured outline header.
-- **Domain Resolution & Real-Time Base Accuracy**: Preferred live `note.domain` and non-generic domains over `"Literature"` across `paperforge-base-view.ts`, `crates/paperforge-daemon/src/query_ops.rs`, and `identity_resolver.py`.
-- **Native-Grade PDF Reader (`pdf-annotator.ts` & `styles.css`)**: Added bounded viewport canvas pre-rendering (`MAX_RENDERED_CANVASES=9`, `CANVAS_KEEP_RADIUS=4`), synchronous cursor-anchored zoom (`25%–400%`, `Ctrl+Wheel` zoom without scroll conflict, `Shift+Wheel` horizontal pan, clickable `100%` reset), and `mix-blend-mode: multiply` highlight layering (crisp text above highlight strip).
-- **Post-OCR Auto-Embed Closed Loop & Companion Polish**: Triggered incremental auto-embed immediately after OCR/index/rebuild in `supervisor.rs` (clearing auto-embed throttle and checking `meta` `'manifest:*'` eligibility), redesigned the Collection sidebar, decluttered empty Research Memory overview slots, added actionable `补全向量` CTA for `indexed_text_only`, and displayed the active local model name (`potion-multilingual-128M`) in Settings Overview.
 
 ---
 
