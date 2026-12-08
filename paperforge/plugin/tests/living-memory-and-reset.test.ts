@@ -336,9 +336,62 @@ describe("Living Paper Memory interactive controls & versionsResetLive", () => {
         "idea_logic"
       );
       expect(
-        view._contentEl.querySelector(".pf-living-memory-empty")
+        view._contentEl.querySelector(
+          '[data-pf-testid="memory-facet-add-idea_logic"]'
+        )
       ).not.toBeNull();
+      expect(
+        view._contentEl.querySelector(".pf-living-memory-empty")
+      ).toBeNull();
     });
+
+    // Empty overview slot must not render verbose boilerplate text
+    const ovEmpty = view._contentEl.querySelector(
+      '[data-pf-testid="memory-overview-slot"] .pf-living-memory-overview-empty'
+    );
+    expect(ovEmpty?.textContent).toBe("");
+
+    // indexed_text_only renders actionable build-vectors button
+    view._currentPaperEntry = {
+      title: "Interactive Memory Test",
+      ocr_status: "done",
+      has_pdf: true,
+      valid_vector_count: 0,
+      index_status: "indexed_text_only",
+    };
+    view._renderPaperMode();
+    expect(
+      view._contentEl.querySelector('[data-pf-testid="sidebar-build-vectors"]')
+    ).not.toBeNull();
+
+    // Collection mode renders cohesive KPI grid without legacy English arrow funnel
+    view._cachedItems = [
+      {
+        zotero_key: "P1",
+        domain: "运动医学",
+        has_pdf: true,
+        ocr_status: "done",
+        deep_reading_status: "pending",
+      },
+      {
+        zotero_key: "P2",
+        domain: "运动医学",
+        has_pdf: true,
+        ocr_status: "pending",
+        deep_reading_status: "pending",
+      },
+    ];
+    view._currentDomain = "运动医学";
+    view._contentEl.empty();
+    view._renderCollectionMode();
+    expect(
+      view._contentEl.querySelectorAll(".paperforge-collection-kpi")
+    ).toHaveLength(4);
+    expect(view._contentEl.textContent).not.toContain("TOTAL");
+    expect(view._contentEl.textContent).not.toContain("PDF READY");
+    expect(
+      view._contentEl.querySelector(".paperforge-collection-count-badge")
+    ).not.toBeNull();
   });
 
   it("renders VersionRestoreModal reset-live button and invokes callback", async () => {

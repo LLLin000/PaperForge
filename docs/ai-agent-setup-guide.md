@@ -78,9 +78,9 @@ If `NOT_FOUND`:
 
 **Q4: Research Compute API Keys (OCR / Embedding, Optional BYOK)**
 
-> PaperForge itself is free; skipping compute services does not affect Zotero sync, PDF reading/annotations, or metadata search.
-> To use **Index** (`paperforge index`) for structured outlines and figure extraction, you will need a Document Parsing key (PaddleOCR, free tier at https://aistudio.baidu.com/paddleocr/task). For cross-paper semantic search, you can configure a cloud Embedding provider or local Ollama anytime in Settings.
-> Skip compute service setup for now and start with free library & PDF features?
+> PaperForge itself is free; skipping cloud compute services does not affect Zotero sync, PDF reading/annotations, metadata search, or built-in zero-API local semantic search (`potion-multilingual-128M`).
+> To use **Index** (`paperforge index`) for cloud layout OCR and figure extraction, you will need a Document Parsing key (PaddleOCR, free tier at https://aistudio.baidu.com/paddleocr/task). You can also optionally switch from the built-in local embedding model to a cloud Embedding provider or Ollama anytime in Settings.
+> Skip cloud OCR setup for now and start with free library, PDF & local semantic search features?
 
 **Q5: Directory Names**
 
@@ -88,23 +88,22 @@ Explain each directory and ask user to confirm or change, one by one:
 
 | Parameter | Default | Purpose |
 |-----------|---------|---------|
-| System dir | `System` (default) | PaperForge internal files (OCR results, export JSON) |
-| Resources dir | `Resources` (default) | Literature notes; `Literature` + `LiteratureControl` nest under it |
+| System dir | `.paperforge` (default for `--modular`) | PaperForge hidden internal files (SQLite DB, OCR cache, backups) |
+| Resources dir | `Resources` (default) | Literature notes; `Literature` nests under it |
 | Literature dir | `Literature` | Formal literature note cards |
 | Base dir | `Bases` (default) | Base view files (tabular queue browser) |
 
 Final vault structure:
 ```
 <Vault>/
-├── <system-dir>/
-│   └── PaperForge/       ← OCR, exports, workers
+├── <system-dir>/         ← default: .paperforge/ (SQLite, OCR, backups)
 ├── <resources-dir>/
 │   └── <literature-dir>/  ← formal notes
 └── <base-dir>/            ← Obsidian Base views
 ```
 
 Ask:
-> 1. System directory, default `System`. Keep or change?
+> 1. System directory, default `.paperforge` (hidden from Obsidian indexer). Keep or change?
 > 2. Resources directory, default `Resources`?
 > 3. Literature directory, default `Literature`?
 > 4. Base directory, default `Bases`?

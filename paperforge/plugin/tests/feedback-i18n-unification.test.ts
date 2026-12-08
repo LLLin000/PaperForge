@@ -98,6 +98,21 @@ describe("Unified human error translator & daemon notice deduplication", () => {
     expect(formatHumanError("429 quota exceeded")).toContain("免费额度已用完");
     expect(formatHumanError("ECONNREFUSED 127.0.0.1")).toContain("网络或代理");
     expect(formatHumanError("PermissionError: file locked")).toContain("占用");
+
+    // Local CLI/daemon timeout must NOT be misclassified as remote network failure
+    setLanguage({} as never, "en");
+    const localTimeoutEn = formatHumanError(
+      "PaperForge command timed out after 20000ms: index --dry-run --json --key 2AGGSMVQ"
+    );
+    expect(localTimeoutEn).toContain("Local compute engine");
+    expect(localTimeoutEn).not.toContain("network");
+
+    setLanguage({} as never, "zh");
+    const localTimeoutZh = formatHumanError(
+      "PaperForge command timed out after 20000ms: index --dry-run --json --key 2AGGSMVQ"
+    );
+    expect(localTimeoutZh).toContain("本地计算引擎响应超时");
+    expect(localTimeoutZh).not.toContain("远程服务接口");
   });
 
   it("localizes daemon notice.push by semantic code and suppresses duplicate runtime.install notices", () => {

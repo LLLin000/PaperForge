@@ -78,9 +78,9 @@ python -c "from pathlib import Path; d = Path.home() / 'Zotero'; print(str(d) if
 
 **Q4: 科研计算服务 API Key（OCR / Embedding，按需可选）**
 
-> PaperForge 本身免费，跳过计算服务完全不影响 Zotero 同步、PDF 阅读/批注和元数据检索。
-> 如需使用「建立索引（Index）」提取论文结构与图表，需要配置文献解析服务（PaddleOCR API Key，可在 https://aistudio.baidu.com/paddleocr/task 申请免费额度）；如需跨文献语义检索，可在设置页配置云端 Embedding（硅基流动等）或本地 Ollama。
-> 如果现在跳过，基础管理与阅读功能可正常使用，后续随时可在设置或 CLI 补配。是否先跳过？
+> PaperForge 本身免费，跳过云端计算服务完全不影响 Zotero 同步、PDF 阅读/批注、元数据检索，以及内置的零 API 费本地语义检索（`potion-multilingual-128M`）。
+> 如需使用「建立索引（Index）」调用云端版面解析提取论文结构与图表，需要配置文献解析服务（PaddleOCR API Key，可在 https://aistudio.baidu.com/paddleocr/task 申请免费额度）；也可以在设置页随时将向量模型从内置本地模型切换为云端 Embedding 或本地 Ollama。
+> 如果现在跳过云端 OCR 配置，基础管理、PDF 阅读与本地语义检索均可正常使用，后续随时可在设置或 CLI 补配。是否先跳过？
 
 **Q5: 目录名称**
 
@@ -88,23 +88,22 @@ python -c "from pathlib import Path; d = Path.home() / 'Zotero'; print(str(d) if
 
 | 参数 | 默认值 | 用途 |
 |------|--------|------|
-| 系统目录 | `System`(默认) | 存放 PaperForge 自身文件（OCR 结果、导出 JSON） |
-| 资源目录 | `Resources`(默认) | 存放文献笔记；`Literature` 与 `LiteratureControl` 嵌套其下 |
+| 系统目录 | `.paperforge`（`--modular` 默认） | 存放 PaperForge 隐藏内部文件（SQLite 数据库、OCR 缓存、备份） |
+| 资源目录 | `Resources`(默认) | 存放文献笔记；`Literature` 嵌套其下 |
 | 文献目录 | `Literature` | 存放正式文献卡片（你的笔记） |
 | Base 目录 | `Bases`(默认) | 存放 Base 视图文件（表格化浏览文献队列） |
 
 Vault 最终结构：
 ```
 <Vault>/
-├── <系统目录>/
-│   └── PaperForge/       ← OCR 结果、导出 JSON、worker 脚本
+├── <系统目录>/            ← 默认 .paperforge/（SQLite、OCR、备份）
 ├── <资源目录>/
 │   └── <文献目录>/         ← 正式文献笔记
 └── <Base目录>/            ← Obsidian Base 视图
 ```
 
 逐一确认：
-> 1. 系统目录，默认 `System`，你用这个还是改？
+> 1. 系统目录，默认 `.paperforge`（对 Obsidian 索引隐藏），你用这个还是改？
 > 2. 资源目录，默认 `Resources`？
 > 3. 文献目录，默认 `Literature`？
 > 4. Base 目录，默认 `Bases`？

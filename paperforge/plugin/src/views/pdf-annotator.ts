@@ -178,12 +178,21 @@ export function resolvePdfResourceUrl(
 }
 
 export class PaperForgePdfView extends ItemView {
-  private static readonly MAX_RENDERED_CANVASES = 5;
-  private static readonly CANVAS_KEEP_RADIUS = 2;
+  private static readonly MAX_RENDERED_CANVASES = 9;
+  private static readonly CANVAS_KEEP_RADIUS = 4;
   private static readonly MAX_CANVAS_PIXELS = 6_000_000;
-  private static readonly ZOOM_DEBOUNCE_MS = 120;
+  private static readonly MIN_SCALE = 0.25;
+  private static readonly MAX_SCALE = 4.0;
+  private static readonly WHEEL_ZOOM_STEP = 1.1;
+  private static readonly BUTTON_ZOOM_STEPS = [
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5,
+    3.0, 4.0,
+  ];
+  private static readonly ZOOM_DEBOUNCE_MS = 140;
   private static readonly RELOAD_DEBOUNCE_MS = 150;
-  private static readonly SCROLL_SETTLE_MS = 80;
+  private static readonly SCROLL_SETTLE_MS = 70;
+  private static readonly MAX_CONCURRENT_PAGE_RENDERS = 2;
+  private static readonly FAST_SCROLL_VELOCITY_PX_MS = 2.8;
   private static readonly MAX_UNDO_STACK = 30;
 
   private plugin: PdfPluginHost;
@@ -196,12 +205,14 @@ export class PaperForgePdfView extends ItemView {
     page: number;
     endPage?: number;
     depth: number;
+    bbox?: number[];
   }> = [];
   private _boardObjects: Array<{
     id: string;
     kind: string;
     page: number;
     caption: string;
+    bbox?: number[];
   }> = [];
   private _boardHasStructure = false;
   private _lazyStructureTriggeredKeys = new Set<string>();
@@ -212,6 +223,8 @@ export class PaperForgePdfView extends ItemView {
   private _committedScale = 1.25;
   private _fitWidth = false;
   private _firstPageBaseWidth = 595;
+  private _firstPageBaseHeight = 842;
+  private _pageBaseSizes = new Map<number, { width: number; height: number }>();
   private _lastViewportWidth = 0;
   private _currentPage = 1;
   private _sidebarOpen = true;
@@ -247,8 +260,17 @@ export class PaperForgePdfView extends ItemView {
   private _zoomDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private _reloadDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private _scrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private _scrollDragTimer: ReturnType<typeof setTimeout> | null = null;
   private _clearAiConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   private _isFastScrolling = false;
+  private _suppressScrollUntilTs = 0;
+  private _lastScrollTop = 0;
+  private _lastScrollTs = 0;
+  private _scrollDirection: 1 | -1 = 1;
+  private _renderQueue: number[] = [];
+  private _renderRafPending = false;
+  private _renderRafId: number | null = null;
+  private _wheelContentHandler: ((ev: WheelEvent) => void) | null = null;
   private _pendingScrollRestore: number | null = null;
   private _keyHandler: ((ev: KeyboardEvent) => void) | null = null;
   private _copyHandler: ((ev: ClipboardEvent) => void) | null = null;
@@ -318,7 +340,18 @@ export class PaperForgePdfView extends ItemView {
     label?: string;
   } | null = null;
   private _evidenceFocusTimer: ReturnType<typeof setTimeout> | null = null;
+  private _tocJumpFlashTimer: ReturnType<typeof setTimeout> | null = null;
+  private _tocJumpFlashEl: HTMLElement | null = null;
   private _evidenceFocusFadeTimer: ReturnType<typeof setTimeout> | null = null;
+  private _evictEpoch = 0;
+  private _zoomBurstAnchor: {
+    pageEl: HTMLElement;
+    relX: number;
+    relY: number;
+    cx: number;
+    cy: number;
+    prevRatio: number;
+  } | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: PdfPluginHost) {
     super(leaf);
@@ -434,6 +467,8 @@ export class PaperForgePdfView extends ItemView {
     this._visibilityHandler = () => {
       if (doc.hidden) {
         this._releaseNonCurrentCanvases();
+      } else if (this._doc && this._pageEls.size > 0) {
+        this._scheduleVisibleRender(true);
       }
     };
     doc.addEventListener("visibilitychange", this._visibilityHandler);
@@ -487,19 +522,18 @@ export class PaperForgePdfView extends ItemView {
         }
         if (ev.key === "=" || ev.key === "+") {
           ev.preventDefault();
-          this._adjustZoom(0.15);
+          this._adjustZoom(1);
           return;
         }
         if (ev.key === "-") {
           ev.preventDefault();
-          this._adjustZoom(-0.15);
+          this._adjustZoom(-1);
           return;
         }
         if (ev.key === "0") {
           ev.preventDefault();
           this._fitWidth = false;
-          this._scale = 1.25;
-          this._syncZoomAndRerender();
+          this._setScaleAnchored(1.25, undefined, undefined, false);
           return;
         }
       }
@@ -533,13 +567,23 @@ export class PaperForgePdfView extends ItemView {
     }
   }
 
-  private _adjustZoom(delta: number): void {
+  private _adjustZoom(directionOrDelta: number): void {
     this._fitWidth = false;
-    this._scale = Math.max(
-      0.6,
-      Math.min(2.6, Math.round((this._scale + delta) * 100) / 100)
-    );
-    this._syncZoomAndRerender();
+    const steps = PaperForgePdfView.BUTTON_ZOOM_STEPS;
+    let target: number;
+    if (directionOrDelta > 0) {
+      target =
+        steps.find((s) => s > this._scale + 0.015) ??
+        Math.min(PaperForgePdfView.MAX_SCALE, this._scale * 1.15);
+    } else if (directionOrDelta < 0) {
+      const rev = [...steps].reverse();
+      target =
+        rev.find((s) => s < this._scale - 0.015) ??
+        Math.max(PaperForgePdfView.MIN_SCALE, this._scale / 1.15);
+    } else {
+      target = this._scale;
+    }
+    this._setScaleAnchored(target, undefined, undefined, false);
   }
 
   private _recomputeFitWidthScale(): number {
@@ -574,8 +618,7 @@ export class PaperForgePdfView extends ItemView {
             if (!this._fitWidth || !this._doc) return;
             const nextScale = this._recomputeFitWidthScale();
             if (Math.abs(nextScale - this._scale) >= 0.03) {
-              this._scale = nextScale;
-              this._syncZoomAndRerender();
+              this._setScaleAnchored(nextScale, undefined, undefined, false);
             }
           }, 150);
         } else {
@@ -593,6 +636,8 @@ export class PaperForgePdfView extends ItemView {
 
   async onClose(): Promise<void> {
     this._clearEvidenceFocus();
+    this._clearTocJumpFlash();
+    this._zoomBurstAnchor = null;
     if (this._searchDebounceTimer) {
       clearTimeout(this._searchDebounceTimer);
       this._searchDebounceTimer = null;
@@ -612,6 +657,23 @@ export class PaperForgePdfView extends ItemView {
     if (this._scrollSettleTimer) {
       clearTimeout(this._scrollSettleTimer);
       this._scrollSettleTimer = null;
+    }
+    if (this._scrollDragTimer) {
+      clearTimeout(this._scrollDragTimer);
+      this._scrollDragTimer = null;
+    }
+    if (this._renderRafId !== null) {
+      this._domWin().cancelAnimationFrame?.(this._renderRafId);
+      this._renderRafId = null;
+    }
+    this._renderQueue = [];
+    this._renderRafPending = false;
+    this._suppressScrollUntilTs = 0;
+    if (this._wheelContentHandler && this.contentEl) {
+      this.contentEl.removeEventListener("wheel", this._wheelContentHandler, {
+        capture: true,
+      });
+      this._wheelContentHandler = null;
     }
     if (this._clearAiConfirmTimer) {
       clearTimeout(this._clearAiConfirmTimer);
@@ -765,6 +827,18 @@ export class PaperForgePdfView extends ItemView {
       clearTimeout(this._scrollSettleTimer);
       this._scrollSettleTimer = null;
     }
+    if (this._scrollDragTimer) {
+      clearTimeout(this._scrollDragTimer);
+      this._scrollDragTimer = null;
+    }
+    if (this._renderRafId !== null) {
+      this._domWin().cancelAnimationFrame?.(this._renderRafId);
+      this._renderRafId = null;
+    }
+    this._renderQueue = [];
+    this._renderRafPending = false;
+    this._suppressScrollUntilTs = 0;
+    this._pageBaseSizes.clear();
     if (this._clearAiConfirmTimer) {
       clearTimeout(this._clearAiConfirmTimer);
       this._clearAiConfirmTimer = null;
@@ -975,8 +1049,7 @@ export class PaperForgePdfView extends ItemView {
           if (!this._fitWidth || !this._doc) return;
           const nextScale = this._recomputeFitWidthScale();
           if (Math.abs(nextScale - this._scale) >= 0.03) {
-            this._scale = nextScale;
-            this._syncZoomAndRerender();
+            this._setScaleAnchored(nextScale, undefined, undefined, false);
           }
         });
       }
@@ -1049,9 +1122,19 @@ export class PaperForgePdfView extends ItemView {
       label: lbl("缩小", "Zoom out"),
       cls: "pf-pdf-icon-btn",
     });
-    this._zoomLabelEl = zoomCluster.createEl("span", {
+    this._zoomLabelEl = zoomCluster.createEl("button", {
       cls: "pf-pdf-zoom-label pf-tnum",
+      type: "button",
       text: `${Math.round(this._scale * 100)}%`,
+      attr: {
+        "data-pf-testid": "pdf-zoom-reset",
+        title: lbl("点击重置为 100%", "Click to reset to 100%"),
+        "aria-label": lbl("点击重置为 100%", "Click to reset to 100%"),
+      },
+    });
+    this._zoomLabelEl.addEventListener("click", () => {
+      this._fitWidth = false;
+      this._setScaleAnchored(1.0, undefined, undefined, false);
     });
     const zoomIn = createPfIconBtn(zoomCluster, {
       icon: "plus",
@@ -1067,17 +1150,23 @@ export class PaperForgePdfView extends ItemView {
     });
 
     zoomOut.addEventListener("click", () => {
-      this._adjustZoom(-0.15);
+      this._adjustZoom(-1);
     });
     zoomIn.addEventListener("click", () => {
-      this._adjustZoom(0.15);
+      this._adjustZoom(1);
     });
     this._fitWidthBtn.addEventListener("click", () => {
       this._fitWidth = !this._fitWidth;
       if (this._fitWidth && this._scrollEl) {
-        this._scale = this._recomputeFitWidthScale();
+        this._setScaleAnchored(
+          this._recomputeFitWidthScale(),
+          undefined,
+          undefined,
+          false
+        );
+      } else {
+        this._syncChromeState();
       }
-      this._syncZoomAndRerender();
     });
 
     // Right: Apple Preview Split Highlight + Markup + AI Layer + Note Split + Search
@@ -1271,28 +1360,74 @@ export class PaperForgePdfView extends ItemView {
     });
 
     this._scrollEl = body.createDiv({ cls: "pf-pdf-scroll" });
-    this._scrollEl.addEventListener(
-      "wheel",
-      (ev: WheelEvent) => {
-        if (!ev.ctrlKey && !ev.metaKey) return;
-        ev.preventDefault();
-        if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
-        let dy = ev.deltaY;
-        if (ev.deltaMode === 1)
-          dy *= 16; // DOM_DELTA_LINE
-        else if (ev.deltaMode === 2) dy *= 100; // DOM_DELTA_PAGE
-        const clamped = Math.max(-120, Math.min(120, dy));
-        // Trackpad pinch emits high-frequency small pixel deltas (|dy| < 40);
-        // scale proportionally and gently (~0.45% per pixel) instead of jumping 10% per tick.
-        // Discrete mouse wheel notches (|dy| >= 40) step cleanly (~8% per notch).
-        const factor =
-          ev.deltaMode === 0 && Math.abs(clamped) < 40
-            ? Math.exp(-clamped * 0.0045)
-            : Math.exp(-Math.sign(clamped) * 0.08);
-        this._handleWheelZoomFactor(factor);
-      },
-      { passive: false }
-    );
+    if (this._wheelContentHandler && this.contentEl) {
+      this.contentEl.removeEventListener("wheel", this._wheelContentHandler, {
+        capture: true,
+      });
+    }
+    this._wheelContentHandler = (ev: WheelEvent) => {
+      const target = ev.target as Node | null;
+      const inScroll =
+        !this._scrollEl ||
+        !target ||
+        this._scrollEl.contains(target) ||
+        target === this._scrollEl;
+
+      if (
+        ev.shiftKey &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        inScroll &&
+        this._scrollEl
+      ) {
+        if (
+          this._scrollEl.scrollWidth > this._scrollEl.clientWidth &&
+          ev.deltaX === 0 &&
+          Number.isFinite(ev.deltaY) &&
+          ev.deltaY !== 0
+        ) {
+          ev.preventDefault();
+          let dy = ev.deltaY;
+          if (ev.deltaMode === 1) dy *= 16;
+          else if (ev.deltaMode === 2) dy *= 100;
+          this._scrollEl.scrollLeft = Math.max(
+            0,
+            this._scrollEl.scrollLeft + dy
+          );
+        }
+        return;
+      }
+
+      if (!ev.ctrlKey && !ev.metaKey) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      ev.stopImmediatePropagation();
+      if (!inScroll) {
+        return;
+      }
+      if (!Number.isFinite(ev.deltaY) || ev.deltaY === 0) return;
+      let dy = ev.deltaY;
+      if (ev.deltaMode === 1)
+        dy *= 16; // DOM_DELTA_LINE
+      else if (ev.deltaMode === 2) dy *= 100; // DOM_DELTA_PAGE
+      const clamped = Math.max(-120, Math.min(120, dy));
+      // Trackpad pinch emits high-frequency small pixel deltas (|dy| < 40);
+      // discrete mouse wheel notches use PDF.js multiplicative 1.1x steps.
+      const factor =
+        ev.deltaMode === 0 && Math.abs(clamped) < 40
+          ? Math.exp(-clamped * 0.0045)
+          : Math.exp(-Math.sign(clamped) * 0.08);
+      this._setScaleAnchored(
+        this._scale * factor,
+        ev.clientX,
+        ev.clientY,
+        true
+      );
+    };
+    this.contentEl.addEventListener("wheel", this._wheelContentHandler, {
+      passive: false,
+      capture: true,
+    });
     this._scrollEl.addEventListener("pointerdown", () => {
       if (
         this._sidebarOpen &&
@@ -1311,40 +1446,195 @@ export class PaperForgePdfView extends ItemView {
     this._renderSidebarBody();
   }
 
-  private _handleWheelZoom(delta: number): void {
-    this._applyZoomPreviewScale(this._scale + delta);
+  private _captureZoomAnchor(
+    anchorClientX?: number,
+    anchorClientY?: number
+  ): {
+    pageEl: HTMLElement;
+    relX: number;
+    relY: number;
+    cx: number;
+    cy: number;
+    prevRatio: number;
+  } | null {
+    const scrollEl = this._scrollEl;
+    if (!scrollEl || this._pageEls.size === 0) return null;
+    const prevRatio =
+      scrollEl.scrollHeight > 0
+        ? scrollEl.scrollTop / scrollEl.scrollHeight
+        : 0;
+    const scrollRect = scrollEl.getBoundingClientRect();
+    let anchorPageEl: HTMLElement | null = null;
+    let relX = 0.5;
+    let relY = 0;
+    let cx = 0;
+    let cy = 0;
+
+    if (scrollRect.width > 0 && scrollRect.height > 0) {
+      cx =
+        typeof anchorClientX === "number" && Number.isFinite(anchorClientX)
+          ? Math.max(scrollRect.left, Math.min(scrollRect.right, anchorClientX))
+          : scrollRect.left + scrollRect.width / 2;
+      cy =
+        typeof anchorClientY === "number" && Number.isFinite(anchorClientY)
+          ? Math.max(scrollRect.top, Math.min(scrollRect.bottom, anchorClientY))
+          : scrollRect.top + scrollRect.height / 2;
+
+      let bestDist = Infinity;
+      for (const pageEl of this._pageEls.values()) {
+        const pr = pageEl.getBoundingClientRect();
+        if (pr.width <= 0 || pr.height <= 0) continue;
+        if (cy >= pr.top && cy <= pr.bottom) {
+          anchorPageEl = pageEl;
+          break;
+        }
+        const dist = cy < pr.top ? pr.top - cy : cy - pr.bottom;
+        if (dist < bestDist) {
+          bestDist = dist;
+          anchorPageEl = pageEl;
+        }
+      }
+      if (anchorPageEl) {
+        const pr = anchorPageEl.getBoundingClientRect();
+        if (pr.width > 0 && pr.height > 0) {
+          relX = Math.max(-0.5, Math.min(1.5, (cx - pr.left) / pr.width));
+          relY = Math.max(-0.5, Math.min(1.5, (cy - pr.top) / pr.height));
+          return { pageEl: anchorPageEl, relX, relY, cx, cy, prevRatio };
+        }
+      }
+    }
+    const fallbackPage = this._pageEls.get(this._currentPage) ?? null;
+    if (!fallbackPage) return null;
+    return {
+      pageEl: fallbackPage,
+      relX: 0.5,
+      relY: 0,
+      cx: 0,
+      cy: 0,
+      prevRatio,
+    };
   }
 
-  private _handleWheelZoomFactor(factor: number): void {
-    if (!Number.isFinite(factor) || factor <= 0) return;
-    this._applyZoomPreviewScale(this._scale * factor);
+  private _commitScaleAnchored(): void {
+    const scrollEl = this._scrollEl;
+    const anchor = this._zoomBurstAnchor;
+    this._zoomBurstAnchor = null;
+    this._committedScale = this._scale;
+
+    if (this._pagesStageEl) {
+      this._pagesStageEl.style.transform = "";
+      this._pagesStageEl.style.transformOrigin = "";
+    }
+
+    if (scrollEl && this._pageEls.size > 0) {
+      for (const [p, pageEl] of this._pageEls.entries()) {
+        const base = this._pageBaseSizes.get(p) ?? {
+          width: this._firstPageBaseWidth,
+          height: this._firstPageBaseHeight,
+        };
+        const targetW = `${Math.max(150, Math.round(base.width * this._scale))}px`;
+        const targetH = `${Math.max(200, Math.round(base.height * this._scale))}px`;
+        pageEl.style.width = targetW;
+        pageEl.style.height = targetH;
+        const oldCanvas = pageEl.querySelector(
+          ".pf-pdf-canvas"
+        ) as HTMLCanvasElement | null;
+        if (oldCanvas) {
+          oldCanvas.style.width = targetW;
+          oldCanvas.style.height = targetH;
+        }
+      }
+
+      if (anchor && anchor.cx > 0 && anchor.cy > 0) {
+        const newPr = anchor.pageEl.getBoundingClientRect();
+        if (newPr.width > 0 && newPr.height > 0) {
+          const deltaX = newPr.left + anchor.relX * newPr.width - anchor.cx;
+          const deltaY = newPr.top + anchor.relY * newPr.height - anchor.cy;
+          if (Math.abs(deltaX) > 0.5) {
+            scrollEl.scrollLeft = Math.max(0, scrollEl.scrollLeft + deltaX);
+          }
+          if (Math.abs(deltaY) > 0.5) {
+            scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + deltaY);
+          }
+        }
+      } else if (anchor && anchor.prevRatio > 0 && scrollEl.scrollHeight > 0) {
+        scrollEl.scrollTop = Math.round(
+          anchor.prevRatio * scrollEl.scrollHeight
+        );
+      }
+
+      this._suppressScrollUntilTs = performance.now() + 140;
+      this._lastScrollTop = scrollEl.scrollTop;
+      this._lastScrollTs = performance.now();
+    }
+
+    this._commitZoomCrispRerender();
   }
 
-  private _applyZoomPreviewScale(targetScale: number): void {
-    this._fitWidth = false;
-    this._scale = Math.max(
-      0.6,
-      Math.min(2.6, Math.round(targetScale * 1000) / 1000)
+  private _setScaleAnchored(
+    targetScale: number,
+    anchorClientX?: number,
+    anchorClientY?: number,
+    debounced = true
+  ): void {
+    if (!Number.isFinite(targetScale) || targetScale <= 0) return;
+    const nextScale = Math.max(
+      PaperForgePdfView.MIN_SCALE,
+      Math.min(
+        PaperForgePdfView.MAX_SCALE,
+        Math.round(targetScale * 1000) / 1000
+      )
     );
+    this._scale = nextScale;
     if (this._zoomLabelEl) {
       this._zoomLabelEl.setText(`${Math.round(this._scale * 100)}%`);
     }
     this._dismissSelectionBar();
-    this._previewZoomTransform();
-    if (this._zoomDebounceTimer) {
-      clearTimeout(this._zoomDebounceTimer);
-    }
-    this._zoomDebounceTimer = setTimeout(() => {
-      this._zoomDebounceTimer = null;
-      this._syncZoomAndRerender();
-    }, PaperForgePdfView.ZOOM_DEBOUNCE_MS);
-  }
 
-  private _previewZoomTransform(): void {
-    if (!this._pagesStageEl || this._committedScale <= 0) return;
-    const ratio = this._scale / this._committedScale;
-    this._pagesStageEl.style.transform =
-      Math.abs(ratio - 1) < 0.001 ? "" : `scale(${ratio.toFixed(4)})`;
+    if (!this._zoomBurstAnchor) {
+      this._zoomBurstAnchor = this._captureZoomAnchor(
+        anchorClientX,
+        anchorClientY
+      );
+    }
+
+    if (debounced && this._pagesStageEl) {
+      const ratio =
+        this._committedScale > 0 ? this._scale / this._committedScale : 1;
+      const stageRect = this._pagesStageEl.getBoundingClientRect();
+      const scrollEl = this._scrollEl;
+      if (stageRect.width > 0 && stageRect.height > 0 && scrollEl) {
+        const sr = scrollEl.getBoundingClientRect();
+        const cx =
+          typeof anchorClientX === "number" && Number.isFinite(anchorClientX)
+            ? anchorClientX
+            : sr.left + sr.width / 2;
+        const cy =
+          typeof anchorClientY === "number" && Number.isFinite(anchorClientY)
+            ? anchorClientY
+            : sr.top + sr.height / 2;
+        const ox = Math.max(0, cx - stageRect.left);
+        const oy = Math.max(0, cy - stageRect.top);
+        this._pagesStageEl.style.transformOrigin = `${Math.round(ox)}px ${Math.round(oy)}px`;
+      } else {
+        this._pagesStageEl.style.transformOrigin = "50% 0%";
+      }
+      this._pagesStageEl.style.transform = `scale(${ratio.toFixed(4)})`;
+
+      if (this._zoomDebounceTimer) {
+        clearTimeout(this._zoomDebounceTimer);
+      }
+      this._zoomDebounceTimer = setTimeout(() => {
+        this._zoomDebounceTimer = null;
+        this._commitScaleAnchored();
+      }, PaperForgePdfView.ZOOM_DEBOUNCE_MS);
+    } else {
+      if (this._zoomDebounceTimer) {
+        clearTimeout(this._zoomDebounceTimer);
+        this._zoomDebounceTimer = null;
+      }
+      this._commitScaleAnchored();
+    }
   }
 
   private _buildMarkupBar(bar: HTMLElement): void {
@@ -1660,97 +1950,53 @@ export class PaperForgePdfView extends ItemView {
     });
   }
 
-  private _syncZoomAndRerender(): void {
-    if (this._zoomDebounceTimer) {
-      clearTimeout(this._zoomDebounceTimer);
-      this._zoomDebounceTimer = null;
-    }
-    if (this._pagesStageEl) {
-      this._pagesStageEl.style.transform = "";
-    }
-    this._committedScale = this._scale;
-    if (this._zoomLabelEl) {
-      this._zoomLabelEl.setText(`${Math.round(this._scale * 100)}%`);
-    }
+  private _commitZoomCrispRerender(): void {
+    this._zoomGen += 1;
     this._syncChromeState();
-    this._dismissSelectionBar();
     this._cancelAllRenderTasks();
+    this._renderQueue = [];
     this._renderingPages.clear();
-    const scrollEl = this._scrollEl;
-    const ratio =
-      scrollEl && scrollEl.scrollHeight > 0
-        ? scrollEl.scrollTop / scrollEl.scrollHeight
-        : 0;
-
-    // Keep existing rendered canvases scaled cleanly via CSS during zoom.
-    // Only silently re-render offscreen when zooming in noticeably (> 1.18x)
-    // or shrinking past < 0.45x; zooming out keeps the sharper buffer intact.
     if (
-      this._doc &&
-      scrollEl &&
-      this._pageEls.size > 0 &&
-      this._pageEls.size === this._doc.numPages
+      !this._doc ||
+      !this._scrollEl ||
+      this._pageEls.size === 0 ||
+      this._pageEls.size !== this._doc.numPages
     ) {
-      const zoomGen = ++this._zoomGen;
-      void (async () => {
-        const firstPage = await this._doc!.getPage(1);
-        if (zoomGen !== this._zoomGen) return;
-        const vp = firstPage.getViewport({ scale: this._scale });
-        const targetW = `${Math.max(300, Math.round(vp.width))}px`;
-        const targetH = `${Math.max(400, Math.round(vp.height))}px`;
-        const pagesNeedingUpgrade: number[] = [];
-        for (const [p, pageEl] of this._pageEls.entries()) {
-          pageEl.style.width = targetW;
-          pageEl.style.height = targetH;
-          const oldCanvas = pageEl.querySelector(
-            ".pf-pdf-canvas"
-          ) as HTMLCanvasElement | null;
-          if (oldCanvas) {
-            oldCanvas.style.width = targetW;
-            oldCanvas.style.height = targetH;
-          }
-          if (this._renderedPages.has(p)) {
-            const renderedAt = this._pageRenderedScale.get(p) ?? this._scale;
-            const scaleRatio = renderedAt > 0 ? this._scale / renderedAt : 1;
-            if (scaleRatio > 1.18 || scaleRatio < 0.45) {
-              this._cancelPageRenderTask(p);
-              this._renderingPages.delete(p);
-              this._renderedPages.delete(p);
-              pagesNeedingUpgrade.push(p);
-            }
-          }
-        }
-        if (scrollEl && ratio > 0 && scrollEl.scrollHeight > 0) {
-          scrollEl.scrollTop = Math.round(ratio * scrollEl.scrollHeight);
-        }
-        const cur = Math.max(1, this._currentPage || 1);
-        const total = this._doc?.numPages || 1;
-        const needSet = new Set(pagesNeedingUpgrade);
-        if (needSet.has(cur) || !this._renderedPages.has(cur)) {
-          await this._ensurePageRendered(cur);
-        }
-        if (zoomGen !== this._zoomGen) return;
-        if (
-          cur + 1 <= total &&
-          (needSet.has(cur + 1) || !this._renderedPages.has(cur + 1))
-        ) {
-          void this._ensurePageRendered(cur + 1);
-        }
-        if (
-          cur - 1 >= 1 &&
-          (needSet.has(cur - 1) || !this._renderedPages.has(cur - 1))
-        ) {
-          void this._ensurePageRendered(cur - 1);
-        }
-      })();
+      void this._mountPages();
       return;
     }
-
-    void this._mountPages().then(() => {
-      if (scrollEl && ratio > 0 && scrollEl.scrollHeight > 0) {
-        scrollEl.scrollTop = Math.round(ratio * scrollEl.scrollHeight);
+    if (this._pageBaseSizes.size === 0) {
+      void this._doc.getPage(1).then((firstPage) => {
+        const vp = firstPage.getViewport({ scale: this._scale });
+        const targetW = `${Math.max(150, Math.round(vp.width))}px`;
+        const targetH = `${Math.max(200, Math.round(vp.height))}px`;
+        for (const pageEl of this._pageEls.values()) {
+          pageEl.style.width = targetW;
+          pageEl.style.height = targetH;
+          const c = pageEl.querySelector(
+            ".pf-pdf-canvas"
+          ) as HTMLCanvasElement | null;
+          if (c) {
+            c.style.width = targetW;
+            c.style.height = targetH;
+          }
+        }
+      });
+    }
+    for (const p of Array.from(this._renderedPages)) {
+      const renderedAt = this._pageRenderedScale.get(p) ?? this._scale;
+      const ratio = renderedAt > 0 ? this._scale / renderedAt : 1;
+      if (ratio > 1.06 || ratio < 0.45) {
+        this._renderedPages.delete(p);
       }
-    });
+    }
+    const primary = this._updateVisiblePageState();
+    this._scheduleVisibleRender(true);
+    this._evictDistantCanvases(primary);
+  }
+
+  private _syncZoomAndRerender(): void {
+    this._setScaleAnchored(this._scale, undefined, undefined, false);
   }
 
   private _getSelectionData(): {
@@ -2054,6 +2300,10 @@ export class PaperForgePdfView extends ItemView {
     if (unscaledVp?.width > 100) {
       this._firstPageBaseWidth = unscaledVp.width;
     }
+    if (unscaledVp?.height > 100) {
+      this._firstPageBaseHeight = unscaledVp.height;
+    }
+    this._pageBaseSizes.clear();
     const availW = (this._scrollEl?.clientWidth || 0) - 16;
     if (
       !this._fitWidth &&
@@ -2093,19 +2343,59 @@ export class PaperForgePdfView extends ItemView {
       this._attachPageInteractions(wrap, p);
     }
 
+    this._lastScrollTop = this._scrollEl.scrollTop;
+    this._lastScrollTs = performance.now();
     this._scrollHandler = () => {
-      this._isFastScrolling = true;
+      if (!this._scrollEl) return;
+      if (performance.now() < this._suppressScrollUntilTs) {
+        this._lastScrollTop = this._scrollEl.scrollTop;
+        this._lastScrollTs = performance.now();
+        return;
+      }
+      const now = performance.now();
+      const top = this._scrollEl.scrollTop;
+      const dt = Math.max(1, now - this._lastScrollTs);
+      const dy = top - this._lastScrollTop;
+      if (dy !== 0) {
+        this._scrollDirection = dy > 0 ? 1 : -1;
+      }
+      const velocity = Math.abs(dy) / dt;
+      this._lastScrollTop = top;
+      this._lastScrollTs = now;
+
+      this._updateVisiblePageState();
+
+      if (velocity >= PaperForgePdfView.FAST_SCROLL_VELOCITY_PX_MS) {
+        this._isFastScrolling = true;
+        if (!this._scrollDragTimer) {
+          this._scrollDragTimer = setTimeout(() => {
+            this._scrollDragTimer = null;
+            this._updateVisiblePageState();
+            this._scheduleVisibleRender(false);
+          }, 140);
+        }
+      } else {
+        this._isFastScrolling = false;
+        if (this._scrollDragTimer) {
+          clearTimeout(this._scrollDragTimer);
+          this._scrollDragTimer = null;
+        }
+        this._scheduleVisibleRender(true);
+      }
+
       if (this._scrollSettleTimer) {
         clearTimeout(this._scrollSettleTimer);
       }
       this._scrollSettleTimer = setTimeout(() => {
         this._scrollSettleTimer = null;
+        if (this._scrollDragTimer) {
+          clearTimeout(this._scrollDragTimer);
+          this._scrollDragTimer = null;
+        }
         this._isFastScrolling = false;
-        const cur = Math.max(1, this._currentPage || 1);
-        void this._ensurePageRendered(cur).then(() => {
-          if (cur + 1 <= totalPages) void this._ensurePageRendered(cur + 1);
-          this._evictDistantCanvases(cur);
-        });
+        const primary = this._updateVisiblePageState();
+        this._scheduleVisibleRender(true);
+        this._evictDistantCanvases(primary);
       }, PaperForgePdfView.SCROLL_SETTLE_MS);
     };
     this._scrollEl.addEventListener("scroll", this._scrollHandler, {
@@ -2115,27 +2405,18 @@ export class PaperForgePdfView extends ItemView {
     if (typeof IntersectionObserver !== "undefined") {
       this._observer = new IntersectionObserver(
         (entries) => {
-          for (const entry of entries) {
-            if (!entry.isIntersecting) continue;
-            const p = Number(
-              (entry.target as HTMLElement).getAttribute("data-page-number")
-            );
-            if (p >= 1) {
-              this._currentPage = p;
-              if (this._pageInputEl) {
-                this._pageInputEl.value = String(p);
-              }
-              this._updateReadingProgress();
-              this._highlightActiveThumb();
-              if (!this._isFastScrolling) {
-                void this._ensurePageRendered(p);
-                if (p + 1 <= totalPages) void this._ensurePageRendered(p + 1);
-                this._evictDistantCanvases(p);
-              }
-            }
+          if (!entries.some((e) => e.isIntersecting)) return;
+          const primary = this._updateVisiblePageState();
+          if (!this._isFastScrolling) {
+            this._scheduleVisibleRender(true);
+            this._evictDistantCanvases(primary);
           }
         },
-        { root: this._scrollEl, threshold: 0.15 }
+        {
+          root: this._scrollEl,
+          rootMargin: "300px 0px 300px 0px",
+          threshold: [0, 0.05, 0.25, 0.5],
+        }
       );
       this._pageEls.forEach((el) => this._observer?.observe(el));
     }
@@ -2202,7 +2483,22 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _releaseNonCurrentCanvases(): void {
+    this._evictEpoch += 1;
+    if (this._renderRafId !== null) {
+      this._domWin().cancelAnimationFrame?.(this._renderRafId);
+      this._renderRafId = null;
+    }
+    this._renderRafPending = false;
+    if (this._scrollSettleTimer) {
+      clearTimeout(this._scrollSettleTimer);
+      this._scrollSettleTimer = null;
+    }
+    if (this._scrollDragTimer) {
+      clearTimeout(this._scrollDragTimer);
+      this._scrollDragTimer = null;
+    }
     const keep = this._currentPage || 1;
+    this._renderQueue = this._renderQueue.filter((item) => item === keep);
     for (const p of Array.from(this._renderTasks.keys())) {
       if (p !== keep) {
         this._cancelPageRenderTask(p);
@@ -2216,22 +2512,208 @@ export class PaperForgePdfView extends ItemView {
     }
   }
 
-  private async _ensurePageRendered(pageNumber: number): Promise<void> {
+  private _getVisiblePageRange(): { visible: number[]; primaryPage: number } {
+    const scrollEl = this._scrollEl;
+    if (!scrollEl || this._pageEls.size === 0) {
+      const cur = Math.max(1, this._currentPage || 1);
+      return { visible: [cur], primaryPage: cur };
+    }
+    const viewTop = scrollEl.scrollTop;
+    const viewHeight = scrollEl.clientHeight || 800;
+    const viewBottom = viewTop + viewHeight;
+    const viewMid = viewTop + viewHeight / 2;
+    const visible: number[] = [];
+    let primaryPage = Math.max(1, this._currentPage || 1);
+    let bestOverlap = -1;
+    let bestMidDist = Infinity;
+
+    for (const [p, el] of this._pageEls.entries()) {
+      const top = el.offsetTop;
+      const height = el.offsetHeight || el.clientHeight || 0;
+      if (height <= 0) continue;
+      const bottom = top + height;
+      const overlap = Math.min(viewBottom, bottom) - Math.max(viewTop, top);
+      if (overlap > 0) {
+        visible.push(p);
+        if (viewMid >= top && viewMid <= bottom) {
+          primaryPage = p;
+          bestOverlap = Infinity;
+        } else if (overlap > bestOverlap) {
+          bestOverlap = overlap;
+          primaryPage = p;
+        }
+      } else if (visible.length === 0) {
+        const mid = top + height / 2;
+        const dist = Math.abs(mid - viewMid);
+        if (dist < bestMidDist) {
+          bestMidDist = dist;
+          primaryPage = p;
+        }
+      }
+    }
+    if (visible.length === 0) {
+      visible.push(primaryPage);
+    }
+    return { visible, primaryPage };
+  }
+
+  private _updateVisiblePageState(): number {
+    const { primaryPage } = this._getVisiblePageRange();
+    if (primaryPage !== this._currentPage) {
+      this._currentPage = primaryPage;
+      if (this._pageInputEl) {
+        this._pageInputEl.value = String(primaryPage);
+      }
+      this._updateReadingProgress();
+      this._highlightActiveThumb();
+    }
+    return primaryPage;
+  }
+
+  private _enqueuePageRender(pageNumber: number): void {
+    const total = this._doc?.numPages || this._pageEls.size || 0;
+    if (pageNumber < 1 || pageNumber > total) return;
     if (
-      !this._doc ||
+      this._renderedPages.has(pageNumber) &&
+      !this._pageEls.get(pageNumber)?.querySelector(".pf-pdf-canvas")
+    ) {
+      this._renderedPages.delete(pageNumber);
+    }
+    if (
       this._renderedPages.has(pageNumber) ||
       this._renderingPages.has(pageNumber)
     ) {
       return;
     }
+    if (!this._renderQueue.includes(pageNumber)) {
+      this._renderQueue.push(pageNumber);
+    }
+    this._drainRenderQueue();
+  }
+
+  private _scheduleVisibleRender(includeAdjacent = true): void {
+    if (this._domDoc().hidden) return;
+    if (this._renderRafPending) return;
+    this._renderRafPending = true;
+    const flush = () => {
+      this._renderRafPending = false;
+      this._renderRafId = null;
+      if (!this._doc || this._pageEls.size === 0 || this._domDoc().hidden) {
+        return;
+      }
+      const total = this._doc.numPages || this._pageEls.size;
+      const { visible, primaryPage } = this._getVisiblePageRange();
+      const ordered: number[] = [];
+      const pushUnique = (p: number) => {
+        if (p >= 1 && p <= total && !ordered.includes(p)) {
+          ordered.push(p);
+        }
+      };
+
+      pushUnique(primaryPage);
+      for (const p of visible) pushUnique(p);
+      if (includeAdjacent) {
+        const minV = Math.min(...visible);
+        const maxV = Math.max(...visible);
+        if (this._scrollDirection >= 0) {
+          pushUnique(maxV + 1);
+          pushUnique(minV - 1);
+          if (!this._isFastScrolling) {
+            pushUnique(maxV + 2);
+            pushUnique(minV - 2);
+          }
+        } else {
+          pushUnique(minV - 1);
+          pushUnique(maxV + 1);
+          if (!this._isFastScrolling) {
+            pushUnique(minV - 2);
+            pushUnique(maxV + 2);
+          }
+        }
+      }
+
+      // Rebuild pending queue in exact viewport priority order
+      this._renderQueue = ordered.filter((p) => {
+        if (
+          this._renderedPages.has(p) &&
+          !this._pageEls.get(p)?.querySelector(".pf-pdf-canvas")
+        ) {
+          this._renderedPages.delete(p);
+        }
+        return !this._renderedPages.has(p) && !this._renderingPages.has(p);
+      });
+      this._drainRenderQueue();
+    };
+    const raf = this._domWin().requestAnimationFrame;
+    if (typeof raf === "function") {
+      this._renderRafId = raf(flush);
+    } else {
+      flush();
+    }
+  }
+
+  private _drainRenderQueue(): void {
+    if (this._domDoc().hidden) return;
+    while (
+      this._renderingPages.size <
+        PaperForgePdfView.MAX_CONCURRENT_PAGE_RENDERS &&
+      this._renderQueue.length > 0
+    ) {
+      const nextPage = this._renderQueue.shift()!;
+      if (
+        this._renderedPages.has(nextPage) &&
+        !this._pageEls.get(nextPage)?.querySelector(".pf-pdf-canvas")
+      ) {
+        this._renderedPages.delete(nextPage);
+      }
+      if (
+        this._renderedPages.has(nextPage) ||
+        this._renderingPages.has(nextPage)
+      ) {
+        continue;
+      }
+      void this._ensurePageRendered(nextPage);
+    }
+  }
+
+  private async _ensurePageRendered(pageNumber: number): Promise<void> {
     const pageEl = this._pageEls.get(pageNumber);
-    if (!pageEl) return;
+    if (!this._doc || !pageEl) return;
+    const startEvictEpoch = this._evictEpoch;
+    if (
+      this._renderedPages.has(pageNumber) &&
+      !pageEl.querySelector(".pf-pdf-canvas")
+    ) {
+      this._renderedPages.delete(pageNumber);
+    }
+    if (
+      this._renderedPages.has(pageNumber) ||
+      this._renderingPages.has(pageNumber)
+    ) {
+      return;
+    }
     this._renderingPages.add(pageNumber);
+    const renderScale = this._scale;
     try {
       this._cancelPageRenderTask(pageNumber);
       const page = await this._doc.getPage(pageNumber);
-      if (!this._doc || !this._pageEls.has(pageNumber)) return;
-      const viewport = page.getViewport({ scale: this._scale });
+      if (
+        !this._doc ||
+        !this._pageEls.has(pageNumber) ||
+        Math.abs(this._scale - renderScale) > 0.001 ||
+        (this._evictEpoch !== startEvictEpoch &&
+          pageNumber !== (this._currentPage || 1))
+      ) {
+        return;
+      }
+      const unscaledPageVp = page.getViewport({ scale: 1 });
+      if (unscaledPageVp?.width > 50 && unscaledPageVp?.height > 50) {
+        this._pageBaseSizes.set(pageNumber, {
+          width: unscaledPageVp.width,
+          height: unscaledPageVp.height,
+        });
+      }
+      const viewport = page.getViewport({ scale: renderScale });
       pageEl.style.width = `${Math.round(viewport.width)}px`;
       pageEl.style.height = `${Math.round(viewport.height)}px`;
 
@@ -2313,7 +2795,13 @@ export class PaperForgePdfView extends ItemView {
         }
       }
 
-      if (!this._doc || !this._pageEls.has(pageNumber)) {
+      if (
+        !this._doc ||
+        !this._pageEls.has(pageNumber) ||
+        Math.abs(this._scale - renderScale) > 0.001 ||
+        (this._evictEpoch !== startEvictEpoch &&
+          pageNumber !== (this._currentPage || 1))
+      ) {
         canvas.width = 0;
         canvas.height = 0;
         return;
@@ -2352,17 +2840,18 @@ export class PaperForgePdfView extends ItemView {
       if (!this._pageTextModels.has(pageNumber)) {
         const textContent = textContentPromise
           ? await textContentPromise
-          : await page.getTextContent();
-        if (!this._doc || !this._pageEls.has(pageNumber) || !textContent)
-          return;
-        const model = buildPageTextModel(textContent, viewport);
-        this._pageTextModels.set(pageNumber, model);
-        this._pageTexts.set(pageNumber, model.plainText);
-        this._pageTextsLower.set(pageNumber, model.plainText.toLowerCase());
+          : await page.getTextContent().catch(() => null);
+        if (!this._doc || !this._pageEls.has(pageNumber)) return;
+        if (textContent) {
+          const model = buildPageTextModel(textContent, viewport);
+          this._pageTextModels.set(pageNumber, model);
+          this._pageTexts.set(pageNumber, model.plainText);
+          this._pageTextsLower.set(pageNumber, model.plainText.toLowerCase());
+        }
       }
 
       this._renderedPages.add(pageNumber);
-      this._pageRenderedScale.set(pageNumber, this._scale);
+      this._pageRenderedScale.set(pageNumber, renderScale);
       this._evictDistantCanvases(this._currentPage || pageNumber);
       this._renderPageOverlays(pageNumber, pageEl);
       if (this._sidebarOpen && this._sidebarTab === "thumbs") {
@@ -2370,6 +2859,7 @@ export class PaperForgePdfView extends ItemView {
       }
     } finally {
       this._renderingPages.delete(pageNumber);
+      this._drainRenderQueue();
     }
   }
 
@@ -4129,6 +4619,7 @@ export class PaperForgePdfView extends ItemView {
       page: number;
       endPage?: number;
       depth: number;
+      bbox?: number[];
     }> = [];
     this._boardObjects = [];
     this._boardHasStructure = false;
@@ -4177,6 +4668,7 @@ export class PaperForgePdfView extends ItemView {
               title?: string;
               depth?: number;
               page_span?: number[];
+              bbox_norm?: number[];
             }>;
           } | null;
           objects?: Array<{
@@ -4184,6 +4676,7 @@ export class PaperForgePdfView extends ItemView {
             kind?: string;
             page?: number;
             caption?: string;
+            bbox_norm?: number[];
           }>;
         };
       } | null>;
@@ -4215,6 +4708,23 @@ export class PaperForgePdfView extends ItemView {
             assetState !== "corrupt" &&
             assetState !== "stale";
           if (structureUsable) {
+            const validNormRect = (raw: unknown): number[] | undefined => {
+              if (!Array.isArray(raw) || raw.length < 4) return undefined;
+              const nums = raw.slice(0, 4).map((v) => Number(v));
+              if (nums.some((n) => !Number.isFinite(n))) return undefined;
+              const [x0, y0, x1, y1] = nums;
+              if (
+                x0 < 0 ||
+                y0 < 0 ||
+                x1 > 1 ||
+                y1 > 1 ||
+                x1 <= x0 ||
+                y1 <= y0
+              ) {
+                return undefined;
+              }
+              return [x0, y0, x1, y1];
+            };
             const rawObjs = inv?.objects;
             if (Array.isArray(rawObjs)) {
               for (const o of rawObjs) {
@@ -4226,6 +4736,7 @@ export class PaperForgePdfView extends ItemView {
                   kind: String(o.kind || "figure"),
                   page,
                   caption: String(o.caption || ""),
+                  bbox: validNormRect(o.bbox_norm),
                 });
               }
               const extractObjNum = (obj: {
@@ -4301,6 +4812,9 @@ export class PaperForgePdfView extends ItemView {
                   page,
                   endPage,
                   depth,
+                  bbox: validNormRect(
+                    (node as { bbox_norm?: unknown }).bbox_norm
+                  ),
                 });
               }
               this._boardHasStructure = items.length > 0;
@@ -4394,19 +4908,38 @@ export class PaperForgePdfView extends ItemView {
         return;
       }
       const jobId = res.job_id;
+      let jobFailed = false;
       if (jobId) {
-        for (let i = 0; i < 70; i++) {
+        for (let i = 0; i < 240; i++) {
           await new Promise<void>((r) => window.setTimeout(r, 350));
           try {
             const jobs = await client.daemonListJobs(true);
             const stillRunning = Array.isArray(jobs?.active)
               ? jobs.active.some((j) => j.job_id === jobId)
               : false;
-            if (!stillRunning) break;
+            if (!stillRunning) {
+              const finished = Array.isArray(jobs?.recent)
+                ? jobs.recent.find((j) => j.job_id === jobId)
+                : undefined;
+              if (
+                finished &&
+                (finished.status === "failed" ||
+                  finished.status === "cancelled")
+              ) {
+                jobFailed = true;
+              }
+              break;
+            }
           } catch {
             break;
           }
         }
+      }
+      if (jobFailed) {
+        if (!silent) {
+          new Notice(t("pdf_toc_reparse_failed"));
+        }
+        return;
       }
       await this._loadTocOutline();
       if (!silent) {
@@ -4474,7 +5007,14 @@ export class PaperForgePdfView extends ItemView {
               : `P${item.page}`,
         });
         row.addEventListener("click", () => {
-          this.scrollToPage(item.page);
+          if (item.bbox) {
+            this.scrollToPage(item.page, undefined, item.bbox, {
+              topMargin: 28,
+              flashTarget: true,
+            });
+          } else {
+            this.scrollToPage(item.page);
+          }
         });
       }
     }
@@ -4510,7 +5050,14 @@ export class PaperForgePdfView extends ItemView {
           text: `P${obj.page}`,
         });
         row.addEventListener("click", () => {
-          this.scrollToPage(obj.page);
+          if (obj.bbox) {
+            this.scrollToPage(obj.page, undefined, obj.bbox, {
+              topMargin: 28,
+              flashTarget: true,
+            });
+          } else {
+            this.scrollToPage(obj.page);
+          }
         });
       }
     }
@@ -5199,10 +5746,42 @@ export class PaperForgePdfView extends ItemView {
     }, 3300);
   }
 
+  private _clearTocJumpFlash(): void {
+    if (this._tocJumpFlashTimer) {
+      clearTimeout(this._tocJumpFlashTimer);
+      this._tocJumpFlashTimer = null;
+    }
+    if (this._tocJumpFlashEl) {
+      this._tocJumpFlashEl.remove();
+      this._tocJumpFlashEl = null;
+    }
+  }
+
+  private _renderTocJumpFlash(pageEl: HTMLElement, rect: number[]): void {
+    this._clearTocJumpFlash();
+    const doc = pageEl.ownerDocument;
+    const flash = doc.createElement("div");
+    flash.className = "pf-pdf-toc-jump-flash";
+    flash.style.left = `${(rect[0] * 100).toFixed(2)}%`;
+    flash.style.top = `${(rect[1] * 100).toFixed(2)}%`;
+    flash.style.width = `${Math.max(1.5, (rect[2] - rect[0]) * 100).toFixed(2)}%`;
+    flash.style.height = `${Math.max(0.8, (rect[3] - rect[1]) * 100).toFixed(2)}%`;
+    pageEl.appendChild(flash);
+    this._tocJumpFlashEl = flash;
+    this._tocJumpFlashTimer = setTimeout(() => {
+      if (this._tocJumpFlashEl === flash) {
+        flash.remove();
+        this._tocJumpFlashEl = null;
+      }
+      this._tocJumpFlashTimer = null;
+    }, 950);
+  }
+
   public scrollToPage(
     page: number,
     annId?: string,
-    focusRect?: number[]
+    focusRect?: number[],
+    opts?: { topMargin?: number; flashTarget?: boolean }
   ): void {
     this._currentPage = page;
     if (this._pageInputEl) {
@@ -5239,23 +5818,60 @@ export class PaperForgePdfView extends ItemView {
     }
 
     if (el) {
-      if (
-        focusRect &&
-        focusRect.length >= 4 &&
-        this._scrollEl &&
-        el.clientHeight > 0
-      ) {
-        const targetTop =
-          el.offsetTop +
-          Math.max(0, Math.round(focusRect[1] * el.clientHeight) - 120);
-        if (typeof this._scrollEl.scrollTo === "function") {
-          this._scrollEl.scrollTo({ top: targetTop, behavior: "smooth" });
-        } else {
-          this._scrollEl.scrollTop = targetTop;
+      if (focusRect && focusRect.length >= 4 && this._scrollEl) {
+        const scRect = this._scrollEl.getBoundingClientRect?.();
+        const elRect = el.getBoundingClientRect?.();
+        const hasRectGeom =
+          scRect && elRect && elRect.height > 0 && scRect.height > 0;
+        const pageHeight = hasRectGeom ? elRect.height : el.clientHeight;
+        const pageWidth = hasRectGeom ? elRect.width : el.clientWidth;
+        if (pageHeight > 0) {
+          const pageTopInScroll = hasRectGeom
+            ? this._scrollEl.scrollTop + (elRect.top - scRect.top)
+            : el.offsetTop;
+          const topMargin = opts?.topMargin ?? 120;
+          const targetTop = Math.max(
+            0,
+            Math.round(pageTopInScroll + focusRect[1] * pageHeight - topMargin)
+          );
+          const hasHOverflow =
+            this._scrollEl.scrollWidth > this._scrollEl.clientWidth + 4 &&
+            pageWidth > 0;
+          const scrollOpts: ScrollToOptions = {
+            top: targetTop,
+            behavior: "smooth",
+          };
+          if (hasHOverflow) {
+            const pageLeftInScroll = hasRectGeom
+              ? this._scrollEl.scrollLeft + (elRect.left - scRect.left)
+              : el.offsetLeft;
+            const maxScrollLeft = Math.max(
+              0,
+              this._scrollEl.scrollWidth - this._scrollEl.clientWidth
+            );
+            scrollOpts.left = Math.max(
+              0,
+              Math.min(
+                maxScrollLeft,
+                Math.round(pageLeftInScroll + focusRect[0] * pageWidth - 28)
+              )
+            );
+          }
+          if (typeof this._scrollEl.scrollTo === "function") {
+            this._scrollEl.scrollTo(scrollOpts);
+          } else {
+            this._scrollEl.scrollTop = targetTop;
+            if (scrollOpts.left !== undefined) {
+              this._scrollEl.scrollLeft = scrollOpts.left;
+            }
+          }
+          if (opts?.flashTarget) {
+            this._renderTocJumpFlash(el, focusRect);
+          }
+          return;
         }
-      } else {
-        el.scrollIntoView?.({ behavior: "smooth", block: "start" });
       }
+      el.scrollIntoView?.({ behavior: "smooth", block: "start" });
     }
   }
 }

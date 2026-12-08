@@ -324,7 +324,7 @@ paperforge ocr status [--batch <BATCH_ID>] [--json]
 paperforge ocr resume [--batch <BATCH_ID>] [--json]
 paperforge ocr redo [KEY...] [--dry-run] [--stream]
 paperforge ocr list [--json] [--output <PATH>] [--manifest] [--keys <KEY>...]
-paperforge ocr rebuild [KEY...] [--all] [--status <STATUS>] [--dry-run] [--resume] [--parallel|--no-parallel] [--stream]
+paperforge ocr rebuild [KEY...] [--all] [--status <STATUS>] [--structure-only] [--dry-run] [--resume] [--parallel|--no-parallel] [--stream]
 paperforge ocr doctor [--live]
 paperforge ocr test-connection [--json]
 paperforge ocr pipeline-versions [--json]
@@ -364,7 +364,7 @@ paperforge memory restore-backup [--json]
 
 #### `paperforge embed`
 
-基于 SQLite + `sqlite-vec`（`vec0`）的 API-only 向量索引（无 ChromaDB 依赖）：
+基于 SQLite + `sqlite-vec`（`vec0`）的向量索引（支持内置零 API 费本地离线 `potion-multilingual-128M` / `gte-multilingual-base-int8` + ONNX 重排器，以及云端 API 与本地 Ollama）：
 
 ```bash
 paperforge embed build [--resume] [--force] [--stream] [--json]
@@ -374,9 +374,26 @@ paperforge embed test-connection [--json]
 paperforge embed migrate [--json]
 ```
 
+#### `paperforge embed-model`
+
+管理内置本地离线 ONNX / Model2Vec 向量模型（如 `potion-multilingual-128M`）：
+
+```bash
+paperforge embed-model status [--json]
+paperforge embed-model install [--json]
+```
+
+#### `paperforge related`
+
+发现单篇文献的跨文献语义质心、库内引文关联与分层 `bridge_evidence`：
+
+```bash
+paperforge related <PAPER> [--limit <N>] [--min-score <FLOAT>] [--mode hybrid|bm25] [--no-evidence] [--json]
+```
+
 #### `paperforge memory-card`
 
-维护 5 维动态认知记忆（`idea_logic` / `methods_params` / `research_craft` / `critique_limits` / `my_connection`）与 Obsidian Base 快照：
+维护 6 维动态认知记忆（独立 `overview` 文章概览 + `idea_logic` / `methods_params` / `research_craft` / `critique_limits` / `my_connection`）与 Obsidian Base 快照：
 
 ```bash
 paperforge memory-card get <KEY> [--json]

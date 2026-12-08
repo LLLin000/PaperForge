@@ -461,9 +461,17 @@ def scan_vault_identities(lit_root: Path | None) -> VaultIdentityScan:
     ancestor_set: set[Path] = set()
     for norm_d in norm_candidates.values():
         ancestor_set.update(norm_d.parents)
-    workspace_dirs = [
-        d for d in sorted(candidate_dirs) if norm_candidates[d] not in ancestor_set
-    ]
+    root_name_lower = _nfc(root.name).lower()
+
+    def _ws_precedence_key(ws_path: Path) -> tuple[int, str]:
+        dom = _domain_for_path(root, ws_path)
+        is_generic = not dom or dom.lower() == root_name_lower
+        return (1 if is_generic else 0, str(ws_path))
+
+    workspace_dirs = sorted(
+        (d for d in candidate_dirs if norm_candidates[d] not in ancestor_set),
+        key=_ws_precedence_key,
+    )
 
     seen_ws_files: set[Path] = set()
     for ws_dir in workspace_dirs:

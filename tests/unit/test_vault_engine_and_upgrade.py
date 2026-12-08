@@ -382,3 +382,23 @@ def test_atomic_cas_conflict_and_permanent_log_schema_version(tmp_path: Path) ->
     assert len(rows) == 1
     assert rows[0]["schema_version"] == 1
     assert rows[0]["paper_id"] == "ABC12345"
+
+
+def test_scan_vault_identities_prefers_real_domain_over_generic_root_folder(tmp_path: Path) -> None:
+    from paperforge.services.identity_resolver import scan_vault_identities
+
+    lit_root = tmp_path / "Resources" / "Literature"
+    dup_ws = lit_root / "Literature" / "DUP00001 - Paper"
+    real_ws = lit_root / "运动医学" / "DUP00001 - Paper"
+    dup_ws.mkdir(parents=True)
+    real_ws.mkdir(parents=True)
+    (dup_ws / "paper-meta.json").write_text('{"zotero_key": "DUP00001"}', encoding="utf-8")
+    (real_ws / "paper-meta.json").write_text('{"zotero_key": "DUP00001"}', encoding="utf-8")
+    _write_note(dup_ws / "DUP00001.md", "DUP00001", "Dup Paper")
+    _write_note(real_ws / "DUP00001.md", "DUP00001", "Real Paper")
+
+    scan = scan_vault_identities(lit_root)
+    assert "DUP00001" in scan.workspaces
+    assert scan.workspaces["DUP00001"].domain == "运动医学"
+    assert scan.workspaces["DUP00001"].workspace_dir == real_ws
+    assert "DUP00001" in scan.duplicate_workspaces

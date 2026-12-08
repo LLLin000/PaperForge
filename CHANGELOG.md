@@ -8,6 +8,18 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.24] - 2026-12-08
+
+### Desktop-Grade PDF Zoom & TOC Coordinate Jump, Obsidian Community Compliance & 4K Docs
+
+- **Intra-Page TOC & Figure/Table Coordinate Jumping (`structure_tree.py`, `board_ops.rs`, `pdf-annotator.ts`)**: Persisted normalized `bbox_norm` on structure-tree nodes, added lazy `BlockBboxIndex` fallback in Rust `board_ops.rs` so existing papers resolve heading and figure/table coordinates with zero re-OCR, and implemented intra-page `y/x` scrolling (`28px` top margin, horizontal overflow alignment) with a non-overlapping margin pill + soft halo flash (`.pf-pdf-toc-jump-flash`).
+- **Desktop-Grade PDF Zoom, Scroll & Highlights (`pdf-annotator.ts` & `styles.css`)**: Added bounded viewport canvas pre-rendering (`MAX_RENDERED_CANVASES=9`, `CANVAS_KEEP_RADIUS=4`), zero-reflow CSS transform zoom preview with synchronous cursor-anchored commit (`25%–400%`, `Ctrl+Wheel` without scroll bounce, `Shift+Wheel` horizontal pan, clickable `100%` reset), visibility-hide render queue pruning, and `mix-blend-mode: multiply` highlight layering.
+- **Domain Resolution, Post-OCR Auto-Embed & Companion Polish**: Preferred live `note.domain` and non-generic domains over `"Literature"` across `paperforge-base-view.ts`, `query_ops.rs`, and `identity_resolver.py`; triggered incremental auto-embed immediately after OCR/index/rebuild in `supervisor.rs`; redesigned Collection sidebar KPIs; decluttered empty Research Memory overview slots; added `补全向量` CTA for `indexed_text_only`; distinguished local compute timeouts in `feedback.ts`; and surfaced active local model name (`potion-multilingual-128M`) in Settings Overview.
+- **Obsidian Community Plugin Review Compliance**: Replaced `innerHTML` with `DOMParser` in `gallery-obsidian-shim.ts`, removed hardcoded `".obsidian"` from `native-daemon.ts`, and replaced deprecated `workspace.activeLeaf` with `getMostRecentLeaf()` in `dashboard.ts`.
+- **4K Real-Obsidian Showcase & v2.0.24 Docs Sync**: Updated `README.md`, `README.en.md`, `README.zh.md` with 4 genuine `3840×2160` Obsidian captures and synced all active user, CLI, setup, troubleshooting, and upgrade guides.
+
+---
+
 ## [2.0.23] - 2026-12-07
 
 ### Fast Model2Vec Local Embedding, OCR Version-Upgrade Engine & Typographic Heading Separation

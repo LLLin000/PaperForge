@@ -1,57 +1,49 @@
-# Feature Guide
+# PaperForge Feature Guide
 
-## How Agent Uses the PaperForge Literature Library
+## How Agents & Researchers Use PaperForge
 
-PaperForge provides a powerful literature workflow foundation for AI Agents:
+PaperForge provides a unified, local-first literature workbench for both researchers and AI Agents:
 
-1. **OCR Full-text Extraction** — PaperForge converts all PDF literature into Markdown format that Agents can easily read. This is the foundation of the literature workflow.
-2. **Dual-layer Memory Retrieval** — Through the sqlite-vec dual-layer memory system, Agents can precisely locate papers via metadata search, and also find the best-matching papers through specific text expressions and semantic meaning within the literature.
-3. **Robust Academic Support** — Building on OCR and the memory layer, Agents can quickly find literature support through PaperForge Skills for any task. You can easily have your Agent help with: literature review writing with solid citations, experiment planning, inspiration discovery, deep paper reading, precise summaries on specific topics…
-
----
-
-## Library
-
-Sync your Zotero library to build a searchable index of your literature. The Library module connects to your Zotero data directory and reads the BBT JSON export to create a formal library index. Once configured, you can browse, search, and manage your papers from the Overview and OCR Workspace.
-
-**Requirements:** Zotero desktop with Better BibTeX plugin installed, and a valid BBT JSON export file placed in the vault configuration directory.
+1. **Structured OCR Extraction (`paperforge-ocr`)** — Powered by the decoupled `paperforge-ocr` engine, PaperForge extracts body blocks, hierarchical outlines, and cropped figures/tables. Raw Tier-0 blocks are cached locally so future structural upgrades re-run at **zero API cost** (`--structure-only`).
+2. **Zero-API Local Hybrid Retrieval** — Ships a fast built-in local multilingual embedding engine (`potion-multilingual-128M` + local ONNX reranker) paired with SQLite FTS5 + `sqlite-vec`, searching across both body passages and figure/table captions with **no external API key required**, and automatically building incremental vectors after OCR.
+3. **15 Native MCP Tools & 6-Dimension Living Memory** — Agents connect via the native Rust MCP server (`paperforge_paper_board`, `paperforge_pull`, `paperforge_retrieve`, `paperforge_related`, etc.) to cite exact page coordinates and write into 6-dimension Living Paper Memory.
 
 ---
 
-## OCR Engine
+## Library & Single Base Workbench
 
-Extract full text and figures from PDFs using OCR. The OCR pipeline processes each paper through a multi-stage pipeline: page analysis, figure/table detection, text extraction, and structural role assignment.
-
-Open the OCR Workspace from the ribbon icon or `Ctrl+P → Open OCR Workspace`. Select papers by status filter, use the search box to find specific papers, and batch-process selections with the toolbar buttons.
-
-**OCR status badges:** Processed, Update Available, Not Processed, Failed, Pending.
+PaperForge connects directly to **`zotero.sqlite`** via read-only online backup snapshots (no Better BibTeX required) without locking Zotero. Filter and sort your entire library in `Bases/Literature Hub.base` by **Domain, Collection, Impact Factor (IF), Annotation & Memory counts, and Index / Deep-Read status**, with real-time pipeline funnels in the Collection sidebar.
 
 ---
 
-## Smart Retrieval
+## Desktop-Grade PDF Reader & Dual-Layer Annotations
 
-PaperForge's retrieval system is organized around three search intents:
+Built on native `loadPdfJs()` inside Obsidian:
 
-- **Locate** — Find a specific paper you already know (by DOI, key, or author + year)
-- **Discover** — Find relevant papers on a topic
-- **Content** — Find specific facts, parameters, methods, or evidence within papers
+- **Cursor-anchored zoom & zero blank pages**: `Ctrl + Wheel` zooms in place (`25%–400%`) without vertical bounce, `Shift + Wheel` pans horizontally across wide tables, clicking `%` resets to `100%`, and bounded viewport pre-rendering prevents blank pages during fast scrolling.
+- **Crisp text above highlighter ink**: Uses `mix-blend-mode: multiply` so PDF text stays sharp; all annotations save losslessly to `<workspace>/annotations.jsonl` and SQLite without modifying the original PDF.
+- **Human + AI collaboration**: AI deep-reading findings appear as dotted evidence boxes with hover cards for 1-click **Adopt** or **Save to Research Memory**; the left TOC sidebar shows OCR sections, Figure/Table jump lists, and **Reparse Structure**.
 
-A **planner** (`paperforge query-plan`) classifies your question and recommends the best command:
-
-- `paper-context` for paper location and structure
-- `search` for metadata discovery across titles, abstracts, and authors
-- `retrieve` for body-text evidence retrieval within OCR fulltext
-
-Smart Retrieval builds a vector index of paper full text using an embedding model.
-When vectors are available, `retrieve --deep` adds semantic search on top of keyword matching.
-The planner (`query-plan`) determines which retrieval path to use and whether
-fallback to metadata search is appropriate based on intent and result availability.
-**Requires:** an OpenAI-compatible API endpoint and an embedding model for vector features.
-Metadata search works without any API key.
 ---
 
-## Agent Integration
+## Smart Retrieval (Zero-API Out of the Box)
 
-Deploy PaperForge Skills to your preferred AI agent platform. Skills give your agent access to paper search, OCR status, and literature management commands directly from the chat interface.
+Built-in `potion-multilingual-128M` + FTS5 + `sqlite-vec` hybrid retrieval works out of the box at zero API cost:
 
-**Supported platforms:** Claude Code, OpenCode, and other OpenMP-compatible agents. Select your platform in settings and the Skills are deployed automatically.
+- `search` — Fast metadata search across titles, abstracts, authors, journals, and domains
+- `retrieve --deep` — Hybrid RRF retrieval across body passages and figure/table captions (local zero-API default, with optional cloud APIs or Ollama in Settings)
+- `related` — Semantic centroid + intra-vault citation discovery with bridge evidence
+
+---
+
+## Agent Integration (15 Native MCP Tools)
+
+Configure in **Settings → PaperForge → Modules → Agent Integration**, or run:
+
+```bash
+paperforge-daemon mcp-install --vault <VAULT_DIR> --platform claude
+paperforge-daemon mcp-check --vault <VAULT_DIR> --platform claude --probe-mcp
+paperforge-daemon skill-sync-all
+```
+
+Supports Claude Code, Cursor, Codex, OpenCode, Windsurf, GitHub Copilot, Cline, and other MCP-compatible AI agents.

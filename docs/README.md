@@ -1,6 +1,6 @@
 # PaperForge 文档总导航（Documentation Index）
 
-> PaperForge v2.0 面向**研究者 / 终态用户**、**系统维护者**与 **AI Agent** 的权威文档入口。关于早期 Better BibTeX 配置细节，请直接参阅 [新手入门指南](getting-started.md) 与 [中文使用引导](help/zh/guide.md)。
+> PaperForge v2.0 面向**研究者 / 终态用户**、**系统维护者**与 **AI Agent** 的权威文档入口。关于快速上手与内置引导，请直接参阅 [新手入门指南](getting-started.md) 与 [中文使用引导](help/zh/guide.md)。
 
 ---
 
@@ -34,7 +34,7 @@ PaperForge 的完整工程实现细节采用 **“15 篇专题源码核对分册
 
 | 文档                                                                     | 用途说明                                                                    |
 | :----------------------------------------------------------------------- | :-------------------------------------------------------------------------- |
-| [新手入门指南](getting-started.md)                                       | 安装 Python 运行时、Zotero 与 Better BibTeX 自动导出配置、Obsidian 首次建库 |
+| [新手入门指南](getting-started.md) | 零 Python 引导式配置、Zotero 只读直连、单一 `.base` 工作台与 PDF 精读入门 |
 | [用户完整手册](user-manual.md)                                           | 工作流全流程、Obsidian Base 文献表、PDF 批注、深度阅读与检索功能说明        |
 | [CLI 命令参考](COMMANDS.md)                                              | 全部 `paperforge` CLI 子命令语法、参数与输出格式参考                        |
 | [常见问题排查](troubleshooting.md)                                       | Zotero/BBT 导出、OCR 队列、向量构建与运行环境常见故障修复                   |
@@ -49,7 +49,7 @@ PaperForge 的完整工程实现细节采用 **“15 篇专题源码核对分册
 | :--------------------------------------------------------------------------------------- | :---------------------------------------------------------------------- |
 | [系统架构概览](ARCHITECTURE.md)                                                          | 控制系统控制面、数据面、检索面与插件薄客户端的高层架构                  |
 | [Obsidian UI 与 Base 视图设计规范](OBSIDIAN-UI-AND-BASE-DESIGN.md)                       | 苹果预览 / Minimal 风格 UI 交互规范、v4 多态视觉回归基线                |
-| [跨平台安装与热更架构设计](INSTALL-AND-UPDATE-ARCHITECTURE.md)                           | 全平台 `uv` + `python-build-standalone` 与四维解耦升级设计蓝图（Draft） |
+| [跨平台安装与热更架构设计](INSTALL-AND-UPDATE-ARCHITECTURE.md)                           | 全平台 `uv` + `python-build-standalone` 与四维解耦升级设计蓝图 |
 | [OCR 对象生命周期契约](OBJECT-LIFECYCLE-CONTRACT.md)                                     | Figure / Table / Provenance 状态迁移契约                                |
 | [Reconcile 扩展契约](RECONCILE-EXTENSION-CONTRACT.md)                                    | Reconcile 只读发现者与冻结变更通道约定                                  |
 | [版本迁移指南（v1.2 / v1.4）](MIGRATION-v1.2.md) & [v1.4 迁移](MIGRATION-v1.4.md)        | 历史版本目录布局与命令体系升级指南                                      |

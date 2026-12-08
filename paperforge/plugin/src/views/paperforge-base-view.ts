@@ -203,10 +203,31 @@ function resolveRowForEntry(
   pathIndex: Map<string, BasePaperRowDto>
 ): BasePaperRowDto | null {
   const entryPath = (entry.file?.path || "").replace(/\\/g, "/");
-  const withLivePath = (row: BasePaperRowDto): BasePaperRowDto =>
-    entryPath && (row.main_note_path || "").replace(/\\/g, "/") !== entryPath
-      ? { ...row, main_note_path: entryPath }
-      : row;
+  let liveDomain = "";
+  try {
+    liveDomain = readValueString(
+      entry.getValue?.("note.domain" as obsidian.BasesPropertyId)
+    ).trim();
+  } catch {
+    // Ignore malformed domain values on individual notes
+  }
+  const withLivePath = (row: BasePaperRowDto): BasePaperRowDto => {
+    const needsPath =
+      Boolean(entryPath) &&
+      (row.main_note_path || "").replace(/\\/g, "/") !== entryPath;
+    const rowDomain = (row.domain || "").trim();
+    const needsDomain =
+      Boolean(liveDomain) &&
+      (!rowDomain ||
+        (rowDomain.toLowerCase() === "literature" &&
+          liveDomain.toLowerCase() !== "literature"));
+    if (!needsPath && !needsDomain) return row;
+    return {
+      ...row,
+      ...(needsPath ? { main_note_path: entryPath } : {}),
+      ...(needsDomain ? { domain: liveDomain } : {}),
+    };
+  };
   try {
     const val = entry.getValue?.("note.zotero_key" as obsidian.BasesPropertyId);
     const cleaned = readValueString(val).replace(/^["']|["']$/g, "");

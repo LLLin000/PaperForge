@@ -10,7 +10,8 @@
 2. Open **Settings → PaperForge**.
 3. Click **Enable Engine & Sync Library** in Express Onboarding:
    - The native `paperforge-daemon` binary is downloaded to `~/.paperforge/bin/` and verified by SHA-256.
-   - Portable `uv` automatically provisions an isolated Python 3.12 runtime under `~/.paperforge/runtime/` (no system Python or manual `pip` required).
+   - Portable `uv` automatically provisions an isolated Python 3.12 runtime (with decoupled `paperforge-ocr`) under `~/.paperforge/runtime/` (no system Python or manual `pip` required).
+   - Built-in local multilingual embedding (`potion-multilingual-128M` + local ONNX reranker) runs on CPU with **zero API key**.
    - Zotero is connected directly via read-only `zotero.sqlite` snapshots (Better BibTeX JSON is optional).
 
 ---
@@ -48,7 +49,7 @@ Optional setup flags: `--headless`, `--system-dir`, `--resources-dir`, `--litera
 
 ## Method 3: AI Agent MCP & Skill Hub Integration
 
-Connect Claude Code, Cursor, Codex, OpenCode, Windsurf, Copilot, or Cline via the native Rust MCP server (`paperforge-daemon --mcp`):
+Connect Claude Code, Cursor, Codex, OpenCode, Windsurf, Copilot, or Cline via the native Rust MCP server (`paperforge-daemon --mcp`, **15 native MCP tools**):
 
 ```bash
 paperforge-daemon agent-onboarding --vault <VAULT_DIR> --lang en
