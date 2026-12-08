@@ -839,6 +839,28 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
     await selectEntireZoteroImportScopeIfPrompted();
 
     await startNoticeCapture();
+    await browser.waitUntil(
+      async () =>
+        await browser.executeObsidian(async ({ app }) => {
+          const plugin = app.plugins.plugins["paperforge"] as unknown as {
+            isDaemonUpdating?: () => boolean;
+            _settingTab: { containerEl: HTMLElement };
+          };
+          if (plugin.isDaemonUpdating?.()) return false;
+          const footerBtns = Array.from(
+            plugin._settingTab.containerEl.querySelectorAll(
+              ".pf-express-footer-actions button.pf-action-btn"
+            )
+          ) as HTMLButtonElement[];
+          const cta = footerBtns[footerBtns.length - 1];
+          return Boolean(cta && !cta.disabled);
+        }),
+      {
+        timeout: 15000,
+        interval: 150,
+        timeoutMsg: "S4 Express footer CTA remained disabled",
+      }
+    );
     const preClick = await browser.executeObsidian(async ({ app }) => {
       const plugin = app.plugins.plugins["paperforge"] as unknown as {
         _settingTab: { containerEl: HTMLElement };
@@ -850,6 +872,9 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
       ) as HTMLButtonElement[];
       const cta = footerBtns[footerBtns.length - 1];
       if (!cta) throw new Error("Express footer CTA missing");
+      if (cta.disabled) {
+        throw new Error(`Express footer CTA disabled: ${cta.textContent}`);
+      }
       const journeyText = plugin._settingTab.containerEl.textContent ?? "";
       cta.click();
       return { journeyText };
@@ -1976,11 +2001,14 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
 
     await openPaperForgeSettings();
 
-    // Wait for real runtime ready + verify collision guard banner & isolated target dirs
+    // Wait for real runtime ready + startup daemon check settled + verify collision guard banner
     await browser.waitUntil(
       async () =>
         await browser.executeObsidian(async ({ app }) => {
           const plugin = app.plugins.plugins["paperforge"] as unknown as {
+            isDaemonUpdating?: () => boolean;
+            _startupDeferTimer?: unknown;
+            _startupDaemonCheckPending?: boolean;
             _settingTab: {
               containerEl: HTMLElement;
               _runtimeStatusLoading?: boolean;
@@ -1988,7 +2016,12 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
             };
           };
           const tab = plugin._settingTab;
+          const startupSettled =
+            plugin._startupDeferTimer == null &&
+            !plugin._startupDaemonCheckPending &&
+            !(plugin.isDaemonUpdating?.() ?? false);
           return (
+            startupSettled &&
             !tab._runtimeStatusLoading &&
             tab._runtimeStatus?.runtime_ready === true &&
             Boolean(
@@ -2033,6 +2066,28 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
 
     await browser.pause(600);
     await selectEntireZoteroImportScopeIfPrompted();
+    await browser.waitUntil(
+      async () =>
+        await browser.executeObsidian(async ({ app }) => {
+          const plugin = app.plugins.plugins["paperforge"] as unknown as {
+            isDaemonUpdating?: () => boolean;
+            _settingTab: { containerEl: HTMLElement };
+          };
+          if (plugin.isDaemonUpdating?.()) return false;
+          const footerBtns = Array.from(
+            plugin._settingTab.containerEl.querySelectorAll(
+              ".pf-express-footer-actions button.pf-action-btn"
+            )
+          ) as HTMLButtonElement[];
+          const cta = footerBtns[footerBtns.length - 1];
+          return Boolean(cta && !cta.disabled);
+        }),
+      {
+        timeout: 15000,
+        interval: 150,
+        timeoutMsg: "S10 Express CTA remained disabled",
+      }
+    );
     await browser.executeObsidian(async ({ app }) => {
       const plugin = app.plugins.plugins["paperforge"] as unknown as {
         _settingTab: { containerEl: HTMLElement };
@@ -2044,38 +2099,65 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
       ) as HTMLButtonElement[];
       const cta = footerBtns[footerBtns.length - 1];
       if (!cta) throw new Error("S10 Express CTA missing");
+      if (cta.disabled) {
+        throw new Error(`S10 Express CTA disabled: ${cta.textContent}`);
+      }
       cta.click();
     });
 
-    await browser.waitUntil(
-      async () => {
-        const st = await browser.executeObsidian(async ({ app }) => {
-          const plugin = app.plugins.plugins["paperforge"] as unknown as {
-            settings: { _setup_complete?: boolean };
-            _settingTab: {
-              _setupOperation: string;
-              _setupFeedback: string | null;
-              _setupFailureDetail: string | null;
+    let lastDiag: Record<string, unknown> = {};
+    try {
+      await browser.waitUntil(
+        async () => {
+          const st = await browser.executeObsidian(async ({ app }) => {
+            const plugin = app.plugins.plugins["paperforge"] as unknown as {
+              isDaemonUpdating?: () => boolean;
+              settings: { _setup_complete?: boolean };
+              _settingTab: {
+                containerEl: HTMLElement;
+                _setupOperation: string;
+                _setupFeedback: string | null;
+                _setupFailureDetail: string | null;
+              };
             };
-          };
-          if (plugin._settingTab._setupOperation === "failed") {
-            throw new Error(
-              `S10 setup failed: ${plugin._settingTab._setupFeedback ?? ""} :: ${plugin._settingTab._setupFailureDetail ?? ""}`
-            );
-          }
-          return (
-            plugin.settings._setup_complete === true &&
-            plugin._settingTab._setupOperation === "idle"
-          );
-        });
-        return st;
-      },
-      {
-        timeout: 60000,
-        interval: 400,
-        timeoutMsg: "S10 isolated sync timed out",
-      }
-    );
+            const footerBtns = Array.from(
+              plugin._settingTab.containerEl.querySelectorAll(
+                ".pf-express-footer-actions button.pf-action-btn"
+              )
+            ) as HTMLButtonElement[];
+            const cta = footerBtns[footerBtns.length - 1];
+            if (plugin._settingTab._setupOperation === "failed") {
+              throw new Error(
+                `S10 setup failed: ${plugin._settingTab._setupFeedback ?? ""} :: ${plugin._settingTab._setupFailureDetail ?? ""}`
+              );
+            }
+            return {
+              done:
+                plugin.settings._setup_complete === true &&
+                plugin._settingTab._setupOperation === "idle",
+              complete: plugin.settings._setup_complete === true,
+              op: plugin._settingTab._setupOperation,
+              daemonUpdating: Boolean(plugin.isDaemonUpdating?.()),
+              ctaDisabled: Boolean(cta?.disabled),
+              ctaText: (cta?.textContent ?? "").trim(),
+              feedback: plugin._settingTab._setupFeedback,
+              detail: plugin._settingTab._setupFailureDetail,
+            };
+          });
+          lastDiag = st;
+          return st.done;
+        },
+        {
+          timeout: 60000,
+          interval: 400,
+          timeoutMsg: "S10 isolated sync timed out",
+        }
+      );
+    } catch (err) {
+      throw new Error(
+        `${err instanceof Error ? err.message : String(err)} | diag=${JSON.stringify(lastDiag)}`
+      );
+    }
 
     // Assert isolated bases + notes under PaperForge/, while top-level Resources/ & Bases/ stay untouched
     expect(

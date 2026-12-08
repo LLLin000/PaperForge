@@ -269,6 +269,7 @@ export class PaperForgePdfView extends ItemView {
   private _scrollDirection: 1 | -1 = 1;
   private _renderQueue: number[] = [];
   private _renderRafPending = false;
+  private _renderRafId: number | null = null;
   private _wheelContentHandler: ((ev: WheelEvent) => void) | null = null;
   private _pendingScrollRestore: number | null = null;
   private _keyHandler: ((ev: KeyboardEvent) => void) | null = null;
@@ -466,6 +467,8 @@ export class PaperForgePdfView extends ItemView {
     this._visibilityHandler = () => {
       if (doc.hidden) {
         this._releaseNonCurrentCanvases();
+      } else if (this._doc && this._pageEls.size > 0) {
+        this._scheduleVisibleRender(true);
       }
     };
     doc.addEventListener("visibilitychange", this._visibilityHandler);
@@ -659,6 +662,10 @@ export class PaperForgePdfView extends ItemView {
       clearTimeout(this._scrollDragTimer);
       this._scrollDragTimer = null;
     }
+    if (this._renderRafId !== null) {
+      this._domWin().cancelAnimationFrame?.(this._renderRafId);
+      this._renderRafId = null;
+    }
     this._renderQueue = [];
     this._renderRafPending = false;
     this._suppressScrollUntilTs = 0;
@@ -823,6 +830,10 @@ export class PaperForgePdfView extends ItemView {
     if (this._scrollDragTimer) {
       clearTimeout(this._scrollDragTimer);
       this._scrollDragTimer = null;
+    }
+    if (this._renderRafId !== null) {
+      this._domWin().cancelAnimationFrame?.(this._renderRafId);
+      this._renderRafId = null;
     }
     this._renderQueue = [];
     this._renderRafPending = false;
@@ -2473,6 +2484,19 @@ export class PaperForgePdfView extends ItemView {
 
   private _releaseNonCurrentCanvases(): void {
     this._evictEpoch += 1;
+    if (this._renderRafId !== null) {
+      this._domWin().cancelAnimationFrame?.(this._renderRafId);
+      this._renderRafId = null;
+    }
+    this._renderRafPending = false;
+    if (this._scrollSettleTimer) {
+      clearTimeout(this._scrollSettleTimer);
+      this._scrollSettleTimer = null;
+    }
+    if (this._scrollDragTimer) {
+      clearTimeout(this._scrollDragTimer);
+      this._scrollDragTimer = null;
+    }
     const keep = this._currentPage || 1;
     this._renderQueue = this._renderQueue.filter((item) => item === keep);
     for (const p of Array.from(this._renderTasks.keys())) {
@@ -2568,11 +2592,15 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _scheduleVisibleRender(includeAdjacent = true): void {
+    if (this._domDoc().hidden) return;
     if (this._renderRafPending) return;
     this._renderRafPending = true;
     const flush = () => {
       this._renderRafPending = false;
-      if (!this._doc || this._pageEls.size === 0) return;
+      this._renderRafId = null;
+      if (!this._doc || this._pageEls.size === 0 || this._domDoc().hidden) {
+        return;
+      }
       const total = this._doc.numPages || this._pageEls.size;
       const { visible, primaryPage } = this._getVisiblePageRange();
       const ordered: number[] = [];
@@ -2618,13 +2646,14 @@ export class PaperForgePdfView extends ItemView {
     };
     const raf = this._domWin().requestAnimationFrame;
     if (typeof raf === "function") {
-      raf(flush);
+      this._renderRafId = raf(flush);
     } else {
       flush();
     }
   }
 
   private _drainRenderQueue(): void {
+    if (this._domDoc().hidden) return;
     while (
       this._renderingPages.size <
         PaperForgePdfView.MAX_CONCURRENT_PAGE_RENDERS &&

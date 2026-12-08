@@ -1229,4 +1229,86 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       vi.useRealTimers();
     }
   });
+
+  it("blocks pending rAF renders when document becomes hidden before flush runs", async () => {
+    const origRaf = dom.window.requestAnimationFrame;
+    const origCancel = dom.window.cancelAnimationFrame;
+    let capturedRaf: FrameRequestCallback | null = null;
+    let cancelCalls = 0;
+
+    try {
+      dom.window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        capturedRaf = cb;
+        return 4242;
+      }) as typeof dom.window.requestAnimationFrame;
+      dom.window.cancelAnimationFrame = ((id: number) => {
+        if (id === 4242) cancelCalls += 1;
+      }) as typeof dom.window.cancelAnimationFrame;
+
+      const view = new PaperForgePdfView({} as any, {
+        getClient: () => ({}) as any,
+      });
+      view.app = {
+        vault: { adapter: { getResourcePath: (p: string) => p } },
+        workspace: { on: vi.fn().mockReturnValue({}), offref: vi.fn() },
+      } as any;
+
+      const root = dom.window.document.createElement("div");
+      const scrollEl = dom.window.document.createElement("div");
+      root.appendChild(scrollEl);
+      for (let p = 1; p <= 4; p++) {
+        const pageEl = dom.window.document.createElement("div");
+        pageEl.className = "pf-pdf-page";
+        if (p === 1) {
+          const canvas = dom.window.document.createElement("canvas");
+          canvas.className = "pf-pdf-canvas";
+          pageEl.appendChild(canvas);
+          (view as any)._renderedPages.add(1);
+        }
+        scrollEl.appendChild(pageEl);
+        (view as any)._pageEls.set(p, pageEl);
+      }
+
+      (view as any).contentEl = root;
+      (view as any)._scrollEl = scrollEl;
+      (view as any)._doc = { numPages: 4 };
+      (view as any)._currentPage = 1;
+      (view as any)._bindVisibilityRelease();
+
+      const ensureSpy = vi
+        .spyOn(view as any, "_ensurePageRendered")
+        .mockResolvedValue(undefined);
+
+      // Schedule visible render while tab is active -> queues rAF callback
+      (view as any)._scheduleVisibleRender(true);
+      expect(capturedRaf).not.toBeNull();
+
+      // Hide document before rAF fires
+      Object.defineProperty(dom.window.document, "hidden", {
+        value: true,
+        configurable: true,
+      });
+      dom.window.document.dispatchEvent(
+        new dom.window.Event("visibilitychange")
+      );
+      expect(cancelCalls).toBe(1);
+
+      // Even if a host fires the stale rAF callback anyway, flush & drain must bail out
+      capturedRaf!(16);
+      expect(ensureSpy).not.toHaveBeenCalled();
+      expect((view as any)._renderQueue).toEqual([]);
+      expect(
+        root.querySelectorAll(".pf-pdf-canvas").length
+      ).toBeLessThanOrEqual(1);
+
+      await view.onClose();
+    } finally {
+      Object.defineProperty(dom.window.document, "hidden", {
+        value: false,
+        configurable: true,
+      });
+      dom.window.requestAnimationFrame = origRaf;
+      dom.window.cancelAnimationFrame = origCancel;
+    }
+  });
 });
