@@ -1693,6 +1693,164 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
     })
 }
 
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
+}
+
+fn normalize_bbox_value(val: &Value, page_dims: Option<(f64, f64)>) -> Option<[f64; 4]> {
+    let arr = val.as_array()?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let x0 = arr[0].as_f64()?;
+    let y0 = arr[1].as_f64()?;
+    let x1 = arr[2].as_f64()?;
+    let y1 = arr[3].as_f64()?;
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return None;
+    }
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let max_abs = x0.abs().max(y0.abs()).max(x1.abs()).max(y1.abs());
+    let (nx0, ny0, nx1, ny1) = if max_abs <= 1.001 {
+        (x0, y0, x1, y1)
+    } else {
+        let (pw, ph) = page_dims?;
+        if !(pw > 0.0 && ph > 0.0) {
+            return None;
+        }
+        (x0 / pw, y0 / ph, x1 / pw, y1 / ph)
+    };
+    let cx0 = nx0.clamp(0.0, 1.0);
+    let cy0 = ny0.clamp(0.0, 1.0);
+    let cx1 = nx1.clamp(0.0, 1.0);
+    let cy1 = ny1.clamp(0.0, 1.0);
+    if !(cx1 > cx0 && cy1 > cy0) {
+        return None;
+    }
+    Some([round4(cx0), round4(cy0), round4(cx1), round4(cy1)])
+}
+
+fn json_id_to_string(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    } else if let Some(n) = val.as_i64() {
+        return Some(n.to_string());
+    } else if let Some(n) = val.as_u64() {
+        return Some(n.to_string());
+    }
+    None
+}
+
+fn strip_block_id_prefix(raw: &str) -> &str {
+    if let Some(rest) = raw.strip_prefix('p') {
+        if let Some((_, tail)) = rest.split_once(':') {
+            return tail;
+        }
+        if let Some((_, tail)) = rest.split_once("_b") {
+            return tail;
+        }
+    }
+    raw
+}
+
+struct BlockBboxIndex {
+    page_dims: HashMap<i64, (f64, f64)>,
+    blocks: HashMap<(i64, String), [f64; 4]>,
+}
+
+impl BlockBboxIndex {
+    fn load(ocr_dir: &Path) -> Self {
+        let mut page_dims: HashMap<i64, (f64, f64)> = HashMap::new();
+        let mut blocks: HashMap<(i64, String), [f64; 4]> = HashMap::new();
+        let path = ocr_dir.join("structure").join("blocks.structured.jsonl");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self { page_dims, blocks };
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(page) = v.get("page").and_then(|p| p.as_i64()) else {
+                continue;
+            };
+            let dims = v
+                .get("page_width")
+                .or_else(|| v.get("image_width"))
+                .and_then(|w| w.as_f64())
+                .zip(
+                    v.get("page_height")
+                        .or_else(|| v.get("image_height"))
+                        .and_then(|h| h.as_f64()),
+                )
+                .filter(|(w, h)| *w > 0.0 && *h > 0.0);
+            if let Some(d) = dims {
+                page_dims.entry(page).or_insert(d);
+            }
+            let Some(bid) = v.get("block_id").and_then(json_id_to_string) else {
+                continue;
+            };
+            let rect = v
+                .get("bbox_norm")
+                .and_then(|b| normalize_bbox_value(b, Some((1.0, 1.0))))
+                .or_else(|| {
+                    let pd = dims.or_else(|| page_dims.get(&page).copied());
+                    v.get("bbox").and_then(|b| normalize_bbox_value(b, pd))
+                });
+            if let Some(r) = rect {
+                blocks.entry((page, bid.clone())).or_insert(r);
+                let bare = strip_block_id_prefix(&bid);
+                if bare != bid && !bare.is_empty() {
+                    blocks.entry((page, bare.to_string())).or_insert(r);
+                }
+            }
+        }
+        Self { page_dims, blocks }
+    }
+
+    fn lookup(&self, page: i64, raw_id: &str) -> Option<[f64; 4]> {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.blocks
+            .get(&(page, trimmed.to_string()))
+            .copied()
+            .or_else(|| {
+                let bare = strip_block_id_prefix(trimmed);
+                if bare != trimmed && !bare.is_empty() {
+                    self.blocks.get(&(page, bare.to_string())).copied()
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn normalize_on_page(&self, page: i64, val: &Value) -> Option<[f64; 4]> {
+        normalize_bbox_value(val, self.page_dims.get(&page).copied())
+    }
+}
+
+fn union_bbox(acc: &mut Option<[f64; 4]>, next: [f64; 4]) {
+    match acc {
+        Some(cur) => {
+            cur[0] = cur[0].min(next[0]);
+            cur[1] = cur[1].min(next[1]);
+            cur[2] = cur[2].max(next[2]);
+            cur[3] = cur[3].max(next[3]);
+        }
+        None => *acc = Some(next),
+    }
+}
+
 fn load_compact_structure_tree(
     ocr_dir: &Path,
     conn: Option<&Connection>,
@@ -1711,6 +1869,8 @@ fn load_compact_structure_tree(
         parent_id: Option<&str>,
         path: &[String],
         depth: usize,
+        ocr_dir: &Path,
+        bbox_idx: &mut Option<BlockBboxIndex>,
         out: &mut Vec<Value>,
     ) {
         for node in nodes {
@@ -1741,7 +1901,27 @@ fn load_compact_structure_tree(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(depth as u64);
             let doc_order = out.len() + 1;
-            out.push(json!({
+            let mut bbox_norm = node
+                .get("bbox_norm")
+                .and_then(|v| normalize_bbox_value(v, Some((1.0, 1.0))));
+            if bbox_norm.is_none() {
+                if let Some(bid) = node.get("block_id").and_then(json_id_to_string) {
+                    let page = node
+                        .get("page")
+                        .and_then(|v| v.as_i64())
+                        .or_else(|| {
+                            page_span
+                                .as_array()
+                                .and_then(|arr| arr.first())
+                                .and_then(|v| v.as_i64())
+                        });
+                    if let Some(p) = page {
+                        let idx = bbox_idx.get_or_insert_with(|| BlockBboxIndex::load(ocr_dir));
+                        bbox_norm = idx.lookup(p, &bid);
+                    }
+                }
+            }
+            let mut item = json!({
                 "node_id": nid,
                 "parent_id": parent_id,
                 "title": title,
@@ -1753,15 +1933,22 @@ fn load_compact_structure_tree(
                 "child_count": children.len(),
                 "page_span": page_span,
                 "document_order": doc_order,
-            }));
+            });
+            if let Some(rect) = bbox_norm {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("bbox_norm".to_string(), json!(rect));
+                }
+            }
+            out.push(item);
             if !children.is_empty() {
-                dfs(children, Some(nid), &cur_path, depth + 1, out);
+                dfs(children, Some(nid), &cur_path, depth + 1, ocr_dir, bbox_idx, out);
             }
         }
     }
 
     let mut compact: Vec<Value> = Vec::new();
-    dfs(raw_nodes, None, &[], 1, &mut compact);
+    let mut bbox_idx: Option<BlockBboxIndex> = None;
+    dfs(raw_nodes, None, &[], 1, ocr_dir, &mut bbox_idx, &mut compact);
 
     let mut version = String::new();
     if let Some(c) = conn {
@@ -1810,6 +1997,7 @@ fn inventory_object_id(entry: &Map<String, Value>, kind: &str) -> String {
 
 pub(crate) fn load_object_catalog(ocr_dir: &Path) -> Vec<Value> {
     let mut objects = Vec::new();
+    let mut bbox_idx: Option<BlockBboxIndex> = None;
     for (fname, list_key, kind) in [
         ("figure_inventory.json", "matched_figures", "figure"),
         ("table_inventory.json", "matched_tables", "table"),
@@ -1844,12 +2032,57 @@ pub(crate) fn load_object_catalog(ocr_dir: &Path) -> Vec<Value> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let caption = truncate_chars(raw_cap, 200);
-            objects.push(json!({
+            let idx = bbox_idx.get_or_insert_with(|| BlockBboxIndex::load(ocr_dir));
+            let mut combined: Option<[f64; 4]> = entry
+                .get("bbox_norm")
+                .and_then(|v| normalize_bbox_value(v, Some((1.0, 1.0))));
+            for bid_key in ["caption_block_id", "legend_block_id", "asset_block_id"] {
+                if let Some(bid) = entry.get(bid_key).and_then(json_id_to_string) {
+                    if let Some(r) = idx.lookup(page, &bid) {
+                        union_bbox(&mut combined, r);
+                    }
+                }
+            }
+            if let Some(arr) = entry.get("asset_block_ids").and_then(|v| v.as_array()) {
+                for bid_val in arr {
+                    if let Some(bid) = json_id_to_string(bid_val) {
+                        if let Some(r) = idx.lookup(page, &bid) {
+                            union_bbox(&mut combined, r);
+                        }
+                    }
+                }
+            }
+            for bbox_key in ["render_bbox", "asset_bbox", "bbox"] {
+                if let Some(bv) = entry.get(bbox_key) {
+                    if let Some(r) = idx.normalize_on_page(page, bv) {
+                        union_bbox(&mut combined, r);
+                    }
+                }
+            }
+            if let Some(ma) = entry.get("matched_assets").and_then(|v| v.as_array()) {
+                for asset in ma {
+                    let apage = asset.get("page").and_then(|v| v.as_i64()).unwrap_or(page);
+                    if apage == page {
+                        if let Some(bv) = asset.get("bbox") {
+                            if let Some(r) = idx.normalize_on_page(page, bv) {
+                                union_bbox(&mut combined, r);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut obj_val = json!({
                 "id": oid,
                 "kind": kind,
                 "page": page,
                 "caption": caption,
-            }));
+            });
+            if let Some(rect) = combined {
+                if let Some(map) = obj_val.as_object_mut() {
+                    map.insert("bbox_norm".to_string(), json!(rect));
+                }
+            }
+            objects.push(obj_val);
         }
     }
     objects
@@ -3896,6 +4129,114 @@ mod tests {
             assert!(!stale.usable, "db_ocr_status={lagging}");
             assert!(stale.derived_stale, "db_ocr_status={lagging}");
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_compact_structure_tree_resolves_legacy_same_page_heading_bboxes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-tree-bbox-legacy-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let idx_dir = tmp.join("index");
+        let struc_dir = tmp.join("structure");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&struc_dir).unwrap();
+
+        fs::write(
+            struc_dir.join("blocks.structured.jsonl"),
+            concat!(
+                r#"{"page":2,"block_id":"7","bbox":[100,160,350,200],"page_width":1000,"page_height":2000}"#,
+                "\n",
+                r#"{"page":2,"block_id":"11","bbox":[100,1160,300,1200],"page_width":1000,"page_height":2000}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            idx_dir.join("structure-tree.json"),
+            r#"{"nodes":[
+                {"node_id":"sec:p2:7","title":"Introduction","level":2,"page":2,"block_id":"7","page_span":[2,2],"children":[]},
+                {"node_id":"sec:p2:11","title":"Methods","level":2,"page":2,"block_id":"11","page_span":[2,4],"children":[]}
+            ]}"#,
+        )
+        .unwrap();
+
+        let tree = load_compact_structure_tree(&tmp, None, "TESTKEY").unwrap();
+        let nodes = tree["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0]["bbox_norm"], json!([0.1, 0.08, 0.35, 0.1]));
+        assert_eq!(nodes[1]["bbox_norm"], json!([0.1, 0.58, 0.3, 0.6]));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_compact_structure_tree_prefers_inline_bbox_norm_without_blocks_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-tree-bbox-inline-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let idx_dir = tmp.join("index");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::write(
+            idx_dir.join("structure-tree.json"),
+            r#"{"nodes":[{"node_id":"sec:p3:5","title":"Electroencephalogram","level":3,"page":3,"block_id":"5","page_span":[3,3],"bbox_norm":[0.09,0.25,0.28,0.27],"children":[]}]}"#,
+        )
+        .unwrap();
+
+        let tree = load_compact_structure_tree(&tmp, None, "TESTKEY").unwrap();
+        let nodes = tree["nodes"].as_array().unwrap();
+        assert_eq!(nodes[0]["bbox_norm"], json!([0.09, 0.25, 0.28, 0.27]));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_object_catalog_resolves_figure_and_table_union_bboxes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-obj-bbox-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let struc_dir = tmp.join("structure");
+        fs::create_dir_all(&struc_dir).unwrap();
+        fs::write(
+            struc_dir.join("blocks.structured.jsonl"),
+            concat!(
+                r#"{"page":5,"block_id":"4","bbox":[100,200,900,260],"page_width":1000,"page_height":2000}"#,
+                "\n",
+                r#"{"page":9,"block_id":"5","bbox":[120,1400,880,1480],"page_width":1000,"page_height":2000}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            struc_dir.join("figure_inventory.json"),
+            r#"{"matched_figures":[{"figure_id":"figure_001","page":9,"text":"Figure 1. AUC","legend_block_id":"5","matched_assets":[{"page":9,"block_id":"6","bbox":[150,800,850,1380]}]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            struc_dir.join("table_inventory.json"),
+            r#"{"matched_tables":[{"table_id":"table_001","page":5,"caption_text":"Table 1. Cohort","caption_block_id":"4","render_bbox":[100,280,900,900]}]}"#,
+        )
+        .unwrap();
+
+        let objs = load_object_catalog(&tmp);
+        assert_eq!(objs.len(), 2);
+        assert_eq!(objs[0]["id"], "figure_001");
+        assert_eq!(objs[0]["bbox_norm"], json!([0.12, 0.4, 0.88, 0.74]));
+        assert_eq!(objs[1]["id"], "table_001");
+        assert_eq!(objs[1]["bbox_norm"], json!([0.1, 0.1, 0.9, 0.45]));
 
         let _ = fs::remove_dir_all(&tmp);
     }

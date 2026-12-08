@@ -6,6 +6,70 @@ from typing import Any
 from paperforge.core.io import write_json
 
 
+def _normalize_bbox_rect(raw: Any, pw: Any, ph: Any) -> list[float] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) < 4:
+        return None
+    try:
+        x0, y0, x1, y1 = float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3])
+    except (TypeError, ValueError):
+        return None
+    if not (x1 > x0 and y1 > y0):
+        return None
+    if max(abs(x0), abs(y0), abs(x1), abs(y1)) <= 1.001:
+        nx0, ny0, nx1, ny1 = x0, y0, x1, y1
+    else:
+        try:
+            w, h = float(pw), float(ph)
+        except (TypeError, ValueError):
+            return None
+        if not (w > 0 and h > 0):
+            return None
+        nx0, ny0, nx1, ny1 = x0 / w, y0 / h, x1 / w, y1 / h
+    nx0 = max(0.0, min(1.0, nx0))
+    ny0 = max(0.0, min(1.0, ny0))
+    nx1 = max(0.0, min(1.0, nx1))
+    ny1 = max(0.0, min(1.0, ny1))
+    if not (nx1 > nx0 and ny1 > ny0):
+        return None
+    return [round(nx0, 4), round(ny0, 4), round(nx1, 4), round(ny1, 4)]
+
+
+def _strip_block_id_prefix(raw_id: str) -> str:
+    if raw_id.startswith("p") and ":" in raw_id:
+        return raw_id.split(":", 1)[1]
+    if raw_id.startswith("p") and "_b" in raw_id:
+        return raw_id.split("_b", 1)[1]
+    return raw_id
+
+
+def _build_bbox_index(structured_blocks: list[dict[str, Any]]) -> dict[tuple[int, str], list[float]]:
+    index: dict[tuple[int, str], list[float]] = {}
+    for blk in structured_blocks:
+        page_val = blk.get("page")
+        bid_val = blk.get("block_id")
+        if page_val is None or bid_val is None:
+            continue
+        try:
+            page = int(page_val)
+        except (TypeError, ValueError):
+            continue
+        pw = blk.get("page_width") or blk.get("image_width")
+        ph = blk.get("page_height") or blk.get("image_height")
+        rect = _normalize_bbox_rect(blk.get("bbox_norm"), 1.0, 1.0) or _normalize_bbox_rect(
+            blk.get("bbox"), pw, ph
+        )
+        if rect is None:
+            continue
+        bid_str = str(bid_val).strip()
+        if not bid_str:
+            continue
+        index.setdefault((page, bid_str), rect)
+        bare = _strip_block_id_prefix(bid_str)
+        if bare and bare != bid_str:
+            index.setdefault((page, bare), rect)
+    return index
+
+
 def build_structure_tree(
     heading_events: list[dict[str, Any]],
     emitted_block_events: list[dict[str, Any]],
@@ -60,6 +124,7 @@ def build_structure_tree(
         return {"paper_id": paper_id, "nodes": []}
 
     heading_events = sorted(heading_events, key=lambda h: h["emitted_order"])
+    bbox_index = _build_bbox_index(structured_blocks)
 
     # ── stack algorithm ──
     root_nodes: list[dict[str, Any]] = []
@@ -88,6 +153,12 @@ def build_structure_tree(
             "children": [],
             "objects": [],
         }
+        bid_str = str(h["block_id"]).strip()
+        bbox_norm = bbox_index.get((int(h["page"]), bid_str)) or bbox_index.get(
+            (int(h["page"]), _strip_block_id_prefix(bid_str))
+        )
+        if bbox_norm is not None:
+            node["bbox_norm"] = bbox_norm
         while stack and stack[-1]["level"] >= h["markdown_level"]:
             stack.pop()
         if stack:
@@ -188,6 +259,12 @@ def build_structure_tree(
             "children": [],
             "objects": [],
         }
+        open_bid = str(pre_body_events[0]["block_id"]).strip()
+        open_bbox = bbox_index.get((first_page, open_bid)) or bbox_index.get(
+            (first_page, _strip_block_id_prefix(open_bid))
+        )
+        if open_bbox is not None:
+            opening_node["bbox_norm"] = open_bbox
         root_nodes.insert(0, opening_node)
 
     paper_id = structured_blocks[0].get("paper_id", "") if structured_blocks else ""

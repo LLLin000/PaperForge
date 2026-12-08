@@ -20680,6 +20680,51 @@ body.theme-dark.pf-theme-obsidian,
   animation: pf-ev-focus-pulse 1.2s var(--pf-ease-out, ease-out);
 }
 
+.pf-pdf-toc-jump-flash {
+  position: absolute;
+  pointer-events: none;
+  z-index: 24;
+  mix-blend-mode: multiply;
+  box-sizing: border-box;
+  animation: pf-toc-jump-fade 950ms var(--pf-ease-out, ease-out) forwards;
+}
+
+.pf-pdf-toc-jump-flash::before {
+  content: "";
+  position: absolute;
+  left: -10px;
+  top: -2px;
+  bottom: -2px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--pf-accent, var(--interactive-accent, #5b45c9));
+}
+
+.pf-pdf-toc-jump-flash::after {
+  content: "";
+  position: absolute;
+  inset: -3px -6px;
+  border-radius: 6px;
+  background: rgba(91, 69, 201, 0.09);
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, var(--interactive-accent, #5b45c9)) 10%,
+    transparent
+  );
+}
+
+@keyframes pf-toc-jump-fade {
+  0% {
+    opacity: 1;
+  }
+  65% {
+    opacity: 0.75;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
 .pf-pdf-evidence-focus-tag {
   position: absolute;
   padding: 1px 6px;

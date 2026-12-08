@@ -102,6 +102,7 @@ vi.mock("obsidian", () => ({
 }));
 
 import { PaperForgePdfView } from "../src/views/pdf-annotator";
+import { PaperForgeClient } from "../src/client/paperforge-client";
 import { setLanguage } from "../src/i18n";
 
 function makeBaseContext(annotations: any[] = [], pageCount = 1) {
@@ -998,6 +999,233 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
     } finally {
       (dom.window.HTMLElement.prototype as any).scrollIntoView =
         origScrollIntoView;
+      vi.useRealTimers();
+    }
+  });
+
+  it("daemonRebuildPaperStructure unwraps direct submit_job response and _triggerStructureReparse polls until completion", async () => {
+    const rpcMock = vi.fn().mockResolvedValue(
+      JSON.stringify({
+        accepted: true,
+        coalesced: false,
+        trace_id: "tr_1",
+        job: {
+          job_id: "job_123_1",
+          status: "running",
+          kind: "ocr.rebuild_structure",
+        },
+      })
+    );
+    const client = new PaperForgeClient({ transport: { rpc: rpcMock } as any });
+    const res = await client.daemonRebuildPaperStructure("2AGGSMVQ", false);
+    expect(res).toMatchObject({
+      accepted: true,
+      coalesced: false,
+      job_id: "job_123_1",
+    });
+
+    // Also supports wrapped { ok: true, data: ... } responses
+    rpcMock.mockResolvedValueOnce(
+      JSON.stringify({
+        ok: true,
+        data: { accepted: true, job_id: "job_wrapped" },
+      })
+    );
+    const wrapped = await client.daemonRebuildPaperStructure("2AGGSMVQ", true);
+    expect(wrapped).toMatchObject({ accepted: true, job_id: "job_wrapped" });
+
+    // Verify _triggerStructureReparse waits for job completion and shows done notice (not failed)
+    vi.useFakeTimers();
+    try {
+      let pollCount = 0;
+      const listJobsMock = vi.fn().mockImplementation(async () => {
+        pollCount += 1;
+        if (pollCount === 1) {
+          return { active: [{ job_id: "job_123_1" }], recent: [] };
+        }
+        return {
+          active: [],
+          recent: [{ job_id: "job_123_1", status: "succeeded" }],
+        };
+      });
+      const fakeViewClient: any = {
+        daemonRebuildPaperStructure: vi.fn().mockResolvedValue(res),
+        daemonListJobs: listJobsMock,
+        paperBoard: vi.fn().mockResolvedValue(null),
+      };
+      const view = new PaperForgePdfView({} as any, {
+        getClient: () => fakeViewClient,
+      });
+      view.app = {
+        vault: { adapter: { getResourcePath: (p: string) => p } },
+        workspace: { on: vi.fn().mockReturnValue({}), offref: vi.fn() },
+      } as any;
+      setLanguage(view.app, "zh");
+      const loadOutlineSpy = vi
+        .spyOn(view as any, "_loadTocOutline")
+        .mockResolvedValue(undefined);
+      vi.spyOn(view as any, "_renderSidebarBody").mockImplementation(() => {});
+
+      const p = (view as any)._triggerStructureReparse("2AGGSMVQ", false);
+      await vi.advanceTimersByTimeAsync(1000);
+      await p;
+      expect(listJobsMock).toHaveBeenCalledTimes(2);
+      expect(loadOutlineSpy).toHaveBeenCalledTimes(1);
+      expect(
+        notices.some((n) => String(n.msg).includes("结构化目录已更新"))
+      ).toBe(true);
+      expect(notices.some((n) => String(n.msg).includes("失败"))).toBe(false);
+
+      // Verify failed background job surfaces failure notice instead of success
+      notices.length = 0;
+      listJobsMock.mockResolvedValueOnce({
+        active: [],
+        recent: [{ job_id: "job_123_1", status: "failed" }],
+      });
+      const pFail = (view as any)._triggerStructureReparse("2AGGSMVQ", false);
+      await vi.advanceTimersByTimeAsync(500);
+      await pFail;
+      expect(
+        notices.some((n) => String(n.msg).includes("重新解析结构失败"))
+      ).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("jumps to intra-page y/x coordinates with flash when clicking same-page TOC headings and objects", async () => {
+    vi.useFakeTimers();
+    try {
+      const fakeClient: any = {
+        paperBoard: vi.fn().mockResolvedValue({
+          paper: { index_status: "indexed" },
+          tier1_inventory: {
+            index_status: "indexed",
+            structure_valid: true,
+            structure_tree: {
+              nodes: [
+                {
+                  title: "Introduction",
+                  depth: 1,
+                  level: 2,
+                  page_span: [2, 2],
+                  bbox_norm: [0.08, 0.1, 0.35, 0.13],
+                },
+                {
+                  title: "Methods",
+                  depth: 1,
+                  level: 2,
+                  page_span: [2, 4],
+                  bbox_norm: [0.52, 0.58, 0.78, 0.61],
+                },
+              ],
+            },
+            objects: [
+              {
+                id: "figure_001",
+                kind: "figure",
+                page: 2,
+                caption: "Figure 1. Cohort flow",
+                bbox_norm: [0.1, 0.72, 0.9, 0.92],
+              },
+            ],
+          },
+        }),
+      };
+
+      const view = new PaperForgePdfView({} as any, {
+        getClient: () => fakeClient,
+      });
+      view.app = {
+        vault: { adapter: { getResourcePath: (p: string) => p } },
+        workspace: { on: vi.fn().mockReturnValue({}), offref: vi.fn() },
+      } as any;
+      setLanguage(view.app, "zh");
+
+      const root = dom.window.document.createElement("div");
+      const scrollEl = dom.window.document.createElement("div");
+      const page2 = dom.window.document.createElement("div");
+      page2.className = "pf-pdf-page";
+      root.appendChild(scrollEl);
+      scrollEl.appendChild(page2);
+      const sidebarBody = dom.window.document.createElement("div");
+      root.appendChild(sidebarBody);
+
+      Object.defineProperty(page2, "clientHeight", {
+        value: 1000,
+        configurable: true,
+      });
+      Object.defineProperty(page2, "clientWidth", {
+        value: 800,
+        configurable: true,
+      });
+      Object.defineProperty(page2, "offsetTop", {
+        value: 1000,
+        configurable: true,
+      });
+      Object.defineProperty(page2, "offsetLeft", {
+        value: 0,
+        configurable: true,
+      });
+      Object.defineProperty(scrollEl, "clientWidth", {
+        value: 800,
+        configurable: true,
+      });
+      Object.defineProperty(scrollEl, "scrollWidth", {
+        value: 800,
+        configurable: true,
+      });
+
+      const scrollCalls: Array<{ top?: number; left?: number }> = [];
+      (scrollEl as any).scrollTo = (opts: ScrollToOptions) => {
+        scrollCalls.push({ top: opts.top, left: opts.left });
+      };
+
+      (view as any)._scrollEl = scrollEl;
+      (view as any)._pageEls.set(2, page2);
+      (view as any)._state = { paperKey: "2ZBAK9VY", page: 1 };
+      (view as any)._sidebarTab = "toc";
+      (view as any)._sidebarContentEl = sidebarBody;
+
+      await (view as any)._loadTocOutline();
+      (view as any)._renderSidebarBody();
+
+      const tocRows = sidebarBody.querySelectorAll(
+        ".pf-pdf-toc-row:not(.pf-pdf-toc-obj-row)"
+      ) as NodeListOf<HTMLButtonElement>;
+      expect(tocRows.length).toBe(2);
+
+      // Click Introduction (y=0.10 -> 1000 + 100 - 28 = 1072) and Methods (y=0.58 -> 1000 + 580 - 28 = 1552)
+      tocRows[0].click();
+      tocRows[1].click();
+      expect(scrollCalls[0]).toEqual({ top: 1072, left: undefined });
+      expect(scrollCalls[1]).toEqual({ top: 1552, left: undefined });
+
+      // Flash box is rendered inside page2 and clears after 950ms
+      const flashEl = page2.querySelector(
+        ".pf-pdf-toc-jump-flash"
+      ) as HTMLElement | null;
+      expect(flashEl).not.toBeNull();
+      expect(parseFloat(flashEl!.style.top)).toBeCloseTo(58, 1);
+      await vi.advanceTimersByTimeAsync(960);
+      expect(page2.querySelector(".pf-pdf-toc-jump-flash")).toBeNull();
+
+      // Under horizontal overflow, right-column heading (x0=0.52) also scrolls left
+      Object.defineProperty(scrollEl, "scrollWidth", {
+        value: 1400,
+        configurable: true,
+      });
+      tocRows[1].click();
+      expect(scrollCalls[2]).toEqual({ top: 1552, left: 388 });
+
+      // Clicking Figure/Table catalog item scrolls to its bbox_norm y=0.72 -> 1000 + 720 - 28 = 1692
+      const objRow = sidebarBody.querySelector(
+        '[data-pf-testid="pdf-toc-object-row"]'
+      ) as HTMLButtonElement | null;
+      expect(objRow).not.toBeNull();
+      objRow!.click();
+      expect(scrollCalls[3]?.top).toBe(1692);
+    } finally {
       vi.useRealTimers();
     }
   });

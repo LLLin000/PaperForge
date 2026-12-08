@@ -205,12 +205,14 @@ export class PaperForgePdfView extends ItemView {
     page: number;
     endPage?: number;
     depth: number;
+    bbox?: number[];
   }> = [];
   private _boardObjects: Array<{
     id: string;
     kind: string;
     page: number;
     caption: string;
+    bbox?: number[];
   }> = [];
   private _boardHasStructure = false;
   private _lazyStructureTriggeredKeys = new Set<string>();
@@ -337,6 +339,8 @@ export class PaperForgePdfView extends ItemView {
     label?: string;
   } | null = null;
   private _evidenceFocusTimer: ReturnType<typeof setTimeout> | null = null;
+  private _tocJumpFlashTimer: ReturnType<typeof setTimeout> | null = null;
+  private _tocJumpFlashEl: HTMLElement | null = null;
   private _evidenceFocusFadeTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: PdfPluginHost) {
@@ -620,6 +624,7 @@ export class PaperForgePdfView extends ItemView {
 
   async onClose(): Promise<void> {
     this._clearEvidenceFocus();
+    this._clearTocJumpFlash();
     if (this._searchDebounceTimer) {
       clearTimeout(this._searchDebounceTimer);
       this._searchDebounceTimer = null;
@@ -4513,6 +4518,7 @@ export class PaperForgePdfView extends ItemView {
       page: number;
       endPage?: number;
       depth: number;
+      bbox?: number[];
     }> = [];
     this._boardObjects = [];
     this._boardHasStructure = false;
@@ -4561,6 +4567,7 @@ export class PaperForgePdfView extends ItemView {
               title?: string;
               depth?: number;
               page_span?: number[];
+              bbox_norm?: number[];
             }>;
           } | null;
           objects?: Array<{
@@ -4568,6 +4575,7 @@ export class PaperForgePdfView extends ItemView {
             kind?: string;
             page?: number;
             caption?: string;
+            bbox_norm?: number[];
           }>;
         };
       } | null>;
@@ -4599,6 +4607,23 @@ export class PaperForgePdfView extends ItemView {
             assetState !== "corrupt" &&
             assetState !== "stale";
           if (structureUsable) {
+            const validNormRect = (raw: unknown): number[] | undefined => {
+              if (!Array.isArray(raw) || raw.length < 4) return undefined;
+              const nums = raw.slice(0, 4).map((v) => Number(v));
+              if (nums.some((n) => !Number.isFinite(n))) return undefined;
+              const [x0, y0, x1, y1] = nums;
+              if (
+                x0 < 0 ||
+                y0 < 0 ||
+                x1 > 1 ||
+                y1 > 1 ||
+                x1 <= x0 ||
+                y1 <= y0
+              ) {
+                return undefined;
+              }
+              return [x0, y0, x1, y1];
+            };
             const rawObjs = inv?.objects;
             if (Array.isArray(rawObjs)) {
               for (const o of rawObjs) {
@@ -4610,6 +4635,7 @@ export class PaperForgePdfView extends ItemView {
                   kind: String(o.kind || "figure"),
                   page,
                   caption: String(o.caption || ""),
+                  bbox: validNormRect(o.bbox_norm),
                 });
               }
               const extractObjNum = (obj: {
@@ -4685,6 +4711,9 @@ export class PaperForgePdfView extends ItemView {
                   page,
                   endPage,
                   depth,
+                  bbox: validNormRect(
+                    (node as { bbox_norm?: unknown }).bbox_norm
+                  ),
                 });
               }
               this._boardHasStructure = items.length > 0;
@@ -4778,19 +4807,38 @@ export class PaperForgePdfView extends ItemView {
         return;
       }
       const jobId = res.job_id;
+      let jobFailed = false;
       if (jobId) {
-        for (let i = 0; i < 70; i++) {
+        for (let i = 0; i < 240; i++) {
           await new Promise<void>((r) => window.setTimeout(r, 350));
           try {
             const jobs = await client.daemonListJobs(true);
             const stillRunning = Array.isArray(jobs?.active)
               ? jobs.active.some((j) => j.job_id === jobId)
               : false;
-            if (!stillRunning) break;
+            if (!stillRunning) {
+              const finished = Array.isArray(jobs?.recent)
+                ? jobs.recent.find((j) => j.job_id === jobId)
+                : undefined;
+              if (
+                finished &&
+                (finished.status === "failed" ||
+                  finished.status === "cancelled")
+              ) {
+                jobFailed = true;
+              }
+              break;
+            }
           } catch {
             break;
           }
         }
+      }
+      if (jobFailed) {
+        if (!silent) {
+          new Notice(t("pdf_toc_reparse_failed"));
+        }
+        return;
       }
       await this._loadTocOutline();
       if (!silent) {
@@ -4858,7 +4906,14 @@ export class PaperForgePdfView extends ItemView {
               : `P${item.page}`,
         });
         row.addEventListener("click", () => {
-          this.scrollToPage(item.page);
+          if (item.bbox) {
+            this.scrollToPage(item.page, undefined, item.bbox, {
+              topMargin: 28,
+              flashTarget: true,
+            });
+          } else {
+            this.scrollToPage(item.page);
+          }
         });
       }
     }
@@ -4894,7 +4949,14 @@ export class PaperForgePdfView extends ItemView {
           text: `P${obj.page}`,
         });
         row.addEventListener("click", () => {
-          this.scrollToPage(obj.page);
+          if (obj.bbox) {
+            this.scrollToPage(obj.page, undefined, obj.bbox, {
+              topMargin: 28,
+              flashTarget: true,
+            });
+          } else {
+            this.scrollToPage(obj.page);
+          }
         });
       }
     }
@@ -5583,10 +5645,42 @@ export class PaperForgePdfView extends ItemView {
     }, 3300);
   }
 
+  private _clearTocJumpFlash(): void {
+    if (this._tocJumpFlashTimer) {
+      clearTimeout(this._tocJumpFlashTimer);
+      this._tocJumpFlashTimer = null;
+    }
+    if (this._tocJumpFlashEl) {
+      this._tocJumpFlashEl.remove();
+      this._tocJumpFlashEl = null;
+    }
+  }
+
+  private _renderTocJumpFlash(pageEl: HTMLElement, rect: number[]): void {
+    this._clearTocJumpFlash();
+    const doc = pageEl.ownerDocument;
+    const flash = doc.createElement("div");
+    flash.className = "pf-pdf-toc-jump-flash";
+    flash.style.left = `${(rect[0] * 100).toFixed(2)}%`;
+    flash.style.top = `${(rect[1] * 100).toFixed(2)}%`;
+    flash.style.width = `${Math.max(1.5, (rect[2] - rect[0]) * 100).toFixed(2)}%`;
+    flash.style.height = `${Math.max(0.8, (rect[3] - rect[1]) * 100).toFixed(2)}%`;
+    pageEl.appendChild(flash);
+    this._tocJumpFlashEl = flash;
+    this._tocJumpFlashTimer = setTimeout(() => {
+      if (this._tocJumpFlashEl === flash) {
+        flash.remove();
+        this._tocJumpFlashEl = null;
+      }
+      this._tocJumpFlashTimer = null;
+    }, 950);
+  }
+
   public scrollToPage(
     page: number,
     annId?: string,
-    focusRect?: number[]
+    focusRect?: number[],
+    opts?: { topMargin?: number; flashTarget?: boolean }
   ): void {
     this._currentPage = page;
     if (this._pageInputEl) {
@@ -5623,23 +5717,60 @@ export class PaperForgePdfView extends ItemView {
     }
 
     if (el) {
-      if (
-        focusRect &&
-        focusRect.length >= 4 &&
-        this._scrollEl &&
-        el.clientHeight > 0
-      ) {
-        const targetTop =
-          el.offsetTop +
-          Math.max(0, Math.round(focusRect[1] * el.clientHeight) - 120);
-        if (typeof this._scrollEl.scrollTo === "function") {
-          this._scrollEl.scrollTo({ top: targetTop, behavior: "smooth" });
-        } else {
-          this._scrollEl.scrollTop = targetTop;
+      if (focusRect && focusRect.length >= 4 && this._scrollEl) {
+        const scRect = this._scrollEl.getBoundingClientRect?.();
+        const elRect = el.getBoundingClientRect?.();
+        const hasRectGeom =
+          scRect && elRect && elRect.height > 0 && scRect.height > 0;
+        const pageHeight = hasRectGeom ? elRect.height : el.clientHeight;
+        const pageWidth = hasRectGeom ? elRect.width : el.clientWidth;
+        if (pageHeight > 0) {
+          const pageTopInScroll = hasRectGeom
+            ? this._scrollEl.scrollTop + (elRect.top - scRect.top)
+            : el.offsetTop;
+          const topMargin = opts?.topMargin ?? 120;
+          const targetTop = Math.max(
+            0,
+            Math.round(pageTopInScroll + focusRect[1] * pageHeight - topMargin)
+          );
+          const hasHOverflow =
+            this._scrollEl.scrollWidth > this._scrollEl.clientWidth + 4 &&
+            pageWidth > 0;
+          const scrollOpts: ScrollToOptions = {
+            top: targetTop,
+            behavior: "smooth",
+          };
+          if (hasHOverflow) {
+            const pageLeftInScroll = hasRectGeom
+              ? this._scrollEl.scrollLeft + (elRect.left - scRect.left)
+              : el.offsetLeft;
+            const maxScrollLeft = Math.max(
+              0,
+              this._scrollEl.scrollWidth - this._scrollEl.clientWidth
+            );
+            scrollOpts.left = Math.max(
+              0,
+              Math.min(
+                maxScrollLeft,
+                Math.round(pageLeftInScroll + focusRect[0] * pageWidth - 28)
+              )
+            );
+          }
+          if (typeof this._scrollEl.scrollTo === "function") {
+            this._scrollEl.scrollTo(scrollOpts);
+          } else {
+            this._scrollEl.scrollTop = targetTop;
+            if (scrollOpts.left !== undefined) {
+              this._scrollEl.scrollLeft = scrollOpts.left;
+            }
+          }
+          if (opts?.flashTarget) {
+            this._renderTocJumpFlash(el, focusRect);
+          }
+          return;
         }
-      } else {
-        el.scrollIntoView?.({ behavior: "smooth", block: "start" });
       }
+      el.scrollIntoView?.({ behavior: "smooth", block: "start" });
     }
   }
 }

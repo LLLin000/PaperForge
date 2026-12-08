@@ -395,6 +395,7 @@ export interface PaperBoardDto {
         level?: number;
         page_span?: number[];
         document_order?: number;
+        bbox_norm?: number[];
       }>;
     } | null;
     objects?: Array<{
@@ -402,6 +403,7 @@ export interface PaperBoardDto {
       kind?: string;
       page?: number;
       caption?: string;
+      bbox_norm?: number[];
     }>;
   };
   tier2_user_signals?: Record<string, unknown>;
@@ -2290,7 +2292,7 @@ export class PaperForgeClient {
     } else {
       argv.push("--all");
     }
-    return this._executePfResult<IndexPlanDto>(argv, { timeoutMs: 20000 });
+    return this._executePfResult<IndexPlanDto>(argv, { timeoutMs: 60000 });
   }
 
   /** Fast read-only Rust paper-board projection (<5ms). */
@@ -3763,7 +3765,13 @@ export class PaperForgeClient {
   async daemonRebuildPaperStructure(
     key: string,
     lazy = false
-  ): Promise<{ accepted?: boolean; reason?: string; job_id?: string } | null> {
+  ): Promise<{
+    accepted?: boolean;
+    coalesced?: boolean;
+    reason?: string;
+    job_id?: string;
+    job?: DaemonJobDto;
+  } | null> {
     if (typeof this._transport.rpc !== "function") {
       return null;
     }
@@ -3773,12 +3781,29 @@ export class PaperForgeClient {
         key,
         lazy,
       });
-      const parsed = JSON.parse(raw) as {
-        ok?: boolean;
-        data?: { accepted?: boolean; reason?: string; job_id?: string };
+      type RebuildPayload = {
+        accepted?: boolean;
+        coalesced?: boolean;
+        reason?: string;
+        job_id?: string;
+        job?: DaemonJobDto;
       };
-      if (parsed?.ok && parsed.data) {
-        return parsed.data;
+      const parsed = JSON.parse(raw) as RebuildPayload & {
+        ok?: boolean;
+        data?: RebuildPayload;
+      };
+      const payload = parsed?.ok && parsed.data ? parsed.data : parsed;
+      if (payload && typeof payload.accepted === "boolean") {
+        const jobId = payload.job_id ?? payload.job?.job_id;
+        return {
+          accepted: payload.accepted,
+          ...(payload.coalesced !== undefined
+            ? { coalesced: payload.coalesced }
+            : {}),
+          ...(payload.reason ? { reason: payload.reason } : {}),
+          ...(jobId ? { job_id: jobId } : {}),
+          ...(payload.job ? { job: payload.job } : {}),
+        };
       }
     } catch {
       // Non-blocking fallback
