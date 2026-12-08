@@ -106,6 +106,12 @@ export function formatHumanError(
     return t("err_human_model_not_found");
   }
   if (
+    lower.includes("paperforge command timed out") ||
+    lower.includes("paperforge job.stream rpc timed out")
+  ) {
+    return t("err_human_local_timeout");
+  }
+  if (
     lower.includes("etimedout") ||
     lower.includes("timed out") ||
     lower.includes("timeout") ||

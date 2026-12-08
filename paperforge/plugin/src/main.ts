@@ -1454,7 +1454,7 @@ export default class PaperForgePlugin extends Plugin {
       );
     } catch (err) {
       new Notice(
-        `${t("base_run_selected_index") || "建立索引"}预检失败，已中止上传：${formatHumanError(err)}`,
+        `${t("base_run_selected_index") || "建立索引"}预检失败，已中止：${formatHumanError(err)}`,
         7000
       );
       return;

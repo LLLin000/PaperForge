@@ -1663,6 +1663,8 @@ const LANG: Record<string, Record<string, string>> = {
       "Required file or directory was not found. Check your path configuration.",
     err_human_daemon_restarting:
       "Compute engine is restarting after an update — status will recover automatically in a moment.",
+    err_human_local_timeout:
+      "Local compute engine response timed out (background tasks may be busy). Please retry in a moment.",
     err_human_generic: "Operation did not complete. Please retry.",
     daemon_job_kind_ocr: "OCR Fulltext",
     daemon_job_kind_embed: "Smart Retrieval",
@@ -3726,6 +3728,8 @@ const LANG: Record<string, Record<string, string>> = {
     err_human_file_missing: "未找到所需文件或目录，请检查路径设置。",
     err_human_daemon_restarting:
       "计算引擎正在热更新重启，状态将在几秒内自动恢复。",
+    err_human_local_timeout:
+      "本地计算引擎响应超时（后台任务可能较忙），请稍后重试。",
     err_human_generic: "操作未完成，请重试。",
     daemon_job_kind_ocr: "OCR 全文解析",
     daemon_job_kind_embed: "智能检索索引",
