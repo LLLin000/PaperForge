@@ -152,6 +152,7 @@ export class PaperForgeStatusView extends ItemView {
   _searchQuery = "";
   _searchRequestInput = "";
   _searchResultsEl: HTMLElement | null = null;
+  _searchResultsHeadingEl: HTMLElement | null = null;
   _searchTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   private _searchComposing = false;
   _recordResultsEl: HTMLElement | null = null;
@@ -375,6 +376,7 @@ export class PaperForgeStatusView extends ItemView {
     this._searchInput = null;
     this._searchEnterHintEl = null;
     this._searchResultsEl = null;
+    this._searchResultsHeadingEl = null;
     this._recordResultsEl = null;
     this._searchState = "idle";
     this._searchResults = null;
@@ -3272,69 +3274,71 @@ export class PaperForgeStatusView extends ItemView {
         cls: "paperforge-workflow-toggle-hint",
         text: tf.hint,
       });
-      cb.addEventListener("change", async () => {
-        const newVal = cb.checked;
-        const client = this._getClient();
-        if (!client) {
-          this._setRecoveryError(
-            t("dash_backend_unavailable") || "后端不可用",
-            t("backend_missing_body") || "",
-            [
-              {
-                label: t("backend_missing_btn") || "打开设置",
-                primary: true,
-                run: () => {
-                  const pf = (
-                    this.app as unknown as {
-                      plugins?: {
-                        plugins?: Record<
-                          string,
-                          { openSetupJourney?: () => boolean }
-                        >;
-                      };
-                    }
-                  )?.plugins?.plugins?.["paperforge"];
-                  pf?.openSetupJourney?.();
+      cb.addEventListener("change", () => {
+        void (async () => {
+          const newVal = cb.checked;
+          const client = this._getClient();
+          if (!client) {
+            this._setRecoveryError(
+              t("dash_backend_unavailable") || "后端不可用",
+              t("backend_missing_body") || "",
+              [
+                {
+                  label: t("backend_missing_btn") || "打开设置",
+                  primary: true,
+                  run: () => {
+                    const pf = (
+                      this.app as unknown as {
+                        plugins?: {
+                          plugins?: Record<
+                            string,
+                            { openSetupJourney?: () => boolean }
+                          >;
+                        };
+                      }
+                    )?.plugins?.plugins?.["paperforge"];
+                    pf?.openSetupJourney?.();
+                  },
                 },
-              },
-            ]
-          );
-          cb.checked = !newVal;
-          return;
-        }
-        try {
-          // Python authority: the note frontmatter is Python's own
-          // literature note — the client passes key/field/value only
-          // (final-leaf census: processFrontMatter retired).
-          await client.setNoteFlag(
-            key!,
-            tf.key as "do_ocr" | "analyze",
-            newVal
-          );
-          this._clearRecoveryError();
-          this._patchCachedEntry(key!, { [tf.key]: newVal });
-          this._currentPaperEntry = patchEntryWorkflowState(
-            this._currentPaperEntry,
-            { [tf.key]: newVal }
-          );
-        } catch (err: any) {
-          // fail closed: revert the checkbox, never leave a lying UI state
-          cb.checked = !newVal;
-          this._setRecoveryError(
-            t("dash_status_update_failed"),
-            formatHumanError(err),
-            [
-              {
-                label: t("dash_recovery_retry"),
-                primary: true,
-                run: () => {
-                  cb.checked = newVal;
-                  cb.dispatchEvent(new Event("change"));
+              ]
+            );
+            cb.checked = !newVal;
+            return;
+          }
+          try {
+            // Python authority: the note frontmatter is Python's own
+            // literature note — the client passes key/field/value only
+            // (final-leaf census: processFrontMatter retired).
+            await client.setNoteFlag(
+              key!,
+              tf.key as "do_ocr" | "analyze",
+              newVal
+            );
+            this._clearRecoveryError();
+            this._patchCachedEntry(key!, { [tf.key]: newVal });
+            this._currentPaperEntry = patchEntryWorkflowState(
+              this._currentPaperEntry,
+              { [tf.key]: newVal }
+            );
+          } catch (err: any) {
+            // fail closed: revert the checkbox, never leave a lying UI state
+            cb.checked = !newVal;
+            this._setRecoveryError(
+              t("dash_status_update_failed"),
+              formatHumanError(err),
+              [
+                {
+                  label: t("dash_recovery_retry"),
+                  primary: true,
+                  run: () => {
+                    cb.checked = newVal;
+                    cb.dispatchEvent(new Event("change"));
+                  },
                 },
-              },
-            ]
-          );
-        }
+              ]
+            );
+          }
+        })();
       });
     }
     const health = entry.health || {};
@@ -4857,7 +4861,10 @@ export class PaperForgeStatusView extends ItemView {
       attr: { "data-pf-testid": "dash-search-enter-hint" },
     });
     this._searchEnterHintEl.style.display = "none";
-    this._searchContainer.createEl("h3", { text: t("record_papers") });
+    this._searchResultsHeadingEl = this._searchContainer.createEl("h3", {
+      cls: "paperforge-search-results-heading is-empty",
+      text: t("record_papers"),
+    });
     this._searchResultsEl = this._searchContainer.createEl("div", {
       cls: "paperforge-search-results",
     });
@@ -5208,6 +5215,9 @@ export class PaperForgeStatusView extends ItemView {
     this._syncSearchEnterHint();
     this._syncSearchOrbBadge();
     const state = this._searchState;
+    if (this._searchResultsHeadingEl) {
+      this._searchResultsHeadingEl.toggleClass("is-empty", state === "idle");
+    }
 
     switch (state) {
       case "idle": {
@@ -5843,6 +5853,9 @@ export class PaperForgeStatusView extends ItemView {
 
   _renderSearchResultsList(results: unknown[], isDeep: boolean) {
     if (!this._searchResultsEl) return;
+    if (this._searchResultsHeadingEl) {
+      this._searchResultsHeadingEl.removeClass("is-empty");
+    }
 
     if (isDeep) {
       const pfPlugin = ((this.app as any).plugins?.plugins as any)?.[
@@ -6384,6 +6397,9 @@ export class PaperForgeStatusView extends ItemView {
 
   _renderSearchError(msg: string) {
     if (!this._searchResultsEl) return;
+    if (this._searchResultsHeadingEl) {
+      this._searchResultsHeadingEl.removeClass("is-empty");
+    }
     this._searchResultsEl.empty();
     this._searchResultsEl.createEl("div", {
       cls: "paperforge-search-error",
@@ -6594,6 +6610,11 @@ export class PaperForgeStatusView extends ItemView {
   /* ── Mode-Aware Header (D-07) ── */
   _renderModeHeader(mode: string) {
     if (!this._modeContextEl) return;
+    const headerLeft = this._modeContextEl.parentElement;
+    if (headerLeft) {
+      headerLeft.toggleClass("is-mode-paper", mode === "paper");
+      headerLeft.toggleClass("is-mode-collection", mode === "collection");
+    }
     this._modeContextEl.empty();
     // Stable hooks for the acceptance harness (B05): the badge text is
     // localized and the resolved paper key is rendered nowhere else, so mode

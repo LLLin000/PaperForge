@@ -80,6 +80,7 @@ export function renderListItem(
       endWrap.appendChild(restSlot);
     }
     if (opts.renderHoverEnd) {
+      row.classList.add("has-hover-end");
       const hoverSlot = doc.createElement("span");
       hoverSlot.className = "pf-kit-list-item-end-hover";
       opts.renderHoverEnd(hoverSlot);

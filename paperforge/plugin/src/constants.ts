@@ -41,6 +41,18 @@ export const VIEW_TYPE_UI_GALLERY = "paperforge-ui-gallery";
 // inside Obsidian's wrapper and collapses to a tiny box in the ribbon.
 export const PF_ICON_ID = "book-open";
 export const DEFAULT_MIN_ENGINE_VERSION = "2.0.0";
+
+/** Resolve minimum compatible engine version from manifest override or build-time metadata. */
+export function resolveMinEngineVersion(
+  manifest?: unknown
+): string | undefined {
+  const rec = manifest as { minEngineVersion?: string } | undefined;
+  const fromBuild =
+    typeof process !== "undefined" && process.env
+      ? process.env.PF_MIN_ENGINE_VERSION
+      : undefined;
+  return rec?.minEngineVersion || fromBuild || undefined;
+}
 // ── Action definitions ──
 
 export interface ActionDef {

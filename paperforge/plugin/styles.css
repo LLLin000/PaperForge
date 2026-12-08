@@ -4615,7 +4615,6 @@ body.pf-theme-obsidian,
 }
 
 .paperforge-search-result-source {
-  font-size: 12px;
   color: var(--text-muted);
   line-height: 1.45;
   margin-top: 4px;
@@ -9087,7 +9086,7 @@ input.pf-ocr-ws-search-input::placeholder {
   border-radius: 10px;
   background: var(--background-secondary);
 }
-.pf-setup-optional:has(input:checked) {
+.pf-setup-optional.is-checked {
   border-color: color-mix(
     in srgb,
     var(--interactive-accent) 50%,
@@ -10931,16 +10930,16 @@ input.pf-ocr-ws-search-input::placeholder {
 
 /* Eliminate duplicated "Paper" / "Collection" header titles */
 .paperforge-status-panel
-  .paperforge-header-left:has([data-pf-mode="paper"])
+  .paperforge-header-left.is-mode-paper
   .paperforge-header-title,
 .paperforge-status-panel
-  .paperforge-header-left:has([data-pf-mode="collection"])
+  .paperforge-header-left.is-mode-collection
   .paperforge-header-title,
 .paperforge-status-panel
-  .paperforge-header-left:has([data-pf-mode="paper"])
+  .paperforge-header-left.is-mode-paper
   .paperforge-header-badge,
 .paperforge-status-panel
-  .paperforge-header-left:has([data-pf-mode="collection"])
+  .paperforge-header-left.is-mode-collection
   .paperforge-header-badge {
   display: none;
 }
@@ -11078,7 +11077,7 @@ input.pf-ocr-ws-search-input::placeholder {
 
 .paperforge-status-panel
   .paperforge-search-section
-  > h3:has(+ .paperforge-search-results:empty) {
+  > h3.paperforge-search-results-heading.is-empty {
   display: none;
 }
 
@@ -11248,7 +11247,7 @@ input.pf-ocr-ws-search-input::placeholder {
   border-radius: var(--pf-radius-panel, 10px) !important;
 }
 
-.pf-setup-optional:has(input:checked) {
+.pf-setup-optional.is-checked {
   border-color: var(--pf-border-strong) !important;
   background: var(--pf-surface) !important;
 }
@@ -13465,8 +13464,7 @@ input[type="checkbox"].pf-switch:checked::after {
   min-height: 40px !important;
   flex: 0 0 auto !important;
   flex-wrap: wrap;
-  row-gap: 6px;
-  column-gap: 6px;
+  gap: 6px;
   padding: 6px 10px !important;
   max-width: 100%;
   box-sizing: border-box;
@@ -14341,7 +14339,6 @@ body.pf-no-glass
 .pf-upgrade-maint-heading {
   margin: 0;
   padding: 0;
-  text-indent: 0;
   font-size: 14px;
   font-weight: 600;
   color: var(--pf-text);
@@ -16927,10 +16924,8 @@ body.theme-dark.pf-theme-obsidian,
   display: inline-flex;
 }
 
-.pf-kit-list-item:hover:has(.pf-kit-list-item-end-hover)
-  .pf-kit-list-item-end-rest,
-.pf-kit-list-item:focus-within:has(.pf-kit-list-item-end-hover)
-  .pf-kit-list-item-end-rest {
+.pf-kit-list-item.has-hover-end:hover .pf-kit-list-item-end-rest,
+.pf-kit-list-item.has-hover-end:focus-within .pf-kit-list-item-end-rest {
   display: none;
 }
 
@@ -20669,7 +20664,6 @@ body.theme-dark.pf-theme-obsidian,
 .pf-pdf-evidence-focus-box {
   position: absolute;
   border: 2px solid var(--pf-accent, var(--interactive-accent));
-  background: rgba(91, 69, 201, 0.14);
   background: color-mix(
     in srgb,
     var(--pf-accent, var(--interactive-accent, #5b45c9)) 14%,
@@ -20705,7 +20699,6 @@ body.theme-dark.pf-theme-obsidian,
   position: absolute;
   inset: -3px -6px;
   border-radius: 6px;
-  background: rgba(91, 69, 201, 0.09);
   background: color-mix(
     in srgb,
     var(--pf-accent, var(--interactive-accent, #5b45c9)) 10%,

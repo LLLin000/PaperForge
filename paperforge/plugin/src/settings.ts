@@ -129,6 +129,7 @@ import {
   runtimeInstallAction,
   validatePersistedEnvelopes,
   classifyCapabilityAction,
+  resolveMinEngineVersion,
 } from "./constants";
 import releaseNotesData from "./release-notes.json";
 import {
@@ -246,7 +247,6 @@ const AGENT_PLATFORM_SKILL_DIRS: Record<string, string> = {
   crush: ".agents/skills",
 };
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 interface ISettingPlugin {
   settings: PaperForgeSettings;
   saveSettings(): Promise<void>;
@@ -1440,10 +1440,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _minEngineVersion(): string | undefined {
-    const manifest = this.plugin?.manifest as
-      | { minEngineVersion?: string }
-      | undefined;
-    return manifest?.minEngineVersion || undefined;
+    return resolveMinEngineVersion(this.plugin?.manifest);
   }
 
   private _captureInstallerLogStartOffset(logPath: string): number {
@@ -5393,46 +5390,50 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         renderActionButton(cacheRow, {
           label: "扫描并清理",
           variant: "secondary",
-          onClick: async () => {
-            try {
-              const scanned = await runWithProgress(
-                "正在扫描可清理的页面缓存",
-                () => api.storageCacheQuarantine!(false, true)
-              );
-              if (!scanned) return;
-              const cand = scanned.result.candidate as Record<
-                string,
-                unknown
-              > | null;
-              if (!cand) {
-                new Notice(
-                  `扫描完成（${scanned.elapsedSec.toFixed(1)}s），目前没有可安全清理的页面缓存。`
+          onClick: () => {
+            void (async () => {
+              try {
+                const scanned = await runWithProgress(
+                  "正在扫描可清理的页面缓存",
+                  () => api.storageCacheQuarantine!(false, true)
                 );
-                return;
-              }
-              new PaperForgeConfirmModal(
-                this.app,
-                {
-                  title: "清理页面缓存",
-                  effectLabel: `扫描发现可再生或损坏的页面缓存（约 ${fmtBytes(cand.bytes)}），将安全移入回收站，原 PDF 与解析结果不受影响。`,
-                },
-                async () => {
-                  const applied = await runWithProgress(
-                    "正在将页面缓存移入回收站",
-                    () => api.storageCacheQuarantine!(true, false)
-                  );
-                  if (!applied) return;
+                if (!scanned) return;
+                const cand = scanned.result.candidate as Record<
+                  string,
+                  unknown
+                > | null;
+                if (!cand) {
                   new Notice(
-                    `已将 ${Number(applied.result.quarantined ?? 0)} 页缓存移入回收站（用时 ${applied.elapsedSec.toFixed(1)}s）`
+                    `扫描完成（${scanned.elapsedSec.toFixed(1)}s），目前没有可安全清理的页面缓存。`
                   );
-                  await loadAndRender(true);
+                  return;
                 }
-              ).open();
-            } catch (err) {
-              new Notice(
-                `扫描失败：${err instanceof Error ? err.message : String(err)}`
-              );
-            }
+                new PaperForgeConfirmModal(
+                  this.app,
+                  {
+                    title: "清理页面缓存",
+                    effectLabel: `扫描发现可再生或损坏的页面缓存（约 ${fmtBytes(cand.bytes)}），将安全移入回收站，原 PDF 与解析结果不受影响。`,
+                  },
+                  () => {
+                    void (async () => {
+                      const applied = await runWithProgress(
+                        "正在将页面缓存移入回收站",
+                        () => api.storageCacheQuarantine!(true, false)
+                      );
+                      if (!applied) return;
+                      new Notice(
+                        `已将 ${Number(applied.result.quarantined ?? 0)} 页缓存移入回收站（用时 ${applied.elapsedSec.toFixed(1)}s）`
+                      );
+                      await loadAndRender(true);
+                    })();
+                  }
+                ).open();
+              } catch (err) {
+                new Notice(
+                  `扫描失败：${err instanceof Error ? err.message : String(err)}`
+                );
+              }
+            })();
           },
         });
       }
@@ -5467,25 +5468,27 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 effectLabel:
                   "将在临时副本重建并校验全部数据完整后替换；原数据库会先自动移入回收站，可随时放回原处。",
               },
-              async () => {
-                try {
-                  const done = await runWithProgress(
-                    "正在压缩并校验检索数据库（重建副本 → 行数校验 → 安全替换）",
-                    () => api.storageCompact!(true, true)
-                  );
-                  if (!done) return;
-                  const res = done.result;
-                  new Notice(
-                    res.applied
-                      ? `数据库优化完成（用时 ${done.elapsedSec.toFixed(1)}s），当前大小 ${fmtBytes((res.after as Record<string, unknown>)?.file_bytes)}`
-                      : `未执行优化：${String(res.reason ?? "无需优化")}`
-                  );
-                  await loadAndRender(true);
-                } catch (err) {
-                  new Notice(
-                    `优化失败：${err instanceof Error ? err.message : String(err)}`
-                  );
-                }
+              () => {
+                void (async () => {
+                  try {
+                    const done = await runWithProgress(
+                      "正在压缩并校验检索数据库（重建副本 → 行数校验 → 安全替换）",
+                      () => api.storageCompact!(true, true)
+                    );
+                    if (!done) return;
+                    const res = done.result;
+                    new Notice(
+                      res.applied
+                        ? `数据库优化完成（用时 ${done.elapsedSec.toFixed(1)}s），当前大小 ${fmtBytes((res.after as Record<string, unknown>)?.file_bytes)}`
+                        : `未执行优化：${String(res.reason ?? "无需优化")}`
+                    );
+                    await loadAndRender(true);
+                  } catch (err) {
+                    new Notice(
+                      `优化失败：${err instanceof Error ? err.message : String(err)}`
+                    );
+                  }
+                })();
               }
             ).open();
           },
@@ -5645,13 +5648,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                         title: `彻底删除「${name}」`,
                         effectLabel: `将永久删除该项目（${fmtBytes(item.bytes)}），无法恢复。`,
                       },
-                      async () => {
-                        await api.storageTrashPurge!({
-                          trashIds: [String(item.trash_id)],
-                          yes: true,
-                        });
-                        new Notice(`已彻底删除「${name}」`);
-                        await loadAndRender(true);
+                      () => {
+                        void (async () => {
+                          await api.storageTrashPurge!({
+                            trashIds: [String(item.trash_id)],
+                            yes: true,
+                          });
+                          new Notice(`已彻底删除「${name}」`);
+                          await loadAndRender(true);
+                        })();
                       }
                     ).open();
                   });
@@ -6811,7 +6816,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
   _debouncedSave() {
     clearTimeout(this._saveTimeout!);
-    this._saveTimeout = setTimeout(() => this.plugin.saveSettings(), 500);
+    this._saveTimeout = setTimeout(() => {
+      void this.plugin.saveSettings();
+    }, 500);
   }
 
   _renderReleaseNotesTab(containerEl: HTMLElement) {
@@ -6959,7 +6966,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._persistCapabilityState();
   }
 
-  /** Persist capability state to localStorage when available, else plugin settings (skips write when unchanged). */
+  /** Persist capability state via Obsidian app storage when available, else plugin settings (skips write when unchanged). */
   _persistCapabilityState(): void {
     if (!this._capabilityState) return;
     const serialized = JSON.stringify(this._capabilityState);
@@ -11342,7 +11349,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     ];
     const pendingSecretSaves: Array<() => Promise<unknown>> = [];
     for (const opt of optionals) {
-      const row = containerEl.createDiv({ cls: "pf-setup-optional" });
+      const row = containerEl.createDiv({
+        cls: this._setupOptionals[opt.id]
+          ? "pf-setup-optional is-checked"
+          : "pf-setup-optional",
+      });
       const head = row.createDiv({ cls: "pf-setup-optional-head" });
       const copy = head.createDiv({ cls: "pf-setup-optional-copy" });
       copy.createEl("label", {

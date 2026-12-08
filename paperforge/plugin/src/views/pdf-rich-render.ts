@@ -183,9 +183,20 @@ export function renderRichAnnotationContent(
     if (hasObsidianRenderer && mr) {
       let fallbackUsed = false;
       try {
-        const ret = mr.render(app, chunk.body, mdHost, sourcePath, component);
-        if (ret && typeof ret.then === "function") {
-          void ret
+        const ret: unknown = mr.render(
+          app,
+          chunk.body,
+          mdHost,
+          sourcePath,
+          component
+        );
+        if (
+          ret !== null &&
+          typeof ret === "object" &&
+          "then" in ret &&
+          typeof (ret as PromiseLike<unknown>).then === "function"
+        ) {
+          void (ret as Promise<unknown>)
             .then(() => {
               if (mdHost.childNodes.length === 0 && !mdHost.textContent) {
                 mdHost.textContent = chunk.body;

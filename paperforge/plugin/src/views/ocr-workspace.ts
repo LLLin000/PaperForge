@@ -1154,7 +1154,9 @@ export class OcrWorkspaceView extends ItemView {
       cls: "pf-btn pf-btn-secondary",
       text: t("ocr_ws_detail_view_fulltext"),
     });
-    fulltextBtn.addEventListener("click", () => this._openFulltext(paper.key));
+    fulltextBtn.addEventListener("click", () => {
+      void this._openFulltext(paper.key);
+    });
     this._ensureActionDescriptor("ocr.run");
     const redo = paper.canRedo || paper.recommendedAction === "redo";
     const runBtn = actions.createEl("button", {
