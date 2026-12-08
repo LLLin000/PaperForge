@@ -348,7 +348,11 @@ pub fn handle_base_snapshot_with_bg(
                         if entry.paper_root.is_empty() && !ws_rel.is_empty() {
                             entry.paper_root = ws_rel;
                         }
-                        if entry.domain.is_empty() && !dom.is_empty() {
+                        let is_generic_dom = |s: &str| {
+                            let t = s.trim();
+                            t.is_empty() || t.eq_ignore_ascii_case("literature")
+                        };
+                        if !dom.is_empty() && (entry.domain.is_empty() || (is_generic_dom(&entry.domain) && !is_generic_dom(&dom))) {
                             entry.domain = dom;
                         }
                         if entry.title.is_empty() && !title.is_empty() {
@@ -828,6 +832,10 @@ pub fn handle_base_snapshot_with_bg(
         } else {
             pick_db_first(db_p.map(|p| p.title.as_str()), "title", &key)
         };
+        let is_generic_domain = |s: &str| {
+            let t = s.trim();
+            t.is_empty() || t.eq_ignore_ascii_case("literature")
+        };
         let resolved_domain = if ws_row_stale {
             let jd = json_str("domain");
             if !jd.is_empty() {
@@ -836,7 +844,13 @@ pub fn handle_base_snapshot_with_bg(
                 pick_db_first(db_p.map(|p| p.domain.as_str()), "domain", "")
             }
         } else {
-            pick_db_first(db_p.map(|p| p.domain.as_str()), "domain", "")
+            let db_dom = pick_db_first(db_p.map(|p| p.domain.as_str()), "domain", "");
+            let jd = json_str("domain");
+            if is_generic_domain(&db_dom) && !is_generic_domain(&jd) {
+                jd
+            } else {
+                db_dom
+            }
         };
         let ocr_cat_broken = ocr_cat_ok.get(&key) == Some(&false);
         let needs_diag = matches!(ocr_status.as_str(), "failed" | "done_incomplete" | "unknown")

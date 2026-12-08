@@ -568,6 +568,9 @@ const LANG: Record<string, Record<string, string>> = {
     dash_recommended: "Recommended next step",
     dash_workflow_overview: "Workflow overview",
     dash_ocr_pipeline: "OCR pipeline",
+    dash_ocr_status_processing: "Processing",
+    dash_ocr_status_pending: "Pending",
+    dash_ocr_status_idle: "Ready",
     dash_no_changes: "No changes",
     migrate_modal_title: "Migrate PaperForge configuration",
     migrate_modal_intro: "Legacy configuration detected. Migration preview:",
@@ -609,6 +612,9 @@ const LANG: Record<string, Record<string, string>> = {
     dash_index_this_paper: "Index This Paper",
     dash_upgrade_vectors_hint:
       "OCR done · add semantic vectors (zero OCR cost)",
+    dash_vectors_building: "Building semantic vectors in background…",
+    dash_vectors_pending: "Semantic vectors pending",
+    dash_build_vectors_btn: "Build vectors",
     index_need_ocr_service:
       "Configure the Document Parsing (OCR) service in Settings first.",
     dash_config_missing:
@@ -2553,6 +2559,9 @@ const LANG: Record<string, Record<string, string>> = {
     dash_recommended: "建议下一步",
     dash_workflow_overview: "流程概览",
     dash_ocr_pipeline: "OCR 流水线",
+    dash_ocr_status_processing: "处理中",
+    dash_ocr_status_pending: "待解析",
+    dash_ocr_status_idle: "已就绪",
     dash_no_changes: "无变化",
     migrate_modal_title: "迁移 PaperForge 配置",
     migrate_modal_intro: "检测到旧版配置。以下是迁移预览：",
@@ -2593,6 +2602,9 @@ const LANG: Record<string, Record<string, string>> = {
     dash_index_this_paper: "为本篇建立索引",
     dash_upgrade_vectors_hint:
       "已完成 OCR · 可零 OCR 费补全语义向量升级为「已索引」",
+    dash_vectors_building: "正在后台补全语义向量…",
+    dash_vectors_pending: "待补全语义向量",
+    dash_build_vectors_btn: "补全向量",
     index_need_ocr_service:
       "请先在 设置 → 科研计算服务 中配置文献解析服务 (OCR)",
     dash_config_missing:

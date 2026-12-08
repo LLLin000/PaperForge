@@ -2127,12 +2127,63 @@ export class PaperForgeStatusView extends ItemView {
         }
       });
     } else if (derivedStatus === "indexed_text_only") {
-      const hintRow = view.createEl("div", { cls: "pf-sb-index-summary" });
-      hintRow.createEl("span", {
-        text:
-          t("dash_upgrade_vectors_hint") ||
-          "已完成 OCR · 可零 OCR 费补全语义向量升级为「已索引」",
+      const hintRow = view.createEl("div", {
+        cls: "pf-sb-index-summary is-actionable",
+        attr: { "data-pf-testid": "sidebar-vectors-pending-row" },
       });
+      const statusText = hintRow.createEl("span", {
+        cls: "pf-sb-vectors-status",
+        text: t("dash_vectors_pending") || "待补全语义向量",
+      });
+      const buildVecBtn = hintRow.createEl("button", {
+        cls: "paperforge-contextual-btn pf-sb-vectors-btn",
+        attr: { type: "button", "data-pf-testid": "sidebar-build-vectors" },
+      });
+      buildVecBtn.createEl("span", {
+        text: t("dash_build_vectors_btn") || "补全向量",
+      });
+      buildVecBtn.addEventListener("click", () => {
+        buildVecBtn.disabled = true;
+        statusText.setText(
+          t("dash_vectors_building") || "正在后台补全语义向量…"
+        );
+        buildVecBtn.style.display = "none";
+        const pfPlugin = (this.app as any).plugins?.plugins?.["paperforge"];
+        if (typeof pfPlugin?.requestIndexRun === "function") {
+          void pfPlugin.requestIndexRun({ kind: "papers", keys: [key!] });
+        } else {
+          const client = this._getClient() as {
+            embedBuild?: (opts?: { keys?: string[] }) => Promise<unknown>;
+          } | null;
+          if (typeof client?.embedBuild === "function") {
+            void client.embedBuild({ keys: [key!] });
+          }
+        }
+      });
+      const client = this._getClient() as {
+        localEmbedStatus?: () => Promise<{
+          active_job_kind?: string;
+        } | null>;
+      } | null;
+      if (typeof client?.localEmbedStatus === "function") {
+        void client
+          .localEmbedStatus()
+          .then((st) => {
+            if (!hintRow.isConnected) return;
+            if (
+              st?.active_job_kind === "embed" ||
+              st?.active_job_kind === "embed.model_install"
+            ) {
+              statusText.setText(
+                t("dash_vectors_building") || "正在后台补全语义向量…"
+              );
+              buildVecBtn.style.display = "none";
+            }
+          })
+          .catch(() => {
+            // Non-fatal: keep manual trigger button visible
+          });
+      }
     }
     this._renderLivingMemoryCard(view, key);
     if (
@@ -2673,7 +2724,6 @@ export class PaperForgeStatusView extends ItemView {
       });
       const ovBody = ovSlot.createEl("div", {
         cls: "pf-living-memory-facet-body pf-living-memory-overview-empty",
-        text: t("dash_facet_overview_empty"),
       });
       if (canEdit) {
         const addOvBtn = ovHead.createEl("button", {
@@ -2691,12 +2741,7 @@ export class PaperForgeStatusView extends ItemView {
     }
 
     const otherFacets = facets.filter((f) => f.facet !== "overview");
-    if (facets.length === 0) {
-      body.createEl("div", {
-        cls: "pf-living-memory-empty",
-        text: t("living_memory_empty"),
-      });
-    } else {
+    if (otherFacets.length > 0) {
       for (const f of otherFacets) {
         renderFacetItem(f);
       }
@@ -4086,6 +4131,11 @@ export class PaperForgeStatusView extends ItemView {
       cls: "paperforge-collection-title",
       text: domain,
     });
+    header.createEl("span", {
+      cls: "pf-badge-outline is-muted paperforge-collection-count-badge",
+      text: `${totalPapers} ${t("dash_papers")}`,
+    });
+
     const wfSection = view.createEl("div", {
       cls: "paperforge-workflow-overview",
     });
@@ -4093,34 +4143,29 @@ export class PaperForgeStatusView extends ItemView {
       cls: "paperforge-section-label",
       text: t("dash_workflow_overview"),
     });
-    const funnel = wfSection.createEl("div", {
-      cls: "paperforge-workflow-funnel",
+    const kpiGrid = wfSection.createEl("div", {
+      cls: "paperforge-collection-kpi-grid",
     });
     const stages = [
-      { value: totalPapers, label: "Total" },
-      { value: hasPdf, label: "PDF Ready" },
-      { value: ocrDone, label: "OCR Done" },
-      { value: deepRead, label: "Deep Read" },
+      { value: totalPapers, label: t("dash_papers") },
+      { value: hasPdf, label: t("dash_pdfs_ready") },
+      { value: ocrDone, label: t("dash_ocr_done") },
+      { value: deepRead, label: t("dash_deep_read_done") },
     ];
-    for (let i = 0; i < stages.length; i++) {
-      const stage = funnel.createEl("div", {
-        cls: "paperforge-workflow-stage",
+    for (const st of stages) {
+      const card = kpiGrid.createEl("div", {
+        cls: "paperforge-collection-kpi",
       });
-      stage.createEl("div", {
-        cls: "paperforge-workflow-stage-value",
-        text: String(stages[i].value),
+      card.createEl("div", {
+        cls: "paperforge-collection-kpi-value pf-tnum",
+        text: String(st.value),
       });
-      stage.createEl("div", {
-        cls: "paperforge-workflow-stage-label",
-        text: stages[i].label,
+      card.createEl("div", {
+        cls: "paperforge-collection-kpi-label",
+        text: st.label,
       });
-      if (i < stages.length - 1) {
-        funnel.createEl("div", {
-          cls: "paperforge-workflow-arrow",
-          text: "\u2192",
-        });
-      }
     }
+
     if (ocrPending + ocrProcessing + ocrDone + ocrFailed > 0) {
       const ocrSection = view.createEl("div", {
         cls: "paperforge-ocr-section",
@@ -4128,43 +4173,44 @@ export class PaperForgeStatusView extends ItemView {
       const ocrHeader = ocrSection.createEl("div", {
         cls: "paperforge-collection-ocr-header",
       });
-      ocrHeader.createEl("h4", {
-        cls: "paperforge-ocr-title",
+      ocrHeader.createEl("div", {
+        cls: "paperforge-section-label",
         text: t("dash_ocr_pipeline"),
       });
-      const ocrBadge = ocrHeader.createEl("span", {
-        cls: "paperforge-ocr-badge idle",
+      const badgeCls =
+        ocrProcessing > 0
+          ? "is-running"
+          : ocrPending > 0
+            ? "is-pending"
+            : "is-done";
+      const badgeText =
+        ocrProcessing > 0
+          ? t("dash_ocr_status_processing") || "处理中"
+          : ocrPending > 0
+            ? t("dash_ocr_status_pending") || "待解析"
+            : t("dash_ocr_status_idle") || "已就绪";
+      ocrHeader.createEl("span", {
+        cls: `pf-badge-outline ${badgeCls}`,
+        text: badgeText,
       });
-      if (ocrProcessing > 0) {
-        ocrBadge.addClass("active");
-        ocrBadge.setText("Processing");
-      } else if (ocrPending > 0) ocrBadge.setText("Pending");
-      else {
-        ocrBadge.addClass("idle");
-        ocrBadge.setText("Idle");
-      }
-      const ocrTrack = ocrSection.createEl("div", {
-        cls: "paperforge-progress-track",
-      });
-      if (ocrProcessing > 0) ocrTrack.addClass("paperforge-processing");
+
+      const bar = ocrSection.createEl("div", { cls: "pf-sb-index-bar" });
       const totalOcr = ocrPending + ocrProcessing + ocrDone + ocrFailed;
-      const ocrSegs = [
-        { cls: "pending", count: ocrPending },
-        { cls: "active", count: ocrProcessing },
-        { cls: "done", count: ocrDone },
-        { cls: "failed", count: ocrFailed },
+      const barSegs = [
+        { cls: "is-indexed", count: ocrDone },
+        { cls: "is-indexing", count: ocrProcessing },
+        { cls: "is-pdf", count: ocrPending },
+        { cls: "is-repair", count: ocrFailed },
       ];
-      for (const s of ocrSegs) {
+      for (const s of barSegs) {
         if (s.count > 0) {
-          const pct = ((s.count / totalOcr) * 100).toFixed(1);
-          ocrTrack.createEl("div", {
-            cls: `paperforge-progress-seg ${s.cls}`,
-            attr: { style: `width:${pct}%` },
-          });
+          const segEl = bar.createEl("span", { cls: s.cls });
+          segEl.style.width = `${((s.count / totalOcr) * 100).toFixed(1)}%`;
         }
       }
+
       const ocrCounts = ocrSection.createEl("div", {
-        cls: "paperforge-ocr-counts",
+        cls: "paperforge-collection-ocr-stats",
       });
       const ocrLabels = [
         {
@@ -4185,13 +4231,15 @@ export class PaperForgeStatusView extends ItemView {
         },
       ];
       for (const l of ocrLabels) {
-        const cnt = ocrCounts.createEl("div", { cls: "paperforge-ocr-count" });
+        const cnt = ocrCounts.createEl("div", {
+          cls: `paperforge-collection-ocr-stat is-${l.cls}`,
+        });
         cnt.createEl("div", {
-          cls: "paperforge-ocr-count-value",
+          cls: "paperforge-collection-ocr-stat-value pf-tnum",
           text: l.value.toString(),
         });
         cnt.createEl("div", {
-          cls: "paperforge-ocr-count-label",
+          cls: "paperforge-collection-ocr-stat-label",
           text: l.label,
         });
       }
@@ -6460,7 +6508,10 @@ export class PaperForgeStatusView extends ItemView {
       return;
     }
     card.addClass("running");
-    this._showMessage("Processing...", "running");
+    this._showMessage(
+      t("dash_ocr_status_processing") || "Processing...",
+      "running"
+    );
     const settle = (msg: string, cls: string) => {
       this._showMessage(msg, cls);
       card.removeClass("running");

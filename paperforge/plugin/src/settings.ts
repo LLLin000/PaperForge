@@ -7807,10 +7807,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       Boolean(this.plugin.settings.local_embedding_enabled) &&
       (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
         "onnx_local";
+    const rawLocalModel = String(
+      this.plugin.settings.vector_db_api_model || ""
+    ).trim();
+    const localModelShort =
+      (rawLocalModel.includes("/")
+        ? rawLocalModel.split("/").pop()
+        : rawLocalModel) || "potion-multilingual-128M";
     const memSentence = isLocalMemOverview
       ? isZh
-        ? `本地离线模型（gte-multilingual-base）· ${this._getModuleConsequence("memory", memEnv)}`
-        : `Local offline model · ${this._getModuleConsequence("memory", memEnv)}`
+        ? `本地离线模型（${localModelShort}）· ${this._getModuleConsequence("memory", memEnv)}`
+        : `Local offline model (${localModelShort}) · ${this._getModuleConsequence("memory", memEnv)}`
       : this.plugin.settings.vector_db_api_model
         ? `${this.plugin.settings.vector_db_api_model} · ${this._getModuleConsequence("memory", memEnv)}`
         : memEnv.user_state === "ready"

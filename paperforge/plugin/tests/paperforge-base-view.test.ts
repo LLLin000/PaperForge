@@ -1180,4 +1180,70 @@ describe("PaperForgeBasesView (AsterLab native Base + multi-select header)", () 
     expect(openLinkText).not.toHaveBeenCalled();
     view.onunload();
   });
+
+  it("prefers live note.domain over generic Literature snapshot domain", () => {
+    const container = dom.window.document.createElement("div");
+    const snapshot: BaseTableSnapshotDto = {
+      seq: 1,
+      updated_at: "2026-12-08T00:00:00Z",
+      rows: {
+        DOM00001: {
+          zotero_key: "DOM00001",
+          title: "Sports Medicine Paper",
+          first_author: "Lin",
+          year: "2026",
+          journal: "BJSM",
+          impact_factor: "11.0",
+          domain: "Literature",
+          has_pdf: true,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "done",
+          deep_reading_status: "pending",
+          main_note_path: "Resources/Literature/运动医学/DOM00001/DOM00001.md",
+          user_ann_count: 0,
+          agent_ann_count: 0,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+      },
+    };
+    const domHost = {
+      ...host,
+      getBaseTableSnapshot: () => snapshot,
+    };
+    const view = new PaperForgeBasesView({} as any, container, domHost);
+    (view as any).app = host.app;
+    (view as any).config = {
+      name: "Domain View",
+      get: (k: string) =>
+        k === "order" ? ["note.title", "note.domain"] : undefined,
+      getDisplayName: () => "",
+    };
+    (view as any).data = {
+      data: [
+        {
+          file: {
+            basename: "DOM00001",
+            path: "Resources/Literature/运动医学/DOM00001/DOM00001.md",
+          },
+          getValue: (propId: string) => {
+            if (propId === "note.zotero_key") {
+              return { data: "DOM00001", toString: () => "DOM00001" };
+            }
+            if (propId === "note.domain") {
+              return { data: "运动医学", toString: () => "运动医学" };
+            }
+            return null;
+          },
+        },
+      ],
+    };
+    view.render();
+
+    const chip = container.querySelector(".pf-base-domain-label");
+    expect(chip?.textContent).toBe("运动医学");
+    view.onunload();
+  });
 });

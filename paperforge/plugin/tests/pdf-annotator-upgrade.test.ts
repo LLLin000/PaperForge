@@ -694,9 +694,16 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       // 2. Thumbnails NOT generated when annotations tab is active
       expect(toBlobSpy).not.toHaveBeenCalled();
 
-      // 3. Start render #3 (pending), then Ctrl+wheel zoom cancels stale task & previews CSS transform
+      // 3. Start render #3 (pending), let render() enter in-flight state, then Ctrl+wheel zoom resizes layout synchronously & debounces crisp re-render
       const pendingP3 = view._ensurePageRendered(3);
+      await Promise.resolve();
+      await Promise.resolve();
       const scrollEl = view._scrollEl as HTMLElement;
+      const page1BeforeW = parseInt(
+        (view.contentEl.querySelector('[data-page-number="1"]') as HTMLElement)
+          .style.width,
+        10
+      );
       scrollEl.dispatchEvent(
         new dom.window.WheelEvent("wheel", {
           deltaY: -100,
@@ -705,21 +712,70 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
           bubbles: true,
         })
       );
-      expect(view._pagesStageEl.style.transform).toContain("scale(");
+      expect(view._pagesStageEl.style.transform).toBe("");
+      const page1AfterW = parseInt(
+        (view.contentEl.querySelector('[data-page-number="1"]') as HTMLElement)
+          .style.width,
+        10
+      );
+      expect(page1AfterW).toBeGreaterThan(page1BeforeW);
       expect(cancelSpy).not.toHaveBeenCalled();
 
-      // After 120ms debounce, zoom commits, clears transform, and cancels stale render task
-      await vi.advanceTimersByTimeAsync(125);
+      // After 140ms debounce, crisp re-render commits and cancels stale render task
+      await vi.advanceTimersByTimeAsync(150);
       await pendingP3;
       expect(cancelSpy).toHaveBeenCalled();
       expect(view._pagesStageEl.style.transform).toBe("");
 
-      // 4. Canvas LRU eviction caps rendered canvases at <= 5
+      // 4. Canvas LRU eviction caps rendered canvases at <= 9
       for (let p = 1; p <= 8; p++) {
         view._currentPage = p;
         await view._ensurePageRendered(p);
       }
-      expect(view._renderedPages.size).toBeLessThanOrEqual(5);
+      expect(view._renderedPages.size).toBeLessThanOrEqual(9);
+
+      // 4b. Ctrl+wheel zoom stops propagation & immediate propagation so scroll containers never scroll during zoom
+      const wheelEv = new dom.window.WheelEvent("wheel", {
+        deltaY: -100,
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      const stopSpy = vi.spyOn(wheelEv, "stopPropagation");
+      const stopImmSpy = vi.spyOn(wheelEv, "stopImmediatePropagation");
+      view._scrollEl.dispatchEvent(wheelEv);
+      expect(wheelEv.defaultPrevented).toBe(true);
+      expect(stopSpy).toHaveBeenCalled();
+      expect(stopImmSpy).toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(150);
+
+      // 4c. Clickable zoom percentage resets scale to 100%, and Shift+wheel pans horizontally
+      const zoomResetBtn = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-zoom-reset"]'
+      ) as HTMLButtonElement | null;
+      expect(zoomResetBtn).not.toBeNull();
+      zoomResetBtn?.click();
+      expect(view._scale).toBe(1.0);
+      expect(zoomResetBtn?.textContent).toBe("100%");
+
+      Object.defineProperty(view._scrollEl, "scrollWidth", {
+        value: 1400,
+        configurable: true,
+      });
+      Object.defineProperty(view._scrollEl, "clientWidth", {
+        value: 800,
+        configurable: true,
+      });
+      view._scrollEl.scrollLeft = 0;
+      const shiftEv = new dom.window.WheelEvent("wheel", {
+        deltaY: 120,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      view._scrollEl.dispatchEvent(shiftEv);
+      expect(shiftEv.defaultPrevented).toBe(true);
+      expect(view._scrollEl.scrollLeft).toBe(120);
 
       // 5. visibilitychange hidden releases all non-current canvases (even stale canvases cleared from _renderedPages)
       view._currentPage = 8;

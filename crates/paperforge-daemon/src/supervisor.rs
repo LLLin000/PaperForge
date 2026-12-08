@@ -1514,13 +1514,7 @@ impl NativeControlDaemon {
                         let db_p = resolve_engine_dir(&v_path).join("indexes").join("paperforge.db");
                         if let Some(conn) = open_readonly_db(&db_p) {
                             let elig = Self::query_eligible_embed_papers(&conn);
-                            let emb: i64 = conn
-                                .query_row(
-                                    "SELECT COUNT(DISTINCT paper_id) FROM vec_body_meta WHERE unit_id <> ''",
-                                    [],
-                                    |r| r.get(0),
-                                )
-                                .unwrap_or(0);
+                            let emb = Self::query_embedded_papers(&conn);
                             let ep = Self::resolve_local_model_spec(Some(&v_path)).endpoint;
                             daemon_clone
                                 .inner
@@ -1541,7 +1535,10 @@ impl NativeControlDaemon {
                         Some(&tid_out),
                     );
                 }
-                if matches!(kind_str.as_str(), "ocr" | "index" | "sync" | "upgrade.heal" | "embed.model_install") {
+                if matches!(kind_str.as_str(), "ocr" | "index" | "ocr.rebuild_structure" | "embed.model_install") {
+                    daemon_clone.clear_auto_embed_throttle(&v_path);
+                }
+                if matches!(kind_str.as_str(), "ocr" | "index" | "ocr.rebuild_structure" | "sync" | "upgrade.heal" | "embed.model_install") {
                     daemon_clone.maybe_trigger_auto_embed(&v_path);
                 }
                 if kind_str == "embed" {
@@ -1805,7 +1802,7 @@ impl NativeControlDaemon {
                 let _ = eh.join();
             }
 
-            let (vault_str, final_status, stderr_full, final_snap) = {
+            let (vault_str, kind_str, final_status, err_msg, stderr_full, final_snap) = {
                 let mut j = job_out.lock().unwrap();
                 j.exit_code = Some(rc);
                 j.finished_at = Some(now_unix_secs());
@@ -1821,7 +1818,9 @@ impl NativeControlDaemon {
                 }
                 (
                     j.vault.clone(),
+                    j.kind.clone(),
                     j.status,
+                    j.error.clone(),
                     j.stderr_tail.clone(),
                     j.to_json(),
                 )
@@ -1859,6 +1858,46 @@ impl NativeControlDaemon {
             let v_path = PathBuf::from(&vault_str);
             let _ = daemon_clone.get_or_refresh_vault(&v_path);
             daemon_clone.write_heartbeat(&v_path);
+            if final_status == JobStatus::Failed {
+                if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
+                    {
+                        let mut g = daemon_clone.inner.lock().unwrap();
+                        let cnt = g.auto_embed_failures.entry(vault_str.clone()).or_insert(0);
+                        *cnt = cnt.saturating_add(1);
+                    }
+                    daemon_clone.persist_auto_embed_error(&v_path, &kind_str, &err_msg);
+                }
+            } else if final_status == JobStatus::Succeeded {
+                if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
+                    daemon_clone.inner.lock().unwrap().auto_embed_failures.insert(vault_str.clone(), 0);
+                    daemon_clone.clear_auto_embed_error(&v_path);
+                    if kind_str == "embed" {
+                        let db_p = resolve_engine_dir(&v_path).join("indexes").join("paperforge.db");
+                        if let Some(conn) = open_readonly_db(&db_p) {
+                            let elig = Self::query_eligible_embed_papers(&conn);
+                            let emb = Self::query_embedded_papers(&conn);
+                            let ep = Self::resolve_local_model_spec(Some(&v_path)).endpoint;
+                            daemon_clone
+                                .inner
+                                .lock()
+                                .unwrap()
+                                .auto_embed_settled
+                                .insert(vault_str.clone(), (elig, emb, ep));
+                        }
+                    }
+                }
+                if matches!(kind_str.as_str(), "ocr" | "index" | "ocr.rebuild_structure" | "embed.model_install") {
+                    daemon_clone.clear_auto_embed_throttle(&v_path);
+                }
+                if matches!(kind_str.as_str(), "ocr" | "index" | "ocr.rebuild_structure" | "sync" | "upgrade.heal" | "embed.model_install") {
+                    daemon_clone.maybe_trigger_auto_embed(&v_path);
+                }
+                if kind_str == "embed" {
+                    daemon_clone.set_auto_embed_paused(&v_path, false);
+                }
+            } else if final_status == JobStatus::Cancelled && kind_str == "embed" {
+                daemon_clone.set_auto_embed_paused(&v_path, true);
+            }
             // Note: Interactive `job.stream` callers already receive `stream.end`
             // (exit_code + stderr) and own user-facing failure feedback. Do NOT emit
             // a redundant `notice.push` here to prevent duplicate top-right Notices.
@@ -2692,7 +2731,57 @@ impl NativeControlDaemon {
         }
     }
 
+    pub fn clear_auto_embed_throttle(&self, vault: &Path) {
+        let vkey = Self::norm_vault(vault);
+        let mut g = self.inner.lock().unwrap();
+        g.auto_embed_cooldowns.remove(&vkey);
+        g.auto_embed_settled.remove(&vkey);
+    }
+
+    fn query_embedded_papers(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(DISTINCT paper_id) FROM (
+                SELECT paper_id FROM vec_body_meta WHERE unit_id <> ''
+                UNION
+                SELECT paper_id FROM vec_objects_meta WHERE unit_id <> ''
+             )",
+            [],
+            |r| r.get(0),
+        )
+        .or_else(|_| {
+            conn.query_row(
+                "SELECT COUNT(DISTINCT paper_id) FROM vec_body_meta WHERE unit_id <> ''",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap_or(0)
+    }
+
     fn query_eligible_embed_papers(conn: &rusqlite::Connection) -> i64 {
+        let meta_manifest_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key LIKE 'manifest:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if meta_manifest_cnt > 0 {
+            if let Ok(cnt) = conn.query_row::<i64, _, _>(
+                "SELECT COUNT(DISTINCT p.zotero_key)
+                 FROM papers p
+                 JOIN meta m ON m.key = 'manifest:' || p.zotero_key
+                 WHERE p.ocr_status = 'done'
+                   AND (
+                     EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)
+                     OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)
+                   )",
+                [],
+                |r| r.get(0),
+            ) {
+                return cnt;
+            }
+        }
         let manifest_cnt: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM build_state WHERE key LIKE 'retrieval_manifest:%'",
@@ -2853,13 +2942,7 @@ impl NativeControlDaemon {
             let build_db_path = resolve_engine_dir(vp).join("indexes").join("paperforge.db.build");
             let (ocr_d, emb_p, stale_p, ep_s, lv_st, lv_tot) = if let Some(conn) = open_readonly_db(&db_path) {
                 let od = Self::query_eligible_embed_papers(&conn);
-                let ep: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(DISTINCT paper_id) FROM vec_body_meta WHERE unit_id <> ''",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
+                let ep = Self::query_embedded_papers(&conn);
                 let sp = Self::query_vector_stale_papers(&conn);
                 let sep: String = conn
                     .query_row(
@@ -3365,13 +3448,7 @@ impl NativeControlDaemon {
         if ocr_done <= 0 {
             return;
         }
-        let embedded_papers: i64 = conn
-            .query_row(
-                "SELECT COUNT(DISTINCT paper_id) FROM vec_body_meta WHERE unit_id <> ''",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let embedded_papers = Self::query_embedded_papers(&conn);
         let stale_papers = Self::query_vector_stale_papers(&conn);
         let stored_ep: String = conn
             .query_row(
@@ -4161,6 +4238,55 @@ mod tests {
         let busy_res = sup.submit_structure_rebuild(&vault, "P2", true);
         assert_eq!(busy_res["accepted"], json!(false));
         assert_eq!(busy_res["reason"], json!("busy_skipped"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn query_eligible_uses_meta_manifest_and_clear_throttle_resets_cooldown_and_settled() {
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_meta_elig_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let vault = base.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let db_path = base.join("test.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE vec_body_meta (paper_id TEXT, unit_id TEXT);
+             CREATE TABLE vec_objects_meta (paper_id TEXT, unit_id TEXT);
+             CREATE TABLE build_state (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO papers VALUES ('P1','done'),('P2','done'),('P3','done');
+             INSERT INTO body_units VALUES ('P1:b0','P1',1),('P2:b0','P2',1);
+             INSERT INTO object_units VALUES ('P3:o0','P3',1);
+             INSERT INTO vec_body_meta VALUES ('P1','P1:b0');
+             INSERT INTO vec_objects_meta VALUES ('P3','P3:o0');
+             INSERT INTO meta VALUES ('manifest:P1','{}'),('manifest:P2','{}'),('manifest:P3','{}');",
+        )
+        .unwrap();
+        assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 3);
+        assert_eq!(NativeControlDaemon::query_embedded_papers(&conn), 2);
+        drop(conn);
+
+        let sup = NativeControlDaemon::new(None, None);
+        let vkey = NativeControlDaemon::norm_vault(&vault);
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.auto_embed_cooldowns.insert(vkey.clone(), Instant::now());
+            g.auto_embed_settled
+                .insert(vkey.clone(), (2, 2, "local://ep".to_string()));
+        }
+        sup.clear_auto_embed_throttle(&vault);
+        {
+            let g = sup.inner.lock().unwrap();
+            assert!(!g.auto_embed_cooldowns.contains_key(&vkey));
+            assert!(!g.auto_embed_settled.contains_key(&vkey));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
