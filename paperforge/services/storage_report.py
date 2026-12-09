@@ -318,6 +318,7 @@ def build_report(vault: Path) -> dict[str, Any]:
             }
         )
     from paperforge.memory.db import get_memory_db_path
+    from paperforge.services.storage_backups import build_backups_cleanup_summary
 
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -327,6 +328,7 @@ def build_report(vault: Path) -> dict[str, Any]:
         "components": components,
         "page_cache": _page_cache(engine),
         "trash": _trash_summary(vault),
+        "backups_cleanup": build_backups_cleanup_summary(vault),
         "database": _db_stats(get_memory_db_path(vault)),
         "papers": _paper_states(vault, engine),
     }

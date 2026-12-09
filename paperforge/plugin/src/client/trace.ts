@@ -167,6 +167,7 @@ const SUBCOMMANDS_BY_COMMAND: Record<string, Record<string, true>> = {
     "trash-purge": true,
     "trash-restore": true,
     "cache-quarantine": true,
+    "backups-quarantine": true,
   },
 };
 

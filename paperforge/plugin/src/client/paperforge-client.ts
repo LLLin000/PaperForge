@@ -455,7 +455,11 @@ export interface VaultProvenanceDto {
   needs_upgrade: boolean;
   confidence: "high" | "medium" | "none" | string;
   signals: string[];
+  tier1_evidence?: string[];
+  tier2_evidence?: string[];
   legacy_engine_dir?: string | null;
+  is_heavy_cutover?: boolean;
+  heavy_dir_entries?: number;
 }
 
 export interface VaultUpgradeItemDto {
@@ -2253,6 +2257,21 @@ export class PaperForgeClient {
     }
   }
 
+  async storageBackupsQuarantine(
+    apply = false
+  ): Promise<Record<string, unknown>> {
+    const argv = ["storage", "backups-quarantine"];
+    if (apply) argv.push("--apply");
+    argv.push("--json");
+    try {
+      return await this._executePfResult<Record<string, unknown>>(argv, {
+        timeoutMs: 180000,
+      });
+    } finally {
+      if (apply) this.invalidateCache();
+    }
+  }
+
   /** #174 RC: ChromaDB -> sqlite-vec backend migration. */
   async embedMigrate(): Promise<unknown> {
     try {
@@ -3557,6 +3576,48 @@ export class PaperForgeClient {
       }
       const res = await this.vaultUpgradeApply({ fastCutover: true });
       return { ok: Boolean(res.applied), fallback_used: true };
+    } finally {
+      this.invalidateCache();
+    }
+  }
+
+  async vaultUpgradeFinalizeOnParentExit(opts: {
+    legacyDir?: string;
+    parentPid?: number;
+    relaunchExe?: string;
+    relaunchUri?: string;
+  }): Promise<{ ok: boolean; armed?: boolean; parent_pid?: number }> {
+    try {
+      if (typeof this._transport.rpc !== "function") {
+        return { ok: false, armed: false };
+      }
+      const raw = await this._transport.rpc(
+        {
+          op: "upgrade.finalize_on_parent_exit",
+          legacy_dir: opts.legacyDir ?? null,
+          parent_pid: opts.parentPid ?? null,
+          relaunch_exe: opts.relaunchExe ?? null,
+          relaunch_uri: opts.relaunchUri ?? null,
+        },
+        10000
+      );
+      const parsed = JSON.parse(raw) as {
+        ok?: boolean;
+        armed?: boolean;
+        parent_pid?: number;
+        data?: { ok?: boolean; armed?: boolean; parent_pid?: number };
+      };
+      const payload = parsed.data ?? parsed;
+      return {
+        ok: Boolean(parsed.ok ?? payload.ok),
+        armed: Boolean(payload.armed),
+        parent_pid:
+          typeof payload.parent_pid === "number"
+            ? payload.parent_pid
+            : undefined,
+      };
+    } catch {
+      return { ok: false, armed: false };
     } finally {
       this.invalidateCache();
     }

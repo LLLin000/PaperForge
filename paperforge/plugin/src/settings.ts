@@ -377,6 +377,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   /** True while a library sync or memory build is in flight. */
   _libraryRunning: boolean = false;
   private _displayInProgress: boolean = false;
+  private _refreshGeneration: number = 0;
   private _isOpen: boolean = false;
   private _readModelsDirty: boolean = false;
   private _lastPersistedCapJson: string | null = null;
@@ -2869,10 +2870,29 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const onCurrentCount = Number(
       env.pipeline_version_summary?.on_current ?? 0
     );
-    const pendingOcrCount = Math.max(
-      0,
-      totalPapers - onCurrentCount - localUpgradeCount
+    const ocrHistDone = Number(
+      (
+        env as unknown as {
+          historical_activity?: { current?: number };
+        }
+      )?.historical_activity?.current ?? 0
     );
+    const parsedCount =
+      totalPapers > 0
+        ? Math.min(
+            totalPapers,
+            Math.max(
+              onCurrentCount + localUpgradeCount,
+              ocrHistDone,
+              onCurrentCount
+            )
+          )
+        : Math.max(
+            onCurrentCount + localUpgradeCount,
+            ocrHistDone,
+            onCurrentCount
+          );
+    const pendingOcrCount = Math.max(0, totalPapers - parsedCount);
     const incompleteCount =
       env.reason?.code === "ocr.incomplete"
         ? Math.max(1, Number(env.action?.primary?.scope_count ?? 1))
@@ -2888,11 +2908,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         text:
           pendingOcrCount > 0
             ? isZhOcr
-              ? `${onCurrentCount} / ${totalPapers} 篇（另有 ${pendingOcrCount} 篇未解析）`
-              : `${onCurrentCount} / ${totalPapers} (${pendingOcrCount} pending)`
+              ? `${parsedCount} / ${totalPapers} 篇（另有 ${pendingOcrCount} 篇未解析）`
+              : `${parsedCount} / ${totalPapers} (${pendingOcrCount} pending)`
             : isZhOcr
-              ? `${onCurrentCount} / ${totalPapers} 篇`
-              : `${onCurrentCount} / ${totalPapers}`,
+              ? `${parsedCount} / ${totalPapers} 篇`
+              : `${parsedCount} / ${totalPapers}`,
       });
       const r2 = facts.createDiv({ cls: "pf-module-fact" });
       r2.createEl("span", {
@@ -5078,6 +5098,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         apply?: boolean,
         refresh?: boolean
       ) => Promise<Record<string, unknown>>;
+      storageBackupsQuarantine?: (
+        apply?: boolean
+      ) => Promise<Record<string, unknown>>;
     } | null;
 
     const section = parent.createDiv({
@@ -5495,6 +5518,79 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             ).open();
           },
         });
+      }
+
+      // Action C: Quarantine historical backups (fail-closed until migration settled & DB healthy)
+      const bku =
+        (rep.backups_cleanup as Record<string, unknown> | undefined) ?? null;
+      const bkuEligible = Boolean(bku?.eligible);
+      const bkuCount = Number(bku?.item_count ?? 0);
+      const bkuBytes = Number(bku?.total_bytes ?? 0);
+      const bkuBlockedReason = String(bku?.blocked_reason ?? "").trim();
+      const bkuRow = actionsWrap.createDiv({
+        cls: "pf-storage-opt-row",
+        attr: { "data-pf-testid": "storage-backups-cleanup-row" },
+      });
+      const bkuInfo = bkuRow.createDiv({ cls: "pf-storage-opt-info" });
+      bkuInfo.createEl("div", {
+        cls: "pf-storage-opt-title",
+        text: "清理历史备份",
+      });
+      bkuInfo.createEl("div", {
+        cls: "pf-storage-opt-desc",
+        text: !bkuEligible
+          ? bkuBlockedReason ||
+            "需等整个迁移完成且文献库状态正常后，才允许清理历史升级与旧库备份。"
+          : bkuCount > 0
+            ? `可清理 ${bkuCount} 项历史备份（约 ${fmtBytes(bkuBytes)}，含升级快照与旧库备份），将先安全移入下方回收站，可随时还原。`
+            : "当前没有可清理的历史备份。",
+      });
+      if (typeof api.storageBackupsQuarantine === "function") {
+        const bkuBtn = renderActionButton(bkuRow, {
+          label: bkuEligible ? "移入回收站" : "迁移未完成",
+          variant: "secondary",
+          disabled: !bkuEligible || bkuCount === 0,
+          onClick: () => {
+            if (!bkuEligible || bkuCount === 0) return;
+            new PaperForgeConfirmModal(
+              this.app,
+              {
+                title: "清理历史备份",
+                effectLabel: `将把 ${bkuCount} 项历史升级快照与旧检索库备份（约 ${fmtBytes(bkuBytes)}）安全移入回收站，现用数据库与文献库不受影响，可在回收站随时还原或彻底清空。`,
+              },
+              () => {
+                void (async () => {
+                  try {
+                    const done = await runWithProgress(
+                      "正在将历史备份移入回收站",
+                      () => api.storageBackupsQuarantine!(true)
+                    );
+                    if (!done) return;
+                    const res = done.result;
+                    if (res.applied) {
+                      new Notice(
+                        `已将 ${Number(res.quarantined ?? bkuCount)} 项历史备份（${fmtBytes(res.bytes)}）移入回收站（用时 ${done.elapsedSec.toFixed(1)}s）`
+                      );
+                    } else {
+                      new Notice(
+                        String(
+                          res.blocked_reason ||
+                            "未执行清理：需等迁移完成且状态正常后再操作"
+                        )
+                      );
+                    }
+                    await loadAndRender(true);
+                  } catch (err) {
+                    new Notice(
+                      `清理历史备份失败：${err instanceof Error ? err.message : String(err)}`
+                    );
+                  }
+                })();
+              }
+            ).open();
+          },
+        });
+        bkuBtn.setAttribute("data-pf-testid", "storage-backups-cleanup-btn");
       }
       actionsWrap.appendChild(progressStrip);
 
@@ -7791,6 +7887,20 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     const ocrAutoUpgrading = Boolean(this.plugin?._ocrAutoUpgradeInFlight);
     const ocrProg = this.plugin?._ocrProgress;
+    const ocrHistDone = Number(
+      (
+        ocrEnv as unknown as {
+          historical_activity?: { current?: number };
+        }
+      )?.historical_activity?.current ?? 0
+    );
+    const ocrParsedTotal =
+      ocrTot > 0
+        ? Math.min(
+            ocrTot,
+            Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
+          )
+        : Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur);
     const ocrSentence = ocrUnconfigured
       ? isZh
         ? "将 PDF 转为结构化章节与图表资产（每篇通常只需解析一次，按需启用）"
@@ -7802,12 +7912,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         : ocrEnv.user_state === "action_required" &&
             ocrEnv.reason?.code === "ocr.incomplete"
           ? isZh
-            ? `已完成 ${ocrOnCur}/${ocrTot} 篇 · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} 篇结构产物待本地补全（零 OCR 费用）`
-            : `${ocrOnCur}/${ocrTot} parsed · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} need local repair`
+            ? `已完成 ${ocrParsedTotal}/${ocrTot} 篇 · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} 篇结构产物待本地补全（零 OCR 费用）`
+            : `${ocrParsedTotal}/${ocrTot} parsed · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} need local repair`
           : ocrTot > 0
             ? isZh
-              ? `已解析 ${ocrOnCur}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}`
-              : `${ocrOnCur}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}`
+              ? `已解析 ${ocrParsedTotal}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}`
+              : `${ocrParsedTotal}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}`
             : undefined;
     this._renderOverviewNavRow(
       optList,
@@ -7959,6 +8069,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   ): void {
     const agentPresence =
       mod === "agent" ? this._getEffectiveAgentPresence() : null;
+    const isZhRow = getActiveLang(this.app) === "zh";
+    const isStaleMemoryReady =
+      mod === "memory" &&
+      env.user_state === "ready" &&
+      env.reason?.code === "memory.index_stale";
+    const effectiveBadgeState: ProbeEnvelope["user_state"] = isStaleMemoryReady
+      ? "action_required"
+      : env.user_state;
+    const effectiveBadgeLabel = isStaleMemoryReady
+      ? isZhRow
+        ? "待重建"
+        : "Rebuild needed"
+      : this._getUserStateLabel(env.user_state);
     const row = listEl.createEl("div", {
       cls: "pf-cc-module-card pf-open-module-btn pf-cc-nav-row",
       attr: {
@@ -7968,7 +8091,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           " — " +
           (agentPresence
             ? this._formatAgentPresenceBadgeText(agentPresence, false)
-            : this._getUserStateLabel(env.user_state)),
+            : effectiveBadgeLabel),
         role: "button",
         tabindex: "0",
       },
@@ -7977,11 +8100,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (agentPresence) {
       this._renderAgentPresenceBadge(row, agentPresence, false);
     } else {
-      renderStatusBadge(
-        row,
-        env.user_state,
-        this._getUserStateLabel(env.user_state)
-      );
+      renderStatusBadge(row, effectiveBadgeState, effectiveBadgeLabel);
     }
     row.createEl("span", {
       cls: "pf-cc-card-sentence",
@@ -8387,12 +8506,20 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   _refreshAllReadModels(
     lastLibraryExitCodeOrOpts?:
       | number
-      | { lastLibraryExitCode?: number; silent?: boolean; background?: boolean }
+      | {
+          lastLibraryExitCode?: number;
+          silent?: boolean;
+          background?: boolean;
+          allowClosed?: boolean;
+        }
   ): void {
     const background =
       typeof lastLibraryExitCodeOrOpts === "object" &&
       lastLibraryExitCodeOrOpts?.background === true;
-    if (background && !this._isOpen) {
+    const allowClosed =
+      typeof lastLibraryExitCodeOrOpts === "object" &&
+      lastLibraryExitCodeOrOpts?.allowClosed === true;
+    if (background && !this._isOpen && !allowClosed) {
       // Settings is closed: mark dirty without spawning Python probeAll or rebuilding hidden DOM
       this._readModelsDirty = true;
       return;
@@ -8454,11 +8581,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             : [m];
         })
       );
-    const prevFingerprint = silent
+    const hasCachedState = Boolean(
+      this._capabilityState && Object.keys(this._capabilityState).length > 0
+    );
+    const coalesceAll = silent || hasCachedState;
+    const prevFingerprint = coalesceAll
       ? fingerprintState(this._capabilityState)
       : "";
+    const gen = ++this._refreshGeneration;
 
-    if (silent) {
+    if (coalesceAll) {
       this._silentRevalidating = true;
     } else {
       for (const mod of CAPABILITY_MODULES) {
@@ -8471,41 +8603,38 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const minEngine = this._minEngineVersion();
     const engineOpt = minEngine ? { minEngineVersion: minEngine } : {};
 
-    const applyModuleEnvelope = (
+    const storeModuleEnvelope = (
       mod: CapabilityModule,
       env: ProbeEnvelope
     ): boolean => {
       if (!isValidEnvelope(env, mod)) return false;
-      if (silent) {
-        this._capabilityState = this._capabilityState ?? {};
-        const prevMod = this._capabilityState[mod];
-        if (
-          prevMod?.user_state === "ready" &&
-          env.user_state === "detection_failed"
-        ) {
-          return false;
-        }
-        this._capabilityState[mod] = env;
-        return true;
+      this._capabilityState = this._capabilityState ?? {};
+      const prevMod = this._capabilityState[mod];
+      if (
+        silent &&
+        prevMod?.user_state === "ready" &&
+        env.user_state === "detection_failed"
+      ) {
+        return false;
       }
-      this._updateCapabilityEnvelope(mod, env);
+      this._capabilityState[mod] = env;
       return true;
     };
 
-    void client
+    const instPromise = client
       .probe("installation", {
         expectedVersion: this.plugin.manifest?.version,
         ...engineOpt,
       })
       .then((installation) => {
+        if (gen !== this._refreshGeneration) return;
         this._probing.delete("installation");
         const valid = isValidEnvelope(installation, "installation");
         const env = valid
           ? installation
           : createInvalidEnvelope("installation");
-        const beforeFp = silent ? fingerprintState(this._capabilityState) : "";
-        applyModuleEnvelope("installation", env);
-        if (silent && fingerprintState(this._capabilityState) !== beforeFp) {
+        const applied = storeModuleEnvelope("installation", env);
+        if (!coalesceAll && applied) {
           this._persistCapabilityState();
           if (!this._displayInProgress) {
             this.display();
@@ -8513,57 +8642,44 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
       })
       .catch(() => {
+        if (gen !== this._refreshGeneration) return;
         this._probing.delete("installation");
         if (!silent) {
-          this._updateCapabilityEnvelope(
+          storeModuleEnvelope(
             "installation",
             createInvalidEnvelope("installation")
           );
+          if (!coalesceAll) {
+            this._persistCapabilityState();
+            if (!this._displayInProgress) {
+              this.display();
+            }
+          }
         }
       });
 
-    void client
+    const allPromise = client
       .probeAll({
         expectedVersion: this.plugin.manifest?.version,
         ...engineOpt,
       })
       .then((data) => {
+        if (gen !== this._refreshGeneration) return;
         for (const mod of CAPABILITY_MODULES) {
           if (mod !== "installation") {
             this._probing.delete(mod);
           }
         }
-        this._silentRevalidating = false;
         const modules = data.modules ?? {};
-        let appliedAny = false;
         for (const [mod, env] of Object.entries(modules)) {
           if (mod === "installation") {
             continue;
           }
-          if (
-            applyModuleEnvelope(mod as CapabilityModule, env as ProbeEnvelope)
-          ) {
-            appliedAny = true;
-          }
+          storeModuleEnvelope(mod as CapabilityModule, env as ProbeEnvelope);
         }
-        if (silent) {
-          this._persistCapabilityState();
-          const changed =
-            fingerprintState(this._capabilityState) !== prevFingerprint;
-          if (changed && !this._displayInProgress) {
-            this.display();
-          }
-        } else if (!appliedAny && !this._displayInProgress) {
-          this.display();
-        }
-        // #78: the library sync-failure exit code is forwarded into the
-        // library probe (probe all carries no exit-code context).
         if (lastLibraryExitCode != null && lastLibraryExitCode !== 0) {
           this._probeModule("library", lastLibraryExitCode);
         }
-        // Non-blocking orphan detection: record orphans for a calm persistent
-        // inline banner & explicit Review button instead of auto-popping a
-        // blocking Modal during background probes.
         const maint = (data.modules?.["maintenance"] ??
           null) as unknown as Record<string, unknown> | null;
         const orphanInfo = (maint?.orphan ?? {}) as {
@@ -8575,21 +8691,45 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         const orphanChanged = orphanCount !== this._lastOrphanCount;
         this._pendingOrphans = nextOrphans;
         this._lastOrphanCount = orphanCount;
-        if (orphanChanged && !this._displayInProgress) {
-          this.display();
-        }
+        return { orphanChanged };
       })
       .catch(() => {
+        if (gen !== this._refreshGeneration) return { orphanChanged: false };
         for (const mod of CAPABILITY_MODULES) {
           if (mod !== "installation") {
             this._probing.delete(mod);
           }
         }
-        this._silentRevalidating = false;
-        if (!silent && !this._displayInProgress) {
-          this.display();
-        }
+        return { orphanChanged: false };
       });
+
+    void Promise.allSettled([instPromise, allPromise]).then((results) => {
+      if (gen !== this._refreshGeneration) return;
+      this._silentRevalidating = false;
+      this._readModelsDirty = false;
+      this._persistCapabilityState();
+      const pluginSync = this.plugin as unknown as {
+        _refreshStatusPopoverIfOpen?: () => void;
+        _updateStatusBar?: () => void;
+      };
+      pluginSync._updateStatusBar?.();
+      pluginSync._refreshStatusPopoverIfOpen?.();
+      const allOutcome = results[1];
+      const orphanChanged =
+        allOutcome.status === "fulfilled" &&
+        Boolean(allOutcome.value?.orphanChanged);
+      const changed =
+        !silent ||
+        orphanChanged ||
+        fingerprintState(this._capabilityState) !== prevFingerprint;
+      if (
+        changed &&
+        !this._displayInProgress &&
+        !(allowClosed && !this._isOpen)
+      ) {
+        this.display();
+      }
+    });
   }
 
   /** Open the orphan cleanup modal with the plugin-resolved python runtime

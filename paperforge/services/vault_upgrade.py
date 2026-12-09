@@ -359,6 +359,46 @@ def _has_legacy_engine_artifacts(engine_dir: Path) -> bool:
     return False
 
 
+def _first_legacy_engine_rel(tier1_evidence: list[str]) -> str | None:
+    """Return the first legacy engine directory relative path recorded in tier1 evidence."""
+    for prefix in ("legacy_engine_dir:", "configured_legacy_engine:"):
+        for ev in tier1_evidence:
+            if isinstance(ev, str) and ev.startswith(prefix):
+                rel = ev[len(prefix) :].strip()
+                if rel:
+                    return rel
+    return None
+
+
+def _detect_heavy_legacy_dirs(
+    vault_root: Path,
+    legacy_rel: str | None,
+    *,
+    threshold: int = 50,
+) -> tuple[bool, int]:
+    """Bounded 1-level os.scandir count on legacy ``ocr/`` + ``trash/`` to catch heavy cutovers on disk."""
+    rel = str(legacy_rel or "").replace("\\", "/").strip("/")
+    if not rel or rel.startswith(".") or ".." in Path(rel).parts:
+        return False, 0
+    legacy_dir = vault_root / rel
+    if not safe_is_dir(legacy_dir):
+        return False, 0
+    count = 0
+    for sub in _HEAVY_DEFERRED_SUBDIRS:
+        sub_dir = legacy_dir / sub
+        if not safe_is_dir(sub_dir):
+            continue
+        try:
+            with os.scandir(sub_dir) as it:
+                for entry in it:
+                    count += 1
+                    if count >= threshold:
+                        return True, count
+        except OSError:
+            continue
+    return False, count
+
+
 def detect_vault_provenance(vault: Path) -> dict[str, Any]:
     """Classify *vault* into ``standard_current`` | ``veteran_legacy`` | ``veteran_rescue`` | ``fresh_or_foreign``."""
     from paperforge.services.vault_engine import CURRENT_LAYOUT_VERSION, read_vault_manifest
@@ -423,6 +463,8 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
         has_legacy_engine = any(_has_legacy_engine_artifacts(p) for p in seen_legacy_resolved)
 
     heavy_pending = bool(manifest.get("heavy_cutover_pending")) if isinstance(manifest, dict) else False
+    legacy_rel = _first_legacy_engine_rel(tier1_evidence)
+    is_heavy, heavy_entries = _detect_heavy_legacy_dirs(vault_root, legacy_rel)
     if (
         manifest is not None
         and int(manifest.get("layout_version") or 0) >= CURRENT_LAYOUT_VERSION
@@ -434,6 +476,9 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
             "needs_upgrade": False,
             "tier1_evidence": tier1_evidence,
             "tier2_evidence": tier2_evidence,
+            "legacy_engine_dir": None,
+            "is_heavy_cutover": False,
+            "heavy_dir_entries": 0,
         }
 
     if tier1_evidence:
@@ -442,6 +487,9 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
             "needs_upgrade": True,
             "tier1_evidence": tier1_evidence,
             "tier2_evidence": tier2_evidence,
+            "legacy_engine_dir": legacy_rel,
+            "is_heavy_cutover": is_heavy or heavy_pending,
+            "heavy_dir_entries": heavy_entries,
         }
 
     # Tier-2 orphan rescue probe (bounded shallow check — never touches foreign vaults)
@@ -482,6 +530,9 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
             "needs_upgrade": True,
             "tier1_evidence": [],
             "tier2_evidence": tier2_evidence,
+            "legacy_engine_dir": None,
+            "is_heavy_cutover": False,
+            "heavy_dir_entries": 0,
         }
 
     return {
@@ -489,6 +540,9 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
         "needs_upgrade": False,
         "tier1_evidence": [],
         "tier2_evidence": [],
+        "legacy_engine_dir": None,
+        "is_heavy_cutover": False,
+        "heavy_dir_entries": 0,
     }
 
 

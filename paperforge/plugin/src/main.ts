@@ -1,4 +1,5 @@
 import type { ActionRequest, ActionScope } from "./client/action-contract";
+import type { ProbeEnvelope } from "./client/probe-types";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -573,6 +574,25 @@ export default class PaperForgePlugin extends Plugin {
             ) {
               this._autoSync(nextVault);
             }
+          }
+        } else if (
+          job.kind === "embed" ||
+          job.kind === "embed.model_install" ||
+          job.kind === "ocr" ||
+          job.kind === "ocr.rebuild_structure" ||
+          job.kind === "index" ||
+          job.kind === "memory"
+        ) {
+          if (isActive) {
+            this._scheduleThrottledSettingsRefresh();
+          } else {
+            this._client?.invalidateCache();
+            void this.refreshBaseSnapshot(
+              job.item_id ? [job.item_id] : []
+            ).catch(() => undefined);
+            this._settingTab?._refreshAllReadModels({ background: true });
+            this._refreshSettingTabIfOpen();
+            this._refreshStatusPopoverIfOpen();
           }
         }
       }
@@ -3306,33 +3326,110 @@ export default class PaperForgePlugin extends Plugin {
     if (!pop) return;
     const isZh = t("nav_close") === "关闭";
     const tasks = this.getActiveBackgroundTasks();
-    const paperCount = this._baseSnapshotCache?.rows
-      ? Object.keys(this._baseSnapshotCache.rows).length
-      : null;
-    const capState = (
+    const settingCapState = (
       this._settingTab as unknown as {
-        _capabilityState?: Record<
-          string,
-          {
-            reason?: { code?: string };
-            action?: { primary?: { scope_count?: number } };
-            details?: { build_state?: { status?: string } };
-          }
-        >;
+        _capabilityState?: Record<string, ProbeEnvelope>;
       } | null
     )?._capabilityState;
+    const savedCapState = this.settings?.capabilityState as
+      | Record<string, ProbeEnvelope>
+      | undefined;
+    const capState = settingCapState ?? savedCapState;
+    const libPaperCount = capState?.library?.details?.paper_count;
+    const paperCount = this._baseSnapshotCache?.rows
+      ? Object.keys(this._baseSnapshotCache.rows).length
+      : typeof libPaperCount === "number"
+        ? libPaperCount
+        : null;
+
     const ocrEnv = capState?.ocr;
     const ocrIncompleteCount =
       ocrEnv?.reason?.code === "ocr.incomplete"
         ? Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))
         : 0;
-    const memStatus = String(
-      capState?.memory?.details?.build_state?.status ?? ""
+    const rustOcrReport = this._ocrUpgradesReport ?? null;
+    const ocrOnCur = Number(ocrEnv?.pipeline_version_summary?.on_current ?? 0);
+    const ocrTot = Math.max(
+      Number(
+        ocrEnv?.asset_refresh?.total_papers ??
+          ocrEnv?.pipeline_version_summary?.total ??
+          0
+      ),
+      Number(rustOcrReport?.ocr_atoms?.total ?? 0)
     );
+    const ocrLocalUp = Math.max(
+      Number(
+        ocrEnv?.asset_refresh?.local_rebuildable ??
+          ocrEnv?.pipeline_version_summary?.stale ??
+          0
+      ),
+      Number(rustOcrReport?.derived_only_count ?? 0)
+    );
+    const ocrHistDone = Number(ocrEnv?.historical_activity?.current ?? 0);
+    const ocrParsedTotal =
+      ocrTot > 0
+        ? Math.min(
+            ocrTot,
+            Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
+          )
+        : Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur);
+    const ocrReason = String(ocrEnv?.reason?.code ?? "");
+    let ocrStatusText: string | null = null;
+    let ocrStatusTone: "idle" | "warn" = "idle";
+    if (
+      ocrReason === "ocr.unconfigured" ||
+      ocrEnv?.user_state === "setup_required" ||
+      ocrEnv?.user_state === "not_enabled"
+    ) {
+      ocrStatusText = isZh ? "未配置" : "Not configured";
+    } else if (ocrReason === "ocr.failed") {
+      ocrStatusText = isZh ? "部分解析异常" : "Some parses failed";
+      ocrStatusTone = "warn";
+    } else if (ocrTot > 0) {
+      ocrStatusText = isZh
+        ? `已解析 ${ocrParsedTotal}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可升级` : ""}`
+        : `${ocrParsedTotal}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}`;
+    }
+
+    const memEnv = capState?.memory;
+    const memReason = String(memEnv?.reason?.code ?? "");
+    const memBuild = memEnv?.details?.build_state;
+    const memStatus = String(memBuild?.status ?? "");
     const embedPaused =
       memStatus === "paused" ||
       memStatus === "interrupted" ||
       memStatus === "failed";
+    let embedStatusText: string | null = null;
+    let embedStatusTone: "idle" | "warn" | "paused" = embedPaused
+      ? "paused"
+      : "idle";
+    if (
+      memReason === "memory.unconfigured" ||
+      memEnv?.user_state === "setup_required" ||
+      memEnv?.user_state === "not_enabled"
+    ) {
+      embedStatusText = isZh ? "未配置" : "Not configured";
+    } else if (memReason === "memory.index_stale") {
+      embedStatusText = isZh ? "待重建" : "Rebuild needed";
+      embedStatusTone = "warn";
+    } else if (memReason === "memory.model_mismatch") {
+      embedStatusText = isZh
+        ? "模型已变更 · 待重建"
+        : "Model changed · Rebuild needed";
+      embedStatusTone = "warn";
+    } else if (
+      memStatus === "completed" &&
+      typeof memBuild?.total === "number" &&
+      memBuild.total > 0
+    ) {
+      const cur =
+        typeof memBuild.current === "number"
+          ? memBuild.current
+          : memBuild.total;
+      embedStatusText = isZh
+        ? `已索引 ${cur}/${memBuild.total} 篇`
+        : `${cur}/${memBuild.total} indexed`;
+    }
 
     renderActivityPopover(pop, {
       isZh,
@@ -3340,7 +3437,11 @@ export default class PaperForgePlugin extends Plugin {
       tasks,
       syncErrorMessage: this._lastAutoSyncError?.message ?? null,
       ocrIncompleteCount,
+      ocrStatusText,
+      ocrStatusTone,
       embedPaused,
+      embedStatusText,
+      embedStatusTone,
       feed: this._recentDaemonNotices,
       feedFilter: this._statusPopoverFilter,
       onFeedFilterChange: (next) => {
@@ -3428,6 +3529,27 @@ export default class PaperForgePlugin extends Plugin {
     doc.body.appendChild(pop);
     this._statusPopoverEl = pop;
     this._refreshStatusPopoverIfOpen();
+    const tabMeta = this._settingTab as unknown as {
+      _capabilityState?: Record<string, ProbeEnvelope> | null;
+      _readModelsDirty?: boolean;
+      _refreshAllReadModels?: (opts?: {
+        silent?: boolean;
+        background?: boolean;
+        allowClosed?: boolean;
+      }) => void;
+    } | null;
+    if (
+      tabMeta &&
+      typeof tabMeta._refreshAllReadModels === "function" &&
+      (!tabMeta._capabilityState ||
+        Object.keys(tabMeta._capabilityState).length === 0 ||
+        tabMeta._readModelsDirty)
+    ) {
+      tabMeta._refreshAllReadModels({ silent: true, allowClosed: true });
+    }
+    if (this._baseSnapshotCache == null) {
+      void this.refreshBaseSnapshot().catch(() => undefined);
+    }
 
     const onDocDown = (ev: MouseEvent) => {
       const target = ev.target as Node | null;
@@ -4513,6 +4635,7 @@ export default class PaperForgePlugin extends Plugin {
   private async _hydrateConfigMirrors(vaultPath: string): Promise<void> {
     if (!vaultPath) return;
     try {
+      const prevSystemDir = this.settings.system_dir;
       const list = await this.getClient().configList();
       applyPathConfigFromList(this.settings, list.fields);
       const pick = (key: string) =>
@@ -4552,6 +4675,12 @@ export default class PaperForgePlugin extends Plugin {
       }
       const platformField = list.fields.find((f) => f.key === "agent_platform");
       this.agentPlatformChoices = platformField?.choices ?? [];
+      if (
+        this.settings.system_dir === ".paperforge" &&
+        prevSystemDir !== ".paperforge"
+      ) {
+        void this.saveSettings().catch(() => undefined);
+      }
       this._refreshSettingTabIfOpen();
     } catch {
       // Display mirrors keep defaults until Python is reachable

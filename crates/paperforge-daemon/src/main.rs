@@ -493,6 +493,109 @@ fn dispatch_request(
                 }
             }
         }
+        "upgrade.finalize_on_parent_exit" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let req_pid = req
+                .get("parent_pid")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&p| p > 0)
+                .or_else(|| daemon.parent_pid().filter(|&p| p > 0));
+            let Some(target_pid) = req_pid else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "valid parent_pid required", 2),
+                    false,
+                );
+            };
+            let legacy_arg = req
+                .get("legacy_dir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(arg) = legacy_arg {
+                if let Err(e) = validate_finalize_legacy_dir(vp, arg) {
+                    return DispatchOutcome::Immediate(json_err_resp(id, &e, 2), false);
+                }
+            }
+            let relaunch_exe = req
+                .get("relaunch_exe")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let relaunch_uri = req
+                .get("relaunch_uri")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Err(e) = validate_relaunch_target(relaunch_exe, relaunch_uri) {
+                return DispatchOutcome::Immediate(json_err_resp(id, &e, 2), false);
+            }
+            let Ok(cur_exe) = std::env::current_exe() else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "failed to locate daemon binary", 1),
+                    false,
+                );
+            };
+            let mut cmd = std::process::Command::new(cur_exe);
+            cmd.arg("--finalize-on-parent-exit")
+                .arg("--parent-pid")
+                .arg(target_pid.to_string())
+                .arg("--vault")
+                .arg(vp);
+            if let Some(arg) = legacy_arg {
+                cmd.arg("--legacy-dir").arg(arg);
+            }
+            if let Some(exe) = relaunch_exe {
+                cmd.arg("--relaunch-exe").arg(exe);
+            }
+            if let Some(uri) = relaunch_uri {
+                cmd.arg("--relaunch-uri").arg(uri);
+            }
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(
+                    CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW,
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            match cmd.spawn() {
+                Ok(_child) => {
+                    return DispatchOutcome::Immediate(
+                        json_ok_resp(
+                            id,
+                            json!({
+                                "ok": true,
+                                "armed": true,
+                                "parent_pid": target_pid
+                            }),
+                        ),
+                        false,
+                    );
+                }
+                Err(e) => {
+                    return DispatchOutcome::Immediate(
+                        json_err_resp(id, &format!("failed to arm parent-exit finalizer: {e}"), 1),
+                        false,
+                    );
+                }
+            }
+        }
         "ocr.upgrades" => {
             let Some(vp) = vault_path.as_deref() else {
                 return DispatchOutcome::Immediate(
@@ -951,8 +1054,110 @@ fn extract_leading_subcommand(args: &[String]) -> Option<&str> {
     None
 }
 
+fn validate_finalize_legacy_dir(vault: &std::path::Path, raw: &str) -> Result<(), String> {
+    let p = std::path::Path::new(raw);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("legacy_dir escapes vault boundary".to_string());
+    }
+    if p.is_absolute() {
+        let vault_canon = std::fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
+        if let Ok(target_canon) = std::fs::canonicalize(p) {
+            if !target_canon.starts_with(&vault_canon) {
+                return Err("legacy_dir escapes vault boundary".to_string());
+            }
+        } else if !p.starts_with(vault) {
+            return Err("legacy_dir escapes vault boundary".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn validate_relaunch_target(exe: Option<&str>, uri: Option<&str>) -> Result<(), String> {
+    if let Some(raw_exe) = exe.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::Path::new(raw_exe);
+        if !p.is_file() {
+            return Err("relaunch_exe must point to an existing file".to_string());
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !fname.contains("obsidian") {
+            return Err("relaunch_exe must be an Obsidian executable".to_string());
+        }
+    }
+    if let Some(raw_uri) = uri.map(str::trim).filter(|s| !s.is_empty()) {
+        if !raw_uri.starts_with("obsidian://") {
+            return Err("relaunch_uri must use the obsidian:// scheme".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn run_finalize_on_parent_exit(args: &[String]) {
+    let ppid = parse_cli_kv(args, "--parent-pid")
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p > 0);
+    let vault = parse_cli_kv(args, "--vault").map(PathBuf::from);
+    let legacy_dir = parse_cli_kv(args, "--legacy-dir");
+    let relaunch_exe = parse_cli_kv(args, "--relaunch-exe");
+    let relaunch_uri = parse_cli_kv(args, "--relaunch-uri");
+
+    let (Some(target_pid), Some(vp)) = (ppid, vault) else {
+        std::process::exit(2);
+    };
+    if let Some(ref arg) = legacy_dir {
+        if validate_finalize_legacy_dir(&vp, arg).is_err() {
+            std::process::exit(2);
+        }
+    }
+    if validate_relaunch_target(relaunch_exe.as_deref(), relaunch_uri.as_deref()).is_err() {
+        std::process::exit(2);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline && platform::is_pid_alive(target_pid, None) {
+        thread::sleep(Duration::from_millis(150));
+    }
+    if platform::is_pid_alive(target_pid, None) {
+        std::process::exit(1);
+    }
+
+    let _ = finalize_heavy_cutover_native(&vp, legacy_dir.as_deref());
+
+    if let Some(exe) = relaunch_exe {
+        let mut cmd = std::process::Command::new(&exe);
+        if let Some(uri) = relaunch_uri {
+            cmd.arg(uri);
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let _ = cmd.spawn();
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("--finalize-on-parent-exit") {
+        run_finalize_on_parent_exit(&args);
+        return;
+    }
     if args.first().map(|s| s.as_str()) == Some("--reap-on-parent-exit") {
         let ppid = args.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         let cpid = args.get(2).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
@@ -3636,6 +3841,55 @@ mod tests {
             .unwrap();
             assert_eq!(resp["result"]["isError"], true, "id={id}");
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finalize_on_parent_exit_validation_rejects_escapes_and_non_obsidian_exe() {
+        let tmp = std::env::temp_dir().join("pf_finalize_exit_validation");
+        let _ = fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let outside = tmp.join("outside.exe");
+        let obs_exe = tmp.join("Obsidian.exe");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(&outside, b"bad").unwrap();
+        fs::write(&obs_exe, b"ok").unwrap();
+
+        assert!(validate_finalize_legacy_dir(&vault, "System/PaperForge").is_ok());
+        assert!(validate_finalize_legacy_dir(&vault, "../outside").is_err());
+
+        assert!(validate_relaunch_target(
+            Some(&obs_exe.to_string_lossy()),
+            Some("obsidian://open?path=vault")
+        )
+        .is_ok());
+        assert!(validate_relaunch_target(Some(&outside.to_string_lossy()), None).is_err());
+        assert!(validate_relaunch_target(None, Some("https://evil.example")).is_err());
+
+        let daemon = NativeControlDaemon::new(Some(999999), None);
+        let req_bad = json!({
+            "id": 1,
+            "op": "upgrade.finalize_on_parent_exit",
+            "vault": vault.to_string_lossy(),
+            "relaunch_exe": outside.to_string_lossy(),
+        });
+        match dispatch_request(&daemon, &req_bad, None) {
+            DispatchOutcome::Immediate(resp, _) => {
+                assert_eq!(resp["ok"], false);
+            }
+            _ => panic!("expected immediate validation rejection"),
+        }
+
+        // Heavy legacy directory threshold check (>= 50 top-level dirs under legacy ocr/)
+        let ocr = vault.join("System").join("PaperForge").join("ocr");
+        for i in 0..55 {
+            fs::create_dir_all(ocr.join(format!("P{i:03}"))).unwrap();
+        }
+        let (rc, stdout, _stderr) = query_ops::handle_zero_python_upgrade_plan(&vault);
+        assert_eq!(rc, 0);
+        let data = serde_json::from_str::<Value>(&stdout).unwrap();
+        assert_eq!(data["data"]["provenance"]["legacy_engine_dir"], "System/PaperForge");
+        assert_eq!(data["data"]["provenance"]["is_heavy_cutover"], true);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

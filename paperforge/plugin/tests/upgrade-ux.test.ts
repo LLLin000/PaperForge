@@ -866,4 +866,93 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
       (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
     }
   });
+
+  it("triggers heavy cutover via backend is_heavy_cutover + tier1_evidence fallback even below app.vault file threshold, and uses Scheme A parent-exit quit+relaunch when armed", async () => {
+    const mockApp = {
+      appId: "testvaultheavy99",
+      vault: {
+        getFiles: () => [],
+        adapter: { basePath: "D:\\Vault\\LitHub" },
+      },
+      commands: { executeCommandById: vi.fn() },
+    };
+
+    const planNoDirectLegacyField = sampleVeteranPlan();
+    planNoDirectLegacyField.provenance = {
+      state: "veteran_legacy",
+      needs_upgrade: true,
+      confidence: "high",
+      signals: ["legacy_engine_dir:System/PaperForge"],
+      tier1_evidence: ["legacy_engine_dir:System/PaperForge"],
+      legacy_engine_dir: undefined,
+      is_heavy_cutover: true,
+      heavy_dir_entries: 952,
+    };
+
+    const vaultUpgradeApply = vi
+      .fn()
+      .mockResolvedValue({ applied: true, errors: [] });
+    const vaultUpgradeFinalizeOnParentExit = vi
+      .fn()
+      .mockResolvedValue({ ok: true, armed: true, parent_pid: 12345 });
+    const vaultUpgradeFinalizeHeavyCutover = vi.fn();
+    const onBeforeHeavyReload = vi.fn().mockResolvedValue(undefined);
+
+    const origExecPath = process.execPath;
+    Object.defineProperty(process, "execPath", {
+      value: "D:\\programs\\Obsidian\\Obsidian.exe",
+      configurable: true,
+    });
+    try {
+      const modal = new PaperForgeUpgradeModal(
+        mockApp as never,
+        {
+          vaultUpgradeApply,
+          vaultUpgradeFinalizeOnParentExit,
+          vaultUpgradeFinalizeHeavyCutover,
+        } as never,
+        planNoDirectLegacyField,
+        { onBeforeHeavyReload }
+      );
+      modal.open();
+
+      expect(
+        modal.contentEl.querySelector(
+          '[data-pf-testid="upgrade-heavy-vault-notice"]'
+        )
+      ).not.toBeNull();
+
+      (
+        modal.contentEl.querySelector(
+          '[data-pf-testid="upgrade-apply-btn"]'
+        ) as HTMLButtonElement
+      ).click();
+
+      await vi.waitFor(() =>
+        expect(mockApp.commands.executeCommandById).toHaveBeenCalledWith(
+          "app:quit"
+        )
+      );
+
+      expect(vaultUpgradeApply).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fastCutover: true,
+          deferHeavyDirs: true,
+        })
+      );
+      expect(vaultUpgradeFinalizeOnParentExit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          legacyDir: "System/PaperForge",
+          relaunchExe: "D:\\programs\\Obsidian\\Obsidian.exe",
+          relaunchUri: "obsidian://open?path=D%3A%5CVault%5CLitHub",
+        })
+      );
+      expect(vaultUpgradeFinalizeHeavyCutover).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(process, "execPath", {
+        value: origExecPath,
+        configurable: true,
+      });
+    }
+  });
 });

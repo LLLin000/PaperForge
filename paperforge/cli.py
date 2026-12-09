@@ -476,6 +476,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_storage_cq.add_argument("--apply", action="store_true", help="Actually quarantine (default: dry-run preview)")
     p_storage_cq.add_argument("--refresh", action="store_true", help="Force fresh scan")
     p_storage_cq.add_argument("--json", action="store_true", help="Output as JSON")
+    p_storage_bq = p_storage_sp.add_parser(
+        "backups-quarantine",
+        help="Safely quarantine historical backups into Trash after migration settles",
+    )
+    p_storage_bq.add_argument("--apply", action="store_true", help="Actually move historical backups into Trash")
+    p_storage_bq.add_argument("--json", action="store_true", help="Output as JSON")
 
     # Memory Layer commands
     p_memory = sub.add_parser("memory", help="Manage the Memory Layer")

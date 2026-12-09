@@ -36,8 +36,11 @@ export interface ActivityPopoverProps {
   tasks: ActivityTaskEntry[];
   syncErrorMessage: string | null;
   ocrIncompleteCount: number;
+  ocrStatusText?: string | null;
+  ocrStatusTone?: "idle" | "warn";
   embedPaused: boolean;
   embedStatusText?: string | null;
+  embedStatusTone?: "idle" | "warn" | "paused";
   feed: ActivityFeedItem[];
   feedFilter?: "all" | "alerts";
   onFeedFilterChange?: (next: "all" | "alerts") => void;
@@ -306,14 +309,16 @@ export function renderActivityPopover(
       ? isZh
         ? `${props.ocrIncompleteCount} 篇待本地补全`
         : `${props.ocrIncompleteCount} need local repair`
-      : isZh
-        ? "空闲 · 就绪"
-        : "Idle · Ready";
+      : props.ocrStatusText || (isZh ? "空闲 · 就绪" : "Idle · Ready");
   renderQueueRow({
     icon: "file-text",
     name: isZh ? "OCR 解析" : "OCR Parsing",
     detail: ocrDetail,
-    tone: ocrTask ? "busy" : props.ocrIncompleteCount > 0 ? "warn" : "idle",
+    tone: ocrTask
+      ? "busy"
+      : props.ocrIncompleteCount > 0
+        ? "warn"
+        : (props.ocrStatusTone ?? "idle"),
     current: ocrTask?.current,
     total: ocrTask?.total,
     action:
@@ -352,7 +357,11 @@ export function renderActivityPopover(
     icon: "sparkles",
     name: isZh ? "语义向量" : "Embeddings",
     detail: embedDetail,
-    tone: embedTask ? "busy" : props.embedPaused ? "paused" : "idle",
+    tone: embedTask
+      ? "busy"
+      : props.embedPaused
+        ? "paused"
+        : (props.embedStatusTone ?? "idle"),
     current: embedTask?.current,
     total: embedTask?.total,
     action: embedTask
