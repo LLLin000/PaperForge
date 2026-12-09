@@ -8,6 +8,17 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.28] - 2026-12-09
+
+### Heavy-Vault Offline Cutover, Control Center UI/Status Consistency & Gated Backup Cleanup
+
+- **Heavy-Vault Offline Cutover & Contract Parity (`vault_upgrade.py`, `query_ops.rs`, `main.rs`, `upgrade-modal.ts`, `main.ts`)**: Emitted `provenance.legacy_engine_dir` and bounded 1-level disk-side `is_heavy_cutover` (`ocr/` + `trash/` >= 50 entries) from both Python and Rust upgrade plans; added detached daemon `--finalize-on-parent-exit` / `upgrade.finalize_on_parent_exit` RPC (with `Obsidian` binary, `obsidian://` URI, and vault-boundary validation) so heavy directory renames run offline after `app:quit` + IndexedDB cache clear without triggering Obsidian watcher/LevelDB storms; and persisted `data.json` `system_dir: ".paperforge"` on startup hydration.
+- **Control Center CSS Specificity & Layout Fix (`styles.css`)**: Raised `.pf-cc-nav-row` and `.pf-cc-topbar` selector specificity under `.modal-content` so module names render at full width (`minmax(156px, 210px)`) instead of 24px 1-character truncation, and added `overflow: visible` on `.pf-cc-summary` while keeping `0 !important`.
+- **Status Continuity & Metric Consistency (`settings.ts`)**: Displayed total parsed OCR counts (`on_current + local_rebuildable`) rather than `0` when all parsed papers qualify for local upgrade; rendered an amber `待重建` (`action_required`) badge for `memory.index_stale` in Control Center Overview; and coalesced cached `_refreshAllReadModels` refreshes via `_refreshGeneration` into one atomic `display()`.
+- **Fail-Closed Historical Backup Cleanup (`storage_backups.py`, `commands/storage.py`, `storage_report.py`, `settings.ts`)**: Added `paperforge storage backups-quarantine` and the Settings Storage `清理历史备份` action, gated by 7 fail-closed migration/DB health checks and moving `.paperforge/backups/*` + `indexes/*.bak*` recoverably into `.paperforge/trash/`.
+
+---
+
 ## [2.0.27] - 2026-12-09
 
 ### Obsidian Review Bot `0.4.x` Compatibility & Automated Release Gate
