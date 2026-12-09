@@ -45,7 +45,7 @@ from paperforge.architecture_audit.layers import (
 )
 
 TS_EXTRACTOR = "typescript_compiler"
-TS_SCRIPT = Path(__file__).with_name("ts_collect.js")
+TS_SCRIPT = Path(__file__).with_name("ts_collect.cjs")
 
 DEFAULT_PY_ROOTS = ("paperforge",)
 DEFAULT_TS_ROOTS = ("paperforge/plugin/src",)

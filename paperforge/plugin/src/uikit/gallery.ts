@@ -747,8 +747,7 @@ export class PaperForgeGalleryController {
               tk.textMuted,
               tk.text,
             ]) {
-              const seg = bar.createDiv();
-              seg.style.flex = "1";
+              const seg = bar.createDiv({ cls: "pf-flex-1" });
               seg.style.background = c;
             }
             tile.createDiv({
@@ -870,8 +869,7 @@ export class PaperForgeGalleryController {
           });
           const palStrip = palPanel.createDiv({ cls: "pf-gallery-swatch-bar" });
           for (const hex of categoricalPalette(isDark)) {
-            const cell = palStrip.createDiv();
-            cell.style.flex = "1";
+            const cell = palStrip.createDiv({ cls: "pf-flex-1" });
             cell.style.background = hex;
             cell.title = hex;
           }
@@ -981,7 +979,7 @@ export class PaperForgeGalleryController {
             cls: "pf-kit-banner pf-kit-banner--info",
             text: "在此卡片点击鼠标右键（或触发上下文菜单），测试视口防溢出 ContextMenu 引擎",
           });
-          ctxTarget.style.cursor = "context-menu";
+          ctxTarget.classList.add("pf-cursor-context-menu");
           attachContextMenu(
             ctxTarget,
             () => [

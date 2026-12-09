@@ -880,8 +880,12 @@ export class PaperForgeUpgradeModal extends Modal {
         return;
       }
 
+      const setBarWidthPct = (w: number): void => {
+        barFill.style.width = `${w}%`;
+      };
+
       pct = 75;
-      barFill.style.width = "75%";
+      setBarWidthPct(75);
       stageLabelEl.setText(t("upgrade_progress_phase2"));
 
       if (zctx?.onCommitZoteroConfig) {
@@ -896,7 +900,7 @@ export class PaperForgeUpgradeModal extends Modal {
 
       if (isHeavyVault) {
         pct = 90;
-        barFill.style.width = "90%";
+        setBarWidthPct(90);
         stageLabelEl.setText(t("upgrade_progress_heavy_reload"));
         await this._callbacks.onBeforeHeavyReload?.();
         await clearCurrentVaultIndexedDbCache(this.app, 500);
@@ -904,14 +908,14 @@ export class PaperForgeUpgradeModal extends Modal {
           this._plan?.provenance?.legacy_engine_dir ?? undefined
         );
         this._clearProgressTimer();
-        barFill.style.width = "100%";
+        setBarWidthPct(100);
         this.close();
         triggerObsidianReload(this.app);
         return;
       }
 
       pct = 90;
-      barFill.style.width = "90%";
+      setBarWidthPct(90);
       stageLabelEl.setText(t("upgrade_progress_phase3"));
 
       // Hand off progressive workspace normalization & zero-cost OCR salvage to ControlDaemon
@@ -925,7 +929,7 @@ export class PaperForgeUpgradeModal extends Modal {
       }
 
       this._clearProgressTimer();
-      barFill.style.width = "100%";
+      setBarWidthPct(100);
       statusSlot.empty();
       const doneRow = statusSlot.createDiv({
         cls: "pf-upgrade-done-row",

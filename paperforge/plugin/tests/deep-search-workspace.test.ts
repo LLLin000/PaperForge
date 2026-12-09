@@ -365,9 +365,9 @@ describe("Deep Search Research Workspace & Evidence-First UX", () => {
     const extra = container.querySelector(
       ".pf-rel-extra-bridges"
     ) as HTMLElement;
-    expect(extra.style.display).toBe("none");
+    expect(extra.classList.contains("pf-is-hidden")).toBe(true);
     moreBtn.click();
-    expect(extra.style.display).toBe("flex");
+    expect(extra.classList.contains("pf-is-hidden")).toBe(false);
   });
 
   it("toggles inline Companion comparison drawer, removes items, and persists state", async () => {

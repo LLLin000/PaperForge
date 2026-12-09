@@ -312,9 +312,13 @@ export function renderHoldToConfirm(
   btn.type = "button";
   btn.className = `pf-kit-hold-btn pf-kit-hold-btn--${tone}`;
 
+  const setHoldScale = (el: HTMLElement, scale: number): void => {
+    el.style.transform = `scaleX(${scale})`;
+  };
+
   const fill = doc.createElement("span");
   fill.className = "pf-kit-hold-fill";
-  fill.style.transform = "scaleX(0)";
+  setHoldScale(fill, 0);
   btn.appendChild(fill);
 
   const lbl = doc.createElement("span");
@@ -332,7 +336,7 @@ export function renderHoldToConfirm(
     btn.classList.remove("is-holding", "is-confirmed");
     btn.disabled = false;
     btn.style.minWidth = "";
-    fill.style.transform = "scaleX(0)";
+    setHoldScale(fill, 0);
     delete btn.dataset.holdProgress;
     lbl.textContent = opts.label;
   };
@@ -356,7 +360,7 @@ export function renderHoldToConfirm(
     releaseCapture();
     btn.classList.remove("is-holding");
     btn.style.minWidth = "";
-    fill.style.transform = "scaleX(0)";
+    setHoldScale(fill, 0);
     delete btn.dataset.holdProgress;
     lbl.textContent = opts.label;
   };
@@ -374,7 +378,7 @@ export function renderHoldToConfirm(
       btn.classList.remove("is-holding");
       btn.classList.add("is-confirmed");
       btn.disabled = true;
-      fill.style.transform = "scaleX(1)";
+      setHoldScale(fill, 1);
       btn.dataset.holdProgress = "100";
       lbl.textContent = opts.confirmedLabel || "已确认";
       clearTimeout(resetTimer);

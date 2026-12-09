@@ -112,7 +112,7 @@ def check_main_js(canonical: str) -> list[str]:
     errors = []
     path = REPO_ROOT / "paperforge" / "plugin" / "main.js"
     if not path.exists():
-        errors.append("  paperforge/plugin/main.js: not found")
+        # Built at release/CI time (untracked per Obsidian community guidelines).
         return errors
     content = path.read_text(encoding="utf-8")
     # Find hardcoded version strings in fallback patterns

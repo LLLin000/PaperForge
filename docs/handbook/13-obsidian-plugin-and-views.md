@@ -284,11 +284,10 @@ sequenceDiagram
 
 ### 7.2 插件前端构建与热部署验证 Checklist
 
-1. 修改 `paperforge/plugin/src/` 或 `paperforge/plugin/styles.css` 后，必须重新打包产物以保持受跟踪的 `paperforge/plugin/main.js` 同步（CI 的 `plugin-tests` Job 会校验源码与提交产物完全一致）：
+1. 修改 `paperforge/plugin/src/` 或 `paperforge/plugin/styles.css` 后，必须重新打包并运行官方 ESLint / CSS 门禁（`main.js` 为构建产物，按 Obsidian 社区规范不纳入 Git 追踪，而在 CI 与 Publish 阶段自动生成并随 GitHub Release 发布）：
    ```bash
-   npm --prefix paperforge/plugin run typecheck
-   npm --prefix paperforge/plugin run test
-   npm --prefix paperforge/plugin run build
+   npm run build && npm run lint && npm run lint:css
+   npm --prefix paperforge/plugin run typecheck && npm --prefix paperforge/plugin run test && npm --prefix paperforge/plugin run build
    ```
 2. **主题变量回归核查**：若改动视觉样式，分别在 `ui_theme_mode: "asterlab"` 与 `"obsidian"` 以及亮/暗色模式下检查设置面板（`.pf-settings-scope`）是否误伤宿主 Vault 其他区域样式。
 3. **跨视图交互核查**：修改 `PaperForgeStatusView`、`PaperForgeBasesView` 或 `PaperForgePdfView` 时，重点验证以下三条闭环链路：
@@ -304,4 +303,4 @@ sequenceDiagram
 | 点击同步/OCR 提示 `action.busy` 且迟迟不恢复 | 上一条流式子进程卡死在网络/下游 API，`OperationLock` 未释放 | 触发主动取消（写入 `PAPERFORGE_STOP\n`），等待 5s 宽限期自动收割进程树；若进程仍僵尸驻留，重载 Obsidian 插件 |
 | Obsidian 中触发论文笔记/批注修改后 Companion 卡片与 Base 表格未刷新 | `<indexesDir>/.state-seq.json` 未发生序列号推进，或 `isConfigHydrated()` 为 false 导致未挂载 `fs.watch` | 检查配置是否已通过 `configList` 水合；手动执行 `paperforge status --json` 与 `paperforge sync` 观察 `.state-seq.json` 中的 `seq` 是否递增 |
 | PDF 阅读器中批注未显示或提示 `Source PDF modified` | 本地 PDF 文件被替换/重新导出导致 `pdf_sha256` 变更，或 Zotero 库外 PDF 路径未被 `Platform.resourcePathPrefix` 正确映射 | 在 PDF 侧栏核对变动批注的页码锚点；确保外部 PDF 权限可读且通过 `paperforge annotations pdf-info <KEY> --json` 检查返回路径 |
-| 修改了 TS 代码但 CI `plugin-tests` 在 `Committed bundle matches the sources` 失败 | 本地改完代码忘记执行 `npm --prefix paperforge/plugin run build` 并提交更新后的 `paperforge/plugin/main.js` | 在本地运行构建命令并检查 `git diff paperforge/plugin/main.js` 后补充提交 |
+| 修改了 TS/CSS 代码但 CI `plugin-tests` 在构建或 `npm run lint` / `npm run lint:css` 失败 | 本地改完代码忘记执行根构建或引入了 `eslint-plugin-obsidianmd` / CSS `!important` 违规 | 在本地运行 `npm run build && npm run lint && npm run lint:css` 修复后补充提交 |

@@ -3186,11 +3186,10 @@ export default class PaperForgePlugin extends Plugin {
   private _ensureAgentStatusBarPill(doc: Document): HTMLElement {
     if (this._agentStatusBarEl) return this._agentStatusBarEl;
     const pill = doc.createElement("span");
-    pill.className = "pf-status-agent-pill";
+    pill.className = "pf-status-agent-pill pf-is-hidden";
     pill.setAttribute("data-pf-testid", "pf-status-agent-pill");
     pill.setAttribute("role", "button");
     pill.setAttribute("tabindex", "0");
-    pill.style.display = "none";
     pill.addEventListener("click", (ev: MouseEvent) => {
       ev.stopPropagation();
       this._closeStatusPopover();
@@ -3219,7 +3218,7 @@ export default class PaperForgePlugin extends Plugin {
       presence.active_sessions.length === 0
     ) {
       if (this._agentStatusBarEl) {
-        this._agentStatusBarEl.style.display = "none";
+        this._agentStatusBarEl.classList.add("pf-is-hidden");
         this._agentStatusBarEl.textContent = "";
       }
       return;
@@ -3242,7 +3241,7 @@ export default class PaperForgePlugin extends Plugin {
         ? `${clientLabel} +${presence.total_active - 1}`
         : clientLabel;
 
-    el.style.display = "inline-flex";
+    el.classList.remove("pf-is-hidden");
     el.textContent = "";
     const dot = doc.createElement("span");
     dot.className = "pf-status-agent-dot";
@@ -3421,8 +3420,7 @@ export default class PaperForgePlugin extends Plugin {
       const top = Math.min(rect.bottom + 8, winH - 360);
       pop.style.left = `${Math.round(left)}px`;
       pop.style.top = `${Math.max(12, Math.round(top))}px`;
-      pop.style.right = "auto";
-      pop.style.bottom = "auto";
+      pop.classList.add("pf-pop-anchored");
     }
 
     doc.body.appendChild(pop);
@@ -3466,9 +3464,8 @@ export default class PaperForgePlugin extends Plugin {
       (n) => n.level === "error" || n.level === "warning"
     );
 
-    el.style.display = "inline-flex";
+    el.classList.add("pf-is-inline-flex");
     el.textContent = "";
-
     const dot = doc.createElement("span");
     dot.className = `pf-sb-dot${
       tasks.length > 0 ? " is-busy" : alerts.length > 0 ? " is-warn" : ""
@@ -4645,13 +4642,12 @@ export default class PaperForgePlugin extends Plugin {
             this._entry.recommended_actions.length > 0
           ) {
             const section = contentEl.createEl("div", {
-              cls: "paperforge-release-recommended",
+              cls: "paperforge-release-recommended pf-mb-8",
             });
             section.createEl("h4", {
               text: t("main_release_recommended"),
               cls: "",
             });
-            section.style.marginBottom = "8px";
             for (const item of this._entry.recommended_actions) {
               section.createEl("p", {
                 text: `\u2022 ${item}`,

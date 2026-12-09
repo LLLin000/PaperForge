@@ -1615,11 +1615,11 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const file = item.entry?.file;
     if (!propName || !file) return;
 
-    spanEl.style.display = "none";
+    spanEl.classList.add("pf-is-hidden");
     const editBtn = td.querySelector(
       ".pf-base-inline-edit-btn"
     ) as HTMLElement | null;
-    if (editBtn) editBtn.style.display = "none";
+    if (editBtn) editBtn.classList.add("pf-is-hidden");
 
     const doc = td.ownerDocument || document;
     const input = doc.createElement("input");
@@ -1636,12 +1636,12 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       if (done) return;
       done = true;
       input.remove();
-      spanEl.style.display = "";
+      spanEl.classList.remove("pf-is-hidden");
       spanEl.textContent = nextText || "—";
       spanEl.className = nextText ? "pf-base-text-ellipsis" : "pf-base-muted";
       if (nextText) spanEl.setAttribute("title", nextText);
       else spanEl.removeAttribute("title");
-      if (editBtn) editBtn.style.display = "";
+      if (editBtn) editBtn.classList.remove("pf-is-hidden");
     };
 
     const commit = async () => {
@@ -2182,10 +2182,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this.config?.get?.("show_summary_footer") !== true ||
       flatItems.length === 0
     ) {
-      tfoot.style.display = "none";
+      tfoot.classList.add("pf-is-hidden");
       return;
     }
-    tfoot.style.display = "";
+    tfoot.classList.remove("pf-is-hidden");
     const tr = mkEl(tfoot, "tr", {
       cls: "pf-base-summary-row",
       attr: { "data-pf-testid": "base-summary-footer" },
@@ -2489,7 +2489,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (this._emptySlotEl) this._emptySlotEl.textContent = "";
     if (flatItems.length === 0) {
       if (this._selectionSlotEl) this._selectionSlotEl.textContent = "";
-      if (this._tableWrapEl) this._tableWrapEl.style.display = "none";
+      if (this._tableWrapEl) this._tableWrapEl.classList.add("pf-is-hidden");
       if (this._emptySlotEl) {
         const empty = mkEl(this._emptySlotEl, "div", { cls: "pf-base-empty" });
         mkEl(empty, "span", {
@@ -2531,7 +2531,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       return;
     }
 
-    if (this._tableWrapEl) this._tableWrapEl.style.display = "";
+    if (this._tableWrapEl) this._tableWrapEl.classList.remove("pf-is-hidden");
     if (this._selectionSlotEl) {
       this._renderSelectionBar(this._selectionSlotEl, flatItems);
     }
@@ -2549,7 +2549,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         const checkCol = mkEl(this._colgroupEl, "col", {
           cls: "pf-base-colgroup-check",
         });
-        checkCol.style.width = "34px";
+        checkCol.classList.add("pf-col-checkbox");
       }
       const colEls: HTMLElement[] = [];
       columns.forEach((col, i) => {
@@ -2706,7 +2706,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         showFilterBar &&
         (rawFlatItems.length > 0 || this._hasActiveFilters(filters))
       ) {
-        this._filterSlotEl.style.display = "";
+        this._filterSlotEl.classList.remove("pf-is-hidden");
         this._renderFilterBar(
           this._filterSlotEl,
           rawFlatItems,
@@ -2714,7 +2714,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           filters
         );
       } else {
-        this._filterSlotEl.style.display = "none";
+        this._filterSlotEl.classList.add("pf-is-hidden");
       }
     }
 

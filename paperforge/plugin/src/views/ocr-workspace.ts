@@ -1678,7 +1678,7 @@ export class VersionRestoreModal extends Modal {
     try {
       // Only widen the inner .modal, NOT .modal-container (which is fullscreen overlay)
       const innerModal = contentEl.closest(".modal") as HTMLElement;
-      if (innerModal) innerModal.style.width = "min(90vw, 1200px)";
+      if (innerModal) innerModal.classList.add("pf-modal-wide");
     } catch {}
 
     // Cache current render content (Python-returned canonical path)
@@ -1780,7 +1780,7 @@ export class VersionRestoreModal extends Modal {
       ver.source_path ?? "",
       this.mdComponent
     );
-    diffArea.style.display = "none";
+    diffArea.classList.add("pf-is-hidden");
 
     if (!isCurrent) {
       const compareBtn = actionsDiv.createEl("button", {
@@ -1790,8 +1790,8 @@ export class VersionRestoreModal extends Modal {
       compareBtn.addEventListener("click", () => {
         const textA = this.getContent("__current__");
         const textB = this.getContent(ver.label);
-        contentArea.style.display = "none";
-        diffArea.style.display = "block";
+        contentArea.classList.add("pf-is-hidden");
+        diffArea.classList.remove("pf-is-hidden");
         diffArea.empty();
         const hdr = diffArea.createEl("div", { cls: "pf-vr-diff-header" });
         hdr.setText(
@@ -1830,8 +1830,8 @@ export class VersionRestoreModal extends Modal {
           text: t("ocr_ws_restore_back") || "Back",
         });
         backBtn.addEventListener("click", () => {
-          contentArea.style.display = "block";
-          diffArea.style.display = "none";
+          contentArea.classList.remove("pf-is-hidden");
+          diffArea.classList.add("pf-is-hidden");
           diffArea.empty();
         });
       });
