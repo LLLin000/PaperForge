@@ -1621,6 +1621,17 @@ def run_embedding_build(
             vector_identity_version=VECTOR_IDENTITY_VERSION,
             mode=get_embed_status(vault)["mode"],
         )
+        if papers_embedded > 0 or (_shadow is not None and _shadow.state == ShadowBuild.PUBLISHED):
+            try:
+                from paperforge.services.state_signal import bump_state_seq
+
+                bump_state_seq(
+                    vault,
+                    reason="embed.build",
+                    changed_keys=sorted(regenerated_papers)[:50] or None,
+                )
+            except Exception as _seq_exc:  # noqa: BLE001
+                logger.debug("Failed to bump state seq after embed build: %s", _seq_exc)
         try:
             _status = get_embed_status(vault)
             _real_chunks = _status.get("chunk_count", chunks_embedded)
@@ -1673,6 +1684,16 @@ def run_embedding_build(
         # post-publish bookkeeping failure becomes a success-with-warning.
         if _shadow is not None and _shadow.state == ShadowBuild.PUBLISHED:
             logger.exception("Post-publish bookkeeping failed: %s", e)
+            try:
+                from paperforge.services.state_signal import bump_state_seq
+
+                bump_state_seq(
+                    vault,
+                    reason="embed.build",
+                    changed_keys=sorted(regenerated_papers)[:50] or None,
+                )
+            except Exception as _seq_exc:  # noqa: BLE001
+                logger.debug("Failed to bump state seq after post-publish recovery: %s", _seq_exc)
             _warning = f"Vectors published; bookkeeping incomplete: {e}"
             result = PFResult(
                 ok=True,

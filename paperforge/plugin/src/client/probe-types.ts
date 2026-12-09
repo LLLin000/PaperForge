@@ -126,6 +126,7 @@ export interface ProbeEnvelope {
      source of truth for info-card rows (api key, db, build progress). */
   details?: {
     api_key_configured?: boolean;
+    paper_count?: number;
     paper_count_db?: number;
     paper_count_index?: number;
     build_state?: { status?: string; current?: number; total?: number };

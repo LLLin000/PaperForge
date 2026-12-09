@@ -438,7 +438,7 @@ struct InnerState {
     latest_retrieve_seq: HashMap<String, u64>,
     auto_embed_cooldowns: HashMap<String, Instant>,
     auto_embed_failures: HashMap<String, u32>,
-    auto_embed_settled: HashMap<String, (i64, i64, String)>,
+    auto_embed_settled: HashMap<String, (i64, i64, i64, String)>,
     recent_jobs: VecDeque<Value>,
     exclusive_barriers: HashMap<String, String>,
     followup_heal_priority: HashMap<String, String>,
@@ -1484,8 +1484,16 @@ impl NativeControlDaemon {
                 }
             };
 
-            daemon_clone.emit_push("task.updated", Some(&vault_str), final_snap);
             let v_path = PathBuf::from(&vault_str);
+            if final_status == JobStatus::Succeeded
+                && matches!(
+                    kind_str.as_str(),
+                    "embed" | "ocr" | "index" | "ocr.rebuild_structure" | "memory"
+                )
+            {
+                daemon_clone.invalidate_vault(Some(&v_path));
+            }
+            daemon_clone.emit_push("task.updated", Some(&vault_str), final_snap);
             let _ = daemon_clone.get_or_refresh_vault(&v_path);
             daemon_clone.write_heartbeat(&v_path);
 
@@ -1515,13 +1523,14 @@ impl NativeControlDaemon {
                         if let Some(conn) = open_readonly_db(&db_p) {
                             let elig = Self::query_eligible_embed_papers(&conn);
                             let emb = Self::query_embedded_papers(&conn);
+                            let stale = Self::query_vector_stale_papers(&conn);
                             let ep = Self::resolve_local_model_spec(Some(&v_path)).endpoint;
                             daemon_clone
                                 .inner
                                 .lock()
                                 .unwrap()
                                 .auto_embed_settled
-                                .insert(vault_str.clone(), (elig, emb, ep));
+                                .insert(vault_str.clone(), (elig, emb, stale, ep));
                         }
                     }
                 }
@@ -1854,8 +1863,16 @@ impl NativeControlDaemon {
                 "stderr": stderr_full,
             }));
 
-            daemon_clone.emit_push("task.updated", Some(&vault_str), final_snap);
             let v_path = PathBuf::from(&vault_str);
+            if final_status == JobStatus::Succeeded
+                && matches!(
+                    kind_str.as_str(),
+                    "embed" | "ocr" | "index" | "ocr.rebuild_structure" | "memory"
+                )
+            {
+                daemon_clone.invalidate_vault(Some(&v_path));
+            }
+            daemon_clone.emit_push("task.updated", Some(&vault_str), final_snap);
             let _ = daemon_clone.get_or_refresh_vault(&v_path);
             daemon_clone.write_heartbeat(&v_path);
             if final_status == JobStatus::Failed {
@@ -1876,13 +1893,14 @@ impl NativeControlDaemon {
                         if let Some(conn) = open_readonly_db(&db_p) {
                             let elig = Self::query_eligible_embed_papers(&conn);
                             let emb = Self::query_embedded_papers(&conn);
+                            let stale = Self::query_vector_stale_papers(&conn);
                             let ep = Self::resolve_local_model_spec(Some(&v_path)).endpoint;
                             daemon_clone
                                 .inner
                                 .lock()
                                 .unwrap()
                                 .auto_embed_settled
-                                .insert(vault_str.clone(), (elig, emb, ep));
+                                .insert(vault_str.clone(), (elig, emb, stale, ep));
                         }
                     }
                 }
@@ -2830,10 +2848,33 @@ impl NativeControlDaemon {
                AND (
                  EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)
                  OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)
+               )
+               AND (
+                 EXISTS (SELECT 1 FROM vec_body_meta vm WHERE vm.paper_id = p.zotero_key AND vm.unit_id <> '')
+                 OR EXISTS (SELECT 1 FROM vec_objects_meta vo WHERE vo.paper_id = p.zotero_key AND vo.unit_id <> '')
                )",
             [],
             |r| r.get(0),
         )
+        .or_else(|_| {
+            conn.query_row(
+                "SELECT COUNT(DISTINCT p.zotero_key)
+                 FROM papers p
+                 JOIN meta m ON m.key = 'manifest:' || p.zotero_key
+                 JOIN lineage l ON l.paper_id = p.zotero_key AND l.layer = 'vector'
+                 WHERE p.ocr_status = 'done'
+                   AND json_extract(m.value, '$.retrieval_identity') IS NOT NULL
+                   AND json_extract(m.value, '$.retrieval_identity') <> ''
+                   AND COALESCE(l.derived_from, '') <> json_extract(m.value, '$.retrieval_identity')
+                   AND (
+                     EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)
+                     OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)
+                   )
+                   AND EXISTS (SELECT 1 FROM vec_body_meta vm WHERE vm.paper_id = p.zotero_key AND vm.unit_id <> '')",
+                [],
+                |r| r.get(0),
+            )
+        })
         .unwrap_or(0)
     }
 
@@ -3491,10 +3532,10 @@ impl NativeControlDaemon {
         {
             return;
         }
-        if stale_papers == 0 {
+        {
             let g = self.inner.lock().unwrap();
             if g.auto_embed_settled.get(&vkey)
-                == Some(&(ocr_done, embedded_papers, spec.endpoint.clone()))
+                == Some(&(ocr_done, embedded_papers, stale_papers, spec.endpoint.clone()))
             {
                 return;
             }
@@ -3958,6 +3999,32 @@ mod tests {
         let _ = fs::remove_dir_all(&vault);
     }
 
+    static FAST_EMBED_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct FastEmbedEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: Option<String>,
+    }
+
+    impl FastEmbedEnvGuard {
+        fn set(path: &Path) -> Self {
+            let lock = FAST_EMBED_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let prev = std::env::var("PAPERFORGE_FAST_EMBED_DIR").ok();
+            std::env::set_var("PAPERFORGE_FAST_EMBED_DIR", path);
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for FastEmbedEnvGuard {
+        fn drop(&mut self) {
+            if let Some(ref v) = self.prev {
+                std::env::set_var("PAPERFORGE_FAST_EMBED_DIR", v);
+            } else {
+                std::env::remove_var("PAPERFORGE_FAST_EMBED_DIR");
+            }
+        }
+    }
+
     #[test]
     fn auto_embed_skips_cross_model_switch_and_respects_pause() {
         let vault = env::temp_dir().join(format!(
@@ -3966,7 +4033,12 @@ mod tests {
             now_unix_secs()
         ));
         let idx_dir = vault.join(".paperforge").join("indexes");
+        let mdir = vault.join(".test_model");
         fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("embeddings.fp16.npy"), b"ok").unwrap();
+        fs::write(mdir.join("tokenizer.json"), b"{}").unwrap();
+        let _env_guard = FastEmbedEnvGuard::set(&mdir);
         fs::write(
             vault.join("paperforge.json"),
             r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local"}"#,
@@ -4095,7 +4167,7 @@ mod tests {
         assert_eq!(elig, 3);
         drop(conn);
 
-        std::env::set_var("PAPERFORGE_FAST_EMBED_DIR", &mdir);
+        let _env_guard = FastEmbedEnvGuard::set(&mdir);
         let sup = NativeControlDaemon::new(None, None);
         let st = sup.read_local_embed_status(Some(&vault));
         assert_eq!(st["ocr_done"], json!(3));
@@ -4152,7 +4224,7 @@ mod tests {
         assert_eq!(NativeControlDaemon::query_vector_stale_papers(&conn), 1);
         drop(conn);
 
-        std::env::set_var("PAPERFORGE_FAST_EMBED_DIR", &mdir);
+        let _env_guard = FastEmbedEnvGuard::set(&mdir);
         let sup = NativeControlDaemon::new(None, None);
         let st = sup.read_local_embed_status(Some(&vault));
         assert_eq!(st["ocr_done"], json!(2));
@@ -4196,17 +4268,85 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        std::env::set_var("PAPERFORGE_FAST_EMBED_DIR", &mdir);
+        let _env_guard = FastEmbedEnvGuard::set(&mdir);
         let sup = NativeControlDaemon::new(None, None);
         let vkey = NativeControlDaemon::norm_vault(&vault);
         {
             let mut g = sup.inner.lock().unwrap();
             g.auto_embed_settled.insert(
                 vkey,
-                (3, 2, "local://onnx/potion-multilingual-128M".to_string()),
+                (3, 2, 0, "local://onnx/potion-multilingual-128M".to_string()),
             );
         }
-        // Even though pending_papers == 1, settled fingerprint matches (3, 2) -> must NOT retrigger
+        // Even though pending_papers == 1, settled fingerprint matches (3, 2, 0) -> must NOT retrigger
+        sup.maybe_trigger_auto_embed(&vault);
+        assert!(!sup.has_active_jobs());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_embed_settled_prevents_loop_even_with_stale_vector_lineage() {
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_settled_stale_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let vault = base.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        let mdir = base.join("model");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("tokenizer.json"), "{}").unwrap();
+        fs::write(mdir.join("model.safetensors"), "weights").unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local","vector_db_api_model":"minishlab/potion-multilingual-128M"}"#,
+        )
+        .unwrap();
+
+        let db_path = idx_dir.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE vec_body_meta (paper_id TEXT, unit_id TEXT);
+             CREATE TABLE vec_objects_meta (paper_id TEXT, unit_id TEXT);
+             CREATE TABLE build_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE lineage (paper_id TEXT, layer TEXT, derived_from TEXT);
+             INSERT INTO papers VALUES ('P1','done'),('P2','done'),('P3','done');
+             INSERT INTO body_units VALUES ('P1:b0','P1',1),('P2:b0','P2',1),('P3:b0','P3',1);
+             INSERT INTO vec_body_meta VALUES ('P1','P1:b0'),('P2','P2:b0');
+             INSERT INTO meta VALUES
+               ('manifest:P1','{\"retrieval_identity\":\"r1\"}'),
+               ('manifest:P2','{\"retrieval_identity\":\"r2_new\"}'),
+               ('manifest:P3','{\"retrieval_identity\":\"r3_new\"}');
+             INSERT INTO lineage VALUES
+               ('P1','vector','r1'),
+               ('P2','vector','r2_old'),
+               ('P3','vector','r3_old');
+             INSERT INTO build_state VALUES ('vector_provider_endpoint','local://onnx/potion-multilingual-128M','2026');",
+        )
+        .unwrap();
+        // P3 has no vec_*_meta rows -> must NOT be double-counted by query_vector_stale_papers; only P2 is stale+embedded.
+        assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 3);
+        assert_eq!(NativeControlDaemon::query_embedded_papers(&conn), 2);
+        assert_eq!(NativeControlDaemon::query_vector_stale_papers(&conn), 1);
+        drop(conn);
+
+        let _env_guard = FastEmbedEnvGuard::set(&mdir);
+        let sup = NativeControlDaemon::new(None, None);
+        let vkey = NativeControlDaemon::norm_vault(&vault);
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.auto_embed_settled.insert(
+                vkey,
+                (3, 2, 1, "local://onnx/potion-multilingual-128M".to_string()),
+            );
+        }
+        // Even with stale_papers == 1, settled fingerprint (3, 2, 1) must suppress infinite re-triggering.
         sup.maybe_trigger_auto_embed(&vault);
         assert!(!sup.has_active_jobs());
 
@@ -4283,7 +4423,7 @@ mod tests {
             let mut g = sup.inner.lock().unwrap();
             g.auto_embed_cooldowns.insert(vkey.clone(), Instant::now());
             g.auto_embed_settled
-                .insert(vkey.clone(), (2, 2, "local://ep".to_string()));
+                .insert(vkey.clone(), (2, 2, 0, "local://ep".to_string()));
         }
         sup.clear_auto_embed_throttle(&vault);
         {

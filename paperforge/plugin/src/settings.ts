@@ -8506,12 +8506,20 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   _refreshAllReadModels(
     lastLibraryExitCodeOrOpts?:
       | number
-      | { lastLibraryExitCode?: number; silent?: boolean; background?: boolean }
+      | {
+          lastLibraryExitCode?: number;
+          silent?: boolean;
+          background?: boolean;
+          allowClosed?: boolean;
+        }
   ): void {
     const background =
       typeof lastLibraryExitCodeOrOpts === "object" &&
       lastLibraryExitCodeOrOpts?.background === true;
-    if (background && !this._isOpen) {
+    const allowClosed =
+      typeof lastLibraryExitCodeOrOpts === "object" &&
+      lastLibraryExitCodeOrOpts?.allowClosed === true;
+    if (background && !this._isOpen && !allowClosed) {
       // Settings is closed: mark dirty without spawning Python probeAll or rebuilding hidden DOM
       this._readModelsDirty = true;
       return;
@@ -8698,7 +8706,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     void Promise.allSettled([instPromise, allPromise]).then((results) => {
       if (gen !== this._refreshGeneration) return;
       this._silentRevalidating = false;
+      this._readModelsDirty = false;
       this._persistCapabilityState();
+      const pluginSync = this.plugin as unknown as {
+        _refreshStatusPopoverIfOpen?: () => void;
+        _updateStatusBar?: () => void;
+      };
+      pluginSync._updateStatusBar?.();
+      pluginSync._refreshStatusPopoverIfOpen?.();
       const allOutcome = results[1];
       const orphanChanged =
         allOutcome.status === "fulfilled" &&
@@ -8707,7 +8722,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         !silent ||
         orphanChanged ||
         fingerprintState(this._capabilityState) !== prevFingerprint;
-      if (changed && !this._displayInProgress) {
+      if (
+        changed &&
+        !this._displayInProgress &&
+        !(allowClosed && !this._isOpen)
+      ) {
         this.display();
       }
     });
