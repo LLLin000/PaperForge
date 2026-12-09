@@ -165,6 +165,37 @@ def _run_cache_quarantine(vault: Path, args: argparse.Namespace) -> int:
     )
 
 
+def _run_backups_quarantine(vault: Path, args: argparse.Namespace) -> int:
+    from paperforge.services.storage_backups import (
+        build_backups_cleanup_summary,
+        quarantine_historical_backups,
+    )
+    from paperforge.services.storage_report import invalidate_cached_report
+
+    json_output = bool(getattr(args, "json", False))
+    apply = bool(getattr(args, "apply", False))
+    if not apply:
+        summary = build_backups_cleanup_summary(vault)
+        return _emit(
+            "storage.backups_quarantine",
+            {"applied": False, **summary},
+            json_output=json_output,
+        )
+    res = quarantine_historical_backups(vault)
+    if not res.get("eligible"):
+        return _emit(
+            "storage.backups_quarantine",
+            res,
+            json_output=json_output,
+            error=PFError(
+                code=ErrorCode.CONFLICT,
+                message=str(res.get("blocked_reason") or "Backup cleanup is blocked until migration is complete and healthy"),
+            ),
+        )
+    invalidate_cached_report(vault)
+    return _emit("storage.backups_quarantine", res, json_output=json_output)
+
+
 def run(args: argparse.Namespace) -> int:
     vault = args.vault_path
     sub = args.storage_subcommand
@@ -178,6 +209,8 @@ def run(args: argparse.Namespace) -> int:
         return _run_trash_restore(vault, args)
     if sub == "cache-quarantine":
         return _run_cache_quarantine(vault, args)
+    if sub == "backups-quarantine":
+        return _run_backups_quarantine(vault, args)
     return _emit(
         "storage",
         None,

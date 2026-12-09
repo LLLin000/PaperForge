@@ -56,6 +56,30 @@ export interface UpgradeZoteroContext {
 
 export const HEAVY_LEGACY_INDEXED_FILE_THRESHOLD = 2000;
 
+export function resolveLegacyEngineDir(
+  plan?: VaultUpgradePlanDto | null
+): string | null {
+  const direct = String(plan?.provenance?.legacy_engine_dir ?? "").trim();
+  if (direct) return direct;
+  const lists = [
+    ...(Array.isArray(plan?.provenance?.tier1_evidence)
+      ? plan.provenance.tier1_evidence
+      : []),
+    ...(Array.isArray(plan?.provenance?.signals)
+      ? plan.provenance.signals
+      : []),
+  ];
+  for (const prefix of ["legacy_engine_dir:", "configured_legacy_engine:"]) {
+    for (const item of lists) {
+      if (typeof item === "string" && item.startsWith(prefix)) {
+        const rel = item.slice(prefix.length).trim();
+        if (rel) return rel;
+      }
+    }
+  }
+  return null;
+}
+
 export function countLegacyIndexedFiles(
   app: App,
   legacyEngineDir?: string | null
@@ -488,17 +512,25 @@ export class PaperForgeUpgradeModal extends Modal {
       this._zoteroSectionEl = null;
     }
 
+    const legacyEngineDir = resolveLegacyEngineDir(this._plan);
     this._legacyIndexedCount = countLegacyIndexedFiles(
       this.app,
-      this._plan?.provenance?.legacy_engine_dir
+      legacyEngineDir
     );
-    if (this._legacyIndexedCount >= HEAVY_LEGACY_INDEXED_FILE_THRESHOLD) {
+    const isHeavyVault =
+      Boolean(this._plan?.provenance?.is_heavy_cutover) ||
+      this._legacyIndexedCount >= HEAVY_LEGACY_INDEXED_FILE_THRESHOLD;
+    if (isHeavyVault) {
+      const heavyDisplayCount = Math.max(
+        this._legacyIndexedCount,
+        Number(this._plan?.provenance?.heavy_dir_entries ?? 0)
+      );
       contentEl.createDiv({
         cls: "pf-upgrade-heavy-notice",
         attr: { "data-pf-testid": "upgrade-heavy-vault-notice" },
         text: t("upgrade_heavy_vault_notice").replace(
           "{count}",
-          String(this._legacyIndexedCount)
+          String(heavyDisplayCount || 50)
         ),
       });
     }
@@ -835,7 +867,9 @@ export class PaperForgeUpgradeModal extends Modal {
       }
     }, 600);
 
+    const legacyEngineDir = resolveLegacyEngineDir(this._plan);
     const isHeavyVault =
+      Boolean(this._plan?.provenance?.is_heavy_cutover) ||
       this._legacyIndexedCount >= HEAVY_LEGACY_INDEXED_FILE_THRESHOLD;
 
     try {
@@ -904,8 +938,43 @@ export class PaperForgeUpgradeModal extends Modal {
         stageLabelEl.setText(t("upgrade_progress_heavy_reload"));
         await this._callbacks.onBeforeHeavyReload?.();
         await clearCurrentVaultIndexedDbCache(this.app, 500);
+        const canQuitRelaunch =
+          typeof this._client.vaultUpgradeFinalizeOnParentExit === "function" &&
+          typeof process !== "undefined" &&
+          typeof process.pid === "number" &&
+          process.pid > 0 &&
+          typeof process.execPath === "string" &&
+          process.execPath.toLowerCase().includes("obsidian");
+        if (canQuitRelaunch) {
+          const vaultBase = (
+            this.app.vault.adapter as unknown as { basePath?: string }
+          )?.basePath;
+          const relaunchUri = vaultBase
+            ? `obsidian://open?path=${encodeURIComponent(vaultBase)}`
+            : undefined;
+          const armed = await this._client.vaultUpgradeFinalizeOnParentExit!({
+            legacyDir: legacyEngineDir ?? undefined,
+            parentPid: process.pid,
+            relaunchExe: process.execPath,
+            relaunchUri,
+          }).catch(() => ({ ok: false, armed: false }));
+          if (armed.ok && armed.armed) {
+            this._clearProgressTimer();
+            setBarWidthPct(100);
+            this.close();
+            const cmdApp = this.app as unknown as {
+              commands?: { executeCommandById?: (id: string) => unknown };
+            };
+            if (typeof cmdApp?.commands?.executeCommandById === "function") {
+              cmdApp.commands.executeCommandById("app:quit");
+            } else {
+              triggerObsidianReload(this.app);
+            }
+            return;
+          }
+        }
         await this._client.vaultUpgradeFinalizeHeavyCutover(
-          this._plan?.provenance?.legacy_engine_dir ?? undefined
+          legacyEngineDir ?? undefined
         );
         this._clearProgressTimer();
         setBarWidthPct(100);

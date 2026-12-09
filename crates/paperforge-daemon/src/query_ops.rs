@@ -1718,6 +1718,9 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
         "by_rule": ocr_eval.by_rule,
         "candidates": ocr_eval.candidates,
     });
+    let legacy_rel_for_heavy = if needs_upgrade { legacy_rel.as_deref() } else { None };
+    let (is_heavy_cutover, heavy_dir_entries) =
+        detect_heavy_legacy_dirs(vault, legacy_rel_for_heavy, 50);
     let out = pf_ok(
         "upgrade",
         json!({
@@ -1732,6 +1735,8 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                 "tier1_evidence": tier1_evidence,
                 "tier2_evidence": tier2_evidence,
                 "legacy_engine_dir": legacy_rel,
+                "is_heavy_cutover": is_heavy_cutover || manifest_heavy_pending,
+                "heavy_dir_entries": heavy_dir_entries,
             },
             "manifest_present": manifest_present,
             "manifest_state": {
@@ -2225,6 +2230,34 @@ fn canonical_inside_root(target: &Path, root: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+fn detect_heavy_legacy_dirs(vault: &Path, legacy_rel: Option<&str>, threshold: usize) -> (bool, usize) {
+    let rel = match legacy_rel.map(|s| s.trim().trim_matches(|c| c == '/' || c == '\\')) {
+        Some(s) if !s.is_empty() && !s.starts_with('.') && !s.contains("..") => s,
+        _ => return (false, 0),
+    };
+    let legacy_dir = vault.join(rel);
+    if is_symlink_or_reparse(&legacy_dir) || !legacy_dir.is_dir() {
+        return (false, 0);
+    }
+    let mut count: usize = 0;
+    for sub in ["ocr", "trash"] {
+        let sub_dir = legacy_dir.join(sub);
+        if is_symlink_or_reparse(&sub_dir) || !sub_dir.is_dir() {
+            continue;
+        }
+        if let Ok(rd) = fs::read_dir(&sub_dir) {
+            for ent in rd.flatten() {
+                let _ = ent;
+                count += 1;
+                if count >= threshold {
+                    return (true, count);
+                }
+            }
+        }
+    }
+    (false, count)
 }
 
 /// Instant `< 2ms` atomic rename of deferred heavy dirs (`ocr`, `trash`) into `.paperforge/`

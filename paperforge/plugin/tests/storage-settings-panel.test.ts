@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PaperForgeSettingTab } from "../src/settings";
+import { PaperForgeConfirmModal } from "../src/views/modals";
 
 function attachObsidianDom(el: HTMLElement): HTMLElement {
   const anyEl = el as unknown as Record<string, unknown>;
@@ -46,6 +47,12 @@ function attachObsidianDom(el: HTMLElement): HTMLElement {
       "span",
       opts
     );
+  };
+  anyEl.setAttr = function (k: string, v: string) {
+    el.setAttribute(k, v);
+  };
+  anyEl.addClass = function (cls: string) {
+    el.classList.add(cls);
   };
   return el;
 }
@@ -267,6 +274,152 @@ describe("Settings Storage & Lifecycle panel", () => {
     } finally {
       vi.unstubAllGlobals();
       vi.useRealTimers();
+    }
+  });
+
+  it("blocks historical backup cleanup until migration is healthy, and quarantines backups to Trash once eligible", async () => {
+    const app = {
+      vault: { adapter: { basePath: "D:/FakeVault" } },
+      workspace: {},
+    } as never;
+    const storageBackupsQuarantine = vi.fn().mockResolvedValue({
+      applied: true,
+      quarantined: 2,
+      bytes: 104857600,
+    });
+    const baseReport = (eligible: boolean, blockedReason: string | null) => ({
+      total_bytes: 200_000_000,
+      components: [
+        {
+          id: "database_backups",
+          label: "数据库备份",
+          kind: "recovery",
+          bytes: 100_000_000,
+          files: 1,
+          pct: 50,
+        },
+        {
+          id: "backups",
+          label: "引擎备份",
+          kind: "recovery",
+          bytes: 4_857_600,
+          files: 1,
+          pct: 2,
+        },
+      ],
+      database: {
+        exists: true,
+        file_bytes: 50_000_000,
+        reclaimable_bytes: 0,
+        reclaimable_pct: 0,
+      },
+      trash: { count: 0, bytes: 0, items: [] },
+      backups_cleanup: {
+        eligible,
+        blocked_code: eligible ? null : "backup_cleanup.heal_pending",
+        blocked_reason: blockedReason,
+        item_count: 2,
+        total_bytes: 104857600,
+        items: [],
+      },
+      papers: { total: 10, states: { searchable: { count: 10, keys: [] } } },
+    });
+
+    const storageReportBlocked = vi
+      .fn()
+      .mockResolvedValue(
+        baseReport(
+          false,
+          "迁移后结构整理仍在进行中，请等待整理完成后再清理历史备份。"
+        )
+      );
+    const pluginBlocked = {
+      app,
+      settings: { language: "zh" },
+      manifest: { version: "2.0.27" },
+      getClient: () => ({
+        storageReport: storageReportBlocked,
+        storageBackupsQuarantine,
+      }),
+    } as never;
+    const tabBlocked = new PaperForgeSettingTab(app, pluginBlocked);
+    const hostBlocked = attachObsidianDom(document.createElement("div"));
+    document.body.appendChild(hostBlocked);
+    (
+      tabBlocked as unknown as {
+        _renderStorageSection: (el: HTMLElement) => void;
+      }
+    )._renderStorageSection(hostBlocked);
+
+    await vi.waitFor(() => {
+      expect(
+        hostBlocked.querySelector(
+          '[data-pf-testid="storage-backups-cleanup-btn"]'
+        )
+      ).toBeTruthy();
+    });
+    const blockedBtn = hostBlocked.querySelector(
+      '[data-pf-testid="storage-backups-cleanup-btn"]'
+    ) as HTMLButtonElement;
+    expect(blockedBtn.disabled).toBe(true);
+    expect(hostBlocked.textContent).toContain("迁移后结构整理仍在进行中");
+    blockedBtn.click();
+    expect(storageBackupsQuarantine).not.toHaveBeenCalled();
+
+    // Now simulate eligible & healthy migrated vault
+    const openSpy = vi
+      .spyOn(PaperForgeConfirmModal.prototype, "open")
+      .mockImplementation(function (this: PaperForgeConfirmModal) {
+        attachObsidianDom(this.contentEl as unknown as HTMLElement);
+        document.body.appendChild(this.contentEl as unknown as HTMLElement);
+        this.onOpen();
+      });
+    try {
+      const storageReportReady = vi
+        .fn()
+        .mockResolvedValue(baseReport(true, null));
+      const pluginReady = {
+        app,
+        settings: { language: "zh" },
+        manifest: { version: "2.0.27" },
+        getClient: () => ({
+          storageReport: storageReportReady,
+          storageBackupsQuarantine,
+        }),
+      } as never;
+      const tabReady = new PaperForgeSettingTab(app, pluginReady);
+      const hostReady = attachObsidianDom(document.createElement("div"));
+      document.body.appendChild(hostReady);
+      (
+        tabReady as unknown as {
+          _renderStorageSection: (el: HTMLElement) => void;
+        }
+      )._renderStorageSection(hostReady);
+
+      await vi.waitFor(() => {
+        expect(
+          hostReady.querySelector(
+            '[data-pf-testid="storage-backups-cleanup-btn"]'
+          )
+        ).toBeTruthy();
+      });
+      const readyBtn = hostReady.querySelector(
+        '[data-pf-testid="storage-backups-cleanup-btn"]'
+      ) as HTMLButtonElement;
+      expect(readyBtn.disabled).toBe(false);
+      readyBtn.click();
+
+      const confirmBtn = document.body.querySelector(
+        ".paperforge-confirm-actions button.mod-warning"
+      ) as HTMLButtonElement;
+      expect(confirmBtn).toBeTruthy();
+      confirmBtn.click();
+
+      await vi.waitFor(() => {
+        expect(storageBackupsQuarantine).toHaveBeenCalledWith(true);
+      });
+    } finally {
+      openSpy.mockRestore();
     }
   });
 });

@@ -4513,6 +4513,7 @@ export default class PaperForgePlugin extends Plugin {
   private async _hydrateConfigMirrors(vaultPath: string): Promise<void> {
     if (!vaultPath) return;
     try {
+      const prevSystemDir = this.settings.system_dir;
       const list = await this.getClient().configList();
       applyPathConfigFromList(this.settings, list.fields);
       const pick = (key: string) =>
@@ -4552,6 +4553,12 @@ export default class PaperForgePlugin extends Plugin {
       }
       const platformField = list.fields.find((f) => f.key === "agent_platform");
       this.agentPlatformChoices = platformField?.choices ?? [];
+      if (
+        this.settings.system_dir === ".paperforge" &&
+        prevSystemDir !== ".paperforge"
+      ) {
+        void this.saveSettings().catch(() => undefined);
+      }
       this._refreshSettingTabIfOpen();
     } catch {
       // Display mirrors keep defaults until Python is reachable

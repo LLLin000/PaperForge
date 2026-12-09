@@ -2086,6 +2086,10 @@ impl NativeControlDaemon {
         !self.inner.lock().unwrap().active_jobs.is_empty()
     }
 
+    pub fn parent_pid(&self) -> Option<u32> {
+        self.inner.lock().unwrap().parent_pid
+    }
+
     pub fn check_parent_alive(&self) -> bool {
         let (ppid, init_ppid) = {
             let g = self.inner.lock().unwrap();
