@@ -58,6 +58,14 @@ vi.mock("obsidian", () => ({
       this.descEl.textContent = text;
       return this;
     }
+    setHeading() {
+      this.settingEl.classList.add("setting-item-heading");
+      return this;
+    }
+    setClass(cls: string) {
+      this.settingEl.classList.add(cls);
+      return this;
+    }
     addText() {
       return this;
     }

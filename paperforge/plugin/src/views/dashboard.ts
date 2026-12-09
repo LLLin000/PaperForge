@@ -2149,7 +2149,7 @@ export class PaperForgeStatusView extends ItemView {
         statusText.setText(
           t("dash_vectors_building") || "正在后台补全语义向量…"
         );
-        buildVecBtn.style.display = "none";
+        buildVecBtn.classList.add("pf-is-hidden");
         const pfPlugin = (this.app as any).plugins?.plugins?.["paperforge"];
         if (typeof pfPlugin?.requestIndexRun === "function") {
           void pfPlugin.requestIndexRun({ kind: "papers", keys: [key!] });
@@ -2179,7 +2179,7 @@ export class PaperForgeStatusView extends ItemView {
               statusText.setText(
                 t("dash_vectors_building") || "正在后台补全语义向量…"
               );
-              buildVecBtn.style.display = "none";
+              buildVecBtn.classList.add("pf-is-hidden");
             }
           })
           .catch(() => {
@@ -3096,9 +3096,8 @@ export class PaperForgeStatusView extends ItemView {
   /* ── Recent Discussion Card: read ai/discussion.md ── */
   _renderRecentDiscussionCard(container: HTMLElement, entry: any) {
     const card = container.createEl("div", {
-      cls: "paperforge-discussion-card",
+      cls: "paperforge-discussion-card pf-is-hidden",
     });
-    card.style.display = "none";
     if (!entry.note_path) return;
     const lastSlash = entry.note_path.lastIndexOf("/");
     const wsDir =
@@ -3114,7 +3113,7 @@ export class PaperForgeStatusView extends ItemView {
         if (!raw) return;
         const pairs = this._parseDiscussionMD(raw);
         if (!pairs || pairs.length === 0) return;
-        card.style.display = "block";
+        card.classList.remove("pf-is-hidden");
         const header = card.createEl("div", {
           cls: "paperforge-discussion-header",
         });
@@ -3150,7 +3149,7 @@ export class PaperForgeStatusView extends ItemView {
           );
           if (longAnswer) {
             let expanded = false;
-            item.style.cursor = "pointer";
+            item.classList.add("pf-cursor-pointer");
             item.addEventListener("click", () => {
               expanded = !expanded;
               aEl.classList.toggle(
@@ -3224,18 +3223,17 @@ export class PaperForgeStatusView extends ItemView {
       cls: "paperforge-technical-details-toggle",
     });
     const body = section.createEl("div", {
-      cls: "paperforge-technical-details-body",
+      cls: "paperforge-technical-details-body pf-is-hidden",
     });
-    body.style.display = "none";
     if (this._techDetailsExpanded) {
-      body.style.display = "block";
+      body.classList.remove("pf-is-hidden");
       toggle.setText(`${t("dash_advanced_flags_label")} \u25BE`);
     } else {
       toggle.setText(`${t("dash_advanced_flags_label")} \u25B8`);
     }
     toggle.addEventListener("click", () => {
-      const visible = body.style.display !== "none";
-      body.style.display = visible ? "none" : "block";
+      const visible = !body.classList.contains("pf-is-hidden");
+      body.classList.toggle("pf-is-hidden", visible);
       toggle.setText(
         visible
           ? `${t("dash_advanced_flags_label")} \u25B8`
@@ -3402,14 +3400,13 @@ export class PaperForgeStatusView extends ItemView {
       cls: "paperforge-technical-details-toggle",
     });
     const qualityBody = section.createEl("div", {
-      cls: "paperforge-quality-body",
+      cls: "paperforge-quality-body pf-is-hidden",
     });
-    qualityBody.style.display = "none";
     const qualityTitle = t("dash_tech_render_audit") || "渲染核查";
     toggle.setText(`${qualityTitle} \u25B8`);
     toggle.addEventListener("click", () => {
-      const visible = qualityBody.style.display !== "none";
-      qualityBody.style.display = visible ? "none" : "block";
+      const visible = !qualityBody.classList.contains("pf-is-hidden");
+      qualityBody.classList.toggle("pf-is-hidden", visible);
       toggle.setText(
         visible ? `${qualityTitle} \u25B8` : `${qualityTitle} \u25BE`
       );
@@ -3655,7 +3652,7 @@ export class PaperForgeStatusView extends ItemView {
         alt: "Staged preview",
       },
     });
-    img.onerror = () => (img.style.display = "none");
+    img.onerror = () => img.classList.add("pf-is-hidden");
     const openBtn = wrap.createEl("button", {
       cls: "pf-action-btn paperforge-quality-preview-open",
       text: t("dash_open_preview"),
@@ -4607,9 +4604,8 @@ export class PaperForgeStatusView extends ItemView {
 
     // ── Comparison Area ──
     const compareArea = right.createEl("div", {
-      cls: "paperforge-version-compare",
+      cls: "paperforge-version-compare pf-is-hidden",
     });
-    compareArea.style.display = "none";
 
     const renderComparison = async (
       paper: PaperVersionInfoDTO,
@@ -4642,7 +4638,7 @@ export class PaperForgeStatusView extends ItemView {
         );
         return;
       }
-      compareArea.style.display = "block";
+      compareArea.classList.remove("pf-is-hidden");
       compareArea.empty();
       const header = compareArea.createEl("div", {
         cls: "paperforge-version-compare-header",
@@ -4856,11 +4852,10 @@ export class PaperForgeStatusView extends ItemView {
     }) as HTMLInputElement;
     this._searchInput.value = this._searchQuery;
     this._searchEnterHintEl = this._searchContainer.createEl("div", {
-      cls: "paperforge-search-enter-hint",
+      cls: "paperforge-search-enter-hint pf-is-hidden",
       text: t("retrieval_deep_enter_hint"),
       attr: { "data-pf-testid": "dash-search-enter-hint" },
     });
-    this._searchEnterHintEl.style.display = "none";
     this._searchResultsHeadingEl = this._searchContainer.createEl("h3", {
       cls: "paperforge-search-results-heading is-empty",
       text: t("record_papers"),
@@ -5180,7 +5175,7 @@ export class PaperForgeStatusView extends ItemView {
     const isDeepMode = this._searchMode === "@" || rawVal.startsWith("@");
     const show =
       isDeepMode && rawVal.length > 0 && this._searchState === "idle";
-    this._searchEnterHintEl.style.display = show ? "block" : "none";
+    this._searchEnterHintEl.classList.toggle("pf-is-hidden", !show);
   }
 
   _renderSearchState() {

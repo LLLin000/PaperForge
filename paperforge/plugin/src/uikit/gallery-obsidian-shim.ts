@@ -406,6 +406,14 @@ export class Setting {
     this.settingEl.appendChild(d);
     return this;
   }
+  setHeading(): this {
+    this.settingEl.classList.add("setting-item-heading");
+    return this;
+  }
+  setClass(cls: string): this {
+    this.settingEl.classList.add(cls);
+    return this;
+  }
   addToggle(
     cb: (comp: {
       setValue: (v: boolean) => unknown;

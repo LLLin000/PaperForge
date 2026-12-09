@@ -8,6 +8,17 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.26] - 2026-12-09
+
+### Obsidian Community Review Compliance & Official ESLint Gate
+
+- **Eliminate Obsidian Review Fatal Errors (`ts_collect.cjs`, `paperforge/plugin/main.js`, `tsconfig.json`)**: Renamed `paperforge/architecture_audit/collectors/ts_collect.js` to `ts_collect.cjs` (and updated collector/test/packaging references) so TypeScript's project service does not choke on non-plugin CommonJS helpers; untracked generated `paperforge/plugin/main.js` from git (built and verified in CI/Publish workflows and attached to GitHub Releases); and added `"types": ["node"]` to root `tsconfig.json`.
+- **Resolve 80 Obsidian Plugin Lint Errors (`settings.ts`, `main.ts`, views & UIKit)**: Replaced all 9 manual `h1`/`h2`/`h3` element creations in `PaperForgeSettingTab` with `new Setting(containerEl).setName(...).setHeading()` (`obsidianmd/settings-tab/no-manual-html-headings`) and replaced all 71 static `element.style.*` assignments across 11 plugin files with semantic CSS state classes or dynamic expressions (`obsidianmd/no-static-styles-assignment`).
+- **Remove All 580 CSS `!important` Declarations (`paperforge/plugin/styles.css`)**: Replaced every `!important` override with clean selector specificity while preserving exact Light and Dark theme rendering (`500.1 KB`, zero bare `*` selectors, zero `transition: all`).
+- **Official `eslint-plugin-obsidianmd` Integration (`eslint.config.mjs`, `package.json`, `.github/workflows/ci.yml`)**: Configured `eslint@^9.39.5` + `eslint-plugin-obsidianmd@^0.6.0` at the repository root (`npm run lint`, `npm run lint:css`) and wired both checks into CI.
+
+---
+
 ## [2.0.25] - 2026-12-09
 
 ### Obsidian Community Plugin Submission & Build Compliance Hotfix

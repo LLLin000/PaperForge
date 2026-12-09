@@ -850,8 +850,9 @@ export function renderRelatedPapersPanel(
     if (bridge) {
       renderBridgeEntry(card, bridge, true);
       if (bridges.length > 1) {
-        const extraWrap = card.createDiv({ cls: "pf-rel-extra-bridges" });
-        extraWrap.style.display = "none";
+        const extraWrap = card.createDiv({
+          cls: "pf-rel-extra-bridges pf-is-hidden",
+        });
         for (let bi = 1; bi < bridges.length; bi++) {
           renderBridgeEntry(extraWrap, bridges[bi], false);
         }
@@ -866,7 +867,7 @@ export function renderRelatedPapersPanel(
         });
         moreBtn.addEventListener("click", () => {
           expanded = !expanded;
-          extraWrap.style.display = expanded ? "flex" : "none";
+          extraWrap.classList.toggle("pf-is-hidden", !expanded);
           moreBtn.setText(
             expanded
               ? t("rel_hide_bridges")

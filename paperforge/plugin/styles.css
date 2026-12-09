@@ -3298,13 +3298,13 @@ body.pf-theme-obsidian,
 /* ==========================================================================
    SECTION 41 — Global Settings Tab Polish (Vercel-inspired)
    ========================================================================== */
-.paperforge-settings-tabs {
-  gap: 0 !important;
-  margin-bottom: 20px !important;
+.paperforge-settings-tabs.paperforge-settings-tabs.paperforge-settings-tabs {
+  gap: 0;
+  margin-bottom: 20px;
 }
-.paperforge-settings-tab {
-  padding: 8px 20px !important;
-  font-size: 13px !important;
+.paperforge-settings-tab.paperforge-settings-tab.paperforge-settings-tab {
+  padding: 8px 20px;
+  font-size: 13px;
   font-weight: 500;
   transition:
     color 120ms,
@@ -3314,9 +3314,9 @@ body.pf-theme-obsidian,
   color: var(--text-normal);
 }
 
-.paperforge-guide-item,
-.paperforge-nextstep-item {
-  border-radius: 6px !important;
+.paperforge-guide-item.paperforge-guide-item.paperforge-guide-item,
+.paperforge-nextstep-item.paperforge-nextstep-item.paperforge-nextstep-item {
+  border-radius: 6px;
   transition:
     border-color 120ms,
     box-shadow 120ms;
@@ -3330,12 +3330,12 @@ body.pf-theme-obsidian,
 .paperforge-summary-row {
   transition: background 120ms;
 }
-.paperforge-summary-row:hover {
-  background: var(--background-secondary) !important;
+.paperforge-summary-row.paperforge-summary-row.paperforge-summary-row:hover {
+  background: var(--background-secondary);
 }
 
-.paperforge-release-card {
-  border-radius: var(--pf-radius-panel) !important;
+.paperforge-release-card.paperforge-release-card.paperforge-release-card {
+  border-radius: var(--pf-radius-panel);
   transition:
     border-color 120ms,
     box-shadow 120ms;
@@ -3348,12 +3348,12 @@ body.pf-theme-obsidian,
 }
 
 /* Collapsible sections */
-.paperforge-collapsible-header,
-.paperforge-skills-collapse-header {
+.paperforge-collapsible-header.paperforge-collapsible-header.paperforge-collapsible-header,
+.paperforge-skills-collapse-header.paperforge-skills-collapse-header.paperforge-skills-collapse-header {
   border-radius: 6px;
-  padding: 8px 10px !important;
+  padding: 8px 10px;
   transition: background 120ms;
-  margin: 0 !important;
+  margin: 0;
 }
 .paperforge-collapsible-header:hover,
 .paperforge-skills-collapse-header:hover {
@@ -3361,19 +3361,19 @@ body.pf-theme-obsidian,
 }
 
 /* Clean up desc boxes */
-.paperforge-settings-desc {
-  border-radius: var(--pf-radius-panel) !important;
-  font-size: 13px !important;
+.paperforge-settings-desc.paperforge-settings-desc.paperforge-settings-desc {
+  border-radius: var(--pf-radius-panel);
+  font-size: 13px;
 }
 
 /* Runtime badge */
-.paperforge-runtime-badge {
-  border-radius: 6px !important;
+.paperforge-runtime-badge.paperforge-runtime-badge.paperforge-runtime-badge {
+  border-radius: 6px;
 }
 
 /* CTA button for install */
-.paperforge-setup-bar {
-  border-radius: var(--pf-radius-panel) !important;
+.paperforge-setup-bar.paperforge-setup-bar.paperforge-setup-bar {
+  border-radius: var(--pf-radius-panel);
 }
 
 .paperforge-setup-label {
@@ -3384,8 +3384,8 @@ body.pf-theme-obsidian,
 .paperforge-step-dot .paperforge-step-num {
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
-.paperforge-step-btn {
-  border-radius: var(--pf-radius-panel) !important;
+.paperforge-step-btn.paperforge-step-btn.paperforge-step-btn {
+  border-radius: var(--pf-radius-panel);
 }
 
 .paperforge-contextual-btn-icon {
@@ -4914,21 +4914,22 @@ body.pf-theme-obsidian,
   cursor: pointer;
 }
 
-label.pf-kit-switch > input[type="checkbox"].pf-kit-switch-input,
-.pf-kit-switch-input {
-  position: absolute !important;
-  opacity: 0 !important;
-  width: 1px !important;
-  height: 1px !important;
-  min-width: 0 !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  border: 0 !important;
-  overflow: hidden !important;
-  clip: rect(0, 0, 0, 0) !important;
-  appearance: none !important;
-  -webkit-appearance: none !important;
-  pointer-events: none !important;
+label.pf-kit-switch
+  > input[type="checkbox"].pf-kit-switch-input.pf-kit-switch-input.pf-kit-switch-input,
+.pf-kit-switch-input.pf-kit-switch-input.pf-kit-switch-input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  appearance: none;
+  -webkit-appearance: none;
+  pointer-events: none;
 }
 
 .pf-kit-switch-track {
@@ -4979,8 +4980,8 @@ label.pf-kit-switch
   outline-offset: 2px;
 }
 
-.pf-lib-inline-title {
-  margin: 0 !important;
+.pf-lib-inline-title.pf-lib-inline-title.pf-lib-inline-title {
+  margin: 0;
   font-size: 14px;
   font-weight: 600;
   color: var(--text-normal);
@@ -6835,12 +6836,12 @@ label.pf-kit-switch
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pf-control-center *,
-  .pf-module-detail-shell *,
-  .pf-setup-journey * {
-    scroll-behavior: auto !important;
-    transition-duration: 0s !important;
-    animation-duration: 0s !important;
+  .pf-control-center.pf-control-center.pf-control-center *,
+  .pf-module-detail-shell.pf-module-detail-shell.pf-module-detail-shell *,
+  .pf-setup-journey.pf-setup-journey.pf-setup-journey * {
+    scroll-behavior: auto;
+    transition-duration: 0s;
+    animation-duration: 0s;
   }
 }
 
@@ -7512,11 +7513,11 @@ input.pf-ocr-ws-search-input::placeholder {
   .pf-ocr-ws-col-paper {
     grid-column: 2;
   }
-  .pf-ocr-ws-col-status {
+  .pf-ocr-ws-col-status.pf-ocr-ws-col-status.pf-ocr-ws-col-status {
     grid-column: 2;
     width: auto;
     padding-top: 0;
-    display: flex !important;
+    display: flex;
     align-items: center;
     gap: 6px;
   }
@@ -7551,8 +7552,8 @@ input.pf-ocr-ws-search-input::placeholder {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .pf-ocr-ws-progress-fill {
-    transition-duration: 0.01ms !important;
+  .pf-ocr-ws-progress-fill.pf-ocr-ws-progress-fill.pf-ocr-ws-progress-fill {
+    transition-duration: 0.01ms;
   }
 }
 
@@ -7568,16 +7569,16 @@ input.pf-ocr-ws-search-input::placeholder {
 }
 
 /* ── Topbar ── */
-.modal-content .pf-cc-topbar,
-.pf-cc-topbar {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  gap: var(--size-4-3) !important;
-  padding-bottom: var(--size-4-3) !important;
-  border-bottom: 1px solid var(--background-modifier-border) !important;
-  margin-bottom: var(--size-4-4) !important;
-  flex-wrap: wrap !important;
+.modal-content .pf-cc-topbar.pf-cc-topbar.pf-cc-topbar,
+.pf-cc-topbar.pf-cc-topbar.pf-cc-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--size-4-3);
+  padding-bottom: var(--size-4-3);
+  border-bottom: 1px solid var(--background-modifier-border);
+  margin-bottom: var(--size-4-4);
+  flex-wrap: wrap;
 }
 .pf-cc-topbar-home {
   display: inline-flex;
@@ -7774,26 +7775,26 @@ input.pf-ocr-ws-search-input::placeholder {
 
 /* ── Module Card — full-width row ── */
 /* Override Obsidian button defaults */
-.modal-content .pf-cc-module-card {
-  display: flex !important;
-  align-items: flex-start !important;
-  gap: 12px !important;
-  width: 100% !important;
+.modal-content .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
   padding: var(--size-4-3) var(--size-4-5);
-  border: 0 !important;
-  border-bottom: 1px solid var(--background-modifier-border) !important;
-  background: transparent !important;
-  text-align: left !important;
-  cursor: pointer !important;
-  box-sizing: border-box !important;
-  margin: 0 !important;
-  font: inherit !important;
-  color: inherit !important;
-  line-height: inherit !important;
-  min-height: auto !important;
+  border: 0;
+  border-bottom: 1px solid var(--background-modifier-border);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  box-sizing: border-box;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  line-height: inherit;
+  min-height: auto;
 }
-.modal-content .pf-cc-module-card:hover {
-  background: var(--background-modifier-hover) !important;
+.modal-content .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card:hover {
+  background: var(--background-modifier-hover);
 }
 .pf-cc-num {
   flex-shrink: 0;
@@ -8180,10 +8181,10 @@ input.pf-ocr-ws-search-input::placeholder {
   color: var(--text-success);
 }
 @media (prefers-reduced-motion: reduce) {
-  .pf-progress-fill,
-  .pf-btn,
-  .pf-cc-module-card {
-    transition: none !important;
+  .pf-progress-fill.pf-progress-fill.pf-progress-fill,
+  .pf-btn.pf-btn.pf-btn,
+  .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card {
+    transition: none;
   }
 }
 
@@ -9460,11 +9461,11 @@ input.pf-ocr-ws-search-input::placeholder {
   display: inline-flex;
   color: var(--pf-text-muted, var(--text-muted));
 }
-.pf-pdf-search-input {
+.pf-pdf-search-input.pf-pdf-search-input.pf-pdf-search-input {
   width: 108px;
-  border: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
   font-size: 12px;
   padding: 0;
   color: var(--pf-text, var(--text-normal));
@@ -9887,9 +9888,9 @@ input.pf-ocr-ws-search-input::placeholder {
   line-height: 1.35;
   white-space: pre-wrap;
 }
-.pf-pdf-ann-box.pf-pdf-ann-kind--note {
-  width: 22px !important;
-  height: 22px !important;
+.pf-pdf-ann-box.pf-pdf-ann-kind--note.pf-pdf-ann-kind--note.pf-pdf-ann-kind--note {
+  width: 22px;
+  height: 22px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -10526,14 +10527,16 @@ input.pf-ocr-ws-search-input::placeholder {
   border-radius: var(--pf-radius-panel, 10px);
   overflow: hidden;
 }
-.pf-control-center .pf-cc-module-card,
-.modal-content .pf-cc-module-card {
-  border-bottom: 1px solid var(--pf-border) !important;
-  color: var(--pf-text) !important;
+.pf-control-center .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card,
+.modal-content .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card {
+  border-bottom: 1px solid var(--pf-border);
+  color: var(--pf-text);
 }
-.pf-control-center .pf-cc-module-card:last-child,
-.modal-content .pf-cc-module-card:last-child {
-  border-bottom: 0 !important;
+.pf-control-center
+  .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card:last-child,
+.modal-content
+  .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card:last-child {
+  border-bottom: 0;
 }
 .pf-cc-num {
   color: var(--pf-text-subtle);
@@ -10682,23 +10685,23 @@ input.pf-ocr-ws-search-input::placeholder {
   ) {
     corner-shape: superellipse(1.25);
   }
-  .pf-badge,
-  .pf-badge-outline,
-  .pf-setup-step,
-  .pf-pdf-swatch,
-  .pf-pdf-mini-swatch,
-  .pf-pdf-ann-dot,
-  .pf-base-dot,
-  .pf-base-group-dot,
-  .pf-pdf-split-dot,
-  .pf-pdf-prov-badge,
-  .pf-pdf-ann-agent-badge,
-  .pf-pdf-ann-fig-badge,
-  .pf-pdf-badge-pill,
-  .pf-ocr-ws-status,
-  .pf-ocr-badge,
-  .paperforge-status-pill {
-    corner-shape: round !important;
+  .pf-badge.pf-badge.pf-badge,
+  .pf-badge-outline.pf-badge-outline.pf-badge-outline,
+  .pf-setup-step.pf-setup-step.pf-setup-step,
+  .pf-pdf-swatch.pf-pdf-swatch.pf-pdf-swatch,
+  .pf-pdf-mini-swatch.pf-pdf-mini-swatch.pf-pdf-mini-swatch,
+  .pf-pdf-ann-dot.pf-pdf-ann-dot.pf-pdf-ann-dot,
+  .pf-base-dot.pf-base-dot.pf-base-dot,
+  .pf-base-group-dot.pf-base-group-dot.pf-base-group-dot,
+  .pf-pdf-split-dot.pf-pdf-split-dot.pf-pdf-split-dot,
+  .pf-pdf-prov-badge.pf-pdf-prov-badge.pf-pdf-prov-badge,
+  .pf-pdf-ann-agent-badge.pf-pdf-ann-agent-badge.pf-pdf-ann-agent-badge,
+  .pf-pdf-ann-fig-badge.pf-pdf-ann-fig-badge.pf-pdf-ann-fig-badge,
+  .pf-pdf-badge-pill.pf-pdf-badge-pill.pf-pdf-badge-pill,
+  .pf-ocr-ws-status.pf-ocr-ws-status.pf-ocr-ws-status,
+  .pf-ocr-badge.pf-ocr-badge.pf-ocr-badge,
+  .paperforge-status-pill.paperforge-status-pill.paperforge-status-pill {
+    corner-shape: round;
   }
 }
 
@@ -10769,32 +10772,47 @@ input.pf-ocr-ws-search-input::placeholder {
     transform 100ms var(--pf-ease-out);
 }
 
-.pf-btn:not(.pf-btn-primary):not(.pf-btn-ghost):not(.mod-cta),
-.paperforge-contextual-btn:not(.primary),
-.paperforge-next-step-trigger,
-.pf-action-btn--secondary,
-.pf-ocr-ws-detail button:not(.mod-cta):not(.mod-warning),
-.paperforge-search-results button,
-.pf-setup-flow-body .pf-setup-verify,
-.paperforge-step-btn:not(.mod-cta) {
-  background: var(--pf-surface) !important;
-  color: var(--pf-text) !important;
-  border: 1px solid var(--pf-border-strong) !important;
-  box-shadow: var(--pf-btn-lift) !important;
+.pf-btn.pf-btn.pf-btn:not(.pf-btn-primary):not(.pf-btn-ghost):not(.mod-cta),
+.paperforge-contextual-btn.paperforge-contextual-btn.paperforge-contextual-btn:not(
+    .primary
+  ),
+.paperforge-next-step-trigger.paperforge-next-step-trigger.paperforge-next-step-trigger,
+.pf-action-btn--secondary.pf-action-btn--secondary.pf-action-btn--secondary,
+.pf-ocr-ws-detail.pf-ocr-ws-detail.pf-ocr-ws-detail
+  button:not(.mod-cta):not(.mod-warning),
+.paperforge-search-results.paperforge-search-results.paperforge-search-results
+  button,
+.pf-setup-flow-body .pf-setup-verify.pf-setup-verify.pf-setup-verify,
+.paperforge-step-btn.paperforge-step-btn.paperforge-step-btn:not(.mod-cta) {
+  background: var(--pf-surface);
+  color: var(--pf-text);
+  border: 1px solid var(--pf-border-strong);
+  box-shadow: var(--pf-btn-lift);
 }
 
-.pf-btn:not(.pf-btn-primary):not(.pf-btn-ghost):not(.mod-cta):hover:not(
+.pf-btn.pf-btn.pf-btn:not(.pf-btn-primary):not(.pf-btn-ghost):not(
+    .mod-cta
+  ):hover:not(:disabled),
+.paperforge-contextual-btn.paperforge-contextual-btn.paperforge-contextual-btn:not(
+    .primary
+  ):hover:not(:disabled),
+.paperforge-next-step-trigger.paperforge-next-step-trigger.paperforge-next-step-trigger:hover:not(
     :disabled
   ),
-.paperforge-contextual-btn:not(.primary):hover:not(:disabled),
-.paperforge-next-step-trigger:hover:not(:disabled),
-.pf-action-btn--secondary:hover:not(:disabled),
-.pf-ocr-ws-detail button:not(.mod-cta):not(.mod-warning):hover:not(:disabled),
-.paperforge-search-results button:hover:not(:disabled),
-.pf-setup-flow-body .pf-setup-verify:hover:not(:disabled),
-.paperforge-step-btn:not(.mod-cta):hover:not(:disabled) {
-  background: var(--pf-elevated) !important;
-  border-color: var(--pf-border-hover) !important;
+.pf-action-btn--secondary.pf-action-btn--secondary.pf-action-btn--secondary:hover:not(
+    :disabled
+  ),
+.pf-ocr-ws-detail.pf-ocr-ws-detail.pf-ocr-ws-detail
+  button:not(.mod-cta):not(.mod-warning):hover:not(:disabled),
+.paperforge-search-results.paperforge-search-results.paperforge-search-results
+  button:hover:not(:disabled),
+.pf-setup-flow-body
+  .pf-setup-verify.pf-setup-verify.pf-setup-verify:hover:not(:disabled),
+.paperforge-step-btn.paperforge-step-btn.paperforge-step-btn:not(
+    .mod-cta
+  ):hover:not(:disabled) {
+  background: var(--pf-elevated);
+  border-color: var(--pf-border-hover);
 }
 
 .pf-btn.pf-btn-primary,
@@ -10820,37 +10838,43 @@ input.pf-ocr-ws-search-input::placeholder {
   color: var(--pf-accent-fg, #ffffff);
 }
 
-.pf-btn.pf-btn-ghost,
-.pf-action-btn--ghost {
-  background: transparent !important;
-  color: var(--pf-text-muted) !important;
-  border: 1px solid transparent !important;
-  box-shadow: none !important;
+.pf-btn.pf-btn-ghost.pf-btn-ghost.pf-btn-ghost,
+.pf-action-btn--ghost.pf-action-btn--ghost.pf-action-btn--ghost {
+  background: transparent;
+  color: var(--pf-text-muted);
+  border: 1px solid transparent;
+  box-shadow: none;
 }
 
-.pf-btn.pf-btn-ghost:hover:not(:disabled),
-.pf-action-btn--ghost:hover:not(:disabled) {
-  background: var(--pf-hover) !important;
-  color: var(--pf-text) !important;
+.pf-btn.pf-btn-ghost.pf-btn-ghost.pf-btn-ghost:hover:not(:disabled),
+.pf-action-btn--ghost.pf-action-btn--ghost.pf-action-btn--ghost:hover:not(
+    :disabled
+  ) {
+  background: var(--pf-hover);
+  color: var(--pf-text);
 }
 
-:is(.pf-btn, .pf-action-btn, .paperforge-contextual-btn):active:not(:disabled) {
+:is(
+    .pf-btn.pf-btn,
+    .pf-action-btn.pf-action-btn,
+    .paperforge-contextual-btn.paperforge-contextual-btn
+  ):active:not(:disabled) {
   transform: translateY(1px);
-  box-shadow: var(--pf-btn-press) !important;
+  box-shadow: var(--pf-btn-press);
 }
 
 /* 3. Segmented Recessed Wells (#015) */
-.pf-segmented {
-  background: var(--pf-rail) !important;
-  padding: 3px !important;
-  border-radius: var(--pf-radius-panel) !important;
-  border: 1px solid var(--pf-border) !important;
-  box-shadow: var(--pf-well-inset) !important;
+.pf-segmented.pf-segmented.pf-segmented {
+  background: var(--pf-rail);
+  padding: 3px;
+  border-radius: var(--pf-radius-panel);
+  border: 1px solid var(--pf-border);
+  box-shadow: var(--pf-well-inset);
   gap: 2px;
 }
 
-.pf-segmented-btn {
-  border-radius: 6px !important;
+.pf-segmented-btn.pf-segmented-btn.pf-segmented-btn {
+  border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--pf-text-muted);
@@ -10866,11 +10890,11 @@ input.pf-ocr-ws-search-input::placeholder {
   color: var(--pf-text);
 }
 
-.pf-segmented-btn.is-active {
-  background: var(--pf-surface) !important;
-  color: var(--pf-text) !important;
-  border-color: var(--pf-border) !important;
-  box-shadow: var(--pf-btn-lift) !important;
+.pf-segmented-btn.pf-segmented-btn.pf-segmented-btn.is-active {
+  background: var(--pf-surface);
+  color: var(--pf-text);
+  border-color: var(--pf-border);
+  box-shadow: var(--pf-btn-lift);
 }
 
 /* 4. Dashboard Companion Inspector Micro-Polish (03 / 04 / 05 / 06) */
@@ -10956,13 +10980,14 @@ input.pf-ocr-ws-search-input::placeholder {
   color: var(--pf-text);
 }
 
-.paperforge-status-panel .paperforge-section-label {
-  padding-left: 0 !important;
-  border-left: none !important;
-  font-size: 11.5px !important;
-  font-weight: 600 !important;
-  color: var(--pf-text-muted) !important;
-  margin-bottom: 8px !important;
+.paperforge-status-panel
+  .paperforge-section-label.paperforge-section-label.paperforge-section-label {
+  padding-left: 0;
+  border-left: none;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--pf-text-muted);
+  margin-bottom: 8px;
 }
 
 /* Recovery / Issue card: replace curved left accent border artifacts */
@@ -11014,8 +11039,9 @@ input.pf-ocr-ws-search-input::placeholder {
   color: var(--pf-accent);
 }
 
-.paperforge-status-panel .paperforge-ocr-counts {
-  display: grid !important;
+.paperforge-status-panel
+  .paperforge-ocr-counts.paperforge-ocr-counts.paperforge-ocr-counts {
+  display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
   margin-top: 12px;
@@ -11058,13 +11084,14 @@ input.pf-ocr-ws-search-input::placeholder {
   color: var(--pf-accent);
 }
 
-.paperforge-status-panel .paperforge-search-input {
+.paperforge-status-panel
+  .paperforge-search-input.paperforge-search-input.paperforge-search-input {
   flex: 1 1 auto;
   min-width: 0;
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  padding: 4px 2px !important;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  padding: 4px 2px;
   color: var(--pf-text);
 }
 
@@ -11144,23 +11171,23 @@ input.pf-ocr-ws-search-input::placeholder {
 }
 
 /* 5. PDF Sidebar & Swatches Polish (07 / 08) */
-.pf-pdf-filter-bar {
-  flex-wrap: nowrap !important;
+.pf-pdf-filter-bar.pf-pdf-filter-bar.pf-pdf-filter-bar {
+  flex-wrap: nowrap;
   justify-content: space-between;
-  padding: 7px 8px !important;
-  gap: 6px !important;
+  padding: 7px 8px;
+  gap: 6px;
 }
 
-.pf-pdf-filter-bar .pf-segmented-btn {
-  padding: 3px 7px !important;
-  font-size: 11px !important;
+.pf-pdf-filter-bar .pf-segmented-btn.pf-segmented-btn.pf-segmented-btn {
+  padding: 3px 7px;
+  font-size: 11px;
   white-space: nowrap;
 }
 
-.pf-pdf-clear-ai-btn {
-  padding: 2px 6px !important;
-  height: 24px !important;
-  font-size: 11px !important;
+.pf-pdf-clear-ai-btn.pf-pdf-clear-ai-btn.pf-pdf-clear-ai-btn {
+  padding: 2px 6px;
+  height: 24px;
+  font-size: 11px;
   flex-shrink: 0;
   white-space: nowrap;
 }
@@ -11169,24 +11196,25 @@ input.pf-ocr-ws-search-input::placeholder {
   gap: 6px;
 }
 
-.pf-pdf-ann-card-actions [data-pf-testid="pdf-adopt-ann-btn"] {
-  border-color: var(--pf-accent-line) !important;
-  background: var(--pf-accent-tint) !important;
-  color: var(--pf-accent) !important;
+.pf-pdf-ann-card-actions.pf-pdf-ann-card-actions.pf-pdf-ann-card-actions
+  [data-pf-testid="pdf-adopt-ann-btn"] {
+  border-color: var(--pf-accent-line);
+  background: var(--pf-accent-tint);
+  color: var(--pf-accent);
 }
 
-.pf-pdf-swatch,
-.pf-pdf-mini-swatch {
-  border: none !important;
+.pf-pdf-swatch.pf-pdf-swatch.pf-pdf-swatch,
+.pf-pdf-mini-swatch.pf-pdf-mini-swatch.pf-pdf-mini-swatch {
+  border: none;
   box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.14);
 }
 
-.pf-pdf-swatch.is-selected,
-.pf-pdf-mini-swatch.is-selected {
-  outline: none !important;
+.pf-pdf-swatch.pf-pdf-swatch.pf-pdf-swatch.is-selected,
+.pf-pdf-mini-swatch.pf-pdf-mini-swatch.pf-pdf-mini-swatch.is-selected {
+  outline: none;
   box-shadow:
     0 0 0 2px var(--pf-surface, #ffffff),
-    0 0 0 3.5px var(--pf-accent, #5b45c9) !important;
+    0 0 0 3.5px var(--pf-accent, #5b45c9);
 }
 
 /* 6. Control Center & Setup Wizard Micro-Craft (09 / 10 / 11) */
@@ -11204,12 +11232,12 @@ input.pf-ocr-ws-search-input::placeholder {
   border-top: 1px solid var(--pf-border);
 }
 
-.pf-control-center .pf-cc-module-card {
-  display: grid !important;
+.pf-control-center .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card {
+  display: grid;
   grid-template-columns: 24px minmax(78px, auto) auto minmax(0, 1fr) auto 14px;
-  align-items: center !important;
-  gap: 10px !important;
-  padding: 11px 14px !important;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 14px;
 }
 
 .pf-control-center .pf-cc-card-name {
@@ -11241,19 +11269,19 @@ input.pf-ocr-ws-search-input::placeholder {
   margin: 12px 0;
 }
 
-.pf-setup-optional {
-  background: var(--pf-surface) !important;
-  border: 1px solid var(--pf-border) !important;
-  border-radius: var(--pf-radius-panel, 10px) !important;
+.pf-setup-optional.pf-setup-optional.pf-setup-optional {
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+  border-radius: var(--pf-radius-panel, 10px);
 }
 
-.pf-setup-optional.is-checked {
-  border-color: var(--pf-border-strong) !important;
-  background: var(--pf-surface) !important;
+.pf-setup-optional.pf-setup-optional.pf-setup-optional.is-checked {
+  border-color: var(--pf-border-strong);
+  background: var(--pf-surface);
 }
 
-.pf-setup-optional-config {
-  border-top: 1px solid var(--pf-border) !important;
+.pf-setup-optional-config.pf-setup-optional-config.pf-setup-optional-config {
+  border-top: 1px solid var(--pf-border);
 }
 
 .pf-setup-nav {
@@ -11267,20 +11295,22 @@ input.pf-ocr-ws-search-input::placeholder {
 
 /* ── 1. Zero Raw Browser Form Controls (Checkbox / Switch / Select / Input / Details) ── */
 :is(
-    .pf-base-view-root,
-    .paperforge-status-panel,
-    .pf-ocr-workspace,
-    .paperforge-modal,
-    .pf-control-center,
-    .pf-setup-journey
+    .pf-base-view-root.pf-base-view-root,
+    .paperforge-status-panel.paperforge-status-panel,
+    .pf-ocr-workspace.pf-ocr-workspace,
+    .paperforge-modal.paperforge-modal,
+    .pf-control-center.pf-control-center,
+    .pf-setup-journey.pf-setup-journey
   )
-  input[type="checkbox"]:not(.pf-switch):not(.pf-kit-switch-input) {
+  input[type="checkbox"]:not(.pf-switch.pf-switch):not(
+    .pf-kit-switch-input.pf-kit-switch-input
+  ) {
   appearance: none;
   -webkit-appearance: none;
   width: 16px;
   height: 16px;
   margin: 0;
-  border-radius: 4.5px !important;
+  border-radius: 4.5px;
   border: 1.5px solid var(--pf-border-strong);
   background: var(--pf-surface);
   box-shadow: var(--pf-well-inset);
@@ -11345,16 +11375,16 @@ input.pf-ocr-ws-search-input::placeholder {
 }
 
 /* Custom macOS Toggle Switch (.pf-switch) */
-input[type="checkbox"].pf-switch {
+input[type="checkbox"].pf-switch.pf-switch.pf-switch {
   appearance: none;
   -webkit-appearance: none;
   position: relative;
-  width: 32px !important;
-  height: 18px !important;
-  margin: 0 !important;
-  padding: 0 !important;
-  background-image: none !important;
-  border-radius: 999px !important;
+  width: 32px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  background-image: none;
+  border-radius: 999px;
   border: 1px solid rgba(28, 27, 24, 0.1);
   background: rgba(120, 116, 108, 0.28);
   box-shadow: var(--pf-well-inset);
@@ -11371,95 +11401,108 @@ input[type="checkbox"].pf-switch {
   border-color: rgba(255, 255, 255, 0.08);
 }
 
-input[type="checkbox"].pf-switch::after {
+input[type="checkbox"].pf-switch.pf-switch.pf-switch::after {
   content: "";
   position: absolute;
   top: 1px;
   left: 1px;
   width: 14px;
   height: 14px;
-  border: none !important;
+  border: none;
   border-radius: 50%;
   background: #ffffff;
-  background-image: none !important;
-  -webkit-mask-image: none !important;
-  mask-image: none !important;
+  background-image: none;
+  -webkit-mask-image: none;
+  mask-image: none;
   box-shadow:
     0 1px 3px rgba(0, 0, 0, 0.22),
     0 0 1px rgba(0, 0, 0, 0.08);
   transition: transform 200ms var(--pf-ease-overshoot);
 }
 
-input[type="checkbox"].pf-switch:checked {
+input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked {
   background: var(--pf-accent);
-  background-image: none !important;
+  background-image: none;
   border-color: transparent;
   box-shadow: var(--pf-primary-lift);
 }
 
-input[type="checkbox"].pf-switch:checked::after {
+input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   transform: translateX(14px);
-  -webkit-mask-image: none !important;
-  mask-image: none !important;
+  -webkit-mask-image: none;
+  mask-image: none;
 }
 
 /* Custom macOS Pop-Up Selects */
-:is(.pf-control-center, .pf-module-detail, .pf-setup-journey, .pf-ocr-workspace)
+:is(
+    .pf-control-center.pf-control-center,
+    .pf-module-detail.pf-module-detail,
+    .pf-setup-journey.pf-setup-journey,
+    .pf-ocr-workspace.pf-ocr-workspace
+  )
   select {
-  appearance: none !important;
-  -webkit-appearance: none !important;
-  height: 30px !important;
-  min-height: 30px !important;
-  padding: 0 28px 0 10px !important;
-  border-radius: var(--pf-radius-control) !important;
-  border: 1px solid var(--pf-border-strong) !important;
-  background-color: var(--pf-surface) !important;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%235f5a52' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 4.5L6 2l2.5 2.5M3.5 7.5L6 10l2.5-2.5'/%3E%3C/svg%3E") !important;
-  background-repeat: no-repeat !important;
-  background-position: right 8px center !important;
-  background-size: 11px 11px !important;
-  box-shadow: var(--pf-btn-lift) !important;
-  color: var(--pf-text) !important;
-  font-size: 12.5px !important;
+  appearance: none;
+  -webkit-appearance: none;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 28px 0 10px;
+  border-radius: var(--pf-radius-control);
+  border: 1px solid var(--pf-border-strong);
+  background-color: var(--pf-surface);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%235f5a52' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 4.5L6 2l2.5 2.5M3.5 7.5L6 10l2.5-2.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 11px 11px;
+  box-shadow: var(--pf-btn-lift);
+  color: var(--pf-text);
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
 }
 
 .theme-dark
   :is(
-    .pf-control-center,
-    .pf-module-detail,
-    .pf-setup-journey,
-    .pf-ocr-workspace
+    .pf-control-center.pf-control-center,
+    .pf-module-detail.pf-module-detail,
+    .pf-setup-journey.pf-setup-journey,
+    .pf-ocr-workspace.pf-ocr-workspace
   )
   select {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23a9a49a' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 4.5L6 2l2.5 2.5M3.5 7.5L6 10l2.5-2.5'/%3E%3C/svg%3E") !important;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23a9a49a' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 4.5L6 2l2.5 2.5M3.5 7.5L6 10l2.5-2.5'/%3E%3C/svg%3E");
 }
 
 /* Recessed Text Inputs Across Setup / Settings / OCR Workspace */
-:is(.pf-setup-journey, .pf-module-detail, .pf-ocr-workspace)
+:is(
+    .pf-setup-journey.pf-setup-journey,
+    .pf-module-detail.pf-module-detail,
+    .pf-ocr-workspace.pf-ocr-workspace
+  )
   :is(input[type="text"], input[type="password"], input[type="search"]) {
-  height: 30px !important;
-  min-height: 30px !important;
-  padding: 0 10px !important;
-  border-radius: var(--pf-radius-control) !important;
-  border: 1px solid var(--pf-border) !important;
-  background: var(--pf-elevated) !important;
-  box-shadow: var(--pf-well-inset) !important;
-  color: var(--pf-text) !important;
-  font-size: 12.5px !important;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: var(--pf-radius-control);
+  border: 1px solid var(--pf-border);
+  background: var(--pf-elevated);
+  box-shadow: var(--pf-well-inset);
+  color: var(--pf-text);
+  font-size: 12.5px;
   transition:
     background-color 140ms var(--pf-ease-out),
     border-color 140ms var(--pf-ease-out),
     box-shadow 140ms var(--pf-ease-out);
 }
 
-:is(.pf-setup-journey, .pf-module-detail, .pf-ocr-workspace)
+:is(
+    .pf-setup-journey.pf-setup-journey,
+    .pf-module-detail.pf-module-detail,
+    .pf-ocr-workspace.pf-ocr-workspace
+  )
   :is(input[type="text"], input[type="password"], input[type="search"]):focus {
-  outline: none !important;
-  background: var(--pf-surface) !important;
-  border-color: var(--pf-accent) !important;
-  box-shadow: 0 0 0 3px var(--pf-accent-soft) !important;
+  outline: none;
+  background: var(--pf-surface);
+  border-color: var(--pf-accent);
+  box-shadow: 0 0 0 3px var(--pf-accent-soft);
 }
 
 /* Custom Rotating Chevron Disclosures on <details> */
@@ -11504,47 +11547,39 @@ input[type="checkbox"].pf-switch:checked::after {
 }
 
 /* ── 2. macOS Preview Reader — Borderless Frosted Chrome & Inspector (07 / 08) ── */
-.pf-pdf-toolbar {
+.pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar {
   flex: 0 0 auto;
-  height: 42px !important;
-  min-height: 42px !important;
-  padding: 0 12px !important;
-  background: color-mix(
-    in srgb,
-    var(--pf-elevated) 86%,
-    transparent
-  ) !important;
+  height: 42px;
+  min-height: 42px;
+  padding: 0 12px;
+  background: color-mix(in srgb, var(--pf-elevated) 86%, transparent);
   backdrop-filter: blur(18px) saturate(180%);
   -webkit-backdrop-filter: blur(18px) saturate(180%);
-  border-bottom: 1px solid var(--pf-border) !important;
+  border-bottom: 1px solid var(--pf-border);
 }
 
-.pf-pdf-markup-bar {
+.pf-pdf-markup-bar.pf-pdf-markup-bar.pf-pdf-markup-bar {
   flex: 0 0 auto;
-  height: 38px !important;
-  min-height: 38px !important;
-  padding: 0 12px !important;
-  background: color-mix(
-    in srgb,
-    var(--pf-surface) 90%,
-    var(--pf-elevated)
-  ) !important;
+  height: 38px;
+  min-height: 38px;
+  padding: 0 12px;
+  background: color-mix(in srgb, var(--pf-surface) 90%, var(--pf-elevated));
   backdrop-filter: blur(16px) saturate(160%);
   -webkit-backdrop-filter: blur(16px) saturate(160%);
-  border-bottom: 1px solid var(--pf-border) !important;
+  border-bottom: 1px solid var(--pf-border);
 }
 
-.pf-pdf-icon-btn {
+.pf-pdf-icon-btn.pf-pdf-icon-btn.pf-pdf-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 28px;
   height: 28px;
   padding: 0;
-  border: none !important;
+  border: none;
   border-radius: 6px;
-  background: transparent !important;
-  box-shadow: none !important;
+  background: transparent;
+  box-shadow: none;
   color: var(--pf-text-muted);
   cursor: pointer;
   transition:
@@ -11553,18 +11588,18 @@ input[type="checkbox"].pf-switch:checked::after {
     transform 100ms var(--pf-ease-out);
 }
 
-.pf-pdf-icon-btn:hover {
-  background: rgba(28, 27, 24, 0.06) !important;
+.pf-pdf-icon-btn.pf-pdf-icon-btn.pf-pdf-icon-btn:hover {
+  background: rgba(28, 27, 24, 0.06);
   color: var(--pf-text);
 }
 
-.theme-dark .pf-pdf-icon-btn:hover {
-  background: rgba(255, 255, 255, 0.09) !important;
+.theme-dark .pf-pdf-icon-btn.pf-pdf-icon-btn.pf-pdf-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
 }
 
-.pf-pdf-icon-btn.is-active {
-  background: var(--pf-accent-soft) !important;
-  color: var(--pf-accent) !important;
+.pf-pdf-icon-btn.pf-pdf-icon-btn.pf-pdf-icon-btn.is-active {
+  background: var(--pf-accent-soft);
+  color: var(--pf-accent);
 }
 
 .pf-pdf-nav-cluster,
@@ -11592,19 +11627,19 @@ input[type="checkbox"].pf-switch:checked::after {
   border-radius: 6px;
 }
 
-.pf-pdf-page-input {
-  width: 28px !important;
-  height: 22px !important;
-  min-height: 22px !important;
-  padding: 0 2px !important;
+.pf-pdf-page-input.pf-pdf-page-input.pf-pdf-page-input {
+  width: 28px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0 2px;
   text-align: center;
   font-size: 12px;
   font-weight: 500;
   color: var(--pf-text);
-  background: var(--pf-surface) !important;
-  border: 1px solid var(--pf-border) !important;
-  border-radius: var(--pf-radius-control) !important;
-  box-shadow: none !important;
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+  border-radius: var(--pf-radius-control);
+  box-shadow: none;
 }
 
 .pf-pdf-page-total,
@@ -11645,21 +11680,21 @@ input[type="checkbox"].pf-switch:checked::after {
   background: rgba(255, 255, 255, 0.06);
 }
 
-.pf-pdf-search-wrap {
+.pf-pdf-search-wrap.pf-pdf-search-wrap.pf-pdf-search-wrap {
   height: 28px;
-  border-radius: var(--pf-radius-control) !important;
-  background: rgba(28, 27, 24, 0.045) !important;
-  border: 1px solid transparent !important;
+  border-radius: var(--pf-radius-control);
+  background: rgba(28, 27, 24, 0.045);
+  border: 1px solid transparent;
   box-shadow: inset 0 1px 1.5px rgba(28, 27, 24, 0.04);
 }
 
-.theme-dark .pf-pdf-search-wrap {
-  background: rgba(255, 255, 255, 0.06) !important;
+.theme-dark .pf-pdf-search-wrap.pf-pdf-search-wrap.pf-pdf-search-wrap {
+  background: rgba(255, 255, 255, 0.06);
 }
 
-.pf-pdf-search-wrap:focus-within {
-  background: var(--pf-surface) !important;
-  border-color: var(--pf-accent) !important;
+.pf-pdf-search-wrap.pf-pdf-search-wrap.pf-pdf-search-wrap:focus-within {
+  background: var(--pf-surface);
+  border-color: var(--pf-accent);
   box-shadow: 0 0 0 2.5px var(--pf-accent-soft);
 }
 
@@ -11677,12 +11712,12 @@ input[type="checkbox"].pf-switch:checked::after {
   background: rgba(255, 255, 255, 0.06);
 }
 
-.pf-pdf-stroke-btn {
+.pf-pdf-stroke-btn.pf-pdf-stroke-btn.pf-pdf-stroke-btn {
   width: 26px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0 4px !important;
+  padding: 0 4px;
 }
 
 .pf-stroke-bar {
@@ -11699,39 +11734,40 @@ input[type="checkbox"].pf-switch:checked::after {
   padding: 0 4px 0 6px;
 }
 
-.pf-pdf-width-group .pf-pdf-pill-ctrl {
+.pf-pdf-width-group .pf-pdf-pill-ctrl.pf-pdf-pill-ctrl.pf-pdf-pill-ctrl {
   height: 22px;
-  border: none !important;
+  border: none;
   border-radius: var(--pf-radius-control);
   color: var(--pf-text-muted);
 }
 
-.pf-pdf-width-group .pf-pdf-pill-ctrl.is-active {
-  background: var(--pf-surface) !important;
-  color: var(--pf-text) !important;
+.pf-pdf-width-group
+  .pf-pdf-pill-ctrl.pf-pdf-pill-ctrl.pf-pdf-pill-ctrl.is-active {
+  background: var(--pf-surface);
+  color: var(--pf-text);
   box-shadow: var(--pf-btn-lift);
 }
 
-.pf-pdf-highlight-dropdown {
-  border-radius: 11px !important;
-  padding: 6px !important;
-  background: color-mix(in srgb, var(--pf-surface) 92%, transparent) !important;
+.pf-pdf-highlight-dropdown.pf-pdf-highlight-dropdown.pf-pdf-highlight-dropdown {
+  border-radius: 11px;
+  padding: 6px;
+  background: color-mix(in srgb, var(--pf-surface) 92%, transparent);
   backdrop-filter: blur(20px) saturate(180%);
   -webkit-backdrop-filter: blur(20px) saturate(180%);
   box-shadow:
     0 12px 30px rgba(28, 27, 24, 0.14),
-    0 2px 6px rgba(28, 27, 24, 0.06) !important;
+    0 2px 6px rgba(28, 27, 24, 0.06);
 }
 
 /* PDF Inspector Cards: clean single color bar, right-aligned page, quiet micro actions */
-.pf-pdf-ann-card {
-  padding: 11px 13px !important;
-  gap: 6px !important;
+.pf-pdf-ann-card.pf-pdf-ann-card.pf-pdf-ann-card {
+  padding: 11px 13px;
+  gap: 6px;
   transition: background-color 140ms var(--pf-ease-out);
 }
 
-.pf-pdf-ann-card.is-agent {
-  border-left: none !important;
+.pf-pdf-ann-card.pf-pdf-ann-card.pf-pdf-ann-card.is-agent {
+  border-left: none;
 }
 
 .pf-pdf-ann-kind {
@@ -11747,40 +11783,42 @@ input[type="checkbox"].pf-switch:checked::after {
   color: var(--pf-text-subtle);
 }
 
-.pf-pdf-ann-card-actions {
-  gap: 4px !important;
+.pf-pdf-ann-card-actions.pf-pdf-ann-card-actions.pf-pdf-ann-card-actions {
+  gap: 4px;
   margin-top: 2px;
 }
 
-.pf-pdf-ann-card-actions .pf-btn {
-  height: 22px !important;
-  padding: 0 6px !important;
-  font-size: 11px !important;
-  border: none !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  color: var(--pf-text-subtle) !important;
+.pf-pdf-ann-card-actions .pf-btn.pf-btn.pf-btn {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--pf-text-subtle);
 }
 
-.pf-pdf-ann-card-actions .pf-btn:hover {
-  background: var(--pf-hover) !important;
-  color: var(--pf-text) !important;
+.pf-pdf-ann-card-actions .pf-btn.pf-btn.pf-btn:hover {
+  background: var(--pf-hover);
+  color: var(--pf-text);
 }
 
-.pf-pdf-ann-card-actions [data-pf-testid="pdf-adopt-ann-btn"] {
-  background: var(--pf-accent-soft) !important;
-  color: var(--pf-accent) !important;
+.pf-pdf-ann-card-actions.pf-pdf-ann-card-actions.pf-pdf-ann-card-actions
+  [data-pf-testid="pdf-adopt-ann-btn"] {
+  background: var(--pf-accent-soft);
+  color: var(--pf-accent);
   font-weight: 500;
 }
 
-.pf-pdf-ann-card-actions [data-pf-testid="pdf-adopt-ann-btn"]:hover {
-  background: color-mix(in srgb, var(--pf-accent) 18%, transparent) !important;
+.pf-pdf-ann-card-actions.pf-pdf-ann-card-actions.pf-pdf-ann-card-actions
+  [data-pf-testid="pdf-adopt-ann-btn"]:hover {
+  background: color-mix(in srgb, var(--pf-accent) 18%, transparent);
 }
 
 /* ── 3. Control Center, Module Detail & Setup Wizard (09 / 10 / 11) ── */
-.pf-control-center .pf-cc-summary {
-  padding: 18px 20px !important;
-  border-radius: 12px !important;
+.pf-control-center .pf-cc-summary.pf-cc-summary.pf-cc-summary {
+  padding: 18px 20px;
+  border-radius: 12px;
 }
 
 .pf-control-center .pf-cc-summary-refresh {
@@ -11796,51 +11834,57 @@ input[type="checkbox"].pf-switch:checked::after {
   box-shadow: var(--pf-btn-lift);
 }
 
-.pf-control-center .pf-cc-module-list {
+.pf-control-center .pf-cc-module-list.pf-cc-module-list.pf-cc-module-list {
   display: flex;
   flex-direction: column;
-  gap: 0 !important;
-  background: var(--pf-surface) !important;
-  border: 1px solid var(--pf-border) !important;
-  border-radius: 12px !important;
+  gap: 0;
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+  border-radius: 12px;
   overflow: hidden;
   box-shadow: 0 1px 2px rgba(28, 27, 24, 0.03);
 }
 
-.pf-control-center .pf-cc-module-card,
-.modal-content .pf-control-center .pf-cc-module-card {
-  display: grid !important;
+.pf-control-center .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card,
+.modal-content
+  .pf-control-center
+  .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card {
+  display: grid;
   grid-template-columns: 24px minmax(78px, auto) auto minmax(0, 1fr) auto 12px;
-  align-items: center !important;
-  gap: 10px !important;
-  padding: 12px 16px !important;
-  min-height: 0 !important;
-  margin: 0 !important;
-  border: none !important;
-  border-bottom: 1px solid var(--pf-border) !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-  box-shadow: none !important;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  min-height: 0;
+  margin: 0;
+  border: none;
+  border-bottom: 1px solid var(--pf-border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
-.pf-control-center .pf-filter-hidden,
-.modal-content .pf-control-center .pf-filter-hidden,
-.pf-filter-hidden {
-  display: none !important;
+.pf-control-center .pf-filter-hidden.pf-filter-hidden.pf-filter-hidden,
+.modal-content
+  .pf-control-center
+  .pf-filter-hidden.pf-filter-hidden.pf-filter-hidden,
+.pf-filter-hidden.pf-filter-hidden.pf-filter-hidden {
+  display: none;
 }
 
-.pf-control-center .pf-cc-module-card:last-child {
-  border-bottom: none !important;
+.pf-control-center
+  .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card:last-child {
+  border-bottom: none;
 }
 
-.pf-control-center .pf-cc-module-card:hover {
-  background: var(--pf-elevated) !important;
+.pf-control-center
+  .pf-cc-module-card.pf-cc-module-card.pf-cc-module-card:hover {
+  background: var(--pf-elevated);
 }
 
-.pf-control-center .pf-cc-card-arrow {
-  align-self: center !important;
-  margin-top: 0 !important;
-  font-size: 15px !important;
+.pf-control-center .pf-cc-card-arrow.pf-cc-card-arrow.pf-cc-card-arrow {
+  align-self: center;
+  margin-top: 0;
+  font-size: 15px;
   line-height: 1;
   color: var(--pf-text-subtle);
 }
@@ -11858,11 +11902,12 @@ input[type="checkbox"].pf-switch:checked::after {
 }
 
 /* Segmented Module Switcher inside Module Detail */
-.pf-module-detail .pf-module-detail-selector {
-  display: inline-flex !important;
+.pf-module-detail
+  .pf-module-detail-selector.pf-module-detail-selector.pf-module-detail-selector {
+  display: inline-flex;
   flex-wrap: wrap;
-  gap: 2px !important;
-  padding: 3px !important;
+  gap: 2px;
+  padding: 3px;
   border-radius: var(--pf-radius-panel);
   background: var(--pf-rail);
   border: 1px solid var(--pf-border);
@@ -11870,45 +11915,51 @@ input[type="checkbox"].pf-switch:checked::after {
   margin-bottom: 14px;
 }
 
-.pf-module-detail .pf-module-detail-btn {
-  padding: 4px 12px !important;
+.pf-module-detail
+  .pf-module-detail-btn.pf-module-detail-btn.pf-module-detail-btn {
+  padding: 4px 12px;
   height: 26px;
-  border: 1px solid transparent !important;
-  border-radius: 6px !important;
-  background: transparent !important;
-  color: var(--pf-text-muted) !important;
-  font-size: 12.5px !important;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pf-text-muted);
+  font-size: 12.5px;
   font-weight: 500;
-  box-shadow: none !important;
+  box-shadow: none;
   transition:
     background-color 140ms var(--pf-ease-out),
     color 140ms var(--pf-ease-out),
     box-shadow 140ms var(--pf-ease-out);
 }
 
-.pf-module-detail .pf-module-detail-btn:hover:not(:disabled) {
-  color: var(--pf-text) !important;
-  background: transparent !important;
+.pf-module-detail
+  .pf-module-detail-btn.pf-module-detail-btn.pf-module-detail-btn:hover:not(
+    :disabled
+  ) {
+  color: var(--pf-text);
+  background: transparent;
 }
 
-.pf-module-detail .pf-module-detail-btn--active {
-  background: var(--pf-surface) !important;
-  color: var(--pf-text) !important;
-  border-color: var(--pf-border) !important;
+.pf-module-detail
+  .pf-module-detail-btn--active.pf-module-detail-btn--active.pf-module-detail-btn--active {
+  background: var(--pf-surface);
+  color: var(--pf-text);
+  border-color: var(--pf-border);
   font-weight: 600;
-  box-shadow: var(--pf-btn-lift) !important;
+  box-shadow: var(--pf-btn-lift);
 }
 
-.pf-module-detail .pf-module-summary {
-  padding: 16px 18px !important;
-  border-radius: 12px !important;
-  border: 1px solid var(--pf-border) !important;
-  background: var(--pf-surface) !important;
-  margin-bottom: 14px !important;
+.pf-module-detail .pf-module-summary.pf-module-summary.pf-module-summary {
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--pf-border);
+  background: var(--pf-surface);
+  margin-bottom: 14px;
 }
 
-.pf-module-detail .pf-module-summary-consequence {
-  margin: 8px 0 0 !important;
+.pf-module-detail
+  .pf-module-summary-consequence.pf-module-summary-consequence.pf-module-summary-consequence {
+  margin: 8px 0 0;
   color: var(--pf-text-muted);
   font-size: 13px;
 }
@@ -11921,13 +11972,13 @@ input[type="checkbox"].pf-switch:checked::after {
 }
 
 /* Inset Grouped Cards for Settings Rows (.pf-sr-info-card & .pf-sr-cfg) */
-.pf-module-detail .pf-sr-info-card,
-.pf-module-detail .pf-sr-cfg {
-  background: var(--pf-surface) !important;
-  border: 1px solid var(--pf-border) !important;
-  border-radius: 12px !important;
+.pf-module-detail .pf-sr-info-card.pf-sr-info-card.pf-sr-info-card,
+.pf-module-detail .pf-sr-cfg.pf-sr-cfg.pf-sr-cfg {
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+  border-radius: 12px;
   overflow: hidden;
-  padding: 0 !important;
+  padding: 0;
 }
 
 .pf-module-detail .pf-sr-info-row {
@@ -11943,26 +11994,26 @@ input[type="checkbox"].pf-switch:checked::after {
   border-bottom: none;
 }
 
-.pf-module-detail .pf-sr-cfg-head {
-  padding: 10px 16px !important;
-  border-top: none !important;
+.pf-module-detail .pf-sr-cfg-head.pf-sr-cfg-head.pf-sr-cfg-head {
+  padding: 10px 16px;
+  border-top: none;
 }
 
-.pf-module-detail .pf-sr-cfg-body {
+.pf-module-detail .pf-sr-cfg-body.pf-sr-cfg-body.pf-sr-cfg-body {
   display: flex;
   flex-direction: column;
-  gap: 0 !important;
-  padding: 0 !important;
+  gap: 0;
+  padding: 0;
   border-top: 1px solid var(--pf-border);
 }
 
-.pf-module-detail .pf-sr-cfg-row {
-  display: flex !important;
-  flex-direction: row !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  gap: 16px !important;
-  padding: 10px 16px !important;
+.pf-module-detail .pf-sr-cfg-row.pf-sr-cfg-row.pf-sr-cfg-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 16px;
   border-bottom: 1px solid var(--pf-border);
 }
 
@@ -11970,10 +12021,10 @@ input[type="checkbox"].pf-switch:checked::after {
   border-bottom: none;
 }
 
-.pf-module-detail .pf-sr-cfg-lbl {
-  font-size: 12.5px !important;
-  font-weight: 500 !important;
-  color: var(--pf-text) !important;
+.pf-module-detail .pf-sr-cfg-lbl.pf-sr-cfg-lbl.pf-sr-cfg-lbl {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--pf-text);
   white-space: nowrap;
 }
 
@@ -11984,24 +12035,24 @@ input[type="checkbox"].pf-switch:checked::after {
 }
 
 /* Setup Wizard Stepper & Optional Switch Cards */
-.pf-setup-journey .pf-setup-progress {
-  display: grid !important;
+.pf-setup-journey .pf-setup-progress.pf-setup-progress.pf-setup-progress {
+  display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px !important;
-  padding: 4px !important;
-  border-radius: 10px !important;
-  background: var(--pf-rail) !important;
-  border: 1px solid var(--pf-border) !important;
-  box-shadow: var(--pf-well-inset) !important;
-  margin: 8px 0 18px !important;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--pf-rail);
+  border: 1px solid var(--pf-border);
+  box-shadow: var(--pf-well-inset);
+  margin: 8px 0 18px;
 }
 
-.pf-setup-journey .pf-setup-step {
+.pf-setup-journey .pf-setup-step.pf-setup-step.pf-setup-step {
   text-align: center;
-  padding: 5px 8px !important;
-  border-radius: var(--pf-radius-control) !important;
-  border: 1px solid transparent !important;
-  background: transparent !important;
+  padding: 5px 8px;
+  border-radius: var(--pf-radius-control);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--pf-text-muted);
   font-size: 12px;
   font-weight: 500;
@@ -12009,25 +12060,26 @@ input[type="checkbox"].pf-switch:checked::after {
   text-overflow: ellipsis;
 }
 
-.pf-setup-journey .pf-setup-step--active {
-  background: var(--pf-surface) !important;
-  border-color: var(--pf-border) !important;
-  color: var(--pf-text) !important;
-  font-weight: 600 !important;
-  box-shadow: var(--pf-btn-lift) !important;
+.pf-setup-journey
+  .pf-setup-step--active.pf-setup-step--active.pf-setup-step--active {
+  background: var(--pf-surface);
+  border-color: var(--pf-border);
+  color: var(--pf-text);
+  font-weight: 600;
+  box-shadow: var(--pf-btn-lift);
 }
 
-.pf-setup-journey .pf-setup-step--done {
-  color: var(--pf-success) !important;
+.pf-setup-journey .pf-setup-step--done.pf-setup-step--done.pf-setup-step--done {
+  color: var(--pf-success);
 }
 
-.pf-setup-journey .pf-setup-flow-step {
-  background: var(--pf-surface) !important;
-  border: 1px solid var(--pf-border) !important;
-  border-radius: 12px !important;
+.pf-setup-journey .pf-setup-flow-step.pf-setup-flow-step.pf-setup-flow-step {
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+  border-radius: 12px;
 }
 
-.pf-setup-journey .pf-setup-flow-edit {
+.pf-setup-journey .pf-setup-flow-edit.pf-setup-flow-edit.pf-setup-flow-edit {
   display: inline-flex;
   align-items: center;
   height: 24px;
@@ -12038,7 +12090,7 @@ input[type="checkbox"].pf-switch:checked::after {
   color: var(--pf-text-muted);
   font-size: 11.5px;
   font-weight: 500;
-  text-decoration: none !important;
+  text-decoration: none;
   cursor: pointer;
 }
 
@@ -12047,12 +12099,12 @@ input[type="checkbox"].pf-switch:checked::after {
   color: var(--pf-text);
 }
 
-.pf-setup-optional {
-  display: flex !important;
-  flex-direction: column !important;
-  gap: 0 !important;
-  padding: 14px 16px !important;
-  border-radius: 12px !important;
+.pf-setup-optional.pf-setup-optional.pf-setup-optional {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 14px 16px;
+  border-radius: 12px;
 }
 
 .pf-setup-optional-head {
@@ -12063,20 +12115,21 @@ input[type="checkbox"].pf-switch:checked::after {
   width: 100%;
 }
 
-.pf-setup-optional-config {
+.pf-setup-optional-config.pf-setup-optional-config.pf-setup-optional-config {
   width: 100%;
-  margin-top: 12px !important;
-  padding-top: 12px !important;
-  gap: 6px !important;
-  border-top: 1px solid var(--pf-border) !important;
+  margin-top: 12px;
+  padding-top: 12px;
+  gap: 6px;
+  border-top: 1px solid var(--pf-border);
 }
 
-.pf-setup-optional-config label {
-  font-size: 12px !important;
-  font-weight: 600 !important;
-  color: var(--pf-text) !important;
+.pf-setup-optional-config.pf-setup-optional-config.pf-setup-optional-config
+  label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-text);
   margin-top: 6px;
-  margin-bottom: 2px !important;
+  margin-bottom: 2px;
 }
 
 .pf-setup-optional-footer {
@@ -12085,78 +12138,88 @@ input[type="checkbox"].pf-switch:checked::after {
   padding-top: 8px;
 }
 
-.pf-setup-optional-config .pf-setup-optional-footer button.pf-setup-verify {
-  width: auto !important;
+.pf-setup-optional-config
+  .pf-setup-optional-footer
+  button.pf-setup-verify.pf-setup-verify.pf-setup-verify {
+  width: auto;
   min-width: 76px;
-  height: 30px !important;
-  padding: 0 16px !important;
-  background: var(--pf-surface) !important;
-  color: var(--pf-text) !important;
-  border: 1px solid var(--pf-border-strong) !important;
-  border-radius: var(--pf-radius-control) !important;
-  box-shadow: var(--pf-btn-lift) !important;
+  height: 30px;
+  padding: 0 16px;
+  background: var(--pf-surface);
+  color: var(--pf-text);
+  border: 1px solid var(--pf-border-strong);
+  border-radius: var(--pf-radius-control);
+  box-shadow: var(--pf-btn-lift);
   font-weight: 500;
 }
 
 .pf-setup-optional-config
   .pf-setup-optional-footer
-  button.pf-setup-verify:hover {
-  background: var(--pf-elevated) !important;
+  button.pf-setup-verify.pf-setup-verify.pf-setup-verify:hover {
+  background: var(--pf-elevated);
 }
 
 /* ── 4. Companion Sidebar & Base Workbench Polish (01–06) ── */
-.paperforge-status-panel .paperforge-snapshot-pills {
-  display: flex !important;
-  gap: 0 !important;
-  background: var(--pf-surface) !important;
-  border: 1px solid var(--pf-border) !important;
-  border-radius: 10px !important;
+.paperforge-status-panel
+  .paperforge-snapshot-pills.paperforge-snapshot-pills.paperforge-snapshot-pills {
+  display: flex;
+  gap: 0;
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+  border-radius: 10px;
   overflow: hidden;
 }
 
-.paperforge-status-panel .paperforge-snapshot-pill {
-  background: transparent !important;
-  border: none !important;
-  border-right: 1px solid var(--pf-border) !important;
-  border-radius: 0 !important;
-  padding: 11px 8px !important;
+.paperforge-status-panel
+  .paperforge-snapshot-pill.paperforge-snapshot-pill.paperforge-snapshot-pill {
+  background: transparent;
+  border: none;
+  border-right: 1px solid var(--pf-border);
+  border-radius: 0;
+  padding: 11px 8px;
 }
 
-.paperforge-status-panel .paperforge-snapshot-pill:last-child {
-  border-right: none !important;
+.paperforge-status-panel
+  .paperforge-snapshot-pill.paperforge-snapshot-pill.paperforge-snapshot-pill:last-child {
+  border-right: none;
 }
 
-.paperforge-status-panel .paperforge-snapshot-value {
-  font-size: 20px !important;
-  font-weight: 600 !important;
-  color: var(--pf-text) !important;
+.paperforge-status-panel
+  .paperforge-snapshot-value.paperforge-snapshot-value.paperforge-snapshot-value {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--pf-text);
 }
 
-.paperforge-status-panel .paperforge-paper-overview {
-  background: var(--pf-elevated) !important;
-  border: 1px solid var(--pf-border) !important;
-  box-shadow: none !important;
-  padding: 12px 14px !important;
-  border-radius: 10px !important;
+.paperforge-status-panel
+  .paperforge-paper-overview.paperforge-paper-overview.paperforge-paper-overview {
+  background: var(--pf-elevated);
+  border: 1px solid var(--pf-border);
+  box-shadow: none;
+  padding: 12px 14px;
+  border-radius: 10px;
 }
 
-.paperforge-status-panel .paperforge-paper-overview-title {
-  color: var(--pf-text-subtle) !important;
-  font-size: 11.5px !important;
-  font-weight: 600 !important;
-  letter-spacing: 0.2px !important;
-  text-transform: none !important;
+.paperforge-status-panel
+  .paperforge-paper-overview-title.paperforge-paper-overview-title.paperforge-paper-overview-title {
+  color: var(--pf-text-subtle);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  text-transform: none;
 }
 
-.paperforge-status-panel .paperforge-paper-overview-body {
-  font-size: 13px !important;
-  line-height: 1.65 !important;
-  color: var(--pf-text) !important;
+.paperforge-status-panel
+  .paperforge-paper-overview-body.paperforge-paper-overview-body.paperforge-paper-overview-body {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--pf-text);
 }
 
-.paperforge-status-panel .pf-living-memory-card {
-  border-radius: 12px !important;
-  padding: 14px 16px !important;
+.paperforge-status-panel
+  .pf-living-memory-card.pf-living-memory-card.pf-living-memory-card {
+  border-radius: 12px;
+  padding: 14px 16px;
 }
 
 .paperforge-status-panel .paperforge-complete-row {
@@ -12220,24 +12283,27 @@ input[type="checkbox"].pf-switch:checked::after {
   color: var(--pf-text-muted);
 }
 
-.paperforge-status-panel .paperforge-workflow-funnel {
+.paperforge-status-panel
+  .paperforge-workflow-funnel.paperforge-workflow-funnel.paperforge-workflow-funnel {
   background: var(--pf-elevated);
   border: 1px solid var(--pf-border);
   border-radius: var(--pf-radius-panel);
   padding: 8px 6px;
-  gap: 0 !important;
+  gap: 0;
 }
 
-.paperforge-status-panel .paperforge-workflow-stage {
-  background: transparent !important;
-  border: none !important;
-  padding: 4px !important;
+.paperforge-status-panel
+  .paperforge-workflow-stage.paperforge-workflow-stage.paperforge-workflow-stage {
+  background: transparent;
+  border: none;
+  padding: 4px;
 }
 
-.paperforge-status-panel .paperforge-workflow-stage-value {
-  font-size: 20px !important;
-  font-weight: 600 !important;
-  color: var(--pf-text) !important;
+.paperforge-status-panel
+  .paperforge-workflow-stage-value.paperforge-workflow-stage-value.paperforge-workflow-stage-value {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--pf-text);
 }
 
 /* Flush Base table inside workspace frame (zero double border) */
@@ -12276,12 +12342,12 @@ input[type="checkbox"].pf-switch:checked::after {
 }
 
 /* ── 5. OCR Workspace & Safety Modals (12) ── */
-.pf-ocr-workspace .pf-ocr-ws-toolbar {
-  display: flex !important;
+.pf-ocr-workspace .pf-ocr-ws-toolbar.pf-ocr-ws-toolbar.pf-ocr-ws-toolbar {
+  display: flex;
   flex-wrap: wrap;
-  align-items: center !important;
-  gap: 10px !important;
-  padding: 10px 0 !important;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0;
 }
 
 .pf-ocr-workspace .pf-ocr-ws-search {
@@ -12296,23 +12362,24 @@ input[type="checkbox"].pf-switch:checked::after {
   gap: 8px;
 }
 
-.pf-ocr-workspace .pf-ocr-ws-field label {
-  margin: 0 !important;
-  font-size: 11.5px !important;
-  text-transform: none !important;
-  letter-spacing: 0 !important;
-  color: var(--pf-text-muted) !important;
+.pf-ocr-workspace .pf-ocr-ws-field.pf-ocr-ws-field.pf-ocr-ws-field label {
+  margin: 0;
+  font-size: 11.5px;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--pf-text-muted);
   white-space: nowrap;
 }
 
-.pf-ocr-workspace .pf-ocr-ws-field select {
-  width: auto !important;
+.pf-ocr-workspace .pf-ocr-ws-field.pf-ocr-ws-field.pf-ocr-ws-field select {
+  width: auto;
   min-width: 108px;
 }
 
-.pf-ocr-workspace .pf-ocr-ws-version-field {
+.pf-ocr-workspace
+  .pf-ocr-ws-version-field.pf-ocr-ws-version-field.pf-ocr-ws-version-field {
   order: 3;
-  justify-content: flex-start !important;
+  justify-content: flex-start;
 }
 
 .pf-ocr-workspace .pf-ocr-ws-toolbar-count {
@@ -12321,8 +12388,8 @@ input[type="checkbox"].pf-switch:checked::after {
   white-space: nowrap;
 }
 
-.pf-ocr-workspace .pf-ocr-ws-viewport {
-  min-height: 0 !important;
+.pf-ocr-workspace .pf-ocr-ws-viewport.pf-ocr-ws-viewport.pf-ocr-ws-viewport {
+  min-height: 0;
   border: 1px solid var(--pf-border);
   border-radius: 10px;
   overflow: hidden;
@@ -12337,28 +12404,30 @@ input[type="checkbox"].pf-switch:checked::after {
   border: 1px solid var(--pf-border);
 }
 
-.pf-ocr-workspace .pf-ocr-ws-detail-card {
-  background: var(--pf-surface) !important;
-  border: 1px solid var(--pf-border) !important;
-  border-radius: 12px !important;
-  padding: 16px 18px !important;
+.pf-ocr-workspace
+  .pf-ocr-ws-detail-card.pf-ocr-ws-detail-card.pf-ocr-ws-detail-card {
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+  border-radius: 12px;
+  padding: 16px 18px;
 }
 
-.pf-ocr-workspace .pf-ocr-ws-detail-grid {
-  display: grid !important;
-  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
-  gap: 1px !important;
-  background: var(--pf-border) !important;
-  border: 1px solid var(--pf-border) !important;
-  border-radius: var(--pf-radius-panel) !important;
+.pf-ocr-workspace
+  .pf-ocr-ws-detail-grid.pf-ocr-ws-detail-grid.pf-ocr-ws-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--pf-border);
+  border: 1px solid var(--pf-border);
+  border-radius: var(--pf-radius-panel);
   overflow: hidden;
-  margin: 12px 0 !important;
+  margin: 12px 0;
 }
 
-.pf-ocr-workspace .pf-ocr-ws-fact {
+.pf-ocr-workspace .pf-ocr-ws-fact.pf-ocr-ws-fact.pf-ocr-ws-fact {
   background: var(--pf-elevated);
-  padding: 9px 12px !important;
-  border-bottom: none !important;
+  padding: 9px 12px;
+  border-bottom: none;
 }
 
 .pf-ocr-workspace .pf-ocr-ws-detail-actions {
@@ -12366,27 +12435,27 @@ input[type="checkbox"].pf-switch:checked::after {
 }
 
 /* VersionRestoreModal compact balanced proportions */
-.pf-vr-layout {
-  min-height: 200px !important;
-  height: auto !important;
+.pf-vr-layout.pf-vr-layout.pf-vr-layout {
+  min-height: 200px;
+  height: auto;
   max-height: 300px;
 }
 
-.pf-vr-content {
-  background: var(--pf-elevated) !important;
+.pf-vr-content.pf-vr-content.pf-vr-content {
+  background: var(--pf-elevated);
   border: 1px solid var(--pf-border);
-  border-radius: var(--pf-radius-panel) !important;
-  padding: 14px 16px !important;
-  line-height: 1.65 !important;
+  border-radius: var(--pf-radius-panel);
+  padding: 14px 16px;
+  line-height: 1.65;
 }
 
 /* Orphan Modal selectable squircle rows & Crimson Danger CTA */
-.paperforge-orphan-row {
+.paperforge-orphan-row.paperforge-orphan-row.paperforge-orphan-row {
   position: relative;
-  padding: 11px 14px 11px 38px !important;
-  background: var(--pf-surface) !important;
-  border: 1px solid var(--pf-border) !important;
-  border-radius: 10px !important;
+  padding: 11px 14px 11px 38px;
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
+  border-radius: 10px;
 }
 
 .paperforge-orphan-row::before {
@@ -12422,28 +12491,30 @@ input[type="checkbox"].pf-switch:checked::after {
   margin-right: auto;
 }
 
-.paperforge-orphan-delete-btn {
-  background: linear-gradient(180deg, #cf3f42 0%, #b52d30 100%) !important;
-  border-color: #a32629 !important;
-  color: #ffffff !important;
+.paperforge-orphan-delete-btn.paperforge-orphan-delete-btn.paperforge-orphan-delete-btn {
+  background: linear-gradient(180deg, #cf3f42 0%, #b52d30 100%);
+  border-color: #a32629;
+  color: #ffffff;
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.25),
     inset 0 -1px 0 rgba(0, 0, 0, 0.16),
-    0 1px 2px rgba(181, 45, 48, 0.3) !important;
+    0 1px 2px rgba(181, 45, 48, 0.3);
 }
 
-.paperforge-orphan-delete-btn:hover:not(:disabled) {
-  background: linear-gradient(180deg, #d8494c 0%, #c03437 100%) !important;
+.paperforge-orphan-delete-btn.paperforge-orphan-delete-btn.paperforge-orphan-delete-btn:hover:not(
+    :disabled
+  ) {
+  background: linear-gradient(180deg, #d8494c 0%, #c03437 100%);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pf-btn,
-  .pf-action-btn,
-  .pf-segmented-btn,
-  .paperforge-contextual-btn,
-  .pf-pdf-icon-btn,
-  input[type="checkbox"].pf-switch::after {
-    transition: none !important;
+  .pf-btn.pf-btn.pf-btn,
+  .pf-action-btn.pf-action-btn.pf-action-btn,
+  .pf-segmented-btn.pf-segmented-btn.pf-segmented-btn,
+  .paperforge-contextual-btn.paperforge-contextual-btn.paperforge-contextual-btn,
+  .pf-pdf-icon-btn.pf-pdf-icon-btn.pf-pdf-icon-btn,
+  input[type="checkbox"].pf-switch.pf-switch.pf-switch::after {
+    transition: none;
   }
 }
 
@@ -12463,8 +12534,8 @@ input[type="checkbox"].pf-switch:checked::after {
   border: 0;
 }
 
-.pf-is-filtered-out {
-  display: none !important;
+.pf-is-filtered-out.pf-is-filtered-out.pf-is-filtered-out.pf-is-filtered-out {
+  display: none;
 }
 
 /* ── 1. Scoped Settings & Modal Styles (zero host container leaks) ── */
@@ -12897,7 +12968,7 @@ input[type="checkbox"].pf-switch:checked::after {
 }
 
 /* Flat Minimal-Theme sidebar rhythm (replaces nested stacked boxes) */
-.paperforge-status-panel
+.paperforge-status-panel.paperforge-status-panel.paperforge-status-panel
   :is(
     .paperforge-paper-overview,
     .pf-living-memory-card,
@@ -12911,22 +12982,23 @@ input[type="checkbox"].pf-switch:checked::after {
     .paperforge-ocr-section,
     .paperforge-collection-actions
   ) {
-  background: transparent !important;
-  border: none !important;
-  border-bottom: 1px solid var(--pf-border) !important;
-  border-radius: 0 !important;
-  box-shadow: none !important;
-  margin: 0 !important;
-  padding: 12px 0 !important;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--pf-border);
+  border-radius: 0;
+  box-shadow: none;
+  margin: 0;
+  padding: 12px 0;
 }
 
-.paperforge-status-panel .paperforge-next-step-card {
-  background: var(--pf-elevated) !important;
-  border: 1px solid var(--pf-border) !important;
-  border-radius: var(--pf-radius-panel) !important;
-  box-shadow: none !important;
-  margin: 10px 0 !important;
-  padding: 10px 12px !important;
+.paperforge-status-panel
+  .paperforge-next-step-card.paperforge-next-step-card.paperforge-next-step-card {
+  background: var(--pf-elevated);
+  border: 1px solid var(--pf-border);
+  border-radius: var(--pf-radius-panel);
+  box-shadow: none;
+  margin: 10px 0;
+  padding: 10px 12px;
 }
 
 .paperforge-status-panel .paperforge-paper-header {
@@ -13054,12 +13126,13 @@ input[type="checkbox"].pf-switch:checked::after {
   max-width: 100%;
 }
 
-.paperforge-status-panel .paperforge-collection-actions {
+.paperforge-status-panel
+  .paperforge-collection-actions.paperforge-collection-actions.paperforge-collection-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  border-bottom: none !important;
-  padding-bottom: 4px !important;
+  border-bottom: none;
+  padding-bottom: 4px;
 }
 
 .paperforge-status-panel
@@ -13457,28 +13530,32 @@ input[type="checkbox"].pf-switch:checked::after {
   overflow-x: hidden;
 }
 
-.pf-pdf-view.is-compact .pf-pdf-toolbar,
-.pf-pdf-view.is-narrow .pf-pdf-toolbar,
-.pf-gallery-canvas.is-narrow .pf-pdf-view .pf-pdf-toolbar {
-  height: auto !important;
-  min-height: 40px !important;
-  flex: 0 0 auto !important;
+.pf-pdf-view.is-compact .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar,
+.pf-pdf-view.is-narrow .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar,
+.pf-gallery-canvas.is-narrow
+  .pf-pdf-view
+  .pf-pdf-toolbar.pf-pdf-toolbar.pf-pdf-toolbar {
+  height: auto;
+  min-height: 40px;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 6px 10px !important;
+  padding: 6px 10px;
   max-width: 100%;
   box-sizing: border-box;
 }
 
-.pf-pdf-view.is-compact .pf-pdf-markup-bar,
-.pf-pdf-view.is-narrow .pf-pdf-markup-bar,
-.pf-gallery-canvas.is-narrow .pf-pdf-view .pf-pdf-markup-bar {
-  height: auto !important;
-  min-height: 36px !important;
-  flex: 0 0 auto !important;
+.pf-pdf-view.is-compact .pf-pdf-markup-bar.pf-pdf-markup-bar.pf-pdf-markup-bar,
+.pf-pdf-view.is-narrow .pf-pdf-markup-bar.pf-pdf-markup-bar.pf-pdf-markup-bar,
+.pf-gallery-canvas.is-narrow
+  .pf-pdf-view
+  .pf-pdf-markup-bar.pf-pdf-markup-bar.pf-pdf-markup-bar {
+  height: auto;
+  min-height: 36px;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 4px;
-  padding: 4px 8px !important;
+  padding: 4px 8px;
   max-width: 100%;
   box-sizing: border-box;
 }
@@ -13551,9 +13628,9 @@ input[type="checkbox"].pf-switch:checked::after {
   max-width: 100%;
 }
 
-.pf-gallery-canvas.is-narrow .pf-pdf-canvas {
+.pf-gallery-canvas.is-narrow .pf-pdf-canvas.pf-pdf-canvas.pf-pdf-canvas {
   max-width: 100%;
-  height: auto !important;
+  height: auto;
 }
 
 /* ==========================================================================
@@ -13594,48 +13671,51 @@ input[type="checkbox"].pf-switch:checked::after {
 }
 
 /* 2. Anti-XP-Box: calm solid elevation without nested borders in Companion */
-.paperforge-status-panel .paperforge-snapshot-pill {
-  border: none !important;
-  background: var(--pf-elevated) !important;
-  border-radius: var(--pf-radius-control, 6px) !important;
+.paperforge-status-panel
+  .paperforge-snapshot-pill.paperforge-snapshot-pill.paperforge-snapshot-pill {
+  border: none;
+  background: var(--pf-elevated);
+  border-radius: var(--pf-radius-control, 6px);
 }
 
-.paperforge-status-panel .paperforge-next-step-card {
-  border: none !important;
-  background: var(--pf-elevated) !important;
+.paperforge-status-panel
+  .paperforge-next-step-card.paperforge-next-step-card.paperforge-next-step-card {
+  border: none;
+  background: var(--pf-elevated);
 }
 
 /* Solid Dark Mode Modals (explicit class, zero expensive global :has() DOM scan) */
-.theme-dark .modal.pf-modal {
-  background: var(--pf-surface) !important;
-  border: 1px solid var(--pf-border-strong) !important;
-  border-radius: var(--pf-radius-dialog, 12px) !important;
+.theme-dark .modal.pf-modal.pf-modal.pf-modal {
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border-strong);
+  border-radius: var(--pf-radius-dialog, 12px);
 }
 
 /* 3. Lightweight Opt-In Liquid Glass (disabled by default via body.pf-no-glass for max FPS) */
-body:not(.pf-no-glass) :is(.pf-pdf-toolbar, .pf-pdf-markup-bar) {
-  background: var(--pf-glass-bg) !important;
-  border-bottom: 1px solid var(--pf-glass-border) !important;
-  box-shadow: var(--pf-glass-highlight) !important;
-  backdrop-filter: blur(10px) saturate(130%) !important;
-  -webkit-backdrop-filter: blur(10px) saturate(130%) !important;
+body:not(.pf-no-glass.pf-no-glass)
+  :is(.pf-pdf-toolbar.pf-pdf-toolbar, .pf-pdf-markup-bar.pf-pdf-markup-bar) {
+  background: var(--pf-glass-bg);
+  border-bottom: 1px solid var(--pf-glass-border);
+  box-shadow: var(--pf-glass-highlight);
+  backdrop-filter: blur(10px) saturate(130%);
+  -webkit-backdrop-filter: blur(10px) saturate(130%);
 }
 
-body:not(.pf-no-glass)
+body:not(.pf-no-glass.pf-no-glass)
   :is(
-    .pf-base-selection-bar,
-    .pf-pdf-area-float,
-    .pf-pdf-highlight-dropdown,
-    .pf-pdf-popover
+    .pf-base-selection-bar.pf-base-selection-bar,
+    .pf-pdf-area-float.pf-pdf-area-float,
+    .pf-pdf-highlight-dropdown.pf-pdf-highlight-dropdown,
+    .pf-pdf-popover.pf-pdf-popover
   ) {
-  background: var(--pf-glass-panel) !important;
-  border: 1px solid var(--pf-glass-border) !important;
-  box-shadow: var(--pf-glass-highlight), var(--pf-shadow-float) !important;
-  backdrop-filter: blur(10px) saturate(130%) !important;
-  -webkit-backdrop-filter: blur(10px) saturate(130%) !important;
+  background: var(--pf-glass-panel);
+  border: 1px solid var(--pf-glass-border);
+  box-shadow: var(--pf-glass-highlight), var(--pf-shadow-float);
+  backdrop-filter: blur(10px) saturate(130%);
+  -webkit-backdrop-filter: blur(10px) saturate(130%);
 }
 
-body.pf-no-glass
+body.pf-no-glass.pf-no-glass.pf-no-glass
   :is(
     .pf-pdf-toolbar,
     .pf-pdf-markup-bar,
@@ -13644,9 +13724,9 @@ body.pf-no-glass
     .pf-pdf-highlight-dropdown,
     .pf-pdf-popover
   ) {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  background: var(--pf-surface) !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: var(--pf-surface);
 }
 
 /* 4. Four-Tier Physical Micro-Motion System */
@@ -13753,9 +13833,9 @@ body.pf-no-glass
 }
 
 /* ApplyNudge: validation shake */
-.pf-nudge {
+.pf-nudge.pf-nudge.pf-nudge {
   animation: pf-nudge 260ms var(--pf-ease-out) both;
-  border-color: var(--pf-danger) !important;
+  border-color: var(--pf-danger);
 }
 
 /* 5. Iceberg Non-Blocking Vault Upgrade & Maintenance UI (ADR-018) */
@@ -13926,9 +14006,9 @@ body.pf-no-glass
   overflow: hidden;
 }
 
-.pf-upgrade-disclosure-btn {
+.pf-upgrade-disclosure-btn.pf-upgrade-disclosure-btn.pf-upgrade-disclosure-btn {
   width: 100%;
-  height: auto !important;
+  height: auto;
   min-height: 32px;
   display: flex;
   align-items: center;
@@ -13936,7 +14016,7 @@ body.pf-no-glass
   padding: 8px 12px;
   background: transparent;
   border: none;
-  box-shadow: none !important;
+  box-shadow: none;
   color: var(--pf-text-muted);
   font-size: 12.5px;
   font-weight: 500;
@@ -14548,21 +14628,21 @@ body.pf-no-glass
   margin: 8px 0 10px;
 }
 
-.pf-mode-choice-card {
+.pf-mode-choice-card.pf-mode-choice-card.pf-mode-choice-card {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   justify-content: flex-start;
   gap: 4px;
   width: 100%;
-  height: auto !important;
-  min-height: 0 !important;
+  height: auto;
+  min-height: 0;
   padding: 10px 12px;
   border-radius: var(--pf-radius-card, 10px);
   border: 1.5px solid var(--pf-border);
   background: var(--pf-surface);
-  box-shadow: none !important;
-  white-space: normal !important;
+  box-shadow: none;
+  white-space: normal;
   line-height: 1.45;
   text-align: left;
   cursor: pointer;
@@ -14572,10 +14652,10 @@ body.pf-no-glass
     transform 180ms var(--pf-ease-out, ease);
 }
 
-.pf-mode-choice-card.is-selected {
+.pf-mode-choice-card.pf-mode-choice-card.pf-mode-choice-card.is-selected {
   border-color: var(--pf-accent);
   background: color-mix(in srgb, var(--pf-accent) 7%, var(--pf-surface));
-  box-shadow: none !important;
+  box-shadow: none;
 }
 
 .pf-mode-choice-title {
@@ -14856,9 +14936,10 @@ body.pf-no-glass
   border-bottom: none;
 }
 
-.pf-control-center .pf-cc-accordion-head {
-  grid-template-columns: minmax(110px, auto) auto minmax(0, 1fr) auto 14px !important;
-  border-bottom: none !important;
+.pf-control-center
+  .pf-cc-accordion-head.pf-cc-accordion-head.pf-cc-accordion-head {
+  grid-template-columns: minmax(110px, auto) auto minmax(0, 1fr) auto 14px;
+  border-bottom: none;
 }
 
 .pf-control-center .pf-cc-accordion-head.is-expanded {
@@ -15895,11 +15976,11 @@ body.pf-no-glass
 }
 
 /* 2. Settings Multi-Page Serenity, CJK Typography & Balanced Rhythm */
-.vertical-tab-content.pf-settings-scope,
-.pf-settings-scope {
-  max-width: none !important;
+.vertical-tab-content.pf-settings-scope.pf-settings-scope.pf-settings-scope,
+.pf-settings-scope.pf-settings-scope.pf-settings-scope {
+  max-width: none;
   width: 100%;
-  padding: 24px 32px 44px !important;
+  padding: 24px 32px 44px;
   border-radius: 0;
   font-size: 13.5px;
   line-height: 1.62;
@@ -15957,16 +16038,16 @@ body.pf-no-glass
   border: 1px solid var(--pf-border);
 }
 
-.pf-settings-scope .pf-cc-topbar-tab {
-  height: 28px !important;
-  min-height: 28px !important;
-  padding: 0 13px !important;
-  border: 1px solid transparent !important;
-  border-radius: var(--pf-radius-control, 6px) !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  color: var(--pf-text-muted) !important;
-  font-size: 12.5px !important;
+.pf-settings-scope .pf-cc-topbar-tab.pf-cc-topbar-tab.pf-cc-topbar-tab {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 13px;
+  border: 1px solid transparent;
+  border-radius: var(--pf-radius-control, 6px);
+  background: transparent;
+  box-shadow: none;
+  color: var(--pf-text-muted);
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
   transition:
@@ -15974,45 +16055,47 @@ body.pf-no-glass
     color 140ms var(--pf-ease-out, ease);
 }
 
-.pf-settings-scope .pf-cc-topbar-tab:hover {
-  color: var(--pf-text) !important;
+.pf-settings-scope .pf-cc-topbar-tab.pf-cc-topbar-tab.pf-cc-topbar-tab:hover {
+  color: var(--pf-text);
 }
 
-.pf-settings-scope .pf-cc-topbar-tab--active {
-  background: var(--pf-surface, var(--background-primary)) !important;
-  border-color: var(--pf-border) !important;
-  color: var(--pf-text) !important;
-  font-weight: 600 !important;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06) !important;
+.pf-settings-scope
+  .pf-cc-topbar-tab--active.pf-cc-topbar-tab--active.pf-cc-topbar-tab--active {
+  background: var(--pf-surface, var(--background-primary));
+  border-color: var(--pf-border);
+  color: var(--pf-text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
 }
 
-.pf-settings-scope .pf-cc-topbar-home {
-  height: 26px !important;
-  min-height: 26px !important;
-  padding: 0 9px !important;
-  font-size: 12px !important;
-  border-radius: 6px !important;
-  background: transparent !important;
-  border: 1px solid var(--pf-border) !important;
-  box-shadow: none !important;
-  color: var(--pf-text-muted) !important;
+.pf-settings-scope .pf-cc-topbar-home.pf-cc-topbar-home.pf-cc-topbar-home {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+  border-radius: 6px;
+  background: transparent;
+  border: 1px solid var(--pf-border);
+  box-shadow: none;
+  color: var(--pf-text-muted);
 }
 
-.pf-settings-scope .pf-cc-topbar-home:hover {
-  color: var(--pf-text) !important;
-  background: var(--pf-elevated) !important;
+.pf-settings-scope
+  .pf-cc-topbar-home.pf-cc-topbar-home.pf-cc-topbar-home:hover {
+  color: var(--pf-text);
+  background: var(--pf-elevated);
 }
 
 /* Decision Tree Hero Card — crisp visual hierarchy + inline horizontal footer */
-.pf-control-center .pf-cc-summary {
+.pf-control-center .pf-cc-summary.pf-cc-summary.pf-cc-summary {
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 12px;
-  padding: 20px 22px 16px !important;
-  border-radius: 12px !important;
-  background: var(--pf-surface) !important;
-  border: 1px solid var(--pf-border) !important;
+  padding: 20px 22px 16px;
+  border-radius: 12px;
+  background: var(--pf-surface);
+  border: 1px solid var(--pf-border);
   margin-bottom: 22px;
 }
 
@@ -16052,37 +16135,39 @@ body.pf-no-glass
   color: var(--pf-text-muted);
 }
 
-.pf-control-center .pf-cc-summary-meta {
-  display: flex !important;
-  flex-direction: row !important;
-  align-items: center !important;
-  justify-content: space-between !important;
+.pf-control-center .pf-cc-summary-meta.pf-cc-summary-meta.pf-cc-summary-meta {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
-  padding-top: 12px !important;
-  margin-top: 2px !important;
+  padding-top: 12px;
+  margin-top: 2px;
   border-top: 1px solid var(--pf-border);
   font-size: 12px;
   color: var(--pf-text-subtle, var(--pf-text-muted));
 }
 
-.pf-control-center .pf-cc-summary-refresh {
-  height: 26px !important;
-  min-height: 26px !important;
-  padding: 0 10px !important;
-  border-radius: 6px !important;
-  border: 1px solid var(--pf-border) !important;
-  background: transparent !important;
-  box-shadow: none !important;
-  color: var(--pf-text-muted) !important;
-  font-size: 12px !important;
+.pf-control-center
+  .pf-cc-summary-refresh.pf-cc-summary-refresh.pf-cc-summary-refresh {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border);
+  background: transparent;
+  box-shadow: none;
+  color: var(--pf-text-muted);
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
 
-.pf-control-center .pf-cc-summary-refresh:hover {
-  color: var(--pf-text) !important;
-  background: var(--pf-elevated) !important;
-  border-color: var(--pf-border-strong) !important;
+.pf-control-center
+  .pf-cc-summary-refresh.pf-cc-summary-refresh.pf-cc-summary-refresh:hover {
+  color: var(--pf-text);
+  background: var(--pf-elevated);
+  border-color: var(--pf-border-strong);
 }
 
 /* Section Labels & Navigation Rows on Overview */
@@ -16106,17 +16191,17 @@ body.pf-no-glass
   color: var(--pf-text-faint, var(--pf-text-muted));
 }
 
-.pf-control-center .pf-cc-nav-row {
-  grid-template-columns: minmax(156px, 196px) auto minmax(0, 1fr) auto 14px !important;
-  gap: 12px !important;
-  padding: 13px 16px !important;
-  min-height: 48px !important;
+.pf-control-center .pf-cc-nav-row.pf-cc-nav-row.pf-cc-nav-row {
+  grid-template-columns: minmax(156px, 196px) auto minmax(0, 1fr) auto 14px;
+  gap: 12px;
+  padding: 13px 16px;
+  min-height: 48px;
   cursor: pointer;
 }
 
 @media (max-width: 640px) {
-  .pf-control-center .pf-cc-nav-row {
-    grid-template-columns: minmax(120px, 1fr) auto 14px !important;
+  .pf-control-center .pf-cc-nav-row.pf-cc-nav-row.pf-cc-nav-row {
+    grid-template-columns: minmax(120px, 1fr) auto 14px;
   }
   .pf-control-center .pf-cc-nav-row .pf-cc-card-sentence {
     grid-column: 1 / -1;
@@ -16175,21 +16260,22 @@ body.pf-no-glass
   overflow: hidden;
 }
 
-.pf-appearance-page .pf-cc-theme-bar {
-  margin: 0 !important;
-  padding: 14px 18px !important;
-  border: none !important;
-  border-bottom: 1px solid var(--pf-border) !important;
-  border-radius: 0 !important;
-  background: transparent !important;
+.pf-appearance-page .pf-cc-theme-bar.pf-cc-theme-bar.pf-cc-theme-bar {
+  margin: 0;
+  padding: 14px 18px;
+  border: none;
+  border-bottom: 1px solid var(--pf-border);
+  border-radius: 0;
+  background: transparent;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 18px;
 }
 
-.pf-appearance-page .pf-cc-theme-bar:last-child {
-  border-bottom: none !important;
+.pf-appearance-page
+  .pf-cc-theme-bar.pf-cc-theme-bar.pf-cc-theme-bar:last-child {
+  border-bottom: none;
 }
 
 .pf-appearance-page .pf-cc-theme-label {
@@ -16215,8 +16301,9 @@ body.pf-no-glass
   margin-bottom: 14px;
 }
 
-.pf-module-detail .pf-module-detail-selector {
-  margin-bottom: 0 !important;
+.pf-module-detail
+  .pf-module-detail-selector.pf-module-detail-selector.pf-module-detail-selector {
+  margin-bottom: 0;
 }
 
 .pf-settings-scope .pf-module-body {
@@ -16429,41 +16516,41 @@ body.pf-no-glass
 }
 
 /* Accessibility ReduceMotion — strictly scoped to PaperForge containers so Obsidian workspace never suffers global * matching */
-body.pf-reduce-motion .pf-dashboard-root,
-body.pf-reduce-motion .pf-dashboard-root *,
-body.pf-reduce-motion .pf-base-root,
-body.pf-reduce-motion .pf-base-root *,
-body.pf-reduce-motion .pf-pdf-root,
-body.pf-reduce-motion .pf-pdf-root *,
-body.pf-reduce-motion .pf-control-center,
-body.pf-reduce-motion .pf-control-center *,
-body.pf-reduce-motion .pf-qs-modal,
-body.pf-reduce-motion .pf-qs-modal *,
-body.pf-reduce-motion .pf-gallery-root,
-body.pf-reduce-motion .pf-gallery-root *,
-.pf-gallery-root.pf-reduce-motion,
-.pf-gallery-root.pf-reduce-motion * {
-  animation-duration: 0.01ms !important;
-  animation-iteration-count: 1 !important;
-  transition-duration: 0.01ms !important;
+body.pf-reduce-motion .pf-dashboard-root.pf-dashboard-root.pf-dashboard-root,
+body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-dashboard-root *,
+body.pf-reduce-motion .pf-base-root.pf-base-root.pf-base-root,
+body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-base-root *,
+body.pf-reduce-motion .pf-pdf-root.pf-pdf-root.pf-pdf-root,
+body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-pdf-root *,
+body.pf-reduce-motion .pf-control-center.pf-control-center.pf-control-center,
+body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-control-center *,
+body.pf-reduce-motion .pf-qs-modal.pf-qs-modal.pf-qs-modal,
+body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-qs-modal *,
+body.pf-reduce-motion .pf-gallery-root.pf-gallery-root.pf-gallery-root,
+body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-gallery-root *,
+.pf-gallery-root.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion,
+.pf-gallery-root.pf-gallery-root.pf-gallery-root.pf-reduce-motion * {
+  animation-duration: 0.01ms;
+  animation-iteration-count: 1;
+  transition-duration: 0.01ms;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pf-dashboard-root,
-  .pf-dashboard-root *,
-  .pf-base-root,
-  .pf-base-root *,
-  .pf-pdf-root,
-  .pf-pdf-root *,
-  .pf-control-center,
-  .pf-control-center *,
-  .pf-qs-modal,
-  .pf-qs-modal *,
-  .pf-gallery-root,
-  .pf-gallery-root * {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+  .pf-dashboard-root.pf-dashboard-root.pf-dashboard-root,
+  .pf-dashboard-root.pf-dashboard-root.pf-dashboard-root *,
+  .pf-base-root.pf-base-root.pf-base-root,
+  .pf-base-root.pf-base-root.pf-base-root *,
+  .pf-pdf-root.pf-pdf-root.pf-pdf-root,
+  .pf-pdf-root.pf-pdf-root.pf-pdf-root *,
+  .pf-control-center.pf-control-center.pf-control-center,
+  .pf-control-center.pf-control-center.pf-control-center *,
+  .pf-qs-modal.pf-qs-modal.pf-qs-modal,
+  .pf-qs-modal.pf-qs-modal.pf-qs-modal *,
+  .pf-gallery-root.pf-gallery-root.pf-gallery-root,
+  .pf-gallery-root.pf-gallery-root.pf-gallery-root * {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
   }
 }
 
@@ -16969,10 +17056,10 @@ body.theme-dark.pf-theme-obsidian,
   flex-shrink: 0;
 }
 
-.pf-kit-section-header-title {
-  margin: 0 !important;
-  padding: 0 !important;
-  line-height: 1.3 !important;
+.pf-kit-section-header-title.pf-kit-section-header-title.pf-kit-section-header-title {
+  margin: 0;
+  padding: 0;
+  line-height: 1.3;
   font-size: var(--pf-kit-font-sm, 12px);
   font-weight: 600;
   color: var(--pf-text);
@@ -17475,7 +17562,7 @@ body.theme-dark.pf-theme-obsidian,
   );
 }
 
-.pf-kit-hold-fill {
+.pf-kit-hold-fill.pf-kit-hold-fill.pf-kit-hold-fill {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -17484,7 +17571,7 @@ body.theme-dark.pf-theme-obsidian,
   transform: scaleX(0);
   will-change: transform;
   pointer-events: none;
-  transition: none !important;
+  transition: none;
 }
 
 .pf-kit-hold-label {
@@ -17970,8 +18057,8 @@ body.theme-dark.pf-theme-obsidian,
 }
 
 /* Gallery Shell & Sections */
-.pf-gallery-view-host {
-  padding: 0 !important;
+.pf-gallery-view-host.pf-gallery-view-host.pf-gallery-view-host {
+  padding: 0;
   overflow: hidden;
   height: 100%;
 }
@@ -18759,11 +18846,11 @@ body.theme-dark.pf-theme-obsidian,
   color: var(--pf-text);
 }
 
-.pf-cc-explore-head .pf-btn-ghost {
+.pf-cc-explore-head .pf-btn-ghost.pf-btn-ghost.pf-btn-ghost {
   height: auto;
   min-height: 26px;
   padding: 4px 8px;
-  box-shadow: none !important;
+  box-shadow: none;
   font-size: 12px;
 }
 
@@ -18773,23 +18860,23 @@ body.theme-dark.pf-theme-obsidian,
   gap: 8px;
 }
 
-.pf-cc-explore-item {
+.pf-cc-explore-item.pf-cc-explore-item.pf-cc-explore-item {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   justify-content: flex-start;
   gap: 4px;
   width: 100%;
-  height: auto !important;
-  min-height: 0 !important;
-  padding: 10px 12px !important;
+  height: auto;
+  min-height: 0;
+  padding: 10px 12px;
   border-radius: var(--pf-r-md, 10px);
-  border: 1px solid var(--pf-border) !important;
-  background: var(--pf-elevated, var(--background-secondary)) !important;
-  box-shadow: none !important;
+  border: 1px solid var(--pf-border);
+  background: var(--pf-elevated, var(--background-secondary));
+  box-shadow: none;
   color: var(--pf-text);
   text-align: left;
-  white-space: normal !important;
+  white-space: normal;
   line-height: 1.45;
   cursor: pointer;
   transition:
@@ -18797,10 +18884,10 @@ body.theme-dark.pf-theme-obsidian,
     background-color var(--pf-motion-micro, 100ms ease);
 }
 
-.pf-cc-explore-item:hover {
-  border-color: var(--pf-accent-line) !important;
-  background: var(--pf-accent-tint) !important;
-  box-shadow: none !important;
+.pf-cc-explore-item.pf-cc-explore-item.pf-cc-explore-item:hover {
+  border-color: var(--pf-accent-line);
+  background: var(--pf-accent-tint);
+  box-shadow: none;
 }
 
 .pf-cc-explore-item:focus-visible {
@@ -19153,10 +19240,10 @@ body.theme-dark.pf-theme-obsidian,
 }
 
 /* Base Table Virtualization Spacer & Inline Frontmatter Cell Editor */
-.pf-base-virtual-spacer td {
-  padding: 0 !important;
-  border: none !important;
-  background: transparent !important;
+.pf-base-virtual-spacer.pf-base-virtual-spacer.pf-base-virtual-spacer td {
+  padding: 0;
+  border: none;
+  background: transparent;
 }
 
 .pf-base-cell-editable {
@@ -19289,15 +19376,15 @@ body.theme-dark.pf-theme-obsidian,
   animation: pf-agent-pulse 1.8s ease-in-out infinite;
 }
 
-.pf-reduce-motion .pf-agent-pulse-dot,
-.pf-reduce-motion .pf-status-agent-dot {
-  animation: none !important;
+.pf-reduce-motion .pf-agent-pulse-dot.pf-agent-pulse-dot.pf-agent-pulse-dot,
+.pf-reduce-motion .pf-status-agent-dot.pf-status-agent-dot.pf-status-agent-dot {
+  animation: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pf-agent-pulse-dot,
-  .pf-status-agent-dot {
-    animation: none !important;
+  .pf-agent-pulse-dot.pf-agent-pulse-dot.pf-agent-pulse-dot,
+  .pf-status-agent-dot.pf-status-agent-dot.pf-status-agent-dot {
+    animation: none;
   }
 }
 
@@ -19541,24 +19628,24 @@ body.theme-dark.pf-theme-obsidian,
   margin-top: 4px;
 }
 
-.pf-pdf-linked-chip {
-  height: auto !important;
+.pf-pdf-linked-chip.pf-pdf-linked-chip.pf-pdf-linked-chip {
+  height: auto;
   min-height: 20px;
-  padding: 2px 7px !important;
+  padding: 2px 7px;
   border-radius: 999px;
-  border: 1px solid var(--pf-border) !important;
-  background: var(--pf-elevated, var(--background-secondary)) !important;
-  box-shadow: none !important;
-  color: var(--pf-accent, var(--interactive-accent)) !important;
-  font-size: 11px !important;
+  border: 1px solid var(--pf-border);
+  background: var(--pf-elevated, var(--background-secondary));
+  box-shadow: none;
+  color: var(--pf-accent, var(--interactive-accent));
+  font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
 }
 
-.pf-pdf-linked-chip:hover {
-  background: var(--pf-accent-tint) !important;
-  border-color: var(--pf-accent-line) !important;
+.pf-pdf-linked-chip.pf-pdf-linked-chip.pf-pdf-linked-chip:hover {
+  background: var(--pf-accent-tint);
+  border-color: var(--pf-accent-line);
 }
 
 .pf-pdf-hover-card {
@@ -19603,10 +19690,10 @@ body.theme-dark.pf-theme-obsidian,
   padding-top: 2px;
 }
 
-.pf-pdf-hover-actions .pf-btn {
-  height: 24px !important;
-  padding: 0 8px !important;
-  font-size: 11.5px !important;
+.pf-pdf-hover-actions .pf-btn.pf-btn.pf-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
 }
 
 .pf-pdf-margin-rail {
@@ -19745,21 +19832,21 @@ body.theme-dark.pf-theme-obsidian,
   height: auto;
 }
 
-.pf-pdf-visual-zoom-btn {
+.pf-pdf-visual-zoom-btn.pf-pdf-visual-zoom-btn.pf-pdf-visual-zoom-btn {
   position: absolute;
   top: 4px;
   right: 4px;
-  width: 22px !important;
-  height: 22px !important;
-  min-height: 22px !important;
-  padding: 0 !important;
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: var(--pf-r-sm, 6px);
-  border: 1px solid var(--pf-border) !important;
-  background: var(--pf-surface, var(--background-primary)) !important;
-  box-shadow: none !important;
+  border: 1px solid var(--pf-border);
+  background: var(--pf-surface, var(--background-primary));
+  box-shadow: none;
   opacity: 0.85;
   cursor: pointer;
 }
@@ -20008,10 +20095,11 @@ body.theme-dark.pf-theme-obsidian,
   gap: 8px;
 }
 
-.pf-storage-section .pf-kit-section-header-title {
-  margin: 0 !important;
-  padding: 0 !important;
-  line-height: 1.3 !important;
+.pf-storage-section
+  .pf-kit-section-header-title.pf-kit-section-header-title.pf-kit-section-header-title {
+  margin: 0;
+  padding: 0;
+  line-height: 1.3;
   font-size: 14px;
   font-weight: 600;
 }
@@ -21635,25 +21723,25 @@ body.theme-dark.pf-theme-obsidian,
 
 .pf-asset-upgrade-card
   .pf-asset-upgrade-actions
-  button.pf-action-btn.pf-action-btn--secondary,
+  button.pf-action-btn.pf-action-btn--secondary.pf-action-btn--secondary.pf-action-btn--secondary,
 .pf-asset-upgrade-card
   .pf-asset-upgrade-actions
-  button.pf-action-btn.mod-warning {
-  background: var(--pf-surface, var(--background-secondary)) !important;
-  color: var(--pf-text, var(--text-normal)) !important;
+  button.pf-action-btn.pf-action-btn.pf-action-btn.mod-warning {
+  background: var(--pf-surface, var(--background-secondary));
+  color: var(--pf-text, var(--text-normal));
   border: 1px solid
-    var(--pf-border-strong, var(--background-modifier-border-hover)) !important;
-  box-shadow: none !important;
+    var(--pf-border-strong, var(--background-modifier-border-hover));
+  box-shadow: none;
 }
 
 .pf-asset-upgrade-card
   .pf-asset-upgrade-actions
-  button.pf-action-btn.pf-action-btn--secondary:hover,
+  button.pf-action-btn.pf-action-btn--secondary.pf-action-btn--secondary.pf-action-btn--secondary:hover,
 .pf-asset-upgrade-card
   .pf-asset-upgrade-actions
-  button.pf-action-btn.mod-warning:hover {
-  background: var(--background-modifier-hover) !important;
-  color: var(--pf-text, var(--text-normal)) !important;
+  button.pf-action-btn.pf-action-btn.pf-action-btn.mod-warning:hover {
+  background: var(--background-modifier-hover);
+  color: var(--pf-text, var(--text-normal));
 }
 
 .pf-asset-upgrade-progress-meta {
@@ -22205,4 +22293,77 @@ body.theme-dark.pf-theme-obsidian,
   margin-top: 3px;
   font-size: 11px;
   color: var(--pf-text-muted, var(--text-muted));
+}
+
+/* ==========================================================================
+   Utility & State Classes (Obsidian no-static-styles-assignment compliance)
+   ========================================================================== */
+
+.pf-is-hidden.pf-is-hidden {
+  display: none;
+}
+
+.pf-is-block {
+  display: block;
+}
+
+.pf-is-flex {
+  display: flex;
+}
+
+.pf-is-inline-flex {
+  display: inline-flex;
+}
+
+.pf-chevron-collapsed {
+  transform: rotate(-90deg);
+}
+
+.pf-chevron-expanded {
+  transform: rotate(0deg);
+}
+
+.pf-cursor-pointer {
+  cursor: pointer;
+}
+
+.pf-cursor-context-menu {
+  cursor: context-menu;
+}
+
+.pf-flex-1 {
+  flex: 1;
+}
+
+.pf-w-full.pf-w-full {
+  width: 100%;
+}
+
+.pf-mb-0.pf-mb-0 {
+  margin-bottom: 0;
+}
+
+.pf-mb-8 {
+  margin-bottom: 8px;
+}
+
+.pf-modal-wide.pf-modal-wide {
+  width: min(90vw, 1200px);
+}
+
+.pf-col-checkbox {
+  width: 34px;
+}
+
+.pf-status-popover.pf-pop-anchored {
+  right: auto;
+  bottom: auto;
+}
+
+.pf-pop-anchored-right.pf-pop-anchored-right {
+  right: auto;
+}
+
+.pf-zoom-origin-top {
+  transform-origin: 50% 0%;
 }

@@ -95,7 +95,7 @@ paperforge = [
     "plugin/manifest.json",
     "plugin/versions.json",
     "architecture_audit/fixtures/*.json",
-    "architecture_audit/collectors/*.js",
+    "architecture_audit/collectors/*.cjs",
     "data/*.json",
     "integrations/pfocr/*.json",
     "schema/*.yaml",

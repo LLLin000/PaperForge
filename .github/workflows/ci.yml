@@ -271,11 +271,19 @@ jobs:
         working-directory: paperforge/plugin
       - run: npm run build
         working-directory: paperforge/plugin
-      # The wheel and the BRAT/manual install ship the COMMITTED main.js, so a
-      # bundle that no longer matches its sources silently ships old behaviour
-      # (the RC6 integration did exactly that while every test was green).
-      - name: Committed bundle matches the sources
-        run: git diff --exit-code --stat -- paperforge/plugin/main.js
+      # Build verification: main.js is generated at build time (never committed,
+      # per Obsidian community plugin review rules) and must pass version sync.
+      - name: Verify built plugin bundle and version sync
+        run: |
+          test -s paperforge/plugin/main.js
+          python scripts/check_version_sync.py
+      - name: Root Obsidian build & lint verification
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          npm run lint
+          npm run lint:css
+          test -s main.js
       - name: Preserve first-failure plugin evidence
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -336,7 +344,7 @@ jobs:
           subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", str(dest)])
           print(f"Installed companion {lock['wheel_filename']} (sha256={actual[:12]}...)")
           PY
-      # The architecture-audit collector cases drive ts_collect.js, which
+      # The architecture-audit collector cases drive ts_collect.cjs, which
       # requires `typescript`; without it those cases fail for a reason
       # unrelated to the code under test.
       - name: Install plugin dependencies (TypeScript compiler for the collector)

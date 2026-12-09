@@ -857,7 +857,7 @@ class TestCanonicalReadClosure:
             json.dumps([w.to_dict() for w in DEFAULT_PYTHON_REGISTRY]), encoding="utf-8"
         )
         proc = subprocess.run(
-            ["node", "paperforge/architecture_audit/collectors/ts_collect.js",
+            ["node", "paperforge/architecture_audit/collectors/ts_collect.cjs",
              str(repo / "src"), str(reg_file)],
             capture_output=True, text=True, timeout=60,
         )

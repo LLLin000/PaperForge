@@ -125,6 +125,12 @@ vi.mock("obsidian", () => {
     setDesc() {
       return this;
     }
+    setHeading() {
+      return this;
+    }
+    setClass() {
+      return this;
+    }
     addToggle() {
       return this;
     }

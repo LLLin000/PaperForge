@@ -1615,9 +1615,11 @@ export class PaperForgePdfView extends ItemView {
             : sr.top + sr.height / 2;
         const ox = Math.max(0, cx - stageRect.left);
         const oy = Math.max(0, cy - stageRect.top);
+        this._pagesStageEl.classList.remove("pf-zoom-origin-top");
         this._pagesStageEl.style.transformOrigin = `${Math.round(ox)}px ${Math.round(oy)}px`;
       } else {
-        this._pagesStageEl.style.transformOrigin = "50% 0%";
+        this._pagesStageEl.style.transformOrigin = "";
+        this._pagesStageEl.classList.add("pf-zoom-origin-top");
       }
       this._pagesStageEl.style.transform = `scale(${ratio.toFixed(4)})`;
 
@@ -3535,7 +3537,7 @@ export class PaperForgePdfView extends ItemView {
 
     pop.style.left = `${clampedLeft}px`;
     pop.style.top = `${clampedTop}px`;
-    pop.style.right = "auto";
+    pop.classList.add("pf-pop-anchored-right");
     pop.style.width = `${popW}px`;
   }
 
@@ -4321,8 +4323,9 @@ export class PaperForgePdfView extends ItemView {
           pl.setAttribute("stroke-linecap", "round");
           pl.setAttribute("stroke-linejoin", "round");
           pl.setAttribute("data-ann-id", ann.ann_id);
-          pl.style.pointerEvents = "stroke";
-          pl.style.cursor = "pointer";
+          const strokePointerMode = "stroke";
+          pl.style.pointerEvents = strokePointerMode;
+          pl.classList.add("pf-cursor-pointer");
           this._bindOverlayAnnotationEvents(pl, layer, pageEl, ann);
           svgEl.appendChild(pl);
         }
@@ -4352,7 +4355,7 @@ export class PaperForgePdfView extends ItemView {
             ann.style?.fill_color && ann.style.fill_color !== "transparent"
           );
           shapeEl.style.pointerEvents = hasFill ? "visiblePainted" : "stroke";
-          shapeEl.style.cursor = "pointer";
+          shapeEl.classList.add("pf-cursor-pointer");
           this._bindOverlayAnnotationEvents(shapeEl, layer, pageEl, ann);
         }
         continue;

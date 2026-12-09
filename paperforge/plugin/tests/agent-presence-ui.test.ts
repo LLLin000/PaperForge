@@ -79,6 +79,12 @@ vi.mock("obsidian", () => {
     setDesc() {
       return this;
     }
+    setHeading() {
+      return this;
+    }
+    setClass() {
+      return this;
+    }
     addButton() {
       return this;
     }
@@ -758,7 +764,7 @@ describe("Real-Time Poki Agent Presence & 4-State Onboarding UI", () => {
       '[data-pf-testid="pf-status-agent-pill"]'
     );
     expect(statusPill).not.toBeNull();
-    expect(statusPill!.style.display).toBe("inline-flex");
+    expect(statusPill!.classList.contains("pf-is-hidden")).toBe(false);
     expect(statusPill!.textContent).toContain("Claude Code");
     expect(statusPill!.textContent).toContain("批注中");
 
@@ -771,7 +777,7 @@ describe("Real-Time Poki Agent Presence & 4-State Onboarding UI", () => {
       total_active: 0,
     };
     await pf.refreshAgentPresence();
-    expect(statusPill!.style.display).toBe("none");
+    expect(statusPill!.classList.contains("pf-is-hidden")).toBe(true);
 
     const watcherClose = vi.fn();
     pf._agentSessionsWatcher = { close: watcherClose };

@@ -2237,7 +2237,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this.plugin.settings.agent_platform || "opencode";
 
     // Skills section
-    containerEl.createEl("h3", { text: t("md_agent_skills") });
+    new Setting(containerEl).setName(t("md_agent_skills")).setHeading();
     const skillsDescEl = containerEl.createEl("div", {
       cls: "paperforge-desc-box",
     });
@@ -2382,17 +2382,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       const stateKey = isSystem ? "system" : "user";
       const collapsed = this._skillsCollapsed[stateKey] || false;
       if (collapsed) {
-        content.style.display = "none";
-        arrow.style.transform = "rotate(-90deg)";
+        content.classList.add("pf-is-hidden");
+        arrow.classList.add("pf-chevron-collapsed");
       }
       header.addEventListener("click", () => {
-        const nowCollapsed = content.style.display !== "none";
+        const nowCollapsed = !content.classList.contains("pf-is-hidden");
         if (nowCollapsed) {
-          content.style.display = "none";
-          arrow.style.transform = "rotate(-90deg)";
+          content.classList.add("pf-is-hidden");
+          arrow.classList.remove("pf-chevron-expanded");
+          arrow.classList.add("pf-chevron-collapsed");
         } else {
-          content.style.display = "";
-          arrow.style.transform = "rotate(0deg)";
+          content.classList.remove("pf-is-hidden");
+          arrow.classList.remove("pf-chevron-collapsed");
+          arrow.classList.add("pf-chevron-expanded");
         }
         this._skillsCollapsed[stateKey] = content.style.display === "none";
       });
@@ -4648,10 +4650,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       text: cfgOpen ? "\u25bc" : "\u25b6",
     });
     const cfgBody = cfgSection.createDiv({ cls: "pf-sr-cfg-body" });
-    cfgBody.style.display = cfgOpen ? "" : "none";
+    cfgBody.classList.toggle("pf-is-hidden", !cfgOpen);
     cfgHead.addEventListener("click", () => {
-      const open = cfgBody.style.display !== "none";
-      cfgBody.style.display = open ? "none" : "";
+      const open = !cfgBody.classList.contains("pf-is-hidden");
+      cfgBody.classList.toggle("pf-is-hidden", open);
       cfgIcon.textContent = open ? "\u25b6" : "\u25bc";
     });
 
@@ -4688,7 +4690,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         EMBEDDING_PRESETS[0];
       srTraitEl.setText(isZhMem ? pr.traitZh : pr.traitEn);
       if (pr.signupUrl) {
-        srSignupLink.style.display = "";
+        srSignupLink.classList.remove("pf-is-hidden");
         srSignupLink.setAttr("href", pr.signupUrl);
         srSignupLink.setText(
           isZhMem
@@ -4696,7 +4698,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             : `Get ${pr.shortLabelEn.split(" ·")[0]} key ↗`
         );
       } else {
-        srSignupLink.style.display = "none";
+        srSignupLink.classList.add("pf-is-hidden");
       }
     };
     syncSrPresetMeta(curPreset);
@@ -4721,7 +4723,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       if (await this._storeVectorDbCredential(v)) {
         ki.value = "";
         ki.placeholder = "\u2022\u2022\u2022\u2022";
-        cfgBody.style.display = "none";
+        cfgBody.classList.add("pf-is-hidden");
         cfgIcon.textContent = "\u25b6";
       }
     };
@@ -4762,12 +4764,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const initialModelVal =
       this.plugin.settings.vector_db_api_model || "text-embedding-3-small";
     const rebuildWarnEl = cfgBody.createEl("p", {
-      cls: "pf-embed-inline-hint",
+      cls: "pf-embed-inline-hint pf-is-hidden",
       text: isZhMem
         ? "提示：更换向量模型后，下次检索前点击上方「重建索引」即可对齐语义空间（不影响笔记和 OCR）。"
         : "Note: After switching models, rebuild the vector index once (notes & OCR stay untouched).",
     });
-    rebuildWarnEl.style.display = "none";
 
     // Model + on-demand model list probe
     const mr = cfgBody.createDiv({ cls: "pf-sr-cfg-row" });
@@ -4788,7 +4789,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     mi.addEventListener("change", () => {
       this._setVectorDbConfig("vector_db_api_model", mi);
       if (hasExistingVectors && mi.value.trim() !== initialModelVal) {
-        rebuildWarnEl.style.display = "";
+        rebuildWarnEl.classList.remove("pf-is-hidden");
       }
     });
     const srFetchBtn = mrRow.createEl("button", {
@@ -4796,11 +4797,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       text: isZhMem ? "拉取模型" : "Fetch models",
       attr: { type: "button", "data-pf-testid": "sr-fetch-models-btn" },
     });
-    const srFetchedSlot = mr.createDiv({ cls: "pf-embed-fetched-chips" });
-    srFetchedSlot.style.display = "none";
+    const srFetchedSlot = mr.createDiv({
+      cls: "pf-embed-fetched-chips pf-is-hidden",
+    });
     srFetchBtn.addEventListener("click", () => {
       srFetchBtn.disabled = true;
-      srFetchedSlot.style.display = "flex";
+      srFetchedSlot.classList.remove("pf-is-hidden");
       srFetchedSlot.textContent = isZhMem ? "正在探测…" : "Probing…";
       void this.getClient()
         .embedListModels(bi.value.trim() || undefined)
@@ -4827,7 +4829,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               mi.value = id;
               this._setVectorDbConfig("vector_db_api_model", mi);
               if (hasExistingVectors && id !== initialModelVal) {
-                rebuildWarnEl.style.display = "";
+                rebuildWarnEl.classList.remove("pf-is-hidden");
               }
             });
           }
@@ -4855,7 +4857,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._setVectorDbConfig("vector_db_api_base", bi);
       this._setVectorDbConfig("vector_db_api_model", mi);
       if (hasExistingVectors && picked.model !== initialModelVal) {
-        rebuildWarnEl.style.display = "";
+        rebuildWarnEl.classList.remove("pf-is-hidden");
       }
     });
 
@@ -6493,10 +6495,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       cls: "pf-cc-eyebrow",
       text: t("help_section_label"),
     });
-    containerEl.createEl("h1", {
-      cls: "pf-cc-title",
-      text: t("help_title") || "Help",
-    });
+    new Setting(containerEl)
+      .setName(t("help_title") || "Help")
+      .setHeading()
+      .setClass("pf-cc-title");
     containerEl.createEl("p", {
       cls: "pf-cc-lede",
       text:
@@ -6822,11 +6824,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   _renderReleaseNotesTab(containerEl: HTMLElement) {
-    containerEl.createEl("h2", { text: t("tab_help") || "Help & Changelog" });
+    new Setting(containerEl)
+      .setName(t("tab_help") || "Help & Changelog")
+      .setHeading();
 
-    containerEl.createEl("h3", {
-      text: t("settings_changelog_heading"),
-    });
+    new Setting(containerEl)
+      .setName(t("settings_changelog_heading"))
+      .setHeading();
 
     const versions = (releaseNotesData as any).versions || [];
     for (const ver of versions) {
@@ -6908,7 +6912,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       }
     }
 
-    containerEl.createEl("h3", { text: t("settings_manual_heading") });
+    new Setting(containerEl).setName(t("settings_manual_heading")).setHeading();
     const manualSection = containerEl.createEl("div", {
       cls: "paperforge-manual-links",
     });
@@ -8206,13 +8210,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         (MODULE_KEYWORDS[mod] || "")
       ).toLowerCase();
       const matched = haystack.includes(q);
-      if (matched) {
-        el.classList.remove("pf-is-filtered-out");
-        el.style.display = "";
-      } else {
-        el.classList.add("pf-is-filtered-out");
-        el.style.display = "none";
-      }
+      el.classList.toggle("pf-is-filtered-out", !matched);
+      el.classList.toggle("pf-is-hidden", !matched);
     }
   }
 
@@ -8269,7 +8268,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     num: number
   ): void {
     const card = grid.createEl("div", {
-      cls: "pf-cc-module-card pf-open-module-btn",
+      cls: "pf-cc-module-card pf-open-module-btn pf-cursor-pointer",
       attr: {
         "data-module": mod,
         "aria-label": label + " — " + this._getUserStateLabel(env.user_state),
@@ -8277,7 +8276,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         tabindex: "0",
       },
     });
-    card.style.cursor = "pointer";
     // Number
     card.createEl("span", {
       cls: "pf-cc-num",
@@ -9590,9 +9588,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         "data-pf-testid": "express-ai-toggle",
       },
     });
-    const c2Head = c2HeadBtn.createDiv({ cls: "pf-express-card-head" });
-    c2Head.style.width = "100%";
-    c2Head.style.marginBottom = "0";
+    const c2Head = c2HeadBtn.createDiv({
+      cls: "pf-express-card-head pf-w-full pf-mb-0",
+    });
     c2Head.createEl("span", { cls: "pf-express-num", text: "2" });
     c2Head.createEl("strong", {
       text: isZh
@@ -9917,8 +9915,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             attr: { type: "button", "data-pf-testid": "express-embed-save" },
           });
           const olMsg = olRow.createEl("span", { cls: "pf-test-conn-status" });
-          const pullHint = pane.createDiv({ cls: "pf-secret-input-row" });
-          pullHint.style.display = "none";
+          const pullHint = pane.createDiv({
+            cls: "pf-secret-input-row pf-is-hidden",
+          });
 
           probeBtn.addEventListener("click", () => {
             probeBtn.disabled = true;
@@ -9946,7 +9945,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   olMsg.textContent = isZh
                     ? `✓ 已检测到 ${res.embedding_models.length} 个向量模型`
                     : `✓ Found ${res.embedding_models.length} embedding models`;
-                  pullHint.style.display = "none";
+                  pullHint.classList.add("pf-is-hidden");
                   void this.plugin.saveSettings();
                   this.display();
                 } else {
@@ -9955,7 +9954,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                     ? "Ollama 已运行，但尚未拉取向量模型"
                     : "Ollama running, no embedding model installed";
                   pullHint.textContent = "";
-                  pullHint.style.display = "flex";
+                  pullHint.classList.remove("pf-is-hidden");
                   pullHint.createEl("span", {
                     cls: "pf-embed-inline-hint",
                     text: isZh
@@ -10051,14 +10050,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               },
             });
             const fetchedSlot = pane.createDiv({
-              cls: "pf-embed-fetched-chips",
+              cls: "pf-embed-fetched-chips pf-is-hidden",
             });
-            fetchedSlot.style.display = "none";
             fetchBtn.addEventListener("click", () => {
               const targetBase = customBaseIn?.value.trim();
               if (!targetBase) return;
               fetchBtn.disabled = true;
-              fetchedSlot.style.display = "flex";
+              fetchedSlot.classList.remove("pf-is-hidden");
               fetchedSlot.textContent = isZh ? "拉取中…" : "Fetching…";
               void this.getClient()
                 .embedListModels(targetBase)
@@ -10383,7 +10381,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ? "update"
           : "repair";
 
-    containerEl.createEl("h3", { text: t("setup_foundation_title") });
+    new Setting(containerEl).setName(t("setup_foundation_title")).setHeading();
     containerEl.createDiv({
       cls: "pf-setup-byok-note",
       text: t("setup_byok_notice"),
@@ -10610,7 +10608,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const running = this._setupOperation === "running";
     const isZh = t("nav_close") === "关闭";
 
-    containerEl.createEl("h3", { text: t("setup_library_title") });
+    new Setting(containerEl).setName(t("setup_library_title")).setHeading();
     containerEl.createEl("p", {
       text: isZh
         ? "无需安装任何 Zotero 导出插件，直接自动读取你的 Zotero 文库目录与课题分组。"
@@ -11332,7 +11330,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   _renderSetupStageOptionals(containerEl: HTMLElement): void {
-    containerEl.createEl("h3", { text: t("setup_optionals_title") });
+    new Setting(containerEl).setName(t("setup_optionals_title")).setHeading();
     containerEl.createEl("p", { text: t("setup_optionals_desc") });
     const optionals = [
       { id: "ocr", label: t("cc_module_ocr"), desc: t("setup_opt_ocr_desc") },
@@ -11783,7 +11781,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   _renderSetupStageReview(containerEl: HTMLElement): void {
-    containerEl.createEl("h3", { text: t("setup_review_title") });
+    new Setting(containerEl).setName(t("setup_review_title")).setHeading();
     const foundation = this._capabilityState?.installation;
     const library = this._capabilityState?.library;
     const foundationReady = foundation?.user_state === "ready";

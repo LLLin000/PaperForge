@@ -87,8 +87,7 @@ export function renderScrubNumber(
 
   const editInput = doc.createElement("input");
   editInput.type = "text";
-  editInput.className = "pf-kit-scrub-input pf-tnum";
-  editInput.style.display = "none";
+  editInput.className = "pf-kit-scrub-input pf-tnum pf-is-hidden";
   host.appendChild(editInput);
 
   const syncDisplay = () => {
@@ -98,8 +97,8 @@ export function renderScrubNumber(
 
   const enterEdit = () => {
     mode = "editing";
-    pill.style.display = "none";
-    editInput.style.display = "";
+    pill.classList.add("pf-is-hidden");
+    editInput.classList.remove("pf-is-hidden");
     editInput.value = formatScrub(value, decimals);
     editInput.focus();
     editInput.select();
@@ -123,8 +122,8 @@ export function renderScrubNumber(
       }
     }
     mode = "idle";
-    editInput.style.display = "none";
-    pill.style.display = "";
+    editInput.classList.add("pf-is-hidden");
+    pill.classList.remove("pf-is-hidden");
     syncDisplay();
   };
 
