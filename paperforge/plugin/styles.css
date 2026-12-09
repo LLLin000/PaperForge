@@ -1402,6 +1402,7 @@ body.pf-theme-obsidian,
 .paperforge-skills-subheader {
   margin: 0;
   font-size: 13px;
+  font-weight: 600;
 }
 
 /* ── Collapsible header ── */
@@ -6692,7 +6693,8 @@ label.pf-kit-switch
   flex-direction: column;
   gap: 16px;
 }
-.pf-module-body h3 {
+.pf-module-body h3,
+.pf-module-body > .setting-item-heading .setting-item-name {
   margin: 16px 0 0;
 }
 .pf-module-body p {
@@ -14840,6 +14842,14 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   margin-bottom: 10px;
 }
 
+.pf-express-title {
+  margin: 0 0 4px;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--pf-text);
+}
+
 .pf-express-card {
   padding: 12px 14px;
   margin-bottom: 10px;
@@ -14970,7 +14980,11 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   padding-top: 8px;
 }
 
-.pf-cc-inline-drawer .pf-module-body h3:first-child {
+.pf-cc-inline-drawer .pf-module-body h3:first-child,
+.pf-cc-inline-drawer
+  .pf-module-body
+  > .setting-item-heading:first-child
+  .setting-item-name {
   margin-top: 4px;
 }
 
@@ -16310,7 +16324,8 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   gap: 14px;
 }
 
-.pf-settings-scope .pf-module-body h3 {
+.pf-settings-scope .pf-module-body h3,
+.pf-settings-scope .pf-module-body > .setting-item-heading .setting-item-name {
   font-size: 13px;
   font-weight: 650;
   color: var(--pf-text);

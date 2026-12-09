@@ -1522,8 +1522,8 @@ export class PaperForgePdfView extends ItemView {
     this._committedScale = this._scale;
 
     if (this._pagesStageEl) {
-      this._pagesStageEl.style.transform = "";
-      this._pagesStageEl.style.transformOrigin = "";
+      this._pagesStageEl.style.removeProperty("transform");
+      this._pagesStageEl.style.removeProperty("transform-origin");
     }
 
     if (scrollEl && this._pageEls.size > 0) {
@@ -1618,7 +1618,7 @@ export class PaperForgePdfView extends ItemView {
         this._pagesStageEl.classList.remove("pf-zoom-origin-top");
         this._pagesStageEl.style.transformOrigin = `${Math.round(ox)}px ${Math.round(oy)}px`;
       } else {
-        this._pagesStageEl.style.transformOrigin = "";
+        this._pagesStageEl.style.removeProperty("transform-origin");
         this._pagesStageEl.classList.add("pf-zoom-origin-top");
       }
       this._pagesStageEl.style.transform = `scale(${ratio.toFixed(4)})`;

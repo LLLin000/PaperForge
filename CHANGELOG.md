@@ -8,6 +8,16 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.27] - 2026-12-09
+
+### Obsidian Review Bot `0.4.x` Compatibility & Automated Release Gate
+
+- **Fix Obsidian Review Bot `0.4.x` `no-sample-code` AST Crash (`main.ts`)**: Declared `const baseSnapshot` as the first statement inside `registerDomEvent(document, "click", ...)` so `eslint-plugin-obsidianmd@0.4.1`'s `isSampleDomEventCall` AST guard never dereferences `undefined` on a bare `Identifier` call expression.
+- **Full `eslint-plugin-obsidianmd@0.4.1` Rule Compatibility (`settings.ts`, `primitives.ts`, `pdf-annotator.ts`, `styles.css`)**: Replaced 7 `= ""` / `style.display` static style assignments with `removeProperty(...)` and CSS class toggles (`.pf-filter-hidden` / `.pf-is-hidden`), and migrated 10 nested `settings-tab/no-manual-html-headings` elements to `new Setting(...).setHeading()` or semantic `role="heading"` containers.
+- **Automated Obsidian Review ESLint Gate (`scripts/verify_obsidian_review.mjs`, `ci.yml`, `publish.yml`)**: Added `npm run lint:obsidian-review` to run `eslint-plugin-obsidianmd@0.4.1` cleanly (with automatic `0.6.0`/`0.4.1` cache isolation) alongside `eslint-plugin-obsidianmd@0.6.0` and zero-`!important` CSS validation in both PR CI (`L3 — Plugin Tests`) and tag `Publish` workflows.
+
+---
+
 ## [2.0.26] - 2026-12-09
 
 ### Obsidian Community Review Compliance & Official ESLint Gate

@@ -1811,9 +1811,11 @@ export default class PaperForgePlugin extends Plugin {
       document,
       "click",
       (evt: MouseEvent) => {
+        // Keep a variable declaration before the call so eslint-plugin-obsidianmd@0.4.x no-sample-code doesn't crash on bare CallExpression
+        const baseSnapshot = this._baseSnapshotCache ?? null;
         tryHandleExternalPdfLinkClick(evt, {
           app: this.app,
-          baseSnapshot: this._baseSnapshotCache ?? null,
+          baseSnapshot,
           openPaperPdf: (paperKey: string) => this.openPaperPdf(paperKey),
         });
       },
