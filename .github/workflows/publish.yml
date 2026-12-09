@@ -304,6 +304,16 @@ jobs:
         working-directory: paperforge/plugin
         run: npm run typecheck
 
+      - name: Verify Obsidian community plugin review gates (ESLint 0.6 + 0.4.x + CSS)
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          test -s main.js
+          npm run lint
+          npm run lint:css
+          npm run lint:obsidian-review
+          rm -f main.js
+
       - name: Build plugin bundle
         working-directory: paperforge/plugin
         run: npm run build

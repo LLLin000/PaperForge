@@ -755,13 +755,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     rows.forEach((row) => {
       if (!q) {
         row.classList.remove("pf-filter-hidden");
-        row.style.display = "";
         return;
       }
       const txt = (row.textContent || "").toLowerCase();
       const match = txt.includes(q);
       row.classList.toggle("pf-filter-hidden", !match);
-      row.style.display = match ? "" : "none";
     });
   }
   private _client: PaperForgeClient | null = null;
@@ -1915,7 +1913,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._capabilityState?.installation ??
       createUnknownEnvelope("installation");
     const body = containerEl.createDiv({ cls: "pf-module-body" });
-    body.createEl("h3", { text: t("md_foundation_overview") });
+    new Setting(body).setName(t("md_foundation_overview")).setHeading();
     this._refreshRuntimeStatus();
     const runtime = this._runtimeStatus;
     const runtimeReady = runtime?.runtime_ready === true;
@@ -2343,9 +2341,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         text: "\u25BC",
         cls: "paperforge-skills-arrow",
       });
-      header.createEl("h4", {
+      header.createDiv({
         text: `${label} (${skills.length})`,
         cls: "paperforge-skills-subheader",
+        attr: { role: "heading", "aria-level": "4" },
       });
       skills.forEach((s: SkillEntry) => {
         const nameText = s.name + (s.version ? " v" + s.version : "");
@@ -2484,7 +2483,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         },
       });
     }
-    body.createEl("h3", { text: t("md_library_connection") });
+    new Setting(body).setName(t("md_library_connection")).setHeading();
     if (env.user_state === "ready") {
       body.createEl("p", {
         text: t("md_library_ready"),
@@ -2548,9 +2547,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       cls: "pf-lib-inline-card",
       attr: { "data-pf-testid": "library-inline-config" },
     });
-    inlineCard.createEl("h3", {
+    inlineCard.createDiv({
       cls: "pf-lib-inline-title",
       text: t("library_zotero_folder_heading"),
+      attr: { role: "heading", "aria-level": "3" },
     });
 
     if (this._setupFeedback) {
@@ -2796,7 +2796,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._renderModuleDetailShell(containerEl, "ocr", !isIncompleteOnly);
     }
     const body = containerEl.createDiv({ cls: "pf-module-body" });
-    body.createEl("h3", { text: t("md_ocr_status") });
+    new Setting(body).setName(t("md_ocr_status")).setHeading();
     if (env.user_state === "detection_failed") {
       body.createEl("p", {
         cls: "pf-status-checking",
@@ -5087,7 +5087,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     if (!vp || typeof api?.storageReport !== "function") {
       const head = section.createDiv({ cls: "pf-storage-header" });
-      head.createEl("h3", { text: "存储空间与回收站" });
+      new Setting(head).setName("存储空间与回收站").setHeading();
       section.createEl("p", {
         cls: "setting-item-description",
         text: "连接文献库后可查看空间占用、清理缓存、优化数据库与管理回收站。",
@@ -6407,10 +6407,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       attr: { "aria-live": "polite" },
     });
     const header = summary.createDiv({ cls: "pf-module-summary-header" });
-    header.createEl("h2", {
+    header.createDiv({
       cls: "pf-module-summary-name pf-module-detail-heading",
       text: this._getUserModuleName(mod),
-      attr: { id: "pf-" + mod + "-detail-heading", tabindex: "-1" },
+      attr: {
+        id: "pf-" + mod + "-detail-heading",
+        tabindex: "-1",
+        role: "heading",
+        "aria-level": "2",
+      },
     });
     if (mod === "agent") {
       const presence = this._getEffectiveAgentPresence();
@@ -8011,9 +8016,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   _renderAppearanceTab(containerEl: HTMLElement): void {
     const page = containerEl.createDiv({ cls: "pf-appearance-page" });
     const head = page.createDiv({ cls: "pf-settings-page-head" });
-    head.createEl("h2", {
+    head.createDiv({
       cls: "pf-settings-page-title",
       text: t("cc_appearance_heading") || "Appearance & Experience",
+      attr: { role: "heading", "aria-level": "2" },
     });
     head.createEl("p", {
       cls: "pf-settings-page-lede",
@@ -8197,8 +8203,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     for (const el of items) {
       if (!q) {
-        el.classList.remove("pf-is-filtered-out");
-        el.style.display = "";
+        el.classList.remove("pf-is-filtered-out", "pf-is-hidden");
         continue;
       }
       const mod = el.getAttribute("data-module") || "";
@@ -8721,7 +8726,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
 
     const topHead = wrapper.createDiv({ cls: "pf-express-header" });
-    topHead.createEl("h2", { text: t("setup_welcome") });
+    topHead.createDiv({
+      cls: "pf-express-title",
+      text: t("setup_welcome"),
+      attr: { role: "heading", "aria-level": "2" },
+    });
     const backExpress = topHead.createEl("button", {
       cls: "pf-btn pf-btn-ghost",
       text: isZh ? "切回极简一屏配置" : "Back to Express setup",
@@ -9004,10 +9013,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const head = wrapper.createDiv({ cls: "pf-express-header" });
     const headCopy = head.createDiv();
-    headCopy.createEl("h2", {
+    headCopy.createDiv({
+      cls: "pf-express-title",
       text: isZh
         ? "欢迎使用 PaperForge · 把 Zotero 文献搬进 Obsidian"
         : "PaperForge Quick Start · Zotero inside Obsidian",
+      attr: { role: "heading", "aria-level": "2" },
     });
     headCopy.createEl("p", {
       cls: "pf-setup-desc",

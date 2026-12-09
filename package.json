@@ -1,6 +1,6 @@
 {
   "name": "paperforge",
-  "version": "2.0.26",
+  "version": "2.0.27",
   "license": "CC-BY-NC-SA-4.0",
   "private": true,
   "main": "main.js",
@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json -noEmit -skipLibCheck && node scripts/build_obsidian_plugin.mjs",
     "lint": "eslint .",
     "lint:css": "node -e \"const fs=require('fs'),c=fs.readFileSync('paperforge/plugin/styles.css','utf8');const m=c.match(/!important/g)||[];if(m.length){console.error('CSS !important count:',m.length);process.exit(1);}console.log('CSS check passed (0 !important)');\"",
+    "lint:obsidian-review": "node scripts/verify_obsidian_review.mjs",
     "prepare": "husky"
   },
   "devDependencies": {

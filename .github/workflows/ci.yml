@@ -283,6 +283,7 @@ jobs:
           npm run build
           npm run lint
           npm run lint:css
+          npm run lint:obsidian-review
           test -s main.js
       - name: Preserve first-failure plugin evidence
         if: ${{ failure() }}
