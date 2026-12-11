@@ -37,7 +37,39 @@ def _parse_builder_json(stdout: str) -> dict[str, Any]:
     raise ValueError(f"Could not parse JSON object from build_release_wheel.py output: {text[-300:]!r}")
 
 
-def bump_ocr_engine_lock(ocr_repo: Path, lock_path: Path = _DEFAULT_LOCK_PATH) -> dict[str, tuple[Any, Any]]:
+def _sync_upstream_manifest(ocr_repo: Path, updated: dict[str, Any]) -> None:
+    manifest_path = ocr_repo / "src" / "paperforge_ocr" / "engine_manifest.json"
+    if not manifest_path.is_file():
+        return
+    up = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if isinstance(up, dict):
+        for key in ("manifest_schema_version", "stage_versions", "signal_bits", "upgrade_rules"):
+            if key in up:
+                updated[key] = up[key]
+
+
+def _fetch_release_checksum(repo: str, tag: str, wheel_filename: str) -> str | None:
+    """Read authoritative wheel SHA-256 from published GitHub Release checksums.txt via gh CLI."""
+    proc = subprocess.run(
+        ["gh", "release", "download", tag, "-R", repo, "-p", "checksums.txt", "-O", "-"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[-1].lstrip("*") == wheel_filename and _HEX64_RE.fullmatch(parts[0].lower()):
+            return parts[0].lower()
+    return None
+
+
+def bump_ocr_engine_lock(
+    ocr_repo: Path,
+    lock_path: Path = _DEFAULT_LOCK_PATH,
+    *,
+    prefer_release_checksum: bool = True,
+) -> dict[str, tuple[Any, Any]]:
     """Build deterministic wheel in *ocr_repo* and update *lock_path*, returning changed fields."""
     repo_root = ocr_repo.expanduser().resolve()
     builder = repo_root / "scripts" / "build_release_wheel.py"
@@ -80,9 +112,15 @@ def bump_ocr_engine_lock(ocr_repo: Path, lock_path: Path = _DEFAULT_LOCK_PATH) -
         if isinstance(loaded, dict):
             existing = loaded
 
+    repo = str(existing.get("repo") or payload.get("repo") or "LLLin000/PaperForge-ocr")
+    if prefer_release_checksum:
+        rel_sha = _fetch_release_checksum(repo, tag, wheel_filename)
+        if rel_sha:
+            wheel_sha256 = rel_sha
+
     updated = dict(existing)
     updated.setdefault("package", str(payload.get("package") or "paperforge-ocr"))
-    updated.setdefault("repo", str(payload.get("repo") or "LLLin000/PaperForge-ocr"))
+    updated["repo"] = repo
     updated["version"] = version
     updated["tag"] = tag
     updated["commit_sha"] = commit_sha
@@ -91,6 +129,7 @@ def bump_ocr_engine_lock(ocr_repo: Path, lock_path: Path = _DEFAULT_LOCK_PATH) -
     updated.setdefault("compat_protocol", str(payload.get("compat_protocol") or "v2"))
     if model_bundle_version:
         updated["model_bundle_version"] = model_bundle_version
+    _sync_upstream_manifest(repo_root, updated)
 
     changes: dict[str, tuple[Any, Any]] = {}
     for key in sorted(set(existing) | set(updated)):
@@ -100,9 +139,8 @@ def bump_ocr_engine_lock(ocr_repo: Path, lock_path: Path = _DEFAULT_LOCK_PATH) -
             changes[key] = (old_val, new_val)
 
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+    lock_path.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return changes
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(

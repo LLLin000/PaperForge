@@ -453,8 +453,8 @@ export interface VaultProvenanceDto {
     | "veteran_rescue"
     | string;
   needs_upgrade: boolean;
-  confidence: "high" | "medium" | "none" | string;
-  signals: string[];
+  confidence?: "high" | "medium" | "none" | string;
+  signals?: string[];
   tier1_evidence?: string[];
   tier2_evidence?: string[];
   legacy_engine_dir?: string | null;
@@ -500,14 +500,16 @@ export interface VaultReconcileResultDto {
 }
 
 export interface VaultUpgradePlanDto {
+  fast_summary?: boolean;
   vault: string;
   provenance: VaultProvenanceDto;
   census: Record<string, unknown>;
-  manifest: Record<string, unknown> | null;
+  manifest?: Record<string, unknown> | null;
   manifest_state?: {
     heal_pending?: boolean;
     post_upgrade_sync_pending?: boolean;
     ocr_page_cache_audit_pending?: boolean;
+    heavy_cutover_pending?: boolean;
   };
   rollback_available: boolean;
   category_a_auto: VaultUpgradeItemDto[];
@@ -3496,11 +3498,14 @@ export class PaperForgeClient {
 
   // ── 9. Unified Vault Upgrade & Low-Memory ControlDaemon (ADR-018) ────────
 
-  async vaultUpgradePlan(): Promise<VaultUpgradePlanDto> {
-    return this._executePfResult<VaultUpgradePlanDto>(
-      ["upgrade", "--plan", "--json"],
-      { timeoutMs: 120000 }
-    );
+  async vaultUpgradePlan(opts?: {
+    fast?: boolean;
+  }): Promise<VaultUpgradePlanDto> {
+    const argv = ["upgrade", "--plan", "--json"];
+    if (opts?.fast) argv.push("--fast-summary");
+    return this._executePfResult<VaultUpgradePlanDto>(argv, {
+      timeoutMs: opts?.fast ? 30000 : 120000,
+    });
   }
 
   async vaultUpgradeApply(opts?: {

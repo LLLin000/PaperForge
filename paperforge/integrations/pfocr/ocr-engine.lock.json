@@ -1,19 +1,19 @@
 {
   "package": "paperforge-ocr",
-  "version": "0.1.2",
+  "version": "0.1.5",
   "repo": "LLLin000/PaperForge-ocr",
-  "tag": "v0.1.2",
-  "commit_sha": "bed9531607a633d4c4d8f32920fe4f0764234791",
-  "wheel_filename": "paperforge_ocr-0.1.2-py3-none-any.whl",
+  "tag": "v0.1.5",
+  "commit_sha": "0fc41181af8b7a8e0d410ee682dc27bd896d01dd",
+  "wheel_filename": "paperforge_ocr-0.1.5-py3-none-any.whl",
   "compat_protocol": "v2",
-  "model_bundle_version": "2026.12.05-v2-depolluted",
-  "wheel_sha256": "601878f96d2d6be0186f94673f05ff84033f5345f8e63cc39438454ae1252acb",
+  "model_bundle_version": "2026.12.11-v7-voe-unified",
+  "wheel_sha256": "028c529a32c3690a57c2f911f13aa5c7e16abd185e39c1a4bcdcf7b0dccb44ea",
   "manifest_schema_version": 1,
   "stage_versions": {
     "raw_ingest": 1,
-    "semantics": 2,
-    "figure_assoc": 2,
-    "table_assoc": 2,
+    "semantics": 3,
+    "figure_assoc": 4,
+    "table_assoc": 4,
     "render": 1
   },
   "signal_bits": {

@@ -1125,8 +1125,29 @@ fn run_finalize_on_parent_exit(args: &[String]) {
     if platform::is_pid_alive(target_pid, None) {
         std::process::exit(1);
     }
+    // Settle pause: let Windows release child-process file handles.
+    thread::sleep(Duration::from_millis(300));
 
-    let _ = finalize_heavy_cutover_native(&vp, legacy_dir.as_deref());
+    let finalize_failure: Option<String> = match finalize_heavy_cutover_native(&vp, legacy_dir.as_deref()) {
+        Ok(v) if v.get("fallback_needed").and_then(|b| b.as_bool()) == Some(true) => {
+            Some(format!("fallback_needed=true result={v}"))
+        }
+        Ok(_) => None,
+        Err(e) => Some(format!("error={e}")),
+    };
+    if let Some(detail) = finalize_failure {
+        let log_path = vp
+            .join(".paperforge")
+            .join("logs")
+            .join("heavy-cutover-finalize.log");
+        if let Some(parent) = log_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let ts = platform::now_unix_secs() as i64;
+            let _ = writeln!(f, "[{ts}] heavy-cutover finalize failed: {detail}");
+        }
+    }
 
     if let Some(exe) = relaunch_exe {
         let mut cmd = std::process::Command::new(&exe);

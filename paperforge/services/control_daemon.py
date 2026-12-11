@@ -553,12 +553,39 @@ class ControlDaemon:
         ).start()
         return {"accepted": True, "coalesced": False, "job": job.to_dict()}
 
-    @staticmethod
-    def _drain_stderr(job: SupervisedJob, proc: subprocess.Popen[str]) -> None:
+    def _drain_stderr(self, job: SupervisedJob, proc: subprocess.Popen[str]) -> None:
         if proc.stderr is None:
             return
+        last_push_at = 0.0
+        last_phase = ""
         try:
             for line in proc.stderr:
+                stripped = line.strip()
+                if stripped.startswith("PF_PROGRESS:"):
+                    try:
+                        ev = json.loads(stripped[len("PF_PROGRESS:") :])
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    phase_changed = False
+                    if ev.get("phase"):
+                        phase_changed = str(ev["phase"]) != last_phase
+                        job.phase = str(ev["phase"])
+                        last_phase = job.phase
+                    if ev.get("current") is not None:
+                        with contextlib.suppress(TypeError, ValueError):
+                            job.current = int(ev["current"])
+                    if ev.get("total") is not None:
+                        with contextlib.suppress(TypeError, ValueError):
+                            job.total = int(ev["total"])
+                    if ev.get("detail"):
+                        job.item_id = str(ev["detail"])
+                    now = time.monotonic()
+                    if phase_changed or (now - last_push_at) >= 0.12:
+                        last_push_at = now
+                        self._emit_push("task.updated", vault=job.vault, data=job.to_dict())
+                    continue
                 job.stderr_tail = (job.stderr_tail + line)[-4000:]
         except Exception:  # noqa: BLE001
             pass

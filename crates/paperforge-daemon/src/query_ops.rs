@@ -1725,6 +1725,7 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
         "upgrade",
         json!({
             "schema_version": 2,
+            "fast_summary": true,
             "vault": vault.to_string_lossy(),
             "target_version": PF_VERSION,
             "provenance": {
@@ -2260,6 +2261,42 @@ fn detect_heavy_legacy_dirs(vault: &Path, legacy_rel: Option<&str>, threshold: u
     (false, count)
 }
 
+fn heavy_dir_is_empty(p: &Path) -> bool {
+    fs::read_dir(p).map(|mut it| it.next().is_none()).unwrap_or(false)
+}
+
+/// `fs::rename` with short backoff: right after the parent app exits, Windows
+/// may still hold child-process/Defender handles on the tree, so a transient
+/// sharing violation must not abort an otherwise O(1) same-volume rename.
+/// ponytail: fixed 20x200ms budget (4s ceiling), no adaptive backoff needed.
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..20 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 19 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+        }
+    }
+    Err(last_err.expect("at least one rename attempt"))
+}
+
+fn remove_empty_dir_with_retry(p: &Path) -> bool {
+    for attempt in 0..20 {
+        if fs::remove_dir(p).is_ok() {
+            return true;
+        }
+        if attempt < 19 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    false
+}
+
 /// Instant `< 2ms` atomic rename of deferred heavy dirs (`ocr`, `trash`) into `.paperforge/`
 /// executed while the Obsidian renderer reloads with cleared vault cache.
 pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>) -> Result<Value, String> {
@@ -2308,7 +2345,6 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
     }
 
     let mut moved: Vec<String> = Vec::new();
-    let mut fallback_needed = false;
 
     for lroot in &legacy_cands {
         if is_symlink_or_reparse(lroot) {
@@ -2320,31 +2356,64 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
                 continue;
             }
             let dst = dot_pf.join(sub_name);
+            if is_symlink_or_reparse(&dst) {
+                continue;
+            }
             if !dst.exists() {
-                match fs::rename(&src, &dst) {
-                    Ok(()) => moved.push(sub_name.to_string()),
-                    Err(_) => {
-                        fallback_needed = true;
+                if rename_with_retry(&src, &dst).is_ok() {
+                    moved.push(sub_name.to_string());
+                }
+            } else if dst.is_dir() && heavy_dir_is_empty(&dst) {
+                // Empty placeholder dir: drop it so the O(1) whole-tree rename succeeds.
+                if remove_empty_dir_with_retry(&dst) && rename_with_retry(&src, &dst).is_ok() {
+                    moved.push(sub_name.to_string());
+                }
+            } else if dst.is_dir() {
+                // Partial prior migration: merge immediate children one rename each.
+                let children: Vec<PathBuf> = match fs::read_dir(&src) {
+                    Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+                    Err(_) => Vec::new(),
+                };
+                let mut all_moved = true;
+                for child in children {
+                    let Some(name) = child.file_name().map(|n| n.to_os_string()) else {
+                        all_moved = false;
+                        continue;
+                    };
+                    let dst_child = dst.join(&name);
+                    if dst_child.exists() || is_symlink_or_reparse(&dst_child) {
+                        all_moved = false;
+                        continue;
+                    }
+                    if rename_with_retry(&child, &dst_child).is_err() {
+                        all_moved = false;
                     }
                 }
-            } else {
-                fallback_needed = true;
-            }
-        }
-        if !fallback_needed {
-            let is_empty_dir = |p: &Path| -> bool {
-                fs::read_dir(p).map(|mut it| it.next().is_none()).unwrap_or(false)
-            };
-            if is_empty_dir(lroot) {
-                let _ = fs::remove_dir(lroot);
-            }
-            if let Some(parent) = lroot.parent() {
-                if parent != vault_root && is_empty_dir(parent) {
-                    let _ = fs::remove_dir(parent);
+                if heavy_dir_is_empty(&src) {
+                    let _ = remove_empty_dir_with_retry(&src);
                 }
+                if all_moved && !src.exists() {
+                    moved.push(sub_name.to_string());
+                }
+            }
+            // dst is a file / non-dir: leave src in place; recompute below flags fallback.
+        }
+        if heavy_dir_is_empty(lroot) {
+            let _ = fs::remove_dir(lroot);
+        }
+        if let Some(parent) = lroot.parent() {
+            if parent != vault_root && heavy_dir_is_empty(parent) {
+                let _ = fs::remove_dir(parent);
             }
         }
     }
+
+    // Clear `heavy_cutover_pending` iff no heavy legacy subdir remains unmoved.
+    let fallback_needed = legacy_cands.iter().any(|lroot| {
+        ["ocr", "trash"]
+            .iter()
+            .any(|sub| lroot.join(sub).is_dir())
+    });
 
     if !fallback_needed {
         let manifest_path = dot_pf.join("vault-manifest.json");
@@ -2827,4 +2896,72 @@ pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32,
         }),
     );
     Some((0, format!("{out}\n"), String::new()))
+}
+
+#[cfg(test)]
+mod heavy_cutover_tests {
+    use super::*;
+
+    fn mk_vault(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let vault = std::env::temp_dir().join(format!(
+            "pf_heavy_cutover_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&vault);
+        let legacy_ocr = vault.join("System/PaperForge/ocr/P1");
+        fs::create_dir_all(&legacy_ocr).unwrap();
+        fs::write(legacy_ocr.join("meta.json"), "{}").unwrap();
+        let dot_pf = vault.join(".paperforge");
+        fs::create_dir_all(&dot_pf).unwrap();
+        fs::write(
+            dot_pf.join("vault-manifest.json"),
+            r#"{"heavy_cutover_pending":true}"#,
+        )
+        .unwrap();
+        vault
+    }
+
+    fn pending_cleared(vault: &Path) -> bool {
+        let raw = fs::read_to_string(vault.join(".paperforge/vault-manifest.json")).unwrap();
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        val["heavy_cutover_pending"] == json!(false)
+    }
+
+    #[test]
+    fn finalize_succeeds_when_dst_ocr_preexists_empty() {
+        let vault = mk_vault("empty_dst");
+        fs::create_dir_all(vault.join(".paperforge/ocr")).unwrap();
+
+        let out = finalize_heavy_cutover_native(&vault, Some("System/PaperForge")).unwrap();
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["fallback_needed"], json!(false));
+        assert!(out["moved"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|v| v == "ocr")));
+        assert!(vault.join(".paperforge/ocr/P1/meta.json").is_file());
+        assert!(!vault.join("System/PaperForge/ocr").exists());
+        assert!(pending_cleared(&vault));
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn finalize_merges_children_when_dst_ocr_preexists_nonempty() {
+        let vault = mk_vault("merge_dst");
+        let existing = vault.join(".paperforge/ocr/P0");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("meta.json"), "{}").unwrap();
+
+        let out = finalize_heavy_cutover_native(&vault, Some("System/PaperForge")).unwrap();
+        assert_eq!(out["ok"], json!(true));
+        assert_eq!(out["fallback_needed"], json!(false));
+        assert!(vault.join(".paperforge/ocr/P0/meta.json").is_file());
+        assert!(vault.join(".paperforge/ocr/P1/meta.json").is_file());
+        assert!(!vault.join("System/PaperForge/ocr").exists());
+        assert!(pending_cleared(&vault));
+        let _ = fs::remove_dir_all(&vault);
+    }
 }

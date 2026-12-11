@@ -28,6 +28,8 @@ export type SetupDecisionId =
   | "engine_quarantined"
   | "legacy_vault_upgrade"
   | "legacy_vault_deferred"
+  | "vault_healing"
+  | "vault_heal_pending"
   | "checking"
   | "engine_not_installed"
   | "engine_version_mismatch"
@@ -51,7 +53,8 @@ export type SetupDecisionActionKind =
   | "refresh_status"
   | "repair_engine"
   | "connect_zotero"
-  | "retry_sync";
+  | "retry_sync"
+  | "resume_heal";
 
 export interface SetupDecisionAction {
   kind: SetupDecisionActionKind;
@@ -101,6 +104,10 @@ export interface SetupDecisionInput {
   progressCurrent?: number;
   progressTotal?: number;
   progressElapsedText?: string | null;
+  vaultHealing?: boolean;
+  healDetail?: string | null;
+  healPending?: boolean;
+  heavyCutoverPending?: boolean;
 }
 
 const STAGE_ORDER: Record<string, number> = {
@@ -267,6 +274,15 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
     input.installationEnv.reason?.code === "version_mismatch";
   const needsVaultUpgrade =
     input.upgradePlan?.provenance?.needs_upgrade === true;
+  const manifestState = input.upgradePlan?.manifest_state;
+  const heavyCutoverPending =
+    input.heavyCutoverPending === true ||
+    (manifestState &&
+      typeof manifestState === "object" &&
+      "heavy_cutover_pending" in manifestState &&
+      manifestState.heavy_cutover_pending === true);
+  const healPendingState =
+    input.healPending === true || manifestState?.heal_pending === true;
 
   // 3. Engine version mismatch (ensure compute engine is aligned before any vault migration)
   if (versionMismatch && ptr) {
@@ -330,6 +346,23 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
 
   // 6. Veteran vault lossless directory upgrade (compute engine is ready, cutover runs cleanly)
   if (needsVaultUpgrade && !input.upgradeBannerDismissed) {
+    if (heavyCutoverPending) {
+      return {
+        id: "legacy_vault_upgrade",
+        badgeCls: "attention",
+        badgeText: t("dt_badge_upgrade"),
+        title: t("dt_heavy_cutover_title"),
+        body: t("dt_heavy_cutover_body"),
+        primaryAction: {
+          kind: "open_vault_upgrade",
+          label: t("upgrade_banner_open"),
+        },
+        secondaryAction: {
+          kind: "dismiss_vault_upgrade",
+          label: t("upgrade_btn_defer"),
+        },
+      };
+    }
     return {
       id: "legacy_vault_upgrade",
       badgeCls: "attention",
@@ -347,6 +380,22 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
     };
   }
 
+  // 6-heavy. Basic cutover done, heavy dirs still pending — even if the banner
+  // was dismissed or provenance flips to needs_upgrade=false, never say "ready".
+  if (heavyCutoverPending) {
+    return {
+      id: "legacy_vault_upgrade",
+      badgeCls: "attention",
+      badgeText: t("dt_badge_upgrade"),
+      title: t("dt_heavy_cutover_title"),
+      body: t("dt_heavy_cutover_body"),
+      primaryAction: {
+        kind: "open_vault_upgrade",
+        label: t("upgrade_banner_open"),
+      },
+    };
+  }
+
   // 6b. Veteran vault upgrade deferred for this session — stay in calm compat read mode,
   // never falsely advertise "ready" or "sync now" while auto-sync remains paused.
   if (needsVaultUpgrade) {
@@ -359,6 +408,42 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
       primaryAction: {
         kind: "open_vault_upgrade",
         label: t("upgrade_banner_open"),
+      },
+    };
+  }
+  // 6c. Background library organization (upgrade.heal) running or stalled —
+  // must precede Zotero/sync/ready so the Hero never claims Ready while
+  // sync is paused waiting for heal.
+  if (input.vaultHealing === true) {
+    const healDetail = input.healDetail?.trim();
+    return {
+      id: "vault_healing",
+      badgeCls: "checking",
+      badgeText: t("dt_badge_healing"),
+      title: t("dt_vault_healing_title"),
+      body: t("dt_vault_healing_body"),
+      progress: {
+        current:
+          typeof input.progressCurrent === "number" ? input.progressCurrent : 0,
+        total:
+          typeof input.progressTotal === "number" && input.progressTotal > 0
+            ? input.progressTotal
+            : 5,
+        detail: healDetail || t("daemon_job_kind_upgrade_heal"),
+        elapsed: input.progressElapsedText || undefined,
+      },
+    };
+  }
+  if (healPendingState) {
+    return {
+      id: "vault_heal_pending",
+      badgeCls: "attention",
+      badgeText: t("dt_badge_heal_paused"),
+      title: t("dt_heal_pending_title"),
+      body: t("dt_heal_pending_body"),
+      primaryAction: {
+        kind: "resume_heal",
+        label: t("dt_btn_resume_heal"),
       },
     };
   }

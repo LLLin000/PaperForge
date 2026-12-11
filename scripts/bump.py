@@ -24,6 +24,7 @@ FILES_TO_UPDATE = {
     "plugin_package": ROOT / "paperforge" / "plugin" / "package.json",
     "root_package": ROOT / "package.json",
     "root_manifest": ROOT / "manifest.json",
+    "daemon_cargo": ROOT / "crates" / "paperforge-daemon" / "Cargo.toml",
 }
 # versions.json is a map of released version -> minAppVersion; the version
 # gate (scripts/check_version_sync.py) requires the canonical version to be
@@ -70,12 +71,13 @@ def run(cmd, **kwargs):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Bump PaperForge version")
+    parser = argparse.ArgumentParser(description="One-command PaperForge release bumper")
     parser.add_argument("version", help="New version or bump part (major/minor/patch)")
+    parser.add_argument("--ocr-repo", type=Path, default=None, help="Optional PaperForge-ocr checkout to sync ocr-engine.lock.json")
     parser.add_argument("--dry-run", action="store_true", help="Preview only")
     parser.add_argument("--no-git", action="store_true", help="Skip git commit/tag")
+    parser.add_argument("--skip-sync", action="store_true", help="Skip lockfiles, technical reference, ci-shards, and version-sync gate")
     args = parser.parse_args()
-
     old_ver = read_current_version()
     new_ver = args.version if "." in args.version else bump_part(old_ver, args.version)
 
@@ -107,6 +109,20 @@ def main():
         print("\nDry run — no changes made.")
         return
 
+    if args.ocr_repo is not None:
+        print(f"Syncing OCR engine lockfile from {args.ocr_repo}...")
+        run([sys.executable, "scripts/bump_ocr_engine.py", "--ocr-repo", str(args.ocr_repo)])
+
+    if not args.skip_sync:
+        print("Refreshing Cargo.lock, package-lock.json, technical reference, and CI shards...")
+        run(["cargo", "metadata", "--format-version=1", "--manifest-path", "crates/paperforge-daemon/Cargo.toml"], stdout=subprocess.DEVNULL)
+        npm_cmd = "npm.cmd" if sys.platform == "win32" else "npm"
+        run([npm_cmd, "install", "--package-lock-only", "--no-audit", "--no-fund"])
+        run([npm_cmd, "--prefix", "paperforge/plugin", "install", "--package-lock-only", "--no-audit", "--no-fund"])
+        run([sys.executable, "scripts/build_technical_reference.py"])
+        run([sys.executable, "scripts/ci_shard.py", "--write"])
+        run([sys.executable, "scripts/check_version_sync.py"])
+
     if args.no_git:
         print("\nSkipping git — files updated on disk only.")
         return
@@ -115,7 +131,14 @@ def main():
     staged = [str(FILES_TO_UPDATE[k]) for k in FILES_TO_UPDATE] + [
         str(VERSIONS_JSON),
         str(ROOT_VERSIONS_JSON),
+        str(ROOT / "crates" / "paperforge-daemon" / "Cargo.lock"),
+        str(ROOT / "package-lock.json"),
+        str(ROOT / "paperforge" / "plugin" / "package-lock.json"),
+        str(ROOT / "docs" / "PAPERFORGE-TECHNICAL-REFERENCE.md"),
+        str(ROOT / "tests" / "ci-shards.json"),
     ]
+    if args.ocr_repo is not None:
+        staged.append(str(ROOT / "paperforge" / "integrations" / "pfocr" / "ocr-engine.lock.json"))
     run(["git", "add"] + staged)
     run(["git", "commit", "-m", f"bump: {old_ver} -> {new_ver}"])
 

@@ -8,6 +8,17 @@ All notable changes to PaperForge.
 
 ---
 
+## [2.0.29] - 2026-12-11
+
+### Fast Legacy-Vault Auto-Upgrade, Full Lifecycle UX Polish & `paperforge-ocr` v0.1.5
+
+- **Bundled `paperforge-ocr` v0.1.5 (`ocr-engine.lock.json`)**: Updated the pinned OCR engine lockfile to `LLLin000/PaperForge-ocr@v0.1.5` (`model_bundle_version: 2026.12.11-v7-voe-unified`, `stage_versions`: `semantics=3, figure_assoc=4, table_assoc=4`) with verified release SHA-256 checksum parity.
+- **Heavy-Vault Offline Cutover Reliability (`query_ops.rs`, `main.rs`, `supervisor.rs`)**: Made `finalize_heavy_cutover_native` clear pre-existing empty target directories, retry transient Windows file locks (20×200ms), and merge non-empty partial directories per top-level child via O(1) `fs::rename` before clearing `heavy_cutover_pending`; logged any offline finalize failure in `run_finalize_on_parent_exit` to `.paperforge/logs/heavy-cutover-finalize.log`; and relayed `PF_PROGRESS:` stderr frames from all supervised daemon jobs (`upgrade.heal`, `sync`, `ocr`).
+- **Fast Cutover, Parallel Heal & 79× Faster Startup Plan (`vault_upgrade.py`, `vault_engine.py`, `control_daemon.py`, `cli.py`, `commands/upgrade.py`)**: Throttled fast-cutover migration journal writes to match full-mode cadence (eliminating O(N²) double-fsync latency); parallelized OCR atom assessment in progressive heal and `sync_ocr_catalog` with precomputed-report reuse and batched `executemany` SQLite upserts; emitted 5-phase `PF_PROGRESS:` telemetry during `upgrade --heal`; and added `paperforge upgrade --plan --fast-summary` (skipping recursive cleanup directory byte walks on startup, cutting real 1,358-paper startup plan latency from ~38s to `<0.5s`, while loading the full plan on demand in the Upgrade Modal and Storage tab).
+- **Unified Install/Update-to-Ready Lifecycle UX (`setup-decision-tree.ts`, `feedback.ts`, `main.ts`, `settings.ts`, `upgrade-modal.ts`, `i18n.ts`, `paperforge-client.ts`)**: Intercepted `vault.upgrade_required` and `vault.healing_in_progress` sync rejections to refresh the upgrade plan and surface the upgrade/organization card instead of trapping users in a `Retry Sync` loop; added dedicated `heavy_cutover_pending`, `vault_healing` (with real-time phase/count progress and live elapsed ticker), and `vault_heal_pending` (one-click Resume Organization) Hero states; eliminated 3-second full Settings re-renders during runtime install; wired real `daemonCancelJob` on install cancel; guarded duplicate Upgrade Modal opens and closed-DOM awaits; and verified all 16 decision-tree states × 12 actions across EN/ZH.
+
+---
+
 ## [2.0.28] - 2026-12-09
 
 ### Heavy-Vault Offline Cutover, Control Center UI/Status Consistency & Gated Backup Cleanup

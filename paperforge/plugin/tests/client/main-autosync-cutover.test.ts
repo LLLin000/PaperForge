@@ -588,4 +588,70 @@ describe("convergence tick cutover (Ticket 07 Stage 2 step 1)", () => {
     });
     expect(sync).not.toHaveBeenCalled();
   });
+  it("VAULT_UPGRADE_REQUIRED clears _lastAutoSyncError and refreshes upgrade plan instead of retry_sync dead-end", async () => {
+    const plugin = makePlugin(client) as ReturnType<typeof makePlugin> & {
+      _lastAutoSyncError: { message: string; at: number } | null;
+      refreshUpgradePlan: () => Promise<unknown>;
+      settings: { _setup_complete?: boolean };
+    };
+    plugin.settings = { _setup_complete: true } as never;
+    plugin._lastAutoSyncError = {
+      message: "bogus stale error",
+      at: Date.now(),
+    };
+    const refresh = vi.fn(async () => null);
+    plugin.refreshUpgradePlan = refresh as never;
+    transport.executeHandler = (argv) => {
+      if (argv[0] === "sync") {
+        return JSON.stringify({
+          ok: false,
+          error: {
+            code: "vault.upgrade_required",
+            message:
+              "Vault requires upgrade before syncing. Run paperforge upgrade --apply",
+          },
+        });
+      }
+      return "{}";
+    };
+    plugin._autoSync("/vault");
+    await vi.waitFor(() => {
+      expect(plugin._autoSyncRunning).toBe(false);
+    });
+    await vi.waitFor(() => {
+      expect(refresh).toHaveBeenCalled();
+    });
+    expect(plugin._lastAutoSyncError).toBeNull();
+  });
+
+  it("VAULT_HEALING_IN_PROGRESS thrown error clears _lastAutoSyncError and refreshes upgrade plan", async () => {
+    const plugin = makePlugin(client) as ReturnType<typeof makePlugin> & {
+      _lastAutoSyncError: { message: string; at: number } | null;
+      refreshUpgradePlan: () => Promise<unknown>;
+      settings: { _setup_complete?: boolean };
+    };
+    plugin.settings = { _setup_complete: true } as never;
+    plugin._lastAutoSyncError = {
+      message: "bogus stale error",
+      at: Date.now(),
+    };
+    const refresh = vi.fn(async () => null);
+    plugin.refreshUpgradePlan = refresh as never;
+    transport.executeHandler = (argv) => {
+      if (argv[0] === "sync") {
+        throw new Error(
+          "vault.healing_in_progress: background healing is still pending; run upgrade --heal"
+        );
+      }
+      return "{}";
+    };
+    plugin._autoSync("/vault");
+    await vi.waitFor(() => {
+      expect(plugin._autoSyncRunning).toBe(false);
+    });
+    await vi.waitFor(() => {
+      expect(refresh).toHaveBeenCalled();
+    });
+    expect(plugin._lastAutoSyncError).toBeNull();
+  });
 });

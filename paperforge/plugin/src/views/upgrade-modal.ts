@@ -181,6 +181,7 @@ export interface UpgradeModalCallbacks {
   onUpgraded?: (meta?: { healSubmitted?: boolean }) => Promise<void> | void;
   onBeforeHeavyReload?: () => Promise<void> | void;
   onDismissForSession?: () => void;
+  onClosed?: () => void;
   zoteroContext?: UpgradeZoteroContext;
 }
 
@@ -237,6 +238,11 @@ export class PaperForgeUpgradeModal extends Modal {
     this._zoteroSectionEl = null;
     this._statusSlotEl = null;
     this.contentEl.empty();
+    try {
+      this._callbacks.onClosed?.();
+    } catch {
+      // Closing must never fail because a callback did.
+    }
   }
 
   private _clearProgressTimer(): void {
@@ -823,6 +829,9 @@ export class PaperForgeUpgradeModal extends Modal {
     deferBtn.disabled = true;
     applyBtn.setText(t("upgrade_btn_applying"));
     statusSlot.empty();
+    const isHeavyVault =
+      Boolean(this._plan?.provenance?.is_heavy_cutover) ||
+      this._legacyIndexedCount >= HEAVY_LEGACY_INDEXED_FILE_THRESHOLD;
 
     const progressWrap = statusSlot.createDiv({
       cls: "pf-upgrade-progress-wrap",
@@ -847,7 +856,9 @@ export class PaperForgeUpgradeModal extends Modal {
     barFill.style.width = `${pct}%`;
     progressWrap.createDiv({
       cls: "pf-upgrade-progress-hint",
-      text: t("upgrade_progress_wait_hint"),
+      text: isHeavyVault
+        ? t("upgrade_progress_heavy_hint")
+        : t("upgrade_progress_wait_hint"),
     });
 
     const startedAt = Date.now();
@@ -868,9 +879,6 @@ export class PaperForgeUpgradeModal extends Modal {
     }, 600);
 
     const legacyEngineDir = resolveLegacyEngineDir(this._plan);
-    const isHeavyVault =
-      Boolean(this._plan?.provenance?.is_heavy_cutover) ||
-      this._legacyIndexedCount >= HEAVY_LEGACY_INDEXED_FILE_THRESHOLD;
 
     try {
       const applyOpts: {
@@ -897,6 +905,7 @@ export class PaperForgeUpgradeModal extends Modal {
         }
       }
       const res = await this._client.vaultUpgradeApply(applyOpts);
+      if (this._closed) return;
       if (!res.applied || (res.errors && res.errors.length > 0)) {
         this._clearProgressTimer();
         const msg =
@@ -931,6 +940,7 @@ export class PaperForgeUpgradeModal extends Modal {
             this._zoteroDetectData?.zotero_dir || zctx.zoteroDataDir,
         });
       }
+      if (this._closed) return;
 
       if (isHeavyVault) {
         pct = 90;
@@ -938,6 +948,7 @@ export class PaperForgeUpgradeModal extends Modal {
         stageLabelEl.setText(t("upgrade_progress_heavy_reload"));
         await this._callbacks.onBeforeHeavyReload?.();
         await clearCurrentVaultIndexedDbCache(this.app, 500);
+        if (this._closed) return;
         const canQuitRelaunch =
           typeof this._client.vaultUpgradeFinalizeOnParentExit === "function" &&
           typeof process !== "undefined" &&
@@ -976,6 +987,7 @@ export class PaperForgeUpgradeModal extends Modal {
         await this._client.vaultUpgradeFinalizeHeavyCutover(
           legacyEngineDir ?? undefined
         );
+        if (this._closed) return;
         this._clearProgressTimer();
         setBarWidthPct(100);
         this.close();
@@ -996,6 +1008,7 @@ export class PaperForgeUpgradeModal extends Modal {
           .vaultUpgradeHeal({ backfillOcr: true })
           .catch(() => undefined);
       }
+      if (this._closed) return;
 
       this._clearProgressTimer();
       setBarWidthPct(100);
@@ -1007,7 +1020,7 @@ export class PaperForgeUpgradeModal extends Modal {
       const checkBadge = doneRow.createSpan({ cls: "pf-upgrade-done-icon" });
       setPfIcon(checkBadge, "check", 15);
       doneRow.createSpan({
-        text: t("upgrade_status_done"),
+        text: `${t("upgrade_status_done")} ${t("upgrade_progress_heal_hint")}`,
       });
 
       await this._callbacks.onUpgraded?.({
@@ -1016,6 +1029,7 @@ export class PaperForgeUpgradeModal extends Modal {
       new Notice(t("upgrade_notice_done"));
       this.close();
     } catch (err: unknown) {
+      if (this._closed) return;
       this._clearProgressTimer();
       statusSlot.empty();
       statusSlot.createDiv({

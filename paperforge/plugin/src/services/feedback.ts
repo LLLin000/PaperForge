@@ -226,6 +226,38 @@ export function formatDaemonNotice(
   };
 }
 
+/** Classify sync failures blocked by vault upgrade/heal so callers can route
+ * to the upgrade/organization card instead of a generic retry-sync dead end. */
+export function classifyVaultUpgradeSyncError(
+  code?: string | null,
+  message?: string | null
+): "upgrade_required" | "healing_pending" | null {
+  const c = String(code ?? "")
+    .trim()
+    .toLowerCase();
+  const m = String(message ?? "");
+  const ml = m.toLowerCase();
+  if (
+    c === "vault.upgrade_required" ||
+    c === "vault_upgrade_required" ||
+    ml.includes("vault.upgrade_required") ||
+    ml.includes("vault_upgrade_required") ||
+    /vault requires upgrade before syncing/i.test(m)
+  ) {
+    return "upgrade_required";
+  }
+  if (
+    c === "vault.healing_in_progress" ||
+    c === "vault_healing_in_progress" ||
+    ml.includes("vault.healing_in_progress") ||
+    ml.includes("vault_healing_in_progress") ||
+    /background healing is still pending|upgrade --heal/i.test(m)
+  ) {
+    return "healing_pending";
+  }
+  return null;
+}
+
 /** Translate real backend daemon/worker `phase` codes into clear user-facing labels. */
 export function formatLiveTaskPhase(
   kind: string,
@@ -278,6 +310,24 @@ export function formatLiveTaskPhase(
           ? `${t("activity_runtime_updating")} (${current}/${total})`
           : t("activity_runtime_updating");
     }
+  }
+  if (kind === "upgrade.heal") {
+    const healLabels: Record<string, string> = {
+      scan_library: "phase_heal_scan",
+      backfill_ocr: "phase_heal_backfill",
+      normalize_workspaces: "phase_heal_normalize",
+      reconcile_index: "phase_heal_reconcile",
+      verify_vault: "phase_heal_verify",
+    };
+    const base = healLabels[p]
+      ? t(healLabels[p])
+      : current && total && total > 0
+        ? `${t("daemon_job_kind_upgrade_heal")} (${current}/${total})`
+        : t("daemon_job_kind_upgrade_heal");
+    if (/^\d+\/\d+$/.test(cleanDetail) && !base.includes(cleanDetail)) {
+      return `${base} (${cleanDetail})`;
+    }
+    return base;
   }
   return p || localizedJobKind(kind);
 }

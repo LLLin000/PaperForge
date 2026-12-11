@@ -204,6 +204,29 @@ pub fn summarize_stderr_line(stderr: &str, rc: i32) -> String {
     format!("exit code {rc}")
 }
 
+/// Parsed `PF_PROGRESS:{...}` stderr telemetry line from a Python worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PfProgressEvent {
+    pub phase: String,
+    pub current: i64,
+    pub total: i64,
+    pub detail: String,
+}
+
+/// Parse one `PF_PROGRESS:` stderr line; `None` for ordinary diagnostics
+/// (which must stay on the stderr tail untouched) or malformed payloads.
+/// Missing fields fall back to `last_cur`/`last_tot`, phase to `"starting"`.
+pub fn parse_pf_progress_line(line: &str, last_cur: i64, last_tot: i64) -> Option<PfProgressEvent> {
+    let raw_json = line.trim().strip_prefix("PF_PROGRESS:")?;
+    let ev = serde_json::from_str::<Value>(raw_json.trim()).ok()?;
+    Some(PfProgressEvent {
+        phase: ev.get("phase").and_then(|v| v.as_str()).unwrap_or("starting").to_string(),
+        current: ev.get("current").and_then(|v| v.as_i64()).unwrap_or(last_cur),
+        total: ev.get("total").and_then(|v| v.as_i64()).unwrap_or(last_tot),
+        detail: ev.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+    })
+}
+
 pub fn infer_kind_and_scope(
     argv: &[String],
     explicit_kind: Option<&str>,
@@ -399,6 +422,54 @@ impl JobRecord {
             "plan_token_digest": self.plan_token_digest,
         })
     }
+}
+
+/// Drain a supervised worker's stderr: relay `PF_PROGRESS:` telemetry onto the
+/// active job (throttled `task.updated`, >=120ms or on phase change) and keep
+/// every ordinary diagnostic line on the job's stderr tail.
+fn spawn_supervised_stderr_drain(
+    err_pipe: std::process::ChildStderr,
+    job: Arc<Mutex<JobRecord>>,
+    daemon: NativeControlDaemon,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let reader = BufReader::new(err_pipe);
+        let mut last_phase = String::new();
+        let mut last_emit: Option<Instant> = None;
+        for line in reader.lines().map_while(Result::ok) {
+            if line.trim_start().starts_with("PF_PROGRESS:") {
+                let (last_cur, last_tot) = {
+                    let j = job.lock().unwrap();
+                    (j.current, j.total)
+                };
+                if let Some(ev) = parse_pf_progress_line(&line, last_cur, last_tot) {
+                    let should_emit = ev.phase != last_phase
+                        || last_emit.map_or(true, |t| t.elapsed() >= Duration::from_millis(120));
+                    let snap = {
+                        let mut j = job.lock().unwrap();
+                        j.phase = ev.phase.clone();
+                        j.current = ev.current;
+                        j.total = ev.total;
+                        if !ev.detail.is_empty() {
+                            j.item_id = ev.detail.clone();
+                        }
+                        (should_emit && !j.status.is_terminal())
+                            .then(|| (j.vault.clone(), j.to_json()))
+                    };
+                    if should_emit {
+                        last_phase = ev.phase;
+                        last_emit = Some(Instant::now());
+                        if let Some((vault, snap)) = snap {
+                            daemon.emit_push("task.updated", Some(&vault), snap);
+                        }
+                    }
+                    continue;
+                }
+            }
+            let mut j = job.lock().unwrap();
+            append_stderr_tail(&mut j.stderr_tail, &line, 8000);
+        }
+    })
 }
 
 pub type PushSink = Arc<dyn Fn(Value) + Send + Sync>;
@@ -1390,14 +1461,7 @@ impl NativeControlDaemon {
         self.write_heartbeat(Path::new(&vkey));
 
         if let Some(err_pipe) = stderr_pipe {
-            let job_err = job_arc.clone();
-            thread::spawn(move || {
-                let reader = BufReader::new(err_pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    let mut j = job_err.lock().unwrap();
-                    append_stderr_tail(&mut j.stderr_tail, &line, 8000);
-                }
-            });
+            let _ = spawn_supervised_stderr_drain(err_pipe, job_arc.clone(), self.clone());
         }
 
         let daemon_clone = self.clone();
@@ -1723,14 +1787,7 @@ impl NativeControlDaemon {
         self.write_heartbeat(Path::new(&vkey));
 
         let err_handle = stderr_pipe.map(|err_pipe| {
-            let job_err = job_arc.clone();
-            thread::spawn(move || {
-                let reader = BufReader::new(err_pipe);
-                for line in reader.lines().map_while(Result::ok) {
-                    let mut j = job_err.lock().unwrap();
-                    append_stderr_tail(&mut j.stderr_tail, &line, 8000);
-                }
-            })
+            spawn_supervised_stderr_drain(err_pipe, job_arc.clone(), self.clone())
         });
 
         let daemon_clone = self.clone();
@@ -2347,43 +2404,30 @@ impl NativeControlDaemon {
                     if let Some(ep) = err_pipe {
                         let reader = BufReader::new(ep);
                         for line in reader.lines().map_while(Result::ok) {
-                            if let Some(raw_json) = line.strip_prefix("PF_PROGRESS:") {
-                                if let Ok(ev) = serde_json::from_str::<Value>(raw_json.trim()) {
-                                    let phase = ev
-                                        .get("phase")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("starting")
-                                        .to_string();
-                                    let cur = ev.get("current").and_then(|v| v.as_i64()).unwrap_or(last_cur);
-                                    let tot = ev.get("total").and_then(|v| v.as_i64()).unwrap_or(5);
-                                    let detail = ev
-                                        .get("detail")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-                                    if phase != last_phase || last_emit.elapsed() >= Duration::from_millis(120) {
-                                        last_phase = phase.clone();
-                                        last_cur = cur;
-                                        last_tot = tot;
-                                        last_emit = Instant::now();
-                                        self.emit_push(
-                                            "task.updated",
-                                            v_opt,
-                                            json!({
-                                                "job_id": sync_job_id,
-                                                "kind": "sync",
-                                                "status": "running",
-                                                "current": cur,
-                                                "total": tot,
-                                                "phase": phase,
-                                                "item_id": detail,
-                                                "vault": vkey_str,
-                                                "started_at": sync_started_at,
-                                            }),
-                                        );
-                                    }
-                                    continue;
+                            if let Some(ev) = parse_pf_progress_line(&line, last_cur, last_tot) {
+                                let PfProgressEvent { phase, current: cur, total: tot, detail } = ev;
+                                if phase != last_phase || last_emit.elapsed() >= Duration::from_millis(120) {
+                                    last_phase = phase.clone();
+                                    last_cur = cur;
+                                    last_tot = tot;
+                                    last_emit = Instant::now();
+                                    self.emit_push(
+                                        "task.updated",
+                                        v_opt,
+                                        json!({
+                                            "job_id": sync_job_id,
+                                            "kind": "sync",
+                                            "status": "running",
+                                            "current": cur,
+                                            "total": tot,
+                                            "phase": phase,
+                                            "item_id": detail,
+                                            "vault": vkey_str,
+                                            "started_at": sync_started_at,
+                                        }),
+                                    );
                                 }
+                                continue;
                             }
                             stderr_clean.push_str(&line);
                             stderr_clean.push('\n');
@@ -4433,5 +4477,31 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_pf_progress_line_extracts_fields_and_rejects_diagnostics() {
+        let ev = parse_pf_progress_line(
+            r#"PF_PROGRESS:{"phase":"backfill_ocr","current":320,"total":977,"detail":"320/977"}"#,
+            0,
+            5,
+        )
+        .unwrap();
+        assert_eq!(ev.phase, "backfill_ocr");
+        assert_eq!(ev.current, 320);
+        assert_eq!(ev.total, 977);
+        assert_eq!(ev.detail, "320/977");
+
+        // Missing fields fall back to last seen counters / empty detail.
+        let ev = parse_pf_progress_line(r#"PF_PROGRESS:{"phase":"scan_library"}"#, 2, 5).unwrap();
+        assert_eq!(ev.phase, "scan_library");
+        assert_eq!(ev.current, 2);
+        assert_eq!(ev.total, 5);
+        assert_eq!(ev.detail, "");
+
+        // Ordinary stderr diagnostics and malformed progress stay unparsed.
+        assert!(parse_pf_progress_line("ERROR: worker exploded", 0, 5).is_none());
+        assert!(parse_pf_progress_line("PF_PROGRESS:not-json", 0, 5).is_none());
+        assert!(parse_pf_progress_line("", 0, 5).is_none());
     }
 }

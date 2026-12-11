@@ -372,18 +372,13 @@ def sync_workspace_registry(
         conn = get_connection(db_path)
         try:
             ensure_schema(conn)
+            reg_rows: list[tuple[Any, ...]] = []
             for key, ws in scan.workspaces.items():
                 try:
                     mtime_ns = int(ws.workspace_dir.stat().st_mtime_ns)
                 except OSError:
                     mtime_ns = 0
-                conn.execute(
-                    """
-                    INSERT OR REPLACE INTO workspace_registry (
-                        zotero_key, domain, workspace_relpath, main_note_relpath,
-                        dir_mtime_ns, identity_source, status, verified_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                reg_rows.append(
                     (
                         key,
                         ws.domain,
@@ -393,18 +388,29 @@ def sync_workspace_registry(
                         ",".join(ws.identity_sources),
                         "duplicate" if key in scan.duplicate_workspaces else "active",
                         now,
-                    ),
+                    )
                 )
-                upserted += 1
+            if reg_rows:
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO workspace_registry (
+                        zotero_key, domain, workspace_relpath, main_note_relpath,
+                        dir_mtime_ns, identity_source, status, verified_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    reg_rows,
+                )
+                upserted = len(reg_rows)
 
             if prune_missing:
                 existing_keys = {
                     str(r[0]) for r in conn.execute("SELECT zotero_key FROM workspace_registry").fetchall()
                 }
                 stale_keys = existing_keys - set(scan.workspaces.keys())
-                for sk in stale_keys:
-                    conn.execute("DELETE FROM workspace_registry WHERE zotero_key = ?", (sk,))
-                    removed += 1
+                stale_params = [(sk,) for sk in stale_keys]
+                if stale_params:
+                    conn.executemany("DELETE FROM workspace_registry WHERE zotero_key = ?", stale_params)
+                    removed = len(stale_params)
             conn.commit()
         finally:
             conn.close()
@@ -424,8 +430,14 @@ def sync_ocr_catalog(
     *,
     keys: list[str] | None = None,
     clear_upgrade_errors: bool = False,
+    precomputed_reports: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Assess OCR atom health (Tier-0 truth vs Tier-1 derived) and persist into ``ocr_catalog``."""
+    """Assess OCR atom health (Tier-0 truth vs Tier-1 derived) and persist into ``ocr_catalog``.
+
+    *precomputed_reports* (keyed by zotero_key) reuses fresh assessments for
+    unchanged dirs; only target dirs absent from it are (re-)assessed.
+    """
+    from paperforge.core.fs_safe import chunked_io_map
     from paperforge.materialization.ocr import assess_ocr_bundle_atoms
     from paperforge.memory.db import WriterLock, get_connection, get_memory_db_path
     from paperforge.memory.schema import ensure_schema
@@ -440,8 +452,21 @@ def sync_ocr_catalog(
             if keys is not None
             else sorted(d for d in ocr_root.iterdir() if d.is_dir())
         )
+        pre = precomputed_reports or {}
+        missing = [d for d in target_dirs if d.name not in pre]
+        assessed = (
+            chunked_io_map(
+                lambda d: assess_ocr_bundle_atoms(d, fast=(keys is None)),
+                missing,
+                chunk_size=64,
+                min_parallel=32,
+            )
+            if missing
+            else []
+        )
+        by_dir = {d.name: rep for d, rep in zip(missing, assessed, strict=False)}
         for pdir in target_dirs:
-            reports.append(assess_ocr_bundle_atoms(pdir, fast=(keys is None)))
+            reports.append(pre[pdir.name] if pdir.name in pre else by_dir[pdir.name])
 
     db_path = get_memory_db_path(vault_root)
     now = _utcnow_iso()
@@ -456,17 +481,37 @@ def sync_ocr_catalog(
         conn = get_connection(db_path)
         try:
             ensure_schema(conn)
+            if clear_upgrade_errors:
+                err_update_sql = (
+                    "upgrade_error_class='', upgrade_error_code='', "
+                    "upgrade_error_msg='', upgrade_failed_sig='', upgrade_retry_count=0, "
+                )
+            else:
+                err_update_sql = ""
+            ocr_rows: list[tuple[Any, ...]] = []
             for rep in reports:
                 act = rep["salvage_action"]
                 counts[act] = counts.get(act, 0) + 1
-                if clear_upgrade_errors:
-                    err_update_sql = (
-                        "upgrade_error_class='', upgrade_error_code='', "
-                        "upgrade_error_msg='', upgrade_failed_sig='', upgrade_retry_count=0, "
+                ocr_rows.append(
+                    (
+                        rep["zotero_key"],
+                        rep["ocr_status"],
+                        1 if rep["tier0_truth_intact"] else 0,
+                        rep["tier0_sha256"],
+                        1 if rep["has_blocks_raw"] else 0,
+                        1 if rep["has_blocks_structured"] else 0,
+                        1 if rep["has_fulltext"] else 0,
+                        rep["pipeline_version"],
+                        act,
+                        json.dumps(rep["derived_defects"], ensure_ascii=False),
+                        str(rep.get("ocr_engine_version") or ""),
+                        str(rep.get("stage_versions_json") or "{}"),
+                        int(rep.get("signal_flags") or 0),
+                        now,
                     )
-                else:
-                    err_update_sql = ""
-                conn.execute(
+                )
+            if ocr_rows:
+                conn.executemany(
                     f"""
                     INSERT INTO ocr_catalog (
                         zotero_key, ocr_status, tier0_truth_intact, result_json_sha256,
@@ -490,22 +535,7 @@ def sync_ocr_catalog(
                         {err_update_sql}
                         updated_at = excluded.updated_at
                     """,
-                    (
-                        rep["zotero_key"],
-                        rep["ocr_status"],
-                        1 if rep["tier0_truth_intact"] else 0,
-                        rep["tier0_sha256"],
-                        1 if rep["has_blocks_raw"] else 0,
-                        1 if rep["has_blocks_structured"] else 0,
-                        1 if rep["has_fulltext"] else 0,
-                        rep["pipeline_version"],
-                        act,
-                        json.dumps(rep["derived_defects"], ensure_ascii=False),
-                        str(rep.get("ocr_engine_version") or ""),
-                        str(rep.get("stage_versions_json") or "{}"),
-                        int(rep.get("signal_flags") or 0),
-                        now,
-                    ),
+                    ocr_rows,
                 )
             conn.commit()
         finally:
