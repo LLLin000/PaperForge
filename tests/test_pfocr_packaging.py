@@ -283,7 +283,7 @@ def test_runtime_installer_local_companion_wheel_and_pointer_version(tmp_path: P
 
 def test_publish_workflow_gate3_bundles_and_verifies_companion_wheel() -> None:
     workflow = yaml.safe_load(_PUBLISH_YML_PATH.read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["publish"]["steps"]
+    steps = workflow["jobs"]["stage-candidate"]["steps"]
     by_name = {step.get("name"): step for step in steps if isinstance(step, dict) and step.get("name")}
 
     stage_step = by_name.get("Stage companion paperforge-ocr wheel")
@@ -303,6 +303,19 @@ def test_publish_workflow_gate3_bundles_and_verifies_companion_wheel() -> None:
     assert '"${WHEEL}[vector]" "${OCR_WHEEL}"' in verify_run
     assert "python -I -c" in verify_run
     assert "import paperforge, paperforge_ocr" in verify_run
+
+
+def test_publish_requires_desktop_verification_of_staged_assets() -> None:
+    jobs = yaml.safe_load(_PUBLISH_YML_PATH.read_text(encoding="utf-8"))["jobs"]
+    assert "stage-candidate" in jobs["candidate-desktop"]["needs"]
+    assert "candidate-desktop" in jobs["publish"]["needs"]
+    for job in ("candidate-desktop", "publish"):
+        downloads = [
+            step.get("with", {}).get("name")
+            for step in jobs[job]["steps"]
+            if "actions/download-artifact@" in step.get("uses", "")
+        ]
+        assert "paperforge-release-candidate" in downloads
 
 
 def test_pfocr_engine_and_installer_import_when_paperforge_ocr_missing() -> None:

@@ -102,6 +102,7 @@ def test_static_guard_no_raw_system_paperforge_shortcuts() -> None:
         "paperforge/services/storage_migration.py",
         "paperforge/services/vault_upgrade.py",
         "paperforge/plugin/test/fixtures/build_e2e_vault.py",
+        "paperforge/plugin/test/fixtures/windows_migration_runner.py",
     }
     offenders: list[str] = []
     for py_path in sorted(package_root.rglob("*.py")):

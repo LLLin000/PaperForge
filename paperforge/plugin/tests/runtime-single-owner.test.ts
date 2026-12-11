@@ -160,9 +160,11 @@ describe("single-owner runtime installer & daemon UI progress", () => {
       total: number;
       startedAt: number | null;
     } | null;
-    daemonSubmitRuntimeJob?: ReturnType<typeof vi.fn>;
-    launchRuntimeInstaller?: ReturnType<typeof vi.fn>;
+    daemonCancelJob?: ReturnType<typeof vi.fn>;
+    daemonListJobs?: ReturnType<typeof vi.fn>;
+    activeBackgroundTasks?: () => Array<{ kind?: string; jobId?: string }>;
     runtimeStatus?: ReturnType<typeof vi.fn>;
+    launchRuntimeInstaller?: ReturnType<typeof vi.fn>;
   }) {
     const daemonSubmitRuntimeJob =
       opts.daemonSubmitRuntimeJob ??
@@ -193,6 +195,7 @@ describe("single-owner runtime installer & daemon UI progress", () => {
       readPaperforgeJson: () => ({}),
       isDaemonUpdating: () => Boolean(opts.daemonUpdating),
       isRuntimeUpdating: () => Boolean(opts.runtimeUpdating),
+      getActiveBackgroundTasks: () => opts.activeBackgroundTasks?.() ?? [],
       getLiveTaskSummary: (kind: "runtime" | "sync") =>
         kind === "runtime"
           ? (opts.liveRuntime ?? null)
@@ -201,6 +204,11 @@ describe("single-owner runtime installer & daemon UI progress", () => {
         hasDaemonRpc: () => Boolean(opts.hasDaemonRpc),
         daemonSubmitRuntimeJob,
         launchRuntimeInstaller,
+        daemonCancelJob:
+          opts.daemonCancelJob ?? vi.fn(async () => ({ ok: true })),
+        daemonListJobs:
+          opts.daemonListJobs ??
+          vi.fn(async () => ({ active: [], recent: [] })),
         runtimeStatus,
         zoteroDetect: vi.fn(async () => ({ found: false })),
         probeAll: vi.fn(),
@@ -277,7 +285,7 @@ describe("single-owner runtime installer & daemon UI progress", () => {
     const host = document.createElement("div");
     (tab as any)._renderInstallationDetail(host, { inline: true });
     expect(host.textContent || "").toContain(t("runtime_installing"));
-    expect(host.textContent || "").toContain(t("runtime_cancel_btn"));
+    expect(host.textContent || "").toContain(t("runtime_cancel_install_btn"));
     const buttonTexts = Array.from(host.querySelectorAll("button")).map((b) =>
       (b.textContent || "").trim()
     );
@@ -518,6 +526,121 @@ describe("single-owner runtime installer & daemon UI progress", () => {
     expect((tab as any)._setupOperation).toBe("running");
     expect((tab as any)._setupFeedback).toBeNull();
     (tab as any)._stopRuntimePoll(false, "cleanup");
+  });
+
+  it("detached install: stop-watching stops the poll without claiming cancellation", async () => {
+    const daemonCancelJob = vi.fn(async () => ({ ok: true }));
+    const { tab } = makeTab({ hasDaemonRpc: false, daemonCancelJob });
+    (tab as any)._setupOperation = "running";
+    (tab as any)._pollRuntimeUntilReady();
+    expect((tab as any)._runtimePollTimer).not.toBeNull();
+    expect((tab as any)._runtimeCancelButtonLabel()).toBe(
+      t("runtime_stop_watching_btn")
+    );
+    await (tab as any)._cancelRuntimePoll();
+    expect(daemonCancelJob).not.toHaveBeenCalled();
+    expect((tab as any)._runtimePollTimer).toBeNull();
+    expect((tab as any)._setupOperation).toBe("idle");
+    expect((tab as any)._setupFeedback).toBe(t("runtime_stop_watching_msg"));
+    expect((tab as any)._setupFeedback).not.toBe(
+      t("runtime_install_cancelled")
+    );
+  });
+
+  it("daemon install: awaits cancel acceptance and terminal state before showing cancelled", async () => {
+    vi.spyOn(managedRuntime, "readRuntimePointer").mockReturnValue(null);
+    const daemonCancelJob = vi.fn(async () => ({
+      ok: true,
+      status: "cancelling",
+    }));
+    const daemonListJobs = vi
+      .fn()
+      .mockResolvedValueOnce({
+        active: [{ job_id: "job_rt_9", status: "cancelling" }],
+        recent: [],
+      })
+      .mockResolvedValue({
+        active: [],
+        recent: [{ job_id: "job_rt_9", status: "cancelled" }],
+      });
+    const { tab } = makeTab({
+      hasDaemonRpc: true,
+      daemonCancelJob,
+      daemonListJobs,
+      activeBackgroundTasks: () => [{ kind: "runtime", jobId: "job_rt_9" }],
+    });
+    (tab as any)._daemonDrivenRuntimeInstall = true;
+    (tab as any)._setupOperation = "running";
+    (tab as any)._pollRuntimeUntilReady();
+    expect((tab as any)._runtimeCancelButtonLabel()).toBe(
+      t("runtime_cancel_install_btn")
+    );
+    await (tab as any)._cancelRuntimePoll();
+    expect(daemonCancelJob).toHaveBeenCalledWith("job_rt_9");
+    expect(daemonListJobs).toHaveBeenCalled();
+    expect((tab as any)._runtimePollTimer).toBeNull();
+    expect((tab as any)._setupFeedback).toBe(t("runtime_install_cancelled"));
+  });
+
+  it("daemon install: rejected cancel keeps watching and never claims cancelled", async () => {
+    const daemonCancelJob = vi.fn(async () => ({
+      ok: false,
+      reason: "not_found",
+    }));
+    const { tab } = makeTab({
+      hasDaemonRpc: true,
+      daemonCancelJob,
+      activeBackgroundTasks: () => [{ kind: "runtime", jobId: "job_rt_9" }],
+    });
+    (tab as any)._daemonDrivenRuntimeInstall = true;
+    (tab as any)._setupOperation = "running";
+    (tab as any)._pollRuntimeUntilReady();
+    await (tab as any)._cancelRuntimePoll();
+    expect((tab as any)._runtimePollTimer).not.toBeNull();
+    expect((tab as any)._setupFeedback).toBe(
+      t("runtime_cancel_rejected").replace("{reason}", "not_found")
+    );
+    expect((tab as any)._setupFeedback).not.toBe(
+      t("runtime_install_cancelled")
+    );
+    (tab as any)._stopRuntimePoll(false, "cleanup");
+  });
+
+  it("detached in-progress render offers Stop watching, not Cancel installation", () => {
+    vi.spyOn(managedRuntime, "readRuntimePointer").mockReturnValue(null);
+    const { tab } = makeTab({ hasDaemonRpc: false });
+    (tab as any)._runtimeStatus = { runtime_ready: false };
+    (tab as any)._setupOperation = "running";
+    (tab as any)._pollRuntimeUntilReady();
+    const host = document.createElement("div");
+    (tab as any)._renderInstallationDetail(host, { inline: true });
+    expect(host.textContent || "").toContain(t("runtime_stop_watching_btn"));
+    expect(host.textContent || "").not.toContain(
+      t("runtime_cancel_install_btn")
+    );
+    (tab as any)._stopRuntimePoll(false, "cleanup");
+  });
+
+  it("detects a live detached installer from install.lock and ignores dead holders", () => {
+    const { tab } = makeTab({});
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "pf-home-"));
+    tempDirs.push(home);
+    const lockDir = path.join(home, ".paperforge", "runtime");
+    fs.mkdirSync(lockDir, { recursive: true });
+    const lock = path.join(lockDir, "install.lock");
+    expect((tab as any)._detachedRuntimeInstallRunning(home)).toBe(false);
+    fs.writeFileSync(
+      lock,
+      `${process.pid} ${Math.floor(Date.now() / 1000)}\n`,
+      "utf-8"
+    );
+    expect((tab as any)._detachedRuntimeInstallRunning(home)).toBe(true);
+    fs.writeFileSync(
+      lock,
+      `999999999 ${Math.floor(Date.now() / 1000)}\n`,
+      "utf-8"
+    );
+    expect((tab as any)._detachedRuntimeInstallRunning(home)).toBe(false);
   });
 
   it("renders accurate Express CTA button labels & disabled state across engine install, sync, and ready stages", () => {

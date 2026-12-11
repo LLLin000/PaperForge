@@ -203,6 +203,7 @@ export default class PaperForgePlugin extends Plugin {
   private _upgradePlanLoaded = false;
   private _syncAfterHealVault: string | null = null;
   private _healResumeAttempted = false;
+  private _healResumeAttempts = 0;
   private _pageCacheAuditAttempted = false;
   private _bgAssetRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private _bgAssetRefreshInFlight = false;
@@ -241,6 +242,9 @@ export default class PaperForgePlugin extends Plugin {
   private _statusPopoverEl: HTMLElement | null = null;
   private _statusPopoverCleanup: (() => void) | null = null;
   private _statusPopoverFilter: "all" | "alerts" = "all";
+  private _statusPopoverRefreshTimer: ReturnType<typeof setTimeout> | null =
+    null;
+  private _lastStatusPopoverRefreshAt = 0;
   private _autoHealAttempted = false;
   private _autoHealTimer: ReturnType<typeof setTimeout> | null = null;
   private _popoutWindows = new Set<Window>();
@@ -404,6 +408,7 @@ export default class PaperForgePlugin extends Plugin {
         clearTimeout(this._settingTabRefreshThrottleTimer);
         this._settingTabRefreshThrottleTimer = null;
       }
+      this._refreshStatusPopoverIfOpen(false, true);
       this._refreshSettingTabIfOpen();
       return;
     }
@@ -411,6 +416,7 @@ export default class PaperForgePlugin extends Plugin {
     this._settingTabRefreshThrottleTimer = setTimeout(() => {
       this._settingTabRefreshThrottleTimer = null;
       this._lastSettingTabRefreshAt = Date.now();
+      this._refreshStatusPopoverIfOpen(false, true);
       this._refreshSettingTabIfOpen();
     }, 200);
   }
@@ -587,6 +593,7 @@ export default class PaperForgePlugin extends Plugin {
             this._scheduleThrottledSettingsRefresh();
           } else {
             this._bgAssetRefreshInFlight = false;
+            this._healResumeAttempted = false;
             const nextVault = this._syncAfterHealVault;
             this._syncAfterHealVault = null;
             void this.refreshUpgradePlan?.();
@@ -611,6 +618,19 @@ export default class PaperForgePlugin extends Plugin {
           if (isActive) {
             this._scheduleThrottledSettingsRefresh();
           } else {
+            if (
+              job.kind === "embed" &&
+              job.status === "succeeded" &&
+              this._recentDaemonNotices?.some(
+                (notice) => notice.id === "job.embed"
+              )
+            ) {
+              this._recordDaemonNotice(
+                "job.embed",
+                "success",
+                t("activity_embed_recovered")
+              );
+            }
             this._client?.invalidateCache();
             void this.refreshBaseSnapshot(
               job.item_id ? [job.item_id] : []
@@ -644,9 +664,14 @@ export default class PaperForgePlugin extends Plugin {
         { suppressRuntimeInstall }
       );
       const rawLevel = String(ev.data.level ?? "info").toLowerCase();
+      const activityId = /^job\.(upgrade\.heal|embed)\.(failed|done)$/.test(
+        code
+      )
+        ? code.slice(0, code.lastIndexOf("."))
+        : nid;
       if (formatted) {
         this._recordDaemonNotice(
-          nid || formatted.message,
+          activityId || formatted.message,
           rawLevel,
           formatted.message
         );
@@ -744,19 +769,26 @@ export default class PaperForgePlugin extends Plugin {
         if (
           plan.manifest_state?.heal_pending === true &&
           !this.isHealing() &&
-          !this._healResumeAttempted
+          !this._healResumeAttempted &&
+          (this._healResumeAttempts ?? 0) < 3
         ) {
           this._healResumeAttempted = true;
+          this._healResumeAttempts = (this._healResumeAttempts ?? 0) + 1;
           this._syncAfterHealVault = vaultBase;
           void this.getClient()
             .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
-            .then((sub) => {
+            .then(async (sub) => {
               if (!sub?.accepted) {
                 this._syncAfterHealVault = null;
+                await this.getClient().vaultUpgradeHeal({
+                  backfillOcr: true,
+                });
+                await this.refreshUpgradePlan();
               }
             })
             .catch(() => {
               this._syncAfterHealVault = null;
+              this._healResumeAttempted = false;
             });
         } else if (
           plan.manifest_state?.heal_pending !== true &&
@@ -1149,15 +1181,24 @@ export default class PaperForgePlugin extends Plugin {
     );
     const cachedCleanupCount =
       this._upgradePlanCache?.cleanup_candidates?.length ?? 0;
-    const needsFullRefresh =
-      !this._upgradePlanCache ||
-      this._upgradePlanCache.fast_summary === true ||
-      (readRuntimePointer() !== null &&
-        cachedWorkspaces === 0 &&
-        cachedCleanupCount === 0);
-    const plan = needsFullRefresh
-      ? await this.refreshUpgradePlan({ full: true })
-      : this._upgradePlanCache;
+    const finishingHeavyCutover =
+      this._upgradePlanCache?.manifest_state?.heavy_cutover_pending === true;
+    let plan = this._upgradePlanCache;
+    if (
+      !finishingHeavyCutover &&
+      (!plan ||
+        plan.fast_summary === true ||
+        (readRuntimePointer() !== null &&
+          cachedWorkspaces === 0 &&
+          cachedCleanupCount === 0))
+    ) {
+      const loading = new Notice(t("main_upgrade_plan_loading"), 0);
+      try {
+        plan = await this.refreshUpgradePlan({ full: true });
+      } finally {
+        loading.hide();
+      }
+    }
     if (!plan) {
       this._upgradeModalOpen = false;
       new Notice(t("main_upgrade_plan_unavailable"));
@@ -1166,12 +1207,13 @@ export default class PaperForgePlugin extends Plugin {
     const vaultBase = (
       this.app.vault.adapter as unknown as { basePath?: string }
     )?.basePath;
-    const zoteroContext = vaultBase
-      ? this._buildUpgradeZoteroContext(
-          vaultBase,
-          plan.provenance?.legacy_engine_dir
-        )
-      : undefined;
+    const zoteroContext =
+      vaultBase && !plan.manifest_state?.heavy_cutover_pending
+        ? this._buildUpgradeZoteroContext(
+            vaultBase,
+            plan.provenance?.legacy_engine_dir
+          )
+        : undefined;
     const modal = new PaperForgeUpgradeModal(this.app, this.getClient(), plan, {
       onClosed: () => {
         this._upgradeModalOpen = false;
@@ -2317,10 +2359,11 @@ export default class PaperForgePlugin extends Plugin {
     }
     if (this.settings?._setup_complete === false) return;
     if (this._hasUnmigratedLegacyLayoutSync(vaultPath)) return;
-    if (
-      this._upgradePlanCache?.provenance?.needs_upgrade === true ||
-      this._upgradePlanCache?.manifest_state?.heal_pending === true
-    ) {
+    if (this._upgradePlanCache?.provenance?.needs_upgrade === true) {
+      return;
+    }
+    if (this._upgradePlanCache?.manifest_state?.heal_pending === true) {
+      void this.refreshUpgradePlan();
       return;
     }
     if (this._upgradePlanLoaded === false) {
@@ -2820,20 +2863,24 @@ export default class PaperForgePlugin extends Plugin {
           {
             onEvent: (ev) => {
               if (ev.event === "cancelled") cancelled = true;
+              // item_result and phase do not carry a count. Only paper
+              // progress frames can advance the running batch.
               if (
-                ev.event === "start" ||
-                ev.event === "phase" ||
-                ev.event === "progress" ||
-                ev.event === "item_result"
-              ) {
-                const chunkCur = Number(ev.current ?? 0);
-                this._ocrProgress = {
-                  current: Math.min(total, completedBase + chunkCur),
-                  total,
-                  key: String(ev.item_id ?? this._ocrProgress.key ?? ""),
-                };
-                this._settingTab?.refreshIfOpen();
-              }
+                ev.event !== "progress" ||
+                typeof ev.current !== "number" ||
+                !Number.isSafeInteger(ev.current) ||
+                ev.current <= 0 ||
+                ev.current > chunk.length
+              )
+                return;
+              const current = completedBase + ev.current;
+              if (current <= this._ocrProgress.current) return;
+              this._ocrProgress = {
+                current,
+                total,
+                key: String(ev.item_id ?? this._ocrProgress.key),
+              };
+              this._scheduleThrottledSettingsRefresh();
             },
           }
         );
@@ -2858,7 +2905,14 @@ export default class PaperForgePlugin extends Plugin {
 
         succeededCount += rebuiltLen;
         failedInRun += failedLen + skippedLen;
-        completedBase = Math.min(total, completedBase + chunk.length);
+        const settledCount =
+          rebuiltLen +
+          failedLen +
+          (res.cancelled || cancelled ? 0 : skippedLen);
+        completedBase = Math.max(
+          this._ocrProgress.current,
+          completedBase + Math.min(chunk.length, settledCount)
+        );
         this._ocrProgress = {
           current: completedBase,
           total,
@@ -2898,7 +2952,7 @@ export default class PaperForgePlugin extends Plugin {
       }
       if (!this._unloaded) {
         const isZh = t("nav_close") === "关闭";
-        const qCount = Number(refreshed?.quarantined_count ?? failedInRun);
+        const qCount = Number(refreshed?.quarantined_count ?? 0);
         if (cancelled) {
           this._recordDaemonNotice(
             "ocr.auto_upgrade",
@@ -2908,22 +2962,37 @@ export default class PaperForgePlugin extends Plugin {
               : `Paused local OCR upgrade (${completedBase}/${total} processed, resumable)`
           );
         } else {
+          const incomplete = succeededCount < total;
+          const message = t(
+            incomplete
+              ? "activity_ocr_upgrade_incomplete"
+              : "activity_ocr_upgrade_done"
+          )
+            .replace("{current}", String(succeededCount))
+            .replace("{total}", String(total));
+          const quarantine =
+            qCount > 0
+              ? ` · ${t("activity_ocr_upgrade_quarantined").replace("{count}", String(qCount))}`
+              : "";
           this._recordDaemonNotice(
             "ocr.auto_upgrade",
-            qCount > 0 ? "warning" : "info",
-            isZh
-              ? qCount > 0
-                ? `已完成 ${succeededCount} 篇 OCR v${report.target_engine_version} 本地升级，${qCount} 篇已隔离待查看`
-                : `已完成 ${succeededCount} 篇文献 OCR v${report.target_engine_version} 零费用本地升级`
-              : qCount > 0
-                ? `Upgraded ${succeededCount} paper(s) to OCR v${report.target_engine_version}; ${qCount} quarantined`
-                : `Completed zero-cost OCR v${report.target_engine_version} upgrade for ${succeededCount} paper(s)`
+            incomplete || qCount > 0 ? "warning" : "info",
+            message + quarantine
           );
         }
         this._settingTab?._refreshAllReadModels({ background: true });
       }
     } catch (e) {
       console.warn("PaperForge checkAndMaybeAutoUpgradeOcr failed:", e);
+      if (!this._unloaded) {
+        this._recordDaemonNotice(
+          "ocr.auto_upgrade",
+          "warning",
+          t("activity_ocr_upgrade_incomplete")
+            .replace("{current}", String(succeededCount))
+            .replace("{total}", String(total))
+        );
+      }
     } finally {
       this._ocrAutoUpgradeInFlight = false;
       this._settingTab?.refreshIfOpen();
@@ -3080,7 +3149,13 @@ export default class PaperForgePlugin extends Plugin {
               : mappedKind === "index"
                 ? t("index_status_indexing") || "Indexing"
                 : mappedKind === "ocr"
-                  ? t("activity_ocr") || "Parsing fulltext"
+                  ? t(
+                      useGlobalOcr ||
+                        dj.kind === "ocr.rebuild_structure" ||
+                        dj.phase === "render"
+                        ? "activity_ocr_local_upgrade"
+                        : "activity_ocr"
+                    )
                   : mappedKind === "embed"
                     ? t("activity_embed") || "Building embeddings"
                     : t("activity_syncing") || "Syncing library",
@@ -3110,7 +3185,7 @@ export default class PaperForgePlugin extends Plugin {
     ) {
       tasks.push({
         kind: "ocr",
-        label: t("activity_ocr") || "Parsing fulltext",
+        label: t("activity_ocr_local_upgrade"),
         current: this._ocrProgress.current,
         total: this._ocrProgress.total,
         key: this._ocrProgress.key || undefined,
@@ -3385,13 +3460,32 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   private _closeStatusPopover(): void {
+    if (this._statusPopoverRefreshTimer) {
+      clearTimeout(this._statusPopoverRefreshTimer);
+      this._statusPopoverRefreshTimer = null;
+    }
     this._statusPopoverCleanup?.();
     this._statusPopoverCleanup = null;
     this._statusPopoverEl?.remove();
     this._statusPopoverEl = null;
   }
 
-  private _refreshStatusPopoverIfOpen(): void {
+  private _refreshStatusPopoverIfOpen(force = false, throttle = false): void {
+    if (!this._statusPopoverEl) return;
+    const now = Date.now();
+    if (!force && throttle && now - this._lastStatusPopoverRefreshAt < 200) {
+      if (!this._statusPopoverRefreshTimer) {
+        this._statusPopoverRefreshTimer = setTimeout(
+          () => {
+            this._statusPopoverRefreshTimer = null;
+            this._refreshStatusPopoverIfOpen(true);
+          },
+          200 - (now - this._lastStatusPopoverRefreshAt)
+        );
+      }
+      return;
+    }
+    this._lastStatusPopoverRefreshAt = now;
     const pop = this._statusPopoverEl;
     if (!pop) return;
     const isZh = t("nav_close") === "关闭";
@@ -3452,6 +3546,9 @@ export default class PaperForgePlugin extends Plugin {
       ocrEnv?.user_state === "not_enabled"
     ) {
       ocrStatusText = isZh ? "未配置" : "Not configured";
+    } else if (this._upgradePlanCache?.manifest_state?.heavy_cutover_pending) {
+      ocrStatusText = t("ocr_legacy_migration_pending");
+      ocrStatusTone = "warn";
     } else if (ocrReason === "ocr.failed") {
       ocrStatusText = isZh ? "部分解析异常" : "Some parses failed";
       ocrStatusTone = "warn";
@@ -3465,15 +3562,15 @@ export default class PaperForgePlugin extends Plugin {
     const memReason = String(memEnv?.reason?.code ?? "");
     const memBuild = memEnv?.details?.build_state;
     const memStatus = String(memBuild?.status ?? "");
-    const embedPaused =
-      memStatus === "paused" ||
-      memStatus === "interrupted" ||
-      memStatus === "failed";
+    const embedPaused = memStatus === "paused" || memStatus === "interrupted";
     let embedStatusText: string | null = null;
     let embedStatusTone: "idle" | "warn" | "paused" = embedPaused
       ? "paused"
       : "idle";
-    if (
+    if (memStatus === "failed") {
+      embedStatusText = t("activity_embed_failed");
+      embedStatusTone = "warn";
+    } else if (
       memReason === "memory.unconfigured" ||
       memEnv?.user_state === "setup_required" ||
       memEnv?.user_state === "not_enabled"
@@ -3598,7 +3695,7 @@ export default class PaperForgePlugin extends Plugin {
 
     doc.body.appendChild(pop);
     this._statusPopoverEl = pop;
-    this._refreshStatusPopoverIfOpen();
+    this._refreshStatusPopoverIfOpen(true);
     const tabMeta = this._settingTab as unknown as {
       _capabilityState?: Record<string, ProbeEnvelope> | null;
       _readModelsDirty?: boolean;
@@ -3710,7 +3807,7 @@ export default class PaperForgePlugin extends Plugin {
       el.appendChild(this._agentStatusBarEl);
     }
     this._updateAgentStatusBar();
-    this._refreshStatusPopoverIfOpen();
+    this._refreshStatusPopoverIfOpen(false, true);
   }
 
   private _setupEcosystemHooks(): void {

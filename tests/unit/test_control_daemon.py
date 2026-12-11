@@ -14,6 +14,7 @@ import pytest
 
 from paperforge.commands.daemon import serve_stdio
 from paperforge.config import bootstrap_config
+from paperforge.services.vault_engine import write_vault_manifest
 from paperforge.services.control_daemon import (
     ControlDaemon,
     get_process_rss_bytes,
@@ -94,6 +95,7 @@ def test_control_daemon_ephemeral_worker_supervision_and_duplex_stdio(
     vault.mkdir()
     bootstrap_config(vault)
     (vault / ".paperforge" / "indexes").mkdir(parents=True, exist_ok=True)
+    write_vault_manifest(vault, heal_pending=True)
 
     pushed: list[dict] = []
     ctrl = ControlDaemon(push_sink=pushed.append)

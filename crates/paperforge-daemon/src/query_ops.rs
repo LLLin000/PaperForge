@@ -2418,16 +2418,16 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
     if !fallback_needed {
         let manifest_path = dot_pf.join("vault-manifest.json");
         if manifest_path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&manifest_path) {
-                if let Ok(mut mval) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(obj) = mval.as_object_mut() {
-                        obj.insert("heavy_cutover_pending".to_string(), Value::Bool(false));
-                        if let Ok(bytes) = serde_json::to_vec_pretty(&mval) {
-                            let _ = atomic_write_bytes(&manifest_path, &bytes);
-                        }
-                    }
-                }
-            }
+            let raw = fs::read_to_string(&manifest_path)
+                .map_err(|e| format!("Could not read migration status: {e}"))?;
+            let mut manifest: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid migration status: {e}"))?;
+            let obj = manifest.as_object_mut().ok_or("Invalid migration status")?;
+            obj.insert("heavy_cutover_pending".to_string(), Value::Bool(false));
+            let bytes = serde_json::to_vec_pretty(&manifest)
+                .map_err(|e| format!("Could not serialize migration status: {e}"))?;
+            atomic_write_bytes(&manifest_path, &bytes)
+                .map_err(|e| format!("Could not save migration status: {e}"))?;
         }
     }
 

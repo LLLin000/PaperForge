@@ -124,6 +124,12 @@ pub struct QuarantinedPaperItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct NeedsReOcrItem {
+    pub zotero_key: String,
+    pub reason_code: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct VaultOcrUpgradeReport {
     pub ocr_atoms: OcrAtomCounts,
     pub target_engine_version: String,
@@ -141,6 +147,7 @@ pub struct VaultOcrUpgradeReport {
     pub rule_summaries: BTreeMap<String, RuleUpgradeSummary>,
     pub derived_only_keys: Vec<String>,
     pub quarantined_items: Vec<QuarantinedPaperItem>,
+    pub needs_re_ocr_items: Vec<NeedsReOcrItem>,
     pub candidates: Vec<UpgradeCandidateItem>,
 }
 
@@ -501,6 +508,7 @@ pub fn evaluate_vault_ocr_upgrades(
     let mut by_rule: BTreeMap<String, usize> = BTreeMap::new();
     let mut derived_only_keys: Vec<String> = Vec::new();
     let mut quarantined_items: Vec<QuarantinedPaperItem> = Vec::new();
+    let mut needs_re_ocr_items: Vec<NeedsReOcrItem> = Vec::new();
     let mut candidates: Vec<UpgradeCandidateItem> = Vec::new();
     let mut state_counts = OcrUpgradeStateCounts {
         up_to_date: 0,
@@ -551,6 +559,19 @@ pub fn evaluate_vault_ocr_upgrades(
                     || row_info.err_class == "source_missing"
                 {
                     state_counts.needs_re_ocr += 1;
+                    if needs_re_ocr_items.len() < MAX_CANDIDATES_IN_PLAN {
+                        let reason_code = if row_info.err_class == "source_missing" {
+                            "source_missing"
+                        } else if !row_info.tier0_intact {
+                            "tier0_missing"
+                        } else {
+                            "re_ocr_needed"
+                        };
+                        needs_re_ocr_items.push(NeedsReOcrItem {
+                            zotero_key: row_info.key.clone(),
+                            reason_code: reason_code.to_string(),
+                        });
+                    }
                     return;
                 }
                 if matched.is_empty() {
@@ -745,6 +766,7 @@ pub fn evaluate_vault_ocr_upgrades(
 
             derived_only_keys.sort();
             quarantined_items.sort_by(|a, b| a.zotero_key.cmp(&b.zotero_key));
+            needs_re_ocr_items.sort_by(|a, b| a.zotero_key.cmp(&b.zotero_key));
             candidates.sort_by(|a, b| a.zotero_key.cmp(&b.zotero_key));
             if candidates.len() > MAX_CANDIDATES_IN_PLAN {
                 candidates.truncate(MAX_CANDIDATES_IN_PLAN);
@@ -788,6 +810,7 @@ pub fn evaluate_vault_ocr_upgrades(
         rule_summaries,
         derived_only_keys,
         quarantined_items,
+        needs_re_ocr_items,
         candidates,
     }
 }
@@ -971,16 +994,25 @@ mod tests {
             [],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO ocr_catalog (zotero_key, salvage_action, tier0_truth_intact) VALUES ('VET2', 're_ocr_needed', 0);",
+            [],
+        )
+        .unwrap();
 
         let m = test_manifest();
         let report = evaluate_vault_ocr_upgrades(&tmp, Some(&conn), &m);
-        assert_eq!(report.ocr_atoms.total, 1);
+        assert_eq!(report.ocr_atoms.total, 2);
         assert_eq!(report.ocr_atoms.current, 1);
         assert_eq!(report.upgradeable_count, 1);
         assert_eq!(report.derived_only_count, 1);
         assert_eq!(report.candidates.len(), 1);
         assert_eq!(report.candidates[0].zotero_key, "VET1");
         assert_eq!(report.derived_only_keys, vec!["VET1".to_string()]);
+        assert_eq!(report.needs_re_ocr_count, 1);
+        assert_eq!(report.needs_re_ocr_items.len(), 1);
+        assert_eq!(report.needs_re_ocr_items[0].zotero_key, "VET2");
+        assert_eq!(report.needs_re_ocr_items[0].reason_code, "tier0_missing");
         assert!(report.rule_summaries.contains_key("table_assoc_v2_page_aware_family"));
 
         // Verify handle_ocr_upgrades_native works in both vault and paper scopes

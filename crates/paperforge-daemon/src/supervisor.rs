@@ -3195,19 +3195,13 @@ impl NativeControlDaemon {
         } else {
             (ocr_done - embedded_papers).max(0) + stale_papers
         };
-        let build_current = if active_tot > 0 {
-            active_cur
-        } else if shadow_matches_config && shadow_tot > 0 {
-            shadow_cur
+        // The eligible library count is not a denominator for work in flight.
+        let (build_current, build_total) = if active_tot > 0 && (0..=active_tot).contains(&active_cur) {
+            (active_cur, active_tot)
+        } else if shadow_matches_config && shadow_tot > 0 && (0..=shadow_tot).contains(&shadow_cur) {
+            (shadow_cur, shadow_tot)
         } else {
-            0
-        };
-        let build_total = if active_tot > 0 {
-            active_tot
-        } else if shadow_matches_config && shadow_tot > 0 {
-            shadow_tot
-        } else {
-            ocr_done
+            (0, 0)
         };
         let external_build_pid = if active_job_kind.is_empty()
             && shadow_status == "running"
@@ -4115,6 +4109,7 @@ mod tests {
         assert_eq!(st_paused["paused"], json!(true));
         assert_eq!(st_paused["is_model_switch"], json!(true));
         assert_eq!(st_paused["pending_papers"], json!(2));
+        assert_eq!(st_paused["build_total"], json!(0), "library size is not build progress");
 
         sup.set_auto_embed_paused(&vault, false);
         assert!(!sup.is_auto_embed_paused(&vault));

@@ -364,90 +364,101 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     vi.useRealTimers();
   });
 
-  it("renders manual rebuild confirmation, running pause button, and paused resume button calmly", async () => {
-    setLanguage({} as never, "zh");
-    let statusObj: Record<string, unknown> = {
-      enabled: true,
-      provider_type: "onnx_local",
-      status: "ready",
-      model_ready: true,
-      active_ep: "CPUExecutionProvider",
-      active_job_kind: "",
-      pending_papers: 947,
-      ocr_done: 947,
-      is_model_switch: true,
-      needs_manual_rebuild: true,
-      paused: false,
-      estimated_minutes: 79,
-      error: "",
-    };
-    const pauseAutoEmbed = vi.fn(async () => {
-      statusObj = {
-        ...statusObj,
+  it.each([12, 1328])(
+    "renders vector build and pause controls with a reported count of %i",
+    async (current) => {
+      setLanguage({} as never, "zh");
+      let statusObj: Record<string, unknown> = {
+        enabled: true,
+        provider_type: "onnx_local",
+        status: "ready",
+        model_ready: true,
+        active_ep: "CPUExecutionProvider",
         active_job_kind: "",
-        needs_manual_rebuild: false,
-        paused: true,
-      };
-      return { paused: true, cancelled: 1 };
-    });
-    const resumeAutoEmbed = vi.fn(async () => {
-      statusObj = {
-        ...statusObj,
-        active_job_kind: "embed",
-        build_current: 12,
-        build_total: 947,
-        needs_manual_rebuild: false,
+        pending_papers: 947,
+        ocr_done: 947,
+        is_model_switch: true,
+        needs_manual_rebuild: true,
         paused: false,
+        estimated_minutes: 79,
+        error: "",
       };
-      return { started: true };
-    });
+      const pauseAutoEmbed = vi.fn(async () => {
+        statusObj = {
+          ...statusObj,
+          active_job_kind: "",
+          needs_manual_rebuild: false,
+          paused: true,
+        };
+        return { paused: true, cancelled: 1 };
+      });
+      const resumeAutoEmbed = vi.fn(async () => {
+        statusObj = {
+          ...statusObj,
+          active_job_kind: "embed",
+          build_current: current,
+          build_total: 937,
+          needs_manual_rebuild: false,
+          paused: false,
+        };
+        return { started: true };
+      });
 
-    const plugin = {
-      settings: {
-        local_embedding_enabled: true,
-        vector_db_provider_type: "onnx_local",
-      },
-      saveSettings: vi.fn(async () => undefined),
-      getClient: () => ({
-        getLocalEmbedStatus: async () => statusObj,
-        pauseAutoEmbed,
-        resumeAutoEmbed,
-      }),
-    };
-    const tab = new PaperForgeSettingTab({} as never, plugin as never);
-    const host = document.createElement("div");
-    (
-      tab as unknown as {
-        _renderLocalEmbeddingCard: (h: HTMLElement, z: boolean) => void;
+      const plugin = {
+        settings: {
+          local_embedding_enabled: true,
+          vector_db_provider_type: "onnx_local",
+        },
+        saveSettings: vi.fn(async () => undefined),
+        getClient: () => ({
+          getLocalEmbedStatus: async () => statusObj,
+          pauseAutoEmbed,
+          resumeAutoEmbed,
+        }),
+      };
+      const tab = new PaperForgeSettingTab({} as never, plugin as never);
+      const host = document.createElement("div");
+      (
+        tab as unknown as {
+          _renderLocalEmbeddingCard: (h: HTMLElement, z: boolean) => void;
+        }
+      )._renderLocalEmbeddingCard(host, true);
+      await new Promise((r) => setTimeout(r, 20));
+
+      const startBtn = host.querySelector(
+        '[data-pf-testid="local-embed-start-btn"]'
+      ) as HTMLButtonElement;
+      expect(startBtn).not.toBeNull();
+      expect(host.textContent).toContain("947");
+      expect(host.textContent).toContain("79");
+      startBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(resumeAutoEmbed).toHaveBeenCalledTimes(1);
+
+      const pauseBtn = host.querySelector(
+        '[data-pf-testid="local-embed-pause-btn"]'
+      ) as HTMLButtonElement;
+      expect(pauseBtn).not.toBeNull();
+      if (current <= 937) {
+        expect(host.textContent).toContain("12/937");
+      } else {
+        expect(host.textContent).toContain("正在构建本地语义索引");
+        expect(host.textContent).not.toContain("1328/937");
+        expect(
+          host.querySelector(".pf-local-embed-progress")?.hasAttribute("hidden")
+        ).toBe(true);
       }
-    )._renderLocalEmbeddingCard(host, true);
-    await new Promise((r) => setTimeout(r, 20));
+      pauseBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(pauseAutoEmbed).toHaveBeenCalledTimes(1);
 
-    const startBtn = host.querySelector(
-      '[data-pf-testid="local-embed-start-btn"]'
-    ) as HTMLButtonElement;
-    expect(startBtn).not.toBeNull();
-    expect(host.textContent).toContain("947");
-    expect(host.textContent).toContain("79");
-    startBtn.click();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(resumeAutoEmbed).toHaveBeenCalledTimes(1);
-
-    const pauseBtn = host.querySelector(
-      '[data-pf-testid="local-embed-pause-btn"]'
-    ) as HTMLButtonElement;
-    expect(pauseBtn).not.toBeNull();
-    expect(host.textContent).toContain("12/947");
-    pauseBtn.click();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(pauseAutoEmbed).toHaveBeenCalledTimes(1);
-
-    const resumeBtn = host.querySelector(
-      '[data-pf-testid="local-embed-resume-btn"]'
-    ) as HTMLButtonElement;
-    expect(resumeBtn).not.toBeNull();
-    expect(host.textContent).toContain("已暂停本地向量构建");
-  });
+      const resumeBtn = host.querySelector(
+        '[data-pf-testid="local-embed-resume-btn"]'
+      ) as HTMLButtonElement;
+      expect(resumeBtn).not.toBeNull();
+      expect(host.textContent).toContain("已暂停本地向量构建");
+    }
+  );
 
   it("renders inline Zotero folder picker and error retry button inside _renderLibraryDetail", async () => {
     setLanguage({} as never, "zh");

@@ -55,6 +55,7 @@ import {
   renderStorageMigrationMaintenanceSection,
 } from "../src/views/upgrade-modal";
 import type { VaultUpgradePlanDto } from "../src/client";
+import { t } from "../src/i18n";
 
 function attachDomHelpers(): void {
   const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
@@ -867,7 +868,7 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
     }
   });
 
-  it("triggers heavy cutover via backend is_heavy_cutover + tier1_evidence fallback even below app.vault file threshold, and uses Scheme A parent-exit quit+relaunch when armed", async () => {
+  it("resumes a pending heavy cutover without rerunning the first migration and closes the real window even without an app:quit command", async () => {
     const mockApp = {
       appId: "testvaultheavy99",
       vault: {
@@ -888,6 +889,7 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
       is_heavy_cutover: true,
       heavy_dir_entries: 952,
     };
+    planNoDirectLegacyField.manifest_state = { heavy_cutover_pending: true };
 
     const vaultUpgradeApply = vi
       .fn()
@@ -898,6 +900,7 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
     const vaultUpgradeFinalizeHeavyCutover = vi.fn();
     const onBeforeHeavyReload = vi.fn().mockResolvedValue(undefined);
 
+    const closeWindow = vi.spyOn(window, "close").mockImplementation(() => {});
     const origExecPath = process.execPath;
     Object.defineProperty(process, "execPath", {
       value: "D:\\programs\\Obsidian\\Obsidian.exe",
@@ -916,11 +919,9 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
       );
       modal.open();
 
-      expect(
-        modal.contentEl.querySelector(
-          '[data-pf-testid="upgrade-heavy-vault-notice"]'
-        )
-      ).not.toBeNull();
+      expect(modal.contentEl.textContent).toContain(
+        t("upgrade_finalize_title")
+      );
 
       (
         modal.contentEl.querySelector(
@@ -928,18 +929,8 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
         ) as HTMLButtonElement
       ).click();
 
-      await vi.waitFor(() =>
-        expect(mockApp.commands.executeCommandById).toHaveBeenCalledWith(
-          "app:quit"
-        )
-      );
-
-      expect(vaultUpgradeApply).toHaveBeenCalledWith(
-        expect.objectContaining({
-          fastCutover: true,
-          deferHeavyDirs: true,
-        })
-      );
+      await vi.waitFor(() => expect(closeWindow).toHaveBeenCalledOnce());
+      expect(vaultUpgradeApply).not.toHaveBeenCalled();
       expect(vaultUpgradeFinalizeOnParentExit).toHaveBeenCalledWith(
         expect.objectContaining({
           legacyDir: "System/PaperForge",
@@ -949,10 +940,40 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
       );
       expect(vaultUpgradeFinalizeHeavyCutover).not.toHaveBeenCalled();
     } finally {
+      closeWindow.mockRestore();
       Object.defineProperty(process, "execPath", {
         value: origExecPath,
         configurable: true,
       });
     }
+  });
+
+  it("keeps the confirmation open on incomplete finalization and allows retry", async () => {
+    const executeCommandById = vi.fn();
+    const finalize = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false })
+      .mockResolvedValueOnce({ ok: true });
+    const modal = new PaperForgeUpgradeModal(
+      { vault: { adapter: {} }, commands: { executeCommandById } } as never,
+      { vaultUpgradeFinalizeHeavyCutover: finalize } as never,
+      sampleVeteranPlan({ manifest_state: { heavy_cutover_pending: true } })
+    );
+    modal.open();
+    const apply = modal.contentEl.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="upgrade-apply-btn"]'
+    )!;
+    apply.click();
+    await vi.waitFor(() =>
+      expect(
+        modal.contentEl.querySelector(".pf-upgrade-error-msg")
+      ).not.toBeNull()
+    );
+    expect(executeCommandById).not.toHaveBeenCalled();
+    expect(apply.disabled).toBe(false);
+    apply.click();
+    await vi.waitFor(() =>
+      expect(executeCommandById).toHaveBeenCalledWith("app:reload")
+    );
   });
 });

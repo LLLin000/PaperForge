@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import PaperForgePlugin from "../src/main";
+import PaperForgePlugin, { type ActiveBackgroundTask } from "../src/main";
 import { setLanguage, t } from "../src/i18n";
 
 interface FakeJob {
@@ -87,6 +87,54 @@ describe("daemon index.run activity projection", () => {
     setLanguage("en");
   });
 
+  it("keeps per-paper OCR progress through result events and the 50-paper boundary", async () => {
+    const keys = Array.from({ length: 51 }, (_, index) => `P${index + 1}`);
+    const observed: ActiveBackgroundTask[] = [];
+    const host = {
+      ...makeHost({}),
+      _ocrAutoUpgradeInFlight: false,
+      _recordDaemonNotice: () => undefined,
+      _scheduleThrottledSettingsRefresh: () => undefined,
+      getActiveBackgroundTasks: () => [],
+      getClient: () => ({
+        isOperationActive: () => false,
+        daemonOcrUpgrades: async () => ({
+          derived_only_count: keys.length,
+          derived_only_keys: keys,
+          target_engine_version: "test",
+        }),
+        runAction: async (
+          req: { scope: { keys: string[] } },
+          opts: {
+            onEvent: (ev: {
+              event: string;
+              current?: number;
+              item_id?: string;
+            }) => void;
+          }
+        ) => {
+          const batch = req.scope.keys;
+          for (const [i, key] of batch.entries()) {
+            opts.onEvent({ event: "progress", current: i + 1, item_id: key });
+            opts.onEvent({ event: "item_result", item_id: key });
+            observed.push(tasksOf(host)[0]);
+          }
+          return { ok: true, payload: { data: { rebuilt: batch } } };
+        },
+      }),
+    };
+    await PaperForgePlugin.prototype.checkAndMaybeAutoUpgradeOcr.call(
+      host as never
+    );
+    expect(observed).toMatchObject(
+      keys.map((_, i) => ({
+        kind: "ocr",
+        label: t("activity_ocr_local_upgrade"),
+        current: i + 1,
+        total: 51,
+      }))
+    );
+  });
   it("maps a daemon index.run to one index activity, never sync", () => {
     const tasks = tasksOf(
       makeHost({

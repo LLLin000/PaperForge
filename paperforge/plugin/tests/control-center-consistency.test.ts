@@ -100,6 +100,7 @@ describe("Control Center status consistency & refresh coalescing", () => {
       getClient: vi.fn().mockReturnValue(null),
       getRuntimeStatus: vi.fn().mockReturnValue(null),
       isHealing: vi.fn().mockReturnValue(false),
+      getUpgradePlanCache: vi.fn().mockReturnValue(null),
     };
 
     const tab = new PaperForgeSettingTab(app, plugin as never);
@@ -146,6 +147,17 @@ describe("Control Center status consistency & refresh coalescing", () => {
     expect(memBadge?.textContent).toBe("待重建");
     expect(memBadge?.className).toContain("pf-badge--action-required");
     expect(memBadge?.className).not.toContain("pf-badge--ready");
+
+    plugin.getUpgradePlanCache.mockReturnValue({
+      manifest_state: { heavy_cutover_pending: true },
+    });
+    host.replaceChildren();
+    (
+      tab as unknown as { _renderControlCenter: (el: HTMLElement) => void }
+    )._renderControlCenter(host);
+    const pendingOcr = host.querySelector('[data-module="ocr"]')?.textContent;
+    expect(pendingOcr).toContain("历史 OCR 结果待迁移");
+    expect(pendingOcr).not.toMatch(/\d+\/1358/);
   });
 
   it("coalesces cached _refreshAllReadModels updates into a single atomic display() redraw", async () => {

@@ -184,4 +184,32 @@ describe("DS-4 Local Asset Upgrade Card", () => {
     retryBtn.click();
     expect(onRetry).toHaveBeenCalledWith(["5PQ7DI4W"]);
   });
+
+  it("lists re-OCR papers with reasons and triggers the re-OCR callback", () => {
+    setLanguage({} as never, "zh");
+    const root = document.createElement("div");
+    const onReOcr = vi.fn();
+    renderAssetUpgradeCard(root, {
+      isRunning: false,
+      localRebuildable: 0,
+      totalPapers: 972,
+      needsReOcrCount: 19,
+      needsReOcrItems: [
+        { zotero_key: "6DE9NJNU", reason_code: "tier0_missing" },
+        { zotero_key: "FTEQKYS9", reason_code: "source_missing" },
+      ],
+      onReOcrNeeds: onReOcr,
+    });
+    expect(root.textContent).toContain("19 篇需重新解析 OCR");
+    expect(root.textContent).toContain("6DE9NJNU");
+    expect(root.textContent).toContain("原始 OCR 结果缺失");
+    expect(root.textContent).toContain("FTEQKYS9");
+    expect(root.textContent).toContain("缺少 PDF 来源");
+    const btn = root.querySelector(
+      '[data-pf-testid="ocr-reocr-btn"]'
+    ) as HTMLButtonElement;
+    expect(btn).not.toBeNull();
+    btn.click();
+    expect(onReOcr).toHaveBeenCalledWith(["6DE9NJNU", "FTEQKYS9"]);
+  });
 });

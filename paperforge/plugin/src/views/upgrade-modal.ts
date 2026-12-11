@@ -297,6 +297,7 @@ export class PaperForgeUpgradeModal extends Modal {
   private _render(): void {
     const { contentEl } = this;
     contentEl.empty();
+    const finishing = this._plan.manifest_state?.heavy_cutover_pending === true;
     contentEl.addClass("pf-upgrade-modal");
 
     // ── Header ──
@@ -306,46 +307,44 @@ export class PaperForgeUpgradeModal extends Modal {
     const titleWrap = head.createDiv({ cls: "pf-upgrade-modal-title-wrap" });
     titleWrap.createEl("h2", {
       cls: "pf-upgrade-modal-title",
-      text: t("upgrade_modal_title"),
+      text: t(finishing ? "upgrade_finalize_title" : "upgrade_modal_title"),
     });
     titleWrap.createEl("p", {
       cls: "pf-upgrade-modal-promise",
-      text: t("upgrade_modal_promise"),
+      text: t(finishing ? "upgrade_finalize_desc" : "upgrade_modal_promise"),
     });
 
-    // ── Compact Metric Strip (.pf-tnum) ──
-    const census = (this._plan?.census ?? {}) as Record<
-      string,
-      Record<string, number>
-    >;
-    const summary = (this._plan?.summary ?? {}) as {
-      ocr_atoms?: {
-        backfill_from_result_json?: number;
-        rebuild_derived_local?: number;
-      };
-      auto_count?: number;
-    };
-    const wsCount = Number(census?.pf_canonical?.workspaces ?? 0);
-    const salvageCount =
-      Number(summary?.ocr_atoms?.backfill_from_result_json ?? 0) +
-      Number(summary?.ocr_atoms?.rebuild_derived_local ?? 0);
-    const autoCount = Number(summary?.auto_count ?? 0);
-
-    const metrics = contentEl.createDiv({
-      cls: "pf-upgrade-metrics",
-      attr: { "data-pf-testid": "upgrade-metrics" },
-    });
-    const addMetric = (label: string, val: string) => {
-      const cell = metrics.createDiv({ cls: "pf-upgrade-metric-cell" });
-      cell.createEl("span", {
-        cls: "pf-upgrade-metric-val pf-tnum",
-        text: val,
+    if (!finishing) {
+      const census = this._plan.census as Record<
+        string,
+        Record<string, number>
+      >;
+      const summary = this._plan.summary;
+      const stats = [
+        ["upgrade_metric_workspaces", census?.pf_canonical?.workspaces ?? 0],
+        ["upgrade_metric_auto", summary?.auto_count ?? 0],
+        [
+          "upgrade_metric_salvage",
+          Number(summary?.ocr_atoms?.backfill_from_result_json ?? 0) +
+            Number(summary?.ocr_atoms?.rebuild_derived_local ?? 0),
+        ],
+      ] as const;
+      const metrics = contentEl.createDiv({
+        cls: "pf-upgrade-metrics",
+        attr: { "data-pf-testid": "upgrade-metrics" },
       });
-      cell.createEl("span", { cls: "pf-upgrade-metric-label", text: label });
-    };
-    addMetric(t("upgrade_metric_workspaces"), String(wsCount));
-    addMetric(t("upgrade_metric_auto"), String(autoCount));
-    addMetric(t("upgrade_metric_salvage"), String(salvageCount));
+      for (const [label, value] of stats) {
+        const cell = metrics.createDiv({ cls: "pf-upgrade-metric-cell" });
+        cell.createEl("span", {
+          cls: "pf-upgrade-metric-val pf-tnum",
+          text: String(value),
+        });
+        cell.createEl("span", {
+          cls: "pf-upgrade-metric-label",
+          text: t(label),
+        });
+      }
+    }
 
     // ── Optional Single-Question Blocker Card (only if file locked / corrupt JSON) ──
     const blockers = this._blockingIssues();
@@ -375,7 +374,10 @@ export class PaperForgeUpgradeModal extends Modal {
       });
       retryBtn.addEventListener("click", () => {
         void (async () => {
-          const refreshed = await this._client.vaultUpgradePlan();
+          const refreshed = await this._client.vaultUpgradePlan(
+            finishing ? { fast: true } : undefined
+          );
+          if (this._closed) return;
           this._plan = refreshed;
           this._render();
           if (this._blockingIssues().length > 0) {
@@ -390,7 +392,7 @@ export class PaperForgeUpgradeModal extends Modal {
     }
 
     // ── Iceberg Progressive Disclosure ──
-    const autoItems = this._plan?.category_a_auto ?? [];
+    const autoItems = finishing ? [] : (this._plan.category_a_auto ?? []);
     if (autoItems.length > 0) {
       const discWrap = contentEl.createDiv({ cls: "pf-upgrade-disclosure" });
       const toggleBtn = discWrap.createEl("button", {
@@ -465,7 +467,7 @@ export class PaperForgeUpgradeModal extends Modal {
     }
 
     // ── Non-blocking Category-B Follow-up Items (e.g., .env migration, Chroma rebuild, Skill Hub) ──
-    const followups = this._plan?.category_b_reconfig ?? [];
+    const followups = finishing ? [] : (this._plan.category_b_reconfig ?? []);
     if (followups.length > 0) {
       const fuWrap = contentEl.createDiv({
         cls: "pf-upgrade-followup",
@@ -508,7 +510,7 @@ export class PaperForgeUpgradeModal extends Modal {
     }
 
     // ── Veteran Zotero Source Mode & Folder Scope Confirmation ──
-    if (this._callbacks.zoteroContext) {
+    if (!finishing && this._callbacks.zoteroContext) {
       this._zoteroSectionEl = contentEl.createDiv({
         cls: "pf-upgrade-zotero-section",
         attr: { "data-pf-testid": "upgrade-zotero-section" },
@@ -519,14 +521,13 @@ export class PaperForgeUpgradeModal extends Modal {
     }
 
     const legacyEngineDir = resolveLegacyEngineDir(this._plan);
-    this._legacyIndexedCount = countLegacyIndexedFiles(
-      this.app,
-      legacyEngineDir
-    );
+    this._legacyIndexedCount = finishing
+      ? 0
+      : countLegacyIndexedFiles(this.app, legacyEngineDir);
     const isHeavyVault =
       Boolean(this._plan?.provenance?.is_heavy_cutover) ||
       this._legacyIndexedCount >= HEAVY_LEGACY_INDEXED_FILE_THRESHOLD;
-    if (isHeavyVault) {
+    if (!finishing && isHeavyVault) {
       const heavyDisplayCount = Math.max(
         this._legacyIndexedCount,
         Number(this._plan?.provenance?.heavy_dir_entries ?? 0)
@@ -551,7 +552,7 @@ export class PaperForgeUpgradeModal extends Modal {
     // ── Footer Actions (Single Primary CTA discipline) ──
     const footer = contentEl.createDiv({ cls: "pf-upgrade-modal-footer" });
     const deferBtn = footer.createEl("button", {
-      cls: "pf-action-btn",
+      cls: "pf-action-btn pf-action-btn--secondary",
       type: "button",
       text: t("upgrade_btn_defer"),
       attr: { "data-pf-testid": "upgrade-defer-btn" },
@@ -565,7 +566,7 @@ export class PaperForgeUpgradeModal extends Modal {
     const applyBtn = footer.createEl("button", {
       cls: "paperforge-contextual-btn primary pf-upgrade-primary-btn",
       type: "button",
-      text: t("upgrade_btn_apply"),
+      text: t(finishing ? "upgrade_finalize_btn" : "upgrade_btn_apply"),
       attr: { "data-pf-testid": "upgrade-apply-btn" },
     });
     applyBtn.addEventListener("click", () => {
@@ -800,7 +801,8 @@ export class PaperForgeUpgradeModal extends Modal {
     deferBtn: HTMLButtonElement,
     statusSlot: HTMLElement
   ): Promise<void> {
-    const zctx = this._callbacks.zoteroContext;
+    const finishing = this._plan.manifest_state?.heavy_cutover_pending === true;
+    const zctx = finishing ? undefined : this._callbacks.zoteroContext;
     if (
       zctx &&
       this._zoteroMode === "sqlite" &&
@@ -842,7 +844,9 @@ export class PaperForgeUpgradeModal extends Modal {
     });
     const stageLabelEl = progressHeader.createSpan({
       cls: "pf-upgrade-progress-stage",
-      text: t("upgrade_progress_phase1"),
+      text: t(
+        finishing ? "upgrade_finalize_progress" : "upgrade_progress_phase1"
+      ),
       attr: { "data-pf-testid": "upgrade-progress-stage" },
     });
     const elapsedEl = progressHeader.createSpan({
@@ -881,6 +885,10 @@ export class PaperForgeUpgradeModal extends Modal {
     const legacyEngineDir = resolveLegacyEngineDir(this._plan);
 
     try {
+      if (finishing) {
+        await this._finishHeavyCutover(legacyEngineDir);
+        return;
+      }
       const applyOpts: {
         fastCutover: true;
         deferHeavyDirs?: boolean;
@@ -946,52 +954,7 @@ export class PaperForgeUpgradeModal extends Modal {
         pct = 90;
         setBarWidthPct(90);
         stageLabelEl.setText(t("upgrade_progress_heavy_reload"));
-        await this._callbacks.onBeforeHeavyReload?.();
-        await clearCurrentVaultIndexedDbCache(this.app, 500);
-        if (this._closed) return;
-        const canQuitRelaunch =
-          typeof this._client.vaultUpgradeFinalizeOnParentExit === "function" &&
-          typeof process !== "undefined" &&
-          typeof process.pid === "number" &&
-          process.pid > 0 &&
-          typeof process.execPath === "string" &&
-          process.execPath.toLowerCase().includes("obsidian");
-        if (canQuitRelaunch) {
-          const vaultBase = (
-            this.app.vault.adapter as unknown as { basePath?: string }
-          )?.basePath;
-          const relaunchUri = vaultBase
-            ? `obsidian://open?path=${encodeURIComponent(vaultBase)}`
-            : undefined;
-          const armed = await this._client.vaultUpgradeFinalizeOnParentExit!({
-            legacyDir: legacyEngineDir ?? undefined,
-            parentPid: process.pid,
-            relaunchExe: process.execPath,
-            relaunchUri,
-          }).catch(() => ({ ok: false, armed: false }));
-          if (armed.ok && armed.armed) {
-            this._clearProgressTimer();
-            setBarWidthPct(100);
-            this.close();
-            const cmdApp = this.app as unknown as {
-              commands?: { executeCommandById?: (id: string) => unknown };
-            };
-            if (typeof cmdApp?.commands?.executeCommandById === "function") {
-              cmdApp.commands.executeCommandById("app:quit");
-            } else {
-              triggerObsidianReload(this.app);
-            }
-            return;
-          }
-        }
-        await this._client.vaultUpgradeFinalizeHeavyCutover(
-          legacyEngineDir ?? undefined
-        );
-        if (this._closed) return;
-        this._clearProgressTimer();
-        setBarWidthPct(100);
-        this.close();
-        triggerObsidianReload(this.app);
+        await this._finishHeavyCutover(legacyEngineDir);
         return;
       }
 
@@ -1004,7 +967,9 @@ export class PaperForgeUpgradeModal extends Modal {
         .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
         .catch(() => ({ accepted: false }));
       if (!sub.accepted) {
-        void this._client
+        // No daemon job will signal completion, so the direct heal must
+        // finish here before onUpgraded triggers the first sync.
+        await this._client
           .vaultUpgradeHeal({ backfillOcr: true })
           .catch(() => undefined);
       }
@@ -1041,6 +1006,49 @@ export class PaperForgeUpgradeModal extends Modal {
       applyBtn.setText(t("upgrade_btn_retry"));
       this._busy = false;
     }
+  }
+
+  private async _finishHeavyCutover(
+    legacyEngineDir: string | null
+  ): Promise<void> {
+    await this._callbacks.onBeforeHeavyReload?.();
+    await clearCurrentVaultIndexedDbCache(this.app, 500);
+    if (this._closed) return;
+    const adapter = this.app.vault.adapter;
+    const vaultBase =
+      adapter && "basePath" in adapter && typeof adapter.basePath === "string"
+        ? adapter.basePath
+        : undefined;
+    if (
+      vaultBase &&
+      typeof process !== "undefined" &&
+      process.execPath.toLowerCase().includes("obsidian") &&
+      typeof this._client.vaultUpgradeFinalizeOnParentExit === "function"
+    ) {
+      const armed = await this._client.vaultUpgradeFinalizeOnParentExit({
+        legacyDir: legacyEngineDir ?? undefined,
+        parentPid: process.pid,
+        relaunchExe: process.execPath,
+        relaunchUri: `obsidian://open?path=${encodeURIComponent(vaultBase)}`,
+      });
+      if (this._closed) return;
+      if (armed.ok && armed.armed) {
+        this.close();
+        // Settings can be a separate window. Close the vault workspace,
+        // not the Settings popout that happened to render this modal.
+        const vaultWindow =
+          this.app.workspace?.containerEl?.ownerDocument.defaultView;
+        (vaultWindow ?? window).close();
+        return;
+      }
+    }
+    const result = await this._client.vaultUpgradeFinalizeHeavyCutover(
+      legacyEngineDir ?? undefined
+    );
+    if (this._closed) return;
+    if (!result.ok) throw new Error(t("upgrade_err_incomplete"));
+    this.close();
+    triggerObsidianReload(this.app);
   }
 }
 

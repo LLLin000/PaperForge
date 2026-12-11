@@ -3,6 +3,7 @@ from __future__ import annotations
 import json as _sync_progress_json
 import logging
 import re
+import sqlite3
 import sys as _sync_progress_sys
 from pathlib import Path
 
@@ -477,15 +478,23 @@ class SyncService:
             )
         return None
 
-    def _clear_post_upgrade_sync_pending_if_set(self) -> None:
-        try:
-            from paperforge.services.vault_engine import read_vault_manifest, write_vault_manifest
+    def _finish_post_upgrade_sync(self) -> None:
+        from paperforge.services.vault_engine import read_vault_manifest, write_vault_manifest
 
-            mf = read_vault_manifest(self.vault)
-            if isinstance(mf, dict) and mf.get("post_upgrade_sync_pending") is True:
-                write_vault_manifest(self.vault, post_upgrade_sync_pending=False)
-        except Exception:
-            pass
+        mf = read_vault_manifest(self.vault)
+        if not mf or mf.get("post_upgrade_sync_pending") is not True:
+            return
+
+        # Heal can create the search DB before Zotero has populated the formal
+        # index. Project the first synced index before declaring the vault ready.
+        from paperforge.memory.refresh import refresh_papers
+        from paperforge.worker.asset_index import read_index
+
+        index = read_index(self.vault)
+        entries = index.get("items", []) if isinstance(index, dict) else index if isinstance(index, list) else []
+        if entries and refresh_papers(self.vault, entries) != len(entries):
+            raise ValueError("First sync could not publish all papers to the search index.")
+        write_vault_manifest(self.vault, post_upgrade_sync_pending=False)
 
     def _check_fastpath_preflight(self, *, all_collections: bool = False) -> tuple[dict[str, Path] | None, PFResult | None]:
         """Delegate to bottom-defined helper."""
@@ -521,8 +530,20 @@ class SyncService:
                     rebuild_index=rebuild_index,
                     all_collections=all_collections,
                 )
-                if res.ok:
-                    self._clear_post_upgrade_sync_pending_if_set()
+                if res.ok and not selection_only and not index_only:
+                    try:
+                        self._finish_post_upgrade_sync()
+                    except (OSError, sqlite3.Error, ValueError) as exc:
+                        return PFResult(
+                            ok=False,
+                            command="sync",
+                            version=__version__,
+                            error=PFError(
+                                code=ErrorCode.SYNC_FAILED,
+                                message=f"Could not finish post-upgrade sync: {exc}",
+                                details={"phase": "post_upgrade_sync"},
+                            ),
+                        )
                 return res
         except VaultOperationConflictError as exc:
             err_code = (

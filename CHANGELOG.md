@@ -6,6 +6,16 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.31] - 2026-12-11
+
+### Pending Heavy-Cutover Completion, Verified Settlement & Exact-Candidate Desktop Gate
+
+- Pending OCR folder migrations open a confirmation without scanning the whole library again. Confirming moves only the remaining folders, without repeating base migration or changing Zotero settings. Reopening the vault resumes organization and sync.
+- Settings no longer show zero parsed papers while existing OCR results are waiting to move.
+- After an upgrade, organization stays pending until verification passes. The first full Zotero sync also makes papers searchable before clearing the pending state; partial or failed runs stay pending.
+- Cancelling a runtime install now only says “cancelled” when the background job really stopped; detached installs clearly say watching stopped while installation continues, and reopening Settings reattaches without starting a second install.
+- Background Activity distinguishes local OCR upgrades from new OCR and advances as each paper finishes. Vector builds show a fraction only when the worker reports a valid count; successful retries replace stale failure notices.
+
 ---
 
 ## [2.0.30] - 2026-12-11

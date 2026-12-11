@@ -125,6 +125,7 @@ vi.mock("obsidian", () => {
       constructor(msg: string, timeout?: number) {
         noticeCalls.push({ msg, timeout });
       }
+      hide() {}
     },
     Plugin: class {
       app: Record<string, unknown> = {};
@@ -198,6 +199,7 @@ import {
   probeAction,
 } from "../src/constants";
 import PaperForgePlugin from "../src/main";
+import { PaperForgeUpgradeModal } from "../src/views/upgrade-modal";
 import { JSDOM } from "jsdom";
 import { App } from "obsidian";
 import { t, setLanguage } from "../src/i18n";
@@ -2618,6 +2620,28 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       expect(vals).not.toContain(".paperforge/PaperForge");
     } finally {
       existsSpy.mockRestore();
+    }
+  });
+
+  it("opens the pending final migration confirmation without waiting for a full vault scan", () => {
+    const open = vi.spyOn(PaperForgeUpgradeModal.prototype, "open");
+    const pluginLike = {
+      app: { vault: { adapter: {} } },
+      _upgradePlanCache: {
+        fast_summary: true,
+        provenance: { needs_upgrade: true, is_heavy_cutover: true },
+        manifest_state: { heavy_cutover_pending: true },
+      },
+      refreshUpgradePlan: vi.fn(() => new Promise(() => {})),
+      getClient: () => ({}),
+    };
+    try {
+      void PaperForgePlugin.prototype.openUpgradeModal.call(
+        pluginLike as unknown as PaperForgePlugin
+      );
+      expect(open).toHaveBeenCalledOnce();
+    } finally {
+      open.mockRestore();
     }
   });
 

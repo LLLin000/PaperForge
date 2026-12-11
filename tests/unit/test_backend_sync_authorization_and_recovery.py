@@ -280,6 +280,47 @@ def test_heal_pending_blocks_sync_until_heal_cletes_then_clears_flags(tmp_path: 
     mf_after_sync = read_vault_manifest(vault)
     assert mf_after_sync is not None
     assert mf_after_sync.get("post_upgrade_sync_pending") is False
+    with sqlite3.connect(vault / ".paperforge" / "indexes" / "paperforge.db") as conn:
+        result = conn.execute(
+            "SELECT papers.zotero_key FROM paper_fts JOIN papers ON papers.rowid = paper_fts.rowid "
+            "WHERE paper_fts MATCH 'Cartilage'"
+        ).fetchall()
+    assert result == [("ZOTKEY01",)]
+
+
+def test_post_upgrade_sync_pending_settles_only_on_successful_full_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from paperforge.core.result import PFError, PFResult
+
+    zdir = _create_two_collection_zotero_dir(tmp_path)
+    vault = _setup_modern_vault(tmp_path, zdir, '["COLTOP01"]')
+    write_vault_manifest(vault, heal_pending=False, post_upgrade_sync_pending=True)
+
+    for kwargs in ({"selection_only": True}, {"index_only": True}):
+        res = SyncService(vault).run(json_output=True, **kwargs)
+        assert res.ok is True, kwargs
+        manifest = read_vault_manifest(vault)
+        assert manifest is not None and manifest.get("post_upgrade_sync_pending") is True, kwargs
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            SyncService,
+            "_run_locked",
+            lambda self, **k: PFResult(
+                ok=False,
+                command="sync",
+                version="test",
+                error=PFError(code=ErrorCode.SYNC_FAILED, message="forced failure"),
+            ),
+        )
+        failed = SyncService(vault).run(json_output=True)
+    assert failed.ok is False
+    manifest = read_vault_manifest(vault)
+    assert manifest is not None and manifest.get("post_upgrade_sync_pending") is True
+
+    synced = SyncService(vault).run(json_output=True)
+    assert synced.ok is True
+    manifest = read_vault_manifest(vault)
+    assert manifest is not None and manifest.get("post_upgrade_sync_pending") is False
 
 
 def test_atomic_cutover_commits_zotero_config_and_crash_before_manifest_stays_legacy(

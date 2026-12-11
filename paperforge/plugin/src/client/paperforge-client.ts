@@ -593,6 +593,11 @@ export interface OcrQuarantinedPaperDto {
   remediation_en: string;
 }
 
+export interface OcrNeedsReOcrItemDto {
+  zotero_key: string;
+  reason_code?: string;
+}
+
 export interface OcrUpgradesReportDto {
   native_rust?: boolean;
   scope?: "vault" | "paper" | string;
@@ -605,6 +610,7 @@ export interface OcrUpgradesReportDto {
   cloud_ocr_count: number;
   quarantined_count?: number;
   needs_re_ocr_count?: number;
+  needs_re_ocr_items?: OcrNeedsReOcrItemDto[];
   retry_pending_count?: number;
   state_counts?: OcrUpgradeStateCountsDto;
   by_rule?: Record<string, number>;
@@ -3575,12 +3581,11 @@ export class PaperForgeClient {
           return {
             ok: Boolean(parsed.ok),
             moved: Array.isArray(parsed.moved) ? parsed.moved : undefined,
-            fallback_used: Boolean(parsed.fallback_used ?? parsed.data),
+            fallback_used: Boolean(parsed.fallback_used),
           };
         }
       }
-      const res = await this.vaultUpgradeApply({ fastCutover: true });
-      return { ok: Boolean(res.applied), fallback_used: true };
+      return { ok: false };
     } finally {
       this.invalidateCache();
     }

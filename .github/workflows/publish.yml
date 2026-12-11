@@ -140,14 +140,18 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci-cross-os-desktop.yml
 
-  publish:
+  stage-candidate:
     needs: [build-native-daemon, chaos-gate, cross-os-desktop-gate]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       checks: read
       id-token: write
       attestations: write
+    outputs:
+      release_tag: ${{ steps.version_sync.outputs.release_tag }}
+      release_kind: ${{ steps.version_sync.outputs.release_kind }}
+      core_version: ${{ steps.version_sync.outputs.core_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -235,6 +239,7 @@ jobs:
           release_kind = "stable" if phase is None else "prerelease"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"release_tag={tag}\n")
+              output.write(f"core_version={expected_python}\n")
               output.write(f"release_kind={release_kind}\n")
           print(
               f"validated tag={tag} python={expected_python} "
@@ -460,32 +465,6 @@ jobs:
           /tmp/paperforge-release-smoke/bin/python -I -c \
             "import paperforge, paperforge_ocr, openai, sqlite_vec; print('vector+ocr deps ok:', paperforge.__version__, paperforge_ocr.__version__)"
 
-      # ── Gate 4: ONE GitHub Release with fail-closed checksums and idempotent retry.
-      - name: Determine release type
-        id: release_type
-        env:
-          PRE_OVERRIDE: ${{ github.event.inputs.prerelease }}
-        run: |
-          set -euo pipefail
-          if [ "$PRE_OVERRIDE" = "true" ]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          elif [ "$PRE_OVERRIDE" = "false" ]; then
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          else
-            case "${{ steps.version_sync.outputs.release_kind }}" in
-              stable)
-                echo "prerelease=false" >> "$GITHUB_OUTPUT"
-                ;;
-              prerelease)
-                echo "prerelease=true" >> "$GITHUB_OUTPUT"
-                ;;
-              *)
-                echo "::error::version sync did not produce a valid release kind"
-                exit 1
-                ;;
-            esac
-          fi
-
       - name: Download native Rust daemon binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -493,10 +472,172 @@ jobs:
           path: dist-daemon
           merge-multiple: true
 
+      - name: Freeze desktop and Python release assets
+        run: |
+          set -euo pipefail
+          sha256sum paperforge/plugin/{main.js,manifest.json,styles.css} versions.json \
+            dist/*.whl dist/*.tar.gz dist-daemon/paperforge-daemon-* > candidate.SHA256SUMS
+
+      - name: Upload frozen release candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: paperforge-release-candidate
+          path: |
+            candidate.SHA256SUMS
+            paperforge/plugin/main.js
+            paperforge/plugin/manifest.json
+            paperforge/plugin/styles.css
+            versions.json
+            dist/*.whl
+            dist/*.tar.gz
+            dist-daemon/paperforge-daemon-*
+          if-no-files-found: error
+
+  candidate-desktop:
+    name: Verify staged release in real Windows Obsidian
+    needs: [stage-candidate]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      PF_E2E_CORE_VERSION: ${{ needs.stage-candidate.outputs.core_version }}
+      PF_OBSIDIAN_APP_VERSION: '1.15.1'
+      PF_OBSIDIAN_INSTALLER_VERSION: latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: paperforge/plugin/package-lock.json
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: paperforge-release-candidate
+      - name: Check candidate bytes and prepare isolated wheelhouse
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum -c candidate.SHA256SUMS
+          python -m pip install uv playwright psutil
+          wheel=(dist/paperforge-*.whl)
+          ocr=(dist/paperforge_ocr-*.whl)
+          test "${#wheel[@]}" -eq 1 && test -f "${wheel[0]}"
+          test "${#ocr[@]}" -eq 1 && test -f "${ocr[0]}"
+          python -m pip download --only-binary=:all: --dest release-wheelhouse "${wheel[0]}[vector]" "${ocr[0]}"
+          mkdir -p release-desktop-home/.paperforge/runtime/cache/wheels
+          cp "${wheel[0]}" "${ocr[0]}" release-desktop-home/.paperforge/runtime/cache/wheels/
+          python - <<'PY' >> "$GITHUB_ENV"
+          from pathlib import Path
+          print(f"PIP_FIND_LINKS={Path('release-wheelhouse').resolve().as_posix()}")
+          print(f"UV_FIND_LINKS={Path('release-wheelhouse').resolve().as_posix()}")
+          print(f"PAPERFORGE_NATIVE_DAEMON_PATH={Path('dist-daemon/paperforge-daemon-x86_64-pc-windows-msvc.exe').resolve().as_posix()}")
+          print(f"PF_E2E_RUNTIME_HOME={Path('release-desktop-home').resolve().as_posix()}")
+          PY
+      - name: Install desktop test dependencies without rebuilding plugin
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: paperforge/plugin
+      - name: Install exact release from Obsidian first-use UI
+        working-directory: paperforge/plugin
+        shell: bash
+        env:
+          PF_E2E_GREP: first-use journey
+          PAPERFORGE_NO_GITHUB_WHEEL: '1'
+          PIP_NO_INDEX: '1'
+          UV_NO_INDEX: '1'
+        run: |
+          set -euo pipefail
+          mkdir -p test/vaults/{simple,empty}/.obsidian
+          printf '# PaperForge first-use fixture\n' > test/vaults/empty/Welcome.md
+          npx --no-install wdio run ./wdio.conf.mts --spec ./test/specs/paperforge.e2e.ts
+      - name: Verify installed wheel bytes and resume a legacy vault through first sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          pointer="$PF_E2E_RUNTIME_HOME/.paperforge/runtime/pointer.json"
+          candidate_python="$(python -c 'import json,sys; sys.stdout.write(json.load(open(sys.argv[1], encoding="utf-8"))["python_path"])' "$pointer")"
+          "$candidate_python" -I - <<'PY'
+          import importlib.metadata
+          from pathlib import Path
+          from zipfile import ZipFile
+          for pattern, pkg, namespace in (
+              ("paperforge-*.whl", "paperforge", "paperforge/"),
+              ("paperforge_ocr-*.whl", "paperforge-ocr", "paperforge_ocr/"),
+          ):
+              wheel, = Path("dist").glob(pattern)
+              distribution = importlib.metadata.distribution(pkg)
+              with ZipFile(wheel) as zf:
+                  entries = [name for name in zf.namelist() if name.startswith(namespace) and not name.endswith("/")]
+                  assert entries, f"Missing {namespace} in {wheel}"
+                  for name in entries:
+                      assert Path(distribution.locate_file(name)).read_bytes() == zf.read(name), f"Installed asset differs from candidate: {name}"
+          PY
+          cd paperforge/plugin
+          node --input-type=module <<'JS'
+          import { writeFileSync } from "node:fs";
+          import { join } from "node:path";
+          import ObsidianLauncher from "obsidian-launcher";
+          const launcher = new ObsidianLauncher({ cacheDir: ".obsidian-cache", interactive: false });
+          const [, installer] = await launcher.resolveVersion(
+            process.env.PF_OBSIDIAN_APP_VERSION, process.env.PF_OBSIDIAN_INSTALLER_VERSION);
+          writeFileSync(join(process.env.RUNNER_TEMP, "obsidian-exe.txt"), await launcher.downloadInstaller(installer));
+          writeFileSync(join(process.env.RUNNER_TEMP, "obsidian-asar.txt"), await launcher.downloadApp(process.env.PF_OBSIDIAN_APP_VERSION));
+          JS
+          cd ../..
+          python paperforge/plugin/test/fixtures/windows_migration_runner.py \
+            --obsidian "$(cat "$RUNNER_TEMP/obsidian-exe.txt")" \
+            --asar "$(cat "$RUNNER_TEMP/obsidian-asar.txt")" \
+            --artifacts paperforge/plugin --daemon "$PAPERFORGE_NATIVE_DAEMON_PATH" \
+            --python "$candidate_python" --heavy-entries 971 \
+            --out paperforge/plugin/test/evidence/heavy-cutover
+          sha256sum -c candidate.SHA256SUMS
+      - name: Preserve candidate desktop evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-candidate-desktop-evidence
+          path: paperforge/plugin/test/evidence
+          if-no-files-found: warn
+
+  publish:
+    needs: [stage-candidate, candidate-desktop]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: paperforge-release-candidate
+      - name: Verify the tested release assets
+        run: sha256sum -c candidate.SHA256SUMS
+
+      # ── Gate 4: ONE GitHub Release with fail-closed checksums and idempotent retry.
+      - name: Determine release type
+        id: release_type
+        env:
+          PRE_OVERRIDE: ${{ github.event.inputs.prerelease }}
+          RELEASE_KIND: ${{ needs.stage-candidate.outputs.release_kind }}
+        run: |
+          set -euo pipefail
+          case "$PRE_OVERRIDE" in
+            true|false) echo "prerelease=$PRE_OVERRIDE" >> "$GITHUB_OUTPUT" ;;
+            *) case "$RELEASE_KIND" in
+              stable) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+              prerelease) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+              *) echo "::error::version sync did not produce a valid release kind"; exit 1 ;;
+            esac ;;
+          esac
+
       - name: Create or update GitHub Release (fail-closed checksums, no --clobber)
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.version_sync.outputs.release_tag }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.stage-candidate.outputs.release_tag }}
           PRERELEASE: ${{ steps.release_type.outputs.prerelease }}
         run: |
           set -euo pipefail

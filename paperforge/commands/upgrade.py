@@ -137,6 +137,26 @@ def run(args: argparse.Namespace) -> int:
         )
         print(err_result.to_json() if json_output else f"upgrade failed: {exc}")
         return 1
+    verification = data.get("verification") if isinstance(data, dict) else None
+    if isinstance(verification, dict) and verification.get("ok") is False:
+        failures = verification.get("failures") or []
+        err_result = PFResult(
+            ok=False,
+            command="upgrade",
+            version=__version__,
+            data=data,
+            error=PFError(
+                code=ErrorCode.VALIDATION_ERROR,
+                message="Vault upgrade verification failed.",
+                details={"failures": failures, "verification": verification},
+            ),
+        )
+        print(
+            err_result.to_json()
+            if json_output
+            else f"upgrade verification failed: {'; '.join(str(f) for f in failures)}"
+        )
+        return 1
 
     if json_output:
         print(result.to_json())
