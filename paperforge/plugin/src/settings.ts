@@ -18,7 +18,11 @@ import {
   syncStableDaemonEntry,
 } from "./services/native-daemon";
 import { t, setLanguage, langFromApp, getActiveLang } from "./i18n";
-import { formatElapsedDuration, formatHumanError } from "./services/feedback";
+import {
+  classifyVaultUpgradeSyncError,
+  formatElapsedDuration,
+  formatHumanError,
+} from "./services/feedback";
 import { resolveSetupDecision } from "./services/setup-decision-tree";
 import {
   EMBEDDING_PRESETS,
@@ -106,6 +110,7 @@ export function formatProviderConnectionError(
 }
 import type {
   AgentPresenceSnapshotDto,
+  VaultUpgradePlanDto,
   ZoteroDetectDto,
 } from "./client/paperforge-client";
 import {
@@ -312,6 +317,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _lastOrphanCount: number = 0;
   private _pendingOrphans: { key: string; title?: string }[] = [];
   private _upgradePlanRequestedThisSession: boolean = false;
+  private _storageFullPlanLoading: boolean = false;
   /** Modules that have already been auto-probed (prevents endless re-probe). */
   private _attemptedProbes: Set<string> = new Set();
   /** Cached modules past TTL waiting for silent background revalidation (never flashed to Checking). */
@@ -367,6 +373,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _runtimeStatusVersion: string | null = null;
   private _runtimeStatusLoading = false;
   private _runtimePollTimer: ReturnType<typeof setInterval> | null = null;
+  private _runtimeInstallDetailEl: HTMLElement | null = null;
+  private _runtimeInstallElapsedEl: HTMLElement | null = null;
+  private _runtimeInstallStartedAt: number | null = null;
   private _localEmbedPollTimer: ReturnType<typeof setInterval> | null = null;
   private _runtimeStatusWatchdog: ReturnType<typeof setTimeout> | null = null;
   private _liveActivityTimer: ReturnType<typeof setInterval> | null = null;
@@ -1415,7 +1424,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this._runtimeStatusWatchdog = null;
         }
         this._runtimeStatusLoading = false;
-        this.display();
+        // While the 3s poll updates mounted progress in place, a full
+        // display() here would reintroduce the re-render churn it avoids.
+        if (
+          !this._runtimePollTimer ||
+          !this._runtimeInstallDetailEl?.isConnected
+        ) {
+          this.display();
+        }
       });
   }
 
@@ -1726,14 +1742,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _pollRuntimeUntilReady(): void {
     if (this._runtimePollTimer) return;
     const startedAt = Date.now();
+    this._runtimeInstallStartedAt = startedAt;
     this._runtimePollTimer = setInterval(() => {
       if (this._runtimeStatus?.runtime_ready === true) {
         this._stopRuntimePoll(true);
         return;
       }
       const logSinceStart = this._readInstallerLogSinceStart();
-      // If another installer already holds install.lock and is finishing, keep polling
-      // instead of aborting early — runtime_ready will flip true when it finishes.
       const lockContentionOnly = logSinceStart.includes(
         "Another PaperForge runtime install is already running"
       );
@@ -1759,8 +1774,31 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         return;
       }
       this._refreshRuntimeStatus(true);
-      this.display();
+      if (!this._updateRuntimeInstallProgressInPlace()) {
+        this.display();
+      }
     }, 3000);
+  }
+
+  /** Update mounted runtime-progress text in place; false when nothing is
+   * mounted (caller falls back to a full display()). */
+  private _updateRuntimeInstallProgressInPlace(): boolean {
+    const detailEl = this._runtimeInstallDetailEl;
+    const elapsedEl = this._runtimeInstallElapsedEl;
+    const detailConnected = Boolean(detailEl?.isConnected);
+    const elapsedConnected = Boolean(elapsedEl?.isConnected);
+    if (!detailConnected && !elapsedConnected) return false;
+    if (detailConnected && detailEl) {
+      detailEl.textContent =
+        this._installerProgressLine() || t("runtime_installing");
+    }
+    if (elapsedConnected && elapsedEl && this._runtimeInstallStartedAt) {
+      elapsedEl.textContent = t("live_elapsed_running").replace(
+        "{elapsed}",
+        formatElapsedDuration(this._runtimeInstallStartedAt)
+      );
+    }
+    return true;
   }
 
   /** The installer's current phase translated into beginner-friendly progress text. */
@@ -1845,6 +1883,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       clearInterval(this._localEmbedPollTimer);
       this._localEmbedPollTimer = null;
     }
+    this._runtimeInstallDetailEl = null;
+    this._runtimeInstallElapsedEl = null;
+    this._runtimeInstallStartedAt = null;
     this._daemonDrivenRuntimeInstall = false;
     this._pendingRuntimeRestartAfterDaemonSwap = null;
     this._setupPhase = "idle";
@@ -1888,6 +1929,30 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   private _cancelRuntimePoll(): void {
+    try {
+      const client = this._tryGetClient();
+      const host = this.plugin as unknown as {
+        getActiveBackgroundTasks?: () => Array<{
+          kind?: string;
+          jobId?: string;
+        }>;
+      };
+      const task = host
+        ?.getActiveBackgroundTasks?.()
+        ?.find(
+          (x) =>
+            x?.jobId &&
+            (x.kind === "runtime" ||
+              x.kind === "runtime.install" ||
+              x.kind === "runtime.update" ||
+              x.kind === "runtime.repair")
+        );
+      if (task?.jobId && typeof client?.daemonCancelJob === "function") {
+        void client.daemonCancelJob(task.jobId).catch(() => undefined);
+      }
+    } catch {
+      // Best-effort: stopping the UI poll below must still happen.
+    }
     this._stopRuntimePoll(false, t("runtime_install_cancelled"));
   }
 
@@ -2089,7 +2154,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._syncRuntimePollFromBackground() || Boolean(this._runtimePollTimer);
     if (!runtimeReady) {
       if (runtimeInProgress) {
-        body.createEl("p", {
+        this._runtimeInstallDetailEl = body.createEl("p", {
           cls: "pf-setup-status",
           text: this._installerProgressLine() || t("runtime_installing"),
         });
@@ -2150,6 +2215,24 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       typeof this.plugin.getUpgradePlanCache === "function"
         ? this.plugin.getUpgradePlanCache()
         : null;
+    if (
+      cachedUpgradePlan?.fast_summary === true &&
+      !this._storageFullPlanLoading &&
+      typeof this.plugin.refreshUpgradePlan === "function"
+    ) {
+      this._storageFullPlanLoading = true;
+      void this.plugin
+        .refreshUpgradePlan({ full: true })
+        .then(() => {
+          if (this._isOpen && this.activeTab === "storage") {
+            this.display();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this._storageFullPlanLoading = false;
+        });
+    }
     if (cachedUpgradePlan && typeof this.plugin.getClient === "function") {
       renderStorageMigrationMaintenanceSection(
         wrap,
@@ -2158,7 +2241,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         cachedUpgradePlan,
         () => {
           void (async () => {
-            await this.plugin.refreshUpgradePlan?.();
+            await this.plugin.refreshUpgradePlan?.({ full: true });
             this.display();
           })();
         },
@@ -6828,6 +6911,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       setManualSyncActive?: (active: boolean) => void;
       _emitStateChanged?: () => void;
       refreshBaseSnapshot?: () => Promise<unknown>;
+      refreshUpgradePlan?: () => Promise<unknown>;
     };
     pluginCtl.clearLastAutoSyncError?.();
     if (typeof pluginCtl.setManualSyncActive === "function") {
@@ -6857,22 +6941,66 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             silentPending: true,
           });
         } else {
-          const errMsg = (
-            result as { error?: { message?: string } } | null | undefined
-          )?.error?.message;
+          const errObj = (
+            result as
+              | { error?: { code?: string; message?: string } }
+              | null
+              | undefined
+          )?.error;
+          const vaultBlock = classifyVaultUpgradeSyncError(
+            errObj?.code,
+            errObj?.message
+          );
+          if (vaultBlock) {
+            pluginCtl.clearLastAutoSyncError?.();
+            void pluginCtl
+              .refreshUpgradePlan?.()
+              .then(() => this.display())
+              .catch(() => undefined);
+            new Notice(
+              t(
+                vaultBlock === "upgrade_required"
+                  ? "settings_sync_upgrade_required"
+                  : "settings_sync_healing_pending"
+              ),
+              8000
+            );
+          } else {
+            new Notice(
+              t("settings_sync_failed").replace(
+                "{detail}",
+                formatHumanError(errObj?.message || "sync_failed")
+              ),
+              8000
+            );
+          }
+        }
+      } catch (err: unknown) {
+        const rawMsg = err instanceof Error ? err.message : String(err ?? "");
+        const vaultBlock = classifyVaultUpgradeSyncError(null, rawMsg);
+        if (vaultBlock) {
+          pluginCtl.clearLastAutoSyncError?.();
+          void pluginCtl
+            .refreshUpgradePlan?.()
+            .then(() => this.display())
+            .catch(() => undefined);
+          new Notice(
+            t(
+              vaultBlock === "upgrade_required"
+                ? "settings_sync_upgrade_required"
+                : "settings_sync_healing_pending"
+            ),
+            8000
+          );
+        } else {
           new Notice(
             t("settings_sync_failed").replace(
               "{detail}",
-              formatHumanError(errMsg || "sync_failed")
+              formatHumanError(err)
             ),
             8000
           );
         }
-      } catch (err: unknown) {
-        new Notice(
-          t("settings_sync_failed").replace("{detail}", formatHumanError(err)),
-          8000
-        );
       } finally {
         if (typeof pluginCtl.setManualSyncActive === "function") {
           pluginCtl.setManualSyncActive(false);
@@ -7540,7 +7668,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       isDaemonUpdating?: () => boolean;
       isRuntimeUpdating?: () => boolean;
       isSyncing?: () => boolean;
-      getLiveTaskSummary?: (kind: "runtime" | "sync") => {
+      isHealing?: () => boolean;
+      getLiveTaskSummary?: (kind: "runtime" | "sync" | "heal") => {
         phaseText: string;
         current: number;
         total: number;
@@ -7549,11 +7678,23 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       getQuarantinedBinDir?: () => string | null;
       dismissQuarantineBanner?: () => void;
       getLastAutoSyncError?: () => { message: string; at: number } | null;
-      getUpgradePlanCache?: () => import("./client").VaultUpgradePlanDto | null;
+      getUpgradePlanCache?: () => VaultUpgradePlanDto | null;
       isUpgradeBannerDismissed?: () => boolean;
       openUpgradeModal?: () => Promise<void>;
       dismissUpgradeBannerForSession?: () => void;
     };
+    const upgradePlanForDecision = pfState.getUpgradePlanCache?.() ?? null;
+    const manifestStateForDecision = upgradePlanForDecision?.manifest_state;
+    const vaultHealing = Boolean(pfState.isHealing?.());
+    const healSummary = vaultHealing
+      ? (pfState.getLiveTaskSummary?.("heal") ?? null)
+      : null;
+    const healPending = manifestStateForDecision?.heal_pending === true;
+    const heavyCutoverPending =
+      Boolean(manifestStateForDecision) &&
+      typeof manifestStateForDecision === "object" &&
+      "heavy_cutover_pending" in manifestStateForDecision &&
+      manifestStateForDecision.heavy_cutover_pending === true;
     const expectedVersion = this.plugin.manifest?.version ?? "";
     const paperCountRaw = (
       libraryEnv.details as Record<string, unknown> | undefined
@@ -7616,9 +7757,25 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       librarySyncing: syncActive,
       engineUpdateDetail,
       syncDetail: syncSummary?.phaseText || null,
-      progressCurrent: activeSummary?.current,
-      progressTotal: activeSummary?.total,
-      progressElapsedText: elapsedText,
+      progressCurrent:
+        vaultHealing && !runtimeActive
+          ? healSummary?.current
+          : activeSummary?.current,
+      progressTotal:
+        vaultHealing && !runtimeActive
+          ? healSummary?.total
+          : activeSummary?.total,
+      progressElapsedText:
+        vaultHealing && !runtimeActive && healSummary?.startedAt
+          ? t("live_elapsed_running").replace(
+              "{elapsed}",
+              formatElapsedDuration(healSummary.startedAt)
+            )
+          : elapsedText,
+      vaultHealing,
+      healDetail: healSummary?.phaseText || null,
+      healPending,
+      heavyCutoverPending,
     });
 
     const summaryEl = cc.createEl("div", {
@@ -7658,9 +7815,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       const elSpan = metaRow.createEl("span", {
         text: decision.progress.elapsed || "",
       });
+      // Live ticker must track the task whose progress is shown: during a
+      // vault heal (no runtime update) that is the heal task, not sync.
+      const liveStartedAt =
+        vaultHealing && !runtimeActive
+          ? (healSummary?.startedAt ?? null)
+          : activeStartedAt;
       this._liveElapsedEl = elSpan;
-      this._liveElapsedStartedAt = activeStartedAt;
-      if (this._isOpen && !this._liveActivityTimer && activeStartedAt) {
+      this._liveElapsedStartedAt = liveStartedAt;
+      if (this._isOpen && !this._liveActivityTimer && liveStartedAt) {
         this._liveActivityTimer = setInterval(() => {
           if (
             !this._isOpen ||
@@ -7744,6 +7907,32 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         case "retry_sync":
           this._runManualSync();
           break;
+        case "resume_heal": {
+          const client = this.getClient();
+          void (async () => {
+            try {
+              let accepted = false;
+              if (typeof client?.daemonSubmitJob === "function") {
+                const sub = await client
+                  .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
+                  .catch(() => ({ accepted: false }));
+                accepted = Boolean(sub?.accepted);
+              }
+              if (!accepted) {
+                await client.vaultUpgradeHeal({ backfillOcr: true });
+              }
+            } catch {
+              // Refresh below surfaces the still-pending state honestly.
+            } finally {
+              const host = this.plugin as unknown as {
+                refreshUpgradePlan?: () => Promise<unknown>;
+              };
+              await host.refreshUpgradePlan?.().catch(() => undefined);
+              this.display();
+            }
+          })();
+          break;
+        }
       }
     };
 
@@ -10569,7 +10758,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         this._syncRuntimePollFromBackground() ||
         Boolean(this._runtimePollTimer);
       if (stageRuntimeInProgress) {
-        containerEl.createEl("p", {
+        this._runtimeInstallDetailEl = containerEl.createEl("p", {
           cls: "pf-setup-status",
           text: t("runtime_installing"),
         });
@@ -10587,7 +10776,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         const fill = bar.createDiv({ cls: "pf-runtime-stage-fill" });
         fill.style.width = `${pct}%`;
         if (progress) {
-          containerEl.createEl("p", {
+          this._runtimeInstallDetailEl = containerEl.createEl("p", {
             cls: "setting-item-description",
             text: progress,
           });

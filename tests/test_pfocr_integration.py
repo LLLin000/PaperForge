@@ -282,7 +282,8 @@ def test_ocr_engine_lock_matches_installed_package() -> None:
     lock = load_ocr_engine_lock()
     assert lock["package"] == "paperforge-ocr"
     assert lock["version"] == paperforge_ocr.__version__
-    assert lock["model_bundle_version"] == "2026.12.05-v2-depolluted"
+    bundled_models = Path(paperforge_ocr.__file__).parent / "arbiter" / "models" / "manifest.json"
+    assert lock["model_bundle_version"] == json.loads(bundled_models.read_text(encoding="utf-8"))["bundle_version"]
     assert lock["compat_protocol"] == "v2"
     assert re.fullmatch(r"[0-9a-f]{40}", lock["commit_sha"])
 
@@ -344,7 +345,7 @@ def test_pfocr_full_host_consumers_e2e_and_rebuild_cache(
         pdf_dest,
         meta,
         require_objects=True,
-        quote_probe=None,
+        quote_probe="Background: The retear rate following rotator cuff repair",
         object_ids_to_ground=[fig_ids[0], tbl_ids[0]],
     )
 
@@ -387,7 +388,7 @@ def test_pfocr_full_host_consumers_e2e_and_rebuild_cache(
         pdf_dest,
         rebuilt_meta,
         require_objects=True,
-        quote_probe=None,
+        quote_probe="Background: The retear rate following rotator cuff repair",
         object_ids_to_ground=[fig_ids[0], tbl_ids[0]],
     )
 

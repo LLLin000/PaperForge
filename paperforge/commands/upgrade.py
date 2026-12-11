@@ -21,6 +21,7 @@ def run(args: argparse.Namespace) -> int:
     raw_apply = bool(getattr(args, "apply", False))
     raw_dry_run = bool(getattr(args, "dry_run", False))
     raw_plan = bool(getattr(args, "plan", False))
+    fast_summary = bool(getattr(args, "fast_summary", False))
     apply_changes = raw_apply and not raw_dry_run
     fast_cutover = bool(getattr(args, "fast_cutover", False))
     defer_heavy_dirs = bool(getattr(args, "defer_heavy_dirs", False))
@@ -97,7 +98,7 @@ def run(args: argparse.Namespace) -> int:
                 page_cache_audit_only=audit_only,
             )
         elif not apply_changes:
-            data = inspect_vault_upgrade(vault)
+            data = inspect_vault_upgrade(vault, fast_summary=fast_summary)
         else:
             data = execute_vault_upgrade(
                 vault,

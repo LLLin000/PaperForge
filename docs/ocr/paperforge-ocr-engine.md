@@ -159,9 +159,5 @@ python -c "from paperforge.integrations.pfocr.engine import is_pfocr_available, 
 ### 7.2 以后更新 OCR 的 3 步标准 SOP
 
 1. **在 `PaperForge-ocr` 独立仓库开发与发版**：修改代码/模型、更新版本号、运行 `ruff check` + `pytest`，提交并打 `vX.Y.Z` tag 推送触发 `Release` 工作流。
-2. **在 PaperForge 仓库刷新锁文件**：
-   ```bash
-   python scripts/bump_ocr_engine.py --ocr-repo <path-to-PaperForge-ocr>
-   ```
-   （或直接对照 `PaperForge-ocr` Release 的 `checksums.txt` 更新 [ocr-engine.lock.json](../../paperforge/integrations/pfocr/ocr-engine.lock.json) 中的 `version`、`tag`、`commit_sha`、`wheel_filename` 与 `wheel_sha256`。）
+2. **在 PaperForge 仓库刷新锁文件**：上游 Release 发布后，运行 `python scripts/bump_ocr_engine.py 0.1.5`，或在准备 PaperForge 新版时传入 `python scripts/bump.py patch --ocr-version 0.1.5`。工具校验已发布 wheel 的 SHA-256，再从该 wheel 读取引擎和模型清单写入锁文件；校验失败不会改写锁文件。
 3. **提交并发布 PaperForge**：提交更新后的锁文件并按既有流程发布 PaperForge，CI 与客户端安装器将自动完成校验、打包与无感升级。

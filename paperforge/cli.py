@@ -983,6 +983,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inspect cross-version vault state (A/B/C), run <3s fast cutover, heal progressively, or rollback",
     )
     p_upgrade.add_argument("--plan", action="store_true", help="Read-only inspection plan (default)")
+    p_upgrade.add_argument(
+        "--fast-summary",
+        action="store_true",
+        help="With --plan, skip full note/OCR/cleanup directory walks for sub-second startup checks",
+    )
     p_upgrade.add_argument("--dry-run", action="store_true", help="Preview upgrade plan without writing disk")
     p_upgrade.add_argument("--apply", action="store_true", help="Apply safe migrations with pre-flight backups")
     p_upgrade.add_argument("--fast-cutover", action="store_true", help="Perform O(1) <3s structural cutover and defer per-paper healing")

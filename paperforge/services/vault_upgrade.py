@@ -22,6 +22,8 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
+import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,6 +60,16 @@ _LEGACY_SKILL_PARENTS = (".agents/skills", ".opencode/skills")
 
 _OCR_PAGE_CACHE_CANDIDATE_PREFIX = "cleanup.ocr_page_cache:"
 
+
+
+def _emit_upgrade_progress(phase: str, current: int, total: int = 5, detail: str = "") -> None:
+    """Emit out-of-band upgrade progress on stderr (never pollutes stdout JSON)."""
+    try:
+        frame = json.dumps({"phase": phase, "current": current, "total": total, "detail": detail}, ensure_ascii=False)
+        sys.stderr.write(f"PF_PROGRESS:{frame}\n")
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001
+        pass
 
 def _stale_path_prefixes_for_vault(vault_root: Path, configured_sys_dir: str = "") -> tuple[str, ...]:
     """Collect known legacy engine prefixes (hardcoded defaults + configured custom system_dir + backup metadata)."""
@@ -474,6 +486,8 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
         return {
             "state": "standard_current",
             "needs_upgrade": False,
+            "confidence": "high",
+            "signals": list(tier1_evidence) if tier1_evidence else ["vault_manifest_v2"],
             "tier1_evidence": tier1_evidence,
             "tier2_evidence": tier2_evidence,
             "legacy_engine_dir": None,
@@ -485,6 +499,8 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
         return {
             "state": "veteran_legacy",
             "needs_upgrade": True,
+            "confidence": "high",
+            "signals": list(tier1_evidence),
             "tier1_evidence": tier1_evidence,
             "tier2_evidence": tier2_evidence,
             "legacy_engine_dir": legacy_rel,
@@ -528,6 +544,8 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
         return {
             "state": "veteran_rescue",
             "needs_upgrade": True,
+            "confidence": "medium",
+            "signals": list(tier2_evidence),
             "tier1_evidence": [],
             "tier2_evidence": tier2_evidence,
             "legacy_engine_dir": None,
@@ -538,6 +556,8 @@ def detect_vault_provenance(vault: Path) -> dict[str, Any]:
     return {
         "state": "fresh_or_foreign",
         "needs_upgrade": False,
+        "confidence": "none",
+        "signals": [],
         "tier1_evidence": [],
         "tier2_evidence": [],
         "legacy_engine_dir": None,
@@ -840,6 +860,7 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
     if provenance["state"] == "fresh_or_foreign":
         return {
             "schema_version": 2,
+            "fast_summary": bool(fast_summary),
             "vault": str(vault_root),
             "target_version": PF_VERSION,
             "provenance": provenance,
@@ -868,6 +889,14 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
             "category_c_tamper": [],
             "cleanup_candidates": [],
         }
+
+    def _cleanup_bytes(p: Path) -> int:
+        if fast_summary:
+            if safe_is_file(p):
+                with contextlib.suppress(OSError):
+                    return int(p.stat().st_size)
+            return 0
+        return _dir_or_file_bytes(p)
 
     manifest = read_vault_manifest(vault_root)
     cfg_path = vault_root / "paperforge.json"
@@ -1002,7 +1031,7 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
             {
                 "id": "cleanup.venv_corrupt",
                 "path": str(corrupt_venv),
-                "bytes": _dir_or_file_bytes(corrupt_venv),
+                "bytes": _cleanup_bytes(corrupt_venv),
                 "reason": "历史损坏的虚拟环境残留 (.venv-corrupt)",
             }
         )
@@ -1016,7 +1045,7 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
                     {
                         "id": f"cleanup.plugin_dev.{lf.name}",
                         "path": str(lf),
-                        "bytes": _dir_or_file_bytes(lf),
+                        "bytes": _cleanup_bytes(lf),
                         "reason": "插件目录中混入的开发工程残留文件",
                     }
                 )
@@ -1285,7 +1314,7 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
                 {
                     "id": f"cleanup.vault_local_skill.{slug}",
                     "path": str(sp),
-                    "bytes": _dir_or_file_bytes(sp),
+                    "bytes": _cleanup_bytes(sp),
                     "reason": "旧版库内 AI Skill（新版已统一由本机 Skill Hub ~/.paperforge/skills/paperforge 管理，可安全移出 Vault 保持库目录整洁）",
                 }
             )
@@ -1408,7 +1437,7 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
                     {
                         "id": f"cleanup.legacy_engine.{rel_name}",
                         "path": str(p),
-                        "bytes": _dir_or_file_bytes(p),
+                        "bytes": _cleanup_bytes(p),
                         "reason": "旧版引擎目录中的调试/临时缓存文件",
                     }
                 )
@@ -1422,7 +1451,7 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
                 {
                     "id": "cleanup.vectors_test",
                     "path": str(vec_test),
-                    "bytes": _dir_or_file_bytes(vec_test),
+                    "bytes": _cleanup_bytes(vec_test),
                     "reason": "早期测试版向量缓存目录 (vectors_test)",
                 }
             )
@@ -1433,7 +1462,7 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
                 {
                     "id": "cleanup.legacy_chroma_vectors",
                     "path": str(legacy_vec),
-                    "bytes": _dir_or_file_bytes(legacy_vec),
+                    "bytes": _cleanup_bytes(legacy_vec),
                     "reason": "旧版 ChromaDB 向量缓存（新版已改用 sqlite-vec，建议移入回收站后重新构建向量索引）",
                 }
             )
@@ -1442,7 +1471,7 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
                 {
                     "id": f"cleanup.db_bak.{bak.name}",
                     "path": str(bak),
-                    "bytes": _dir_or_file_bytes(bak),
+                    "bytes": _cleanup_bytes(bak),
                     "reason": "历史数据库恢复快照备份",
                 }
             )
@@ -1512,8 +1541,7 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
 
     # OCR page-cache audit pending: read-only startup flag (standard_current only, cheap).
     if (
-        not fast_summary
-        and provenance.get("state") == "standard_current"
+        provenance.get("state") == "standard_current"
         and safe_is_dir(engine_root / "ocr")
     ):
         with contextlib.suppress(Exception):
@@ -1524,6 +1552,7 @@ def inspect_vault_upgrade(vault: Path, *, fast_summary: bool = False) -> dict[st
 
     return {
         "schema_version": 2,
+        "fast_summary": bool(fast_summary),
         "vault": str(vault_root),
         "target_version": PF_VERSION,
         "provenance": provenance,
@@ -2079,6 +2108,8 @@ def _heal_vault_progressive_locked(
         sync_workspace_visual_assets,
     )
 
+    _emit_upgrade_progress("scan_library", 1, 5, "")
+
     configured_sys = ""
     try:
         snap = load_config(vault_root)
@@ -2111,6 +2142,8 @@ def _heal_vault_progressive_locked(
     backfilled = 0
     flat_notes_quarantined = 0
     skipped_isolated: list[dict[str, str]] = []
+    precomputed_ocr_reports: dict[str, dict[str, Any]] = {}
+    _emit_upgrade_progress("backfill_ocr", 2, 5, "0/0")
 
     # 1. Run local zero-cost OCR backfill BEFORE workspace fulltext cleanup so
     # unmodified workspace mirrors still match the rebuilt OCR fulltext hash.
@@ -2122,9 +2155,17 @@ def _heal_vault_progressive_locked(
             ocr_dirs = [ocr_root / priority_key] + [d for d in ocr_dirs if d.name != priority_key]
         if limit is not None and limit > 0:
             ocr_dirs = ocr_dirs[:limit]
-        for pdir in ocr_dirs:
-            atom = assess_ocr_bundle_atoms(pdir, fast=True)
+        from paperforge.core.fs_safe import chunked_io_map
+
+        _emit_upgrade_progress("backfill_ocr", 2, 5, f"0/{len(ocr_dirs)}")
+        atoms = chunked_io_map(
+            lambda d: assess_ocr_bundle_atoms(d, fast=True), ocr_dirs, chunk_size=64, min_parallel=32
+        )
+        for idx, (pdir, atom) in enumerate(zip(ocr_dirs, atoms, strict=False), start=1):
             if atom["salvage_action"] not in ("backfill_from_result_json", "rebuild_derived_local"):
+                precomputed_ocr_reports[atom["zotero_key"]] = atom
+                if idx % 50 == 0:
+                    _emit_upgrade_progress("backfill_ocr", 2, 5, f"{idx}/{len(ocr_dirs)}")
                 continue
             bk = atom["zotero_key"]
             try:
@@ -2140,6 +2181,9 @@ def _heal_vault_progressive_locked(
                     skipped_isolated.append({"key": bk, "reason": str(bres.get("error") or bres.get("backfill_status"))})
             except Exception as exc:  # noqa: BLE001
                 skipped_isolated.append({"key": bk, "reason": str(exc)})
+            if idx % 50 == 0:
+                _emit_upgrade_progress("backfill_ocr", 2, 5, f"{idx}/{len(ocr_dirs)}")
+        _emit_upgrade_progress("backfill_ocr", 2, 5, f"{len(ocr_dirs)}/{len(ocr_dirs)}")
 
     scan = scan if scan is not None else scan_vault_identities(lit_root)
     if lit_root and safe_is_dir(lit_root):
@@ -2148,6 +2192,8 @@ def _heal_vault_progressive_locked(
             ordered_keys = [priority_key] + [k for k in ordered_keys if k != priority_key]
         if limit is not None and limit > 0:
             ordered_keys = ordered_keys[:limit]
+        _emit_upgrade_progress("normalize_workspaces", 3, 5, f"0/{len(ordered_keys)}")
+
 
         for key in ordered_keys:
             ws = scan.workspaces[key]
@@ -2209,6 +2255,8 @@ def _heal_vault_progressive_locked(
                             dry_run=False,
                         )
                 processed += 1
+                if processed % 50 == 0:
+                    _emit_upgrade_progress("normalize_workspaces", 3, 5, f"{processed}/{len(ordered_keys)}")
             except Exception as exc:  # noqa: BLE001 — Skip & Isolate: 1 weird paper never blocks others
                 skipped_isolated.append({"key": key, "reason": str(exc)})
 
@@ -2238,20 +2286,34 @@ def _heal_vault_progressive_locked(
     if out_scan is not None:
         out_scan.clear()
         out_scan.append(final_scan)
+    _emit_upgrade_progress("reconcile_index", 4, 5, "")
     reconcile_res = _reconcile_db_and_index_after_cutover(vault_root, final_scan, stale_prefixes)
-    reg_res = sync_workspace_registry(vault_root, lit_root=lit_root, scan=final_scan)
-    ocr_res = sync_ocr_catalog(vault_root)
+    _full_reconcile = run_reconcile and (limit is None or limit <= 0)
+    reg_res: dict[str, Any] = {"upserted": 0, "removed": 0}
+    if not _full_reconcile:
+        reg_res = sync_workspace_registry(vault_root, lit_root=lit_root, scan=final_scan)
+    ocr_res = sync_ocr_catalog(vault_root, precomputed_reports=precomputed_ocr_reports or None)
     epoch_reconcile: dict[str, Any] | None = None
-    if run_reconcile and (limit is None or limit <= 0):
+    if _full_reconcile:
         try:
             from paperforge.services.upgrade_reconcile import ensure_vault_reconciled
 
             epoch_reconcile = ensure_vault_reconciled(vault_root, force=True, scan=final_scan)
         except Exception as exc:  # noqa: BLE001
             skipped_isolated.append({"key": "_reconcile_epoch", "reason": str(exc)})
+        # ensure_vault_reconciled already upserted workspace_registry when DB existed;
+        # only fall back to the standalone sync when it did not cover the registry.
+        if epoch_reconcile is not None and epoch_reconcile.get("db_reconciled"):
+            reg_res = {
+                "upserted": int(epoch_reconcile.get("workspace_registry_upserted") or 0),
+                "removed": int(epoch_reconcile.get("workspace_registry_removed") or 0),
+            }
+        else:
+            reg_res = sync_workspace_registry(vault_root, lit_root=lit_root, scan=final_scan)
     if (limit is None or limit <= 0) and read_vault_manifest(vault_root) is not None:
         with contextlib.suppress(Exception):
             write_vault_manifest(vault_root, heal_pending=False)
+    _emit_upgrade_progress("verify_vault", 5, 5, "")
     verify_res = (
         verify_vault_upgrade(
             vault_root,
@@ -2488,6 +2550,8 @@ def _execute_vault_upgrade_locked(
     from paperforge.services.migration_contract import UpgradePhase
     from paperforge.services.storage_migration import (
         _ENGINE_SUBDIR_NAMES,
+        _JOURNAL_FLUSH_MUTATION_INTERVAL,
+        _JOURNAL_FLUSH_TIME_INTERVAL_SEC,
         _flatten_nested_self_dir,
         _move_tree_entries,
         _prune_empty_legacy_tree,
@@ -2668,7 +2732,21 @@ def _execute_vault_upgrade_locked(
                 conflict_dir = target_pf / "backups" / "storage-migration"
                 journal_path = target_pf / ".migration-journal.json"
 
-                def _flush_fast_journal(state_val: str = "in_progress") -> None:
+                _mutations_since_flush = 0
+                _last_flush_at = 0.0
+
+                def _flush_fast_journal(state_val: str = "in_progress", *, force: bool = False) -> None:
+                    nonlocal _mutations_since_flush, _last_flush_at
+                    now = time.monotonic()
+                    if not force:
+                        _mutations_since_flush += 1
+                        if (
+                            _mutations_since_flush < _JOURNAL_FLUSH_MUTATION_INTERVAL
+                            and (now - _last_flush_at) < _JOURNAL_FLUSH_TIME_INTERVAL_SEC
+                        ):
+                            return
+                    _mutations_since_flush = 0
+                    _last_flush_at = now
                     serialized_pairs = [{"src": str(s), "dst": str(d)} for s, d in moved_pairs]
                     write_json_atomic(backup_dir / "moved-pairs.json", serialized_pairs)
                     write_json_atomic(
@@ -2684,7 +2762,7 @@ def _execute_vault_upgrade_locked(
                         },
                     )
 
-                _flush_fast_journal("in_progress")
+                _flush_fast_journal("in_progress", force=True)
                 try:
                     t_counts: dict[str, Any] = {
                         "moved": 0,
@@ -2721,9 +2799,9 @@ def _execute_vault_upgrade_locked(
                         set_config(vault_root, "system_dir", ".paperforge")
                 except Exception:
                     with contextlib.suppress(OSError):
-                        _flush_fast_journal("in_progress")
+                        _flush_fast_journal("in_progress", force=True)
                     raise
-                _flush_fast_journal("completed")
+                _flush_fast_journal("completed", force=True)
                 remaining_all: set[str] = set()
                 for lroot in legacy_roots_cutover:
                     remaining_all.update(_prune_empty_legacy_tree(lroot, vault_root))

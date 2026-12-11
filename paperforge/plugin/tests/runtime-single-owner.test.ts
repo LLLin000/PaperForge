@@ -337,6 +337,25 @@ describe("single-owner runtime installer & daemon UI progress", () => {
     expect(feedback).toContain("Runtime setup did not complete:");
     expect(feedback).not.toContain("Could not open the installer");
   });
+  it("updates runtime progress text in place on poll ticks without full display()", async () => {
+    vi.useFakeTimers();
+    const { tab } = makeTab({ hasDaemonRpc: true });
+    const detailEl = document.createElement("p");
+    detailEl.textContent = "old progress";
+    document.body.appendChild(detailEl);
+    (tab as any)._runtimeInstallDetailEl = detailEl;
+    (tab as any)._runtimeInstallStartedAt = Date.now();
+    (tab as any)._runtimeStatus = { runtime_ready: false };
+    (tab as any)._installerProgressLine = () =>
+      "Step 1/5: Preparing zero-dependency automatic bootstrapper…";
+    (tab as any).display = vi.fn();
+    (tab as any)._pollRuntimeUntilReady();
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(detailEl.textContent).toContain("Step 1/5:");
+    expect((tab as any).display).not.toHaveBeenCalled();
+    (tab as any)._stopRuntimePoll(false, "done");
+    detailEl.remove();
+  });
 
   it("maps daemon runtime.update jobs to kind='runtime' in getActiveBackgroundTasks", () => {
     const clientMock = {

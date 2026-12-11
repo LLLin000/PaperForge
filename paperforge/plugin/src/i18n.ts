@@ -1753,7 +1753,7 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_progress_heavy_reload:
       "3/3 Clearing Obsidian vault cache, switching large folders & reloading window…",
     upgrade_heavy_vault_notice:
-      "Large legacy cache detected ({count} indexed files). To prevent Obsidian from freezing on mass file events, PaperForge will reset this vault's index cache cleanly and reload Obsidian (~3s), leaving all notes and other vaults untouched.",
+      "Large legacy cache detected ({count} indexed files). To prevent Obsidian from freezing on mass file events, PaperForge will reset this vault's index cache cleanly and Obsidian will briefly restart once to move the large OCR folder safely, leaving all notes and other vaults untouched.",
     upgrade_progress_wait_hint:
       "Usually finishes in a few seconds; this window will close automatically once ready.",
     upgrade_maint_open_upgrade_btn: "Review & Upgrade Vault",
@@ -2014,6 +2014,31 @@ const LANG: Record<string, Record<string, string>> = {
       "Legacy vault compatibility mode (auto-sync paused)",
     dt_legacy_deferred_body:
       "Your existing notes, PDFs, and annotations remain readable and editable. Complete the lossless upgrade anytime to enable v2 sync.",
+    dt_badge_healing: "Organizing Library",
+    dt_badge_heal_paused: "Organization Paused",
+    dt_heavy_cutover_title: "One final step: move the remaining large folders",
+    dt_heavy_cutover_body:
+      "Basic migration is done and your notes stay readable. One quick final cutover moves the remaining OCR and archive folders so PaperForge can see your existing OCR results and resume syncing.",
+    dt_vault_healing_title: "Organizing your library in the background…",
+    dt_vault_healing_body:
+      "Your notes are already readable — PaperForge is finishing workspace and index organization in the background. Zotero sync will resume automatically when it finishes.",
+    dt_heal_pending_title: "Library organization paused — sync is waiting",
+    dt_heal_pending_body:
+      "Background library organization was interrupted, so automatic Zotero sync is waiting for it. Resume it below; your notes remain readable in the meantime.",
+    dt_btn_resume_heal: "Resume Organization",
+    phase_heal_scan: "Step 1/5: Scanning library…",
+    phase_heal_backfill: "Step 2/5: Restoring existing OCR results…",
+    phase_heal_normalize: "Step 3/5: Normalizing workspaces…",
+    phase_heal_reconcile: "Step 4/5: Reconciling library index…",
+    phase_heal_verify: "Step 5/5: Verifying vault…",
+    upgrade_progress_heavy_hint:
+      "Obsidian will briefly restart once to move the large OCR folder safely — keep this vault open and wait for the reload.",
+    upgrade_progress_heal_hint:
+      "Background organization now shows live progress in Settings and the bottom status bar; sync resumes automatically when it finishes.",
+    settings_sync_upgrade_required:
+      "Vault organization needs a quick upgrade before syncing — use the upgrade card at the top of Settings.",
+    settings_sync_healing_pending:
+      "Background library organization is still pending — sync will resume automatically once it finishes. See the card at the top of Settings.",
     dt_zotero_scope_title: "Zotero connected — choose folders to sync",
     dt_zotero_scope_body:
       "PaperForge found your Zotero library (read-only). Pick the folders you want to import before the first sync runs.",
@@ -3806,7 +3831,7 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_progress_heavy_reload:
       "3/3 正在重置本库索引缓存并极速切流大目录（即将自动重载窗口）…",
     upgrade_heavy_vault_notice:
-      "检测到旧内部目录包含 {count} 个已被 Obsidian 索引的文件。为避免直接搬迁触发数十秒卡死，点击升级后将仅清空当前文献库的 Obsidian 缓存并在重载瞬间极速切流（约 3 秒，不影响其他库和任何个人笔记）。",
+      "检测到旧内部目录包含 {count} 个已被 Obsidian 索引的文件。为避免直接搬迁触发数十秒卡死，点击升级后将仅清空当前文献库的 Obsidian 缓存，随后 Obsidian 将短暂重启一次，以安全迁移庞大的 OCR 文件夹（不影响其他库和任何个人笔记）。",
     upgrade_progress_wait_hint:
       "通常仅需数秒；完成后将自动关闭弹窗，后台整理进度可在设置首页查看。",
     upgrade_maint_open_upgrade_btn: "查看并升级文献库",
@@ -4055,6 +4080,31 @@ const LANG: Record<string, Record<string, string>> = {
     dt_legacy_deferred_title: "旧库兼容阅读中（自动同步已暂停）",
     dt_legacy_deferred_body:
       "你已有的文献笔记、PDF 与批注均可正常浏览和编辑；随时可点击完成无损升级以恢复新版同步。",
+    dt_badge_healing: "正在整理文献库",
+    dt_badge_heal_paused: "整理已暂停",
+    dt_heavy_cutover_title: "最后一步：迁移剩余的大文件夹",
+    dt_heavy_cutover_body:
+      "基础迁移已完成，你的笔记可正常阅读。一次快速的最终迁移将移动剩余的 OCR 与归档文件夹，让 PaperForge 能看到已有 OCR 结果并恢复同步。",
+    dt_vault_healing_title: "正在后台整理你的文献库…",
+    dt_vault_healing_body:
+      "你的笔记已可正常阅读 — PaperForge 正在后台完成工作区与索引整理。完成后 Zotero 同步将自动恢复。",
+    dt_heal_pending_title: "文献库整理已暂停 — 同步正在等待",
+    dt_heal_pending_body:
+      "后台文献库整理被中断，因此 Zotero 自动同步正在等待它完成。请在下方继续整理；期间笔记仍可正常阅读。",
+    dt_btn_resume_heal: "继续整理文献库",
+    phase_heal_scan: "步骤 1/5：正在扫描文献库…",
+    phase_heal_backfill: "步骤 2/5：正在恢复已有 OCR 结果…",
+    phase_heal_normalize: "步骤 3/5：正在规范工作区…",
+    phase_heal_reconcile: "步骤 4/5：正在对齐文献索引…",
+    phase_heal_verify: "步骤 5/5：正在校验文献库…",
+    upgrade_progress_heavy_hint:
+      "Obsidian 将短暂重启一次，以安全迁移庞大的 OCR 文件夹 — 请保持当前文献库打开并等待重载完成。",
+    upgrade_progress_heal_hint:
+      "后台整理进度现在可在「设置」首页与底部状态栏实时查看；完成后同步将自动恢复。",
+    settings_sync_upgrade_required:
+      "文献库整理需要先完成一次快速升级才能同步 — 请使用「设置」顶部的升级卡片。",
+    settings_sync_healing_pending:
+      "后台文献库整理仍在等待完成 — 完成后同步将自动恢复。请查看「设置」顶部的卡片。",
     dt_zotero_scope_title: "已连接 Zotero，请选择同步文件夹",
     dt_zotero_scope_body:
       "PaperForge 已只读定位到你的 Zotero 文库。首次同步前，请先选择要导入的文件夹范围。",

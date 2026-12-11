@@ -27,9 +27,6 @@ def _write_valid_pdf(path: Path) -> None:
 
 
 def _valid_jsonl_result(key: str) -> str:
-    body = " ".join(
-        f"Clinical cohort evaluation for {key} paragraph segment {i}." for i in range(18)
-    )
     payload = {
         "result": {
             "layoutParsingResults": [
@@ -45,12 +42,19 @@ def _valid_jsonl_result(key: str) -> str:
                                 "block_bbox": [80, 60, 900, 120],
                                 "block_id": 0,
                             },
-                            {
-                                "block_label": "text",
-                                "block_content": body,
-                                "block_bbox": [80, 150, 920, 800],
-                                "block_id": 1,
-                            },
+                            # Three normal-width paragraphs, not a single wide subtitle-like box.
+                            *[
+                                {
+                                    "block_label": "text",
+                                    "block_content": " ".join(
+                                        f"Clinical cohort evaluation for {key} paragraph segment {j}."
+                                        for j in range(i * 6, (i + 1) * 6)
+                                    ),
+                                    "block_bbox": [90, 220 + i * 250, 470, 380 + i * 250],
+                                    "block_id": i + 1,
+                                }
+                                for i in range(3)
+                            ],
                         ],
                     }
                 }

@@ -56,6 +56,7 @@ import {
 } from "./constants";
 import { t, setLanguage } from "./i18n";
 import {
+  classifyVaultUpgradeSyncError,
   formatDaemonNotice,
   formatElapsedDuration,
   formatHumanError,
@@ -212,6 +213,7 @@ export default class PaperForgePlugin extends Plugin {
   private _postUpgradeSyncAttempted = false;
   private _upgradeBannerDismissedForSession = false;
   private _quarantinedBinDir: string | null = null;
+  private _upgradeModalOpen = false;
   private _lastAutoSyncError: { message: string; at: number } | null = null;
   private _pendingReleaseNotesVersion: string | null = null;
   private _daemonUpdating = false;
@@ -305,7 +307,7 @@ export default class PaperForgePlugin extends Plugin {
     this._emitStateChanged();
   }
 
-  getLiveTaskSummary(kind: "runtime" | "sync"): {
+  getLiveTaskSummary(kind: "runtime" | "sync" | "heal"): {
     phaseText: string;
     current: number;
     total: number;
@@ -344,6 +346,29 @@ export default class PaperForgePlugin extends Plugin {
         current: rtJob.current,
         total: tot,
         startedAt: rtJob.started_at > 0 ? rtJob.started_at * 1000 : null,
+      };
+    }
+    if (kind === "heal") {
+      let healJob: DaemonJobDto | null = null;
+      for (const dj of this._daemonJobs.values()) {
+        if (dj.kind === "upgrade.heal") {
+          healJob = dj;
+          break;
+        }
+      }
+      if (!healJob) return null;
+      const hTot = healJob.total > 0 ? healJob.total : 5;
+      return {
+        phaseText: formatLiveTaskPhase(
+          "upgrade.heal",
+          healJob.phase,
+          healJob.current,
+          hTot,
+          healJob.item_id
+        ),
+        current: healJob.current,
+        total: hTot,
+        startedAt: healJob.started_at > 0 ? healJob.started_at * 1000 : null,
       };
     }
 
@@ -667,7 +692,9 @@ export default class PaperForgePlugin extends Plugin {
     return norm(a) === norm(b);
   }
 
-  async refreshUpgradePlan(): Promise<VaultUpgradePlanDto | null> {
+  async refreshUpgradePlan(opts?: {
+    full?: boolean;
+  }): Promise<VaultUpgradePlanDto | null> {
     if (this.isRuntimeUpdating() || this.isDaemonUpdating()) {
       return this._upgradePlanCache;
     }
@@ -700,7 +727,9 @@ export default class PaperForgePlugin extends Plugin {
       // Ignore pointer parse errors and let normal probe/upgrade path handle it
     }
     try {
-      const plan = await this.getClient().vaultUpgradePlan();
+      const plan = await this.getClient().vaultUpgradePlan(
+        opts?.full ? undefined : { fast: true }
+      );
       this._upgradePlanCache = plan;
       this._upgradePlanLoaded = true;
       this._emitStateChanged();
@@ -806,6 +835,7 @@ export default class PaperForgePlugin extends Plugin {
   private _countStaleLocalOcrAssets(
     plan:
       | {
+          fast_summary?: boolean;
           summary?: {
             ocr_atoms?: {
               total?: number;
@@ -817,6 +847,7 @@ export default class PaperForgePlugin extends Plugin {
       | null
       | undefined
   ): number {
+    if (plan?.fast_summary === true) return 0;
     const atoms = plan?.summary?.ocr_atoms;
     if (!atoms) return 0;
     const backfill = Math.max(0, Number(atoms.backfill_from_result_json ?? 0));
@@ -1107,6 +1138,8 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   async openUpgradeModal(): Promise<void> {
+    if (this._upgradeModalOpen) return;
+    this._upgradeModalOpen = true;
     const cachedWorkspaces = Number(
       (
         this._upgradePlanCache?.census as
@@ -1118,13 +1151,15 @@ export default class PaperForgePlugin extends Plugin {
       this._upgradePlanCache?.cleanup_candidates?.length ?? 0;
     const needsFullRefresh =
       !this._upgradePlanCache ||
+      this._upgradePlanCache.fast_summary === true ||
       (readRuntimePointer() !== null &&
         cachedWorkspaces === 0 &&
         cachedCleanupCount === 0);
     const plan = needsFullRefresh
-      ? await this.refreshUpgradePlan()
+      ? await this.refreshUpgradePlan({ full: true })
       : this._upgradePlanCache;
     if (!plan) {
+      this._upgradeModalOpen = false;
       new Notice(t("main_upgrade_plan_unavailable"));
       return;
     }
@@ -1137,13 +1172,17 @@ export default class PaperForgePlugin extends Plugin {
           plan.provenance?.legacy_engine_dir
         )
       : undefined;
-    new PaperForgeUpgradeModal(this.app, this.getClient(), plan, {
+    const modal = new PaperForgeUpgradeModal(this.app, this.getClient(), plan, {
+      onClosed: () => {
+        this._upgradeModalOpen = false;
+      },
       onDismissForSession: () => this.dismissUpgradeBannerForSession(),
       zoteroContext,
       onBeforeHeavyReload: async () => {
-        if (this._upgradePlanCache?.provenance) {
-          this._upgradePlanCache.provenance.needs_upgrade = false;
-        }
+        // Do NOT mutate needs_upgrade here: if the heavy quit/reload or
+        // finalize below fails or is cancelled, the disk plan is still
+        // veteran_legacy and the next refreshUpgradePlan() (which always
+        // re-reads daemon state) must be free to say so.
         this.settings.system_dir = ".paperforge";
         await this.saveSettings();
       },
@@ -1170,7 +1209,13 @@ export default class PaperForgePlugin extends Plugin {
           .catch(() => undefined);
         void this.refreshBaseSnapshot().catch(() => undefined);
       },
-    }).open();
+    });
+    try {
+      modal.open();
+    } catch (err) {
+      this._upgradeModalOpen = false;
+      throw err;
+    }
   }
 
   /** Read-only view of the Python-published runtime pointer.
@@ -2377,15 +2422,26 @@ export default class PaperForgePlugin extends Plugin {
           const errObj = (
             result as { error?: { code?: string; message?: string } }
           )?.error;
+          const vaultBlock = classifyVaultUpgradeSyncError(
+            errObj?.code,
+            errObj?.message
+          );
           const isZoteroUnconfigured =
             errObj?.code === "library.zotero_missing" ||
             /zotero data directory not configured/i.test(errObj?.message || "");
-          this._lastAutoSyncError = isZoteroUnconfigured
-            ? null
-            : {
-                message: formatHumanError(errObj?.message || "sync_failed"),
-                at: Date.now(),
-              };
+          if (vaultBlock || isZoteroUnconfigured) {
+            this._lastAutoSyncError = null;
+            if (vaultBlock) {
+              void this.refreshUpgradePlan()
+                .then(() => this._refreshSettingTabIfOpen())
+                .catch(() => undefined);
+            }
+          } else {
+            this._lastAutoSyncError = {
+              message: formatHumanError(errObj?.message || "sync_failed"),
+              at: Date.now(),
+            };
+          }
         }
       } catch (err: unknown) {
         ok = false;
@@ -2394,7 +2450,13 @@ export default class PaperForgePlugin extends Plugin {
           /library\.zotero_missing|zotero data directory not configured/i.test(
             rawMsg
           );
-        if (isZoteroUnconfigured) {
+        const vaultBlock = classifyVaultUpgradeSyncError(null, rawMsg);
+        if (vaultBlock) {
+          this._lastAutoSyncError = null;
+          void this.refreshUpgradePlan()
+            .then(() => this._refreshSettingTabIfOpen())
+            .catch(() => undefined);
+        } else if (isZoteroUnconfigured) {
           this._lastAutoSyncError = null;
         } else if (
           // Never surface transient internal daemon hot-swap restarts as sync errors
@@ -2968,7 +3030,15 @@ export default class PaperForgePlugin extends Plugin {
       const cur = dj.total > 0 ? dj.current : undefined;
       let livePhase: string | undefined;
       let showCounts = tot !== undefined;
-      if (mappedKind === "sync" || mappedKind === "runtime") {
+      if (mappedKind === "heal") {
+        livePhase = formatLiveTaskPhase(
+          "upgrade.heal",
+          dj.phase,
+          cur,
+          tot,
+          dj.item_id
+        );
+      } else if (mappedKind === "sync" || mappedKind === "runtime") {
         livePhase = formatLiveTaskPhase(
           dj.kind,
           dj.phase,
