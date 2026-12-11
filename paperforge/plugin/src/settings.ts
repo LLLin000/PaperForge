@@ -1310,7 +1310,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (
       clientObj &&
       typeof clientObj.probeAll === "function" &&
-      !this._silentRevalidating &&
+      this._probing.size === 0 &&
       ((hasNeverProbed && this._overviewAutoProbeAttempts < 3) ||
         (!this._overviewAutoProbedThisSession &&
           this._staleModulesNeedingSilentRefresh.size > 0))
