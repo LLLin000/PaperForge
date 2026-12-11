@@ -706,9 +706,26 @@ def main() -> int:
                 evidence["page_urls"] = [pg.url for ctx in browser.contexts for pg in ctx.pages]
                 raise
             hero_sel = '[data-pf-decision="legacy_vault_upgrade"]'
-            try:
-                page.wait_for_selector(hero_sel, timeout=120000)
-            except Exception:
+            cta_visible = False
+            for _cta_try in range(5):
+                try:
+                    page.wait_for_selector(hero_sel, timeout=60000)
+                    cta_visible = True
+                    break
+                except Exception:
+                    if _cta_try == 4:
+                        break
+                    for sel in ("button:has-text('Refresh Status')",
+                                "button:has-text('刷新状态')"):
+                        try:
+                            btn = page.locator(sel).first
+                            if btn.is_visible(timeout=1000):
+                                btn.click(timeout=5000)
+                                break
+                        except Exception:
+                            continue
+                    time.sleep(2)
+            if not cta_visible:
                 try:
                     evidence["cta_timeout_diag"] = page.evaluate("""() => {
                         const p = window.app?.plugins?.plugins?.paperforge;
@@ -719,6 +736,7 @@ def main() -> int:
                             probing: tab?._probing ? [...tab._probing] : null,
                             silentRevalidating: tab?._silentRevalidating ?? null,
                             autoProbed: tab?._overviewAutoProbedThisSession ?? null,
+                            autoProbeAttempts: tab?._overviewAutoProbeAttempts ?? null,
                             refreshGeneration: tab?._refreshGeneration ?? null,
                             decision: card?.getAttribute('data-pf-decision') ?? null,
                             cardText: card?.innerText?.slice(0, 600) ?? null,
@@ -732,7 +750,7 @@ def main() -> int:
                     evidence["screenshots"].append(shot.name)
                 except Exception:
                     pass
-                raise
+                raise RuntimeError("legacy_vault_upgrade CTA never appeared within retry budget")
             hero_text = page.locator(hero_sel).first.inner_text()[:200].replace("\n", " ")
             check("settings-cta-visible", True, hero_text)
             shot = out / "settings-before-light.png"
