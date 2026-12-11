@@ -32,28 +32,17 @@ paperforge/
 
 ## 版本号
 
-版本只在 `paperforge/__init__.py` 定义。升版本：
+以 `paperforge/__init__.py` 为版本源。准备补丁版本并一并更新 OCR：
 
 ```bash
-python scripts/bump.py patch
-python scripts/bump.py minor
+python scripts/bump.py patch --ocr-version 0.1.5
 ```
 
-自动更新：`__init__.py`、`manifest.json`、`versions.json`、git tag。
+不更新 OCR 时省略 `--ocr-version`；`--dry-run` 只预览。工具同步 Python、Obsidian 插件和 Rust 的版本与锁文件，构建插件并检查版本一致性；不提交、不打 tag。
 
 ## 发布
 
-```bash
-python scripts/bump.py patch
-git push && git push --tags
-gh release create vX.Y.Z \
-    --title "vX.Y.Z" \
-    --notes "说明" \
-    paperforge/plugin/main.js \
-    paperforge/plugin/styles.css \
-    paperforge/plugin/manifest.json \
-    paperforge/plugin/versions.json
-```
+更新 `CHANGELOG.md`，提交发版 PR。等必需的 CI 检查通过并合并到 `master`，在合并提交上打不带 `v` 的版本 tag（例如 `2.0.29`），只推送该 tag。GitHub Actions 的 **Publish** 工作流负责构建和上传插件、守护进程、Python 与 OCR wheel；不要手工创建同名 Release。
 
 ## 测试
 

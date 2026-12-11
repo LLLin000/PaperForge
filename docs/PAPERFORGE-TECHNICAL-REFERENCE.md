@@ -3,7 +3,7 @@
 
 # PaperForge 全量技术参考手册（Compiled Technical Reference）
 
-> **版本**：`2.0.29` | **章节数**：`15` | **分册指纹**：`sha256:3fc0a03cebfcab1d`
+> **版本**：`2.0.29` | **章节数**：`15` | **分册指纹**：`sha256:056a044db875705a`
 >
 > 本文档由 `scripts/build_technical_reference.py` 从 `docs/handbook/01`–`14` 自动汇编而成，供维护者与 AI Agent 作为单文件全景检索底本使用。所有结构、字段、CLI、Probe、Action 与 SQLite Schema 均有自动化同步门禁 `tests/test_technical_docs_sync.py` 与源码双向锁定。
 
@@ -3954,8 +3954,8 @@ PaperForge 将**毫秒级静态契约门禁**、**确定性本地/CI 分片单�
 | `scripts/check_no_destructive_delete.py`                                | 2026-08-14 删库防呆扫描      | 扫描 `paperforge/` 运行时源码（排除 `trash.py`），禁止 `shutil.rmtree(..., ignore_errors=True)` 与空路径/当前路径 `rmtree(Path())`                                               | `.husky/pre-commit` 第一步                                             |
 | `scripts/consistency_audit.py`                                          | 文档与命令一致性审计         | 强制 4 项检查：禁用已废弃旧命令名（Check 1）、禁止旧包名残留（Check 2）、Markdown 内部相对链接无死链（Check 3）、命令模板结构完整（Check 4）                                     | `tests/test_command_docs.py`                                           |
 | `scripts/build_technical_reference.py`                                  | 技术参考手册编译器           | 将 `docs/handbook/` 第 01–14 章确定性汇编为单文件 `docs/PAPERFORGE-TECHNICAL-REFERENCE.md`，提供 `--check` 字节一致性校验                                                        | `tests/test_technical_docs_sync.py`                                    |
-| `scripts/ci_shard.py` & `scripts/ci_local.py`                           | 分片映射生成器 & CI 本地复现 | 按 `tests/ci-shards.json` 将全量 Python 单测均分 2 片；`ci_local.py` 直接解析 `.github/workflows/ci.yml` 与 `.github/workflows/ci-chaos.yml` 在本地跑通可移植步骤                | `tests/test_ci_shard_map.py`、`tests/test_ci_coverage_contract.py`     |
-| `scripts/bump.py` & `scripts/release_readiness.py`                      | 发版改号工具 & 准入裁判      | `bump.py` 从 `paperforge/__init__.py` 统一改号、写 `versions.json` 并提交打 tag；`release_readiness.py` 输出只读准入报告                                                         | `tests/test_release_readiness.py`                                      |
+| `scripts/ci_shard.py` & `scripts/ci_local.py` | 分片映射生成器 & CI 本地复现 | 按 `tests/ci-shards.json` 将 Python 单测分为 4 片；`ci_local.py` 在本地运行可移植的 CI 步骤 | `tests/test_ci_shard_map.py`、`tests/test_ci_coverage_contract.py` |
+| `scripts/bump.py` & `scripts/release_readiness.py` | 发版准备 & 准入 | `bump.py` 同步版本与锁文件、构建插件；`release_readiness.py` 输出只读准入报告 | `tests/test_release_readiness.py` |
 
 #### 2.2 专项审计测试、OCR 聚焦集与 Dev 排障工具 (`tests/` & `scripts/dev/`)
 
@@ -4053,9 +4053,9 @@ flowchart LR
    - 标准动作：先运行 `python scripts/dev/ocr_rebuild_paper.py <KEY> --trace --dump-stages` 按 V3 流水线重算结果；随后审查生成的 `block_trace.csv`（每块 `role`、`role_confidence`、`seed_role`、`zone`）与 `stages_summary.json`（每阶段状态字段变迁）；修复完毕后必须先过 **OCR V3 聚焦套件**（若改动图文绑定再过 Figure 套件）。
 2. **发版改号与插件打包链路 (`scripts/bump.py`)**：
    - 唯一允许改动版本的起点是 `paperforge/__init__.py` 或通过 `scripts/bump.py` 自动联动修改，严禁手动散改 `manifest.json`。
-   - 标准动作：`npm run build && npm run lint && npm run lint:css`（编译生成最新 `main.js` 并通过 Obsidian ESLint/CSS 门禁）→ `python scripts/bump.py <ver>`（依次替换 `paperforge/__init__.py`、`paperforge/plugin/manifest.json`、`manifest.json`，向根目录 `versions.json` 与 `paperforge/plugin/versions.json` 写入版本映射，提交并校验 `HEAD:paperforge/__init__.py` 后打 Git Tag）→ 运行 `python scripts/check_version_sync.py`（或通过 `publish.yml` 的 `workflow_dispatch` 一键打标并发布单通道 GitHub Release）。
+   - 运行 `python scripts/bump.py <ver>` 准备发版；如需打包已发布的 OCR wheel，追加 `--ocr-version X.Y.Z`。发版 PR 通过 CI 并合并后，给合并提交打版本 tag，由 `publish.yml` 构建并上传 GitHub Release。
 3. **CI 测试地图与代码覆盖同步链路**：
-   - 凡是在 `tests/` 下新增、拆解或重命名测试文件（非 `e2e`/`audit`/`chaos`/`harness` 目录），必须立刻运行 `python scripts/ci_shard.py --write` 更新 `tests/ci-shards.json`，否则 `tests/test_ci_shard_map.py` 与 `tests/test_ci_coverage_contract.py` 将在 L1b / J1b 阶段失败。
+   - 新增、拆分或重命名 Python 测试文件后，运行 `python scripts/ci_shard.py --write --of 4` 更新 `tests/ci-shards.json`，与 L1b 的 4 个分片保持一致。
 4. **SQLite Schema 迁移状态机 (`migrate_schema`)**：
 
 ```mermaid
@@ -4150,10 +4150,10 @@ flowchart TD
 
 | 报错现象 / CI 失败节点                                               | 高概率直接原因                                                                               | 立即核查与标准处置方案                                                                                                                                         |
 | :------------------------------------------------------------------- | :------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tests/test_ci_shard_map.py` 报错未登记文件                          | 在 `tests/` 下增删改了 `.py` 测试文件却没有同步分片表                                        | 运行 `python scripts/ci_shard.py --write` 重新生成 `tests/ci-shards.json` 并随代码提交                                                                         |
+| `tests/test_ci_shard_map.py` 报错未登记文件 | 增删改测试文件后未同步分片表 | 运行 `python scripts/ci_shard.py --write --of 4` 并提交 `tests/ci-shards.json` |
 | `scripts/check_module_graph.py --check` 报 `R2` / `R2b` / `R3`       | 新代码跨包导入 `_helper`、读取他模块私有属性，或由 `worker` 反向导入 `commands`              | 将被复用的内部函数提升为模块公开接口（移除前导 `_`）或下沉至无环底层工具；严禁把 `R3` 违规写进棘轮白名单                                                       |
 | `plugin-tests` 在根构建或 `npm run lint` / `npm run lint:css` 失败    | 修改了 TypeScript/CSS 源码后存在 `eslint-plugin-obsidianmd` 错误、`!important` 违规或打包失败 | 本地执行 `npm run build && npm run lint && npm run lint:css`，修复后追加提交                                                                                 |
-| `scripts/check_version_sync.py` 报错版本号冲突                       | 手动只改了某个 `manifest.json` 或 `paperforge/__init__.py`，漏改 `versions.json` / `main.js` | 先用 `npm --prefix paperforge/plugin run build` 重编包，再通过 `python scripts/bump.py <ver> --no-git` 统一对齐全部 6 个位置                                   |
+| `scripts/check_version_sync.py` 报错版本号冲突 | 手动改号遗漏清单或构建产物 | 用 `python scripts/bump.py <ver>` 统一准备版本文件，避免手工改号 |
 | `scripts/consistency_audit.py` Check 1 / Check 3 报红                | 文档/代码注释提及已移除旧命令，或 Markdown 存在失效相对路径与悬空页内锚点                    | 按 [docs/COMMANDS.md](COMMANDS.md) 替换为现行稳定命令，修正失效链接路径后再复测                                                                             |
 | `tests/test_command_docs.py` 或 `tests/test_ocr_route_audit.py` 失败 | 修改了暴露命令参数、新增测试文档或移动了 OCR 模块但审计文档未同步                            | 核对 [docs/COMMANDS.md](COMMANDS.md)、[docs/ocr/route-audit.md](ocr/route-audit.md) 及 [docs/maintainer-guide.md](maintainer-guide.md) 后补全同步更新 |
 | 某篇生产文献 OCR 渲染错段或丢图，但代码逻辑目测正常                  | Vault 内 `render/fulltext.md` 是旧引擎留下的陈旧缓存                                         | 先运行 `python scripts/dev/ocr_rebuild_paper.py <KEY> --trace --dump-stages` 按现行代码重演流水线，再基于新输出追查阶段边界                                    |
