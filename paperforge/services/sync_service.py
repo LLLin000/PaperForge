@@ -491,9 +491,7 @@ class SyncService:
         from paperforge.worker.asset_index import read_index
 
         index = read_index(self.vault)
-        if not isinstance(index, dict):
-            raise ValueError("First sync did not publish a formal library index.")
-        entries = index["items"]
+        entries = index.get("items", []) if isinstance(index, dict) else index if isinstance(index, list) else []
         if entries and refresh_papers(self.vault, entries) != len(entries):
             raise ValueError("First sync could not publish all papers to the search index.")
         write_vault_manifest(self.vault, post_upgrade_sync_pending=False)

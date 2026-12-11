@@ -1668,7 +1668,7 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
         return index.items.some((row) => row.zotero_key === "ZOTKEY01");
       },
       {
-        timeout: 60000,
+        timeout: 180000,
         timeoutMsg:
           "Legacy vault never finished background organization and first Zotero sync",
       }

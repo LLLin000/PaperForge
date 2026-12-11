@@ -2277,7 +2277,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         renderActionButton(body, {
           label: this._runtimeCancelButtonLabel(),
           variant: "secondary",
-          onClick: () => this._cancelRuntimePoll(),
+          onClick: () => {
+            void this._cancelRuntimePoll();
+          },
         });
       } else {
         renderActionButton(body, {
@@ -10918,7 +10920,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         renderActionButton(containerEl, {
           label: this._runtimeCancelButtonLabel(),
           variant: "secondary",
-          onClick: () => this._cancelRuntimePoll(),
+          onClick: () => {
+            void this._cancelRuntimePoll();
+          },
         });
       } else {
         renderActionButton(containerEl, {

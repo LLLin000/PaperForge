@@ -57,19 +57,19 @@
       "204:paperforge.lineage:_resolve_canonical_pdf"
     ],
     "paperforge.services.embedding": [
-      "1404:paperforge.embedding.substrate:_has_any_rows",
-      "1499:paperforge.embedding.build_state:_dict_to_build_state",
+      "1401:paperforge.embedding.substrate:_has_any_rows",
+      "1496:paperforge.embedding.build_state:_dict_to_build_state",
       "243:paperforge.lineage:_vec_dimension_from_ddl",
       "394:paperforge.embedding._config",
       "475:paperforge.embedding.substrate:_candidate_identity_explicitly_mismatched",
       "55:paperforge.worker._progress",
-      "861:paperforge.embedding.build_state:_build_state_to_dict",
-      "861:paperforge.embedding.build_state:_default_state",
-      "861:paperforge.embedding.build_state:_dict_to_build_state"
+      "858:paperforge.embedding.build_state:_build_state_to_dict",
+      "858:paperforge.embedding.build_state:_default_state",
+      "858:paperforge.embedding.build_state:_dict_to_build_state"
     ],
     "paperforge.services.sync_service": [
-      "633:paperforge.worker._domain",
-      "734:paperforge.worker._utils"
+      "654:paperforge.worker._domain",
+      "755:paperforge.worker._utils"
     ],
     "paperforge.skills.paperforge.scripts.pf_deep": [
       "15:paperforge.worker._utils"
