@@ -8,7 +8,7 @@ All notable changes to PaperForge.
 
 ---
 
-## [2.0.29] - 2026-12-11
+## [2.0.30] - 2026-12-11
 
 ### Fast Legacy-Vault Auto-Upgrade, Full Lifecycle UX Polish & `paperforge-ocr` v0.1.5
 
