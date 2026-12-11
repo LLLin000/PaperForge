@@ -140,6 +140,48 @@ def test_heal_emits_pf_progress_phases_on_stderr_only(tmp_path: Path, capsys) ->
     assert all(f["total"] == 5 for f in frames)
     assert {f["current"] for f in frames} == {1, 2, 3, 4, 5}
 
+def test_full_heal_verification_failure_keeps_pending_and_cli_fails(tmp_path: Path, monkeypatch, capsys) -> None:  # noqa: ANN001
+    from paperforge.commands.upgrade import run as upgrade_cli_run
+    from paperforge.services import vault_upgrade as vu
+    from paperforge.services.vault_engine import read_vault_manifest, write_vault_manifest
+
+    canonical_test_config(tmp_path, system_dir=".paperforge")
+    _seed_workspace(tmp_path, "PFTE0002")
+    write_vault_manifest(tmp_path, heal_pending=True)
+    monkeypatch.setattr(
+        vu,
+        "verify_vault_upgrade",
+        lambda *a, **k: {"ok": False, "checks": {}, "counts": {}, "failures": ["stale path remains"]},
+    )
+    rc = upgrade_cli_run(SimpleNamespace(vault_path=str(tmp_path), json=True, heal=True))
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert payload["ok"] is False
+    assert payload["error"]["details"]["failures"] == ["stale path remains"]
+    manifest = read_vault_manifest(tmp_path)
+    assert manifest is not None and manifest.get("heal_pending") is True
+
+def test_scoped_heal_never_settles_but_verified_full_heal_does(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    from paperforge.services import vault_upgrade as vu
+    from paperforge.services.vault_engine import read_vault_manifest, write_vault_manifest
+
+    canonical_test_config(tmp_path, system_dir=".paperforge")
+    _seed_workspace(tmp_path, "PFTE0003")
+    monkeypatch.setattr(
+        vu,
+        "verify_vault_upgrade",
+        lambda *a, **k: {"ok": True, "checks": {}, "counts": {}, "failures": []},
+    )
+    for kwargs in ({"limit": 1}, {"priority_key": "PFTE0003"}):
+        write_vault_manifest(tmp_path, heal_pending=True)
+        heal_vault_progressive(tmp_path, **kwargs)
+        manifest = read_vault_manifest(tmp_path)
+        assert manifest is not None and manifest.get("heal_pending") is True, kwargs
+    write_vault_manifest(tmp_path, heal_pending=True)
+    heal_vault_progressive(tmp_path)
+    manifest = read_vault_manifest(tmp_path)
+    assert manifest is not None and manifest.get("heal_pending") is False
+
 
 def test_control_daemon_drain_parses_pf_progress(tmp_path: Path) -> None:
     pushes: list[dict] = []

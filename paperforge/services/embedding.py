@@ -831,18 +831,15 @@ def run_embedding_build(
                 raise
             _conn.close()
 
-        # RC UX Seam: an interrupted-shadow resume starts progress at the
-        # interrupted position (build_state.current) instead of 0, and keeps
-        # the identity it was building with — the candidate already holds
-        # that many papers' vectors.
+        # The resumed loop visits the whole candidate scope, including papers
+        # whose vectors it reuses. Do not count those papers twice by adding
+        # the previous run's checkpoint to this run's progress.
         if _recover_candidate:
-            _resume_base = int(build_state.get("current", 0) or 0)
             _resume_model = str(build_state.get("model", "") or _current_model)
             _resume_endpoint = str(
                 build_state.get("vector_provider_endpoint", "") or _current_endpoint
             )
         else:
-            _resume_base = 0
             _resume_model = _current_model
             _resume_endpoint = _current_endpoint
 
@@ -878,7 +875,7 @@ def run_embedding_build(
         )
         _start_fields: dict[str, Any] = {
             "status": "running",
-            "current": _resume_base,
+            "current": 0,
             "total": total,
             "paper_id": "",
             "started_at": _now(),
@@ -902,7 +899,7 @@ def run_embedding_build(
         try:
             max_workers, window_size = _resolve_embed_worker_budget(vault)
 
-            processed_count = _resume_base
+            processed_count = 0
             papers_embedded = 0
             papers_skipped = _pre_skipped_current
             chunks_embedded = 0

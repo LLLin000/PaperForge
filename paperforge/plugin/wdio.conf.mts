@@ -24,23 +24,25 @@ process.env.PYTHONPATH = process.env.PYTHONPATH
 // published runtime's site-packages. Without this, credential-gated actions
 // (ocr.run, embed.*) report `unavailable` in-plugin even though the seed
 // file is in place.
-const E2E_ISOLATED_HOME = path.resolve(".obsidian-cache", "e2e-home");
+const E2E_ISOLATED_HOME = path.resolve(
+  process.env.PF_E2E_RUNTIME_HOME ?? path.join(".obsidian-cache", "e2e-home")
+);
 const ALLOW_REAL_HOME =
-  process.env.PF_E2E_ALLOW_REAL_HOME === "1" || process.env.CI === "true";
-const RUNTIME_HOME = ALLOW_REAL_HOME ? os.homedir() : E2E_ISOLATED_HOME;
+  !process.env.PF_E2E_RUNTIME_HOME &&
+  (process.env.PF_E2E_ALLOW_REAL_HOME === "1" || process.env.CI === "true");
 if (!ALLOW_REAL_HOME) {
-  mkdirSync(RUNTIME_HOME, { recursive: true });
-  process.env.PAPERFORGE_HOME = path.join(RUNTIME_HOME, ".paperforge");
-  process.env.PF_E2E_RUNTIME_HOME = RUNTIME_HOME;
-  process.env.HOME = RUNTIME_HOME;
+  mkdirSync(E2E_ISOLATED_HOME, { recursive: true });
+  process.env.PAPERFORGE_HOME = path.join(E2E_ISOLATED_HOME, ".paperforge");
+  process.env.PF_E2E_RUNTIME_HOME = E2E_ISOLATED_HOME;
+  process.env.HOME = E2E_ISOLATED_HOME;
   if (process.platform === "win32") {
-    process.env.USERPROFILE = RUNTIME_HOME;
+    process.env.USERPROFILE = E2E_ISOLATED_HOME;
   }
 }
 
 try {
   const pointerPath = path.resolve(
-    RUNTIME_HOME,
+    ALLOW_REAL_HOME ? os.homedir() : E2E_ISOLATED_HOME,
     ".paperforge",
     "runtime",
     "pointer.json"

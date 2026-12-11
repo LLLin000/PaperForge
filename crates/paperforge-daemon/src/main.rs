@@ -470,21 +470,6 @@ fn dispatch_request(
             let native_res = finalize_heavy_cutover_native(vp, legacy_arg);
             daemon.release_exclusive_barrier(vp);
             match native_res {
-                Ok(val) if val.get("fallback_needed").and_then(|v| v.as_bool()) == Some(true) => {
-                    let trace_id = daemon.next_trace_id(caller_trace);
-                    return DispatchOutcome::DelegatePython {
-                        id,
-                        trace_id,
-                        vault_path,
-                        argv: vec![
-                            "upgrade".to_string(),
-                            "--apply".to_string(),
-                            "--fast-cutover".to_string(),
-                            "--json".to_string(),
-                        ],
-                        stdin_text: None,
-                    };
-                }
                 Ok(val) => {
                     return DispatchOutcome::Immediate(json_ok_resp(id, val), false);
                 }
@@ -565,8 +550,13 @@ fn dispatch_request(
                 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
                 const DETACHED_PROCESS: u32 = 0x0000_0008;
                 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                // Keep the finalizer alive when the host allows breakaway.
+                const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
                 cmd.creation_flags(
-                    CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW,
+                    CREATE_NEW_PROCESS_GROUP
+                        | DETACHED_PROCESS
+                        | CREATE_NO_WINDOW
+                        | CREATE_BREAKAWAY_FROM_JOB,
                 );
             }
             #[cfg(unix)]
@@ -574,7 +564,17 @@ fn dispatch_request(
                 use std::os::unix::process::CommandExt;
                 cmd.process_group(0);
             }
-            match cmd.spawn() {
+            let outcome = cmd.spawn();
+            #[cfg(windows)]
+            let outcome = outcome.or_else(|err| {
+                if err.raw_os_error() != Some(5) {
+                    return Err(err);
+                }
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0000_0208);
+                cmd.spawn()
+            });
+            match outcome {
                 Ok(_child) => {
                     return DispatchOutcome::Immediate(
                         json_ok_resp(
@@ -1097,6 +1097,16 @@ fn validate_relaunch_target(exe: Option<&str>, uri: Option<&str>) -> Result<(), 
     Ok(())
 }
 
+fn append_finalize_log(vp: &std::path::Path, msg: &str) {
+    let log_path = vp.join(".paperforge").join("logs").join("heavy-cutover-finalize.log");
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        let ts = platform::now_unix_secs() as i64;
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
 fn run_finalize_on_parent_exit(args: &[String]) {
     let ppid = parse_cli_kv(args, "--parent-pid")
         .and_then(|s| s.parse::<u32>().ok())
@@ -1117,17 +1127,19 @@ fn run_finalize_on_parent_exit(args: &[String]) {
     if validate_relaunch_target(relaunch_exe.as_deref(), relaunch_uri.as_deref()).is_err() {
         std::process::exit(2);
     }
+    append_finalize_log(&vp, &format!("finalizer started pid={} parent_pid={target_pid}", std::process::id()));
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline && platform::is_pid_alive(target_pid, None) {
         thread::sleep(Duration::from_millis(150));
     }
     if platform::is_pid_alive(target_pid, None) {
+        append_finalize_log(&vp, "timed out waiting for Obsidian window to exit");
         std::process::exit(1);
     }
     // Settle pause: let Windows release child-process file handles.
     thread::sleep(Duration::from_millis(300));
-
+    append_finalize_log(&vp, &format!("parent exited; finalizing legacy_dir={legacy_dir:?}"));
     let finalize_failure: Option<String> = match finalize_heavy_cutover_native(&vp, legacy_dir.as_deref()) {
         Ok(v) if v.get("fallback_needed").and_then(|b| b.as_bool()) == Some(true) => {
             Some(format!("fallback_needed=true result={v}"))
@@ -1136,17 +1148,9 @@ fn run_finalize_on_parent_exit(args: &[String]) {
         Err(e) => Some(format!("error={e}")),
     };
     if let Some(detail) = finalize_failure {
-        let log_path = vp
-            .join(".paperforge")
-            .join("logs")
-            .join("heavy-cutover-finalize.log");
-        if let Some(parent) = log_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
-            let ts = platform::now_unix_secs() as i64;
-            let _ = writeln!(f, "[{ts}] heavy-cutover finalize failed: {detail}");
-        }
+        append_finalize_log(&vp, &format!("heavy-cutover finalize failed: {detail}"));
+    } else {
+        append_finalize_log(&vp, "finalize completed");
     }
 
     if let Some(exe) = relaunch_exe {
@@ -1169,7 +1173,9 @@ fn run_finalize_on_parent_exit(args: &[String]) {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let _ = cmd.spawn();
+        if let Err(err) = cmd.spawn() {
+            append_finalize_log(&vp, &format!("could not reopen Obsidian: {err}"));
+        }
     }
 }
 
@@ -3274,6 +3280,26 @@ mod tests {
         .unwrap();
 
         let daemon = NativeControlDaemon::new(None, None);
+        // A destination conflict must not trigger the entire Python migration.
+        let blocking_file = dot_pf.join("ocr");
+        fs::write(&blocking_file, b"do not overwrite").unwrap();
+        let (blocked, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 100,
+                "op": "upgrade.finalize_heavy_cutover",
+                "vault": vault.to_string_lossy(),
+                "legacy_dir": "System/PaperForge",
+            }),
+        );
+        let body: Value = serde_json::from_str(blocked["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(fs::read(&blocking_file).unwrap(), b"do not overwrite");
+        assert!(legacy_pf.join("ocr/K001/json/result.json").is_file());
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(dot_pf.join("vault-manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["heavy_cutover_pending"], true);
+        fs::remove_file(blocking_file).unwrap();
         let (resp, shutdown) = execute_request(
             &daemon,
             &json!({

@@ -404,6 +404,7 @@ export default class PaperForgePlugin extends Plugin {
         clearTimeout(this._settingTabRefreshThrottleTimer);
         this._settingTabRefreshThrottleTimer = null;
       }
+      this._refreshStatusPopoverIfOpen();
       this._refreshSettingTabIfOpen();
       return;
     }
@@ -411,6 +412,7 @@ export default class PaperForgePlugin extends Plugin {
     this._settingTabRefreshThrottleTimer = setTimeout(() => {
       this._settingTabRefreshThrottleTimer = null;
       this._lastSettingTabRefreshAt = Date.now();
+      this._refreshStatusPopoverIfOpen();
       this._refreshSettingTabIfOpen();
     }, 200);
   }
@@ -611,6 +613,19 @@ export default class PaperForgePlugin extends Plugin {
           if (isActive) {
             this._scheduleThrottledSettingsRefresh();
           } else {
+            if (
+              job.kind === "embed" &&
+              job.status === "succeeded" &&
+              this._recentDaemonNotices?.some(
+                (notice) => notice.id === "job.embed"
+              )
+            ) {
+              this._recordDaemonNotice(
+                "job.embed",
+                "success",
+                t("activity_embed_recovered")
+              );
+            }
             this._client?.invalidateCache();
             void this.refreshBaseSnapshot(
               job.item_id ? [job.item_id] : []
@@ -644,9 +659,14 @@ export default class PaperForgePlugin extends Plugin {
         { suppressRuntimeInstall }
       );
       const rawLevel = String(ev.data.level ?? "info").toLowerCase();
+      const activityId = /^job\.(upgrade\.heal|embed)\.(failed|done)$/.test(
+        code
+      )
+        ? code.slice(0, code.lastIndexOf("."))
+        : nid;
       if (formatted) {
         this._recordDaemonNotice(
-          nid || formatted.message,
+          activityId || formatted.message,
           rawLevel,
           formatted.message
         );
@@ -1149,15 +1169,24 @@ export default class PaperForgePlugin extends Plugin {
     );
     const cachedCleanupCount =
       this._upgradePlanCache?.cleanup_candidates?.length ?? 0;
-    const needsFullRefresh =
-      !this._upgradePlanCache ||
-      this._upgradePlanCache.fast_summary === true ||
-      (readRuntimePointer() !== null &&
-        cachedWorkspaces === 0 &&
-        cachedCleanupCount === 0);
-    const plan = needsFullRefresh
-      ? await this.refreshUpgradePlan({ full: true })
-      : this._upgradePlanCache;
+    const finishingHeavyCutover =
+      this._upgradePlanCache?.manifest_state?.heavy_cutover_pending === true;
+    let plan = this._upgradePlanCache;
+    if (
+      !finishingHeavyCutover &&
+      (!plan ||
+        plan.fast_summary === true ||
+        (readRuntimePointer() !== null &&
+          cachedWorkspaces === 0 &&
+          cachedCleanupCount === 0))
+    ) {
+      const loading = new Notice(t("main_upgrade_plan_loading"), 0);
+      try {
+        plan = await this.refreshUpgradePlan({ full: true });
+      } finally {
+        loading.hide();
+      }
+    }
     if (!plan) {
       this._upgradeModalOpen = false;
       new Notice(t("main_upgrade_plan_unavailable"));
@@ -1166,12 +1195,13 @@ export default class PaperForgePlugin extends Plugin {
     const vaultBase = (
       this.app.vault.adapter as unknown as { basePath?: string }
     )?.basePath;
-    const zoteroContext = vaultBase
-      ? this._buildUpgradeZoteroContext(
-          vaultBase,
-          plan.provenance?.legacy_engine_dir
-        )
-      : undefined;
+    const zoteroContext =
+      vaultBase && !plan.manifest_state?.heavy_cutover_pending
+        ? this._buildUpgradeZoteroContext(
+            vaultBase,
+            plan.provenance?.legacy_engine_dir
+          )
+        : undefined;
     const modal = new PaperForgeUpgradeModal(this.app, this.getClient(), plan, {
       onClosed: () => {
         this._upgradeModalOpen = false;
@@ -2820,20 +2850,24 @@ export default class PaperForgePlugin extends Plugin {
           {
             onEvent: (ev) => {
               if (ev.event === "cancelled") cancelled = true;
+              // item_result and phase do not carry a count. Only paper
+              // progress frames can advance the running batch.
               if (
-                ev.event === "start" ||
-                ev.event === "phase" ||
-                ev.event === "progress" ||
-                ev.event === "item_result"
-              ) {
-                const chunkCur = Number(ev.current ?? 0);
-                this._ocrProgress = {
-                  current: Math.min(total, completedBase + chunkCur),
-                  total,
-                  key: String(ev.item_id ?? this._ocrProgress.key ?? ""),
-                };
-                this._settingTab?.refreshIfOpen();
-              }
+                ev.event !== "progress" ||
+                typeof ev.current !== "number" ||
+                !Number.isSafeInteger(ev.current) ||
+                ev.current <= 0 ||
+                ev.current > chunk.length
+              )
+                return;
+              const current = completedBase + ev.current;
+              if (current <= this._ocrProgress.current) return;
+              this._ocrProgress = {
+                current,
+                total,
+                key: String(ev.item_id ?? this._ocrProgress.key),
+              };
+              this._scheduleThrottledSettingsRefresh();
             },
           }
         );
@@ -2858,7 +2892,14 @@ export default class PaperForgePlugin extends Plugin {
 
         succeededCount += rebuiltLen;
         failedInRun += failedLen + skippedLen;
-        completedBase = Math.min(total, completedBase + chunk.length);
+        const settledCount =
+          rebuiltLen +
+          failedLen +
+          (res.cancelled || cancelled ? 0 : skippedLen);
+        completedBase = Math.max(
+          this._ocrProgress.current,
+          completedBase + Math.min(chunk.length, settledCount)
+        );
         this._ocrProgress = {
           current: completedBase,
           total,
@@ -2898,7 +2939,7 @@ export default class PaperForgePlugin extends Plugin {
       }
       if (!this._unloaded) {
         const isZh = t("nav_close") === "关闭";
-        const qCount = Number(refreshed?.quarantined_count ?? failedInRun);
+        const qCount = Number(refreshed?.quarantined_count ?? 0);
         if (cancelled) {
           this._recordDaemonNotice(
             "ocr.auto_upgrade",
@@ -2908,22 +2949,37 @@ export default class PaperForgePlugin extends Plugin {
               : `Paused local OCR upgrade (${completedBase}/${total} processed, resumable)`
           );
         } else {
+          const incomplete = succeededCount < total;
+          const message = t(
+            incomplete
+              ? "activity_ocr_upgrade_incomplete"
+              : "activity_ocr_upgrade_done"
+          )
+            .replace("{current}", String(succeededCount))
+            .replace("{total}", String(total));
+          const quarantine =
+            qCount > 0
+              ? ` · ${t("activity_ocr_upgrade_quarantined").replace("{count}", String(qCount))}`
+              : "";
           this._recordDaemonNotice(
             "ocr.auto_upgrade",
-            qCount > 0 ? "warning" : "info",
-            isZh
-              ? qCount > 0
-                ? `已完成 ${succeededCount} 篇 OCR v${report.target_engine_version} 本地升级，${qCount} 篇已隔离待查看`
-                : `已完成 ${succeededCount} 篇文献 OCR v${report.target_engine_version} 零费用本地升级`
-              : qCount > 0
-                ? `Upgraded ${succeededCount} paper(s) to OCR v${report.target_engine_version}; ${qCount} quarantined`
-                : `Completed zero-cost OCR v${report.target_engine_version} upgrade for ${succeededCount} paper(s)`
+            incomplete || qCount > 0 ? "warning" : "info",
+            message + quarantine
           );
         }
         this._settingTab?._refreshAllReadModels({ background: true });
       }
     } catch (e) {
       console.warn("PaperForge checkAndMaybeAutoUpgradeOcr failed:", e);
+      if (!this._unloaded) {
+        this._recordDaemonNotice(
+          "ocr.auto_upgrade",
+          "warning",
+          t("activity_ocr_upgrade_incomplete")
+            .replace("{current}", String(succeededCount))
+            .replace("{total}", String(total))
+        );
+      }
     } finally {
       this._ocrAutoUpgradeInFlight = false;
       this._settingTab?.refreshIfOpen();
@@ -3080,7 +3136,13 @@ export default class PaperForgePlugin extends Plugin {
               : mappedKind === "index"
                 ? t("index_status_indexing") || "Indexing"
                 : mappedKind === "ocr"
-                  ? t("activity_ocr") || "Parsing fulltext"
+                  ? t(
+                      useGlobalOcr ||
+                        dj.kind === "ocr.rebuild_structure" ||
+                        dj.phase === "render"
+                        ? "activity_ocr_local_upgrade"
+                        : "activity_ocr"
+                    )
                   : mappedKind === "embed"
                     ? t("activity_embed") || "Building embeddings"
                     : t("activity_syncing") || "Syncing library",
@@ -3110,7 +3172,7 @@ export default class PaperForgePlugin extends Plugin {
     ) {
       tasks.push({
         kind: "ocr",
-        label: t("activity_ocr") || "Parsing fulltext",
+        label: t("activity_ocr_local_upgrade"),
         current: this._ocrProgress.current,
         total: this._ocrProgress.total,
         key: this._ocrProgress.key || undefined,
@@ -3452,6 +3514,9 @@ export default class PaperForgePlugin extends Plugin {
       ocrEnv?.user_state === "not_enabled"
     ) {
       ocrStatusText = isZh ? "未配置" : "Not configured";
+    } else if (this._upgradePlanCache?.manifest_state?.heavy_cutover_pending) {
+      ocrStatusText = t("ocr_legacy_migration_pending");
+      ocrStatusTone = "warn";
     } else if (ocrReason === "ocr.failed") {
       ocrStatusText = isZh ? "部分解析异常" : "Some parses failed";
       ocrStatusTone = "warn";
@@ -3465,15 +3530,15 @@ export default class PaperForgePlugin extends Plugin {
     const memReason = String(memEnv?.reason?.code ?? "");
     const memBuild = memEnv?.details?.build_state;
     const memStatus = String(memBuild?.status ?? "");
-    const embedPaused =
-      memStatus === "paused" ||
-      memStatus === "interrupted" ||
-      memStatus === "failed";
+    const embedPaused = memStatus === "paused" || memStatus === "interrupted";
     let embedStatusText: string | null = null;
     let embedStatusTone: "idle" | "warn" | "paused" = embedPaused
       ? "paused"
       : "idle";
-    if (
+    if (memStatus === "failed") {
+      embedStatusText = t("activity_embed_failed");
+      embedStatusTone = "warn";
+    } else if (
       memReason === "memory.unconfigured" ||
       memEnv?.user_state === "setup_required" ||
       memEnv?.user_state === "not_enabled"

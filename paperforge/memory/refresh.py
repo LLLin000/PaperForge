@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,31 +24,35 @@ def refresh_paper(vault: Path, entry: dict) -> bool:
     active shadow rebuild (maintenance mode) this blocks up to 30s, then
     raises a retryable error rather than silently dropping the write.
     """
-    from paperforge.memory.db import WriterLock, get_connection, get_memory_db_path
-
-    zotero_key = entry.get("zotero_key", "")
-    if not zotero_key:
+    if not entry.get("zotero_key") or not get_memory_db_path(vault).exists():
         return False
+    return bool(refresh_papers(vault, (entry,)))
+
+
+def refresh_papers(vault: Path, entries: Iterable[dict]) -> int:
+    """Publish metadata and FTS in one transaction without rebuilding OCR or vectors."""
+    from paperforge.memory.db import WriterLock
 
     generated_at = datetime.now(timezone.utc).isoformat()
-
     db_path = get_memory_db_path(vault)
-    if not db_path.exists():
-        return False
+    db_path.parent.mkdir(parents=True, exist_ok=True)
 
     with WriterLock(vault, timeout=30):
         conn = get_connection(db_path, read_only=False)
         try:
             ensure_schema(conn)
 
-            entry["lifecycle"] = str(compute_lifecycle(entry))
-            entry["maturity"] = compute_maturity(entry)
-            entry["next_step"] = str(compute_next_step(entry))
-
-            upsert_paper_state(conn, vault=vault, entry=entry, generated_at=generated_at)
-
+            updated = 0
+            for entry in entries:
+                if not entry.get("zotero_key"):
+                    continue
+                entry["lifecycle"] = str(compute_lifecycle(entry))
+                entry["maturity"] = compute_maturity(entry)
+                entry["next_step"] = str(compute_next_step(entry))
+                upsert_paper_state(conn, vault=vault, entry=entry, generated_at=generated_at)
+                updated += 1
             conn.commit()
-            return True
+            return updated
         except Exception:
             conn.rollback()
             raise

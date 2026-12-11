@@ -1468,7 +1468,7 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
   });
 
   // ── S7: Veteran legacy vault: Defer -> Modal Drawer -> Cutover -> Rollback CTA ──
-  it("S7: detects legacy vault, supports Defer, executes Upgrade Modal cutover with Notice, preserves notes, and surfaces Rollback", async function () {
+  it("S7: migrates a legacy vault, preserves notes, finishes the first sync, and surfaces Rollback", async function () {
     await browser.reloadObsidian({ vault: LEGACY_VAULT });
     await dismissModals();
 
@@ -1476,7 +1476,7 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
     const personalNotePath = path.join(vaultPath, "Personal", "MyNotes.md");
     const personalBefore = readFileSync(personalNotePath, "utf8");
 
-    await browser.executeObsidian(async ({ app }) => {
+    await browser.executeObsidian(async ({ app }, zoteroDir: string) => {
       const plugin = app.plugins.plugins["paperforge"] as unknown as {
         settings: Record<string, unknown>;
         saveSettings(): Promise<void>;
@@ -1486,6 +1486,9 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
       };
       plugin.settings.language = "en";
       plugin.settings._setup_complete = true;
+      plugin.settings.autoSyncEnabled = true;
+      plugin.settings.zotero_data_dir = zoteroDir;
+      plugin.settings.zotero_selected_collections = ["*"];
       await plugin.saveSettings();
       const plan = await plugin.refreshUpgradePlan();
       if (!plan?.provenance?.needs_upgrade) {
@@ -1493,7 +1496,7 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
           `Expected legacy vault to report needs_upgrade=true, got ${JSON.stringify(plan)}`
         );
       }
-    });
+    }, ZOTERO_FIXTURE);
 
     await openPaperForgeSettings();
     await waitForSettledDecision("legacy_vault_upgrade");
@@ -1636,8 +1639,41 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
       await plugin.refreshUpgradePlan();
       plugin._settingTab._refreshAllModules();
     });
-    const heroAfter = await waitForSettledDecision();
-    expect(heroAfter).not.toBe("legacy_vault_upgrade");
+    // File presence and a completion toast prove only the initial cutover.
+    // Require actual migrated state and a new Zotero row from the first sync.
+    await browser.waitUntil(
+      () => {
+        const manifest = JSON.parse(
+          readFileSync(
+            path.join(vaultPath, ".paperforge", "vault-manifest.json"),
+            "utf8"
+          )
+        ) as Record<string, unknown>;
+        const indexPath = path.join(
+          vaultPath,
+          ".paperforge",
+          "indexes",
+          "formal-library.json"
+        );
+        if (
+          manifest.heal_pending !== false ||
+          manifest.post_upgrade_sync_pending !== false ||
+          !existsSync(indexPath)
+        ) {
+          return false;
+        }
+        const index = JSON.parse(readFileSync(indexPath, "utf8")) as {
+          items: { zotero_key: string }[];
+        };
+        return index.items.some((row) => row.zotero_key === "ZOTKEY01");
+      },
+      {
+        timeout: 60000,
+        timeoutMsg:
+          "Legacy vault never finished background organization and first Zotero sync",
+      }
+    );
+    await waitForSettledDecision("ready");
 
     const rollbackVisible = await browser.executeObsidian(async ({ app }) => {
       const plugin = app.plugins.plugins["paperforge"] as unknown as {

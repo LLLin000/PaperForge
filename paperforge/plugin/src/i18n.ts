@@ -361,6 +361,7 @@ const LANG: Record<string, Record<string, string>> = {
     local_embed_rebuild_prompt_backlog:
       "{count} OCR papers are waiting for local vectors (~{mins} min on CPU, pause anytime).",
     local_embed_status_running: "Building local vectors: {cur}/{tot} papers",
+    local_embed_status_running_unknown: "Building local search index…",
     local_embed_status_paused:
       "Local vector build paused ({pending} papers pending) · Reading & keyword search unaffected",
     local_embed_legacy_upgrade_title:
@@ -666,7 +667,15 @@ const LANG: Record<string, Record<string, string>> = {
     dash_checking: "Checking…",
     dash_bootstrap_loading: "Loading Companion…",
     activity_ocr: "Parsing fulltext",
+    activity_ocr_local_upgrade: "Local upgrade",
+    activity_ocr_upgrade_done:
+      "Local OCR upgrade completed ({current}/{total} papers).",
+    activity_ocr_upgrade_incomplete:
+      "Local OCR upgrade did not finish ({current}/{total} papers upgraded).",
+    activity_ocr_upgrade_quarantined: "{count} quarantined",
     activity_embed: "Building embeddings",
+    activity_embed_failed: "Vector build failed",
+    activity_embed_recovered: "Vector indexing completed on retry.",
     activity_jump: "Open",
     // ── Control Center redesign (#83–#93) ──
     cc_module_foundation: "Foundation",
@@ -879,8 +888,14 @@ const LANG: Record<string, Record<string, string>> = {
     runtime_installing:
       "Installing automatically… this can take a few minutes. Keep Obsidian open; this panel updates by itself.",
     runtime_cancel_btn: "Cancel waiting",
-    runtime_install_cancelled:
-      "Stopped waiting for background setup. You can restart installation or refresh status anytime.",
+    runtime_cancel_install_btn: "Cancel installation",
+    runtime_stop_watching_btn: "Stop watching",
+    runtime_stop_watching_msg:
+      "Stopped watching. Installation continues in the background — reopen this page to reattach; no need to install again.",
+    runtime_cancel_rejected:
+      "Could not cancel installation ({reason}). Installation is still running.",
+    runtime_cancelling: "Cancelling installation…",
+    runtime_install_cancelled: "Installation cancelled.",
     runtime_daemon_swapping_resume:
       "Updating local background service — installation and library import will continue automatically…",
     runtime_install_btn: "Install PaperForge runtime",
@@ -1688,6 +1703,8 @@ const LANG: Record<string, Record<string, string>> = {
     // ── Main plugin, Defender, Auto-sync & Release notes ──
     main_upgrade_plan_unavailable:
       "PaperForge: unable to read library upgrade diagnostics right now.",
+    main_upgrade_plan_loading:
+      "Checking the library before opening the upgrade preview…",
     main_settings_nav_unavailable:
       "PaperForge settings navigation is unavailable.",
     main_base_opt_annotations: "Show annotation & memory counts",
@@ -1752,6 +1769,14 @@ const LANG: Record<string, Record<string, string>> = {
       "3/3 Handing background workspace organization to daemon…",
     upgrade_progress_heavy_reload:
       "3/3 Clearing Obsidian vault cache, switching large folders & reloading window…",
+    upgrade_finalize_title: "Finish moving the OCR folders",
+    upgrade_finalize_desc:
+      "The first migration is complete. PaperForge will close and reopen this vault to move the remaining OCR folders without changing your notes or Zotero settings.",
+    upgrade_finalize_btn: "Move remaining folders and reopen vault",
+    upgrade_finalize_progress:
+      "Preparing to close this vault and move the remaining folders…",
+    ocr_legacy_migration_pending:
+      "Existing OCR results await migration; counts are not yet available.",
     upgrade_heavy_vault_notice:
       "Large legacy cache detected ({count} indexed files). To prevent Obsidian from freezing on mass file events, PaperForge will reset this vault's index cache cleanly and Obsidian will briefly restart once to move the large OCR folder safely, leaving all notes and other vaults untouched.",
     upgrade_progress_wait_hint:
@@ -2682,7 +2707,14 @@ const LANG: Record<string, Record<string, string>> = {
     dash_checking: "正在检查…",
     dash_bootstrap_loading: "正在加载伴读面板…",
     activity_ocr: "正在解析全文",
+    activity_ocr_local_upgrade: "正在本地升级已有 OCR",
+    activity_ocr_upgrade_done: "OCR 本地升级完成（{current}/{total} 篇）。",
+    activity_ocr_upgrade_incomplete:
+      "OCR 本地升级未完成（已升级 {current}/{total} 篇）。",
+    activity_ocr_upgrade_quarantined: "{count} 篇已隔离待查看",
     activity_embed: "正在构建语义向量",
+    activity_embed_failed: "向量索引构建失败",
+    activity_embed_recovered: "重试后，向量索引已完成。",
     activity_jump: "查看",
     version_restore_confirm: "确认将 {paper} 恢复到 {label}？",
     version_restore_done: "已恢复到 {label}",
@@ -2723,6 +2755,7 @@ const LANG: Record<string, Record<string, string>> = {
     local_embed_rebuild_prompt_backlog:
       "当前有 {count} 篇已完成 OCR 的文献待生成本地向量（预计约 {mins} 分钟，随时可暂停）。",
     local_embed_status_running: "正在生成本地向量：{cur}/{tot} 篇",
+    local_embed_status_running_unknown: "正在构建本地语义索引…",
     local_embed_status_paused:
       "已暂停本地向量构建（待处理 {pending} 篇）· 不影响阅读与关键词检索",
     local_embed_legacy_upgrade_title:
@@ -3050,8 +3083,13 @@ const LANG: Record<string, Record<string, string>> = {
     runtime_installing:
       "正在自动下载并配置运行环境…首次可能需要几分钟。保持 Obsidian 打开即可，此面板会自动刷新状态。",
     runtime_cancel_btn: "取消等待",
-    runtime_install_cancelled:
-      "已停止等待自动配置。你可以随时重新点击一键安装或刷新状态。",
+    runtime_cancel_install_btn: "取消安装",
+    runtime_stop_watching_btn: "停止等待",
+    runtime_stop_watching_msg:
+      "已停止等待，安装仍在后台继续。重新打开此页面即可继续查看，无需重复安装。",
+    runtime_cancel_rejected: "无法取消安装（{reason}），安装仍在继续。",
+    runtime_cancelling: "正在取消安装…",
+    runtime_install_cancelled: "安装已取消。",
     runtime_daemon_swapping_resume:
       "正在切换至新版后台服务，完成后将自动继续安装引擎并导入文献…",
     runtime_install_btn: "安装 PaperForge 运行环境",
@@ -3774,6 +3812,7 @@ const LANG: Record<string, Record<string, string>> = {
     daemon_notice_job_failed_detail: "PaperForge：{kind}未完成 — {detail}",
     // ── Main plugin, Defender, Auto-sync & Release notes ──
     main_upgrade_plan_unavailable: "PaperForge：暂无法读取文献库升级诊断信息。",
+    main_upgrade_plan_loading: "正在检查文献库，完成后将打开升级预览…",
     main_settings_nav_unavailable: "暂无法打开 PaperForge 设置页面。",
     main_base_opt_annotations: "显示批注与记忆计数",
     main_base_opt_compact: "紧凑行高",
@@ -3830,6 +3869,12 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_progress_phase3: "3/3 正在移交后台守护进程静默整理工作区…",
     upgrade_progress_heavy_reload:
       "3/3 正在重置本库索引缓存并极速切流大目录（即将自动重载窗口）…",
+    upgrade_finalize_title: "完成剩余 OCR 目录迁移",
+    upgrade_finalize_desc:
+      "基础迁移已完成。PaperForge 将关闭并重新打开当前库，以搬移剩余目录。不会修改个人笔记或 Zotero 设置。",
+    upgrade_finalize_btn: "迁移剩余目录并重新打开库",
+    upgrade_finalize_progress: "正在准备关闭当前库并搬移剩余目录…",
+    ocr_legacy_migration_pending: "历史 OCR 结果待迁移，暂不显示已解析篇数。",
     upgrade_heavy_vault_notice:
       "检测到旧内部目录包含 {count} 个已被 Obsidian 索引的文件。为避免直接搬迁触发数十秒卡死，点击升级后将仅清空当前文献库的 Obsidian 缓存，随后 Obsidian 将短暂重启一次，以安全迁移庞大的 OCR 文件夹（不影响其他库和任何个人笔记）。",
     upgrade_progress_wait_hint:

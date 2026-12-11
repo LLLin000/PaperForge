@@ -110,6 +110,7 @@ export function formatProviderConnectionError(
 }
 import type {
   AgentPresenceSnapshotDto,
+  LocalEmbedStatusDto,
   VaultUpgradePlanDto,
   ZoteroDetectDto,
 } from "./client/paperforge-client";
@@ -323,6 +324,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   /** Cached modules past TTL waiting for silent background revalidation (never flashed to Checking). */
   private _staleModulesNeedingSilentRefresh: Set<string> = new Set();
   private _overviewAutoProbedThisSession = false;
+  private _overviewAutoProbeAttempts = 0;
   private _silentRevalidating = false;
   /** Expanded accordion row ids on the 1-screen Control Center. */
   private _expandedInlineModules: Set<string> = new Set();
@@ -530,6 +532,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (this._readModelsDirty) {
       this._readModelsDirty = false;
       this._overviewAutoProbedThisSession = false;
+      this._overviewAutoProbeAttempts = 0;
     }
     const { containerEl } = this;
     const preserveScroll = this._lastRenderedTab === this.activeTab;
@@ -1304,10 +1307,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (
       clientObj &&
       typeof clientObj.probeAll === "function" &&
-      !this._overviewAutoProbedThisSession &&
-      (hasNeverProbed || this._staleModulesNeedingSilentRefresh.size > 0)
+      !this._silentRevalidating &&
+      ((hasNeverProbed && this._overviewAutoProbeAttempts < 3) ||
+        (!this._overviewAutoProbedThisSession &&
+          this._staleModulesNeedingSilentRefresh.size > 0))
     ) {
       this._overviewAutoProbedThisSession = true;
+      this._overviewAutoProbeAttempts += 1;
       this._staleModulesNeedingSilentRefresh.clear();
       this._refreshAllReadModels({ silent: !hasNeverProbed });
     }
@@ -1466,10 +1472,47 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
   }
 
+  /** Detached installers hold ~/.paperforge/runtime/install.lock (Python runtime_installer.py). */
+  private _detachedRuntimeInstallRunning(home = os.homedir()): boolean {
+    const lockPath = path.join(home, ".paperforge", "runtime", "install.lock");
+    try {
+      const stat = fs.statSync(lockPath);
+      if (!Number.isFinite(stat.mtimeMs)) return false;
+      if (Date.now() - stat.mtimeMs > 3600_000) return false;
+      const pid = Number.parseInt(
+        fs.readFileSync(lockPath, "utf-8").split(/\s+/)[0] ?? "",
+        10
+      );
+      if (!Number.isInteger(pid) || !(pid > 0)) return true;
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (e) {
+        return e instanceof Error && "code" in e && e.code === "EPERM";
+      }
+    } catch {
+      return false;
+    }
+  }
+
   /** Attach Settings progress UI if a daemon background runtime job is already active. */
   private _syncRuntimePollFromBackground(): boolean {
     if (this._runtimePollTimer) return true;
-    if (!this.plugin?.isRuntimeUpdating?.()) return false;
+    if (!this.plugin?.isRuntimeUpdating?.()) {
+      // Reopen after "stop watching": a detached installer may still hold
+      // install.lock. Reattach the poll instead of offering a duplicate install.
+      if (!this._detachedRuntimeInstallRunning()) return false;
+      this._installerLogPath = installerLogPath();
+      this._installerLogStartOffset = -1;
+      if (this._setupOperation === "failed") {
+        this._setupFeedback = null;
+        this._setupFailureDetail = null;
+      }
+      this._setupOperation = "running";
+      this._setupPhase = "installing_engine";
+      this._pollRuntimeUntilReady();
+      return true;
+    }
     this._daemonDrivenRuntimeInstall = true;
     this._installerLogPath = installerLogPath();
     this._installerLogStartOffset = -1;
@@ -1597,7 +1640,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this.display();
       return;
     }
-    if (this.plugin?.isRuntimeUpdating?.()) {
+    if (
+      this.plugin?.isRuntimeUpdating?.() ||
+      this._detachedRuntimeInstallRunning()
+    ) {
       this._syncRuntimePollFromBackground();
       new Notice(t("runtime_update_already_running"), 8000);
       this.display();
@@ -1928,14 +1974,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
   }
 
-  private _cancelRuntimePoll(): void {
+  private _activeRuntimeJobId(): string | null {
     try {
-      const client = this._tryGetClient();
       const host = this.plugin as unknown as {
-        getActiveBackgroundTasks?: () => Array<{
-          kind?: string;
-          jobId?: string;
-        }>;
+        getActiveBackgroundTasks?: () => { kind?: string; jobId?: string }[];
       };
       const task = host
         ?.getActiveBackgroundTasks?.()
@@ -1947,13 +1989,87 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               x.kind === "runtime.update" ||
               x.kind === "runtime.repair")
         );
-      if (task?.jobId && typeof client?.daemonCancelJob === "function") {
-        void client.daemonCancelJob(task.jobId).catch(() => undefined);
-      }
+      return task?.jobId ?? null;
     } catch {
-      // Best-effort: stopping the UI poll below must still happen.
+      return null;
     }
-    this._stopRuntimePoll(false, t("runtime_install_cancelled"));
+  }
+
+  private _runtimeCancelButtonLabel(): string {
+    const daemonOwned =
+      this._daemonDrivenRuntimeInstall ||
+      Boolean(this.plugin?.isRuntimeUpdating?.()) ||
+      this._activeRuntimeJobId() !== null;
+    return t(
+      daemonOwned ? "runtime_cancel_install_btn" : "runtime_stop_watching_btn"
+    );
+  }
+
+  private async _awaitRuntimeJobTerminal(jobId: string) {
+    const client = this._tryGetClient();
+    if (typeof client?.daemonListJobs !== "function") return null;
+    for (let remaining = 40; remaining > 0; remaining -= 1) {
+      try {
+        const listed = await client.daemonListJobs(true);
+        const job = [...(listed?.active ?? []), ...(listed?.recent ?? [])].find(
+          (j) => j?.job_id === jobId
+        );
+        const status = job?.status;
+        if (
+          status === "cancelled" ||
+          status === "succeeded" ||
+          status === "failed"
+        ) {
+          return status;
+        }
+      } catch {
+        // Keep waiting for the terminal state.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    // Cancel was accepted: the daemon transitioned the job to cancelling and
+    // killed the runtime child tree before responding, and its escalate
+    // thread force-completes the transition within the grace window.
+    return "cancelled";
+  }
+
+  private async _cancelRuntimePoll() {
+    const jobId = this._activeRuntimeJobId();
+    const client = this._tryGetClient();
+    if (!jobId || typeof client?.daemonCancelJob !== "function") {
+      // Detached installer: its child is unref'd in node-transport, so there
+      // is no cancellable job. Stop watching only; the install continues in
+      // the background and reopening reattaches via install.lock.
+      this._stopRuntimePoll(false, t("runtime_stop_watching_msg"));
+      return;
+    }
+    let res: { ok: boolean; status?: string; reason?: string } | null = null;
+    try {
+      res = await client.daemonCancelJob(jobId);
+    } catch {
+      res = null;
+    }
+    if (!res?.ok) {
+      const msg = t("runtime_cancel_rejected").replace(
+        "{reason}",
+        res?.reason ?? res?.status ?? "rpc_failed"
+      );
+      this._setupFeedback = msg;
+      new Notice(msg);
+      this.display();
+      return;
+    }
+    // Accepted means "cancelling", not yet cancelled. Await the terminal
+    // state; the daemon push may settle the UI first, in which case
+    // onDaemonRuntimeJobFinished below is a no-op (no active observer).
+    this._setupFeedback = t("runtime_cancelling");
+    this.display();
+    const terminal = await this._awaitRuntimeJobTerminal(jobId);
+    if (terminal) {
+      this.onDaemonRuntimeJobFinished(
+        terminal as "succeeded" | "failed" | "cancelled"
+      );
+    }
   }
 
   /** Render the Installation detail view (Issue #77). */
@@ -2159,7 +2275,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           text: this._installerProgressLine() || t("runtime_installing"),
         });
         renderActionButton(body, {
-          label: t("runtime_cancel_btn"),
+          label: this._runtimeCancelButtonLabel(),
           variant: "secondary",
           onClick: () => this._cancelRuntimePoll(),
         });
@@ -3455,17 +3571,37 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const cli = this.getClient() as unknown as {
       configSet?: (k: string, v: string) => Promise<unknown>;
-      getLocalEmbedStatus?: () => Promise<
-        import("./client/paperforge-client").LocalEmbedStatusDto | null
-      >;
+      getLocalEmbedStatus?: () => Promise<LocalEmbedStatusDto | null>;
       retryAutoEmbed?: () => Promise<void>;
       pauseAutoEmbed?: () => Promise<{ paused: boolean; cancelled: number }>;
       resumeAutoEmbed?: () => Promise<{ started: boolean }>;
     } | null;
 
-    const paintStatus = (
-      st: import("./client/paperforge-client").LocalEmbedStatusDto | null
+    const paintBuildProgress = (
+      st: LocalEmbedStatusDto,
+      text: HTMLElement,
+      fill: HTMLElement
     ) => {
+      const cur = st.build_current;
+      const tot = st.build_total;
+      const valid =
+        typeof cur === "number" &&
+        typeof tot === "number" &&
+        Number.isSafeInteger(cur) &&
+        Number.isSafeInteger(tot) &&
+        cur >= 0 &&
+        tot > 0 &&
+        cur <= tot;
+      if (fill.parentElement) fill.parentElement.hidden = !valid;
+      text.textContent = valid
+        ? t("local_embed_status_running")
+            .replace("{cur}", String(cur))
+            .replace("{tot}", String(tot))
+        : t("local_embed_status_running_unknown");
+      if (valid) fill.style.width = `${(cur / tot) * 100}%`;
+    };
+
+    const paintStatus = (st: LocalEmbedStatusDto | null) => {
       if (toggle.checked && st?.status === "downloading") {
         const existingDl = statusHost.querySelector<HTMLElement>(
           '[data-pf-testid="local-embed-status-downloading"]'
@@ -3512,13 +3648,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ".pf-local-embed-progress-fill"
         );
         if (existingRun && runText && fillEl) {
-          const cur = Number(st.build_current ?? 0);
-          const tot = Math.max(1, Number(st.build_total ?? st.ocr_done ?? 1));
-          const pct = Math.min(100, Math.max(4, Math.round((cur / tot) * 100)));
-          runText.textContent = t("local_embed_status_running")
-            .replace("{cur}", String(cur))
-            .replace("{tot}", String(tot));
-          fillEl.style.width = `${pct}%`;
+          paintBuildProgress(st, runText, fillEl);
           return;
         }
       }
@@ -3647,18 +3777,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       const hasSavedCheckpoint =
         Boolean(st.shadow_matches_config) && Number(st.shadow_current ?? 0) > 0;
       if (isEmbedding) {
-        const cur = Number(st.build_current ?? 0);
-        const tot = Math.max(1, Number(st.build_total ?? st.ocr_done ?? 1));
-        const pct = Math.min(100, Math.max(4, Math.round((cur / tot) * 100)));
         const taskBar = statusHost.createDiv({
           cls: "pf-local-embed-task-bar is-running",
           attr: { "data-pf-testid": "local-embed-task-bar" },
         });
         const top = taskBar.createDiv({ cls: "pf-local-embed-task-top" });
-        top.createEl("span", {
-          text: t("local_embed_status_running")
-            .replace("{cur}", String(cur))
-            .replace("{tot}", String(tot)),
+        const runText = top.createEl("span", {
           attr: { "data-pf-testid": "local-embed-running-text" },
         });
         const pauseBtn = top.createEl("button", {
@@ -3676,7 +3800,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         });
         const bar = taskBar.createDiv({ cls: "pf-local-embed-progress" });
         const fill = bar.createDiv({ cls: "pf-local-embed-progress-fill" });
-        fill.style.width = `${pct}%`;
+        paintBuildProgress(st, runText, fill);
       } else if (st.paused && pendingCnt > 0) {
         const taskBar = statusHost.createDiv({
           cls: "pf-local-embed-task-bar is-paused",
@@ -7861,7 +7985,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const runDecisionAction = (kind: string): void => {
       switch (kind) {
         case "cancel_install":
-          this._cancelRuntimePoll();
+          void this._cancelRuntimePoll();
           break;
         case "copy_quarantine_path":
           if (decision.codeBlock) {
@@ -8090,24 +8214,26 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
           )
         : Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur);
-    const ocrSentence = ocrUnconfigured
-      ? isZh
-        ? "将 PDF 转为结构化章节与图表资产（每篇通常只需解析一次，按需启用）"
-        : "Convert PDFs into structured sections and figures (once per paper, optional)"
-      : ocrAutoUpgrading && ocrProg && ocrProg.total > 0
+    const ocrSentence = heavyCutoverPending
+      ? t("ocr_legacy_migration_pending")
+      : ocrUnconfigured
         ? isZh
-          ? `正在自动本地升级 OCR（${ocrProg.current}/${ocrProg.total} · 零 OCR 费用）…`
-          : `Auto-upgrading local OCR (${ocrProg.current}/${ocrProg.total}, zero OCR cost)…`
-        : ocrEnv.user_state === "action_required" &&
-            ocrEnv.reason?.code === "ocr.incomplete"
+          ? "将 PDF 转为结构化章节与图表资产（每篇通常只需解析一次，按需启用）"
+          : "Convert PDFs into structured sections and figures (once per paper, optional)"
+        : ocrAutoUpgrading && ocrProg && ocrProg.total > 0
           ? isZh
-            ? `已完成 ${ocrParsedTotal}/${ocrTot} 篇 · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} 篇结构产物待本地补全（零 OCR 费用）`
-            : `${ocrParsedTotal}/${ocrTot} parsed · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} need local repair`
-          : ocrTot > 0
+            ? `正在自动本地升级 OCR（${ocrProg.current}/${ocrProg.total} · 零 OCR 费用）…`
+            : `Auto-upgrading local OCR (${ocrProg.current}/${ocrProg.total}, zero OCR cost)…`
+          : ocrEnv.user_state === "action_required" &&
+              ocrEnv.reason?.code === "ocr.incomplete"
             ? isZh
-              ? `已解析 ${ocrParsedTotal}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}`
-              : `${ocrParsedTotal}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}`
-            : undefined;
+              ? `已完成 ${ocrParsedTotal}/${ocrTot} 篇 · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} 篇结构产物待本地补全（零 OCR 费用）`
+              : `${ocrParsedTotal}/${ocrTot} parsed · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} need local repair`
+            : ocrTot > 0
+              ? isZh
+                ? `已解析 ${ocrParsedTotal}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}`
+                : `${ocrParsedTotal}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}`
+              : undefined;
     this._renderOverviewNavRow(
       optList,
       "ocr",
@@ -8833,16 +8959,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       .catch(() => {
         if (gen !== this._refreshGeneration) return;
         this._probing.delete("installation");
-        if (!silent) {
-          storeModuleEnvelope(
-            "installation",
-            createInvalidEnvelope("installation")
-          );
-          if (!coalesceAll) {
-            this._persistCapabilityState();
-            if (!this._displayInProgress) {
-              this.display();
-            }
+        // Always store the failure: silently swallowing it leaves the
+        // epoch no_probe envelope wedged forever (storeModuleEnvelope
+        // already protects a ready envelope during silent refresh).
+        storeModuleEnvelope(
+          "installation",
+          createInvalidEnvelope("installation")
+        );
+        if (!silent && !coalesceAll) {
+          this._persistCapabilityState();
+          if (!this._displayInProgress) {
+            this.display();
           }
         }
       });
@@ -10789,7 +10916,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : "Tip: you can click Next below to configure Zotero while setup finishes in the background.",
         });
         renderActionButton(containerEl, {
-          label: t("runtime_cancel_btn"),
+          label: this._runtimeCancelButtonLabel(),
           variant: "secondary",
           onClick: () => this._cancelRuntimePoll(),
         });

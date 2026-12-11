@@ -76,6 +76,7 @@ const CANDIDATE_VERSION = (
     version: string;
   }
 ).version;
+const CORE_VERSION = process.env.PF_E2E_CORE_VERSION ?? CANDIDATE_VERSION;
 
 function sha256(file: string): string {
   return createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -435,9 +436,17 @@ describe("PaperForge real-host gate", function () {
     });
 
     expect(state.pointer).not.toBeNull();
-    expect(state.pointer?.paperforgeVersion).toBe(CANDIDATE_VERSION);
+    expect(state.pointer?.paperforgeVersion).toBe(CORE_VERSION);
     expect(existsSync(state.pointer?.pythonPath ?? "")).toBe(true);
     expect(existsSync(state.pointer?.environmentRoot ?? "")).toBe(true);
+    if (process.env.PF_E2E_CORE_VERSION) {
+      const base = await sandboxBasePath();
+      for (const file of ["main.js", "manifest.json", "styles.css"]) {
+        expect(
+          sha256(path.join(base, ".obsidian", "plugins", "paperforge", file))
+        ).toBe(sha256(path.join(PLUGIN_DIR, file)));
+      }
+    }
 
     appendEvidence("a01-first-use.json", {
       case_id: "A01",
@@ -605,7 +614,7 @@ describe("PaperForge real-host gate", function () {
     });
     expect(info.id).toBe("paperforge");
     expect(info.plugin_version).toBe(CANDIDATE_VERSION);
-    expect(info.backend).toBe(CANDIDATE_VERSION);
+    expect(info.backend).toBe(CORE_VERSION);
     expect(info.capability_state).toBe("ready");
 
     const base = await sandboxBasePath();

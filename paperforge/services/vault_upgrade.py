@@ -2310,15 +2310,13 @@ def _heal_vault_progressive_locked(
             }
         else:
             reg_res = sync_workspace_registry(vault_root, lit_root=lit_root, scan=final_scan)
-    if (limit is None or limit <= 0) and read_vault_manifest(vault_root) is not None:
-        with contextlib.suppress(Exception):
-            write_vault_manifest(vault_root, heal_pending=False)
+    _full_heal = priority_key is None and not (limit and limit > 0)
     _emit_upgrade_progress("verify_vault", 5, 5, "")
     verify_res = (
         verify_vault_upgrade(
             vault_root,
             stale_prefixes=stale_prefixes,
-            check_healed_paths=(limit is None or limit <= 0),
+            check_healed_paths=not (limit and limit > 0),
             scan=final_scan,
         )
         if run_verify
@@ -2339,6 +2337,13 @@ def _heal_vault_progressive_locked(
                 page_cache_audit = refresh_page_cache_candidate(vault_root, audit_engine)
         except Exception as exc:  # noqa: BLE001
             page_cache_audit = {"error": str(exc)}
+    if (
+        _full_heal
+        and verify_res is not None
+        and verify_res.get("ok") is True
+        and read_vault_manifest(vault_root) is not None
+    ):
+        write_vault_manifest(vault_root, heal_pending=False)
 
     return {
         "processed_workspaces": processed,

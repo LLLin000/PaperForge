@@ -3575,12 +3575,11 @@ export class PaperForgeClient {
           return {
             ok: Boolean(parsed.ok),
             moved: Array.isArray(parsed.moved) ? parsed.moved : undefined,
-            fallback_used: Boolean(parsed.fallback_used ?? parsed.data),
+            fallback_used: Boolean(parsed.fallback_used),
           };
         }
       }
-      const res = await this.vaultUpgradeApply({ fastCutover: true });
-      return { ok: Boolean(res.applied), fallback_used: true };
+      return { ok: false };
     } finally {
       this.invalidateCache();
     }
