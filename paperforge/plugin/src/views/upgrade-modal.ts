@@ -967,7 +967,9 @@ export class PaperForgeUpgradeModal extends Modal {
         .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
         .catch(() => ({ accepted: false }));
       if (!sub.accepted) {
-        void this._client
+        // No daemon job will signal completion, so the direct heal must
+        // finish here before onUpgraded triggers the first sync.
+        await this._client
           .vaultUpgradeHeal({ backfillOcr: true })
           .catch(() => undefined);
       }

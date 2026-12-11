@@ -26,6 +26,10 @@ export interface RenderAssetUpgradeCardOptions {
   ruleDetails?: RenderAssetUpgradeRuleDetail[];
   quarantinedItems?: RenderAssetUpgradeQuarantinedItem[];
   needsReOcrCount?: number;
+  needsReOcrItems?: { zotero_key: string; reason_code?: string }[];
+  onReOcrNeeds?: (keys: string[]) => void;
+  quarantineOpen?: boolean;
+  onToggleQuarantine?: (open: boolean) => void;
   progress?: { current: number; total: number; key: string } | null;
   canStop?: boolean;
   onStartUpgrade?: () => void;
@@ -210,6 +214,10 @@ export function renderAssetUpgradeCard(
       cls: "pf-asset-upgrade-quarantine",
       attr: { "data-pf-testid": "ocr-quarantine-details" },
     });
+    if (opts.quarantineOpen) qBox.setAttribute("open", "");
+    qBox.addEventListener("toggle", () => {
+      opts.onToggleQuarantine?.(qBox.open);
+    });
     const summaryText = isZhCard
       ? [
           qItems.length > 0 ? `${qItems.length} 篇异常隔离` : "",
@@ -242,6 +250,21 @@ export function renderAssetUpgradeCard(
         opts.onRetryQuarantined?.(qItems.map((q) => q.zotero_key));
       });
     }
+    const reOcrItems = opts.needsReOcrItems ?? [];
+    if (reOcrItems.length > 0 && opts.onReOcrNeeds) {
+      const reOcrBtn = sumEl.createEl("button", {
+        cls: "pf-asset-upgrade-retry-btn",
+        attr: { type: "button", "data-pf-testid": "ocr-reocr-btn" },
+        text: isZhCard
+          ? `重新解析 OCR（${reOcrItems.length} 篇）`
+          : `Re-OCR (${reOcrItems.length})`,
+      });
+      reOcrBtn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        opts.onReOcrNeeds?.(reOcrItems.map((q) => q.zotero_key));
+      });
+    }
     const listEl = qBox.createDiv({ cls: "pf-asset-upgrade-quarantine-list" });
     for (const q of qItems.slice(0, 20)) {
       const row = listEl.createDiv({ cls: "pf-asset-upgrade-quarantine-row" });
@@ -258,6 +281,33 @@ export function renderAssetUpgradeCard(
       if (q.error_msg) {
         row.createDiv({ cls: "pf-quarantine-msg", text: q.error_msg });
       }
+    }
+    for (const item of reOcrItems.slice(0, 20)) {
+      const row = listEl.createDiv({ cls: "pf-asset-upgrade-quarantine-row" });
+      const top = row.createDiv({ cls: "pf-asset-upgrade-quarantine-top" });
+      top.createSpan({
+        cls: "pf-tnum pf-quarantine-key",
+        text: item.zotero_key,
+      });
+      top.createSpan({
+        cls: "pf-quarantine-badge",
+        text: item.reason_code || "re_ocr_needed",
+      });
+      row.createDiv({
+        cls: "pf-quarantine-rem",
+        text:
+          item.reason_code === "source_missing"
+            ? isZhCard
+              ? "缺少 PDF 来源，补齐 PDF 并同步后重新解析"
+              : "Missing PDF source — add the PDF, sync, then re-OCR"
+            : item.reason_code === "tier0_missing"
+              ? isZhCard
+                ? "原始 OCR 结果缺失，可重新解析"
+                : "Raw OCR result missing — re-OCR available"
+              : isZhCard
+                ? "已标记需重新解析"
+                : "Marked for re-OCR",
+      });
     }
   }
 

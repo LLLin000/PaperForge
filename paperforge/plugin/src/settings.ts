@@ -400,6 +400,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _agentPresenceProbedThisSession = false;
   private _agentPresenceWsRef: unknown = null;
   private _ocrUpgradesCheckedThisOpen = false;
+  private _ocrProgressRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private _lastOcrProgressRefreshAt = 0;
+  private _ocrQuarantineOpen = false;
 
   /** #86: Five operational modules in display order with user-facing names. */
   private _getOverviewModules(): { id: string; label: string }[] {
@@ -3057,6 +3060,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         : undefined;
     const quarantinedItems = rustReport?.quarantined_items ?? [];
     const needsReOcrCount = rustReport?.needs_re_ocr_count ?? 0;
+    const needsReOcrItems = rustReport?.needs_re_ocr_items ?? [];
     const updateAvailable =
       localUpgradeCount > 0 ||
       quarantinedItems.length > 0 ||
@@ -3191,6 +3195,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         ruleDetails,
         quarantinedItems,
         needsReOcrCount,
+        needsReOcrItems,
+        quarantineOpen: this._ocrQuarantineOpen,
+        onToggleQuarantine: (open) => {
+          this._ocrQuarantineOpen = open;
+        },
+        onReOcrNeeds: (keys) => this._runOcrForKeys(keys),
         progress: mergedProgress,
         canStop,
         onStop: () => {
@@ -3215,6 +3225,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         ruleDetails,
         quarantinedItems,
         needsReOcrCount,
+        needsReOcrItems,
+        quarantineOpen: this._ocrQuarantineOpen,
+        onToggleQuarantine: (open) => {
+          this._ocrQuarantineOpen = open;
+        },
+        onReOcrNeeds: (keys) => this._runOcrForKeys(keys),
         onRetryQuarantined: (keys) => {
           const c = this.getClient();
           if (typeof c?.daemonClearOcrQuarantine === "function") {
@@ -6311,6 +6327,95 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       });
   }
 
+  private _scheduleOcrProgressRefresh(): void {
+    const now = Date.now();
+    if (now - this._lastOcrProgressRefreshAt >= 200) {
+      this._lastOcrProgressRefreshAt = now;
+      if (this._ocrProgressRefreshTimer) {
+        clearTimeout(this._ocrProgressRefreshTimer);
+        this._ocrProgressRefreshTimer = null;
+      }
+      this.display();
+      return;
+    }
+    if (!this._ocrProgressRefreshTimer) {
+      this._ocrProgressRefreshTimer = setTimeout(
+        () => {
+          this._ocrProgressRefreshTimer = null;
+          this._lastOcrProgressRefreshAt = Date.now();
+          this.display();
+        },
+        200 - (now - this._lastOcrProgressRefreshAt)
+      );
+    }
+  }
+
+  _runOcrForKeys(keys: string[]): void {
+    if (keys.length === 0) return;
+    const client = this.getClient();
+    if (client.isOperationActive()) {
+      new Notice(t("ocr_already_running"));
+      return;
+    }
+    new PaperForgeConfirmModal(
+      this.app,
+      {
+        title: t("ocr_run_confirm_title"),
+        effectLabel: t("ocr_run_confirm_body"),
+      },
+      () => {
+        this.plugin._ocrProgress = {
+          current: 0,
+          total: keys.length,
+          key: keys[0] ?? "",
+        };
+        this.display();
+        void client
+          .runAction(
+            {
+              action_id: "ocr.run",
+              scope: { kind: "papers", keys },
+              confirm: "ocr.run",
+            },
+            {
+              onEvent: (event) => {
+                if (
+                  event.event !== "progress" ||
+                  typeof event.current !== "number"
+                ) {
+                  return;
+                }
+                const current = Number(event.current);
+                if (current <= this.plugin._ocrProgress.current) return;
+                this.plugin._ocrProgress = {
+                  current,
+                  total: Number(event.total ?? keys.length),
+                  key: String(event.item_id ?? this.plugin._ocrProgress.key),
+                };
+                this._scheduleOcrProgressRefresh();
+              },
+            }
+          )
+          .then((result) => {
+            if (this._ocrProgressRefreshTimer) {
+              clearTimeout(this._ocrProgressRefreshTimer);
+              this._ocrProgressRefreshTimer = null;
+            }
+            if (result.ok) new Notice(t("ocr_run_complete"));
+            this._refreshAllReadModels();
+            this.display();
+          })
+          .catch((err: Error) => {
+            new Notice(
+              (t("repair_failed") || "Repair failed") + ": " + err.message
+            );
+            this._refreshAllReadModels();
+            this.display();
+          });
+      }
+    ).open();
+  }
+
   /** Dispatch OCR actions through the shared PaperForgeClient (#07 step 3):
    * the same canonical action registry, #137 NDJSON progress, availability
    * gating, and cooperative Stop the OCR Workspace uses — no second
@@ -6417,7 +6522,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 total: this.plugin._ocrProgress.total,
               };
             }
-            this.display();
+            this._scheduleOcrProgressRefresh();
           }
         },
       })

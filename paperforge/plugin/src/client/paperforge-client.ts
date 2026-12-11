@@ -593,6 +593,11 @@ export interface OcrQuarantinedPaperDto {
   remediation_en: string;
 }
 
+export interface OcrNeedsReOcrItemDto {
+  zotero_key: string;
+  reason_code?: string;
+}
+
 export interface OcrUpgradesReportDto {
   native_rust?: boolean;
   scope?: "vault" | "paper" | string;
@@ -605,6 +610,7 @@ export interface OcrUpgradesReportDto {
   cloud_ocr_count: number;
   quarantined_count?: number;
   needs_re_ocr_count?: number;
+  needs_re_ocr_items?: OcrNeedsReOcrItemDto[];
   retry_pending_count?: number;
   state_counts?: OcrUpgradeStateCountsDto;
   by_rule?: Record<string, number>;

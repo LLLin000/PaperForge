@@ -241,6 +241,9 @@ export default class PaperForgePlugin extends Plugin {
   private _statusPopoverEl: HTMLElement | null = null;
   private _statusPopoverCleanup: (() => void) | null = null;
   private _statusPopoverFilter: "all" | "alerts" = "all";
+  private _statusPopoverRefreshTimer: ReturnType<typeof setTimeout> | null =
+    null;
+  private _lastStatusPopoverRefreshAt = 0;
   private _autoHealAttempted = false;
   private _autoHealTimer: ReturnType<typeof setTimeout> | null = null;
   private _popoutWindows = new Set<Window>();
@@ -404,7 +407,7 @@ export default class PaperForgePlugin extends Plugin {
         clearTimeout(this._settingTabRefreshThrottleTimer);
         this._settingTabRefreshThrottleTimer = null;
       }
-      this._refreshStatusPopoverIfOpen();
+      this._refreshStatusPopoverIfOpen(false, true);
       this._refreshSettingTabIfOpen();
       return;
     }
@@ -412,7 +415,7 @@ export default class PaperForgePlugin extends Plugin {
     this._settingTabRefreshThrottleTimer = setTimeout(() => {
       this._settingTabRefreshThrottleTimer = null;
       this._lastSettingTabRefreshAt = Date.now();
-      this._refreshStatusPopoverIfOpen();
+      this._refreshStatusPopoverIfOpen(false, true);
       this._refreshSettingTabIfOpen();
     }, 200);
   }
@@ -770,9 +773,13 @@ export default class PaperForgePlugin extends Plugin {
           this._syncAfterHealVault = vaultBase;
           void this.getClient()
             .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
-            .then((sub) => {
+            .then(async (sub) => {
               if (!sub?.accepted) {
                 this._syncAfterHealVault = null;
+                await this.getClient().vaultUpgradeHeal({
+                  backfillOcr: true,
+                });
+                await this.refreshUpgradePlan();
               }
             })
             .catch(() => {
@@ -3447,13 +3454,32 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   private _closeStatusPopover(): void {
+    if (this._statusPopoverRefreshTimer) {
+      clearTimeout(this._statusPopoverRefreshTimer);
+      this._statusPopoverRefreshTimer = null;
+    }
     this._statusPopoverCleanup?.();
     this._statusPopoverCleanup = null;
     this._statusPopoverEl?.remove();
     this._statusPopoverEl = null;
   }
 
-  private _refreshStatusPopoverIfOpen(): void {
+  private _refreshStatusPopoverIfOpen(force = false, throttle = false): void {
+    if (!this._statusPopoverEl) return;
+    const now = Date.now();
+    if (!force && throttle && now - this._lastStatusPopoverRefreshAt < 200) {
+      if (!this._statusPopoverRefreshTimer) {
+        this._statusPopoverRefreshTimer = setTimeout(
+          () => {
+            this._statusPopoverRefreshTimer = null;
+            this._refreshStatusPopoverIfOpen(true);
+          },
+          200 - (now - this._lastStatusPopoverRefreshAt)
+        );
+      }
+      return;
+    }
+    this._lastStatusPopoverRefreshAt = now;
     const pop = this._statusPopoverEl;
     if (!pop) return;
     const isZh = t("nav_close") === "关闭";
@@ -3663,7 +3689,7 @@ export default class PaperForgePlugin extends Plugin {
 
     doc.body.appendChild(pop);
     this._statusPopoverEl = pop;
-    this._refreshStatusPopoverIfOpen();
+    this._refreshStatusPopoverIfOpen(true);
     const tabMeta = this._settingTab as unknown as {
       _capabilityState?: Record<string, ProbeEnvelope> | null;
       _readModelsDirty?: boolean;
@@ -3775,7 +3801,7 @@ export default class PaperForgePlugin extends Plugin {
       el.appendChild(this._agentStatusBarEl);
     }
     this._updateAgentStatusBar();
-    this._refreshStatusPopoverIfOpen();
+    this._refreshStatusPopoverIfOpen(false, true);
   }
 
   private _setupEcosystemHooks(): void {
