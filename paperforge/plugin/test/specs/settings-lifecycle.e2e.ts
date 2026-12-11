@@ -1641,38 +1641,54 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
     });
     // File presence and a completion toast prove only the initial cutover.
     // Require actual migrated state and a new Zotero row from the first sync.
-    await browser.waitUntil(
-      () => {
-        const manifest = JSON.parse(
-          readFileSync(
-            path.join(vaultPath, ".paperforge", "vault-manifest.json"),
-            "utf8"
-          )
-        ) as Record<string, unknown>;
-        const indexPath = path.join(
-          vaultPath,
-          ".paperforge",
-          "indexes",
-          "formal-library.json"
-        );
-        if (
-          manifest.heal_pending !== false ||
-          manifest.post_upgrade_sync_pending !== false ||
-          !existsSync(indexPath)
-        ) {
-          return false;
+    let lastState = "unread";
+    try {
+      await browser.waitUntil(
+        () => {
+          const manifest = JSON.parse(
+            readFileSync(
+              path.join(vaultPath, ".paperforge", "vault-manifest.json"),
+              "utf8"
+            )
+          ) as Record<string, unknown>;
+          const indexPath = path.join(
+            vaultPath,
+            ".paperforge",
+            "indexes",
+            "formal-library.json"
+          );
+          let keys: string[] = [];
+          if (existsSync(indexPath)) {
+            const index = JSON.parse(readFileSync(indexPath, "utf8")) as {
+              items?: { zotero_key: string }[];
+            };
+            keys = (index.items ?? []).map((row) => row.zotero_key);
+          }
+          lastState = JSON.stringify({
+            heal_pending: manifest.heal_pending,
+            post_upgrade_sync_pending: manifest.post_upgrade_sync_pending,
+            heavy_cutover_pending: manifest.heavy_cutover_pending,
+            index_keys: keys.slice(0, 8),
+          });
+          if (
+            manifest.heal_pending !== false ||
+            manifest.post_upgrade_sync_pending !== false
+          ) {
+            return false;
+          }
+          return keys.includes("ZOTKEY01");
+        },
+        {
+          timeout: 180000,
+          timeoutMsg:
+            "Legacy vault never finished background organization and first Zotero sync",
         }
-        const index = JSON.parse(readFileSync(indexPath, "utf8")) as {
-          items: { zotero_key: string }[];
-        };
-        return index.items.some((row) => row.zotero_key === "ZOTKEY01");
-      },
-      {
-        timeout: 180000,
-        timeoutMsg:
-          "Legacy vault never finished background organization and first Zotero sync",
-      }
-    );
+      );
+    } catch (err) {
+      throw new Error(
+        `Legacy vault never finished background organization and first Zotero sync; last=${lastState} (${err instanceof Error ? err.message : String(err)})`
+      );
+    }
     await waitForSettledDecision("ready");
 
     const rollbackVisible = await browser.executeObsidian(async ({ app }) => {

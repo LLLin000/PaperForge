@@ -203,6 +203,7 @@ export default class PaperForgePlugin extends Plugin {
   private _upgradePlanLoaded = false;
   private _syncAfterHealVault: string | null = null;
   private _healResumeAttempted = false;
+  private _healResumeAttempts = 0;
   private _pageCacheAuditAttempted = false;
   private _bgAssetRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private _bgAssetRefreshInFlight = false;
@@ -592,6 +593,7 @@ export default class PaperForgePlugin extends Plugin {
             this._scheduleThrottledSettingsRefresh();
           } else {
             this._bgAssetRefreshInFlight = false;
+            this._healResumeAttempted = false;
             const nextVault = this._syncAfterHealVault;
             this._syncAfterHealVault = null;
             void this.refreshUpgradePlan?.();
@@ -767,9 +769,11 @@ export default class PaperForgePlugin extends Plugin {
         if (
           plan.manifest_state?.heal_pending === true &&
           !this.isHealing() &&
-          !this._healResumeAttempted
+          !this._healResumeAttempted &&
+          (this._healResumeAttempts ?? 0) < 3
         ) {
           this._healResumeAttempted = true;
+          this._healResumeAttempts = (this._healResumeAttempts ?? 0) + 1;
           this._syncAfterHealVault = vaultBase;
           void this.getClient()
             .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
@@ -784,6 +788,7 @@ export default class PaperForgePlugin extends Plugin {
             })
             .catch(() => {
               this._syncAfterHealVault = null;
+              this._healResumeAttempted = false;
             });
         } else if (
           plan.manifest_state?.heal_pending !== true &&
@@ -2354,10 +2359,11 @@ export default class PaperForgePlugin extends Plugin {
     }
     if (this.settings?._setup_complete === false) return;
     if (this._hasUnmigratedLegacyLayoutSync(vaultPath)) return;
-    if (
-      this._upgradePlanCache?.provenance?.needs_upgrade === true ||
-      this._upgradePlanCache?.manifest_state?.heal_pending === true
-    ) {
+    if (this._upgradePlanCache?.provenance?.needs_upgrade === true) {
+      return;
+    }
+    if (this._upgradePlanCache?.manifest_state?.heal_pending === true) {
+      void this.refreshUpgradePlan();
       return;
     }
     if (this._upgradePlanLoaded === false) {
