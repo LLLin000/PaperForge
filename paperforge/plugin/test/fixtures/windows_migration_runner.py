@@ -93,19 +93,25 @@ def wait_until(pred, timeout_s: float, interval: float = 1.0):
 
 # ── fixture building ───────────────────────────────────────────────────────
 
-def build_zotero_fixture(zdir: Path) -> None:
-    """Reuse the settings-lifecycle Zotero fixture builder (same directory)."""
-    import importlib.util
+def build_zotero_fixture(zdir: Path, python_exe: Path) -> None:
+    """Build the Zotero fixture with the candidate interpreter.
 
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-    spec = importlib.util.spec_from_file_location(
-        "build_settings_e2e_fixtures", FIXTURES_DIR / "build_settings_e2e_fixtures.py"
+    The host Python only drives Playwright; project imports belong to the
+    candidate runtime under test.
+    """
+    script = (
+        "import importlib.util,sys;"
+        "spec=importlib.util.spec_from_file_location("
+        "'build_settings_e2e_fixtures', sys.argv[1]);"
+        "mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod);"
+        "from pathlib import Path;"
+        "mod._build_zotero_fixture(Path(sys.argv[2]))"
     )
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    mod._build_zotero_fixture(zdir)
+    subprocess.run(
+        [str(python_exe), "-I", "-c", script,
+         str(FIXTURES_DIR / "build_settings_e2e_fixtures.py"), str(zdir)],
+        check=True, timeout=120,
+    )
 
 
 def seed_config(vault: Path, python_exe: Path, zdir: Path) -> str:
@@ -190,7 +196,7 @@ def build_fixture(work: Path, artifacts: Path, python_exe: Path, heavy_entries: 
     (vault / ".paperforge" / "vault-manifest.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8")
 
-    build_zotero_fixture(zdir)
+    build_zotero_fixture(zdir, python_exe)
     config_mode = seed_config(vault, python_exe, zdir)
 
     # Obsidian vault config + plugin slot (candidate artifacts, exact files).
