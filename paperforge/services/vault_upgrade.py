@@ -64,12 +64,12 @@ _OCR_PAGE_CACHE_CANDIDATE_PREFIX = "cleanup.ocr_page_cache:"
 
 def _emit_upgrade_progress(phase: str, current: int, total: int = 5, detail: str = "") -> None:
     """Emit out-of-band upgrade progress on stderr (never pollutes stdout JSON)."""
+    frame = json.dumps({"phase": phase, "current": current, "total": total, "detail": detail}, ensure_ascii=False)
     try:
-        frame = json.dumps({"phase": phase, "current": current, "total": total, "detail": detail}, ensure_ascii=False)
         sys.stderr.write(f"PF_PROGRESS:{frame}\n")
         sys.stderr.flush()
-    except Exception:  # noqa: BLE001
-        pass
+    except (OSError, ValueError) as exc:
+        logger.debug("Cannot send upgrade progress for %s: %s", phase, exc)
 
 def _stale_path_prefixes_for_vault(vault_root: Path, configured_sys_dir: str = "") -> tuple[str, ...]:
     """Collect known legacy engine prefixes (hardcoded defaults + configured custom system_dir + backup metadata)."""

@@ -63,6 +63,7 @@ def main() -> None:
         for path in (*files, *versions):
             print(f"  {path.relative_to(ROOT)}")
         return
+    run(sys.executable, "scripts/backend_audit.py", "--strict")
     if args.ocr_version:
         run(sys.executable, "scripts/bump_ocr_engine.py", args.ocr_version)
     if old != new:
