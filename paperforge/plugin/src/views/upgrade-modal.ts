@@ -1404,7 +1404,11 @@ export function renderStorageMigrationMaintenanceSection(
   onOpenUpgrade?: () => void
 ): void {
   if (!plan) return;
-  const hasCandidates = (plan.cleanup_candidates?.length ?? 0) > 0;
+  const visibleCandidates = (plan.cleanup_candidates ?? []).filter(
+    (c: VaultCleanupCandidateDto) =>
+      !String(c.id ?? "").startsWith("cleanup.ocr_page_cache:")
+  );
+  const hasCandidates = visibleCandidates.length > 0;
   const canRollback = plan.rollback_available === true;
   const needsUpgrade = plan.provenance?.needs_upgrade === true;
   if (!hasCandidates && !canRollback && !needsUpgrade) return;
@@ -1442,7 +1446,7 @@ export function renderStorageMigrationMaintenanceSection(
 
   if (hasCandidates) {
     const selected = new Set<string>(
-      plan.cleanup_candidates.map((c: VaultCleanupCandidateDto) => c.id)
+      visibleCandidates.map((c: VaultCleanupCandidateDto) => c.id)
     );
     const listEl = section.createDiv({ cls: "pf-upgrade-cleanup-list" });
     const baseBtnLabel = t("upgrade_maint_quarantine_btn");
@@ -1453,7 +1457,21 @@ export function renderStorageMigrationMaintenanceSection(
       quarantineBtnRef.textContent =
         selected.size > 0 ? `${baseBtnLabel} (${selected.size})` : baseBtnLabel;
     };
-    for (const cand of plan.cleanup_candidates) {
+    const localizeCandidateReason = (
+      cand: VaultCleanupCandidateDto
+    ): string => {
+      const r = String(cand.reason ?? "");
+      if (
+        cand.id === "cleanup.venv_corrupt" ||
+        r.toLowerCase().includes("corrupt")
+      ) {
+        return t("nav_close") === "关闭"
+          ? "损坏的历史虚拟环境目录（可安全移入回收站）"
+          : r;
+      }
+      return r;
+    };
+    for (const cand of visibleCandidates) {
       const row = listEl.createEl("label", { cls: "pf-upgrade-cleanup-row" });
       const cb = row.createEl("input", {
         type: "checkbox",
@@ -1468,7 +1486,7 @@ export function renderStorageMigrationMaintenanceSection(
       const info = row.createDiv({ cls: "pf-upgrade-cleanup-info" });
       info.createEl("span", {
         cls: "pf-upgrade-cleanup-reason",
-        text: cand.reason,
+        text: localizeCandidateReason(cand),
       });
       info.createEl("span", {
         cls: "pf-upgrade-cleanup-path",

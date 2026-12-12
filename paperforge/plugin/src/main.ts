@@ -721,6 +721,20 @@ export default class PaperForgePlugin extends Plugin {
       this._settingTab?._refreshAllReadModels({ background: true });
       return;
     }
+    if (ev.event === "storage.updated") {
+      const ws = this.app?.workspace as unknown as {
+        trigger?: (name: string, data?: unknown) => void;
+      };
+      ws?.trigger?.("paperforge:storage-updated", ev.data);
+      return;
+    }
+    if (ev.event === "storage.op.progress") {
+      const ws = this.app?.workspace as unknown as {
+        trigger?: (name: string, data?: unknown) => void;
+      };
+      ws?.trigger?.("paperforge:storage-op-progress", ev.data);
+      return;
+    }
     if (ev.event === "state.changed") {
       const seq = ev.data?.seq;
       if (typeof seq === "number" && seq >= 0 && seq !== this._lastStateSeq) {

@@ -33,6 +33,11 @@ import {
   renderAssetUpgradeCard,
   updateAssetUpgradeProgress,
 } from "./views/asset-upgrade-card";
+import {
+  mountStorageExplorer,
+  type StorageApiClient,
+  type StorageExplorerHandle,
+} from "./views/storage-explorer";
 import type { ActiveBackgroundTask } from "./main";
 import {
   evaluateZoteroImportScope,
@@ -312,6 +317,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _memoryStatusText: string | null = null;
   private _storageForceRefreshOnce = false;
   private _storageActiveOp: { label: string; startedAt: number } | null = null;
+  private _storageExplorerHandle: StorageExplorerHandle | null = null;
   private _vectorDepsOk: boolean | null = null;
   private _embedStatusText: string | null = null;
   private _skillsCollapsed: Record<string, boolean> = { user: true };
@@ -2756,10 +2762,38 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const wrap = containerEl.createDiv({ cls: "pf-storage-tab" });
     this._renderStorageSection(wrap);
 
+    const maintSlot = wrap.createDiv({ cls: "pf-storage-maint-slot" });
+    const renderMaint = (plan: VaultUpgradePlanDto | null) => {
+      if (!maintSlot.isConnected) return;
+      maintSlot.empty();
+      if (plan && typeof this.plugin.getClient === "function") {
+        renderStorageMigrationMaintenanceSection(
+          maintSlot,
+          this.app,
+          this.getClient(),
+          plan,
+          () => {
+            void (async () => {
+              const refreshed = await this.plugin.refreshUpgradePlan?.({
+                full: true,
+              });
+              renderMaint(
+                refreshed ?? this.plugin.getUpgradePlanCache?.() ?? null
+              );
+            })();
+          },
+          () => {
+            this._openVeteranUpgradeModal();
+          }
+        );
+      }
+    };
+
     const cachedUpgradePlan =
       typeof this.plugin.getUpgradePlanCache === "function"
         ? this.plugin.getUpgradePlanCache()
         : null;
+    renderMaint(cachedUpgradePlan);
     if (
       cachedUpgradePlan?.fast_summary === true &&
       !this._storageFullPlanLoading &&
@@ -2770,30 +2804,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         .refreshUpgradePlan({ full: true })
         .then(() => {
           if (this._isOpen && this.activeTab === "storage") {
-            this.display();
+            renderMaint(this.plugin.getUpgradePlanCache?.() ?? null);
           }
         })
         .catch(() => undefined)
         .finally(() => {
           this._storageFullPlanLoading = false;
         });
-    }
-    if (cachedUpgradePlan && typeof this.plugin.getClient === "function") {
-      renderStorageMigrationMaintenanceSection(
-        wrap,
-        this.app,
-        this.getClient(),
-        cachedUpgradePlan,
-        () => {
-          void (async () => {
-            await this.plugin.refreshUpgradePlan?.({ full: true });
-            this.display();
-          })();
-        },
-        () => {
-          this._openVeteranUpgradeModal();
-        }
-      );
     }
 
     const reconcileClient =
@@ -6166,6 +6183,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (this.plugin?.settings?.language) {
       setLanguage(this.app, this.plugin.settings.language);
     }
+    this._storageExplorerHandle?.destroy();
+    this._storageExplorerHandle = null;
+
     const vp = this._getVaultBasePath();
     let client: PaperForgeClient | null = null;
     try {
@@ -6173,36 +6193,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     } catch {
       client = null;
     }
-    const api = client as unknown as {
-      storageReport?: (refresh?: boolean) => Promise<Record<string, unknown>>;
-      storageCompact?: (
-        apply?: boolean,
-        force?: boolean
-      ) => Promise<Record<string, unknown>>;
-      storageTrashPurge?: (opts: {
-        group?: string;
-        trashIds?: string[];
-        all?: boolean;
-        yes: boolean;
-      }) => Promise<Record<string, unknown>>;
-      storageTrashRestore?: (
-        trashId: string
-      ) => Promise<Record<string, unknown>>;
-      storageCacheQuarantine?: (
-        apply?: boolean,
-        refresh?: boolean
-      ) => Promise<Record<string, unknown>>;
-      storageBackupsQuarantine?: (
-        apply?: boolean
-      ) => Promise<Record<string, unknown>>;
-    } | null;
+    const api = client as unknown as StorageApiClient | null;
 
     const section = parent.createDiv({
       cls: "pf-storage-section",
       attr: { "data-pf-testid": "storage-lifecycle-panel" },
     });
 
-    if (!vp || typeof api?.storageReport !== "function") {
+    if (
+      !vp ||
+      (typeof api?.storageReport !== "function" &&
+        typeof api?.storageSnapshot !== "function")
+    ) {
       const head = section.createDiv({ cls: "pf-storage-header" });
       new Setting(head).setName(t("storage_heading")).setHeading();
       section.createEl("p", {
@@ -6212,858 +6214,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       return;
     }
 
-    const body = section.createDiv({ cls: "pf-storage-body" });
-    const fmtBytes = (n: unknown): string => {
-      const b = Number(n ?? 0);
-      if (!Number.isFinite(b) || b <= 0) return "0 B";
-      const units = ["B", "KB", "MB", "GB", "TB"];
-      let idx = 0;
-      let val = b;
-      while (val >= 1024 && idx < units.length - 1) {
-        val /= 1024;
-        idx++;
-      }
-      return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(2)} ${units[idx]}`;
-    };
-
-    const fmtDate = (iso: unknown): string => {
-      const raw = String(iso ?? "").trim();
-      if (!raw) return "";
-      // Handle compact 20261201T030639Z or ISO 2026-12-01T...
-      if (/^\d{8}T\d{6}Z$/.test(raw)) {
-        return `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)}`;
-      }
-      return raw.slice(0, 10);
-    };
-
-    const trashCategoryLabel: Record<string, string> = {
-      page_cache: t("trash_category_page_cache"),
-      db_backup: t("trash_category_db_backup"),
-      removed: t("trash_category_removed"),
-      other: t("trash_category_other"),
-    };
-    const trashOtherLabel = t("trash_category_other");
-
-    const userBucketFor = (
-      compId: string
-    ): "library" | "cache" | "backups" | "trash" => {
-      if (compId === "trash") return "trash";
-      if (compId === "ocr_pages" || compId === "cache") return "cache";
-      if (
-        compId === "backups" ||
-        compId === "database_backups" ||
-        compId === "ocr_backups" ||
-        compId === "ocr_versions"
-      ) {
-        return "backups";
-      }
-      return "library";
-    };
-
-    const userBuckets: Array<{
-      id: "library" | "cache" | "backups" | "trash";
-      label: string;
-    }> = [
-      { id: "library", label: "文献与检索数据" },
-      { id: "cache", label: "页面缓存" },
-      { id: "backups", label: "备份与历史" },
-      { id: "trash", label: "回收站" },
-    ];
-
-    const stateMeta: Array<{ key: string; label: string }> = [
-      { key: "searchable", label: "已就绪" },
-      { key: "never_ocr", label: "未 OCR" },
-      { key: "pdf_missing", label: "缺少 PDF" },
-      { key: "ocr_incomplete", label: "解析未完成" },
-      { key: "ocr_done_no_text_units", label: "无正文单元" },
-    ];
-
-    let activeTrashFilter = "all";
-
-    const loadAndRender = async (refresh = false): Promise<void> => {
-      if (!body.isConnected) {
-        if (refresh) {
-          this._storageForceRefreshOnce = true;
-          this.display();
-        }
-        return;
-      }
-      body.empty();
-      body.createEl("p", {
-        cls: "setting-item-description",
-        text: refresh ? "正在重新计算存储空间…" : "正在读取存储概况…",
-      });
-      let rep: Record<string, unknown>;
-      try {
-        rep = await api.storageReport!(refresh);
-      } catch (err) {
-        if (!body.isConnected) return;
-        body.empty();
-        body.createEl("p", {
-          cls: "pf-status-err",
-          text: `存储信息加载失败：${err instanceof Error ? err.message : String(err)}`,
-        });
-        return;
-      }
-      if (!body.isConnected) {
-        if (refresh) this.display();
-        return;
-      }
-      body.empty();
-
-      const totalBytes = Number(rep.total_bytes ?? 0);
-      const components = Array.isArray(rep.components)
-        ? (rep.components as Array<Record<string, unknown>>)
-        : [];
-      const bucketBytes: Record<string, number> = {
-        library: 0,
-        cache: 0,
-        backups: 0,
-        trash: 0,
-      };
-      for (const c of components) {
-        bucketBytes[userBucketFor(String(c.id ?? "other"))] += Number(
-          c.bytes ?? 0
-        );
-      }
-
-      // ── 1. Overview (integrated flat section using UIKit renderSectionHeader + theme tokens) ──
-      renderSectionHeader(body, {
-        icon: "database",
-        title: "存储空间",
-        meta: fmtBytes(totalBytes),
-        renderRight: (slot) => {
-          const btn = slot.ownerDocument.createElement("button");
-          btn.type = "button";
-          btn.className = "pf-kit-btn pf-kit-btn--ghost";
-          btn.textContent = "重新计算";
-          btn.addEventListener("click", () => {
-            void loadAndRender(true);
-          });
-          slot.appendChild(btn);
-        },
-      });
-
-      // Single clean 4-category segmented bar using UI Gallery tokens
-      const denom = totalBytes > 0 ? totalBytes : 1;
-      const barEl = body.createDiv({ cls: "pf-storage-stacked-bar" });
-      const legendEl = body.createDiv({ cls: "pf-storage-legend pf-tnum" });
-      for (const b of userBuckets) {
-        const val = bucketBytes[b.id] ?? 0;
-        const pct = (100 * val) / denom;
-        if (val > 0) {
-          const seg = barEl.createDiv({ cls: `pf-storage-seg is-${b.id}` });
-          seg.style.width = `${Math.max(pct, 1.2).toFixed(2)}%`;
-          seg.setAttribute(
-            "title",
-            `${b.label} · ${fmtBytes(val)} (${pct.toFixed(1)}%)`
-          );
-        }
-        const leg = legendEl.createDiv({ cls: "pf-storage-legend-item" });
-        leg.createEl("span", { cls: `pf-storage-dot is-${b.id}` });
-        leg.createEl("span", { cls: "pf-storage-legend-name", text: b.label });
-        leg.createEl("span", {
-          cls: "pf-storage-legend-val",
-          text: fmtBytes(val),
-        });
-      }
-
-      // Compact 1-line paper readiness strip using UIKit renderBadge
-      const papers = (rep.papers as Record<string, unknown> | undefined) ?? {};
-      const states =
-        (papers.states as
-          | Record<string, Record<string, unknown>>
-          | undefined) ?? {};
-      const totalPapers = Number(papers.total ?? 0);
-      if (totalPapers > 0) {
-        const strip = body.createDiv({ cls: "pf-storage-paper-strip" });
-        strip.createEl("span", {
-          cls: "pf-storage-paper-total pf-tnum",
-          text: `共 ${totalPapers} 篇文献`,
-        });
-        const drawerHost = body.createDiv({
-          cls: "pf-storage-key-drawer is-hidden",
-        });
-        let openedKey = "";
-
-        for (const sm of stateMeta) {
-          const st = states[sm.key];
-          const count = Number(st?.count ?? 0);
-          if (count === 0 && sm.key !== "searchable") continue;
-          const keysList = Array.isArray(st?.keys) ? (st.keys as string[]) : [];
-          const clickable = sm.key !== "searchable" && keysList.length > 0;
-          const tone =
-            sm.key === "searchable"
-              ? "success"
-              : sm.key === "never_ocr" || sm.key === "ocr_incomplete"
-                ? "warning"
-                : "neutral";
-          if (clickable) {
-            const btn = strip.createEl("button", {
-              cls: `pf-kit-badge pf-kit-badge--${tone} pf-tnum pf-storage-state-btn`,
-              text: `${sm.label} ${count}`,
-              attr: { type: "button", "data-pf-paper-state": sm.key },
-            });
-            btn.addEventListener("click", () => {
-              if (openedKey === sm.key) {
-                openedKey = "";
-                drawerHost.classList.add("is-hidden");
-                drawerHost.empty();
-                return;
-              }
-              openedKey = sm.key;
-              drawerHost.classList.remove("is-hidden");
-              drawerHost.empty();
-              drawerHost.createEl("div", {
-                cls: "pf-storage-key-drawer-title",
-                text: `${sm.label} (${keysList.length}${st?.truncated ? "+" : ""} 篇)：`,
-              });
-              drawerHost.createEl("code", { text: keysList.join(", ") });
-            });
-          } else {
-            const badge = renderBadge(strip, `${sm.label} ${count}`, tone);
-            badge.setAttribute("data-pf-paper-state", sm.key);
-          }
-        }
-      }
-
-      // ── 2. Two Flat Maintenance Rows (with live inline progress & elapsed timer) ──
-      const actionsWrap = body.createDiv({ cls: "pf-storage-actions" });
-      const progressStrip = actionsWrap.createDiv({
-        cls: "pf-storage-progress is-hidden",
-        attr: {
-          "data-pf-testid": "storage-action-progress",
-          "aria-live": "polite",
-        },
-      });
-      const progressText = progressStrip.createDiv({
-        cls: "pf-storage-progress-text pf-tnum",
-      });
-      const progressTrack = progressStrip.createDiv({
-        cls: "pf-storage-progress-track",
-      });
-      progressTrack.createDiv({ cls: "pf-storage-progress-fill" });
-
-      let opRunning = false;
-      // One lock for every storage write (cache/compact/backups/trash):
-      // a second click while an op runs is refused with feedback, never
-      // silently dropped and never run concurrently.
-      const runWithProgress = async <T>(
-        label: string,
-        fn: () => Promise<T>
-      ): Promise<{ result: T; elapsedSec: number } | null> => {
-        if (opRunning || this._storageActiveOp) {
-          new Notice(t("trash_op_busy"), 4000);
-          return null;
-        }
-        opRunning = true;
-        const t0 = Date.now();
-        this._storageActiveOp = { label, startedAt: t0 };
-        progressStrip.classList.remove("is-hidden");
-        const updateLabel = () => {
-          const sec = ((Date.now() - t0) / 1000).toFixed(1);
-          progressText.textContent = `${label}… ${sec}s`;
-        };
-        updateLabel();
-        const timer = window.setInterval(updateLabel, 200);
-        const sectionButtons = Array.from(
-          body.querySelectorAll<HTMLButtonElement>("button")
-        );
-        const prevDisabled = new Map<HTMLButtonElement, boolean>(
-          sectionButtons.map((btn) => [btn, btn.disabled])
-        );
-        sectionButtons.forEach((btn) => (btn.disabled = true));
-        try {
-          const result = await fn();
-          return { result, elapsedSec: (Date.now() - t0) / 1000 };
-        } finally {
-          window.clearInterval(timer);
-          opRunning = false;
-          this._storageActiveOp = null;
-          progressStrip.classList.add("is-hidden");
-          prevDisabled.forEach((wasDisabled, btn) => {
-            btn.disabled = wasDisabled;
-          });
-        }
-      };
-
-      // If a background probe re-rendered Settings while a storage op was in flight,
-      // keep showing the live ticking progress bar until it settles.
-      if (this._storageActiveOp) {
-        const activeOp = this._storageActiveOp;
-        progressStrip.classList.remove("is-hidden");
-        const syncActive = () => {
-          if (!body.isConnected || !this._storageActiveOp) {
-            window.clearInterval(reattachTimer);
-            progressStrip.classList.add("is-hidden");
-            return;
-          }
-          const sec = ((Date.now() - activeOp.startedAt) / 1000).toFixed(1);
-          progressText.textContent = `${activeOp.label}… ${sec}s`;
-        };
-        const reattachTimer = window.setInterval(syncActive, 200);
-        syncActive();
-      }
-
-      // Action A: Clean regenerable page cache
-      const cacheRow = actionsWrap.createDiv({ cls: "pf-storage-opt-row" });
-      const cacheInfo = cacheRow.createDiv({ cls: "pf-storage-opt-info" });
-      cacheInfo.createEl("div", {
-        cls: "pf-storage-opt-title",
-        text: "清理页面缓存",
-      });
-      cacheInfo.createEl("div", {
-        cls: "pf-storage-opt-desc",
-        text: "清理可从原 PDF 重新生成的临时页面图像，先移入下方回收站，不影响原文与批注。",
-      });
-      if (typeof api.storageCacheQuarantine === "function") {
-        renderActionButton(cacheRow, {
-          label: "扫描并清理",
-          variant: "secondary",
-          onClick: () => {
-            void (async () => {
-              try {
-                const scanned = await runWithProgress(
-                  "正在扫描可清理的页面缓存",
-                  () => api.storageCacheQuarantine!(false, true)
-                );
-                if (!scanned) return;
-                const cand = scanned.result.candidate as Record<
-                  string,
-                  unknown
-                > | null;
-                if (!cand) {
-                  new Notice(
-                    `扫描完成（${scanned.elapsedSec.toFixed(1)}s），目前没有可安全清理的页面缓存。`
-                  );
-                  return;
-                }
-                new PaperForgeConfirmModal(
-                  this.app,
-                  {
-                    title: "清理页面缓存",
-                    effectLabel: `扫描发现可再生或损坏的页面缓存（约 ${fmtBytes(cand.bytes)}），将安全移入回收站，原 PDF 与解析结果不受影响。`,
-                  },
-                  () => {
-                    void (async () => {
-                      const applied = await runWithProgress(
-                        "正在将页面缓存移入回收站",
-                        () => api.storageCacheQuarantine!(true, false)
-                      );
-                      if (!applied) return;
-                      new Notice(
-                        `已将 ${Number(applied.result.quarantined ?? 0)} 页缓存移入回收站（用时 ${applied.elapsedSec.toFixed(1)}s）`
-                      );
-                      await loadAndRender(true);
-                    })();
-                  }
-                ).open();
-              } catch (err) {
-                new Notice(
-                  `扫描失败：${err instanceof Error ? err.message : String(err)}`
-                );
-              }
-            })();
-          },
-        });
-      }
-
-      // Action B: Optimize database
-      const db = (rep.database as Record<string, unknown> | undefined) ?? {};
-      const reclaimBytes = Number(db.reclaimable_bytes ?? 0);
-      const reclaimPct = Number(db.reclaimable_pct ?? 0);
-      const dbRow = actionsWrap.createDiv({ cls: "pf-storage-opt-row" });
-      const dbInfo = dbRow.createDiv({ cls: "pf-storage-opt-info" });
-      dbInfo.createEl("div", {
-        cls: "pf-storage-opt-title",
-        text: "优化检索数据库",
-      });
-      dbInfo.createEl("div", {
-        cls: "pf-storage-opt-desc",
-        text: db.exists
-          ? reclaimBytes >= 4 * 1024 * 1024
-            ? `可回收约 ${fmtBytes(reclaimBytes)}（${reclaimPct.toFixed(0)}%）空闲空间，优化前自动备份旧库到回收站。`
-            : `当前数据库体积 ${fmtBytes(db.file_bytes)}，结构紧凑，暂无明显冗余空间。`
-          : "检索数据库尚未创建。",
-      });
-      if (db.exists && typeof api.storageCompact === "function") {
-        renderActionButton(dbRow, {
-          label: reclaimBytes >= 4 * 1024 * 1024 ? "立即优化" : "整理空间",
-          variant: reclaimBytes >= 4 * 1024 * 1024 ? "primary" : "secondary",
-          onClick: () => {
-            new PaperForgeConfirmModal(
-              this.app,
-              {
-                title: "优化检索数据库",
-                effectLabel:
-                  "将在临时副本重建并校验全部数据完整后替换；原数据库会先自动移入回收站，可随时放回原处。",
-              },
-              () => {
-                void (async () => {
-                  try {
-                    const done = await runWithProgress(
-                      "正在压缩并校验检索数据库（重建副本 → 行数校验 → 安全替换）",
-                      () => api.storageCompact!(true, true)
-                    );
-                    if (!done) return;
-                    const res = done.result;
-                    new Notice(
-                      res.applied
-                        ? `数据库优化完成（用时 ${done.elapsedSec.toFixed(1)}s），当前大小 ${fmtBytes((res.after as Record<string, unknown>)?.file_bytes)}`
-                        : `未执行优化：${String(res.reason ?? "无需优化")}`
-                    );
-                    await loadAndRender(true);
-                  } catch (err) {
-                    new Notice(
-                      `优化失败：${err instanceof Error ? err.message : String(err)}`
-                    );
-                  }
-                })();
-              }
-            ).open();
-          },
-        });
-      }
-
-      // Action C: Quarantine historical backups (fail-closed until migration settled & DB healthy)
-      const bku =
-        (rep.backups_cleanup as Record<string, unknown> | undefined) ?? null;
-      const bkuEligible = Boolean(bku?.eligible);
-      const bkuCount = Number(bku?.item_count ?? 0);
-      const bkuBytes = Number(bku?.total_bytes ?? 0);
-      const bkuBlockedReason = String(bku?.blocked_reason ?? "").trim();
-      const bkuRow = actionsWrap.createDiv({
-        cls: "pf-storage-opt-row",
-        attr: { "data-pf-testid": "storage-backups-cleanup-row" },
-      });
-      const bkuInfo = bkuRow.createDiv({ cls: "pf-storage-opt-info" });
-      bkuInfo.createEl("div", {
-        cls: "pf-storage-opt-title",
-        text: "清理历史备份",
-      });
-      bkuInfo.createEl("div", {
-        cls: "pf-storage-opt-desc",
-        text: !bkuEligible
-          ? bkuBlockedReason ||
-            "需等整个迁移完成且文献库状态正常后，才允许清理历史升级与旧库备份。"
-          : bkuCount > 0
-            ? `可清理 ${bkuCount} 项历史备份（约 ${fmtBytes(bkuBytes)}，含升级快照与旧库备份），将先安全移入下方回收站，可随时还原。`
-            : "当前没有可清理的历史备份。",
-      });
-      if (typeof api.storageBackupsQuarantine === "function") {
-        const bkuBtn = renderActionButton(bkuRow, {
-          label: bkuEligible ? "移入回收站" : "迁移未完成",
-          variant: "secondary",
-          disabled: !bkuEligible || bkuCount === 0,
-          onClick: () => {
-            if (!bkuEligible || bkuCount === 0) return;
-            new PaperForgeConfirmModal(
-              this.app,
-              {
-                title: "清理历史备份",
-                effectLabel: `将把 ${bkuCount} 项历史升级快照与旧检索库备份（约 ${fmtBytes(bkuBytes)}）安全移入回收站，现用数据库与文献库不受影响，可在回收站随时还原或彻底清空。`,
-              },
-              () => {
-                void (async () => {
-                  try {
-                    const done = await runWithProgress(
-                      "正在将历史备份移入回收站",
-                      () => api.storageBackupsQuarantine!(true)
-                    );
-                    if (!done) return;
-                    const res = done.result;
-                    if (res.applied) {
-                      new Notice(
-                        `已将 ${Number(res.quarantined ?? bkuCount)} 项历史备份（${fmtBytes(res.bytes)}）移入回收站（用时 ${done.elapsedSec.toFixed(1)}s）`
-                      );
-                    } else {
-                      new Notice(
-                        String(
-                          res.blocked_reason ||
-                            "未执行清理：需等迁移完成且状态正常后再操作"
-                        )
-                      );
-                    }
-                    await loadAndRender(true);
-                  } catch (err) {
-                    new Notice(
-                      `清理历史备份失败：${err instanceof Error ? err.message : String(err)}`
-                    );
-                  }
-                })();
-              }
-            ).open();
-          },
-        });
-        bkuBtn.setAttribute("data-pf-testid", "storage-backups-cleanup-btn");
-      }
-      actionsWrap.appendChild(progressStrip);
-
-      // ── 3. UIKit Trash Section (renderSectionHeader + renderHoldToConfirm + renderListItem + renderEmptyState) ──
-      const trash = (rep.trash as Record<string, unknown> | undefined) ?? {};
-      const trashCount = Number(trash.count ?? 0);
-      const trashBytes = Number(trash.bytes ?? 0);
-      const trashItems = Array.isArray(trash.items)
-        ? (trash.items as Array<Record<string, unknown>>)
-        : [];
-
-      const trashWrap = body.createDiv({
-        cls: "pf-trash-section",
-        attr: { "data-pf-testid": "storage-trash-card" },
-      });
-      renderSectionHeader(trashWrap, {
-        icon: "trash-2",
-        title: t("trash_title"),
-        meta:
-          trashCount > 0
-            ? t("trash_meta")
-                .replace("{n}", String(trashCount))
-                .replace("{size}", fmtBytes(trashBytes))
-            : t("trash_empty_meta"),
-        renderRight:
-          trashCount > 0 && typeof api.storageTrashPurge === "function"
-            ? (slot) => {
-                renderHoldToConfirm(slot, {
-                  label: t("trash_hold_empty"),
-                  holdingLabel: t("trash_hold_continue"),
-                  confirmedLabel: t("trash_purging"),
-                  durationMs: 900,
-                  tone: "danger",
-                  onConfirm: async () => {
-                    try {
-                      const done = await runWithProgress(
-                        t("trash_purging"),
-                        () => api.storageTrashPurge!({ all: true, yes: true })
-                      );
-                      if (!done) return;
-                      const res = done.result;
-                      const purgedCnt = Number(res.purged ?? 0);
-                      const skippedArr = Array.isArray(res.skipped)
-                        ? res.skipped
-                        : [];
-                      if (purgedCnt === 0 && skippedArr.length > 0) {
-                        new Notice(
-                          t("trash_purge_refused").replace(
-                            "{n}",
-                            String(skippedArr.length)
-                          ),
-                          6000
-                        );
-                      } else if (purgedCnt === 0) {
-                        new Notice(t("trash_already_empty"));
-                      } else {
-                        new Notice(
-                          t("trash_purged_all")
-                            .replace("{n}", String(purgedCnt))
-                            .replace("{elapsed}", done.elapsedSec.toFixed(1))
-                            .replace(
-                              "{size}",
-                              fmtBytes(res.disk_free_delta || res.bytes)
-                            )
-                        );
-                      }
-                      await loadAndRender(true);
-                    } catch (err) {
-                      new Notice(
-                        t("trash_purge_failed").replace(
-                          "{detail}",
-                          err instanceof Error ? err.message : String(err)
-                        ),
-                        6000
-                      );
-                    }
-                  },
-                });
-              }
-            : undefined,
-      });
-
-      if (trashCount === 0) {
-        renderEmptyState(trashWrap, {
-          icon: "trash-2",
-          title: t("trash_empty_title"),
-          subtitle: t("trash_empty_subtitle"),
-        });
-      } else {
-        const presentCats = Array.from(
-          new Set(trashItems.map((i) => String(i.category ?? "other")))
-        );
-        const listHost = trashWrap.createDiv({ cls: "pf-trash-list" });
-
-        const renderList = () => {
-          listHost.empty();
-          const filtered =
-            activeTrashFilter === "all"
-              ? trashItems
-              : trashItems.filter(
-                  (i) => String(i.category ?? "other") === activeTrashFilter
-                );
-
-          if (filtered.length === 0) {
-            renderEmptyState(listHost, {
-              icon: "trash-2",
-              title: t("trash_filter_empty_title"),
-            });
-            return;
-          }
-          for (const item of filtered.slice(0, 60)) {
-            const rawPath = String(item.original_path ?? "");
-            const fallbackName =
-              rawPath.split(/[/\\]/).filter(Boolean).pop() ||
-              String(item.trash_id ?? "");
-            const name = String(item.display_name || fallbackName);
-            const cat = String(item.category ?? "other");
-            const dateStr = fmtDate(item.trashed_at);
-            const metaParts = [
-              item.paper_key ? `文献 ${String(item.paper_key)}` : "",
-              dateStr,
-              fmtBytes(item.bytes),
-            ].filter(Boolean);
-
-            // The row itself is a non-interactive container (renderListItem
-            // renders a <div> without onClick), so the restore/delete
-            // <button>s are never nested inside a button. Actions live in
-            // renderEnd (always visible) instead of the hover-only slot so
-            // keyboard users can tab straight to them.
-            const rowEl = renderListItem(listHost, {
-              title: name,
-              subtitle: metaParts.join(" · "),
-              compact: true,
-              renderStart: (slot) => {
-                setPfIcon(
-                  slot,
-                  cat === "db_backup" ? "database" : "file-text",
-                  14
-                );
-              },
-              renderEnd: (slot) => {
-                renderBadge(
-                  slot,
-                  trashCategoryLabel[cat] ?? trashOtherLabel,
-                  "neutral"
-                );
-                if (typeof api.storageTrashRestore === "function") {
-                  const restoreBtn = slot.ownerDocument.createElement("button");
-                  restoreBtn.type = "button";
-                  restoreBtn.className = "pf-kit-btn pf-kit-btn--ghost";
-                  restoreBtn.textContent = t("trash_restore_action");
-                  restoreBtn.setAttribute(
-                    "aria-label",
-                    `${t("trash_restore_action")} ${name}`
-                  );
-                  restoreBtn.setAttribute(
-                    "data-pf-testid",
-                    "trash-restore-btn"
-                  );
-                  restoreBtn.addEventListener("click", (ev) => {
-                    ev.stopPropagation();
-                    void (async () => {
-                      try {
-                        const done = await runWithProgress(
-                          t("trash_restoring"),
-                          () => api.storageTrashRestore!(String(item.trash_id))
-                        );
-                        if (!done) return;
-                        const res = done.result as Record<string, unknown>;
-                        if (res && res.ok === false) {
-                          const detail =
-                            typeof res.reason === "string" && res.reason
-                              ? res.reason
-                              : typeof res.error === "string" && res.error
-                                ? res.error
-                                : "";
-                          new Notice(
-                            t("trash_restore_failed").replace(
-                              "{detail}",
-                              detail || name
-                            ),
-                            6000
-                          );
-                          return;
-                        }
-                        new Notice(t("trash_restored").replace("{name}", name));
-                        await loadAndRender(true);
-                      } catch (err) {
-                        new Notice(
-                          t("trash_restore_failed").replace(
-                            "{detail}",
-                            err instanceof Error ? err.message : String(err)
-                          ),
-                          6000
-                        );
-                      }
-                    })();
-                  });
-                  slot.appendChild(restoreBtn);
-                }
-                if (typeof api.storageTrashPurge === "function") {
-                  const delBtn = slot.ownerDocument.createElement("button");
-                  delBtn.type = "button";
-                  delBtn.className = "pf-kit-btn pf-kit-btn--ghost";
-                  delBtn.textContent = t("trash_delete_action");
-                  delBtn.setAttribute(
-                    "aria-label",
-                    `${t("trash_delete_action")} ${name}`
-                  );
-                  delBtn.setAttribute("data-pf-testid", "trash-delete-btn");
-                  delBtn.addEventListener("click", (ev) => {
-                    ev.stopPropagation();
-                    new PaperForgeConfirmModal(
-                      this.app,
-                      {
-                        title: t("trash_delete_confirm_title").replace(
-                          "{name}",
-                          name
-                        ),
-                        effectLabel: t("trash_delete_confirm_body").replace(
-                          "{size}",
-                          fmtBytes(item.bytes)
-                        ),
-                      },
-                      () => {
-                        void (async () => {
-                          try {
-                            const done = await runWithProgress(
-                              t("trash_deleting"),
-                              () =>
-                                api.storageTrashPurge!({
-                                  trashIds: [String(item.trash_id)],
-                                  yes: true,
-                                })
-                            );
-                            if (!done) return;
-                            const res = done.result;
-                            const purged = Number(res.purged ?? 0);
-                            if (purged <= 0) {
-                              const skipped = Array.isArray(res.skipped)
-                                ? res.skipped
-                                : [];
-                              const firstSkipped = skipped[0] as
-                                | Record<string, unknown>
-                                | undefined;
-                              const detail =
-                                (typeof res.reason === "string" &&
-                                  res.reason) ||
-                                (typeof res.error === "string" && res.error) ||
-                                (typeof firstSkipped?.reason === "string" &&
-                                firstSkipped.reason
-                                  ? firstSkipped.reason
-                                  : "") ||
-                                "";
-                              new Notice(
-                                detail
-                                  ? `${t("trash_delete_refused")} ${String(detail)}`
-                                  : t("trash_delete_refused"),
-                                6000
-                              );
-                              return;
-                            }
-                            new Notice(
-                              t("trash_deleted").replace("{name}", name)
-                            );
-                            await loadAndRender(true);
-                          } catch (err) {
-                            new Notice(
-                              t("trash_delete_failed").replace(
-                                "{detail}",
-                                err instanceof Error ? err.message : String(err)
-                              ),
-                              6000
-                            );
-                          }
-                        })();
-                      }
-                    ).open();
-                  });
-                  slot.appendChild(delBtn);
-                }
-              },
-            });
-            if (rawPath) rowEl.setAttribute("title", rawPath);
-          }
-          if (filtered.length > 60 || trash.truncated) {
-            listHost.createDiv({
-              cls: "pf-trash-more",
-              text: t("trash_more_note").replace("{n}", String(trashCount)),
-            });
-          }
-        };
-
-        if (presentCats.length > 1) {
-          const filterBar = trashWrap.createDiv({ cls: "pf-trash-filters" });
-          const chips: Array<{ id: string; label: string }> = [
-            {
-              id: "all",
-              label: `${t("trash_filter_all")} (${trashCount})`,
-            },
-            ...presentCats.map((c) => ({
-              id: c,
-              label: trashCategoryLabel[c] ?? trashOtherLabel,
-            })),
-          ];
-          for (const ch of chips) {
-            const btn = filterBar.createEl("button", {
-              cls: `pf-trash-filter-chip${activeTrashFilter === ch.id ? " is-active" : ""}`,
-              text: ch.label,
-              attr: { type: "button" },
-            });
-            btn.addEventListener("click", () => {
-              activeTrashFilter = ch.id;
-              filterBar
-                .querySelectorAll(".pf-trash-filter-chip")
-                .forEach((n) => n.classList.remove("is-active"));
-              btn.classList.add("is-active");
-              renderList();
-            });
-          }
-          trashWrap.insertBefore(filterBar, listHost);
-        }
-
-        renderList();
-      }
-
-      // ── 4. Collapsed Developer Details (same .pf-sr-diagnostics style as Advanced Status) ──
-      const devDetails = body.createEl("details", {
-        cls: "pf-sr-diagnostics pf-storage-dev-details",
-      });
-      devDetails.createEl("summary", { text: "开发者存储明细" });
-      const devBody = devDetails.createDiv({ cls: "pf-sr-diagnostics-body" });
-      const compTable = devBody.createEl("table", {
-        cls: "pf-diag-table pf-storage-table",
-      });
-      const sorted = [...components].sort(
-        (a, b) => Number(b.bytes ?? 0) - Number(a.bytes ?? 0)
-      );
-      for (const c of sorted) {
-        const bytes = Number(c.bytes ?? 0);
-        const files = Number(c.files ?? 0);
-        if (bytes === 0 && files === 0) continue;
-        const tr = compTable.createEl("tr");
-        tr.createEl("td", {
-          cls: "pf-diag-label",
-          text: `${String(c.id ?? "")} (${String(c.kind ?? "")})`,
-        });
-        tr.createEl("td", {
-          cls: "pf-diag-value",
-          text: `${fmtBytes(bytes)} · ${Number(c.pct ?? 0).toFixed(1)}% · ${files} files`,
-        });
-      }
-      const pgCache =
-        (rep.page_cache as
-          | Record<string, Record<string, unknown>>
-          | undefined) ?? {};
-      const validPng = pgCache.png_valid_header ?? { pages: 0, bytes: 0 };
-      const dmgPng = pgCache.png_damaged_header ?? { pages: 0, bytes: 0 };
-      const provImg = pgCache.provider_or_other ?? { pages: 0, bytes: 0 };
-      devBody.createEl("div", {
-        cls: "pf-storage-dev-note",
-        text: `ocr/*/pages: valid_png=${Number(validPng.pages ?? 0)} (${fmtBytes(validPng.bytes)}), damaged_png=${Number(dmgPng.pages ?? 0)} (${fmtBytes(dmgPng.bytes)}), provider=${Number(provImg.pages ?? 0)} (${fmtBytes(provImg.bytes)})`,
-      });
-    };
-
     const initialRefresh = this._storageForceRefreshOnce;
     this._storageForceRefreshOnce = false;
-    void loadAndRender(initialRefresh);
+    this._storageExplorerHandle = mountStorageExplorer(section, {
+      app: this.app,
+      api: api!,
+      initialRefresh,
+      onActiveOpChange: (op) => {
+        this._storageActiveOp = op;
+      },
+    });
   }
   /** Dispatch a backend action command through exact (verb, command) allowlist (Issue #78). */
   _dispatchModuleAction(mod: CapabilityModule, env: ProbeEnvelope): void {
@@ -14014,6 +13174,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    * resume the Setup Journey at the stage the user left. */
   hide(): void {
     this._isOpen = false;
+    this._storageExplorerHandle?.destroy();
+    this._storageExplorerHandle = null;
     this._ocrUpgradesCheckedThisOpen = false;
     this._agentPresenceProbedThisSession = false;
     if (this._agentPresenceWsRef) {

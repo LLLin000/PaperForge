@@ -2215,6 +2215,107 @@ export class PaperForgeClient {
     }
   }
 
+  async storageSnapshot(refresh = false): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc === "function") {
+      try {
+        const raw = await this._transport.rpc(
+          { op: "storage.snapshot", refresh },
+          120000
+        );
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          parsed.engine === "rust_native"
+        ) {
+          return parsed;
+        }
+      } catch {
+        // Fall through to legacy Python storage.report if older daemon
+      }
+    }
+    return this.storageReport(refresh);
+  }
+
+  async storageBrowse(
+    params: {
+      path?: string;
+      sortBy?: "size" | "mtime" | "name";
+      sortDir?: "desc" | "asc";
+      query?: string;
+      safety?: string;
+      offset?: number;
+      limit?: number;
+    } = {}
+  ): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return {
+        path: params.path ?? "",
+        breadcrumbs: [],
+        total_entries: 0,
+        total_bytes: 0,
+        entries: [],
+      };
+    }
+    const raw = await this._transport.rpc({
+      op: "storage.browse",
+      path: params.path ?? "",
+      sort_by: params.sortBy ?? "size",
+      sort_dir: params.sortDir ?? "desc",
+      query: params.query ?? "",
+      safety: params.safety ?? "all",
+      offset: params.offset ?? 0,
+      limit: params.limit ?? 200,
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async storageOpStart(params: {
+    op:
+      | "cache_quarantine"
+      | "backups_quarantine"
+      | "trash_move"
+      | "trash_restore"
+      | "trash_purge"
+      | "db_compact";
+    paths?: string[];
+    trashIds?: string[];
+    category?: string;
+    all?: boolean;
+    force?: boolean;
+  }): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      throw new Error("Native daemon RPC unavailable");
+    }
+    const raw = await this._transport.rpc({
+      op: "storage.op.start",
+      action: params.op,
+      paths: params.paths,
+      trash_ids: params.trashIds,
+      category: params.category,
+      all: params.all,
+      force: params.force,
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async storageOpCancel(jobId = ""): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return { cancelled: false };
+    }
+    const raw = await this._transport.rpc({
+      op: "storage.op.cancel",
+      job_id: jobId,
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async storageOpStatus(): Promise<Record<string, unknown> | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const raw = await this._transport.rpc({ op: "storage.op.status" });
+    return JSON.parse(raw) as Record<string, unknown> | null;
+  }
+
   async storageReport(refresh = false): Promise<Record<string, unknown>> {
     const argv = ["storage", "report", "--json"];
     if (refresh) argv.splice(2, 0, "--refresh");

@@ -20441,36 +20441,384 @@ body.theme-dark.pf-theme-obsidian,
 }
 
 .pf-storage-progress {
-  padding: 10px 0 8px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: var(--pf-radius-md, 6px);
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--pf-surface, var(--background-secondary));
 }
 
 .pf-storage-progress.is-hidden {
   display: none;
 }
 
+.pf-storage-progress-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
 .pf-storage-progress-text {
   font-size: 12px;
+  font-weight: 500;
+  color: var(--pf-text, var(--text-normal));
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-storage-progress-sub {
+  margin-top: 5px;
+  font-size: 11px;
   color: var(--pf-text-muted, var(--text-muted));
-  margin-bottom: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pf-storage-progress-track {
   position: relative;
-  height: 4px;
+  height: 5px;
   border-radius: 999px;
-  background: var(--pf-elevated, var(--background-secondary));
+  background: var(--pf-elevated, var(--background-modifier-border));
   overflow: hidden;
 }
 
 .pf-storage-progress-fill {
   position: absolute;
   top: 0;
-  left: -35%;
-  width: 35%;
+  left: 0;
   height: 100%;
   border-radius: 999px;
   background: var(--pf-accent, var(--interactive-accent));
+  transition: width 0.16s ease;
+}
+
+.pf-storage-progress-fill.is-indeterminate {
+  left: -35%;
+  width: 35%;
   animation: pf-storage-indeterminate 1.25s ease-in-out infinite;
+}
+
+/* ── Storage Explorer (RustyFiles-inspired) ── */
+.pf-storage-explorer {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pf-storage-telemetry {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pf-storage-telemetry-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.pf-storage-title-group,
+.pf-storage-telemetry-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pf-storage-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-storage-total-meta {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-storage-live-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--pf-surface, var(--background-secondary));
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-storage-live-pill.is-watching {
+  color: var(--color-green, #22c55e);
+  border-color: rgba(34, 197, 94, 0.35);
+}
+
+.pf-storage-disk-gauge {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--pf-surface, var(--background-secondary));
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-storage-disk-gauge.is-warning {
+  color: var(--color-orange, #d97706);
+  border-color: rgba(217, 119, 6, 0.4);
+}
+
+.pf-storage-disk-gauge.is-danger {
+  color: var(--color-red, #dc2626);
+  border-color: rgba(220, 38, 38, 0.45);
+}
+
+.pf-storage-barrier-banner {
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: var(--pf-surface, var(--background-secondary));
+  border: 1px solid rgba(217, 119, 6, 0.4);
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-storage-legend-btn {
+  background: transparent;
+  border: none;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.pf-storage-legend-btn:hover {
+  background: var(--background-modifier-hover);
+}
+
+.pf-storage-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--pf-border, var(--background-modifier-border));
+  padding-bottom: 6px;
+}
+
+.pf-storage-tab-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--pf-text-muted, var(--text-muted));
+  cursor: pointer;
+}
+
+.pf-storage-tab-btn.is-active {
+  background: var(--pf-surface, var(--background-secondary));
+  border-color: var(--pf-border, var(--background-modifier-border));
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-storage-pane.is-hidden,
+.pf-storage-status-line.is-hidden,
+.pf-storage-live-pill.is-hidden,
+.pf-storage-disk-gauge.is-hidden,
+.pf-storage-barrier-banner.is-hidden,
+.pf-storage-batch-bar.is-hidden,
+.pf-storage-cancel-btn.is-hidden {
+  display: none;
+}
+
+.pf-storage-browser-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.pf-storage-breadcrumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12.5px;
+}
+
+.pf-storage-crumb {
+  background: transparent;
+  border: none;
+  padding: 2px 6px;
+  border-radius: 4px;
+  color: var(--pf-text-muted, var(--text-muted));
+  cursor: pointer;
+}
+
+.pf-storage-crumb:hover {
+  background: var(--background-modifier-hover);
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-storage-crumb.is-current {
+  font-weight: 600;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-storage-crumb-sep {
+  color: var(--pf-text-muted, var(--text-muted));
+  opacity: 0.6;
+}
+
+.pf-storage-browser-filters,
+.pf-trash-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.pf-storage-search {
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--background-primary);
+  color: var(--text-normal);
+  min-width: 180px;
+}
+
+.pf-storage-sort {
+  font-size: 12px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--background-primary);
+  color: var(--text-normal);
+}
+
+.pf-storage-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  background: var(--pf-surface, var(--background-secondary));
+  border: 1px solid var(--pf-accent, var(--interactive-accent));
+  font-size: 12px;
+}
+
+.pf-storage-batch-btns {
+  display: flex;
+  gap: 6px;
+}
+
+.pf-storage-browser-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  border-radius: var(--pf-radius-md, 6px);
+  overflow: hidden;
+}
+
+.pf-storage-browser-row {
+  display: grid;
+  grid-template-columns: 20px 18px minmax(140px, 1.8fr) auto minmax(
+      90px,
+      1fr
+    ) 76px auto;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--pf-border, var(--background-modifier-border));
+  font-size: 12.5px;
+}
+
+.pf-storage-browser-row:last-child {
+  border-bottom: none;
+}
+
+.pf-storage-browser-row:hover {
+  background: var(--background-modifier-hover);
+}
+
+.pf-storage-row-check {
+  margin: 0;
+}
+
+.pf-storage-row-main {
+  min-width: 0;
+}
+
+.pf-storage-row-name {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-normal);
+  text-align: left;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-storage-row-name.is-dir {
+  cursor: pointer;
+  color: var(--pf-accent, var(--interactive-accent));
+}
+
+.pf-storage-row-name.is-dir:hover {
+  text-decoration: underline;
+}
+
+.pf-storage-row-sub {
+  font-size: 11px;
+  color: var(--pf-text-muted, var(--text-muted));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-storage-row-size {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: right;
+  font-size: 12px;
+}
+
+.pf-storage-row-bar {
+  height: 3px;
+  border-radius: 999px;
+  background: var(--background-modifier-border);
+  overflow: hidden;
+}
+
+.pf-storage-row-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--pf-accent, var(--interactive-accent));
+}
+
+.pf-storage-row-date {
+  font-size: 11.5px;
+  color: var(--pf-text-muted, var(--text-muted));
+  text-align: right;
+}
+
+.pf-storage-row-actions {
+  display: flex;
+  gap: 4px;
 }
 
 @keyframes pf-storage-indeterminate {
