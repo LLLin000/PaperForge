@@ -641,6 +641,71 @@ afterEach(() => {
   dom.window.close();
 });
 
+it("keeps the upgrade action across redraws between installation and library probes", async () => {
+  runtimePointer.value = {
+    pythonPath: "C:/managed/runtime/python.exe",
+    environmentRoot: "C:/managed/runtime",
+    paperforgeVersion: "1.0.0",
+  };
+  const tab = makeTab({
+    settings: { _setup_complete: true },
+    getUpgradePlanCache: () => ({
+      provenance: { needs_upgrade: true },
+      manifest_state: { heavy_cutover_pending: true },
+    }),
+  });
+  tab.display = PaperForgeSettingTab.prototype.display;
+  const storage = new Map<string, unknown>();
+  Object.assign(tab.app, {
+    loadLocalStorage: (key: string) => structuredClone(storage.get(key)),
+    saveLocalStorage: (key: string, value: unknown) =>
+      storage.set(key, structuredClone(value)),
+  });
+  const ready = (module: ProbeEnvelope["module"]) => ({
+    ...createUnknownEnvelope(module),
+    capability_state: "ready",
+    user_state: "ready",
+    reason: { code: `${module}.ready`, text: "Ready" },
+    updated_at: new Date().toISOString(),
+  });
+  const pending = Promise.withResolvers<void>();
+  const probeAll = vi.fn(async () => {
+    await pending.promise;
+    return {
+      modules: {
+        library: ready("library"),
+        ocr: ready("ocr"),
+        memory: ready("memory"),
+        maintenance: ready("maintenance"),
+        help: ready("help"),
+      },
+    };
+  });
+  Object.assign(tab.getClient(), {
+    probe: async () => ready("installation"),
+    probeAll,
+  });
+  const decision = () =>
+    tab.containerEl
+      .querySelector("[data-pf-decision]")
+      ?.getAttribute("data-pf-decision");
+
+  tab.display();
+  expect(decision()).toBe("checking");
+  await Promise.resolve(); // Installation finished; the aggregate is still pending.
+  tab.refreshIfOpen();
+  expect(decision()).toBe("legacy_vault_upgrade");
+  pending.resolve();
+  await vi.waitFor(() =>
+    expect(storage.get("paperforge:capability-state")).toMatchObject({
+      installation: { user_state: "ready" },
+      library: { user_state: "ready" },
+    })
+  );
+  expect(decision()).toBe("legacy_vault_upgrade");
+  expect(probeAll).toHaveBeenCalledOnce();
+});
+
 it("keeps the versioned installation verdict when a legacy aggregate reports ready", async () => {
   const tab = makeTab();
   const ready = {

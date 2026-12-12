@@ -11,7 +11,10 @@ All notable changes to PaperForge.
 ### Pending Heavy-Cutover Completion, Verified Settlement & Exact-Candidate Desktop Gate
 
 - Pending OCR folder migrations open a confirmation without scanning the whole library again. Confirming moves only the remaining folders, without repeating base migration or changing Zotero settings. Reopening the vault resumes organization and sync.
+- Closing Obsidian on Windows no longer stops the folder move that was scheduled to run after the vault window closes.
 - Settings no longer show zero parsed papers while existing OCR results are waiting to move.
+- Settings keep the upgrade action visible when the engine check finishes before the library check. A background refresh no longer replaces a healthy engine status with “Check Failed”.
+- Expand the OCR retry list to see affected papers and recovery steps. The list stays open when progress updates.
 - After an upgrade, organization stays pending until verification passes. The first full Zotero sync also makes papers searchable before clearing the pending state; partial or failed runs stay pending.
 - Cancelling a runtime install now only says “cancelled” when the background job really stopped; detached installs clearly say watching stopped while installation continues, and reopening Settings reattaches without starting a second install.
 - Background Activity distinguishes local OCR upgrades from new OCR and advances as each paper finishes. Vector builds show a fraction only when the worker reports a valid count; successful retries replace stale failure notices.
