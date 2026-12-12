@@ -14,6 +14,7 @@ mod ocr_upgrade_eval;
 mod platform;
 mod query_ops;
 mod runtime_ops;
+mod storage_ops;
 mod supervisor;
 
 use board_ops::{
@@ -399,6 +400,95 @@ fn dispatch_request(
                 caller_trace,
             );
             return DispatchOutcome::Immediate(json_ok_resp(id, ntc), false);
+        }
+        "storage.snapshot" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let refresh = req.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
+            let snap = daemon.storage_manager().snapshot(vp, daemon, refresh);
+            return DispatchOutcome::Immediate(json_ok_resp(id, snap), false);
+        }
+        "storage.browse" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let out = daemon.storage_manager().browse(vp, daemon, req);
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "storage.op.status" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let out = daemon.storage_manager().op_status(vp);
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "storage.op.cancel" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let jid = req
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let out = daemon.storage_manager().op_cancel(vp, jid);
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "storage.op.start" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            if let Some(barrier) = daemon.has_exclusive_barrier(vp) {
+                let err = pf_err(
+                    "storage.op.start",
+                    "VAULT_UPGRADE_BARRIER_ACTIVE",
+                    &format!("Vault exclusive upgrade barrier is active ({barrier}); try again after upgrade completes."),
+                    json!({ "barrier": barrier }),
+                    &["Wait for the active vault upgrade/rollback operation to finish."],
+                );
+                return DispatchOutcome::Immediate(
+                    json!({
+                        "id": id,
+                        "ok": false,
+                        "exit_code": 1,
+                        "stdout": format!("{err}\n"),
+                        "stderr": format!("vault_upgrade_barrier_active: {barrier}"),
+                    }),
+                    false,
+                );
+            }
+            match daemon.storage_manager().op_start(vp, daemon, req) {
+                Ok(out) => return DispatchOutcome::Immediate(json_ok_resp(id, out), false),
+                Err((code, msg)) => {
+                    let err = pf_err("storage.op.start", &code, &msg, json!({}), &[]);
+                    return DispatchOutcome::Immediate(
+                        json!({
+                            "id": id,
+                            "ok": false,
+                            "exit_code": 1,
+                            "stdout": format!("{err}\n"),
+                            "stderr": msg,
+                        }),
+                        false,
+                    );
+                }
+            }
         }
         "vault.reconcile" => {
             let Some(ref vp) = vault_path else {

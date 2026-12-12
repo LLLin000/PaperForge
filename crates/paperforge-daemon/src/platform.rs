@@ -6,8 +6,10 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +56,27 @@ mod win_ffi {
     pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     pub const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
     pub const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+    pub const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    pub const FILE_LIST_DIRECTORY: u32 = 0x0001;
+    pub const FILE_SHARE_READ: u32 = 0x0000_0001;
+    pub const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    pub const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    pub const OPEN_EXISTING: u32 = 3;
+    pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    pub const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0000_0001;
+    pub const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0000_0002;
+    pub const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
+    pub const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
+    pub const WAIT_OBJECT_0: u32 = 0;
+
+    #[repr(C)]
+    pub struct FileNotifyInformation {
+        pub next_entry_offset: u32,
+        pub action: u32,
+        pub file_name_length: u32,
+        pub file_name: [u16; 1],
+    }
 
     #[repr(C)]
     pub struct Overlapped {
@@ -136,6 +159,39 @@ mod win_ffi {
             n_number_of_bytes_to_unlock_high: u32,
             lp_overlapped: *mut Overlapped,
         ) -> i32;
+        pub fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        pub fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        pub fn ResetEvent(h_event: *mut c_void) -> i32;
+        pub fn ReadDirectoryChangesW(
+            h_directory: *mut c_void,
+            lp_buffer: *mut c_void,
+            n_buffer_length: u32,
+            b_watch_subtree: i32,
+            dw_notify_filter: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut Overlapped,
+            lp_completion_routine: *mut c_void,
+        ) -> i32;
+        pub fn GetOverlappedResult(
+            h_file: *mut c_void,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        pub fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *mut Overlapped) -> i32;
     }
 }
 
@@ -501,6 +557,187 @@ pub(crate) fn require_space(dir: &Path, required: u64) -> io::Result<()> {
     if ok == 0 { return Err(io::Error::last_os_error()); }
     if available < required { return Err(io::Error::from_raw_os_error(112)); }
     Ok(())
+}
+
+/// Return `(available_bytes, total_bytes)` for the volume containing `path`.
+pub fn disk_space_stats(path: &Path) -> Option<(u64, u64)> {
+    let probe = if path.exists() {
+        path
+    } else {
+        path.parent().filter(|p| p.exists())?
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = probe.as_os_str().encode_wide().chain([0]).collect();
+        let mut available: u64 = 0;
+        let mut total: u64 = 0;
+        let ok = unsafe {
+            win_ffi::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut available,
+                &mut total,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            Some((available, total))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = probe;
+        None
+    }
+}
+
+/// Watch `dir` recursively for file/directory changes until `stop` becomes true.
+/// Invokes `on_paths` with batches of changed relative paths.
+pub fn watch_directory_changes<F>(dir: PathBuf, stop: Arc<AtomicBool>, on_paths: F)
+where
+    F: Fn(Vec<PathBuf>) + Send + 'static,
+{
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let h_dir = unsafe {
+            win_ffi::CreateFileW(
+                wide.as_ptr(),
+                win_ffi::FILE_LIST_DIRECTORY,
+                win_ffi::FILE_SHARE_READ | win_ffi::FILE_SHARE_WRITE | win_ffi::FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                win_ffi::OPEN_EXISTING,
+                win_ffi::FILE_FLAG_BACKUP_SEMANTICS | win_ffi::FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if h_dir.is_null() || h_dir == win_ffi::INVALID_HANDLE_VALUE {
+            return;
+        }
+        let h_event = unsafe { win_ffi::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        if h_event.is_null() {
+            unsafe {
+                let _ = win_ffi::CloseHandle(h_dir);
+            }
+            return;
+        }
+
+        let mut buf = vec![0u32; 16 * 1024]; // 64 KiB aligned buffer
+        let filter = win_ffi::FILE_NOTIFY_CHANGE_FILE_NAME
+            | win_ffi::FILE_NOTIFY_CHANGE_DIR_NAME
+            | win_ffi::FILE_NOTIFY_CHANGE_SIZE
+            | win_ffi::FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+        while !stop.load(Ordering::Relaxed) {
+            unsafe {
+                let _ = win_ffi::ResetEvent(h_event);
+            }
+            let mut ov: win_ffi::Overlapped = unsafe { std::mem::zeroed() };
+            ov.h_event = h_event;
+            let mut returned: u32 = 0;
+            let issued = unsafe {
+                win_ffi::ReadDirectoryChangesW(
+                    h_dir,
+                    buf.as_mut_ptr() as *mut std::ffi::c_void,
+                    (buf.len() * 4) as u32,
+                    1,
+                    filter,
+                    &mut returned,
+                    &mut ov,
+                    std::ptr::null_mut(),
+                )
+            };
+            if issued == 0 {
+                break;
+            }
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    unsafe {
+                        let _ = win_ffi::CancelIoEx(h_dir, &mut ov);
+                    }
+                    break;
+                }
+                let wait = unsafe { win_ffi::WaitForSingleObject(h_event, 250) };
+                if wait == win_ffi::WAIT_OBJECT_0 {
+                    let mut transferred: u32 = 0;
+                    let ok = unsafe { win_ffi::GetOverlappedResult(h_dir, &mut ov, &mut transferred, 0) };
+                    if ok != 0 && transferred > 0 {
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(buf.as_ptr() as *const u8, transferred as usize)
+                        };
+                        let mut paths = Vec::new();
+                        let mut offset = 0usize;
+                        while offset + std::mem::size_of::<win_ffi::FileNotifyInformation>() <= bytes.len() {
+                            let info = unsafe {
+                                &*(bytes.as_ptr().add(offset) as *const win_ffi::FileNotifyInformation)
+                            };
+                            let name_bytes = info.file_name_length as usize;
+                            let name_offset = offset + 12; // offsetof(FILE_NOTIFY_INFORMATION, FileName)
+                            if name_offset + name_bytes <= bytes.len() && name_bytes >= 2 {
+                                let u16_slice = unsafe {
+                                    std::slice::from_raw_parts(
+                                        bytes.as_ptr().add(name_offset) as *const u16,
+                                        name_bytes / 2,
+                                    )
+                                };
+                                let rel = String::from_utf16_lossy(u16_slice);
+                                if !rel.is_empty() {
+                                    paths.push(PathBuf::from(rel));
+                                }
+                            }
+                            if info.next_entry_offset == 0 {
+                                break;
+                            }
+                            let next = offset.saturating_add(info.next_entry_offset as usize);
+                            if next <= offset {
+                                break;
+                            }
+                            offset = next;
+                        }
+                        if !paths.is_empty() {
+                            on_paths(paths);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        unsafe {
+            let _ = win_ffi::CloseHandle(h_event);
+            let _ = win_ffi::CloseHandle(h_dir);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        use std::collections::HashMap;
+        let subdirs = ["ocr", "indexes", "backups", "trash", "cache", "state"];
+        let mut last_mtimes: HashMap<String, Option<SystemTime>> = HashMap::new();
+        for s in &subdirs {
+            let m = fs::metadata(dir.join(s)).and_then(|md| md.modified()).ok();
+            last_mtimes.insert((*s).to_string(), m);
+        }
+        while !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(2000));
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut changed = Vec::new();
+            for s in &subdirs {
+                let m = fs::metadata(dir.join(s)).and_then(|md| md.modified()).ok();
+                if last_mtimes.get(*s).cloned().flatten() != m {
+                    last_mtimes.insert((*s).to_string(), m);
+                    changed.push(PathBuf::from(s));
+                }
+            }
+            if !changed.is_empty() {
+                on_paths(changed);
+            }
+        }
+    }
 }
 
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {

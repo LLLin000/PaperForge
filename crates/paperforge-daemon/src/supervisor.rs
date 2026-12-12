@@ -570,6 +570,7 @@ impl LocalModelSpec {
 pub struct NativeControlDaemon {
     inner: Arc<Mutex<InnerState>>,
     warm_worker: Arc<Mutex<Option<WarmWorkerHandle>>>,
+    storage_manager: crate::storage_ops::StorageManager,
 }
 
 impl NativeControlDaemon {
@@ -602,7 +603,12 @@ impl NativeControlDaemon {
                 lazy_structure_cooldowns: HashMap::new(),
             })),
             warm_worker: Arc::new(Mutex::new(None)),
+            storage_manager: crate::storage_ops::StorageManager::new(),
         }
+    }
+
+    pub fn storage_manager(&self) -> &crate::storage_ops::StorageManager {
+        &self.storage_manager
     }
 
     pub fn next_trace_id(&self, caller_trace: Option<&str>) -> String {
@@ -2316,8 +2322,10 @@ impl NativeControlDaemon {
         argv: &[String],
         stdin_text: Option<&str>,
     ) -> (i32, String, String) {
+        let is_quarantine_only = argv.iter().any(|a| a == "--quarantine-only");
         let is_exclusive_upgrade = argv.first().map(|s| s.as_str()) == Some("upgrade")
-            && argv.iter().any(|a| a == "--apply" || a == "--rollback");
+            && ((argv.iter().any(|a| a == "--apply") && !is_quarantine_only)
+                || argv.iter().any(|a| a == "--rollback"));
 
         if let Some(v) = vault {
             if let Some(barrier) = self.has_exclusive_barrier(v) {
