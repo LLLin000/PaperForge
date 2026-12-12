@@ -6,9 +6,11 @@
 //! config management, and veteran upgrade detection, while delegating heavy
 //! OCR / Embedding / Sync workers to Python on demand.
 
+mod activity_runtime;
 mod board_ops;
 mod brief;
 mod config_ops;
+mod fs_arena;
 mod mcp;
 mod ocr_upgrade_eval;
 mod platform;
@@ -16,6 +18,8 @@ mod query_ops;
 mod runtime_ops;
 mod storage_ops;
 mod supervisor;
+mod trash_engine;
+mod vault_world;
 
 use board_ops::{
     build_paper_board_native, pull_paper_artifacts_native, try_handle_memory_card_cli,
@@ -401,7 +405,7 @@ fn dispatch_request(
             );
             return DispatchOutcome::Immediate(json_ok_resp(id, ntc), false);
         }
-        "storage.snapshot" => {
+        "vault.snapshot" | "storage.snapshot" => {
             let Some(ref vp) = vault_path else {
                 return DispatchOutcome::Immediate(
                     json_err_resp(id, "vault required", 2),
@@ -409,8 +413,18 @@ fn dispatch_request(
                 );
             };
             let refresh = req.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
-            let snap = daemon.storage_manager().snapshot(vp, daemon, refresh);
+            let snap = daemon.vault_world().snapshot(vp, refresh, daemon);
             return DispatchOutcome::Immediate(json_ok_resp(id, snap), false);
+        }
+        "vault.papers" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let out = daemon.vault_world().papers_window(vp, req, daemon);
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
         }
         "storage.browse" => {
             let Some(ref vp) = vault_path else {
@@ -419,7 +433,17 @@ fn dispatch_request(
                     false,
                 );
             };
-            let out = daemon.storage_manager().browse(vp, daemon, req);
+            let out = daemon.vault_world().browse(vp, req, daemon);
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "storage.trash.items" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let out = daemon.vault_world().trash_items(vp, req, daemon);
             return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
         }
         "storage.op.status" => {
@@ -429,7 +453,7 @@ fn dispatch_request(
                     false,
                 );
             };
-            let out = daemon.storage_manager().op_status(vp);
+            let out = daemon.vault_world().op_status(vp);
             return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
         }
         "storage.op.cancel" => {
@@ -441,11 +465,31 @@ fn dispatch_request(
             };
             let jid = req
                 .get("job_id")
+                .or_else(|| req.get("activity_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            let out = daemon.storage_manager().op_cancel(vp, jid);
+            let out = daemon.vault_world().op_cancel(vp, jid);
             return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "activity.list" => {
+            let vk = vault_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let out = daemon.activity_runtime().list_json(vk.as_deref());
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "activity.cancel" => {
+            let jid = req
+                .get("activity_id")
+                .or_else(|| req.get("job_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let vk = vault_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let cancelled = daemon.activity_runtime().cancel(jid, vk.as_deref());
+            return DispatchOutcome::Immediate(
+                json_ok_resp(id, json!({ "ok": true, "cancelled": cancelled })),
+                false,
+            );
         }
         "storage.op.start" => {
             let Some(ref vp) = vault_path else {
@@ -473,22 +517,30 @@ fn dispatch_request(
                     false,
                 );
             }
-            match daemon.storage_manager().op_start(vp, daemon, req) {
-                Ok(out) => return DispatchOutcome::Immediate(json_ok_resp(id, out), false),
-                Err((code, msg)) => {
-                    let err = pf_err("storage.op.start", &code, &msg, json!({}), &[]);
-                    return DispatchOutcome::Immediate(
-                        json!({
-                            "id": id,
-                            "ok": false,
-                            "exit_code": 1,
-                            "stdout": format!("{err}\n"),
-                            "stderr": msg,
-                        }),
-                        false,
-                    );
-                }
+            let out = daemon.vault_world().op_start(vp, req, daemon);
+            if out.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                let msg = out
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("storage operation rejected");
+                let code = if out.get("busy").and_then(|v| v.as_bool()) == Some(true) {
+                    "STORAGE_OP_BUSY"
+                } else {
+                    "STORAGE_OP_ERROR"
+                };
+                let err = pf_err("storage.op.start", code, msg, json!({}), &[]);
+                return DispatchOutcome::Immediate(
+                    json!({
+                        "id": id,
+                        "ok": false,
+                        "exit_code": 1,
+                        "stdout": format!("{err}\n"),
+                        "stderr": msg,
+                    }),
+                    false,
+                );
             }
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
         }
         "vault.reconcile" => {
             let Some(ref vp) = vault_path else {

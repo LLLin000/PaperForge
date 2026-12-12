@@ -588,7 +588,29 @@ pub fn disk_space_stats(path: &Path) -> Option<(u64, u64)> {
     }
     #[cfg(not(windows))]
     {
-        let _ = probe;
+        let out = Command::new("df")
+            .args(["-kP", &probe.to_string_lossy()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let last_line = text.lines().rev().find(|l| !l.trim().is_empty())?;
+        // POSIX df -kP columns: Filesystem 1024-blocks Used Available Capacity Mounted-on
+        let cols: Vec<&str> = last_line.split_whitespace().collect();
+        if cols.len() >= 5 {
+            // Parse from the right around the % column in case filesystem name has spaces
+            if let Some(pct_idx) = cols.iter().position(|c| c.ends_with('%')) {
+                if pct_idx >= 3 {
+                    let total_kb: u64 = cols[pct_idx - 3].parse().ok()?;
+                    let avail_kb: u64 = cols[pct_idx - 1].parse().ok()?;
+                    return Some((avail_kb.saturating_mul(1024), total_kb.saturating_mul(1024)));
+                }
+            }
+        }
         None
     }
 }
@@ -664,7 +686,18 @@ where
                 if wait == win_ffi::WAIT_OBJECT_0 {
                     let mut transferred: u32 = 0;
                     let ok = unsafe { win_ffi::GetOverlappedResult(h_dir, &mut ov, &mut transferred, 0) };
-                    if ok != 0 && transferred > 0 {
+                    if ok != 0 && transferred == 0 {
+                        on_paths(vec![PathBuf::from("__OVERFLOW__")]);
+                        break;
+                    }
+                    if ok == 0 {
+                        let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if code == 1022 {
+                            on_paths(vec![PathBuf::from("__OVERFLOW__")]);
+                        }
+                        break;
+                    }
+                    if transferred > 0 {
                         let bytes = unsafe {
                             std::slice::from_raw_parts(buf.as_ptr() as *const u8, transferred as usize)
                         };
@@ -714,23 +747,60 @@ where
     #[cfg(not(windows))]
     {
         use std::collections::HashMap;
-        let subdirs = ["ocr", "indexes", "backups", "trash", "cache", "state"];
+        let subdirs = [
+            "",
+            "ocr",
+            "indexes",
+            "indexes/.state-seq.json",
+            "indexes/paperforge.db-wal",
+            "backups",
+            "trash",
+            "cache",
+            "state",
+        ];
         let mut last_mtimes: HashMap<String, Option<SystemTime>> = HashMap::new();
-        for s in &subdirs {
-            let m = fs::metadata(dir.join(s)).and_then(|md| md.modified()).ok();
-            last_mtimes.insert((*s).to_string(), m);
+        let collect_targets = |root: &Path| -> Vec<String> {
+            let mut list: Vec<String> = subdirs.iter().map(|s| (*s).to_string()).collect();
+            if let Ok(rd) = fs::read_dir(root) {
+                for ent in rd.flatten().take(2048) {
+                    if let Ok(ft) = ent.file_type() {
+                        if ft.is_dir() {
+                            let name = ent.file_name().to_string_lossy().into_owned();
+                            if !list.iter().any(|x| x == &name) {
+                                list.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+            list
+        };
+        let mut targets = collect_targets(&dir);
+        for s in &targets {
+            let p = if s.is_empty() { dir.clone() } else { dir.join(s) };
+            let m = fs::metadata(p).and_then(|md| md.modified()).ok();
+            last_mtimes.insert(s.clone(), m);
         }
+        let mut tick = 0u8;
         while !stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(2000));
+            thread::sleep(Duration::from_millis(250));
             if stop.load(Ordering::Relaxed) {
                 break;
             }
+            tick = tick.wrapping_add(1);
+            if tick % 4 != 0 {
+                continue;
+            }
+            if tick % 20 == 0 {
+                targets = collect_targets(&dir);
+            }
             let mut changed = Vec::new();
-            for s in &subdirs {
-                let m = fs::metadata(dir.join(s)).and_then(|md| md.modified()).ok();
-                if last_mtimes.get(*s).cloned().flatten() != m {
-                    last_mtimes.insert((*s).to_string(), m);
-                    changed.push(PathBuf::from(s));
+            for s in &targets {
+                let p = if s.is_empty() { dir.clone() } else { dir.join(s) };
+                let m = fs::metadata(p).and_then(|md| md.modified()).ok();
+                if last_mtimes.get(s).cloned().flatten() != m {
+                    last_mtimes.insert(s.clone(), m);
+                    changed.push(PathBuf::from(if s.is_empty() { "." } else { s.as_str() }));
                 }
             }
             if !changed.is_empty() {

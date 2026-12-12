@@ -571,10 +571,16 @@ pub struct NativeControlDaemon {
     inner: Arc<Mutex<InnerState>>,
     warm_worker: Arc<Mutex<Option<WarmWorkerHandle>>>,
     storage_manager: crate::storage_ops::StorageManager,
+    activity_runtime: Arc<crate::activity_runtime::ActivityRuntime>,
+    vault_world: Arc<crate::vault_world::VaultWorldManager>,
 }
 
 impl NativeControlDaemon {
     pub fn new(parent_pid: Option<u32>, push_sink: Option<PushSink>) -> Self {
+        let activity_runtime = crate::activity_runtime::ActivityRuntime::new();
+        let vault_world = Arc::new(crate::vault_world::VaultWorldManager::new(
+            activity_runtime.clone(),
+        ));
         Self {
             inner: Arc::new(Mutex::new(InnerState {
                 started_at: now_unix_secs(),
@@ -604,11 +610,21 @@ impl NativeControlDaemon {
             })),
             warm_worker: Arc::new(Mutex::new(None)),
             storage_manager: crate::storage_ops::StorageManager::new(),
+            activity_runtime,
+            vault_world,
         }
     }
 
     pub fn storage_manager(&self) -> &crate::storage_ops::StorageManager {
         &self.storage_manager
+    }
+
+    pub fn vault_world(&self) -> &Arc<crate::vault_world::VaultWorldManager> {
+        &self.vault_world
+    }
+
+    pub fn activity_runtime(&self) -> &Arc<crate::activity_runtime::ActivityRuntime> {
+        &self.activity_runtime
     }
 
     pub fn next_trace_id(&self, caller_trace: Option<&str>) -> String {
@@ -2133,6 +2149,7 @@ impl NativeControlDaemon {
     }
 
     pub fn cancel_all_jobs(&self, grace_ms: u64) {
+        self.vault_world.shutdown_all();
         self.shutdown_warm_worker();
         let (ids, delegated): (Vec<String>, Vec<u32>) = {
             let g = self.inner.lock().unwrap();
