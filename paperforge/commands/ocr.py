@@ -337,6 +337,10 @@ def _run_ocr_redo(vault: Path, keys: list[str] | None = None, dry_run: bool = Fa
     _real_stop = batch and _is_stopped() and _current[0] < total
     if _real_stop:
         print(f"Batch stopped (SIGINT) after {_current[0]} paper(s).", file=sys.stderr)
+    _pending_keys = result.get("pending_keys") or []
+    if _pending_keys:
+        print(f"Redo not processed (stopped): {', '.join(_pending_keys)}", file=sys.stderr)
+        _real_stop = True
 
     if batch:
         from paperforge.core.ndjson import emit_terminal
@@ -396,11 +400,42 @@ def _collect_batch_unsettled(vault: Path, batch_id: str) -> list[str]:
         # job_id.  Blindly re-submitting risks a double remote job, so
         # auto-resume EXCLUDES it (execution_unknown — operator inspects
         # via ocr status, which exposes submission_state).
-        if str(meta.get("submission_state", "") or "") == "submitting":
+        if str(meta.get("submission_state", "") or "").strip().lower() in ("submitting", "unconfirmed"):
             continue
         if status in OCR_SETTLED_STATUSES:
             continue
         keys.append(meta_dir.name)
+    return keys
+
+
+def _collect_batch_unconfirmed(vault: Path, batch_id: str) -> list[str]:
+    """Batch papers stuck in the submission crash window (submitting).
+
+    A lost upload response may conceal an accepted remote job, so these
+    keys are execution_unknown: resume must report them, never re-upload."""
+    import json as _json
+
+    from paperforge.config import fallback_paperforge_dir, paperforge_paths
+
+    try:
+        ocr_root = paperforge_paths(vault)["ocr"]
+    except Exception:
+        ocr_root = fallback_paperforge_dir(vault) / "ocr"
+    if not ocr_root.exists():
+        return []
+    keys: list[str] = []
+    for meta_dir in sorted(ocr_root.iterdir()):
+        meta_path = meta_dir / "meta.json"
+        if not meta_path.exists():
+            continue
+        try:
+            meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if str(meta.get("provider_batch_id", "") or "") != batch_id:
+            continue
+        if str(meta.get("submission_state", "") or "").strip().lower() in ("submitting", "unconfirmed"):
+            keys.append(meta_dir.name)
     return keys
 
 
@@ -418,7 +453,27 @@ def _run_ocr_resume(vault: Path, batch_id: str, json_output: bool = False) -> in
     from paperforge.worker.ocr import run_ocr
 
     keys = _collect_batch_unsettled(vault, batch_id)
+    unconfirmed = _collect_batch_unconfirmed(vault, batch_id)
     if not keys:
+        if unconfirmed:
+            if json_output:
+                print(
+                    _json.dumps(
+                        {
+                            "batch": batch_id,
+                            "papers": [],
+                            "unconfirmed": unconfirmed,
+                            "message": "submission unconfirmed; check provider before retry",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(
+                    f"Batch {batch_id}: submission unconfirmed for "
+                    f"{', '.join(unconfirmed)}; check provider before retry."
+                )
+            return 1
         if json_output:
             print(
                 _json.dumps(
@@ -437,6 +492,12 @@ def _run_ocr_resume(vault: Path, batch_id: str, json_output: bool = False) -> in
             )
         )
     rc = run_ocr(vault, selected_keys=set(keys), batch_id=batch_id)
+    if rc == 0 and unconfirmed:
+        print(
+            f"OCR resume incomplete: submission unconfirmed for {', '.join(unconfirmed)}",
+            file=sys.stderr,
+        )
+        return 1
     return rc
 
 
@@ -594,12 +655,12 @@ def _run_ocr_status(
             # Include the write-ahead submit window: a remote job may exist
             # without a persisted job id, so it is execution-unknown rather
             # than complete.
-            if status in ("queued", "running", "pending") or submission_state == "submitting":
+            if status in ("queued", "running", "pending") or submission_state in ("submitting", "unconfirmed"):
                 jobs.append(
                     {
                         "key": meta_dir.name,
                         "job_id": job_id,
-                        "status": "submitting" if submission_state == "submitting" else status,
+                        "status": submission_state if submission_state in ("submitting", "unconfirmed") else status,
                         "submission_state": submission_state,
                         "started_at": str(meta.get("ocr_started_at", "") or ""),
                         "source_pdf": str(meta.get("source_pdf", "") or "")[:48],

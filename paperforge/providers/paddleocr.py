@@ -75,14 +75,15 @@ class PaddleOCRProvider:
     def submit(self, pdf_path: str | Path, batch_id: str | None = None) -> str:
         """Submit a local PDF; returns the provider job id.
 
-        ``batch_id`` groups this job under one logical OCR execution
-        (F2); a resubmit of the same paper keeps the batch id."""
+        ``batch_id`` is accepted for ``OCRProvider`` protocol compatibility
+        only and is NOT sent in the request payload: PaddleOCR silently fails
+        jobs submitted with ``batchId``. Local batch identity lives in
+        ``meta.provider_batch_id``."""
+        del batch_id
         with open(pdf_path, "rb") as fh:
             data: dict[str, str] = {"model": self._model}
             if self._optional_payload:
                 data["optionalPayload"] = json.dumps(self._optional_payload)
-            if batch_id:
-                data["batchId"] = batch_id
             resp = self._session.post(
                 self._job_url,
                 headers=self._headers(),

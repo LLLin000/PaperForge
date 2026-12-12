@@ -29,6 +29,18 @@ class OCRArtifactIntegrityError(OCRFatalError):
     pass
 
 
+class OCRSourceIssueError(OCRFatalError):
+    """Current source PDF cannot be verified (no_pdf/pdf_missing/conflict/unknown)."""
+
+    def __init__(self, issue: str):
+        super().__init__(issue)
+        self.issue = issue
+
+
+class OCRStorageError(OCRFatalError):
+    """Not enough free space to upload/postprocess safely."""
+
+
 def classify_ocr_error(exc: Exception, *, stage: str) -> dict:
     retryable = isinstance(exc, OCRRecoverableError)
     return {

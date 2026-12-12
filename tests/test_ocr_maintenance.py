@@ -25,13 +25,15 @@ def _canonical_vault_config(tmp_path: Path) -> None:
 def _call(status: str, health: str = "-", version: str = "-",
           can_redo: bool = False, can_rebuild: bool = False,
           error_stage: str = "", error_summary: str = "",
-          degraded_reasons: list[str] | None = None) -> dict:
+          degraded_reasons: list[str] | None = None,
+          source_issue: str = "") -> dict:
     from paperforge.worker.ocr_maintenance import OCRMaintenanceRow
     return OCRMaintenanceRow.compute_display_fields(
         status=status, health_overall=health, version=version,
         can_redo=can_redo, can_rebuild=can_rebuild,
         error_stage=error_stage, error_summary=error_summary,
         degraded_reasons=degraded_reasons,
+        source_issue=source_issue,
     )
 
 
@@ -122,7 +124,7 @@ class TestRule5DoneDegradedCanRebuild:
                 reason="已有OCR数据，可重建获得更稳定的结果")
 
 
-# --- Rule 6: done + health bad (red/yellow) + can_rebuild ---
+# --- Rule 6: done + health bad (red = hard) / yellow-only (warning) ---
 
 class TestRule6DoneBadHealthCanRebuild:
     def test_done_red_can_rebuild(self) -> None:
@@ -131,8 +133,18 @@ class TestRule6DoneBadHealthCanRebuild:
                 severity="actionable", visible=True,
                 reason="已有OCR数据，可重建获得更稳定的结果")
 
-    def test_done_yellow_can_rebuild(self) -> None:
+    def test_done_yellow_is_quality_warning_not_rebuild(self) -> None:
+        # Yellow-only health with no hard reasons is a usable result
+        # carrying a warning — never a must-fix rebuild mandate.
         df = _call(status="done", health="yellow", can_rebuild=True)
+        _assert(df, action="none", label="已完成", group="hidden",
+                severity="normal", visible=False,
+                reason="质量告警（黄色），结果可用，无需重建",
+                reason_key="quality_warning")
+
+    def test_done_yellow_with_hard_reasons_can_rebuild(self) -> None:
+        df = _call(status="done", health="yellow", can_rebuild=True,
+                   degraded_reasons=["rendered text gaps (2 segments missing)"])
         _assert(df, action="rebuild_result", label="重建结果", group="rebuild",
                 severity="actionable", visible=True,
                 reason="已有OCR数据，可重建获得更稳定的结果")
@@ -196,6 +208,26 @@ class TestRule11NoAction:
                    error_stage="ocr_parse", error_summary="TimeoutError: timeout")
         _assert(df, action="none", label="已完成", group="hidden",
                 severity="normal", visible=False)
+
+
+# --- Source defects: no_pdf vs pdf_missing vs conflict ---
+
+class TestSourceIssueDisplay:
+    def test_pdf_missing_distinct_from_no_pdf(self) -> None:
+        df_missing = _call(status="pending", source_issue="pdf_missing")
+        df_none = _call(status="pending", source_issue="no_pdf")
+        assert df_missing["display_action"] == df_none["display_action"] == "add_pdf"
+        assert df_missing["display_reason_key"] == "pdf_missing"
+        assert "文件缺失" in df_missing["display_reason"]
+        assert "添加 PDF" in df_none["display_reason"]
+
+    def test_source_conflict_blocks_rebuild_display(self) -> None:
+        df = _call(status="done_degraded", can_rebuild=True,
+                   source_issue="source_conflict")
+        _assert(df, action="review_source", label="来源需核查", group="action_needed",
+                severity="actionable", visible=True,
+                reason="源文件证据冲突或无法验证，请核查 Zotero 附件后重新同步",
+                reason_key="source_issue")
 
 
 # --- Rule 8: nopdf ---

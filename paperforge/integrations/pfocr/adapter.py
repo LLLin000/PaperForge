@@ -41,9 +41,8 @@ from paperforge.worker.ocr_blocks import (
 )
 from paperforge.worker.ocr_errors import OCRPostprocessError
 from paperforge.worker.ocr_fulltext_state import (
-    atomic_replace_text,
-    compute_disk_fulltext_hash,
     create_pre_rebuild_backup,
+    get_fulltext_drift_state,
     prune_pre_rebuild_backups,
 )
 from paperforge.worker.ocr_hash import (
@@ -68,6 +67,112 @@ from paperforge.worker.ocr_versions import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _require_free_space(path: Path) -> None:
+    """Fail closed with ENOSPC before any write (StorageGuard contract)."""
+    from paperforge.core.io import require_free_space
+
+    require_free_space(path)
+
+
+class _FileSnapshot:
+    """Byte copies of a few live files, restored if a gated commit fails."""
+
+    def __init__(self, paths: Sequence[Path]) -> None:
+        self._entries: list[tuple[Path, Path | None]] = []
+        self._dir: Path | None = None
+        for i, p in enumerate(paths):
+            if p.is_file():
+                if self._dir is None:
+                    self._dir = Path(tempfile.mkdtemp(dir=p.parent, prefix=".pfocr-snap-"))
+                dest = self._dir / str(i)
+                shutil.copy2(p, dest)
+                self._entries.append((p, dest))
+            else:
+                self._entries.append((p, None))
+
+    def restore(self) -> None:
+        for p, dest in self._entries:
+            if dest is None:
+                p.unlink(missing_ok=True)
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(dest, p)
+
+    def discard(self) -> None:
+        if self._dir is not None:
+            _discard_temp_dir(self._dir)
+            self._dir = None
+
+
+def _discard_temp_dir(path: Path) -> None:
+    """Best-effort cleanup for disposable temp staging/backup directories."""
+    with contextlib.suppress(OSError):
+        shutil.rmtree(path)
+
+
+def _unused_sibling(parent: Path, prefix: str) -> Path:
+    """A non-existent sibling path (stage/backup bundle) under *parent*."""
+    p = Path(tempfile.mkdtemp(dir=parent, prefix=prefix))
+    p.rmdir()
+    return p
+
+
+def _swap_bundle(stage_bundle: Path, ocr_root: Path) -> Path | None:
+    """Move a staged bundle into the live slot; returns the old-bundle backup
+    (caller discards it) or None. On failure the old bundle is restored."""
+    live = ocr_root / ".pfocr-bundle"
+    backup: Path | None = None
+    if live.exists():
+        backup = _unused_sibling(ocr_root, ".pfocr-bundle-old-")
+        os.replace(live, backup)
+    try:
+        stage_bundle.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(stage_bundle, live)
+    except BaseException:
+        if backup is not None:
+            os.replace(backup, live)
+            backup = None
+        raise
+    return backup
+
+
+class _RebuildGateError(Exception):
+    """Acceptance-gate failure inside a pfocr rebuild (rollback, then report)."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _source_issue_for(vault: Path, key: str) -> str:
+    from paperforge.worker.ocr_source import source_issue
+
+    return source_issue(vault, key)
+
+
+class _ProjectionTxn(dict):
+    """Health-report dict carrying the pre-commit backup for rollback."""
+
+    def __init__(self, report: dict[str, Any], backup_dir: Path, backups: list[tuple[Path, Path | None]]) -> None:
+        super().__init__(report)
+        self._backup_dir = backup_dir
+        self._backups = backups
+
+    def rollback(self) -> None:
+        for live, backup in reversed(self._backups):
+            if live.is_dir() and not live.is_symlink():
+                shutil.rmtree(live)
+            elif live.exists() or live.is_symlink():
+                live.unlink()
+            if backup is not None:
+                live.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(backup, live)
+        self.discard()
+
+    def discard(self) -> None:
+        _discard_temp_dir(self._backup_dir)
 
 
 def _clear_bundle_dir(bundle_dir: Path, expected_parent: Path) -> None:
@@ -322,6 +427,13 @@ def _project_bundle_to_paperforge_dir(
     """Project a ``paperforge_ocr`` bundle into PaperForge's ``ocr/<KEY>/`` layout."""
     ocr_root.mkdir(parents=True, exist_ok=True)
     now_utc = datetime.now(timezone.utc)
+    # User-edited root fulltext (disk diverges from the recorded machine
+    # hash) is never overwritten by a new machine version; it is still
+    # backed up at commit time, and acceptance validation then fails
+    # closed if the preserved text no longer matches the new page count.
+    preserve_user_fulltext = (
+        get_fulltext_drift_state(ocr_root / "fulltext.md", meta.get("machine_fulltext_hash")) == "DRIFTED"
+    )
 
     with tempfile.TemporaryDirectory(dir=ocr_root, prefix=".pfocr-stage-") as stage_tmp:
         stage_dir = Path(stage_tmp)
@@ -332,13 +444,27 @@ def _project_bundle_to_paperforge_dir(
             mirror_root_markdown=True,
         )
 
+        # Stage every output in a mirror tree first; live paths are swapped
+        # only at commit (below), with the previous version kept rename-backed
+        # up for rollback until the caller accepts the projection.
+        mirror = stage_dir / "mirror"
+        mirror.mkdir(parents=True, exist_ok=True)
+        backups: list[tuple[Path, Path | None]] = []
+        commit_items: list[tuple[Path, Path]] = []
+
+        def _queue(mirror_path: Path, live_path: Path) -> None:
+            if mirror_path.exists():
+                commit_items.append((mirror_path, live_path))
+
         # 1. canonical/blocks.raw.jsonl
         blocks_raw_path = ocr_root / "canonical" / "blocks.raw.jsonl"
+        mirror_raw = mirror / "canonical" / "blocks.raw.jsonl"
         if write_raw_blocks or not blocks_raw_path.exists():
-            _write_canonical_raw_blocks(blocks_raw_path, bundle_result, key)
+            _write_canonical_raw_blocks(mirror_raw, bundle_result, key)
+            _queue(mirror_raw, blocks_raw_path)
 
         # 2. structure/ (blocks.structured.jsonl + inventories + reader_figures)
-        structure_dir = ocr_root / "structure"
+        structure_dir = mirror / "structure"
         structure_dir.mkdir(parents=True, exist_ok=True)
         structured_path = structure_dir / "blocks.structured.jsonl"
         structured_rows = _sync_structured_blocks(
@@ -350,9 +476,10 @@ def _project_bundle_to_paperforge_dir(
             src = stage_dir / "derived" / fname
             if src.is_file():
                 write_json_atomic(structure_dir / fname, read_json(src))
+        _queue(structure_dir, ocr_root / "structure")
 
         # 3. metadata/resolved_metadata.json
-        metadata_dir = ocr_root / "metadata"
+        metadata_dir = mirror / "metadata"
         metadata_dir.mkdir(parents=True, exist_ok=True)
         frontmatter_candidates = extract_frontmatter_candidates(structured_path)
         resolved_meta = resolve_metadata(
@@ -361,32 +488,29 @@ def _project_bundle_to_paperforge_dir(
             structured_blocks=structured_rows,
         )
         write_resolved_metadata(metadata_dir / "resolved_metadata.json", resolved_meta)
+        _queue(metadata_dir / "resolved_metadata.json", ocr_root / "metadata" / "resolved_metadata.json")
 
         # 4. assets/
         if not (preserve_existing_assets and (ocr_root / "assets").is_dir()):
-            _replace_directory_clean(stage_dir / "assets", ocr_root / "assets")
+            _replace_directory_clean(stage_dir / "assets", mirror / "assets")
+            _queue(mirror / "assets", ocr_root / "assets")
 
-        # 5. render/ + root fulltext.md with drift backup
-        if rebuild_increment:
-            backup_render_before_rebuild(ocr_root)
-        _replace_directory_clean(stage_dir / "render", ocr_root / "render")
+        # 5. render/ + root fulltext.md (user-edit backup happens at commit)
+        _replace_directory_clean(stage_dir / "render", mirror / "render")
+        _queue(mirror / "render", ocr_root / "render")
 
         fulltext_src = stage_dir / "fulltext.md"
         fulltext_md = fulltext_src.read_text(encoding="utf-8") if fulltext_src.is_file() else ""
-        user_fulltext = ocr_root / "fulltext.md"
-        backup_info = create_pre_rebuild_backup(user_fulltext, now_utc)
-        atomic_replace_text(user_fulltext, fulltext_md)
-        machine_hash = compute_disk_fulltext_hash(user_fulltext)
-        if backup_info:
-            meta["last_backup_at"], meta["last_backup_path"] = backup_info
-            prune_pre_rebuild_backups(user_fulltext.parent / "backups", keep=5)
-        meta["machine_fulltext_hash"] = machine_hash
+        (mirror / "fulltext.md").write_text(fulltext_md, encoding="utf-8")
+        if not preserve_user_fulltext:
+            _queue(mirror / "fulltext.md", ocr_root / "fulltext.md")
+        meta["machine_fulltext_hash"] = "sha256:" + hashlib.sha256(fulltext_md.encode("utf-8")).hexdigest()
         if rebuild_increment:
             meta["rebuild_count"] = int(meta.get("rebuild_count") or 0) + 1
             meta["rebuild_finished_at"] = now_utc.isoformat()
 
         # 6. health/ (ocr_health.json + decision_log.jsonl)
-        health_dir = ocr_root / "health"
+        health_dir = mirror / "health"
         health_dir.mkdir(parents=True, exist_ok=True)
         health_report = _sync_health_report(
             stage_dir / "quality" / "health.json",
@@ -397,9 +521,10 @@ def _project_bundle_to_paperforge_dir(
         decisions_src = stage_dir / "derived" / "decisions.jsonl"
         decisions_text = decisions_src.read_text(encoding="utf-8") if decisions_src.is_file() else ""
         write_text_atomic(health_dir / "decision_log.jsonl", decisions_text)
+        _queue(health_dir, ocr_root / "health")
 
         # 7. index/ (role-index.json + structure-tree.json)
-        index_dir = ocr_root / "index"
+        index_dir = mirror / "index"
         index_dir.mkdir(parents=True, exist_ok=True)
         _sync_role_index(stage_dir / "indexes" / "role-index.json", index_dir / "role-index.json", key)
         _sync_structure_tree(
@@ -407,8 +532,42 @@ def _project_bundle_to_paperforge_dir(
             index_dir / "structure-tree.json",
             key,
         )
+        _queue(index_dir, ocr_root / "index")
 
-    # 8. render/render.consistency.json
+        # Pre-commit sanity: the staged verdict must exist before any live swap.
+        if not structured_rows:
+            raise OCRPostprocessError("projection produced no structured blocks")
+        if not fulltext_md.strip():
+            raise OCRPostprocessError("projection produced empty fulltext")
+
+        if rebuild_increment:
+            backup_render_before_rebuild(ocr_root)
+        backup_info = create_pre_rebuild_backup(ocr_root / "fulltext.md", now_utc)
+        if backup_info:
+            meta["last_backup_at"], meta["last_backup_path"] = backup_info
+            prune_pre_rebuild_backups(ocr_root / "backups", keep=5)
+
+        backup_dir = Path(tempfile.mkdtemp(dir=ocr_root, prefix=".pfocr-txn-"))
+        try:
+            for idx, (mirror_path, live_path) in enumerate(commit_items):
+                backup_path = backup_dir / str(idx)
+                has_live = live_path.exists() or live_path.is_symlink()
+                if has_live:
+                    live_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(live_path, backup_path)
+                try:
+                    live_path.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(mirror_path, live_path)
+                except BaseException:
+                    if has_live:
+                        os.replace(backup_path, live_path)
+                    raise
+                backups.append((live_path, backup_path if has_live else None))
+        except BaseException:
+            _ProjectionTxn(health_report, backup_dir, backups).rollback()
+            raise
+
+    # 8. render/render.consistency.json (diagnostic audit of the committed tree)
     _run_render_audit(ocr_root, key)
 
     meta["ocr_health_overall"] = health_report.get("overall", "unknown")
@@ -424,7 +583,7 @@ def _project_bundle_to_paperforge_dir(
     arb_ident = bundle_result.manifest.get("arbiter_identity")
     if isinstance(arb_ident, Mapping):
         meta["pfocr_bundle_version"] = str(arb_ident.get("arbiter_bundle_version") or "")
-    return health_report
+    return _ProjectionTxn(health_report, backup_dir, backups)
 
 
 def _populate_meta_common(
@@ -535,109 +694,140 @@ def postprocess_with_pfocr(
 
     json_dir.mkdir(parents=True, exist_ok=True)
     images_dir.mkdir(parents=True, exist_ok=True)
+    _require_free_space(ocr_root)
+    snapshot = _FileSnapshot(
+        [raw_result_path, artifacts.raw_meta, artifacts.source_metadata, artifacts.meta_json]
+    )
     create_result_hash_pending(ocr_root)
-
-    if not preserve_existing_raw:
-        write_json(raw_result_path, all_results)
-
-    result_hash = compute_json_hash(all_results if isinstance(all_results, (list, dict)) else {"data": all_results})
-    now_iso = datetime.now(timezone.utc).isoformat()
-    raw_meta = {
-        "ocr_provider": meta.get("ocr_provider", "PaddleOCR"),
-        "ocr_model": meta.get("ocr_model", "PaddleOCR"),
-        "ocr_raw_schema_version": EXPECTED_OCR_RAW_SCHEMA_VERSION,
-        "created_at": now_iso,
-        "updated_at": now_iso,
-        "pdf_fingerprint": pdf_fingerprint,
-        "result_hash": result_hash,
-    }
-    artifacts.raw_meta.parent.mkdir(parents=True, exist_ok=True)
-    write_json(artifacts.raw_meta, raw_meta)
-
-    source_meta = {
-        "zotero_key": meta.get("zotero_key", key),
-        "source_pdf": meta.get("source_pdf", ""),
-        "title": meta.get("title", ""),
-        "authors": meta.get("authors", []),
-        "year": meta.get("year", 0),
-        "journal": meta.get("journal", ""),
-        "doi": meta.get("doi", ""),
-        "bbt_citekey": meta.get("bbt_citekey", ""),
-        "source": "zotero_bbt",
-    }
-    artifacts.source_metadata.parent.mkdir(parents=True, exist_ok=True)
-    write_json(artifacts.source_metadata, source_meta)
-
-    bundle_dir = ocr_root / ".pfocr-bundle"
-    if not preserve_existing_raw and bundle_dir.exists():
-        shutil.rmtree(bundle_dir)
-
-    normalized_source, provider_name = _normalize_raw_source(all_results)
-    options = _resolve_engine_options()
-    pdf_arg = source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None
+    # Parse into a staged bundle first: a parse/projection failure must leave
+    # the previous result.json, bundle cache, and derived version untouched.
+    # The staged bundle replaces the live one only after acceptance+publish.
+    stage_bundle: Path | None = _unused_sibling(ocr_root, ".pfocr-bundle-stage-")
+    txn: _ProjectionTxn | None = None
     try:
-        bundle_result = parse_document(
-            normalized_source,
-            bundle_dir=bundle_dir,
-            doc_id=key,
-            pdf_path=pdf_arg,
-            provider=provider_name,
-            options=options,
-        )
-    except BundleCorruptionError:
-        _clear_bundle_dir(bundle_dir, ocr_root)
-        bundle_result = parse_document(
-            normalized_source,
-            bundle_dir=bundle_dir,
-            doc_id=key,
-            pdf_path=pdf_arg,
-            provider=provider_name,
-            options=options,
+        if not preserve_existing_raw:
+            write_json(raw_result_path, all_results)
+
+        result_hash = compute_json_hash(all_results if isinstance(all_results, (list, dict)) else {"data": all_results})
+        now_iso = datetime.now(timezone.utc).isoformat()
+        raw_meta = {
+            "ocr_provider": meta.get("ocr_provider", "PaddleOCR"),
+            "ocr_model": meta.get("ocr_model", "PaddleOCR"),
+            "ocr_raw_schema_version": EXPECTED_OCR_RAW_SCHEMA_VERSION,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "pdf_fingerprint": pdf_fingerprint,
+            "result_hash": result_hash,
+        }
+        artifacts.raw_meta.parent.mkdir(parents=True, exist_ok=True)
+        write_json(artifacts.raw_meta, raw_meta)
+
+        source_meta = {
+            "zotero_key": meta.get("zotero_key", key),
+            "source_pdf": meta.get("source_pdf", ""),
+            "title": meta.get("title", ""),
+            "authors": meta.get("authors", []),
+            "year": meta.get("year", 0),
+            "journal": meta.get("journal", ""),
+            "doi": meta.get("doi", ""),
+            "bbt_citekey": meta.get("bbt_citekey", ""),
+            "source": "zotero_bbt",
+        }
+        artifacts.source_metadata.parent.mkdir(parents=True, exist_ok=True)
+        write_json(artifacts.source_metadata, source_meta)
+
+        normalized_source, provider_name = _normalize_raw_source(all_results)
+        options = _resolve_engine_options()
+        pdf_arg = source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None
+        try:
+            bundle_result = parse_document(
+                normalized_source,
+                bundle_dir=stage_bundle,
+                doc_id=key,
+                pdf_path=pdf_arg,
+                provider=provider_name,
+                options=options,
+            )
+        except BundleCorruptionError:
+            _discard_temp_dir(stage_bundle)
+            bundle_result = parse_document(
+                normalized_source,
+                bundle_dir=stage_bundle,
+                doc_id=key,
+                pdf_path=pdf_arg,
+                provider=provider_name,
+                options=options,
+            )
+
+        txn = _project_bundle_to_paperforge_dir(
+            stage_bundle,
+            bundle_result,
+            ocr_root,
+            key,
+            meta,
+            vault=vault,
+            source_meta=source_meta,
+            write_raw_blocks=True,
+            rebuild_increment=False,
         )
 
-    _project_bundle_to_paperforge_dir(
-        bundle_dir,
-        bundle_result,
-        ocr_root,
-        key,
-        meta,
-        vault=vault,
-        source_meta=source_meta,
-        write_raw_blocks=True,
-        rebuild_increment=False,
-    )
+        page_num = len(bundle_result.raw_document.pages)
+        ocr_model = str(meta.get("ocr_model", meta.get("ocr_provider", "PaddleOCR")) or "PaddleOCR")
+        raw_blocks_hash = _compute_raw_blocks_sha256(artifacts.blocks_raw)
+        version_payload = build_version_payload(
+            pdf_fingerprint=pdf_fingerprint,
+            result_json_hash=result_hash,
+            ocr_model=ocr_model,
+            raw_blocks_hash=raw_blocks_hash,
+            arbiter_identity=resolve_arbiter_runtime_identity(),
+        )
+        _populate_meta_common(
+            meta,
+            vault=vault,
+            ocr_root=ocr_root,
+            key=key,
+            page_count=page_num,
+            now_iso=now_iso,
+            raw_version=version_payload["raw_version"],
+        )
+        meta["ocr_status"] = "done"
+        meta["error"] = ""
+        from paperforge.worker.ocr import validate_ocr_meta
 
-    page_num = len(bundle_result.raw_document.pages)
-    ocr_model = str(meta.get("ocr_model", meta.get("ocr_provider", "PaddleOCR")) or "PaddleOCR")
-    raw_blocks_hash = _compute_raw_blocks_sha256(artifacts.blocks_raw)
-    version_payload = build_version_payload(
-        pdf_fingerprint=pdf_fingerprint,
-        result_json_hash=result_hash,
-        ocr_model=ocr_model,
-        raw_blocks_hash=raw_blocks_hash,
-        arbiter_identity=resolve_arbiter_runtime_identity(),
-    )
-    _populate_meta_common(
-        meta,
-        vault=vault,
-        ocr_root=ocr_root,
-        key=key,
-        page_count=page_num,
-        now_iso=now_iso,
-        raw_version=version_payload["raw_version"],
-    )
-    meta["ocr_status"] = "done"
-    meta["error"] = ""
-    write_json(artifacts.meta_json, meta)
+        vstatus, verr = validate_ocr_meta({"ocr": paths["ocr"]}, meta)
+        if vstatus not in ("done", "done_degraded") or verr:
+            raise OCRPostprocessError(f"postprocess validation failed: {vstatus}: {verr}")
+        meta["ocr_status"] = vstatus
+        # Ordinary cloud (re)parse: a stale verified-rebuild quality signature
+        # from a previous local rebuild must not survive into the new evidence.
+        meta.pop("quality_checked_sig", None)
+        write_json(artifacts.meta_json, meta)
+
+        if publish_ocr_result_hash(ocr_root) is None:
+            raise OCRPostprocessError("postprocess result-hash publish failed: artifacts missing")
+
+        old_bundle = _swap_bundle(stage_bundle, ocr_root)
+        stage_bundle = None
+        if old_bundle is not None:
+            _discard_temp_dir(old_bundle)
+        txn.discard()
+        txn = None
+        clear_result_hash_pending(ocr_root)
+        snapshot.discard()
+    except BaseException:
+        if txn is not None:
+            txn.rollback()
+        snapshot.restore()
+        snapshot.discard()
+        if stage_bundle is not None:
+            _discard_temp_dir(stage_bundle)
+        raise
 
     markdown_dir = ocr_root / "markdown"
     if markdown_dir.exists():
         shutil.rmtree(markdown_dir)
 
     _sync_workspace_assets(vault, ocr_root, key)
-
-    if publish_ocr_result_hash(ocr_root) is not None:
-        clear_result_hash_pending(ocr_root)
 
     return (
         page_num,
@@ -664,6 +854,26 @@ def rebuild_derived_with_pfocr(vault: Path, key: str, *, structure_only: bool = 
 
     if not paper_root.exists():
         return {"key": key, "status": "skipped", "reason": "no_paper_dir"}
+
+    # Self-enforced source identity (direct callers bypass the rebuild entry
+    # gate): a conflict blocks; an unknown (no-index legacy) paper may only
+    # rebuild OFFLINE from its existing raw blocks — the currently resolved
+    # PDF must never be attached to old blocks.
+    try:
+        _issue = _source_issue_for(vault, key)
+    except Exception:  # noqa: BLE001 — unverifiable source: offline rebuild only
+        _issue = "source_unknown"
+    if _issue == "source_conflict":
+        return {
+            "key": key,
+            "status": "failed",
+            "reason": "source_conflict",
+            "error": "source identity check returned source_conflict",
+        }
+    offline = _issue == "source_unknown"
+    if _issue:
+        logger.warning("pfocr rebuild %s proceeding offline with source state %s", key, _issue)
+
     if not artifacts.blocks_raw.exists():
         if artifacts.result_json.exists():
             bf = backfill_from_result(vault, key)
@@ -677,121 +887,197 @@ def rebuild_derived_with_pfocr(vault: Path, key: str, *, structure_only: bool = 
             }
         return {"key": key, "status": "skipped", "reason": "no_raw_blocks"}
 
+    _require_free_space(paper_root)
+    snapshot = _FileSnapshot([artifacts.meta_json, artifacts.source_metadata])
     create_result_hash_pending(paper_root)
+    # Derive/parse on a staged COPY of the bundle: a failed derive must not
+    # pollute the existing usable bundle. The stage replaces the live bundle
+    # only after acceptance+publish.
+    stage_bundle: Path | None = _unused_sibling(paper_root, ".pfocr-bundle-stage-")
+    txn: _ProjectionTxn | None = None
 
-    ocr_meta: dict[str, Any] = read_json(artifacts.meta_json) if artifacts.meta_json.exists() else {}
-    source_pdf_path = resolve_source_pdf_for_rebuild(vault, key, ocr_meta)
-    pdf_arg = source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None
+    def _rollback_all() -> None:
+        nonlocal txn, stage_bundle
+        if txn is not None:
+            txn.rollback()
+            txn = None
+        snapshot.restore()
+        snapshot.discard()
+        if stage_bundle is not None:
+            _discard_temp_dir(stage_bundle)
+            stage_bundle = None
 
-    enrich_meta_from_paper_note(vault, key, artifacts.source_metadata)
-    if artifacts.source_metadata.exists():
-        source_meta = read_json(artifacts.source_metadata)
-    else:
-        source_meta = {
-            "zotero_key": ocr_meta.get("zotero_key", key),
-            "source_pdf": ocr_meta.get("source_pdf", ""),
-            "title": ocr_meta.get("title", ""),
-            "authors": ocr_meta.get("authors", []),
-            "year": ocr_meta.get("year", 0),
-            "journal": ocr_meta.get("journal", ""),
-            "doi": ocr_meta.get("doi", ""),
-            "bbt_citekey": ocr_meta.get("bbt_citekey", ""),
-            "source": "zotero_bbt",
-        }
-        artifacts.source_metadata.parent.mkdir(parents=True, exist_ok=True)
-        write_json(artifacts.source_metadata, source_meta)
+    try:
+        ocr_meta: dict[str, Any] = read_json(artifacts.meta_json) if artifacts.meta_json.exists() else {}
+        source_pdf_path = None if offline else resolve_source_pdf_for_rebuild(vault, key, ocr_meta)
+        pdf_arg = source_pdf_path if (source_pdf_path and source_pdf_path.exists()) else None
 
-    bundle_dir = paper_root / ".pfocr-bundle"
-    has_existing_assets = (paper_root / "assets").is_dir()
-    skip_pdf_and_assets = bool(structure_only and has_existing_assets)
-    options = _resolve_engine_options(materialize_assets=not skip_pdf_and_assets)
-    effective_pdf = pdf_arg
-    if (bundle_dir / "raw" / "raw_document.json").is_file():
-        try:
-            bundle_result = derive_document(
-                bundle_dir,
-                pdf_path=effective_pdf,
-                options=options,
+        # Never rebind existing raw blocks to a replacement PDF: a strong stored
+        # fingerprint that disagrees with the currently resolved PDF is a source
+        # conflict, even for direct callers that bypass the rebuild entry check.
+        current_fp = compute_pdf_fingerprint(pdf_arg) if pdf_arg else "unknown"
+        existing_rv_early = ocr_meta.get("raw_version")
+        existing_fp = existing_rv_early.get("pdf_fingerprint") if isinstance(existing_rv_early, dict) else None
+        if (
+            isinstance(existing_fp, str)
+            and existing_fp.startswith("sha256:")
+            and current_fp not in ("unknown", existing_fp)
+        ):
+            raise _RebuildGateError(
+                "source_conflict",
+                "source PDF fingerprint changed; refusing to rebind existing raw blocks",
             )
-        except (BundleCorruptionError, OSError, ValueError):
-            _clear_bundle_dir(bundle_dir, paper_root)
+
+        enrich_meta_from_paper_note(vault, key, artifacts.source_metadata)
+        if artifacts.source_metadata.exists():
+            source_meta = read_json(artifacts.source_metadata)
+        else:
+            source_meta = {
+                "zotero_key": ocr_meta.get("zotero_key", key),
+                "source_pdf": ocr_meta.get("source_pdf", ""),
+                "title": ocr_meta.get("title", ""),
+                "authors": ocr_meta.get("authors", []),
+                "year": ocr_meta.get("year", 0),
+                "journal": ocr_meta.get("journal", ""),
+                "doi": ocr_meta.get("doi", ""),
+                "bbt_citekey": ocr_meta.get("bbt_citekey", ""),
+                "source": "zotero_bbt",
+            }
+            artifacts.source_metadata.parent.mkdir(parents=True, exist_ok=True)
+            write_json(artifacts.source_metadata, source_meta)
+
+        bundle_dir = paper_root / ".pfocr-bundle"
+        has_existing_assets = (paper_root / "assets").is_dir()
+        skip_pdf_and_assets = bool(has_existing_assets and (structure_only or offline))
+        options = _resolve_engine_options(materialize_assets=not skip_pdf_and_assets)
+        effective_pdf = pdf_arg
+        if (bundle_dir / "raw" / "raw_document.json").is_file():
+            shutil.copytree(bundle_dir, stage_bundle)
+            try:
+                bundle_result = derive_document(
+                    stage_bundle,
+                    pdf_path=effective_pdf,
+                    options=options,
+                )
+            except (BundleCorruptionError, json.JSONDecodeError):
+                # Only genuine bundle corruption justifies discarding the
+                # STAGED copy and reparsing. I/O errors (sharing violation,
+                # disk full) propagate so the caller can classify/retry.
+                _discard_temp_dir(stage_bundle)
+                bundle_result = parse_document(
+                    artifacts.blocks_raw,
+                    bundle_dir=stage_bundle,
+                    doc_id=key,
+                    pdf_path=effective_pdf,
+                    provider="preparsed",
+                    options=options,
+                )
+        else:
             bundle_result = parse_document(
                 artifacts.blocks_raw,
-                bundle_dir=bundle_dir,
+                bundle_dir=stage_bundle,
                 doc_id=key,
                 pdf_path=effective_pdf,
                 provider="preparsed",
                 options=options,
             )
-    else:
-        _clear_bundle_dir(bundle_dir, paper_root)
-        bundle_result = parse_document(
-            artifacts.blocks_raw,
-            bundle_dir=bundle_dir,
-            doc_id=key,
-            pdf_path=effective_pdf,
-            provider="preparsed",
-            options=options,
+
+        txn = _project_bundle_to_paperforge_dir(
+            stage_bundle,
+            bundle_result,
+            paper_root,
+            key,
+            ocr_meta,
+            vault=vault,
+            source_meta=source_meta,
+            write_raw_blocks=False,
+            rebuild_increment=True,
+            preserve_existing_assets=skip_pdf_and_assets,
         )
 
-    _project_bundle_to_paperforge_dir(
-        bundle_dir,
-        bundle_result,
-        paper_root,
-        key,
-        ocr_meta,
-        vault=vault,
-        source_meta=source_meta,
-        write_raw_blocks=False,
-        rebuild_increment=True,
-        preserve_existing_assets=skip_pdf_and_assets,
-    )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        raw_blocks_hash = _compute_raw_blocks_sha256(artifacts.blocks_raw)
+        pdf_fingerprint = compute_pdf_fingerprint(pdf_arg) if pdf_arg else "unknown"
+        existing_rv = ocr_meta.get("raw_version")
+        if isinstance(existing_rv, dict) and existing_rv:
+            raw_version = dict(existing_rv)
+            if raw_blocks_hash:
+                raw_version["raw_blocks_hash"] = raw_blocks_hash
+            # Fill only a missing/unknown fingerprint; never overwrite a strong
+            # stored fingerprint with the currently resolved PDF's.
+            if pdf_fingerprint != "unknown" and raw_version.get("pdf_fingerprint") in (None, "", "unknown"):
+                raw_version["pdf_fingerprint"] = pdf_fingerprint
+        else:
+            ocr_model = str(ocr_meta.get("ocr_model", ocr_meta.get("ocr_provider", "PaddleOCR")) or "PaddleOCR")
+            result_hash = ""
+            if artifacts.result_json.exists():
+                try:
+                    result_hash = compute_json_hash(read_json(artifacts.result_json))
+                except Exception:  # noqa: BLE001
+                    result_hash = ""
+            raw_version = build_version_payload(
+                pdf_fingerprint=pdf_fingerprint,
+                result_json_hash=result_hash,
+                ocr_model=ocr_model,
+                raw_blocks_hash=raw_blocks_hash,
+                arbiter_identity=resolve_arbiter_runtime_identity(),
+            )["raw_version"]
 
-    now_iso = datetime.now(timezone.utc).isoformat()
-    raw_blocks_hash = _compute_raw_blocks_sha256(artifacts.blocks_raw)
-    pdf_fingerprint = compute_pdf_fingerprint(pdf_arg) if pdf_arg else "unknown"
-    existing_rv = ocr_meta.get("raw_version")
-    if isinstance(existing_rv, dict) and existing_rv:
-        raw_version = dict(existing_rv)
-        if raw_blocks_hash:
-            raw_version["raw_blocks_hash"] = raw_blocks_hash
-        if pdf_fingerprint != "unknown":
-            raw_version["pdf_fingerprint"] = pdf_fingerprint
-    else:
-        ocr_model = str(ocr_meta.get("ocr_model", ocr_meta.get("ocr_provider", "PaddleOCR")) or "PaddleOCR")
-        result_hash = ""
-        if artifacts.result_json.exists():
-            try:
-                result_hash = compute_json_hash(read_json(artifacts.result_json))
-            except Exception:  # noqa: BLE001
-                result_hash = ""
-        raw_version = build_version_payload(
-            pdf_fingerprint=pdf_fingerprint,
-            result_json_hash=result_hash,
-            ocr_model=ocr_model,
-            raw_blocks_hash=raw_blocks_hash,
-            arbiter_identity=resolve_arbiter_runtime_identity(),
-        )["raw_version"]
+        # Page count is the bundle's actual pages — never the stale meta
+        # value with bundle fallback. Only a recorded count EXCEEDING the
+        # bundle total is a publish-blocking contradiction: a smaller
+        # recorded count may merely omit blank (missing-text) pages from
+        # an older rendered count, which is not a total-pages conflict.
+        page_count = len(bundle_result.raw_document.pages)
+        _old_page_count = int(ocr_meta.get("page_count") or 0)
+        if _old_page_count > page_count:
+            raise _RebuildGateError(
+                "validation_failed",
+                f"page_count mismatch: meta={_old_page_count}, bundle={page_count}",
+            )
+        _populate_meta_common(
+            ocr_meta,
+            vault=vault,
+            ocr_root=paper_root,
+            key=key,
+            page_count=page_count,
+            now_iso=now_iso,
+            raw_version=raw_version,
+        )
+        ocr_meta["ocr_status"] = "done"
+        status, err = validate_ocr_meta({"ocr": ocr_root_parent}, ocr_meta)
+        if status not in ("done", "done_degraded") or err:
+            raise _RebuildGateError("validation_failed", f"{status}: {err}")
+        ocr_meta["ocr_status"] = status
+        ocr_meta["error"] = ""
+        # Verified local rebuild: stamp the quality-check signature so the
+        # planner does not re-rebuild the same red quality warning forever.
+        # (Cloud reparse in postprocess_with_pfocr removes it instead.)
+        from paperforge.integrations.pfocr.engine import compute_target_upgrade_sig
 
-    page_count = int(ocr_meta.get("page_count") or 0) or len(bundle_result.raw_document.pages)
-    _populate_meta_common(
-        ocr_meta,
-        vault=vault,
-        ocr_root=paper_root,
-        key=key,
-        page_count=page_count,
-        now_iso=now_iso,
-        raw_version=raw_version,
-    )
-    ocr_meta["ocr_status"] = "done"
-    status, err = validate_ocr_meta({"ocr": ocr_root_parent}, ocr_meta)
-    ocr_meta["ocr_status"] = status
-    ocr_meta["error"] = err if err else ""
-    write_json(artifacts.meta_json, ocr_meta)
+        ocr_meta["quality_checked_sig"] = compute_target_upgrade_sig()
+        write_json(artifacts.meta_json, ocr_meta)
+
+        if publish_ocr_result_hash(paper_root) is None:
+            raise _RebuildGateError(
+                "hash_publish_failed", "result-hash publish failed: artifacts missing"
+            )
+
+        old_bundle = _swap_bundle(stage_bundle, paper_root)
+        stage_bundle = None
+        if old_bundle is not None:
+            _discard_temp_dir(old_bundle)
+        txn.discard()
+        txn = None
+        snapshot.discard()
+        clear_result_hash_pending(paper_root)
+    except _RebuildGateError as exc:
+        _rollback_all()
+        return {"key": key, "status": "failed", "reason": exc.reason, "error": str(exc)}
+    except BaseException:
+        _rollback_all()
+        raise
 
     _sync_workspace_assets(vault, paper_root, key)
-
-    if publish_ocr_result_hash(paper_root) is not None:
-        clear_result_hash_pending(paper_root)
 
     return {"key": key, "status": "ok"}

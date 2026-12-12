@@ -305,53 +305,149 @@ def _ocr_rebuild_derived_handler(ctx: ActionContext, request: ActionRequest) -> 
     from paperforge.core.result import PFError, PFResult
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
 
-    already_current = 0
-    if request.scope.kind == "all":
-        # #169 corrective: all-scope resolves rebuildable keys; DS-4 filters to
-        # stale/degraded papers first so stopping and resuming skips completed ones.
-        from paperforge.worker.ocr_maintenance import collect_maintenance_rows
+    # Unified candidate selection (maintenance.rebuild_required) for
+    # BOTH scopes: in-library + source-verified + rebuildable + real
+    # defect.  Yellow quality warnings are reported, never rebuilt as
+    # must-fix; any source_issue blocks the rebuild; historical dirs
+    # are not library papers.
+    from paperforge.worker.ocr_maintenance import (
+        collect_maintenance_rows,
+        is_quality_warning_row,
+        rebuild_required,
+    )
 
-        lineage_incomplete: set[str] = set()
-        try:
+    selected_keys_scope = (
+        None if request.scope.kind == "all" else list(request.scope.keys)
+    )
+    lineage_incomplete: set[str] = set()
+    try:
+        if selected_keys_scope is None:
             from paperforge.lineage import probe_lineage
 
             lin = probe_lineage(ctx.vault)
-            papers = lin.get("papers", {}) if isinstance(lin, dict) else {}
-            lineage_incomplete = {
-                str(k)
-                for k, s in papers.items()
-                if isinstance(s, dict) and str(s.get("ocr", "")) == "incomplete"
-            }
-        except Exception:  # noqa: BLE001 — lineage probe is advisory fallback
-            lineage_incomplete = set()
+        else:
+            from paperforge.lineage import observe_lineage_papers
 
+            lin = observe_lineage_papers(ctx.vault, selected_keys_scope)
+        papers = lin.get("papers", {}) if isinstance(lin, dict) else {}
+        lineage_incomplete = {
+            str(k)
+            for k, s in papers.items()
+            if isinstance(s, dict) and str(s.get("ocr", "")) == "incomplete"
+        }
+    except Exception:  # noqa: BLE001 — lineage probe is advisory fallback
+        lineage_incomplete = set()
+
+    if selected_keys_scope is None:
         rows = collect_maintenance_rows(ctx.vault, include_drift=False)
-        rebuildable = [r for r in rows if r.can_rebuild]
-        keys = [
-            r.key
-            for r in rebuildable
-            if r.derived_stale
-            or r.status == "done_incomplete"
-            or (r.display_action == "rebuild_result" and bool(r.degraded_reasons))
-            or r.key in lineage_incomplete
-        ]
-        already_current = max(0, len(rebuildable) - len(keys))
-        if not keys:
+    else:
+        rows = collect_maintenance_rows(
+            ctx.vault, include_drift=False, keys=set(selected_keys_scope)
+        )
+    def _is_blocked(r) -> bool:
+        # Auto scope: any source defect + upgrade isolation blocks.
+        # Explicit (Rust-dispatched) scope: only conflict/isolation
+        # block here — other issues re-verify in the worker (unknown
+        # rebuilds offline, conflict refuses).
+        if getattr(r, "upgrade_isolated", False):
+            return True
+        _iss = str(getattr(r, "source_issue", "") or "")
+        if selected_keys_scope is None:
+            return bool(_iss)
+        return _iss == "source_conflict"
+
+    blocked_keys = [r.key for r in rows if _is_blocked(r)]
+    keys = [
+        r.key
+        for r in rows
+        if rebuild_required(
+            r,
+            lineage_incomplete=r.key in lineage_incomplete,
+            explicit=selected_keys_scope is not None,
+        )
+    ]
+    from paperforge.worker.ocr_maintenance import is_hard_degraded_row
+
+    quality_keys = [
+        r.key
+        for r in rows
+        if r.key not in blocked_keys
+        and r.key not in keys
+        and (
+            is_quality_warning_row(r)
+            or (getattr(r, "quality_checked", False) and is_hard_degraded_row(r))
+        )
+    ]
+    rebuildable = [
+        r
+        for r in rows
+        if getattr(r, "can_rebuild", False)
+        and getattr(r, "in_library", True)
+        and not str(getattr(r, "source_issue", "") or "")
+    ]
+    already_current = max(0, len(rebuildable) - len(keys))
+    if selected_keys_scope is not None:
+        # Selected keys partition disjointly: candidates | blocked |
+        # quality | already-current (incl. keys with no row at all).
+        already_current = max(
+            0,
+            len(set(selected_keys_scope))
+            - len(keys)
+            - len(blocked_keys)
+            - len(quality_keys),
+        )
+    if not keys:
+        _data = {
+            "rebuilt": [],
+            "failed": [],
+            "skipped": [],
+            "already_current": already_current,
+            "blocked": blocked_keys,
+            "quality_warnings": quality_keys,
+            "resumable": True,
+        }
+        if blocked_keys and selected_keys_scope is not None:
             return PFResult(
-                ok=True,
+                ok=False,
                 command="action run",
                 version=PF_VERSION,
-                data={
-                    "rebuilt": [],
-                    "failed": [],
-                    "skipped": [],
-                    "already_current": already_current,
-                    "resumable": True,
-                },
+                error=PFError(
+                    code=ErrorCode.OCR_UPLOAD_FAILED,
+                    message=(
+                        "OCR rebuild did not run: the requested papers are "
+                        "blocked by local source defects (no PDF, missing "
+                        "PDF, source conflict or unverifiable source)"
+                    ),
+                    details={"blocked_keys": blocked_keys},
+                ),
+                data={**_data, "did_not_run": True},
                 successful_keys=None,
             )
-    else:
-        keys = list(request.scope.keys)
+        return PFResult(
+            ok=True,
+            command="action run",
+            version=PF_VERSION,
+            data=_data,
+            successful_keys=None,
+        )
+    # Papers-scope excluded keys still settle visibly in the stream.
+    if selected_keys_scope is not None and ctx.execution_hooks is not None:
+        _h = ctx.execution_hooks
+        if _h.progress is not None or _h.item_result is not None:
+            _total = len(selected_keys_scope)
+            _cur = 0
+            for _k in blocked_keys:
+                _cur += 1
+                if _h.progress is not None:
+                    _h.progress(_cur, _total, _k)
+                if _h.item_result is not None:
+                    _h.item_result(_k, "blocked")
+            for _k in quality_keys:
+                _cur += 1
+                if _h.progress is not None:
+                    _h.progress(_cur, _total, _k)
+                if _h.item_result is not None:
+                    _h.item_result(_k, "quality_warning")
 
     hooks = ctx.execution_hooks
     if hooks is not None and hooks.phase is not None:
@@ -395,6 +491,8 @@ def _ocr_rebuild_derived_handler(ctx: ActionContext, request: ActionRequest) -> 
         "failed": failed,
         "skipped": [s.get("key") for s in skipped],
         "already_current": already_current,
+        "blocked": blocked_keys,
+        "quality_warnings": quality_keys,
         "resumable": True,
     }
     if cancelled:
@@ -404,6 +502,22 @@ def _ocr_rebuild_derived_handler(ctx: ActionContext, request: ActionRequest) -> 
             command="action run",
             version=PF_VERSION,
             error=PFError(code=ErrorCode.ACTION_CANCELLED, message="OCR rebuild cancelled"),
+            data=data,
+            successful_keys=success or None,
+        )
+    if blocked_keys:
+        return PFResult(
+            ok=False,
+            command="action run",
+            version=PF_VERSION,
+            error=PFError(
+                code=ErrorCode.PARTIAL_FAILURE,
+                message=(
+                    f"OCR rebuild incomplete: {len(blocked_keys)} paper(s) "
+                    "blocked by local source defects were not rebuilt"
+                ),
+                details={"blocked_keys": blocked_keys},
+            ),
             data=data,
             successful_keys=success or None,
         )
@@ -465,13 +579,154 @@ def _ocr_run_preflight(ctx: ActionContext, request: ActionRequest) -> PreflightR
     )
 
 
+def _ocr_run_universe(vault) -> list[str] | None:
+    """Canonical key universe for ocr.run(scope=all).
+
+    None means the formal library index does not exist yet — the caller
+    must fail closed with a sync-first message instead of guessing the
+    universe from sync-input exports (Main ruling: never bypass the
+    source gate on an unobservable library)."""
+    try:
+        from paperforge.worker.asset_index import get_index_path, read_index
+
+        if not get_index_path(vault).exists():
+            return None
+        index = read_index(vault)
+    except Exception:  # noqa: BLE001 — unobservable index == missing index
+        return None
+    items = index.get("items", []) if isinstance(index, dict) else (index or [])
+    return sorted({str(i["zotero_key"]) for i in items if i.get("zotero_key")})
+
+
+def _ocr_run_sync_required_result(ctx, request) -> PFResult:
+    from paperforge import __version__ as PF_VERSION
+    from paperforge.core.errors import ErrorCode
+    from paperforge.core.result import PFError, PFResult
+
+    return PFResult(
+        ok=False,
+        command="action run",
+        version=PF_VERSION,
+        error=PFError(
+            code=ErrorCode.ACTION_UNAVAILABLE,
+            message=(
+                "OCR cannot run before the library is synced: the canonical "
+                "paper index (formal-library) is missing — run sync first, "
+                "then re-run OCR. Nothing was uploaded."
+            ),
+            details={"reason_code": "ocr.index_missing_sync_required"},
+        ),
+        data={
+            "exit_code": 1,
+            "did_not_run": True,
+            "reason_code": "ocr.index_missing_sync_required",
+        },
+    )
+
+
+def _redo_selected(ctx: ActionContext, request: ActionRequest) -> PFResult:
+    """An explicit, confirmed replacement; never inferred from incomplete local files."""
+    from paperforge import __version__
+    from paperforge.core.errors import ErrorCode
+    from paperforge.core.result import PFError
+    from paperforge.worker.ocr import recover_redo_orphans, redo_papers_for_keys
+
+    keys = list(dict.fromkeys(request.scope.keys))
+    hooks = ctx.execution_hooks
+    completed = 0
+
+    def progress(key: str) -> None:
+        nonlocal completed
+        completed += 1
+        if hooks and hooks.progress:
+            hooks.progress(completed, len(keys), key)
+
+    recover_redo_orphans(ctx.vault)
+    result = redo_papers_for_keys(ctx.vault, keys, progress_callback=progress,
+                                  stop_check=hooks.is_stopped if hooks else None)
+    done = result["success_keys"]
+    error = None
+    if result["pending_keys"]:
+        error = PFError(code=ErrorCode.ACTION_CANCELLED, message="OCR replacement stopped")
+    elif result["failed_keys"] or set(done) != set(keys):
+        error = PFError(code=ErrorCode.OCR_UPLOAD_FAILED, message="OCR replacement did not finish for every paper")
+    if hooks and hooks.item_result:
+        for key in done:
+            hooks.item_result(key, "done")
+        for key in result["failed_keys"]:
+            hooks.item_result(key, "failed")
+    return PFResult(ok=error is None, command="action run", version=__version__, data=result,
+                    error=error, successful_keys=done)
+
+
 def _ocr_run_handler(ctx: ActionContext, request: ActionRequest) -> PFResult:
     from paperforge import __version__ as PF_VERSION
     from paperforge.core.errors import ErrorCode
     from paperforge.core.result import PFError, PFResult
     from paperforge.worker.ocr import run_ocr, set_stream_diagnostics
 
+    if request.redo:
+        return _redo_selected(ctx, request)
     keys = None if request.scope.kind == "all" else list(request.scope.keys)
+    # Execution-layer preflight enforcement (both scopes): local source
+    # defects never reach upload.  Remote-resume papers stay eligible
+    # (polling an accepted job uploads nothing); source_conflict is
+    # excluded even for resume.  CloudExecution's worker gate is the
+    # second belt — this partition keeps excluded papers visible in
+    # settlement instead of silently dropped by run_ocr.
+    from paperforge.actions.preflight_projection import partition_ocr_run_keys
+
+    if keys is not None:
+        universe = list(keys)
+        # Papers scope without a canonical index: fail closed with the
+        # sync-first message (preflight normally raises earlier; direct
+        # handler dispatch must not bypass it).
+        try:
+            from paperforge.worker.asset_index import get_index_path
+
+            _index_exists = get_index_path(ctx.vault).exists()
+        except Exception:  # noqa: BLE001
+            _index_exists = False
+        if not _index_exists:
+            return _ocr_run_sync_required_result(ctx, request)
+    else:
+        universe = _ocr_run_universe(ctx.vault)
+        if universe is None:
+            return _ocr_run_sync_required_result(ctx, request)
+        if not universe:
+            from paperforge import __version__ as _V
+            from paperforge.core.errors import ErrorCode as _EC
+            from paperforge.core.result import PFError as _PFE, PFResult as _PFR
+
+            return _PFR(
+                ok=False,
+                command="action run",
+                version=_V,
+                error=_PFE(
+                    code=_EC.ACTION_UNAVAILABLE,
+                    message=(
+                        "OCR cannot run: the canonical paper index is empty "
+                        "— run sync first, then re-run OCR. Nothing was uploaded."
+                    ),
+                    details={"reason_code": "ocr.index_empty_sync_required"},
+                ),
+                data={"exit_code": 1, "did_not_run": True,
+                      "reason_code": "ocr.index_empty_sync_required"},
+            )
+    eligible_keys: list[str] = universe
+    excluded_outcomes: dict[str, str] = {}
+    excluded_reasons: dict[str, str] = {}
+    if universe:
+        try:
+            eligible_keys, excluded = partition_ocr_run_keys(ctx.vault, universe)
+        except Exception:  # noqa: BLE001 — partition failure must not upload blind
+            eligible_keys, excluded = [], {
+                k: ("blocked", "ocr.source_unknown") for k in universe
+            }
+        for k, (outcome, rc_) in excluded.items():
+            excluded_outcomes[k] = outcome
+            excluded_reasons[k] = rc_
+    keys = eligible_keys if universe else keys
     sink: dict = {}
     hooks = ctx.execution_hooks
     if hooks is not None and hooks.phase is not None:
@@ -491,7 +746,10 @@ def _ocr_run_handler(ctx: ActionContext, request: ActionRequest) -> PFResult:
     # human diagnostics route to stderr (worker.ocr.set_stream_diagnostics).
     set_stream_diagnostics(True)
     try:
-        rc = run_ocr(
+        # Nothing eligible: do not call the worker at all (its
+        # empty-selected-keys rc=2 would read as a generic failure) —
+        # settle excluded keys below as did_not_run.
+        rc = 0 if (universe and not eligible_keys) else run_ocr(
             ctx.vault,
             selected_keys=set(keys) if keys is not None else None,
             stop_check=hooks.is_stopped if hooks is not None else None,
@@ -508,6 +766,22 @@ def _ocr_run_handler(ctx: ActionContext, request: ActionRequest) -> PFResult:
     finally:
         set_stream_diagnostics(False)
     per_key = sink.get("per_key", {})
+    # Excluded papers never reach the worker: settle them here (with
+    # progress/item_result so stream consumers see every key) instead
+    # of silently dropping them.  no_pdf keeps its legacy "nopdf"
+    # status; every other source defect settles as blocked.
+    for k, outcome in excluded_outcomes.items():
+        if excluded_reasons.get(k) == "ocr.no_pdf":
+            _status = "nopdf"
+        elif outcome == "blocked":
+            _status = "blocked"
+        else:
+            _status = "noop"
+        per_key.setdefault(k, _status)
+        if k not in progress_keys:
+            # Progress hook now; item_result is emitted by the shared
+            # emission loop below from per_key (single emission point).
+            _progress(k)
     if hooks is not None and hooks.item_result is not None:
         emitted_item_keys: set[str] = set()
         for key in progress_keys:
@@ -537,8 +811,43 @@ def _ocr_run_handler(ctx: ActionContext, request: ActionRequest) -> PFResult:
         )
         for k, s in per_key.items()
     }
-    settlement = settlement_payload(outcomes)
+    settlement = settlement_payload(
+        outcomes,
+        reason_codes={**excluded_reasons, **{
+            k: str(sink.get("reason_codes", {}).get(k, ""))
+            for k in outcomes if sink.get("reason_codes", {}).get(k)
+        }},
+    )
     successful = settlement["successful_keys"]
+    # Nothing actually ran (all excluded / empty eligible): never report
+    # completed-but-unexecuted as success.
+    if rc == 0 and universe and not eligible_keys:
+        blocked_keys = sorted(excluded_outcomes)
+        return PFResult(
+            ok=False,
+            command="action run",
+            version=PF_VERSION,
+            error=PFError(
+                code=ErrorCode.OCR_UPLOAD_FAILED,
+                message=(
+                    "OCR did not run: every requested paper is blocked by a "
+                    "local source defect (no PDF, missing PDF, source conflict "
+                    "or unverifiable source) — nothing was uploaded"
+                ),
+                details={
+                    "blocked_keys": blocked_keys,
+                    "reason_codes": excluded_reasons,
+                },
+            ),
+            data={
+                "exit_code": rc,
+                **settlement,
+                "blocked_keys": blocked_keys,
+                "reason_codes": excluded_reasons,
+                "did_not_run": True,
+            },
+            successful_keys=successful,
+        )
     if rc == 0:
         return PFResult(
             ok=True,

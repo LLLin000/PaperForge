@@ -179,6 +179,8 @@ def run_action(
     """
     spec = _require_registered(request.action_id)
     validate_scope(spec, request.scope)
+    if request.redo and (request.action_id != "ocr.run" or request.scope.kind != "papers"):
+        raise ActionError(ErrorCode.ACTION_SCOPE_INVALID.value, "--redo requires ocr.run --scope papers", exit_code=2)
     preflight = spec.preflight(context, request)
     _require_available(preflight)
     descriptor = descriptor_for(spec, request, preflight)

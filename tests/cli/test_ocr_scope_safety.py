@@ -65,6 +65,29 @@ def scope_vault(tmp_path, monkeypatch):
     return vault, pdfs
 
 
+def test_paid_replacement_requires_explicit_selection_and_confirmation(scope_vault, monkeypatch, capsys):
+    vault, _ = scope_vault
+    base = ["--vault", str(vault), "action", "run", "ocr.run", "--redo", "--json"]
+    selected = ["--scope", "papers", "--key", "SCOPE002"]
+    calls = []
+
+    def replace_selected(_vault, keys, *, progress_callback, stop_check):
+        calls.append(keys)
+        progress_callback(keys[0])
+        return {"success_keys": [], "failed_keys": keys, "pending_keys": [], "exit_code": 1}
+
+    monkeypatch.setattr("paperforge.worker.ocr.redo_papers_for_keys", replace_selected)
+    assert main([*base, "--scope", "all", "--confirm", "ocr.run"]) == 2
+    assert main([*base, *selected]) == 3
+    assert not calls
+    capsys.readouterr()
+    assert main([*base, *selected, "--confirm", "ocr.run"]) == 1
+    assert calls == [["SCOPE002"]]
+    events = [json.loads(row) for row in capsys.readouterr().out.splitlines()]
+    assert events[-1]["event"] == "error"
+    assert events[-1]["result"]["data"]["failed_keys"] == ["SCOPE002"]
+
+
 @pytest.mark.parametrize(
     "argv",
     [
@@ -574,18 +597,12 @@ def test_partial_success_survives_blocked_batch(scope_vault, capsys) -> None:
             response=type("R", (), {"status_code": 401, "text": "invalid token"})(),
         )
 
-    page = {
-        "layoutParsingResults": [{
-            "prunedResult": {
-                "width": 600, "height": 800,
-                "parsing_res_list": [
-                    {"block_label": "doc_title", "block_content": "Scope one", "block_bbox": [0, 0, 100, 20], "block_order": 0},
-                    {"block_label": "text", "block_content": "Body", "block_bbox": [0, 40, 100, 80], "block_order": 1},
-                ],
-            }
-        }]
-    }
-    result_text = json.dumps({"result": page})
+    # Genuinely valid payload (same shape as the batch-stress oracle): the
+    # previous two-block toy page fails the strict adapter validation and
+    # would turn a real success into a postprocess failure.
+    from tests.test_ocr_batch_stress import _valid_jsonl_result
+
+    result_text = _valid_jsonl_result("SCOPE001")
 
     with responses.RequestsMock(assert_all_requests_are_fired=False) as http:
         http.add_callback(

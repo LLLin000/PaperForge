@@ -68,7 +68,14 @@ def _tiny_payload() -> list[dict]:
                     {
                         "block_id": 2,
                         "block_label": "text",
-                        "block_content": "Body text for replay.",
+                        # Long enough that the rendered fulltext clears the
+                        # validate_ocr_meta acceptance floor (>=500 bytes);
+                        # a sub-floor fixture is done_incomplete by contract.
+                        "block_content": (
+                            "Body text for replay. " * 30
+                            + "The quick brown fox jumps over the lazy dog repeatedly "
+                            + "so the rendered fulltext is a realistic multi-hundred-byte document."
+                        ),
                         "block_bbox": [0, 80, 200, 160],
                         "block_order": 1,
                     },
@@ -259,6 +266,65 @@ def test_first_ocr_then_rebuild_across_page_png_quarantine(
     _replay_across_png_quarantine(
         tmp_path, pdf_path.read_bytes(), _tiny_payload(), width=1224, height=1584
     )
+
+
+def test_legacy_rebuild_validation_failure_restores_previous_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A forced validation failure must not report success or destroy the
+    previous version: fulltext/meta are restored and the pending marker stays."""
+    _no_network(monkeypatch)
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+    from paperforge.worker import ocr as worker_ocr
+    from paperforge.worker import ocr_rebuild
+
+    monkeypatch.setattr(ocr_rebuild, "_source_issue", lambda vault, key: "")
+    monkeypatch.setattr(ocr_rebuild, "_require_free_space", lambda path: None)
+
+    pdf_path = _tiny_pdf(tmp_path / "tiny.pdf")
+    vault, payload = _assemble(tmp_path, pdf_path.read_bytes(), _tiny_payload())
+    _first_ocr(vault, payload)
+    ocr_root = _ocr_root(vault)
+    fulltext_before = (ocr_root / "fulltext.md").read_bytes()
+    meta_before = (ocr_root / "meta.json").read_bytes()
+
+    monkeypatch.setattr(
+        worker_ocr, "validate_ocr_meta", lambda paths, meta: ("done_incomplete", "forced failure")
+    )
+    outcome = ocr_rebuild._rebuild_one_paper(vault, KEY)
+
+    assert outcome["status"] == "failed"
+    assert outcome["reason"] == "validation_failed"
+    assert (ocr_root / "fulltext.md").read_bytes() == fulltext_before
+    assert (ocr_root / "meta.json").read_bytes() == meta_before
+    assert (ocr_root / "index" / "result-hash.pending").exists()
+
+
+def test_legacy_rebuild_preserves_user_edited_fulltext(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drifted (user-edited) root fulltext survives a successful legacy
+    rebuild; the machine version must not overwrite it."""
+    _no_network(monkeypatch)
+    from paperforge.worker import ocr_rebuild
+
+    monkeypatch.setattr(ocr_rebuild, "_source_issue", lambda vault, key: "")
+    monkeypatch.setattr(ocr_rebuild, "_require_free_space", lambda path: None)
+
+    pdf_path = _tiny_pdf(tmp_path / "tiny.pdf")
+    vault, payload = _assemble(tmp_path, pdf_path.read_bytes(), _tiny_payload())
+    _first_ocr(vault, payload)
+    # Force the legacy engine only for the rebuild under test (the first OCR
+    # above ran the default engine, which records zotero_key/machine hash).
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+    ocr_root = _ocr_root(vault)
+
+    fulltext = ocr_root / "fulltext.md"
+    user_marker = "\n\n[user-edit-legacy-marker]\n"
+    fulltext.write_text(fulltext.read_text(encoding="utf-8") + user_marker, encoding="utf-8")
+
+    _rebuild(vault)
+    assert user_marker in fulltext.read_text(encoding="utf-8")
 
 
 def test_real_pair_rebuild_across_page_png_quarantine(

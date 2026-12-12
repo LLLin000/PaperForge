@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -193,6 +195,29 @@ def test_partial_publish_copies_and_keeps_candidate(tmp_path: Path) -> None:
     shadow.close_candidate_conn()
     shadow.abort()
     assert not target.vector_path.exists()
+
+
+def test_partial_publish_refuses_when_disk_low(monkeypatch, tmp_path: Path) -> None:
+    """Partial publish must fail before copying when free space cannot
+    hold the candidate; live DB and candidate both stay untouched."""
+    from paperforge.embedding.build_target import BuildTargetError, partial_publish_shadow
+
+    vault = _make_vault(tmp_path)
+    live = _seed_live_db(vault)
+    candidate = live.with_suffix(".db.build")
+    shutil.copy2(str(live), str(candidate))
+    live_before = live.read_bytes()
+
+    def _low_disk(path):
+        return SimpleNamespace(total=0, used=0, free=1)
+
+    monkeypatch.setattr(shutil, "disk_usage", _low_disk)
+    with pytest.raises(BuildTargetError, match="No space left"):
+        partial_publish_shadow(candidate, live)
+
+    assert live.read_bytes() == live_before
+    assert candidate.exists()
+    assert not live.with_name(live.name + ".partial").exists()
 
 
 # ── 2. Worker failure → shadow deleted, live untouched ────────────────────

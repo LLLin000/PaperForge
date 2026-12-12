@@ -89,26 +89,33 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
     # rows-bearing path; the per-paper detail lives in `ocr pipeline-versions`.
     papers_on_current, papers_stale = ocr_pipeline_version_summary(vault, rows)
     _expected_derived = expected_derived_payload()
-    _rebuildable_stale = sum(
-        1
-        for r in rows
-        if getattr(r, "can_rebuild", False)
-        and (
-            getattr(r, "derived_stale", False)
-            or getattr(r, "meta_unreadable", False)
-            or (
-                getattr(r, "has_meta", False)
-                and getattr(r, "pipeline_version", None) != OCR_PIPELINE_VERSION
-            )
+    from paperforge.worker.ocr_maintenance import is_hard_degraded_row, rebuild_required
+
+    def _pipeline_stale(r) -> bool:
+        return (
+            str(getattr(r, "status", "") or "").lower() != "nopdf"
+            and getattr(r, "in_library", True)
+            and not str(getattr(r, "source_issue", "") or "")
+            and getattr(r, "can_rebuild", False)
+            and getattr(r, "has_meta", False)
+            and getattr(r, "pipeline_version", None) != OCR_PIPELINE_VERSION
         )
+
+    # Unified rebuild predicate (maintenance.rebuild_required) + the
+    # pipeline-version facet; library papers only, source-verified,
+    # yellow quality warnings excluded.
+    _rebuildable_stale = sum(
+        1 for r in rows if rebuild_required(r) or _pipeline_stale(r)
     )
+    _library_rows = [r for r in rows if getattr(r, "in_library", True)]
     _pipeline_summary = {
-        "total": len(rows), "on_current": papers_on_current, "stale": papers_stale,
+        "total": len(_library_rows),
+        "on_current": papers_on_current, "stale": papers_stale,
     }
     _asset_refresh = {
         "local_rebuildable": _rebuildable_stale,
         "total_stale": papers_stale,
-        "total_papers": len(rows),
+        "total_papers": len(_library_rows),
         "zero_ocr_cost": True,
         "resumable": True,
         "vector_reuse_enabled": True,
@@ -121,12 +128,89 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
         "total": len(rows),
         "unsettled": sum(getattr(r, "status", "") in ("running", "processing", "queued") for r in rows),
     }
+    # Historical OCR directories are repairable evidence, NOT library
+    # papers: excluded from every library count below.  Disjoint
+    # buckets in priority order: source_conflict > in_flight >
+    # no_pdf > pdf_missing > source_unknown > completed(parsed) >
+    # failed > blocked > pending.  Quality warnings overlap completed
+    # (a done paper may also carry a warning) and are counted apart.
+    _ocr_counts = {
+        "total_rows": 0, "with_pdf": 0, "no_pdf": 0, "pdf_missing": 0,
+        "parsed": 0, "completed": 0,
+        "pending": 0, "failed": 0, "blocked": 0, "source_conflict": 0,
+        "quality_warning": 0, "in_flight": 0, "needs_re_ocr": 0,
+        "local_rebuildable": _rebuildable_stale,
+    }
+    for row in _library_rows:
+        _ocr_counts["total_rows"] += 1
+        status = str(getattr(row, "status", "") or "").lower()
+        issue = str(getattr(row, "source_issue", "") or "")
+        health = str(getattr(row, "health", "") or "").lower()
+        if issue == "source_conflict":
+            _ocr_counts["blocked"] += 1
+            _ocr_counts["source_conflict"] += 1
+            continue
+        if status in ("queued", "running", "processing"):
+            _ocr_counts["in_flight"] += 1
+            _ocr_counts["with_pdf"] += 1
+            continue
+        if issue == "no_pdf" or status == "nopdf":
+            _ocr_counts["no_pdf"] += 1
+            continue
+        if issue == "pdf_missing":
+            _ocr_counts["pdf_missing"] += 1
+            continue
+        if issue == "source_unknown":
+            _ocr_counts["blocked"] += 1
+            continue
+        # Paid re-upload candidates (prior OCR evidence, no usable
+        # raw truth): ordinary ocr.run must not auto-retry these —
+        # only a confirmed redo spends quota.  First-parse pending
+        # papers never land here.
+        if (
+            str(getattr(row, "salvage_action", "") or "") == "re_ocr_needed"
+            and status in ("done", "done_degraded", "failed", "error", "fatal_error", "done_incomplete")
+        ):
+            _ocr_counts["needs_re_ocr"] += 1
+            _ocr_counts["with_pdf"] += 1
+            continue
+        _ocr_counts["with_pdf"] += 1
+        if status in ("done", "done_degraded"):
+            _ocr_counts["parsed"] += 1
+            _ocr_counts["completed"] += 1
+            if (
+                status == "done_degraded"
+                or health in ("yellow", "red")
+                or getattr(row, "degraded_reasons", None)
+            ):
+                _ocr_counts["quality_warning"] += 1
+        elif status in ("failed", "error", "fatal_error", "retryable_error"):
+            _ocr_counts["failed"] += 1
+        elif status == "blocked":
+            _ocr_counts["blocked"] += 1
+        elif status == "pending" or getattr(row, "display_action", "") == "run_ocr":
+            _ocr_counts["pending"] += 1
+    _ocr_summary = {
+        "total": _ocr_counts["total_rows"],
+        "completed": _ocr_counts["completed"],
+        "blocked": _ocr_counts["blocked"],
+        "quality_warning": _ocr_counts["quality_warning"],
+        "failed": _ocr_counts["failed"],
+        "in_flight": _ocr_counts["in_flight"],
+        "pending": _ocr_counts["pending"],
+        "no_pdf": _ocr_counts["no_pdf"],
+        "pdf_missing": _ocr_counts["pdf_missing"],
+        "source_conflict": _ocr_counts["source_conflict"],
+        "needs_re_ocr": _ocr_counts["needs_re_ocr"],
+    }
     _build_envelope = build_envelope
 
     def _wrap(*args, **kwargs):
         env = _build_envelope(*args, **kwargs)
         env["pipeline_version_summary"] = _pipeline_summary
         env["asset_refresh"] = _asset_refresh
+        env["ocr_counts"] = _ocr_counts
+        env["ocr_summary"] = _ocr_summary
         if historical_activity["unsettled"]:
             env["historical_activity"] = historical_activity
         return env
@@ -142,14 +226,8 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
         notices=notices, ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
 
     # Persisted provider/local records do not prove a live local worker.
-    total = len(rows)
-    # Papers with no OCR output (the actionable set the run action would
-    # process).  Counted from the rows so the number matches the OCR list.
-    pending_rows = sum(
-        1 for r in rows
-        if getattr(r, 'status', '') == 'pending'
-        or getattr(r, 'display_action', '') == 'run_ocr'
-    )
+    total = _ocr_counts["parsed"]
+    pending_rows = _ocr_counts["pending"]
     act_state = "idle"
     act_label = None
     act_progress = None
@@ -190,7 +268,9 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
     _n_pending = int(_lin_details.get("not_started", 0)) + int(
         _lin_details.get("raw_missing", 0)
     )
-    _n_nopdf = int(_lin_details.get("no_pdf", 0))
+    _n_nopdf = int(_lin_details.get("no_pdf", 0)) or _ocr_counts["no_pdf"]
+    _n_pdf_missing = int(_lin_details.get("pdf_missing", 0)) or _ocr_counts["pdf_missing"]
+    _n_conflict = int(_lin_details.get("source_conflict", 0)) or _ocr_counts["source_conflict"]
 
     if _n_failed:
         return _wrap(module="ocr", capability_state="needs_action", severity="warning",
@@ -230,14 +310,29 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
         activity_state=act_state, activity_label=act_label, activity_progress=act_progress,
         notices=notices, ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
 
-    if _n_pending:
+    if _n_conflict:
+        return _wrap(module="ocr", capability_state="needs_action", severity="warning",
+        reason_code="ocr.source_conflict",
+        reason_text=f"Source evidence conflicts for {_n_conflict} paper(s) — review the PDF attachment in Zotero, then re-sync; OCR will not use a conflicting source",
+        user_state=USER_STATE_ACTION_REQUIRED, capability_kind=CAPABILITY_OPTIONAL,
+        maintenance_eligible=True, user_visible_failure=True,
+        user_impact="Papers with conflicting sources are blocked until the attachment is reviewed",
+        action_primary=build_action_primary(
+            action_id="ocr.report_issue",
+            verb="investigate", label="Report OCR issue",
+            safety_class=SAFETY_SAFE, scope="selection", scope_count=_n_conflict,
+        ),
+        activity_state=act_state, activity_label=act_label, activity_progress=act_progress,
+        notices=notices, ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
+
+    if _n_pending or (pending_rows and (_n_nopdf or _n_pdf_missing)):
         # NOT a defect: a library where some papers have not been processed
         # yet is normal and the processed papers are fully searchable.  The
         # module reports ready with an informational notice; the module
         # detail offers "Run OCR" as an ordinary action.
         _unprocessed = pending_rows or _n_pending
         _pending_notice = (
-            f"{_unprocessed} of {total} papers have no OCR output yet "
+            f"{_unprocessed} of {_ocr_counts['with_pdf']} papers have no OCR output yet "
             "— run OCR when you want them processed"
         )
         return _wrap(module="ocr", capability_state="ready", severity="ok",
@@ -249,39 +344,56 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
         activity_state=act_state, activity_label=act_label, activity_progress=act_progress,
         ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
 
-    if _n_nopdf:
+    if _n_nopdf or _n_pdf_missing:
+        _parts = []
+        if _n_nopdf:
+            _parts.append(f"{_n_nopdf} paper(s) have no PDF source — add the file to run OCR")
+        if _n_pdf_missing:
+            _parts.append(f"{_n_pdf_missing} paper(s) record a PDF attachment whose file is missing — re-download or re-sync it")
         return _wrap(module="ocr", capability_state="needs_action", severity="warning",
-        reason_code="ocr.no_pdf",
-        reason_text=f"{_n_nopdf} paper(s) have no PDF source — add the file to run OCR",
+        reason_code=("ocr.pdf_missing" if _n_pdf_missing and not _n_nopdf else "ocr.no_pdf"),
+        reason_text="; ".join(_parts),
         user_state=USER_STATE_ACTION_REQUIRED, capability_kind=CAPABILITY_OPTIONAL,
         notices=notices, ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
 
 
     KNOWN_ACTIONS = frozenset({'retry_ocr', 'upgrade_legacy', 'rebuild_result', 'run_ocr', 'none'})
 
+    # Library papers only: historical dirs never drive module state.
+    # Source-blocked rows (any source_issue) are excluded from repair
+    # branches — they surface via the conflict/no-pdf branches above.
+    def _repairable(r) -> bool:
+        return not str(getattr(r, "source_issue", "") or "")
+
     has_failed = any(
         (r.status == "failed" or r.health == "red" or
          getattr(r, 'display_action', '') in ('retry_ocr', 'upgrade_legacy'))
         and getattr(r, 'display_action', '') != 'rebuild_result'
         and (getattr(r, 'can_redo', False) or getattr(r, 'display_action', '') in ('retry_ocr', 'upgrade_legacy'))
-        for r in rows
+        for r in _library_rows
+        if _repairable(r)
     )
     has_redo = any(
         getattr(r, 'display_action', '') in ('retry_ocr', 'upgrade_legacy') or
         (not hasattr(r, 'display_action') and (
             getattr(r, 'recommended_action', '') == 'redo' or getattr(r, 'can_redo', False)
         ))
-        for r in rows
+        for r in _library_rows
+        if _repairable(r)
     )
+    # Hard degraded only: yellow quality warnings (display may still
+    # say rebuild_result on legacy/stub rows) are NOT must-fix here.
     has_degraded = any(
         getattr(r, 'display_action', '') == 'rebuild_result'
-        for r in rows
+        and is_hard_degraded_row(r)
+        for r in _library_rows
+        if _repairable(r)
     )
     has_unexpected = any(
         hasattr(r, 'display_severity') and r.display_severity == 'actionable'
         and hasattr(r, 'display_action') and r.display_action
         and r.display_action not in KNOWN_ACTIONS
-        for r in rows
+        for r in _library_rows
     )
 
     # ── Priority: redo > run > rebuild_derived > investigate ──
@@ -309,16 +421,9 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
         activity_state=act_state, activity_label=act_label, activity_progress=act_progress,
         notices=notices, ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
 
-    # Pending rows → run action (run before rebuild/investigate)
-    # Count the pending ROWS: the message used `total`, so a vault with 949
-    # finished papers and 19 pending ones claimed all of them were pending.
-    pending_rows = sum(
-        1 for r in rows
-        if getattr(r, 'status', '') == 'pending' or getattr(r, 'display_action', '') == 'run_ocr'
-    )
     if pending_rows:
         _fallback_notice = (
-            f"{pending_rows} of {total} papers have no OCR output yet "
+            f"{pending_rows} of {_ocr_counts['with_pdf']} papers have no OCR output yet "
             "— run OCR when you want them processed"
         )
         return _wrap(module="ocr", capability_state="ready", severity="ok",
@@ -361,10 +466,10 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
         (r.status == "failed" or r.health == "red")
         and getattr(r, 'display_action', 'none') in ('none', None, '')
         and not getattr(r, 'can_redo', False)
-        for r in rows
+        for r in _library_rows
     )
     if has_dead_end:
-        dead_count = sum(1 for r in rows if (r.status == "failed" or r.health == "red")
+        dead_count = sum(1 for r in _library_rows if (r.status == "failed" or r.health == "red")
                          and getattr(r, 'display_action', 'none') in ('none', None, '')
                          and not getattr(r, 'can_redo', False))
         return _wrap(module="ocr", capability_state="needs_action", severity="warning",
@@ -429,6 +534,8 @@ def ocr_pipeline_version_summary(vault: Path, rows) -> tuple[int, int]:
     ocr_root = paperforge_paths(vault).get("ocr")
     if ocr_root and ocr_root.exists():
         for r in rows:
+            if not getattr(r, "in_library", True):
+                continue
             has_meta_attr = getattr(r, "has_meta", None)
             if has_meta_attr is not None:
                 if not has_meta_attr:

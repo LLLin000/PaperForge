@@ -5,7 +5,7 @@ from pathlib import Path
 
 from paperforge.actions.chain import _auto_inline
 from paperforge.actions.registry import ACTION_REGISTRY, _ocr_rebuild_derived_handler
-from paperforge.actions.types import ActionContext, ActionRequest, AllScope
+from paperforge.actions.types import ActionContext, ActionRequest, AllScope, PapersScope
 from paperforge.worker.ocr_versions import (
     OCR_PIPELINE_VERSION,
     expected_derived_payload,
@@ -73,6 +73,7 @@ def test_probe_ocr_reports_asset_refresh_and_preserves_summary_shape(
             self.pipeline_version = OCR_PIPELINE_VERSION
             self.derived_stale = stale
             self.can_rebuild = can_rebuild
+            self.in_library = True
 
     rows = [
         _Row("K_CUR", stale=False, can_rebuild=True),
@@ -105,6 +106,30 @@ def test_probe_ocr_reports_asset_refresh_and_preserves_summary_shape(
     assert env["asset_refresh"]["zero_ocr_cost"] is True
     assert env["asset_refresh"]["resumable"] is True
     assert env["asset_refresh"]["vector_reuse_enabled"] is True
+
+    # A historical directory and a missing attachment are not eligible, even
+    # if an old maintenance action still says run_ocr.
+    for key, status in (("LOST", "nopdf"), ("WAIT", "pending"), ("OLD", "pending")):
+        row = _Row(key, stale=False, can_rebuild=False)
+        row.status = status
+        row.display_action = "run_ocr"
+        row.in_library = key != "OLD"
+        rows.append(row)
+    env = probe_ocr(vault, lineage={"papers": {}})
+    assert env["ocr_counts"] == {
+        "total_rows": 4, "with_pdf": 3, "no_pdf": 1, "pdf_missing": 0,
+        "parsed": 2, "completed": 2,
+        "pending": 1, "failed": 0, "blocked": 0, "source_conflict": 0,
+        "quality_warning": 0, "in_flight": 0, "needs_re_ocr": 0,
+        "local_rebuildable": 1,
+    }
+    assert env["ocr_summary"]["completed"] == 2
+    assert env["ocr_summary"]["total"] == 4
+    assert "1 of 3" in env["reason"]["text"]
+    rows[-2].status = "failed"
+    counts = probe_ocr(vault, lineage={"papers": {}})["ocr_counts"]
+    assert counts["pending"] == 0
+    assert counts["failed"] == 1
 
 
 def test_ocr_rebuild_derived_all_scope_is_stale_first_and_resumable(
@@ -162,6 +187,104 @@ def test_ocr_rebuild_derived_all_scope_is_stale_first_and_resumable(
     assert called_keys == []
     assert res2.data["rebuilt"] == []
     assert res2.data["already_current"] == 3
+
+
+class _StubRow:
+    def __init__(self, key: str, **kw) -> None:
+        self.key = key
+        self.status = kw.get("status", "done")
+        self.health = kw.get("health", "green")
+        self.display_action = kw.get("display_action", "none")
+        self.degraded_reasons = kw.get("degraded_reasons", [])
+        self.derived_stale = kw.get("derived_stale", False)
+        self.can_rebuild = kw.get("can_rebuild", True)
+        self.in_library = kw.get("in_library", True)
+        self.source_issue = kw.get("source_issue", "")
+
+
+def test_rebuild_papers_yellow_explicit_trusted(tmp_path: Path, monkeypatch) -> None:
+    """Explicit (Rust-dispatched) keys are trusted even when yellow:
+    a rule hit / version staleness can legitimately be yellow.
+    (Auto scope=all still treats yellow-only as quality warning —
+    see test_w1_fixes... below.)"""
+    ctx = ActionContext(vault=tmp_path, config={"schema_version": 2}, paths={})
+    rows = [_StubRow("K_YEL", health="yellow", display_action="rebuild_result")]
+    monkeypatch.setattr(
+        "paperforge.worker.ocr_maintenance.collect_maintenance_rows",
+        lambda v, include_drift=False, keys=None: rows,
+    )
+    called: list[str] = []
+    monkeypatch.setattr(
+        "paperforge.worker.ocr_rebuild.run_derived_rebuild_for_keys",
+        lambda v, ks, **kw: called.extend(ks) or {"success_keys": list(ks), "failed_keys": [], "skipped": []},
+    )
+    req = ActionRequest(action_id="ocr.rebuild_derived", scope=PapersScope(("K_YEL",)))
+    res = _ocr_rebuild_derived_handler(ctx, req)
+    assert res.ok is True
+    assert called == ["K_YEL"]
+    assert res.data["rebuilt"] == ["K_YEL"]
+
+
+def test_rebuild_papers_red_salvage_current_explicit(tmp_path: Path, monkeypatch) -> None:
+    """Real isolation case: healthy-file red papers (salvage=current)
+    dispatched by Rust as local_rebuild MUST rebuild — salvage=current
+    proves files exist, not rule/quality currency."""
+    ctx = ActionContext(vault=tmp_path, config={"schema_version": 2}, paths={})
+    row = _StubRow("K_RED", health="red", status="done_degraded", display_action="rebuild_result")
+    row.salvage_action = "current"
+    row.has_raw = True
+    monkeypatch.setattr(
+        "paperforge.worker.ocr_maintenance.collect_maintenance_rows",
+        lambda v, include_drift=False, keys=None: [row],
+    )
+    called: list[str] = []
+    monkeypatch.setattr(
+        "paperforge.worker.ocr_rebuild.run_derived_rebuild_for_keys",
+        lambda v, ks, **kw: called.extend(ks) or {"success_keys": list(ks), "failed_keys": [], "skipped": []},
+    )
+    req = ActionRequest(action_id="ocr.rebuild_derived", scope=PapersScope(("K_RED",)))
+    res = _ocr_rebuild_derived_handler(ctx, req)
+    assert res.ok is True
+    assert called == ["K_RED"]
+    assert res.data["already_current"] == 0
+
+
+def test_rebuild_papers_source_conflict_did_not_run(tmp_path: Path, monkeypatch) -> None:
+    ctx = ActionContext(vault=tmp_path, config={"schema_version": 2}, paths={})
+    rows = [_StubRow("K_CONF", status="done_degraded", source_issue="source_conflict")]
+    monkeypatch.setattr(
+        "paperforge.worker.ocr_maintenance.collect_maintenance_rows",
+        lambda v, include_drift=False, keys=None: rows,
+    )
+    called: list[str] = []
+    monkeypatch.setattr(
+        "paperforge.worker.ocr_rebuild.run_derived_rebuild_for_keys",
+        lambda v, ks, **kw: called.extend(ks) or {"success_keys": [], "failed_keys": [], "skipped": []},
+    )
+    req = ActionRequest(action_id="ocr.rebuild_derived", scope=PapersScope(("K_CONF",)))
+    res = _ocr_rebuild_derived_handler(ctx, req)
+    assert res.ok is False
+    assert called == []
+    assert res.data["did_not_run"] is True
+    assert res.data["blocked"] == ["K_CONF"]
+
+
+def test_ocr_run_all_without_index_requires_sync(tmp_path: Path, monkeypatch) -> None:
+    from paperforge.actions.registry import _ocr_run_handler
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    called: list = []
+    monkeypatch.setattr(
+        "paperforge.worker.ocr.run_ocr",
+        lambda *a, **kw: called.append(a) or 0,
+    )
+    ctx = ActionContext(vault=vault, config={}, paths={})
+    res = _ocr_run_handler(ctx, ActionRequest(action_id="ocr.run", scope=AllScope()))
+    assert res.ok is False
+    assert called == []
+    assert res.data["did_not_run"] is True
+    assert "sync" in (res.error.message if res.error else "")
 
 
 def test_follow_auto_inline_respects_local_vs_destructive_and_remote_gates() -> None:

@@ -100,6 +100,7 @@ mod win_ffi {
     #[link(name = "kernel32")]
     extern "system" {
         pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn GetDiskFreeSpaceExW(path: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
         pub fn K32GetProcessMemoryInfo(
             process: *mut c_void,
             ppsmem_counters: *mut ProcessMemoryCounters,
@@ -488,9 +489,25 @@ pub fn kill_process_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
+#[cfg(windows)]
+pub(crate) fn require_space(dir: &Path, required: u64) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: wide is NUL-terminated and available is valid for the call.
+    let ok = unsafe {
+        win_ffi::GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    if ok == 0 { return Err(io::Error::last_os_error()); }
+    if available < required { return Err(io::Error::from_raw_os_error(112)); }
+    Ok(())
+}
+
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
+        #[cfg(windows)]
+        require_space(parent, data.len() as u64)?;
     }
     let file_name = path
         .file_name()
@@ -508,8 +525,11 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
             .write(true)
             .create_new(true)
             .open(&tmp_path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+        if let Err(err) = f.write_all(data).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
 
     #[cfg(unix)]

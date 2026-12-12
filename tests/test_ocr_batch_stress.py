@@ -165,6 +165,26 @@ def _setup_vault_papers(tmp_path: Path, specs: list[dict]) -> tuple[Path, dict[s
     (paths["exports"] / "Orthopedics.json").write_text(
         json.dumps(export_rows), encoding="utf-8"
     )
+    # Canonical formal-library index (post-sync truth): source gating
+    # reads ONLY this (+ locks), never the exports above.  pdf_path is
+    # the recorded locator even when the file itself was not created
+    # (ACT_MISSING -> pdf_missing); has_pdf=False -> no_pdf.
+    from paperforge.worker.asset_index import build_envelope, get_index_path
+
+    index_items = [
+        {
+            "zotero_key": row["key"],
+            "title": row["title"],
+            "has_pdf": bool(row["attachments"]),
+            "pdf_path": row["attachments"][0]["path"] if row["attachments"] else "",
+        }
+        for row in export_rows
+    ]
+    index_path = get_index_path(vault)
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    index_path.write_text(
+        json.dumps(build_envelope(index_items)), encoding="utf-8"
+    )
     return vault, paths
 
 
@@ -332,17 +352,21 @@ class TestOcrBatchStress:
         for ok_key in (
             "P01_ALREADY_DONE",
             "P02_DONE_DEGRADED",
-            "P03_DONE_INCOMPLETE",
             "P07_PREQUEUED_OK",
             "P13_PROVIDER_RETRY_OK",
             "P16_TAIL_PENDING_OK",
         ):
             assert per_key[ok_key] in ("done", "done_degraded"), f"{ok_key} landed in {per_key[ok_key]}"
 
-        # Already done papers were NOT re-uploaded:
+        # Already done papers were NOT re-uploaded; a tiny done with no
+        # remote job blocks for review and must NEVER auto-upload:
         assert "P01_ALREADY_DONE" not in upload_counts
         assert "P02_DONE_DEGRADED" not in upload_counts
-        assert upload_counts["P03_DONE_INCOMPLETE"] == 1
+        assert "P03_DONE_INCOMPLETE" not in upload_counts
+        assert per_key["P03_DONE_INCOMPLETE"] == "blocked"
+        p03_meta = json.loads((paths["ocr"] / "P03_DONE_INCOMPLETE" / "meta.json").read_text(encoding="utf-8"))
+        assert p03_meta["error_stage"] == "result"
+        assert not p03_meta.get("ocr_job_id")
         assert upload_counts["P13_PROVIDER_RETRY_OK"] == 2
         assert upload_counts["P14_PROVIDER_FATAL_3X"] == 3
         assert upload_counts["P16_TAIL_PENDING_OK"] == 1
@@ -437,6 +461,9 @@ class TestOcrBatchStress:
         assert len(settled) == 3
 
         # Pass 2: resume without stop — all 12 settle with zero duplicate uploads.
+        # Explicit resume scope: a plain run targets only papers whose
+        # Literature note exists with do_ocr (production selection-sync
+        # creates the rest; this test mocks it), so resume must name keys.
         sink2: dict = {}
         with (
             patch("paperforge.worker.ocr.requests.post", side_effect=_fake_post),
@@ -445,7 +472,12 @@ class TestOcrBatchStress:
             patch("paperforge.worker.sync.run_selection_sync"),
             patch("paperforge.worker.sync.run_index_refresh"),
         ):
-            rc2 = run_ocr(vault, no_progress=True, result_sink=sink2)
+            rc2 = run_ocr(
+                vault,
+                no_progress=True,
+                selected_keys={f"K{i:02d}" for i in range(1, 13)},
+                result_sink=sink2,
+            )
 
         assert rc2 == 0
         assert all(sink2["per_key"][f"K{i:02d}"] in ("done", "done_degraded") for i in range(1, 13))

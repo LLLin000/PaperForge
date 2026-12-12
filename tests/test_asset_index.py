@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import filelock
 import pytest
@@ -145,6 +147,21 @@ class TestAtomicWriteIndex:
         target.write_text(json.dumps({"old": "data"}), encoding="utf-8")
         atomic_write_index(target, {"new": "data"})
         assert json.loads(target.read_text(encoding="utf-8")) == {"new": "data"}
+
+    def test_refuses_write_when_disk_low(self, monkeypatch, tmp_path: Path) -> None:
+        """Low free space fails before the temp file replaces the index."""
+        target = tmp_path / "existing.json"
+        target.write_text(json.dumps({"old": "data"}), encoding="utf-8")
+
+        def _low_disk(path):
+            return SimpleNamespace(total=0, used=0, free=1)
+
+        monkeypatch.setattr(shutil, "disk_usage", _low_disk)
+        with pytest.raises(OSError):
+            atomic_write_index(target, {"items": [{"key": "needs-space"}]})
+
+        assert json.loads(target.read_text(encoding="utf-8")) == {"old": "data"}
+        assert list(tmp_path.glob("*.tmp")) == []
 
     def test_lock_timeout(self, tmp_path: Path) -> None:
         """Second concurrent writer raises filelock.Timeout."""

@@ -119,3 +119,39 @@ def test_assess_and_sync_extracts_versioning_and_health_signals(tmp_path: Path) 
     ).fetchone()
     conn.close()
     assert row == ("{}", expected_flags)
+
+
+def test_plan_refresh_includes_uncatalogued_papers_and_preserves_quarantine(tmp_path: Path) -> None:
+    from paperforge.services.vault_engine import refresh_ocr_plan
+    from tests.conftest import canonical_test_config
+
+    canonical_test_config(tmp_path, system_dir=".paperforge")
+    idx = tmp_path / ".paperforge" / "indexes"
+    idx.mkdir(parents=True, exist_ok=True)
+    (idx / "formal-library.json").write_text(json.dumps({"items": [
+        {"zotero_key": "MISSING1", "has_pdf": True, "pdf_path": "gone.pdf"},
+        {"zotero_key": "QUEUED01", "has_pdf": True, "pdf_path": "original.pdf"},
+    ]}), encoding="utf-8")
+    paper = idx.parent / "ocr" / "QUEUED01"
+    paper.mkdir(parents=True)
+    (paper / "meta.json").write_text(json.dumps({
+        "ocr_status": "queued", "error_stage": "result", "ocr_job_id": "not-for-export",
+    }), encoding="utf-8")
+    db = sqlite3.connect(idx / "paperforge.db")
+    ensure_schema(db)
+    db.executemany("INSERT INTO papers(zotero_key,title,has_pdf,pdf_path) VALUES(?,'paper',?,?)",
+                   [("MISSING1", 1, "gone.pdf"), ("QUEUED01", 1, "original.pdf"), ("NONE0001", 0, "")])
+    db.execute("INSERT INTO ocr_catalog(zotero_key,upgrade_failed_sig,updated_at) VALUES('QUEUED01','old','')")
+    db.commit()
+    assert refresh_ocr_plan(tmp_path)["refreshed"] == 2
+    assert refresh_ocr_plan(tmp_path)["refreshed"] == 0
+    facts = dict(db.execute("SELECT zotero_key,plan_facts_json FROM ocr_catalog"))
+    assert "NONE0001" not in facts
+    assert json.loads(facts["MISSING1"])["source_issue"] == "pdf_missing"
+    assert json.loads(facts["QUEUED01"])["has_job"] is True
+    assert "not-for-export" not in facts["QUEUED01"]
+    assert db.execute("SELECT upgrade_failed_sig FROM ocr_catalog WHERE zotero_key='QUEUED01'").fetchone() == ("old",)
+    db.execute("UPDATE papers SET pdf_path='new.pdf' WHERE zotero_key='MISSING1'")
+    db.commit()
+    assert refresh_ocr_plan(tmp_path)["refreshed"] == 1
+    db.close()

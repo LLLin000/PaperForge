@@ -73,48 +73,103 @@ def normalize_attachment_path(path: str, zotero_dir: Path | None = None) -> tupl
     return (f"storage:{norm}", bbt_path_raw, zotero_storage_key)
 
 
-def identify_main_pdf(attachments: list[dict]) -> tuple[dict | None, list[dict]]:
+def _pdf_attachments(attachments: list[dict]) -> list[dict]:
+    return [a for a in attachments if isinstance(a, dict) and a.get("contentType") == "application/pdf"]
+
+
+def _stable_key(att: dict) -> tuple[str, str, str]:
+    """Deterministic tie-break identity: same attachments → same pick, any input order."""
+    return (
+        str(att.get("path", "")),
+        str(att.get("zotero_storage_key", "")),
+        str(att.get("key") or att.get("itemKey") or ""),
+    )
+
+
+def _locked_attachment(pdf_attachments: list[dict], locked: str | None) -> dict | None:
+    """Attachment matching an explicit lock (locator, storage key, or attachment key)."""
+    if not locked:
+        return None
+    for att in pdf_attachments:
+        if locked in (
+            str(att.get("path", "")),
+            str(att.get("zotero_storage_key", "")),
+            str(att.get("key") or ""),
+            str(att.get("itemKey") or ""),
+        ):
+            return att
+    return None
+
+
+def main_pdf_is_ambiguous(attachments: list[dict], locked: str | None = None) -> bool:
+    """True when >1 PDF has no strong signal (unique title=="PDF" or unique largest size)."""
+    pdf_attachments = _pdf_attachments(attachments)
+    if len(pdf_attachments) < 2 or _locked_attachment(pdf_attachments, locked) is not None:
+        return False
+    if sum(1 for a in pdf_attachments if a.get("title") == "PDF") == 1:
+        return False
+    sizes = sorted((a.get("size", 0) or 0) for a in pdf_attachments)
+    sizes.sort(reverse=True)
+    return not (sizes[0] > 0 and sizes[0] > sizes[1])
+
+
+def identify_main_pdf(
+    attachments: list[dict], locked: str | None = None
+) -> tuple[dict | None, list[dict]]:
     """Identify the main PDF and supplementary materials from attachments.
 
     Uses a hybrid three-priority strategy (Decision D-02):
+    0. Explicit lock (``locked`` locator/storage-key/attachment-key), when it
+       matches an attachment — see ``worker.ocr_source.locked_main_pdf``.
     1. Primary: attachment.title == "PDF" AND contentType == "application/pdf"
     2. Fallback heuristic: largest file by size (if available), else shortest title
     3. Final fallback: first PDF attachment in the list
 
+    Ties always break on a stable identity key (path, storage key, key), so
+    the same attachment set selects the same main PDF regardless of source
+    order. When no strong signal exists the pick is still deterministic but
+    :func:`main_pdf_is_ambiguous` reports it for the caller to flag.
+
     Args:
         attachments: List of attachment dicts from load_export_rows().
+        locked: Optional explicit main-PDF locator/key from the vault lock.
 
     Returns:
         Tuple of (main_pdf_attachment, supplementary_attachments).
         main_pdf_attachment may be None if no PDFs found.
         supplementary_attachments is a list of all other PDF attachments.
     """
-    pdf_attachments = [a for a in attachments if isinstance(a, dict) and a.get("contentType") == "application/pdf"]
+    pdf_attachments = _pdf_attachments(attachments)
 
     if not pdf_attachments:
         return (None, [])
 
-    # Priority 1: Title exactly equals "PDF"
-    for att in pdf_attachments:
-        if att.get("title") == "PDF":
-            main = att
-            supplementary = [a for a in pdf_attachments if a is not main]
-            return (main, supplementary)
+    def _split(main: dict) -> tuple[dict, list[dict]]:
+        return (main, [a for a in pdf_attachments if a is not main])
+
+    # Priority 0: explicit lock
+    locked_att = _locked_attachment(pdf_attachments, locked)
+    if locked_att is not None:
+        return _split(locked_att)
+
+    # Priority 1: Title exactly equals "PDF" (stable pick when several)
+    titled_pdf = [a for a in pdf_attachments if a.get("title") == "PDF"]
+    if titled_pdf:
+        return _split(min(titled_pdf, key=_stable_key))
 
     # Priority 2: Largest file by size (if size field is available and differentiated)
-    sized = [(a, a.get("size", 0) or 0) for a in pdf_attachments]
-    sized.sort(key=lambda x: x[1], reverse=True)
-    if sized and sized[0][1] > 0 and (len(sized) == 1 or sized[0][1] > sized[1][1]):
-        main = sized[0][0]
-        supplementary = [a for a in pdf_attachments if a is not main]
-        return (main, supplementary)
+    sized = sorted(pdf_attachments, key=lambda a: (-(a.get("size", 0) or 0), *_stable_key(a)))
+    if sized and (sized[0].get("size", 0) or 0) > 0 and (
+        len(sized) == 1 or (sized[0].get("size", 0) or 0) > (sized[1].get("size", 0) or 0)
+    ):
+        return _split(sized[0])
 
-    # Priority 2b (sizes equal or unavailable): shortest title
-    titled = [(a, len(str(a.get("title", "")))) for a in pdf_attachments]
-    titled.sort(key=lambda x: x[1])
-    main = titled[0][0]
-    supplementary = [a for a in pdf_attachments if a is not main]
-    return (main, supplementary)
+    # Priority 2b (sizes equal or unavailable): shortest title, stable tie-break
+    main = min(
+        pdf_attachments,
+        key=lambda a: (len(str(a.get("title", ""))), str(a.get("title", "")), *_stable_key(a)),
+    )
+    return _split(main)
 
 
 def extract_authors(item: dict) -> list[str]:
@@ -215,7 +270,7 @@ def detect_bbt_export_problem(path: Path) -> str | None:
     return _check_bbt_export_data(data, path.name)
 
 
-def load_export_rows(path: Path) -> list[dict]:
+def load_export_rows(path: Path, main_pdf_locks: dict[str, str] | None = None) -> list[dict]:
     data = read_json(path)
     problem = _check_bbt_export_data(data, path.name)
     if problem:
@@ -248,7 +303,10 @@ def load_export_rows(path: Path) -> list[dict]:
                         "size": attachment.get("size", 0) or 0,
                     }
                 )
-            main_pdf, supplementary_pdfs = identify_main_pdf(attachments)
+            _item_key = str(item.get("key") or item.get("itemKey", "") or "").strip()
+            _lock = (main_pdf_locks or {}).get(_item_key) or None
+            main_pdf, supplementary_pdfs = identify_main_pdf(attachments, locked=_lock)
+            selection_conflict = main_pdf_is_ambiguous(attachments, locked=_lock)
             pdf_path = main_pdf["path"] if main_pdf else ""
             bbt_path_raw = main_pdf["bbt_path_raw"] if main_pdf else ""
             zotero_storage_key = main_pdf["zotero_storage_key"] if main_pdf else ""
@@ -273,6 +331,8 @@ def load_export_rows(path: Path) -> list[dict]:
                     "collections": resolve_item_collection_paths(item, collection_lookup),
                     "attachments": attachments,
                     "pdf_path": pdf_path,
+                    "pdf_selection_conflict": selection_conflict,
+                    "locked_main_pdf": bool(_lock and main_pdf is not None and _locked_attachment(attachments, _lock) is main_pdf),
                     "supplementary": supplementary,
                     "attachment_count": attachment_count,
                     "bbt_path_raw": bbt_path_raw,

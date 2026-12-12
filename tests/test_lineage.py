@@ -1090,6 +1090,95 @@ def test_preflight_matches_reconcile_first_frontier() -> None:
             applicability, *_ = _rule(action_id, state, key=paper.key)
             assert (applicability == "needed") is (action_id in expected)
 
+class TestOcrSourceGuardPreflight:
+    """SourceIdentity guard + yellow-warning noop in _rule/partition."""
+
+    def _fake_source(self, monkeypatch, mapping):
+        import sys
+        import types
+
+        mod = types.ModuleType("paperforge.worker.ocr_source")
+        mod.source_issue = lambda vault, key: mapping.get(key, "")  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "paperforge.worker.ocr_source", mod)
+
+    def test_source_conflict_overrides_provenance_frontier(self, tmp_path, monkeypatch) -> None:
+        from paperforge.actions.preflight_projection import _rule
+
+        self._fake_source(monkeypatch, {"K1": "source_conflict"})
+        state = {
+            "ocr": "stale", "retrieval": "current", "vector": "current",
+            "details": {"ocr": "provenance_pdf_changed"},
+        }
+        app, rc, _reason, _rec = _rule("ocr.run", state, key="K1", vault=tmp_path)
+        assert app == "blocked"
+        assert rc == "ocr.source_conflict"
+
+    def test_no_pdf_and_pdf_missing_are_distinct(self, tmp_path, monkeypatch) -> None:
+        from paperforge.actions.preflight_projection import _rule
+
+        self._fake_source(monkeypatch, {"K1": "no_pdf", "K2": "pdf_missing"})
+        state = {"ocr": "missing", "retrieval": "missing", "vector": "missing", "details": {}}
+        app1, rc1, *_ = _rule("ocr.run", state, key="K1", vault=tmp_path)
+        app2, rc2, *_ = _rule("ocr.run", state, key="K2", vault=tmp_path)
+        assert (app1, rc1) == ("not_applicable", "ocr.no_pdf")
+        assert (app2, rc2) == ("blocked", "ocr.pdf_missing")
+
+    def test_quality_warning_is_noop_for_both_ocr_actions(self) -> None:
+        from paperforge.actions.preflight_projection import _rule
+
+        state = {
+            "ocr": "current", "retrieval": "missing", "vector": "missing",
+            "details": {"ocr": "quality_warning"},
+        }
+        for action in ("ocr.run", "ocr.rebuild_derived"):
+            app, rc, *_ = _rule(action, state, key="K1")
+            assert app == "noop" and rc == "ocr.quality_warning", action
+
+    def test_partition_keeps_remote_resume_but_not_conflict(self, tmp_path, monkeypatch) -> None:
+        from paperforge.actions.preflight_projection import partition_ocr_run_keys
+
+        self._fake_source(monkeypatch, {"KCONF": "source_conflict"})
+        fake_papers = {
+            "KRESUME": {"ocr": "missing", "details": {"ocr": "queued"}},
+            "KCONF": {"ocr": "missing", "details": {"ocr": "queued"}},
+            "KOK": {"ocr": "missing", "details": {"ocr": "not_started"}},
+        }
+        monkeypatch.setattr(
+            "paperforge.lineage.observe_lineage_papers",
+            lambda vault, keys: {"papers": fake_papers},
+        )
+        eligible, excluded = partition_ocr_run_keys(tmp_path, ["KRESUME", "KCONF", "KOK"])
+        assert eligible == ["KRESUME", "KOK"]
+        assert excluded == {"KCONF": ("blocked", "ocr.source_conflict")}
+
+    def test_partition_needs_reocr_blocks_reupload_but_not_first_parse(self, tmp_path, monkeypatch) -> None:
+        """Ordinary ocr.run must not auto-spend on needs_re_ocr;
+        first-parse (pending) and remote-resume papers stay eligible."""
+        from paperforge.actions.preflight_projection import partition_ocr_run_keys
+
+        self._fake_source(monkeypatch, {})
+        fake_papers = {
+            "KRE": {"ocr": "missing", "details": {"ocr": "raw_missing"}},
+            "KNEW": {"ocr": "missing", "details": {"ocr": "not_started"}},
+            "KRESUME": {"ocr": "missing", "details": {"ocr": "queued"}},
+        }
+        monkeypatch.setattr(
+            "paperforge.lineage.observe_lineage_papers",
+            lambda vault, keys: {"papers": fake_papers},
+        )
+        monkeypatch.setattr(
+            "paperforge.worker.ocr_maintenance.catalog_facts",
+            lambda vault, keys: {
+                "KRE": {"salvage_action": "re_ocr_needed", "ocr_status": "done", "plan": {}},
+                "KNEW": {"salvage_action": "re_ocr_needed", "ocr_status": "pending", "plan": {}},
+                "KRESUME": {"salvage_action": "re_ocr_needed", "ocr_status": "done", "plan": {}},
+            },
+        )
+        eligible, excluded = partition_ocr_run_keys(tmp_path, ["KRE", "KNEW", "KRESUME"])
+        assert eligible == ["KNEW", "KRESUME"]
+        assert excluded == {"KRE": ("blocked", "ocr.needs_redo_confirmation")}
+
+
 class TestMaterializationCorrective:
     """P0-A corrective (2026-08-15 review): partial really detected,
     version_old is a flag not a failure detail, permission states emit."""

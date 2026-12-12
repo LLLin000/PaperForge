@@ -20,6 +20,17 @@ from paperforge.adapters.bbt import load_export_rows
 from paperforge.config import paperforge_paths
 from paperforge.core.fs_safe import LITERATURE_SKIP_DIRS, safe_rglob
 from paperforge.core.io import write_bytes_atomic
+
+try:
+    from paperforge.core.io import require_free_space
+except ImportError:  # StorageGuard peer module may land separately
+    def require_free_space(path: Path, *, required_bytes: int = 0) -> None:
+        probe = Path(path)
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        free = shutil.disk_usage(probe).free
+        if required_bytes > free:
+            raise OSError(28, "No space left on device", str(path))
 from paperforge.worker import sync as _sync
 from paperforge.worker._progress import progress_bar
 
@@ -154,6 +165,7 @@ from paperforge.worker.ocr_errors import (
     OCRNetworkError,
     OCRPDFResolveError,
     OCRPostprocessError,
+    OCRSourceIssueError,
     classify_ocr_error,
 )
 from paperforge.worker.ocr_figures import write_figure_inventory
@@ -222,6 +234,123 @@ def _emit_settlement_progress(
 # closed (fatal_error).  This is distinct from retry_count (transport /
 # upload retries), which never consumes a job attempt.
 MAX_OCR_JOB_ATTEMPTS = 3
+
+try:
+    from paperforge.worker.ocr_source import source_issue
+except ImportError:  # SourceIdentity peer module may land separately; resolved lazily
+    def source_issue(vault: Path, key: str) -> str:
+        from paperforge.worker.ocr_source import source_issue as _impl
+
+        return _impl(vault, key)
+
+
+def _source_issue_safe(vault: Path, key: str) -> str:
+    """Fail closed: an unverifiable source blocks plain upload (never guessed)."""
+    try:
+        return str(source_issue(vault, key) or "")
+    except Exception:  # noqa: BLE001
+        return "source_unknown"
+
+
+def _check_upload_preconditions(
+    vault: Path, key: str, space_path: Path, *, required_bytes: int = 0
+) -> None:
+    """Gate before any cloud upload: source identity + free space.
+
+    Raises OCRSourceIssueError for source problems, OSError(ENOSPC) for space."""
+    issue = _source_issue_safe(vault, key)
+    if issue:
+        raise OCRSourceIssueError(issue)
+    require_free_space(space_path, required_bytes=required_bytes)
+
+
+def _meta_snapshot(meta_path: Path):
+    """Semantic snapshot of a meta file for change detection (formatting-free)."""
+    try:
+        raw = meta_path.read_bytes() if meta_path.exists() else None
+    except OSError:
+        return None
+    if raw is None:
+        return None
+    try:
+        return json.dumps(json.loads(raw), sort_keys=True, ensure_ascii=False)
+    except (ValueError, UnicodeDecodeError):
+        return raw
+
+
+def _sync_ocr_catalog_best_effort(vault: Path, keys) -> None:
+    """Incremental catalog refresh for keys changed this run (no-op if none).
+
+    Never clears upgrade quarantine for unsuccessful records."""
+    uniq = [k for k in dict.fromkeys(str(k) for k in keys if k)]
+    if not uniq:
+        return
+    try:
+        from paperforge.services.vault_engine import sync_ocr_catalog
+
+        sync_ocr_catalog(vault, keys=uniq)
+    except Exception as exc:  # noqa: BLE001 — best-effort, but never silent
+        logger.error(
+            "OCR catalog sync FAILED for keys=%s (state NOT refreshed): %s",
+            uniq,
+            exc,
+            exc_info=True,
+        )
+
+
+_PAGE_MARKER = chr(60) + chr(33) + "-- page "
+
+
+def _rendered_page_count(fulltext_path: Path) -> int:
+    try:
+        return fulltext_path.read_text(encoding="utf-8").count(_PAGE_MARKER)
+    except (OSError, UnicodeDecodeError):
+        return 0
+
+
+def _repair_done_incomplete(paths: dict, meta: dict) -> bool:
+    """Local-only repair when artifacts are complete but meta fields were lost.
+
+    Returns True and restores done/page_count from rendered artifacts; never
+    invents a remote job or triggers an upload."""
+    key = str(meta.get("zotero_key", "") or "").strip()
+    if not key:
+        return False
+    root = paths["ocr"] / key
+    fulltext_path = root / "fulltext.md"
+    json_path = root / "json" / "result.json"
+    try:
+        if not fulltext_path.exists() or not json_path.exists():
+            return False
+        if 500 > fulltext_path.stat().st_size or 1000 > json_path.stat().st_size:
+            return False
+    except OSError:
+        return False
+    rendered = _rendered_page_count(fulltext_path)
+    if rendered == 0:
+        return False
+    meta["page_count"] = rendered
+    if str(meta.get("ocr_status", "") or "").strip().lower() not in ("done", "done_degraded"):
+        meta["ocr_status"] = "done"
+    meta["error"] = ""
+    return True
+
+
+def _postprocess_output_ok(paths: dict, key: str, page_num) -> bool:
+    """Structural check before a plain parse may be declared done."""
+    root = paths["ocr"] / key
+    fulltext_path = root / "fulltext.md"
+    json_path = root / "json" / "result.json"
+    if not fulltext_path.exists() or not json_path.exists():
+        return False
+    rendered = _rendered_page_count(fulltext_path)
+    if rendered == 0:
+        return False
+    try:
+        expected = int(page_num or 0)
+    except (TypeError, ValueError):
+        expected = 0
+    return expected == 0 or rendered == expected
 
 
 
@@ -355,6 +484,33 @@ def ensure_ocr_meta(vault: Path, row: dict) -> dict:
 
         meta["recovery_reason"] = "meta_unreadable"
         meta["recovery_at"] = _dt.now(timezone.utc).isoformat()
+        # Metadata loss alone must never auto-upload over existing artifacts:
+        # complete local artifacts repair to done, partial ones block for
+        # review (explicit redo remains the only re-upload path).
+        _root = meta_path.parent
+        _ft = _root / "fulltext.md"
+        _js = _root / "json" / "result.json"
+        if _ft.exists() and _js.exists():
+            _rendered = _rendered_page_count(_ft)
+            try:
+                _complete = (
+                    _rendered > 0
+                    and _ft.stat().st_size >= 500
+                    and _js.stat().st_size >= 1000
+                )
+            except OSError:
+                _complete = False
+            if _complete:
+                meta["ocr_status"] = "done"
+                meta["page_count"] = _rendered
+            else:
+                meta["ocr_status"] = "blocked"
+                meta["error_stage"] = "result"
+                meta["error"] = "OCR meta unreadable and local artifacts incomplete"
+        elif _ft.exists() or _js.exists():
+            meta["ocr_status"] = "blocked"
+            meta["error_stage"] = "result"
+            meta["error"] = "OCR meta unreadable and local artifacts incomplete"
         write_json(meta_path, meta)
     return meta
 
@@ -2209,13 +2365,18 @@ def postprocess_ocr_result(
             meta=meta,
             preserve_raw_result=preserve_raw_result,
         )
-    return _postprocess_ocr_result_legacy(
+    _result = _postprocess_ocr_result_legacy(
         vault,
         key,
         all_results,
         meta=meta,
         preserve_raw_result=preserve_raw_result,
     )
+    # Legacy success must not inherit a stale local quality receipt (the
+    # pfocr adapter clears quality_checked_sig the same way).
+    if isinstance(_result[4], dict):
+        _result[4].pop("quality_checked_sig", None)
+    return _result
 
 
 def _postprocess_ocr_result_legacy(
@@ -2777,6 +2938,7 @@ def _redo_one_paper_transaction(
     lit_root: Path | None,
     paths: dict,
     verbose: bool = False,
+    stop_check: Callable[[], bool] | None = None,
 ) -> str:
     """Run one paper's redo as a transaction. Returns "success" or "failed".
 
@@ -2802,6 +2964,51 @@ def _redo_one_paper_transaction(
         logger.warning("Redo: %s is nopdf - cannot redo (missing PDF), skipping", key)
         return "failed"
 
+    # Explicit redo is the only re-upload path for blocked/source-changed
+    # papers, but it still may not run against an unverifiable source or a
+    # full disk.  Check BEFORE snapshot/delete so a failure leaves the
+    # existing artifacts untouched.
+    try:
+        _check_upload_preconditions(vault, key, ocr_root or vault)
+    except OCRSourceIssueError as _exc:
+        logger.warning("Redo: %s blocked by source_issue=%s", key, _exc.issue)
+        return "failed"
+    except OSError as _exc:
+        logger.warning("Redo: %s blocked by storage: %s", key, _exc)
+        return "failed"
+
+    # Active/unconfirmed remote evidence must settle by re-poll first:
+    # deleting it here would orphan a live job and double-charge on redo.
+    # Rust-equivalent states: submission_state submitting/unconfirmed/
+    # submitted and status queued/running (incl. download_pending =
+    # queued+result stage) forbid new uploads even when the id is missing;
+    # pending/done carrying a job id, or result/download/postprocess
+    # failures with a job, may only recover by re-polling that job.
+    _existing_status = str(_existing_meta.get("ocr_status", "") or "").strip().lower()
+    _existing_stage = str(_existing_meta.get("error_stage", "") or "").strip().lower()
+    _existing_sub = str(_existing_meta.get("submission_state", "") or "").strip().lower()
+    _existing_job = str(_existing_meta.get("ocr_job_id", "") or "")
+    _done_incomplete_with_job = False
+    if _existing_job and _existing_status in ("done", "done_degraded"):
+        try:
+            _done_incomplete_with_job = validate_ocr_meta(paths, _existing_meta)[0] == "done_incomplete"
+        except Exception:  # noqa: BLE001
+            _done_incomplete_with_job = False
+    if (
+        _existing_sub in ("submitting", "unconfirmed")
+        or (_existing_sub == "submitted" and _existing_status not in ("done", "done_degraded", "failed", "fatal_error", "error"))
+        or _existing_status in ("queued", "running")
+        or (_existing_job and _existing_status == "pending")
+        or (_existing_job and _existing_stage in ("result", "download", "postprocess"))
+        or _done_incomplete_with_job
+    ):
+        logger.warning(
+            "Redo: %s has an active/recoverable remote job "
+            "(status=%s stage=%s submission=%s job=%s) - re-poll first",
+            key, _existing_status, _existing_stage, _existing_sub, bool(_existing_job),
+        )
+        return "failed"
+
     ocr_dir = ocr_root / key if ocr_root else None
 
     # ---- 1. Snapshot ----
@@ -2817,6 +3024,15 @@ def _redo_one_paper_transaction(
             logger.warning("Redo: cannot snapshot workspace fulltext %s", wf)
 
     def _rollback() -> None:
+        # Capture new remote evidence BEFORE restoring the snapshot: a job
+        # submitted (or an unconfirmed submission) during the failed redo
+        # must survive rollback so the next run re-polls it, never re-uploads.
+        _new_meta: dict = {}
+        try:
+            if meta_path and meta_path.exists():
+                _new_meta = read_json(meta_path)
+        except Exception:  # noqa: BLE001
+            _new_meta = {}
         if ocr_dir and ocr_dir.exists():
             shutil.rmtree(ocr_dir)
         if snap_dir is not None:
@@ -2841,6 +3057,46 @@ def _redo_one_paper_transaction(
             refresh_index_entry(vault, key)
         except Exception:
             logger.warning("Redo: cannot refresh index for %s after rollback", key)
+        # Merge new remote evidence into the restored meta (or re-create a
+        # minimal meta when there was no prior ocr dir to snapshot).
+        try:
+            if _new_meta and meta_path is not None:
+                if not meta_path.exists():
+                    write_json(meta_path, _new_meta)
+                else:
+                    _restored = read_json(meta_path)
+                    _old_job = str(_restored.get("ocr_job_id", "") or "")
+                    _new_job = str(_new_meta.get("ocr_job_id", "") or "")
+                    _new_sub = str(_new_meta.get("submission_state", "") or "")
+                    _jobs_changed = (_new_meta.get("provider_jobs") or []) != (
+                        _restored.get("provider_jobs") or []
+                    )
+                    if _new_sub == "submitting" or (_new_job and _new_job != _old_job) or _jobs_changed:
+                        for _f in (
+                            "submission_state", "ocr_job_id", "provider_jobs",
+                            "job_attempt", "ocr_started_at",
+                            "submission_pdf_fingerprint", "provider_batch_id",
+                            "source_page_count",
+                        ):
+                            if _f in _new_meta:
+                                _restored[_f] = _new_meta[_f]
+                        if _new_sub == "submitting":
+                            _restored.pop("ocr_job_id", None) if not _new_job else None
+                            _restored["ocr_status"] = "pending"
+                            _restored["error_stage"] = "upload"
+                            _restored["error"] = (
+                                _new_meta.get("error")
+                                or "Submission unconfirmed; do not submit again until the provider is checked."
+                            )
+                        elif _new_job and _new_job != _old_job:
+                            _restored["ocr_status"] = _new_meta.get("ocr_status") or "queued"
+                            _restored["error_stage"] = _new_meta.get("error_stage", "")
+                            _restored["error"] = _new_meta.get("error", "")
+                            _restored["last_error"] = _new_meta.get("last_error")
+                        write_json(meta_path, _restored)
+        except Exception:
+            logger.warning("Redo: cannot preserve new remote evidence for %s after rollback", key)
+        _sync_ocr_catalog_best_effort(vault, [key])
 
     def _drop_snapshot() -> None:
         if snap_dir is not None and snap_dir.exists():
@@ -2864,7 +3120,9 @@ def _redo_one_paper_transaction(
         )
         _write_note_atomic(note_file, pending_text)
 
-        _paper_exit = run_ocr(vault, verbose=verbose, no_progress=True, selected_keys={key})
+        _paper_exit = run_ocr(
+            vault, verbose=verbose, no_progress=True, selected_keys={key}, stop_check=stop_check
+        )
 
         # ---- 3. Validate ----
         meta = read_json(meta_path) if meta_path and meta_path.exists() else {}
@@ -2922,10 +3180,12 @@ def redo_papers_for_keys(
 
     success_keys: list[str] = []
     failed_keys: list[str] = []
+    pending_keys: list[str] = []
     _ocr_exit_code = 0
 
-    for key in keys:
+    for _idx, key in enumerate(keys):
         if stop_check is not None and stop_check():
+            pending_keys = list(keys[_idx:])
             break
 
         note_file = notes_by_key.get(key)
@@ -2941,6 +3201,7 @@ def redo_papers_for_keys(
             vault, key, note_file,
             ocr_root=ocr_root, lit_root=lit_root, paths=paths,
             verbose=verbose,
+            stop_check=stop_check,
         )
         if outcome == "success":
             success_keys.append(key)
@@ -2951,11 +3212,16 @@ def redo_papers_for_keys(
         # Callback only after commit/rollback completed.
         if progress_callback is not None:
             progress_callback(key)
+        if stop_check is not None and stop_check():
+            pending_keys = list(keys[_idx + 1:])
+            break
 
     return {
         "success_keys": success_keys,
         "failed_keys": failed_keys,
-        "exit_code": _ocr_exit_code,
+        "pending_keys": pending_keys,
+        "stopped": bool(pending_keys),
+        "exit_code": 130 if pending_keys else _ocr_exit_code,
     }
 
 
@@ -3205,6 +3471,12 @@ def _run_ocr_impl(
             flush=True,
         )
     _reported_progress_keys: set[str] = set()
+    # Catalog sync baseline: keys whose meta bytes change this run get an
+    # incremental sync_ocr_catalog at every terminal return (incl. stop).
+    _catalog_before: dict[str, object] = {}
+    for _row in target_rows:
+        _k = str(_row.get("zotero_key", "") or "")
+        _catalog_before[_k] = _meta_snapshot(paths["ocr"] / _k / "meta.json")
     for row in target_rows:
         key = row["zotero_key"]
         meta = ensure_ocr_meta(vault, row)
@@ -3225,12 +3497,20 @@ def _run_ocr_impl(
 
                 _canon = _resolve_canonical_pdf(vault, paths["ocr"] / key)
                 if provenance_state(paths["ocr"] / key, _canon) == PROVENANCE_PDF_CHANGED:
-                    meta["ocr_status"] = "pending"
-                    meta["ocr_job_id"] = ""
-                    meta["ocr_started_at"] = ""
-                    meta["ocr_finished_at"] = ""
-                    meta["recovery_reason"] = "pdf_replaced"
+                    # Source changed: plain runs must NEVER silently reset
+                    # and re-upload.  Keep job/artifacts for review; only an
+                    # explicit redo (transactional delete + fresh OCR) may
+                    # replace them.
+                    meta["ocr_status"] = "blocked"
+                    meta["error_stage"] = "source"
+                    meta["error"] = "Source PDF changed since OCR; explicit redo required"
+                    meta["recovery_reason"] = "pdf_replaced_requires_redo"
                     write_json(paths["ocr"] / key / "meta.json", meta)
+                    _emit_settlement_progress(
+                        progress_callback,
+                        _reported_progress_keys,
+                        {"zotero_key": key, "queue_status": "blocked"},
+                    )
             except Exception:  # noqa: BLE001 — provenance probe is best-effort
                 pass
             current = str(meta.get("ocr_status", "") or "").strip().lower()
@@ -3243,42 +3523,67 @@ def _run_ocr_impl(
                 attempt = int(meta.get("job_attempt", 0) or 0) + 1
                 meta["job_attempt"] = attempt
                 if attempt < MAX_OCR_JOB_ATTEMPTS:
+                    meta.pop("submission_state", None)
                     meta["ocr_status"] = "pending"
                     meta["ocr_job_id"] = ""
                     meta["ocr_started_at"] = ""
                     meta["ocr_finished_at"] = ""
                     meta["retry_count"] = 0
                 else:
+                    meta.pop("submission_state", None)
                     meta["ocr_status"] = "fatal_error"
                     meta["error"] = meta.get("last_error", "Max OCR job attempts exceeded")
+            elif meta.get("ocr_job_id"):
+                # Result/postprocess/upload failure attached to a live remote
+                # job: re-poll THAT job on this run.  Never clear the id and
+                # re-upload (would duplicate provider work/quota).
+                meta["ocr_status"] = "queued"
             else:
-                # upload/transport/postprocess error — retryable transport
-                # path, never consumes a job attempt (P0-1 boundary).
-                meta["ocr_status"] = "pending"
-                meta["ocr_job_id"] = ""
-                meta["ocr_started_at"] = ""
-                meta["ocr_finished_at"] = ""
-                meta["retry_count"] = 0
+                # No remote job exists (upload never accepted): bounded
+                # transport retry, counted across runs (never reset to 0).
+                retry_count = int(meta.get("retry_count", 0) or 0) + 1
+                meta["retry_count"] = retry_count
+                if retry_count > 3:
+                    meta["ocr_status"] = "fatal_error"
+                    meta["error"] = meta.get("last_error", "Max retries exceeded") or meta.get("error", "")
+                else:
+                    meta["ocr_status"] = "pending"
+                    meta["ocr_started_at"] = ""
+                    meta["ocr_finished_at"] = ""
             write_json(paths["ocr"] / key / "meta.json", meta)
         elif current == "retryable_error":
-            retry_count = int(meta.get("retry_count", 0)) + 1
-            meta["retry_count"] = retry_count
-            if retry_count > 3:
-                meta["ocr_status"] = "fatal_error"
-                meta["error"] = meta.get("last_error", "Max retries exceeded")
+            if meta.get("ocr_job_id") and str(meta.get("error_stage", "") or "") in ("result", "postprocess"):
+                # Truncated JSON / postprocess failure on a finished remote
+                # job: re-fetch by the original job id, keep quota intact.
+                meta["ocr_status"] = "queued"
             else:
-                meta["ocr_status"] = "pending"
-                meta["ocr_job_id"] = ""
-                meta["error"] = meta.get("last_error", "")
+                retry_count = int(meta.get("retry_count", 0) or 0) + 1
+                meta["retry_count"] = retry_count
+                if retry_count > 3:
+                    meta["ocr_status"] = "fatal_error"
+                    meta["error"] = meta.get("last_error", "Max retries exceeded")
+                else:
+                    meta["ocr_status"] = "pending"
+                    if not meta.get("ocr_job_id"):
+                        meta["error"] = meta.get("last_error", "")
             write_json(paths["ocr"] / key / "meta.json", meta)
         elif current == "fatal_error":
-            pass
+            if meta.get("ocr_job_id") and str(meta.get("error_stage", "") or "") in ("result", "postprocess"):
+                # Postprocess can fail on a finished remote job; a plain
+                # re-run re-pulls the original job instead of staying fatal
+                # or re-uploading.  Bounded by per-run poll cycles.
+                meta["ocr_status"] = "queued"
+                write_json(paths["ocr"] / key / "meta.json", meta)
         elif current == "nopdf":
             if row.get("has_pdf"):
                 meta["ocr_status"] = "pending"
                 meta["error"] = ""
                 meta["retry_count"] = 0
                 write_json(paths["ocr"] / key / "meta.json", meta)
+        elif current in ("pending", "submitted", "download_pending") and str(meta.get("ocr_job_id", "") or "").strip():
+            # Existing remote job must be polled/recovered, never uploaded again.
+            meta["ocr_status"] = "queued"
+            write_json(paths["ocr"] / key / "meta.json", meta)
         if not row.get("has_pdf"):
             if str(meta.get("ocr_status", "") or "").strip().lower() != "nopdf":
                 meta["ocr_status"] = "nopdf"
@@ -3293,25 +3598,56 @@ def _run_ocr_impl(
             continue
         status, _error = validate_ocr_meta(paths, meta)
         if status == "done_incomplete":
-            meta["ocr_status"] = "pending"
-            meta["ocr_job_id"] = ""
-            meta["ocr_started_at"] = ""
-            meta["ocr_finished_at"] = ""
-            meta["error"] = _error
-            meta["retry_count"] = 0
+            if _repair_done_incomplete(paths, meta):
+                # Only meta fields were lost; complete local artifacts stand.
+                pass
+            elif meta.get("ocr_job_id"):
+                # Re-download/re-postprocess from the ORIGINAL remote job.
+                meta["ocr_status"] = "queued"
+                meta["error_stage"] = "result"
+                meta["error"] = _error
+            else:
+                # No job to re-pull and artifacts are not locally complete:
+                # block for review.  Plain runs never auto-upload on
+                # metadata/artifact loss alone (explicit redo only).
+                meta["ocr_status"] = "blocked"
+                meta["error_stage"] = "result"
+                meta["error"] = _error or "OCR artifacts incomplete and no remote job to re-pull"
             write_json(paths["ocr"] / key / "meta.json", meta)
+            if str(meta.get("ocr_status", "") or "").strip().lower() in OCR_SETTLED_STATUSES:
+                _emit_settlement_progress(
+                    progress_callback,
+                    _reported_progress_keys,
+                    {"zotero_key": key, "queue_status": str(meta.get("ocr_status", "")).strip().lower()},
+                )
     ocr_queue = sync_ocr_queue(paths, target_rows)
     # A lost upload response may conceal a job accepted by the provider.
     # Keep the existing write-ahead marker authoritative across fresh runs.
+    def _is_unconfirmed_meta(m: dict) -> bool:
+        sub = str(m.get("submission_state", "") or "").strip().lower()
+        st = str(m.get("ocr_status", "") or "").strip().lower()
+        jid = str(m.get("ocr_job_id", "") or "").strip()
+        if sub in ("submitting", "unconfirmed") and not jid:
+            return True
+        if sub == "submitted" and not jid and st not in (
+            "done", "done_degraded", "failed", "fatal_error", "error", "blocked", "nopdf",
+        ):
+            return True
+        if st in ("queued", "running", "submitted", "download_pending") and not jid:
+            return True
+        return False
+
     unconfirmed_keys = {
         str(row.get("zotero_key", ""))
         for row in ocr_queue
-        if _read_meta_or_empty(paths["ocr"] / str(row.get("zotero_key", "")) / "meta.json")
-        .get("submission_state") == "submitting"
+        if _is_unconfirmed_meta(_read_meta_or_empty(paths["ocr"] / str(row.get("zotero_key", "")) / "meta.json"))
     }
     rate_limited_keys: set[str] = set()
     timed_out_keys: set[str] = set()
     result_unavailable_keys: set[str] = set()
+    # Keys whose remote job finished but local ingest failed this run:
+    # never re-upload in the same run; next plain run re-polls the job.
+    no_reupload_keys: set[str] = set()
     logger.debug(
         "OCR queue prepared: target_keys=%d target_rows=%d queue=%d first=%s status=%s",
         len(target_keys),
@@ -3368,6 +3704,20 @@ def _run_ocr_impl(
             continue
         if status in {"queued", "running"} and meta.get("ocr_job_id"):
             active_submitted.add(key)
+            if _source_issue_safe(vault, key) == "source_conflict":
+                # Strong evidence the source changed/conflicts: never ingest
+                # the old job's result under the new source.  Keep the job
+                # id for review; explicit redo is the only way forward.
+                meta["ocr_status"] = "blocked"
+                meta["error_stage"] = "source"
+                meta["source_issue"] = "source_conflict"
+                meta["error"] = "source_issue: source_conflict"
+                queue_row["queue_status"] = "blocked"
+                active_submitted.discard(key)
+                write_json(paths["ocr"] / key / "meta.json", meta)
+                changed += 1
+                _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+                continue
             if not token:
                 continue
             meta_path_poll = paths["ocr"] / key / "meta.json"
@@ -3464,12 +3814,25 @@ def _run_ocr_impl(
                         write_json(paths["ocr"] / key / "meta.json", meta)
                         changed += 1
                         active_submitted.discard(key)
+                        no_reupload_keys.add(key)
                         _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                         continue
                     all_results = [p["result"] for p in parsed_lines]
                     page_num, markdown_path, json_path, fulltext_md_path, meta = postprocess_ocr_result(
                         vault, key, all_results, meta=meta
                     )
+                    if not _postprocess_output_ok(paths, key, page_num):
+                        error_state = classify_ocr_error(
+                            OCRAPISchemaError("OCR postprocess output invalid or incomplete"),
+                            stage="result",
+                        )
+                        apply_ocr_error_state(queue_row, meta, error_state)
+                        write_json(paths["ocr"] / key / "meta.json", meta)
+                        changed += 1
+                        active_submitted.discard(key)
+                        no_reupload_keys.add(key)
+                        _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+                        continue
                 except (KeyboardInterrupt, SystemExit):
                     raise
                 except (OCRPDFResolveError, OCRArtifactIntegrityError, OCRPostprocessError) as exc:
@@ -3478,6 +3841,7 @@ def _run_ocr_impl(
                     write_json(paths["ocr"] / key / "meta.json", meta)
                     changed += 1
                     active_submitted.discard(key)
+                    no_reupload_keys.add(key)
                     _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                     continue
                 except Exception as exc:
@@ -3486,6 +3850,7 @@ def _run_ocr_impl(
                     write_json(paths["ocr"] / key / "meta.json", meta)
                     changed += 1
                     active_submitted.discard(key)
+                    no_reupload_keys.add(key)
                     _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                     continue
                 health_path_poll = paths["ocr"] / key / "health" / "ocr_health.json"
@@ -3497,6 +3862,7 @@ def _run_ocr_impl(
                 else:
                     meta["ocr_status"] = "done"
                     meta.pop("degraded_reason", None)
+                meta.pop("submission_state", None)
                 # Per D-01: auto_analyze_after_ocr opt-in workflow streamlining
                 cfg_path = vault / "paperforge.json"
                 if cfg_path.exists():
@@ -3531,6 +3897,7 @@ def _run_ocr_impl(
                 queue_changed = True
                 active_submitted.discard(key)
             else:
+                meta.pop("submission_state", None)
                 meta["ocr_status"] = "error"
                 meta["error"] = payload.get("errorMsg", "Unknown OCR failure")
                 meta["error_stage"] = "provider"
@@ -3556,7 +3923,9 @@ def _run_ocr_impl(
                 data={
                     "model": model,
                     "optionalPayload": json.dumps(optional_payload),
-                    "batchId": batch_id,  # F2: one logical execution = one batch
+                    # No batchId field: the provider silently fails jobs
+                    # submitted with it (accepted then failed/pending).
+                    # Local batch bookkeeping lives in meta.provider_batch_id.
                 },
                 files={"file": file_handle},
                 timeout=120,
@@ -3584,6 +3953,14 @@ def _run_ocr_impl(
     _controller_lock = paths["ocr"] / "controller.lock"
     if not _acquire_controller_lock(_controller_lock):
         print("OCR: another controller is running — re-run later", file=sys.stderr)
+        _sync_ocr_catalog_best_effort(
+            vault,
+            [
+                _k
+                for _k, _before in _catalog_before.items()
+                if _meta_snapshot(paths["ocr"] / _k / "meta.json") != _before
+            ],
+        )
         return 1
     if _held_controller_locks is not None:
         _held_controller_locks.append(_controller_lock)
@@ -3617,6 +3994,7 @@ def _run_ocr_impl(
                 r for r in remaining
                 if r.get("queue_status", "") not in ("queued", "running")
                 and str(r.get("zotero_key", "")) not in unconfirmed_keys
+                and str(r.get("zotero_key", "")) not in no_reupload_keys
             ][:available_slots]
             if upload_items:
                 _cycle_progressed = True
@@ -3628,7 +4006,24 @@ def _run_ocr_impl(
                 meta = ensure_ocr_meta(vault, queue_row)
                 _sanitized_temp = None
                 status = str(meta.get("ocr_status", "pending") or "pending").strip().lower()
-                if status in {"done", "done_degraded", "queued", "running"}:
+                sub_state = str(meta.get("submission_state", "") or "").strip().lower()
+                job_id = str(meta.get("ocr_job_id", "") or "").strip()
+                if status in {
+                    "done", "done_degraded", "queued", "running", "submitted",
+                    "download_pending", "fatal_error", "blocked", "nopdf",
+                    "error", "retryable_error",
+                }:
+                    if status in ("submitted", "download_pending") and not job_id:
+                        unconfirmed_keys.add(key)
+                    continue
+                if job_id:
+                    meta["ocr_status"] = "queued"
+                    queue_row["queue_status"] = "queued"
+                    active_submitted.add(key)
+                    write_json(paths["ocr"] / key / "meta.json", meta)
+                    continue
+                if sub_state in ("submitting", "unconfirmed", "submitted"):
+                    unconfirmed_keys.add(key)
                     continue
                 resolved_pdf = resolve_pdf_path(
                     queue_row.get("pdf_path", ""),
@@ -3665,6 +4060,40 @@ def _run_ocr_impl(
                     if not _token_warned:
                         _diag("OCR: no API token configured — run `paperforge auth set ocr --stdin`")
                         _token_warned = True
+                    continue
+                # Confirm-upload gate: source identity + free space, BEFORE
+                # the write-ahead submission marker and any POST.  A blocked
+                # source/storage result never uploads and never clears a
+                # previous job id.
+                try:
+                    _rp = Path(resolved_pdf)
+                    _pdf_size = _rp.stat().st_size if _rp.exists() else 0
+                except OSError:
+                    _pdf_size = 0
+                try:
+                    _check_upload_preconditions(
+                        vault, key, paths.get("ocr", vault), required_bytes=_pdf_size
+                    )
+                except OCRSourceIssueError as _exc:
+                    meta["ocr_status"] = "nopdf" if _exc.issue == "no_pdf" else "blocked"
+                    meta["error_stage"] = "source"
+                    meta["source_issue"] = _exc.issue
+                    meta["error"] = f"source_issue: {_exc.issue}"
+                    queue_row["queue_status"] = meta["ocr_status"]
+                    write_json(paths["ocr"] / key / "meta.json", meta)
+                    changed += 1
+                    _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+                    _diag(f"OCR: {key} blocked (source_issue={_exc.issue})")
+                    continue
+                except OSError as _exc:
+                    meta["ocr_status"] = "blocked"
+                    meta["error_stage"] = "storage"
+                    meta["error"] = f"insufficient free space: {_exc}"
+                    queue_row["queue_status"] = "blocked"
+                    write_json(paths["ocr"] / key / "meta.json", meta)
+                    changed += 1
+                    _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+                    _diag(f"OCR: {key} blocked (storage): {_exc}")
                     continue
                 upload_pdf = resolved_pdf
                 # P1-3 (owner review): the canonical locator is the
@@ -3775,6 +4204,23 @@ def _run_ocr_impl(
                             changed += 1
                             _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                             _diag(f"OCR: {key} blocked ({'invalid API token' if _status == 401 else 'access denied'})")
+                            continue
+                        if _status in (400, 429) and "10010" in _body:
+                            # Provider queue full: nothing was accepted, no
+                            # quota consumed.  Back off (poll-interval sleep
+                            # at cycle end) and retry within this run's
+                            # bounded cycles; never counts as a job attempt.
+                            meta.pop("submission_state", None)
+                            meta["ocr_status"] = "pending"
+                            meta["error_stage"] = "upload"
+                            meta["error"] = f"provider queue full (10010): {_body[:200]}"
+                            meta["provider_error"] = _body
+                            meta["provider_error_status"] = _status
+                            queue_row["queue_status"] = "pending"
+                            rate_limited_keys.add(key)
+                            write_json(paths["ocr"] / key / "meta.json", meta)
+                            changed += 1
+                            _diag(f"OCR: {key} provider queue full (10010) — backing off")
                             continue
                         if _status in (400, 429):
                             meta.pop("submission_state", None)
@@ -3914,12 +4360,25 @@ def _run_ocr_impl(
                         write_json(paths["ocr"] / key / "meta.json", meta)
                         changed += 1
                         active_submitted.discard(key)
+                        no_reupload_keys.add(key)
                         _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                         continue
                     results = [p["result"] for p in parsed_lines]
                     page_num, md_path, json_path, fulltext_md_path, meta = postprocess_ocr_result(
                         vault, key, results, meta=meta
                     )
+                    if not _postprocess_output_ok(paths, key, page_num):
+                        error_state = classify_ocr_error(
+                            OCRAPISchemaError("OCR postprocess output invalid or incomplete"),
+                            stage="result",
+                        )
+                        apply_ocr_error_state(queue_row, meta, error_state)
+                        write_json(paths["ocr"] / key / "meta.json", meta)
+                        changed += 1
+                        active_submitted.discard(key)
+                        no_reupload_keys.add(key)
+                        _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+                        continue
                 except (KeyboardInterrupt, SystemExit):
                     raise
                 except (OCRPDFResolveError, OCRArtifactIntegrityError, OCRPostprocessError) as exc:
@@ -3928,6 +4387,7 @@ def _run_ocr_impl(
                     write_json(paths["ocr"] / key / "meta.json", meta)
                     changed += 1
                     active_submitted.discard(key)
+                    no_reupload_keys.add(key)
                     _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                     continue
                 except Exception as exc:
@@ -3936,6 +4396,7 @@ def _run_ocr_impl(
                     write_json(paths["ocr"] / key / "meta.json", meta)
                     changed += 1
                     active_submitted.discard(key)
+                    no_reupload_keys.add(key)
                     _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                     continue
                 health_path_loop = paths["ocr"] / key / "health" / "ocr_health.json"
@@ -3947,6 +4408,7 @@ def _run_ocr_impl(
                 else:
                     meta["ocr_status"] = "done"
                     meta.pop("degraded_reason", None)
+                meta.pop("submission_state", None)
                 meta["ocr_finished_at"] = datetime.now(timezone.utc).isoformat()
                 meta["page_count"] = page_num
                 meta["markdown_path"] = md_path
@@ -3968,6 +4430,7 @@ def _run_ocr_impl(
                 # attempt, and either resubmit (bounded) or fail closed.
                 # Transport/HTTP retries stay on retry_count and never
                 # consume a job attempt.
+                meta.pop("submission_state", None)
                 meta["ocr_job_id"] = ""
                 meta["ocr_started_at"] = ""
                 meta["error_stage"] = "provider"
@@ -4010,8 +4473,14 @@ def _run_ocr_impl(
             changed += 1
             _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
         if any(
-            r.get("queue_status") in ("queued", "running")
-            and str(r.get("zotero_key", "")) not in timed_out_keys
+            (
+                r.get("queue_status") in ("queued", "running")
+                and str(r.get("zotero_key", "")) not in timed_out_keys
+            )
+            or (
+                r.get("queue_status") == "pending"
+                and str(r.get("zotero_key", "")) in rate_limited_keys
+            )
             for r in ocr_queue
         ):
             # Periodic live summary (owner: 'no status while waiting is
@@ -4153,6 +4622,15 @@ def _run_ocr_impl(
         result_sink["failed_keys"] = [
             k for k, s in settled_snapshot.items() if s in ("error", "fatal_error", "blocked")
         ]
+        result_sink["no_reupload_keys"] = sorted(no_reupload_keys)
+    # Incremental catalog refresh for keys changed this run — incl. failed,
+    # blocked and stopped (130) outcomes below — so Rust-side OCR state is
+    # current without a migration sweep.  No meta change, no sync call.
+    _catalog_changed: list[str] = []
+    for _k, _before in _catalog_before.items():
+        if _meta_snapshot(paths["ocr"] / _k / "meta.json") != _before:
+            _catalog_changed.append(_k)
+    _sync_ocr_catalog_best_effort(vault, _catalog_changed)
     # Fail closed: blocked (e.g. invalid/missing API token) and error items
     # are NOT a successful run — the frontend shows "OCR complete" on rc 0.
     try:

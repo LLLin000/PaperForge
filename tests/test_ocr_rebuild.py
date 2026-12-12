@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import pytest
 from pathlib import Path
+
+import pytest
+
 from paperforge.worker.ocr_render import RenderOutput
 from tests.conftest import canonical_test_config
 
@@ -134,7 +136,7 @@ def test_run_derived_rebuild_writes_structured_blocks_once(tmp_path: Path, monke
                 "block_id": "p1_b1",
                 "raw_label": "text",
                 "raw_order": 0,
-                "text": "Example text",
+                "text": "Example text. " * 60,
                 "bbox": [10, 10, 100, 40],
                 "page_width": 600,
                 "page_height": 800,
@@ -148,15 +150,46 @@ def test_run_derived_rebuild_writes_structured_blocks_once(tmp_path: Path, monke
         encoding="utf-8",
     )
     (paper_root / "meta.json").write_text(
-        json.dumps({"source_pdf": "", "normalize_mode": "seed_only"}), encoding="utf-8"
+        json.dumps(
+            {
+                "zotero_key": key,
+                "source_pdf": "",
+                "normalize_mode": "seed_only",
+                "page_count": 1,
+                "ocr_status": "done",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (paper_root / "json").mkdir(parents=True, exist_ok=True)
+    (paper_root / "json" / "result.json").write_text(
+        json.dumps(
+            [
+                {
+                    "layoutParsingResults": [
+                        {
+                            "prunedResult": {
+                                "width": 600,
+                                "height": 800,
+                                "parsing_res_list": [],
+                            }
+                        }
+                    ]
+                }
+            ]
+        )
+        + "x" * 1200,
+        encoding="utf-8",
     )
 
+    (paper_root / "fulltext.md").write_bytes(("<!-- page 1 -->\n" + "Seeded previous fulltext. " * 40).encode("utf-8"))
+    _seed_canonical_artifacts(paper_root)
     writes = {"count": 0}
     import paperforge.worker.ocr_blocks as blocks
     import paperforge.worker.ocr_figures as figures
-    import paperforge.worker.ocr_pre_match_normalize as pre
-    import paperforge.worker.ocr_post_match_normalize as post
     import paperforge.worker.ocr_object_writeback as writeback
+    import paperforge.worker.ocr_post_match_normalize as post
+    import paperforge.worker.ocr_pre_match_normalize as pre
 
     events = []
     original_build = blocks.build_structured_blocks
@@ -230,8 +263,7 @@ def test_run_derived_rebuild_writes_structured_blocks_once(tmp_path: Path, monke
 
     result = run_derived_rebuild_for_keys(tmp_path, [key])
 
-
-    assert result["rebuild_count"] == 1
+    assert result["rebuild_count"] == 1, result.get("failure_details")
     assert build_kwargs["normalize_mode"] == "seed_only"
     assert events.index("build") < events.index("pre") < events.index("inventory") < events.index("post") < events.index("writeback")
     # Producer parity: pre-match runs before metadata resolution.
@@ -276,16 +308,17 @@ def test_run_derived_rebuild_skips_span_backfill_when_valid(tmp_path: Path, monk
     raw_path.write_text(
         "\n".join(
             [
-                '{"paper_id":"TESTKEY1","page":1,"block_id":"p1_b1","raw_label":"text","raw_order":0,"text":"A","bbox":[0,0,10,10],"page_width":600,"page_height":800,"span_metadata":[{"size":10}]}'
+                '{"paper_id":"TESTKEY1","page":1,"block_id":"p1_b1","raw_label":"text","raw_order":0,"text":"Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. ","bbox":[0,0,10,10],"page_width":600,"page_height":800,"span_metadata":[{"size":10}]}'
             ]
         )
         + "\n",
         encoding="utf-8",
     )
     (paper_root / "meta.json").write_text(
-        '{"source_pdf":"sample.pdf","span_backfill_version":"2026-07-01.1","span_visual_container_version":"2026-06-26.6","span_pdf_fingerprint":"fp-1","span_backfill_coverage":1.0}',
+        '{"zotero_key":"TESTKEY1","page_count":1,"ocr_status":"done","source_pdf":"sample.pdf","span_backfill_version":"2026-07-01.1","span_visual_container_version":"2026-06-26.6","span_pdf_fingerprint":"fp-1","span_backfill_coverage":1.0}',
         encoding="utf-8",
     )
+    _seed_canonical_artifacts(paper_root)
     pdf_path = tmp_path / "sample.pdf"
     pdf_path.touch()
 
@@ -323,7 +356,7 @@ def test_run_derived_rebuild_skips_span_backfill_when_valid(tmp_path: Path, monk
 
     result = run_derived_rebuild_for_keys(tmp_path, [key])
 
-    assert result["rebuild_count"] == 1
+    assert result["rebuild_count"] == 1, result.get("failure_details")
     assert called["backfill"] == 0
 
 
@@ -338,8 +371,9 @@ def test_run_derived_rebuild_records_unavailable_pdf_missing_without_rerun(tmp_p
     paper_root = tmp_path / "System" / "PaperForge" / "ocr" / key
     (paper_root / "canonical").mkdir(parents=True)
     (paper_root / "raw").mkdir(parents=True)
-    (paper_root / "meta.json").write_text('{"span_backfill_version":"2026-07-01.1"}', encoding="utf-8")
-    (paper_root / "canonical" / "blocks.raw.jsonl").write_text('{"paper_id":"TESTKEY1","page":1,"block_id":"p1_b1","raw_label":"text","raw_order":0,"text":"A","bbox":[0,0,10,10],"page_width":600,"page_height":800,"span_metadata":[{"size":10}]}\n', encoding="utf-8")
+    (paper_root / "meta.json").write_text('{"zotero_key":"TESTKEY1","page_count":1,"ocr_status":"done","span_backfill_version":"2026-07-01.1"}', encoding="utf-8")
+    _seed_canonical_artifacts(paper_root)
+    (paper_root / "canonical" / "blocks.raw.jsonl").write_text('{"paper_id":"TESTKEY1","page":1,"block_id":"p1_b1","raw_label":"text","raw_order":0,"text":"Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. ","bbox":[0,0,10,10],"page_width":600,"page_height":800,"span_metadata":[{"size":10}]}\n', encoding="utf-8")
     (paper_root / "raw" / "source_metadata.json").write_text('{"title":"Example Title"}', encoding="utf-8")
 
     called = {"backfill": 0}
@@ -458,7 +492,7 @@ def test_span_backfill_does_not_update_validity_fields_when_raw_write_fails(tmp_
     pdf_path.touch()
 
     (paper_root / "canonical" / "blocks.raw.jsonl").write_text(
-        '{"paper_id":"TESTKEY1","page":1,"block_id":"p1_b1","raw_label":"text","raw_order":0,"text":"A","bbox":[0,0,10,10],"page_width":600,"page_height":800}\n',
+        '{"paper_id":"TESTKEY1","page":1,"block_id":"p1_b1","raw_label":"text","raw_order":0,"text":"Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. ","bbox":[0,0,10,10],"page_width":600,"page_height":800}\n',
         encoding="utf-8",
     )
     (paper_root / "raw" / "source_metadata.json").write_text('{"title":"Example Title"}', encoding="utf-8")
@@ -543,7 +577,7 @@ def test_run_derived_rebuild_for_keys_still_uses_public_build_figure_inventory(t
                 "block_id": "p1_b1",
                 "raw_label": "text",
                 "raw_order": 0,
-                "text": "Example text",
+                "text": "Example text. " * 60,
                 "bbox": [10, 10, 100, 40],
                 "page_width": 600,
                 "page_height": 800,
@@ -556,7 +590,12 @@ def test_run_derived_rebuild_for_keys_still_uses_public_build_figure_inventory(t
         json.dumps({"title": "Example Title"}),
         encoding="utf-8",
     )
-    (paper_root / "meta.json").write_text(json.dumps({"source_pdf": ""}), encoding="utf-8")
+    (paper_root / "meta.json").write_text(
+        json.dumps({"zotero_key": key, "source_pdf": "", "page_count": 1, "ocr_status": "done"}),
+        encoding="utf-8",
+    )
+    _seed_canonical_artifacts(paper_root)
+    (paper_root / "fulltext.md").write_bytes(("<!-- page 1 -->\n" + "Seeded previous fulltext. " * 40).encode("utf-8"))
 
     called = {"count": 0}
 
@@ -605,10 +644,15 @@ def test_run_derived_rebuild_for_keys_still_uses_public_build_table_inventory(tm
     (paper_root / "structure").mkdir(parents=True)
 
     (paper_root / "canonical" / "blocks.raw.jsonl").write_text(
-        json.dumps({"paper_id": key, "page": 1, "block_id": "p1_b1", "raw_label": "text", "raw_order": 0, "text": "text", "bbox": [10, 10, 100, 40], "page_width": 600, "page_height": 800}) + "\n", encoding="utf-8"
+        json.dumps({"paper_id": key, "page": 1, "block_id": "p1_b1", "raw_label": "text", "raw_order": 0, "text": "Example text. " * 60, "bbox": [10, 10, 100, 40], "page_width": 600, "page_height": 800}) + "\n", encoding="utf-8"
     )
     (paper_root / "raw" / "source_metadata.json").write_text(json.dumps({"title": "Example Title"}), encoding="utf-8")
-    (paper_root / "meta.json").write_text(json.dumps({"source_pdf": ""}), encoding="utf-8")
+    (paper_root / "meta.json").write_text(
+        json.dumps({"zotero_key": key, "source_pdf": "", "page_count": 1, "ocr_status": "done"}),
+        encoding="utf-8",
+    )
+    _seed_canonical_artifacts(paper_root)
+    (paper_root / "fulltext.md").write_bytes(("<!-- page 1 -->\n" + "Seeded previous fulltext. " * 40).encode("utf-8"))
 
     called = {"count": 0}
 
@@ -634,8 +678,6 @@ def test_run_derived_rebuild_for_keys_still_uses_public_build_table_inventory(tm
     monkeypatch.setattr("paperforge.worker.ocr_decisions.write_decision_log", lambda *a, **kw: None)
     monkeypatch.setattr("paperforge.worker.ocr_index.build_role_indexes", lambda *a, **kw: {})
     monkeypatch.setattr("paperforge.worker.ocr_index.write_role_index", lambda *a, **kw: None)
-    monkeypatch.setattr("paperforge.worker.ocr.validate_ocr_meta", lambda *a, **kw: ("done", ""))
-
     result = run_derived_rebuild_for_keys(tmp_path, [key])
 
     assert result["rebuild_count"] == 1
@@ -644,40 +686,77 @@ def test_run_derived_rebuild_for_keys_still_uses_public_build_table_inventory(tm
 # ── Derived-rebuild backup & provenance tests ──
 
 
+def _seed_canonical_artifacts(paper_root: Path) -> None:
+    """Pre-existing canonical artifacts so result-hash publish (compute over
+    the three files) succeeds when a test stubs the writers that produce
+    them. Fixtures model a previously published version, not a bypass."""
+    (paper_root / "structure").mkdir(parents=True, exist_ok=True)
+    (paper_root / "index").mkdir(parents=True, exist_ok=True)
+    (paper_root / "structure" / "blocks.structured.jsonl").write_text(
+        '{"page":1,"seed":true}\n', encoding="utf-8"
+    )
+    (paper_root / "index" / "structure-tree.json").write_text('{"nodes":[]}', encoding="utf-8")
+    (paper_root / "index" / "role-index.json").write_text('{}', encoding="utf-8")
+    (paper_root / "json").mkdir(parents=True, exist_ok=True)
+    (paper_root / "json" / "result.json").write_text("x" * 1200, encoding="utf-8")
+
+
 def _seed_rebuild_paper(tmp_path: Path, key: str) -> Path:
+    import hashlib as _hashlib
+
     paper_root = tmp_path / "System" / "PaperForge" / "ocr" / key
     (paper_root / "canonical").mkdir(parents=True)
     (paper_root / "raw").mkdir(parents=True)
     (paper_root / "raw" / "source_metadata.json").write_text('{"title": "Example Title"}', encoding="utf-8")
     (paper_root / "canonical" / "blocks.raw.jsonl").write_text(
-        '{"paper_id":"TESTKEY1","page":1,"block_id":"p1_b1","raw_label":"text","raw_order":0,"text":"A","bbox":[0,0,10,10],"page_width":600,"page_height":800,"span_metadata":[{"size":10}]}\n',
+        '{"paper_id":"TESTKEY1","page":1,"block_id":"p1_b1","raw_label":"text","raw_order":0,"text":"Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. Example text. ","bbox":[0,0,10,10],"page_width":600,"page_height":800,"span_metadata":[{"size":10}]}\n',
         encoding="utf-8",
     )
-    (paper_root / "meta.json").write_text('{"source_pdf":"","ocr_status":"done"}', encoding="utf-8")
+    _seed_canonical_artifacts(paper_root)
+    (paper_root / "json" / "result.json").write_text(
+        '{"pages":' + '"x"' * 400 + "}", encoding="utf-8"
+    )
+    # Seeded previous machine fulltext (recorded hash matches disk, so it is
+    # a MATCHED machine version, not drifted user text).
+    _seed_ft = "<!-- page 1 -->\n" + "Seeded previous machine fulltext. " * 30
+    (paper_root / "fulltext.md").write_bytes(_seed_ft.encode("utf-8"))
+    _machine_hash = "sha256:" + _hashlib.sha256(_seed_ft.encode("utf-8")).hexdigest()
+    (paper_root / "meta.json").write_text(
+        '{"zotero_key":"TESTKEY1","source_pdf":"","ocr_status":"done","page_count":1,'
+        '"machine_fulltext_hash":"' + _machine_hash + '"}',
+        encoding="utf-8",
+    )
     return paper_root
 
 
 def test_run_derived_rebuild_creates_backup_before_replace(tmp_path: Path, monkeypatch) -> None:
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
 
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+
     key = "TESTKEY1"
     paper_root = _seed_rebuild_paper(tmp_path, key)
-    (paper_root / "fulltext.md").write_text("annotated\n", encoding="utf-8")
+    _annotated = (paper_root / "fulltext.md").read_text(encoding="utf-8")
     result = run_derived_rebuild_for_keys(tmp_path, [key])
-    assert result["rebuild_count"] == 1
+    assert result["rebuild_count"] == 1, result.get("failure_details")
     backups = sorted((paper_root / "backups").glob("fulltext.pre-rebuild.*.md"))
     assert len(backups) == 1
-    assert backups[0].read_text(encoding="utf-8") == "annotated\n"
+    assert backups[0].read_text(encoding="utf-8") == _annotated
 
 
 def test_run_derived_rebuild_increments_rebuild_count_and_hash(tmp_path: Path, monkeypatch) -> None:
     import json
+
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
+
+    # This fixture models legacy-engine version counters; pin it explicitly.
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
 
     key = "TESTKEY1"
     paper_root = _seed_rebuild_paper(tmp_path, key)
-    (paper_root / "fulltext.md").write_text("annotated\n", encoding="utf-8")
-    (paper_root / "meta.json").write_text('{"rebuild_count": 1}', encoding="utf-8")
+    _meta = json.loads((paper_root / "meta.json").read_text(encoding="utf-8"))
+    _meta["rebuild_count"] = 1
+    (paper_root / "meta.json").write_text(json.dumps(_meta), encoding="utf-8")
     run_derived_rebuild_for_keys(tmp_path, [key])
     meta = json.loads((paper_root / "meta.json").read_text(encoding="utf-8"))
     assert meta["rebuild_count"] == 2

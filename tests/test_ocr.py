@@ -1,6 +1,29 @@
 from pathlib import Path
 
-from tests.conftest import canonical_test_config
+from tests.conftest import add_ocr_test_pdf, canonical_test_config
+
+
+def _valid_payload(pages: int = 2) -> list[dict]:
+    """A genuinely valid minimal OCR payload (title/text/image/table per
+    page, body long enough to clear acceptance floors). Postprocess must
+    accept it on its merits — empty payloads are not valid evidence."""
+    body = "Body text for postprocess fixture. " * 30
+
+    def _page() -> dict:
+        return {
+            "prunedResult": {
+                "width": 1224,
+                "height": 1584,
+                "parsing_res_list": [
+                    {"block_id": 1, "block_label": "doc_title", "block_content": "Fixture Title", "block_bbox": [0, 0, 200, 40], "block_order": 0},
+                    {"block_id": 2, "block_label": "text", "block_content": body, "block_bbox": [0, 80, 200, 160], "block_order": 1},
+                    {"block_id": 3, "block_label": "image", "block_content": "", "block_bbox": [200, 200, 600, 600], "block_order": 2},
+                    {"block_id": 4, "block_label": "table", "block_content": "c1|c2", "block_bbox": [100, 700, 900, 1000], "block_order": 3},
+                ],
+            }
+        }
+
+    return [{"layoutParsingResults": [_page() for _ in range(pages)]}]
 
 
 def test_ocr_redo_papers_dry_run_no_changes(tmp_path):
@@ -71,6 +94,7 @@ def test_ocr_redo_papers_updates_frontmatter(tmp_path):
     literature = vault / "Resources" / "Literature" / "test_domain"
     literature.mkdir(parents=True)
 
+    add_ocr_test_pdf(vault, "AB12CD34")
     workspace = literature / "AB12CD34 - Test"
     workspace.mkdir()
     note = workspace / "AB12CD34.md"
@@ -97,7 +121,7 @@ fulltext_md_path: "[[old_path]]"
 
     calls = {}
 
-    def fake_run_ocr(vault_arg, verbose=False, no_progress=False, selected_keys=None):
+    def fake_run_ocr(vault_arg, verbose=False, no_progress=False, selected_keys=None, stop_check=None):
         calls["selected_keys"] = selected_keys
         new_dir = ocr_root / "AB12CD34"
         (new_dir / "json").mkdir(parents=True, exist_ok=True)
@@ -139,6 +163,7 @@ def test_ocr_redo_papers_keeps_flag_true_when_rerun_not_done(tmp_path):
     literature = vault / "Resources" / "Literature" / "test_domain"
     literature.mkdir(parents=True)
 
+    add_ocr_test_pdf(vault, "ZXCV1234")
     workspace = literature / "ZXCV1234 - Test"
     workspace.mkdir()
     note = workspace / "ZXCV1234.md"
@@ -185,6 +210,7 @@ def test_ocr_redo_rebuilds_phase1_artifacts(tmp_path: Path) -> None:
     literature = vault / "Resources" / "Literature" / "test_domain"
     literature.mkdir(parents=True)
 
+    add_ocr_test_pdf(vault, key)
     workspace = literature / f"{key} - Test"
     workspace.mkdir()
     note = workspace / f"{key}.md"
@@ -209,7 +235,7 @@ fulltext_md_path: "[[old_path]]"
     ocr_dir.mkdir()
     (ocr_dir / "fulltext.md").write_text("old canonical content\n", encoding="utf-8")
 
-    def fake_run_ocr(vault_arg, verbose=False, no_progress=False, selected_keys=None):
+    def fake_run_ocr(vault_arg, verbose=False, no_progress=False, selected_keys=None, stop_check=None):
         new_dir = ocr_root / key
         (new_dir / "json").mkdir(parents=True, exist_ok=True)
         (new_dir / "raw").mkdir(parents=True, exist_ok=True)
@@ -281,9 +307,9 @@ def test_postprocess_preserves_compatibility_outputs(tmp_path: Path) -> None:
     ocr_dir.mkdir()
     (ocr_dir / "meta.json").write_text('{"zotero_key":"COMPAT1","ocr_status":"done"}', encoding="utf-8")
 
-    page_num, md_path, json_path, fulltext_md_path, _meta = postprocess_ocr_result(vault, "COMPAT1", [])
+    page_num, md_path, json_path, fulltext_md_path, _meta = postprocess_ocr_result(vault, "COMPAT1", _valid_payload())
 
-    assert page_num == 0
+    assert page_num == 2
     assert (ocr_dir / "fulltext.md").exists()
     assert (ocr_dir / "json" / "result.json").exists()
     assert isinstance(md_path, str)
@@ -311,8 +337,8 @@ def test_postprocess_writes_phase1_artifacts(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    page_num, _, _, _, _m = postprocess_ocr_result(vault, "ABCD1234", [])
-    assert page_num == 0
+    page_num, _, _, _, _m = postprocess_ocr_result(vault, "ABCD1234", _valid_payload())
+    assert page_num == 2
     assert (ocr_dir / "raw" / "raw_meta.json").exists()
     assert (ocr_dir / "raw" / "source_metadata.json").exists()
     assert (ocr_dir / "canonical" / "blocks.raw.jsonl").exists()
@@ -349,7 +375,7 @@ def test_postprocess_meta_json_preserves_original_fields(tmp_path: Path) -> None
         encoding="utf-8",
     )
 
-    _, _, _, _, _m = postprocess_ocr_result(vault, "METAORIG", [])
+    _, _, _, _, _m = postprocess_ocr_result(vault, "METAORIG", _valid_payload(pages=3))
 
     meta = json.loads((ocr_dir / "meta.json").read_text(encoding="utf-8"))
     assert meta.get("zotero_key") == "METAORIG"
@@ -379,7 +405,7 @@ def test_postprocess_writes_resolved_metadata(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    _, _, _, _, _m = postprocess_ocr_result(vault, "META001", [])
+    _, _, _, _, _m = postprocess_ocr_result(vault, "META001", _valid_payload())
 
     assert (ocr_dir / "raw" / "raw_meta.json").exists()
     assert (ocr_dir / "raw" / "source_metadata.json").exists()
@@ -408,7 +434,7 @@ def test_postprocess_writes_figure_inventory(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    _, _, _, _, _m = postprocess_ocr_result(vault, "FIG001", [])
+    _, _, _, _, _m = postprocess_ocr_result(vault, "FIG001", _valid_payload())
 
     # Phase 2: figure_inventory.json does not exist yet -- test will fail
     assert (ocr_dir / "structure" / "figure_inventory.json").exists()
@@ -434,7 +460,7 @@ def test_postprocess_writes_table_inventory(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    _, _, _, _, _m = postprocess_ocr_result(vault, "TBL001", [])
+    _, _, _, _, _m = postprocess_ocr_result(vault, "TBL001", _valid_payload())
 
     # Phase 2: table_inventory.json does not exist yet -- will fail
     assert (ocr_dir / "structure" / "table_inventory.json").exists()
@@ -461,7 +487,7 @@ def test_postprocess_creates_object_directories(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    _, _, _, _, _m = postprocess_ocr_result(vault, "OBJ001", [])
+    _, _, _, _, _m = postprocess_ocr_result(vault, "OBJ001", _valid_payload())
 
     # Phase 2: object artifact directories are created during postprocess
     assert (ocr_dir / "render" / "figures").exists()
@@ -491,7 +517,7 @@ def test_postprocess_writes_render_fulltext(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    _, _, _, _, _m = postprocess_ocr_result(vault, "RNDR001", [])
+    _, _, _, _, _m = postprocess_ocr_result(vault, "RNDR001", _valid_payload())
 
     # Phase 3: render/fulltext.md does not exist yet -- this test will fail
     assert (ocr_dir / "render" / "fulltext.md").exists()
@@ -517,7 +543,7 @@ def test_postprocess_writes_ocr_health(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    _, _, _, _, _m = postprocess_ocr_result(vault, "HLTH001", [])
+    _, _, _, _, _m = postprocess_ocr_result(vault, "HLTH001", _valid_payload())
 
     # Phase 3: health/ocr_health.json does not exist yet -- this test will fail
     assert (ocr_dir / "health" / "ocr_health.json").exists()
@@ -543,7 +569,7 @@ def test_version_state_classifiable_from_meta_json(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    _, _, _, _, _m = postprocess_ocr_result(vault, "VST001", [])
+    _, _, _, _, _m = postprocess_ocr_result(vault, "VST001", _valid_payload())
 
     meta = json.loads((ocr_dir / "meta.json").read_text(encoding="utf-8"))
     from paperforge.worker.ocr_versions import classify_version_state
@@ -577,7 +603,7 @@ def test_postprocess_writes_role_index(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    _, _, _, _, _m = postprocess_ocr_result(vault, "IDX001", [])
+    _, _, _, _, _m = postprocess_ocr_result(vault, "IDX001", _valid_payload())
 
     assert (ocr_dir / "index" / "role-index.json").exists()
 

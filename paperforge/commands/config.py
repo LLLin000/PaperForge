@@ -16,18 +16,23 @@ from paperforge.config import (
     ConfigSnapshot,
     ConfigValue,
     bootstrap_config,
+    get_main_pdf_lock,
+    get_main_pdf_locks,
     load_config,
     migrate_config,
     paths_as_strings,
     resolve_paths,
     set_config,
+    set_main_pdf_lock,
     unset_config,
+    unset_main_pdf_lock,
     validate_config,
 )
 from paperforge.core.errors import ErrorCode
 from paperforge.core.result import PFError, PFResult
 
-_USAGE_VERBS = ("list", "get", "set", "unset", "validate", "paths", "init", "migrate")
+_USAGE_VERBS = ("list", "get", "set", "unset", "validate", "paths", "init", "migrate",
+                "main-pdf-set", "main-pdf-get", "main-pdf-unset", "main-pdf-list")
 
 
 def _config_error_result(command: str, exc: ConfigError) -> PFResult:
@@ -162,6 +167,72 @@ def run(args: Any) -> int:
         data = {**_snapshot_meta(mutation.snapshot), "changed": mutation.changed,
                 "field": _field_payload(cv)}
         result = _ok("config.unset", data)
+
+    elif verb == "main-pdf-set":
+        key = getattr(args, "key", None)
+        locator = getattr(args, "locator", None)
+        if not key or not locator:
+            result = PFResult(ok=False, command="config.main-pdf-set", version=PF_VERSION,
+                              error=PFError(code=ErrorCode.VALIDATION_ERROR,
+                                            message="config.usage", details={"verb": "main-pdf-set"}))
+            _print_error(result, args)
+            return 2
+        try:
+            mutation = set_main_pdf_lock(vault, key, locator)
+            locks = get_main_pdf_locks(vault)
+        except ConfigError as exc:
+            result = _config_error_result("config.main-pdf-set", exc)
+            _print_error(result, args)
+            return 1
+        data = {**_snapshot_meta(mutation.snapshot), "changed": mutation.changed,
+                "key": str(key).strip(), "locator": str(locator).strip(), "locks": locks}
+        result = _ok("config.main-pdf-set", data)
+
+    elif verb == "main-pdf-get":
+        key = getattr(args, "key", None)
+        if not key:
+            result = PFResult(ok=False, command="config.main-pdf-get", version=PF_VERSION,
+                              error=PFError(code=ErrorCode.VALIDATION_ERROR,
+                                            message="config.usage", details={"verb": "main-pdf-get"}))
+            _print_error(result, args)
+            return 2
+        try:
+            locator = get_main_pdf_lock(vault, key)
+        except ConfigError as exc:
+            result = _config_error_result("config.main-pdf-get", exc)
+            _print_error(result, args)
+            return 1
+        data = {"key": str(key).strip(), "locator": locator}
+        result = _ok("config.main-pdf-get", data)
+
+    elif verb == "main-pdf-unset":
+        key = getattr(args, "key", None)
+        if not key:
+            result = PFResult(ok=False, command="config.main-pdf-unset", version=PF_VERSION,
+                              error=PFError(code=ErrorCode.VALIDATION_ERROR,
+                                            message="config.usage", details={"verb": "main-pdf-unset"}))
+            _print_error(result, args)
+            return 2
+        try:
+            mutation = unset_main_pdf_lock(vault, key)
+            locks = get_main_pdf_locks(vault)
+        except ConfigError as exc:
+            result = _config_error_result("config.main-pdf-unset", exc)
+            _print_error(result, args)
+            return 1
+        data = {**_snapshot_meta(mutation.snapshot), "changed": mutation.changed,
+                "key": str(key).strip(), "locks": locks}
+        result = _ok("config.main-pdf-unset", data)
+
+    elif verb == "main-pdf-list":
+        try:
+            locks = get_main_pdf_locks(vault)
+        except ConfigError as exc:
+            result = _config_error_result("config.main-pdf-list", exc)
+            _print_error(result, args)
+            return 1
+        data = {"locks": locks}
+        result = _ok("config.main-pdf-list", data)
 
     elif verb == "validate":
         validation = validate_config(vault)

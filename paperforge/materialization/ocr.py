@@ -931,12 +931,14 @@ def assess_ocr_bundle_atoms(paper_dir: Path, *, fast: bool = False) -> dict[str,
         signal_flags = 0
 
     _SENTINEL_BIT = 1 << 52
-    if (signal_flags & _SENTINEL_BIT) == 0 or not stage_versions:
+    quality = ""
+    if meta_ok or (signal_flags & _SENTINEL_BIT) == 0 or not stage_versions:
         health_path = paper_dir / "health" / "ocr_health.json"
         try:
             if health_path.is_file() and health_path.stat().st_size <= 262144:
                 health_dict = json.loads(health_path.read_text(encoding="utf-8"))
                 if isinstance(health_dict, dict):
+                    quality = str(health_dict.get("overall") or "")
                     if not ocr_engine_version and health_dict.get("ocr_engine_version"):
                         ocr_engine_version = str(health_dict.get("ocr_engine_version") or "")
                     if not stage_versions and isinstance(health_dict.get("stage_versions"), dict):
@@ -961,6 +963,15 @@ def assess_ocr_bundle_atoms(paper_dir: Path, *, fast: bool = False) -> dict[str,
         "tier0_truth_intact": tier0_ok,
         "tier0_reason": tier0_reason,
         "tier0_page_count": page_count,
+        "plan_facts": {
+            "submission": str((meta_dict or {}).get("submission_state") or ""),
+            "rate_limited": "10010" in str((meta_dict or {}).get("provider_error") or ""),
+            "has_job": bool(str((meta_dict or {}).get("ocr_job_id") or "").strip()),
+            "error_stage": str((meta_dict or {}).get("error_stage") or ""),
+            "stale": bool((meta_dict or {}).get("derived_stale")),
+            "quality": quality,
+            "quality_checked_sig": str((meta_dict or {}).get("quality_checked_sig") or ""),
+        },
         "tier0_sha256": tier0_sha256,
         "has_blocks_raw": has_raw_blocks,
         "raw_defect": raw_cond,

@@ -117,6 +117,12 @@ def _bootstrap_temp_vault(tmp_path: Path, key: str, pdf_src: Path, source_meta: 
     from paperforge.core.io import write_json
 
     write_json(vault / ".paperforge" / "ocr" / key / "meta.json", meta)
+    # Canonical index entry so source_issue verifies against this PDF
+    # (a vault without an entry is source_unknown = offline-only rebuild).
+    write_json(
+        vault / ".paperforge" / "indexes" / "formal-library.json",
+        {"items": [{"zotero_key": key, "pdf_path": str(pdf_dest)}]},
+    )
     return vault, pdf_dest
 
 
@@ -331,6 +337,8 @@ def test_pfocr_full_host_consumers_e2e_and_rebuild_cache(
     assert meta["ocr_engine_version"] == paperforge_ocr.__version__
     assert meta["schema_version"] == 2
     assert meta["normalize_mode"] == "seed_only"
+    # Cloud postprocess never carries a verified-rebuild quality signature.
+    assert "quality_checked_sig" not in meta
     assert (ocr_root / ".pfocr-bundle" / "raw" / "raw_document.json").is_file()
 
     fig_inv = read_json(ocr_root / "structure" / "figure_inventory.json")
@@ -376,11 +384,15 @@ def test_pfocr_full_host_consumers_e2e_and_rebuild_cache(
 
     rebuilt_meta = read_json(ocr_root / "meta.json")
     assert rebuilt_meta["rebuild_count"] == 1
+    # Verified local rebuild stamps the quality signature for the planner.
+    assert rebuilt_meta.get("quality_checked_sig")
     assert rebuilt_meta.get("last_backup_at")
     backup_rel = rebuilt_meta.get("last_backup_path")
     assert backup_rel and (ocr_root / backup_rel).is_file()
     assert user_edit_marker in (ocr_root / backup_rel).read_text(encoding="utf-8")
-    assert user_edit_marker not in user_fulltext.read_text(encoding="utf-8")
+    # Drifted user edits are preserved in the root fulltext, never overwritten
+    # by the new machine version (the backup above is a second copy).
+    assert user_edit_marker in user_fulltext.read_text(encoding="utf-8")
 
     _assert_all_eight_host_consumers(
         vault,
@@ -502,3 +514,329 @@ def test_legacy_engine_isolation_smoke(
     assert not (ocr_root / ".pfocr-bundle").exists()
     rebuilt_meta = read_json(ocr_root / "meta.json")
     assert worker_ocr.validate_ocr_meta({"ocr": ocr_parent}, rebuilt_meta) == ("done", "")
+
+
+# ---------------------------------------------------------------------------
+# 5. Rebuild acceptance gates (false-success / transaction regressions)
+# ---------------------------------------------------------------------------
+
+
+def _stub_rebuild_gates(monkeypatch: pytest.MonkeyPatch, issue: str = "") -> Any:
+    from paperforge.worker import ocr_rebuild
+
+    monkeypatch.setattr(ocr_rebuild, "_source_issue", lambda vault, key: issue)
+    monkeypatch.setattr(ocr_rebuild, "_require_free_space", lambda path: None)
+    monkeypatch.setattr(
+        "paperforge.worker._utils.pipeline_paths", lambda vault: {"ocr": Path(vault)}
+    )
+    return ocr_rebuild
+
+
+def test_classify_recursively_unwraps_wrapped_winerror_and_enospc() -> None:
+    from paperforge.worker.ocr_rebuild import classify_rebuild_failure
+
+    inner = OSError("sharing violation")
+    inner.winerror = 32  # type: ignore[attr-defined]
+    wrapped = RuntimeError("engine failed")
+    wrapped.__cause__ = inner
+    assert classify_rebuild_failure(wrapped)[:2] == ("transient", "io_or_lock_busy")
+
+    # Message-only wrap (no errno/winerror attributes anywhere).
+    assert classify_rebuild_failure(RuntimeError("parse failed [WinError 5] Access is denied"))[0] == "transient"
+
+    enospc = RuntimeError("write failed")
+    enospc.__cause__ = OSError(28, "No space left on device")
+    assert classify_rebuild_failure(enospc)[:2] == ("blocked", "enospc")
+
+    class BundleCorruptionError(Exception):
+        pass
+
+    corrupt = RuntimeError("derive failed")
+    corrupt.__cause__ = BundleCorruptionError("bad bundle")
+    assert classify_rebuild_failure(corrupt)[0] == "cache_corrupt"
+
+    assert classify_rebuild_failure({"reason": "source_conflict"})[:2] == ("source_conflict", "source_conflict")
+    assert classify_rebuild_failure({"reason": "enospc"})[0] == "blocked"
+
+
+def test_rebuild_entry_rejects_source_conflict_without_touching_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ocr_rebuild = _stub_rebuild_gates(monkeypatch, issue="source_conflict")
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+    called: list[int] = []
+    monkeypatch.setattr(
+        ocr_rebuild,
+        "_rebuild_one_paper_legacy",
+        lambda *a, **k: called.append(1) or {"key": "X", "status": "ok"},
+    )
+    res = ocr_rebuild._rebuild_one_paper(tmp_path, "CONFLICT1")
+    assert res["status"] == "failed"
+    assert res["reason"] == "source_conflict"
+    assert not called
+
+
+def test_rebuild_entry_allows_no_pdf_but_blocks_enospc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ocr_rebuild = _stub_rebuild_gates(monkeypatch, issue="no_pdf")
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+    monkeypatch.setattr(
+        ocr_rebuild,
+        "_rebuild_one_paper_legacy",
+        lambda *a, **k: {"key": a[1] if len(a) > 1 else "X", "status": "ok"},
+    )
+    assert ocr_rebuild._rebuild_one_paper(tmp_path, "NOPDF001")["status"] == "ok"
+
+    # Absent-from-index legacy papers are source_unknown: still rebuildable
+    # from existing raw blocks (only positive conflict evidence blocks).
+    monkeypatch.setattr(ocr_rebuild, "_source_issue", lambda vault, key: "source_unknown")
+    assert ocr_rebuild._rebuild_one_paper(tmp_path, "NOPDF001")["status"] == "ok"
+
+    def _enospc(path: Path) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ocr_rebuild, "_require_free_space", _enospc)
+    res = ocr_rebuild._rebuild_one_paper(tmp_path, "NOPDF001")
+    assert res["status"] == "failed"
+    assert res["error_class"] == "blocked"
+    assert res["error_code"] == "enospc"
+
+
+def test_pfocr_rebuild_io_error_preserves_bundle_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("paperforge_ocr")
+    from paperforge.integrations.pfocr import adapter
+    from paperforge.worker import ocr as worker_ocr
+
+    monkeypatch.setattr(adapter, "_require_free_space", lambda path: None)
+    key = "VAMSAZMG"
+    payload = _load_vamsazmg_payload()
+    source_meta = _load_vamsazmg_source_meta()
+    pdf_src = tmp_path / f"{key}.pdf"
+    _build_pdf_for_paddle_payload(payload, pdf_src)
+    vault, _ = _bootstrap_temp_vault(tmp_path, key, pdf_src, source_meta)
+    ocr_root = vault / ".paperforge" / "ocr" / key
+
+    (ocr_root / "canonical").mkdir(parents=True, exist_ok=True)
+    (ocr_root / "canonical" / "blocks.raw.jsonl").write_text('{"paper_id": "x"}\n', encoding="utf-8")
+    bundle_raw = ocr_root / ".pfocr-bundle" / "raw"
+    bundle_raw.mkdir(parents=True, exist_ok=True)
+    (bundle_raw / "raw_document.json").write_text("{}", encoding="utf-8")
+
+    def _derive_boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("derive failed") from OSError(32, "sharing violation")
+
+    parse_calls: list[int] = []
+    monkeypatch.setattr(adapter, "derive_document", _derive_boom)
+    monkeypatch.setattr(adapter, "parse_document", lambda *a, **k: parse_calls.append(1))
+
+    with pytest.raises(RuntimeError):
+        adapter.rebuild_derived_with_pfocr(vault, key)
+    # A sharing violation is not bundle corruption: cache intact, no reparse.
+    assert (bundle_raw / "raw_document.json").is_file()
+    assert not parse_calls
+    assert worker_ocr is not None
+
+
+def test_pfocr_rebuild_validation_failure_rolls_back_previous_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("paperforge_ocr")
+    from paperforge.core.io import read_json
+    from paperforge.integrations.pfocr import adapter
+    from paperforge.worker import ocr as worker_ocr
+    from paperforge.worker.ocr import postprocess_ocr_result
+
+    ocr_rebuild = _stub_rebuild_gates(monkeypatch)
+    monkeypatch.setattr(adapter, "_require_free_space", lambda path: None)
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "pfocr")
+
+    key = "VAMSAZMG"
+    payload = _load_vamsazmg_payload()
+    source_meta = _load_vamsazmg_source_meta()
+    pdf_src = tmp_path / f"{key}.pdf"
+    _build_pdf_for_paddle_payload(payload, pdf_src)
+    vault, _pdf_dest = _bootstrap_temp_vault(tmp_path, key, pdf_src, source_meta)
+    ocr_root = vault / ".paperforge" / "ocr" / key
+    _, _, _, _, _meta = postprocess_ocr_result(vault, key, payload, meta=read_json(ocr_root / "meta.json"))
+
+    fulltext_before = (ocr_root / "fulltext.md").read_bytes()
+    structured_before = (ocr_root / "structure" / "blocks.structured.jsonl").read_bytes()
+    hash_before = (ocr_root / "index" / "result-hash.txt").read_bytes()
+    meta_before = (ocr_root / "meta.json").read_bytes()
+
+    monkeypatch.setattr(worker_ocr, "validate_ocr_meta", lambda paths, meta: ("done_incomplete", "forced failure"))
+    res = ocr_rebuild.rebuild_derived_for_key(vault, key)
+
+    assert res["status"] == "failed"
+    assert res["reason"] == "validation_failed"
+    assert (ocr_root / "fulltext.md").read_bytes() == fulltext_before
+    assert (ocr_root / "structure" / "blocks.structured.jsonl").read_bytes() == structured_before
+    assert (ocr_root / "index" / "result-hash.txt").read_bytes() == hash_before
+    assert (ocr_root / "meta.json").read_bytes() == meta_before
+    # Isolation marker stays: no hash publish, no pending clear, no downstream.
+    assert (ocr_root / "index" / "result-hash.pending").exists()
+    # Live bundle cache untouched: the staged copy was discarded, not swapped.
+    assert (ocr_root / ".pfocr-bundle" / "raw" / "raw_document.json").is_file()
+    assert not list(ocr_root.glob(".pfocr-bundle-stage-*"))
+    assert not list(ocr_root.glob(".pfocr-bundle-old-*"))
+    assert not list(ocr_root.glob(".pfocr-snap-*"))
+
+
+def test_pfocr_postprocess_parse_failure_rolls_back_result_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failure injection: parse_document blows up mid-postprocess. The old
+    result.json, bundle cache, and fulltext must survive byte-identical,
+    with no staged/snapshot leftovers (explicit cleanup, no GC reliance)."""
+    pytest.importorskip("paperforge_ocr")
+    from paperforge.core.io import read_json
+    from paperforge.integrations.pfocr import adapter
+    from paperforge.worker.ocr import postprocess_ocr_result
+
+    monkeypatch.setattr(adapter, "_require_free_space", lambda path: None)
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "pfocr")
+
+    key = "VAMSAZMG"
+    payload = _load_vamsazmg_payload()
+    source_meta = _load_vamsazmg_source_meta()
+    pdf_src = tmp_path / f"{key}.pdf"
+    _build_pdf_for_paddle_payload(payload, pdf_src)
+    vault, _ = _bootstrap_temp_vault(tmp_path, key, pdf_src, source_meta)
+    ocr_root = vault / ".paperforge" / "ocr" / key
+    postprocess_ocr_result(vault, key, payload, meta=read_json(ocr_root / "meta.json"))
+
+    result_before = (ocr_root / "json" / "result.json").read_bytes()
+    bundle_before = (ocr_root / ".pfocr-bundle" / "raw" / "raw_document.json").read_bytes()
+    fulltext_before = (ocr_root / "fulltext.md").read_bytes()
+    meta_before = (ocr_root / "meta.json").read_bytes()
+
+    def _parse_boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("injected parse failure")
+
+    monkeypatch.setattr(adapter, "parse_document", _parse_boom)
+    with pytest.raises(RuntimeError, match="injected parse failure"):
+        adapter.postprocess_with_pfocr(vault, key, payload, meta=read_json(ocr_root / "meta.json"))
+
+    assert (ocr_root / "json" / "result.json").read_bytes() == result_before
+    assert (ocr_root / ".pfocr-bundle" / "raw" / "raw_document.json").read_bytes() == bundle_before
+    assert (ocr_root / "fulltext.md").read_bytes() == fulltext_before
+    assert (ocr_root / "meta.json").read_bytes() == meta_before
+    assert not list(ocr_root.glob(".pfocr-bundle-stage-*"))
+    assert not list(ocr_root.glob(".pfocr-bundle-old-*"))
+    assert not list(ocr_root.glob(".pfocr-snap-*"))
+    assert not list((ocr_root / "json").glob(".pfocr-snap-*"))
+    # Isolation marker stays so the memory layer never consumes the old
+    # artifacts as if this failed run had published them.
+    assert (ocr_root / "index" / "result-hash.pending").exists()
+
+
+def test_run_derived_rebuild_salvages_result_only_paper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rust salvage_action=backfill_from_result_json: a paper with only
+    result.json (no canonical raw blocks) must rebuild through
+    run_derived_rebuild_for_keys via backfill, leaving result.json intact."""
+    pytest.importorskip("paperforge_ocr")
+    from paperforge.core.io import read_json
+    from paperforge.integrations.pfocr import adapter
+    from paperforge.worker import ocr_rebuild
+    from paperforge.worker.ocr import postprocess_ocr_result
+
+    monkeypatch.setattr(adapter, "_require_free_space", lambda path: None)
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "pfocr")
+    monkeypatch.setattr(
+        "paperforge.services.vault_engine.sync_ocr_catalog", lambda *a, **k: None
+    )
+    monkeypatch.setattr("paperforge.memory.builder.build_for_keys", lambda *a, **k: None)
+
+    key = "VAMSAZMG"
+    payload = _load_vamsazmg_payload()
+    source_meta = _load_vamsazmg_source_meta()
+    pdf_src = tmp_path / f"{key}.pdf"
+    _build_pdf_for_paddle_payload(payload, pdf_src)
+    vault, _ = _bootstrap_temp_vault(tmp_path, key, pdf_src, source_meta)
+    ocr_root = vault / ".paperforge" / "ocr" / key
+    postprocess_ocr_result(vault, key, payload, meta=read_json(ocr_root / "meta.json"))
+
+    result_before = (ocr_root / "json" / "result.json").read_bytes()
+    (ocr_root / "canonical" / "blocks.raw.jsonl").unlink()
+    assert not (ocr_root / "canonical" / "blocks.raw.jsonl").exists()
+
+    agg = ocr_rebuild.run_derived_rebuild_for_keys(vault, [key], parallel=0)
+
+    assert agg["success_keys"] == [key], agg
+    assert (ocr_root / "canonical" / "blocks.raw.jsonl").is_file()
+    assert (ocr_root / "json" / "result.json").read_bytes() == result_before
+
+
+def test_pfocr_rebuild_page_count_mismatch_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recorded meta page_count contradicting the bundle's actual pages
+    blocks publication (actual len(bundle pages) is authoritative)."""
+    pytest.importorskip("paperforge_ocr")
+    from paperforge.core.io import read_json, write_json
+    from paperforge.integrations.pfocr import adapter
+    from paperforge.worker.ocr import postprocess_ocr_result
+
+    ocr_rebuild = _stub_rebuild_gates(monkeypatch)
+    monkeypatch.setattr(adapter, "_require_free_space", lambda path: None)
+    monkeypatch.setattr(adapter, "_source_issue_for", lambda vault, key: "")
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "pfocr")
+
+    key = "VAMSAZMG"
+    payload = _load_vamsazmg_payload()
+    source_meta = _load_vamsazmg_source_meta()
+    pdf_src = tmp_path / f"{key}.pdf"
+    _build_pdf_for_paddle_payload(payload, pdf_src)
+    vault, _ = _bootstrap_temp_vault(tmp_path, key, pdf_src, source_meta)
+    ocr_root = vault / ".paperforge" / "ocr" / key
+    postprocess_ocr_result(vault, key, payload, meta=read_json(ocr_root / "meta.json"))
+
+    meta = read_json(ocr_root / "meta.json")
+    meta["page_count"] = 99
+    write_json(ocr_root / "meta.json", meta)
+    fulltext_before = (ocr_root / "fulltext.md").read_bytes()
+
+    res = ocr_rebuild.rebuild_derived_for_key(vault, key)
+
+    assert res["status"] == "failed"
+    assert res["reason"] == "validation_failed"
+    assert "page_count mismatch" in res["error"]
+    assert (ocr_root / "fulltext.md").read_bytes() == fulltext_before
+    assert not list(ocr_root.glob(".pfocr-bundle-stage-*"))
+
+
+def test_run_derived_rebuild_reports_catalog_sync_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sync_ocr_catalog failure must surface as catalog_stale + a blocked
+    failure record (prevents silent repeat auto-runs), not be swallowed."""
+    from paperforge.worker import ocr_rebuild
+
+    monkeypatch.setattr(
+        ocr_rebuild, "_rebuild_one_paper", lambda vault, key: {"key": key, "status": "ok"}
+    )
+    monkeypatch.setattr(ocr_rebuild, "_source_issue", lambda vault, key: "")
+    monkeypatch.setattr(ocr_rebuild, "_require_free_space", lambda path: None)
+
+    def _catalog_boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("catalog db locked")
+
+    monkeypatch.setattr("paperforge.services.vault_engine.sync_ocr_catalog", _catalog_boom)
+    monkeypatch.setattr("paperforge.memory.builder.build_for_keys", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "paperforge.services.vault_engine.record_ocr_upgrade_failures", lambda *a, **k: None
+    )
+
+    agg = ocr_rebuild.run_derived_rebuild_for_keys(tmp_path, ["CATKEY1"], parallel=0)
+
+    assert agg["success_keys"] == ["CATKEY1"]
+    assert agg["catalog_stale"] is True
+    assert agg["catalog_stale_keys"] == ["CATKEY1"]
+    assert "catalog db locked" in agg["catalog_sync_error"]
+    catalog_failures = [d for d in agg["failure_details"] if d["error_code"] == "catalog_sync_failed"]
+    assert catalog_failures and catalog_failures[0]["error_class"] == "blocked"

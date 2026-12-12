@@ -673,6 +673,7 @@ def build_bbt_export_documents_from_sqlite(
                 continue
             atts_by_item.setdefault(pid, []).append(
                 {
+                    "key": att_key,
                     "title": att_titles.get(att_id, Path(norm_path).name),
                     "path": norm_path,
                     "contentType": ctype,

@@ -637,6 +637,15 @@ pub fn load_canonical_config(vault: &Path) -> Result<LoadedConfig, ConfigIssue> 
         if k == "schema_version" || k == "vault_config" {
             continue;
         }
+        if k == "ocr_main_pdfs" {
+            if !v.as_object().is_some_and(|locks| locks.iter().all(|(key, path)| {
+                !key.trim().is_empty() && !is_secret_like(key)
+                    && path.as_str().is_some_and(|p| !p.trim().is_empty())
+            })) {
+                return Err(ConfigIssue::Invalid(k.clone(), "expected a map of paper keys to PDF locators".into()));
+            }
+            continue;
+        }
         if let Some(spec) = FIELD_SPECS.iter().find(|s| !s.nested_vault_config && s.key == k) {
             if !v.is_null() {
                 validate_scalar(spec, v).map_err(|r| ConfigIssue::Invalid(k.clone(), r))?;

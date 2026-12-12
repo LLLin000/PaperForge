@@ -99,6 +99,12 @@ def test_truncated_ndjson_ocr_result_marked_recoverable(tmp_path, monkeypatch) -
         return _FakeResp(text='{"result": {"layoutParsingResults": [{"prunedResult": {"width": 1190')
 
     monkeypatch.setattr(worker_ocr, "_resolve_paddleocr_token", lambda v: "tok")
+    # Fixture source is valid by construction; gate semantics are covered in
+    # test_ocr_control_plane (source_unknown must block plain upload).
+    monkeypatch.setattr(worker_ocr, "source_issue", lambda _v, _k: "")
+    monkeypatch.setattr(
+        worker_ocr, "require_free_space", lambda _p, *, required_bytes=0: None
+    )
     monkeypatch.setattr(worker_ocr.requests, "post", fake_post)
     monkeypatch.setattr(worker_ocr.requests, "get", fake_get)
     monkeypatch.setattr(worker_ocr, "load_control_actions", lambda p: {"TRUNC01": {"do_ocr": True}})
