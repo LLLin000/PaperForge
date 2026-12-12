@@ -2280,6 +2280,7 @@ export class PaperForgeClient {
       | "db_compact";
     paths?: string[];
     trashIds?: string[];
+    groupId?: string;
     category?: string;
     all?: boolean;
     force?: boolean;
@@ -2292,9 +2293,99 @@ export class PaperForgeClient {
       action: params.op,
       paths: params.paths,
       trash_ids: params.trashIds,
+      group_id: params.groupId,
       category: params.category,
       all: params.all,
       force: params.force,
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async storageTrashItems(
+    params: {
+      groupId?: string;
+      query?: string;
+      offset?: number;
+      limit?: number;
+    } = {}
+  ): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return {
+        group_id: params.groupId ?? "",
+        total: 0,
+        offset: 0,
+        limit: 100,
+        items: [],
+      };
+    }
+    const raw = await this._transport.rpc({
+      op: "storage.trash.items",
+      group_id: params.groupId ?? "",
+      query: params.query ?? "",
+      offset: params.offset ?? 0,
+      limit: params.limit ?? 100,
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async vaultSnapshot(refresh = false): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc === "function") {
+      try {
+        const raw = await this._transport.rpc({
+          op: "vault.snapshot",
+          refresh,
+        });
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && "total_bytes" in parsed) {
+          return parsed;
+        }
+      } catch {
+        // Fallback to storageReport below
+      }
+    }
+    return this.storageReport(refresh);
+  }
+
+  async vaultPapers(
+    params: {
+      offset?: number;
+      limit?: number;
+      state?: string;
+      query?: string;
+      sortBy?: string;
+      sortDir?: "asc" | "desc";
+    } = {}
+  ): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return { total: 0, offset: 0, limit: 100, items: [] };
+    }
+    const raw = await this._transport.rpc({
+      op: "vault.papers",
+      offset: params.offset ?? 0,
+      limit: params.limit ?? 100,
+      state: params.state ?? "all",
+      query: params.query ?? "",
+      sort_by: params.sortBy ?? "size",
+      sort_dir: params.sortDir ?? "desc",
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async activityList(): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return { active: [], recent_settled: [] };
+    }
+    const raw = await this._transport.rpc({ op: "activity.list" });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async activityCancel(activityId = ""): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return { ok: true, cancelled: false };
+    }
+    const raw = await this._transport.rpc({
+      op: "activity.cancel",
+      activity_id: activityId,
     });
     return JSON.parse(raw) as Record<string, unknown>;
   }

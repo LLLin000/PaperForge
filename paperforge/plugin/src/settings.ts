@@ -2766,7 +2766,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const renderMaint = (plan: VaultUpgradePlanDto | null) => {
       if (!maintSlot.isConnected) return;
       maintSlot.empty();
-      if (plan && typeof this.plugin.getClient === "function") {
+      if (
+        plan &&
+        typeof this.plugin.getClient === "function" &&
+        (plan.provenance?.needs_upgrade === true ||
+          plan.rollback_available === true ||
+          (plan.cleanup_candidates ?? []).some(
+            (c) => !String(c.id ?? "").startsWith("cleanup.ocr_page_cache")
+          ))
+      ) {
         renderStorageMigrationMaintenanceSection(
           maintSlot,
           this.app,
@@ -6219,6 +6227,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._storageExplorerHandle = mountStorageExplorer(section, {
       app: this.app,
       api: api!,
+      vaultStore: this.plugin?.vaultStore,
       initialRefresh,
       onActiveOpChange: (op) => {
         this._storageActiveOp = op;

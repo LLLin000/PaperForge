@@ -105,6 +105,7 @@ import {
   checkOrphanState,
 } from "./views/modals";
 import { CommandRegistry } from "./uikit/commands";
+import { VaultStateStore } from "./state/vault-store";
 import { PaperForgeUpgradeModal } from "./views/upgrade-modal";
 import {
   applyPathConfigFromList,
@@ -241,6 +242,7 @@ export default class PaperForgePlugin extends Plugin {
   > | null = null;
   private _lastSettingTabRefreshAt = 0;
   private _unloaded = false;
+  readonly vaultStore = new VaultStateStore();
   private _startupDeferTimer: ReturnType<typeof setTimeout> | null = null;
   private _lastSyncedZoteroSig: string | null = null;
   private _statusBarEl: HTMLElement | null = null;
@@ -721,18 +723,38 @@ export default class PaperForgePlugin extends Plugin {
       this._settingTab?._refreshAllReadModels({ background: true });
       return;
     }
-    if (ev.event === "storage.updated") {
+    if (ev.event === "storage.updated" || ev.event === "vault.delta") {
+      if (ev.data && typeof ev.data === "object") {
+        this.vaultStore?.applySnapshot(ev.data);
+      }
       const ws = this.app?.workspace as unknown as {
         trigger?: (name: string, data?: unknown) => void;
       };
       ws?.trigger?.("paperforge:storage-updated", ev.data);
+      ws?.trigger?.("paperforge:vault-delta", ev.data);
       return;
     }
-    if (ev.event === "storage.op.progress") {
+    if (
+      ev.event === "storage.op.progress" ||
+      ev.event === "activity.progress"
+    ) {
+      if (ev.data && typeof ev.data === "object") {
+        this.vaultStore?.applyProgress(ev.data);
+      }
       const ws = this.app?.workspace as unknown as {
         trigger?: (name: string, data?: unknown) => void;
       };
       ws?.trigger?.("paperforge:storage-op-progress", ev.data);
+      return;
+    }
+    if (ev.event === "activity.settled") {
+      if (ev.data && typeof ev.data === "object") {
+        this.vaultStore?.applySettled(ev.data);
+      }
+      const ws = this.app?.workspace as unknown as {
+        trigger?: (name: string, data?: unknown) => void;
+      };
+      ws?.trigger?.("paperforge:activity-settled", ev.data);
       return;
     }
     if (ev.event === "state.changed") {
@@ -5080,6 +5102,7 @@ export default class PaperForgePlugin extends Plugin {
 
   onunload() {
     this._unloaded = true;
+    this.vaultStore?.reset();
     if (typeof window !== "undefined") {
       window.removeEventListener("beforeunload", this._onBeforeUnload);
     }

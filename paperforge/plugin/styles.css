@@ -20731,10 +20731,9 @@ body.theme-dark.pf-theme-obsidian,
 
 .pf-storage-browser-row {
   display: grid;
-  grid-template-columns: 20px 18px minmax(140px, 1.8fr) auto minmax(
-      90px,
-      1fr
-    ) 76px auto;
+  grid-template-columns:
+    20px 18px minmax(140px, 1.8fr) auto minmax(90px, 1fr)
+    76px auto;
   align-items: center;
   gap: 8px;
   padding: 7px 10px;
@@ -22874,4 +22873,108 @@ body.theme-dark.pf-theme-obsidian,
 
 .pf-zoom-origin-top {
   transform-origin: 50% 0%;
+}
+
+/* ── v2 VirtualList & Grouped Trash Cards ─────────────────────────────────────────── */
+
+.pf-vlist-viewport {
+  position: relative;
+  overflow-y: auto;
+  overflow-x: hidden;
+  width: 100%;
+}
+
+.pf-vlist-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.pf-vlist-window {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  will-change: transform;
+}
+
+.pf-vlist-row {
+  box-sizing: border-box;
+}
+
+.pf-vlist-row.is-placeholder {
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 12px;
+}
+
+.pf-trash-group-card {
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  border-radius: var(--pf-radius-md, 6px);
+  background: var(--pf-surface, var(--background-secondary));
+  margin-bottom: 6px;
+  overflow: hidden;
+}
+
+.pf-trash-group-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+}
+
+.pf-trash-group-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.pf-trash-group-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--pf-text, var(--text-normal));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pf-trash-group-meta {
+  font-size: 11.5px;
+  color: var(--pf-text-muted, var(--text-muted));
+  margin-top: 2px;
+}
+
+.pf-trash-group-drill {
+  border-top: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--background-primary);
+}
+
+.pf-trash-drill-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--pf-border, var(--background-modifier-border));
+  font-size: 12px;
+}
+
+.pf-trash-drill-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-trash-drill-key {
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 11.5px;
+}
+
+.pf-trash-drill-size {
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 11.5px;
+  min-width: 64px;
+  text-align: right;
 }

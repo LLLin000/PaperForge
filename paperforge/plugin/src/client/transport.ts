@@ -83,6 +83,9 @@ export interface DaemonPushEvent {
     | "state.changed"
     | "storage.updated"
     | "storage.op.progress"
+    | "vault.delta"
+    | "activity.progress"
+    | "activity.settled"
     | string;
   seq?: number;
   ts?: number;
