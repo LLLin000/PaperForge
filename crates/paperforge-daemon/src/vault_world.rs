@@ -882,7 +882,8 @@ impl VaultWorldManager {
         // Checkpoint fast-open when !refresh
         if !refresh {
             if let Some(cp_arena) = FsArena::load_checkpoint(&eng_p) {
-                let trash = TrashIndex::scan(&eng_p);
+                self.ensure_watcher(&st_arc, daemon);
+                let trash = TrashIndex::load_checkpoint(&eng_p).unwrap_or_default();
                 let (db, papers, titles) =
                     read_db_and_papers(&vault_p, &eng_p, lit_p.as_deref(), &cp_arena);
                 let disk = disk_space_stats(&eng_p);
@@ -902,9 +903,8 @@ impl VaultWorldManager {
                     st.revision += 1;
                     st.snapshot_json(&self.activity_runtime, barrier.as_deref())
                 };
-                self.ensure_watcher(&st_arc, daemon);
 
-                // Background reconcile to replace checkpoint with exact live Arena
+                // Background reconcile to replace checkpoint with exact live Arena & TrashIndex
                 let st_bg = st_arc.clone();
                 let d_bg = daemon.clone();
                 let art_bg = self.activity_runtime.clone();
@@ -912,6 +912,7 @@ impl VaultWorldManager {
                     let full = FsArena::scan_full(&eng_p);
                     full.save_checkpoint(&eng_p);
                     let trash = TrashIndex::scan(&eng_p);
+                    trash.save_checkpoint(&eng_p);
                     let (db, papers, titles) =
                         read_db_and_papers(&vault_p, &eng_p, lit_p.as_deref(), &full);
                     let disk = disk_space_stats(&eng_p);
@@ -940,9 +941,11 @@ impl VaultWorldManager {
         }
 
         // Synchronous full scan (cold first run or explicit refresh)
+        self.ensure_watcher(&st_arc, daemon);
         let arena = FsArena::scan_full(&eng_p);
         arena.save_checkpoint(&eng_p);
         let trash = TrashIndex::scan(&eng_p);
+        trash.save_checkpoint(&eng_p);
         let (db, papers, titles) = read_db_and_papers(&vault_p, &eng_p, lit_p.as_deref(), &arena);
         let disk = disk_space_stats(&eng_p);
         let snap = {
@@ -961,7 +964,6 @@ impl VaultWorldManager {
             st.revision += 1;
             st.snapshot_json(&self.activity_runtime, barrier.as_deref())
         };
-        self.ensure_watcher(&st_arc, daemon);
         snap
     }
 
@@ -1218,6 +1220,23 @@ impl VaultWorldManager {
                             }
                         }
                     }
+                    // Also include database backups (`indexes/*.bak`) matching recompute_backups_from_arena
+                    let idx_dir = eng_p.join("indexes");
+                    if let Ok(ird) = fs::read_dir(&idx_dir) {
+                        for ent in ird.flatten() {
+                            let name = ent.file_name().to_string_lossy().into_owned();
+                            if !name.contains(".bak") || is_os_junk_name(&name) {
+                                continue;
+                            }
+                            let p = ent.path();
+                            if let Ok(md) = fs::symlink_metadata(&p) {
+                                if !is_reparse_or_symlink(&md) {
+                                    let sz = dir_disk_bytes(&p);
+                                    targets.push((p, String::new(), sz, format!("indexes/{name}")));
+                                }
+                            }
+                        }
+                    }
                     let q_in: Vec<(PathBuf, String, u64)> =
                         targets.iter().map(|(p, k, b, _)| (p.clone(), k.clone(), *b)).collect();
                     let (mv, fl, errs, _) = quarantine_into_batch(
@@ -1368,9 +1387,10 @@ impl VaultWorldManager {
                         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                         .unwrap_or_default();
 
-                    let targets: Vec<PurgeTarget> = {
+                    let (targets, batch_entries): (Vec<PurgeTarget>, HashMap<String, HashSet<String>>) = {
                         let st = st_bg.lock().unwrap();
                         let mut out = Vec::new();
+                        let mut bentries: HashMap<String, HashSet<String>> = HashMap::new();
                         for g in &st.trash.groups {
                             let match_group = purge_all
                                 || (!group_id.is_empty() && g.group_id == group_id)
@@ -1398,7 +1418,12 @@ impl VaultWorldManager {
                             } else if !ids.is_empty() {
                                 for it in &g.items {
                                     if ids.contains(&it.trash_id) {
-                                        if let Some(ref mdir) = it.manifest_dir {
+                                        if it.is_batch_entry {
+                                            bentries
+                                                .entry(g.group_id.clone())
+                                                .or_default()
+                                                .insert(it.trash_id.clone());
+                                        } else if let Some(ref mdir) = it.manifest_dir {
                                             out.push(PurgeTarget::LegacyItem {
                                                 manifest_dir: mdir.clone(),
                                                 bytes: it.bytes,
@@ -1409,11 +1434,11 @@ impl VaultWorldManager {
                                 }
                             }
                         }
-                        out
+                        (out, bentries)
                     };
 
                     suppressor.begin_bulk("trash");
-                    let (mv, fl, freed, errs) =
+                    let (mut mv, mut fl, mut freed, mut errs) =
                         crate::trash_engine::purge_targets_parallel(
                             &eng_p,
                             targets,
@@ -1422,6 +1447,14 @@ impl VaultWorldManager {
                                 emit_prog(df, tf, db, tb, cur, m, f, 0, Vec::new());
                             },
                         );
+                    for (bid, eids) in batch_entries {
+                        let (bm, bf, bfreed, berrs) =
+                            crate::trash_engine::purge_batch_entries(&eng_p, &bid, &eids);
+                        mv += bm;
+                        fl += bf;
+                        freed += bfreed;
+                        errs.extend(berrs);
+                    }
                     suppressor.end_bulk("trash");
                     moved_total = mv;
                     failed_total = fl;
@@ -1435,6 +1468,26 @@ impl VaultWorldManager {
                     let db_path = eng_p.join("indexes").join("paperforge.db");
                     let before_sz = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
                     if db_path.is_file() {
+                        // Pre-backup into Trash before VACUUM if disk has >= 2x db_size free
+                        if let Some((avail, _)) = disk_space_stats(&eng_p) {
+                            if avail > before_sz.saturating_mul(2) && before_sz > 0 {
+                                let tmp_bak = eng_p.join("cache").join("paperforge.db.precompact.bak");
+                                if let Some(p) = tmp_bak.parent() {
+                                    let _ = fs::create_dir_all(p);
+                                }
+                                if fs::copy(&db_path, &tmp_bak).is_ok() {
+                                    let _ = quarantine_into_batch(
+                                        &eng_p,
+                                        vec![(tmp_bak, String::new(), before_sz)],
+                                        "db_compact_backup",
+                                        "backups",
+                                        "数据库优化前自动备份",
+                                        &cancel,
+                                        |_, _, _, _, _, _, _| {},
+                                    );
+                                }
+                            }
+                        }
                         if let Ok(conn) = Connection::open(&db_path) {
                             let _ = conn.busy_timeout(Duration::from_millis(5000));
                             match conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;") {
@@ -1483,6 +1536,7 @@ impl VaultWorldManager {
 
             let snap = {
                 let mut st = st_bg.lock().unwrap();
+                new_trash.save_checkpoint(&eng_p);
                 st.trash = new_trash;
                 if let Some((av, tot)) = disk {
                     st.disk_available = Some(av);

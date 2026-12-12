@@ -313,101 +313,125 @@ impl TrashIndex {
             }
 
             // Case 2: Legacy stamp folders (`YYYYMMDD/` -> `<item_id>/manifest.json`)
+            // Collect item directories first, then parse manifest.json in 4-thread parallel below
             let Ok(entries_rd) = fs::read_dir(&dir) else {
                 continue;
             };
+            let mut legacy_dirs: Vec<(String, String, PathBuf)> = Vec::new();
             for ent in entries_rd.flatten() {
                 let ename = ent.file_name().to_string_lossy().into_owned();
                 if is_os_junk_name(&ename) || !ent.file_type().map(|t| t.is_dir()).unwrap_or(false)
                 {
                     continue;
                 }
-                let ed = ent.path();
-                let mf_path = ed.join("manifest.json");
-                let Ok(raw) = fs::read_to_string(&mf_path) else {
-                    continue;
-                };
-                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                let trash_id = val
-                    .get("trash_id")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| ename.clone());
-                let op = val
-                    .get("operation")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let cat = val
-                    .get("category")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| {
-                        if op.contains("ocr_page_cache") {
-                            "page_cache".to_string()
-                        } else if op.contains("backup") {
-                            "backups".to_string()
-                        } else {
-                            "other".to_string()
-                        }
-                    });
-                let orig = val
-                    .get("original_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let payload = val
-                    .get("trash_path")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| ed.join("payload").to_string_lossy().into_owned());
-                let disp = val
-                    .get("display_name")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| {
-                        Path::new(&orig)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| trash_id.clone())
-                    });
-                let bytes = val
-                    .get("bytes")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or_else(|| dir_disk_bytes(Path::new(&payload)));
-                let trashed_at = val
-                    .get("trashed_at")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| utc_iso_date(&dname));
-                let date_label = utc_iso_date(if !trashed_at.is_empty() {
-                    &trashed_at
-                } else {
-                    &dname
+                legacy_dirs.push((dname.clone(), ename, ent.path()));
+            }
+            if !legacy_dirs.is_empty() {
+                let queue = Mutex::new(legacy_dirs);
+                let parsed: Mutex<Vec<TrashEntryItem>> = Mutex::new(Vec::new());
+                let workers = 4;
+                thread::scope(|s| {
+                    for _ in 0..workers {
+                        s.spawn(|| {
+                            let mut local = Vec::new();
+                            loop {
+                                let next = { queue.lock().unwrap().pop() };
+                                let Some((stamp_name, ename, ed)) = next else { break };
+                                let mf_path = ed.join("manifest.json");
+                                let Ok(raw) = fs::read_to_string(&mf_path) else {
+                                    continue;
+                                };
+                                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                                    continue;
+                                };
+                                let trash_id = val
+                                    .get("trash_id")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| ename.clone());
+                                let op = val
+                                    .get("operation")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let cat = val
+                                    .get("category")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| {
+                                        if op.contains("ocr_page_cache") {
+                                            "page_cache".to_string()
+                                        } else if op.contains("backup") {
+                                            "backups".to_string()
+                                        } else {
+                                            "other".to_string()
+                                        }
+                                    });
+                                let orig = val
+                                    .get("original_path")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let payload = val
+                                    .get("trash_path")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| ed.join("payload").to_string_lossy().into_owned());
+                                let disp = val
+                                    .get("display_name")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| {
+                                        Path::new(&orig)
+                                            .file_name()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| trash_id.clone())
+                                    });
+                                let bytes = val
+                                    .get("bytes")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or_else(|| dir_disk_bytes(Path::new(&payload)));
+                                let trashed_at = val
+                                    .get("trashed_at")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| utc_iso_date(&stamp_name));
+                                let date_label = utc_iso_date(if !trashed_at.is_empty() {
+                                    &trashed_at
+                                } else {
+                                    &stamp_name
+                                });
+                                let gid = format!("legacy:{cat}:{date_label}");
+                                local.push(TrashEntryItem {
+                                    trash_id,
+                                    group_id: gid,
+                                    category: cat,
+                                    display_name: disp,
+                                    paper_key: val
+                                        .get("paper_key")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    trashed_at,
+                                    original_path: orig,
+                                    payload_path: payload,
+                                    manifest_dir: Some(ed),
+                                    bytes,
+                                    is_batch_entry: false,
+                                });
+                            }
+                            if !local.is_empty() {
+                                parsed.lock().unwrap().extend(local);
+                            }
+                        });
+                    }
                 });
-                let gid = format!("legacy:{cat}:{date_label}");
-                legacy_buckets
-                    .entry((date_label.clone(), cat.clone()))
-                    .or_default()
-                    .push(TrashEntryItem {
-                        trash_id,
-                        group_id: gid,
-                        category: cat,
-                        display_name: disp,
-                        paper_key: val
-                            .get("paper_key")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        trashed_at,
-                        original_path: orig,
-                        payload_path: payload,
-                        manifest_dir: Some(ed),
-                        bytes,
-                        is_batch_entry: false,
-                    });
+                for it in parsed.into_inner().unwrap() {
+                    legacy_buckets
+                        .entry((it.trashed_at.clone().chars().take(10).collect(), it.category.clone()))
+                        .or_default()
+                        .push(it);
+                }
             }
         }
 
@@ -492,6 +516,56 @@ impl TrashIndex {
             "total_bytes": self.total_bytes,
             "group_count": self.groups.len(),
             "groups": groups_json,
+        })
+    }
+
+    pub fn save_checkpoint(&self, engine_root: &Path) {
+        let cp = self.summary_json();
+        let path = engine_root.join("cache").join("trash-checkpoint-v1.json");
+        if let Some(p) = path.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&cp) {
+            let tmp = path.with_extension("json.tmp");
+            if fs::write(&tmp, &bytes).is_ok() {
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn load_checkpoint(engine_root: &Path) -> Option<Self> {
+        let path = engine_root.join("cache").join("trash-checkpoint-v1.json");
+        let raw = fs::read(path).ok()?;
+        let val: Value = serde_json::from_slice(&raw).ok()?;
+        let total_items = val.get("total_items").and_then(|v| v.as_u64()).unwrap_or(0);
+        let total_bytes = val.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mut groups = Vec::new();
+        if let Some(arr) = val.get("groups").and_then(|v| v.as_array()) {
+            for g in arr {
+                groups.push(TrashGroup {
+                    group_id: g.get("group_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    display_name: g.get("display_name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    category: g.get("category").and_then(|v| v.as_str()).unwrap_or("other").to_string(),
+                    created_at: g.get("created_at").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    date_label: g.get("date_label").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    item_count: g.get("item_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                    total_bytes: g.get("total_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                    is_batch: g.get("is_batch").and_then(|v| v.as_bool()).unwrap_or(false),
+                    batch_dir: None,
+                    sample_keys: g
+                        .get("sample_keys")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                        .unwrap_or_default(),
+                    single_trash_id: g.get("single_trash_id").and_then(|v| v.as_str()).map(String::from),
+                    items: Vec::new(),
+                });
+            }
+        }
+        Some(Self {
+            total_items,
+            total_bytes,
+            groups,
         })
     }
 
@@ -932,6 +1006,95 @@ where
     (moved, failed, errs)
 }
 
+/// Permanently remove specific `entry_id`s inside a `TrashBatch` directory,
+/// rewriting `entries.ndjson` + `batch.json` or removing the batch if empty.
+pub fn purge_batch_entries(
+    engine_root: &Path,
+    batch_id: &str,
+    entry_ids: &HashSet<String>,
+) -> (u64, u64, u64, Vec<String>) {
+    let Ok(canon_trash) = fs::canonicalize(engine_root.join("trash")) else {
+        return (0, entry_ids.len() as u64, 0, vec!["trash root missing".into()]);
+    };
+    let batch_dir = engine_root.join("trash").join(batch_id);
+    let Ok(canon_batch) = fs::canonicalize(&batch_dir) else {
+        return (0, entry_ids.len() as u64, 0, vec!["batch dir missing".into()]);
+    };
+    if canon_batch == canon_trash || !canon_batch.starts_with(&canon_trash) {
+        return (0, entry_ids.len() as u64, 0, vec!["refusing purge outside trash root".into()]);
+    }
+    let nd_path = canon_batch.join("entries.ndjson");
+    let Ok(f) = File::open(&nd_path) else {
+        return (0, entry_ids.len() as u64, 0, vec!["entries.ndjson missing".into()]);
+    };
+
+    let mut moved = 0u64;
+    let mut failed = 0u64;
+    let mut freed = 0u64;
+    let mut errs = Vec::new();
+    let mut remaining: Vec<BatchNdjsonEntry> = Vec::new();
+
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let Ok(ent) = serde_json::from_str::<BatchNdjsonEntry>(&line) else {
+            continue;
+        };
+        if !entry_ids.contains(&ent.entry_id) {
+            remaining.push(ent);
+            continue;
+        }
+        let payload = canon_batch.join(&ent.payload_rel);
+        let res: Result<(), String> = (|| {
+            let cp = fs::canonicalize(&payload).map_err(|e| e.to_string())?;
+            if !cp.starts_with(&canon_batch) {
+                return Err("refusing purge outside batch".into());
+            }
+            if cp.is_dir() {
+                fs::remove_dir_all(&cp).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(&cp).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                moved += 1;
+                freed += ent.bytes;
+            }
+            Err(e) => {
+                failed += 1;
+                if errs.len() < 10 {
+                    errs.push(e);
+                }
+                remaining.push(ent);
+            }
+        }
+    }
+
+    if remaining.is_empty() {
+        let _ = fs::remove_dir_all(&canon_batch);
+    } else if moved > 0 {
+        if let Ok(nf) = File::create(&nd_path) {
+            let mut w = BufWriter::new(nf);
+            for ent in &remaining {
+                if let Ok(l) = serde_json::to_string(ent) {
+                    let _ = writeln!(w, "{l}");
+                }
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(canon_batch.join("batch.json")) {
+            if let Ok(mut meta) = serde_json::from_str::<BatchMeta>(&raw) {
+                meta.item_count = remaining.len() as u64;
+                meta.total_bytes = remaining.iter().map(|r| r.bytes).sum();
+                if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+                    let _ = fs::write(canon_batch.join("batch.json"), bytes);
+                }
+            }
+        }
+    }
+
+    (moved, failed, freed, errs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -976,14 +1139,11 @@ mod tests {
         let idx2 = TrashIndex::scan(&dir);
         assert_eq!(idx2.total_items, 1);
 
-        // Parallel purge remaining batch
-        let bdir = idx2.groups[0].batch_dir.clone().unwrap();
-        let (pm, pf, freed, perr) = purge_targets_parallel(
-            &dir,
-            vec![PurgeTarget::BatchDir(bdir, idx2.total_bytes, "batch".into())],
-            &cancel,
-            |_, _, _, _, _, _, _| {},
-        );
+        // Single-entry purge inside TrashBatch
+        let bid_str = bid.unwrap();
+        let mut del_ids = HashSet::new();
+        del_ids.insert(idx2.groups[0].items[0].trash_id.clone());
+        let (pm, pf, freed, perr) = purge_batch_entries(&dir, &bid_str, &del_ids);
         assert_eq!(pm, 1);
         assert_eq!(pf, 0, "perr={perr:?}");
         assert!(freed > 0);
