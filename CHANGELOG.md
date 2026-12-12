@@ -6,6 +6,19 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+### OCR recovery and source checks
+
+- Each library paper now has one OCR state and next action. Papers without a PDF, unavailable attachments and conflicting sources are separate from chargeable reprocessing. A partial inventory cannot launch a batch.
+- Local repair checks the source and the finished output before reporting success. An unconfirmed cloud submission needs review; existing jobs are recovered before any new upload.
+- The first OCR check after upgrade fills missing source evidence locally. `paperforge engine sync-ocr-plan` refreshes missing or changed references without submitting OCR.
+
+### Settings, migration and background activity
+
+- Large-library upgrades distinguish saving, cache cleanup and restart. Existing OCR folders stay intact; older same-name folders go to `.paperforge/backups/legacy-conflicts/`, excluded from ordinary backup cleanup. Failed moves stay pending.
+- Zotero setup distinguishes selected collections from the entire library. An unresolved selection or failed configuration write blocks sync. Installation, first import and reading readiness are separate steps.
+- Background progress no longer rebuilds the settings form on every tick. Model downloads, indexing and local OCR repairs have distinct activity labels. Credential storage and successful connection tests are reported separately.
+- OCR counts separate papers without PDFs. Settings also improve search, agent connection details, keyboard access, storage feedback and offline diagnostics.
+
 ## [2.0.31] - 2026-12-11
 
 ### Pending Heavy-Cutover Completion, Verified Settlement & Exact-Candidate Desktop Gate

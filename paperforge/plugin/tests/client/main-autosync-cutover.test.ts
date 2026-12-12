@@ -24,6 +24,7 @@ import { describe, it, expect, beforeEach, beforeAll, vi } from "vitest";
 import { MockTransport } from "./mock-transport";
 import type { PaperForgeClient } from "../../src/client/paperforge-client";
 import type { PaperForgePlugin as PluginClass } from "../../src/main";
+import { DEFAULT_SETTINGS } from "../../src/constants";
 
 const { orchestrateFromSync } = vi.hoisted(() => ({
   orchestrateFromSync: vi.fn(async () => 1),
@@ -306,6 +307,76 @@ describe("convergence tick cutover (Ticket 07 Stage 2 step 1)", () => {
     await plugin.loadSettings();
     expect(plugin.settings._setup_complete).toBe(true);
     expect(plugin.saveSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it("settings backup: redacted local save, empty save protection, restore on missing or corrupt primary", async () => {
+    const plugin = Object.create(
+      PaperForgePlugin.prototype
+    ) as PaperForgePlugin & {
+      app: unknown;
+      settings: { [key: string]: unknown };
+    };
+    const pluginSlots = plugin as unknown as {
+      loadData: unknown;
+      saveData: unknown;
+    };
+    const store: { [key: string]: unknown } = {};
+    plugin.app = {
+      vault: { getName: () => "test-vault" },
+      saveLocalStorage: (key: string, value: unknown) => {
+        store[key] = value;
+      },
+      loadLocalStorage: (key: string) => (key in store ? store[key] : null),
+    };
+    const savedPayloads: unknown[] = [];
+    pluginSlots.saveData = async (data: unknown) => {
+      savedPayloads.push(data);
+    };
+    plugin.settings = {
+      ...DEFAULT_SETTINGS,
+      vault_path: "/vault-x",
+      paddleocr_api_key: "sk-secret-123",
+      vector_db_api_key: "sk-vec-456",
+    };
+    await plugin.saveSettings();
+    expect(savedPayloads).toHaveLength(1);
+    const backupKeys = Object.keys(store);
+    expect(backupKeys).toHaveLength(1);
+    const backup = store[backupKeys[0]] as { [key: string]: unknown };
+    expect(backup.vault_path).toBe("/vault-x");
+    expect(JSON.stringify(backup)).not.toContain("sk-secret-123");
+    expect(JSON.stringify(backup)).not.toContain("sk-vec-456");
+    expect(backup).not.toHaveProperty("paddleocr_api_key");
+
+    // Zero-byte / empty saves must not overwrite the backup or data.
+    plugin.settings = {};
+    await plugin.saveSettings();
+    expect(savedPayloads).toHaveLength(1);
+    expect(Object.keys(store)).toHaveLength(1);
+    expect(store[backupKeys[0]]).toBe(backup);
+
+    // Missing primary data restores from the local backup and heals data.
+    pluginSlots.loadData = async () => null;
+    await plugin.loadSettings();
+    expect(plugin.settings.vault_path).toBe("/vault-x");
+    await vi.waitFor(() => {
+      expect(savedPayloads.length).toBe(2);
+    });
+    const healed = savedPayloads[1] as { [key: string]: unknown };
+    expect(healed.vault_path).toBe("/vault-x");
+
+    // A throwing loadData (corrupt data.json) also falls back to backup.
+    pluginSlots.loadData = async () => {
+      throw new Error("corrupt data.json");
+    };
+    await plugin.loadSettings();
+    expect(plugin.settings.vault_path).toBe("/vault-x");
+
+    // An illegal (zero-byte) backup never restores garbage.
+    store["paperforge:settings-backup:test-vault"] = "";
+    pluginSlots.loadData = async () => null;
+    await plugin.loadSettings();
+    expect(plugin.settings.vault_path).toBe(DEFAULT_SETTINGS.vault_path);
   });
 
   it("clears zombie sync jobs on daemon.disconnected and reconcileDaemonJobs, and fails closed until veteran upgrade plan resolves", async () => {

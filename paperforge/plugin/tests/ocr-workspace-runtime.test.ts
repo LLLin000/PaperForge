@@ -8,7 +8,9 @@ import { describe, expect, it, vi } from "vitest";
 
 import "obsidian-test-mocks/jest-setup";
 import { setLanguage } from "../src/i18n";
-const { restoreNotices } = vi.hoisted(() => ({ restoreNotices: [] as string[] }));
+const { restoreNotices } = vi.hoisted(() => ({
+  restoreNotices: [] as string[],
+}));
 vi.mock("obsidian", () => {
   return {
     Notice: class {
@@ -53,8 +55,17 @@ vi.mock("obsidian", () => {
   };
 });
 
-import { OcrWorkspaceView, VersionRestoreModal } from "../src/views/ocr-workspace";
-import { PaperForgeClient } from "../src/client";
+import {
+  OcrWorkspaceView,
+  VersionRestoreModal,
+  paperBlocksRebuild,
+  paperBlocksRun,
+} from "../src/views/ocr-workspace";
+import {
+  PaperForgeClient,
+  exactDerivedOnlyKeys,
+  exactNeedsReOcrKeys,
+} from "../src/client";
 import { TFile, WorkspaceLeaf } from "obsidian";
 import { MockTransport } from "./client/mock-transport";
 
@@ -137,15 +148,35 @@ describe("OcrWorkspaceView PaperForgeClient cutover", () => {
     "keeps a restore with unconfirmed provenance visible instead of closing as success (persisted=%s)",
     async (persisted) => {
       const transport = new MockTransport();
-      transport.executeHandler = () => JSON.stringify({
-        ok: true, data: { target_path: "/vault/restored.md", label: "v1", provenance_persisted: persisted },
-      });
+      transport.executeHandler = () =>
+        JSON.stringify({
+          ok: true,
+          data: {
+            target_path: "/vault/restored.md",
+            label: "v1",
+            provenance_persisted: persisted,
+          },
+        });
       const client = new PaperForgeClient({ transport });
       const modal = new VersionRestoreModal(
-        {}, "P1", [
-          { label: "v1", created_at: "2025-01-01T00:00:00Z", source: "pre-rebuild", fulltext_size: 28 },
-          { label: "v2", created_at: "2025-01-02T00:00:00Z", source: "pre-rebuild", fulltext_size: 28 },
-        ], "v2", "/vault/restored.md",
+        {},
+        "P1",
+        [
+          {
+            label: "v1",
+            created_at: "2025-01-01T00:00:00Z",
+            source: "pre-rebuild",
+            fulltext_size: 28,
+          },
+          {
+            label: "v2",
+            created_at: "2025-01-02T00:00:00Z",
+            source: "pre-rebuild",
+            fulltext_size: 28,
+          },
+        ],
+        "v2",
+        "/vault/restored.md",
         (label) => client.versionsRestore("P1", label)
       );
       document.body.appendChild(modal.contentEl);
@@ -160,15 +191,29 @@ describe("OcrWorkspaceView PaperForgeClient cutover", () => {
           expect(modal.contentEl.querySelector('[role="alert"]')).toBeNull();
         } else {
           expect(close).not.toHaveBeenCalled();
-          expect(modal.contentEl.querySelector('[role="alert"]')?.textContent).toContain("v1");
+          expect(
+            modal.contentEl.querySelector('[role="alert"]')?.textContent
+          ).toContain("v1");
           expect(restoreNotices).toEqual([]);
-          expect(modal.contentEl.querySelector(".pf-vr-entry--current .pf-vr-entry-label")?.textContent).toBe("v1");
-          (modal.contentEl.querySelector('.pf-vr-entry[data-idx="1"]') as HTMLElement).click();
-          expect(modal.contentEl.querySelector('[role="alert"]')?.textContent).toContain("v1");
+          expect(
+            modal.contentEl.querySelector(
+              ".pf-vr-entry--current .pf-vr-entry-label"
+            )?.textContent
+          ).toBe("v1");
+          (
+            modal.contentEl.querySelector(
+              '.pf-vr-entry[data-idx="1"]'
+            ) as HTMLElement
+          ).click();
+          expect(
+            modal.contentEl.querySelector('[role="alert"]')?.textContent
+          ).toContain("v1");
         }
         expect(errors).toHaveBeenCalledTimes(persisted === false ? 1 : 0);
         if (persisted === false) {
-          expect(String(errors.mock.calls[0][0])).toContain("code=restore.provenance_not_persisted");
+          expect(String(errors.mock.calls[0][0])).toContain(
+            "code=restore.provenance_not_persisted"
+          );
         }
       } finally {
         errors.mockRestore();
@@ -191,8 +236,8 @@ describe("OcrWorkspaceView PaperForgeClient cutover", () => {
   it("drops a paper-list response after the workspace closes", async () => {
     const rows = Promise.withResolvers<string>();
     const transport = new MockTransport();
-    transport.executeHandler = (argv) => argv[0] === "ocr"
-      ? rows.promise : JSON.stringify({});
+    transport.executeHandler = (argv) =>
+      argv[0] === "ocr" ? rows.promise : JSON.stringify({});
     const view = makeView(new PaperForgeClient({ transport }));
     const pending = (view as any)._loadPapers();
     await view.onClose();
@@ -204,20 +249,34 @@ describe("OcrWorkspaceView PaperForgeClient cutover", () => {
   it("does not submit paper selections removed by a refreshed library snapshot", async () => {
     const transport = new MockTransport();
     transport.executeHandler = (argv) => {
-      if (argv[0] === "ocr") return JSON.stringify([{ key: "CURRENT", title: "Current paper" }]);
+      if (argv[0] === "ocr")
+        return JSON.stringify([{ key: "CURRENT", title: "Current paper" }]);
       if (argv[0] === "action") return descriptorResponse(argv[2]);
       return JSON.stringify({});
     };
     transport.streamHandler = () => ({
-      events: [{ schema_version: 1, event: "result", operation: "ocr.run", result: { ok: true } }],
+      events: [
+        {
+          schema_version: 1,
+          event: "result",
+          operation: "ocr.run",
+          result: { ok: true },
+        },
+      ],
       outcome: { ok: true, exitCode: 0 },
     });
     const view = makeView(new PaperForgeClient({ transport }));
     (view as any).checkedKeys.add("REMOVED");
     await (view as any)._loadPapers();
-    await (view as any)._runOcrAction("ocr.run", [...(view as any).checkedKeys]);
-    expect(transport.calls.filter((call) => call.kind === "stream")).toEqual([]);
-    expect((view as any).papers.map((paper: { key: string }) => paper.key)).toEqual(["CURRENT"]);
+    await (view as any)._runOcrAction("ocr.run", [
+      ...(view as any).checkedKeys,
+    ]);
+    expect(transport.calls.filter((call) => call.kind === "stream")).toEqual(
+      []
+    );
+    expect(
+      (view as any).papers.map((paper: { key: string }) => paper.key)
+    ).toEqual(["CURRENT"]);
   });
 
   it("preserves the lineage status of listed papers", async () => {
@@ -371,9 +430,9 @@ describe("OcrWorkspaceView PaperForgeClient cutover", () => {
       "K1",
       "--confirm",
       "ocr.run",
+      "--redo",
       "--json",
     ]);
-    expect(streamCall?.argv.includes("redo")).toBe(false);
   });
 
   it("fails closed when the plugin has no PaperForgeClient", async () => {
@@ -494,113 +553,120 @@ describe("OcrWorkspaceView PaperForgeClient cutover", () => {
   });
 });
 
-  it("surfaces the backend blocked machine error, not availability_reason or exit code", async () => {
-    const transport = new MockTransport();
-    transport.executeHandler = (argv) =>
-      argv[0] === "action" && argv[1] === "describe"
-        ? descriptorResponse(argv[2])
-        : JSON.stringify({});
-    transport.streamHandler = async () => ({
-      events: [
-        {
-          schema_version: 1,
-          event: "result",
-          operation: "ocr.run",
-          result: {
-            ok: false,
-            error: {
-              code: "OCR_UPLOAD_FAILED",
-              message: "OCR is blocked and needs credentials or source files before retry",
-            },
-            data: {
-              exit_code: 1,
-              summary: { blocked: 1, pending: 0 },
-              blocked_keys: ["K1"],
-            },
-          },
-        },
-      ],
-      // The mock derives outcome.ok from this field, not from the terminal
-      // event payload — mirror the real transport's failed terminal.
-      outcome: { ok: false, exitCode: 1 },
-    });
-    const view = makeView(new PaperForgeClient({ transport }));
-    (view as any)._loadPapers = vi.fn().mockResolvedValue(undefined);
-    restoreNotices.length = 0;
-
-    await (view as any)._runOcrAction("ocr.run", ["K1"], "run");
-
-    expect(restoreNotices.length).toBe(1);
-    expect(restoreNotices[0]).toContain("OCR is blocked");
-    expect(restoreNotices[0]).toContain("K1");
-    expect(restoreNotices[0]).not.toContain("exit code");
-  });
-
-  it("does not recommend resubmission for an unconfirmed upload in a partly blocked batch", async () => {
-    const transport = new MockTransport();
-    transport.executeHandler = (argv) =>
-      argv[0] === "action" && argv[1] === "describe"
-        ? descriptorResponse(argv[2])
-        : JSON.stringify({});
-    transport.streamHandler = async () => ({
-      events: [{
+it("surfaces the backend blocked machine error, not availability_reason or exit code", async () => {
+  const transport = new MockTransport();
+  transport.executeHandler = (argv) =>
+    argv[0] === "action" && argv[1] === "describe"
+      ? descriptorResponse(argv[2])
+      : JSON.stringify({});
+  transport.streamHandler = async () => ({
+    events: [
+      {
         schema_version: 1,
         event: "result",
         operation: "ocr.run",
         result: {
           ok: false,
-          error: { code: "OCR_UPLOAD_FAILED", message: "Submission unconfirmed for K2; do not resubmit." },
-          data: { exit_code: 1, blocked_keys: ["K1"], pending_keys: ["K2"] },
-        },
-      }],
-      outcome: { ok: false, exitCode: 1 },
-    });
-    const view = makeView(new PaperForgeClient({ transport }));
-    (view as any)._loadPapers = vi.fn().mockResolvedValue(undefined);
-    restoreNotices.length = 0;
-    await (view as any)._runOcrAction("ocr.run", ["K1", "K2"], "run");
-    expect(restoreNotices[0]).toContain("do not resubmit");
-    expect(restoreNotices[0]).not.toContain("then re-run");
-  });
-
-  it("names the failed keys in the result-invalid notice instead of a keyless message", async () => {
-    const transport = new MockTransport();
-    transport.executeHandler = (argv) =>
-      argv[0] === "action" && argv[1] === "describe"
-        ? descriptorResponse(argv[2])
-        : JSON.stringify({});
-    transport.streamHandler = async () => ({
-      events: [
-        {
-          schema_version: 1,
-          event: "result",
-          operation: "ocr.run",
-          result: {
-            ok: false,
-            error: {
-              code: "OCR_RESULT_INVALID",
-              message: "OCR failed for some papers — fix the failed keys before re-running",
-            },
-            data: {
-              exit_code: 1,
-              summary: { failed: 1, pending: 0 },
-              failed_keys: ["K9"],
-            },
+          error: {
+            code: "OCR_UPLOAD_FAILED",
+            message:
+              "OCR is blocked and needs credentials or source files before retry",
+          },
+          data: {
+            exit_code: 1,
+            summary: { blocked: 1, pending: 0 },
+            blocked_keys: ["K1"],
           },
         },
-      ],
-      outcome: { ok: false, exitCode: 1 },
-    });
-    const view = makeView(new PaperForgeClient({ transport }));
-    (view as any)._loadPapers = vi.fn().mockResolvedValue(undefined);
-    restoreNotices.length = 0;
-
-    await (view as any)._runOcrAction("ocr.run", ["K9"], "run");
-
-    expect(restoreNotices.length).toBe(1);
-    expect(restoreNotices[0]).toContain("K9");
-    expect(restoreNotices[0]).not.toContain("exit code");
+      },
+    ],
+    // The mock derives outcome.ok from this field, not from the terminal
+    // event payload — mirror the real transport's failed terminal.
+    outcome: { ok: false, exitCode: 1 },
   });
+  const view = makeView(new PaperForgeClient({ transport }));
+  (view as any)._loadPapers = vi.fn().mockResolvedValue(undefined);
+  restoreNotices.length = 0;
+
+  await (view as any)._runOcrAction("ocr.run", ["K1"], "run");
+
+  expect(restoreNotices.length).toBe(1);
+  expect(restoreNotices[0]).toContain("OCR is blocked");
+  expect(restoreNotices[0]).toContain("K1");
+  expect(restoreNotices[0]).not.toContain("exit code");
+});
+
+it("does not recommend resubmission for an unconfirmed upload in a partly blocked batch", async () => {
+  const transport = new MockTransport();
+  transport.executeHandler = (argv) =>
+    argv[0] === "action" && argv[1] === "describe"
+      ? descriptorResponse(argv[2])
+      : JSON.stringify({});
+  transport.streamHandler = async () => ({
+    events: [
+      {
+        schema_version: 1,
+        event: "result",
+        operation: "ocr.run",
+        result: {
+          ok: false,
+          error: {
+            code: "OCR_UPLOAD_FAILED",
+            message: "Submission unconfirmed for K2; do not resubmit.",
+          },
+          data: { exit_code: 1, blocked_keys: ["K1"], pending_keys: ["K2"] },
+        },
+      },
+    ],
+    outcome: { ok: false, exitCode: 1 },
+  });
+  const view = makeView(new PaperForgeClient({ transport }));
+  (view as any)._loadPapers = vi.fn().mockResolvedValue(undefined);
+  restoreNotices.length = 0;
+  await (view as any)._runOcrAction("ocr.run", ["K1", "K2"], "run");
+  expect(restoreNotices[0]).toContain("do not resubmit");
+  expect(restoreNotices[0]).not.toContain("then re-run");
+});
+
+it("names the failed keys in the result-invalid notice instead of a keyless message", async () => {
+  const transport = new MockTransport();
+  transport.executeHandler = (argv) =>
+    argv[0] === "action" && argv[1] === "describe"
+      ? descriptorResponse(argv[2])
+      : JSON.stringify({});
+  transport.streamHandler = async () => ({
+    events: [
+      {
+        schema_version: 1,
+        event: "result",
+        operation: "ocr.run",
+        result: {
+          ok: false,
+          error: {
+            code: "OCR_RESULT_INVALID",
+            message:
+              "OCR failed for some papers — fix the failed keys before re-running",
+          },
+          data: {
+            exit_code: 1,
+            summary: { failed: 1, pending: 0 },
+            failed_keys: ["K9"],
+          },
+        },
+      },
+    ],
+    outcome: { ok: false, exitCode: 1 },
+  });
+  const view = makeView(new PaperForgeClient({ transport }));
+  (view as any)._loadPapers = vi.fn().mockResolvedValue(undefined);
+  restoreNotices.length = 0;
+
+  await (view as any)._runOcrAction("ocr.run", ["K9"], "run");
+
+  expect(restoreNotices.length).toBe(1);
+  expect(restoreNotices[0]).toContain("K9");
+  expect(restoreNotices[0]).not.toContain("exit code");
+});
 
 describe("OCR recovery guidance", () => {
   it.each([
@@ -755,5 +821,144 @@ describe("OCR workspace empty-filter recovery", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("Rust ocr.upgrades plan gating (UI boundary)", () => {
+  it("blocks run and rebuild for no_pdf / pdf_missing / conflict papers", () => {
+    for (const state of [
+      "no_pdf",
+      "pdf_missing",
+      "source_conflict",
+      "source_unknown",
+      "unconfirmed",
+    ]) {
+      const paper = {
+        status: "pending",
+        upgradeState: state,
+        upgradeAction:
+          state === "unconfirmed" ? "check_submission" : "resolve_pdf",
+      };
+      expect(paperBlocksRun(paper), state).toBe(true);
+      expect(paperBlocksRebuild(paper), state).toBe(true);
+    }
+  });
+
+  it("separates first upload, paid replacement and local repair", () => {
+    const upload = {
+      status: "pending",
+      upgradeState: "needs_re_ocr",
+      upgradeAction: "upload",
+    };
+    expect(paperBlocksRun(upload)).toBe(true);
+    expect(paperBlocksRun(upload, "redo")).toBe(false);
+    const first = { ...upload, upgradeState: "needs_ocr" };
+    expect(paperBlocksRun(first)).toBe(false);
+    expect(paperBlocksRun(first, "redo")).toBe(true);
+    expect(paperBlocksRebuild(upload)).toBe(true);
+    const rebuild = {
+      status: "done",
+      upgradeState: "local_rebuild",
+      upgradeAction: "rebuild",
+    };
+    expect(paperBlocksRun(rebuild)).toBe(true);
+    expect(paperBlocksRebuild(rebuild)).toBe(false);
+  });
+
+  it("keeps legacy rows dispatchable except explicit nopdf", () => {
+    expect(paperBlocksRun({ status: "pending" })).toBe(false);
+    expect(paperBlocksRebuild({ status: "nopdf" })).toBe(true);
+  });
+
+  it("incomplete plan yields no exact keys; complete plan dedupes them", () => {
+    expect(
+      exactDerivedOnlyKeys({ plan_complete: false, derived_only_keys: ["A"] })
+    ).toEqual([]);
+    expect(
+      exactDerivedOnlyKeys({
+        plan_complete: true,
+        derived_only_keys: ["A", "A", "B", ""],
+      })
+    ).toEqual(["A", "B"]);
+    expect(exactDerivedOnlyKeys({ derived_only_keys: ["A"] })).toEqual(["A"]);
+    expect(exactNeedsReOcrKeys(null)).toEqual([]);
+  });
+
+  it("quarantined retry never reaches cloud run or rebuild", () => {
+    const q = {
+      status: "failed",
+      upgradeState: "quarantined",
+      upgradeAction: "retry",
+    };
+    expect(paperBlocksRun(q, "run")).toBe(true);
+    expect(paperBlocksRun(q, "redo")).toBe(true);
+    expect(paperBlocksRebuild(q)).toBe(true);
+  });
+
+  it("resume/download allow ordinary run only, never redo", () => {
+    for (const [state, action] of [
+      ["submitted", "resume"],
+      ["running", "resume"],
+      ["download_pending", "download"],
+    ] as const) {
+      const p = {
+        status: "processing",
+        upgradeState: state,
+        upgradeAction: action,
+      };
+      expect(paperBlocksRun(p, "run"), state).toBe(false);
+      expect(paperBlocksRun(p, "redo"), state).toBe(true);
+      expect(paperBlocksRebuild(p), state).toBe(true);
+    }
+  });
+
+  it("cloud retry (failed/retry_pending) allows run; local retry_pending is rebuild", () => {
+    const failed = {
+      status: "failed",
+      upgradeState: "failed",
+      upgradeAction: "retry",
+    };
+    expect(paperBlocksRun(failed, "run")).toBe(false);
+    expect(paperBlocksRun(failed, "redo")).toBe(true);
+    expect(paperBlocksRebuild(failed)).toBe(true);
+    const local = {
+      status: "pending",
+      upgradeState: "retry_pending",
+      upgradeAction: "rebuild",
+    };
+    expect(paperBlocksRun(local, "run")).toBe(true);
+    expect(paperBlocksRebuild(local)).toBe(false);
+  });
+
+  it("re-OCR list is strict when paper_states present, legacy without", () => {
+    const strict = exactNeedsReOcrKeys({
+      plan_complete: true,
+      needs_re_ocr_items: [
+        { zotero_key: "RE" },
+        { zotero_key: "FIRST" },
+        { zotero_key: "UNMAPPED" },
+      ],
+      paper_states: {
+        RE: { state: "needs_re_ocr", action: "upload", reason: "" },
+        FIRST: { state: "needs_ocr", action: "upload", reason: "" },
+      },
+    });
+    expect(strict).toEqual(["RE"]);
+    const legacy = exactNeedsReOcrKeys({
+      needs_re_ocr_items: [{ zotero_key: "A" }, { zotero_key: "B" }],
+    });
+    expect(legacy).toEqual(["A", "B"]);
+  });
+
+  it("re-OCR list excludes source-blocked papers", () => {
+    const keys = exactNeedsReOcrKeys({
+      plan_complete: true,
+      needs_re_ocr_items: [{ zotero_key: "GOOD" }, { zotero_key: "BAD" }],
+      paper_states: {
+        GOOD: { state: "needs_re_ocr", action: "upload", reason: "" },
+        BAD: { state: "source_conflict", action: "review_source", reason: "" },
+      },
+    });
+    expect(keys).toEqual(["GOOD"]);
   });
 });

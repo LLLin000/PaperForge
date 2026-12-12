@@ -26,18 +26,25 @@ export interface ListItemOptions {
 export function renderListItem(
   parent: HTMLElement,
   opts: ListItemOptions
-): HTMLButtonElement {
+): HTMLElement {
   const doc = parent.ownerDocument || document;
-  const row = doc.createElement("button");
-  row.type = "button";
+  // Interactive rows stay <button>s; rows that host action buttons render
+  // as a <div> so callers never nest a <button> inside a <button>.
+  const base = doc.createElement(
+    opts.onClick && !opts.renderHoverEnd ? "button" : "div"
+  );
+  if (base instanceof HTMLButtonElement) base.type = "button";
+  const row = base as HTMLButtonElement;
   row.className = "pf-kit-list-item";
   if (opts.selected) row.classList.add("is-selected");
   if (opts.compact) row.classList.add("is-compact");
   if (opts.disabled) {
-    row.disabled = true;
+    if (row instanceof HTMLButtonElement) row.disabled = true;
     row.classList.add("is-disabled");
   }
-  row.setAttribute("aria-label", opts.ariaLabel || opts.title);
+  const accessibleName = opts.ariaLabel || opts.title;
+  if (opts.ariaLabel) row.setAttribute("aria-label", accessibleName);
+  else if (opts.onClick) row.setAttribute("aria-label", accessibleName);
   if (opts.indentLevel && opts.indentLevel > 0) {
     row.style.paddingLeft = `${8 + opts.indentLevel * 12}px`;
   }

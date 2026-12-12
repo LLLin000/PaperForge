@@ -19,6 +19,8 @@ import { renderErrorAnatomy } from "../primitives";
 import { PaperForgeConfirmModal } from "./modals";
 import { PaperForgeStatusView } from "./dashboard";
 import {
+  ocrStateBlocksRebuild,
+  ocrStateBlocksRun,
   PaperForgeClient,
   type ActionDescriptor,
   type OcrPaperRow,
@@ -44,7 +46,53 @@ interface OcrPaper {
   fulltextPath: string;
   /** #129: RAW ocr_finished_at timestamp (never display-formatted). */
   ocrFinishedAt: string;
+  /** Shared Rust ocr.upgrades per-paper state (absent on old daemon). */
+  upgradeState?: string;
+  upgradeAction?: string;
+  upgradeReason?: string;
 }
+
+/** Pure dispatch gates from the Rust per-paper state; legacy rows (no
+ * state) keep prior behaviour except explicit nopdf rows. */
+export function paperBlocksRun(
+  paper: {
+    status: string;
+    upgradeState?: string;
+    upgradeAction?: string;
+  },
+  mode: "run" | "redo" = "run"
+): boolean {
+  if (paper.upgradeState || paper.upgradeAction)
+    return ocrStateBlocksRun(
+      { state: paper.upgradeState, action: paper.upgradeAction },
+      mode
+    );
+  return paper.status === "nopdf";
+}
+
+export function paperBlocksRebuild(paper: {
+  status: string;
+  upgradeState?: string;
+  upgradeAction?: string;
+}): boolean {
+  if (paper.upgradeState || paper.upgradeAction)
+    return ocrStateBlocksRebuild({
+      state: paper.upgradeState,
+      action: paper.upgradeAction,
+    });
+  return paper.status === "nopdf";
+}
+
+const UPGRADE_DISPLAY_STATES = new Set([
+  "no_pdf",
+  "pdf_missing",
+  "source_conflict",
+  "source_unknown",
+  "unconfirmed",
+  "local_rebuild",
+  "needs_re_ocr",
+  "quality_warning",
+]);
 
 interface LineagePaperState {
   ocr?: string;
@@ -120,6 +168,7 @@ export class OcrWorkspaceView extends ItemView {
   private readonly actionDescriptors = new Map<string, ActionDescriptor>();
   private readonly pendingActionDescriptors = new Set<string>();
   private _client: PaperForgeClient | null = null;
+  private _planIncomplete = false;
   private _searchQuery = "";
   private _searchTimer: ReturnType<typeof setTimeout> | undefined;
   /** F-12: view-owned closed flag; gates late renders/streaming. Reset by onOpen(). */
@@ -276,12 +325,24 @@ export class OcrWorkspaceView extends ItemView {
       return;
     }
     try {
-      const [lineageResult, activityResult, rowsResult] = await Promise.all([
-        client.probe("lineage"),
-        client.probe("ocr"),
-        client.queryOcrPapers(),
-      ]);
+      const upgradesPromise =
+        typeof client.daemonOcrUpgrades === "function"
+          ? client.daemonOcrUpgrades().catch(() => null)
+          : Promise.resolve(null);
+      const [lineageResult, activityResult, rowsResult, upgrades] =
+        await Promise.all([
+          client.probe("lineage"),
+          client.probe("ocr"),
+          client.queryOcrPapers(),
+          upgradesPromise,
+        ]);
       if (this._closed || generation !== this._loadGeneration) return;
+      this._planIncomplete =
+        upgrades?.plan_complete === false ||
+        (typeof client.daemonOcrUpgrades === "function" && !upgrades);
+      const paperStates = this._planIncomplete
+        ? {}
+        : (upgrades?.paper_states ?? {});
       const lineage = lineageResult as unknown as LineageProbe | null;
       this.historicalActivity = activityResult?.historical_activity ?? null;
 
@@ -294,7 +355,8 @@ export class OcrWorkspaceView extends ItemView {
         const prev = prevByKey.get(key);
         const observed = lineagePapers[key];
         const executionStatus = observed?.details?.ocr_execution?.local_status;
-        const status =
+        const ps = paperStates[key];
+        const computedStatus =
           executionStatus === "running" || executionStatus === "processing"
             ? "processing"
             : executionStatus === "queued"
@@ -303,6 +365,12 @@ export class OcrWorkspaceView extends ItemView {
                   row.status ?? prev?.status ?? "pending",
                   observed
                 );
+        const status =
+          ps?.state === "no_pdf"
+            ? "nopdf"
+            : ps?.state && UPGRADE_DISPLAY_STATES.has(ps.state)
+              ? ps.state
+              : computedStatus;
         this.papers.push({
           key,
           title: row.title_full || row.title || key,
@@ -320,6 +388,9 @@ export class OcrWorkspaceView extends ItemView {
             row.recommended_action ?? prev?.recommendedAction ?? "",
           fulltextPath: row.fulltext_path ?? prev?.fulltextPath ?? "",
           ocrFinishedAt: row.finished_at ?? prev?.ocrFinishedAt ?? "",
+          upgradeState: ps?.state,
+          upgradeAction: ps?.action,
+          upgradeReason: ps?.reason,
         });
       }
       const availableKeys = new Set(this.papers.map((paper) => paper.key));
@@ -708,13 +779,26 @@ export class OcrWorkspaceView extends ItemView {
         (p) =>
           p.status === "pending" ||
           p.status === "nopdf" ||
+          p.status === "pdf_missing" ||
+          p.status === "needs_ocr" ||
+          p.status === "needs_re_ocr" ||
+          p.status === "local_rebuild" ||
           p.status === "update_available"
       );
     else if (this.filter === "review")
       list = list.filter((p) =>
-        ["failed", "processing", "running", "queued", "unknown"].includes(
-          p.status
-        )
+        [
+          "failed",
+          "processing",
+          "running",
+          "queued",
+          "unknown",
+          "source_conflict",
+          "source_unknown",
+          "unconfirmed",
+          "quality_warning",
+          "blocked",
+        ].includes(p.status)
       );
     else if (this.filter === "processed")
       list = list.filter((p) => p.status === "done");
@@ -968,6 +1052,29 @@ export class OcrWorkspaceView extends ItemView {
       new Notice(t("ocr_scope_empty"));
       return;
     }
+    if (this._planIncomplete) {
+      new Notice(t("ocr_plan_incomplete"), 6000);
+      return;
+    }
+    const byKey = new Map(this.papers.map((p) => [p.key, p]));
+    const blocked = keys.filter((k) => {
+      const p = byKey.get(k);
+      return p ? paperBlocksRun(p, mode === "redo" ? "redo" : "run") : false;
+    });
+    if (blocked.length > 0) {
+      const first = byKey.get(blocked[0]);
+      new Notice(
+        (t("ocr_state_blocked_dispatch") || "")
+          .replace("{keys}", blocked.slice(0, 3).join(", "))
+          .replace(
+            "{reason}",
+            first?.upgradeReason || first?.upgradeState || first?.status || ""
+          ),
+        6000
+      );
+      keys = keys.filter((k) => !blocked.includes(k));
+      if (keys.length === 0) return;
+    }
     const descriptor = this.actionDescriptors.get("ocr.run");
     if (!descriptor) {
       this._ensureActionDescriptor("ocr.run");
@@ -981,12 +1088,14 @@ export class OcrWorkspaceView extends ItemView {
       );
       return;
     }
-    if (descriptor.confirmation === "required") {
+    if (mode === "redo" || descriptor.confirmation === "required") {
       new PaperForgeConfirmModal(
         this.app,
         {
           title:
-            mode === "redo" ? t("ocr_modal_title") : t("ocr_run_confirm_title"),
+            mode === "redo"
+              ? t("ocr_ws_detail_re_extract")
+              : t("ocr_run_confirm_title"),
           effectLabel: `${t("ocr_scope_papers")} (${keys.length}): ${keys.join(", ")}. ${t("ocr_run_confirm_body")}`,
         },
         () => {
@@ -1002,8 +1111,14 @@ export class OcrWorkspaceView extends ItemView {
     this._ensureActionDescriptor("ocr.run");
     this._ensureActionDescriptor("ocr.rebuild_derived");
     const selected = this.papers.filter((p) => this.checkedKeys.has(p.key));
+    const runnableSelected = selected.filter((p) => !paperBlocksRun(p));
+    const rebuildableSelected = selected.filter((p) => !paperBlocksRebuild(p));
     const redoSelected = selected.filter(
-      (paper) => paper.canRedo || paper.recommendedAction === "redo"
+      (paper) =>
+        (paper.upgradeState === "needs_re_ocr" ||
+          paper.canRedo ||
+          paper.recommendedAction === "redo") &&
+        !paperBlocksRun(paper, "redo")
     );
     const bar = container.createDiv({ cls: "pf-ocr-ws-batchbar" });
 
@@ -1027,10 +1142,12 @@ export class OcrWorkspaceView extends ItemView {
       t("ocr_ws_tooltip_process")
     );
     processBtn.disabled =
-      selected.length === 0 || !this._isActionAvailable("ocr.run");
+      this._planIncomplete ||
+      runnableSelected.length === 0 ||
+      !this._isActionAvailable("ocr.run");
     processBtn.addEventListener("click", () =>
       this._requestOcrRun(
-        selected.map((paper) => paper.key),
+        runnableSelected.map((paper) => paper.key),
         "run"
       )
     );
@@ -1045,7 +1162,8 @@ export class OcrWorkspaceView extends ItemView {
         "ocr.run",
         t("ocr_ws_tooltip_reextract")
       );
-      redoBtn.disabled = !this._isActionAvailable("ocr.run");
+      redoBtn.disabled =
+        this._planIncomplete || !this._isActionAvailable("ocr.run");
       redoBtn.addEventListener("click", () =>
         this._requestOcrRun(
           redoSelected.map((paper) => paper.key),
@@ -1064,10 +1182,19 @@ export class OcrWorkspaceView extends ItemView {
       t("ocr_ws_tooltip_rebuild")
     );
     rebuildBtn.disabled =
-      selected.length === 0 || !this._isActionAvailable("ocr.rebuild_derived");
+      this._planIncomplete ||
+      rebuildableSelected.length === 0 ||
+      !this._isActionAvailable("ocr.rebuild_derived");
     rebuildBtn.addEventListener("click", () =>
-      this._runRebuild(selected.map((paper) => paper.key))
+      this._runRebuild(rebuildableSelected.map((paper) => paper.key))
     );
+    if (this._planIncomplete) {
+      bar.createEl("span", {
+        cls: "pf-ocr-ws-selection",
+        text: t("ocr_plan_incomplete"),
+        attr: { "data-pf-testid": "ocr-ws-plan-incomplete" },
+      });
+    }
   }
 
   private _renderDetail(container: HTMLElement): void {
@@ -1115,12 +1242,16 @@ export class OcrWorkspaceView extends ItemView {
         impactLabel: t("problem_impact") || "影响：",
         nextLabel: t("problem_next") || "建议：",
       });
-      if (this._isActionAvailable("ocr.run")) {
+      if (
+        this._isActionAvailable("ocr.run") &&
+        !paperBlocksRun(paper, "redo")
+      ) {
         const retryBtn = detailErr.createEl("button", {
           cls: "pf-btn pf-btn-primary",
           text: isZh ? "重新提取" : "Re-extract",
           attr: { type: "button", "data-pf-testid": "ocr-ws-error-reextract" },
         });
+        retryBtn.title = paper.upgradeReason || statusLabel(paper.status);
         retryBtn.addEventListener("click", () =>
           this._requestOcrRun([paper.key], "redo")
         );
@@ -1158,20 +1289,36 @@ export class OcrWorkspaceView extends ItemView {
       void this._openFulltext(paper.key);
     });
     this._ensureActionDescriptor("ocr.run");
-    const redo = paper.canRedo || paper.recommendedAction === "redo";
+    const redo =
+      (paper.upgradeState === "needs_re_ocr" ||
+        paper.canRedo ||
+        paper.recommendedAction === "redo") &&
+      !paperBlocksRun(paper, "redo");
     const runBtn = actions.createEl("button", {
       cls: `pf-btn ${redo ? "pf-btn-warning" : "pf-btn-secondary"}`,
       text: redo
         ? t("ocr_ws_detail_re_extract")
-        : t("ocr_ws_detail_run") || t("ocr_ws_btn_process_selected"),
+        : paper.upgradeAction === "resume" || paper.upgradeAction === "download"
+          ? t("ocr_ws_recover_job")
+          : t("ocr_ws_detail_run"),
     });
-    runBtn.title = this._actionAvailabilityTitle(
-      "ocr.run",
-      redo ? t("ocr_ws_tooltip_reextract") : t("ocr_ws_tooltip_process")
-    );
-    runBtn.disabled = !this._isActionAvailable("ocr.run");
+    // resume/download papers resume their original job via ordinary run;
+    // redo would mint a fresh upload, so fall back to run mode for them.
+    const runMode = redo ? "redo" : "run";
+    runBtn.title = paperBlocksRun(paper, runMode)
+      ? paper.upgradeReason || statusLabel(paper.status)
+      : this._actionAvailabilityTitle(
+          "ocr.run",
+          runMode === "redo"
+            ? t("ocr_ws_tooltip_reextract")
+            : t("ocr_ws_tooltip_process")
+        );
+    runBtn.disabled =
+      this._planIncomplete ||
+      paperBlocksRun(paper, runMode) ||
+      !this._isActionAvailable("ocr.run");
     runBtn.addEventListener("click", () =>
-      this._requestOcrRun([paper.key], redo ? "redo" : "run")
+      this._requestOcrRun([paper.key], runMode)
     );
 
     // Restore backup — Python authority: manifest entries, legacy backup
@@ -1261,8 +1408,13 @@ export class OcrWorkspaceView extends ItemView {
       cls: "pf-btn pf-btn-warning",
       text: t("ocr_ws_detail_rebuild") || "Rebuild this paper",
     });
-    rebuildBtn.title = t("ocr_ws_tooltip_rebuild");
-    rebuildBtn.disabled = !this._isActionAvailable("ocr.rebuild_derived");
+    rebuildBtn.title = paperBlocksRebuild(paper)
+      ? paper.upgradeReason || statusLabel(paper.status)
+      : t("ocr_ws_tooltip_rebuild");
+    rebuildBtn.disabled =
+      this._planIncomplete ||
+      paperBlocksRebuild(paper) ||
+      !this._isActionAvailable("ocr.rebuild_derived");
     rebuildBtn.addEventListener("click", () => {
       this._runRebuild([paper.key]);
     });
@@ -1287,6 +1439,42 @@ export class OcrWorkspaceView extends ItemView {
     if (!keys.length || keys.some((key) => !key.trim())) {
       new Notice(t("ocr_scope_empty"));
       return;
+    }
+    if (this._planIncomplete) {
+      new Notice(t("ocr_plan_incomplete"), 6000);
+      return;
+    }
+    const byKey = new Map(this.papers.map((p) => [p.key, p]));
+    const blocks =
+      actionId === "ocr.run"
+        ? (p: OcrPaper) => paperBlocksRun(p, mode === "redo" ? "redo" : "run")
+        : paperBlocksRebuild;
+    const blockedPapers = keys
+      .map((k) => byKey.get(k))
+      .filter((p) => p && blocks(p));
+    if (blockedPapers.length > 0) {
+      new Notice(
+        (t("ocr_state_blocked_dispatch") || "")
+          .replace(
+            "{keys}",
+            blockedPapers
+              .slice(0, 3)
+              .map((p) => p!.key)
+              .join(", ")
+          )
+          .replace(
+            "{reason}",
+            blockedPapers[0]!.upgradeReason ||
+              blockedPapers[0]!.upgradeState ||
+              blockedPapers[0]!.status
+          ),
+        6000
+      );
+      keys = keys.filter((k) => {
+        const p = byKey.get(k);
+        return !p || !blocks(p);
+      });
+      if (keys.length === 0) return;
     }
     const client = this._getClient();
     if (!client) {
@@ -1313,6 +1501,7 @@ export class OcrWorkspaceView extends ItemView {
       action_id: actionId,
       scope: { kind: "papers", keys },
       confirm: actionId === "ocr.run" ? actionId : undefined,
+      redo: mode === "redo",
     };
     let sawCancelled = false;
     try {
@@ -1440,7 +1629,12 @@ export class OcrWorkspaceView extends ItemView {
       );
       return;
     }
-    client.cancelActiveOperation();
+    try {
+      client.cancelActiveOperation();
+    } catch {
+      new Notice(t("ocr_cancel_failed") || "Could not stop the task.", 6000);
+      return;
+    }
     this.progress.itemStatus =
       t("ocr_stopping_notice") || "Stopping operation...";
     new Notice(t("ocr_stopping_notice") || "Stopping operation...");
@@ -1564,6 +1758,8 @@ class DiagnosticFulltextPreviewModal extends Modal {
 
 function statusClass(status: string): string {
   if (status === "done") return "done";
+  if (status === "quality_warning") return "done-degraded";
+  if (status === "source_conflict" || status === "pdf_missing") return "failed";
   if (status === "update_available") return "update";
   if (status === "done_degraded") return "done-degraded";
   if (status === "done_incomplete") return "done-incomplete";
@@ -1590,6 +1786,21 @@ function statusLabel(status: string): string {
   if (status === "queued") return t("ocr_ws_status_queued") || "Queued";
   if (status === "blocked") return t("ocr_ws_status_blocked") || "Blocked";
   if (status === "nopdf") return t("ocr_ws_status_nopdf") || "No PDF";
+  if (status === "pdf_missing")
+    return t("ocr_ws_status_pdf_missing") || "PDF file missing";
+  if (status === "source_conflict")
+    return t("ocr_ws_status_source_conflict") || "Source conflict";
+  if (status === "source_unknown")
+    return t("ocr_ws_status_source_unknown") || "Source unverified";
+  if (status === "unconfirmed")
+    return t("ocr_ws_status_unconfirmed") || "Awaiting confirmation";
+  if (status === "local_rebuild")
+    return t("ocr_ws_status_local_rebuild") || "Local rebuild";
+  if (status === "quality_warning")
+    return t("ocr_ws_status_quality_warning") || "Quality warning";
+  if (status === "needs_re_ocr")
+    return t("ocr_ws_status_needs_re_ocr") || "Re-OCR needed";
+  if (status === "needs_ocr") return t("ocr_ws_status_pending") || "Pending";
   if (status === "unknown") return t("ocr_ws_status_unknown") || "Unknown";
   return t("ocr_ws_status_pending") || "Pending";
 }

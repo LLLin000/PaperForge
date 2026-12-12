@@ -1,4 +1,13 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+const notice = vi.hoisted(() => vi.fn());
+vi.mock("obsidian", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("obsidian")>()),
+  Notice: class {
+    constructor(message: string) {
+      notice(message);
+    }
+  },
+}));
 import PaperForgePlugin, { type ActiveBackgroundTask } from "../src/main";
 import { setLanguage, t } from "../src/i18n";
 
@@ -45,7 +54,6 @@ interface IndexActivityHost {
     }
   >;
   _ocrProgress: { current: number; total: number; key: string };
-  _embedProcess: null;
   _embedProgress: { current: number; total: number; key: string };
   app: { vault: { getConfig(): string } };
   settings: { language: string };
@@ -69,7 +77,6 @@ function makeHost(opts: {
     _indexRunLocal: Boolean(opts.indexRunLocal),
     _indexStageByJob: new Map(),
     _ocrProgress: { current: 0, total: 1, key: "" },
-    _embedProcess: null,
     _embedProgress: { current: 0, total: 0, key: "" },
     app: { vault: { getConfig: () => "en" } },
     settings: { language: "en" },
@@ -135,6 +142,38 @@ describe("daemon index.run activity projection", () => {
       }))
     );
   });
+  it("keeps model download and local repair out of sync and unrelated streams out of OCR", () => {
+    const host = makeHost({
+      jobs: [
+        makeJob({ job_id: "m", kind: "embed.model_install" }),
+        makeJob({ job_id: "o", kind: "ocr.rebuild_structure" }),
+      ],
+    });
+    expect(tasksOf(host)).toMatchObject([
+      { kind: "embed", label: t("activity_model_install"), pausable: false },
+      { kind: "ocr", label: t("activity_ocr_local_upgrade") },
+    ]);
+    const streaming = makeHost({ opActive: true });
+    Object.assign(streaming.getClient(), {
+      activeOperationId: "action.embed.build",
+    });
+    expect(tasksOf(streaming).map((t) => t.kind)).toEqual(["embed"]);
+    Object.assign(streaming.getClient(), {
+      activeOperationId: "action.sync.run",
+    });
+    expect(tasksOf(streaming)).toEqual([]);
+  });
+
+  it("does not discard a running task when the daemon refuses pause", async () => {
+    const host = makeHost({ jobs: [makeJob({ job_id: "m", kind: "embed" })] });
+    Object.assign(host.getClient(), {
+      pauseAutoEmbed: async () => ({ paused: false, cancelled: 0 }),
+    });
+    await PaperForgePlugin.prototype.pauseEmbedBuild.call(host as never);
+    expect(notice).toHaveBeenCalledWith(t("activity_pause_failed"));
+    expect(tasksOf(host)).toMatchObject([{ kind: "embed", jobId: "m" }]);
+  });
+
   it("maps a daemon index.run to one index activity, never sync", () => {
     const tasks = tasksOf(
       makeHost({
@@ -255,5 +294,406 @@ describe("daemon index.run activity projection", () => {
       })
     );
     expect(tasks.map((x) => x.kind).sort()).toEqual(["index", "ocr", "sync"]);
+  });
+
+  it("does not auto-rebuild when the Rust plan is incomplete", async () => {
+    const runAction = vi.fn(async () => ({
+      ok: true,
+      payload: { data: { rebuilt: ["K1"] } },
+    }));
+    const host = {
+      ...makeHost({}),
+      _ocrAutoUpgradeInFlight: false,
+      _ocrAutoUpgradePausedByUser: false,
+      _recordDaemonNotice: () => undefined,
+      _scheduleThrottledSettingsRefresh: () => undefined,
+      getActiveBackgroundTasks: () => [],
+      getClient: () => ({
+        isOperationActive: () => false,
+        daemonOcrUpgrades: async () => ({
+          plan_complete: false,
+          derived_only_count: 1,
+          derived_only_keys: ["K1"],
+          target_engine_version: "test",
+        }),
+        runAction,
+      }),
+    };
+    await PaperForgePlugin.prototype.checkAndMaybeAutoUpgradeOcr.call(
+      host as never
+    );
+    expect(runAction).not.toHaveBeenCalled();
+  });
+
+  it("does not count an ok result without a rebuilt list as success", async () => {
+    const notices: [string, string, string][] = [];
+    const host = {
+      ...makeHost({}),
+      _ocrAutoUpgradeInFlight: false,
+      _ocrAutoUpgradePausedByUser: false,
+      _recordDaemonNotice: (id: string, level: string, message: string) => {
+        notices.push([id, level, message]);
+      },
+      _scheduleThrottledSettingsRefresh: () => undefined,
+      getActiveBackgroundTasks: () => [],
+      getClient: () => ({
+        isOperationActive: () => false,
+        daemonOcrUpgrades: async () => ({
+          plan_complete: true,
+          derived_only_count: 2,
+          derived_only_keys: ["K1", "K2"],
+          target_engine_version: "test",
+        }),
+        runAction: async () => ({ ok: true, payload: {} }),
+      }),
+    };
+    await PaperForgePlugin.prototype.checkAndMaybeAutoUpgradeOcr.call(
+      host as never
+    );
+    expect(notices).toHaveLength(1);
+    expect(notices[0][1]).toBe("warning");
+    expect(notices[0][2]).toContain("0/2");
+  });
+
+  it("manual repair runs only the exact plan list and never claims success without rebuilt keys", async () => {
+    const notices: [string, string, string][] = [];
+    const scopes: unknown[] = [];
+    const host = {
+      ...makeHost({}),
+      _unloaded: false,
+      _settingTab: null,
+      _ocrAutoUpgradeInFlight: false,
+      _ocrAutoUpgradePausedByUser: false,
+      _scheduleThrottledSettingsRefresh: () => undefined,
+      getActiveBackgroundTasks: () => [],
+      _recordDaemonNotice: (id: string, level: string, message: string) => {
+        notices.push([id, level, message]);
+      },
+      checkAndMaybeAutoUpgradeOcr(opts: unknown) {
+        return PaperForgePlugin.prototype.checkAndMaybeAutoUpgradeOcr.call(
+          host as never,
+          opts as never
+        );
+      },
+      getClient: () => ({
+        isOperationActive: () => false,
+        activeOperationId: null,
+        daemonOcrUpgrades: async () => ({
+          plan_complete: true,
+          target_engine_version: "test",
+          derived_only_count: 1,
+          derived_only_keys: ["K1"],
+        }),
+        runAction: async (req: { scope: unknown }) => {
+          scopes.push(req.scope);
+          return { ok: true, payload: { data: { rebuilt: ["K9"] } } };
+        },
+      }),
+    };
+    await PaperForgePlugin.prototype.triggerLocalOcrRepair.call(host as never);
+    expect(scopes).toEqual([{ kind: "papers", keys: ["K1"] }]);
+    expect(notices).toHaveLength(1);
+    expect(notices[0][1]).toBe("warning");
+    expect(notices[0][2]).toContain("0/1");
+    expect(notices.some((n) => n[2].includes("repaired (zero OCR cost)"))).toBe(
+      false
+    );
+  });
+
+  it("manual repair without the upgrades interface prompts re-detect and runs nothing", async () => {
+    const notices: [string, string, string][] = [];
+    const runAction = vi.fn(async () => ({ ok: true, payload: {} }));
+    const host = {
+      _unloaded: false,
+      _settingTab: null,
+      _recordDaemonNotice: (id: string, level: string, message: string) => {
+        notices.push([id, level, message]);
+      },
+      getClient: () => ({
+        isOperationActive: () => false,
+        activeOperationId: null,
+        runAction,
+      }),
+    };
+    await PaperForgePlugin.prototype.triggerLocalOcrRepair.call(host as never);
+    expect(runAction).not.toHaveBeenCalled();
+    expect(notices).toHaveLength(1);
+    expect(notices[0][1]).toBe("warning");
+    expect(notices[0][2]).toContain("Re-detect, then retry.");
+  });
+
+  it("refuses to cancel a daemon OCR job this instance does not track", async () => {
+    notice.mockClear();
+    const daemonCancelJob = vi.fn(async () => ({ ok: true }));
+    const host = {
+      _daemonJobs: new Map(),
+      _ocrAutoUpgradeInFlight: false,
+      pauseAutoOcrUpgrade: () => undefined,
+      _cancelOwnedLocalStream(task: unknown) {
+        return PaperForgePlugin.prototype._cancelOwnedLocalStream.call(
+          host as never,
+          task as never
+        );
+      },
+      getClient: () => ({
+        daemonCancelJob,
+        isOperationActive: () => false,
+        activeOperationId: null,
+        cancelActiveOperation: vi.fn(),
+      }),
+    };
+    const ok = await PaperForgePlugin.prototype._cancelOcrBackgroundTask.call(
+      host as never,
+      { kind: "ocr", label: "Parsing", jobId: "ghost" }
+    );
+    expect(ok).toBe(false);
+    expect(daemonCancelJob).not.toHaveBeenCalled();
+    expect(notice).toHaveBeenCalledWith(t("activity_pause_failed"));
+  });
+
+  it("surfaces a daemon cancel refusal instead of claiming success", async () => {
+    notice.mockClear();
+    const daemonCancelJob = vi.fn(async () => ({
+      ok: false,
+      reason: "not_found",
+    }));
+    const host = {
+      _daemonJobs: new Map([["j9", makeJob({ job_id: "j9", kind: "ocr" })]]),
+      _ocrAutoUpgradeInFlight: false,
+      pauseAutoOcrUpgrade: () => undefined,
+      getClient: () => ({
+        daemonCancelJob,
+        isOperationActive: () => false,
+        activeOperationId: null,
+        cancelActiveOperation: vi.fn(),
+      }),
+    };
+    const ok = await PaperForgePlugin.prototype._cancelOcrBackgroundTask.call(
+      host as never,
+      { kind: "ocr", label: "Parsing", jobId: "j9" }
+    );
+    expect(ok).toBe(false);
+    expect(daemonCancelJob).toHaveBeenCalledWith("j9");
+    expect(notice).toHaveBeenCalledWith(t("activity_pause_failed"));
+    expect(notice).not.toHaveBeenCalledWith(t("activity_pause_pending"));
+  });
+
+  it("pause-all cancels an owned local OCR stream", async () => {
+    notice.mockClear();
+    const cancelActiveOperation = vi.fn();
+    const host = {
+      _daemonJobs: new Map(),
+      _ocrAutoUpgradeInFlight: false,
+      _updateStatusBar: () => undefined,
+      pauseAutoOcrUpgrade: () => undefined,
+      getActiveBackgroundTasks: () => [
+        { kind: "ocr", label: "Parsing fulltext" },
+      ],
+      _cancelOcrBackgroundTask(task: unknown) {
+        return PaperForgePlugin.prototype._cancelOcrBackgroundTask.call(
+          host as never,
+          task as never
+        );
+      },
+      _cancelOwnedLocalStream(task: unknown) {
+        return PaperForgePlugin.prototype._cancelOwnedLocalStream.call(
+          host as never,
+          task as never
+        );
+      },
+      getClient: () => ({
+        isOperationActive: () => true,
+        activeOperationId: "action.ocr.run",
+        cancelActiveOperation,
+        daemonCancelJob: vi.fn(async () => ({ ok: true })),
+      }),
+    };
+    await PaperForgePlugin.prototype.pauseAllBackgroundTasks.call(
+      host as never
+    );
+    expect(cancelActiveOperation).toHaveBeenCalledTimes(1);
+    expect(notice).toHaveBeenCalledWith(t("activity_pause_pending"));
+  });
+
+  it("executes only the intersection of the refreshed plan and the confirmed list", async () => {
+    const notices: [string, string, string][] = [];
+    const executed: string[] = [];
+    const host = {
+      ...makeHost({}),
+      _ocrAutoUpgradeInFlight: false,
+      _ocrAutoUpgradePausedByUser: false,
+      _recordDaemonNotice(id: string, level: string, message: string) {
+        notices.push([id, level, message]);
+      },
+      _scheduleThrottledSettingsRefresh() {},
+      getActiveBackgroundTasks() {
+        return [];
+      },
+      getClient() {
+        return {
+          isOperationActive() {
+            return false;
+          },
+          async daemonOcrUpgrades() {
+            return {
+              plan_complete: true,
+              target_sig: "sig-1",
+              target_engine_version: "test",
+              derived_only_count: 3,
+              derived_only_keys: ["K1", "K2", "K3"],
+            };
+          },
+          async runAction(req: { scope: { keys: string[] } }) {
+            executed.push(...req.scope.keys);
+            return { ok: true, payload: { data: { rebuilt: req.scope.keys } } };
+          },
+        };
+      },
+    };
+    await PaperForgePlugin.prototype.checkAndMaybeAutoUpgradeOcr.call(
+      host as never,
+      { autoStart: true, forceRefresh: true, confirmedKeys: ["K2", "K3", "K4"] }
+    );
+    expect(executed).toEqual(["K2", "K3"]);
+    const planNotice = notices.find((n) => n[0] === "ocr.auto_upgrade_plan");
+    expect(planNotice?.[1]).toBe("warning");
+    expect(planNotice?.[2]).toContain("only the 2 confirmed");
+    expect(planNotice?.[2]).toContain("1 confirmed no longer in plan");
+    expect(planNotice?.[2]).toContain("1 new not added");
+  });
+
+  it("runs nothing when the confirmed list has no overlap with the plan", async () => {
+    const runAction = vi.fn(async () => ({ ok: true, payload: {} }));
+    const host = {
+      ...makeHost({}),
+      _ocrAutoUpgradeInFlight: false,
+      _ocrAutoUpgradePausedByUser: false,
+      _recordDaemonNotice() {},
+      _scheduleThrottledSettingsRefresh() {},
+      getActiveBackgroundTasks() {
+        return [];
+      },
+      getClient() {
+        return {
+          isOperationActive() {
+            return false;
+          },
+          async daemonOcrUpgrades() {
+            return {
+              plan_complete: true,
+              target_engine_version: "test",
+              derived_only_count: 1,
+              derived_only_keys: ["K1"],
+            };
+          },
+          runAction,
+        };
+      },
+    };
+    await PaperForgePlugin.prototype.checkAndMaybeAutoUpgradeOcr.call(
+      host as never,
+      { autoStart: true, forceRefresh: true, confirmedKeys: ["K9"] }
+    );
+    expect(runAction).not.toHaveBeenCalled();
+  });
+
+  it("attempt signature covers the full executed key list, not just the first key", async () => {
+    let report = {
+      plan_complete: true,
+      target_sig: "sig-1",
+      target_engine_version: "test",
+      derived_only_count: 2,
+      derived_only_keys: ["K1", "K2"],
+    };
+    const runAction = vi.fn(async (req: { scope: { keys: string[] } }) => ({
+      ok: true,
+      payload: { data: { rebuilt: req.scope.keys } },
+    }));
+    const host = {
+      ...makeHost({}),
+      _ocrAutoUpgradeInFlight: false,
+      _ocrAutoUpgradePausedByUser: false,
+      _recordDaemonNotice() {},
+      _scheduleThrottledSettingsRefresh() {},
+      getActiveBackgroundTasks() {
+        return [];
+      },
+      getClient() {
+        return {
+          isOperationActive() {
+            return false;
+          },
+          async daemonOcrUpgrades() {
+            return report;
+          },
+          runAction,
+        };
+      },
+    };
+    const call = () =>
+      PaperForgePlugin.prototype.checkAndMaybeAutoUpgradeOcr.call(
+        host as never
+      );
+    await call();
+    expect(runAction).toHaveBeenCalledTimes(1);
+    await call();
+    expect(runAction).toHaveBeenCalledTimes(1);
+    report = { ...report, derived_only_keys: ["K1", "K9"] };
+    await call();
+    expect(runAction).toHaveBeenCalledTimes(2);
+  });
+
+  it("resume clears the manual pause and re-runs against a fresh plan", async () => {
+    const scopes: unknown[] = [];
+    const host = {
+      ...makeHost({}),
+      _ocrAutoUpgradeInFlight: false,
+      _ocrAutoUpgradePausedByUser: true,
+      _recordDaemonNotice() {},
+      _scheduleThrottledSettingsRefresh() {},
+      getActiveBackgroundTasks() {
+        return [];
+      },
+      checkAndMaybeAutoUpgradeOcr(opts: unknown) {
+        return PaperForgePlugin.prototype.checkAndMaybeAutoUpgradeOcr.call(
+          host as never,
+          opts as never
+        );
+      },
+      getClient() {
+        return {
+          isOperationActive() {
+            return false;
+          },
+          async daemonOcrUpgrades() {
+            return {
+              plan_complete: true,
+              target_engine_version: "test",
+              derived_only_count: 1,
+              derived_only_keys: ["K1"],
+            };
+          },
+          async runAction(req: { scope: unknown }) {
+            scopes.push(req.scope);
+            return { ok: true, payload: { data: { rebuilt: ["K1"] } } };
+          },
+        };
+      },
+    };
+    await PaperForgePlugin.prototype.resumeAutoOcrUpgrade.call(
+      host as never,
+      {}
+    );
+    expect(host._ocrAutoUpgradePausedByUser).toBe(false);
+    expect(scopes).toEqual([{ kind: "papers", keys: ["K1"] }]);
+  });
+
+  it("never projects a terminal daemon job as active work", () => {
+    const tasks = tasksOf(
+      makeHost({
+        jobs: [makeJob({ job_id: "j1", kind: "ocr", status: "cancelled" })],
+      })
+    );
+    expect(tasks).toEqual([]);
   });
 });

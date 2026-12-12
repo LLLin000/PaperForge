@@ -292,6 +292,26 @@ function createHarness(opts?: {
     }),
     probe: vi.fn().mockResolvedValue(createUnknownEnvelope("installation")),
     getAgentSessions: vi.fn(async () => currentPresence),
+    configSet: vi.fn(async (_key: string, value: string) => ({
+      schema_version: 1,
+      revision: "test-revision",
+      unknown_keys: [] as string[],
+      changed: true,
+      field: {
+        key: "agent_platform",
+        value,
+        stored_value: value,
+        source: "file",
+        is_set: true,
+        type: "enum",
+        default: "opencode",
+        environment: null,
+        choices: [] as string[],
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+      },
+    })),
     isOperationActive: () => false,
   };
 
@@ -826,5 +846,123 @@ describe("Real-Time Poki Agent Presence & 4-State Onboarding UI", () => {
     expect(env.user_state).toBe("ready");
     expect(env.severity).toBe("ok");
     expect(env.reason.text).toContain("自动重连");
+  });
+
+  it("(f) splits registered clients, online sessions, and this-vault availability into separate facts", () => {
+    const { tab } = createHarness({
+      lang: "zh",
+      presence: {
+        state: "connected",
+        active_sessions: [
+          {
+            session_id: "s-1",
+            client_name: "cursor",
+            current_tool: null,
+            status: "connected",
+          },
+        ],
+        total_active: 1,
+        configured_platforms: ["cursor"],
+        setup_checklist: {
+          connected: true,
+          instructions_injected: false,
+          vault_reconciled: false,
+          tools_ready: false,
+        },
+      },
+    });
+
+    const detailEl = document.createElement("div");
+    tab._renderAgentDetail(detailEl);
+
+    const facts = Array.from(detailEl.querySelectorAll(".pf-module-fact")).map(
+      (el) => el.textContent ?? ""
+    );
+    const installedRow = facts.find((text) => text.includes("已登记客户端"));
+    const sessionsRow = facts.find((text) => text.includes("在线会话"));
+    const vaultRow = facts.find((text) => text.includes("当前文献库"));
+    expect(installedRow, "registered-clients fact present").toBeDefined();
+    expect(sessionsRow, "online-sessions fact present").toBeDefined();
+    expect(vaultRow, "this-vault fact present").toBeDefined();
+    // The sessions fact carries the live count; the registered-clients
+    // fact must not parrot it as "connected" (the old conflation).
+    expect(sessionsRow).toMatch(/1 个在线/);
+    expect(installedRow).toMatch(/已登记 \d+ 个/);
+    expect(installedRow).not.toContain("已连接");
+    expect(vaultRow).toContain("已连接");
+    expect(detailEl.textContent).not.toContain("已连接的 AI 助手");
+  });
+
+  it("(g) agent detail platform selection is persisted and read-back verified", async () => {
+    const { tab, plugin, client } = createHarness({ lang: "zh" });
+    const detailEl = document.createElement("div");
+    tab._renderAgentDetail(detailEl);
+
+    const select = detailEl.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="agent-platform-select"]'
+    );
+    expect(select, "platform select").not.toBeNull();
+    expect(select!.value).toBe("opencode");
+    expect(
+      detailEl.querySelector('[data-pf-testid="agent-platform-status"]')
+        ?.textContent
+    ).toContain("当前生效：OpenCode");
+
+    select!.value = "claude";
+    select!.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(
+        (plugin.settings as unknown as { agent_platform: string })
+          .agent_platform
+      ).toBe("claude");
+    });
+
+    expect(client.configSet).toHaveBeenCalledWith("agent_platform", "claude");
+  });
+
+  it("(h) platform selection the authority did not store is reverted, not claimed", async () => {
+    const { tab, plugin, client } = createHarness({ lang: "zh" });
+    client.configSet.mockResolvedValueOnce({
+      schema_version: 1,
+      revision: "test-revision",
+      unknown_keys: [],
+      changed: false,
+      field: {
+        key: "agent_platform",
+        value: "opencode",
+        stored_value: "opencode",
+        source: "environment",
+        is_set: false,
+        type: "enum",
+        default: "opencode",
+        environment: "PAPERFORGE_AGENT_PLATFORM",
+        choices: [],
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+      },
+    });
+    const detailEl = document.createElement("div");
+    tab._renderAgentDetail(detailEl);
+    const select = detailEl.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="agent-platform-select"]'
+    )!;
+    select.value = "claude";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(
+        detailEl.querySelector('[data-pf-testid="agent-platform-status"]')
+          ?.textContent
+      ).toContain("当前生效平台为 OpenCode");
+    });
+
+    expect(select.value).toBe("opencode");
+    expect(
+      (plugin.settings as unknown as { agent_platform: string }).agent_platform
+    ).toBe("opencode");
+    expect(
+      detailEl.querySelector('[data-pf-testid="agent-platform-status"]')
+        ?.textContent
+    ).toContain("当前生效平台为 OpenCode");
   });
 });

@@ -22,7 +22,24 @@ import {
   type DaemonPushEvent,
   AsyncEventQueue,
 } from "./transport";
-import type { ProbeAllEnvelope, ProbeEnvelope } from "./probe-types";
+import type {
+  OcrPaperStateDto,
+  ProbeAllEnvelope,
+  ProbeEnvelope,
+} from "./probe-types";
+
+export type {
+  OcrPaperStateAction,
+  OcrPaperStateDto,
+  OcrPaperStateKind,
+  OcrRunMode,
+} from "./probe-types";
+export {
+  exactDerivedOnlyKeys,
+  exactNeedsReOcrKeys,
+  ocrStateBlocksRebuild,
+  ocrStateBlocksRun,
+} from "./probe-types";
 import type {
   ActionRequest,
   ActionRunResult,
@@ -39,6 +56,7 @@ import {
 
 export interface PaperForgeClientOptions {
   transport: Transport;
+  syncBlockReason?: () => string | null;
   clock?: () => number;
 }
 export interface ActionDescriptor {
@@ -510,6 +528,7 @@ export interface VaultUpgradePlanDto {
     post_upgrade_sync_pending?: boolean;
     ocr_page_cache_audit_pending?: boolean;
     heavy_cutover_pending?: boolean;
+    legacy_conflicts_preserved?: boolean;
   };
   rollback_available: boolean;
   category_a_auto: VaultUpgradeItemDto[];
@@ -600,6 +619,11 @@ export interface OcrNeedsReOcrItemDto {
 
 export interface OcrUpgradesReportDto {
   native_rust?: boolean;
+  /** Rust incremental catalog sync flag (Main-owned daemonOcrUpgrades). */
+  catalog_refresh_needed?: boolean;
+  /** False = plan partial: lists/counts are not dispatch authority. Absent = old daemon. */
+  plan_complete?: boolean;
+  paper_states?: Record<string, OcrPaperStateDto>;
   scope?: "vault" | "paper" | string;
   target_engine_version: string;
   target_sig?: string;
@@ -1207,6 +1231,9 @@ export interface LocalEmbedStatusDto {
   active_ep: string;
   active_job_kind?: string;
   active_job_id?: string;
+  pause_reason?: string;
+  download_interrupted?: boolean;
+  has_indexable_content?: boolean;
   build_current?: number;
   build_total?: number;
   paused?: boolean;
@@ -1424,8 +1451,11 @@ export class PaperForgeClient {
 
   private _activeOperation: ActiveOperation | null = null;
 
+  private readonly _syncBlockReason?: () => string | null;
+
   constructor(options: PaperForgeClientOptions) {
     this._transport = options.transport;
+    this._syncBlockReason = options.syncBlockReason;
     this._clock = options.clock ?? Date.now;
   }
 
@@ -2851,6 +2881,8 @@ export class PaperForgeClient {
   }
 
   async sync(dryRun = false): Promise<Record<string, unknown>> {
+    const blocked = this._syncBlockReason?.();
+    if (blocked && !dryRun) throw new Error(blocked);
     const argv = ["sync", "--json"];
     if (dryRun) argv.push("--dry-run");
     try {
@@ -3053,16 +3085,26 @@ export class PaperForgeClient {
     }
   }
 
-  async retryAutoEmbed(): Promise<void> {
-    if (typeof this._transport.rpc !== "function") return;
+  async retryAutoEmbed(): Promise<{
+    started: boolean;
+    ok?: boolean;
+    reason?: string;
+  }> {
+    if (typeof this._transport.rpc !== "function") return { started: false };
     try {
-      await this._transport.rpc({ op: "embed.retry_auto" });
+      const raw = await this._transport.rpc({ op: "embed.retry_auto" });
+      return JSON.parse(raw);
     } catch {
-      // Surface via subsequent status refresh
+      return { started: false };
     }
   }
 
-  async pauseAutoEmbed(): Promise<{ paused: boolean; cancelled: number }> {
+  async pauseAutoEmbed(): Promise<{
+    paused: boolean;
+    cancelled: number;
+    ok?: boolean;
+    reason?: string;
+  }> {
     if (typeof this._transport.rpc !== "function") {
       return { paused: false, cancelled: 0 };
     }
@@ -3074,7 +3116,11 @@ export class PaperForgeClient {
     }
   }
 
-  async resumeAutoEmbed(): Promise<{ started: boolean }> {
+  async resumeAutoEmbed(): Promise<{
+    started: boolean;
+    ok?: boolean;
+    reason?: string;
+  }> {
     if (typeof this._transport.rpc !== "function") {
       return { started: false };
     }
@@ -3772,7 +3818,28 @@ export class PaperForgeClient {
     return JSON.parse(raw);
   }
 
+  private ocrPlanRefresh?: Promise<unknown>;
+
   async daemonOcrUpgrades(key?: string): Promise<OcrUpgradesReportDto | null> {
+    const plan = await this.readOcrPlan(key);
+    if (key || !plan?.catalog_refresh_needed) return plan;
+    try {
+      this.ocrPlanRefresh ??= this._executePfResult(
+        ["engine", "sync-ocr-plan", "--json"],
+        { timeoutMs: 300000 }
+      ).finally(() => {
+        this.ocrPlanRefresh = undefined;
+      });
+      await this.ocrPlanRefresh;
+      return (await this.readOcrPlan()) ?? plan;
+    } catch {
+      return plan;
+    }
+  }
+
+  private async readOcrPlan(
+    key?: string
+  ): Promise<OcrUpgradesReportDto | null> {
     if (typeof this._transport.rpc !== "function") {
       return null;
     }
@@ -3803,7 +3870,7 @@ export class PaperForgeClient {
     try {
       const raw = await this._transport.rpc({
         op: "ocr.upgrade_clear_quarantine",
-        ...(keys && keys.length > 0 ? { keys } : {}),
+        ...(keys ? { keys } : {}),
       });
       const parsed = JSON.parse(raw) as {
         ok?: boolean;
@@ -3992,7 +4059,7 @@ export class PaperForgeClient {
       timeoutMs: 15000,
     });
     return {
-      found: Boolean(data?.found),
+      found: data?.found === true && Array.isArray(data.collections),
       zotero_dir: String(data?.zotero_dir ?? ""),
       total_papers: Number(data?.total_papers ?? 0),
       collections: Array.isArray(data?.collections) ? data!.collections : [],

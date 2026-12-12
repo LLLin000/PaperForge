@@ -50,6 +50,7 @@ import {
   PaperForgeUpgradeModal,
   HEAVY_LEGACY_INDEXED_FILE_THRESHOLD,
   clearCurrentVaultIndexedDbCache,
+  MAX_INDEXEDDB_CACHE_DELETIONS,
   countLegacyIndexedFiles,
   renderUpgradeAvailableBanner,
   renderStorageMigrationMaintenanceSection,
@@ -237,7 +238,7 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
-  it("supports progressive disclosure, executes <3s fastCutover, and hands off heal to ControlDaemon", async () => {
+  it("supports progressive disclosure, executes fastCutover, and hands off heal to ControlDaemon", async () => {
     const vaultUpgradeApply = vi.fn().mockResolvedValue({
       dry_run: false,
       applied: true,
@@ -743,7 +744,10 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
     expect(
       modal.contentEl.querySelector('[data-pf-testid="upgrade-progress-stage"]')
         ?.textContent
-    ).toMatch(/1\/3/);
+    ).toContain("Backing up");
+    expect(
+      modal.contentEl.querySelector(".pf-upgrade-progress-fill")
+    ).toBeNull();
     expect(
       modal.contentEl.querySelector(
         '[data-pf-testid="upgrade-progress-elapsed"]'
@@ -917,6 +921,10 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
         planNoDirectLegacyField,
         { onBeforeHeavyReload }
       );
+      (globalThis as { indexedDB?: unknown }).indexedDB = {
+        databases: vi.fn().mockResolvedValue([]),
+        deleteDatabase: vi.fn(),
+      };
       modal.open();
 
       expect(modal.contentEl.textContent).toContain(
@@ -955,11 +963,19 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
       .mockResolvedValueOnce({ ok: false })
       .mockResolvedValueOnce({ ok: true });
     const modal = new PaperForgeUpgradeModal(
-      { vault: { adapter: {} }, commands: { executeCommandById } } as never,
+      {
+        appId: "testvaultid12345",
+        vault: { adapter: {} },
+        commands: { executeCommandById },
+      } as never,
       { vaultUpgradeFinalizeHeavyCutover: finalize } as never,
       sampleVeteranPlan({ manifest_state: { heavy_cutover_pending: true } })
     );
     modal.open();
+    (globalThis as { indexedDB?: unknown }).indexedDB = {
+      databases: vi.fn().mockResolvedValue([]),
+      deleteDatabase: vi.fn(),
+    };
     const apply = modal.contentEl.querySelector<HTMLButtonElement>(
       '[data-pf-testid="upgrade-apply-btn"]'
     )!;
@@ -975,5 +991,491 @@ describe("ADR-018: Iceberg Non-Blocking Vault Upgrade UX", () => {
     await vi.waitFor(() =>
       expect(executeCommandById).toHaveBeenCalledWith("app:reload")
     );
+  });
+
+  it("direct heal failure after a refused handoff shows failure, triggers no sync, and retry does not reapply the base cutover", async () => {
+    const { Notice } = await import("obsidian");
+    const { setLanguage } = await import("../src/i18n");
+    vi.mocked(Notice).mockClear();
+    setLanguage({} as never, "en");
+    const vaultUpgradeApply = vi.fn().mockResolvedValue({
+      applied: true,
+      errors: [],
+    });
+    const daemonSubmitJob = vi.fn().mockResolvedValue({ accepted: false });
+    const vaultUpgradeHeal = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("heal boom"))
+      .mockResolvedValueOnce({
+        processed_workspaces: 3,
+        paper_meta_cleaned: 0,
+        legacy_notes_renamed: 0,
+        visual_assets_synced: 0,
+        ocr_backfilled: 0,
+        workspace_registry_upserted: 0,
+        ocr_catalog_total: 0,
+        skipped_isolated: [],
+      });
+    const onUpgraded = vi.fn();
+    const modal = new PaperForgeUpgradeModal(
+      {} as never,
+      { vaultUpgradeApply, daemonSubmitJob, vaultUpgradeHeal } as never,
+      sampleVeteranPlan(),
+      { onUpgraded }
+    );
+    modal.open();
+    const applyBtn = modal.contentEl.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="upgrade-apply-btn"]'
+    )!;
+    applyBtn.click();
+    await vi.waitFor(() =>
+      expect(
+        modal.contentEl.querySelector('[data-pf-testid="upgrade-error-msg"]')
+      ).not.toBeNull()
+    );
+    expect(onUpgraded).not.toHaveBeenCalled();
+    expect(vi.mocked(Notice)).not.toHaveBeenCalled();
+    expect(vaultUpgradeApply).toHaveBeenCalledTimes(1);
+    expect(
+      modal.contentEl.querySelector('[data-pf-testid="upgrade-error-msg"]')
+        ?.textContent
+    ).toContain("synced yet");
+    expect(applyBtn.disabled).toBe(false);
+    expect(applyBtn.textContent).toContain("Retry remaining step");
+
+    applyBtn.click();
+    await vi.waitFor(() => expect(onUpgraded).toHaveBeenCalledTimes(1));
+    expect(vaultUpgradeApply).toHaveBeenCalledTimes(1);
+    expect(vaultUpgradeHeal).toHaveBeenCalledTimes(2);
+    expect(onUpgraded).toHaveBeenCalledWith({ healSubmitted: false });
+  });
+
+  it("treats an invalid direct heal result as failure instead of success", async () => {
+    const { setLanguage } = await import("../src/i18n");
+    setLanguage({} as never, "en");
+    const vaultUpgradeHeal = vi.fn().mockResolvedValue(undefined);
+    const onUpgraded = vi.fn();
+    const modal = new PaperForgeUpgradeModal(
+      {} as never,
+      {
+        vaultUpgradeApply: vi.fn().mockResolvedValue({
+          applied: true,
+          errors: [],
+        }),
+        daemonSubmitJob: vi.fn().mockResolvedValue({ accepted: false }),
+        vaultUpgradeHeal,
+      } as never,
+      sampleVeteranPlan(),
+      { onUpgraded }
+    );
+    modal.open();
+    modal.contentEl
+      .querySelector<HTMLButtonElement>('[data-pf-testid="upgrade-apply-btn"]')!
+      .click();
+    await vi.waitFor(() =>
+      expect(
+        modal.contentEl.querySelector('[data-pf-testid="upgrade-error-msg"]')
+      ).not.toBeNull()
+    );
+    expect(onUpgraded).not.toHaveBeenCalled();
+  });
+
+  it("retries only the Zotero commit after the base cutover already applied", async () => {
+    const onCommitZoteroConfig = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("disk full"))
+      .mockResolvedValue(undefined);
+    const vaultUpgradeApply = vi.fn().mockResolvedValue({
+      applied: true,
+      errors: [],
+    });
+    const onUpgraded = vi.fn();
+    const modal = new PaperForgeUpgradeModal(
+      {} as never,
+      {
+        zoteroDetect: vi.fn().mockResolvedValue({
+          found: true,
+          zotero_dir: "/zotero",
+          total_papers: 500,
+          collections: [
+            { key: "C1", name: "骨科", item_count: 120, top_level: true },
+          ],
+        }),
+        vaultUpgradeApply,
+        daemonSubmitJob: vi.fn().mockResolvedValue({ accepted: true }),
+      } as never,
+      sampleVeteranPlan(),
+      {
+        onUpgraded,
+        zoteroContext: {
+          currentSourceMode: "sqlite",
+          currentSelectedCollections: [],
+          zoteroDataDir: "/zotero",
+          legacyDomainNames: ["骨科"],
+          hasManualBbtExports: false,
+          explicitSourceModeInConfig: false,
+          onCommitZoteroConfig,
+        },
+      }
+    );
+    modal.open();
+    await vi.waitFor(() => {
+      expect(
+        modal.contentEl.querySelector(
+          '[data-pf-testid="upgrade-zotero-col-C1"]'
+        )
+      ).not.toBeNull();
+    });
+    const applyBtn = modal.contentEl.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="upgrade-apply-btn"]'
+    )!;
+    applyBtn.click();
+    await vi.waitFor(() =>
+      expect(
+        modal.contentEl.querySelector('[data-pf-testid="upgrade-error-msg"]')
+      ).not.toBeNull()
+    );
+    expect(vaultUpgradeApply).toHaveBeenCalledTimes(1);
+    expect(onUpgraded).not.toHaveBeenCalled();
+    applyBtn.click();
+    await vi.waitFor(() => expect(onUpgraded).toHaveBeenCalledTimes(1));
+    expect(vaultUpgradeApply).toHaveBeenCalledTimes(1);
+    expect(onCommitZoteroConfig).toHaveBeenCalledTimes(2);
+  });
+
+  it("closed modal invalidates pending apply work so no heal, sync, or close follows", async () => {
+    let resolveApply!: (v: { applied: boolean; errors: unknown[] }) => void;
+    const vaultUpgradeApply = vi.fn(
+      () =>
+        new Promise<{ applied: boolean; errors: unknown[] }>((res) => {
+          resolveApply = res;
+        })
+    );
+    const daemonSubmitJob = vi.fn().mockResolvedValue({ accepted: true });
+    const onUpgraded = vi.fn();
+    const modal = new PaperForgeUpgradeModal(
+      {} as never,
+      { vaultUpgradeApply, daemonSubmitJob } as never,
+      sampleVeteranPlan(),
+      { onUpgraded }
+    );
+    modal.open();
+    modal.contentEl
+      .querySelector<HTMLButtonElement>('[data-pf-testid="upgrade-apply-btn"]')!
+      .click();
+    await vi.waitFor(() =>
+      expect(
+        modal.contentEl.querySelector(
+          '[data-pf-testid="upgrade-progress-wrap"]'
+        )
+      ).not.toBeNull()
+    );
+    modal.close();
+    resolveApply({ applied: true, errors: [] });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(daemonSubmitJob).not.toHaveBeenCalled();
+    expect(onUpgraded).not.toHaveBeenCalled();
+  });
+
+  it("bounds IndexedDB enumeration and total clearing: timeout, too many targets, and delete timeout are incomplete", async () => {
+    const origIdb = (globalThis as { indexedDB?: unknown }).indexedDB;
+    const app = { appId: "testvaultid12345" } as never;
+    try {
+      (globalThis as { indexedDB?: unknown }).indexedDB = {
+        databases: vi.fn(() => new Promise(() => {})),
+        deleteDatabase: vi.fn(),
+      };
+      const enumTimeout = await clearCurrentVaultIndexedDbCache(app, 20);
+      expect(enumTimeout.complete).toBe(false);
+      expect(enumTimeout.requested).toEqual([]);
+
+      const deleteDatabase = vi.fn();
+      (globalThis as { indexedDB?: unknown }).indexedDB = {
+        databases: vi.fn().mockResolvedValue(
+          Array.from({ length: MAX_INDEXEDDB_CACHE_DELETIONS + 1 }, (_, i) => ({
+            name: "testvaultid12345-" + i,
+          }))
+        ),
+        deleteDatabase,
+      };
+      const tooMany = await clearCurrentVaultIndexedDbCache(app, 1000);
+      expect(tooMany.complete).toBe(false);
+      expect(deleteDatabase).not.toHaveBeenCalled();
+      expect(tooMany.pending).toHaveLength(MAX_INDEXEDDB_CACHE_DELETIONS);
+
+      (globalThis as { indexedDB?: unknown }).indexedDB = {
+        databases: vi
+          .fn()
+          .mockResolvedValue([
+            { name: "testvaultid12345-a" },
+            { name: "testvaultid12345-b" },
+          ]),
+        deleteDatabase: vi.fn(() => ({})),
+      };
+      const deleteTimeout = await clearCurrentVaultIndexedDbCache(app, 30);
+      expect(deleteTimeout.complete).toBe(false);
+      expect(deleteTimeout.pending).toHaveLength(2);
+    } finally {
+      (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
+    }
+  });
+
+  it("stops the heavy finalize before any move when the cache clear is incomplete", async () => {
+    const { setLanguage } = await import("../src/i18n");
+    setLanguage({} as never, "en");
+    const origIdb = (globalThis as { indexedDB?: unknown }).indexedDB;
+    (globalThis as { indexedDB?: unknown }).indexedDB = {
+      databases: vi
+        .fn()
+        .mockResolvedValue([{ name: "testvaultid12345-cache" }]),
+      deleteDatabase: vi.fn(() => ({})),
+    };
+    try {
+      const vaultUpgradeFinalizeHeavyCutover = vi.fn();
+      const modal = new PaperForgeUpgradeModal(
+        {
+          appId: "testvaultid12345",
+          vault: { adapter: {}, getFiles: () => [] },
+          commands: { executeCommandById: vi.fn() },
+        } as never,
+        { vaultUpgradeFinalizeHeavyCutover } as never,
+        sampleVeteranPlan({
+          manifest_state: { heavy_cutover_pending: true },
+        })
+      );
+      modal.open();
+      const applyBtn = modal.contentEl.querySelector<HTMLButtonElement>(
+        '[data-pf-testid="upgrade-apply-btn"]'
+      )!;
+      applyBtn.click();
+      await vi.waitFor(
+        () => {
+          expect(
+            modal.contentEl.querySelector(
+              '[data-pf-testid="upgrade-error-msg"]'
+            )
+          ).not.toBeNull();
+        },
+        { timeout: 3000 }
+      );
+      expect(vaultUpgradeFinalizeHeavyCutover).not.toHaveBeenCalled();
+      expect(applyBtn.disabled).toBe(false);
+    } finally {
+      (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
+    }
+  });
+
+  it("waits for a pending Zotero scan and still requires an explicit choice afterwards", async () => {
+    const { setLanguage } = await import("../src/i18n");
+    setLanguage({} as never, "en");
+    let resolveDetect!: (v: {
+      found: boolean;
+      zotero_dir: string;
+      total_papers: number;
+      collections: Array<{
+        key: string;
+        name: string;
+        item_count: number;
+        top_level: boolean;
+      }>;
+    }) => void;
+    const zoteroDetect = vi.fn(
+      () =>
+        new Promise((res) => {
+          resolveDetect = res;
+        })
+    );
+    const vaultUpgradeApply = vi.fn();
+    const onCommitZoteroConfig = vi.fn();
+    const modal = new PaperForgeUpgradeModal(
+      {} as never,
+      { zoteroDetect, vaultUpgradeApply } as never,
+      sampleVeteranPlan(),
+      {
+        zoteroContext: {
+          currentSourceMode: "sqlite",
+          currentSelectedCollections: [],
+          zoteroDataDir: "/zotero",
+          legacyDomainNames: [],
+          hasManualBbtExports: false,
+          explicitSourceModeInConfig: false,
+          onCommitZoteroConfig,
+        },
+      }
+    );
+    modal.open();
+    modal.contentEl
+      .querySelector<HTMLButtonElement>('[data-pf-testid="upgrade-apply-btn"]')!
+      .click();
+    await vi.waitFor(() =>
+      expect(
+        modal.contentEl.querySelector(
+          '[data-pf-testid="upgrade-zotero-scan-msg"]'
+        )
+      ).not.toBeNull()
+    );
+    expect(vaultUpgradeApply).not.toHaveBeenCalled();
+    resolveDetect({
+      found: true,
+      zotero_dir: "/zotero",
+      total_papers: 10,
+      collections: [{ key: "C1", name: "A", item_count: 5, top_level: true }],
+    });
+    await vi.waitFor(() =>
+      expect(
+        modal.contentEl.querySelector(
+          '[data-pf-testid="upgrade-zotero-guard-msg"]'
+        )
+      ).not.toBeNull()
+    );
+    expect(vaultUpgradeApply).not.toHaveBeenCalled();
+    expect(onCommitZoteroConfig).not.toHaveBeenCalled();
+  });
+
+  it("failed Zotero scan blocks apply instead of promoting an unknown scope", async () => {
+    const { setLanguage } = await import("../src/i18n");
+    setLanguage({} as never, "en");
+    const vaultUpgradeApply = vi.fn();
+    const modal = new PaperForgeUpgradeModal(
+      {} as never,
+      {
+        zoteroDetect: vi.fn().mockRejectedValue(new Error("scan boom")),
+        vaultUpgradeApply,
+      } as never,
+      sampleVeteranPlan(),
+      {
+        zoteroContext: {
+          currentSourceMode: "sqlite",
+          currentSelectedCollections: ["*"],
+          zoteroDataDir: "/zotero",
+          legacyDomainNames: [],
+          hasManualBbtExports: false,
+          explicitSourceModeInConfig: false,
+          onCommitZoteroConfig: vi.fn(),
+        },
+      }
+    );
+    modal.open();
+    modal.contentEl
+      .querySelector<HTMLButtonElement>('[data-pf-testid="upgrade-apply-btn"]')!
+      .click();
+    await vi.waitFor(() =>
+      expect(
+        modal.contentEl.querySelector(
+          '[data-pf-testid="upgrade-zotero-scan-msg"]'
+        )?.textContent
+      ).toContain("could not be read")
+    );
+    expect(vaultUpgradeApply).not.toHaveBeenCalled();
+  });
+
+  it("upgrade copy makes no time promises in English or Chinese", async () => {
+    const { setLanguage } = await import("../src/i18n");
+    setLanguage({} as never, "en");
+    for (const key of [
+      "upgrade_modal_promise",
+      "upgrade_banner_desc",
+      "upgrade_progress_wait_hint",
+      "upgrade_heavy_vault_notice",
+      "upgrade_progress_heavy_hint",
+    ]) {
+      expect(t(key), key).not.toMatch(/second|briefly|usually/i);
+    }
+    setLanguage({} as never, "zh");
+    for (const key of [
+      "upgrade_modal_promise",
+      "upgrade_banner_desc",
+      "upgrade_progress_wait_hint",
+      "upgrade_heavy_vault_notice",
+      "upgrade_progress_heavy_hint",
+    ]) {
+      expect(t(key), key).not.toMatch(/秒/);
+    }
+    setLanguage({} as never, "en");
+  });
+
+  it("failed IDB enumeration is incomplete, not an empty success", async () => {
+    const origIdb = (globalThis as { indexedDB?: unknown }).indexedDB;
+    (globalThis as { indexedDB?: unknown }).indexedDB = {
+      databases: vi.fn().mockRejectedValue(new Error("idb boom")),
+      deleteDatabase: vi.fn(),
+    };
+    try {
+      const res = await clearCurrentVaultIndexedDbCache(
+        { appId: "testvaultid12345" } as never,
+        1000
+      );
+      expect(res.complete).toBe(false);
+      expect(res.requested).toEqual([]);
+    } finally {
+      (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
+    }
+  });
+
+  it("desktop helper refusal never falls back to a direct move and retry does not re-arm inside the cooldown", async () => {
+    const { setLanguage } = await import("../src/i18n");
+    setLanguage({} as never, "en");
+    const origIdb = (globalThis as { indexedDB?: unknown }).indexedDB;
+    (globalThis as { indexedDB?: unknown }).indexedDB = {
+      databases: vi.fn().mockResolvedValue([]),
+      deleteDatabase: vi.fn(),
+    };
+    const closeWindow = vi.spyOn(window, "close").mockImplementation(() => {});
+    const origExecPath = process.execPath;
+    Object.defineProperty(process, "execPath", {
+      value: "D:/programs/Obsidian/Obsidian.exe",
+      configurable: true,
+    });
+    try {
+      const executeCommandById = vi.fn();
+      const vaultUpgradeFinalizeOnParentExit = vi
+        .fn()
+        .mockResolvedValue({ ok: false, armed: false });
+      const vaultUpgradeFinalizeHeavyCutover = vi.fn();
+      const modal = new PaperForgeUpgradeModal(
+        {
+          appId: "testvaultid12345",
+          vault: {
+            getFiles: () => [],
+            adapter: { basePath: "D:/Vault/LitHub" },
+          },
+          commands: { executeCommandById },
+        } as never,
+        {
+          vaultUpgradeFinalizeOnParentExit,
+          vaultUpgradeFinalizeHeavyCutover,
+        } as never,
+        sampleVeteranPlan({
+          manifest_state: { heavy_cutover_pending: true },
+        })
+      );
+      modal.open();
+      const applyBtn = modal.contentEl.querySelector<HTMLButtonElement>(
+        '[data-pf-testid="upgrade-apply-btn"]'
+      )!;
+      applyBtn.click();
+      await vi.waitFor(() =>
+        expect(
+          modal.contentEl.querySelector('[data-pf-testid="upgrade-error-msg"]')
+        ).not.toBeNull()
+      );
+      expect(vaultUpgradeFinalizeOnParentExit).toHaveBeenCalledTimes(1);
+      expect(vaultUpgradeFinalizeHeavyCutover).not.toHaveBeenCalled();
+      expect(closeWindow).not.toHaveBeenCalled();
+      expect(executeCommandById).not.toHaveBeenCalled();
+
+      applyBtn.click();
+      await new Promise((r) => setTimeout(r, 50));
+      expect(vaultUpgradeFinalizeOnParentExit).toHaveBeenCalledTimes(1);
+      expect(vaultUpgradeFinalizeHeavyCutover).not.toHaveBeenCalled();
+      expect(closeWindow).not.toHaveBeenCalled();
+    } finally {
+      closeWindow.mockRestore();
+      Object.defineProperty(process, "execPath", {
+        value: origExecPath,
+        configurable: true,
+      });
+      (globalThis as { indexedDB?: unknown }).indexedDB = origIdb;
+    }
   });
 });

@@ -502,11 +502,13 @@ function installOcrClient(
   tab: any,
   impl: {
     isOperationActive?: () => boolean;
+    activeOperationId?: string | null;
     describeAction?: any;
     runAction?: any;
   } = {}
 ) {
   const client = {
+    activeOperationId: impl.activeOperationId ?? null,
     isOperationActive: vi.fn(impl.isOperationActive ?? (() => false)),
     cancelActiveOperation: vi.fn(),
     invalidateCache: vi.fn(),
@@ -773,6 +775,7 @@ it.each(["rejected", "malformed"])(
 );
 it("re-renders after probeAll rejects so Hero settles out of checking", async () => {
   const tab = makeTab();
+  (tab as any)._isOpen = true;
   let rejectAll!: (err: Error) => void;
   const probeAllDeferred = new Promise((_, reject) => {
     rejectAll = reject;
@@ -951,7 +954,10 @@ describe("OCR module detail (Issue #78)", () => {
     const tab = makeTab({
       _ocrProgress: { current: 3, total: 10, key: "TEST" },
     });
-    installOcrClient(tab, { isOperationActive: () => true });
+    installOcrClient(tab, {
+      isOperationActive: () => true,
+      activeOperationId: "action.ocr.run",
+    });
     (tab as any).getClient().cancelActiveOperation = stop;
     (tab as any)._capabilityState = { ocr: runningEnvelope };
     const el = dom.window.document.createElement("div");
@@ -965,6 +971,169 @@ describe("OCR module detail (Issue #78)", () => {
     const idleEl = dom.window.document.createElement("div");
     (idle as any)._renderOcrDetail(idleEl);
     expect(idleEl.querySelector(".mod-warning")).toBeNull();
+  });
+
+  it("cancels only the tracked daemon OCR job, never a local operation", () => {
+    const cancelJob = vi.fn(async () => ({}));
+    const cancelLocal = vi.fn();
+    const tab = makeTab({
+      _ocrProgress: { current: 9, total: 99, key: "STALE" },
+    });
+    (tab as any).plugin.getActiveBackgroundTasks = () => [
+      { kind: "ocr", current: 2, total: 5, key: "K2", jobId: "job-1" },
+    ];
+    installOcrClient(tab, { isOperationActive: () => false });
+    (tab as any).getClient().daemonCancelJob = cancelJob;
+    (tab as any).getClient().cancelActiveOperation = cancelLocal;
+    (tab as any)._capabilityState = { ocr: runningEnvelope };
+    const el = dom.window.document.createElement("div");
+    (tab as any)._renderOcrDetail(el);
+    // Progress comes from the tracked task, not stale _ocrProgress.
+    expect(el.textContent).toContain("2/5");
+    expect(el.textContent).not.toContain("9/99");
+    expect(el.querySelector(".pf-asset-upgrade-card")).not.toBeNull();
+    (el.querySelector(".mod-warning") as HTMLButtonElement).click();
+    expect(cancelJob).toHaveBeenCalledOnce();
+    expect(cancelJob).toHaveBeenCalledWith("job-1");
+    expect(cancelLocal).not.toHaveBeenCalled();
+  });
+
+  it("offers no stop for a non-OCR active operation", () => {
+    const tab = makeTab({
+      _ocrProgress: { current: 3, total: 10, key: "TEST" },
+    });
+    installOcrClient(tab, {
+      isOperationActive: () => true,
+      activeOperationId: "action.sync.run",
+    });
+    (tab as any)._capabilityState = { ocr: runningEnvelope };
+    const el = dom.window.document.createElement("div");
+    (tab as any)._renderOcrDetail(el);
+    expect(el.querySelector(".mod-warning")).toBeNull();
+    expect(el.textContent).not.toContain("3/10");
+  });
+
+  it("shows nopdf separately and excludes it from the OCR denominator", () => {
+    const envelope = {
+      ...createUnknownEnvelope("ocr"),
+      user_state: "ready",
+      reason: { code: "ocr.pending", text: "Pending" },
+      pipeline_version: "v3",
+      pipeline_version_summary: { total: 5, on_current: 2, stale: 0 },
+      asset_refresh: {
+        local_rebuildable: 0,
+        total_stale: 0,
+        total_papers: 5,
+        zero_ocr_cost: true,
+        resumable: true,
+        vector_reuse_enabled: true,
+      },
+      ocr_counts: {
+        total_rows: 5,
+        with_pdf: 3,
+        no_pdf: 2,
+        parsed: 2,
+        pending: 1,
+        failed: 0,
+        local_rebuildable: 0,
+      },
+    } as any;
+    const tab = makeTab({ capabilityState: { ocr: envelope } });
+    const el = dom.window.document.createElement("div");
+    (tab as any)._renderOcrDetail(el);
+    const facts = el.querySelector(
+      '[data-pf-testid="ocr-status-facts"]'
+    ) as HTMLElement;
+    expect(facts).not.toBeNull();
+    expect(facts.textContent).toContain("2 / 3");
+    const nopdfFact = el.querySelector(
+      '[data-pf-testid="ocr-nopdf-fact"]'
+    ) as HTMLElement;
+    expect(nopdfFact).not.toBeNull();
+    expect(nopdfFact.textContent).toContain("2");
+  });
+  it("uses complete Rust paper_states for OCR counts, localizes quarantined, and avoids duplicate no-PDF row", () => {
+    const envelope = {
+      ...createUnknownEnvelope("ocr"),
+      capability_state: "ready",
+      severity: "ok",
+      user_state: "ready",
+      reason: { code: "ocr.ready", text: "Ready" },
+      pipeline_version: "0.1.5",
+      pipeline_version_summary: { total: 6, on_current: 2, stale: 0 },
+      asset_refresh: {
+        local_rebuildable: 0,
+        total_stale: 0,
+        total_papers: 6,
+        zero_ocr_cost: true,
+        resumable: true,
+        vector_reuse_enabled: true,
+      },
+      ocr_counts: {
+        total_rows: 6,
+        with_pdf: 6,
+        no_pdf: 0,
+        parsed: 6,
+        pending: 0,
+        failed: 0,
+        local_rebuildable: 0,
+      },
+    } as any;
+    const rustReport = {
+      plan_complete: true,
+      target_engine_version: "0.1.5",
+      derived_only_keys: [],
+      derived_only_count: 0,
+      needs_re_ocr_items: [],
+      quarantined_items: [],
+      ocr_atoms: { total: 6 },
+      paper_states: {
+        K_CUR: { state: "current", action: "none", reason: "current" },
+        K_WARN: {
+          state: "quality_warning",
+          action: "none",
+          reason: "quality_persisted",
+        },
+        K_NOPDF1: { state: "no_pdf", action: "resolve_pdf", reason: "no_pdf" },
+        K_NOPDF2: { state: "no_pdf", action: "resolve_pdf", reason: "no_pdf" },
+        K_MISS: {
+          state: "pdf_missing",
+          action: "resolve_pdf",
+          reason: "pdf_missing",
+        },
+        K_QUAR: {
+          state: "quarantined",
+          action: "retry",
+          reason: "upgrade_quarantined",
+        },
+      },
+    } as any;
+    const tab = makeTab({
+      capabilityState: { ocr: envelope },
+      _ocrUpgradesReport: rustReport,
+    });
+    const el = dom.window.document.createElement("div");
+    (tab as any)._renderOcrDetail(el);
+    const facts = el.querySelector(
+      '[data-pf-testid="ocr-status-facts"]'
+    ) as HTMLElement;
+    expect(facts).not.toBeNull();
+    // 6 total - 2 no_pdf = 4 with_pdf; current + quality_warning = 2 parsed
+    expect(facts.textContent).toContain("2 / 4");
+    // Actionable abnormal states: pdf_missing + quarantined = 2 (excludes 2 no_pdf + 1 quality_warning)
+    expect(facts.textContent).toContain("2 need attention (see categories)");
+    // Quarantined is localized, not raw "quarantined"
+    const quarRow = el.querySelector(
+      '[data-pf-testid="ocr-state-fact-quarantined"]'
+    ) as HTMLElement;
+    expect(quarRow).not.toBeNull();
+    expect(quarRow.textContent).toContain("Quarantined");
+    expect(quarRow.textContent).not.toContain("quarantined");
+    // No duplicate ocr-nopdf-fact when paper_states already renders ocr-state-fact-no_pdf
+    expect(el.querySelector('[data-pf-testid="ocr-nopdf-fact"]')).toBeNull();
+    expect(
+      el.querySelector('[data-pf-testid="ocr-state-fact-no_pdf"]')
+    ).not.toBeNull();
   });
   it("labels OCR issue-draft actions as support issues, not diagnostics", () => {
     const envelope = {
@@ -2212,8 +2381,10 @@ describe("settings robustness fixes (Commit 1C)", () => {
       expect(text).not.toContain("paperforge-daemon");
       expect(text).not.toContain("SKILL.md");
       expect(
-        el.querySelector('select[aria-label="Target platform"]')
-      ).toBeNull();
+        el.querySelector<HTMLSelectElement>(
+          'select[aria-label="Target platform"]'
+        )?.value
+      ).toBe(platform);
     }
   });
 

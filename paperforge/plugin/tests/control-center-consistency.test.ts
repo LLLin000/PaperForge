@@ -196,6 +196,7 @@ describe("Control Center status consistency & refresh coalescing", () => {
     )._capabilityState = {
       installation: makeReadyEnvelope("installation"),
     };
+    Object.assign(tab, { _isOpen: true });
     const displaySpy = vi
       .spyOn(tab, "display")
       .mockImplementation(() => undefined);
@@ -222,6 +223,31 @@ describe("Control Center status consistency & refresh coalescing", () => {
     );
     // Coalesced: single atomic persistence + single redraw after both probes settle
     expect(persistSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("updates the running task without replacing a focused credential or its selection", () => {
+    const app = new App();
+    const tab = new PaperForgeSettingTab(app, {
+      settings: { ...DEFAULT_SETTINGS },
+      manifest: { version: "2.0.31" },
+      getActiveBackgroundTasks: () => [
+        { kind: "embed", label: "Embedding", current: 9, total: 17 },
+      ],
+    } as never);
+    const root = document.body.appendChild(document.createElement("div"));
+    root.innerHTML =
+      '<input type="password"><div class="pf-cc-nav-row" data-module="memory"><span class="pf-cc-card-sentence"></span></div>';
+    Object.assign(tab, { _isOpen: true, containerEl: root });
+    const input = root.querySelector("input")!;
+    input.value = "temporary draft";
+    input.focus();
+    input.setSelectionRange(2, 7);
+    tab.refreshIfOpen();
+    expect(document.activeElement).toBe(input);
+    expect(input.selectionEnd).toBe(7);
+    expect(root.textContent).toContain("Embedding · 9/17");
+    expect(input.value).toBe("temporary draft");
+    root.remove();
   });
 
   it("refreshes base snapshot, settings, and popover on terminal embed/ocr/index/memory daemon jobs", () => {

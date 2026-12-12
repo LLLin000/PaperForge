@@ -3,7 +3,11 @@ import {
   LARGE_LIBRARY_FOLDER_GUARD_THRESHOLD,
   collectLegacyDomainNames,
   computeVeteranZoteroPreselection,
+  evaluateZoteroConfigReadback,
   evaluateZoteroImportScope,
+  normalizeZoteroScopeSelection,
+  parseZoteroScopeStoredValue,
+  zoteroScopeSelectionsEqual,
   type ZoteroCollectionCandidate,
 } from "../src/services/zotero-import-scope";
 
@@ -138,6 +142,17 @@ describe("Veteran Zotero BBT → SQLite Preselection Helpers", () => {
     expect(res.matchedNames).toEqual(["Rotator Cuff"]);
   });
 
+  it("preserves a saved specific selection verbatim while detection is unknown", () => {
+    const res = computeVeteranZoteroPreselection({
+      collections: [],
+      existingSelected: ["COL_OLD"],
+      legacyDomainNames: ["Rotator Cuff"],
+      collectionsKnown: false,
+    });
+    expect(res.mode).toBe("preserved");
+    expect(res.selectedKeys).toEqual(["COL_OLD"]);
+  });
+
   it("falls back to unselected when no legacy topics match any collection", () => {
     const res = computeVeteranZoteroPreselection({
       collections: SAMPLE_COLS,
@@ -149,5 +164,172 @@ describe("Veteran Zotero BBT → SQLite Preselection Helpers", () => {
       selectedKeys: [],
       matchedNames: [],
     });
+  });
+});
+
+describe("evaluateZoteroImportScope detection-state matrix (audit 02)", () => {
+  it("unknown detection with no selection requires a choice and never derives all", () => {
+    const res = evaluateZoteroImportScope({
+      totalPapers: 500,
+      collections: [],
+      selected: [],
+      collectionsKnown: false,
+    });
+    expect(res.collectionsKnown).toBe(false);
+    expect(res.requiresFolderChoice).toBe(true);
+    expect(res.canSync).toBe(false);
+    expect(res.explicitAll).toBe(false);
+    expect(res.selectedKeys).toEqual([]);
+  });
+
+  it("unknown detection retains a saved specific selection verbatim", () => {
+    const res = evaluateZoteroImportScope({
+      totalPapers: 500,
+      collections: [],
+      selected: ["COL_OLD_A", "COL_OLD_B"],
+      collectionsKnown: false,
+    });
+    expect(res.retainedUnknownKeys).toEqual(["COL_OLD_A", "COL_OLD_B"]);
+    expect(res.selectedKeys).toEqual(["COL_OLD_A", "COL_OLD_B"]);
+    expect(res.staleKeys).toEqual([]);
+    expect(res.requiresFolderChoice).toBe(false);
+    expect(res.explicitAll).toBe(false);
+  });
+
+  it("unknown detection keeps confirmed keys and retains unverifiable keys", () => {
+    const res = evaluateZoteroImportScope({
+      totalPapers: 500,
+      collections: SAMPLE_COLS,
+      selected: ["COL_A", "COL_OLD"],
+      collectionsKnown: false,
+    });
+    expect(res.selectedKeys).toEqual(["COL_A", "COL_OLD"]);
+    expect(res.retainedUnknownKeys).toEqual(["COL_OLD"]);
+    expect(res.requiresFolderChoice).toBe(false);
+  });
+
+  it("explicit wildcard stays explicit under unknown detection", () => {
+    const res = evaluateZoteroImportScope({
+      totalPapers: 500,
+      collections: [],
+      selected: ["*"],
+      collectionsKnown: false,
+    });
+    expect(res.explicitAll).toBe(true);
+    expect(res.requiresFolderChoice).toBe(false);
+  });
+
+  it("known list with only stale saved keys requires a fresh choice", () => {
+    const res = evaluateZoteroImportScope({
+      totalPapers: 500,
+      collections: SAMPLE_COLS,
+      selected: ["GONE_1"],
+    });
+    expect(res.staleKeys).toEqual(["GONE_1"]);
+    expect(res.selectedKeys).toEqual([]);
+    expect(res.requiresFolderChoice).toBe(true);
+  });
+
+  it("known empty collection list with stale saved keys does not fall back to all", () => {
+    const res = evaluateZoteroImportScope({
+      totalPapers: 0,
+      collections: [],
+      selected: ["GONE_1"],
+      collectionsKnown: true,
+    });
+    expect(res.requiresFolderChoice).toBe(true);
+    expect(res.explicitAll).toBe(false);
+  });
+
+  it("known empty collection list with no saved keys may sync (confirmed empty library)", () => {
+    const res = evaluateZoteroImportScope({
+      totalPapers: 0,
+      collections: [],
+      selected: [],
+      collectionsKnown: true,
+    });
+    expect(res.requiresFolderChoice).toBe(false);
+    expect(res.canSync).toBe(true);
+  });
+});
+
+describe("Zotero scope normalization, parsing, and config readback", () => {
+  it("normalizes selections and compares order-insensitively with wildcard collapse", () => {
+    expect(normalizeZoteroScopeSelection([" A ", "A", "", "B"])).toEqual([
+      "A",
+      "B",
+    ]);
+    expect(normalizeZoteroScopeSelection(["A", "*"])).toEqual(["*"]);
+    expect(zoteroScopeSelectionsEqual(["A", "B"], ["B", "A"])).toBe(true);
+    expect(zoteroScopeSelectionsEqual(["A", "*"], ["*"])).toBe(true);
+    expect(zoteroScopeSelectionsEqual(["A"], ["A", "B"])).toBe(false);
+  });
+
+  it("parses backend stored scope values like the sync authority", () => {
+    expect(parseZoteroScopeStoredValue('["A","B"]')).toEqual(["A", "B"]);
+    expect(parseZoteroScopeStoredValue("A,B")).toEqual(["A", "B"]);
+    expect(parseZoteroScopeStoredValue(["A"])).toEqual(["A"]);
+    expect(parseZoteroScopeStoredValue("")).toEqual([]);
+    expect(parseZoteroScopeStoredValue(null)).toEqual([]);
+    expect(parseZoteroScopeStoredValue("[not json")).toBeNull();
+  });
+
+  it("readback passes when effective source and scope match (scope order-free)", () => {
+    const res = evaluateZoteroConfigReadback(
+      [
+        { key: "zotero_source_mode", value: "sqlite", stored_value: "sqlite" },
+        {
+          key: "zotero_selected_collections",
+          value: '["COL_B","COL_A"]',
+          stored_value: '["COL_B","COL_A"]',
+        },
+      ],
+      [
+        { key: "zotero_source_mode", value: "sqlite", necessary: true },
+        {
+          key: "zotero_selected_collections",
+          value: '["COL_A","COL_B"]',
+          necessary: true,
+        },
+      ]
+    );
+    expect(res.ok).toBe(true);
+    expect(res.mismatches).toEqual([]);
+  });
+
+  it("readback fails closed on absent necessary fields but skips absent unnecessary ones", () => {
+    const res = evaluateZoteroConfigReadback(
+      [],
+      [
+        { key: "zotero_source_mode", value: "sqlite", necessary: true },
+        { key: "domain_mode", value: "per_collection", necessary: false },
+      ]
+    );
+    expect(res.ok).toBe(false);
+    expect(res.mismatches.map((m) => m.key)).toEqual(["zotero_source_mode"]);
+  });
+
+  it("readback fails on scope mismatch and on environment override divergence", () => {
+    const res = evaluateZoteroConfigReadback(
+      [
+        {
+          key: "zotero_selected_collections",
+          value: '["OTHER"]',
+          stored_value: '["COL_A"]',
+          source: "environment",
+          environment: "PAPERFORGE_ZOTERO_COLLECTIONS",
+        },
+      ],
+      [
+        {
+          key: "zotero_selected_collections",
+          value: '["COL_A"]',
+          necessary: true,
+        },
+      ]
+    );
+    expect(res.ok).toBe(false);
+    expect(res.mismatches[0]?.key).toBe("zotero_selected_collections");
+    expect(res.mismatches[0]?.reason).toContain("environment override");
   });
 });

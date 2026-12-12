@@ -760,7 +760,7 @@ export class PaperForgeStatusView extends ItemView {
     const sig = tasks
       .map(
         (tk) =>
-          `${tk.kind}|${typeof tk.current === "number" && typeof tk.total === "number" && tk.total > 0 ? 1 : 0}|${tk.kind === "embed" && plugin?.pauseEmbedBuild ? 1 : 0}|${tk.key ? 1 : 0}`
+          `${tk.kind}|${typeof tk.current === "number" && typeof tk.total === "number" && tk.total > 0 ? 1 : 0}|${tk.kind === "embed" && tk.pausable !== false && plugin?.pauseEmbedBuild ? 1 : 0}|${tk.key ? 1 : 0}`
       )
       .join(";");
 
@@ -823,7 +823,11 @@ export class PaperForgeStatusView extends ItemView {
           text: `${task.current}/${task.total}`,
         });
       }
-      if (task.kind === "embed" && plugin?.pauseEmbedBuild) {
+      if (
+        task.kind === "embed" &&
+        task.pausable !== false &&
+        plugin?.pauseEmbedBuild
+      ) {
         const pauseBtn = row.createEl("button", {
           cls: "pf-activity-strip-link",
           type: "button",
@@ -2162,19 +2166,16 @@ export class PaperForgeStatusView extends ItemView {
           }
         }
       });
-      const client = this._getClient() as {
-        localEmbedStatus?: () => Promise<{
-          active_job_kind?: string;
-        } | null>;
-      } | null;
-      if (typeof client?.localEmbedStatus === "function") {
+      const client = this._getClient();
+      if (typeof client?.getLocalEmbedStatus === "function") {
         void client
-          .localEmbedStatus()
+          .getLocalEmbedStatus()
           .then((st) => {
             if (!hintRow.isConnected) return;
             if (
               st?.active_job_kind === "embed" ||
-              st?.active_job_kind === "embed.model_install"
+              st?.active_job_kind === "embed.model_install" ||
+              Number(st?.external_build_pid) > 0
             ) {
               statusText.setText(
                 t("dash_vectors_building") || "正在后台补全语义向量…"
