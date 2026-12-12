@@ -14,6 +14,7 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
+from paperforge.core.io import require_free_space
 from paperforge.memory.db import get_connection
 
 logger = logging.getLogger(__name__)
@@ -486,6 +487,9 @@ def partial_publish_shadow(vector_path: Path, live_path: Path) -> None:
             conn.close()
         tmp = live_path.with_name(live_path.name + ".partial")
         try:
+            require_free_space(
+                tmp, required_bytes=int(vector_path.stat().st_size)
+            )
             shutil.copy2(vector_path, tmp)
             os.replace(str(tmp), str(live_path))
         except OSError as exc:

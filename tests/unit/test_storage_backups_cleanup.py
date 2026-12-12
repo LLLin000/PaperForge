@@ -109,6 +109,9 @@ def test_backup_cleanup_blocks_when_migration_incomplete_or_unhealthy(tmp_path: 
 def test_backup_cleanup_quarantines_recoverable_to_trash_and_protects_live_db(tmp_path: Path) -> None:
     vault = tmp_path / "vault_ok"
     _make_healthy_migrated_vault(vault)
+    conflict = vault / ".paperforge/backups/legacy-conflicts/ocr/P1/fulltext.md"
+    conflict.parent.mkdir(parents=True)
+    conflict.write_bytes(b"only old copy")
 
     summary = build_backups_cleanup_summary(vault)
     assert summary["eligible"] is True
@@ -122,6 +125,7 @@ def test_backup_cleanup_quarantines_recoverable_to_trash_and_protects_live_db(tm
     assert res["applied"] is True
     assert res["eligible"] is True
     assert res["quarantined"] == 2
+    assert conflict.read_bytes() == b"only old copy"
     assert len(res["trash_ids"]) == 2
     assert res["errors"] == []
 

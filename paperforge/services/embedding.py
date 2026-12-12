@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 from paperforge import __version__ as PF_VERSION
 from paperforge.core.errors import ErrorCode
+from paperforge.core.io import require_free_space
 from paperforge.core.result import PFError, PFResult
 from paperforge.credentials import CredentialError
 from paperforge.embedding import (
@@ -56,6 +57,19 @@ from paperforge.worker._progress import progress_bar
 from paperforge.worker.asset_index import read_index
 
 logger = logging.getLogger(__name__)
+
+
+def _db_and_wal_bytes(db_path: Path) -> int:
+    """Bytes held by a DB file plus its WAL/SHM sidecars (snapshot estimate)."""
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        sidecar = Path(f"{db_path}{suffix}") if suffix else db_path
+        try:
+            if sidecar.exists():
+                total += int(sidecar.stat().st_size)
+        except OSError:
+            continue
+    return total
 
 # M3: moved from commands/embed.py — worker pool bound for parallel chunking.
 PR9B_MAX_WORKERS = 4
@@ -767,6 +781,10 @@ def run_embedding_build(
             else:
                 # D6: unconditional stale-candidate cleanup (no build_state dependency)
                 _shadow.cleanup_stale()
+                require_free_space(
+                    _target.vector_path,
+                    required_bytes=_db_and_wal_bytes(_db_path),
+                )
                 _shadow.prepare()
                 _candidate_conn = _shadow.candidate_conn()
                 try:
@@ -805,6 +823,10 @@ def run_embedding_build(
             import datetime as _dt_mod
             _ts = _dt_mod.datetime.now(_dt_mod.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             _rebuild_backup_path = _db_path.with_name(f"paperforge.pre-rebuild-{_ts}.db")
+            require_free_space(
+                _rebuild_backup_path,
+                required_bytes=_db_and_wal_bytes(_db_path),
+            )
 
             import sqlite3 as _sqlite3
             _src_conn = _sqlite3.connect(str(_db_path))

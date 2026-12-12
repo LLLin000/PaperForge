@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -68,6 +71,26 @@ def test_corrupt_config_aborts_migration_before_moving_files(tmp_path: Path) -> 
         migrate_vault_storage(tmp_path, dry_run=False)
 
     # Nothing was moved or mutated before failing closed
+    assert old_meta.exists()
+    assert not (tmp_path / ".paperforge" / "ocr" / "K1").exists()
+
+
+def test_low_disk_aborts_migration_before_moving_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    canonical_test_config(tmp_path, system_dir="System")
+    old_meta = tmp_path / "System" / "PaperForge" / "ocr" / "K1" / "meta.json"
+    old_meta.parent.mkdir(parents=True)
+    old_meta.write_text('{"zotero_key": "K1"}', encoding="utf-8")
+
+    def _full_disk(path):
+        return SimpleNamespace(total=0, used=0, free=0)
+
+    monkeypatch.setattr(shutil, "disk_usage", _full_disk)
+    with pytest.raises(OSError) as excinfo:
+        migrate_vault_storage(tmp_path, dry_run=False)
+
+    assert excinfo.value.errno == errno.ENOSPC
     assert old_meta.exists()
     assert not (tmp_path / ".paperforge" / "ocr" / "K1").exists()
 

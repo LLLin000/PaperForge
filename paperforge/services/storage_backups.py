@@ -171,7 +171,8 @@ def list_reclaimable_backups(vault: Path) -> list[dict[str, Any]]:
     if backups_dir.is_dir() and not _is_reparse(backups_dir):
         with contextlib.suppress(OSError):
             for child in sorted(backups_dir.iterdir(), key=lambda p: p.name):
-                if _is_reparse(child):
+                # Migration conflicts may be the only copy of an older OCR result.
+                if child.name.casefold() == "legacy-conflicts" or _is_reparse(child):
                     continue
                 size = _entry_bytes(child)
                 items.append(
