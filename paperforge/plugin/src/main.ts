@@ -741,6 +741,7 @@ export default class PaperForgePlugin extends Plugin {
       if (ev.data && typeof ev.data === "object") {
         this.vaultStore?.applyProgress(ev.data);
       }
+      this._updateStatusBar?.();
       const ws = this.app?.workspace as unknown as {
         trigger?: (name: string, data?: unknown) => void;
       };
@@ -751,6 +752,7 @@ export default class PaperForgePlugin extends Plugin {
       if (ev.data && typeof ev.data === "object") {
         this.vaultStore?.applySettled(ev.data);
       }
+      this._updateStatusBar?.();
       const ws = this.app?.workspace as unknown as {
         trigger?: (name: string, data?: unknown) => void;
       };
@@ -3516,6 +3518,30 @@ export default class PaperForgePlugin extends Plugin {
       tasks.push({
         kind: "runtime",
         label: t("activity_daemon_updating") || "Updating local service",
+      });
+    }
+    const sop = this.vaultStore?.activeStorageOp;
+    if (sop && !tasks.some((x) => x.kind === "index")) {
+      const opKey = String(sop.op ?? "");
+      const opLabels: Record<string, string> = {
+        cache_quarantine: "清理页面缓存",
+        backups_quarantine: "清理历史备份",
+        trash_move: "移入回收站",
+        trash_restore: "还原回收站",
+        trash_purge: "清空回收站",
+        db_compact: "优化检索数据库",
+      };
+      tasks.push({
+        kind: "index",
+        label: opLabels[opKey] ?? "存储维护",
+        current: Number(sop.done_files ?? 0) || undefined,
+        total: Number(sop.total_files ?? 0) || undefined,
+        startedAt:
+          Number(sop.started_at ?? 0) > 0
+            ? Number(sop.started_at) * 1000
+            : undefined,
+        jobId: String(sop.activity_id ?? sop.job_id ?? "") || undefined,
+        pausable: false,
       });
     }
     if (this._autoSyncRunning && !tasks.some((x) => x.kind === "sync")) {

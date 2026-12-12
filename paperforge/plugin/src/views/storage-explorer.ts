@@ -207,15 +207,15 @@ export function mountStorageExplorer(
   // ── Persistent DOM Skeleton (surgical in-place patching) ──
   const root = parent.createDiv({ cls: "pf-storage-explorer" });
 
-  // 1. Header
+  // 1. Hero Telemetry Card (UI Gallery calm surface)
   const header = root.createDiv({
-    cls: "pf-storage-header",
+    cls: "pf-storage-card pf-storage-header",
     attr: { "data-pf-testid": "storage-telemetry-header" },
   });
-  const headerTop = header.createDiv({ cls: "pf-storage-header-top" });
+  const headerTop = header.createDiv({ cls: "pf-storage-telemetry-top" });
   const titleRow = headerTop.createDiv({ cls: "pf-storage-title-row" });
   const titleIcon = titleRow.createSpan({ cls: "pf-storage-title-icon" });
-  setPfIcon(titleIcon, "database", 16);
+  setPfIcon(titleIcon, "database", 15);
   titleRow.createEl("h3", {
     cls: "pf-storage-title",
     text: t("storage_heading"),
@@ -238,14 +238,14 @@ export function mountStorageExplorer(
     attr: { "data-pf-testid": "storage-disk-gauge" },
   });
   const rescanBtn = headerActions.createEl("button", {
-    cls: "pf-storage-rescan-btn",
+    cls: "pf-kit-btn pf-kit-btn--ghost pf-storage-rescan-btn",
     text: t("storage_rescan"),
     attr: { type: "button", "data-pf-testid": "storage-rescan-btn" },
   });
 
   // 2. Segmented Distribution Bar + Legend
   const barWrap = header.createDiv({ cls: "pf-storage-bar-wrap" });
-  const bar = barWrap.createDiv({ cls: "pf-storage-bar" });
+  const bar = barWrap.createDiv({ cls: "pf-storage-stacked-bar" });
   const legend = barWrap.createDiv({ cls: "pf-storage-legend" });
 
   // 3. Paper Readiness Strip + Key Drawer
@@ -313,11 +313,15 @@ export function mountStorageExplorer(
   overviewTabBtn.addEventListener("click", () => switchTab("overview"));
   browserTabBtn.addEventListener("click", () => switchTab("browser"));
 
-  // Overview Pane Sub-containers
-  const actionsWrap = overviewPane.createDiv({ cls: "pf-storage-actions" });
+  // Overview Pane Sub-containers (2 calm grouped cards)
+  const actionsWrap = overviewPane.createDiv({
+    cls: "pf-storage-card pf-storage-actions",
+  });
 
-  // Persistent Trash Manager Header (NEVER recreated on snapshot push so hold-to-confirm never aborts!)
-  const trashOuter = overviewPane.createDiv({ cls: "pf-storage-trash" });
+  // Persistent Trash Manager Card (NEVER recreated on snapshot push so hold-to-confirm never aborts!)
+  const trashOuter = overviewPane.createDiv({
+    cls: "pf-storage-card pf-storage-trash",
+  });
   const trashHeaderRow = trashOuter.createDiv({ cls: "pf-kit-section-header" });
   const trashHeaderLeft = trashHeaderRow.createDiv({
     cls: "pf-kit-section-header-left",
@@ -603,8 +607,11 @@ export function mountStorageExplorer(
     store.applySettled(prog);
   };
 
-  // ── Browser Pane (Windowed VirtualList) ──
-  const browserControls = browserPane.createDiv({
+  // ── Browser Pane (Windowed VirtualList inside calm UI Gallery card) ──
+  const browserCard = browserPane.createDiv({
+    cls: "pf-storage-card pf-storage-browser-card",
+  });
+  const browserControls = browserCard.createDiv({
     cls: "pf-storage-browser-bar",
   });
   const breadcrumbsEl = browserControls.createDiv({
@@ -614,7 +621,7 @@ export function mountStorageExplorer(
     cls: "pf-storage-browser-tools",
   });
   const searchInput = browserTools.createEl("input", {
-    cls: "pf-trash-search-input",
+    cls: "pf-storage-search",
     attr: {
       type: "search",
       placeholder: t("storage_search_placeholder"),
@@ -622,7 +629,7 @@ export function mountStorageExplorer(
     },
   });
   const sortSelect = browserTools.createEl("select", {
-    cls: "pf-storage-sort-select",
+    cls: "pf-storage-sort",
     attr: { "data-pf-testid": "storage-browser-sort" },
   });
   for (const opt of [
@@ -634,7 +641,7 @@ export function mountStorageExplorer(
     o.value = opt.val;
   }
 
-  const safetyBar = browserPane.createDiv({ cls: "pf-storage-safety-bar" });
+  const safetyBar = browserCard.createDiv({ cls: "pf-storage-safety-bar" });
   const safetyChips: Array<{ id: string; label: string }> = [
     { id: "all", label: t("storage_safety_all") },
     { id: "cache", label: t("storage_safety_cache") },
@@ -660,7 +667,7 @@ export function mountStorageExplorer(
     });
   }
 
-  const batchBar = browserPane.createDiv({
+  const batchBar = browserCard.createDiv({
     cls: "pf-storage-batch-bar is-hidden",
     attr: { "data-pf-testid": "storage-browser-batch-bar" },
   });
@@ -679,10 +686,10 @@ export function mountStorageExplorer(
     attr: { type: "button" },
   });
 
-  const browserListHost = browserPane.createDiv({
+  const browserListHost = browserCard.createDiv({
     cls: "pf-storage-browser-list",
   });
-  const browserEmptyHost = browserPane.createDiv({ cls: "is-hidden" });
+  const browserEmptyHost = browserCard.createDiv({ cls: "is-hidden" });
   let browserVList: VirtualList<Record<string, unknown>> | null = null;
 
   const updateBatchBar = () => {
@@ -909,7 +916,7 @@ export function mountStorageExplorer(
         breadcrumbsEl.createSpan({ cls: "pf-storage-crumb-sep", text: "›" });
       }
       const btn = breadcrumbsEl.createEl("button", {
-        cls: `pf-storage-crumb-btn${idx === crumbs.length - 1 ? " is-current" : ""}`,
+        cls: `pf-storage-crumb${idx === crumbs.length - 1 ? " is-current" : ""}`,
         text: String(c.name ?? ""),
         attr: { type: "button" },
       });
@@ -1031,50 +1038,52 @@ export function mountStorageExplorer(
       return;
     }
 
-    // Grouped view (v2 Rust engine)
+    // Grouped view (v2 Rust engine): hide clutter filter/search when only 1 group exists
     if (groups && groups.length > 0) {
-      trashControlsBar.classList.remove("is-hidden");
-      const catCounts: Record<string, number> = { all: trashCount };
-      for (const g of groups) {
-        const c = String(g.category ?? "other");
-        catCounts[c] = (catCounts[c] ?? 0) + Number(g.item_count ?? 0);
-      }
-      const catLabels: Array<{ id: string; label: string }> = [
-        {
-          id: "all",
-          label: `${t("trash_filter_all")} (${catCounts.all ?? 0})`,
-        },
-        ...(catCounts.page_cache
-          ? [
-              {
-                id: "page_cache",
-                label: `${t("trash_category_page_cache")} (${catCounts.page_cache})`,
-              },
-            ]
-          : []),
-        ...(catCounts.backups
-          ? [
-              {
-                id: "backups",
-                label: `${t("trash_category_db_backup")} (${catCounts.backups})`,
-              },
-            ]
-          : []),
-        ...(catCounts.other
-          ? [{ id: "other", label: `其他 (${catCounts.other})` }]
-          : []),
-      ];
-      trashChipGroup.empty();
-      for (const chip of catLabels) {
-        const b = trashChipGroup.createEl("button", {
-          cls: `pf-trash-filter-chip${activeTrashFilter === chip.id ? " is-active" : ""}`,
-          text: chip.label,
-          attr: { type: "button", "data-pf-trash-filter": chip.id },
-        });
-        b.addEventListener("click", () => {
-          activeTrashFilter = chip.id;
-          renderTrashBody(rep);
-        });
+      trashControlsBar.classList.toggle("is-hidden", groups.length <= 1);
+      if (groups.length > 1) {
+        const catCounts: Record<string, number> = { all: trashCount };
+        for (const g of groups) {
+          const c = String(g.category ?? "other");
+          catCounts[c] = (catCounts[c] ?? 0) + Number(g.item_count ?? 0);
+        }
+        const catLabels: Array<{ id: string; label: string }> = [
+          {
+            id: "all",
+            label: `${t("trash_filter_all")} (${catCounts.all ?? 0})`,
+          },
+          ...(catCounts.page_cache
+            ? [
+                {
+                  id: "page_cache",
+                  label: `${t("trash_category_page_cache")} (${catCounts.page_cache})`,
+                },
+              ]
+            : []),
+          ...(catCounts.backups
+            ? [
+                {
+                  id: "backups",
+                  label: `${t("trash_category_db_backup")} (${catCounts.backups})`,
+                },
+              ]
+            : []),
+          ...(catCounts.other
+            ? [{ id: "other", label: `其他 (${catCounts.other})` }]
+            : []),
+        ];
+        trashChipGroup.empty();
+        for (const chip of catLabels) {
+          const b = trashChipGroup.createEl("button", {
+            cls: `pf-trash-filter-chip${activeTrashFilter === chip.id ? " is-active" : ""}`,
+            text: chip.label,
+            attr: { type: "button", "data-pf-trash-filter": chip.id },
+          });
+          b.addEventListener("click", () => {
+            activeTrashFilter = chip.id;
+            renderTrashBody(rep);
+          });
+        }
       }
 
       const q = trashSearchQuery.trim().toLowerCase();
@@ -1558,7 +1567,7 @@ export function mountStorageExplorer(
       const pct = totalBytes > 0 ? (bytes / totalBytes) * 100 : 0;
       if (pct >= 0.4) {
         const seg = bar.createDiv({
-          cls: `pf-storage-bar-seg ${b.colorClass}`,
+          cls: `pf-storage-seg ${b.colorClass}`,
           attr: {
             title: `${b.label}: ${fmtBytes(bytes)} (${pct.toFixed(1)}%)`,
           },
@@ -1581,8 +1590,8 @@ export function mountStorageExplorer(
         });
       }
       const item = legend.createDiv({ cls: "pf-storage-legend-item" });
-      item.createSpan({ cls: `pf-storage-legend-dot ${b.colorClass}` });
-      item.createSpan({ text: `${b.label} ` });
+      item.createSpan({ cls: `pf-storage-dot ${b.colorClass}` });
+      item.createSpan({ cls: "pf-storage-legend-name", text: b.label });
       item.createSpan({
         cls: "pf-storage-legend-val pf-tnum",
         text: fmtBytes(bytes),
