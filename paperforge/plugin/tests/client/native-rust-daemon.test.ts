@@ -12,7 +12,7 @@
  *    - `getBaseTableSnapshot()` & duplex `notice.push` events!
  */
 
-import { execFileSync } from "child_process";
+import { execFileSync, spawn } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
@@ -523,6 +523,48 @@ describe("Native Rust Sidecar (`paperforge-daemon`)", () => {
         runtimeMock.pythonPath = null;
         transport.shutdownDaemon();
         rmTempSafe(tmpVault);
+      }
+    }
+  );
+
+  it.skipIf(!fs.existsSync(LOCAL_RUST_BIN))(
+    "finishes moving OCR after forced daemon shutdown and vault window exit",
+    async () => {
+      const vault = fs.mkdtempSync(path.join(os.tmpdir(), "pf-finalize-"));
+      const legacy = path.join(vault, "System", "PaperForge", "ocr");
+      fs.mkdirSync(legacy, { recursive: true });
+      fs.writeFileSync(path.join(legacy, "fulltext.md"), "Preserved");
+      const transport = new NodeProcessTransport({
+        vaultPath: vault,
+        nativeDaemonPath: LOCAL_RUST_BIN,
+      });
+      const client = new PaperForgeClient({ transport });
+      const host = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+        windowsHide: true,
+      });
+      try {
+        const result = await client.vaultUpgradeFinalizeOnParentExit({
+          legacyDir: "System/PaperForge",
+          parentPid: host.pid,
+        });
+        expect(result.armed).toBe(true);
+        await transport.shutdownDaemonAsync(true);
+        expect(fs.existsSync(legacy)).toBe(true);
+        host.stdin.end();
+        await vi.waitFor(
+          () =>
+            expect(
+              fs.readFileSync(
+                path.join(vault, ".paperforge", "ocr", "fulltext.md"),
+                "utf-8"
+              )
+            ).toBe("Preserved"),
+          { timeout: 5000 }
+        );
+      } finally {
+        host.kill();
+        transport.shutdownDaemon();
+        rmTempSafe(vault);
       }
     }
   );

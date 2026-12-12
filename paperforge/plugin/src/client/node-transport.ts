@@ -146,8 +146,12 @@ export interface LongTaskHandle {
   promise: Promise<LongTaskOutcome>;
 }
 
+// Windows taskkill /T also kills detached descendants. After an armed
+// cutover, let the native daemon's Job Object reap only its ordinary workers.
+const cutoverParents = new WeakSet<ChildProcess>();
+
 export function hardKill(child: ChildProcess): void {
-  if (!child.pid) {
+  if (!child.pid || cutoverParents.has(child)) {
     try {
       child.kill("SIGKILL");
     } catch {
@@ -1053,6 +1057,13 @@ export class NodeProcessTransport implements Transport {
         const stdout = typeof msg.stdout === "string" ? msg.stdout : "";
         const stderr = typeof msg.stderr === "string" ? msg.stderr : "";
         if (code === 0) {
+          if (
+            rpc.op === "upgrade.finalize_on_parent_exit" &&
+            process.platform === "win32" &&
+            target.nativeBin
+          ) {
+            cutoverParents.add(child);
+          }
           this._syncActiveJobsFromRpc(session, rpc, stdout);
           rpc.resolve(stdout);
         } else {

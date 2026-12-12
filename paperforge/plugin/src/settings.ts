@@ -1311,6 +1311,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       clientObj &&
       typeof clientObj.probeAll === "function" &&
       this._probing.size === 0 &&
+      !this._silentRevalidating &&
       ((hasNeverProbed && this._overviewAutoProbeAttempts < 3) ||
         (!this._overviewAutoProbedThisSession &&
           this._staleModulesNeedingSilentRefresh.size > 0))
@@ -7391,6 +7392,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    * so first-run immediately probes Installation+Help.
    */
   _initCapabilityState(): void {
+    // A redraw between the versioned probe and probeAll must not replace
+    // their in-memory results with the previous persisted snapshot.
+    if (this._silentRevalidating && this._capabilityState) return;
     const appAny = this.app as unknown as {
       loadLocalStorage?: (k: string) => unknown;
     };
@@ -7977,7 +7981,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       minEngineVersion: this._minEngineVersion(),
       installationEnv: foundationEnv,
       libraryEnv,
-      isProbing: this._probing.size > 0,
+      isProbing: this._probing.size > 0 || this._silentRevalidating,
       zoteroDataDir: this.plugin.settings.zotero_data_dir || "",
       zoteroDetectedPapers: this._zoteroDetectData?.found
         ? this._zoteroDetectData.total_papers

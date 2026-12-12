@@ -542,7 +542,9 @@ def main() -> int:
     if args.asar is not None:
         args.asar = Path(str(args.asar).strip())
 
-    out = args.out or Path(tempfile.mkdtemp(prefix="pf-win-migration-"))
+    # Python 3.11 preserves a relative mkdtemp(dir=...). Obsidian and its
+    # vault-scoped workers must resolve USERPROFILE to the same runtime pointer.
+    out = (args.out or Path(tempfile.mkdtemp(prefix="pf-win-migration-"))).resolve()
     out.mkdir(parents=True, exist_ok=True)
     evidence: dict = {
         "checks": [], "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -694,8 +696,9 @@ def main() -> int:
                 page.keyboard.press("Escape")
                 time.sleep(0.3)
 
+            main_page = page
             try:
-                page = open_settings(page, shot_dir=out)
+                page = open_settings(main_page, shot_dir=out)
             except Exception:
                 shot = out / "settings-open-failed.png"
                 try:
@@ -706,42 +709,30 @@ def main() -> int:
                 evidence["page_urls"] = [pg.url for ctx in browser.contexts for pg in ctx.pages]
                 raise
             hero_sel = '[data-pf-decision="legacy_vault_upgrade"]'
-            cta_visible = False
-            for _cta_try in range(5):
+            try:
+                page.wait_for_selector(hero_sel, timeout=120000)
+            except Exception:
                 try:
-                    page.wait_for_selector(hero_sel, timeout=60000)
-                    cta_visible = True
-                    break
-                except Exception:
-                    if _cta_try == 4:
-                        break
-                    for sel in ("button:has-text('Refresh Status')",
-                                "button:has-text('刷新状态')"):
-                        try:
-                            btn = page.locator(sel).first
-                            if btn.is_visible(timeout=1000):
-                                btn.click(timeout=5000)
-                                break
-                        except Exception:
-                            continue
-                    time.sleep(2)
-            if not cta_visible:
-                try:
-                    evidence["cta_timeout_diag"] = page.evaluate("""() => {
-                        const p = window.app?.plugins?.plugins?.paperforge;
-                        const tab = p?._settingTab;
-                        const card = document.querySelector('[data-pf-decision]');
+                    # Settings can be a popout; only the vault window owns the plugin.
+                    diag = main_page.evaluate("""() => {
+                        const tab = window.app?.plugins?.plugins?.paperforge?._settingTab;
                         return {
-                            capabilityState: tab?._capabilityState ?? null,
+                            installation: tab?._capabilityState?.installation?.reason ?? null,
                             probing: tab?._probing ? [...tab._probing] : null,
                             silentRevalidating: tab?._silentRevalidating ?? null,
                             autoProbed: tab?._overviewAutoProbedThisSession ?? null,
                             autoProbeAttempts: tab?._overviewAutoProbeAttempts ?? null,
                             refreshGeneration: tab?._refreshGeneration ?? null,
+                        };
+                    }""")
+                    evidence["cta_timeout_diag"] = diag
+                    diag.update(page.evaluate("""() => {
+                        const card = document.querySelector('[data-pf-decision]');
+                        return {
                             decision: card?.getAttribute('data-pf-decision') ?? null,
                             cardText: card?.innerText?.slice(0, 600) ?? null,
                         };
-                    }""")
+                    }"""))
                 except Exception as diag_exc:
                     evidence["cta_timeout_diag"] = {"error": str(diag_exc)}
                 shot = out / "settings-cta-timeout.png"
@@ -750,7 +741,7 @@ def main() -> int:
                     evidence["screenshots"].append(shot.name)
                 except Exception:
                     pass
-                raise RuntimeError("legacy_vault_upgrade CTA never appeared within retry budget")
+                raise
             hero_text = page.locator(hero_sel).first.inner_text()[:200].replace("\n", " ")
             check("settings-cta-visible", True, hero_text)
             shot = out / "settings-before-light.png"

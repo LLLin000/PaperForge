@@ -588,11 +588,14 @@ jobs:
           writeFileSync(join(process.env.RUNNER_TEMP, "obsidian-asar.txt"), await launcher.downloadApp(process.env.PF_OBSIDIAN_APP_VERSION));
           JS
           cd ../..
+          # Full local OCR backfill for 971 legacy results can exceed ten
+          # minutes on Windows. Keep the desktop job capped at 45 minutes.
           python paperforge/plugin/test/fixtures/windows_migration_runner.py \
             --obsidian "$(cat "$RUNNER_TEMP/obsidian-exe.txt")" \
             --asar "$(cat "$RUNNER_TEMP/obsidian-asar.txt")" \
             --artifacts paperforge/plugin --daemon "$PAPERFORGE_NATIVE_DAEMON_PATH" \
             --python "$candidate_python" --heavy-entries 971 \
+            --timeout-seconds 1200 \
             --out paperforge/plugin/test/evidence/heavy-cutover
           sha256sum -c candidate.SHA256SUMS
       - name: Preserve candidate desktop evidence
