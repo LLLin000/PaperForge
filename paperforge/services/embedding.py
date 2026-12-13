@@ -390,7 +390,7 @@ def run_embedding_build(
             )
         except Exception:
             _hash_stale = False
-    if keys is None and (_stale_ret or _hash_stale):
+    if keys is None and (_stale_ret or (_hash_stale and not _cand.get("eligible"))):
         try:
             from paperforge.memory.builder import build_for_keys
 

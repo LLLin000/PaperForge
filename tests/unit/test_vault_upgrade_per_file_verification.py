@@ -94,9 +94,15 @@ def test_heal_backfills_ocr_before_fulltext_check_and_cleans_flat_notes(tmp_path
                 "prunedResult": {
                     "parsing_res_list": [
                         {
+                            "block_label": "paragraph_title",
+                            "block_content": "1. Methods",
+                            "block_bbox": [10, 10, 200, 28],
+                            "block_order": 0,
+                        },
+                        {
                             "block_label": "text",
-                            "block_content": "Backfilled paragraph text for verification.",
-                            "block_bbox": [10, 10, 200, 40],
+                            "block_content": "Backfilled paragraph text for verification across structured fulltext validation gates. " * 14,
+                            "block_bbox": [10, 35, 200, 120],
                             "block_order": 1,
                         }
                     ]

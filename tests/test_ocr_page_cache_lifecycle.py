@@ -26,11 +26,18 @@ def _text_page(width: int = 600, height: int = 800) -> dict:
                     "block_order": 0,
                 },
                 {
+                    "block_id": 10,
+                    "block_label": "paragraph_title",
+                    "block_content": "1. Methods",
+                    "block_bbox": [0, 22, 100, 38],
+                    "block_order": 1,
+                },
+                {
                     "block_id": 2,
                     "block_label": "text",
-                    "block_content": "Body",
+                    "block_content": "Body paragraph text meeting the minimum fulltext length requirement for OCR postprocess verification. " * 7,
                     "block_bbox": [0, 40, 100, 80],
-                    "block_order": 1,
+                    "block_order": 2,
                 },
             ],
         }
@@ -72,8 +79,12 @@ def _page_files(ocr_dir: Path) -> list[Path]:
     return [p for p in pages_dir.iterdir() if p.suffix in {".png", ".jpg", ".jpeg", ".webp"}]
 
 
-def test_valid_pdf_no_pages_writes_nothing_to_pages(tmp_path: Path) -> None:
+def test_valid_pdf_no_pages_writes_nothing_to_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from paperforge.worker.ocr import postprocess_ocr_result
+
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
 
     vault = tmp_path / "vault"
     vault.mkdir()

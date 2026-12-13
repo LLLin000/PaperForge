@@ -3,7 +3,7 @@
 
 # PaperForge 全量技术参考手册（Compiled Technical Reference）
 
-> **版本**：`2.0.32` | **章节数**：`15` | **分册指纹**：`sha256:056a044db875705a`
+> **版本**：`2.0.32` | **章节数**：`15` | **分册指纹**：`sha256:b9d9e40ab26c81ba`
 >
 > 本文档由 `scripts/build_technical_reference.py` 从 `docs/handbook/01`–`14` 自动汇编而成，供维护者与 AI Agent 作为单文件全景检索底本使用。所有结构、字段、CLI、Probe、Action 与 SQLite Schema 均有自动化同步门禁 `tests/test_technical_docs_sync.py` 与源码双向锁定。
 
@@ -3666,10 +3666,10 @@ PaperForge Obsidian 插件被严格定义为 **Thin-Client（纯展示与意图�
 | 源码路径 | 核心类与注册 ID | 职责摘要 | 对应单测文件 |
 | :--- | :--- | :--- | :--- |
 | `paperforge/plugin/src/views/paperforge-base-view.ts` | `PaperForgeBasesView` (`type = "paperforge-table"`) | 单一「文献库」Base 工作台；O(1) 路径索引、80 行分块流式渲染、固定 `<colgroup>` 列宽、Shift 连选、多选上下文栏 `.pf-base-selection-bar` 与缺失本地 PDF 诊断条 | `paperforge/plugin/tests/paperforge-base-view.test.ts`、`paperforge/plugin/tests/perf-benchmark.test.ts` |
-| `paperforge/plugin/src/views/dashboard.ts` | `PaperForgeStatusView` (`type = "paperforge-status"`)、`MemoryFacetHistoryModal` | 右侧伴读 Companion 面板；`global`/`collection`/`paper` 三态切换、128 槽有界 LRU 缓存、`offref()` 严格卸载清理、Scoped `Ctrl+Enter`、`M`/`@` 双模检索、Living Paper Memory Card | `paperforge/plugin/tests/dashboard-runtime.test.ts`、`paperforge/plugin/tests/W18-resilience-evidence.test.ts`、`paperforge/plugin/tests/living-memory-and-reset.test.ts` |
+| `paperforge/plugin/src/views/dashboard.ts` | `PaperForgeStatusView` (`type = "paperforge-status"`)、`MemoryFacetHistoryModal` | 右侧伴读 Companion 面板；`global`/`collection`/`paper` 三态切换、128 槽有界 LRU 缓存、`offref()` 严格卸载清理、Scoped `Ctrl+Enter`、`M`/`@` 双模检索、Living Paper Memory Card | `paperforge/plugin/tests/dashboard-runtime.test.ts`、`paperforge/plugin/tests/living-memory-and-reset.test.ts` |
 | `paperforge/plugin/src/views/pdf-annotator.ts` | `PaperForgePdfView` (`type = "paperforge-pdf-view"`) | 内置 PDF.js + TextLayer + Sidecar 批注阅读器；macOS Preview 双层标记条、Human vs Agent 双层过滤、溯源校验（`provenance_status`）、笔记双向跳页 | `paperforge/plugin/tests/pdf-annotator.test.ts` |
 | `paperforge/plugin/src/settings.ts` & `views/domain-preview.ts` & `views/upgrade-modal.ts` | `PaperForgeSettingTab`、`PaperForgeSetupWizardModal`、`PaperForgeUpgradeModal` | 2.0.2 一屏 Express Onboarding（含 A/B `domain_mode` 实时预览）、2.0.4 10 态决策树主卡、2.0.5 四页分页（`overview` / `module-detail` / `appearance` / `help`）、打开时脏标刷新与 `<3s` Vault 升级弹窗 | `paperforge/plugin/tests/modals.test.ts`、`paperforge/plugin/tests/installation-navigation.test.ts`、`paperforge/plugin/tests/module-detail-navigation.test.ts`、`paperforge/plugin/tests/upgrade-ux.test.ts` |
-| `paperforge/plugin/src/views/ocr-workspace.ts` & `research-record.ts` & `paper-interactions.ts` | `OcrWorkspaceView` (`type = "paperforge-ocr-workspace"`)、`DiagnosticFulltextPreviewModal`、`VersionRestoreModal`、`ResearchRecordCaptureModal` | 每页 100 条分页 OCR 排错工作台、只读脱敏全文预览、版本回滚与“切回最新规范全文”、阅读记录采集与统一右键/Hover 预览菜单 | `paperforge/plugin/tests/ocr-workspace-runtime.test.ts`、`paperforge/plugin/tests/ocr-workspace-pagination.test.ts`、`paperforge/plugin/tests/ocr-diagnostic-privacy.test.ts` |
+| `paperforge/plugin/src/views/version-restore-modal.ts` & `research-record.ts` & `paper-interactions.ts` | `VersionRestoreModal`、`DiagnosticFulltextPreviewModal`、`ResearchRecordCaptureModal` | 冲突就地解决器、只读脱敏全文预览、版本回滚与“切回最新规范全文”、阅读记录采集与统一右键/Hover 预览菜单 | `paperforge/plugin/tests/ocr-conflict-resolver.test.ts`、`paperforge/plugin/tests/ocr-diagnostic-privacy.test.ts` |
 | `paperforge/plugin/src/views/quick-switcher.ts` & `views/ui-gallery.ts` & `uikit/` | `PaperForgeQuickSwitcherModal`、`PaperForgeGalleryView`、`filter-bar.ts`、`side-peek.ts`、`toast.ts`、`commands.ts` | 论文快速切换器、统一命令面板、引用插入、AsterLab UIKit 原语库与开发者 UI Gallery | `paperforge/plugin/tests/quick-switcher.test.ts`、`paperforge/plugin/tests/uikit-framework.test.ts`、`paperforge/plugin/tests/asterlab-ux-alignment.test.ts` |
 
 > [!NOTE]
@@ -3827,7 +3827,6 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | `paperforge-status-panel` | 打开 PaperForge Companion 面板 | `PaperForgeStatusView.open` |
 | `paperforge-open-literature-base` | 打开 `Literature Hub.base` 或回退 Companion | `openLiteratureBase()` |
-| `paperforge-ocr-workspace` | 打开 OCR 批量排错工作台 | `OcrWorkspaceView.open` |
 | `open-ui-gallery` | 打开 AsterLab UI Gallery & Design System | `PaperForgeGalleryView.open` |
 | `focus-companion-search` | 聚焦 Companion 搜索框 | 打开面板后 `view._searchInput?.focus()` |
 | `open-paper-split-reading` | 当前 PDF 或笔记一键垂直分栏精读 | `resolvePaperContext` -> `openPaperSplitReading` |
