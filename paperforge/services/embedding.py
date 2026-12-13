@@ -163,11 +163,14 @@ def select_embedding_candidates(vault: Path, keys: list[str] | None = None) -> d
     eligible: list[str] = []
     no_content: list[str] = []
     not_ready: list[str] = []
+    stale_retrieval: list[str] = []
     current_vectors: list[str] = []
     for key in keys if keys is not None else sorted(papers):
         state = papers.get(key, {})
         if state.get("retrieval") != "current":
             not_ready.append(key)
+            if state.get("ocr") == "current" and state.get("retrieval") in ("stale", "missing"):
+                stale_retrieval.append(key)
         elif unit_counts.get(key, 0) == 0:
             no_content.append(key)
         else:
@@ -178,6 +181,7 @@ def select_embedding_candidates(vault: Path, keys: list[str] | None = None) -> d
         "eligible": eligible,
         "no_content": no_content,
         "not_ready": not_ready,
+        "stale_retrieval": stale_retrieval,
         "current_vectors": current_vectors,
     }
 
@@ -370,9 +374,18 @@ def run_embedding_build(
     (current + indexable content); ocr_status == 'done' is NEVER consulted
     (no_content = satisfied terminal, not_ready must not be embedded)."""
 
-    _cand = select_embedding_candidates(
-        vault, keys or [e.get("zotero_key") for e in items if e.get("zotero_key")]
-    )
+    _target_keys = keys or [e.get("zotero_key") for e in items if e.get("zotero_key")]
+    _cand = select_embedding_candidates(vault, _target_keys)
+    _stale_ret = list(_cand.get("stale_retrieval") or ())
+    if _stale_ret:
+        try:
+            from paperforge.memory.builder import build_for_keys
+
+            build_for_keys(vault, keys=_stale_ret)
+            _reselect = select_embedding_candidates
+            _cand = _reselect(vault, _target_keys)
+        except Exception as exc:
+            logger.warning("Pre-embed retrieval refresh failed for %d keys: %s", len(_stale_ret), exc)
     _eligible = set(_cand["eligible"])
     candidates = [e for e in items if e.get("zotero_key") in _eligible]
     _all_eligible_total = len(candidates)

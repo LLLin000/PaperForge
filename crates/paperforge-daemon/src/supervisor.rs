@@ -3165,6 +3165,19 @@ impl NativeControlDaemon {
     }
 
     fn query_eligible_embed_papers(conn: &rusqlite::Connection) -> i64 {
+        let exclude_conflict_sql = if crate::query_ops::table_columns(conn, "ocr_catalog")
+            .iter()
+            .any(|c| c == "plan_facts_json")
+        {
+            " AND NOT EXISTS (
+                SELECT 1 FROM ocr_catalog c
+                WHERE c.zotero_key = p.zotero_key
+                  AND json_valid(c.plan_facts_json) = 1
+                  AND json_extract(c.plan_facts_json, '$.source_issue') IN ('source_conflict', 'pdf_missing')
+              )"
+        } else {
+            ""
+        };
         let meta_manifest_cnt: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM meta WHERE key LIKE 'manifest:%'",
@@ -3173,7 +3186,7 @@ impl NativeControlDaemon {
             )
             .unwrap_or(0);
         if meta_manifest_cnt > 0 {
-            if let Ok(cnt) = conn.query_row::<i64, _, _>(
+            let sql = format!(
                 "SELECT COUNT(DISTINCT p.zotero_key)
                  FROM papers p
                  JOIN meta m ON m.key = 'manifest:' || p.zotero_key
@@ -3181,10 +3194,9 @@ impl NativeControlDaemon {
                    AND (
                      EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)
                      OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)
-                   )",
-                [],
-                |r| r.get(0),
-            ) {
+                   ){exclude_conflict_sql}"
+            );
+            if let Ok(cnt) = conn.query_row::<i64, _, _>(&sql, [], |r| r.get(0)) {
                 return cnt;
             }
         }
@@ -3196,7 +3208,7 @@ impl NativeControlDaemon {
             )
             .unwrap_or(0);
         if manifest_cnt > 0 {
-            if let Ok(cnt) = conn.query_row::<i64, _, _>(
+            let sql = format!(
                 "SELECT COUNT(DISTINCT p.zotero_key)
                  FROM papers p
                  JOIN build_state bs ON bs.key = 'retrieval_manifest:' || p.zotero_key
@@ -3204,19 +3216,16 @@ impl NativeControlDaemon {
                    AND (
                      EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)
                      OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)
-                   )",
-                [],
-                |r| r.get(0),
-            ) {
+                   ){exclude_conflict_sql}"
+            );
+            if let Ok(cnt) = conn.query_row::<i64, _, _>(&sql, [], |r| r.get(0)) {
                 return cnt;
             }
         }
-        conn.query_row(
-            "SELECT COUNT(*) FROM papers WHERE ocr_status='done'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
+        let fallback_sql = format!(
+            "SELECT COUNT(*) FROM papers p WHERE p.ocr_status='done'{exclude_conflict_sql}"
+        );
+        conn.query_row(&fallback_sql, [], |r| r.get(0)).unwrap_or(0)
     }
 
     fn query_vector_stale_papers(conn: &rusqlite::Connection) -> i64 {
@@ -5177,5 +5186,26 @@ mod tests {
         let list_after = sup.activity_runtime().list_json(Some("D:/vault"));
         assert_eq!(list_after["active"].as_array().unwrap().len(), 0);
         assert_eq!(list_after["recent_settled"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn query_eligible_embed_papers_excludes_source_conflict_and_pdf_missing() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE ocr_catalog (zotero_key TEXT PRIMARY KEY, plan_facts_json TEXT);
+             INSERT INTO papers VALUES ('OK1','done'),('CONF1','done'),('MISS1','done');
+             INSERT INTO body_units VALUES ('OK1:b0','OK1',1),('CONF1:b0','CONF1',1),('MISS1:b0','MISS1',1);
+             INSERT INTO meta VALUES ('manifest:OK1','{}'),('manifest:CONF1','{}'),('manifest:MISS1','{}');
+             INSERT INTO ocr_catalog VALUES
+               ('OK1','{\"source_issue\":\"\"}'),
+               ('CONF1','{\"source_issue\":\"source_conflict\"}'),
+               ('MISS1','{\"source_issue\":\"pdf_missing\"}');",
+        )
+        .unwrap();
+        assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 1);
     }
 }

@@ -2167,12 +2167,22 @@ export default class PaperForgePlugin extends Plugin {
           this._startAgentSessionsWatcher();
           this._startConvergenceTimer();
           void this.refreshAgentPresence();
+          if (this.settings?._setup_complete !== false) {
+            void this.getClient()
+              ?.daemonTriggerAutoEmbed?.()
+              .catch(() => undefined);
+          }
         });
       } else {
         this._startStateSeqWatcher(vaultBase);
         this._startAgentSessionsWatcher();
         this._startConvergenceTimer();
         void this.refreshAgentPresence();
+        if (this.settings?._setup_complete !== false) {
+          void this.getClient()
+            ?.daemonTriggerAutoEmbed?.()
+            .catch(() => undefined);
+        }
       }
     };
 
@@ -2513,6 +2523,16 @@ export default class PaperForgePlugin extends Plugin {
     this._pollTimer = setInterval(() => {
       if (this._unloaded || !isConfigHydrated()) return;
       this._maybeAutoSync(vaultPath);
+      if (
+        !this._daemonUpdating &&
+        !this.isRuntimeUpdating() &&
+        !this.isHealing() &&
+        this.settings?._setup_complete !== false
+      ) {
+        void this.getClient()
+          ?.daemonTriggerAutoEmbed?.()
+          .catch(() => undefined);
+      }
     }, cadenceMs);
   }
 
