@@ -887,6 +887,26 @@ const AGENT_CLIENT_DISPLAY_NAMES: Record<string, string> = {
   omp: "Oh My Pi",
 };
 
+const SYNTHETIC_AGENT_CLIENTS = new Set([
+  "bench",
+  "benchmark",
+  "test",
+  "pytest",
+  "vitest",
+  "smoke",
+  "ci",
+  "e2e",
+  "probe",
+  "unknown",
+]);
+
+export function isSyntheticAgentClient(rawName: string): boolean {
+  const clean = String(rawName || "")
+    .trim()
+    .toLowerCase();
+  return !clean || SYNTHETIC_AGENT_CLIENTS.has(clean);
+}
+
 export function formatAgentClientName(rawName: string): string {
   const clean = String(rawName || "").trim();
   if (!clean) return "AI Agent";
@@ -1033,7 +1053,7 @@ export function normalizeAgentPresenceSnapshot(
     for (const rawEntry of obj.historical_clients) {
       if (typeof rawEntry === "string") {
         const s = rawEntry.trim();
-        if (s) {
+        if (s && !isSyntheticAgentClient(s)) {
           historicalClients.push(s);
           if (!latestHistClient) latestHistClient = s;
         }
@@ -1041,7 +1061,7 @@ export function normalizeAgentPresenceSnapshot(
         const rec = rawEntry as Record<string, unknown>;
         const cn = String(rec.client_name ?? rec.client ?? "").trim();
         const seen = String(rec.last_seen_at ?? "").trim();
-        if (cn) {
+        if (cn && !isSyntheticAgentClient(cn)) {
           historicalClients.push(cn);
           if (!latestHistClient || seen >= latestHistSeen) {
             latestHistClient = cn;
@@ -1054,14 +1074,20 @@ export function normalizeAgentPresenceSnapshot(
   for (const h of historicalClients) {
     configuredSet.add(h);
   }
-  const hasConnectedBefore =
-    typeof obj.has_connected_before === "boolean"
-      ? obj.has_connected_before
-      : historicalClients.length > 0;
+  const rawLastClientName =
+    typeof obj.last_client_name === "string" ? obj.last_client_name.trim() : "";
   const lastClientName =
-    typeof obj.last_client_name === "string" && obj.last_client_name.trim()
-      ? obj.last_client_name.trim()
+    rawLastClientName && !isSyntheticAgentClient(rawLastClientName)
+      ? rawLastClientName
       : latestHistClient;
+  const hasConnectedBefore =
+    historicalClients.length > 0 ||
+    Boolean(lastClientName) ||
+    liveSessions.length > 0
+      ? typeof obj.has_connected_before === "boolean"
+        ? obj.has_connected_before
+        : historicalClients.length > 0 || Boolean(lastClientName)
+      : false;
   const configuredPlatforms = Array.from(configuredSet);
 
   const rawChecklist =

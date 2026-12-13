@@ -16300,9 +16300,12 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 
 /* Panel-relative breakpoint: the settings panel can be narrow while the
    window is wide, so the row layout follows the panel, not the viewport. */
-@container pfcc (max-width: 640px) {
-  .pf-control-center .pf-cc-nav-row.pf-cc-nav-row.pf-cc-nav-row,
-  .modal-content .pf-control-center .pf-cc-nav-row.pf-cc-nav-row.pf-cc-nav-row {
+@container pfcc (max-width: 720px) {
+  .pf-control-center
+    .pf-cc-nav-row.pf-cc-nav-row.pf-cc-nav-row:not(.pf-filter-hidden),
+  .modal-content
+    .pf-control-center
+    .pf-cc-nav-row.pf-cc-nav-row.pf-cc-nav-row:not(.pf-filter-hidden) {
     grid-template-columns: minmax(0, 1fr) auto 14px;
     row-gap: 4px;
     column-gap: 10px;
@@ -16345,6 +16348,39 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
     text-overflow: clip;
     overflow-wrap: anywhere;
   }
+}
+
+.pf-cc-summary-refresh:disabled,
+.pf-cc-summary-refresh[disabled] {
+  opacity: 0.6;
+  cursor: default;
+  pointer-events: none;
+}
+
+.pf-ocr-conflict-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 12px;
+}
+
+.pf-ocr-conflict-chip {
+  appearance: none;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: var(--pf-surface, var(--background-secondary));
+  color: var(--pf-text-muted, var(--text-muted));
+  font-family: var(--font-monospace);
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.pf-ocr-conflict-chip:hover {
+  border-color: var(--pf-accent, var(--interactive-accent));
+  color: var(--pf-text, var(--text-normal));
 }
 
 .pf-control-center .pf-cc-card-name {

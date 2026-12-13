@@ -377,7 +377,29 @@ def run_embedding_build(
     _target_keys = keys or [e.get("zotero_key") for e in items if e.get("zotero_key")]
     _cand = select_embedding_candidates(vault, _target_keys)
     _stale_ret = list(_cand.get("stale_retrieval") or ())
-    if _stale_ret:
+    _hash_stale = False
+    if keys is None:
+        try:
+            from paperforge.memory.query import get_memory_status
+
+            _mem_st = get_memory_status(vault)
+            _hash_stale = bool(
+                _mem_st.get("db_exists")
+                and _mem_st.get("schema_ok")
+                and not _mem_st.get("hash_match")
+            )
+        except Exception:
+            _hash_stale = False
+    if keys is None and (_stale_ret or _hash_stale):
+        try:
+            from paperforge.memory.builder import build_for_keys
+
+            build_for_keys(vault, keys=None)
+            _reselect = select_embedding_candidates
+            _cand = _reselect(vault, _target_keys)
+        except Exception as exc:
+            logger.warning("Pre-embed full retrieval refresh failed: %s", exc)
+    elif _stale_ret:
         try:
             from paperforge.memory.builder import build_for_keys
 

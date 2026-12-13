@@ -38,6 +38,7 @@ import {
   type StorageApiClient,
   type StorageExplorerHandle,
 } from "./views/storage-explorer";
+import { VIEW_TYPE_OCR_WORKSPACE } from "./constants";
 import type { ActiveBackgroundTask } from "./main";
 import {
   evaluateZoteroImportScope,
@@ -3804,15 +3805,24 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : "Complete",
       });
       for (const [state, count] of Object.entries(paperStateCounts)) {
+        const next = NEXT_BY_STATE[state];
         const rState = facts.createDiv({
           cls: "pf-module-fact",
           attr: {
             "data-pf-testid": `ocr-state-fact-${state}`,
             "data-pf-state": state,
+            ...(next
+              ? { title: next[isZhOcr ? "zh" : "en"] }
+              : state === "no_pdf"
+                ? {
+                    title: isZhOcr
+                      ? "Zotero 中没有 PDF 附件的纯题录条目，不计入 OCR 解析进度分母。"
+                      : "Citation-only entries without a PDF attachment in Zotero; excluded from the OCR denominator.",
+                  }
+                : {}),
           },
         });
         const sample = (paperStateKeys[state] ?? []).slice(0, 3).join(", ");
-        const next = NEXT_BY_STATE[state];
         rState.createEl("span", {
           text:
             state === "no_pdf"
@@ -3831,7 +3841,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       if (noPdfCount > 0 && !(paperStateCounts["no_pdf"] > 0)) {
         const r4 = facts.createDiv({
           cls: "pf-module-fact",
-          attr: { "data-pf-testid": "ocr-nopdf-fact" },
+          attr: {
+            "data-pf-testid": "ocr-nopdf-fact",
+            title: isZhOcr
+              ? "Zotero 中没有 PDF 附件的纯题录条目，属于正常库内数据，不计入待解析。"
+              : "Citation-only entries without a PDF attachment in Zotero; excluded from pending OCR.",
+          },
         });
         r4.createEl("span", {
           text: isZhOcr
@@ -4078,6 +4093,103 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ? "一键本地修复（零 OCR 费用）"
           : "Repair locally (Zero OCR cost)",
         onAction: () => this._dispatchOcrAction("rebuild"),
+      });
+    } else if (
+      env.user_state === "action_required" &&
+      env.reason?.code === "ocr.source_conflict"
+    ) {
+      const conflictKeys = paperStateKeys["source_conflict"] ?? [];
+      const conflictCount = Math.max(
+        conflictKeys.length,
+        Number(
+          env.ocr_counts?.source_conflict ??
+            env.action?.primary?.scope_count ??
+            1
+        )
+      );
+      const openConflictWorkspace = (key?: string) => {
+        (
+          this.app as unknown as { setting?: { close?: () => void } }
+        )?.setting?.close?.();
+        const ws = this.app?.workspace as
+          | {
+              getLeavesOfType?: (t: string) => Array<{
+                view?: { focusPaper?: (k: string) => void };
+              }>;
+              revealLeaf?: (leaf: unknown) => void;
+              getLeaf?: (mode: string) => {
+                setViewState?: (s: {
+                  type: string;
+                  active: boolean;
+                }) => Promise<void>;
+                view?: { focusPaper?: (k: string) => void };
+              } | null;
+            }
+          | undefined;
+        const leaves = ws?.getLeavesOfType?.(VIEW_TYPE_OCR_WORKSPACE) ?? [];
+        if (leaves.length > 0) {
+          ws?.revealLeaf?.(leaves[0]);
+          if (key) leaves[0]?.view?.focusPaper?.(key);
+        } else {
+          const leaf = ws?.getLeaf?.("tab");
+          if (leaf?.setViewState) {
+            void leaf
+              .setViewState({ type: VIEW_TYPE_OCR_WORKSPACE, active: true })
+              .then(() => {
+                ws?.revealLeaf?.(leaf);
+                if (key) leaf.view?.focusPaper?.(key);
+              });
+          }
+        }
+      };
+      renderInlineBanner(body, {
+        tone: "warning",
+        message: isZhOcr
+          ? `有 ${conflictCount} 篇文献的 Zotero 主 PDF 与现有 OCR 记录不一致（常见于同一条目含多个 PDF 附件或替换了附件），系统已暂停覆盖以保护原解析结果。请在 OCR 工作区核对或在 Zotero 确认主附件后重新同步。`
+          : `${conflictCount} paper(s) have a Zotero PDF mismatch against existing OCR evidence. Review them in the OCR Workspace or re-sync after checking attachments in Zotero.`,
+        actionLabel: isZhOcr
+          ? "打开 OCR 工作区核对"
+          : "Review in OCR Workspace",
+        onAction: () => openConflictWorkspace(conflictKeys[0]),
+      });
+      if (conflictKeys.length > 0) {
+        const chipRow = body.createDiv({
+          cls: "pf-ocr-conflict-chips",
+          attr: { "data-pf-testid": "ocr-conflict-chips" },
+        });
+        for (const cKey of conflictKeys.slice(0, 12)) {
+          const chip = chipRow.createEl("button", {
+            cls: "pf-ocr-conflict-chip",
+            text: cKey,
+            attr: {
+              type: "button",
+              title: isZhOcr
+                ? `在 OCR 工作区定位 ${cKey}`
+                : `Inspect ${cKey} in OCR Workspace`,
+            },
+          });
+          chip.addEventListener("click", () => openConflictWorkspace(cKey));
+        }
+        if (conflictKeys.length > 12) {
+          chipRow.createEl("span", {
+            cls: "pf-text-muted",
+            text: isZhOcr
+              ? `+${conflictKeys.length - 12} 篇`
+              : `+${conflictKeys.length - 12} more`,
+          });
+        }
+      }
+    } else if (
+      env.user_state === "action_required" &&
+      env.reason?.code === "ocr.pdf_missing"
+    ) {
+      renderInlineBanner(body, {
+        tone: "warning",
+        message: isZhOcr
+          ? "部分文献记录的 PDF 附件文件在磁盘上缺失，请在 Zotero 确认附件已下载后重新同步。"
+          : "Some papers reference a PDF attachment that is missing on disk. Check Zotero attachments, then re-sync.",
+        actionLabel: isZhOcr ? "重新同步 Zotero" : "Re-sync Zotero",
+        onAction: () => this._runManualSync(),
       });
     }
     const ocrActionRow = body.createDiv({ cls: "pf-module-action-row" });
@@ -5733,7 +5845,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       "memory.vector_identity_changed",
       "memory.vector_publish_pending",
       "memory.db_missing",
-      "memory.index_stale",
       "memory.config_missing",
     ]);
     const suppressTopBuildAction =
@@ -5745,6 +5856,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (isRunning) {
       statusText = env.activity_label ?? t("cc_activity_running");
       statusClass = "pf-status-ok";
+    } else if (reasonCode === "memory.index_stale") {
+      statusText = isLocalMem
+        ? isZhMem
+          ? "文献库元数据已更新，点击刷新索引以对齐检索元数据（已有本地向量无需重算）。"
+          : "Library metadata changed since last index build. Refresh metadata index (existing local vectors are preserved)."
+        : (this._localizeReason(reasonCode, t("cc_module_memory")) ??
+          env.reason?.text ??
+          null);
+      statusClass = "pf-status-warn";
     } else if (
       env.user_state === "ready" &&
       !suppressTopBuildAction &&
@@ -5779,7 +5899,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         // A backend-named primary action still wins (the state machine owns
         // the wording) — this is only the ready-with-notice shape.
         renderActionButton(body, {
-          label: t("cc_action_rebuild_index") || "Rebuild index",
+          label: isLocalMem
+            ? isZhMem
+              ? "刷新元数据索引"
+              : "Refresh metadata index"
+            : t("cc_action_rebuild_index") || "Rebuild index",
           onClick: () =>
             this._dispatchMemoryBuild("build", undefined, "memory.rebuild"),
         });
@@ -8719,23 +8843,43 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       .filter((ts) => ts && ts !== new Date(0).toISOString())
       .sort()
       .pop();
+    const isHeroBusy = Boolean(
+      syncActive || runtimeActive || vaultHealing || this._silentRevalidating
+    );
     summaryMeta.createEl("span", {
-      text: this._silentRevalidating
+      text: syncActive
         ? isZh
-          ? "正在后台轻检…"
-          : "Revalidating…"
-        : latest
-          ? (t("cc_last_checked") || "Checked: ") +
-            new Date(latest).toLocaleString()
-          : t("cc_checked_pending") || "Not checked yet",
+          ? "同步完成后将自动更新状态"
+          : "Status updates automatically when sync finishes"
+        : this._silentRevalidating
+          ? isZh
+            ? "正在后台轻检…"
+            : "Revalidating…"
+          : latest
+            ? (t("cc_last_checked") || "Checked: ") +
+              new Date(latest).toLocaleString()
+            : t("cc_checked_pending") || "Not checked yet",
     });
 
     const refreshBtn = summaryMeta.createEl("button", {
       cls: "pf-cc-summary-refresh",
-      text: t("cc_refresh_btn") || "Refresh status",
-      attr: { type: "button" },
+      text: isHeroBusy
+        ? syncActive
+          ? isZh
+            ? "同步中…"
+            : "Syncing…"
+          : isZh
+            ? "刷新中…"
+            : "Refreshing…"
+        : t("cc_refresh_btn") || "Refresh status",
+      attr: {
+        type: "button",
+        ...(isHeroBusy ? { disabled: "true", "aria-busy": "true" } : {}),
+      },
     });
-    refreshBtn.addEventListener("click", () => this._refreshAllModules());
+    if (!isHeroBusy) {
+      refreshBtn.addEventListener("click", () => this._refreshAllModules());
+    }
 
     if (this._pendingOrphans.length > 0 && decision.id === "ready") {
       const oBanner = cc.createDiv({
@@ -8793,6 +8937,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this.plugin.settings.zotero_data_dir || undefined
     );
 
+    const ocrEnv = envelopes["ocr"] ?? createUnknownEnvelope("ocr");
+    const memEnv = envelopes["memory"] ?? createUnknownEnvelope("memory");
+    const ocrUnconfigured =
+      !this.plugin.settings._paddleocr_configured &&
+      (ocrEnv.user_state === "setup_required" ||
+        ocrEnv.user_state === "not_enabled");
+    const memUnconfigured =
+      !this.plugin.settings.local_embedding_enabled &&
+      !this.plugin.settings._vector_db_configured &&
+      (memEnv.user_state === "setup_required" ||
+        memEnv.user_state === "not_enabled");
+
     // ── Group 2: Research Compute & Extensions (clean 1-line rows → dedicated sub-pages) ──
     const optHead = cc.createDiv({ cls: "pf-cc-section-head" });
     optHead.createEl("div", {
@@ -8801,19 +8957,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         t("cc_group_ai") ||
         (isZh ? "科研计算服务与扩展" : "Research Compute & Extensions"),
     });
-    optHead.createEl("span", {
-      cls: "caption",
-      text: isZh
-        ? "PaperForge 本身不收费；未配置不影响 Zotero 同步、PDF 阅读与批注。"
-        : "PaperForge itself is free; unconfigured services do not affect Zotero sync, PDF reading, or annotations.",
-    });
+    if (ocrUnconfigured || memUnconfigured) {
+      optHead.createEl("span", {
+        cls: "caption",
+        text: isZh
+          ? "PaperForge 本身不收费；未配置不影响 Zotero 同步、PDF 阅读与批注。"
+          : "PaperForge itself is free; unconfigured services do not affect Zotero sync, PDF reading, or annotations.",
+      });
+    }
 
     const optList = cc.createDiv({ cls: "pf-cc-module-list" });
-    const ocrEnv = envelopes["ocr"] ?? createUnknownEnvelope("ocr");
-    const ocrUnconfigured =
-      !this.plugin.settings._paddleocr_configured &&
-      (ocrEnv.user_state === "setup_required" ||
-        ocrEnv.user_state === "not_enabled");
     const rustOcrReport = this.plugin?._ocrUpgradesReport ?? null;
     const ocrOnCur = Number(ocrEnv.pipeline_version_summary?.on_current ?? 0);
     const counts = ocrEnv.ocr_counts;
@@ -8854,6 +9007,34 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur)
           )
         : Math.max(ocrOnCur + ocrLocalUp, ocrHistDone, ocrOnCur);
+    const ocrConflictCount = Number(
+      counts?.source_conflict ??
+        (ocrEnv.reason?.code === "ocr.source_conflict"
+          ? ocrEnv.action?.primary?.scope_count
+          : 0) ??
+        0
+    );
+    const ocrPdfMissingCount = Number(
+      counts?.pdf_missing ??
+        (ocrEnv.reason?.code === "ocr.pdf_missing"
+          ? ocrEnv.action?.primary?.scope_count
+          : 0) ??
+        0
+    );
+    const ocrActionReasonSuffix =
+      ocrEnv.user_state === "action_required" &&
+      ocrEnv.reason?.code === "ocr.source_conflict" &&
+      ocrConflictCount > 0
+        ? isZh
+          ? ` · ${ocrConflictCount} 篇源文件冲突待核对`
+          : ` · ${ocrConflictCount} source conflict(s) to review`
+        : ocrEnv.user_state === "action_required" &&
+            ocrEnv.reason?.code === "ocr.pdf_missing" &&
+            ocrPdfMissingCount > 0
+          ? isZh
+            ? ` · ${ocrPdfMissingCount} 篇 PDF 文件缺失`
+            : ` · ${ocrPdfMissingCount} PDF file(s) missing`
+          : "";
     const ocrSentence = heavyCutoverPending
       ? t("ocr_legacy_migration_pending")
       : ocrUnconfigured
@@ -8872,8 +9053,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : `${ocrParsedTotal}/${ocrTot} parsed · ${Math.max(1, Number(ocrEnv.action?.primary?.scope_count ?? 1))} need local repair`
             : ocrTot > 0
               ? isZh
-                ? `已解析 ${ocrParsedTotal}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}`
-                : `${ocrParsedTotal}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}`
+                ? `已解析 ${ocrParsedTotal}/${ocrTot} 篇${ocrLocalUp > 0 ? ` · ${ocrLocalUp} 篇可零费用本地升级` : ""}${ocrActionReasonSuffix}`
+                : `${ocrParsedTotal}/${ocrTot} parsed${ocrLocalUp > 0 ? ` · ${ocrLocalUp} upgradable` : ""}${ocrActionReasonSuffix}`
               : undefined;
     this._renderOverviewNavRow(
       optList,
@@ -8891,7 +9072,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         : ocrSentence
     );
 
-    const memEnv = envelopes["memory"] ?? createUnknownEnvelope("memory");
     const isLocalMemOverview =
       Boolean(this.plugin.settings.local_embedding_enabled) &&
       (this.plugin.settings.vector_db_provider_type || "").toLowerCase() ===
@@ -9063,7 +9243,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (agentPresence) {
       this._renderAgentPresenceBadge(row, agentPresence, false);
     } else {
-      renderStatusBadge(row, effectiveBadgeState, effectiveBadgeLabel);
+      const badgeEl = renderStatusBadge(
+        row,
+        effectiveBadgeState,
+        effectiveBadgeLabel
+      );
+      if (isStaleMemoryReady) {
+        badgeEl.setAttribute(
+          "title",
+          isZhRow
+            ? "文献库元数据或索引已变化，点击进入详情页一键刷新元数据索引。"
+            : "Library metadata changed since last index build; click to refresh."
+        );
+      }
     }
     row.createEl("span", {
       cls: "pf-cc-card-sentence",

@@ -131,6 +131,8 @@ export interface ProbeEnvelope {
     pending: number;
     failed: number;
     local_rebuildable: number;
+    source_conflict?: number;
+    pdf_missing?: number;
   };
   items?: MaintenanceItem[];
   /* #135: structured module facts for the settings panel — the single

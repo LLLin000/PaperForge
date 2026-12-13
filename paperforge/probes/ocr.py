@@ -344,17 +344,35 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
         activity_state=act_state, activity_label=act_label, activity_progress=act_progress,
         ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
 
-    if _n_nopdf or _n_pdf_missing:
-        _parts = []
-        if _n_nopdf:
-            _parts.append(f"{_n_nopdf} paper(s) have no PDF source — add the file to run OCR")
-        if _n_pdf_missing:
-            _parts.append(f"{_n_pdf_missing} paper(s) record a PDF attachment whose file is missing — re-download or re-sync it")
-        return _wrap(module="ocr", capability_state="needs_action", severity="warning",
-        reason_code=("ocr.pdf_missing" if _n_pdf_missing and not _n_nopdf else "ocr.no_pdf"),
-        reason_text="; ".join(_parts),
-        user_state=USER_STATE_ACTION_REQUIRED, capability_kind=CAPABILITY_OPTIONAL,
-        notices=notices, ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
+    if _n_pdf_missing:
+        return _wrap(
+            module="ocr",
+            capability_state="needs_action",
+            severity="warning",
+            reason_code="ocr.pdf_missing",
+            reason_text=(
+                f"{_n_pdf_missing} paper(s) record a PDF attachment whose file is missing "
+                "— re-download or re-sync it"
+            ),
+            user_state=USER_STATE_ACTION_REQUIRED,
+            capability_kind=CAPABILITY_OPTIONAL,
+            action_primary=build_action_primary(
+                action_id="library.sync",
+                verb="sync",
+                label="Re-sync Zotero",
+            ),
+            notices=notices,
+            ttl_seconds=TTL_OCR,
+            pipeline_version=OCR_PIPELINE_VERSION,
+        )
+
+    if _n_nopdf:
+        notices.append(
+            {
+                "level": "info",
+                "message": f"{_n_nopdf} paper(s) have no PDF attachment (excluded from OCR)",
+            }
+        )
 
 
     KNOWN_ACTIONS = frozenset({'retry_ocr', 'upgrade_legacy', 'rebuild_result', 'run_ocr', 'none'})
