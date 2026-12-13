@@ -202,7 +202,27 @@ impl VaultWorldState {
             }
         }
         let mut states_obj = serde_json::Map::new();
+        let mut ocr_done_cnt = 0usize;
+        let mut ocr_pending_cnt = 0usize;
+        let mut missing_pdf_cnt = 0usize;
+        let mut searchable_cnt = 0usize;
         for (st, cnt) in counts {
+            match st {
+                "ready" => {
+                    ocr_done_cnt += cnt;
+                    searchable_cnt += cnt;
+                }
+                "no_body_units" => {
+                    ocr_done_cnt += cnt;
+                }
+                "ocr_missing" => {
+                    ocr_pending_cnt += cnt;
+                }
+                "pdf_missing" => {
+                    missing_pdf_cnt += cnt;
+                }
+                _ => {}
+            }
             let keys = keys_by_state.remove(st).unwrap_or_default();
             states_obj.insert(
                 st.to_string(),
@@ -216,6 +236,11 @@ impl VaultWorldState {
 
         let pc = &self.arena.agg.page_cache;
         let active_op = activity_rt.active_storage_op_json(Some(&self.vault_key));
+        let act_list = activity_rt.list_json(Some(&self.vault_key));
+        let active_activities = act_list
+            .get("active")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
 
         json!({
             "vault": self.vault_key,
@@ -271,6 +296,16 @@ impl VaultWorldState {
             },
             "trash": self.trash.summary_json(),
             "active_op": active_op,
+            "pipeline_summary": {
+                "total_papers": self.papers.len(),
+                "ocr_done": ocr_done_cnt,
+                "ocr_pending": ocr_pending_cnt,
+                "missing_pdf": missing_pdf_cnt,
+                "searchable": searchable_cnt,
+                "embed_indexed": embed_indexed,
+                "embed_pending": embed_pending,
+                "active_activities": active_activities,
+            },
             "native_engine": true,
             "native_engine_v2": true,
         })

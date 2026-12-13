@@ -527,6 +527,7 @@ struct InnerState {
     auto_embed_cooldowns: HashMap<String, Instant>,
     auto_embed_failures: HashMap<String, u32>,
     auto_embed_settled: HashMap<String, (i64, i64, i64, String)>,
+    deferred_auto_embed: std::collections::HashSet<String>,
     recent_jobs: VecDeque<Value>,
     exclusive_barriers: HashMap<String, String>,
     followup_heal_priority: HashMap<String, String>,
@@ -603,6 +604,7 @@ impl NativeControlDaemon {
                 auto_embed_cooldowns: HashMap::new(),
                 auto_embed_failures: HashMap::new(),
                 auto_embed_settled: HashMap::new(),
+                deferred_auto_embed: std::collections::HashSet::new(),
                 recent_jobs: VecDeque::new(),
                 exclusive_barriers: HashMap::new(),
                 followup_heal_priority: HashMap::new(),
@@ -1504,6 +1506,15 @@ impl NativeControlDaemon {
             j.to_json()
         };
 
+        self.activity_runtime.upsert_external_activity(
+            &job_id,
+            kind,
+            kind,
+            &vkey,
+            crate::activity_runtime::ExecutorKind::PythonWorker,
+            crate::activity_runtime::scopes_for_pipeline_kind(kind, &scope_key),
+            true,
+        );
         self.emit_push("task.updated", Some(&vkey), snap.clone());
         self.write_heartbeat(Path::new(&vkey));
 
@@ -1545,6 +1556,12 @@ impl NativeControlDaemon {
                         }
                         (j.vault.clone(), j.to_json())
                     };
+                    daemon_clone.activity_runtime.update_external_progress(
+                        snap_ev["job_id"].as_str().unwrap_or_default(),
+                        snap_ev["current"].as_u64().unwrap_or(0),
+                        snap_ev["total"].as_u64().unwrap_or(0),
+                        snap_ev["item_id"].as_str().unwrap_or_default(),
+                    );
                     daemon_clone.emit_push("task.updated", Some(&v_str), snap_ev);
                 }
             }
@@ -1595,6 +1612,16 @@ impl NativeControlDaemon {
                 }
             };
 
+            let act_status = match final_status {
+                JobStatus::Succeeded => crate::activity_runtime::ActivityStatus::Succeeded,
+                JobStatus::Cancelled => crate::activity_runtime::ActivityStatus::Cancelled,
+                _ => crate::activity_runtime::ActivityStatus::Failed,
+            };
+            let _ = daemon_clone.activity_runtime.finish_external_activity(
+                final_snap["job_id"].as_str().unwrap_or_default(),
+                act_status,
+                if err_msg.is_empty() { None } else { Some(err_msg.as_str()) },
+            );
             let v_path = PathBuf::from(&vault_str);
             if final_status == JobStatus::Succeeded
                 && matches!(
@@ -1670,6 +1697,21 @@ impl NativeControlDaemon {
 
             if let Some(pk) = followup_prio {
                 let _ = daemon_clone.submit_job(&v_path, "upgrade.heal", None, Some(pk), false);
+            }
+            if final_status != JobStatus::Succeeded
+                && matches!(kind_str.as_str(), "ocr" | "ocr.rebuild_structure" | "index" | "sync" | "upgrade.heal")
+            {
+                let was_deferred = {
+                    let mut g = daemon_clone.inner.lock().unwrap();
+                    let had = g.deferred_auto_embed.remove(&vault_str);
+                    if had {
+                        g.auto_embed_cooldowns.remove(&vault_str);
+                    }
+                    had
+                };
+                if was_deferred {
+                    daemon_clone.maybe_trigger_auto_embed(&v_path);
+                }
             }
         });
 
@@ -1842,6 +1884,15 @@ impl NativeControlDaemon {
             j.to_json()
         };
 
+        self.activity_runtime.upsert_external_activity(
+            &job_id,
+            &kind,
+            &kind,
+            &vkey,
+            crate::activity_runtime::ExecutorKind::PythonWorker,
+            crate::activity_runtime::scopes_for_pipeline_kind(&kind, &scope_key),
+            true,
+        );
         self.emit_push("task.updated", Some(&vkey), snap.clone());
         self.write_heartbeat(Path::new(&vkey));
 
@@ -1911,6 +1962,12 @@ impl NativeControlDaemon {
                         }
                         (j.vault.clone(), j.to_json())
                     };
+                    daemon_clone.activity_runtime.update_external_progress(
+                        snap_ev["job_id"].as_str().unwrap_or_default(),
+                        snap_ev["current"].as_u64().unwrap_or(0),
+                        snap_ev["total"].as_u64().unwrap_or(0),
+                        snap_ev["item_id"].as_str().unwrap_or_default(),
+                    );
                     daemon_clone.emit_push("task.updated", Some(&v_str), snap_ev);
                 }
             }
@@ -1968,6 +2025,17 @@ impl NativeControlDaemon {
                 }
                 g.recent_jobs.push_back(final_snap.clone());
             }
+
+            let act_status = match final_status {
+                JobStatus::Succeeded => crate::activity_runtime::ActivityStatus::Succeeded,
+                JobStatus::Cancelled => crate::activity_runtime::ActivityStatus::Cancelled,
+                _ => crate::activity_runtime::ActivityStatus::Failed,
+            };
+            let _ = daemon_clone.activity_runtime.finish_external_activity(
+                &jid_out,
+                act_status,
+                if err_msg.is_empty() { None } else { Some(err_msg.as_str()) },
+            );
 
             on_frame(json!({
                 "event": "stream.end",
@@ -2031,6 +2099,21 @@ impl NativeControlDaemon {
                 }
             } else if final_status == JobStatus::Cancelled && kind_str == "embed" {
                 daemon_clone.mark_auto_embed_interrupted(&v_path);
+            }
+            if final_status != JobStatus::Succeeded
+                && matches!(kind_str.as_str(), "ocr" | "ocr.rebuild_structure" | "index" | "sync" | "upgrade.heal")
+            {
+                let was_deferred = {
+                    let mut g = daemon_clone.inner.lock().unwrap();
+                    let had = g.deferred_auto_embed.remove(&vault_str);
+                    if had {
+                        g.auto_embed_cooldowns.remove(&vault_str);
+                    }
+                    had
+                };
+                if was_deferred {
+                    daemon_clone.maybe_trigger_auto_embed(&v_path);
+                }
             }
             // Note: Interactive `job.stream` callers already receive `stream.end`
             // (exit_code + stderr) and own user-facing failure feedback. Do NOT emit
@@ -3186,6 +3269,7 @@ impl NativeControlDaemon {
             g.auto_embed_failures.insert(vkey.clone(), 0);
             g.auto_embed_cooldowns.remove(&vkey);
             g.auto_embed_settled.remove(&vkey);
+            g.deferred_auto_embed.remove(&vkey);
         }
         self.clear_auto_embed_error(vault);
     }
@@ -3518,6 +3602,37 @@ impl NativeControlDaemon {
                 ""
             });
 
+        let (active_ocr_kind, has_deferred_flag) = if let Some(vp) = vault {
+            let vkey = Self::norm_vault(vp);
+            let g = self.inner.lock().unwrap();
+            let ocr_k = g
+                .active_jobs
+                .values()
+                .find_map(|arc| {
+                    let j = arc.lock().ok()?;
+                    if j.vault == vkey
+                        && matches!(j.kind.as_str(), "ocr" | "ocr.rebuild_structure" | "upgrade.heal")
+                        && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+                    {
+                        Some(j.kind.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            let def = g.deferred_auto_embed.contains(&vkey);
+            (ocr_k, def)
+        } else {
+            (String::new(), false)
+        };
+        let deferred_for_ocr = !active_ocr_kind.is_empty()
+            && (has_deferred_flag
+                || (is_local_active
+                    && files_ready
+                    && !paused
+                    && active_job_kind.is_empty()
+                    && pending_papers > 0));
+
         json!({
             "enabled": is_local_active,
             "provider_type": provider_type,
@@ -3534,6 +3649,8 @@ impl NativeControlDaemon {
             "active_ep": active_ep,
             "active_job_kind": active_job_kind,
             "active_job_id": active_job_id,
+            "deferred_for_ocr": deferred_for_ocr,
+            "active_ocr_kind": active_ocr_kind,
             "build_current": build_current,
             "build_total": build_total,
             "shadow_matches_config": shadow_matches_config,
@@ -3788,6 +3905,23 @@ impl NativeControlDaemon {
                     return;
                 }
             }
+            let ocr_active = g.active_jobs.values().any(|arc| {
+                arc.lock()
+                    .map(|j| {
+                        j.vault == vkey
+                            && matches!(
+                                j.kind.as_str(),
+                                "ocr" | "ocr.rebuild_structure" | "upgrade.heal"
+                            )
+                            && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+                    })
+                    .unwrap_or(false)
+            });
+            if ocr_active {
+                g.deferred_auto_embed.insert(vkey.clone());
+                return;
+            }
+            g.deferred_auto_embed.remove(&vkey);
             let busy = g.active_jobs.values().any(|arc| {
                 arc.lock()
                     .map(|j| {
@@ -4961,5 +5095,87 @@ mod tests {
         assert_eq!(st["needs_manual_rebuild"], json!(false));
 
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn maybe_trigger_auto_embed_defers_while_ocr_active_and_sets_flag() {
+        let vault = embed_test_vault("defer-ocr", true, "onnx_local");
+        let vkey = NativeControlDaemon::norm_vault(&vault);
+        let sup = NativeControlDaemon::new(None, None);
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.active_jobs.insert(
+                "ocr_active_1".to_string(),
+                Arc::new(Mutex::new(JobRecord {
+                    job_id: "ocr_active_1".to_string(),
+                    trace_id: "t1".to_string(),
+                    vault: vkey.clone(),
+                    kind: "ocr".to_string(),
+                    scope_key: "vault".to_string(),
+                    source: "stream".to_string(),
+                    stream_id: None,
+                    status: JobStatus::Running,
+                    current: 1,
+                    total: 5,
+                    phase: "ocr".to_string(),
+                    item_id: "K1".to_string(),
+                    priority_key: None,
+                    started_at: now_unix_secs(),
+                    finished_at: None,
+                    exit_code: None,
+                    error: String::new(),
+                    stderr_tail: String::new(),
+                    pid: None,
+                    child: None,
+                    cancel_flag: None,
+                    runtime_child_pid: None,
+                    plan_token_digest: None,
+                })),
+            );
+        }
+        sup.maybe_trigger_auto_embed(&vault);
+        {
+            let g = sup.inner.lock().unwrap();
+            assert!(g.deferred_auto_embed.contains(&vkey));
+            assert_eq!(g.active_jobs.len(), 1);
+            assert!(!g.auto_embed_cooldowns.contains_key(&vkey));
+        }
+        let st = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st["deferred_for_ocr"], json!(true));
+        assert_eq!(st["active_ocr_kind"], json!("ocr"));
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn activity_runtime_tracks_python_worker_jobs() {
+        let sup = NativeControlDaemon::new(None, None);
+        sup.activity_runtime().upsert_external_activity(
+            "job_py_1",
+            "ocr",
+            "ocr",
+            "D:/vault",
+            crate::activity_runtime::ExecutorKind::PythonWorker,
+            crate::activity_runtime::scopes_for_pipeline_kind("ocr", "K1"),
+            true,
+        );
+        sup.activity_runtime().update_external_progress("job_py_1", 2, 10, "K1");
+        let list = sup.activity_runtime().list_json(Some("D:/vault"));
+        let active = list["active"].as_array().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0]["activity_id"], json!("job_py_1"));
+        assert_eq!(active[0]["kind"], json!("ocr"));
+        assert_eq!(active[0]["executor"], json!("python_worker"));
+        assert_eq!(active[0]["done_files"], json!(2));
+
+        let settled = sup.activity_runtime().finish_external_activity(
+            "job_py_1",
+            crate::activity_runtime::ActivityStatus::Succeeded,
+            None,
+        );
+        assert!(settled.is_some());
+        let list_after = sup.activity_runtime().list_json(Some("D:/vault"));
+        assert_eq!(list_after["active"].as_array().unwrap().len(), 0);
+        assert_eq!(list_after["recent_settled"].as_array().unwrap().len(), 1);
     }
 }

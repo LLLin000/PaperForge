@@ -500,7 +500,12 @@ impl VaultOcrUpgradeReport {
         if !p.salvage.is_empty()
             && !matches!(
                 d.state,
-                NoPdf | PdfMissing | SourceUnknown | SourceConflict | NeedsOcr
+                NoPdf
+                    | PdfMissing
+                    | SourceUnknown
+                    | CatalogRefreshPending
+                    | SourceConflict
+                    | NeedsOcr
             )
         {
             atoms.total += 1;
@@ -1120,5 +1125,32 @@ mod tests {
         assert_eq!(board_eval["lazy_structure_available"], true);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_plan_facts_column_reports_catalog_refresh_pending_not_source_unknown() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, has_pdf INTEGER, pdf_path TEXT);
+             CREATE TABLE ocr_catalog (zotero_key TEXT PRIMARY KEY, salvage_action TEXT, tier0_truth_intact INTEGER, ocr_status TEXT);
+             INSERT INTO papers VALUES ('P1', 1, 'a.pdf'), ('P2', 1, 'b.pdf'), ('NOPDF', 0, '');
+             INSERT INTO ocr_catalog VALUES ('P1', 'current', 1, 'done'), ('P2', 'current', 1, 'done');",
+        )
+        .unwrap();
+        let m = test_manifest();
+        let report = evaluate_vault_ocr_upgrades(Path::new("."), Some(&db), &m);
+        assert!(report.catalog_refresh_needed);
+        assert!(!report.plan_complete);
+        assert_eq!(report.paper_states["P1"].state, State::CatalogRefreshPending);
+        assert_eq!(report.paper_states["P2"].state, State::CatalogRefreshPending);
+        assert_eq!(report.paper_states["NOPDF"].state, State::NoPdf);
+        assert_eq!(
+            report.state_counts.other.get(&State::CatalogRefreshPending).copied().unwrap_or(0),
+            2
+        );
+        assert_eq!(
+            report.state_counts.other.get(&State::SourceUnknown).copied().unwrap_or(0),
+            0
+        );
     }
 }

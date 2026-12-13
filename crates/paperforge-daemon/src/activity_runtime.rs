@@ -33,6 +33,7 @@ pub enum SubsystemKind {
     ZoteroSync,
     RuntimeInstall,
     EmbedBuild,
+    OcrPipeline,
 }
 
 impl SubsystemKind {
@@ -43,7 +44,30 @@ impl SubsystemKind {
             Self::ZoteroSync => "zotero_sync",
             Self::RuntimeInstall => "runtime_install",
             Self::EmbedBuild => "embed_build",
+            Self::OcrPipeline => "ocr_pipeline",
         }
+    }
+}
+
+pub fn scopes_for_pipeline_kind(kind: &str, scope_key: &str) -> Vec<ResourceScope> {
+    match kind {
+        "index" | "index.run" => vec![ResourceScope::VaultExclusive],
+        "ocr" | "ocr.rebuild_structure" => {
+            let mut scopes = vec![ResourceScope::Subsystem(SubsystemKind::OcrPipeline)];
+            let clean = scope_key.trim();
+            if !clean.is_empty() && clean != "vault" && clean != "all" {
+                scopes.push(ResourceScope::Paper(clean.to_string()));
+            }
+            scopes
+        }
+        "embed" | "embed.model_install" | "memory" => {
+            vec![ResourceScope::Subsystem(SubsystemKind::EmbedBuild)]
+        }
+        "sync" => vec![ResourceScope::Subsystem(SubsystemKind::ZoteroSync)],
+        "runtime.install" | "runtime.upgrade" => {
+            vec![ResourceScope::Subsystem(SubsystemKind::RuntimeInstall)]
+        }
+        _ => vec![ResourceScope::Subsystem(SubsystemKind::DatabaseWrite)],
     }
 }
 
@@ -280,6 +304,85 @@ impl ActivityRuntime {
         }
         hist.push_back(payload.clone());
         payload
+    }
+
+    /// Mirrors an externally admitted job (e.g. `supervisor.rs` Python worker)
+    /// into `ActivityRuntime` so `VaultWorld` and `activity.list` share one live view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_external_activity(
+        &self,
+        id: &str,
+        kind: &str,
+        op: &str,
+        vault_key: &str,
+        executor: ExecutorKind,
+        scopes: Vec<ResourceScope>,
+        cancellable: bool,
+    ) {
+        let rec = Arc::new(Mutex::new(ActivityRecord {
+            id: id.to_string(),
+            kind: kind.to_string(),
+            op: op.to_string(),
+            vault_key: vault_key.to_string(),
+            executor,
+            scopes,
+            status: ActivityStatus::Running,
+            progress: ActivityProgress::default(),
+            cancellable,
+            started_at: now_unix_secs(),
+            finished_at: None,
+            seq: self.next_seq(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }));
+        self.active.lock().unwrap().insert(id.to_string(), rec);
+    }
+
+    pub fn update_external_progress(
+        &self,
+        id: &str,
+        done: u64,
+        total: u64,
+        current_path: &str,
+    ) {
+        let rec_opt = self.active.lock().unwrap().get(id).cloned();
+        if let Some(rec_arc) = rec_opt {
+            let seq = self.next_seq();
+            if let Ok(mut rec) = rec_arc.lock() {
+                rec.seq = seq;
+                rec.progress.done_files = done;
+                rec.progress.total_files = total;
+                if !current_path.is_empty() {
+                    rec.progress.current_path = current_path.to_string();
+                }
+            }
+        }
+    }
+
+    pub fn finish_external_activity(
+        &self,
+        id: &str,
+        status: ActivityStatus,
+        error: Option<&str>,
+    ) -> Option<Value> {
+        let rec_arc = self.active.lock().unwrap().remove(id)?;
+        let seq = self.next_seq();
+        let payload = {
+            let mut rec = rec_arc.lock().unwrap();
+            rec.seq = seq;
+            rec.status = status;
+            rec.finished_at = Some(now_unix_secs());
+            if let Some(err) = error.filter(|s| !s.is_empty()) {
+                rec.progress.errors.push(err.to_string());
+                rec.progress.failed_count = rec.progress.failed_count.max(1);
+            }
+            rec.to_json()
+        };
+        let mut hist = self.recent_settled.lock().unwrap();
+        if hist.len() >= MAX_SETTLED_HISTORY {
+            hist.pop_front();
+        }
+        hist.push_back(payload.clone());
+        Some(payload)
     }
 
     pub fn active_storage_op_json(&self, vault_key: Option<&str>) -> Option<Value> {

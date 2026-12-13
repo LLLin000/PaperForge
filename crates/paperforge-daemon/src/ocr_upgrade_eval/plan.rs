@@ -11,6 +11,7 @@ pub enum State {
     PdfMissing,
     SourceConflict,
     SourceUnknown,
+    CatalogRefreshPending,
     Unconfirmed,
     Submitted,
     Running,
@@ -39,6 +40,7 @@ impl State {
         let action = match self {
             NoPdf | PdfMissing => "resolve_pdf",
             SourceConflict | SourceUnknown => "review_source",
+            CatalogRefreshPending => "refresh_catalog",
             Unconfirmed => "check_submission",
             Submitted | Running => "resume",
             DownloadPending => "download",
@@ -104,7 +106,7 @@ impl Paper {
             return NoPdf.because("no_pdf");
         }
         if self.refresh {
-            return SourceUnknown.because("catalog_refresh_needed");
+            return CatalogRefreshPending.because("catalog_refresh_needed");
         }
         match f.source_issue.as_str() {
             "source_conflict" => return SourceConflict.because("source_conflict"),
