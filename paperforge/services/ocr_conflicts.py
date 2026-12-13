@@ -152,13 +152,31 @@ def list_ocr_conflicts(vault: Path, keys: list[str] | None = None) -> dict[str, 
     return {"total": len(conflicts), "conflicts": conflicts}
 
 
-def _refresh_catalog_and_signal(vault: Path) -> None:
-    try:
-        from paperforge.services.vault_engine import refresh_ocr_plan
+def _refresh_catalog_and_signal(vault: Path, key: str | None = None, *, mark_pending: bool = False) -> None:
+    if mark_pending and key:
+        try:
+            from paperforge.memory.db import WriterLock, get_connection, get_memory_db_path
 
-        refresh_ocr_plan(vault)
+            db_path = get_memory_db_path(vault)
+            if db_path.is_file():
+                with WriterLock(vault):
+                    conn = get_connection(db_path)
+                    try:
+                        conn.execute(
+                            "UPDATE papers SET ocr_status = 'pending' WHERE zotero_key = ?",
+                            (key,),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+        except Exception as exc:
+            logger.warning("Failed to mark papers.ocr_status=pending for %s: %s", key, exc)
+    try:
+        from paperforge.services.vault_engine import sync_ocr_catalog
+
+        sync_ocr_catalog(vault, keys=[key] if key else None, clear_upgrade_errors=True)
     except Exception as exc:
-        logger.warning("refresh_ocr_plan after conflict resolution failed: %s", exc)
+        logger.warning("sync_ocr_catalog after conflict resolution failed: %s", exc)
     try:
         bump_state_seq(vault, reason="ocr.resolve_conflict")
     except Exception:
@@ -196,7 +214,7 @@ def resolve_ocr_conflict(
                     entry["pdf_selection_conflict"] = False
                     break
             _write_json_dict(paths["paperforge"] / "indexes" / "formal-library.json", env)
-        _refresh_catalog_and_signal(vault)
+        _refresh_catalog_and_signal(vault, key=key)
         remaining = source_issue(vault, key)
         return {"zotero_key": key, "action": action, "resolved": remaining == "", "source_issue": remaining}
 
@@ -246,7 +264,7 @@ def resolve_ocr_conflict(
             health["page_count"] = cur_pages
             _write_json_dict(health_path, health)
 
-        _refresh_catalog_and_signal(vault)
+        _refresh_catalog_and_signal(vault, key=key)
         remaining = source_issue(vault, key)
         return {"zotero_key": key, "action": action, "resolved": remaining == "", "source_issue": remaining}
 
@@ -255,6 +273,16 @@ def resolve_ocr_conflict(
         trash_dir = paths["paperforge"] / "trash" / f"conflict_reocr_{int(time.time())}_{key}"
         trash_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(paper_ocr_dir), str(trash_dir))
-    _refresh_catalog_and_signal(vault)
+    env = read_index(vault)
+    if isinstance(env, dict) and isinstance(env.get("items"), list):
+        changed = False
+        for entry in env["items"]:
+            if str(entry.get("zotero_key") or "").strip() == key:
+                entry["ocr_status"] = "pending"
+                changed = True
+                break
+        if changed:
+            _write_json_dict(paths["paperforge"] / "indexes" / "formal-library.json", env)
+    _refresh_catalog_and_signal(vault, key=key, mark_pending=True)
     remaining = source_issue(vault, key)
     return {"zotero_key": key, "action": action, "resolved": remaining != "source_conflict", "source_issue": remaining}

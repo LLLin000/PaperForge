@@ -4229,9 +4229,22 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                   action,
                   locator
                 );
+                if (this.plugin?._ocrUpgradesReport?.paper_states) {
+                  delete this.plugin._ocrUpgradesReport.paper_states[
+                    item.zotero_key
+                  ];
+                }
+                if (typeof ocrCli?.daemonOcrUpgrades === "function") {
+                  const fresh = await ocrCli
+                    .daemonOcrUpgrades()
+                    .catch(() => null);
+                  if (fresh && this.plugin) {
+                    this.plugin._ocrUpgradesReport = fresh;
+                  }
+                }
                 row.remove();
                 if (action === "re_ocr") {
-                  void this._runOcrForKeys([item.zotero_key]);
+                  void this._runOcrForKeys([item.zotero_key], { mode: "run" });
                 }
                 if (listHost.childElementCount === 0) {
                   this._refreshAllModules();
@@ -6866,15 +6879,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     return conflicting ? String(conflicting.kind) : null;
   }
 
-  _runOcrForKeys(keys: string[]): void {
+  _runOcrForKeys(keys: string[], opts?: { mode?: "run" | "redo" }): void {
     if (keys.length === 0) return;
+    const runMode = opts?.mode ?? "redo";
     const report = this.plugin?._ocrUpgradesReport;
     if (report?.plan_complete === false) {
       new Notice(t("ocr_plan_incomplete"), 6000);
       return;
     }
     const states = report?.paper_states ?? {};
-    const blocked = keys.filter((k) => ocrStateBlocksRun(states[k], "redo"));
+    const blocked = keys.filter((k) => ocrStateBlocksRun(states[k], runMode));
     if (blocked.length > 0) {
       const reason =
         states[blocked[0]]?.reason || states[blocked[0]]?.state || "";
@@ -6911,7 +6925,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               action_id: "ocr.run",
               scope: { kind: "papers", keys },
               confirm: "ocr.run",
-              redo: true,
+              ...(runMode === "redo" ? { redo: true } : {}),
             },
             {
               onEvent: (event) => {

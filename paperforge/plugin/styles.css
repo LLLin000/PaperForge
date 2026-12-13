@@ -16358,6 +16358,9 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 }
 
 .pf-ocr-conflict-resolver {
+  box-sizing: border-box;
+  max-width: 100%;
+  overflow-x: hidden;
   margin: 10px 0 14px;
   padding: 12px 14px;
   border-radius: 10px;
@@ -16384,9 +16387,12 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .pf-ocr-conflict-row {
+  box-sizing: border-box;
+  max-width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -16400,31 +16406,45 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 
 .pf-ocr-conflict-info {
   min-width: 0;
+  max-width: 100%;
   flex: 1 1 280px;
 }
 
 .pf-ocr-conflict-row-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 4px;
+  min-width: 0;
 }
 
-.pf-ocr-conflict-paper-link {
+.modal-content .pf-control-center .pf-ocr-conflict-paper-link,
+.pf-control-center .pf-ocr-conflict-paper-link {
   appearance: none;
   border: none;
   background: transparent;
+  box-shadow: none;
   padding: 0;
   margin: 0;
+  height: auto;
+  min-height: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-size: 13px;
   font-weight: 600;
+  line-height: 1.4;
   color: var(--pf-text, var(--text-normal));
   text-align: left;
   cursor: pointer;
 }
 
-.pf-ocr-conflict-paper-link:hover {
+.modal-content .pf-control-center .pf-ocr-conflict-paper-link:hover,
+.pf-control-center .pf-ocr-conflict-paper-link:hover {
+  background: transparent;
+  box-shadow: none;
   color: var(--pf-accent, var(--interactive-accent));
   text-decoration: underline;
 }

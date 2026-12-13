@@ -338,6 +338,27 @@ describe("Nielsen heuristics UX & state consistency closure", () => {
       );
       expect(resolver?.textContent).toMatch(/按正文重新解析|Re-OCR main PDF/);
       expect(resolver?.textContent).toMatch(/保留现有 OCR|Keep existing OCR/);
+
+      // Clicking "Re-OCR" clears stale source_conflict state and dispatches mode="run"
+      const runSpy = vi
+        .spyOn(
+          tab as unknown as {
+            _runOcrForKeys: (keys: string[], opts?: { mode?: string }) => void;
+          },
+          "_runOcrForKeys"
+        )
+        .mockImplementation(() => {});
+      const reOcrBtn = Array.from(
+        resolver?.querySelectorAll("button") ?? []
+      ).find((b) => /按正文重新解析|Re-OCR main PDF/.test(b.textContent ?? ""));
+      expect(reOcrBtn).toBeDefined();
+      reOcrBtn?.click();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(ocrResolveConflict).toHaveBeenCalledWith("2ZBAK9VY", "re_ocr", "");
+      expect(
+        plugin._ocrUpgradesReport.paper_states["2ZBAK9VY"]
+      ).toBeUndefined();
+      expect(runSpy).toHaveBeenCalledWith(["2ZBAK9VY"], { mode: "run" });
     } finally {
       host.remove();
     }
