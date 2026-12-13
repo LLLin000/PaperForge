@@ -6,6 +6,14 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.32] - 2026-12-13
+
+### Explorer-Grade Native Rust Storage Engine, Auto Main-PDF Conflict Resolver & UX Polish
+
+- **Explorer-Grade Native Rust Storage Engine & VaultWorld State Machine (`vault_world.rs`, `fs_arena.rs`, `trash_engine.rs`, `storage_ops.rs`, `storage-explorer.ts`, `virtual-list.ts`)**: Added native Rust `VaultWorld` unified state engine, `FsArena`, `TrashBatch`/`TrashIndex` checkpoints, Win32/POSIX filesystem watcher, non-blocking streaming storage operations, closed-loop `db_compact`/`purge`, virtualized `StorageExplorer` UI with grouped Trash and minimalist UI Gallery styling, and unified `ActivityRuntime`.
+- **Auto Main-PDF Identification, Fast OCR Conflict Resolver & Unified OCR State (`pdf_selector.py`, `ocr_conflicts.py`, `settings.ts`, `query_ops.rs`)**: Added zero-PyMuPDF main-article PDF auto-selector (`xxhash` + `pypdfium2` + stat cache), retired legacy `OcrWorkspaceView` (keeping `VersionRestoreModal`), added inline OCR Conflict Resolver with instant `ocr_catalog` lookup, automatic stale-conflict self-healing, and timeout retry, and unified Rust/Python OCR state classification (cleanly separating `no_pdf`, `pdf_missing`, and `source_conflict` from chargeable OCR).
+- **Closed-Loop Auto-Embedding & Settings Reliability (`supervisor.rs`, `embedding.py`, `settings.ts`, `styles.css`)**: Closed startup and retrieval-refresh auto-embedding loops with accurate pending denominators, deferred auto-embed cleanly during active OCR with visible status, eliminated Settings re-render flicker, fixed narrow-width Control Center grid & Nielsen usability gaps, and removed the redundant client-specific Target Platform selector from the client-neutral Agent Integration view.
+
 ### OCR recovery and source checks
 
 - Each library paper now has one OCR state and next action. Papers without a PDF, unavailable attachments and conflicting sources are separate from chargeable reprocessing. A partial inventory cannot launch a batch.
@@ -18,6 +26,8 @@ All notable changes to PaperForge.
 - Zotero setup distinguishes selected collections from the entire library. An unresolved selection or failed configuration write blocks sync. Installation, first import and reading readiness are separate steps.
 - Background progress no longer rebuilds the settings form on every tick. Model downloads, indexing and local OCR repairs have distinct activity labels. Credential storage and successful connection tests are reported separately.
 - OCR counts separate papers without PDFs. Settings also improve search, agent connection details, keyboard access, storage feedback and offline diagnostics.
+
+---
 
 ## [2.0.31] - 2026-12-11
 
