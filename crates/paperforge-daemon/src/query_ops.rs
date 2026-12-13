@@ -949,6 +949,8 @@ pub fn handle_base_snapshot_with_bg(
                 sem_ready = false;
                 if matches!(v.state, "pdf_replaced" | "corrupt" | "stale" | "missing") {
                     eff_ocr_status = "done_incomplete".to_string();
+                } else if v.state == "not_applicable" && !has_pdf {
+                    eff_ocr_status = "nopdf".to_string();
                 }
             }
         }

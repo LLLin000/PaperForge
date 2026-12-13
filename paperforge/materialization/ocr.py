@@ -908,8 +908,12 @@ def assess_ocr_bundle_atoms(paper_dir: Path, *, fast: bool = False) -> dict[str,
     if not meta_ok:
         derived_defects.append("meta_invalid_or_missing")
 
+    meta_ocr_status = str((meta_dict or {}).get("ocr_status") or "").strip().lower()
     has_raw_blocks = raw_cond is None
-    if has_raw_blocks and not derived_defects:
+    if meta_ocr_status == "nopdf" and not has_raw_blocks and not tier0_ok:
+        salvage_action = "nopdf"
+        derived_defects = []
+    elif has_raw_blocks and not derived_defects:
         salvage_action = "current"
     elif has_raw_blocks:
         salvage_action = "rebuild_derived_local"

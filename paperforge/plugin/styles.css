@@ -16267,7 +16267,8 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 4px 12px;
   margin: 20px 2px 8px;
 }
 
@@ -16302,10 +16303,40 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
 @container pfcc (max-width: 640px) {
   .pf-control-center .pf-cc-nav-row.pf-cc-nav-row.pf-cc-nav-row,
   .modal-content .pf-control-center .pf-cc-nav-row.pf-cc-nav-row.pf-cc-nav-row {
-    grid-template-columns: minmax(120px, 1fr) auto 14px;
+    grid-template-columns: minmax(0, 1fr) auto 14px;
+    row-gap: 4px;
+    column-gap: 10px;
+  }
+  .pf-control-center .pf-cc-nav-row .pf-cc-card-name {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .pf-control-center .pf-cc-nav-row > .pf-kit-badge,
+  .pf-control-center .pf-cc-nav-row > .pf-status-badge,
+  .pf-control-center .pf-cc-nav-row > .pf-agent-presence-badge,
+  .pf-control-center .pf-cc-nav-row > [class*="badge"] {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
+    align-self: center;
+  }
+  .pf-control-center .pf-cc-nav-row .pf-cc-card-arrow {
+    grid-column: 3;
+    grid-row: 1;
+    justify-self: end;
+    align-self: center;
   }
   .pf-control-center .pf-cc-nav-row .pf-cc-card-sentence {
     grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .pf-control-center .pf-cc-nav-row .pf-cc-card-metric:not(:empty) {
+    grid-column: 1 / -1;
+    grid-row: 3;
   }
   /* The blocking reason must stay readable: wrap instead of truncating. */
   .pf-control-center .pf-cc-card-sentence {
@@ -16313,11 +16344,6 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
     overflow: visible;
     text-overflow: clip;
     overflow-wrap: anywhere;
-  }
-  .pf-control-center .pf-cc-card-name {
-    white-space: normal;
-    overflow: visible;
-    text-overflow: clip;
   }
 }
 
@@ -16345,6 +16371,10 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   font-size: 12px;
   color: var(--pf-text-subtle, var(--pf-text-muted));
   white-space: nowrap;
+}
+
+.pf-control-center .pf-cc-card-metric:empty {
+  display: none;
 }
 
 /* Appearance Dedicated Tab */

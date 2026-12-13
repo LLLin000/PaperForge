@@ -1159,6 +1159,21 @@ pub(crate) fn finalize_ocr_asset_summary_probe(
         );
     }
 
+    if probe.meta_status == "nopdf" && !probe.sb_exists && !probe.tree_exists && !probe.has_ft {
+        return (
+            OcrAssetValidity {
+                state: "not_applicable",
+                usable: false,
+                page_count: 0,
+                derived_stale: false,
+                published_ocr_hash: String::new(),
+                result_hash_pending: false,
+                pdf_verification_mode,
+            },
+            None,
+        );
+    }
+
     if !probe.sb_ok || !probe.tree_ok || !probe.has_ft {
         return (
             OcrAssetValidity {
@@ -4238,6 +4253,32 @@ mod tests {
         assert_eq!(objs[1]["id"], "table_001");
         assert_eq!(objs[1]["bbox_norm"], json!([0.1, 0.1, 0.9, 0.45]));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nopdf_meta_returns_not_applicable_instead_of_missing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-nopdf-na-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ocr_dir = tmp.join("NOPDF1");
+        fs::create_dir_all(&ocr_dir).unwrap();
+        fs::write(
+            ocr_dir.join("meta.json"),
+            r#"{"ocr_status":"nopdf","page_count":0}"#,
+        )
+        .unwrap();
+        let probe = probe_ocr_asset_summary_readonly(&ocr_dir, None, &PreloadedStatCache::default());
+        let mut sc = StatCacheSession::open();
+        let mut budget = PdfVerifyBudget::new(false);
+        let (validity, deferred) = finalize_ocr_asset_summary_probe(probe, "pending", &mut sc, &mut budget);
+        assert_eq!(validity.state, "not_applicable");
+        assert!(!validity.usable);
+        assert!(deferred.is_none());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

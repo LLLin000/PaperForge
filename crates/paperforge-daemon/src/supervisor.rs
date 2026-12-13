@@ -3577,7 +3577,7 @@ impl NativeControlDaemon {
         } else {
             0
         };
-        let auto_embed_max: i64 = if spec.is_fast { 150 } else { 20 };
+        let auto_embed_max: i64 = if spec.is_fast { 500 } else { 20 };
         let needs_manual_rebuild = is_local_active
             && files_ready
             && active_job_kind != "embed"
@@ -4003,7 +4003,7 @@ impl NativeControlDaemon {
             }
         }
         let pending_papers = (ocr_done - embedded_papers).max(0) + stale_papers;
-        let auto_embed_max: i64 = if spec.is_fast { 150 } else { 20 };
+        let auto_embed_max: i64 = if spec.is_fast { 500 } else { 20 };
         let needs_incremental_embed =
             !is_model_switch && pending_papers > 0 && pending_papers <= auto_embed_max;
         if needs_incremental_embed {

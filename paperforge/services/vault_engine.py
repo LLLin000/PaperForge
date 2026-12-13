@@ -550,8 +550,16 @@ def sync_ocr_catalog(
             else:
                 err_update_sql = ""
             ocr_rows: list[tuple[Any, ...]] = []
+            nopdf_keys: set[str] = set()
+            if db_path.is_file():
+                nopdf_keys = {
+                    str(r[0])
+                    for r in conn.execute("SELECT zotero_key FROM papers WHERE has_pdf=0").fetchall()
+                }
             for rep in reports:
                 act = rep["salvage_action"]
+                if rep["zotero_key"] in nopdf_keys and rep.get("ocr_status") == "nopdf":
+                    act = "nopdf"
                 counts[act] = counts.get(act, 0) + 1
                 ocr_rows.append(
                     (
