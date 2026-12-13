@@ -5226,26 +5226,28 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._localEmbedRefresh = () => void refresh();
     paintStatus(lastStatus);
     void refresh();
-    toggle.addEventListener("change", async () => {
-      const next = toggle.checked;
-      toggle.disabled = true;
-      ++request;
-      stopPolling();
-      const ok = await this._switchVector(
-        next
-          ? EMBEDDING_PRESETS.find((p) => p.id === "local_onnx")!
-          : { id: "custom", baseUrl: "", model: "text-embedding-3-small" }
-      );
-      if (!isCurrentCard()) return;
-      toggle.disabled = false;
-      toggle.checked = ok ? next : !next;
-      actionError = ok
-        ? ""
-        : this._vectorError || t("local_embed_switch_failed");
-      if (ok) lastStatus = null;
-      paintStatus(lastStatus);
-      if (toggle.checked) await refresh();
-      if (ok && this.containerEl?.contains(card)) this.refreshIfOpen();
+    toggle.addEventListener("change", () => {
+      void (async () => {
+        const next = toggle.checked;
+        toggle.disabled = true;
+        ++request;
+        stopPolling();
+        const ok = await this._switchVector(
+          next
+            ? EMBEDDING_PRESETS.find((p) => p.id === "local_onnx")!
+            : { id: "custom", baseUrl: "", model: "text-embedding-3-small" }
+        );
+        if (!isCurrentCard()) return;
+        toggle.disabled = false;
+        toggle.checked = ok ? next : !next;
+        actionError = ok
+          ? ""
+          : this._vectorError || t("local_embed_switch_failed");
+        if (ok) lastStatus = null;
+        paintStatus(lastStatus);
+        if (toggle.checked) await refresh();
+        if (ok && this.containerEl?.contains(card)) this.refreshIfOpen();
+      })();
     });
   }
 
@@ -6277,27 +6279,29 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
 
     const note = cfgBody.createDiv({ attr: { "aria-live": "polite" } });
-    presetSel.addEventListener("change", async () => {
-      const picked = EMBEDDING_PRESETS.find((p) => p.id === presetSel.value);
-      if (!picked || picked.id === "custom") return;
-      presetSel.disabled = true;
-      const ok = await this._switchVector(picked);
-      presetSel.disabled = false;
-      if (!ok) {
-        presetSel.value = curPreset;
-        return;
-      }
-      syncSrPresetMeta(picked.id);
-      bi.value = picked.baseUrl;
-      mi.value = picked.model;
-      note.textContent = t(
-        picked.id === "local_onnx"
-          ? "local_embed_switch_local_note"
-          : "local_embed_switch_cloud_note"
-      );
-      if (hasExistingVectors && picked.model !== initialModelVal)
-        rebuildWarnEl.classList.remove("pf-is-hidden");
-      if (this.containerEl?.contains(cfgBody)) this.refreshIfOpen();
+    presetSel.addEventListener("change", () => {
+      void (async () => {
+        const picked = EMBEDDING_PRESETS.find((p) => p.id === presetSel.value);
+        if (!picked || picked.id === "custom") return;
+        presetSel.disabled = true;
+        const ok = await this._switchVector(picked);
+        presetSel.disabled = false;
+        if (!ok) {
+          presetSel.value = curPreset;
+          return;
+        }
+        syncSrPresetMeta(picked.id);
+        bi.value = picked.baseUrl;
+        mi.value = picked.model;
+        note.textContent = t(
+          picked.id === "local_onnx"
+            ? "local_embed_switch_local_note"
+            : "local_embed_switch_cloud_note"
+        );
+        if (hasExistingVectors && picked.model !== initialModelVal)
+          rebuildWarnEl.classList.remove("pf-is-hidden");
+        if (this.containerEl?.contains(cfgBody)) this.refreshIfOpen();
+      })();
     });
 
     // Live connectivity & vector dimension check right in the panel
@@ -11407,11 +11411,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               "data-pf-testid": `express-embed-preset-${p.id}`,
             },
           });
-          chip.addEventListener("click", async () => {
-            if (p.id !== "custom" && !(await this._switchVector(p))) return;
-            this._expressCustomMode = p.id === "custom";
-            this._expressFetchedModels = [];
-            this.display();
+          chip.addEventListener("click", () => {
+            void (async () => {
+              if (p.id !== "custom" && !(await this._switchVector(p))) return;
+              this._expressCustomMode = p.id === "custom";
+              this._expressFetchedModels = [];
+              this.display();
+            })();
           });
         }
 
@@ -13242,20 +13248,22 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         ptype.addEventListener("change", () => {
           this._setVectorDbConfig("vector_db_provider_type", ptype);
         });
-        presetSelect.addEventListener("change", async () => {
-          const picked = EMBEDDING_PRESETS.find(
-            (p) => p.id === presetSelect.value
-          );
-          if (!picked || picked.id === "custom") return;
-          if (!(await this._switchVector(picked))) {
-            presetSelect.value = matchEmbeddingPresetId(
-              base.value,
-              model.value
+        presetSelect.addEventListener("change", () => {
+          void (async () => {
+            const picked = EMBEDDING_PRESETS.find(
+              (p) => p.id === presetSelect.value
             );
-            return;
-          }
-          model.value = picked.model;
-          base.value = picked.baseUrl;
+            if (!picked || picked.id === "custom") return;
+            if (!(await this._switchVector(picked))) {
+              presetSelect.value = matchEmbeddingPresetId(
+                base.value,
+                model.value
+              );
+              return;
+            }
+            model.value = picked.model;
+            base.value = picked.baseUrl;
+          })();
         });
         const commitMemKey = async () => {
           const val = key.value.trim();

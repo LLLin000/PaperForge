@@ -683,7 +683,7 @@ export function copySupportDiagnostic(
     fail();
     return;
   }
-  if (!pending) {
+  if (pending === undefined) {
     fail();
     return;
   }

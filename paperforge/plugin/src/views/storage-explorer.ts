@@ -146,7 +146,7 @@ function joinNativePath(base: string, rel: string): string {
 function revealInOsExplorer(absPath: string): void {
   if (!absPath) return;
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    // eslint-disable-next-line @typescript-eslint/no-var-requires -- dynamic Electron shell require for OS file reveal
     const electron = require("electron") as {
       shell?: { showItemInFolder?: (p: string) => void };
     };
@@ -499,7 +499,7 @@ export function mountStorageExplorer(
       transferDock.classList.remove("is-hidden");
       dockText.textContent = `${label}…`;
       dockSub.textContent = "";
-      dockFill.style.width = "4%";
+      dockFill.style.width = `${4}%`;
       dockFill.classList.remove("is-indeterminate");
       dockCancelBtn.classList.remove("is-hidden");
       dockCancelBtn.disabled = false;
@@ -527,7 +527,7 @@ export function mountStorageExplorer(
     deps.onActiveOpChange?.({ label, startedAt: t0 });
     transferDock.classList.remove("is-hidden");
     dockCancelBtn.classList.add("is-hidden");
-    dockFill.style.width = "100%";
+    dockFill.style.width = `${100}%`;
     dockFill.classList.add("is-indeterminate");
     dockSub.textContent = "";
     const updateLabel = () => {

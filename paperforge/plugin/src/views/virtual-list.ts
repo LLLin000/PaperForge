@@ -80,7 +80,7 @@ export class VirtualList<T> {
     const doc = this.windowEl.ownerDocument;
     this.windowEl.textContent = "";
     if (this.totalCount === 0) {
-      this.windowEl.style.transform = "translateY(0px)";
+      this.windowEl.style.transform = `translateY(${0}px)`;
       return;
     }
     const viewH = this.root.clientHeight || this.maxHeightPx;

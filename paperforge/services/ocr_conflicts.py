@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -14,6 +13,7 @@ from paperforge.pdf_resolver import cached_pdf_fingerprint, pdf_page_count, reso
 from paperforge.services.state_signal import bump_state_seq
 from paperforge.worker.asset_index import read_index
 from paperforge.worker.ocr_source import source_issue, source_issues
+from paperforge.worker.trash import move_to_trash_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -359,7 +359,7 @@ def resolve_ocr_conflict(
     if paper_ocr_dir.exists():
         trash_dir = paths["paperforge"] / "trash" / f"conflict_reocr_{int(time.time())}_{key}"
         trash_dir.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(paper_ocr_dir), str(trash_dir))
+        move_to_trash_atomic(paper_ocr_dir, trash_dir)
     env = read_index(vault)
     if isinstance(env, dict) and isinstance(env.get("items"), list):
         changed = False
