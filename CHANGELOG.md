@@ -6,6 +6,13 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.33] - 2026-12-13
+
+### Setup Decision-Tree Race Fix & CI Preflight Gate
+
+- **Setup Decision-Tree (`setup-decision-tree.ts`)**: Prevented already-synced stale libraries (`library.index_stale`) or active sync failures (`lastAutoSyncError`) from being demoted back to initial Step 2 `zotero_scope_required` when asynchronous Zotero collection detection completes.
+- **Local Preflight & CI Hygiene (`scripts/preflight.py`, `scripts/check_module_graph.py`)**: Added fast local preflight gate (`npm run preflight`) and eliminated line-number ratchet and CI VM performance jitter fragility.
+
 ## [2.0.32] - 2026-12-13
 
 ### Explorer-Grade Native Rust Storage Engine, Auto Main-PDF Conflict Resolver & UX Polish

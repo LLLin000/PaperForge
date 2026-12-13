@@ -507,11 +507,15 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
     };
   }
 
-  // 7b. Zotero directory connected, but user has not yet chosen which folders to import
+  // 7b. Zotero directory connected, but user has not yet chosen which folders to import.
+  // Never demote an already-synced stale library (`library.index_stale`) or an active
+  // sync failure (`lastAutoSyncError`) back to initial Step 2 folder selection.
   if (
     libState !== "ready" &&
     hasZoteroDir &&
     !backendReportsZoteroMissing &&
+    !input.lastAutoSyncError &&
+    input.libraryEnv.reason?.code !== "library.index_stale" &&
     input.zoteroScopeRequired === true
   ) {
     return {
