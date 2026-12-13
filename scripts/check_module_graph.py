@@ -558,12 +558,21 @@ def build_snapshot() -> dict:
     }
 
 
+def _strip_line_prefix(entry: str) -> str:
+    """Strip a leading ``<lineno>:`` prefix so shifted line numbers never break the ratchet."""
+    head, sep, rest = entry.partition(":")
+    if sep and head.isdigit():
+        return rest
+    return entry
+
+
 def _new_entries(
     current: dict[str, list[str]], allowed: dict[str, list[str]]
 ) -> dict[str, list[str]]:
     extra: dict[str, list[str]] = {}
     for mod in sorted(set(current) | set(allowed)):
-        diff = sorted(set(current.get(mod, [])) - set(allowed.get(mod, [])))
+        allowed_specs = {_strip_line_prefix(e) for e in allowed.get(mod, [])}
+        diff = sorted(e for e in current.get(mod, []) if _strip_line_prefix(e) not in allowed_specs)
         if diff:
             extra[mod] = diff
     return extra
