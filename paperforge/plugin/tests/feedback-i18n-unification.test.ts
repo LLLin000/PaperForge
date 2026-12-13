@@ -456,6 +456,21 @@ describe("Deterministic Setup & Readiness Decision Tree", () => {
     });
     expect(syncErrorWithScopeRace.id).toBe("library_sync_error");
 
+    const manualSyncFailedWithScopeRace = resolveSetupDecision({
+      ...base,
+      libraryEnv: {
+        ...actionLib,
+        severity: "error",
+        reason: {
+          code: "library.sync_failed",
+          text: "Library sync failed (exit code 1)",
+        },
+      },
+      lastAutoSyncError: null,
+      zoteroScopeRequired: true,
+    });
+    expect(manualSyncFailedWithScopeRace.id).toBe("library_sync_error");
+
     // 7.5 Library syncing shows active progress card without raw error
     const syncing = resolveSetupDecision({
       ...base,
