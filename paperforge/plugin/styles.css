@@ -16482,6 +16482,14 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   font-size: 12px;
 }
 
+.pf-ocr-conflict-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .pf-control-center .pf-cc-card-name {
   min-width: 0;
   overflow: hidden;

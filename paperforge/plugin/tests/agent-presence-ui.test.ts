@@ -893,76 +893,34 @@ describe("Real-Time Poki Agent Presence & 4-State Onboarding UI", () => {
     expect(detailEl.textContent).not.toContain("已连接的 AI 助手");
   });
 
-  it("(g) agent detail platform selection is persisted and read-back verified", async () => {
-    const { tab, plugin, client } = createHarness({ lang: "zh" });
+  it("(g) agent detail is client-neutral without a redundant target platform dropdown", () => {
+    const { tab } = createHarness({ lang: "zh" });
     const detailEl = document.createElement("div");
     tab._renderAgentDetail(detailEl);
 
-    const select = detailEl.querySelector<HTMLSelectElement>(
-      '[data-pf-testid="agent-platform-select"]'
-    );
-    expect(select, "platform select").not.toBeNull();
-    expect(select!.value).toBe("opencode");
+    expect(
+      detailEl.querySelector('[data-pf-testid="agent-platform-select"]')
+    ).toBeNull();
     expect(
       detailEl.querySelector('[data-pf-testid="agent-platform-status"]')
-        ?.textContent
-    ).toContain("当前生效：OpenCode");
-
-    select!.value = "claude";
-    select!.dispatchEvent(new Event("change", { bubbles: true }));
-    await vi.waitFor(() => {
-      expect(
-        (plugin.settings as unknown as { agent_platform: string })
-          .agent_platform
-      ).toBe("claude");
-    });
-
-    expect(client.configSet).toHaveBeenCalledWith("agent_platform", "claude");
+    ).toBeNull();
+    expect(detailEl.textContent).not.toContain("当前生效：");
+    expect(
+      detailEl.querySelector('[data-pf-testid="agent-onboarding-box"]')
+    ).not.toBeNull();
   });
 
-  it("(h) platform selection the authority did not store is reverted, not claimed", async () => {
-    const { tab, plugin, client } = createHarness({ lang: "zh" });
-    client.configSet.mockResolvedValueOnce({
-      schema_version: 1,
-      revision: "test-revision",
-      unknown_keys: [],
-      changed: false,
-      field: {
-        key: "agent_platform",
-        value: "opencode",
-        stored_value: "opencode",
-        source: "environment",
-        is_set: false,
-        type: "enum",
-        default: "opencode",
-        environment: "PAPERFORGE_AGENT_PLATFORM",
-        choices: [],
-        writable: true,
-        allow_empty: false,
-        vault_relative: false,
-      },
+  it("(h) agent detail scans all platform skill dirs regardless of legacy agent_platform setting", () => {
+    const { tab } = createHarness({
+      lang: "zh",
+      settings: { agent_platform: "opencode" },
     });
     const detailEl = document.createElement("div");
     tab._renderAgentDetail(detailEl);
-    const select = detailEl.querySelector<HTMLSelectElement>(
-      '[data-pf-testid="agent-platform-select"]'
-    )!;
-    select.value = "claude";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-    await vi.waitFor(() => {
-      expect(
-        detailEl.querySelector('[data-pf-testid="agent-platform-status"]')
-          ?.textContent
-      ).toContain("当前生效平台为 OpenCode");
-    });
 
-    expect(select.value).toBe("opencode");
     expect(
-      (plugin.settings as unknown as { agent_platform: string }).agent_platform
-    ).toBe("opencode");
-    expect(
-      detailEl.querySelector('[data-pf-testid="agent-platform-status"]')
-        ?.textContent
-    ).toContain("当前生效平台为 OpenCode");
+      detailEl.querySelector('[data-pf-testid="agent-copy-onboarding-btn"]')
+    ).not.toBeNull();
+    expect(detailEl.textContent).toContain("/pf-deep");
   });
 });

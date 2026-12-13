@@ -2383,8 +2383,8 @@ describe("settings robustness fixes (Commit 1C)", () => {
       expect(
         el.querySelector<HTMLSelectElement>(
           'select[aria-label="Target platform"]'
-        )?.value
-      ).toBe(platform);
+        )
+      ).toBeNull();
     }
   });
 

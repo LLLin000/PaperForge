@@ -4485,6 +4485,7 @@ export class PaperForgeClient {
   /** Inspect OCR source conflicts with structured per-paper diagnostics. */
   async ocrConflicts(keys?: string[]): Promise<{
     total: number;
+    stale_reconciled?: string[];
     conflicts: Array<{
       zotero_key: string;
       title: string;

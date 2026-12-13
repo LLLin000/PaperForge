@@ -86,6 +86,78 @@ def _zotero_pdf_candidates(zotero_dir: Path | None, key: str, vault: Path) -> li
         return []
 
 
+def _catalog_conflict_keys(vault: Path) -> tuple[bool, list[str]]:
+    """Return ``(has_populated_catalog, sorted_conflict_keys)`` from ``ocr_catalog``."""
+    try:
+        from paperforge.memory.db import get_memory_db_path
+        import sqlite3
+
+        db_path = get_memory_db_path(vault)
+        if not db_path.is_file():
+            return False, []
+        conn = sqlite3.connect(str(db_path))
+        try:
+            has_row = conn.execute(
+                "SELECT 1 FROM ocr_catalog WHERE plan_facts_json != '' LIMIT 1"
+            ).fetchone()
+            if not has_row:
+                return False, []
+            rows = conn.execute(
+                "SELECT zotero_key, plan_facts_json FROM ocr_catalog WHERE plan_facts_json LIKE ?",
+                ("%source_conflict%",),
+            ).fetchall()
+        finally:
+            conn.close()
+        out: list[str] = []
+        for k, raw in rows:
+            try:
+                facts = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                continue
+            if isinstance(facts, dict) and facts.get("source_issue") == "source_conflict":
+                key_s = str(k or "").strip()
+                if key_s:
+                    out.append(key_s)
+        return True, sorted(set(out))
+    except Exception:
+        return False, []
+
+
+def _reconcile_stale_conflicts(vault: Path, ocr_root: Path, stale_keys: list[str]) -> None:
+    """Clear stale ``source_conflict`` flags from ``ocr_catalog`` and notify listeners."""
+    if not stale_keys:
+        return
+    pending_keys = [k for k in stale_keys if not (ocr_root / k / "meta.json").exists()]
+    if pending_keys:
+        try:
+            from paperforge.memory.db import WriterLock, get_connection, get_memory_db_path
+
+            db_path = get_memory_db_path(vault)
+            if db_path.is_file():
+                with WriterLock(vault):
+                    conn = get_connection(db_path)
+                    try:
+                        conn.executemany(
+                            "UPDATE papers SET ocr_status = 'pending' WHERE zotero_key = ?",
+                            [(k,) for k in pending_keys],
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+        except Exception as exc:
+            logger.warning("Failed to mark stale conflict keys pending (%s): %s", pending_keys, exc)
+    try:
+        from paperforge.services.vault_engine import sync_ocr_catalog
+
+        sync_ocr_catalog(vault, keys=stale_keys, clear_upgrade_errors=True)
+    except Exception as exc:
+        logger.warning("sync_ocr_catalog during conflict reconciliation failed: %s", exc)
+    try:
+        bump_state_seq(vault, reason="ocr.conflicts_reconcile")
+    except Exception:
+        pass
+
+
 def list_ocr_conflicts(vault: Path, keys: list[str] | None = None) -> dict[str, Any]:
     """Return structured diagnostics for all papers with ``source_conflict``."""
     vault = Path(vault)
@@ -95,9 +167,24 @@ def list_ocr_conflicts(vault: Path, keys: list[str] | None = None) -> dict[str, 
     env = read_index(vault)
     items = env.get("items", []) if isinstance(env, dict) else (env or [])
     by_key = {str(e.get("zotero_key") or "").strip(): e for e in items if e.get("zotero_key")}
-    target_keys = [k for k in keys if k in by_key] if keys else sorted(by_key.keys())
 
-    issues = source_issues(vault, target_keys)
+    has_catalog, cached_conflict_keys = _catalog_conflict_keys(vault)
+    cached_set = set(cached_conflict_keys)
+    if keys:
+        target_keys = [k for k in keys if k in by_key]
+    elif has_catalog:
+        target_keys = sorted(
+            {k for k in cached_conflict_keys if k in by_key}
+            | {k for k, e in by_key.items() if e.get("pdf_selection_conflict") is True}
+        )
+    else:
+        target_keys = sorted(by_key.keys())
+
+    issues = source_issues(vault, target_keys) if target_keys else {}
+    stale_keys = [k for k in target_keys if k in cached_set and issues.get(k) != "source_conflict"]
+    if stale_keys:
+        _reconcile_stale_conflicts(vault, ocr_root, stale_keys)
+
     conflicts: list[dict[str, Any]] = []
     for k in target_keys:
         if issues.get(k) != "source_conflict":
@@ -149,7 +236,7 @@ def list_ocr_conflicts(vault: Path, keys: list[str] | None = None) -> dict[str, 
             }
         )
 
-    return {"total": len(conflicts), "conflicts": conflicts}
+    return {"total": len(conflicts), "conflicts": conflicts, "stale_reconciled": stale_keys}
 
 
 def _refresh_catalog_and_signal(vault: Path, key: str | None = None, *, mark_pending: bool = False) -> None:

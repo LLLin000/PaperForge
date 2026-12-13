@@ -463,6 +463,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _agentPresenceProbedThisSession = false;
   private _agentPresenceWsRef: unknown = null;
   private _ocrUpgradesCheckedThisOpen = false;
+  private _ocrConflictAutoRefreshedThisOpen = false;
   private _ocrProgressRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private _lastOcrProgressRefreshAt = 0;
   private _ocrQuarantineOpen = false;
@@ -4136,12 +4137,29 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           return;
         }
         try {
-          const resp = await ocrCli.ocrConflicts();
+          const resp = await ocrCli.ocrConflicts(
+            conflictKeys.length > 0 ? conflictKeys : undefined
+          );
           const items = resp?.conflicts ?? [];
           if (!listHost.isConnected) return;
           listHost.empty();
           if (items.length === 0) {
             resolver.remove();
+            const reconciled = resp?.stale_reconciled ?? [];
+            if (
+              (reconciled.length > 0 || conflictKeys.length > 0) &&
+              !this._ocrConflictAutoRefreshedThisOpen
+            ) {
+              this._ocrConflictAutoRefreshedThisOpen = true;
+              const staleToClear =
+                reconciled.length > 0 ? reconciled : conflictKeys;
+              if (this.plugin?._ocrUpgradesReport?.paper_states) {
+                for (const k of staleToClear) {
+                  delete this.plugin._ocrUpgradesReport.paper_states[k];
+                }
+              }
+              this._refreshAllModules();
+            }
             return;
           }
           const driftItems = items.filter(
@@ -4317,9 +4335,26 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         } catch (err) {
           if (!listHost.isConnected) return;
           listHost.empty();
-          listHost.createEl("div", {
+          const errRow = listHost.createDiv({ cls: "pf-ocr-conflict-error" });
+          errRow.createEl("div", {
             cls: "pf-text-muted",
             text: formatHumanError(err),
+          });
+          const retryBtn = errRow.createEl("button", {
+            cls: "pf-btn pf-btn-ghost",
+            text: isZhOcr ? "重试" : "Retry",
+            attr: {
+              type: "button",
+              "data-pf-testid": "ocr-conflict-retry",
+            },
+          });
+          retryBtn.addEventListener("click", () => {
+            listHost.empty();
+            listHost.createEl("div", {
+              cls: "pf-text-muted",
+              text: isZhOcr ? "正在识别冲突详情…" : "Inspecting conflicts…",
+            });
+            void loadAndRenderConflicts();
           });
         }
       };
@@ -5596,7 +5631,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     const body = containerEl.createDiv({ cls: "pf-module-body" });
 
-    const current = this.plugin.settings.agent_platform || "opencode";
     const vaultBase = this._getVaultBasePath();
     const installedBin = this._resolvePreferredDaemonBin(vaultBase);
     const binReady = fs.existsSync(installedBin);
@@ -5782,83 +5816,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       text: t("agent_external_cli_hint"),
     });
 
-    // ── Target platform: pick it here, on the connect page. The choice is
-    //    written to the config authority and only shown as applied after
-    //    the authority reads back the same value — trusting the local
-    //    mirror alone is how a stale platform used to survive. ──
-    const platformFact = body.createDiv({ cls: "pf-module-fact" });
-    platformFact.createEl("span", { text: t("md_agent_platform") });
-    const platformSelect = platformFact.createEl("select", {
-      attr: {
-        "aria-label": t("md_agent_platform"),
-        "data-pf-testid": "agent-platform-select",
-      },
-    }) as HTMLSelectElement;
-    const platformChoices = this.plugin.agentPlatformChoices?.length
-      ? this.plugin.agentPlatformChoices
-      : Object.keys(AGENT_PLATFORM_LABELS);
-    for (const value of platformChoices) {
-      const option = platformSelect.createEl("option", {
-        text: AGENT_PLATFORM_LABELS[value] ?? value,
-        attr: { value },
-      }) as HTMLOptionElement;
-      option.selected = value === current;
-    }
-    const platformStatus = platformFact.createEl("span", {
-      cls: "caption",
-      attr: { "data-pf-testid": "agent-platform-status", role: "status" },
-    });
-    const platformLabel = (v: string) => AGENT_PLATFORM_LABELS[v] ?? v;
-    platformStatus.textContent = t("agent_platform_current").replace(
-      "{platform}",
-      platformLabel(current)
-    );
-    platformSelect.addEventListener("change", () => {
-      const previous = String(this.plugin.settings.agent_platform ?? "");
-      const value = platformSelect.value;
-      const client = this._tryGetClient();
-      if (!client || typeof client.configSet !== "function") {
-        platformSelect.value = previous;
-        platformStatus.textContent = t("agent_platform_unavailable");
-        return;
-      }
-      platformSelect.disabled = true;
-      void client
-        .configSet("agent_platform", value)
-        .then(async (res) => {
-          const effective = String(res?.field?.value ?? "");
-          if (effective && effective !== value) {
-            platformSelect.value = previous;
-            platformStatus.textContent = t("agent_platform_mismatch").replace(
-              "{platform}",
-              platformLabel(effective)
-            );
-            return;
-          }
-          this.plugin.settings.agent_platform = value;
-          await this.plugin.saveSettings();
-          new Notice(
-            t("agent_platform_verified").replace(
-              "{platform}",
-              platformLabel(value)
-            )
-          );
-          this.display();
-        })
-        .catch((e) => {
-          platformSelect.value = previous;
-          const failed = t("agent_platform_failed").replace(
-            "{detail}",
-            formatHumanError(e)
-          );
-          platformStatus.textContent = failed;
-          new Notice(failed, 6000);
-        })
-        .finally(() => {
-          platformSelect.disabled = false;
-        });
-    });
-
     if (presence.state === "connected" || presence.state === "ready") {
       const connectMoreDetails = body.createEl("details", {
         cls: "pf-adv-details",
@@ -5869,9 +5826,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       const connectMoreBody = connectMoreDetails.createDiv({
         cls: "pf-adv-body",
       });
-      this._renderAgentOnboardingBox(connectMoreBody, vaultBase, current, isZh);
+      this._renderAgentOnboardingBox(
+        connectMoreBody,
+        vaultBase,
+        "claude",
+        isZh
+      );
     } else {
-      this._renderAgentOnboardingBox(body, vaultBase, current, isZh);
+      this._renderAgentOnboardingBox(body, vaultBase, "claude", isZh);
     }
 
     const facts = body.createDiv({ cls: "pf-module-facts" });
@@ -5907,13 +5869,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       text: this._formatAgentPresenceBadgeText(presence, false),
     });
 
-    const vaultSkillDirs = [
-      path.join(
-        vaultBase,
-        AGENT_PLATFORM_SKILL_DIRS[current] ?? ".agents/skills"
-      ),
-      path.join(vaultBase, ".agents/skills"),
-    ];
+    const vaultSkillDirs = Array.from(
+      new Set([".agents/skills", ...Object.values(AGENT_PLATFORM_SKILL_DIRS)])
+    ).map((rel) => path.join(vaultBase, rel));
     const hasVaultSkills = vaultSkillDirs.some((dir) => {
       if (!fs.existsSync(dir)) return false;
       try {
@@ -13371,53 +13329,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           this.plugin.settings.language || langFromApp(this.app)
         ).startsWith("zh");
         const vaultBase = this._getVaultBasePath();
-        const curPlatform = this.plugin.settings.agent_platform || "opencode";
-        this._renderAgentOnboardingBox(config, vaultBase, curPlatform, isZhOpt);
-        config.createEl("label", { text: t("feat_agent_platform") });
-        config.createEl("p", {
-          cls: "caption",
-          text: t("feat_agent_platform_desc"),
-        });
+        this._renderAgentOnboardingBox(config, vaultBase, "claude", isZhOpt);
         config.createEl("p", {
           cls: "caption",
           text: t("agent_external_cli_hint"),
-        });
-        const select = config.createEl("select") as HTMLSelectElement;
-        const setupChoices = this.plugin.agentPlatformChoices.length
-          ? this.plugin.agentPlatformChoices
-          : Object.keys(AGENT_PLATFORM_LABELS);
-        for (const value of setupChoices) {
-          const option = select.createEl("option", {
-            text: AGENT_PLATFORM_LABELS[value] ?? value,
-            attr: { value },
-          }) as HTMLOptionElement;
-          option.selected = value === this.plugin.settings.agent_platform;
-        }
-        select.addEventListener("change", () => {
-          const previous = String(this.plugin.settings.agent_platform ?? "");
-          const value = select.value;
-          // #142 / C0: mutation through the typed config command; report
-          // "saved" only after the backend accepted, and never keep a
-          // rejected value in the mirror or the select.
-          void this.getClient()
-            .configSet("agent_platform", value)
-            .then(
-              () => {
-                this.plugin.settings.agent_platform = value;
-                void this.plugin.saveSettings();
-                status.setText(t("setup_optional_saved"));
-              },
-              (e) => {
-                new Notice(
-                  t("settings_config_set_failed")
-                    .replace("{key}", "agent_platform")
-                    .replace("{detail}", formatHumanError(e)),
-                  6000
-                );
-                select.value = previous;
-                status.setText(t("setup_optional_config_save_failed"));
-              }
-            );
         });
       }
     }
@@ -13620,6 +13535,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._storageExplorerHandle?.destroy();
     this._storageExplorerHandle = null;
     this._ocrUpgradesCheckedThisOpen = false;
+    this._ocrConflictAutoRefreshedThisOpen = false;
     this._agentPresenceProbedThisSession = false;
     if (this._agentPresenceWsRef) {
       const ws = (
