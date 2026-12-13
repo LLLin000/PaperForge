@@ -4836,6 +4836,17 @@ body.pf-theme-obsidian,
   color: var(--text-muted);
 }
 
+.pf-local-embed-task-bar.is-deferred {
+  border-color: color-mix(in srgb, var(--interactive-accent) 28%, transparent);
+  background: color-mix(
+    in srgb,
+    var(--interactive-accent) 6%,
+    var(--background-primary)
+  );
+  color: var(--text-normal);
+  font-size: 12px;
+}
+
 .pf-local-embed-task-bar.is-uptodate {
   color: var(--text-success, #16a34a);
   font-size: 12px;

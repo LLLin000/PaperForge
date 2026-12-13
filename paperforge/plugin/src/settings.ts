@@ -443,6 +443,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _liveActivityTimer: ReturnType<typeof setInterval> | null = null;
   /** Bumped per local-embedding card render; older cards' replies are stale. */
   private _localEmbedCardGen = 0;
+  private _lastRenderedMemorySig = "";
   private _liveElapsedEl: HTMLElement | null = null;
   private _liveElapsedStartedAt: number | null = null;
   /** Step id the guided library flow keeps expanded after an explicit edit. */
@@ -644,19 +645,38 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this.refreshTaskProgress();
       return;
     }
-    // Never blow away the Storage tab while the user is holding a destructive
-    // confirm button or a storage maintenance op is in flight.
+    // Never blow away the Storage tab (VaultStateStore patches StorageExplorer in place).
     if (this.activeTab === "storage") {
+      this.refreshTaskProgress();
+      return;
+    }
+    if (
+      this.activeTab === "module-detail" &&
+      this._selectedDetailModule === "memory"
+    ) {
+      const memEnv = this._capabilityState?.memory;
+      const memSig = memEnv
+        ? `${memEnv.user_state}|${memEnv.reason?.code ?? ""}|${memEnv.activity_state ?? ""}|${this.plugin?.settings?.vector_db_provider_type ?? ""}|${Boolean(this.plugin?.settings?.local_embedding_enabled)}`
+        : "";
       if (
-        this._storageActiveOp ||
-        this.containerEl?.querySelector(
-          ".pf-kit-hold-btn.is-holding, .pf-kit-hold-btn.is-confirmed"
-        )
+        memSig &&
+        memSig === this._lastRenderedMemorySig &&
+        root?.querySelector('[data-pf-testid="local-embed-card"]')
       ) {
+        this.refreshLocalEmbedStatus?.();
+        this.refreshTaskProgress();
         return;
       }
     }
+    const scrollEl =
+      root?.closest?.<HTMLElement>(".vertical-tab-content") ??
+      root?.parentElement ??
+      root;
+    const savedScrollTop = scrollEl?.scrollTop ?? 0;
     this.display();
+    if (scrollEl && savedScrollTop > 0) {
+      scrollEl.scrollTop = savedScrollTop;
+    }
   }
 
   display() {
@@ -3513,6 +3533,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               rustReport?.derived_only_count ?? 0
             );
     const cardUpgradeCount = derivedKeys.length;
+    const refreshErrorText =
+      rustReport?.refresh_error_code === "runtime_outdated"
+        ? t("ocr_plan_refresh_runtime_outdated")
+        : rustReport?.refresh_error
+          ? t("ocr_plan_refresh_failed").replace(
+              "{err}",
+              rustReport.refresh_error
+            )
+          : undefined;
     const onOcrRedetect = () => {
       void this.plugin?.checkAndMaybeAutoUpgradeOcr?.({
         autoStart: false,
@@ -3593,6 +3622,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       source_unknown: {
         zh: "确认来源无误后重新检测",
         en: "Confirm the source, then re-detect",
+      },
+      catalog_refresh_pending: {
+        zh: "本地索引待校准，PDF 原件完整",
+        en: "Local index calibration needed; PDFs are intact",
       },
       unconfirmed: {
         zh: "检查云端提交状态后再决定重试",
@@ -3834,6 +3867,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         localRebuildable: cardUpgradeCount,
         upgradeKeys: derivedKeys,
         planIncomplete,
+        refreshError: refreshErrorText,
         onRedetect: onOcrRedetect,
         totalPapers,
         pipelineVersion,
@@ -3898,6 +3932,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         localRebuildable: cardUpgradeCount,
         upgradeKeys: derivedKeys,
         planIncomplete,
+        refreshError: refreshErrorText,
         onRedetect: onOcrRedetect,
         totalPapers,
         pipelineVersion,
@@ -4514,6 +4549,31 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           return;
         }
       }
+      if (
+        !actionError &&
+        toggle.checked &&
+        st?.status === "ready" &&
+        st?.deferred_for_ocr &&
+        st?.active_job_kind !== "embed"
+      ) {
+        const existingDef = statusHost.querySelector<HTMLElement>(
+          '[data-pf-testid="local-embed-deferred-bar"]'
+        );
+        const msgEl = existingDef?.querySelector<HTMLElement>(
+          ".pf-local-embed-task-msg"
+        );
+        if (existingDef && msgEl) {
+          const pendingCnt = Number(st.pending_papers ?? 0);
+          msgEl.textContent =
+            pendingCnt > 0
+              ? t("local_embed_status_deferred_ocr_count").replace(
+                  "{pending}",
+                  String(pendingCnt)
+                )
+              : t("local_embed_status_deferred_ocr");
+          return;
+        }
+      }
       statusHost.empty();
       if (actionError) {
         const eb = statusHost.createDiv({
@@ -4721,6 +4781,21 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           "click",
           () => void run("resume", resumeBtn)
         );
+      } else if (st.deferred_for_ocr) {
+        const taskBar = statusHost.createDiv({
+          cls: "pf-local-embed-task-bar is-deferred",
+          attr: { "data-pf-testid": "local-embed-deferred-bar" },
+        });
+        taskBar.createEl("span", {
+          cls: "pf-local-embed-task-msg",
+          text:
+            pendingCnt > 0
+              ? t("local_embed_status_deferred_ocr_count").replace(
+                  "{pending}",
+                  String(pendingCnt)
+                )
+              : t("local_embed_status_deferred_ocr"),
+        });
       } else if (st.needs_manual_rebuild) {
         const taskBar = statusHost.createDiv({
           cls: "pf-local-embed-task-bar is-confirm",
@@ -5632,6 +5707,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     const env =
       this._capabilityState?.memory ?? createUnknownEnvelope("memory");
+    this._lastRenderedMemorySig = `${env.user_state}|${env.reason?.code ?? ""}|${env.activity_state ?? ""}|${this.plugin?.settings?.vector_db_provider_type ?? ""}|${Boolean(this.plugin?.settings?.local_embedding_enabled)}`;
     const body = containerEl.createDiv({ cls: "pf-module-body" });
     const reasonCode = env.reason?.code ?? "";
     const isZhMem = t("nav_close") === "关闭";
@@ -6514,6 +6590,26 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
   }
 
+  private _isOcrBlockedByActiveOp(): string | null {
+    const client = this.getClient();
+    const activeOp =
+      typeof client?.activeOperationId === "string"
+        ? client.activeOperationId.replace(/^action\./, "")
+        : "";
+    if (
+      typeof client?.isOperationActive === "function" &&
+      client.isOperationActive()
+    ) {
+      return activeOp || "ocr";
+    }
+    const tasks: ActiveBackgroundTask[] =
+      this.plugin?.getActiveBackgroundTasks?.() ?? [];
+    const conflicting = tasks.find((task) =>
+      /^(ocr|index|upgrade\.heal)/.test(String(task.kind || ""))
+    );
+    return conflicting ? String(conflicting.kind) : null;
+  }
+
   _runOcrForKeys(keys: string[]): void {
     if (keys.length === 0) return;
     const report = this.plugin?._ocrUpgradesReport;
@@ -6536,7 +6632,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       if (keys.length === 0) return;
     }
     const client = this.getClient();
-    if (client.isOperationActive()) {
+    if (this._isOcrBlockedByActiveOp()) {
       new Notice(t("ocr_already_running"));
       return;
     }
@@ -6617,22 +6713,22 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       return;
     }
     const client = this.getClient();
-    if (client.isOperationActive()) {
-      const activeOp = client.activeOperationId?.replace(/^action\./, "") || "";
+    const blockedOp = this._isOcrBlockedByActiveOp();
+    if (blockedOp) {
       const isZhBusy = t("nav_close") === "关闭";
-      if (activeOp.startsWith("ocr.rebuild")) {
+      if (blockedOp.startsWith("ocr.rebuild")) {
         new Notice(
           isZhBusy
             ? "本地结构修复正在运行中，请稍候完成。"
             : "Local artifact repair is already running."
         );
-      } else if (activeOp.startsWith("ocr")) {
+      } else if (blockedOp.startsWith("ocr")) {
         new Notice(t("ocr_already_running"));
       } else {
         new Notice(
           isZhBusy
-            ? `当前有其他后台任务正在运行（${activeOp || "后台任务"}），请等待完成或暂停后再试。`
-            : `Another background task (${activeOp || "task"}) is running. Wait or pause it first.`
+            ? `当前有互斥任务正在运行（${blockedOp}），请等待完成后再试。`
+            : `A conflicting task (${blockedOp}) is running. Wait for it to finish.`
         );
       }
       return;
@@ -9696,7 +9792,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         allOutcome.status === "fulfilled" &&
         Boolean(allOutcome.value?.orphanChanged);
       const changed =
-        !silent ||
+        (!silent && !background) ||
         orphanChanged ||
         fingerprintState(this._capabilityState) !== prevFingerprint;
       if (changed) this.refreshIfOpen();

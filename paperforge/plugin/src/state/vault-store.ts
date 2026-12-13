@@ -50,6 +50,36 @@ export class VaultStateStore {
     return Array.from(this._activeActivities.values());
   }
 
+  hasActiveKind(...kinds: string[]): boolean {
+    if (kinds.length === 0) return this._activeActivities.size > 0;
+    const wanted = new Set(kinds);
+    for (const act of this._activeActivities.values()) {
+      const k = String(act.kind ?? "");
+      const st = String(act.status ?? "");
+      if (
+        wanted.has(k) &&
+        (st === "running" || st === "queued" || st === "cancelling")
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getActiveByKind(kind: string): Record<string, unknown> | null {
+    for (const act of this._activeActivities.values()) {
+      const k = String(act.kind ?? "");
+      const st = String(act.status ?? "");
+      if (
+        k === kind &&
+        (st === "running" || st === "queued" || st === "cancelling")
+      ) {
+        return act;
+      }
+    }
+    return null;
+  }
+
   subscribe(fn: VaultStoreListener): () => void {
     this._listeners.add(fn);
     return () => {
@@ -114,6 +144,22 @@ export class VaultStateStore {
     }
     if (st === "succeeded" || st === "failed" || st === "cancelled") {
       this.applySettled(prog);
+    }
+  }
+
+  /** Mirror daemon `task.updated` (Python worker jobs) without firing storage settled notices. */
+  applyTaskUpdated(job: Record<string, unknown>): void {
+    const id = String(job.job_id ?? job.activity_id ?? "");
+    if (!id) return;
+    const st = String(job.status ?? "").toLowerCase();
+    if (st === "running" || st === "queued" || st === "cancelling") {
+      this._activeActivities.set(id, job);
+      this._emit();
+      return;
+    }
+    if (st === "succeeded" || st === "failed" || st === "cancelled") {
+      this._activeActivities.delete(id);
+      this._emit();
     }
   }
 

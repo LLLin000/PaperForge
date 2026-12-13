@@ -152,6 +152,7 @@ export type OcrPaperStateKind =
   | "pdf_missing"
   | "source_conflict"
   | "source_unknown"
+  | "catalog_refresh_pending"
   | "unconfirmed"
   | "submitted"
   | "running"
@@ -211,6 +212,7 @@ const SOURCE_BLOCKED_STATES = new Set([
   "pdf_missing",
   "source_conflict",
   "source_unknown",
+  "catalog_refresh_pending",
 ]);
 
 /** Exact re-upload list (never first-upload papers). When paper_states

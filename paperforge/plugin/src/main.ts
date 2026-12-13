@@ -546,6 +546,9 @@ export default class PaperForgePlugin extends Plugin {
         } else {
           this._daemonJobs.delete(job.job_id);
         }
+        this.vaultStore?.applyTaskUpdated(
+          job as unknown as Record<string, unknown>
+        );
         this._emitStateChanged(
           job.item_id ? [job.item_id] : [],
           false,
@@ -720,7 +723,10 @@ export default class PaperForgePlugin extends Plugin {
       if (nid) {
         void this._client?.daemonAckNotice(nid).catch(() => undefined);
       }
-      this._settingTab?._refreshAllReadModels({ background: true });
+      this._settingTab?._refreshAllReadModels({
+        background: true,
+        silent: true,
+      });
       return;
     }
     if (ev.event === "storage.updated" || ev.event === "vault.delta") {

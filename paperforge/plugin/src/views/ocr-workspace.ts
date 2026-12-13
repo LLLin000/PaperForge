@@ -88,6 +88,7 @@ const UPGRADE_DISPLAY_STATES = new Set([
   "pdf_missing",
   "source_conflict",
   "source_unknown",
+  "catalog_refresh_pending",
   "unconfirmed",
   "local_rebuild",
   "needs_re_ocr",
@@ -795,6 +796,7 @@ export class OcrWorkspaceView extends ItemView {
           "unknown",
           "source_conflict",
           "source_unknown",
+          "catalog_refresh_pending",
           "unconfirmed",
           "quality_warning",
           "blocked",
@@ -1792,6 +1794,11 @@ function statusLabel(status: string): string {
     return t("ocr_ws_status_source_conflict") || "Source conflict";
   if (status === "source_unknown")
     return t("ocr_ws_status_source_unknown") || "Source unverified";
+  if (status === "catalog_refresh_pending")
+    return (
+      t("ocr_ws_status_catalog_refresh_pending") ||
+      "Local index refresh pending"
+    );
   if (status === "unconfirmed")
     return t("ocr_ws_status_unconfirmed") || "Awaiting confirmation";
   if (status === "local_rebuild")

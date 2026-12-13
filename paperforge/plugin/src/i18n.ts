@@ -361,6 +361,10 @@ const LANG: Record<string, Record<string, string>> = {
     local_embed_rebuild_prompt_backlog:
       "{count} OCR papers are waiting for local vectors (~{mins} min on CPU, pause anytime).",
     local_embed_status_running: "Building local vectors: {cur}/{tot} papers",
+    local_embed_status_deferred_ocr:
+      "OCR in progress — vector indexing is queued and will resume automatically when OCR finishes.",
+    local_embed_status_deferred_ocr_count:
+      "OCR in progress — {pending} paper(s) queued for vector indexing after OCR finishes.",
     local_embed_status_running_unknown: "Building local search index…",
     local_embed_status_paused:
       "Local vector build paused ({pending} papers pending) · Reading & keyword search unaffected",
@@ -1566,6 +1570,7 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_status_pdf_missing: "PDF file missing",
     ocr_ws_status_source_conflict: "Source conflict",
     ocr_ws_status_source_unknown: "Source unverified",
+    ocr_ws_status_catalog_refresh_pending: "Local index refresh pending",
     ocr_ws_status_unconfirmed: "Awaiting confirmation",
     ocr_ws_status_local_rebuild: "Local rebuild",
     ocr_ws_status_quality_warning: "Quality warning",
@@ -1578,6 +1583,9 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_status_needs_ocr: "Needs OCR",
     ocr_plan_incomplete:
       "Detection was incomplete — nothing was started. Re-check to rebuild the plan.",
+    ocr_plan_refresh_runtime_outdated:
+      "Python worker runtime is behind the daemon (missing sync-ocr-plan). Update/sync the Python runtime and re-check.",
+    ocr_plan_refresh_failed: "Local index calibration failed: {err}",
     ocr_ws_redetect: "Re-check",
     ocr_state_blocked_dispatch:
       "Cannot run for {keys} ({reason}). Nothing was dispatched for them.",
@@ -2960,6 +2968,10 @@ const LANG: Record<string, Record<string, string>> = {
     local_embed_rebuild_prompt_backlog:
       "当前有 {count} 篇已完成 OCR 的文献待生成本地向量（预计约 {mins} 分钟，随时可暂停）。",
     local_embed_status_running: "正在生成本地向量：{cur}/{tot} 篇",
+    local_embed_status_deferred_ocr:
+      "当前正在执行 OCR，向量索引已自动排队，OCR 完成后自动继续。",
+    local_embed_status_deferred_ocr_count:
+      "当前正在执行 OCR，剩余 {pending} 篇已排队，OCR 完成后自动继续。",
     local_embed_status_running_unknown: "正在构建本地语义索引…",
     local_embed_status_paused:
       "已暂停本地向量构建（待处理 {pending} 篇）· 不影响阅读与关键词检索",
@@ -3894,6 +3906,7 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_status_pdf_missing: "本地 PDF 缺失",
     ocr_ws_status_source_conflict: "来源冲突",
     ocr_ws_status_source_unknown: "来源待确认",
+    ocr_ws_status_catalog_refresh_pending: "本地索引待校准",
     ocr_ws_status_unconfirmed: "等待确认",
     ocr_ws_status_local_rebuild: "本地重建",
     ocr_ws_status_quality_warning: "质量警告",
@@ -3906,6 +3919,9 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_status_needs_ocr: "待首次解析",
     ocr_plan_incomplete:
       "检测不完整，未启动任何任务。请重新检测以生成完整计划。",
+    ocr_plan_refresh_runtime_outdated:
+      "本地 Python 计算引擎版本滞后于守护进程（缺少 sync-ocr-plan），请更新运行环境后重新检测。",
+    ocr_plan_refresh_failed: "本地索引校准失败：{err}",
     ocr_ws_redetect: "重新检测",
     ocr_state_blocked_dispatch: "无法对 {keys} 执行（{reason}），未派发任务。",
     ocr_cancel_failed: "无法停止该任务，请确认状态后再试。",

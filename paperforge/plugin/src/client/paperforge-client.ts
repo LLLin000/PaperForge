@@ -623,6 +623,9 @@ export interface OcrUpgradesReportDto {
   catalog_refresh_needed?: boolean;
   /** False = plan partial: lists/counts are not dispatch authority. Absent = old daemon. */
   plan_complete?: boolean;
+  /** Surfacing sync-ocr-plan failures instead of silently swallowing them. */
+  refresh_error?: string;
+  refresh_error_code?: "runtime_outdated" | "refresh_failed";
   paper_states?: Record<string, OcrPaperStateDto>;
   scope?: "vault" | "paper" | string;
   target_engine_version: string;
@@ -1231,6 +1234,8 @@ export interface LocalEmbedStatusDto {
   active_ep: string;
   active_job_kind?: string;
   active_job_id?: string;
+  deferred_for_ocr?: boolean;
+  active_ocr_kind?: string;
   pause_reason?: string;
   download_interrupted?: boolean;
   has_indexable_content?: boolean;
@@ -4024,8 +4029,32 @@ export class PaperForgeClient {
       });
       await this.ocrPlanRefresh;
       return (await this.readOcrPlan()) ?? plan;
-    } catch {
-      return plan;
+    } catch (err: unknown) {
+      const errObj =
+        err !== null && typeof err === "object"
+          ? (err as {
+              message?: unknown;
+              stderr?: unknown;
+              stdout?: unknown;
+            })
+          : {};
+      const detail = [errObj.message, errObj.stderr, errObj.stdout]
+        .filter(
+          (v): v is string => typeof v === "string" && v.trim().length > 0
+        )
+        .join(" ")
+        .trim();
+      const isRuntimeOutdated =
+        /invalid choice:\s*['"]?sync-ocr-plan|unrecognized arguments:.*sync-ocr-plan/i.test(
+          detail
+        );
+      return {
+        ...plan,
+        refresh_error_code: isRuntimeOutdated
+          ? "runtime_outdated"
+          : "refresh_failed",
+        refresh_error: detail.slice(0, 240) || "sync-ocr-plan failed",
+      };
     }
   }
 

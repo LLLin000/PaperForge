@@ -36,6 +36,8 @@ export interface RenderAssetUpgradeCardOptions {
   upgradeKeys?: string[];
   /** plan_complete===false: no dispatch affordance, only re-detect. */
   planIncomplete?: boolean;
+  /** Non-fatal refresh error detail when catalog calibration failed. */
+  refreshError?: string;
   onRedetect?: () => void;
   onStartUpgrade?: (keys: string[]) => void;
   onStop?: () => void;
@@ -159,7 +161,7 @@ export function renderAssetUpgradeCard(
   if (planIncomplete) {
     card.createEl("p", {
       cls: "pf-asset-upgrade-desc",
-      text: t("ocr_plan_incomplete"),
+      text: opts.refreshError || t("ocr_plan_incomplete"),
       attr: { "data-pf-testid": "ocr-plan-incomplete" },
     });
     if (opts.onRedetect) {
