@@ -6,6 +6,12 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.34] - 2026-12-13
+
+### Release Gate Fixture Alignment
+
+- **Windows Staged-Release Migration Fixture (`windows_migration_runner.py`)**: Aligned the `ZOTKEY01` legacy OCR fixture with strict `pfocr` postprocess validation (`>= 1000B` `result.json` and `>= 500B` multi-page `fulltext.md`) so post-cutover `heal_vault_progressive` backfill and `paperforge read --source fulltext` succeed end-to-end.
+
 ## [2.0.33] - 2026-12-13
 
 ### Setup Decision-Tree Race Fix & CI Preflight Gate
