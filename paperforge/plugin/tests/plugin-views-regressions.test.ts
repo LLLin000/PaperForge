@@ -67,7 +67,6 @@ vi.mock("obsidian", () => {
 
 import { PaperForgeStatusView } from "../src/views/dashboard";
 import { VIEW_TYPE_PAPERFORGE } from "../src/constants";
-import { OcrWorkspaceView } from "../src/views/ocr-workspace";
 import { renderDomainModePreview } from "../src/views/domain-preview";
 import { PaperForgeClient } from "../src/client";
 import { MockTransport } from "./client/mock-transport";
@@ -182,87 +181,6 @@ describe("Plugin views qualification regressions", () => {
     await vi.waitFor(() => {
       expect(recordedNotices.length).toBeGreaterThan(0);
     });
-  });
-
-  it("PF-UI-007: OcrWorkspaceView.open(plugin, paperKey) jumps to the paper's page, selects it, and renders its detail panel", async () => {
-    const rows = Array.from({ length: 250 }, (_, i) => ({
-      key: `KEY${String(i).padStart(4, "0")}`,
-      title: `Paper ${i}`,
-      status: i === 150 ? "failed" : "done",
-      authors: "Smith",
-      year: "2025",
-    }));
-    const transport = new MockTransport();
-    transport.executeHandler = (argv) => {
-      if (argv[0] === "ocr") return JSON.stringify(rows);
-      if (argv[0] === "action") {
-        return JSON.stringify({
-          ok: true,
-          data: {
-            action_id: argv[2],
-            availability: "available",
-            execution_mode: "stream",
-            confirmation: "none",
-          },
-        });
-      }
-      return JSON.stringify({});
-    };
-    const client = new PaperForgeClient({ transport });
-    let createdView: OcrWorkspaceView | null = null;
-    const leaf: any = {
-      view: null as any,
-      setViewState: vi.fn(async () => {
-        createdView = new OcrWorkspaceView(leaf, plugin);
-        (createdView as any).app = plugin.app;
-        leaf.view = createdView;
-        await createdView.onOpen();
-      }),
-    };
-    const plugin: any = {
-      getClient: () => client,
-      app: {
-        vault: { adapter: { basePath: "/vault" } },
-        workspace: {
-          getLeavesOfType: vi.fn(() => (createdView ? [leaf] : [])),
-          getLeaf: vi.fn(() => leaf),
-          revealLeaf: vi.fn(),
-        },
-      },
-    };
-    setLanguage(plugin.app, "en");
-
-    await OcrWorkspaceView.open(plugin, "KEY0150");
-    expect(createdView).not.toBeNull();
-    const host = (createdView as any).containerEl as HTMLElement;
-    expect(host.querySelector(".pf-ocr-ws-pagination")?.textContent).toContain(
-      "2 / 3"
-    );
-    expect(
-      host
-        .querySelector('tr[data-paper-key="KEY0150"]')
-        ?.classList.contains("is-selected")
-    ).toBe(true);
-    expect(host.querySelector(".pf-ocr-ws-detail")?.textContent).toContain(
-      "Paper 150"
-    );
-
-    // Apply a filter that hides KEY0210 (done), then deep-link to KEY0210 while view is already open
-    (createdView as any).filter = "review";
-    await OcrWorkspaceView.open(plugin, "KEY0210");
-    expect(host.querySelector(".pf-ocr-ws-pagination")?.textContent).toContain(
-      "3 / 3"
-    );
-    expect(
-      host
-        .querySelector('tr[data-paper-key="KEY0210"]')
-        ?.classList.contains("is-selected")
-    ).toBe(true);
-    expect(host.querySelector(".pf-ocr-ws-detail")?.textContent).toContain(
-      "Paper 210"
-    );
-
-    await createdView!.onClose();
   });
 
   it("PF-UI-011 & PF-SEC-012: domain-preview uses SVG icons with zero raw emojis and styles.css scopes .tag-* selectors", () => {

@@ -4481,6 +4481,53 @@ export class PaperForgeClient {
     }
     return readAgentSessionsFallback(vaultPath);
   }
+
+  /** Inspect OCR source conflicts with structured per-paper diagnostics. */
+  async ocrConflicts(keys?: string[]): Promise<{
+    total: number;
+    conflicts: Array<{
+      zotero_key: string;
+      title: string;
+      conflict_kind:
+        | "pdf_selection_conflict"
+        | "fingerprint_drift"
+        | "content_mismatch";
+      current_pdf_name: string;
+      current_pdf_path: string;
+      current_pages: number;
+      recorded_pdf_name: string;
+      recorded_pages: number;
+      note_path: string;
+      recommended_action: "accept_existing" | "lock_pdf" | "re_ocr";
+      candidates: Array<{ locator: string; filename: string; pages: number }>;
+    }>;
+  }> {
+    const argv = ["ocr", "conflicts"];
+    if (keys && keys.length > 0) {
+      argv.push(...keys);
+    }
+    argv.push("--json");
+    return this._executePfResult(argv, { timeoutMs: 20000 });
+  }
+
+  /** Resolve a single OCR source conflict (accept_existing, lock_pdf, or re_ocr). */
+  async ocrResolveConflict(
+    key: string,
+    action: "accept_existing" | "lock_pdf" | "re_ocr",
+    locator = ""
+  ): Promise<{
+    zotero_key: string;
+    action: string;
+    resolved: boolean;
+    source_issue: string;
+  }> {
+    const argv = ["ocr", "resolve-conflict", key, "--action", action];
+    if (locator) {
+      argv.push("--locator", locator);
+    }
+    argv.push("--json");
+    return this._executePfResult(argv, { timeoutMs: 20000 });
+  }
 }
 
 /** A doctor PFResult that ran to completion but found failing checks:

@@ -253,11 +253,35 @@ describe("Nielsen heuristics UX & state consistency closure", () => {
     expect(host.textContent).toMatch(/刷新元数据索引|Refresh metadata index/);
   });
 
-  it("H3/H7/H9: _renderOcrDetail surfaces actionable source_conflict banner and clickable conflict key chips", () => {
+  it("H3/H7/H9: _renderOcrDetail renders inline source_conflict resolver with direct 1-click actions", async () => {
     setLanguage("zh");
     const app = {
       vault: { adapter: { basePath: "/tmp/v" } },
     } as unknown as App;
+    const ocrConflicts = vi.fn().mockResolvedValue({
+      total: 1,
+      conflicts: [
+        {
+          zotero_key: "2ZBAK9VY",
+          title: "Predictors of Death or Severe Impairment",
+          conflict_kind: "content_mismatch",
+          current_pdf_name: "Glass_2024.pdf",
+          current_pdf_path: "D:/Zotero/Glass_2024.pdf",
+          current_pages: 15,
+          recorded_pdf_name: "Supplemental Online Content.pdf",
+          recorded_pages: 15,
+          note_path: "",
+          recommended_action: "re_ocr",
+          candidates: [],
+        },
+      ],
+    });
+    const ocrResolveConflict = vi.fn().mockResolvedValue({
+      zotero_key: "2ZBAK9VY",
+      action: "accept_existing",
+      resolved: true,
+      source_issue: "",
+    });
     const plugin = {
       settings: {
         ...DEFAULT_SETTINGS,
@@ -265,12 +289,11 @@ describe("Nielsen heuristics UX & state consistency closure", () => {
         _paddleocr_configured: true,
       },
       manifest: { version: "2.0.31" },
-      getClient: vi.fn().mockReturnValue(null),
+      getClient: vi.fn().mockReturnValue({ ocrConflicts, ocrResolveConflict }),
       _ocrUpgradesReport: {
         plan_complete: true,
         paper_states: {
           "2ZBAK9VY": { state: "source_conflict" },
-          "8LZUYXMH": { state: "source_conflict" },
         },
       },
     };
@@ -288,25 +311,35 @@ describe("Nielsen heuristics UX & state consistency closure", () => {
             action_id: "ocr.report_issue",
             verb: "investigate",
             label: "Report OCR issue",
-            scope_count: 2,
+            scope_count: 1,
           },
         },
         ocr_counts: {
           with_pdf: 943,
           parsed: 943,
           no_pdf: 20,
-          source_conflict: 2,
+          source_conflict: 1,
           local_rebuildable: 0,
         },
       },
     };
     const host = attachObsidianDom(document.createElement("div"));
-    tab._renderOcrDetail(host, { inline: true });
-    expect(host.textContent).toMatch(
-      /打开 OCR 工作区核对|Review in OCR Workspace/
-    );
-    const chips = host.querySelectorAll(".pf-ocr-conflict-chip");
-    expect(chips.length).toBe(2);
-    expect(chips[0]?.textContent).toBe("2ZBAK9VY");
+    document.body.appendChild(host);
+    try {
+      tab._renderOcrDetail(host, { inline: true });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(ocrConflicts).toHaveBeenCalledTimes(1);
+      const resolver = host.querySelector(
+        '[data-pf-testid="ocr-conflict-resolver"]'
+      );
+      expect(resolver).not.toBeNull();
+      expect(resolver?.textContent).toContain(
+        "Predictors of Death or Severe Impairment"
+      );
+      expect(resolver?.textContent).toMatch(/按正文重新解析|Re-OCR main PDF/);
+      expect(resolver?.textContent).toMatch(/保留现有 OCR|Keep existing OCR/);
+    } finally {
+      host.remove();
+    }
   });
 });

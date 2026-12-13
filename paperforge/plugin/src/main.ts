@@ -44,7 +44,6 @@ class ConfirmMigrationModal extends Modal {
 }
 import {
   VIEW_TYPE_PAPERFORGE,
-  VIEW_TYPE_OCR_WORKSPACE,
   VIEW_TYPE_PAPERFORGE_PDF,
   VIEW_TYPE_PF_BASE_TABLE,
   VIEW_TYPE_UI_GALLERY,
@@ -94,7 +93,7 @@ import { openVaultFileSafely } from "./views/paper-interactions";
 import { PaperForgeGalleryView } from "./views/ui-gallery";
 import { DeepSearchSessionStore } from "./views/deep-search-session";
 import { OcrPaperDiagnosticModal } from "./views/ocr-diagnostic-modal";
-import { OcrWorkspaceView, VersionRestoreModal } from "./views/ocr-workspace";
+import { VersionRestoreModal } from "./views/version-restore-modal";
 import {
   PaperForgePdfView,
   type PdfAnnotatorOpenState,
@@ -1791,11 +1790,6 @@ export default class PaperForgePlugin extends Plugin {
     this.registerView(
       VIEW_TYPE_PAPERFORGE,
       (leaf) => new PaperForgeStatusView(leaf)
-    );
-
-    this.registerView(
-      VIEW_TYPE_OCR_WORKSPACE,
-      (leaf) => new OcrWorkspaceView(leaf, this)
     );
 
     this.registerView(

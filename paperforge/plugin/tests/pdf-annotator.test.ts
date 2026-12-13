@@ -124,7 +124,6 @@ import {
   normalizeSelectionRects,
   multiplyPdfTransform,
 } from "../src/views/pdf-annotator";
-import { OcrWorkspaceView } from "../src/views/ocr-workspace";
 
 describe("PaperForgePdfView & hidden fulltext safety (Commit 2C)", () => {
   beforeEach(() => {
@@ -627,38 +626,6 @@ describe("PaperForgePdfView & hidden fulltext safety (Commit 2C)", () => {
       expect(writeClip).toHaveBeenCalledTimes(1);
       expect(writeClip.mock.calls[0][0]).toContain("P300.md|P300 p.1");
     });
-  });
-
-  it("OcrWorkspaceView opens read-only DiagnosticFulltextPreviewModal for .paperforge/ paths", async () => {
-    const readDiagnosticFulltext = vi.fn().mockResolvedValue({
-      paper_id: "P1",
-      content: "# OCR Diagnostic Line 1",
-      truncated: false,
-      total_lines: 1,
-      total_chars: 23,
-    });
-    const view = new OcrWorkspaceView(
-      {} as any,
-      {
-        getClient: () => ({ readDiagnosticFulltext }),
-        settings: {},
-      } as any
-    );
-    (view as any).app = {
-      vault: {
-        adapter: { basePath: "/vault" },
-        getAbstractFileByPath: () => null,
-      },
-      workspace: {},
-    };
-    (view as any).papers = [
-      { key: "P1", fulltextPath: ".paperforge/ocr/P1/fulltext.md" },
-    ];
-
-    await (view as any)._openFulltext("P1");
-    expect(readDiagnosticFulltext).toHaveBeenCalledWith("P1");
-    expect(openedModals).toHaveLength(1);
-    expect(openedModals[0].text).toContain("# OCR Diagnostic Line 1");
   });
 
   it("uses actual first-page width for Fit-to-Width, supports Escape/Ctrl+F shortcuts, ephemeral state, and canvas LRU eviction", async () => {

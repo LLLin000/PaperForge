@@ -14,7 +14,6 @@ import * as path from "path";
 import {
   VIEW_TYPE_PAPERFORGE,
   VIEW_TYPE_PAPERFORGE_PDF,
-  VIEW_TYPE_OCR_WORKSPACE,
   ACTIONS,
   ActionDef,
   PaperForgeSettings,
@@ -42,7 +41,7 @@ import {
 } from "../client/paperforge-client";
 import { diffFulltext } from "../services/version-diff";
 import { openVaultFileSafely } from "./paper-interactions";
-import { VersionRestoreModal } from "./ocr-workspace";
+import { VersionRestoreModal } from "./version-restore-modal";
 import {
   rejectionCode,
   rejectionData,
@@ -1332,11 +1331,7 @@ export class PaperForgeStatusView extends ItemView {
       )?.getMostRecentLeaf?.() ??
       null;
     const viewType = leaf?.view?.getViewType?.() ?? "";
-    if (
-      (viewType === VIEW_TYPE_PAPERFORGE ||
-        viewType === VIEW_TYPE_OCR_WORKSPACE) &&
-      this._currentMode
-    ) {
+    if (viewType === VIEW_TYPE_PAPERFORGE && this._currentMode) {
       return "keep";
     }
     if (viewType === VIEW_TYPE_PAPERFORGE_PDF) {
@@ -6716,9 +6711,7 @@ export class PaperForgeStatusView extends ItemView {
           return;
         }
         const leafViewType = leaf?.view?.getViewType?.() ?? "";
-        const isSelfOrCompanion =
-          leafViewType === VIEW_TYPE_PAPERFORGE ||
-          leafViewType === VIEW_TYPE_OCR_WORKSPACE;
+        const isSelfOrCompanion = leafViewType === VIEW_TYPE_PAPERFORGE;
         const targetLeaf =
           this._dirtyOnReveal && isSelfOrCompanion && this._pendingRevealLeaf
             ? this._pendingRevealLeaf

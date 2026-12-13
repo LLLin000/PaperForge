@@ -38,7 +38,6 @@ import {
   type StorageApiClient,
   type StorageExplorerHandle,
 } from "./views/storage-explorer";
-import { VIEW_TYPE_OCR_WORKSPACE } from "./constants";
 import type { ActiveBackgroundTask } from "./main";
 import {
   evaluateZoteroImportScope,
@@ -4107,78 +4106,211 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             1
         )
       );
-      const openConflictWorkspace = (key?: string) => {
-        (
-          this.app as unknown as { setting?: { close?: () => void } }
-        )?.setting?.close?.();
-        const ws = this.app?.workspace as
-          | {
-              getLeavesOfType?: (t: string) => Array<{
-                view?: { focusPaper?: (k: string) => void };
-              }>;
-              revealLeaf?: (leaf: unknown) => void;
-              getLeaf?: (mode: string) => {
-                setViewState?: (s: {
-                  type: string;
-                  active: boolean;
-                }) => Promise<void>;
-                view?: { focusPaper?: (k: string) => void };
-              } | null;
-            }
-          | undefined;
-        const leaves = ws?.getLeavesOfType?.(VIEW_TYPE_OCR_WORKSPACE) ?? [];
-        if (leaves.length > 0) {
-          ws?.revealLeaf?.(leaves[0]);
-          if (key) leaves[0]?.view?.focusPaper?.(key);
-        } else {
-          const leaf = ws?.getLeaf?.("tab");
-          if (leaf?.setViewState) {
-            void leaf
-              .setViewState({ type: VIEW_TYPE_OCR_WORKSPACE, active: true })
-              .then(() => {
-                ws?.revealLeaf?.(leaf);
-                if (key) leaf.view?.focusPaper?.(key);
-              });
+      const resolver = body.createDiv({
+        cls: "pf-ocr-conflict-resolver",
+        attr: { "data-pf-testid": "ocr-conflict-resolver" },
+      });
+      const rHead = resolver.createDiv({ cls: "pf-ocr-conflict-head" });
+      rHead.createEl("div", {
+        cls: "pf-ocr-conflict-title",
+        text: isZhOcr
+          ? `有 ${conflictCount} 篇文献的正文 PDF 与旧 OCR 记录不一致`
+          : `${conflictCount} paper(s) have a PDF mismatch against existing OCR`,
+      });
+      const listHost = resolver.createDiv({ cls: "pf-ocr-conflict-list" });
+      listHost.createEl("div", {
+        cls: "pf-text-muted",
+        text: isZhOcr ? "正在识别冲突详情…" : "Inspecting conflicts…",
+      });
+
+      const ocrCli = this.getClient();
+      const loadAndRenderConflicts = async () => {
+        if (typeof ocrCli?.ocrConflicts !== "function") {
+          listHost.empty();
+          listHost.createEl("div", {
+            cls: "pf-text-muted",
+            text:
+              conflictKeys.slice(0, 8).join(", ") ||
+              (isZhOcr ? "请先更新运行环境。" : "Update runtime to inspect."),
+          });
+          return;
+        }
+        try {
+          const resp = await ocrCli.ocrConflicts();
+          const items = resp?.conflicts ?? [];
+          if (!listHost.isConnected) return;
+          listHost.empty();
+          if (items.length === 0) {
+            resolver.remove();
+            return;
           }
+          const driftItems = items.filter(
+            (x) => x.conflict_kind === "fingerprint_drift"
+          );
+          if (
+            driftItems.length > 0 &&
+            !rHead.querySelector(".pf-ocr-conflict-batch")
+          ) {
+            const batchBtn = rHead.createEl("button", {
+              cls: "pf-btn pf-btn-ghost pf-ocr-conflict-batch",
+              text: isZhOcr
+                ? `一键保留全部同名同页项 (${driftItems.length})`
+                : `Keep all same-file (${driftItems.length})`,
+              attr: { type: "button" },
+            });
+            batchBtn.addEventListener("click", () => {
+              batchBtn.disabled = true;
+              void (async () => {
+                for (const d of driftItems) {
+                  await ocrCli.ocrResolveConflict(
+                    d.zotero_key,
+                    "accept_existing"
+                  );
+                }
+                this._refreshAllModules();
+              })();
+            });
+          }
+          for (const item of items) {
+            const row = listHost.createDiv({
+              cls: "pf-ocr-conflict-row",
+              attr: { "data-pf-key": item.zotero_key },
+            });
+            const info = row.createDiv({ cls: "pf-ocr-conflict-info" });
+            const titleLine = info.createDiv({
+              cls: "pf-ocr-conflict-row-head",
+            });
+            const titleLink = titleLine.createEl("button", {
+              cls: "pf-ocr-conflict-paper-link",
+              text: item.title || item.zotero_key,
+              attr: { type: "button", title: item.zotero_key },
+            });
+            titleLink.addEventListener("click", () => {
+              (
+                this.plugin as unknown as {
+                  openPaperPdf?: (key: string) => void;
+                }
+              )?.openPaperPdf?.(item.zotero_key);
+            });
+            const tagText =
+              item.conflict_kind === "fingerprint_drift"
+                ? isZhOcr
+                  ? "同名同页指纹变化"
+                  : "Same file · fingerprint drift"
+                : item.conflict_kind === "pdf_selection_conflict"
+                  ? isZhOcr
+                    ? "多 PDF 待指定"
+                    : "Multiple PDFs"
+                  : isZhOcr
+                    ? "正文与旧 OCR 不一致"
+                    : "Content mismatch";
+            titleLine.createEl("span", {
+              cls: `pf-ocr-conflict-tag pf-ocr-conflict-tag--${item.conflict_kind}`,
+              text: tagText,
+            });
+            info.createEl("div", {
+              cls: "pf-ocr-conflict-compare",
+              text: isZhOcr
+                ? `当前正文: ${item.current_pdf_name || "未解析"} (${item.current_pages}p)  ·  旧 OCR: ${item.recorded_pdf_name || "未知"} (${item.recorded_pages}p)`
+                : `Current PDF: ${item.current_pdf_name || "unknown"} (${item.current_pages}p)  ·  Prior OCR: ${item.recorded_pdf_name || "unknown"} (${item.recorded_pages}p)`,
+            });
+
+            const actions = row.createDiv({ cls: "pf-ocr-conflict-actions" });
+            const runResolve = async (
+              action: "accept_existing" | "lock_pdf" | "re_ocr",
+              locator = ""
+            ) => {
+              actions
+                .querySelectorAll("button")
+                .forEach((b) => ((b as HTMLButtonElement).disabled = true));
+              try {
+                await ocrCli.ocrResolveConflict(
+                  item.zotero_key,
+                  action,
+                  locator
+                );
+                row.remove();
+                if (action === "re_ocr") {
+                  void this._runOcrForKeys([item.zotero_key]);
+                }
+                if (listHost.childElementCount === 0) {
+                  this._refreshAllModules();
+                }
+              } catch (err) {
+                new Notice(formatHumanError(err));
+                actions
+                  .querySelectorAll("button")
+                  .forEach((b) => ((b as HTMLButtonElement).disabled = false));
+              }
+            };
+
+            if (
+              item.conflict_kind === "pdf_selection_conflict" &&
+              item.candidates.length > 0
+            ) {
+              const sel = actions.createEl("select", {
+                cls: "pf-ocr-conflict-select",
+              }) as HTMLSelectElement;
+              for (const c of item.candidates) {
+                sel.createEl("option", {
+                  text: `${c.filename} (${c.pages}p)`,
+                  attr: { value: c.locator },
+                });
+              }
+              const lockBtn = actions.createEl("button", {
+                cls: "mod-cta",
+                text: isZhOcr ? "设为主 PDF" : "Set main PDF",
+                attr: { type: "button" },
+              });
+              lockBtn.addEventListener("click", () => {
+                void runResolve("lock_pdf", sel.value);
+              });
+            } else if (item.conflict_kind === "fingerprint_drift") {
+              const keepBtn = actions.createEl("button", {
+                cls: "mod-cta",
+                text: isZhOcr ? "确认同一文件（零费用）" : "Keep OCR (Free)",
+                attr: { type: "button" },
+              });
+              keepBtn.addEventListener("click", () => {
+                void runResolve("accept_existing");
+              });
+              const redoBtn = actions.createEl("button", {
+                cls: "pf-btn pf-btn-ghost",
+                text: isZhOcr ? "重新解析" : "Re-OCR",
+                attr: { type: "button" },
+              });
+              redoBtn.addEventListener("click", () => {
+                void runResolve("re_ocr");
+              });
+            } else {
+              const redoBtn = actions.createEl("button", {
+                cls: "mod-cta",
+                text: isZhOcr ? "按正文重新解析" : "Re-OCR main PDF",
+                attr: { type: "button" },
+              });
+              redoBtn.addEventListener("click", () => {
+                void runResolve("re_ocr");
+              });
+              const keepBtn = actions.createEl("button", {
+                cls: "pf-btn pf-btn-ghost",
+                text: isZhOcr ? "保留现有 OCR" : "Keep existing OCR",
+                attr: { type: "button" },
+              });
+              keepBtn.addEventListener("click", () => {
+                void runResolve("accept_existing");
+              });
+            }
+          }
+        } catch (err) {
+          if (!listHost.isConnected) return;
+          listHost.empty();
+          listHost.createEl("div", {
+            cls: "pf-text-muted",
+            text: formatHumanError(err),
+          });
         }
       };
-      renderInlineBanner(body, {
-        tone: "warning",
-        message: isZhOcr
-          ? `有 ${conflictCount} 篇文献的 Zotero 主 PDF 与现有 OCR 记录不一致（常见于同一条目含多个 PDF 附件或替换了附件），系统已暂停覆盖以保护原解析结果。请在 OCR 工作区核对或在 Zotero 确认主附件后重新同步。`
-          : `${conflictCount} paper(s) have a Zotero PDF mismatch against existing OCR evidence. Review them in the OCR Workspace or re-sync after checking attachments in Zotero.`,
-        actionLabel: isZhOcr
-          ? "打开 OCR 工作区核对"
-          : "Review in OCR Workspace",
-        onAction: () => openConflictWorkspace(conflictKeys[0]),
-      });
-      if (conflictKeys.length > 0) {
-        const chipRow = body.createDiv({
-          cls: "pf-ocr-conflict-chips",
-          attr: { "data-pf-testid": "ocr-conflict-chips" },
-        });
-        for (const cKey of conflictKeys.slice(0, 12)) {
-          const chip = chipRow.createEl("button", {
-            cls: "pf-ocr-conflict-chip",
-            text: cKey,
-            attr: {
-              type: "button",
-              title: isZhOcr
-                ? `在 OCR 工作区定位 ${cKey}`
-                : `Inspect ${cKey} in OCR Workspace`,
-            },
-          });
-          chip.addEventListener("click", () => openConflictWorkspace(cKey));
-        }
-        if (conflictKeys.length > 12) {
-          chipRow.createEl("span", {
-            cls: "pf-text-muted",
-            text: isZhOcr
-              ? `+${conflictKeys.length - 12} 篇`
-              : `+${conflictKeys.length - 12} more`,
-          });
-        }
-      }
+      void loadAndRenderConflicts();
     } else if (
       env.user_state === "action_required" &&
       env.reason?.code === "ocr.pdf_missing"

@@ -365,18 +365,6 @@ def _build_entry(
     key = item["key"]
     collection_meta = collection_fields(item.get("collections", []))
     pdf_attachments = [a for a in item.get("attachments", []) if a.get("contentType") == "application/pdf"]
-    # #135: the canonical index must pick the SAME main PDF as the paper DB —
-    # identify_main_pdf (title=="PDF" > largest > shortest > first), never
-    # blindly attachments[0] (a paper with two PDFs would surface a
-    # different one in the dashboard than in paper-status).
-    from paperforge.adapters.bbt import identify_main_pdf, main_pdf_is_ambiguous
-
-    from paperforge.worker.ocr_source import locked_main_pdf as _locked_main_pdf_for
-
-    _main_lock = _locked_main_pdf_for(vault, key) or None
-    main_pdf, _supplementary = identify_main_pdf(pdf_attachments, locked=_main_lock)
-    pdf_selection_conflict = main_pdf_is_ambiguous(pdf_attachments, locked=_main_lock)
-    main_pdf_path = main_pdf["path"] if main_pdf else ""
     meta_path = paths["ocr"] / key / "meta.json"
     # SSOT boundary (2026-08-16): OCR meta.json's ONLY writer is the OCR
     # subsystem.  The index builder is a READ-ONLY consumer:
@@ -393,6 +381,21 @@ def _build_entry(
         except Exception:  # noqa: BLE001 — unreadable meta = unobservable
             meta = None
             _meta_unreadable = True
+
+    from paperforge.worker.ocr_source import locked_main_pdf as _locked_main_pdf_for
+    from paperforge.worker.pdf_selector import select_main_pdf
+
+    _main_lock = _locked_main_pdf_for(vault, key) or None
+    main_pdf, _supplementary, pdf_selection_conflict, _pdf_sel_reason = select_main_pdf(
+        pdf_attachments,
+        locked=_main_lock,
+        title=str(item.get("title") or ""),
+        doi=str(item.get("DOI") or item.get("doi") or ""),
+        vault=vault,
+        zotero_dir=paths.get("zotero_dir"),
+        existing_ocr_meta=meta,
+    )
+    main_pdf_path = main_pdf["path"] if main_pdf else ""
     validated_ocr_status = "pending"
     if meta:
         validated_ocr_status, validated_error = validate_ocr_meta(paths, meta)

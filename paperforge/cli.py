@@ -309,6 +309,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of parallel workers (default: 4)")
     parallel_group.add_argument("--no-parallel", dest="parallel", action="store_const", const=0,
         help="Disable parallel processing (serial)")
+    conflicts_parser = ocr_sub.add_parser("conflicts", help="Inspect OCR source conflicts with structured diagnostics")
+    conflicts_parser.add_argument("keys", nargs="*", metavar="KEY", help="Optional paper keys filter")
+    conflicts_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    resolve_conflict_parser = ocr_sub.add_parser("resolve-conflict", help="Resolve an OCR source conflict for a paper")
+    resolve_conflict_parser.add_argument("key", metavar="KEY", help="Paper zotero_key")
+    resolve_conflict_parser.add_argument(
+        "--action",
+        required=True,
+        choices=["accept_existing", "lock_pdf", "re_ocr"],
+        help="Resolution action",
+    )
+    resolve_conflict_parser.add_argument("--locator", default="", help="Main-PDF locator for lock_pdf")
+    resolve_conflict_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # context (Phase 26: traceable AI context packs)
     p_context = sub.add_parser("context", help="Generate traceable AI context pack for paper(s)")

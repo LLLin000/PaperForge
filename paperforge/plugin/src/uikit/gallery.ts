@@ -17,7 +17,7 @@ import type { BaseTableSnapshotDto } from "../client/paperforge-client";
 import { PaperForgeBasesView } from "../views/paperforge-base-view";
 import { PaperForgeStatusView } from "../views/dashboard";
 import { PaperForgePdfView } from "../views/pdf-annotator";
-import { OcrWorkspaceView, VersionRestoreModal } from "../views/ocr-workspace";
+import { VersionRestoreModal } from "../views/version-restore-modal";
 import { PaperForgeSettingTab } from "../settings";
 import { renderActivityPopover } from "../views/activity-popover";
 import { PaperForgeOrphanModal } from "../views/modals";
@@ -1487,30 +1487,6 @@ export class PaperForgeGalleryController {
             "KEY_NOPDF"
           );
           ctx.registerCleanup(() => vEmpty.unload());
-        },
-      },
-      {
-        id: "ocr-workspace",
-        group: "核心视图",
-        title: "07 · 高级 OCR 批量维护工作台 (`OcrWorkspaceView`)",
-        subtitle:
-          "多状态混合队列并发视图（已完成 · 解析中 · 部分缺失 · 异常失败 · 待处理）+ 右侧单篇诊断抽屉",
-        keywords:
-          "ocr workspace batch queue failed incomplete diagnostic fulltext",
-        render: async (host, ctx) => {
-          const env = createGalleryMockEnv({ ocrRunning: true });
-          const panel = host.createDiv({ cls: "pf-gallery-panel" });
-          const wsMount = panel.createDiv();
-          const leaf = new WorkspaceLeaf();
-          (leaf as unknown as { app: unknown }).app = env.app;
-          const ws = new OcrWorkspaceView(leaf, env.plugin as never);
-          (ws as unknown as { app: unknown }).app = env.app;
-          wsMount.appendChild(ws.containerEl);
-          await ws.onOpen();
-          (ws as unknown as { selectedKey: string | null }).selectedKey =
-            "KEY_FAILED";
-          (ws as unknown as { _render: () => void })._render();
-          ctx.registerCleanup(() => ws.unload());
         },
       },
       {

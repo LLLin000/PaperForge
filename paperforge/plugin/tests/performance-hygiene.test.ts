@@ -177,10 +177,10 @@ describe("Performance hygiene & zero-lag runtime invariants", () => {
     expect(saveSettings).not.toHaveBeenCalled();
   });
 
-  it("keeps ocr-workspace.ts / domain-preview.ts free of innerHTML and main.ts free of detachLeavesOfType", () => {
+  it("keeps version-restore-modal.ts / domain-preview.ts free of innerHTML and main.ts free of detachLeavesOfType", () => {
     const srcRoot = path.resolve(__dirname, "../src");
-    const ocrSrc = fs.readFileSync(
-      path.join(srcRoot, "views/ocr-workspace.ts"),
+    const vrSrc = fs.readFileSync(
+      path.join(srcRoot, "views/version-restore-modal.ts"),
       "utf-8"
     );
     const domSrc = fs.readFileSync(
@@ -189,7 +189,7 @@ describe("Performance hygiene & zero-lag runtime invariants", () => {
     );
     const mainSrc = fs.readFileSync(path.join(srcRoot, "main.ts"), "utf-8");
 
-    expect(ocrSrc).not.toMatch(/\.innerHTML\s*=/);
+    expect(vrSrc).not.toMatch(/\.innerHTML\s*=/);
     expect(domSrc).not.toMatch(/\.innerHTML\s*=/);
     expect(mainSrc).not.toMatch(/detachLeavesOfType/);
   });

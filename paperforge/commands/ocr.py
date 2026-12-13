@@ -1185,6 +1185,38 @@ def _run_ocr_dispatch(args, vault, json_output, ocr_action, keys, diagnose_only)
     if ocr_action == "pipeline-versions":
         return _run_ocr_pipeline_versions(vault, json_output=json_output)
 
+    if ocr_action == "conflicts":
+        from paperforge.core.keys import normalize_paper_keys
+        from paperforge.services.ocr_conflicts import list_ocr_conflicts
+
+        raw_keys = getattr(args, "keys", None) or []
+        norm_keys = normalize_paper_keys(raw_keys) if raw_keys else None
+        data = list_ocr_conflicts(vault, keys=norm_keys)
+        res = PFResult(ok=True, command="ocr conflicts", version=__version__, data=data)
+        print(res.to_json() if json_output else f"{data['total']} conflict(s)")
+        return 0
+
+    if ocr_action == "resolve-conflict":
+        from paperforge.services.ocr_conflicts import resolve_ocr_conflict
+
+        key = str(getattr(args, "key", "") or "").strip()
+        action = str(getattr(args, "action", "") or "").strip()
+        locator = str(getattr(args, "locator", "") or "").strip()
+        try:
+            data = resolve_ocr_conflict(vault, key, action, locator=locator)
+            res = PFResult(ok=True, command="ocr resolve-conflict", version=__version__, data=data)
+            print(res.to_json() if json_output else f"Resolved {key} ({action})")
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            err_res = PFResult(
+                ok=False,
+                command="ocr resolve-conflict",
+                version=__version__,
+                error=PFError(code=ErrorCode.VALIDATION_ERROR, message=str(exc)),
+            )
+            print(err_res.to_json() if json_output else f"Error: {exc}")
+            return 1
+
     if ocr_action == "status":
         from paperforge.core.keys import normalize_paper_keys
 
