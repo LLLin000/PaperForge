@@ -80,6 +80,7 @@ def main() -> None:
     run(sys.executable, "scripts/build_technical_reference.py")
     run(npm, "run", "build")
     run(sys.executable, "scripts/check_version_sync.py")
+    run(sys.executable, "scripts/preflight.py", "--fix")
     print(f"Prepared {new}. Add release notes and open a PR; tag its green merge commit.")
 
 

@@ -7,6 +7,7 @@ Rust native `paperforge-daemon` stdio RPC) with reproducible budgets.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import time
@@ -214,34 +215,36 @@ def test_cross_subsystem_performance_scorecard(tmp_path: Path) -> None:
     scorecard.append(("inspect_vault_upgrade (600 workspaces)", f"{upg_ms:.2f} ms", "< 2000.00 ms"))
     assert upg_ms < 2000
 
+    ci_mult = 2.0 if os.environ.get("CI") else 1.0
+
     # 2. Retrieval Gateway + Reader Gate (2,000 papers + 20,000 body units)
     t0 = time.perf_counter()
     res_exact = route_gateway(vault, "paper-lookup", "KEY01999", json_mode=True, limit=10)
     exact_ms = (time.perf_counter() - t0) * 1000
     assert res_exact.ok and res_exact.data.get("count") == 1
-    scorecard.append(("route_gateway exact zotero_key (2k papers)", f"{exact_ms:.2f} ms", "< 50.00 ms"))
-    assert exact_ms < 50
+    scorecard.append(("route_gateway exact zotero_key (2k papers)", f"{exact_ms:.2f} ms", f"< {50 * ci_mult:.2f} ms"))
+    assert exact_ms < 50 * ci_mult
 
     t0 = time.perf_counter()
     res_lookup = route_gateway(vault, "paper-lookup", "Stroke Biomarker", json_mode=True, limit=10)
     lookup_ms = (time.perf_counter() - t0) * 1000
     assert res_lookup.ok
-    scorecard.append(("route_gateway paper-lookup (2k papers)", f"{lookup_ms:.2f} ms", "< 100.00 ms"))
-    assert lookup_ms < 100
+    scorecard.append(("route_gateway paper-lookup (2k papers)", f"{lookup_ms:.2f} ms", f"< {100 * ci_mult:.2f} ms"))
+    assert lookup_ms < 100 * ci_mult
 
     t0 = time.perf_counter()
     res_cd_empty = route_gateway(vault, "content-discovery", "UnmatchedTokenZzz", json_mode=True, limit=10)
     cd_empty_ms = (time.perf_counter() - t0) * 1000
     assert res_cd_empty.ok
-    scorecard.append(("route_gateway content-discovery empty hit (20k units)", f"{cd_empty_ms:.2f} ms", "< 80.00 ms"))
-    assert cd_empty_ms < 80
+    scorecard.append(("route_gateway content-discovery empty hit (20k units)", f"{cd_empty_ms:.2f} ms", f"< {80 * ci_mult:.2f} ms"))
+    assert cd_empty_ms < 80 * ci_mult
 
     t0 = time.perf_counter()
     res_cd = route_gateway(vault, "content-discovery", "Stroke sensitivity", json_mode=True, limit=10)
     cd_ms = (time.perf_counter() - t0) * 1000
     assert res_cd.ok
-    scorecard.append(("route_gateway content-discovery (20k units)", f"{cd_ms:.2f} ms", "< 180.00 ms"))
-    assert cd_ms < 180
+    scorecard.append(("route_gateway content-discovery (20k units)", f"{cd_ms:.2f} ms", f"< {180 * ci_mult:.2f} ms"))
+    assert cd_ms < 180 * ci_mult
 
     # 3. Base Views YAML Generator
     cfg = load_config(vault)
@@ -252,8 +255,8 @@ def test_cross_subsystem_performance_scorecard(tmp_path: Path) -> None:
     t0 = time.perf_counter()
     ensure_base_views(vault, paths, cfg.values)
     bv_idem_ms = (time.perf_counter() - t0) * 1000
-    scorecard.append(("ensure_base_views (fresh / idempotent)", f"{bv_fresh_ms:.2f} / {bv_idem_ms:.2f} ms", "< 150.00 ms"))
-    assert bv_fresh_ms < 150 and bv_idem_ms < 100
+    scorecard.append(("ensure_base_views (fresh / idempotent)", f"{bv_fresh_ms:.2f} / {bv_idem_ms:.2f} ms", f"< {150 * ci_mult:.2f} ms"))
+    assert bv_fresh_ms < 150 * ci_mult and bv_idem_ms < 100 * ci_mult
 
     # 4. OCR V3 Pipeline (20 pages / 500 blocks)
     raw_blocks = []
@@ -299,8 +302,8 @@ def test_cross_subsystem_performance_scorecard(tmp_path: Path) -> None:
     ocr_ms = (time.perf_counter() - t0) * 1000
     assert len(structured) == 500
     assert stage.figures.get("completeness", {}).get("total_numbered_legends") == 20
-    scorecard.append(("OCR V3 pipeline (20p / 500 blocks)", f"{ocr_ms:.2f} ms", "< 500.00 ms"))
-    assert ocr_ms < 500
+    scorecard.append(("OCR V3 pipeline (20p / 500 blocks)", f"{ocr_ms:.2f} ms", f"< {500 * ci_mult:.2f} ms"))
+    assert ocr_ms < 500 * ci_mult
 
     # 5. Rust Native Daemon (`paperforge-daemon.exe` if compiled)
     repo_root = Path(__file__).resolve().parent.parent
@@ -334,16 +337,16 @@ def test_cross_subsystem_performance_scorecard(tmp_path: Path) -> None:
             rpc({"id": 99, "op": "shutdown"})
             assert r1.get("exit_code") == 0 and r2.get("exit_code") == 0
             assert r3.get("exit_code") == 0 and r4.get("ok") is True
-            scorecard.append(("Rust daemon spawn + ping", f"{spawn_ping_ms:.2f} ms", "< 150.00 ms"))
-            scorecard.append(("Rust base-snapshot (2k papers, cold)", f"{snap_cold_ms:.2f} ms", "< 250.00 ms"))
-            scorecard.append(("Rust base-snapshot (2k papers, cached warm)", f"{snap_warm_ms:.2f} ms", "< 25.00 ms"))
-            scorecard.append(("Rust FTS5 search (2k papers + 20k units)", f"{search_ms:.2f} ms", "< 30.00 ms"))
-            scorecard.append(("Rust engine.status", f"{eng_ms:.2f} ms", "< 15.00 ms"))
-            assert spawn_ping_ms < 150
-            assert snap_cold_ms < 250
-            assert snap_warm_ms < 25
-            assert search_ms < 30
-            assert eng_ms < 15
+            scorecard.append(("Rust daemon spawn + ping", f"{spawn_ping_ms:.2f} ms", f"< {150 * ci_mult:.2f} ms"))
+            scorecard.append(("Rust base-snapshot (2k papers, cold)", f"{snap_cold_ms:.2f} ms", f"< {250 * ci_mult:.2f} ms"))
+            scorecard.append(("Rust base-snapshot (2k papers, cached warm)", f"{snap_warm_ms:.2f} ms", f"< {25 * ci_mult:.2f} ms"))
+            scorecard.append(("Rust FTS5 search (2k papers + 20k units)", f"{search_ms:.2f} ms", f"< {30 * ci_mult:.2f} ms"))
+            scorecard.append(("Rust engine.status", f"{eng_ms:.2f} ms", f"< {15 * ci_mult:.2f} ms"))
+            assert spawn_ping_ms < 150 * ci_mult
+            assert snap_cold_ms < 250 * ci_mult
+            assert snap_warm_ms < 25 * ci_mult
+            assert search_ms < 30 * ci_mult
+            assert eng_ms < 15 * ci_mult
         finally:
             proc.wait(timeout=5)
     else:

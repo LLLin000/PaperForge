@@ -9,6 +9,8 @@
     "lint": "eslint .",
     "lint:css": "node -e \"const fs=require('fs'),c=fs.readFileSync('paperforge/plugin/styles.css','utf8');const m=c.match(/!important/g)||[];if(m.length){console.error('CSS !important count:',m.length);process.exit(1);}console.log('CSS check passed (0 !important)');\"",
     "lint:obsidian-review": "node scripts/verify_obsidian_review.mjs",
+    "preflight": "python scripts/preflight.py",
+    "preflight:fix": "python scripts/preflight.py --fix",
     "prepare": "husky"
   },
   "devDependencies": {

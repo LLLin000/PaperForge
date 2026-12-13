@@ -511,6 +511,30 @@ def test_check_passes_clean_and_shrink_is_allowed():
     assert cmg.check(snapshot, bloated) == []  # fixed entries just go stale
 
 
+def test_check_ignores_shifted_line_numbers_in_ratchet():
+    ratchet = {
+        "rings": [],
+        "private_imports": {"paperforge.a": ["25:paperforge.b:_old"]},
+        "layer_violations": {},
+        "heavy_imports": {},
+    }
+    shifted = {
+        "rings": [],
+        "private_imports": {"paperforge.a": ["82:paperforge.b:_old"]},
+        "layer_violations": {},
+        "heavy_imports": {},
+    }
+    assert cmg.check(shifted, ratchet) == []
+    added = {
+        "rings": [],
+        "private_imports": {"paperforge.a": ["82:paperforge.b:_old", "90:paperforge.b:_new"]},
+        "layer_violations": {},
+        "heavy_imports": {},
+    }
+    failures = cmg.check(added, ratchet)
+    assert len(failures) == 1 and "90:paperforge.b:_new" in failures[0]
+
+
 def test_repository_module_graph_ratchet_passes():
     assert cmg.main(["--check"]) == 0
 
