@@ -507,11 +507,23 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
     };
   }
 
-  // 7b. Zotero directory connected, but user has not yet chosen which folders to import
+  // 7b. Zotero directory connected, but user has not yet chosen which folders to import.
+  // Only show Step 2 folder selection for initial unindexed / scope-required states —
+  // never hijack an already-synced stale library (`library.index_stale`) or any sync/probe
+  // error (`lastAutoSyncError`, `library.sync_failed`, or `severity === "error"`).
+  const libReasonCode = input.libraryEnv.reason?.code ?? "";
+  const isScopeSelectionEligible =
+    libReasonCode === "" ||
+    libReasonCode === "library.index_missing" ||
+    libReasonCode === "library.scope_required" ||
+    libReasonCode === "library.zotero_scope_required";
   if (
     libState !== "ready" &&
     hasZoteroDir &&
     !backendReportsZoteroMissing &&
+    !input.lastAutoSyncError &&
+    input.libraryEnv.severity !== "error" &&
+    isScopeSelectionEligible &&
     input.zoteroScopeRequired === true
   ) {
     return {

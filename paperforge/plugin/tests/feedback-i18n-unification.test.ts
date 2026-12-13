@@ -435,6 +435,42 @@ describe("Deterministic Setup & Readiness Decision Tree", () => {
     expect(scopeRequired.id).toBe("zotero_scope_required");
     expect(scopeRequired.primaryAction?.kind).toBe("connect_zotero");
 
+    // 7d. Already-synced stale library or active sync error must never be demoted back to zotero_scope_required
+    const staleWithScopeRace = resolveSetupDecision({
+      ...base,
+      libraryEnv: {
+        ...actionLib,
+        user_state: "action_required",
+        capability_state: "needs_action",
+        reason: { code: "library.index_stale", text: "stale" },
+      },
+      zoteroScopeRequired: true,
+    });
+    expect(staleWithScopeRace.id).toBe("library_sync_needed");
+
+    const syncErrorWithScopeRace = resolveSetupDecision({
+      ...base,
+      libraryEnv: actionLib,
+      lastAutoSyncError: "Sync failed (exit code 1)",
+      zoteroScopeRequired: true,
+    });
+    expect(syncErrorWithScopeRace.id).toBe("library_sync_error");
+
+    const manualSyncFailedWithScopeRace = resolveSetupDecision({
+      ...base,
+      libraryEnv: {
+        ...actionLib,
+        severity: "error",
+        reason: {
+          code: "library.sync_failed",
+          text: "Library sync failed (exit code 1)",
+        },
+      },
+      lastAutoSyncError: null,
+      zoteroScopeRequired: true,
+    });
+    expect(manualSyncFailedWithScopeRace.id).toBe("library_sync_error");
+
     // 7.5 Library syncing shows active progress card without raw error
     const syncing = resolveSetupDecision({
       ...base,
