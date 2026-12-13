@@ -163,15 +163,69 @@ def build_fixture(work: Path, artifacts: Path, python_exe: Path, heavy_entries: 
         key = "ZOTKEY01" if i == 1 else f"MIG{i:04d}"
         res = legacy / "ocr" / key / "json" / "result.json"
         res.parent.mkdir(parents=True, exist_ok=True)
-        result = {"pages": [{"page_index": 0, "prunedResult": {"parsing_res_list": []}},
-                            {"page_index": 1, "prunedResult": {"parsing_res_list": [{
-            "block_label": "text", "block_bbox": [10, 180, 200, 220], "block_order": 1,
-            "block_content": "Preserved migration fixture text.",
-        }]}}]}
-        res.write_text(json.dumps(result) + "\n", encoding="utf-8")
         if i == 1:
+            p0_body = (
+                "Preserved migration fixture text. "
+                + "Cartilage hydrogel scaffolds promote osteochondral regeneration in preclinical models. " * 4
+            )
+            p1_body = (
+                "Methods and quantitative biomechanical outcomes confirmed sustained extracellular matrix "
+                "deposition across all treated cartilage repair groups. " * 4
+            )
+            result = {
+                "pages": [
+                    {
+                        "page_index": 0,
+                        "prunedResult": {
+                            "parsing_res_list": [
+                                {
+                                    "block_label": "paragraph_title",
+                                    "block_bbox": [10, 40, 400, 80],
+                                    "block_order": 1,
+                                    "block_content": "Introduction",
+                                },
+                                {
+                                    "block_label": "text",
+                                    "block_bbox": [10, 100, 500, 320],
+                                    "block_order": 2,
+                                    "block_content": p0_body,
+                                },
+                            ]
+                        },
+                    },
+                    {
+                        "page_index": 1,
+                        "prunedResult": {
+                            "parsing_res_list": [
+                                {
+                                    "block_label": "paragraph_title",
+                                    "block_bbox": [10, 40, 400, 80],
+                                    "block_order": 1,
+                                    "block_content": "Results",
+                                },
+                                {
+                                    "block_label": "text",
+                                    "block_bbox": [10, 100, 500, 320],
+                                    "block_order": 2,
+                                    "block_content": p1_body,
+                                },
+                            ]
+                        },
+                    },
+                ]
+            }
+            res.write_text(json.dumps(result) + "\n", encoding="utf-8")
             (res.parent.parent / "fulltext.md").write_text(
-                "# Legacy OCR\n\nPreserved migration fixture text.\n", encoding="utf-8")
+                f"<!-- page 1 -->\n\n## Introduction\n\n{p0_body}\n\n<!-- page 2 -->\n\n## Results\n\n{p1_body}\n",
+                encoding="utf-8",
+            )
+        else:
+            result = {"pages": [{"page_index": 0, "prunedResult": {"parsing_res_list": []}},
+                                {"page_index": 1, "prunedResult": {"parsing_res_list": [{
+                "block_label": "text", "block_bbox": [10, 180, 200, 220], "block_order": 1,
+                "block_content": "Preserved migration fixture text.",
+            }]}}]}
+            res.write_text(json.dumps(result) + "\n", encoding="utf-8")
         if i == 1 or i == heavy_entries:
             ocr_hashes[key] = sha256_file(res)
 
