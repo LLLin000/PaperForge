@@ -20,11 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from paperforge.adapters.bbt import (
-    _locked_attachment,
-    _pdf_attachments,
-    _stable_key,
     identify_main_pdf,
+    locked_attachment,
     main_pdf_is_ambiguous,
+    pdf_attachments,
+    stable_attachment_key,
 )
 from paperforge.core.stat_cache import cached_stat_verdict
 from paperforge.pdf_resolver import resolve_pdf_path
@@ -170,7 +170,7 @@ def _pick_group_rep(group: list[dict], existing_ocr_meta: dict | None) -> dict:
         key=lambda a: (
             0 if _matches_existing_ocr(a, existing_ocr_meta) else 1,
             0 if a.get("title") == "PDF" else 1,
-            _stable_key(a),
+            stable_attachment_key(a),
         ),
     )
 
@@ -189,7 +189,7 @@ def select_main_pdf(
 
     Returns ``(main_pdf, supplementary_pdfs, is_ambiguous, reason)``.
     """
-    pdf_atts = _pdf_attachments(attachments)
+    pdf_atts = pdf_attachments(attachments)
     if not pdf_atts:
         return (None, [], False, "no_pdf")
     if len(pdf_atts) == 1:
@@ -198,7 +198,7 @@ def select_main_pdf(
     def _split(main: dict, *, ambiguous: bool, reason: str) -> tuple[dict, list[dict], bool, str]:
         return (main, [a for a in pdf_atts if a is not main], ambiguous, reason)
 
-    locked_att = _locked_attachment(pdf_atts, locked)
+    locked_att = locked_attachment(pdf_atts, locked)
     if locked_att is not None:
         return _split(locked_att, ambiguous=False, reason="locked")
 

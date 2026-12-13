@@ -73,11 +73,12 @@ def normalize_attachment_path(path: str, zotero_dir: Path | None = None) -> tupl
     return (f"storage:{norm}", bbt_path_raw, zotero_storage_key)
 
 
-def _pdf_attachments(attachments: list[dict]) -> list[dict]:
+def pdf_attachments(attachments: list[dict]) -> list[dict]:
+    """Return PDF attachment dicts from a Zotero attachment list."""
     return [a for a in attachments if isinstance(a, dict) and a.get("contentType") == "application/pdf"]
 
 
-def _stable_key(att: dict) -> tuple[str, str, str]:
+def stable_attachment_key(att: dict) -> tuple[str, str, str]:
     """Deterministic tie-break identity: same attachments → same pick, any input order."""
     return (
         str(att.get("path", "")),
@@ -86,11 +87,11 @@ def _stable_key(att: dict) -> tuple[str, str, str]:
     )
 
 
-def _locked_attachment(pdf_attachments: list[dict], locked: str | None) -> dict | None:
+def locked_attachment(pdf_atts: list[dict], locked: str | None) -> dict | None:
     """Attachment matching an explicit lock (locator, storage key, or attachment key)."""
     if not locked:
         return None
-    for att in pdf_attachments:
+    for att in pdf_atts:
         if locked in (
             str(att.get("path", "")),
             str(att.get("zotero_storage_key", "")),
@@ -99,6 +100,11 @@ def _locked_attachment(pdf_attachments: list[dict], locked: str | None) -> dict 
         ):
             return att
     return None
+
+
+_pdf_attachments = pdf_attachments
+_stable_key = stable_attachment_key
+_locked_attachment = locked_attachment
 
 
 def main_pdf_is_ambiguous(attachments: list[dict], locked: str | None = None) -> bool:

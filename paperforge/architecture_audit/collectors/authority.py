@@ -83,8 +83,8 @@ ROLE_BINDINGS: tuple[RoleBinding, ...] = (
         ("_acquire_controller_lock(",),
     ),
     RoleBinding(
-        "paperforge/plugin/src/views/ocr-workspace.ts",
-        "_stopBuild",
+        "paperforge/plugin/src/settings.ts",
+        "_renderOcrDetail",
         "ocr_rebuild",
         "stop",
         ("plugin.ocr_process_controller",),

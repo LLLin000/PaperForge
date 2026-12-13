@@ -394,7 +394,7 @@ def run_embedding_build(
         try:
             from paperforge.memory.builder import build_for_keys
 
-            build_for_keys(vault, keys=None)
+            build_for_keys(vault, keys=None, bump_seq=False)
             _reselect = select_embedding_candidates
             _cand = _reselect(vault, _target_keys)
         except Exception as exc:
@@ -403,7 +403,7 @@ def run_embedding_build(
         try:
             from paperforge.memory.builder import build_for_keys
 
-            build_for_keys(vault, keys=_stale_ret)
+            build_for_keys(vault, keys=_stale_ret, bump_seq=False)
             _reselect = select_embedding_candidates
             _cand = _reselect(vault, _target_keys)
         except Exception as exc:

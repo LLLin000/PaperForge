@@ -436,7 +436,7 @@ def _delete_paper(conn: sqlite3.Connection, vault: Path, key: str) -> None:
     # 3. Papers last
     conn.execute("DELETE FROM papers WHERE zotero_key=?", (key,))
 
-def build_for_keys(vault: Path, keys: list[str] | None = None) -> dict:
+def build_for_keys(vault: Path, keys: list[str] | None = None, *, bump_seq: bool = True) -> dict:
     """#164/T3: build paperforge.db for canonical paper keys.
 
     ``keys=None`` → current whole-library build (unchanged behavior).
@@ -451,7 +451,7 @@ def build_for_keys(vault: Path, keys: list[str] | None = None) -> dict:
     from paperforge.memory.db import WriterLock
 
     with WriterLock(vault):
-        return _build_from_index_locked(vault, keys=keys)
+        return _build_from_index_locked(vault, keys=keys, bump_seq=bump_seq)
 
 
 def build_from_index(vault: Path) -> dict:
@@ -459,7 +459,7 @@ def build_from_index(vault: Path) -> dict:
     return build_for_keys(vault, None)
 
 
-def _build_from_index_locked(vault: Path, keys: list[str] | None = None) -> dict:
+def _build_from_index_locked(vault: Path, keys: list[str] | None = None, *, bump_seq: bool = True) -> dict:
     """Build/rebuild paperforge.db (writer lock already held).
 
     Scheduling:
@@ -536,12 +536,13 @@ def _build_from_index_locked(vault: Path, keys: list[str] | None = None) -> dict
                 result["quarantined_corrupt_db"] = str(quarantined_path)
             conn.commit()
             conn.close()
-            try:
-                from paperforge.services.state_signal import bump_state_seq
+            if bump_seq:
+                try:
+                    from paperforge.services.state_signal import bump_state_seq
 
-                bump_state_seq(vault, reason="memory.build")
-            except Exception as exc:  # noqa: BLE001 — best-effort UI notification signal
-                logger.debug("state_seq bump after full rebuild skipped: %s", exc)
+                    bump_state_seq(vault, reason="memory.build")
+                except Exception as exc:  # noqa: BLE001 — best-effort UI notification signal
+                    logger.debug("state_seq bump after full rebuild skipped: %s", exc)
             return result
 
         # ── 3. Global hash unchanged + no schema change → fast path ──────
@@ -660,12 +661,13 @@ def _build_from_index_locked(vault: Path, keys: list[str] | None = None) -> dict
         papers_count = conn.execute("SELECT COUNT(*) FROM papers").fetchone()[0]
         conn.commit()
         conn.close()
-        try:
-            from paperforge.services.state_signal import bump_state_seq
+        if bump_seq:
+            try:
+                from paperforge.services.state_signal import bump_state_seq
 
-            bump_state_seq(vault, reason="memory.build", changed_keys=successful_keys)
-        except Exception as exc:  # noqa: BLE001 — best-effort UI notification signal
-            logger.debug("state_seq bump after incremental build skipped: %s", exc)
+                bump_state_seq(vault, reason="memory.build", changed_keys=successful_keys)
+            except Exception as exc:  # noqa: BLE001 — best-effort UI notification signal
+                logger.debug("state_seq bump after incremental build skipped: %s", exc)
         return {
             "papers_indexed": papers_count,
             "db_path": str(db_path),
