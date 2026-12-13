@@ -147,6 +147,31 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
 
 FIELD_BY_KEY: dict[str, FieldSpec] = {spec.key: spec for spec in FIELD_SPECS}
 
+#: Top-level ``paperforge.json`` object mapping paper key -> locked main-PDF
+#: locator (see ``worker.ocr_source``). Not a scalar FIELD_SPEC — it is a
+#: validated object field with its own get/set/unset API below, routed
+#: through the same ``_transaction`` writer as every other mutation.
+MAIN_PDF_LOCKS_KEY = "ocr_main_pdfs"
+
+
+def _main_pdf_locks_error(value: object) -> str | None:
+    """Return an error reason when an ``ocr_main_pdfs`` value is malformed."""
+    if not isinstance(value, dict):
+        return "must be an object mapping paper key -> locator"
+    for k, v in value.items():
+        if not isinstance(k, str) or not k.strip() or _is_secret_like(k):
+            return "keys must be non-empty paper keys"
+        if not isinstance(v, str) or not v.strip():
+            return f"locator for '{k}' must be a non-empty string"
+    return None
+
+
+def _normalized_main_pdf_locks(data: dict[str, Any]) -> dict[str, str]:
+    raw = data.get(MAIN_PDF_LOCKS_KEY)
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip() and str(v).strip()}
+
 
 # ---------------------------------------------------------------------------
 # Errors
@@ -433,6 +458,13 @@ def _classify_document(data: dict[str, Any], path: Path) -> ConfigValidation:
                                 ({"code": "config.invalid", "key": "vault_config",
                                   "reason": "must be an object"},), ())
 
+    if MAIN_PDF_LOCKS_KEY in data:
+        locks_err = _main_pdf_locks_error(data[MAIN_PDF_LOCKS_KEY])
+        if locks_err:
+            return ConfigValidation("invalid", None,
+                                    ({"code": "config.invalid", "key": MAIN_PDF_LOCKS_KEY,
+                                      "reason": locks_err},), ())
+
     for spec in FIELD_SPECS:
         stored = _lookup_stored(data, spec)
         if stored is None:
@@ -441,7 +473,7 @@ def _classify_document(data: dict[str, Any], path: Path) -> ConfigValidation:
         if err:
             errors.append({"code": "config.invalid", "key": spec.key, "reason": err})
 
-    top_keys = [k for k in data if k not in ("schema_version", "vault_config")]
+    top_keys = [k for k in data if k not in ("schema_version", "vault_config", MAIN_PDF_LOCKS_KEY)]
     for key in top_keys:
         if _is_secret_like(key):
             return ConfigValidation("invalid", None,
@@ -487,7 +519,7 @@ def _snapshot_from(data: dict[str, Any], revision: str, env: Mapping[str, str],
     warnings: list[str] = []
     unknown: list[str] = []
 
-    top_keys = [k for k in data if k not in ("schema_version", "vault_config")]
+    top_keys = [k for k in data if k not in ("schema_version", "vault_config", MAIN_PDF_LOCKS_KEY)]
     for key in top_keys:
         if _is_secret_like(key):
             raise ConfigError("config.secret_field", {"key": key})
@@ -697,6 +729,61 @@ def unset_config(vault: Path, key: str) -> MutationResult:
         if current is None:
             return False, data, ()
         _drop_stored(data, spec)
+        return True, data, ()
+
+    return _transaction(vault, _apply)
+
+
+def get_main_pdf_locks(vault: Path) -> dict[str, str]:
+    """Strictly read all ``ocr_main_pdfs`` locks (raises on invalid config)."""
+    load_config(vault)  # strict validation / fail-closed classification
+    path = vault / CONFIG_FILE
+    data, err, _revision = _read_document(path)
+    if err is not None or data is None:
+        raise ConfigError(err or "config.not_found", {"path": str(path)})
+    return _normalized_main_pdf_locks(data)
+
+
+def get_main_pdf_lock(vault: Path, key: str) -> str:
+    """Locked main-PDF locator for one paper key, or ``""`` when unlocked."""
+    return get_main_pdf_locks(vault).get(str(key).strip(), "")
+
+
+def set_main_pdf_lock(vault: Path, key: str, locator: str) -> MutationResult:
+    """Atomically lock one paper's main-PDF locator (same writer as set_config)."""
+    paper_key = str(key or "").strip()
+    lock_value = str(locator or "").strip()
+    if not paper_key or _is_secret_like(paper_key):
+        raise ConfigError("config.invalid", {"key": MAIN_PDF_LOCKS_KEY, "reason": "paper key must be non-empty"})
+    if not lock_value:
+        raise ConfigError("config.invalid", {"key": MAIN_PDF_LOCKS_KEY, "reason": "locator must be non-empty; use unset for removal"})
+
+    def _apply(data: dict[str, Any]) -> tuple[bool, dict[str, Any], tuple[str, ...]]:
+        locks = data.get(MAIN_PDF_LOCKS_KEY)
+        if not isinstance(locks, dict):
+            locks = {}
+            data[MAIN_PDF_LOCKS_KEY] = locks
+        if locks.get(paper_key) == lock_value:
+            return False, data, ()
+        locks[paper_key] = lock_value
+        return True, data, ()
+
+    return _transaction(vault, _apply)
+
+
+def unset_main_pdf_lock(vault: Path, key: str) -> MutationResult:
+    """Atomically remove one paper's main-PDF lock."""
+    paper_key = str(key or "").strip()
+    if not paper_key:
+        raise ConfigError("config.invalid", {"key": MAIN_PDF_LOCKS_KEY, "reason": "paper key must be non-empty"})
+
+    def _apply(data: dict[str, Any]) -> tuple[bool, dict[str, Any], tuple[str, ...]]:
+        locks = data.get(MAIN_PDF_LOCKS_KEY)
+        if not isinstance(locks, dict) or paper_key not in locks:
+            return False, data, ()
+        del locks[paper_key]
+        if not locks:
+            data.pop(MAIN_PDF_LOCKS_KEY, None)
         return True, data, ()
 
     return _transaction(vault, _apply)

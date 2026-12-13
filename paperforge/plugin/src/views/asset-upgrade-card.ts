@@ -32,9 +32,43 @@ export interface RenderAssetUpgradeCardOptions {
   onToggleQuarantine?: (open: boolean) => void;
   progress?: { current: number; total: number; key: string } | null;
   canStop?: boolean;
-  onStartUpgrade?: () => void;
+  /** Exact execution list when known; overrides the count for display too. */
+  upgradeKeys?: string[];
+  /** plan_complete===false: no dispatch affordance, only re-detect. */
+  planIncomplete?: boolean;
+  /** Non-fatal refresh error detail when catalog calibration failed. */
+  refreshError?: string;
+  onRedetect?: () => void;
+  onStartUpgrade?: (keys: string[]) => void;
   onStop?: () => void;
   onRetryQuarantined?: (keys?: string[]) => void;
+}
+
+export function updateAssetUpgradeProgress(
+  card: HTMLElement,
+  progress: RenderAssetUpgradeCardOptions["progress"]
+): void {
+  const meta = card.querySelector<HTMLElement>(
+    ".pf-asset-upgrade-progress-meta"
+  );
+  const fill = card.querySelector<HTMLElement>(".pf-asset-upgrade-bar-fill");
+  if (!meta || !fill) return;
+  const { current = 0, total = 0, key } = progress ?? {};
+  const known = total > 0 && current >= 0 && current <= total;
+  const pct = known ? Math.round((current / total) * 100) : 0;
+  meta.children[0].textContent =
+    (known ? `${current}/${total}` : t("activity_ocr")) +
+    (key ? ` — ${key}` : "");
+  meta.children[1].textContent = known ? `${pct}%` : "";
+  fill.style.width = known ? `${pct}%` : "";
+  fill.parentElement!.hidden = !known;
+  if (known) {
+    fill.setAttribute("aria-valuenow", String(current));
+    fill.setAttribute("aria-valuemax", String(total));
+  } else {
+    fill.removeAttribute("aria-valuenow");
+    fill.removeAttribute("aria-valuemax");
+  }
 }
 
 /**
@@ -47,11 +81,15 @@ export function renderAssetUpgradeCard(
 ): HTMLElement | null {
   const qItems = opts.quarantinedItems ?? [];
   const needsReOcr = opts.needsReOcrCount ?? 0;
+  const planIncomplete = opts.planIncomplete === true;
+  const upKeys = opts.upgradeKeys;
+  const shownUpgradeCount = upKeys ? upKeys.length : opts.localRebuildable;
   if (
     !opts.isRunning &&
-    opts.localRebuildable <= 0 &&
+    shownUpgradeCount <= 0 &&
     qItems.length === 0 &&
-    needsReOcr <= 0
+    needsReOcr <= 0 &&
+    !planIncomplete
   ) {
     return null;
   }
@@ -74,35 +112,15 @@ export function renderAssetUpgradeCard(
       text: t("ocr_local_upgrade_running"),
     });
 
-    const cur = Math.max(0, opts.progress?.current ?? 0);
-    const total = Math.max(
-      1,
-      opts.progress?.total ?? Math.max(1, opts.localRebuildable)
-    );
-    const pct = Math.min(100, Math.round((cur / total) * 100));
-    const keySuffix = opts.progress?.key ? ` — ${opts.progress.key}` : "";
-
     const metaRow = card.createDiv({ cls: "pf-asset-upgrade-progress-meta" });
-    metaRow.createSpan({
-      cls: "pf-tnum",
-      text: `${cur}/${total}${keySuffix}`,
-    });
-    metaRow.createSpan({
-      cls: "pf-asset-upgrade-pct pf-tnum",
-      text: `${pct}%`,
-    });
-
+    metaRow.createSpan({ cls: "pf-tnum" });
+    metaRow.createSpan({ cls: "pf-asset-upgrade-pct pf-tnum" });
     const bar = card.createDiv({ cls: "pf-asset-upgrade-bar" });
     bar.createDiv({
       cls: "pf-asset-upgrade-bar-fill",
-      attr: {
-        style: `width: ${pct}%`,
-        role: "progressbar",
-        "aria-valuenow": String(cur),
-        "aria-valuemin": "0",
-        "aria-valuemax": String(total),
-      },
+      attr: { role: "progressbar", "aria-valuemin": "0" },
     });
+    updateAssetUpgradeProgress(card, opts.progress);
 
     if (Array.isArray(opts.ruleDetails) && opts.ruleDetails.length > 0) {
       const isZh = t("nav_close") === "关闭";
@@ -140,7 +158,23 @@ export function renderAssetUpgradeCard(
   }
 
   const isZhCard = t("nav_close") === "关闭";
-  if (opts.localRebuildable > 0) {
+  if (planIncomplete) {
+    card.createEl("p", {
+      cls: "pf-asset-upgrade-desc",
+      text: opts.refreshError || t("ocr_plan_incomplete"),
+      attr: { "data-pf-testid": "ocr-plan-incomplete" },
+    });
+    if (opts.onRedetect) {
+      const actions = card.createDiv({ cls: "pf-asset-upgrade-actions" });
+      const btn = actions.createEl("button", {
+        cls: "pf-action-btn",
+        attr: { type: "button", "data-pf-testid": "ocr-plan-redetect" },
+        text: t("ocr_ws_redetect"),
+      });
+      btn.addEventListener("click", () => opts.onRedetect?.());
+    }
+  }
+  if (!planIncomplete && shownUpgradeCount > 0) {
     const head = card.createDiv({ cls: "pf-asset-upgrade-head" });
     setPfIcon(
       head.createSpan({ cls: "pf-asset-upgrade-icon" }),
@@ -150,10 +184,10 @@ export function renderAssetUpgradeCard(
     head.createSpan({
       cls: "pf-asset-upgrade-title pf-tnum",
       text: t("ocr_local_upgrade_title")
-        .replace("{stale}", String(opts.localRebuildable))
+        .replace("{stale}", String(shownUpgradeCount))
         .replace(
           "{total}",
-          String(Math.max(opts.totalPapers, opts.localRebuildable))
+          String(Math.max(opts.totalPapers, shownUpgradeCount))
         ),
     });
     if (opts.pipelineVersion) {
@@ -203,10 +237,14 @@ export function renderAssetUpgradeCard(
       attr: { type: "button" },
       text: t("ocr_local_upgrade_btn").replace(
         "{stale}",
-        String(opts.localRebuildable)
+        String(shownUpgradeCount)
       ),
     });
-    btn.addEventListener("click", () => opts.onStartUpgrade?.());
+    btn.disabled = upKeys !== undefined && upKeys.length === 0;
+    btn.addEventListener("click", () => {
+      if (btn.disabled) return;
+      opts.onStartUpgrade?.(upKeys ?? []);
+    });
   }
 
   if (qItems.length > 0 || needsReOcr > 0) {
@@ -235,7 +273,7 @@ export function renderAssetUpgradeCard(
       cls: "pf-asset-upgrade-quarantine-summary pf-tnum",
       text: summaryText,
     });
-    if (qItems.length > 0 && opts.onRetryQuarantined) {
+    if (qItems.length > 0 && opts.onRetryQuarantined && !planIncomplete) {
       const retryAllBtn = sumEl.createEl("button", {
         cls: "pf-asset-upgrade-retry-btn",
         attr: {
@@ -251,7 +289,7 @@ export function renderAssetUpgradeCard(
       });
     }
     const reOcrItems = opts.needsReOcrItems ?? [];
-    if (reOcrItems.length > 0 && opts.onReOcrNeeds) {
+    if (reOcrItems.length > 0 && opts.onReOcrNeeds && !planIncomplete) {
       const reOcrBtn = sumEl.createEl("button", {
         cls: "pf-asset-upgrade-retry-btn",
         attr: { type: "button", "data-pf-testid": "ocr-reocr-btn" },

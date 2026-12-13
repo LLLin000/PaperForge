@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import os
+import shutil
 import tempfile
 import time
 from pathlib import Path
@@ -31,13 +33,55 @@ def _atomic_replace_with_retry(tmp_path: Path, dst_path: Path, retries: int = 4)
             time.sleep(0.015 * (attempt + 1))
 
 
+MIN_FREE_SPACE_HEADROOM_BYTES = 4 * 1024 * 1024
+"""Minimum free-space reserve kept by ``require_free_space`` (4 MiB).
+
+Sized to one SQLite WAL autocheckpoint cycle (1000 pages x 4 KiB) plus
+write slack, so a bulk write admitted by the guard does not immediately
+ENOSPC on its first WAL flush. Rust mirrors this exact threshold.
+"""
+
+
+def require_free_space(
+    path: Path,
+    *,
+    required_bytes: int = 0,
+    headroom_bytes: int = MIN_FREE_SPACE_HEADROOM_BYTES,
+) -> None:
+    """Raise ``OSError(ENOSPC)`` if *path*'s volume has less than *required_bytes* free.
+
+    *path* need not exist: the nearest existing ancestor (or the file's
+    parent when *path* itself exists as a file) determines the volume.
+    This is the write-before-space guard for bulk migration/index/embedding
+    writes — callers pass the bytes about to be written so a full disk
+    fails before any file is touched, never mid-write.
+    """
+    target = Path(path)
+    anchor = target
+    while not anchor.exists():
+        parent = anchor.parent
+        if parent == anchor:
+            break
+        anchor = parent
+    if anchor.is_file():
+        anchor = anchor.parent
+    free = int(shutil.disk_usage(str(anchor)).free)
+    required = max(int(required_bytes), 0) + max(int(headroom_bytes), 0)
+    if required > free:
+        raise OSError(
+            errno.ENOSPC,
+            f"No space left on device: need {required} bytes, only {free} bytes free",
+            str(target),
+        )
+
+
 def read_json(path: Path) -> Any:
     """Read and parse a JSON file."""
     return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _preserve_or_default_posix_mode(tmp_path: Path, dst_path: Path) -> None:
-    """Ensure ``mkstemp`` (0600) preserves existing mode or respects umask on macOS/Linux."""
+    """Ensure mkstemp (0600) preserves existing mode or respects umask on macOS/Linux."""
     if _IS_WINDOWS:
         return
     try:
@@ -55,6 +99,9 @@ def _preserve_or_default_posix_mode(tmp_path: Path, dst_path: Path) -> None:
 def write_text_atomic(path: Path, text: str, *, newline: str | None = None) -> None:
     """Write text atomically (random sibling temp + fsync + POSIX mode + replace)."""
     path = Path(path)
+    # headroom_bytes=0: tiny config/journal writes must land whenever the
+    # payload itself fits, so recovery/unlock is never sealed by the reserve.
+    require_free_space(path, required_bytes=len(text.encode("utf-8")), headroom_bytes=0)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_str)
@@ -76,6 +123,7 @@ def write_text_atomic(path: Path, text: str, *, newline: str | None = None) -> N
 def write_bytes_atomic(path: Path, data: bytes) -> None:
     """Write raw bytes atomically (random sibling temp + fsync + POSIX mode + replace)."""
     path = Path(path)
+    require_free_space(path, required_bytes=len(data), headroom_bytes=0)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_str)

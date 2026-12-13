@@ -12,7 +12,8 @@ def _minimal_results() -> list[dict]:
                 "height": 800,
                 "parsing_res_list": [
                     {"block_label": "doc_title", "block_content": "Example", "block_bbox": [0, 0, 100, 20], "block_order": 0},
-                    {"block_label": "text", "block_content": "Body", "block_bbox": [0, 40, 100, 80], "block_order": 1},
+                    {"block_label": "paragraph_title", "block_content": "1. Methods", "block_bbox": [0, 22, 100, 38], "block_order": 1},
+                    {"block_label": "text", "block_content": "Body paragraph with sufficient clinical detail for fulltext acceptance validation. " * 9, "block_bbox": [0, 40, 100, 80], "block_order": 2},
                 ],
             }
         }]

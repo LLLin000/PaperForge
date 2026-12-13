@@ -272,6 +272,44 @@ def resolve_junction(path: Path) -> Path:
     return path
 
 
+_PAGE_COUNT_CACHE: dict[tuple[str, int, int], int] = {}
+
+
+def pdf_page_count(pdf_path: Path) -> int:
+    """Page count of a readable PDF, stat-cached in-process; 0 when unverifiable."""
+    try:
+        st = pdf_path.stat()
+        cache_key = (str(pdf_path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return 0
+    cached = _PAGE_COUNT_CACHE.get(cache_key)
+    if cached:
+        return cached
+    try:
+        import pymupdf
+
+        with pymupdf.open(str(pdf_path)) as doc:
+            pages = int(doc.page_count or 0)
+    except Exception:  # noqa: BLE001 — unreadable files are not PDF evidence
+        return 0
+    if pages > 0:
+        if len(_PAGE_COUNT_CACHE) >= 4096:
+            _PAGE_COUNT_CACHE.clear()
+        _PAGE_COUNT_CACHE[cache_key] = pages
+    return pages
+
+
+def cached_pdf_fingerprint(pdf_path: Path) -> str:
+    """``sha256:<hex>`` via the shared stat cache, or ``"unknown"`` when unreadable."""
+    try:
+        from paperforge.core.stat_cache import cached_sha256_hex
+
+        digest = cached_sha256_hex(pdf_path)
+    except OSError:
+        return "unknown"
+    return f"sha256:{digest}" if digest else "unknown"
+
+
 def is_valid_pdf(path: Path) -> bool:
     """Check if path points to an existing, non-empty, regular file in one syscall."""
     try:

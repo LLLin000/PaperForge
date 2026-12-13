@@ -121,6 +121,19 @@ export interface ProbeEnvelope {
   };
   /** Saved OCR evidence only; never establishes local worker ownership. */
   historical_activity?: { current: number; total: number; unsettled: number };
+  /** #13: canonical OCR counts. with_pdf is the only honest denominator;
+   * no_pdf rows are excluded from pending and reported separately. */
+  ocr_counts?: {
+    total_rows: number;
+    with_pdf: number;
+    no_pdf: number;
+    parsed: number;
+    pending: number;
+    failed: number;
+    local_rebuildable: number;
+    source_conflict?: number;
+    pdf_missing?: number;
+  };
   items?: MaintenanceItem[];
   /* #135: structured module facts for the settings panel — the single
      source of truth for info-card rows (api key, db, build progress). */
@@ -131,6 +144,140 @@ export interface ProbeEnvelope {
     paper_count_index?: number;
     build_state?: { status?: string; current?: number; total?: number };
   };
+}
+
+/** Rust `ocr.upgrades` per-paper state (shared DTO). `action` is the only
+ * dispatch authority: upload/retry → cloud OCR, rebuild → local derived
+ * rebuild, everything else must not be dispatched. */
+export type OcrPaperStateKind =
+  | "no_pdf"
+  | "pdf_missing"
+  | "source_conflict"
+  | "source_unknown"
+  | "catalog_refresh_pending"
+  | "unconfirmed"
+  | "submitted"
+  | "running"
+  | "download_pending"
+  | "blocked"
+  | "failed"
+  | "quarantined"
+  | "retry_pending"
+  | "local_rebuild"
+  | "needs_ocr"
+  | "needs_re_ocr"
+  | "quality_warning"
+  | "current";
+export type OcrPaperStateAction =
+  | "none"
+  | "resolve_pdf"
+  | "review_source"
+  | "check_submission"
+  | "resume"
+  | "download"
+  | "retry"
+  | "rebuild"
+  | "upload";
+
+export interface OcrPaperStateDto {
+  state: OcrPaperStateKind | string;
+  action: OcrPaperStateAction | string;
+  reason: string;
+}
+
+export interface OcrPlanLike {
+  plan_complete?: boolean;
+  derived_only_keys?: string[];
+  needs_re_ocr_items?: { zotero_key: string }[];
+  paper_states?: Record<
+    string,
+    { state?: string; action?: string; reason?: string } | undefined
+  >;
+}
+
+/** Exact local-rebuild list. An incomplete plan yields no list — callers
+ * must re-detect, never fall back to counts or scope=all. Old daemons
+ * (plan_complete absent) keep their derived_only_keys as-is. */
+export function exactDerivedOnlyKeys(
+  report: OcrPlanLike | null | undefined
+): string[] {
+  if (!report || report.plan_complete === false) return [];
+  const seen = new Set<string>();
+  for (const k of report.derived_only_keys ?? []) {
+    if (k) seen.add(k);
+  }
+  return [...seen];
+}
+
+const SOURCE_BLOCKED_STATES = new Set([
+  "no_pdf",
+  "pdf_missing",
+  "source_conflict",
+  "source_unknown",
+  "catalog_refresh_pending",
+]);
+
+/** Exact re-upload list (never first-upload papers). When paper_states
+ * is present the mapping is strict: only state=needs_re_ocr qualifies
+ * (unmapped or first-upload needs_ocr items are excluded). Without any
+ * mapping (old daemon) the legacy items list is trusted as-is. */
+export function exactNeedsReOcrKeys(
+  report: OcrPlanLike | null | undefined
+): string[] {
+  if (!report || report.plan_complete === false) return [];
+  const states = report.paper_states;
+  const hasMapping = !!states && Object.keys(states).length > 0;
+  const seen = new Set<string>();
+  for (const item of report.needs_re_ocr_items ?? []) {
+    const key = item?.zotero_key;
+    if (!key || seen.has(key)) continue;
+    const st = states?.[key];
+    if (hasMapping) {
+      if (st?.state !== "needs_re_ocr") continue;
+    } else if (st?.state && SOURCE_BLOCKED_STATES.has(st.state)) {
+      continue;
+    }
+    seen.add(key);
+  }
+  return [...seen];
+}
+
+export type OcrRunMode = "run" | "redo";
+
+/** Only an explicit replacement plan may discard prior OCR output. */
+export function ocrStateBlocksRun(
+  ps: { state?: string; action?: string } | undefined | null,
+  mode: OcrRunMode = "run"
+): boolean {
+  if (!ps) return false;
+  if (ps.action) {
+    if (ps.action === "upload")
+      return ps.state === "needs_re_ocr" ? mode !== "redo" : mode !== "run";
+    if (ps.action === "retry")
+      return mode !== "run" || ps.state === "quarantined";
+    if (ps.action === "resume" || ps.action === "download")
+      return mode !== "run";
+    return true;
+  }
+  return (
+    SOURCE_BLOCKED_STATES.has(ps.state ?? "") ||
+    ps.state === "unconfirmed" ||
+    ps.state === "submitted" ||
+    ps.state === "running" ||
+    ps.state === "download_pending" ||
+    ps.state === "blocked" ||
+    ps.state === "quarantined" ||
+    ps.state === "local_rebuild" ||
+    ps.state === "current"
+  );
+}
+
+export function ocrStateBlocksRebuild(
+  ps: { state?: string; action?: string } | undefined | null
+): boolean {
+  if (!ps) return false;
+  if (ps.action) return ps.action !== "rebuild";
+  return ps.state !== "local_rebuild";
 }
 
 export interface ProbeAllEnvelope {

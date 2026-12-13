@@ -402,3 +402,37 @@ def test_scan_vault_identities_prefers_real_domain_over_generic_root_folder(tmp_
     assert scan.workspaces["DUP00001"].domain == "运动医学"
     assert scan.workspaces["DUP00001"].workspace_dir == real_ws
     assert "DUP00001" in scan.duplicate_workspaces
+
+
+def test_nopdf_paper_gets_nopdf_salvage_action_not_re_ocr_needed(tmp_path: Path) -> None:
+    from paperforge.materialization.ocr import assess_ocr_bundle_atoms
+    from paperforge.memory.db import get_connection, get_memory_db_path
+    from paperforge.memory.schema import ensure_schema
+    from paperforge.services.vault_engine import _engine_root
+
+    canonical_test_config(tmp_path)
+    paper_dir = _engine_root(tmp_path) / "ocr" / "NOPDF99"
+    paper_dir.mkdir(parents=True)
+    (paper_dir / "meta.json").write_text(
+        json.dumps({"zotero_key": "NOPDF99", "ocr_status": "nopdf"}),
+        encoding="utf-8",
+    )
+
+    rep = assess_ocr_bundle_atoms(paper_dir)
+    assert rep["salvage_action"] == "nopdf"
+    assert rep["derived_defects"] == []
+
+    db_path = get_memory_db_path(tmp_path)
+    conn = get_connection(db_path)
+    try:
+        ensure_schema(conn)
+        conn.execute(
+            "INSERT INTO papers(zotero_key, title, has_pdf, ocr_status) VALUES ('NOPDF99', 'No PDF Paper', 0, 'pending')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    res = sync_ocr_catalog(tmp_path, keys=["NOPDF99"])
+    assert res["counts"].get("nopdf") == 1
+    assert res["counts"].get("re_ocr_needed", 0) == 0

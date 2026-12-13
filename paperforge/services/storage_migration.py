@@ -25,7 +25,7 @@ from paperforge.core.fs_safe import (
     safe_iterdir,
     try_atomic_dir_rename,
 )
-from paperforge.core.io import write_bytes_atomic, write_json_atomic, write_text_atomic
+from paperforge.core.io import require_free_space, write_bytes_atomic, write_json_atomic, write_text_atomic
 from paperforge.worker.asset_index import cleanup_or_preserve_workspace_fulltext, sync_workspace_visual_assets
 
 logger = logging.getLogger(__name__)
@@ -141,6 +141,12 @@ def _score_formal_index_richness(idx_path: Path) -> tuple[int, int]:
         return (0, 0)
 
 
+def _copy2_guarded(src_path: Path, dst_path: Path) -> None:
+    """Copy only after verifying free space for the full source file."""
+    require_free_space(dst_path, required_bytes=int(src_path.stat().st_size))
+    shutil.copy2(str(src_path), str(dst_path))
+
+
 def _unique_dest_path(dest_dir: Path, filename: str) -> Path:
     """Return a non-colliding path inside *dest_dir*."""
     dest = dest_dir / filename
@@ -165,9 +171,9 @@ def _merge_jsonl_by_id(
         jsonl_bak_dir = conflict_backup_dir / "jsonl_merge"
         jsonl_bak_dir.mkdir(parents=True, exist_ok=True)
         if safe_is_file(dst_path):
-            shutil.copy2(str(dst_path), str(_unique_dest_path(jsonl_bak_dir, f"dst__{dst_path.name}")))
+            _copy2_guarded(dst_path, _unique_dest_path(jsonl_bak_dir, f"dst__{dst_path.name}"))
         if safe_is_file(src_path):
-            shutil.copy2(str(src_path), str(_unique_dest_path(jsonl_bak_dir, f"src__{src_path.name}")))
+            _copy2_guarded(src_path, _unique_dest_path(jsonl_bak_dir, f"src__{src_path.name}"))
 
     merged: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -303,6 +309,7 @@ def _move_file_safe(src_file: Path, dst_file: Path, *, retries: int = 8, delay_s
             if exc.errno != errno.EXDEV:
                 raise
             tmp_dst = dst_file.with_name(f".{dst_file.name}.pfmove.tmp")
+            require_free_space(tmp_dst, required_bytes=int(src_file.stat().st_size))
             shutil.copy2(str(src_file), str(tmp_dst))
             os.replace(str(tmp_dst), str(dst_file))
             src_file.unlink()

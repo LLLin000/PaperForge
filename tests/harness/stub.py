@@ -106,6 +106,38 @@ class _Handler(BaseHTTPRequestHandler):
         self._json({"error": "not found"}, status=404)
 
 
+def _slice_payload_pages(raw: list[Any], pages: int | None) -> list[Any]:
+    """Slice a PaddleOCR payload list to at most ``pages`` layout pages."""
+    if not pages:
+        return raw
+    if not any(isinstance(item, dict) and isinstance(item.get("layoutParsingResults"), list) for item in raw):
+        return raw[:pages]
+    sliced: list[Any] = []
+    remaining = pages
+    for item in raw:
+        if remaining <= 0:
+            break
+        if not isinstance(item, dict) or not isinstance(item.get("layoutParsingResults"), list):
+            sliced.append(item)
+            continue
+        lpr = item["layoutParsingResults"]
+        take = lpr[:remaining]
+        if not take:
+            continue
+        chunk = dict(item)
+        chunk["layoutParsingResults"] = take
+        data_info = item.get("dataInfo")
+        if isinstance(data_info, dict):
+            di = dict(data_info)
+            di["numPages"] = len(take)
+            if isinstance(di.get("pages"), list):
+                di["pages"] = di["pages"][: len(take)]
+            chunk["dataInfo"] = di
+        sliced.append(chunk)
+        remaining -= len(take)
+    return sliced
+
+
 class OcrStub:
     """A scripted provider: every paper's outcome is decided here, not by luck."""
 
@@ -132,7 +164,7 @@ class OcrStub:
         raw: Any = json.loads(source.read_text(encoding="utf-8"))
         if not isinstance(raw, list):
             raise ValueError(f"payload must be a list of pages: {source}")
-        self._pages: list[Any] = raw[:pages] if pages else raw
+        self._pages: list[Any] = _slice_payload_pages(raw, pages)
         self.counts: dict[str, int] = {}
         self.requests: list[dict[str, str]] = []
         self._jobs: dict[str, str] = {}

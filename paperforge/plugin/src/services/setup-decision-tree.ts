@@ -54,7 +54,8 @@ export type SetupDecisionActionKind =
   | "repair_engine"
   | "connect_zotero"
   | "retry_sync"
-  | "resume_heal";
+  | "resume_heal"
+  | "open_library";
 
 export interface SetupDecisionAction {
   kind: SetupDecisionActionKind;
@@ -108,6 +109,13 @@ export interface SetupDecisionInput {
   healDetail?: string | null;
   healPending?: boolean;
   heavyCutoverPending?: boolean;
+  /** True when the in-flight engine install is a detached installer process:
+   * the hero can only stop watching it, never cancel it. */
+  installWatchOnly?: boolean;
+  /** Papers with a readable local PDF (base snapshot), when available. */
+  pdfReadableCount?: number | null;
+  /** Imported papers without a local PDF (base snapshot), when available. */
+  pdfMissingCount?: number | null;
 }
 
 const STAGE_ORDER: Record<string, number> = {
@@ -218,7 +226,14 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
         elapsed: input.progressElapsedText || undefined,
       },
       primaryAction: input.canCancelInstall
-        ? { kind: "cancel_install", label: t("wizard_cancel") }
+        ? {
+            kind: "cancel_install",
+            // Same semantics as the installation detail page: a detached
+            // installer can only be stopped watching, never cancelled.
+            label: input.installWatchOnly
+              ? t("runtime_stop_watching_btn")
+              : t("runtime_cancel_install_btn"),
+          }
         : undefined,
     };
   }
@@ -317,7 +332,7 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
       body,
       primaryAction: {
         kind: "start_setup_step1",
-        label: t("cc_start_setup"),
+        label: t("dt_btn_install_engine"),
       },
     };
   }
@@ -383,6 +398,22 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
   // 6-heavy. Basic cutover done, heavy dirs still pending — even if the banner
   // was dismissed or provenance flips to needs_upgrade=false, never say "ready".
   if (heavyCutoverPending) {
+    // The user deferred the final folder move for this session: say so
+    // plainly — notes stay readable, sync is paused — with a resume entry,
+    // instead of re-showing the same upgrade prompt minus its defer button.
+    if (input.upgradeBannerDismissed) {
+      return {
+        id: "legacy_vault_deferred",
+        badgeCls: "checking",
+        badgeText: t("dt_badge_compat_mode"),
+        title: t("dt_heavy_deferred_title"),
+        body: t("dt_heavy_deferred_body"),
+        primaryAction: {
+          kind: "open_vault_upgrade",
+          label: t("upgrade_banner_open"),
+        },
+      };
+    }
     return {
       id: "legacy_vault_upgrade",
       badgeCls: "attention",
@@ -572,16 +603,49 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
     };
   }
 
-  // 9. Ready!
-  const title =
-    typeof input.paperCount === "number" && input.paperCount > 0
-      ? t("dt_ready_with_count").replace("{count}", String(input.paperCount))
-      : t("cc_summary_ready");
+  // 9. Ready — engine available AND library synced. Say exactly what is
+  // true: imported counts (and readable-PDF counts, where the snapshot has
+  // them), and offer the read action instead of a blanket "ready".
+  const imported =
+    typeof input.paperCount === "number" ? input.paperCount : null;
+  const pdfReadable =
+    typeof input.pdfReadableCount === "number" ? input.pdfReadableCount : null;
+  const pdfMissing =
+    typeof input.pdfMissingCount === "number" ? input.pdfMissingCount : null;
+  if (imported !== null && imported > 0) {
+    const body =
+      pdfReadable !== null && pdfMissing !== null
+        ? t("dt_ready_body_counts")
+            .replace("{imported}", String(imported))
+            .replace("{pdf}", String(pdfReadable))
+            .replace("{missing}", String(pdfMissing))
+        : t("dt_ready_body");
+    return {
+      id: "ready",
+      badgeCls: "ready",
+      badgeText: t("cc_badge_ready"),
+      title: t("dt_ready_imported_title").replace("{count}", String(imported)),
+      body,
+      primaryAction: {
+        kind: "open_library",
+        label: t("dt_btn_open_library"),
+      },
+    };
+  }
+  if (imported === 0) {
+    return {
+      id: "ready",
+      badgeCls: "ready",
+      badgeText: t("cc_badge_ready"),
+      title: t("dt_ready_empty_title"),
+      body: t("dt_ready_empty_body"),
+    };
+  }
   return {
     id: "ready",
     badgeCls: "ready",
     badgeText: t("cc_badge_ready"),
-    title,
-    body: t("cc_summary_ready_body"),
+    title: t("dt_ready_engine_title"),
+    body: t("dt_ready_body"),
   };
 }

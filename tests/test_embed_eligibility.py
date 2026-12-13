@@ -151,3 +151,16 @@ def test_build_and_resume_share_one_selector(tmp_path: Path) -> None:
     assert src_all.count("select_embedding_candidates(") <= 3, (
         "one selector, used by build/resume/progress — no parallel logic"
     )
+
+
+def test_stale_retrieval_tracked_when_ocr_current(tmp_path: Path) -> None:
+    """ocr=current + retrieval=stale must surface in stale_retrieval so embed build can refresh it."""
+    from paperforge.services.embedding import select_embedding_candidates
+
+    vault = _make_vault(tmp_path, keys=("STALE1",))
+    _seed_units(vault, ("STALE1",))
+    _drop_manifest(vault, "STALE1")
+    cand = select_embedding_candidates(vault, keys=["STALE1"])
+    assert cand["eligible"] == []
+    assert cand["not_ready"] == ["STALE1"]
+    assert cand["stale_retrieval"] == ["STALE1"]

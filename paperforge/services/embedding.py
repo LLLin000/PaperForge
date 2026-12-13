@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 from paperforge import __version__ as PF_VERSION
 from paperforge.core.errors import ErrorCode
+from paperforge.core.io import require_free_space
 from paperforge.core.result import PFError, PFResult
 from paperforge.credentials import CredentialError
 from paperforge.embedding import (
@@ -56,6 +57,19 @@ from paperforge.worker._progress import progress_bar
 from paperforge.worker.asset_index import read_index
 
 logger = logging.getLogger(__name__)
+
+
+def _db_and_wal_bytes(db_path: Path) -> int:
+    """Bytes held by a DB file plus its WAL/SHM sidecars (snapshot estimate)."""
+    total = 0
+    for suffix in ("", "-wal", "-shm"):
+        sidecar = Path(f"{db_path}{suffix}") if suffix else db_path
+        try:
+            if sidecar.exists():
+                total += int(sidecar.stat().st_size)
+        except OSError:
+            continue
+    return total
 
 # M3: moved from commands/embed.py — worker pool bound for parallel chunking.
 PR9B_MAX_WORKERS = 4
@@ -149,11 +163,14 @@ def select_embedding_candidates(vault: Path, keys: list[str] | None = None) -> d
     eligible: list[str] = []
     no_content: list[str] = []
     not_ready: list[str] = []
+    stale_retrieval: list[str] = []
     current_vectors: list[str] = []
     for key in keys if keys is not None else sorted(papers):
         state = papers.get(key, {})
         if state.get("retrieval") != "current":
             not_ready.append(key)
+            if state.get("ocr") == "current" and state.get("retrieval") in ("stale", "missing"):
+                stale_retrieval.append(key)
         elif unit_counts.get(key, 0) == 0:
             no_content.append(key)
         else:
@@ -164,6 +181,7 @@ def select_embedding_candidates(vault: Path, keys: list[str] | None = None) -> d
         "eligible": eligible,
         "no_content": no_content,
         "not_ready": not_ready,
+        "stale_retrieval": stale_retrieval,
         "current_vectors": current_vectors,
     }
 
@@ -356,9 +374,40 @@ def run_embedding_build(
     (current + indexable content); ocr_status == 'done' is NEVER consulted
     (no_content = satisfied terminal, not_ready must not be embedded)."""
 
-    _cand = select_embedding_candidates(
-        vault, keys or [e.get("zotero_key") for e in items if e.get("zotero_key")]
-    )
+    _target_keys = keys or [e.get("zotero_key") for e in items if e.get("zotero_key")]
+    _cand = select_embedding_candidates(vault, _target_keys)
+    _stale_ret = list(_cand.get("stale_retrieval") or ())
+    _hash_stale = False
+    if keys is None:
+        try:
+            from paperforge.memory.query import get_memory_status
+
+            _mem_st = get_memory_status(vault)
+            _hash_stale = bool(
+                _mem_st.get("db_exists")
+                and _mem_st.get("schema_ok")
+                and not _mem_st.get("hash_match")
+            )
+        except Exception:
+            _hash_stale = False
+    if keys is None and (_stale_ret or (_hash_stale and not _cand.get("eligible"))):
+        try:
+            from paperforge.memory.builder import build_for_keys
+
+            build_for_keys(vault, keys=None, bump_seq=False)
+            _reselect = select_embedding_candidates
+            _cand = _reselect(vault, _target_keys)
+        except Exception as exc:
+            logger.warning("Pre-embed full retrieval refresh failed: %s", exc)
+    elif _stale_ret:
+        try:
+            from paperforge.memory.builder import build_for_keys
+
+            build_for_keys(vault, keys=_stale_ret, bump_seq=False)
+            _reselect = select_embedding_candidates
+            _cand = _reselect(vault, _target_keys)
+        except Exception as exc:
+            logger.warning("Pre-embed retrieval refresh failed for %d keys: %s", len(_stale_ret), exc)
     _eligible = set(_cand["eligible"])
     candidates = [e for e in items if e.get("zotero_key") in _eligible]
     _all_eligible_total = len(candidates)
@@ -767,6 +816,10 @@ def run_embedding_build(
             else:
                 # D6: unconditional stale-candidate cleanup (no build_state dependency)
                 _shadow.cleanup_stale()
+                require_free_space(
+                    _target.vector_path,
+                    required_bytes=_db_and_wal_bytes(_db_path),
+                )
                 _shadow.prepare()
                 _candidate_conn = _shadow.candidate_conn()
                 try:
@@ -805,6 +858,10 @@ def run_embedding_build(
             import datetime as _dt_mod
             _ts = _dt_mod.datetime.now(_dt_mod.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             _rebuild_backup_path = _db_path.with_name(f"paperforge.pre-rebuild-{_ts}.db")
+            require_free_space(
+                _rebuild_backup_path,
+                required_bytes=_db_and_wal_bytes(_db_path),
+            )
 
             import sqlite3 as _sqlite3
             _src_conn = _sqlite3.connect(str(_db_path))

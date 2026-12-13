@@ -325,7 +325,7 @@ describe("single-owner runtime installer & daemon UI progress", () => {
 
     await vi.advanceTimersByTimeAsync(3100);
     expect((tab as any)._runtimePollTimer).not.toBeNull();
-    expect((tab as any).display).toHaveBeenCalled();
+    expect((tab as any)._setupOperation).toBe("running");
 
     // Advance start offset to a fresh run and append a real step failure without lock contention.
     (tab as any)._installerLogStartOffset = (
@@ -661,7 +661,13 @@ describe("single-owner runtime installer & daemon UI progress", () => {
     const t1 = makeTab({ hasDaemonRpc: true });
     (t1.tab as any)._runtimeStatusVersion = "2.0.11";
     (t1.tab as any)._runtimeStatus = { runtime_ready: false };
-    (t1.tab as any)._zoteroDetectData = { found: true, total_papers: 12 };
+    (t1.tab as any)._zoteroDetectData = {
+      found: true,
+      total_papers: 12,
+      collections: [],
+    };
+    (t1.tab as any).plugin.settings.zotero_selected_collections = ["*"];
+    (t1.tab as any)._zoteroDetectRan = true;
     const w1 = document.createElement("div");
     (t1.tab as any)._renderExpressSetup(w1, false);
     const btn1 = getPrimaryFooterBtn(w1);

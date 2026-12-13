@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import canonical_test_config
+from tests.conftest import add_ocr_test_pdf, canonical_test_config
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -33,11 +33,12 @@ def _make_ocr_meta(ocr_root: Path, key: str, status: str = "done") -> dict:
     meta_dir = ocr_root / key
     meta_dir.mkdir(parents=True, exist_ok=True)
     (meta_dir / "images").mkdir(exist_ok=True)
+    pdf = add_ocr_test_pdf(ocr_root.parents[2], key, pages=5)
     meta = {
         "zotero_key": key,
         "ocr_status": status,
         "ocr_provider": "PaddleOCR-VL-1.6",
-        "source_pdf": f"some/path/{key}.pdf",
+        "source_pdf": str(pdf),
         "ocr_job_id": "job-123",
         "ocr_started_at": "2025-01-01T00:00:00",
         "ocr_finished_at": "2025-01-01T01:00:00",
@@ -203,7 +204,23 @@ def test_ocr_redo_rebuilds_phase3_artifacts(tmp_path) -> None:
         encoding="utf-8",
     )
 
-    postprocess_ocr_result(vault, "REDO003", [])
+    _body = "Body text for postprocess fixture. " * 30
+
+    def _page() -> dict:
+        return {
+            "prunedResult": {
+                "width": 1224,
+                "height": 1584,
+                "parsing_res_list": [
+                    {"block_id": 1, "block_label": "doc_title", "block_content": "Fixture Title", "block_bbox": [0, 0, 200, 40], "block_order": 0},
+                    {"block_id": 2, "block_label": "text", "block_content": _body, "block_bbox": [0, 80, 200, 160], "block_order": 1},
+                    {"block_id": 3, "block_label": "image", "block_content": "", "block_bbox": [200, 200, 600, 600], "block_order": 2},
+                    {"block_id": 4, "block_label": "table", "block_content": "c1|c2", "block_bbox": [100, 700, 900, 1000], "block_order": 3},
+                ],
+            }
+        }
+
+    postprocess_ocr_result(vault, "REDO003", [{"layoutParsingResults": [_page(), _page()]}])
 
     # Phase 3 artifacts should exist
     assert (ocr_dir / "render" / "fulltext.md").exists(), "render/fulltext.md missing after redo"
@@ -244,7 +261,19 @@ class TestRedoBackupSafety:
 
         # Create some artifacts that would exist in a real OCR output
         paper_dir = ocr_root / key
-        (paper_dir / "fulltext.md").write_text("# Original Fulltext\n\nOld content.", encoding="utf-8")
+        (paper_dir / "fulltext.md").write_text(
+            "# Original Fulltext\n\nOld content.\n"
+            + "x" * 600
+            + "\n"
+            + "\n".join(f"<!-- page {i} -->" for i in range(1, 6)),
+            encoding="utf-8",
+        )
+        json_dir = paper_dir / "json"
+        json_dir.mkdir(exist_ok=True)
+        (json_dir / "result.json").write_text(
+            '{"blocks": [' + ",".join("{}" for _ in range(400)) + "]}",
+            encoding="utf-8",
+        )
         render_dir = paper_dir / "render"
         render_dir.mkdir()
         (render_dir / "fulltext.md").write_text("# Original Render", encoding="utf-8")
@@ -278,7 +307,19 @@ def _make_redo_paper(vault, ocr_root, lit_dir, key, *, ws_fulltext: str = "# Wor
     meta = _make_ocr_meta(ocr_root, key, status="done")
     note = _make_library_note(lit_dir, key, ocr_redo=True, ocr_status="done")
     paper_dir = ocr_root / key
-    (paper_dir / "fulltext.md").write_text(f"# Original {key}", encoding="utf-8")
+    (paper_dir / "fulltext.md").write_text(
+        f"# Original {key}\n"
+        + "x" * 600
+        + "\n"
+        + "\n".join(f"<!-- page {i} -->" for i in range(1, 6)),
+        encoding="utf-8",
+    )
+    json_dir = paper_dir / "json"
+    json_dir.mkdir(exist_ok=True)
+    (json_dir / "result.json").write_text(
+        '{"blocks": [' + ",".join("{}" for _ in range(400)) + "]}",
+        encoding="utf-8",
+    )
     ws_dir = lit_dir / "test_domain" / f"{key} - workspace"
     ws_dir.mkdir(exist_ok=True)
     (ws_dir / "fulltext.md").write_text(ws_fulltext, encoding="utf-8")

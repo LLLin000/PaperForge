@@ -108,6 +108,12 @@ def _mock_run_ocr(monkeypatch) -> None:
         return 0
 
     monkeypatch.setattr("paperforge.worker.ocr.run_ocr", _fake_run_ocr)
+    # Redo transaction gates on source_issue + free space before deleting;
+    # fixture vaults have a valid source by construction.
+    monkeypatch.setattr("paperforge.worker.ocr.source_issue", lambda _v, _k: "")
+    monkeypatch.setattr(
+        "paperforge.worker.ocr.require_free_space", lambda _p, *, required_bytes=0: None
+    )
 
 
 def _mock_validate_ocr_meta(monkeypatch) -> None:

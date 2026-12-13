@@ -47,7 +47,7 @@ from paperforge.adapters.obsidian_frontmatter import (
     split_frontmatter_block,
 )
 from paperforge.config import paperforge_paths
-from paperforge.core.io import write_text_atomic
+from paperforge.core.io import require_free_space, write_text_atomic
 from paperforge.core.stat_cache import RACY_WINDOW_NS
 
 logger = logging.getLogger(__name__)
@@ -72,6 +72,12 @@ def _index_lock(path: Path) -> filelock.FileLock:
     return filelock.FileLock(path.with_suffix(".json.lock"), timeout=LOCK_TIMEOUT)
 
 
+def _copy2_guarded(src: Path, dst: Path) -> None:
+    """Copy *src* to *dst* only after verifying free space for the full file."""
+    require_free_space(dst, required_bytes=int(src.stat().st_size))
+    shutil.copy2(str(src), str(dst))
+
+
 def mutate_index(vault: Path, mutator) -> bool:
     """Read, mutate, and write the canonical index under one lock."""
     path = get_index_path(vault)
@@ -91,9 +97,11 @@ def mutate_index(vault: Path, mutator) -> bool:
         if updated is None:
             return False
 
+        payload = json.dumps(updated, ensure_ascii=False, indent=2)
+        require_free_space(path, required_bytes=len(payload.encode("utf-8")))
         tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False, dir=path.parent)
         try:
-            json.dump(updated, tmp, ensure_ascii=False, indent=2)
+            tmp.write(payload)
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp.close()
@@ -188,6 +196,8 @@ def atomic_write_index(path: Path, data: dict) -> None:
         filelock.Timeout: If the lock cannot be acquired within
             *LOCK_TIMEOUT* seconds.
     """
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    require_free_space(path, required_bytes=len(payload.encode("utf-8")))
     path.parent.mkdir(parents=True, exist_ok=True)
 
     with _index_lock(path):
@@ -199,7 +209,7 @@ def atomic_write_index(path: Path, data: dict) -> None:
                 delete=False,
                 dir=path.parent,
             )
-            json.dump(data, tmp, ensure_ascii=False, indent=2)
+            tmp.write(payload)
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp.close()
@@ -297,7 +307,7 @@ def migrate_legacy_index(vault: Path) -> bool:
         return False
 
     bak_path = path.with_suffix(".json.bak")
-    shutil.copy2(str(path), str(bak_path))
+    _copy2_guarded(path, bak_path)
     logger.info("Legacy format detected at %s, backed up to %s", path, bak_path)
     # #137: human logs -> stderr; stdout carries machine output only.
     print(f"Legacy format detected at {path}, backed up to {bak_path}", file=sys.stderr)
@@ -355,14 +365,6 @@ def _build_entry(
     key = item["key"]
     collection_meta = collection_fields(item.get("collections", []))
     pdf_attachments = [a for a in item.get("attachments", []) if a.get("contentType") == "application/pdf"]
-    # #135: the canonical index must pick the SAME main PDF as the paper DB —
-    # identify_main_pdf (title=="PDF" > largest > shortest > first), never
-    # blindly attachments[0] (a paper with two PDFs would surface a
-    # different one in the dashboard than in paper-status).
-    from paperforge.adapters.bbt import identify_main_pdf
-
-    main_pdf, _supplementary = identify_main_pdf(pdf_attachments)
-    main_pdf_path = main_pdf["path"] if main_pdf else (pdf_attachments[0]["path"] if pdf_attachments else "")
     meta_path = paths["ocr"] / key / "meta.json"
     # SSOT boundary (2026-08-16): OCR meta.json's ONLY writer is the OCR
     # subsystem.  The index builder is a READ-ONLY consumer:
@@ -379,6 +381,21 @@ def _build_entry(
         except Exception:  # noqa: BLE001 — unreadable meta = unobservable
             meta = None
             _meta_unreadable = True
+
+    from paperforge.worker.ocr_source import locked_main_pdf as _locked_main_pdf_for
+    from paperforge.worker.pdf_selector import select_main_pdf
+
+    _main_lock = _locked_main_pdf_for(vault, key) or None
+    main_pdf, _supplementary, pdf_selection_conflict, _pdf_sel_reason = select_main_pdf(
+        pdf_attachments,
+        locked=_main_lock,
+        title=str(item.get("title") or ""),
+        doi=str(item.get("DOI") or item.get("doi") or ""),
+        vault=vault,
+        zotero_dir=paths.get("zotero_dir"),
+        existing_ocr_meta=meta,
+    )
+    main_pdf_path = main_pdf["path"] if main_pdf else ""
     validated_ocr_status = "pending"
     if meta:
         validated_ocr_status, validated_error = validate_ocr_meta(paths, meta)
@@ -532,7 +549,7 @@ def _build_entry(
                     lit_root=paths["literature"],
                     paper_key=key,
                 )
-            shutil.copy2(str(source_fulltext), str(stale_workspace_fulltext))
+            _copy2_guarded(source_fulltext, stale_workspace_fulltext)
 
     fulltext_exists = source_fulltext.exists()
 
@@ -622,6 +639,7 @@ def _build_entry(
         "collection_tags": collection_meta.get("collection_tags", []),
         "collection_group": collection_meta.get("collection_group", []),
         "has_pdf": bool(pdf_attachments),
+        "pdf_selection_conflict": pdf_selection_conflict,
         "do_ocr": do_ocr_value,
         "analyze": analyze_value,
         "pdf_path": (
@@ -781,7 +799,7 @@ def sync_workspace_visual_assets(
             )
             if changed:
                 dst_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(img_path), str(dst_path))
+                _copy2_guarded(img_path, dst_path)
             materialized.append(target_name)
     return materialized
 
@@ -926,7 +944,7 @@ def _sync_workspace_fulltexts(items: list[dict], vault: Path, paths: dict, verbo
             ocr_ft = vault / ft_rel
         if ocr_ft.exists():
             ws_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(ocr_ft), str(ws_ft))
+            _copy2_guarded(ocr_ft, ws_ft)
             if verbose:
                 print(f"  synced fulltext to workspace: {entry['zotero_key']}")
 

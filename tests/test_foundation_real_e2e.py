@@ -1151,14 +1151,29 @@ def test_rc2_real_raw_ocr_free_local_derived_rebuild_end_to_end(tmp_path: Path, 
     ):
         (ocr_a / rel).unlink(missing_ok=True)
     pdf_a = vault / tstone_item["pdf_path"]
+    import pymupdf
+
+    _doc_a = pymupdf.open()
+    for _p in range(3):
+        _pg = _doc_a.new_page()
+        _pg.insert_text((72, 72), f"TSTONE001 page {_p + 1}")
+    _doc_a.save(str(pdf_a))
+    _doc_a.close()
+
     raw_a = ocr_a / "canonical" / "blocks.raw.jsonl"
     meta_a = json.loads((ocr_a / "meta.json").read_text(encoding="utf-8"))
     meta_a.pop("raw_version", None)
     meta_a["source_pdf"] = str(pdf_a)
+    fp_a = compute_pdf_fingerprint(pdf_a)
     meta_a["raw_version"] = {
-        "pdf_fingerprint": compute_pdf_fingerprint(pdf_a),
+        "pdf_fingerprint": fp_a,
         "raw_blocks_hash": "sha256:" + hashlib.sha256(raw_a.read_bytes()).hexdigest(),
     }
+    raw_meta_a_path = ocr_a / "raw" / "raw_meta.json"
+    if raw_meta_a_path.is_file():
+        raw_meta_a = json.loads(raw_meta_a_path.read_text(encoding="utf-8"))
+        raw_meta_a["pdf_fingerprint"] = fp_a
+        raw_meta_a_path.write_text(json.dumps(raw_meta_a, ensure_ascii=False, indent=2), encoding="utf-8")
     res_a = ocr_a / "json" / "result.json"
     if res_a.is_file():
         meta_a["raw_version"]["result_json_hash"] = compute_json_hash(json.loads(res_a.read_text(encoding="utf-8")))
@@ -1173,7 +1188,10 @@ def test_rc2_real_raw_ocr_free_local_derived_rebuild_end_to_end(tmp_path: Path, 
     (ocr_8 / "json" / "result.json").write_text(json.dumps(real8_json, ensure_ascii=False), encoding="utf-8")
     pdf_8 = vault / real8_item["pdf_path"]
     meta_8 = json.loads((REPO_ROOT / "tests" / "sandbox" / "ocr-real" / "8LZUYXMH" / "meta.json").read_text(encoding="utf-8"))
+    from paperforge.pdf_resolver import pdf_page_count
+
     meta_8["source_pdf"] = str(pdf_8)
+    meta_8["page_count"] = pdf_page_count(pdf_8)
     meta_8["raw_version"] = {
         "pdf_fingerprint": compute_pdf_fingerprint(pdf_8),
         "result_json_hash": compute_json_hash(real8_json),

@@ -241,8 +241,11 @@ def _execute_request(
     if argv and argv[0] == "daemon":
         return _json_err(req_id, "Nested daemon invocation is not supported")
 
+    is_quarantine_only = "--quarantine-only" in argv
     is_exclusive_upgrade = bool(
-        argv and argv[0] == "upgrade" and ("--apply" in argv or "--rollback" in argv)
+        argv
+        and argv[0] == "upgrade"
+        and (("--apply" in argv and not is_quarantine_only) or "--rollback" in argv)
     )
 
     vault = req.get("vault")

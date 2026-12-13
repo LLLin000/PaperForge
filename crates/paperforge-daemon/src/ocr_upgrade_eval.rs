@@ -4,7 +4,9 @@
 //! queries `ocr_catalog` in `paperforge.db` with schema-tolerant `PRAGMA table_info`, and falls back
 //! to reading `health/ocr_health.json` for veteran rows that predate `HAS_SIGNAL_FINGERPRINT` (bit 52).
 
-use crate::query_ops::table_exists;
+mod plan;
+use crate::query_ops::{resolve_engine_dir, table_exists};
+use plan::State;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -73,7 +75,7 @@ pub struct MatchedUpgradeRule {
     pub summary_en: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct OcrAtomCounts {
     pub total: usize,
     pub current: usize,
@@ -101,8 +103,10 @@ pub struct RuleUpgradeSummary {
     pub count: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct OcrUpgradeStateCounts {
+    #[serde(flatten)]
+    pub other: BTreeMap<State, usize>,
     pub up_to_date: usize,
     pub upgradeable_local: usize,
     pub retry_pending: usize,
@@ -129,8 +133,11 @@ pub struct NeedsReOcrItem {
     pub reason_code: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Serialize, Default)]
 pub struct VaultOcrUpgradeReport {
+    pub plan_complete: bool,
+    pub catalog_refresh_needed: bool,
+    pub paper_states: BTreeMap<String, plan::Decision>,
     pub ocr_atoms: OcrAtomCounts,
     pub target_engine_version: String,
     pub target_sig: String,
@@ -163,8 +170,8 @@ pub fn compute_target_upgrade_sig(manifest: &EngineUpgradeManifest) -> String {
 fn remediation_for_error_class(error_class: &str) -> (&'static str, &'static str) {
     match error_class {
         "transient" => (
-            "文件或数据库短暂占用，将在下次扫描自动重试，也可手动点击重试。",
-            "Temporary file/DB lock contention; will retry automatically or on manual retry.",
+            "文件或数据库暂时被占用。解除占用后再手动重试。",
+            "Close the process holding the file or database, then retry.",
         ),
         "cache_corrupt" => (
             "中间派生缓存损坏，清理 .pfocr-bundle 后可从本地原始块恢复重建。",
@@ -418,75 +425,149 @@ pub fn evaluate_paper_for_board(
     vault: Option<&Path>,
 ) -> Value {
     let manifest = load_engine_upgrade_manifest(vault);
-    let mut tier0_intact = ocr_dir
-        .join("json")
-        .join("result.json")
-        .metadata()
-        .map(|m| m.is_file() && m.len() > 0)
-        .unwrap_or(false);
-    let mut engine_ver = String::new();
-    let mut stage_versions = BTreeMap::new();
-    let mut signal_flags: u64 = 0;
+    let mut paper = None;
+    let ok = conn.is_some_and(|db| {
+        plan::read(
+            db,
+            ocr_dir.parent().unwrap_or(ocr_dir),
+            &manifest,
+            Some(key),
+            |p| paper = Some(p),
+        )
+        .is_ok()
+    });
+    let (decision, engine, stages, rules, intact, complete) = if let Some(p) = paper {
+        (
+            p.decision(&compute_target_upgrade_sig(&manifest)),
+            p.engine,
+            p.stages,
+            p.rules,
+            p.intact,
+            ok && !p.refresh,
+        )
+    } else {
+        // Standalone legacy preview is informative only; without a catalog
+        // snapshot it must not dispatch a job against a live vault.
+        let mut engine = String::new();
+        let mut stages = BTreeMap::new();
+        let mut flags = 0;
+        let intact = ocr_dir
+            .join("json/result.json")
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0);
+        enrich_from_disk_if_needed(ocr_dir, &manifest, &mut engine, &mut stages, &mut flags);
+        let rules = match_rules_for_paper(&manifest, &stages, flags, intact);
+        let decision = plan::Decision {
+            state: State::SourceUnknown,
+            action: "review_source",
+            reason: "catalog_unavailable",
+        };
+        (decision, engine, stages, rules, intact, false)
+    };
+    let lazy = intact
+        && manifest
+            .stage_versions
+            .get("semantics")
+            .copied()
+            .unwrap_or(0)
+            > stages.get("semantics").copied().unwrap_or(0)
+        && ((complete
+            && matches!(
+                decision.state,
+                State::Current | State::LocalRebuild | State::QualityWarning
+            ))
+            || vault.is_none());
+    let cost = match decision.state {
+        State::LocalRebuild if complete => "derived_only",
+        State::NeedsReOcr if complete => "cloud_ocr",
+        _ => "none",
+    };
+    json!({
+        "plan_complete": complete, "state":decision.state, "action":decision.action, "reason":decision.reason,
+        "available": cost != "none", "lazy_structure_available": lazy, "cost": cost,
+        "current_engine_version":engine, "target_engine_version":manifest.version,
+        "current_stage_versions":stages, "target_stage_versions":manifest.stage_versions,
+        "matched_rules":rules,
+    })
+}
 
-    if let Some(c) = conn {
-        if table_exists(c, "ocr_catalog") {
-            let cols = ocr_catalog_columns(c);
-            let has_v3_cols = cols.contains("ocr_engine_version")
-                && cols.contains("stage_versions_json")
-                && cols.contains("signal_flags");
-            if has_v3_cols {
-                if let Ok(mut st) = c.prepare(
-                    "SELECT COALESCE(tier0_truth_intact, 0), COALESCE(ocr_engine_version, ''), COALESCE(stage_versions_json, '{}'), COALESCE(signal_flags, 0) FROM ocr_catalog WHERE zotero_key = ?1",
-                ) {
-                    if let Ok(row) = st.query_row([key], |r| {
-                        Ok((
-                            r.get::<_, i64>(0).unwrap_or(0) != 0,
-                            r.get::<_, String>(1).unwrap_or_default(),
-                            r.get::<_, String>(2).unwrap_or_default(),
-                            r.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
-                        ))
-                    }) {
-                        tier0_intact = row.0;
-                        engine_ver = row.1;
-                        stage_versions = parse_stage_versions_str(&row.2);
-                        signal_flags = row.3;
-                    }
-                }
+impl VaultOcrUpgradeReport {
+    fn record(&mut self, p: plan::Paper) {
+        use State::*;
+        let d = p.decision(&self.target_sig);
+        self.catalog_refresh_needed |= p.refresh;
+        let atoms = &mut self.ocr_atoms;
+        if !p.salvage.is_empty()
+            && !matches!(
+                d.state,
+                NoPdf
+                    | PdfMissing
+                    | SourceUnknown
+                    | CatalogRefreshPending
+                    | SourceConflict
+                    | NeedsOcr
+            )
+        {
+            atoms.total += 1;
+            match p.salvage.as_str() {
+                "current" => atoms.current += 1,
+                "rebuild_derived_local" => atoms.rebuild_derived_local += 1,
+                "backfill_from_result_json" => atoms.backfill_from_result_json += 1,
+                "re_ocr_needed" => atoms.re_ocr_needed += 1,
+                _ => (),
             }
         }
+        let counts = &mut self.state_counts;
+        let cloud = d.reason == "cloud_upgrade";
+        match d.state {
+            Current => counts.up_to_date += 1,
+            LocalRebuild => {
+                counts.upgradeable_local += 1;
+                self.derived_only_keys.push(p.key.clone());
+            }
+            RetryPending => counts.retry_pending += 1,
+            Quarantined => {
+                counts.quarantined += 1;
+                let (zh, en) = remediation_for_error_class(&p.error_class);
+                self.quarantined_items.push(QuarantinedPaperItem {
+                    zotero_key: p.key.clone(),
+                    error_class: p.error_class,
+                    error_code: p.error_code,
+                    error_msg: p.error_msg,
+                    retry_count: p.retries,
+                    failed_sig: p.failed_sig,
+                    remediation_zh: zh.to_owned(),
+                    remediation_en: en.to_owned(),
+                });
+            }
+            NeedsReOcr => {
+                if cloud {
+                    counts.cloud_upgrade_available += 1;
+                } else {
+                    counts.needs_re_ocr += 1;
+                }
+                self.needs_re_ocr_items.push(NeedsReOcrItem {
+                    zotero_key: p.key.clone(),
+                    reason_code: d.reason.into(),
+                });
+            }
+            other => *counts.other.entry(other).or_default() += 1,
+        }
+        if d.state == LocalRebuild || cloud {
+            for r in &p.rules {
+                *self.by_rule.entry(r.id.clone()).or_default() += 1;
+            }
+            if self.candidates.len() < MAX_CANDIDATES_IN_PLAN {
+                self.candidates.push(UpgradeCandidateItem {
+                    zotero_key: p.key.clone(),
+                    cost: if cloud { "cloud_ocr" } else { "derived_only" }.into(),
+                    current_engine_version: p.engine,
+                    rule_ids: p.rules.into_iter().map(|r| r.id).collect(),
+                });
+            }
+        }
+        self.paper_states.insert(p.key, d);
     }
-
-    enrich_from_disk_if_needed(
-        ocr_dir,
-        &manifest,
-        &mut engine_ver,
-        &mut stage_versions,
-        &mut signal_flags,
-    );
-
-    let matched = match_rules_for_paper(&manifest, &stage_versions, signal_flags, tier0_intact);
-    let available = !matched.is_empty();
-    let target_sem = manifest.stage_versions.get("semantics").copied().unwrap_or(0);
-    let current_sem = stage_versions.get("semantics").copied().unwrap_or(0);
-    let lazy_structure_available = tier0_intact && target_sem > 0 && current_sem < target_sem;
-    let cost = if !available {
-        "none"
-    } else if matched.iter().any(|r| r.cost == "cloud_ocr") {
-        "cloud_ocr"
-    } else {
-        "derived_only"
-    };
-
-    json!({
-        "available": available,
-        "lazy_structure_available": lazy_structure_available,
-        "cost": cost,
-        "current_engine_version": engine_ver,
-        "target_engine_version": manifest.version,
-        "current_stage_versions": stage_versions,
-        "target_stage_versions": manifest.stage_versions,
-        "matched_rules": matched,
-    })
 }
 
 pub fn evaluate_vault_ocr_upgrades(
@@ -494,286 +575,41 @@ pub fn evaluate_vault_ocr_upgrades(
     conn: Option<&Connection>,
     manifest: &EngineUpgradeManifest,
 ) -> VaultOcrUpgradeReport {
-    let mut atoms = OcrAtomCounts {
-        total: 0,
-        current: 0,
-        rebuild_derived_local: 0,
-        backfill_from_result_json: 0,
-        re_ocr_needed: 0,
+    let empty = || VaultOcrUpgradeReport {
+        target_engine_version: manifest.version.clone(),
+        target_sig: compute_target_upgrade_sig(manifest),
+        target_stage_versions: manifest.stage_versions.clone(),
+        ..Default::default()
     };
-    let mut evaluated_papers = 0usize;
-    let mut upgradeable_count = 0usize;
-    let mut derived_only_count = 0usize;
-    let mut cloud_ocr_count = 0usize;
-    let mut by_rule: BTreeMap<String, usize> = BTreeMap::new();
-    let mut derived_only_keys: Vec<String> = Vec::new();
-    let mut quarantined_items: Vec<QuarantinedPaperItem> = Vec::new();
-    let mut needs_re_ocr_items: Vec<NeedsReOcrItem> = Vec::new();
-    let mut candidates: Vec<UpgradeCandidateItem> = Vec::new();
-    let mut state_counts = OcrUpgradeStateCounts {
-        up_to_date: 0,
-        upgradeable_local: 0,
-        retry_pending: 0,
-        quarantined: 0,
-        needs_re_ocr: 0,
-        cloud_upgrade_available: 0,
-    };
-    let target_sig = compute_target_upgrade_sig(manifest);
-
-    let ocr_root = vault.join(".paperforge").join("ocr");
-
-    if let Some(c) = conn {
-        if table_exists(c, "ocr_catalog") {
-            let cols = ocr_catalog_columns(c);
-            let has_v3_cols = cols.contains("ocr_engine_version")
-                && cols.contains("stage_versions_json")
-                && cols.contains("signal_flags");
-            let has_err_cols = cols.contains("upgrade_error_class")
-                && cols.contains("upgrade_error_code")
-                && cols.contains("upgrade_error_msg")
-                && cols.contains("upgrade_failed_sig")
-                && cols.contains("upgrade_retry_count");
-            let sql = match (has_v3_cols, has_err_cols) {
-                (true, true) => "SELECT zotero_key, COALESCE(salvage_action, ''), COALESCE(tier0_truth_intact, 0), COALESCE(ocr_engine_version, ''), COALESCE(stage_versions_json, '{}'), COALESCE(signal_flags, 0), COALESCE(upgrade_error_class, ''), COALESCE(upgrade_error_code, ''), COALESCE(upgrade_error_msg, ''), COALESCE(upgrade_failed_sig, ''), COALESCE(upgrade_retry_count, 0) FROM ocr_catalog",
-                (true, false) => "SELECT zotero_key, COALESCE(salvage_action, ''), COALESCE(tier0_truth_intact, 0), COALESCE(ocr_engine_version, ''), COALESCE(stage_versions_json, '{}'), COALESCE(signal_flags, 0), '', '', '', '', 0 FROM ocr_catalog",
-                (false, _) => "SELECT zotero_key, COALESCE(salvage_action, ''), COALESCE(tier0_truth_intact, 0), '', '{}', 0, '', '', '', '', 0 FROM ocr_catalog",
-            };
-
-            struct CatalogRow {
-                key: String,
-                action: String,
-                tier0_intact: bool,
-                engine_ver: String,
-                stage_versions: BTreeMap<String, u32>,
-                signal_flags: u64,
-                err_class: String,
-                err_code: String,
-                err_msg: String,
-                failed_sig: String,
-                retry_count: u32,
-            }
-            let mut cold_inputs: Vec<CatalogRow> = Vec::new();
-            let mut record_paper = |row_info: &CatalogRow, matched: Vec<MatchedUpgradeRule>| {
-                if !row_info.tier0_intact
-                    || row_info.action == "re_ocr_needed"
-                    || row_info.err_class == "source_missing"
-                {
-                    state_counts.needs_re_ocr += 1;
-                    if needs_re_ocr_items.len() < MAX_CANDIDATES_IN_PLAN {
-                        let reason_code = if row_info.err_class == "source_missing" {
-                            "source_missing"
-                        } else if !row_info.tier0_intact {
-                            "tier0_missing"
-                        } else {
-                            "re_ocr_needed"
-                        };
-                        needs_re_ocr_items.push(NeedsReOcrItem {
-                            zotero_key: row_info.key.clone(),
-                            reason_code: reason_code.to_string(),
-                        });
-                    }
-                    return;
-                }
-                if matched.is_empty() {
-                    state_counts.up_to_date += 1;
-                    return;
-                }
-                let is_cloud = matched.iter().any(|r| r.cost == "cloud_ocr");
-                if is_cloud {
-                    state_counts.cloud_upgrade_available += 1;
-                    upgradeable_count += 1;
-                    cloud_ocr_count += 1;
-                    let mut rule_ids = Vec::with_capacity(matched.len());
-                    for m in &matched {
-                        *by_rule.entry(m.id.clone()).or_insert(0) += 1;
-                        rule_ids.push(m.id.clone());
-                    }
-                    candidates.push(UpgradeCandidateItem {
-                        zotero_key: row_info.key.clone(),
-                        cost: "cloud_ocr".to_string(),
-                        current_engine_version: row_info.engine_ver.clone(),
-                        rule_ids,
-                    });
-                    return;
-                }
-
-                let sig_matches = !row_info.failed_sig.is_empty() && row_info.failed_sig == target_sig;
-                let is_quarantined = sig_matches
-                    && (matches!(
-                        row_info.err_class.as_str(),
-                        "permanent" | "cache_corrupt" | "user_drift"
-                    ) || row_info.retry_count >= 3);
-                if is_quarantined {
-                    state_counts.quarantined += 1;
-                    if quarantined_items.len() < MAX_CANDIDATES_IN_PLAN {
-                        let (rem_zh, rem_en) = remediation_for_error_class(&row_info.err_class);
-                        quarantined_items.push(QuarantinedPaperItem {
-                            zotero_key: row_info.key.clone(),
-                            error_class: row_info.err_class.clone(),
-                            error_code: row_info.err_code.clone(),
-                            error_msg: row_info.err_msg.clone(),
-                            retry_count: row_info.retry_count,
-                            failed_sig: row_info.failed_sig.clone(),
-                            remediation_zh: rem_zh.to_string(),
-                            remediation_en: rem_en.to_string(),
-                        });
-                    }
-                    return;
-                }
-
-                if sig_matches && row_info.err_class == "transient" && row_info.retry_count > 0 {
-                    state_counts.retry_pending += 1;
-                } else {
-                    state_counts.upgradeable_local += 1;
-                }
-
-                upgradeable_count += 1;
-                derived_only_count += 1;
-                derived_only_keys.push(row_info.key.clone());
-                let mut rule_ids = Vec::with_capacity(matched.len());
-                for m in &matched {
-                    *by_rule.entry(m.id.clone()).or_insert(0) += 1;
-                    rule_ids.push(m.id.clone());
-                }
-                candidates.push(UpgradeCandidateItem {
-                    zotero_key: row_info.key.clone(),
-                    cost: "derived_only".to_string(),
-                    current_engine_version: row_info.engine_ver.clone(),
-                    rule_ids,
-                });
-            };
-
-            if let Ok(mut stmt) = c.prepare(sql) {
-                if let Ok(mut rows) = stmt.query([]) {
-                    while let Ok(Some(row)) = rows.next() {
-                        let key = row.get::<_, String>(0).unwrap_or_default();
-                        if key.is_empty() {
-                            continue;
-                        }
-                        let action = row.get::<_, String>(1).unwrap_or_default();
-                        let tier0_intact = row.get::<_, i64>(2).unwrap_or(0) != 0;
-                        let engine_ver = row.get::<_, String>(3).unwrap_or_default();
-                        let stage_raw = row.get::<_, String>(4).unwrap_or_default();
-                        let signal_flags = row.get::<_, i64>(5).unwrap_or(0).max(0) as u64;
-                        let err_class = row.get::<_, String>(6).unwrap_or_default();
-                        let err_code = row.get::<_, String>(7).unwrap_or_default();
-                        let err_msg = row.get::<_, String>(8).unwrap_or_default();
-                        let failed_sig = row.get::<_, String>(9).unwrap_or_default();
-                        let retry_count = row.get::<_, i64>(10).unwrap_or(0).max(0) as u32;
-
-                        atoms.total += 1;
-                        match action.as_str() {
-                            "current" => atoms.current += 1,
-                            "rebuild_derived_local" => atoms.rebuild_derived_local += 1,
-                            "backfill_from_result_json" => atoms.backfill_from_result_json += 1,
-                            "re_ocr_needed" => atoms.re_ocr_needed += 1,
-                            _ => {}
-                        }
-
-                        let stage_versions = parse_stage_versions_str(&stage_raw);
-                        let row_info = CatalogRow {
-                            key,
-                            action,
-                            tier0_intact,
-                            engine_ver,
-                            stage_versions,
-                            signal_flags,
-                            err_class,
-                            err_code,
-                            err_msg,
-                            failed_sig,
-                            retry_count,
-                        };
-                        if (row_info.signal_flags & HAS_SIGNAL_FINGERPRINT) != 0 {
-                            evaluated_papers += 1;
-                            let matched = match_rules_for_paper(
-                                manifest,
-                                &row_info.stage_versions,
-                                row_info.signal_flags,
-                                row_info.tier0_intact,
-                            );
-                            record_paper(&row_info, matched);
-                        } else {
-                            cold_inputs.push(row_info);
-                        }
-                    }
-                }
-            }
-
-            if !cold_inputs.is_empty() {
-                let workers = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .clamp(2, 8)
-                    .min(cold_inputs.len());
-                let chunk_size = (cold_inputs.len() + workers - 1) / workers;
-                let worker_results: Vec<Vec<(CatalogRow, Vec<MatchedUpgradeRule>)>> =
-                    std::thread::scope(|s| {
-                        let mut handles = Vec::with_capacity(workers);
-                        for chunk in cold_inputs.chunks(chunk_size) {
-                            let ocr_root_ref = &ocr_root;
-                            handles.push(s.spawn(move || {
-                                let mut local = Vec::with_capacity(chunk.len());
-                                for item in chunk {
-                                    let pdir = ocr_root_ref.join(&item.key);
-                                    let mut ev = item.engine_ver.clone();
-                                    let mut sv = item.stage_versions.clone();
-                                    let mut sf = 0u64;
-                                    enrich_from_disk_if_needed(
-                                        &pdir,
-                                        manifest,
-                                        &mut ev,
-                                        &mut sv,
-                                        &mut sf,
-                                    );
-                                    let matched = match_rules_for_paper(
-                                        manifest,
-                                        &sv,
-                                        sf,
-                                        item.tier0_intact,
-                                    );
-                                    let updated = CatalogRow {
-                                        key: item.key.clone(),
-                                        action: item.action.clone(),
-                                        tier0_intact: item.tier0_intact,
-                                        engine_ver: ev,
-                                        stage_versions: sv,
-                                        signal_flags: sf,
-                                        err_class: item.err_class.clone(),
-                                        err_code: item.err_code.clone(),
-                                        err_msg: item.err_msg.clone(),
-                                        failed_sig: item.failed_sig.clone(),
-                                        retry_count: item.retry_count,
-                                    };
-                                    local.push((updated, matched));
-                                }
-                                local
-                            }));
-                        }
-                        handles
-                            .into_iter()
-                            .filter_map(|h| h.join().ok())
-                            .collect()
-                    });
-
-                for batch in worker_results {
-                    for (row_info, matched) in batch {
-                        evaluated_papers += 1;
-                        record_paper(&row_info, matched);
-                    }
-                }
-            }
-
-            derived_only_keys.sort();
-            quarantined_items.sort_by(|a, b| a.zotero_key.cmp(&b.zotero_key));
-            needs_re_ocr_items.sort_by(|a, b| a.zotero_key.cmp(&b.zotero_key));
-            candidates.sort_by(|a, b| a.zotero_key.cmp(&b.zotero_key));
-            if candidates.len() > MAX_CANDIDATES_IN_PLAN {
-                candidates.truncate(MAX_CANDIDATES_IN_PLAN);
-            }
-        }
+    let mut report = empty();
+    let Some(db) = conn else { return report };
+    let root = resolve_engine_dir(vault).join("ocr");
+    if plan::read(db, &root, manifest, None, |p| report.record(p)).is_err() {
+        return empty();
     }
-
+    report.evaluated_papers = report.paper_states.len();
+    report.plan_complete = !report.catalog_refresh_needed;
+    if !report.plan_complete {
+        report.derived_only_keys.clear();
+        report.needs_re_ocr_items.clear();
+        report.candidates.clear();
+        report.by_rule.clear();
+    } else {
+        report.cloud_ocr_count = report.state_counts.cloud_upgrade_available;
+    }
+    report.derived_only_keys.sort_unstable();
+    report
+        .needs_re_ocr_items
+        .sort_unstable_by(|a, b| a.zotero_key.cmp(&b.zotero_key));
+    report
+        .quarantined_items
+        .sort_unstable_by(|a, b| a.zotero_key.cmp(&b.zotero_key));
+    report.derived_only_count = report.derived_only_keys.len();
+    report.needs_re_ocr_count = report.needs_re_ocr_items.len();
+    report.quarantined_count = report.quarantined_items.len();
+    report.retry_pending_count = report.state_counts.retry_pending;
+    report.upgradeable_count = report.derived_only_count + report.cloud_ocr_count;
+    let by_rule = &report.by_rule;
     let mut rule_summaries: BTreeMap<String, RuleUpgradeSummary> = BTreeMap::new();
     for rule in &manifest.upgrade_rules {
         let count = by_rule.get(&rule.id).copied().unwrap_or(0);
@@ -793,33 +629,19 @@ pub fn evaluate_vault_ocr_upgrades(
         }
     }
 
-    VaultOcrUpgradeReport {
-        ocr_atoms: atoms,
-        target_engine_version: manifest.version.clone(),
-        target_sig,
-        target_stage_versions: manifest.stage_versions.clone(),
-        evaluated_papers,
-        upgradeable_count,
-        derived_only_count,
-        cloud_ocr_count,
-        quarantined_count: state_counts.quarantined,
-        needs_re_ocr_count: state_counts.needs_re_ocr,
-        retry_pending_count: state_counts.retry_pending,
-        state_counts,
-        by_rule,
-        rule_summaries,
-        derived_only_keys,
-        quarantined_items,
-        needs_re_ocr_items,
-        candidates,
-    }
+    report.rule_summaries = rule_summaries;
+    report
 }
 
 pub fn handle_ocr_upgrades_native(vault: &Path, key: Option<&str>) -> Value {
-    let db_path = vault.join(".paperforge").join("indexes").join("paperforge.db");
+    let root = resolve_engine_dir(vault);
+    let db_path = root.join("indexes/paperforge.db");
     let conn_opt = crate::query_ops::open_readonly_db(&db_path);
     if let Some(k) = key.map(str::trim).filter(|s| !s.is_empty()) {
-        let ocr_dir = vault.join(".paperforge").join("ocr").join(k);
+        if k.contains(['/', '\\', ':']) || matches!(k, "." | "..") {
+            return json!({"scope":"paper","plan_complete":false,"error":"invalid_key"});
+        }
+        let ocr_dir = root.join("ocr").join(k);
         return json!({
             "native_rust": true,
             "scope": "paper",
@@ -838,8 +660,10 @@ pub fn handle_ocr_upgrades_native(vault: &Path, key: Option<&str>) -> Value {
 }
 
 pub fn clear_ocr_upgrade_quarantine_native(vault: &Path, keys: Option<&[String]>) -> Value {
-    let db_path = vault.join(".paperforge").join("indexes").join("paperforge.db");
-    let Ok(conn) = Connection::open(&db_path) else {
+    let db_path = resolve_engine_dir(vault).join("indexes/paperforge.db");
+    let Ok(conn) =
+        Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+    else {
         return json!({ "native_rust": true, "cleared": 0 });
     };
     let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
@@ -851,7 +675,7 @@ pub fn clear_ocr_upgrade_quarantine_native(vault: &Path, keys: Option<&[String]>
         return json!({ "native_rust": true, "cleared": 0 });
     }
     let mut cleared = 0usize;
-    if let Some(target_keys) = keys.filter(|k| !k.is_empty()) {
+    if let Some(target_keys) = keys {
         for k in target_keys {
             if let Ok(n) = conn.execute(
                 "UPDATE ocr_catalog SET upgrade_error_class='', upgrade_error_code='', upgrade_error_msg='', upgrade_failed_sig='', upgrade_retry_count=0 WHERE zotero_key = ?1",
@@ -894,6 +718,159 @@ mod tests {
         let d3_ids: Vec<&str> = d3_matched.iter().map(|r| r.id.as_str()).collect();
         assert!(d3_ids.contains(&"table_assoc_v2_page_aware_family"));
         assert!(d3_ids.contains(&"figure_assoc_v2_roman_numeral"));
+    }
+
+    #[test]
+    fn actions_follow_evidence_not_directory_count_or_display_limit() {
+        use rusqlite::params;
+        use sha2::{Digest, Sha256};
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE papers(zotero_key TEXT PRIMARY KEY, has_pdf INTEGER, pdf_path TEXT);
+            CREATE TABLE ocr_catalog(zotero_key TEXT PRIMARY KEY, salvage_action TEXT, tier0_truth_intact INTEGER,
+              ocr_status TEXT, plan_facts_json TEXT, upgrade_error_class TEXT, upgrade_failed_sig TEXT);
+            INSERT INTO papers VALUES ('NO',0,''),('NEW',1,'pdf');
+            INSERT INTO ocr_catalog VALUES('ORPHAN','re_ocr_needed',0,'done','','','');").unwrap();
+        let m = test_manifest();
+        let sig = compute_target_upgrade_sig(&m);
+        let root = Path::new(".");
+        let snapshot = || evaluate_vault_ocr_upgrades(root, Some(&db), &m);
+        let incomplete = snapshot();
+        assert!(incomplete.catalog_refresh_needed && !incomplete.plan_complete);
+        let hash = format!("{:x}", Sha256::digest(b"pdf"));
+        let add = |key: &str, status: &str, intact: bool, mut facts: Value, error: &str| {
+            db.execute("INSERT OR IGNORE INTO papers VALUES(?1,1,'pdf')", [key])
+                .unwrap();
+            facts["locator_hash"] = json!(hash);
+            db.execute(
+                "INSERT INTO ocr_catalog VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    key,
+                    if intact { "current" } else { "re_ocr_needed" },
+                    intact,
+                    status,
+                    facts.to_string(),
+                    error,
+                    sig
+                ],
+            )
+            .unwrap();
+        };
+        add("NEW", "", false, json!({}), "");
+        add(
+            "LOST",
+            "done",
+            false,
+            json!({"source_issue":"pdf_missing"}),
+            "",
+        );
+        add(
+            "WRONG",
+            "done_incomplete",
+            true,
+            json!({"source_issue":"source_conflict"}),
+            "",
+        );
+        add(
+            "UNKNOWN",
+            "done",
+            true,
+            json!({"source_issue":"source_unknown"}),
+            "",
+        );
+        add(
+            "AWAIT",
+            "queued",
+            false,
+            json!({"submission":"submitting"}),
+            "",
+        );
+        add("RUN", "running", false, json!({"has_job":true}), "");
+        add(
+            "GET",
+            "queued",
+            false,
+            json!({"has_job":true,"error_stage":"result"}),
+            "",
+        );
+        add("BAD", "done", true, json!({}), "permanent");
+        add("DISK", "done_incomplete", true, json!({}), "blocked");
+        add("WARN", "done", true, json!({"quality":"yellow"}), "");
+        add("RED", "done", true, json!({"quality":"red"}), "");
+        add(
+            "CHECKED",
+            "done",
+            true,
+            json!({"quality":"red","quality_checked":true}),
+            "",
+        );
+        add("RATE", "pending", false, json!({"rate_limited":true}), "");
+        add(
+            "FETCH",
+            "queued",
+            false,
+            json!({"has_job":true,"error_stage":"result"}),
+            "",
+        );
+        add("FIX", "done_incomplete", true, json!({}), "");
+        for i in 0..105 {
+            add(&format!("REDO{i}"), "done", false, json!({}), "");
+        }
+        let plan = snapshot();
+        assert!(plan.plan_complete);
+        assert_eq!(plan.evaluated_papers, 121);
+        assert_eq!(plan.derived_only_keys, ["FIX", "RED"]);
+        assert_eq!(plan.needs_re_ocr_items.len(), 105);
+        assert!(plan
+            .needs_re_ocr_items
+            .iter()
+            .all(|x| x.zotero_key.starts_with("REDO")));
+        let v = serde_json::to_value(&plan).unwrap();
+        assert_eq!(v["state_counts"]["no_pdf"], 1);
+        for (k, s) in [
+            ("NO", "no_pdf"),
+            ("LOST", "pdf_missing"),
+            ("NEW", "needs_ocr"),
+            ("WRONG", "source_conflict"),
+            ("UNKNOWN", "source_unknown"),
+            ("GET", "download_pending"),
+            ("RUN", "running"),
+            ("AWAIT", "unconfirmed"),
+            ("BAD", "quarantined"),
+            ("DISK", "blocked"),
+            ("WARN", "quality_warning"),
+            ("RED", "local_rebuild"),
+            ("CHECKED", "quality_warning"),
+            ("RATE", "retry_pending"),
+            ("FETCH", "download_pending"),
+            ("FIX", "local_rebuild"),
+        ] {
+            assert_eq!(v["paper_states"][k]["state"], s);
+            let one = evaluate_paper_for_board(Some(&db), k, &root.join(k), None);
+            assert_eq!(one["state"], s);
+            assert_eq!(one["action"], v["paper_states"][k]["action"]);
+        }
+        db.execute(
+            "UPDATE papers SET pdf_path='other' WHERE zotero_key='WARN'",
+            [],
+        )
+        .unwrap();
+        let stale = snapshot();
+        assert!(
+            !stale.plan_complete
+                && stale.derived_only_keys.is_empty()
+                && stale.needs_re_ocr_items.is_empty()
+        );
+        db.execute(
+            "UPDATE ocr_catalog SET plan_facts_json='{' WHERE zotero_key='REDO99'",
+            [],
+        )
+        .unwrap();
+        let broken = snapshot();
+        assert!(
+            !broken.plan_complete
+                && broken.paper_states.is_empty()
+                && broken.derived_only_keys.is_empty()
+        );
     }
 
     #[test]
@@ -972,8 +949,16 @@ mod tests {
     fn veteran_db_without_new_columns_falls_back_to_ocr_health_json() {
         let tmp = std::env::temp_dir().join(format!("pf-rust-ocr-eval-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let health_dir = tmp.join(".paperforge").join("ocr").join("VET1").join("health");
-        let json_dir = tmp.join(".paperforge").join("ocr").join("VET1").join("json");
+        let health_dir = tmp
+            .join(".paperforge")
+            .join("ocr")
+            .join("VET1")
+            .join("health");
+        let json_dir = tmp
+            .join(".paperforge")
+            .join("ocr")
+            .join("VET1")
+            .join("json");
         fs::create_dir_all(&health_dir).unwrap();
         fs::create_dir_all(&json_dir).unwrap();
         fs::write(json_dir.join("result.json"), r#"{"pages":[{}]}"#).unwrap();
@@ -1002,18 +987,19 @@ mod tests {
 
         let m = test_manifest();
         let report = evaluate_vault_ocr_upgrades(&tmp, Some(&conn), &m);
-        assert_eq!(report.ocr_atoms.total, 2);
+        assert_eq!(report.evaluated_papers, 2);
+        assert_eq!(report.ocr_atoms.total, 1); // No source evidence for VET2.
         assert_eq!(report.ocr_atoms.current, 1);
         assert_eq!(report.upgradeable_count, 1);
         assert_eq!(report.derived_only_count, 1);
         assert_eq!(report.candidates.len(), 1);
         assert_eq!(report.candidates[0].zotero_key, "VET1");
         assert_eq!(report.derived_only_keys, vec!["VET1".to_string()]);
-        assert_eq!(report.needs_re_ocr_count, 1);
-        assert_eq!(report.needs_re_ocr_items.len(), 1);
-        assert_eq!(report.needs_re_ocr_items[0].zotero_key, "VET2");
-        assert_eq!(report.needs_re_ocr_items[0].reason_code, "tier0_missing");
-        assert!(report.rule_summaries.contains_key("table_assoc_v2_page_aware_family"));
+        assert_eq!(report.needs_re_ocr_count, 0);
+        assert_eq!(report.paper_states["VET2"].state, State::SourceUnknown);
+        assert!(report
+            .rule_summaries
+            .contains_key("table_assoc_v2_page_aware_family"));
 
         // Verify handle_ocr_upgrades_native works in both vault and paper scopes
         let vault_val = handle_ocr_upgrades_native(&tmp, None);
@@ -1023,8 +1009,8 @@ mod tests {
         let paper_val = handle_ocr_upgrades_native(&tmp, Some("VET1"));
         assert_eq!(paper_val["native_rust"], true);
         assert_eq!(paper_val["scope"], "paper");
-        assert_eq!(paper_val["ocr_upgrade"]["available"], true);
-        assert_eq!(paper_val["ocr_upgrade"]["cost"], "derived_only");
+        assert_eq!(paper_val["ocr_upgrade"]["plan_complete"], false);
+        assert_eq!(paper_val["ocr_upgrade"]["available"], false);
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -1033,7 +1019,11 @@ mod tests {
     fn fingerprinted_legacy_row_with_empty_stage_versions_skips_disk() {
         let tmp = std::env::temp_dir().join(format!("pf-rust-ocr-fast-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let health_dir = tmp.join(".paperforge").join("ocr").join("FAST1").join("health");
+        let health_dir = tmp
+            .join(".paperforge")
+            .join("ocr")
+            .join("FAST1")
+            .join("health");
         fs::create_dir_all(&health_dir).unwrap();
         // Disk file has defects, but SQLite row has clean HAS_SIGNAL_FINGERPRINT only -> disk must NOT be read
         fs::write(
@@ -1064,7 +1054,8 @@ mod tests {
 
     #[test]
     fn quarantine_excludes_paper_at_same_sig_and_clears_on_bump_or_reset() {
-        let tmp = std::env::temp_dir().join(format!("pf-rust-ocr-quarantine-{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("pf-rust-ocr-quarantine-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let db_dir = tmp.join(".paperforge").join("indexes");
         fs::create_dir_all(&db_dir).unwrap();
@@ -1134,5 +1125,32 @@ mod tests {
         assert_eq!(board_eval["lazy_structure_available"], true);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_plan_facts_column_reports_catalog_refresh_pending_not_source_unknown() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, has_pdf INTEGER, pdf_path TEXT);
+             CREATE TABLE ocr_catalog (zotero_key TEXT PRIMARY KEY, salvage_action TEXT, tier0_truth_intact INTEGER, ocr_status TEXT);
+             INSERT INTO papers VALUES ('P1', 1, 'a.pdf'), ('P2', 1, 'b.pdf'), ('NOPDF', 0, '');
+             INSERT INTO ocr_catalog VALUES ('P1', 'current', 1, 'done'), ('P2', 'current', 1, 'done');",
+        )
+        .unwrap();
+        let m = test_manifest();
+        let report = evaluate_vault_ocr_upgrades(Path::new("."), Some(&db), &m);
+        assert!(report.catalog_refresh_needed);
+        assert!(!report.plan_complete);
+        assert_eq!(report.paper_states["P1"].state, State::CatalogRefreshPending);
+        assert_eq!(report.paper_states["P2"].state, State::CatalogRefreshPending);
+        assert_eq!(report.paper_states["NOPDF"].state, State::NoPdf);
+        assert_eq!(
+            report.state_counts.other.get(&State::CatalogRefreshPending).copied().unwrap_or(0),
+            2
+        );
+        assert_eq!(
+            report.state_counts.other.get(&State::SourceUnknown).copied().unwrap_or(0),
+            0
+        );
     }
 }

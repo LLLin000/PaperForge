@@ -41,6 +41,25 @@ OCR_FIXTURE = SANDBOX_DIR / "ocr-complete" / "TSTONE001"
 EXPORT_FIXTURE = SANDBOX_DIR / "exports" / "骨科.json"
 
 
+def add_ocr_test_pdf(vault: Path, key: str, pages: int = 1) -> Path:
+    """Register the actual primary attachment used by an isolated OCR test."""
+    import pymupdf
+
+    from paperforge.config import paperforge_paths
+
+    pdf = vault / f"{key}.pdf"
+    with pymupdf.open() as doc:
+        for _ in range(pages):
+            doc.new_page()
+        doc.save(str(pdf))
+    index = paperforge_paths(vault)["index"]
+    index.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(index.read_text(encoding="utf-8")) if index.exists() else {"items": []}
+    data["items"].append({"zotero_key": key, "has_pdf": True, "pdf_path": str(pdf)})
+    index.write_text(json.dumps(data), encoding="utf-8")
+    return pdf
+
+
 def canonical_test_config(vault: Path, **overrides: str) -> None:
     """Create canonical paperforge.json through the #142 seam for a test vault.
 

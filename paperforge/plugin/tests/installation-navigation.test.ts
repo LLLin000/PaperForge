@@ -1825,6 +1825,30 @@ describe("Issue #356 recovery: openSetupJourney", () => {
     const callOrder: string[] = [];
     const fields = [
       {
+        key: "zotero_source_mode",
+        value: "sqlite",
+        stored_value: "sqlite",
+        source: "file",
+      },
+      {
+        key: "zotero_selected_collections",
+        value: '["*"]',
+        stored_value: '["*"]',
+        source: "file",
+      },
+      {
+        key: "domain_mode",
+        value: "per_collection",
+        stored_value: "per_collection",
+        source: "file",
+      },
+      {
+        key: "journal_metrics_mode",
+        value: "auto",
+        stored_value: "auto",
+        source: "file",
+      },
+      {
         key: "system_dir",
         value: "System",
         stored_value: "System",
@@ -1897,6 +1921,13 @@ describe("Issue #356 recovery: openSetupJourney", () => {
     };
     const tab = new PaperForgeSettingTab(app as App, plugin as any);
     tab._setupStage = 2;
+    Object.assign(tab, {
+      _zoteroDetectData: {
+        found: true,
+        zotero_dir: "/zotero/data",
+        collections: [],
+      },
+    });
     (tab as any)._applyLibraryConfiguration();
 
     await vi.waitFor(() => {
@@ -2135,7 +2166,15 @@ describe("Issue #356 recovery: openSetupJourney", () => {
   });
 
   it("Express Setup prioritizes Capability Map, collapses advanced defaults & AI keys, and still lets power users expand AI tabs", async () => {
-    const configSet = vi.fn().mockResolvedValue({});
+    const config = new Map<string, string>([
+      ["vector_db_provider_type", "openai_sdk"],
+      ["vector_db_api_base", ""],
+      ["vector_db_api_model", ""],
+      ["local_embedding_enabled", "false"],
+    ]);
+    const configSet = vi.fn(async (key: string, value: string) => {
+      config.set(key, value);
+    });
     const authSetSecret = vi.fn().mockResolvedValue(true);
     const saveSettings = vi.fn().mockResolvedValue(undefined);
     const embedListModels = vi.fn(async (baseUrl?: string) => ({
@@ -2161,6 +2200,13 @@ describe("Issue #356 recovery: openSetupJourney", () => {
         readPaperforgeJson: () => ({}),
         getClient: () => ({
           configSet,
+          configList: async () => ({
+            fields: Array.from(config, ([key, value]) => ({
+              key,
+              value,
+              stored_value: value,
+            })),
+          }),
           authSetSecret,
           embedListModels,
           zoteroDetect: async () => ({
@@ -2247,36 +2293,56 @@ describe("Issue #356 recovery: openSetupJourney", () => {
     );
     expect(modelSel?.value).toBe("BAAI/bge-m3");
 
+    const credential = root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="express-embed-input"]'
+    )!;
+    const saveKey = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="express-embed-save"]'
+    )!;
+    credential.value = "test-credential";
+    authSetSecret.mockRejectedValueOnce(
+      new Error("credential store unavailable")
+    );
+    saveKey.click();
+    await vi.waitFor(() => expect(saveKey.disabled).toBe(false));
+    expect(root.querySelector(".pf-test-conn-status.is-err")).toBeTruthy();
+    expect(credential.value).toBe("test-credential");
+    saveKey.click();
+    await vi.waitFor(() =>
+      expect(
+        root.querySelector(".pf-test-conn-status.is-ok")?.textContent
+      ).toContain("42ms")
+    );
+    expect(credential.value).toBe("");
+    expect(root.textContent).not.toContain("test-credential");
+
     // Click SiliconFlow chip persists base & model
     (
       root.querySelector(
         '[data-pf-testid="express-embed-preset-siliconflow"]'
       ) as HTMLElement
     )?.click();
-    expect(configSet).toHaveBeenCalledWith(
-      "vector_db_api_base",
+    await vi.waitFor(() =>
+      expect(tab.plugin.settings.vector_db_api_model).toBe("BAAI/bge-m3")
+    );
+    expect(config.get("vector_db_api_base")).toBe(
       "https://api.siliconflow.cn/v1"
     );
-    expect(configSet).toHaveBeenCalledWith(
-      "vector_db_api_model",
-      "BAAI/bge-m3"
-    );
-    expect((tab.plugin as any).settings.vector_db_api_model).toBe(
-      "BAAI/bge-m3"
-    );
+    expect(config.get("vector_db_api_model")).toBe("BAAI/bge-m3");
 
-    // Local Ollama hides API key input and exposes local probe button
-    (
-      root.querySelector(
+    root
+      .querySelector<HTMLButtonElement>(
         '[data-pf-testid="express-embed-preset-ollama"]'
-      ) as HTMLElement
-    )?.click();
+      )!
+      .click();
+    await vi.waitFor(() =>
+      expect(
+        root.querySelector('[data-pf-testid="express-ollama-probe"]')
+      ).toBeTruthy()
+    );
     expect(
       root.querySelector('[data-pf-testid="express-embed-input"]')
     ).toBeNull();
-    expect(
-      root.querySelector('[data-pf-testid="express-ollama-probe"]')
-    ).toBeTruthy();
 
     // Custom endpoint shows inline base/model fields + fetch button
     (
@@ -2363,6 +2429,25 @@ describe("Issue #356 recovery: openSetupJourney", () => {
     );
     expect(moreDet).toBeTruthy();
     expect(Boolean(moreDet?.open)).toBe(false);
+    expect(
+      moreDet!.querySelectorAll('[role="switch"][aria-label]')
+    ).toHaveLength(2);
+    const appearance = appHost.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="settings-theme-mode"]'
+    )!;
+    vi.mocked(tab.plugin.saveSettings).mockRejectedValueOnce(
+      new Error("Disk full")
+    );
+    appearance.value = "warm";
+    appearance.dispatchEvent(new Event("change"));
+    const retry = appHost.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="appearance-save-retry"]'
+    )!;
+    await vi.waitFor(() => expect(retry.hidden).toBe(false));
+    expect(appearance.value).toBe("obsidian");
+    retry.click();
+    await vi.waitFor(() => expect(appearance.disabled).toBe(false));
+    expect(tab.plugin.settings.ui_theme_mode).toBe("warm");
     // Zero "AsterLab" branding exposed in theme options
     const themeOptionsText = Array.from(
       appHost.querySelectorAll('[data-pf-testid="settings-theme-mode"] option')
@@ -2558,6 +2643,7 @@ describe("Issue #356 recovery: openSetupJourney", () => {
         } as any
       );
       const helpHost = document.createElement("div");
+      document.body.append(helpHost);
       (tab as any)._renderHelpTab(helpHost);
 
       // Copy Support Diagnostic button is immediately present even before fetch settles
@@ -2568,7 +2654,10 @@ describe("Issue #356 recovery: openSetupJourney", () => {
           helpHost.querySelector('[data-pf-testid="help-offline-fallback"]')
         ).toBeTruthy();
       });
-      expect(helpHost.querySelector(".pf-help-diagnostic-btn")).toBeTruthy();
+      expect(
+        helpHost.querySelector('[data-load-state="error"] button')
+      ).toBeTruthy();
+      helpHost.remove();
     } finally {
       globalThis.fetch = origFetch;
     }
@@ -3002,7 +3091,10 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       outcome: Promise.resolve({ ok: true }),
       cancel: vi.fn(),
     }));
-    const configSetSpy = vi.fn().mockResolvedValue(undefined);
+    let scope = "[]";
+    const configSetSpy = vi.fn(async (key: string, value: string) => {
+      if (key === "zotero_selected_collections") scope = value;
+    });
     const syncSpy = vi.fn().mockResolvedValue({ ok: true });
     const client = {
       probe: vi.fn(async () => createUnknownEnvelope("library")),
@@ -3043,8 +3135,8 @@ describe("Issue #356 recovery: openSetupJourney", () => {
           { key: "journal_metrics_mode", value: "auto", stored_value: "auto" },
           {
             key: "zotero_selected_collections",
-            value: "[]",
-            stored_value: "[]",
+            value: scope,
+            stored_value: scope,
           },
         ],
       })),

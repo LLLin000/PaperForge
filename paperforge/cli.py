@@ -309,6 +309,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of parallel workers (default: 4)")
     parallel_group.add_argument("--no-parallel", dest="parallel", action="store_const", const=0,
         help="Disable parallel processing (serial)")
+    conflicts_parser = ocr_sub.add_parser("conflicts", help="Inspect OCR source conflicts with structured diagnostics")
+    conflicts_parser.add_argument("keys", nargs="*", metavar="KEY", help="Optional paper keys filter")
+    conflicts_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    resolve_conflict_parser = ocr_sub.add_parser("resolve-conflict", help="Resolve an OCR source conflict for a paper")
+    resolve_conflict_parser.add_argument("key", metavar="KEY", help="Paper zotero_key")
+    resolve_conflict_parser.add_argument(
+        "--action",
+        required=True,
+        choices=["accept_existing", "lock_pdf", "re_ocr"],
+        help="Resolution action",
+    )
+    resolve_conflict_parser.add_argument("--locator", default="", help="Main-PDF locator for lock_pdf")
+    resolve_conflict_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # context (Phase 26: traceable AI context packs)
     p_context = sub.add_parser("context", help="Generate traceable AI context pack for paper(s)")
@@ -840,6 +853,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_config_migrate = p_config_sp.add_parser("migrate", help="Explicit legacy migration")
     p_config_migrate.add_argument("--dry-run", action="store_true", help="Preview without writing")
     p_config_migrate.add_argument("--json", action="store_true")
+    p_config_lock_set = p_config_sp.add_parser("main-pdf-set", help="Lock a paper's main-PDF locator (ocr_main_pdfs)")
+    p_config_lock_set.add_argument("key", help="Paper (zotero) key")
+    p_config_lock_set.add_argument("locator", help="Main-PDF locator, e.g. storage:ATTKEY/file.pdf")
+    p_config_lock_set.add_argument("--json", action="store_true")
+    p_config_lock_get = p_config_sp.add_parser("main-pdf-get", help="Read one paper's main-PDF lock")
+    p_config_lock_get.add_argument("key", help="Paper (zotero) key")
+    p_config_lock_get.add_argument("--json", action="store_true")
+    p_config_lock_unset = p_config_sp.add_parser("main-pdf-unset", help="Remove a paper's main-PDF lock")
+    p_config_lock_unset.add_argument("key", help="Paper (zotero) key")
+    p_config_lock_unset.add_argument("--json", action="store_true")
+    p_config_lock_list = p_config_sp.add_parser("main-pdf-list", help="List all main-PDF locks")
+    p_config_lock_list.add_argument("--json", action="store_true")
 
     # probe
     # ── reconcile (#166 / T5) ──
@@ -863,6 +888,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_action_run.add_argument("--keys-file", default=None, metavar="PATH",
                               help="File of paper keys (one per line / whitespace / comma separated; CRLF and BOM tolerated — P0-4)")
     p_action_run.add_argument("--confirm", default=None, help="Exact action id to confirm (confirmation-required actions)")
+    p_action_run.add_argument("--redo", action="store_true", help="Replace OCR for explicitly selected papers (may incur provider charges)")
     p_action_run.add_argument("--plan-token", default=None, help="Optional plan authorization token from preflight/dry-run")
     # T2 shipped --follow none; T6 (#167) adds auto: automatic-local
     # descendants run inline, remote/destructive stay pending.
@@ -1031,6 +1057,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_engine_sub = p_engine.add_subparsers(dest="engine_verb", required=True)
     for eng_verb, eng_help in (
         ("status", "Show vault-manifest and engine state"),
+        ("sync-ocr-plan", "Refresh missing OCR source evidence without uploading PDFs"),
         ("sync-registry", "Sync workspace_registry and ocr_catalog tables in paperforge.db"),
         ("rebuild-db", "Rebuild paperforge.db from per-paper plaintext truths after backup"),
     ):

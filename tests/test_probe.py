@@ -1191,8 +1191,10 @@ class TestOcrPriorityOrdering:
             lambda config=None, live=False: {"passed": True})
 
         class FakeDegradedRow:
+            # Hard degradation (red) — yellow-only is a quality
+            # warning and must NOT trigger the rebuild branch.
             status = "done"
-            health = "yellow"
+            health = "red"
             display_action = "rebuild_result"
             display_severity = "actionable"
 

@@ -17,6 +17,8 @@ export interface ActionRequest {
   scope: ActionScope;
   /** Exact action id for the confirmation gate (post-user-confirmation). */
   confirm?: string;
+  /** Request a paid replacement instead of resuming or filling missing OCR. */
+  redo?: boolean;
   /** Plan authorization token returned by dry-run preflight. */
   plan_token?: string;
   follow?: "none" | "auto";
@@ -40,6 +42,7 @@ export function buildActionArgv(req: ActionRequest): string[] {
   if (req.confirm) {
     argv.push("--confirm", req.confirm);
   }
+  if (req.redo) argv.push("--redo");
   if (req.plan_token) {
     argv.push("--plan-token", req.plan_token);
   }

@@ -77,7 +77,16 @@ export interface StreamHandle {
 
 /** Asynchronous push event emitted by the warm ControlDaemon over duplex stdout. */
 export interface DaemonPushEvent {
-  event: "task.updated" | "notice.push" | "state.changed" | string;
+  event:
+    | "task.updated"
+    | "notice.push"
+    | "state.changed"
+    | "storage.updated"
+    | "storage.op.progress"
+    | "vault.delta"
+    | "activity.progress"
+    | "activity.settled"
+    | string;
   seq?: number;
   ts?: number;
   vault?: string | null;

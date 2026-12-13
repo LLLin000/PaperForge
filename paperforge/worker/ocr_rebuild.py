@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import logging
+import re
+import shutil
+import tempfile
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -193,40 +197,91 @@ def rebuild_derived_for_key(vault: Path, key: str) -> dict:
     return _rebuild_one_paper(vault, key)
 
 
+def _require_free_space(path: Path) -> None:
+    """Fail closed with ENOSPC before any write (StorageGuard contract)."""
+    from paperforge.core.io import require_free_space
+
+    require_free_space(path)
+
+
+def _source_issue(vault: Path, key: str) -> str:
+    """Source-identity verdict for *key* (SourceIdentity contract).
+
+    Returns ``''`` when clean, else ``no_pdf`` / ``pdf_missing`` /
+    ``source_conflict`` / ``source_unknown``.
+    """
+    from paperforge.worker.ocr_source import source_issue
+
+    return source_issue(vault, key)
+
+
+def _iter_exc_chain(exc: BaseException):
+    """Yield *exc* and every wrapped cause/context, cycle-safe."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        yield cur
+        cur = cur.__cause__ or cur.__context__
+
+
 def classify_rebuild_failure(result_or_exc: Any) -> tuple[str, str, str]:
-    """Classify a single-paper rebuild failure into 5 actionable categories.
+    """Classify a single-paper rebuild failure into actionable categories.
 
     Returns ``(error_class, error_code, error_msg)`` where ``error_class`` is one
-    of ``transient``, ``cache_corrupt``, ``source_missing``, ``user_drift``, or ``permanent``.
+    of ``transient``, ``blocked``, ``cache_corrupt``, ``source_missing``,
+    ``source_conflict``, ``user_drift``, or ``permanent``. Exception chains are
+    walked recursively: engines wrap raw ``OSError``\\ s (e.g. a sharing
+    violation becomes a generic ``RuntimeError``), and the wrapped cause —
+    not the wrapper type — decides transience. WinError 5/32/33 anywhere in
+    the chain is transient (short retry at the caller); ENOSPC anywhere is
+    ``blocked`` (no retry — retrying cannot free disk).
     """
     if isinstance(result_or_exc, BaseException):
         exc = result_or_exc
+        chain = list(_iter_exc_chain(exc))
         msg = f"{type(exc).__name__}: {exc}"[:240]
-        low = msg.lower()
-        winerr = getattr(exc, "winerror", None)
-        errno_val = getattr(exc, "errno", None)
+        joined = " ".join(f"{type(e).__name__}: {e}" for e in chain).lower()
+        winerrors = {getattr(e, "winerror", None) for e in chain}
+        errnos = {getattr(e, "errno", None) for e in chain}
+        m = re.search(r"winerror\s*(\d+)", joined)
+        if m:
+            winerrors.add(int(m.group(1)))
         if (
-            isinstance(exc, (PermissionError, TimeoutError))
-            or winerr in (5, 32, 33)
-            or errno_val in (11, 13, 16)
-            or "database is locked" in low
-            or "busy" in low
-            or "sharing violation" in low
+            28 in errnos
+            or 112 in winerrors
+            or "no space left" in joined
+            or "enospc" in joined
+            or "disk full" in joined
+        ):
+            return "blocked", "enospc", msg
+        if (
+            winerrors & {5, 32, 33}
+            or errnos & {11, 13, 16}
+            or any(isinstance(e, (PermissionError, TimeoutError)) for e in chain)
+            or "sharing violation" in joined
+            or "database is locked" in joined
         ):
             return "transient", "io_or_lock_busy", msg
-        if (
-            type(exc).__name__ == "BundleCorruptionError"
-            or "jsondecodeerror" in low
-            or "bundle" in low and "corrupt" in low
+        if any(type(e).__name__ in ("BundleCorruptionError", "JSONDecodeError") for e in chain) or (
+            "bundle" in joined and "corrupt" in joined
         ):
             return "cache_corrupt", "bundle_corrupt", msg
-        if isinstance(exc, FileNotFoundError):
+        if any(isinstance(e, FileNotFoundError) for e in chain):
             return "source_missing", "file_not_found", msg
         return "permanent", type(exc).__name__, msg
 
     if isinstance(result_or_exc, dict):
         reason = str(result_or_exc.get("reason") or "")
         err_msg = str(result_or_exc.get("error") or reason or "rebuild_failed")[:240]
+        if reason in ("enospc", "disk_full", "no_space_left"):
+            return "blocked", reason, err_msg
+        if reason == "source_conflict":
+            return "source_conflict", reason, err_msg
+        if reason == "source_unknown":
+            return "blocked", reason, err_msg
+        if reason in ("no_pdf", "pdf_missing"):
+            return "source_missing", reason, err_msg
         if reason in ("no_paper_dir", "no_raw_blocks", "missing_result_json"):
             return "source_missing", reason, err_msg
         if reason in ("drift_protected", "user_drift"):
@@ -253,6 +308,61 @@ def _rebuild_one_paper(vault: Path, key: str, *, structure_only: bool = False) -
     """
     import time as _time
     from paperforge.integrations.pfocr.engine import resolve_ocr_engine
+
+    # Entry gates, checked once before any attempt mutates the paper:
+    # - source identity: positive evidence of a source conflict must never
+    #   let a rebuild rebind existing raw blocks to a replacement PDF.
+    #   ``no_pdf`` / ``pdf_missing`` do NOT block. ``source_unknown``
+    #   (absent from the canonical index, legacy papers) proceeds OFFLINE
+    #   only: both rebuild implementations self-enforce pdf-less mode for
+    #   unknown sources, so the currently resolved PDF is never attached
+    #   to old blocks.
+    # - free space: ENOSPC fails closed here, before the pending marker or
+    #   any derived artifact is touched.
+    try:
+        issue = _source_issue(vault, key)
+    except Exception as exc:  # noqa: BLE001 — fail closed on unverifiable source
+        err_cls, err_code, err_msg = classify_rebuild_failure(exc)
+        return {
+            "key": key,
+            "status": "failed",
+            "reason": err_code,
+            "error": err_msg,
+            "error_class": err_cls,
+            "error_code": err_code,
+            "error_msg": err_msg,
+        }
+    if issue == "source_conflict":
+        return {
+            "key": key,
+            "status": "failed",
+            "reason": issue,
+            "error": f"source identity check returned {issue}",
+            "error_class": "source_conflict",
+            "error_code": issue,
+            "error_msg": f"source identity check returned {issue}",
+        }
+    if issue:
+        logger.warning(
+            "rebuild %s proceeding with source state %s; existing raw blocks remain authoritative",
+            key,
+            issue,
+        )
+    try:
+        from paperforge.worker._utils import pipeline_paths
+
+        _require_free_space(Path(pipeline_paths(vault)["ocr"]))
+    except Exception as exc:  # noqa: BLE001 — ENOSPC must block before any write
+        err_cls, err_code, err_msg = classify_rebuild_failure(exc)
+        return {
+            "key": key,
+            "status": "failed",
+            "reason": err_code,
+            "error": err_msg,
+            "error_class": err_cls,
+            "error_code": err_code,
+            "error_msg": err_msg,
+        }
 
     use_pfocr = resolve_ocr_engine() == "pfocr"
     last_res: dict | None = None
@@ -294,6 +404,54 @@ def _rebuild_one_paper(vault: Path, key: str, *, structure_only: bool = False) -
     return last_res or {"key": key, "status": "failed", "error_class": "permanent", "error_code": "unknown"}
 
 
+def _snapshot_paper(paper_root: Path, artifacts) -> tuple[Path, list[tuple[Path, Path | None]]]:
+    """Copy the previous derived version aside before a legacy rebuild mutates it."""
+    files = [
+        artifacts.blocks_raw,
+        artifacts.meta_json,
+        artifacts.compat_fulltext,
+        artifacts.source_metadata,
+        artifacts.raw_meta,
+        artifacts.result_json,
+    ]
+    dirs = [
+        paper_root / "structure",
+        paper_root / "metadata",
+        paper_root / "health",
+        paper_root / "index",
+        paper_root / "render",
+        paper_root / "assets",
+    ]
+    snapdir = Path(tempfile.mkdtemp(dir=paper_root, prefix=".rebuild-txn-"))
+    entries: list[tuple[Path, Path | None]] = []
+    for i, p in enumerate([*files, *dirs]):
+        dest = snapdir / str(i)
+        if p.is_dir() and not p.is_symlink():
+            shutil.copytree(p, dest)
+            entries.append((p, dest))
+        elif p.is_file():
+            shutil.copy2(p, dest)
+            entries.append((p, dest))
+        else:
+            entries.append((p, None))
+    return snapdir, entries
+
+
+def _restore_paper(entries: list[tuple[Path, Path | None]]) -> None:
+    """Restore a ``_snapshot_paper`` previous version over the live tree."""
+    for p, dest in entries:
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        elif p.exists() or p.is_symlink():
+            p.unlink()
+        if dest is not None:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if dest.is_dir():
+                shutil.copytree(dest, p)
+            else:
+                shutil.copy2(dest, p)
+
+
 def _rebuild_one_paper_legacy(vault: Path, key: str, *, structure_only: bool = False) -> dict:
     """Legacy rebuild derived artifacts for a single paper. Module-level for pickle.
 
@@ -314,6 +472,25 @@ def _rebuild_one_paper_legacy(vault: Path, key: str, *, structure_only: bool = F
 
     if not paper_root.exists():
         return {"key": key, "status": "skipped", "reason": "no_paper_dir"}
+
+    # Self-enforced source identity: conflict blocks; unknown (no-index
+    # legacy) papers rebuild OFFLINE only — the currently resolved PDF must
+    # never be attached to old raw blocks (no span backfill, no fingerprint).
+    try:
+        _legacy_issue = _source_issue(vault, key)
+    except Exception:  # noqa: BLE001 — unverifiable source: offline rebuild only
+        _legacy_issue = "source_unknown"
+    if _legacy_issue == "source_conflict":
+        return {
+            "key": key,
+            "status": "failed",
+            "reason": "source_conflict",
+            "error": "source identity check returned source_conflict",
+        }
+    offline_no_pdf = _legacy_issue == "source_unknown"
+    if _legacy_issue:
+        logger.warning("legacy rebuild %s proceeding offline with source state %s", key, _legacy_issue)
+
     if not artifacts.blocks_raw.exists():
         if artifacts.result_json.exists():
             bf = backfill_from_result(vault, key)
@@ -327,6 +504,7 @@ def _rebuild_one_paper_legacy(vault: Path, key: str, *, structure_only: bool = F
             }
         return {"key": key, "status": "skipped", "reason": "no_raw_blocks"}
 
+    _require_free_space(paper_root)
     # #126: publication marker BEFORE any derived mutation — a crash or failure
     # between phases leaves the marker so the memory layer never consumes
     # half-built artifacts. Only a verified publish clears it.
@@ -334,6 +512,14 @@ def _rebuild_one_paper_legacy(vault: Path, key: str, *, structure_only: bool = F
 
     all_raw_blocks = list(read_jsonl(artifacts.blocks_raw))
     ocr_meta = read_json(artifacts.meta_json) if artifacts.meta_json.exists() else {}
+    # A user-edited root fulltext (disk diverges from the recorded machine
+    # hash) must survive a successful rebuild; it is restored from the
+    # transaction snapshot after publish instead of the machine version.
+    from paperforge.worker.ocr_fulltext_state import get_fulltext_drift_state
+
+    user_drifted = (
+        get_fulltext_drift_state(artifacts.compat_fulltext, ocr_meta.get("machine_fulltext_hash")) == "DRIFTED"
+    )
     from paperforge.worker.ocr import _ocr_pipeline_v3_enabled
 
     normalize_mode = ocr_meta.get("normalize_mode") or (
@@ -378,6 +564,8 @@ def _rebuild_one_paper_legacy(vault: Path, key: str, *, structure_only: bool = F
                 block["_text_source"] = "pdf_text_layer_fallback_rejected"
 
         source_pdf_path = _resolve_source_pdf_for_rebuild(vault, key, ocr_meta)
+        if offline_no_pdf:
+            source_pdf_path = None
         span_meta_patch: dict[str, object] = {}
         page_pdf_lines_by_page: dict[int, list[dict]] = {}
 
@@ -754,8 +942,8 @@ def _rebuild_one_paper_legacy(vault: Path, key: str, *, structure_only: bool = F
         span_meta_patch: dict,
         health_overall: str = "unknown",
         effective_arbiter_identity: dict[str, str] | None = None,
-    ) -> None:
-        """Rebuild indexes, apply version flags, write meta.json."""
+    ) -> tuple[str, str]:
+        """Rebuild indexes, apply version flags, write meta.json. Returns validate verdict."""
         from paperforge.worker.ocr_index import build_role_indexes, write_role_index
 
         role_indexes = build_role_indexes(
@@ -794,57 +982,124 @@ def _rebuild_one_paper_legacy(vault: Path, key: str, *, structure_only: bool = F
             meta=meta,
             rebuild_increment=True,
         )
+        # Cross-page counting: rendered markers can omit blank
+        # (missing-text) pages, so marker count is NOT the total page
+        # count and a shortfall vs recorded meta is no conflict. Total
+        # evidence (recorded page_count / source_page_count / structured
+        # max / markers) is preserved in source_page_count; page_count
+        # itself is the actually rendered count the validator compares
+        # against the markers.
+        _actual_pages = rendered.markdown.count("<!-- page ")
+        _old_page_count = int(meta.get("page_count") or 0)
+        _source_page_count = int(meta.get("source_page_count") or 0)
+        _structured_max = max(
+            (int(b.get("page") or 0) for b in structured if isinstance(b, dict)),
+            default=0,
+        )
+        _total_pages = max(_old_page_count, _source_page_count, _structured_max, _actual_pages)
+        if _total_pages:
+            meta["source_page_count"] = _total_pages
+        if _actual_pages:
+            meta["page_count"] = _actual_pages
+        elif _structured_max:
+            meta["page_count"] = _structured_max
+        elif _total_pages:
+            meta["page_count"] = _total_pages
         paths_dict = {"ocr": pipeline_paths(vault)["ocr"]}
         _status, _err = validate_ocr_meta(paths_dict, meta)
         meta["ocr_status"] = _status
         meta["error"] = _err if _err else ""
         meta["ocr_health_overall"] = health_overall
+        if _status in ("done", "done_degraded") and not _err:
+            # Verified local rebuild: stamp quality signature (cloud
+            # reparse paths remove it so warnings are re-evaluated).
+            from paperforge.integrations.pfocr.engine import compute_target_upgrade_sig
+
+            meta["quality_checked_sig"] = compute_target_upgrade_sig()
         write_json(artifacts.meta_json, meta)
+        return _status, _err
 
-    # ── Execute phases ──
-    phase1_result = _phase1_span_and_lines()
-    span_meta_patch = phase1_result["span_meta_patch"]
-    source_pdf_path = phase1_result["source_pdf_path"]
-    page_pdf_lines_by_page = phase1_result["page_pdf_lines_by_page"]
+    # ── Execute phases ── Transactional: snapshot the previous version first;
+    # any phase failure, validation failure, or hash-publish failure restores
+    # it untouched (pending marker stays, nothing downstream is published).
+    snapdir, snap_entries = _snapshot_paper(paper_root, artifacts)
+    try:
+        phase1_result = _phase1_span_and_lines()
+        span_meta_patch = phase1_result["span_meta_patch"]
+        source_pdf_path = phase1_result["source_pdf_path"]
+        page_pdf_lines_by_page = phase1_result["page_pdf_lines_by_page"]
 
-    phase2_result = _phase2_build_structured(source_pdf_path, page_pdf_lines_by_page)
-    structured = phase2_result["structured"]
-    doc_structure = phase2_result["doc_structure"]
-    resolved = phase2_result["resolved"]
-    source_meta = phase2_result["source_meta"]
+        phase2_result = _phase2_build_structured(source_pdf_path, page_pdf_lines_by_page)
+        structured = phase2_result["structured"]
+        doc_structure = phase2_result["doc_structure"]
+        resolved = phase2_result["resolved"]
+        source_meta = phase2_result["source_meta"]
 
-    phase3_result = _phase3_figure_tables(
-        structured, page_pdf_lines_by_page, source_meta, doc_structure, source_pdf_path=source_pdf_path
-    )
-    structured = phase3_result["structured"]
-    doc_structure = phase3_result["doc_structure"]
-    figure_inventory = phase3_result["figure_inventory"]
-    table_inventory = phase3_result["table_inventory"]
-    reader_payload = phase3_result["reader_payload"]
-    effective_arbiter_identity = phase3_result.get("effective_arbiter_identity")
+        phase3_result = _phase3_figure_tables(
+            structured, page_pdf_lines_by_page, source_meta, doc_structure, source_pdf_path=source_pdf_path
+        )
+        structured = phase3_result["structured"]
+        doc_structure = phase3_result["doc_structure"]
+        figure_inventory = phase3_result["figure_inventory"]
+        table_inventory = phase3_result["table_inventory"]
+        reader_payload = phase3_result["reader_payload"]
+        effective_arbiter_identity = phase3_result.get("effective_arbiter_identity")
 
-    # ── Backup current render before overwriting ──
-    from paperforge.worker.ocr_versions import backup_render_before_rebuild
-    backup_render_before_rebuild(paper_root)
+        # ── Backup current render before overwriting ──
+        from paperforge.worker.ocr_versions import backup_render_before_rebuild
+        backup_render_before_rebuild(paper_root)
 
-    rendered, health_overall = _phase4_render_health(
-        structured, resolved, figure_inventory, table_inventory,
-        reader_payload, doc_structure, ocr_meta, source_pdf_path,
-    )
+        rendered, health_overall = _phase4_render_health(
+            structured, resolved, figure_inventory, table_inventory,
+            reader_payload, doc_structure, ocr_meta, source_pdf_path,
+        )
 
-    _phase5_finalize(
-        resolved,
-        structured,
-        rendered,
-        span_meta_patch,
-        health_overall=health_overall,
-        effective_arbiter_identity=effective_arbiter_identity,
-    )
+        vstatus, verr = _phase5_finalize(
+            resolved,
+            structured,
+            rendered,
+            span_meta_patch,
+            health_overall=health_overall,
+            effective_arbiter_identity=effective_arbiter_identity,
+        )
+    except BaseException:
+        _restore_paper(snap_entries)
+        with contextlib.suppress(OSError):
+            shutil.rmtree(snapdir)
+        raise
+
+    if vstatus not in ("done", "done_degraded") or verr:
+        _restore_paper(snap_entries)
+        with contextlib.suppress(OSError):
+            shutil.rmtree(snapdir)
+        return {
+            "key": key,
+            "status": "failed",
+            "reason": "validation_failed",
+            "error": f"{vstatus}: {verr}",
+        }
 
     # #126: verified success — publish the canonical hash, then clear the
-    # publication marker (commit point). Missing artifacts leave the marker.
-    if publish_ocr_result_hash(paper_root) is not None:
-        clear_result_hash_pending(paper_root)
+    # publication marker (commit point). Missing artifacts leave the marker
+    # and restore the previous version instead of reporting a false success.
+    if publish_ocr_result_hash(paper_root) is None:
+        _restore_paper(snap_entries)
+        with contextlib.suppress(OSError):
+            shutil.rmtree(snapdir)
+        return {
+            "key": key,
+            "status": "failed",
+            "reason": "hash_publish_failed",
+            "error": "result-hash publish failed: artifacts missing",
+        }
+    if user_drifted:
+        for _p, _dest in snap_entries:
+            if _p == artifacts.compat_fulltext and _dest is not None:
+                shutil.copy2(_dest, artifacts.compat_fulltext)
+                break
+    with contextlib.suppress(OSError):
+        shutil.rmtree(snapdir)
+    clear_result_hash_pending(paper_root)
 
     try:
         from paperforge.lineage import workspace_dir_for_key
@@ -892,7 +1147,15 @@ def _rebuild_one_paper_legacy(vault: Path, key: str, *, structure_only: bool = F
                     src = resolved
                 src_path = _P(src)
                 fp = compute_pdf_fingerprint(src_path) if src_path.exists() else "unknown"
-                if fp != "unknown":
+                # Fill only a missing/unknown fingerprint; never overwrite a
+                # strong stored one (that would rebind old raw blocks to a
+                # replacement PDF). Offline (unknown-source) rebuilds never
+                # record the currently resolved PDF's fingerprint at all.
+                if (
+                    not offline_no_pdf
+                    and fp != "unknown"
+                    and rv.get("pdf_fingerprint") in (None, "", "unknown")
+                ):
                     rv["pdf_fingerprint"] = fp
             meta["raw_version"] = rv
             meta_path.write_text(_json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1047,8 +1310,14 @@ def run_derived_rebuild_for_keys(
             from paperforge.services.vault_engine import sync_ocr_catalog
 
             sync_ocr_catalog(vault, keys=list(success_keys), clear_upgrade_errors=True)
-        except Exception:  # noqa: BLE001 — catalog sync is best-effort
-            pass
+        except Exception as exc:  # noqa: BLE001 — surfaced below, never swallowed
+            # Catalog stays stale: report it on the aggregate and record a
+            # blocked failure per key so the next plan does not auto-repeat
+            # these rebuilds against a catalog that never learned of them.
+            logger.warning("sync_ocr_catalog failed after rebuild (catalog stale): %s", exc, exc_info=True)
+            agg["catalog_stale"] = True
+            agg["catalog_sync_error"] = f"{type(exc).__name__}: {exc}"[:240]
+            agg["catalog_stale_keys"] = list(success_keys)
         try:
             from paperforge.memory.builder import build_for_keys
 
@@ -1070,6 +1339,17 @@ def run_derived_rebuild_for_keys(
                     "error_class": err_cls,
                     "error_code": err_code,
                     "error_msg": err_msg,
+                }
+            )
+    if agg.get("catalog_stale"):
+        for _k in agg.get("catalog_stale_keys") or ():
+            failure_details.append(
+                {
+                    "key": _k,
+                    "status": "failed",
+                    "error_class": "blocked",
+                    "error_code": "catalog_sync_failed",
+                    "error_msg": str(agg.get("catalog_sync_error") or "sync_ocr_catalog failed")[:240],
                 }
             )
     if failure_details:
@@ -1161,7 +1441,7 @@ def _enrich_meta_from_paper_note(vault: Path, key: str, meta_path: Path) -> None
 enrich_meta_from_paper_note = _enrich_meta_from_paper_note
 
 
-def backfill_from_result(vault: Path, key: str) -> dict:
+def backfill_from_result(vault: Path, key: str, offline_no_pdf: bool | None = None) -> dict:
     """Backfill all derived OCR artifacts from an existing result.json.
 
     For papers that were OCR'd before the structured pipeline existed,
@@ -1203,6 +1483,23 @@ def backfill_from_result(vault: Path, key: str) -> dict:
     if not all_results:
         return {"backfill_status": "skipped_empty", "paper_key": key}
 
+    # Self-enforced source identity: conflict blocks the salvage; unknown
+    # (no-index) papers salvage OFFLINE — the current PDF is never attached
+    # to blocks regenerated from the old result.json. Callers may pass
+    # offline_no_pdf explicitly; None means derive it here.
+    if offline_no_pdf is None:
+        try:
+            _bf_issue = _source_issue(vault, key)
+        except Exception:  # noqa: BLE001 — unverifiable source: offline only
+            _bf_issue = "source_unknown"
+        if _bf_issue == "source_conflict":
+            return {
+                "backfill_status": "failed",
+                "paper_key": key,
+                "error": "source_conflict: refusing to backfill from result.json against a conflicting source",
+            }
+        offline_no_pdf = _bf_issue == "source_unknown"
+
     try:
         # Inject Zotero metadata from paper note frontmatter before postprocess
         _enrich_meta_from_paper_note(vault, key, paper_dir / "meta.json")
@@ -1210,7 +1507,7 @@ def backfill_from_result(vault: Path, key: str) -> dict:
         # Resolve source_pdf so extract_and_write_objects can crop figures/tables
         try:
             meta_before = read_json(paper_dir / "meta.json") if (paper_dir / "meta.json").exists() else {}
-            src = str(meta_before.get("source_pdf", ""))
+            src = "" if offline_no_pdf else str(meta_before.get("source_pdf", ""))
             if src and "storage:" in src:
                 from paperforge.pdf_resolver import resolve_junction, resolve_pdf_path
 
@@ -1239,9 +1536,14 @@ def backfill_from_result(vault: Path, key: str) -> dict:
         # version payloads written inside postprocess land in the SAME
         # object written back below (no second read that loses fields).
         meta = read_json(paper_dir / "meta.json") if (paper_dir / "meta.json").exists() else {}
+        saved_source_pdf = str(meta.get("source_pdf", ""))
+        if offline_no_pdf:
+            meta["source_pdf"] = ""
         _, _, _, _, meta = postprocess_ocr_result(
             vault, key, all_results, meta=meta, preserve_raw_result=True
         )
+        if offline_no_pdf:
+            meta["source_pdf"] = saved_source_pdf
 
         # Add backfill metadata
         meta_path = paper_dir / "meta.json"
@@ -1253,6 +1555,11 @@ def backfill_from_result(vault: Path, key: str) -> dict:
             meta["assets_path"] = meta["assets_path"].replace("/images", "/assets")
         elif meta.get("assets_path", "").endswith("\\images"):
             meta["assets_path"] = meta["assets_path"].replace("\\images", "\\assets")
+        # Verified salvage rebuild: stamp quality signature like other
+        # local rebuilds (postprocess above removed any stale value).
+        from paperforge.integrations.pfocr.engine import compute_target_upgrade_sig
+
+        meta["quality_checked_sig"] = compute_target_upgrade_sig()
         write_json(meta_path, meta)
 
         return {"backfill_status": "done", "paper_key": key}

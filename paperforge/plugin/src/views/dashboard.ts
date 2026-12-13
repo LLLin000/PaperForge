@@ -14,7 +14,6 @@ import * as path from "path";
 import {
   VIEW_TYPE_PAPERFORGE,
   VIEW_TYPE_PAPERFORGE_PDF,
-  VIEW_TYPE_OCR_WORKSPACE,
   ACTIONS,
   ActionDef,
   PaperForgeSettings,
@@ -42,7 +41,7 @@ import {
 } from "../client/paperforge-client";
 import { diffFulltext } from "../services/version-diff";
 import { openVaultFileSafely } from "./paper-interactions";
-import { VersionRestoreModal } from "./ocr-workspace";
+import { VersionRestoreModal } from "./version-restore-modal";
 import {
   rejectionCode,
   rejectionData,
@@ -760,7 +759,7 @@ export class PaperForgeStatusView extends ItemView {
     const sig = tasks
       .map(
         (tk) =>
-          `${tk.kind}|${typeof tk.current === "number" && typeof tk.total === "number" && tk.total > 0 ? 1 : 0}|${tk.kind === "embed" && plugin?.pauseEmbedBuild ? 1 : 0}|${tk.key ? 1 : 0}`
+          `${tk.kind}|${typeof tk.current === "number" && typeof tk.total === "number" && tk.total > 0 ? 1 : 0}|${tk.kind === "embed" && tk.pausable !== false && plugin?.pauseEmbedBuild ? 1 : 0}|${tk.key ? 1 : 0}`
       )
       .join(";");
 
@@ -823,7 +822,11 @@ export class PaperForgeStatusView extends ItemView {
           text: `${task.current}/${task.total}`,
         });
       }
-      if (task.kind === "embed" && plugin?.pauseEmbedBuild) {
+      if (
+        task.kind === "embed" &&
+        task.pausable !== false &&
+        plugin?.pauseEmbedBuild
+      ) {
         const pauseBtn = row.createEl("button", {
           cls: "pf-activity-strip-link",
           type: "button",
@@ -1328,11 +1331,7 @@ export class PaperForgeStatusView extends ItemView {
       )?.getMostRecentLeaf?.() ??
       null;
     const viewType = leaf?.view?.getViewType?.() ?? "";
-    if (
-      (viewType === VIEW_TYPE_PAPERFORGE ||
-        viewType === VIEW_TYPE_OCR_WORKSPACE) &&
-      this._currentMode
-    ) {
+    if (viewType === VIEW_TYPE_PAPERFORGE && this._currentMode) {
       return "keep";
     }
     if (viewType === VIEW_TYPE_PAPERFORGE_PDF) {
@@ -2162,19 +2161,16 @@ export class PaperForgeStatusView extends ItemView {
           }
         }
       });
-      const client = this._getClient() as {
-        localEmbedStatus?: () => Promise<{
-          active_job_kind?: string;
-        } | null>;
-      } | null;
-      if (typeof client?.localEmbedStatus === "function") {
+      const client = this._getClient();
+      if (typeof client?.getLocalEmbedStatus === "function") {
         void client
-          .localEmbedStatus()
+          .getLocalEmbedStatus()
           .then((st) => {
             if (!hintRow.isConnected) return;
             if (
               st?.active_job_kind === "embed" ||
-              st?.active_job_kind === "embed.model_install"
+              st?.active_job_kind === "embed.model_install" ||
+              Number(st?.external_build_pid) > 0
             ) {
               statusText.setText(
                 t("dash_vectors_building") || "正在后台补全语义向量…"
@@ -6715,9 +6711,7 @@ export class PaperForgeStatusView extends ItemView {
           return;
         }
         const leafViewType = leaf?.view?.getViewType?.() ?? "";
-        const isSelfOrCompanion =
-          leafViewType === VIEW_TYPE_PAPERFORGE ||
-          leafViewType === VIEW_TYPE_OCR_WORKSPACE;
+        const isSelfOrCompanion = leafViewType === VIEW_TYPE_PAPERFORGE;
         const targetLeaf =
           this._dirtyOnReveal && isSelfOrCompanion && this._pendingRevealLeaf
             ? this._pendingRevealLeaf

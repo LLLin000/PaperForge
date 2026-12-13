@@ -422,4 +422,237 @@ describe("Settings Storage & Lifecycle panel", () => {
       openSpy.mockRestore();
     }
   });
+
+  // Let queued promise continuations run without wall-clock sleeps.
+  const flushMicrotasks = async (): Promise<void> => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+
+  const renderTrashTab = async (
+    clientOverrides: Record<string, unknown> = {},
+    reportOverrides: Record<string, unknown> = {}
+  ) => {
+    const storageReport = vi.fn().mockResolvedValue({
+      total_bytes: 2048,
+      components: [
+        {
+          id: "cache",
+          label: "Cache",
+          kind: "cache",
+          bytes: 2048,
+          files: 1,
+          pct: 100,
+        },
+      ],
+      trash: {
+        count: 1,
+        bytes: 2048,
+        items: [
+          {
+            trash_id: "tid-x",
+            display_name: "page_001.png",
+            category: "page_cache",
+            paper_key: "KEY1",
+            trashed_at: "2026-12-01",
+            bytes: 2048,
+          },
+        ],
+        truncated: false,
+      },
+      database: { exists: false },
+      papers: { total: 1, states: { searchable: { count: 1, keys: [] } } },
+      ...reportOverrides,
+    });
+    const client = {
+      storageReport,
+      storageTrashRestore: vi.fn().mockResolvedValue({ trash_id: "tid-x" }),
+      storageTrashPurge: vi.fn().mockResolvedValue({ purged: 1, bytes: 2048 }),
+      storageCacheQuarantine: vi
+        .fn()
+        .mockResolvedValue({ applied: false, candidate: null }),
+      storageCompact: vi.fn().mockResolvedValue({ applied: true }),
+      ...clientOverrides,
+    };
+    const app = {
+      vault: { adapter: { basePath: "D:/FakeVault" } },
+      workspace: {},
+    } as never;
+    const plugin = {
+      app,
+      settings: { language: "zh" },
+      manifest: { version: "2.0.31" },
+      getClient: () => client,
+    } as never;
+    const tab = new PaperForgeSettingTab(app, plugin);
+    const host = attachObsidianDom(document.createElement("div"));
+    document.body.appendChild(host);
+    (
+      tab as unknown as { _renderStorageSection: (el: HTMLElement) => void }
+    )._renderStorageSection(host);
+    await vi.waitFor(() => {
+      expect(
+        host.querySelector('[data-pf-testid="trash-restore-btn"]')
+      ).toBeTruthy();
+    });
+    return { host, client, storageReport };
+  };
+
+  const spyConfirmModal = () => {
+    const openSpy = vi
+      .spyOn(PaperForgeConfirmModal.prototype, "open")
+      .mockImplementation(function (this: PaperForgeConfirmModal) {
+        attachObsidianDom(this.contentEl as unknown as HTMLElement);
+        document.body.appendChild(this.contentEl as unknown as HTMLElement);
+        this.onOpen();
+      });
+    const clickConfirm = () => {
+      const confirmBtn = document.body.querySelector(
+        ".paperforge-confirm-actions button.mod-warning"
+      ) as HTMLButtonElement | null;
+      expect(confirmBtn).toBeTruthy();
+      confirmBtn?.click();
+    };
+    return { openSpy, clickConfirm };
+  };
+
+  it("renders trash rows without nested buttons; restore/delete stay keyboard reachable", async () => {
+    const { host } = await renderTrashTab();
+    const list = host.querySelector(".pf-trash-list");
+    expect(list).toBeTruthy();
+    const row = list?.querySelector(".pf-kit-list-item");
+    // The row hosts actions, so it is a container, never a <button>.
+    expect(row?.tagName).toBe("DIV");
+    expect(host.querySelectorAll(".pf-trash-list button button").length).toBe(
+      0
+    );
+    const restoreBtn = host.querySelector(
+      '[data-pf-testid="trash-restore-btn"]'
+    ) as HTMLButtonElement;
+    const deleteBtn = host.querySelector(
+      '[data-pf-testid="trash-delete-btn"]'
+    ) as HTMLButtonElement;
+    expect(restoreBtn).toBeTruthy();
+    expect(deleteBtn).toBeTruthy();
+    // Always visible: not parked in the hover-only slot.
+    expect(restoreBtn.closest(".pf-kit-list-item-end-hover")).toBeNull();
+    expect(deleteBtn.closest(".pf-kit-list-item-end-hover")).toBeNull();
+    expect(restoreBtn.getAttribute("aria-label")).toContain("page_001.png");
+    expect(deleteBtn.getAttribute("aria-label")).toContain("page_001.png");
+    expect(restoreBtn.disabled).toBe(false);
+  });
+
+  it("keeps the trash item (no reload) when permanent delete is refused", async () => {
+    const purge = vi.fn().mockResolvedValue({
+      purged: 0,
+      skipped: [{ trash_id: "tid-x", reason: "locked" }],
+    });
+    const { host, storageReport } = await renderTrashTab({
+      storageTrashPurge: purge,
+    });
+    const { openSpy, clickConfirm } = spyConfirmModal();
+    try {
+      const deleteBtn = host.querySelector(
+        '[data-pf-testid="trash-delete-btn"]'
+      ) as HTMLButtonElement;
+      deleteBtn.click();
+      clickConfirm();
+      await vi.waitFor(() => {
+        expect(purge).toHaveBeenCalledWith({ trashIds: ["tid-x"], yes: true });
+      });
+      await flushMicrotasks();
+      expect(host.textContent).toContain("page_001.png");
+      expect(storageReport).toHaveBeenCalledTimes(1);
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("keeps the trash item when permanent delete throws, and re-enables the button", async () => {
+    const purge = vi.fn().mockRejectedValue(new Error("permission denied"));
+    const { host, storageReport } = await renderTrashTab({
+      storageTrashPurge: purge,
+    });
+    const { openSpy, clickConfirm } = spyConfirmModal();
+    try {
+      const deleteBtn = host.querySelector(
+        '[data-pf-testid="trash-delete-btn"]'
+      ) as HTMLButtonElement;
+      deleteBtn.click();
+      clickConfirm();
+      await vi.waitFor(() => {
+        expect(purge).toHaveBeenCalledWith({ trashIds: ["tid-x"], yes: true });
+      });
+      await vi.waitFor(() => {
+        expect(deleteBtn.disabled).toBe(false);
+      });
+      expect(host.textContent).toContain("page_001.png");
+      expect(storageReport).toHaveBeenCalledTimes(1);
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("keeps the trash item (no reload) when restore fails", async () => {
+    const restore = vi.fn().mockRejectedValue(new Error("target exists"));
+    const { host, storageReport } = await renderTrashTab({
+      storageTrashRestore: restore,
+    });
+    const restoreBtn = host.querySelector(
+      '[data-pf-testid="trash-restore-btn"]'
+    ) as HTMLButtonElement;
+    restoreBtn.click();
+    await vi.waitFor(() => {
+      expect(restore).toHaveBeenCalledWith("tid-x");
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(host.textContent).toContain("page_001.png");
+    expect(storageReport).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a second storage write while one is in flight (mutual exclusion)", async () => {
+    const compactGate = Promise.withResolvers<unknown>();
+    const compact = vi.fn().mockReturnValue(compactGate.promise);
+    const restore = vi.fn().mockResolvedValue({ trash_id: "tid-x" });
+    const { host } = await renderTrashTab(
+      { storageCompact: compact, storageTrashRestore: restore },
+      {
+        database: {
+          exists: true,
+          file_bytes: 100_000_000,
+          reclaimable_bytes: 50_000_000,
+          reclaimable_pct: 50,
+        },
+      }
+    );
+    const { openSpy, clickConfirm } = spyConfirmModal();
+    try {
+      const optimizeBtn = Array.from(host.querySelectorAll("button")).find(
+        (b) =>
+          (b.textContent ?? "").includes("优化") ||
+          (b.textContent ?? "").includes("整理")
+      ) as HTMLButtonElement | undefined;
+      expect(optimizeBtn).toBeTruthy();
+      optimizeBtn?.click();
+      clickConfirm();
+      await vi.waitFor(() => {
+        expect(compact).toHaveBeenCalledWith(true, true);
+      });
+      const restoreBtn = host.querySelector(
+        '[data-pf-testid="trash-restore-btn"]'
+      ) as HTMLButtonElement;
+      expect(restoreBtn.disabled).toBe(true);
+      // dispatchEvent bypasses the disabled attribute: the lock itself must refuse.
+      restoreBtn.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true })
+      );
+      await flushMicrotasks();
+      expect(restore).not.toHaveBeenCalled();
+      compactGate.resolve({ applied: true, after: { file_bytes: 50_000_000 } });
+      await vi.waitFor(() => {
+        expect(compact).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
 });

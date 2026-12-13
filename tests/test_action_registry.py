@@ -552,6 +552,39 @@ class TestOcrActionStreamWire:
         vault.mkdir(parents=True, exist_ok=True)
         canonical_test_config(vault)
 
+        # Data conditions for an explicit rebuild candidate: canonical
+        # index entry + raw/source_metadata/structured artifacts and a
+        # stale meta, so collect produces a real candidate row (the
+        # handler no longer trusts bare keys with no evidence).
+        from paperforge.worker._utils import pipeline_paths
+        from paperforge.worker.asset_index import build_envelope, get_index_path
+
+        (vault / "pdfs").mkdir(parents=True, exist_ok=True)
+        (vault / "pdfs" / "K1.pdf").write_bytes(b"%PDF-1.4 stub")
+        pdir = pipeline_paths(vault)["ocr"] / "K1"
+        (pdir / "canonical").mkdir(parents=True, exist_ok=True)
+        (pdir / "canonical" / "blocks.raw.jsonl").write_text('{"text": "x"}\n', encoding="utf-8")
+        (pdir / "structure").mkdir(parents=True, exist_ok=True)
+        (pdir / "structure" / "blocks.structured.jsonl").write_text('{"text": "x"}\n', encoding="utf-8")
+        (pdir / "raw").mkdir(parents=True, exist_ok=True)
+        (pdir / "raw" / "source_metadata.json").write_text('{"title": "K1"}', encoding="utf-8")
+        (pdir / "meta.json").write_text(
+            json.dumps({
+                "zotero_key": "K1", "ocr_status": "done",
+                "ocr_pipeline_version": "0.0.0", "derived_stale": True,
+            }),
+            encoding="utf-8",
+        )
+        index_path = get_index_path(vault)
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        index_path.write_text(
+            json.dumps(build_envelope([{
+                "zotero_key": "K1", "title": "Paper K1",
+                "has_pdf": True, "pdf_path": "pdfs/K1.pdf",
+            }])),
+            encoding="utf-8",
+        )
+
         def _fake_rebuild(_vault: Path, keys: list[str], **kwargs: object) -> dict:
             callback = kwargs["on_progress"]
             assert callable(callback)

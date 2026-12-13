@@ -22,7 +22,24 @@ import {
   type DaemonPushEvent,
   AsyncEventQueue,
 } from "./transport";
-import type { ProbeAllEnvelope, ProbeEnvelope } from "./probe-types";
+import type {
+  OcrPaperStateDto,
+  ProbeAllEnvelope,
+  ProbeEnvelope,
+} from "./probe-types";
+
+export type {
+  OcrPaperStateAction,
+  OcrPaperStateDto,
+  OcrPaperStateKind,
+  OcrRunMode,
+} from "./probe-types";
+export {
+  exactDerivedOnlyKeys,
+  exactNeedsReOcrKeys,
+  ocrStateBlocksRebuild,
+  ocrStateBlocksRun,
+} from "./probe-types";
 import type {
   ActionRequest,
   ActionRunResult,
@@ -39,6 +56,7 @@ import {
 
 export interface PaperForgeClientOptions {
   transport: Transport;
+  syncBlockReason?: () => string | null;
   clock?: () => number;
 }
 export interface ActionDescriptor {
@@ -510,6 +528,7 @@ export interface VaultUpgradePlanDto {
     post_upgrade_sync_pending?: boolean;
     ocr_page_cache_audit_pending?: boolean;
     heavy_cutover_pending?: boolean;
+    legacy_conflicts_preserved?: boolean;
   };
   rollback_available: boolean;
   category_a_auto: VaultUpgradeItemDto[];
@@ -600,6 +619,14 @@ export interface OcrNeedsReOcrItemDto {
 
 export interface OcrUpgradesReportDto {
   native_rust?: boolean;
+  /** Rust incremental catalog sync flag (Main-owned daemonOcrUpgrades). */
+  catalog_refresh_needed?: boolean;
+  /** False = plan partial: lists/counts are not dispatch authority. Absent = old daemon. */
+  plan_complete?: boolean;
+  /** Surfacing sync-ocr-plan failures instead of silently swallowing them. */
+  refresh_error?: string;
+  refresh_error_code?: "runtime_outdated" | "refresh_failed";
+  paper_states?: Record<string, OcrPaperStateDto>;
   scope?: "vault" | "paper" | string;
   target_engine_version: string;
   target_sig?: string;
@@ -860,6 +887,26 @@ const AGENT_CLIENT_DISPLAY_NAMES: Record<string, string> = {
   omp: "Oh My Pi",
 };
 
+const SYNTHETIC_AGENT_CLIENTS = new Set([
+  "bench",
+  "benchmark",
+  "test",
+  "pytest",
+  "vitest",
+  "smoke",
+  "ci",
+  "e2e",
+  "probe",
+  "unknown",
+]);
+
+export function isSyntheticAgentClient(rawName: string): boolean {
+  const clean = String(rawName || "")
+    .trim()
+    .toLowerCase();
+  return !clean || SYNTHETIC_AGENT_CLIENTS.has(clean);
+}
+
 export function formatAgentClientName(rawName: string): string {
   const clean = String(rawName || "").trim();
   if (!clean) return "AI Agent";
@@ -1006,7 +1053,7 @@ export function normalizeAgentPresenceSnapshot(
     for (const rawEntry of obj.historical_clients) {
       if (typeof rawEntry === "string") {
         const s = rawEntry.trim();
-        if (s) {
+        if (s && !isSyntheticAgentClient(s)) {
           historicalClients.push(s);
           if (!latestHistClient) latestHistClient = s;
         }
@@ -1014,7 +1061,7 @@ export function normalizeAgentPresenceSnapshot(
         const rec = rawEntry as Record<string, unknown>;
         const cn = String(rec.client_name ?? rec.client ?? "").trim();
         const seen = String(rec.last_seen_at ?? "").trim();
-        if (cn) {
+        if (cn && !isSyntheticAgentClient(cn)) {
           historicalClients.push(cn);
           if (!latestHistClient || seen >= latestHistSeen) {
             latestHistClient = cn;
@@ -1027,14 +1074,20 @@ export function normalizeAgentPresenceSnapshot(
   for (const h of historicalClients) {
     configuredSet.add(h);
   }
-  const hasConnectedBefore =
-    typeof obj.has_connected_before === "boolean"
-      ? obj.has_connected_before
-      : historicalClients.length > 0;
+  const rawLastClientName =
+    typeof obj.last_client_name === "string" ? obj.last_client_name.trim() : "";
   const lastClientName =
-    typeof obj.last_client_name === "string" && obj.last_client_name.trim()
-      ? obj.last_client_name.trim()
+    rawLastClientName && !isSyntheticAgentClient(rawLastClientName)
+      ? rawLastClientName
       : latestHistClient;
+  const hasConnectedBefore =
+    historicalClients.length > 0 ||
+    Boolean(lastClientName) ||
+    liveSessions.length > 0
+      ? typeof obj.has_connected_before === "boolean"
+        ? obj.has_connected_before
+        : historicalClients.length > 0 || Boolean(lastClientName)
+      : false;
   const configuredPlatforms = Array.from(configuredSet);
 
   const rawChecklist =
@@ -1207,6 +1260,11 @@ export interface LocalEmbedStatusDto {
   active_ep: string;
   active_job_kind?: string;
   active_job_id?: string;
+  deferred_for_ocr?: boolean;
+  active_ocr_kind?: string;
+  pause_reason?: string;
+  download_interrupted?: boolean;
+  has_indexable_content?: boolean;
   build_current?: number;
   build_total?: number;
   paused?: boolean;
@@ -1424,8 +1482,11 @@ export class PaperForgeClient {
 
   private _activeOperation: ActiveOperation | null = null;
 
+  private readonly _syncBlockReason?: () => string | null;
+
   constructor(options: PaperForgeClientOptions) {
     this._transport = options.transport;
+    this._syncBlockReason = options.syncBlockReason;
     this._clock = options.clock ?? Date.now;
   }
 
@@ -2185,6 +2246,198 @@ export class PaperForgeClient {
     }
   }
 
+  async storageSnapshot(refresh = false): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc === "function") {
+      try {
+        const raw = await this._transport.rpc(
+          { op: "storage.snapshot", refresh },
+          120000
+        );
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          parsed.engine === "rust_native"
+        ) {
+          return parsed;
+        }
+      } catch {
+        // Fall through to legacy Python storage.report if older daemon
+      }
+    }
+    return this.storageReport(refresh);
+  }
+
+  async storageBrowse(
+    params: {
+      path?: string;
+      sortBy?: "size" | "mtime" | "name";
+      sortDir?: "desc" | "asc";
+      query?: string;
+      safety?: string;
+      offset?: number;
+      limit?: number;
+    } = {}
+  ): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return {
+        path: params.path ?? "",
+        breadcrumbs: [],
+        total_entries: 0,
+        total_bytes: 0,
+        entries: [],
+      };
+    }
+    const raw = await this._transport.rpc({
+      op: "storage.browse",
+      path: params.path ?? "",
+      sort_by: params.sortBy ?? "size",
+      sort_dir: params.sortDir ?? "desc",
+      query: params.query ?? "",
+      safety: params.safety ?? "all",
+      offset: params.offset ?? 0,
+      limit: params.limit ?? 200,
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async storageOpStart(params: {
+    op:
+      | "cache_quarantine"
+      | "backups_quarantine"
+      | "trash_move"
+      | "trash_restore"
+      | "trash_purge"
+      | "db_compact";
+    paths?: string[];
+    trashIds?: string[];
+    groupId?: string;
+    category?: string;
+    all?: boolean;
+    force?: boolean;
+  }): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      throw new Error("Native daemon RPC unavailable");
+    }
+    const raw = await this._transport.rpc({
+      op: "storage.op.start",
+      action: params.op,
+      paths: params.paths,
+      trash_ids: params.trashIds,
+      group_id: params.groupId,
+      category: params.category,
+      all: params.all,
+      force: params.force,
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async storageTrashItems(
+    params: {
+      groupId?: string;
+      query?: string;
+      offset?: number;
+      limit?: number;
+    } = {}
+  ): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return {
+        group_id: params.groupId ?? "",
+        total: 0,
+        offset: 0,
+        limit: 100,
+        items: [],
+      };
+    }
+    const raw = await this._transport.rpc({
+      op: "storage.trash.items",
+      group_id: params.groupId ?? "",
+      query: params.query ?? "",
+      offset: params.offset ?? 0,
+      limit: params.limit ?? 100,
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async vaultSnapshot(refresh = false): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc === "function") {
+      try {
+        const raw = await this._transport.rpc({
+          op: "vault.snapshot",
+          refresh,
+        });
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object" && "total_bytes" in parsed) {
+          return parsed;
+        }
+      } catch {
+        // Fallback to storageReport below
+      }
+    }
+    return this.storageReport(refresh);
+  }
+
+  async vaultPapers(
+    params: {
+      offset?: number;
+      limit?: number;
+      state?: string;
+      query?: string;
+      sortBy?: string;
+      sortDir?: "asc" | "desc";
+    } = {}
+  ): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return { total: 0, offset: 0, limit: 100, items: [] };
+    }
+    const raw = await this._transport.rpc({
+      op: "vault.papers",
+      offset: params.offset ?? 0,
+      limit: params.limit ?? 100,
+      state: params.state ?? "all",
+      query: params.query ?? "",
+      sort_by: params.sortBy ?? "size",
+      sort_dir: params.sortDir ?? "desc",
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async activityList(): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return { active: [], recent_settled: [] };
+    }
+    const raw = await this._transport.rpc({ op: "activity.list" });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async activityCancel(activityId = ""): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return { ok: true, cancelled: false };
+    }
+    const raw = await this._transport.rpc({
+      op: "activity.cancel",
+      activity_id: activityId,
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async storageOpCancel(jobId = ""): Promise<Record<string, unknown>> {
+    if (typeof this._transport.rpc !== "function") {
+      return { cancelled: false };
+    }
+    const raw = await this._transport.rpc({
+      op: "storage.op.cancel",
+      job_id: jobId,
+    });
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  async storageOpStatus(): Promise<Record<string, unknown> | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const raw = await this._transport.rpc({ op: "storage.op.status" });
+    return JSON.parse(raw) as Record<string, unknown> | null;
+  }
+
   async storageReport(refresh = false): Promise<Record<string, unknown>> {
     const argv = ["storage", "report", "--json"];
     if (refresh) argv.splice(2, 0, "--refresh");
@@ -2851,6 +3104,8 @@ export class PaperForgeClient {
   }
 
   async sync(dryRun = false): Promise<Record<string, unknown>> {
+    const blocked = this._syncBlockReason?.();
+    if (blocked && !dryRun) throw new Error(blocked);
     const argv = ["sync", "--json"];
     if (dryRun) argv.push("--dry-run");
     try {
@@ -3053,16 +3308,26 @@ export class PaperForgeClient {
     }
   }
 
-  async retryAutoEmbed(): Promise<void> {
-    if (typeof this._transport.rpc !== "function") return;
+  async retryAutoEmbed(): Promise<{
+    started: boolean;
+    ok?: boolean;
+    reason?: string;
+  }> {
+    if (typeof this._transport.rpc !== "function") return { started: false };
     try {
-      await this._transport.rpc({ op: "embed.retry_auto" });
+      const raw = await this._transport.rpc({ op: "embed.retry_auto" });
+      return JSON.parse(raw);
     } catch {
-      // Surface via subsequent status refresh
+      return { started: false };
     }
   }
 
-  async pauseAutoEmbed(): Promise<{ paused: boolean; cancelled: number }> {
+  async pauseAutoEmbed(): Promise<{
+    paused: boolean;
+    cancelled: number;
+    ok?: boolean;
+    reason?: string;
+  }> {
     if (typeof this._transport.rpc !== "function") {
       return { paused: false, cancelled: 0 };
     }
@@ -3074,7 +3339,11 @@ export class PaperForgeClient {
     }
   }
 
-  async resumeAutoEmbed(): Promise<{ started: boolean }> {
+  async resumeAutoEmbed(): Promise<{
+    started: boolean;
+    ok?: boolean;
+    reason?: string;
+  }> {
     if (typeof this._transport.rpc !== "function") {
       return { started: false };
     }
@@ -3772,7 +4041,52 @@ export class PaperForgeClient {
     return JSON.parse(raw);
   }
 
+  private ocrPlanRefresh?: Promise<unknown>;
+
   async daemonOcrUpgrades(key?: string): Promise<OcrUpgradesReportDto | null> {
+    const plan = await this.readOcrPlan(key);
+    if (key || !plan?.catalog_refresh_needed) return plan;
+    try {
+      this.ocrPlanRefresh ??= this._executePfResult(
+        ["engine", "sync-ocr-plan", "--json"],
+        { timeoutMs: 300000 }
+      ).finally(() => {
+        this.ocrPlanRefresh = undefined;
+      });
+      await this.ocrPlanRefresh;
+      return (await this.readOcrPlan()) ?? plan;
+    } catch (err: unknown) {
+      const errObj =
+        err !== null && typeof err === "object"
+          ? (err as {
+              message?: unknown;
+              stderr?: unknown;
+              stdout?: unknown;
+            })
+          : {};
+      const detail = [errObj.message, errObj.stderr, errObj.stdout]
+        .filter(
+          (v): v is string => typeof v === "string" && v.trim().length > 0
+        )
+        .join(" ")
+        .trim();
+      const isRuntimeOutdated =
+        /invalid choice:\s*['"]?sync-ocr-plan|unrecognized arguments:.*sync-ocr-plan/i.test(
+          detail
+        );
+      return {
+        ...plan,
+        refresh_error_code: isRuntimeOutdated
+          ? "runtime_outdated"
+          : "refresh_failed",
+        refresh_error: detail.slice(0, 240) || "sync-ocr-plan failed",
+      };
+    }
+  }
+
+  private async readOcrPlan(
+    key?: string
+  ): Promise<OcrUpgradesReportDto | null> {
     if (typeof this._transport.rpc !== "function") {
       return null;
     }
@@ -3803,7 +4117,7 @@ export class PaperForgeClient {
     try {
       const raw = await this._transport.rpc({
         op: "ocr.upgrade_clear_quarantine",
-        ...(keys && keys.length > 0 ? { keys } : {}),
+        ...(keys ? { keys } : {}),
       });
       const parsed = JSON.parse(raw) as {
         ok?: boolean;
@@ -3992,7 +4306,7 @@ export class PaperForgeClient {
       timeoutMs: 15000,
     });
     return {
-      found: Boolean(data?.found),
+      found: data?.found === true && Array.isArray(data.collections),
       zotero_dir: String(data?.zotero_dir ?? ""),
       total_papers: Number(data?.total_papers ?? 0),
       collections: Array.isArray(data?.collections) ? data!.collections : [],
@@ -4166,6 +4480,54 @@ export class PaperForgeClient {
       }
     }
     return readAgentSessionsFallback(vaultPath);
+  }
+
+  /** Inspect OCR source conflicts with structured per-paper diagnostics. */
+  async ocrConflicts(keys?: string[]): Promise<{
+    total: number;
+    stale_reconciled?: string[];
+    conflicts: Array<{
+      zotero_key: string;
+      title: string;
+      conflict_kind:
+        | "pdf_selection_conflict"
+        | "fingerprint_drift"
+        | "content_mismatch";
+      current_pdf_name: string;
+      current_pdf_path: string;
+      current_pages: number;
+      recorded_pdf_name: string;
+      recorded_pages: number;
+      note_path: string;
+      recommended_action: "accept_existing" | "lock_pdf" | "re_ocr";
+      candidates: Array<{ locator: string; filename: string; pages: number }>;
+    }>;
+  }> {
+    const argv = ["ocr", "conflicts"];
+    if (keys && keys.length > 0) {
+      argv.push(...keys);
+    }
+    argv.push("--json");
+    return this._executePfResult(argv, { timeoutMs: 20000 });
+  }
+
+  /** Resolve a single OCR source conflict (accept_existing, lock_pdf, or re_ocr). */
+  async ocrResolveConflict(
+    key: string,
+    action: "accept_existing" | "lock_pdf" | "re_ocr",
+    locator = ""
+  ): Promise<{
+    zotero_key: string;
+    action: string;
+    resolved: boolean;
+    source_issue: string;
+  }> {
+    const argv = ["ocr", "resolve-conflict", key, "--action", action];
+    if (locator) {
+      argv.push("--locator", locator);
+    }
+    argv.push("--json");
+    return this._executePfResult(argv, { timeoutMs: 20000 });
   }
 }
 

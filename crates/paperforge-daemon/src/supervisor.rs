@@ -26,6 +26,23 @@ const MAX_NOTICES: usize = 100;
 const MAX_RECENT_JOBS: usize = 25;
 const MAX_INDEX_SETTLEMENT_BYTES: u64 = 1024 * 1024;
 
+/// Mirrors Python `_STALE_DOWNLOAD_SECONDS`: a disk "downloading" state older
+/// than this with no active install owner is an interrupted download, never
+/// a live one. A paused vault likewise owns no download.
+pub(crate) const STALE_DOWNLOAD_SECONDS: f64 = 180.0;
+
+pub(crate) fn download_state_is_interrupted(
+    saved_status: &str,
+    updated_at: f64,
+    now: f64,
+    has_owner: bool,
+    paused: bool,
+) -> bool {
+    saved_status == "downloading"
+        && !has_owner
+        && (paused || (updated_at > 0.0 && now - updated_at > STALE_DOWNLOAD_SECONDS))
+}
+
 fn index_settlement_paths(vault: &Path) -> Vec<PathBuf> {
     let dir = resolve_engine_dir(vault).join("indexes").join(".index-settlements");
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
@@ -510,6 +527,7 @@ struct InnerState {
     auto_embed_cooldowns: HashMap<String, Instant>,
     auto_embed_failures: HashMap<String, u32>,
     auto_embed_settled: HashMap<String, (i64, i64, i64, String)>,
+    deferred_auto_embed: std::collections::HashSet<String>,
     recent_jobs: VecDeque<Value>,
     exclusive_barriers: HashMap<String, String>,
     followup_heal_priority: HashMap<String, String>,
@@ -553,10 +571,17 @@ impl LocalModelSpec {
 pub struct NativeControlDaemon {
     inner: Arc<Mutex<InnerState>>,
     warm_worker: Arc<Mutex<Option<WarmWorkerHandle>>>,
+    storage_manager: crate::storage_ops::StorageManager,
+    activity_runtime: Arc<crate::activity_runtime::ActivityRuntime>,
+    vault_world: Arc<crate::vault_world::VaultWorldManager>,
 }
 
 impl NativeControlDaemon {
     pub fn new(parent_pid: Option<u32>, push_sink: Option<PushSink>) -> Self {
+        let activity_runtime = crate::activity_runtime::ActivityRuntime::new();
+        let vault_world = Arc::new(crate::vault_world::VaultWorldManager::new(
+            activity_runtime.clone(),
+        ));
         Self {
             inner: Arc::new(Mutex::new(InnerState {
                 started_at: now_unix_secs(),
@@ -579,13 +604,29 @@ impl NativeControlDaemon {
                 auto_embed_cooldowns: HashMap::new(),
                 auto_embed_failures: HashMap::new(),
                 auto_embed_settled: HashMap::new(),
+                deferred_auto_embed: std::collections::HashSet::new(),
                 recent_jobs: VecDeque::new(),
                 exclusive_barriers: HashMap::new(),
                 followup_heal_priority: HashMap::new(),
                 lazy_structure_cooldowns: HashMap::new(),
             })),
             warm_worker: Arc::new(Mutex::new(None)),
+            storage_manager: crate::storage_ops::StorageManager::new(),
+            activity_runtime,
+            vault_world,
         }
+    }
+
+    pub fn storage_manager(&self) -> &crate::storage_ops::StorageManager {
+        &self.storage_manager
+    }
+
+    pub fn vault_world(&self) -> &Arc<crate::vault_world::VaultWorldManager> {
+        &self.vault_world
+    }
+
+    pub fn activity_runtime(&self) -> &Arc<crate::activity_runtime::ActivityRuntime> {
+        &self.activity_runtime
     }
 
     pub fn next_trace_id(&self, caller_trace: Option<&str>) -> String {
@@ -1246,14 +1287,14 @@ impl NativeControlDaemon {
 
     pub fn submit_structure_rebuild(&self, vault: &Path, key: &str, lazy: bool) -> Value {
         let clean_key = key.trim().to_string();
-        if clean_key.is_empty() {
-            return json!({ "accepted": false, "reason": "invalid_key", "error": "empty paper key" });
+        if clean_key.is_empty() || clean_key.contains(['/', '\\', ':']) || clean_key.starts_with('-') || matches!(clean_key.as_str(), "." | "..") {
+            return json!({ "accepted": false, "reason": "invalid_key", "error": "invalid paper key" });
         }
         let vkey = Self::norm_vault(vault);
         let cd_key = format!("{}::{}", vkey, clean_key);
         let now = now_unix_secs() as u64;
         {
-            let mut g = self.inner.lock().unwrap();
+            let g = self.inner.lock().unwrap();
             if lazy {
                 if let Some(&prev) = g.lazy_structure_cooldowns.get(&cd_key) {
                     if now.saturating_sub(prev) < 1800 {
@@ -1270,9 +1311,13 @@ impl NativeControlDaemon {
                     }
                 }
             }
-            g.lazy_structure_cooldowns.insert(cd_key, now);
         }
-        self.submit_job(
+        let plan = crate::ocr_upgrade_eval::handle_ocr_upgrades_native(vault, Some(&clean_key));
+        let paper = &plan["ocr_upgrade"];
+        if paper["plan_complete"] != true || (paper["lazy_structure_available"] != true && (lazy || paper["action"] != "rebuild")) {
+            return json!({"accepted":false,"reason":"rebuild_unavailable","ocr_upgrade":paper});
+        }
+        let result = self.submit_job(
             vault,
             "ocr.rebuild_structure",
             Some(vec![
@@ -1285,7 +1330,11 @@ impl NativeControlDaemon {
             ]),
             Some(clean_key),
             false,
-        )
+        );
+        if result["accepted"] == true {
+            self.inner.lock().unwrap().lazy_structure_cooldowns.insert(cd_key, now);
+        }
+        result
     }
 
     pub fn submit_job(
@@ -1354,7 +1403,7 @@ impl NativeControlDaemon {
                 }
                 if is_pipeline_group
                     && aj.vault == vkey
-                    && matches!(aj.status, JobStatus::Queued | JobStatus::Running)
+                    && !aj.status.is_terminal()
                     && pipeline_kinds_conflict(kind, aj.kind.as_str())
                 {
                     pipeline_conflict = Some(aj.to_json());
@@ -1457,6 +1506,15 @@ impl NativeControlDaemon {
             j.to_json()
         };
 
+        self.activity_runtime.upsert_external_activity(
+            &job_id,
+            kind,
+            kind,
+            &vkey,
+            crate::activity_runtime::ExecutorKind::PythonWorker,
+            crate::activity_runtime::scopes_for_pipeline_kind(kind, &scope_key),
+            true,
+        );
         self.emit_push("task.updated", Some(&vkey), snap.clone());
         self.write_heartbeat(Path::new(&vkey));
 
@@ -1498,6 +1556,12 @@ impl NativeControlDaemon {
                         }
                         (j.vault.clone(), j.to_json())
                     };
+                    daemon_clone.activity_runtime.update_external_progress(
+                        snap_ev["job_id"].as_str().unwrap_or_default(),
+                        snap_ev["current"].as_u64().unwrap_or(0),
+                        snap_ev["total"].as_u64().unwrap_or(0),
+                        snap_ev["item_id"].as_str().unwrap_or_default(),
+                    );
                     daemon_clone.emit_push("task.updated", Some(&v_str), snap_ev);
                 }
             }
@@ -1548,6 +1612,16 @@ impl NativeControlDaemon {
                 }
             };
 
+            let act_status = match final_status {
+                JobStatus::Succeeded => crate::activity_runtime::ActivityStatus::Succeeded,
+                JobStatus::Cancelled => crate::activity_runtime::ActivityStatus::Cancelled,
+                _ => crate::activity_runtime::ActivityStatus::Failed,
+            };
+            let _ = daemon_clone.activity_runtime.finish_external_activity(
+                final_snap["job_id"].as_str().unwrap_or_default(),
+                act_status,
+                if err_msg.is_empty() { None } else { Some(err_msg.as_str()) },
+            );
             let v_path = PathBuf::from(&vault_str);
             if final_status == JobStatus::Succeeded
                 && matches!(
@@ -1615,14 +1689,29 @@ impl NativeControlDaemon {
                     daemon_clone.maybe_trigger_auto_embed(&v_path);
                 }
                 if kind_str == "embed" {
-                    daemon_clone.set_auto_embed_paused(&v_path, false);
+                    daemon_clone.clear_interrupted_pause_on_success(&v_path);
                 }
             } else if final_status == JobStatus::Cancelled && kind_str == "embed" {
-                daemon_clone.set_auto_embed_paused(&v_path, true);
+                daemon_clone.mark_auto_embed_interrupted(&v_path);
             }
 
             if let Some(pk) = followup_prio {
                 let _ = daemon_clone.submit_job(&v_path, "upgrade.heal", None, Some(pk), false);
+            }
+            if final_status != JobStatus::Succeeded
+                && matches!(kind_str.as_str(), "ocr" | "ocr.rebuild_structure" | "index" | "sync" | "upgrade.heal")
+            {
+                let was_deferred = {
+                    let mut g = daemon_clone.inner.lock().unwrap();
+                    let had = g.deferred_auto_embed.remove(&vault_str);
+                    if had {
+                        g.auto_embed_cooldowns.remove(&vault_str);
+                    }
+                    had
+                };
+                if was_deferred {
+                    daemon_clone.maybe_trigger_auto_embed(&v_path);
+                }
             }
         });
 
@@ -1702,6 +1791,18 @@ impl NativeControlDaemon {
                     "trace_id": trace_id,
                     "barrier": barrier,
                 });
+            }
+            // Streams and background jobs share the writer gate, including
+            // cancellation while the old process is still unwinding.
+            for active in g.active_jobs.values() {
+                let j = active.lock().unwrap();
+                if j.vault == vkey && !j.status.is_terminal() && pipeline_kinds_conflict(&kind, &j.kind) {
+                    return json!({
+                        "accepted":false, "reason":"pipeline_job_conflict", "trace_id":trace_id,
+                        "error":format!("Another pipeline job ({}) is already active on this vault.", j.kind),
+                        "active_job":j.to_json(),
+                    });
+                }
             }
             if is_raster_capable_kind(&kind)
                 && Self::count_active_raster_locked(&g.active_jobs) >= MAX_CONCURRENT_RASTER_JOBS
@@ -1783,6 +1884,15 @@ impl NativeControlDaemon {
             j.to_json()
         };
 
+        self.activity_runtime.upsert_external_activity(
+            &job_id,
+            &kind,
+            &kind,
+            &vkey,
+            crate::activity_runtime::ExecutorKind::PythonWorker,
+            crate::activity_runtime::scopes_for_pipeline_kind(&kind, &scope_key),
+            true,
+        );
         self.emit_push("task.updated", Some(&vkey), snap.clone());
         self.write_heartbeat(Path::new(&vkey));
 
@@ -1852,6 +1962,12 @@ impl NativeControlDaemon {
                         }
                         (j.vault.clone(), j.to_json())
                     };
+                    daemon_clone.activity_runtime.update_external_progress(
+                        snap_ev["job_id"].as_str().unwrap_or_default(),
+                        snap_ev["current"].as_u64().unwrap_or(0),
+                        snap_ev["total"].as_u64().unwrap_or(0),
+                        snap_ev["item_id"].as_str().unwrap_or_default(),
+                    );
                     daemon_clone.emit_push("task.updated", Some(&v_str), snap_ev);
                 }
             }
@@ -1909,6 +2025,17 @@ impl NativeControlDaemon {
                 }
                 g.recent_jobs.push_back(final_snap.clone());
             }
+
+            let act_status = match final_status {
+                JobStatus::Succeeded => crate::activity_runtime::ActivityStatus::Succeeded,
+                JobStatus::Cancelled => crate::activity_runtime::ActivityStatus::Cancelled,
+                _ => crate::activity_runtime::ActivityStatus::Failed,
+            };
+            let _ = daemon_clone.activity_runtime.finish_external_activity(
+                &jid_out,
+                act_status,
+                if err_msg.is_empty() { None } else { Some(err_msg.as_str()) },
+            );
 
             on_frame(json!({
                 "event": "stream.end",
@@ -1968,10 +2095,25 @@ impl NativeControlDaemon {
                     daemon_clone.maybe_trigger_auto_embed(&v_path);
                 }
                 if kind_str == "embed" {
-                    daemon_clone.set_auto_embed_paused(&v_path, false);
+                    daemon_clone.clear_interrupted_pause_on_success(&v_path);
                 }
             } else if final_status == JobStatus::Cancelled && kind_str == "embed" {
-                daemon_clone.set_auto_embed_paused(&v_path, true);
+                daemon_clone.mark_auto_embed_interrupted(&v_path);
+            }
+            if final_status != JobStatus::Succeeded
+                && matches!(kind_str.as_str(), "ocr" | "ocr.rebuild_structure" | "index" | "sync" | "upgrade.heal")
+            {
+                let was_deferred = {
+                    let mut g = daemon_clone.inner.lock().unwrap();
+                    let had = g.deferred_auto_embed.remove(&vault_str);
+                    if had {
+                        g.auto_embed_cooldowns.remove(&vault_str);
+                    }
+                    had
+                };
+                if was_deferred {
+                    daemon_clone.maybe_trigger_auto_embed(&v_path);
+                }
             }
             // Note: Interactive `job.stream` callers already receive `stream.end`
             // (exit_code + stderr) and own user-facing failure feedback. Do NOT emit
@@ -2090,6 +2232,7 @@ impl NativeControlDaemon {
     }
 
     pub fn cancel_all_jobs(&self, grace_ms: u64) {
+        self.vault_world.shutdown_all();
         self.shutdown_warm_worker();
         let (ids, delegated): (Vec<String>, Vec<u32>) = {
             let g = self.inner.lock().unwrap();
@@ -2279,8 +2422,10 @@ impl NativeControlDaemon {
         argv: &[String],
         stdin_text: Option<&str>,
     ) -> (i32, String, String) {
+        let is_quarantine_only = argv.iter().any(|a| a == "--quarantine-only");
         let is_exclusive_upgrade = argv.first().map(|s| s.as_str()) == Some("upgrade")
-            && argv.iter().any(|a| a == "--apply" || a == "--rollback");
+            && ((argv.iter().any(|a| a == "--apply") && !is_quarantine_only)
+                || argv.iter().any(|a| a == "--rollback"));
 
         if let Some(v) = vault {
             if let Some(barrier) = self.has_exclusive_barrier(v) {
@@ -2706,23 +2851,95 @@ impl NativeControlDaemon {
         Self::auto_embed_paused_path(vault).is_file()
     }
 
-    pub fn set_auto_embed_paused(&self, vault: &Path, paused: bool) {
+    pub fn auto_embed_pause_reason(&self, vault: &Path) -> String {
+        fs::read_to_string(Self::auto_embed_paused_path(vault))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(String::from))
+            .unwrap_or_default()
+    }
+
+    /// Persist (or clear) the auto-embed pause marker. Returns true only when
+    /// the on-disk state now matches the request: a failed pause write must
+    /// never be reported as paused.
+    pub fn set_auto_embed_paused(&self, vault: &Path, paused: bool, reason: &str) -> bool {
         let path = Self::auto_embed_paused_path(vault);
         if paused {
             let payload = json!({
                 "paused": true,
+                "reason": reason,
                 "updated_at": now_unix_secs(),
             });
-            if let Ok(bytes) = serde_json::to_vec(&payload) {
-                let _ = atomic_write_bytes(&path, &bytes);
-            }
+            let Ok(bytes) = serde_json::to_vec(&payload) else {
+                return false;
+            };
+            atomic_write_bytes(&path, &bytes).is_ok() && path.is_file()
         } else if path.exists() {
-            let _ = fs::remove_file(path);
+            fs::remove_file(&path).is_ok() && !path.exists()
+        } else {
+            true
         }
     }
 
-    pub fn pause_auto_embed(&self, vault: &Path) -> usize {
-        self.set_auto_embed_paused(vault, true);
+    /// A cancelled build marks the vault interrupted unless the user already
+    /// paused it (reason "user" wins over a later cancel settle).
+    fn mark_auto_embed_interrupted(&self, vault: &Path) {
+        if self.auto_embed_pause_reason(vault) != "user" {
+            let _ = self.set_auto_embed_paused(vault, true, "interrupted");
+        }
+    }
+
+    /// A successful build clears an interrupted pause, never a user pause.
+    fn clear_interrupted_pause_on_success(&self, vault: &Path) {
+        if self.auto_embed_pause_reason(vault) == "interrupted" {
+            let _ = self.set_auto_embed_paused(vault, false, "");
+        }
+    }
+
+    fn active_auto_embed_job(&self, vault: &Path) -> Option<(String, JobStatus)> {
+        let vkey = Self::norm_vault(vault);
+        let g = self.inner.lock().unwrap();
+        g.active_jobs.values().find_map(|arc| {
+            let j = arc.lock().ok()?;
+            if j.vault == vkey
+                && matches!(j.kind.as_str(), "embed" | "embed.model_install")
+                && matches!(
+                    j.status,
+                    JobStatus::Queued | JobStatus::Running | JobStatus::Cancelling
+                )
+            {
+                Some((j.job_id.clone(), j.status))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Brief bounded wait for a just-cancelled embed job to leave the registry
+    /// so a fast resume cannot run a second embed process concurrently.
+    fn wait_for_cancelling_embed_settle(&self, vault: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match self.active_auto_embed_job(vault) {
+                Some((_, JobStatus::Cancelling)) => {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                _ => return,
+            }
+        }
+    }
+
+    pub fn pause_auto_embed(&self, vault: &Path) -> Value {
+        if !self.set_auto_embed_paused(vault, true, "user") {
+            // The marker could not be persisted: report failure and the real
+            // on-disk state so the UI never claims a pause that did not happen.
+            return json!({
+                "ok": false,
+                "paused": self.is_auto_embed_paused(vault),
+                "cancelled": 0,
+                "reason": "pause_not_persisted",
+            });
+        }
         let vkey = Self::norm_vault(vault);
         let job_ids: Vec<String> = {
             let g = self.inner.lock().unwrap();
@@ -2741,18 +2958,34 @@ impl NativeControlDaemon {
                 })
                 .collect()
         };
-        let n = job_ids.len();
-        for jid in job_ids {
-            let _ = self.cancel_job(&jid, 1500, false);
+        let mut cancelled = 0usize;
+        for jid in &job_ids {
+            let res = self.cancel_job(jid, 1500, false);
+            if res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+                cancelled += 1;
+            }
         }
-        n
+        json!({
+            "ok": true,
+            "paused": self.is_auto_embed_paused(vault),
+            "cancelled": cancelled,
+            "reason": "",
+        })
     }
 
-    pub fn resume_auto_embed(&self, vault: &Path) -> bool {
-        self.set_auto_embed_paused(vault, false);
-        self.reset_auto_embed_circuit(vault);
+    fn resume_or_retry_auto_embed(&self, vault: &Path, is_retry: bool) -> Value {
+        let paused_now = self.is_auto_embed_paused(vault);
+        let pause_reason = self.auto_embed_pause_reason(vault);
+        let fail = |reason: &str, paused: bool| {
+            json!({
+                "ok": false,
+                "started": false,
+                "paused": paused,
+                "reason": reason,
+            })
+        };
         let Ok(cfg) = crate::config_ops::load_canonical_config(vault) else {
-            return false;
+            return fail("config_unavailable", paused_now);
         };
         let enabled = cfg
             .doc
@@ -2765,7 +2998,25 @@ impl NativeControlDaemon {
             .and_then(|v| v.as_str())
             .unwrap_or("openai_sdk");
         if !enabled || ptype != "onnx_local" {
-            return false;
+            // Failure keeps the original persisted state.
+            return fail("local_embedding_disabled", paused_now);
+        }
+        self.wait_for_cancelling_embed_settle(vault);
+        if let Some((job_id, status)) = self.active_auto_embed_job(vault) {
+            if matches!(status, JobStatus::Queued | JobStatus::Running) {
+                let cleared = self.set_auto_embed_paused(vault, false, "");
+                if is_retry {
+                    self.reset_auto_embed_circuit(vault);
+                }
+                return json!({
+                    "ok": cleared,
+                    "started": true,
+                    "paused": self.is_auto_embed_paused(vault),
+                    "reason": "already_running",
+                    "job_id": job_id,
+                });
+            }
+            return fail("previous_job_still_stopping", paused_now);
         }
         let spec = Self::resolve_local_model_spec(Some(vault));
         let (files_ready, _) = spec.files_ready_and_bytes();
@@ -2774,8 +3025,97 @@ impl NativeControlDaemon {
         } else {
             "embed"
         };
+        // Clear the stale failure circuit first so a fresh attempt is not
+        // reported as the previous error, then release the pause. A failed
+        // start restores the persisted pause so the UI keeps the old state.
+        self.reset_auto_embed_circuit(vault);
+        let cleared = self.set_auto_embed_paused(vault, false, "");
         let res = self.submit_job(vault, kind, None, None, false);
-        res.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false)
+        let accepted = res.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !accepted {
+            let reason = res
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("submit_failed")
+                .to_string();
+            if paused_now && !cleared {
+                let _ = self.set_auto_embed_paused(vault, true, &pause_reason);
+            }
+            return fail(&reason, self.is_auto_embed_paused(vault));
+        }
+        let submitted_job = res
+            .get("job")
+            .and_then(|j| j.get("job_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        json!({
+            "ok": cleared,
+            "started": true,
+            "paused": self.is_auto_embed_paused(vault),
+            "reason": if cleared { "" } else { "pause_not_cleared" },
+            "job_id": submitted_job,
+            "coalesced": res.get("coalesced").and_then(|v| v.as_bool()).unwrap_or(false),
+        })
+    }
+
+    pub fn resume_auto_embed(&self, vault: &Path) -> Value {
+        self.resume_or_retry_auto_embed(vault, false)
+    }
+
+    pub fn retry_auto_embed(&self, vault: &Path) -> Value {
+        let mut v = self.resume_or_retry_auto_embed(vault, true);
+        let started = v.get("started").and_then(|s| s.as_bool()).unwrap_or(false);
+        v["retried"] = json!(started);
+        v
+    }
+
+    /// True when the local vector target is fully specified: local provider
+    /// plus a chosen model. A provider switch without a model must not start
+    /// work against the previous model.
+    pub fn local_embedding_target_ready(&self, vault: &Path) -> bool {
+        let Ok(cfg) = crate::config_ops::load_canonical_config(vault) else {
+            return false;
+        };
+        let ptype = cfg
+            .doc
+            .get("vector_db_provider_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("openai_sdk");
+        if ptype != "onnx_local" {
+            return false;
+        }
+        let model = cfg
+            .doc
+            .get("vector_db_api_model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        !model.is_empty()
+    }
+
+    /// Explicit `local_embedding_enabled` config set (already persisted).
+    /// Enable clears the persisted pause and starts only threshold-bounded
+    /// work via `maybe_trigger_auto_embed`; disable persists a pause and
+    /// stops the running build. Unrelated config keys never reach here.
+    pub fn on_local_embedding_enabled_set(&self, vault: &Path, enabled: bool) -> Value {
+        if enabled {
+            let cleared = self.set_auto_embed_paused(vault, false, "");
+            if cleared {
+                self.reset_auto_embed_circuit(vault);
+                if self.local_embedding_target_ready(vault) {
+                    self.maybe_trigger_auto_embed(vault);
+                }
+            }
+            json!({
+                "ok": cleared,
+                "enabled": true,
+                "paused": self.is_auto_embed_paused(vault),
+                "reason": if cleared { "" } else { "pause_not_cleared" },
+            })
+        } else {
+            self.pause_auto_embed(vault)
+        }
     }
 
     pub fn persist_auto_embed_error(&self, vault: &Path, kind: &str, err_msg: &str) {
@@ -2825,6 +3165,19 @@ impl NativeControlDaemon {
     }
 
     fn query_eligible_embed_papers(conn: &rusqlite::Connection) -> i64 {
+        let exclude_conflict_sql = if crate::query_ops::table_columns(conn, "ocr_catalog")
+            .iter()
+            .any(|c| c == "plan_facts_json")
+        {
+            " AND NOT EXISTS (
+                SELECT 1 FROM ocr_catalog c
+                WHERE c.zotero_key = p.zotero_key
+                  AND json_valid(c.plan_facts_json) = 1
+                  AND json_extract(c.plan_facts_json, '$.source_issue') IN ('source_conflict', 'pdf_missing')
+              )"
+        } else {
+            ""
+        };
         let meta_manifest_cnt: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM meta WHERE key LIKE 'manifest:%'",
@@ -2833,7 +3186,7 @@ impl NativeControlDaemon {
             )
             .unwrap_or(0);
         if meta_manifest_cnt > 0 {
-            if let Ok(cnt) = conn.query_row::<i64, _, _>(
+            let sql = format!(
                 "SELECT COUNT(DISTINCT p.zotero_key)
                  FROM papers p
                  JOIN meta m ON m.key = 'manifest:' || p.zotero_key
@@ -2841,10 +3194,9 @@ impl NativeControlDaemon {
                    AND (
                      EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)
                      OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)
-                   )",
-                [],
-                |r| r.get(0),
-            ) {
+                   ){exclude_conflict_sql}"
+            );
+            if let Ok(cnt) = conn.query_row::<i64, _, _>(&sql, [], |r| r.get(0)) {
                 return cnt;
             }
         }
@@ -2856,7 +3208,7 @@ impl NativeControlDaemon {
             )
             .unwrap_or(0);
         if manifest_cnt > 0 {
-            if let Ok(cnt) = conn.query_row::<i64, _, _>(
+            let sql = format!(
                 "SELECT COUNT(DISTINCT p.zotero_key)
                  FROM papers p
                  JOIN build_state bs ON bs.key = 'retrieval_manifest:' || p.zotero_key
@@ -2864,19 +3216,16 @@ impl NativeControlDaemon {
                    AND (
                      EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)
                      OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)
-                   )",
-                [],
-                |r| r.get(0),
-            ) {
+                   ){exclude_conflict_sql}"
+            );
+            if let Ok(cnt) = conn.query_row::<i64, _, _>(&sql, [], |r| r.get(0)) {
                 return cnt;
             }
         }
-        conn.query_row(
-            "SELECT COUNT(*) FROM papers WHERE ocr_status='done'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
+        let fallback_sql = format!(
+            "SELECT COUNT(*) FROM papers p WHERE p.ocr_status='done'{exclude_conflict_sql}"
+        );
+        conn.query_row(&fallback_sql, [], |r| r.get(0)).unwrap_or(0)
     }
 
     fn query_vector_stale_papers(conn: &rusqlite::Connection) -> i64 {
@@ -2929,6 +3278,7 @@ impl NativeControlDaemon {
             g.auto_embed_failures.insert(vkey.clone(), 0);
             g.auto_embed_cooldowns.remove(&vkey);
             g.auto_embed_settled.remove(&vkey);
+            g.deferred_auto_embed.remove(&vkey);
         }
         self.clear_auto_embed_error(vault);
     }
@@ -3145,11 +3495,35 @@ impl NativeControlDaemon {
             )
         };
 
-        if !auto_err.is_empty() && error_msg.is_empty() {
+        let has_install_owner = active_job_kind == "embed.model_install";
+        let saved_updated_at = saved_state
+            .get("updated_at")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let download_interrupted = !files_ready
+            && download_state_is_interrupted(
+                &model_status.clone(),
+                saved_updated_at,
+                now_unix_secs(),
+                has_install_owner,
+                paused,
+            );
+        if download_interrupted {
+            model_status = "error".to_string();
+            if error_msg.is_empty() {
+                error_msg = if paused {
+                    "Model download is not running while the local vector build is paused."
+                        .to_string()
+                } else {
+                    "Model download was interrupted before completion.".to_string()
+                };
+            }
+        } else if !auto_err.is_empty() && error_msg.is_empty() {
             error_msg = auto_err;
             model_status = "error".to_string();
-        } else if active_job_kind == "embed.model_install" && !files_ready {
+        } else if has_install_owner && !files_ready {
             model_status = "downloading".to_string();
+            error_msg = String::new();
         }
 
         let total_bytes = if files_ready {
@@ -3212,7 +3586,7 @@ impl NativeControlDaemon {
         } else {
             0
         };
-        let auto_embed_max: i64 = if spec.is_fast { 150 } else { 20 };
+        let auto_embed_max: i64 = if spec.is_fast { 500 } else { 20 };
         let needs_manual_rebuild = is_local_active
             && files_ready
             && active_job_kind != "embed"
@@ -3237,6 +3611,37 @@ impl NativeControlDaemon {
                 ""
             });
 
+        let (active_ocr_kind, has_deferred_flag) = if let Some(vp) = vault {
+            let vkey = Self::norm_vault(vp);
+            let g = self.inner.lock().unwrap();
+            let ocr_k = g
+                .active_jobs
+                .values()
+                .find_map(|arc| {
+                    let j = arc.lock().ok()?;
+                    if j.vault == vkey
+                        && matches!(j.kind.as_str(), "ocr" | "ocr.rebuild_structure" | "upgrade.heal")
+                        && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+                    {
+                        Some(j.kind.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            let def = g.deferred_auto_embed.contains(&vkey);
+            (ocr_k, def)
+        } else {
+            (String::new(), false)
+        };
+        let deferred_for_ocr = !active_ocr_kind.is_empty()
+            && (has_deferred_flag
+                || (is_local_active
+                    && files_ready
+                    && !paused
+                    && active_job_kind.is_empty()
+                    && pending_papers > 0));
+
         json!({
             "enabled": is_local_active,
             "provider_type": provider_type,
@@ -3253,6 +3658,8 @@ impl NativeControlDaemon {
             "active_ep": active_ep,
             "active_job_kind": active_job_kind,
             "active_job_id": active_job_id,
+            "deferred_for_ocr": deferred_for_ocr,
+            "active_ocr_kind": active_ocr_kind,
             "build_current": build_current,
             "build_total": build_total,
             "shadow_matches_config": shadow_matches_config,
@@ -3260,6 +3667,15 @@ impl NativeControlDaemon {
             "shadow_total": if shadow_matches_config { shadow_tot } else { 0 },
             "external_build_pid": external_build_pid,
             "paused": paused,
+            "pause_reason": if paused {
+                vault
+                    .map(|vp| self.auto_embed_pause_reason(vp))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
+            "download_interrupted": download_interrupted,
+            "has_indexable_content": ocr_done > 0,
             "ocr_done": ocr_done,
             "embedded_papers": embedded_papers,
             "stale_papers": stale_papers,
@@ -3498,6 +3914,23 @@ impl NativeControlDaemon {
                     return;
                 }
             }
+            let ocr_active = g.active_jobs.values().any(|arc| {
+                arc.lock()
+                    .map(|j| {
+                        j.vault == vkey
+                            && matches!(
+                                j.kind.as_str(),
+                                "ocr" | "ocr.rebuild_structure" | "upgrade.heal"
+                            )
+                            && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+                    })
+                    .unwrap_or(false)
+            });
+            if ocr_active {
+                g.deferred_auto_embed.insert(vkey.clone());
+                return;
+            }
+            g.deferred_auto_embed.remove(&vkey);
             let busy = g.active_jobs.values().any(|arc| {
                 arc.lock()
                     .map(|j| {
@@ -3579,7 +4012,7 @@ impl NativeControlDaemon {
             }
         }
         let pending_papers = (ocr_done - embedded_papers).max(0) + stale_papers;
-        let auto_embed_max: i64 = if spec.is_fast { 150 } else { 20 };
+        let auto_embed_max: i64 = if spec.is_fast { 500 } else { 20 };
         let needs_incremental_embed =
             !is_model_switch && pending_papers > 0 && pending_papers <= auto_embed_max;
         if needs_incremental_embed {
@@ -3605,7 +4038,7 @@ pub(crate) fn pipeline_kinds_conflict(incoming: &str, active: &str) -> bool {
         ),
         // OCR writes per-paper ocr/<KEY>/ + ocr_catalog; Embedding writes body_units/vec_body -> parallel!
         "ocr" => matches!(active, "ocr" | "ocr.rebuild_structure" | "index"),
-        "ocr.rebuild_structure" => matches!(active, "ocr" | "index" | "upgrade.heal"),
+        "ocr.rebuild_structure" => matches!(active, "ocr" | "ocr.rebuild_structure" | "index" | "upgrade.heal"),
         "embed" => matches!(active, "embed" | "index" | "memory" | "embed.model_install"),
         "memory" => matches!(active, "memory" | "index" | "embed"),
         "embed.model_install" => matches!(active, "embed.model_install" | "embed" | "index"),
@@ -3620,6 +4053,7 @@ mod pipeline_conflict_tests {
     #[test]
     fn ocr_and_embed_jobs_do_not_conflict_while_same_kind_and_index_do() {
         assert!(!pipeline_kinds_conflict("ocr", "embed"));
+        assert!(pipeline_kinds_conflict("ocr.rebuild_structure", "ocr.rebuild_structure"));
         assert!(!pipeline_kinds_conflict("embed", "ocr"));
         assert!(!pipeline_kinds_conflict("ocr.rebuild_structure", "embed"));
         assert!(!pipeline_kinds_conflict("embed", "ocr.rebuild_structure"));
@@ -3633,6 +4067,8 @@ mod pipeline_conflict_tests {
         assert!(pipeline_kinds_conflict("embed", "embed"));
     }
 }
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4022,6 +4458,7 @@ mod tests {
         )
         .unwrap();
 
+        let _env_guard = FastEmbedEnvGuard::set(&vault.join("empty-model"));
         let sup = NativeControlDaemon::new(None, None);
         sup.persist_auto_embed_error(&vault, "embed", "simulated failure");
         let st_err = sup.read_local_embed_status(Some(&vault));
@@ -4103,15 +4540,18 @@ mod tests {
 
         // Pause state persists on disk and can be toggled cleanly
         assert!(!sup.is_auto_embed_paused(&vault));
-        assert_eq!(sup.pause_auto_embed(&vault), 0);
+        let paused_res = sup.pause_auto_embed(&vault);
+        assert_eq!(paused_res["paused"], json!(true));
+        assert_eq!(paused_res["cancelled"], json!(0));
         assert!(sup.is_auto_embed_paused(&vault));
+        assert_eq!(sup.auto_embed_pause_reason(&vault), "user");
         let st_paused = sup.read_local_embed_status(Some(&vault));
         assert_eq!(st_paused["paused"], json!(true));
         assert_eq!(st_paused["is_model_switch"], json!(true));
         assert_eq!(st_paused["pending_papers"], json!(2));
         assert_eq!(st_paused["build_total"], json!(0), "library size is not build progress");
 
-        sup.set_auto_embed_paused(&vault, false);
+        sup.set_auto_embed_paused(&vault, false, "");
         assert!(!sup.is_auto_embed_paused(&vault));
 
         let _ = fs::remove_dir_all(&vault);
@@ -4498,5 +4938,274 @@ mod tests {
         assert!(parse_pf_progress_line("ERROR: worker exploded", 0, 5).is_none());
         assert!(parse_pf_progress_line("PF_PROGRESS:not-json", 0, 5).is_none());
         assert!(parse_pf_progress_line("", 0, 5).is_none());
+    }
+
+    fn embed_test_vault(tag: &str, enabled: bool, provider: &str) -> PathBuf {
+        let vault = env::temp_dir().join(format!(
+            "pf-embed-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            format!(
+                r#"{{"schema_version":2,"vault_config":{{"system_dir":".paperforge"}},"local_embedding_enabled":{enabled},"vector_db_provider_type":"{provider}"}}"#
+            ),
+        )
+        .unwrap();
+        vault
+    }
+
+    #[test]
+    fn pause_is_truthful_and_persisted_with_reason() {
+        let vault = embed_test_vault("pause", true, "onnx_local");
+        let sup = NativeControlDaemon::new(None, None);
+
+        let res = sup.pause_auto_embed(&vault);
+        assert_eq!(res["paused"], json!(true));
+        assert_eq!(res["cancelled"], json!(0));
+        assert!(sup.is_auto_embed_paused(&vault));
+        assert_eq!(sup.auto_embed_pause_reason(&vault), "user");
+
+        let st = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st["paused"], json!(true));
+        assert_eq!(st["pause_reason"], json!("user"));
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn resume_without_local_embedding_keeps_pause_and_reports_reason() {
+        let vault = embed_test_vault("resume-disabled", false, "openai_sdk");
+        let sup = NativeControlDaemon::new(None, None);
+        assert!(sup.set_auto_embed_paused(&vault, true, "user"));
+
+        let res = sup.resume_auto_embed(&vault);
+        assert_eq!(res["started"], json!(false));
+        assert_eq!(res["ok"], json!(false));
+        assert_eq!(res["reason"], json!("local_embedding_disabled"));
+        // Failure keeps the original persisted state.
+        assert_eq!(res["paused"], json!(true));
+        assert!(sup.is_auto_embed_paused(&vault));
+        assert_eq!(sup.auto_embed_pause_reason(&vault), "user");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn explicit_enable_clears_pause_but_unrelated_config_does_not() {
+        let vault = embed_test_vault("enable", true, "onnx_local");
+        let sup = NativeControlDaemon::new(None, None);
+        assert!(sup.set_auto_embed_paused(&vault, true, "user"));
+
+        let res = sup.on_local_embedding_enabled_set(&vault, true);
+        assert_eq!(res["enabled"], json!(true));
+        assert_eq!(res["paused"], json!(false));
+        assert!(!sup.is_auto_embed_paused(&vault));
+
+        // Pause again: an unrelated config key must not clear it.
+        assert!(sup.set_auto_embed_paused(&vault, true, "user"));
+        let unrelated = embed_test_vault("enable-unrelated", true, "onnx_local");
+        assert!(sup.set_auto_embed_paused(&unrelated, true, "user"));
+        sup.reset_auto_embed_circuit(&unrelated);
+        sup.maybe_trigger_auto_embed(&unrelated);
+        assert!(sup.is_auto_embed_paused(&unrelated));
+
+        // Explicit disable persists the pause again.
+        let disabled = sup.on_local_embedding_enabled_set(&vault, false);
+        assert_eq!(disabled["paused"], json!(true));
+        assert!(sup.is_auto_embed_paused(&vault));
+
+        let _ = fs::remove_dir_all(&vault);
+        let _ = fs::remove_dir_all(&unrelated);
+    }
+
+    #[test]
+    fn stale_download_state_is_interrupted_without_active_owner() {
+        let now = 1_000_000.0;
+        // Fresh download without an owner is not yet stale.
+        assert!(!download_state_is_interrupted(
+            "downloading",
+            now - 10.0,
+            now,
+            false,
+            false
+        ));
+        // Older than the Python-side 180s window without an owner.
+        assert!(download_state_is_interrupted(
+            "downloading",
+            now - 200.0,
+            now,
+            false,
+            false
+        ));
+        // An active install owner keeps the download alive.
+        assert!(!download_state_is_interrupted(
+            "downloading",
+            now - 200.0,
+            now,
+            true,
+            false
+        ));
+        // A paused vault owns no download.
+        assert!(download_state_is_interrupted(
+            "downloading",
+            now - 10.0,
+            now,
+            false,
+            true
+        ));
+        // Only "downloading" states can be interrupted.
+        assert!(!download_state_is_interrupted("error", 0.0, now, false, false));
+    }
+
+    #[test]
+    fn status_reports_interrupted_download_instead_of_false_downloading() {
+        let vault = embed_test_vault("stale-dl", true, "onnx_local");
+        let mdir = env::temp_dir().join(format!(
+            "pf-embed-model-stale-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(
+            mdir.join(".install-state.json"),
+            json!({
+                "status": "downloading",
+                "total_bytes": 1000,
+                "downloaded_bytes": 10,
+                "progress_pct": 1.0,
+                "updated_at": now_unix_secs() - 400.0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let _env_guard = FastEmbedEnvGuard::set(&mdir);
+
+        let sup = NativeControlDaemon::new(None, None);
+        let st = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st["status"], json!("error"));
+        assert_eq!(st["download_interrupted"], json!(true));
+        assert!(st["error"].as_str().unwrap_or("").contains("interrupted"));
+
+        let _ = fs::remove_dir_all(&vault);
+        let _ = fs::remove_dir_all(&mdir);
+    }
+
+    #[test]
+    fn empty_library_is_not_reported_as_indexable_content() {
+        let vault = embed_test_vault("empty", true, "onnx_local");
+        let sup = NativeControlDaemon::new(None, None);
+        let st = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st["has_indexable_content"], json!(false));
+        assert_eq!(st["ocr_done"], json!(0));
+        assert_eq!(st["pending_papers"], json!(0));
+        assert_eq!(st["needs_manual_rebuild"], json!(false));
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn maybe_trigger_auto_embed_defers_while_ocr_active_and_sets_flag() {
+        let vault = embed_test_vault("defer-ocr", true, "onnx_local");
+        let vkey = NativeControlDaemon::norm_vault(&vault);
+        let sup = NativeControlDaemon::new(None, None);
+        {
+            let mut g = sup.inner.lock().unwrap();
+            g.active_jobs.insert(
+                "ocr_active_1".to_string(),
+                Arc::new(Mutex::new(JobRecord {
+                    job_id: "ocr_active_1".to_string(),
+                    trace_id: "t1".to_string(),
+                    vault: vkey.clone(),
+                    kind: "ocr".to_string(),
+                    scope_key: "vault".to_string(),
+                    source: "stream".to_string(),
+                    stream_id: None,
+                    status: JobStatus::Running,
+                    current: 1,
+                    total: 5,
+                    phase: "ocr".to_string(),
+                    item_id: "K1".to_string(),
+                    priority_key: None,
+                    started_at: now_unix_secs(),
+                    finished_at: None,
+                    exit_code: None,
+                    error: String::new(),
+                    stderr_tail: String::new(),
+                    pid: None,
+                    child: None,
+                    cancel_flag: None,
+                    runtime_child_pid: None,
+                    plan_token_digest: None,
+                })),
+            );
+        }
+        sup.maybe_trigger_auto_embed(&vault);
+        {
+            let g = sup.inner.lock().unwrap();
+            assert!(g.deferred_auto_embed.contains(&vkey));
+            assert_eq!(g.active_jobs.len(), 1);
+            assert!(!g.auto_embed_cooldowns.contains_key(&vkey));
+        }
+        let st = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st["deferred_for_ocr"], json!(true));
+        assert_eq!(st["active_ocr_kind"], json!("ocr"));
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn activity_runtime_tracks_python_worker_jobs() {
+        let sup = NativeControlDaemon::new(None, None);
+        sup.activity_runtime().upsert_external_activity(
+            "job_py_1",
+            "ocr",
+            "ocr",
+            "D:/vault",
+            crate::activity_runtime::ExecutorKind::PythonWorker,
+            crate::activity_runtime::scopes_for_pipeline_kind("ocr", "K1"),
+            true,
+        );
+        sup.activity_runtime().update_external_progress("job_py_1", 2, 10, "K1");
+        let list = sup.activity_runtime().list_json(Some("D:/vault"));
+        let active = list["active"].as_array().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0]["activity_id"], json!("job_py_1"));
+        assert_eq!(active[0]["kind"], json!("ocr"));
+        assert_eq!(active[0]["executor"], json!("python_worker"));
+        assert_eq!(active[0]["done_files"], json!(2));
+
+        let settled = sup.activity_runtime().finish_external_activity(
+            "job_py_1",
+            crate::activity_runtime::ActivityStatus::Succeeded,
+            None,
+        );
+        assert!(settled.is_some());
+        let list_after = sup.activity_runtime().list_json(Some("D:/vault"));
+        assert_eq!(list_after["active"].as_array().unwrap().len(), 0);
+        assert_eq!(list_after["recent_settled"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn query_eligible_embed_papers_excludes_source_conflict_and_pdf_missing() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, indexable INTEGER);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE ocr_catalog (zotero_key TEXT PRIMARY KEY, plan_facts_json TEXT);
+             INSERT INTO papers VALUES ('OK1','done'),('CONF1','done'),('MISS1','done');
+             INSERT INTO body_units VALUES ('OK1:b0','OK1',1),('CONF1:b0','CONF1',1),('MISS1:b0','MISS1',1);
+             INSERT INTO meta VALUES ('manifest:OK1','{}'),('manifest:CONF1','{}'),('manifest:MISS1','{}');
+             INSERT INTO ocr_catalog VALUES
+               ('OK1','{\"source_issue\":\"\"}'),
+               ('CONF1','{\"source_issue\":\"source_conflict\"}'),
+               ('MISS1','{\"source_issue\":\"pdf_missing\"}');",
+        )
+        .unwrap();
+        assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 1);
     }
 }

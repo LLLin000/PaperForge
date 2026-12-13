@@ -662,23 +662,36 @@ export function buildSupportDiagnostic(
 /** Copy Support Diagnostic to clipboard and announce. */
 export function copySupportDiagnostic(
   diagnostic: PublicSupportReport,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  onFailure?: (text: PublicSupportReport) => void
 ): void {
-  navigator.clipboard
-    .writeText(diagnostic)
+  const fail = () => {
+    // Ownership: local clipboard write with no client terminal — one
+    // fixed diagnostic, never the Error payload.
+    traceConsoleError({
+      op: "diagnostic.copy",
+      stage: "local",
+      code: "backend_error",
+      exitCode: null,
+    });
+    onFailure?.(diagnostic);
+  };
+  let pending: Promise<void> | undefined;
+  try {
+    pending = navigator.clipboard?.writeText(diagnostic);
+  } catch {
+    fail();
+    return;
+  }
+  if (pending === undefined) {
+    fail();
+    return;
+  }
+  pending
     .then(() => {
       onSuccess?.();
     })
-    .catch(() => {
-      // Ownership: local clipboard write with no client terminal — one
-      // fixed diagnostic, never the Error payload.
-      traceConsoleError({
-        op: "diagnostic.copy",
-        stage: "local",
-        code: "backend_error",
-        exitCode: null,
-      });
-    });
+    .catch(fail);
 }
 
 // ██████████████████████████████████████████████████████████████████████

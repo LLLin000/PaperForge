@@ -198,6 +198,19 @@ paperforge config paths [--json]
 paperforge config migrate [--dry-run] [--json]
 ```
 
+主附件锁定（显式指定一篇论文的主 PDF，存入 `paperforge.json` 的 `ocr_main_pdfs`，走同一配置事务写入）：
+
+```bash
+paperforge config main-pdf-set <KEY> <LOCATOR> [--json]   # 例: LIBRARY99 storage:ATTKEY/file.pdf
+paperforge config main-pdf-get <KEY> [--json]
+paperforge config main-pdf-list [--json]
+paperforge config main-pdf-unset <KEY> [--json]
+```
+
+- `<LOCATOR>` 接受 `storage:ATTKEY/file.pdf`、库内相对路径或绝对路径（同步选择层还可按附件 `path`/storage key/key 匹配）。
+- **写入后必须重新同步**（`paperforge sync`）使 canonical 条目 `pdf_path` 跟随锁。在重新同步完成前，若锁与条目解析到不同文件，来源检查直接判 `source_conflict` 并阻止云端上传——因为上传实际发送的是条目的 locator、不是锁。同步后条目与锁一致，检查恢复放行。
+- CLI 只改锁时不触碰任何 PDF/OCR 产物；取消锁定用 `main-pdf-unset` 后同样需要重新同步条目才生效。
+
 #### `paperforge paths` & `paperforge probe`
 
 ```bash
@@ -217,6 +230,7 @@ paperforge daemon [--stdio] [--idle-timeout 300] [--parent-pid <PID>]
 paperforge engine status [--json]
 paperforge engine rebuild-db [--json]             # 重建 SQLite/registry 一致性状态
 paperforge engine sync-registry [--json]
+paperforge engine sync-ocr-plan [--json]  # Check new/changed PDF references locally; never uploads
 ```
 
 #### `paperforge zotero`
@@ -323,6 +337,7 @@ paperforge ocr run [KEY...] [--keys-file <FILE>] [--stream]
 paperforge ocr status [--batch <BATCH_ID>] [--json]
 paperforge ocr resume [--batch <BATCH_ID>] [--json]
 paperforge ocr redo [KEY...] [--dry-run] [--stream]
+paperforge action run ocr.run --scope papers --key KEY --redo --confirm ocr.run --json  # 指定篇目付费重传，不接受全库范围
 paperforge ocr list [--json] [--output <PATH>] [--manifest] [--keys <KEY>...]
 paperforge ocr rebuild [KEY...] [--all] [--status <STATUS>] [--structure-only] [--dry-run] [--resume] [--parallel|--no-parallel] [--stream]
 paperforge ocr doctor [--live]

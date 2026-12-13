@@ -25,6 +25,18 @@ def _write_valid_pdf(path: Path) -> None:
         doc.save(path)
 
 
+def _fake_postprocess_ok(vault: Path, key: str, _results, meta=None, **_kw):
+    """State-transition stand-in: write minimal real artifacts, return done shape."""
+    from paperforge.worker import ocr as _ocr_mod
+
+    root = _ocr_mod.pipeline_paths(vault)["ocr"] / key
+    (root / "json").mkdir(parents=True, exist_ok=True)
+    marker = chr(60) + chr(33) + "-- page 1 -->"
+    (root / "fulltext.md").write_text(marker + "\nhello\n", encoding="utf-8")
+    (root / "json" / "result.json").write_text(json.dumps({"result": {}}), encoding="utf-8")
+    return 1, "md", "json", "fulltext.md", (meta or {"zotero_key": key})
+
+
 
 @pytest.fixture(autouse=True)
 def _isolate_ocr_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -38,6 +50,12 @@ def _isolate_ocr_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PAPERFORGE_CREDENTIAL_OCR__DEFAULT", raising=False)
     monkeypatch.setenv("PAPERFORGE_POLL_INTERVAL", "0")
     monkeypatch.setenv("PAPERFORGE_POLL_MAX_CYCLES", "2")
+    # Fixture vaults have a valid source + free space by construction; the
+    # confirm-upload gate has its own dedicated tests in test_ocr_control_plane.
+    monkeypatch.setattr("paperforge.worker.ocr.source_issue", lambda _v, _k: "")
+    monkeypatch.setattr(
+        "paperforge.worker.ocr.require_free_space", lambda _p, *, required_bytes=0: None
+    )
     monkeypatch.setitem(
         sys.modules,
         "winreg",
@@ -180,9 +198,13 @@ do_ocr: true
                                             mock_get.return_value.raise_for_status = MagicMock()
                                             with patch("paperforge.worker.sync.run_selection_sync"):
                                                 with patch("paperforge.worker.sync.run_index_refresh"):
-                                                    from paperforge.worker.ocr import run_ocr
+                                                    with patch(
+                                                        "paperforge.worker.ocr.postprocess_ocr_result",
+                                                        _fake_postprocess_ok,
+                                                    ):
+                                                        from paperforge.worker.ocr import run_ocr
 
-                                                    run_ocr(vault)
+                                                        run_ocr(vault)
 
         # Check requests.post was called (job submitted)
         assert mock_post.called, "requests.post was not called - job not submitted"
@@ -233,9 +255,13 @@ do_ocr: true
                                             mock_get.return_value.raise_for_status = MagicMock()
                                             with patch("paperforge.worker.sync.run_selection_sync"):
                                                 with patch("paperforge.worker.sync.run_index_refresh"):
-                                                    from paperforge.worker.ocr import run_ocr
+                                                    with patch(
+                                                        "paperforge.worker.ocr.postprocess_ocr_result",
+                                                        _fake_postprocess_ok,
+                                                    ):
+                                                        from paperforge.worker.ocr import run_ocr
 
-                                                    run_ocr(vault)
+                                                        run_ocr(vault)
 
         meta_calls = [
             c for c in mock_write.call_args_list if isinstance(c[0][1], dict) and c[0][1].get("zotero_key") == key
@@ -335,9 +361,13 @@ do_ocr: true
                                 with patch("paperforge.worker.ocr.requests.get", return_value=poll_response):
                                     with patch("paperforge.worker.sync.run_selection_sync"):
                                         with patch("paperforge.worker.sync.run_index_refresh"):
-                                            from paperforge.worker.ocr import run_ocr
+                                            with patch(
+                                                "paperforge.worker.ocr.postprocess_ocr_result",
+                                                _fake_postprocess_ok,
+                                            ):
+                                                from paperforge.worker.ocr import run_ocr
 
-                                            run_ocr(vault)
+                                                run_ocr(vault)
 
         meta_calls = [
             c for c in mock_write.call_args_list if isinstance(c[0][1], dict) and c[0][1].get("zotero_key") == key
@@ -429,9 +459,13 @@ do_ocr: true
                                 with patch("paperforge.worker.ocr.requests.get", return_value=error_response):
                                     with patch("paperforge.worker.sync.run_selection_sync"):
                                         with patch("paperforge.worker.sync.run_index_refresh"):
-                                            from paperforge.worker.ocr import run_ocr
+                                            with patch(
+                                                "paperforge.worker.ocr.postprocess_ocr_result",
+                                                _fake_postprocess_ok,
+                                            ):
+                                                from paperforge.worker.ocr import run_ocr
 
-                                            run_ocr(vault)
+                                                run_ocr(vault)
 
         meta_calls = [
             c for c in mock_write.call_args_list if isinstance(c[0][1], dict) and c[0][1].get("zotero_key") == key
@@ -859,6 +893,8 @@ do_ocr: true
             ),
             patch("paperforge.worker.ocr.write_json") as mock_write,
             patch("paperforge.worker.sync.run_selection_sync"),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
             patch("paperforge.worker.sync.run_index_refresh"),
         ):
             from paperforge.worker.ocr import run_ocr
@@ -869,9 +905,12 @@ do_ocr: true
             c for c in mock_write.call_args_list if isinstance(c[0][1], dict) and c[0][1].get("zotero_key") == key
         ]
         assert meta_calls, "No meta write for incomplete OCR item"
-        pending_calls = [c[0][1] for c in meta_calls if c[0][1].get("ocr_status") == "pending"]
-        assert pending_calls, f"Expected done_incomplete reset to pending, got {[c[0][1].get('ocr_status') for c in meta_calls]}"
-        assert pending_calls[0].get("retry_count") == 0
+        # No remote job and no complete local artifacts: block for review.
+        # Plain runs must never auto-upload on metadata/artifact loss alone.
+        blocked_calls = [c[0][1] for c in meta_calls if c[0][1].get("ocr_status") == "blocked"]
+        assert blocked_calls, f"Expected done_incomplete blocked, got {[c[0][1].get('ocr_status') for c in meta_calls]}"
+        assert blocked_calls[0].get("error_stage") == "result"
+        assert not [c for c in blocked_calls if c.get("ocr_status") == "pending"]
 
     def test_retry_exhaustion_becomes_fatal_error(self, tmp_path: Path) -> None:
         vault, ocr_root, exports, library_records = _make_vault(tmp_path)
@@ -933,6 +972,10 @@ do_ocr: true
                 ),
                 patch("paperforge.worker.ocr.write_json") as mock_write,
                 patch("paperforge.worker.sync.run_selection_sync"),
+                patch("paperforge.worker.ocr.source_issue", return_value=""),
+                patch("paperforge.worker.ocr.require_free_space", return_value=None),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
                 patch("paperforge.worker.sync.run_index_refresh"),
             ):
                 from paperforge.worker.ocr import run_ocr
@@ -946,7 +989,7 @@ do_ocr: true
         final_meta = meta_calls[-1][0][1]
         assert final_meta.get("ocr_status") == "fatal_error"
 
-    def test_error_state_is_reset_to_pending_on_new_run(self, tmp_path: Path) -> None:
+    def test_error_with_live_job_repolls_original_on_new_run(self, tmp_path: Path) -> None:
         vault, ocr_root, exports, library_records = _make_vault(tmp_path)
         paths = _mock_paths(vault, ocr_root, exports, library_records)
 
@@ -1006,6 +1049,8 @@ do_ocr: true
             ),
             patch("paperforge.worker.ocr.write_json") as mock_write,
             patch("paperforge.worker.sync.run_selection_sync"),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
             patch("paperforge.worker.sync.run_index_refresh"),
         ):
             from paperforge.worker.ocr import run_ocr
@@ -1016,10 +1061,11 @@ do_ocr: true
             c for c in mock_write.call_args_list if isinstance(c[0][1], dict) and c[0][1].get("zotero_key") == key
         ]
         assert meta_calls, "No meta write for error-reset item"
+        # An error attached to a live remote job re-polls that job; it must
+        # never clear the id and re-upload, nor reset the retry budget.
         first_meta = meta_calls[0][0][1]
-        assert first_meta.get("ocr_status") == "pending"
-        assert first_meta.get("ocr_job_id") == ""
-        assert first_meta.get("retry_count") == 0
+        assert first_meta.get("ocr_status") == "queued"
+        assert first_meta.get("ocr_job_id") == "old-job"
 
 
 # ---------------------------------------------------------------------------
@@ -1073,6 +1119,10 @@ class TestOcrEdgeCases:
                 patch("paperforge.worker.ocr.requests.get", mock_get),
                 patch("paperforge.worker.ocr.write_json"),
                 patch("paperforge.worker.sync.run_selection_sync"),
+                patch("paperforge.worker.ocr.source_issue", return_value=""),
+                patch("paperforge.worker.ocr.require_free_space", return_value=None),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
                 patch("paperforge.worker.sync.run_index_refresh"),
             ):
                 from paperforge.worker.ocr import run_ocr
@@ -1095,6 +1145,8 @@ class TestOcrEdgeCases:
             patch("paperforge.worker.ocr.load_export_rows", return_value=[]),
             patch("paperforge.worker.ocr.write_json"),
             patch("paperforge.worker.sync.run_selection_sync"),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
             patch("paperforge.worker.sync.run_index_refresh"),
         ):
             from paperforge.worker.ocr import run_ocr
@@ -1125,6 +1177,8 @@ class TestOcrEdgeCases:
             patch("paperforge.worker.ocr.load_export_rows", return_value=[{"key": key, "attachments": [{"contentType": "application/pdf", "path": "test.pdf"}], "title": "T"}]),
             patch("paperforge.worker.ocr.write_json"),
             patch("paperforge.worker.sync.run_selection_sync"),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
             patch("paperforge.worker.sync.run_index_refresh"),
         ):
             from paperforge.worker.ocr import run_ocr
@@ -1161,6 +1215,8 @@ class TestOcrEdgeCases:
             patch("paperforge.worker.ocr.load_export_rows", return_value=[{"key": key, "attachments": [{"contentType": "application/pdf", "path": "test.pdf"}], "title": "T"}]),
             patch("paperforge.worker.ocr.write_json") as mock_write,
             patch("paperforge.worker.sync.run_selection_sync"),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
             patch("paperforge.worker.sync.run_index_refresh"),
         ):
             from paperforge.worker.ocr import run_ocr
@@ -1170,7 +1226,8 @@ class TestOcrEdgeCases:
         meta_calls = [c for c in mock_write.call_args_list if isinstance(c[0][1], dict) and c[0][1].get("zotero_key") == key]
         assert meta_calls, "No meta write for fulltext-too-small item"
         statuses = [c[0][1].get("ocr_status") for c in meta_calls]
-        assert "pending" in statuses, f"Expected done_incomplete reset to pending, got {statuses}"
+        assert "blocked" in statuses, f"Expected done_incomplete blocked (no job to re-pull), got {statuses}"
+        assert "pending" not in statuses, f"done_incomplete must not reset to pending/upload, got {statuses}"
 
     def test_request_timeout_triggers_retry_not_fatal(self, tmp_path: Path) -> None:
         """Upload timeout should result in pending (retry) not error."""
@@ -1199,6 +1256,10 @@ class TestOcrEdgeCases:
                 patch("paperforge.worker.ocr.requests.post", mock_post),
                 patch("paperforge.worker.ocr.write_json") as mock_write,
                 patch("paperforge.worker.sync.run_selection_sync"),
+                patch("paperforge.worker.ocr.source_issue", return_value=""),
+                patch("paperforge.worker.ocr.require_free_space", return_value=None),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
                 patch("paperforge.worker.sync.run_index_refresh"),
             ):
                 from paperforge.worker.ocr import run_ocr
@@ -1245,6 +1306,10 @@ class TestOcrEdgeCases:
                 patch("paperforge.worker.ocr.requests.get", mock_get),
                 patch("paperforge.worker.ocr.write_json") as mock_write,
                 patch("paperforge.worker.sync.run_selection_sync"),
+                patch("paperforge.worker.ocr.source_issue", return_value=""),
+                patch("paperforge.worker.ocr.require_free_space", return_value=None),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
                 patch("paperforge.worker.sync.run_index_refresh"),
             ):
                 from paperforge.worker.ocr import run_ocr
@@ -1318,15 +1383,23 @@ class TestOcrEdgeCases:
                 patch("paperforge.worker.ocr.load_export_rows", return_value=[{"key": key, "attachments": [{"contentType": "application/pdf", "path": "test.pdf"}], "title": "T"}]),
                 patch("paperforge.worker.ocr.write_json") as mock_write,
                 patch("paperforge.worker.sync.run_selection_sync"),
+                patch("paperforge.worker.ocr.source_issue", return_value=""),
+                patch("paperforge.worker.ocr.require_free_space", return_value=None),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
                 patch("paperforge.worker.sync.run_index_refresh"),
             ):
                 with patch("paperforge.worker.ocr.requests.post", mock_post):
                     with patch("paperforge.worker.ocr.requests.get") as mock_get_all:
                         mock_get_all.side_effect = [mock_get_poll, mock_result]
                         mock_write.side_effect = _write_through_json
-                        from paperforge.worker.ocr import run_ocr
+                        with patch(
+                            "paperforge.worker.ocr.postprocess_ocr_result",
+                            _fake_postprocess_ok,
+                        ):
+                            from paperforge.worker.ocr import run_ocr
 
-                        run_ocr(vault)
+                            run_ocr(vault)
 
         meta_calls = [c for c in mock_write.call_args_list if isinstance(c[0][1], dict) and c[0][1].get("zotero_key") == key]
         assert meta_calls
@@ -1366,6 +1439,8 @@ class TestOcrEdgeCases:
             patch("paperforge.worker.ocr.load_export_rows", return_value=[{"key": k, "attachments": [{"contentType": "application/pdf", "path": "test.pdf"}], "title": "T"} for k in items]),
             patch("paperforge.worker.ocr.write_json"),
             patch("paperforge.worker.sync.run_selection_sync"),
+            patch("paperforge.worker.ocr.source_issue", return_value=""),
+            patch("paperforge.worker.ocr.require_free_space", return_value=None),
             patch("paperforge.worker.sync.run_index_refresh"),
         ):
             from paperforge.worker.ocr import run_ocr

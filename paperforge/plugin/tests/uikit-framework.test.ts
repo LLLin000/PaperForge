@@ -609,28 +609,20 @@ describe("PaperForgeGalleryController (All 10 Sections + Live Controls)", () => 
     await ctrl.mount();
 
     const sections = host.querySelectorAll("[data-pf-section-id]");
-    expect(sections).toHaveLength(10);
+    expect(sections).toHaveLength(9);
 
     // Real views & primitives present
     expect(host.querySelector(".pf-base-filter-bar")).not.toBeNull();
     expect(host.querySelector("tr.pf-base-row")).not.toBeNull();
     expect(host.querySelector(".paperforge-header")).not.toBeNull();
     expect(host.querySelector(".pf-pdf-toolbar")).not.toBeNull();
-    expect(host.querySelector(".pf-ocr-workspace")).not.toBeNull();
     expect(host.querySelector(".pf-control-center")).not.toBeNull();
     expect(
       host.querySelector('[data-pf-testid="settings-density-mode"]')
     ).not.toBeNull();
 
-    // Zero degraded panels across all 10 mounted gallery sections
+    // Zero degraded panels across all mounted gallery sections
     expect(host.textContent).not.toContain("预览加载降级");
-
-    // OCR Workspace renders real <strong> element without literal "<strong>" HTML text & wires ErrorAnatomy
-    const ocrSec = host.querySelector('[data-pf-section-id="ocr-workspace"]')!;
-    const ocrCount = ocrSec.querySelector(".pf-ocr-ws-toolbar-count");
-    expect(ocrCount?.textContent).not.toContain("<strong>");
-    expect(ocrCount?.querySelector("strong")).not.toBeNull();
-    expect(ocrSec.querySelector(".pf-error-anatomy")).not.toBeNull();
 
     // Bases Panel B selection bar omits global Sync Library; Panel C filtered zero-match shows reset button
     const basesSec = host.querySelector(

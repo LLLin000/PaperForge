@@ -410,8 +410,8 @@ describe("Version history is Python authority (step 6 item 6)", () => {
 describe("Semantic-boundary source gates (frontmatter overlay deleted)", () => {
   const SRC = join(__dirname, "..", "..", "src");
   const dashboard = readFileSync(join(SRC, "views", "dashboard.ts"), "utf-8");
-  const workspace = readFileSync(
-    join(SRC, "views", "ocr-workspace.ts"),
+  const versionModal = readFileSync(
+    join(SRC, "views", "version-restore-modal.ts"),
     "utf-8"
   );
   const constants = readFileSync(join(SRC, "constants.ts"), "utf-8");
@@ -437,7 +437,7 @@ describe("Semantic-boundary source gates (frontmatter overlay deleted)", () => {
   });
 
   it("views never parse version manifests or legacy backup filenames", () => {
-    for (const file of [dashboard, workspace]) {
+    for (const file of [dashboard, versionModal]) {
       expect(file).not.toContain("manifest.json");
       expect(file).not.toContain("fulltext.pre-rebuild");
       expect(file).not.toContain("versionContentPath");

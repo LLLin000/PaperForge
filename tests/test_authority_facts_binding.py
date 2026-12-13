@@ -20,7 +20,6 @@ REPO = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = REPO / "docs" / "architecture-audit-2026-08-06" / "contract.json"
 BOUND_SOURCES = (
     "paperforge/worker/ocr.py",
-    "paperforge/plugin/src/views/ocr-workspace.ts",
     "paperforge/plugin/src/settings.ts",
     "paperforge/commands/versions.py",
     "paperforge/memory/builder.py",

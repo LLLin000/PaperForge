@@ -33,7 +33,6 @@ export type {
 // ── View type, icon, SVG ──
 
 export const VIEW_TYPE_PAPERFORGE = "paperforge-status";
-export const VIEW_TYPE_OCR_WORKSPACE = "paperforge-ocr-workspace";
 export const VIEW_TYPE_PAPERFORGE_PDF = "paperforge-pdf-view";
 export const VIEW_TYPE_PF_BASE_TABLE = "paperforge-table";
 export const VIEW_TYPE_UI_GALLERY = "paperforge-ui-gallery";

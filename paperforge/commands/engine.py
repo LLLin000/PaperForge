@@ -18,6 +18,7 @@ def run(args: argparse.Namespace) -> int:
     from paperforge.services.vault_engine import (
         read_vault_manifest,
         rebuild_db_from_truth,
+        refresh_ocr_plan,
         sync_ocr_catalog,
         sync_workspace_registry,
     )
@@ -26,6 +27,8 @@ def run(args: argparse.Namespace) -> int:
         if verb == "status":
             manifest = read_vault_manifest(vault)
             data = {"vault": str(vault), "manifest": manifest}
+        elif verb == "sync-ocr-plan":
+            data = refresh_ocr_plan(vault)
         elif verb == "sync-registry":
             ws = sync_workspace_registry(vault)
             ocr = sync_ocr_catalog(vault)

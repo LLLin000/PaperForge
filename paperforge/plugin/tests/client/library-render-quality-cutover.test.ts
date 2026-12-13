@@ -148,6 +148,17 @@ describe("Library & Render Quality Domain Cutover (Ticket 06)", () => {
 
     it("manual library sync routes through client.sync with the exact argv and no child process", async () => {
       transport.executeHandler = (argv) => {
+        if (argv[0] === "config" && argv[1] === "list") {
+          return JSON.stringify({
+            ok: true,
+            data: {
+              fields: [
+                { key: "zotero_source_mode", value: "sqlite" },
+                { key: "zotero_selected_collections", value: '["K1"]' },
+              ],
+            },
+          });
+        }
         if (argv[0] === "sync") {
           return JSON.stringify({
             ok: true,

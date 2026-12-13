@@ -212,4 +212,83 @@ describe("DS-4 Local Asset Upgrade Card", () => {
     btn.click();
     expect(onReOcr).toHaveBeenCalledWith(["6DE9NJNU", "FTEQKYS9"]);
   });
+
+  it("shows and executes the exact upgradeKeys list, not the legacy count", () => {
+    setLanguage("zh");
+    const root = document.createElement("div");
+    const onStartUpgrade = vi.fn();
+    renderAssetUpgradeCard(root, {
+      isRunning: false,
+      localRebuildable: 952,
+      upgradeKeys: ["AAA", "BBB"],
+      totalPapers: 972,
+      onStartUpgrade,
+    });
+    expect(root.textContent).toContain("2 / 972");
+    expect(root.textContent).not.toContain("952");
+    const btn = root.querySelector(
+      ".pf-asset-upgrade-actions button"
+    ) as HTMLButtonElement;
+    btn.click();
+    expect(onStartUpgrade).toHaveBeenCalledWith(["AAA", "BBB"]);
+  });
+
+  it("renders nothing upgradeable when upgradeKeys is an empty exact list", () => {
+    setLanguage("zh");
+    const root = document.createElement("div");
+    const card = renderAssetUpgradeCard(root, {
+      isRunning: false,
+      localRebuildable: 952,
+      upgradeKeys: [],
+      totalPapers: 972,
+    });
+    expect(card).toBeNull();
+  });
+
+  it("incomplete plan: only re-detect, no upgrade/re-OCR/retry dispatch", () => {
+    setLanguage("zh");
+    const root = document.createElement("div");
+    const onRedetect = vi.fn();
+    const onStartUpgrade = vi.fn();
+    const onReOcrNeeds = vi.fn();
+    const onRetryQuarantined = vi.fn();
+    renderAssetUpgradeCard(root, {
+      isRunning: false,
+      localRebuildable: 5,
+      upgradeKeys: ["AAA"],
+      planIncomplete: true,
+      totalPapers: 972,
+      needsReOcrCount: 1,
+      needsReOcrItems: [{ zotero_key: "AAA" }],
+      quarantinedItems: [
+        {
+          zotero_key: "BBB",
+          error_class: "x",
+          error_code: "",
+          error_msg: "",
+          retry_count: 1,
+          remediation_zh: "r",
+          remediation_en: "r",
+        },
+      ],
+      onRedetect,
+      onStartUpgrade,
+      onReOcrNeeds,
+      onRetryQuarantined,
+    });
+    expect(root.textContent).toContain(t("ocr_plan_incomplete"));
+    expect(root.querySelector('[data-pf-testid="ocr-reocr-btn"]')).toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="ocr-quarantine-retry-all"]')
+    ).toBeNull();
+    const redetect = root.querySelector(
+      '[data-pf-testid="ocr-plan-redetect"]'
+    ) as HTMLButtonElement;
+    expect(redetect).not.toBeNull();
+    redetect.click();
+    expect(onRedetect).toHaveBeenCalledTimes(1);
+    expect(onStartUpgrade).not.toHaveBeenCalled();
+    expect(onReOcrNeeds).not.toHaveBeenCalled();
+    expect(onRetryQuarantined).not.toHaveBeenCalled();
+  });
 });

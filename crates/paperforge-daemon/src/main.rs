@@ -6,15 +6,20 @@
 //! config management, and veteran upgrade detection, while delegating heavy
 //! OCR / Embedding / Sync workers to Python on demand.
 
+mod activity_runtime;
 mod board_ops;
 mod brief;
 mod config_ops;
+mod fs_arena;
 mod mcp;
 mod ocr_upgrade_eval;
 mod platform;
 mod query_ops;
 mod runtime_ops;
+mod storage_ops;
 mod supervisor;
+mod trash_engine;
+mod vault_world;
 
 use board_ops::{
     build_paper_board_native, pull_paper_artifacts_native, try_handle_memory_card_cli,
@@ -203,37 +208,28 @@ fn dispatch_request(
             return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
         }
         "embed.retry_auto" => {
-            let started = if let Some(ref vp) = vault_path {
-                daemon.resume_auto_embed(vp)
+            let payload = if let Some(ref vp) = vault_path {
+                daemon.retry_auto_embed(vp)
             } else {
-                false
+                json!({ "ok": false, "retried": false, "started": false, "paused": false, "reason": "vault_required" })
             };
-            return DispatchOutcome::Immediate(
-                json_ok_resp(id, json!({ "retried": true, "started": started })),
-                false,
-            );
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
         }
         "embed.pause_auto" => {
-            let cancelled = if let Some(ref vp) = vault_path {
+            let payload = if let Some(ref vp) = vault_path {
                 daemon.pause_auto_embed(vp)
             } else {
-                0
+                json!({ "paused": false, "cancelled": 0, "reason": "vault_required" })
             };
-            return DispatchOutcome::Immediate(
-                json_ok_resp(id, json!({ "paused": true, "cancelled": cancelled })),
-                false,
-            );
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
         }
         "embed.resume_auto" => {
-            let started = if let Some(ref vp) = vault_path {
+            let payload = if let Some(ref vp) = vault_path {
                 daemon.resume_auto_embed(vp)
             } else {
-                false
+                json!({ "ok": false, "started": false, "paused": false, "reason": "vault_required" })
             };
-            return DispatchOutcome::Immediate(
-                json_ok_resp(id, json!({ "started": started })),
-                false,
-            );
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
         }
         "job.submit" => {
             let kind = req
@@ -408,6 +404,143 @@ fn dispatch_request(
                 caller_trace,
             );
             return DispatchOutcome::Immediate(json_ok_resp(id, ntc), false);
+        }
+        "vault.snapshot" | "storage.snapshot" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let refresh = req.get("refresh").and_then(|v| v.as_bool()).unwrap_or(false);
+            let snap = daemon.vault_world().snapshot(vp, refresh, daemon);
+            return DispatchOutcome::Immediate(json_ok_resp(id, snap), false);
+        }
+        "vault.papers" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let out = daemon.vault_world().papers_window(vp, req, daemon);
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "storage.browse" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let out = daemon.vault_world().browse(vp, req, daemon);
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "storage.trash.items" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let out = daemon.vault_world().trash_items(vp, req, daemon);
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "storage.op.status" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let out = daemon.vault_world().op_status(vp);
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "storage.op.cancel" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            let jid = req
+                .get("job_id")
+                .or_else(|| req.get("activity_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let out = daemon.vault_world().op_cancel(vp, jid);
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "activity.list" => {
+            let vk = vault_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let out = daemon.activity_runtime().list_json(vk.as_deref());
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
+        }
+        "activity.cancel" => {
+            let jid = req
+                .get("activity_id")
+                .or_else(|| req.get("job_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let vk = vault_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let cancelled = daemon.activity_runtime().cancel(jid, vk.as_deref());
+            return DispatchOutcome::Immediate(
+                json_ok_resp(id, json!({ "ok": true, "cancelled": cancelled })),
+                false,
+            );
+        }
+        "storage.op.start" => {
+            let Some(ref vp) = vault_path else {
+                return DispatchOutcome::Immediate(
+                    json_err_resp(id, "vault required", 2),
+                    false,
+                );
+            };
+            if let Some(barrier) = daemon.has_exclusive_barrier(vp) {
+                let err = pf_err(
+                    "storage.op.start",
+                    "VAULT_UPGRADE_BARRIER_ACTIVE",
+                    &format!("Vault exclusive upgrade barrier is active ({barrier}); try again after upgrade completes."),
+                    json!({ "barrier": barrier }),
+                    &["Wait for the active vault upgrade/rollback operation to finish."],
+                );
+                return DispatchOutcome::Immediate(
+                    json!({
+                        "id": id,
+                        "ok": false,
+                        "exit_code": 1,
+                        "stdout": format!("{err}\n"),
+                        "stderr": format!("vault_upgrade_barrier_active: {barrier}"),
+                    }),
+                    false,
+                );
+            }
+            let out = daemon.vault_world().op_start(vp, req, daemon);
+            if out.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                let msg = out
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("storage operation rejected");
+                let code = if out.get("busy").and_then(|v| v.as_bool()) == Some(true) {
+                    "STORAGE_OP_BUSY"
+                } else {
+                    "STORAGE_OP_ERROR"
+                };
+                let err = pf_err("storage.op.start", code, msg, json!({}), &[]);
+                return DispatchOutcome::Immediate(
+                    json!({
+                        "id": id,
+                        "ok": false,
+                        "exit_code": 1,
+                        "stdout": format!("{err}\n"),
+                        "stderr": msg,
+                    }),
+                    false,
+                );
+            }
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
         }
         "vault.reconcile" => {
             let Some(ref vp) = vault_path else {
@@ -630,11 +763,7 @@ fn dispatch_request(
                         .collect()
                 })
                 .unwrap_or_default();
-            let keys_opt = if keys_vec.is_empty() {
-                None
-            } else {
-                Some(keys_vec.as_slice())
-            };
+            let keys_opt = req.get("keys").map(|_| keys_vec.as_slice());
             let data = ocr_upgrade_eval::clear_ocr_upgrade_quarantine_native(vp, keys_opt);
             return DispatchOutcome::Immediate(
                 json_ok_resp(id, config_ops::pf_ok("ocr-upgrade-clear-quarantine", data)),
@@ -783,15 +912,45 @@ fn dispatch_request(
             );
         }
         if let Some((rc, out, err)) = try_handle_config_cli(vp, &argv) {
-            if rc == 0
-                && argv.get(1).map(|s| s.as_str()) == Some("set")
-                && matches!(
-                    argv.get(2).map(|s| s.as_str()),
-                    Some("local_embedding_enabled" | "vector_db_provider_type")
-                )
-            {
-                daemon.reset_auto_embed_circuit(vp);
-                daemon.maybe_trigger_auto_embed(vp);
+            if rc == 0 && argv.get(1).map(|s| s.as_str()) == Some("set") {
+                // `config set` positionals (flags filtered): key, value.
+                let positional: Vec<&str> = argv[1..]
+                    .iter()
+                    .filter(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    .collect();
+                // `config set <key> <value>`: positional[0] is the verb "set".
+                match positional.get(1).copied() {
+                    // Explicit enable clears the persisted pause; explicit
+                    // disable persists one. Unrelated keys never touch it.
+                    Some("local_embedding_enabled") => {
+                        let enabled = matches!(
+                            positional.get(2).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+                            Some("true") | Some("1")
+                        );
+                        let result = daemon.on_local_embedding_enabled_set(vp, enabled);
+                        if result["ok"] != true {
+                            let failure = pf_err(
+                                "config", "EMBED_PAUSE_STATE_FAILED",
+                                "The setting was written, but the local indexing pause state could not be updated.",
+                                result, &["Check vault permissions and retry."],
+                            );
+                            return DispatchOutcome::Immediate(
+                                json!({ "id": id, "exit_code": 1, "stdout": format!("{failure}\n"), "stderr": "" }),
+                                false,
+                            );
+                        }
+                    }
+                    Some("vector_db_provider_type") => {
+                        // Provider switch alone must not start work: the local
+                        // model target may not be chosen yet.
+                        daemon.reset_auto_embed_circuit(vp);
+                        if daemon.local_embedding_target_ready(vp) {
+                            daemon.maybe_trigger_auto_embed(vp);
+                        }
+                    }
+                    _ => {}
+                }
             }
             return DispatchOutcome::Immediate(
                 json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
@@ -1139,18 +1298,24 @@ fn run_finalize_on_parent_exit(args: &[String]) {
     }
     // Settle pause: let Windows release child-process file handles.
     thread::sleep(Duration::from_millis(300));
+    if platform::is_pid_alive(target_pid, None) {
+        append_finalize_log(&vp, "parent still alive after settle; aborting finalize and relaunch");
+        std::process::exit(1);
+    }
     append_finalize_log(&vp, &format!("parent exited; finalizing legacy_dir={legacy_dir:?}"));
     let finalize_failure: Option<String> = match finalize_heavy_cutover_native(&vp, legacy_dir.as_deref()) {
         Ok(v) if v.get("fallback_needed").and_then(|b| b.as_bool()) == Some(true) => {
-            Some(format!("fallback_needed=true result={v}"))
+            Some("legacy items still pending; originals retained".to_string())
         }
-        Ok(_) => None,
+        Ok(v) => {
+            append_finalize_log(&vp, &format!("finalize completed; preserved conflicts={}", v["legacy_conflicts_count"]));
+            None
+        }
         Err(e) => Some(format!("error={e}")),
     };
     if let Some(detail) = finalize_failure {
         append_finalize_log(&vp, &format!("heavy-cutover finalize failed: {detail}"));
-    } else {
-        append_finalize_log(&vp, "finalize completed");
+        std::process::exit(1);
     }
 
     if let Some(exe) = relaunch_exe {
@@ -1721,6 +1886,131 @@ mod tests {
         assert_eq!(r_snap["exit_code"], 0);
         let snap_env: Value = serde_json::from_str(r_snap["stdout"].as_str().unwrap()).unwrap();
         assert_eq!(snap_env["data"]["rows"]["RUST0001"]["title"], "Cartilage Hydrogel Regeneration");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn embed_auto_rpc_reports_truthful_pause_and_resume_state() {
+        let tmp = env::temp_dir().join(format!("pf_embed_rpc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".paperforge").join("indexes")).unwrap();
+        fs::write(
+            tmp.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":false,"vector_db_provider_type":"openai_sdk"}"#,
+        )
+        .unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+
+        // pause_auto -> paused truth reflected in the payload
+        let (r_pause, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 1,
+                "op": "embed.pause_auto",
+                "vault": tmp.to_string_lossy(),
+            }),
+        );
+        assert_eq!(r_pause["exit_code"], 0);
+        let pause_env: Value = serde_json::from_str(r_pause["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(pause_env["paused"], json!(true));
+        assert_eq!(pause_env["cancelled"], json!(0));
+
+        // resume_auto while local embedding is disabled -> not started, still paused
+        let (r_resume, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 2,
+                "op": "embed.resume_auto",
+                "vault": tmp.to_string_lossy(),
+            }),
+        );
+        assert_eq!(r_resume["exit_code"], 0);
+        let resume_env: Value = serde_json::from_str(r_resume["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(resume_env["started"], json!(false));
+        assert_eq!(resume_env["paused"], json!(true));
+        assert_eq!(resume_env["reason"], json!("local_embedding_disabled"));
+
+        // retry_auto keeps the same truth contract
+        let (r_retry, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 3,
+                "op": "embed.retry_auto",
+                "vault": tmp.to_string_lossy(),
+            }),
+        );
+        assert_eq!(r_retry["exit_code"], 0);
+        let retry_env: Value = serde_json::from_str(r_retry["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(retry_env["started"], json!(false));
+        assert_eq!(retry_env["retried"], json!(false));
+        assert_eq!(retry_env["paused"], json!(true));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn config_set_local_embedding_enable_clears_pause_and_disable_persists_it() {
+        let tmp = env::temp_dir().join(format!("pf_embed_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join(".paperforge").join("indexes")).unwrap();
+        fs::write(
+            tmp.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":false,"vector_db_provider_type":"onnx_local"}"#,
+        )
+        .unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+
+        // Disable persists the pause.
+        let (r_disable, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 1,
+                "vault": tmp.to_string_lossy(),
+                "argv": ["config", "set", "local_embedding_enabled", "false", "--json"],
+            }),
+        );
+        assert_eq!(r_disable["exit_code"], 0);
+        assert!(daemon.is_auto_embed_paused(&tmp));
+
+        // An unrelated config key must not clear the persisted pause.
+        let (r_other, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 2,
+                "vault": tmp.to_string_lossy(),
+                "argv": ["config", "set", "system_dir", ".paperforge", "--json"],
+            }),
+        );
+        assert_eq!(r_other["exit_code"], 0);
+        assert!(daemon.is_auto_embed_paused(&tmp));
+
+        // Explicit enable clears it.
+        let (r_enable, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 3,
+                "vault": tmp.to_string_lossy(),
+                "argv": ["config", "set", "local_embedding_enabled", "true", "--json"],
+            }),
+        );
+        assert_eq!(r_enable["exit_code"], 0);
+        assert!(!daemon.is_auto_embed_paused(&tmp));
+
+        // Provider switch without a chosen model must not start work.
+        let (r_provider, _) = execute_request(
+            &daemon,
+            &json!({
+                "id": 4,
+                "vault": tmp.to_string_lossy(),
+                "argv": ["config", "set", "vector_db_provider_type", "onnx_local", "--json"],
+            }),
+        );
+        assert_eq!(r_provider["exit_code"], 0);
+        assert!(!daemon.has_active_jobs());
+        assert!(!daemon.is_auto_embed_paused(&tmp));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -3329,6 +3619,168 @@ mod tests {
         assert!(esc.is_err());
         let esc_abs = finalize_heavy_cutover_native(&vault, Some(&outside.to_string_lossy()));
         assert!(esc_abs.is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn heavy_cutover_preserves_conflicting_items_whole_and_is_idempotent() {
+        let tmp = env::temp_dir().join(format!("pf_heavy_conflict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let vault = tmp.join("vault");
+        let legacy_pf = vault.join("System").join("PaperForge");
+        let dot_pf = vault.join(".paperforge");
+        let conflicts_root = dot_pf.join("backups").join("legacy-conflicts");
+
+        fs::create_dir_all(legacy_pf.join("ocr").join("K001").join("json")).unwrap();
+        fs::write(legacy_pf.join("ocr").join("K001").join("json").join("result.json"), b"old").unwrap();
+        fs::write(legacy_pf.join("ocr").join("K001").join("meta.json"), b"old-meta").unwrap();
+        fs::create_dir_all(legacy_pf.join("ocr").join("K002").join("json")).unwrap();
+        fs::write(legacy_pf.join("ocr").join("K002").join("json").join("result.json"), b"unique").unwrap();
+        fs::create_dir_all(dot_pf.join("ocr").join("K001").join("json")).unwrap();
+        fs::write(dot_pf.join("ocr").join("K001").join("json").join("result.json"), b"new").unwrap();
+
+        let write_manifest = |pending: bool| {
+            fs::create_dir_all(dot_pf.join("indexes")).unwrap();
+            fs::write(
+                dot_pf.join("vault-manifest.json"),
+                serde_json::to_vec(&json!({
+                    "schema_version": 1,
+                    "layout_version": 2,
+                    "heavy_cutover_pending": pending,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        write_manifest(true);
+
+        let (_rc, plan_out, _stderr) = query_ops::handle_zero_python_upgrade_plan(&vault);
+        let plan: Value = serde_json::from_str(&plan_out).unwrap();
+        assert_eq!(plan["data"]["manifest_state"]["legacy_conflicts_preserved"], false);
+
+        let v = finalize_heavy_cutover_native(&vault, Some("System/PaperForge")).unwrap();
+        assert_eq!(v["ok"], true, "v={v}");
+        assert_eq!(v["legacy_conflicts_count"], 1);
+        assert_eq!(v["legacy_conflicts_preserved"], true);
+        assert!(v["legacy_conflicts_dir"].as_str().unwrap().ends_with("legacy-conflicts"));
+        // Current item intact and never mixed with the old item's files.
+        assert_eq!(fs::read(dot_pf.join("ocr/K001/json/result.json")).unwrap(), b"new");
+        assert!(fs::symlink_metadata(dot_pf.join("ocr/K001/meta.json")).is_err());
+        // Entire old item preserved intact under the conflicts inventory.
+        assert_eq!(fs::read(conflicts_root.join("ocr/K001/json/result.json")).unwrap(), b"old");
+        assert_eq!(fs::read(conflicts_root.join("ocr/K001/meta.json")).unwrap(), b"old-meta");
+        // Unique item moved into place; legacy tree gone; pending cleared.
+        assert_eq!(fs::read(dot_pf.join("ocr/K002/json/result.json")).unwrap(), b"unique");
+        assert!(!legacy_pf.exists());
+        let manifest: Value = serde_json::from_slice(&fs::read(dot_pf.join("vault-manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["heavy_cutover_pending"], false);
+
+        // Fast upgrade plan now reports preserved conflicts for the frontend notice.
+        let (_rc, plan_out, _stderr) = query_ops::handle_zero_python_upgrade_plan(&vault);
+        let plan: Value = serde_json::from_str(&plan_out).unwrap();
+        assert_eq!(plan["data"]["manifest_state"]["legacy_conflicts_preserved"], true);
+
+        // Repeat run is a no-op: nothing overwritten, preserved item intact.
+        let v2 = finalize_heavy_cutover_native(&vault, Some("System/PaperForge")).unwrap();
+        assert_eq!(v2["ok"], true, "v2={v2}");
+        assert_eq!(v2["legacy_conflicts_count"], 0);
+        assert_eq!(v2["legacy_conflicts_preserved"], true);
+        assert_eq!(fs::read(conflicts_root.join("ocr/K001/json/result.json")).unwrap(), b"old");
+        assert_eq!(fs::read(dot_pf.join("ocr/K001/json/result.json")).unwrap(), b"new");
+
+        // A second conflicting generation gets a unique suffix; the first
+        // preserved item and the current item both stay intact.
+        fs::create_dir_all(legacy_pf.join("ocr").join("K001").join("json")).unwrap();
+        fs::write(legacy_pf.join("ocr").join("K001").join("json").join("result.json"), b"old2").unwrap();
+        write_manifest(true);
+        let v3 = finalize_heavy_cutover_native(&vault, Some("System/PaperForge")).unwrap();
+        assert_eq!(v3["ok"], true, "v3={v3}");
+        assert_eq!(v3["legacy_conflicts_count"], 1);
+        assert_eq!(fs::read(conflicts_root.join("ocr/K001/json/result.json")).unwrap(), b"old");
+        assert_eq!(fs::read(conflicts_root.join("ocr/K001.1/json/result.json")).unwrap(), b"old2");
+        assert_eq!(fs::read(dot_pf.join("ocr/K001/json/result.json")).unwrap(), b"new");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn heavy_cutover_unsafe_symlink_paths_retain_pending() {
+        let tmp = env::temp_dir().join(format!("pf_heavy_unsafe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let outside = tmp.join("outside.txt");
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(&outside, b"outside").unwrap();
+
+        // Scene A: a symlink child inside the legacy tree is never moved into
+        // the current tree or the conflicts inventory; pending is retained.
+        let vault = tmp.join("vault");
+        let legacy_pf = vault.join("System").join("PaperForge");
+        let dot_pf = vault.join(".paperforge");
+        fs::create_dir_all(legacy_pf.join("ocr").join("K001")).unwrap();
+        fs::write(legacy_pf.join("ocr").join("K001").join("data.txt"), b"unique").unwrap();
+        let link = legacy_pf.join("ocr").join("badlink");
+        #[cfg(unix)]
+        let link_ok = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(windows)]
+        let link_ok = std::os::windows::fs::symlink_file(&outside, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let link_ok = false;
+        if !link_ok {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+        fs::create_dir_all(dot_pf.join("ocr").join("K009")).unwrap();
+        fs::write(dot_pf.join("ocr").join("K009").join("data.txt"), b"current").unwrap();
+        fs::write(
+            dot_pf.join("vault-manifest.json"),
+            serde_json::to_vec(&json!({"heavy_cutover_pending": true})).unwrap(),
+        )
+        .unwrap();
+
+        let v = finalize_heavy_cutover_native(&vault, Some("System/PaperForge")).unwrap();
+        assert_eq!(v["ok"], false, "v={v}");
+        let manifest: Value = serde_json::from_slice(&fs::read(dot_pf.join("vault-manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["heavy_cutover_pending"], true);
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        assert_eq!(fs::read(dot_pf.join("ocr/K009/data.txt")).unwrap(), b"current");
+        assert!(fs::symlink_metadata(dot_pf.join("ocr/badlink")).is_err());
+        assert!(fs::symlink_metadata(dot_pf.join("backups/legacy-conflicts/ocr/badlink")).is_err());
+
+        // Scene B: a symlinked destination directory blocks the move entirely.
+        let vault2 = tmp.join("vault2");
+        let legacy2 = vault2.join("System").join("PaperForge");
+        let dot2 = vault2.join(".paperforge");
+        let outside_dir = tmp.join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("keep.txt"), b"keep").unwrap();
+        fs::create_dir_all(&dot2).unwrap();
+        #[cfg(unix)]
+        let dst_ok = std::os::unix::fs::symlink(&outside_dir, dot2.join("ocr")).is_ok();
+        #[cfg(windows)]
+        let dst_ok = std::os::windows::fs::symlink_dir(&outside_dir, dot2.join("ocr")).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let dst_ok = false;
+        if !dst_ok {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+        fs::create_dir_all(legacy2.join("ocr").join("K001")).unwrap();
+        fs::write(legacy2.join("ocr").join("K001").join("data.txt"), b"legacy").unwrap();
+        fs::write(
+            dot2.join("vault-manifest.json"),
+            serde_json::to_vec(&json!({"heavy_cutover_pending": true})).unwrap(),
+        )
+        .unwrap();
+
+        let v2 = finalize_heavy_cutover_native(&vault2, Some("System/PaperForge")).unwrap();
+        assert_eq!(v2["ok"], false, "v2={v2}");
+        let manifest2: Value = serde_json::from_slice(&fs::read(dot2.join("vault-manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest2["heavy_cutover_pending"], true);
+        assert_eq!(fs::read(legacy2.join("ocr/K001/data.txt")).unwrap(), b"legacy");
+        assert_eq!(fs::read(outside_dir.join("keep.txt")).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(outside_dir.join("K001")).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

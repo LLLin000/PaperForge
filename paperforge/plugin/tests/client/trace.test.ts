@@ -19,7 +19,10 @@ import {
 import { MockTransport } from "./mock-transport";
 import { PaperForgeClient } from "../../src/client/paperforge-client";
 import { PaperForgeStatusView } from "../../src/views/dashboard";
-import { buildSupportDiagnostic, copySupportDiagnostic } from "../../src/primitives";
+import {
+  buildSupportDiagnostic,
+  copySupportDiagnostic,
+} from "../../src/primitives";
 import { checkOrphanState } from "../../src/views/modals";
 
 beforeEach(() => {
@@ -71,13 +74,32 @@ describe("trace module", () => {
       "auth set"
     );
     // No fixed subcommand in slot 2: bare command only, user value dropped.
-    expect(commandIdentity(["search", "SECRETQUERY", "--limit", "20", "--json"])).toBe("search");
-    expect(commandIdentity(["retrieve", "SECRETQUERY", "--limit", "5", "--json"])).toBe("retrieve");
-    expect(commandIdentity(["reading-log", "--search", "SECRETQUERY", "--json"])).toBe("reading-log");
+    expect(
+      commandIdentity(["search", "SECRETQUERY", "--limit", "20", "--json"])
+    ).toBe("search");
+    expect(
+      commandIdentity(["retrieve", "SECRETQUERY", "--limit", "5", "--json"])
+    ).toBe("retrieve");
+    expect(
+      commandIdentity(["reading-log", "--search", "SECRETQUERY", "--json"])
+    ).toBe("reading-log");
     expect(commandIdentity(["probe", "library", "--json"])).toBe("probe");
-    expect(commandIdentity(["config", "set", "SECRETKEY", "SECRETVALUE", "--json"])).toBe("config set");
-    expect(commandIdentity(["reconcile", "--scope", "all", "--key", "SECRETKEY", "--json"])).toBe("reconcile");
-    expect(commandIdentity(["paper-status", "SECRETQUERY", "--json"])).toBe("paper-status");
+    expect(
+      commandIdentity(["config", "set", "SECRETKEY", "SECRETVALUE", "--json"])
+    ).toBe("config set");
+    expect(
+      commandIdentity([
+        "reconcile",
+        "--scope",
+        "all",
+        "--key",
+        "SECRETKEY",
+        "--json",
+      ])
+    ).toBe("reconcile");
+    expect(commandIdentity(["paper-status", "SECRETQUERY", "--json"])).toBe(
+      "paper-status"
+    );
     expect(commandIdentity([])).toBe("unknown");
     // Query text that collides with a fixed token stays a value, never a subcommand.
     expect(commandIdentity(["search", "run"])).toBe("search");
@@ -106,6 +128,21 @@ describe("trace module", () => {
 });
 
 describe("client trace integration", () => {
+  it("prevents other sync entry points from importing a stale scope until settings are applied", async () => {
+    const transport = new MockTransport();
+    let draft = true;
+    const client = new PaperForgeClient({
+      transport,
+      syncBlockReason: () => (draft ? "Apply folder selection" : null),
+    });
+    await expect(client.sync()).rejects.toThrow("Apply folder selection");
+    expect(transport.calls).toHaveLength(0);
+    draft = false;
+    transport.executeHandler = () =>
+      JSON.stringify({ ok: true, data: { papers_synced: 3 } });
+    await client.sync();
+    expect(transport.calls).toHaveLength(1);
+  });
   it("records the single PFResult choke point (success and authority rejection)", async () => {
     const transport = new MockTransport();
     const client = new PaperForgeClient({ transport });
@@ -148,7 +185,12 @@ describe("traceConsoleError", () => {
     const orig = console.error;
     console.error = (...a: unknown[]) => void seen.push(a);
     try {
-      traceConsoleError({ op: "search", stage: "pfresult", code: "PATH_NOT_FOUND", exitCode: 1 });
+      traceConsoleError({
+        op: "search",
+        stage: "pfresult",
+        code: "PATH_NOT_FOUND",
+        exitCode: 1,
+      });
       expect(seen.length).toBe(1);
       const line = String(seen[0][0]);
       expect(line).toContain("[PF] failed");
@@ -166,10 +208,24 @@ describe("traceConsoleError", () => {
     const orig = console.error;
     console.error = (...a: unknown[]) => void seen.push(a);
     try {
-      traceConsoleError({ op: "retrieve", stage: "process", code: "transport_error", exitCode: 0 });
+      traceConsoleError({
+        op: "retrieve",
+        stage: "process",
+        code: "transport_error",
+        exitCode: 0,
+      });
       expect(seen.length).toBe(1);
       const line = String(seen[0][0]) + String(seen[0].slice(1).join(" "));
-      for (const secret of ["sk-secret", "my query text", "paper body", "Error: boom", "at Object", "--paper K1", "stdout-text", "stderr-text"]) {
+      for (const secret of [
+        "sk-secret",
+        "my query text",
+        "paper body",
+        "Error: boom",
+        "at Object",
+        "--paper K1",
+        "stdout-text",
+        "stderr-text",
+      ]) {
         expect(line).not.toContain(secret);
       }
     } finally {
@@ -186,66 +242,108 @@ describe("traceConsoleError", () => {
     { operation: "probe", exitCode: 1 },
     { operation: "probe-all", exitCode: 0 },
     { operation: "probe-all", exitCode: 1 },
-  ])("preserves $operation rejection at exit $exitCode instead of hiding it as empty/success", async ({ operation, exitCode }) => {
-    const transport = new MockTransport();
-    const client = new PaperForgeClient({ transport });
-    const seen: unknown[][] = [];
-    const original = console.error;
-    console.error = (...args: unknown[]) => void seen.push(args);
-    transport.executeHandler = () => {
-      const stdout = JSON.stringify({ ok: false, data: { retryable: true }, error: {
-        code: "BACKEND_UNAVAILABLE", message: "PRIVATE_FAILURE", details: {},
-      } });
-      if (exitCode) throw Object.assign(new Error("PRIVATE_PROCESS"), { stdout, exitCode });
-      return stdout;
-    };
-    try {
-      const result = operation === "sync" ? client.sync()
-        : operation === "probe" ? client.probe("lineage")
-        : operation === "probe-all" ? client.probeAll() : client.queryOcrPapers();
-      await expect(result).rejects.toMatchObject({ code: "BACKEND_UNAVAILABLE", exitCode });
-      expect(seen).toHaveLength(1);
-      expect(String(seen[0][0])).toContain("code=BACKEND_UNAVAILABLE");
-      expect(JSON.stringify(seen)).not.toContain("PRIVATE_");
-    } finally {
-      console.error = original;
+  ])(
+    "preserves $operation rejection at exit $exitCode instead of hiding it as empty/success",
+    async ({ operation, exitCode }) => {
+      const transport = new MockTransport();
+      const client = new PaperForgeClient({ transport });
+      const seen: unknown[][] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => void seen.push(args);
+      transport.executeHandler = () => {
+        const stdout = JSON.stringify({
+          ok: false,
+          data: { retryable: true },
+          error: {
+            code: "BACKEND_UNAVAILABLE",
+            message: "PRIVATE_FAILURE",
+            details: {},
+          },
+        });
+        if (exitCode)
+          throw Object.assign(new Error("PRIVATE_PROCESS"), {
+            stdout,
+            exitCode,
+          });
+        return stdout;
+      };
+      try {
+        const result =
+          operation === "sync"
+            ? client.sync()
+            : operation === "probe"
+              ? client.probe("lineage")
+              : operation === "probe-all"
+                ? client.probeAll()
+                : client.queryOcrPapers();
+        await expect(result).rejects.toMatchObject({
+          code: "BACKEND_UNAVAILABLE",
+          exitCode,
+        });
+        expect(seen).toHaveLength(1);
+        expect(String(seen[0][0])).toContain("code=BACKEND_UNAVAILABLE");
+        expect(JSON.stringify(seen)).not.toContain("PRIVATE_");
+      } finally {
+        console.error = original;
+      }
     }
-  });
+  );
 
   it.each([
     { scenario: "malformed", code: "protocol_error", exitCode: 0 },
     { scenario: "startup", code: "ECONNREFUSED", exitCode: null },
     { scenario: "contradiction", code: "protocol_contradiction", exitCode: 2 },
-    { scenario: "contradiction", code: "protocol_contradiction", exitCode: null },
-  ])("diagnoses render authority $scenario at exit $exitCode once without discarding the actual exit", async ({ scenario, code, exitCode }) => {
-    const transport = new MockTransport();
-    const client = new PaperForgeClient({ transport });
-    transport.executeHandler = () => {
-      if (scenario === "malformed") return "PRIVATE_INVALID_JSON";
-      throw Object.assign(new Error("PRIVATE_PROCESS"), {
-        code: scenario === "startup" ? code : undefined,
-        exitCode,
-        stdout: scenario === "contradiction" ? JSON.stringify({ ok: true, papers: [] }) : "",
-      });
-    };
-    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    try {
-      await expect(client.renderReconcileStaging("P1")).rejects.toMatchObject({ code, exitCode });
-      expect(errors).toHaveBeenCalledOnce();
-      expect(String(errors.mock.calls[0][0])).toContain(`code=${code}`);
-      expect(String(errors.mock.calls[0][0])).toContain(`exit=${exitCode ?? "?"}`);
-      expect(JSON.stringify(errors.mock.calls)).not.toContain("PRIVATE_");
-    } finally {
-      errors.mockRestore();
+    {
+      scenario: "contradiction",
+      code: "protocol_contradiction",
+      exitCode: null,
+    },
+  ])(
+    "diagnoses render authority $scenario at exit $exitCode once without discarding the actual exit",
+    async ({ scenario, code, exitCode }) => {
+      const transport = new MockTransport();
+      const client = new PaperForgeClient({ transport });
+      transport.executeHandler = () => {
+        if (scenario === "malformed") return "PRIVATE_INVALID_JSON";
+        throw Object.assign(new Error("PRIVATE_PROCESS"), {
+          code: scenario === "startup" ? code : undefined,
+          exitCode,
+          stdout:
+            scenario === "contradiction"
+              ? JSON.stringify({ ok: true, papers: [] })
+              : "",
+        });
+      };
+      const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        await expect(client.renderReconcileStaging("P1")).rejects.toMatchObject(
+          { code, exitCode }
+        );
+        expect(errors).toHaveBeenCalledOnce();
+        expect(String(errors.mock.calls[0][0])).toContain(`code=${code}`);
+        expect(String(errors.mock.calls[0][0])).toContain(
+          `exit=${exitCode ?? "?"}`
+        );
+        expect(JSON.stringify(errors.mock.calls)).not.toContain("PRIVATE_");
+      } finally {
+        errors.mockRestore();
+      }
     }
-  });
+  );
 
   it("suppresses expected states: unconfigured/disabled/empty/cancelled are not Console errors", () => {
     const seen: unknown[][] = [];
     const orig = console.error;
     console.error = (...a: unknown[]) => void seen.push(a);
     try {
-      for (const code of ["cancelled", "action.cancelled", "action.unavailable", "credential.missing", "memory.disabled", "vector.not_enabled"]) {
+      for (const code of [
+        "cancelled",
+        "action.cancelled",
+        "action.unavailable",
+        "credential.missing",
+        "memory.disabled",
+        "vector.not_enabled",
+      ]) {
         traceConsoleError({ op: "sync", stage: "stream", code, exitCode: 0 });
       }
       expect(seen.length).toBe(0);
@@ -263,7 +361,11 @@ describe("traceConsoleError", () => {
     try {
       // Two independent attempts: no cross-operation suppression.
       transport.executeHandler = () =>
-        JSON.stringify({ ok: false, data: null, error: { code: "PRECONDITION_FAILED", message: "need build" } });
+        JSON.stringify({
+          ok: false,
+          data: null,
+          error: { code: "PRECONDITION_FAILED", message: "need build" },
+        });
       await client.embedStatus().catch(() => undefined);
       client.invalidateCache();
       await client.embedStatus().catch(() => undefined);
@@ -273,9 +375,16 @@ describe("traceConsoleError", () => {
       // One operation whose rc failure carries a structured PFResult: single terminal.
       seen.length = 0;
       transport.executeHandler = () => {
-        const e = new Error("rc1") as Error & { exitCode?: number; stdout?: string };
+        const e = new Error("rc1") as Error & {
+          exitCode?: number;
+          stdout?: string;
+        };
         e.exitCode = 1;
-        e.stdout = JSON.stringify({ ok: false, data: { vector_state: "stale" }, error: { code: "PRECONDITION_FAILED", message: "stale" } });
+        e.stdout = JSON.stringify({
+          ok: false,
+          data: { vector_state: "stale" },
+          error: { code: "PRECONDITION_FAILED", message: "stale" },
+        });
         throw e;
       };
       client.invalidateCache();
@@ -296,9 +405,16 @@ describe("traceConsoleError", () => {
     try {
       // search+PATH_NOT_FOUND: trace ring keeps the code, Console silent.
       transport.executeHandler = () => {
-        const e = new Error("rc1") as Error & { exitCode?: number; stdout?: string };
+        const e = new Error("rc1") as Error & {
+          exitCode?: number;
+          stdout?: string;
+        };
         e.exitCode = 1;
-        e.stdout = JSON.stringify({ ok: false, data: null, error: { code: "PATH_NOT_FOUND", message: "no db" } });
+        e.stdout = JSON.stringify({
+          ok: false,
+          data: null,
+          error: { code: "PATH_NOT_FOUND", message: "no db" },
+        });
         throw e;
       };
       await expect(client.search("SECRETQUERY")).rejects.toThrow("no db");
@@ -309,12 +425,15 @@ describe("traceConsoleError", () => {
       // NO_PYTHON expected setup state: machine code kept, Console silent.
       clearTrace();
       transport.executeHandler = () => {
-        const e = new Error("PaperForge Python runtime not ready.") as Error & { code?: string };
+        const e = new Error("PaperForge Python runtime not ready.") as Error & {
+          code?: string;
+        };
         e.code = "NO_PYTHON";
         throw e;
       };
-      await expect(client.runAction({ action_id: "memory.build" }))
-        .rejects.toMatchObject({ code: "NO_PYTHON" });
+      await expect(
+        client.runAction({ action_id: "memory.build" })
+      ).rejects.toMatchObject({ code: "NO_PYTHON" });
       expect(seen.length).toBe(0);
       expect(dumpTrace()).toContain("code=NO_PYTHON");
     } finally {
@@ -322,48 +441,70 @@ describe("traceConsoleError", () => {
     }
   });
 
-  it.each(["not_built", "stale"])("keeps expected vector state %s out of the error Console", async (vectorState) => {
-    const seen: unknown[][] = [];
-    const orig = console.error;
-    console.error = (...args: unknown[]) => void seen.push(args);
-    try {
-      const transport = new MockTransport();
-      transport.executeHandler = () => {
-        throw Object.assign(new Error("PRIVATE_EXCEPTION"), {
-          exitCode: 1,
-          stdout: JSON.stringify({ ok: false, data: { vector_state: vectorState },
-            error: { code: "PRECONDITION_FAILED", message: "PRIVATE_EXCEPTION" } }),
+  it.each(["not_built", "stale"])(
+    "keeps expected vector state %s out of the error Console",
+    async (vectorState) => {
+      const seen: unknown[][] = [];
+      const orig = console.error;
+      console.error = (...args: unknown[]) => void seen.push(args);
+      try {
+        const transport = new MockTransport();
+        transport.executeHandler = () => {
+          throw Object.assign(new Error("PRIVATE_EXCEPTION"), {
+            exitCode: 1,
+            stdout: JSON.stringify({
+              ok: false,
+              data: { vector_state: vectorState },
+              error: {
+                code: "PRECONDITION_FAILED",
+                message: "PRIVATE_EXCEPTION",
+              },
+            }),
+          });
+        };
+        const client = new PaperForgeClient({ transport });
+        await expect(client.retrieve("PRIVATE_QUERY")).rejects.toMatchObject({
+          code: "PRECONDITION_FAILED",
+          data: { vector_state: vectorState },
         });
-      };
-      const client = new PaperForgeClient({ transport });
-      await expect(client.retrieve("PRIVATE_QUERY")).rejects.toMatchObject({
-        code: "PRECONDITION_FAILED", data: { vector_state: vectorState },
-      });
-      expect(seen).toHaveLength(0);
-      expect(dumpTrace()).not.toMatch(/PRIVATE_QUERY|PRIVATE_EXCEPTION/);
-    } finally {
-      console.error = orig;
+        expect(seen).toHaveLength(0);
+        expect(dumpTrace()).not.toMatch(/PRIVATE_QUERY|PRIVATE_EXCEPTION/);
+      } finally {
+        console.error = orig;
+      }
     }
-  });
+  );
 
-  it.each([1, null])("reports a process failure once without private output (exit=%s)", async (exitCode) => {
-    const seen: unknown[][] = [];
-    const orig = console.error;
-    console.error = (...args: unknown[]) => void seen.push(args);
-    try {
-      const transport = new MockTransport();
-      transport.executeHandler = () => {
-        throw Object.assign(new Error("PRIVATE_STDERR"), { code: "ECONNREFUSED", exitCode });
-      };
-      const client = new PaperForgeClient({ transport });
-      await expect(client.search("PRIVATE_QUERY")).rejects.toMatchObject({ code: "ECONNREFUSED" });
-      expect(seen).toHaveLength(1);
-      expect(String(seen[0][0])).toContain(`code=ECONNREFUSED exit=${exitCode ?? "?"}`);
-      expect(JSON.stringify(seen)).not.toMatch(/PRIVATE_STDERR|PRIVATE_QUERY/);
-    } finally {
-      console.error = orig;
+  it.each([1, null])(
+    "reports a process failure once without private output (exit=%s)",
+    async (exitCode) => {
+      const seen: unknown[][] = [];
+      const orig = console.error;
+      console.error = (...args: unknown[]) => void seen.push(args);
+      try {
+        const transport = new MockTransport();
+        transport.executeHandler = () => {
+          throw Object.assign(new Error("PRIVATE_STDERR"), {
+            code: "ECONNREFUSED",
+            exitCode,
+          });
+        };
+        const client = new PaperForgeClient({ transport });
+        await expect(client.search("PRIVATE_QUERY")).rejects.toMatchObject({
+          code: "ECONNREFUSED",
+        });
+        expect(seen).toHaveLength(1);
+        expect(String(seen[0][0])).toContain(
+          `code=ECONNREFUSED exit=${exitCode ?? "?"}`
+        );
+        expect(JSON.stringify(seen)).not.toMatch(
+          /PRIVATE_STDERR|PRIVATE_QUERY/
+        );
+      } finally {
+        console.error = orig;
+      }
     }
-  });
+  );
   it("runAction protocol contradiction logs once with the protocol code", async () => {
     const seen: unknown[][] = [];
     const orig = console.error;
@@ -373,15 +514,28 @@ describe("traceConsoleError", () => {
     try {
       transport.executeHandler = (argv) => {
         if (argv[0] === "action" && argv[1] === "describe")
-          return JSON.stringify({ ok: true, data: { action_id: "memory.build", availability: "available", execution_mode: "result", confirmation: "none" } });
-        const e = new Error("rc2") as Error & { exitCode?: number; stdout?: string };
+          return JSON.stringify({
+            ok: true,
+            data: {
+              action_id: "memory.build",
+              availability: "available",
+              execution_mode: "result",
+              confirmation: "none",
+            },
+          });
+        const e = new Error("rc2") as Error & {
+          exitCode?: number;
+          stdout?: string;
+        };
         e.exitCode = 2;
         e.stdout = JSON.stringify({ ok: true, data: {} });
         throw e;
       };
       const res = await client.runAction({ action_id: "memory.build" });
       expect(res.ok).toBe(false);
-      expect(res.payload?.error).toMatchObject({ code: "protocol_contradiction" });
+      expect(res.payload?.error).toMatchObject({
+        code: "protocol_contradiction",
+      });
       // Single terminal: exactly one Console line, protocol code kept.
       expect(seen.length).toBe(1);
       expect(String(seen[0][0])).toContain("stage=result");
@@ -396,7 +550,8 @@ describe("traceConsoleError", () => {
     const origErr = console.error;
     const origWarn = console.warn;
     const origLog = console.log;
-    const origClipboard = (navigator as unknown as { clipboard?: unknown }).clipboard;
+    const origClipboard = (navigator as unknown as { clipboard?: unknown })
+      .clipboard;
     console.error = (...a: unknown[]) => void seen.push(a);
     console.warn = () => undefined;
     console.log = () => undefined;
@@ -407,24 +562,40 @@ describe("traceConsoleError", () => {
       configurable: true,
     });
     try {
-      copySupportDiagnostic(buildSupportDiagnostic({ pluginVersion: "test", modules: [] }));
+      copySupportDiagnostic(
+        buildSupportDiagnostic({ pluginVersion: "test", modules: [] })
+      );
       await vi.waitFor(() => expect(seen.length).toBe(1));
       expect(String(seen[0][0])).toContain("op=diagnostic.copy");
       expect(String(seen[0][0])).toContain("stage=local");
 
       const failingTransport = new MockTransport();
-      failingTransport.executeHandler = () => { throw new Error("lineage down"); };
+      failingTransport.executeHandler = () => {
+        throw new Error("lineage down");
+      };
       const probeClient = new PaperForgeClient({ transport: failingTransport });
-      checkOrphanState({} as never, { getClient: () => probeClient } as never, "/vault");
+      checkOrphanState(
+        {} as never,
+        { getClient: () => probeClient } as never,
+        "/vault"
+      );
       await vi.waitFor(() => expect(seen.length).toBe(2));
-      expect(JSON.stringify(seen)).not.toMatch(/lineage down|\/vault|diagnostic-body/);
+      expect(JSON.stringify(seen)).not.toMatch(
+        /lineage down|\/vault|diagnostic-body/
+      );
 
       seen.length = 0;
       const transport = new MockTransport();
       const client = new PaperForgeClient({ transport });
       transport.executeHandler = () =>
-        JSON.stringify({ ok: false, data: null, error: { code: "BACKEND_UNAVAILABLE", message: "down" } });
-      await expect(client.configSet("literature_dir", "Lit")).rejects.toMatchObject({
+        JSON.stringify({
+          ok: false,
+          data: null,
+          error: { code: "BACKEND_UNAVAILABLE", message: "down" },
+        });
+      await expect(
+        client.configSet("literature_dir", "Lit")
+      ).rejects.toMatchObject({
         code: "BACKEND_UNAVAILABLE",
       });
       // Typed-client terminal owns it: exactly one line, no View echo.
@@ -489,14 +660,25 @@ describe("traceConsoleError", () => {
       view._searchMode = "@";
       view._searchState = "idle";
       transport.executeHandler = () =>
-        JSON.stringify({ ok: false, data: { vector_state: "not_built" }, error: { code: "PRECONDITION_FAILED", message: "need build" } });
+        JSON.stringify({
+          ok: false,
+          data: { vector_state: "not_built" },
+          error: { code: "PRECONDITION_FAILED", message: "need build" },
+        });
       await view.executeSearch();
       expect(view._searchState).toBe("vectors-not-built");
 
       transport.executeHandler = () => {
-        const e = new Error("rc1") as Error & { exitCode?: number; stdout?: string };
+        const e = new Error("rc1") as Error & {
+          exitCode?: number;
+          stdout?: string;
+        };
         e.exitCode = 1;
-        e.stdout = JSON.stringify({ ok: false, data: null, error: { code: "PATH_NOT_FOUND", message: "no db" } });
+        e.stdout = JSON.stringify({
+          ok: false,
+          data: null,
+          error: { code: "PATH_NOT_FOUND", message: "no db" },
+        });
         throw e;
       };
       view._searchMode = "M";
@@ -512,11 +694,39 @@ describe("traceConsoleError", () => {
         expect(ring).not.toContain(secret);
       }
       // reading-log + config set + action keys: same fixed-identity contract.
-      expect(commandIdentity(["reading-log", "--search", "SECRETREADINGQUERY", "--json"])).toBe("reading-log");
-      expect(commandIdentity(["config", "set", "SECRETKEY", "SECRETVALUE", "--json"])).toBe("config set");
-      expect(commandIdentity(["action", "run", "memory.build", "--scope", "papers", "--key", "SECRETKEY1", "--key", "SECRETKEY2", "--json"])).toBe("action run");
+      expect(
+        commandIdentity([
+          "reading-log",
+          "--search",
+          "SECRETREADINGQUERY",
+          "--json",
+        ])
+      ).toBe("reading-log");
+      expect(
+        commandIdentity(["config", "set", "SECRETKEY", "SECRETVALUE", "--json"])
+      ).toBe("config set");
+      expect(
+        commandIdentity([
+          "action",
+          "run",
+          "memory.build",
+          "--scope",
+          "papers",
+          "--key",
+          "SECRETKEY1",
+          "--key",
+          "SECRETKEY2",
+          "--json",
+        ])
+      ).toBe("action run");
       const ring2 = dumpTrace();
-      for (const secret of ["SECRETREADINGQUERY", "SECRETKEY", "SECRETVALUE", "SECRETKEY1", "SECRETKEY2"]) {
+      for (const secret of [
+        "SECRETREADINGQUERY",
+        "SECRETKEY",
+        "SECRETVALUE",
+        "SECRETKEY1",
+        "SECRETKEY2",
+      ]) {
         expect(ring2).not.toContain(secret);
       }
     } finally {

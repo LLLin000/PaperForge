@@ -188,6 +188,7 @@ function makeWorld(lang: "zh" | "en") {
     syncing: false,
     healing: false,
     quarantined: null as string | null,
+    baseRows: null as Record<string, { has_pdf?: boolean }> | null,
     plan: null as ReturnType<typeof makePlan> | null,
     dismissed: false,
     lastSyncError: null as { message: string; at: number } | null,
@@ -248,6 +249,8 @@ function makeTab(w: World) {
     getUpgradePlanCache: () => w.plan,
     isUpgradeBannerDismissed: () => w.dismissed,
     openUpgradeModal: w.openUpgradeModal,
+    openLiteratureBase: vi.fn().mockResolvedValue(undefined),
+    getBaseSnapshotCache: () => (w.baseRows ? { rows: w.baseRows } : null),
     dismissUpgradeBannerForSession: w.dismissUpgrade,
     refreshUpgradePlan: w.refreshUpgradePlan,
     _autoSyncRunning: false,
@@ -365,6 +368,23 @@ for (const lang of ["zh", "en"] as const) {
       expect(hero?.textContent).toContain(w.summaries.runtime.phaseText);
       expect(t._liveElapsedStartedAt).toBe(startedAt);
       expect(buttons).toHaveLength(1);
+      expect(() => buttons[0].click()).not.toThrow();
+      expect(t._cancelRuntimePoll).toHaveBeenCalledOnce();
+      t._runtimePollTimer = null;
+    });
+
+    it("engine_updating (detached installer): stop-watching label, click stops watching", () => {
+      const w = makeWorld(lang);
+      w.runtimeUpdating = false; // no daemon job → watch-only
+      const { tab, t } = makeTab(w);
+      t._runtimePollTimer = { dummyPollHandle: true };
+      const { hero, buttons } = renderHero(w, tab, t);
+      expect(hero?.getAttribute("data-pf-decision")).toBe("engine_updating");
+      expectCleanHero(hero);
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0].textContent).toContain(
+        lang === "zh" ? "停止" : "Stop watching"
+      );
       expect(() => buttons[0].click()).not.toThrow();
       expect(t._cancelRuntimePoll).toHaveBeenCalledOnce();
       t._runtimePollTimer = null;
@@ -490,6 +510,23 @@ for (const lang of ["zh", "en"] as const) {
         "legacy_vault_upgrade"
       );
       expectCleanHero(hero);
+      expect(buttons).toHaveLength(1);
+      expect(() => buttons[0].click()).not.toThrow();
+      expect(w.openUpgradeModal).toHaveBeenCalledOnce();
+      expect(t._runManualSync).not.toHaveBeenCalled();
+    });
+
+    it("legacy heavy deferred: distinct paused state, resume CTA, never ready", () => {
+      const w = makeWorld(lang);
+      w.plan = makePlan(true, { heavy_cutover_pending: true });
+      w.dismissed = true;
+      const { tab, t } = makeTab(w);
+      const { hero, buttons } = renderHero(w, tab, t);
+      expect(hero?.getAttribute("data-pf-decision")).toBe(
+        "legacy_vault_deferred"
+      );
+      expectCleanHero(hero);
+      expect(hero?.textContent).toContain(lang === "zh" ? "暂缓" : "paused");
       expect(buttons).toHaveLength(1);
       expect(() => buttons[0].click()).not.toThrow();
       expect(w.openUpgradeModal).toHaveBeenCalledOnce();
@@ -687,14 +724,24 @@ for (const lang of ["zh", "en"] as const) {
       expect(t._handleCardNavigation).toHaveBeenCalledWith("library");
     });
 
-    it("ready: paper count title, no action buttons", () => {
+    it("ready: imported count + PDF counts + open-library landing action", () => {
       const w = makeWorld(lang);
-      const { tab, t } = makeTab(w);
+      w.baseRows = {
+        K1: { has_pdf: true },
+        K2: { has_pdf: true },
+        K3: { has_pdf: false },
+      };
+      const { tab, t, plugin } = makeTab(w);
       const { hero, buttons } = renderHero(w, tab, t);
       expect(hero?.getAttribute("data-pf-decision")).toBe("ready");
       expectCleanHero(hero);
       expect(hero?.textContent).toContain("42");
-      expect(buttons).toHaveLength(0);
+      expect(hero?.textContent).toContain(
+        lang === "zh" ? "有 PDF 可读" : "readable PDF"
+      );
+      expect(buttons).toHaveLength(1);
+      expect(() => buttons[0].click()).not.toThrow();
+      expect(plugin.openLiteratureBase).toHaveBeenCalledOnce();
     });
   });
 }

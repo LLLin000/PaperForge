@@ -43,6 +43,7 @@ class ActionRequest:
     action_id: str
     scope: ActionScope
     plan_token: str | None = None
+    redo: bool = False
 
 
 @dataclass(frozen=True)

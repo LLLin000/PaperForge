@@ -67,7 +67,7 @@ vi.mock("obsidian", () => {
 import { PaperForgeClient } from "../src/client/paperforge-client";
 import type { Transport } from "../src/client/transport";
 import { PaperForgeStatusView } from "../src/views/dashboard";
-import { VersionRestoreModal } from "../src/views/ocr-workspace";
+import { VersionRestoreModal } from "../src/views/version-restore-modal";
 
 describe("Living Paper Memory interactive controls & versionsResetLive", () => {
   beforeEach(() => {

@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
-from paperforge.core.io import write_bytes_atomic
+from paperforge.core.io import require_free_space, write_bytes_atomic
 from paperforge.embedding._config import (
     LOCAL_FAST_HF_REPO,
     LOCAL_FAST_MODEL_ID,
@@ -414,6 +414,7 @@ def install_local_model(
             progress_cb(current)
         return current
 
+    require_free_space(target_dir, required_bytes=max(int(est_total or 0), 0))
     target_dir.mkdir(parents=True, exist_ok=True)
     last_pct_written = -1.0
 

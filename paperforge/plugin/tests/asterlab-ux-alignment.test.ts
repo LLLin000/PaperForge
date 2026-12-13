@@ -194,7 +194,7 @@ describe("ADR-016: AsterLab UX Contract Alignment", () => {
     const uiFiles = [
       "main.ts",
       "views/dashboard.ts",
-      "views/ocr-workspace.ts",
+      "views/version-restore-modal.ts",
       "views/paperforge-base-view.ts",
       "views/pdf-annotator.ts",
     ];

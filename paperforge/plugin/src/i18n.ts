@@ -341,7 +341,7 @@ const LANG: Record<string, Record<string, string>> = {
       "Searching full text & figures (you can keep editing the query)...",
     local_embed_title: "Enable Local Semantic Embedding (Free & Offline)",
     local_embed_desc_size:
-      "Downloads an ultra-fast ~270 MB multilingual model (potion-multilingual-128M) for 100x+ faster CPU indexing with automatic Stage-2 precision reranking. Zero API key or usage cost.",
+      "Downloads potion-multilingual-128M (~270 MB) once, then indexes locally without an API key. Time depends on library size and hardware.",
     local_embed_desc_auto:
       "Once installed, new or rebuilt OCR papers are embedded automatically in the background; large or cross-model full rebuilds always ask you first.",
     local_embed_status_disabled:
@@ -361,19 +361,42 @@ const LANG: Record<string, Record<string, string>> = {
     local_embed_rebuild_prompt_backlog:
       "{count} OCR papers are waiting for local vectors (~{mins} min on CPU, pause anytime).",
     local_embed_status_running: "Building local vectors: {cur}/{tot} papers",
+    local_embed_status_deferred_ocr:
+      "OCR in progress — vector indexing is queued and will resume automatically when OCR finishes.",
+    local_embed_status_deferred_ocr_count:
+      "OCR in progress — {pending} paper(s) queued for vector indexing after OCR finishes.",
     local_embed_status_running_unknown: "Building local search index…",
     local_embed_status_paused:
       "Local vector build paused ({pending} papers pending) · Reading & keyword search unaffected",
     local_embed_legacy_upgrade_title:
       "Legacy local model detected (gte-multilingual-base)",
     local_embed_legacy_upgrade_desc:
-      "You can keep resuming from your saved checkpoint, or upgrade to the fast engine (potion-multilingual-128M) to rebuild in ~1 min. Your downloaded gte model is automatically reused for Stage-2 precision reranking, and live search stays unaffected.",
-    local_embed_legacy_upgrade_btn: "Upgrade to Fast Engine (~1 min)",
+      "Resume from the saved checkpoint, or switch to potion-multilingual-128M and rebuild. Time depends on library size and hardware.",
+    local_embed_legacy_upgrade_btn: "Switch model and rebuild",
     local_embed_legacy_upgrading: "Switching to fast engine…",
     local_embed_checkpoint_hint:
       "Saved checkpoint {cur}/{tot} papers — resumes where it left off",
     local_embed_status_uptodate:
       "✓ Local vectors up to date · New OCR papers auto-sync incrementally",
+    local_embed_status_not_started:
+      "Local model is not installed yet — the download has not started.",
+    local_embed_install_model: "Download & install",
+    local_embed_status_stalled:
+      "Model download stopped before finishing — retry to continue.",
+    local_embed_status_unavailable:
+      "Could not read the local embedding status.",
+    local_embed_status_no_eligible:
+      "No OCR paper to index yet — OCR one paper first, vectors build automatically afterwards.",
+    local_embed_status_external_build:
+      "A vector build is running outside PaperForge (PID {pid}) — its progress is not shown here.",
+    local_embed_action_failed: "Action rejected: {err}",
+    local_embed_switch_failed: "Provider change failed.",
+    local_embed_verify_settings:
+      "Provider rollback incomplete. Check the configuration before indexing.",
+    local_embed_switch_local_note:
+      "Local mode stays offline: nothing leaves this machine, and the model downloads once (~270 MB).",
+    local_embed_switch_cloud_note:
+      "Cloud mode sends text to the provider's API endpoint — notes and OCR stay on this machine.",
     local_embed_api_key_local_na: "Local offline (no API key needed)",
     local_embed_cloud_toggle: "Cloud / Custom Embedding API (Optional)",
     library_folders_retry: "Rescan folders",
@@ -674,6 +697,18 @@ const LANG: Record<string, Record<string, string>> = {
       "Local OCR upgrade did not finish ({current}/{total} papers upgraded).",
     activity_ocr_upgrade_quarantined: "{count} quarantined",
     activity_embed: "Building embeddings",
+    activity_model_install: "Downloading local search model",
+    library_apply_before_sync:
+      "Zotero settings changed. Use Save & Sync in Library to apply your selection first.",
+    activity_memory: "Building full-text index",
+    activity_pause_pending: "Pause requested. Waiting for the task to stop.",
+    activity_pause_failed:
+      "Could not pause. Check the task in Activity and retry.",
+    activity_resume_failed:
+      "No new build started. Check the current task in Settings.",
+    activity_interrupted: "Interrupted · Check index status in Settings",
+    legacy_conflict_notice:
+      "Existing OCR folders were kept. Earlier versions are preserved in .paperforge/backups/legacy-conflicts/ for review.",
     activity_embed_failed: "Vector build failed",
     activity_embed_recovered: "Vector indexing completed on retry.",
     activity_jump: "Open",
@@ -686,9 +721,7 @@ const LANG: Record<string, Record<string, string>> = {
     cc_badge_setup_required: "Setup Required",
     cc_badge_action_required: "Action Required",
     cc_badge_detection_failed: "Detection Failed",
-    cc_summary_ready: "PaperForge is ready",
     cc_summary_incomplete: "Setup incomplete",
-    cc_summary_ready_body: "Foundation and Library are operational.",
     cc_summary_incomplete_body:
       "Complete Foundation and Library setup to use PaperForge.",
     cc_summary_checking: "Checking PaperForge",
@@ -705,6 +738,61 @@ const LANG: Record<string, Record<string, string>> = {
     cc_needs_attention_one: "item needs attention",
     cc_metric_papers: "Papers: ",
     support_diagnostic_copied: "Diagnostic copied",
+    support_diagnostic_copy_failed:
+      "Clipboard access was denied. Select and copy the diagnostic below.",
+    support_diagnostic_manual_copy_label:
+      "Copy this text manually (select all, then copy):",
+    ease_saving: "Saving…",
+    ease_save_failed:
+      "Could not save this setting. It was reverted — please retry.",
+    ease_retry_save: "Retry save",
+    trash_restore_action: "Restore to original location",
+    trash_delete_action: "Delete permanently",
+    trash_restore_failed:
+      "Restore failed: {detail}. The item stays in Trash — please retry.",
+    trash_delete_failed:
+      "Delete failed: {detail}. The item stays in Trash — please retry.",
+    trash_delete_refused:
+      "Delete was refused — nothing was removed. The item stays in Trash; refresh the storage overview and retry.",
+    trash_purge_refused:
+      "Nothing was deleted: {n} item(s) could not be removed. Refresh the storage overview and retry.",
+    trash_op_busy:
+      "Another storage operation is running. Wait for it to finish, then retry.",
+    storage_heading: "Storage & Trash",
+    storage_no_client_desc:
+      "Connect your library to see space usage, clean the cache, optimize the database, and manage Trash.",
+    trash_title: "Trash",
+    trash_empty_meta: "Empty",
+    trash_meta: "{n} items · {size}",
+    trash_empty_title: "Trash is empty",
+    trash_empty_subtitle:
+      "Files removed while cleaning the cache or optimizing the database are staged here first.",
+    trash_filter_empty_title: "No items in this category",
+    trash_filter_all: "All",
+    trash_category_page_cache: "Page cache",
+    trash_category_db_backup: "Database backups",
+    trash_category_removed: "Removed papers",
+    trash_category_other: "Other files",
+    trash_hold_empty: "Hold to empty Trash",
+    trash_hold_continue: "Keep holding to empty…",
+    trash_purging: "Emptying…",
+    trash_more_note:
+      "Showing the first 60 of {n} items. Hold “Empty Trash” (top right) to free all space at once.",
+    trash_restoring: "Restoring…",
+    trash_restored: "“{name}” restored to its original location",
+    trash_deleting: "Deleting permanently…",
+    trash_deleted: "“{name}” deleted permanently",
+    trash_delete_confirm_title: "Delete “{name}” permanently",
+    trash_delete_confirm_body:
+      "This permanently deletes this item ({size}). It cannot be undone.",
+    trash_purge_failed:
+      "Could not empty Trash: {detail}. Items remain in Trash.",
+    trash_purged_all: "Emptied {n} items in {elapsed}s, freeing {size}",
+    trash_already_empty:
+      "Trash is already empty; refreshing the storage overview",
+    help_section_guide: "Guide",
+    help_section_faq: "FAQ",
+    help_section_support: "Support",
     cc_checked_pending: "Not checked yet",
     cc_eyebrow: "control center",
     cc_modules_header: "modules",
@@ -786,17 +874,23 @@ const LANG: Record<string, Record<string, string>> = {
     agent_mcp_bin_label: "Local connection service",
     agent_mcp_bin_ready: "Ready",
     agent_mcp_bin_missing: "Pending download",
-    agent_skill_hub_label: "Connected AI assistants",
-    agent_skill_hub_ready: "{count} connected",
-    agent_skill_hub_unconnected:
-      "Not connected yet — copy the setup prompt below and send it to your AI assistant",
-    agent_skill_hub_pending: "Ready once engine setup finishes",
+    agent_fact_installed_label: "Registered clients",
+    agent_fact_installed_value: "{count} registered",
+    agent_fact_sessions_label: "Online sessions",
+    agent_fact_sessions_value: "{count} online",
+    agent_fact_vault_label: "This vault",
+    agent_platform_current: "Effective: {platform}",
+    agent_platform_verified: "Saved and verified: {platform}",
+    agent_platform_mismatch: "Not applied — effective platform is {platform}.",
+    agent_platform_failed: "Couldn't save the platform: {detail}",
+    agent_platform_unavailable:
+      "Config service unavailable — the platform can't be changed right now.",
     agent_auto_update_label: "Auto-Update",
     agent_auto_update_desc:
       "Enabled — MCP binary and registered Agent Skills sync automatically across updates",
     agent_copy_onboarding_btn: "Copy Setup Prompt for AI Assistant",
     agent_onboarding_copied:
-      "Copied setup prompt. Paste it into your AI assistant to connect automatically.",
+      "Copied setup prompt. Paste it into your AI assistant — this panel shows 'Connected' only after the first handshake succeeds.",
     agent_adv_vault_local: "Advanced: Vault-local setup & platform override",
     agent_deploy_vault_local: "Write Skill + MCP to Vault root",
     skills_system: "System Skills",
@@ -895,6 +989,8 @@ const LANG: Record<string, Record<string, string>> = {
     runtime_cancel_rejected:
       "Could not cancel installation ({reason}). Installation is still running.",
     runtime_cancelling: "Cancelling installation…",
+    runtime_cancel_pending:
+      "Cancellation requested — still confirming with the local service. Do not assume it has stopped yet.",
     runtime_install_cancelled: "Installation cancelled.",
     runtime_daemon_swapping_resume:
       "Updating local background service — installation and library import will continue automatically…",
@@ -968,6 +1064,7 @@ const LANG: Record<string, Record<string, string>> = {
     setup_optional_embedding_key_hint:
       "Any OpenAI-compatible endpoint works: paste its key, then adjust model or base URL if needed.",
     setup_optional_saved: "Configuration saved securely.",
+    credential_saved_untested: "Key saved. Connection not tested.",
     setup_optional_save_failed:
       "Configuration could not be saved. Check Obsidian secure storage, then try again.",
     setup_opt_ocr_desc: "Extract text and figures from PDFs",
@@ -1014,6 +1111,9 @@ const LANG: Record<string, Record<string, string>> = {
     help_open_release_notes: "Open Release Notes",
     help_load_error:
       "Failed to load help content. Check your internet connection.",
+    help_section_load_failed:
+      "This section could not be loaded. The other sections and Copy Support Diagnostic above remain available.",
+    help_retry_section: "Retry loading this section",
     maintenance_empty_title: "No maintenance needed",
     maintenance_empty_body:
       "There are no unresolved problems that require action.",
@@ -1370,9 +1470,10 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_detail_restore_backup: "Restore Backup",
     ocr_ws_detail_re_extract: "Re-extract This Paper",
     ocr_ws_detail_run: "Run OCR",
+    ocr_ws_recover_job: "Resume existing OCR job",
     ocr_ws_re_extract_disabled_title: "Re-extraction not available",
     ocr_ws_re_extract_disabled_body:
-      "Single-paper re-extraction currently deletes all OCR data without creating a backup. Use Re-extract All Papers from OCR Settings \u2014 that path has built-in backup.",
+      "Re-extraction is unavailable. Check the paper’s OCR status and provider settings.",
     ocr_ws_what_happens: "What happens when I re-extract?",
     ocr_ws_disclosure_text:
       "Re-extraction re-runs OCR on the selected paper. The current version is backed up first. PDFs are never modified.",
@@ -1466,6 +1567,30 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_status_degraded: "Partially done",
     ocr_stopping_notice: "Stopping operation…",
     ocr_ws_status_nopdf: "No PDF",
+    ocr_ws_status_pdf_missing: "PDF file missing",
+    ocr_ws_status_source_conflict: "Source conflict",
+    ocr_ws_status_source_unknown: "Source unverified",
+    ocr_ws_status_catalog_refresh_pending: "Local index refresh pending",
+    ocr_ws_status_unconfirmed: "Awaiting confirmation",
+    ocr_ws_status_local_rebuild: "Local rebuild",
+    ocr_ws_status_quality_warning: "Quality warning",
+    ocr_ws_status_needs_re_ocr: "Re-OCR needed",
+    ocr_ws_status_submitted: "Submitted",
+    ocr_ws_status_running: "Running",
+    ocr_ws_status_download_pending: "Download pending",
+    ocr_ws_status_quarantined: "Quarantined",
+    ocr_ws_status_retry_pending: "Retry pending",
+    ocr_ws_status_needs_ocr: "Needs OCR",
+    ocr_plan_incomplete:
+      "Detection was incomplete — nothing was started. Re-check to rebuild the plan.",
+    ocr_plan_refresh_runtime_outdated:
+      "Python worker runtime is behind the daemon (missing sync-ocr-plan). Update/sync the Python runtime and re-check.",
+    ocr_plan_refresh_failed: "Local index calibration failed: {err}",
+    ocr_ws_redetect: "Re-check",
+    ocr_state_blocked_dispatch:
+      "Cannot run for {keys} ({reason}). Nothing was dispatched for them.",
+    ocr_cancel_failed:
+      "Could not stop the task. Check its status, then try again.",
     ocr_ws_status_pending: "Pending",
     paper_note_missing: "Note file does not exist",
     ocr_ws_status_unknown: "Unknown",
@@ -1612,9 +1737,11 @@ const LANG: Record<string, Record<string, string>> = {
     base_inline_edit_saved: "Property updated",
     base_inline_edit_hint: "Double-click to edit",
     settings_liquid_glass_label: "Liquid Glass translucency",
+    settings_liquid_glass_name: "Liquid Glass translucency",
     settings_liquid_glass_desc:
       "Apply frosted glass translucency on toolbars and popovers (uses smoked dark glass in dark mode).",
     settings_reduce_motion_label: "Reduce physical motion (Accessibility)",
+    settings_reduce_motion_name: "Reduce physical motion",
     settings_reduce_motion_desc:
       "Skip spring transitions and tactile press micro-scales.",
     // ── Parity backfill (previously ZH-only or missing keys) ──
@@ -1718,10 +1845,12 @@ const LANG: Record<string, Record<string, string>> = {
       "PaperForge is auto-repairing the engine. If this repeats, add the folder below to your Windows Security exclusion list:",
     main_defender_copy_path: "Copy Folder Path",
     main_defender_path_copied: "Exclusion folder path copied to clipboard.",
-    main_first_open_ready:
-      "PaperForge is ready: open Settings → PaperForge to finish quick setup, or browse existing papers in the sidebar.",
+    main_first_open_engine_missing:
+      "PaperForge plugin is enabled — the local compute engine still needs installing. Open Settings → PaperForge to install it and connect Zotero.",
+    main_first_open_open_setup: "Set up now",
+    main_first_open_open_settings: "Open settings",
     main_new_vault_connect_zotero:
-      "PaperForge engine is ready — open Settings → PaperForge to connect this vault's Zotero library.",
+      "The local compute engine is available — open Settings → PaperForge to connect this vault's Zotero library (nothing synced yet).",
     main_activity_heal: "Organizing legacy library structure in background",
     main_syncing_library: "PaperForge: syncing library…",
     main_autosync_failed_title: "Background Zotero sync paused due to an error",
@@ -1744,7 +1873,7 @@ const LANG: Record<string, Record<string, string>> = {
     // ── Upgrade Modal & Storage Maintenance ──
     upgrade_modal_title: "Upgrade to Next-Gen Library Engine",
     upgrade_modal_promise:
-      "All personal notes, wikilinks, PDF annotations, and your Zotero library stay untouched. Internal indexes and caches move safely into hidden .paperforge/ in seconds, with 1-click rollback anytime.",
+      "All personal notes, wikilinks, PDF annotations, and your Zotero library stay untouched. Internal indexes and caches move into hidden .paperforge/, with rollback available from Settings.",
     upgrade_metric_workspaces: "Protected paper workspaces",
     upgrade_metric_auto: "Auto-organized items",
     upgrade_metric_salvage: "Zero-cost offline OCR salvage",
@@ -1762,13 +1891,21 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_status_applying:
       "Backing up config and consolidating internal folders into .paperforge/…",
     upgrade_progress_phase1:
-      "1/3 Backing up config and moving internal folders into .paperforge/…",
+      "Backing up config and moving internal folders into .paperforge/…",
     upgrade_progress_phase2:
-      "2/3 Saving Zotero import source and selected folders…",
+      "Saving Zotero import source and selected folders…",
     upgrade_progress_phase3:
-      "3/3 Handing background workspace organization to daemon…",
+      "Handing library organization to the background service…",
+    upgrade_progress_heal_direct:
+      "Background service did not accept the handoff — running library organization directly…",
+    upgrade_progress_saving_settings: "Saving vault settings…",
+    upgrade_progress_clearing_cache: "Clearing this vault's index cache…",
+    upgrade_progress_arming_helper:
+      "Preparing to move the large folders after this window closes…",
+    upgrade_progress_moving_folders: "Moving large folders…",
+    upgrade_progress_reopening: "Reopening this vault…",
     upgrade_progress_heavy_reload:
-      "3/3 Clearing Obsidian vault cache, switching large folders & reloading window…",
+      "Clearing this vault's cache and moving large folders…",
     upgrade_finalize_title: "Finish moving the OCR folders",
     upgrade_finalize_desc:
       "The first migration is complete. PaperForge will close and reopen this vault to move the remaining OCR folders without changing your notes or Zotero settings.",
@@ -1778,9 +1915,9 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_legacy_migration_pending:
       "Existing OCR results await migration; counts are not yet available.",
     upgrade_heavy_vault_notice:
-      "Large legacy cache detected ({count} indexed files). To prevent Obsidian from freezing on mass file events, PaperForge will reset this vault's index cache cleanly and Obsidian will briefly restart once to move the large OCR folder safely, leaving all notes and other vaults untouched.",
+      "Large legacy cache detected ({count} indexed files). To prevent Obsidian from freezing on mass file events, PaperForge will reset this vault's index cache cleanly and restart Obsidian once to move the large OCR folder safely, leaving all notes and other vaults untouched.",
     upgrade_progress_wait_hint:
-      "Usually finishes in a few seconds; this window will close automatically once ready.",
+      "Large libraries can take a while at this step. The current step is named above; if it does not advance, use Retry below — already-finished steps will not run again.",
     upgrade_maint_open_upgrade_btn: "Review & Upgrade Vault",
     upgrade_maint_pending_upgrade_desc:
       "Complete the unified lossless vault upgrade before cleaning legacy residual files or restoring snapshots.",
@@ -1790,6 +1927,23 @@ const LANG: Record<string, Record<string, string>> = {
       "To keep your existing notes, OCR outputs, and PDF annotations intact, confirm directory cutover and Zotero migration in the unified Upgrade modal.",
     upgrade_err_incomplete: "Upgrade cutover did not complete",
     upgrade_btn_retry: "Retry Upgrade",
+    upgrade_btn_retry_remaining: "Retry remaining step",
+    upgrade_status_base_done_retry_remaining:
+      "Core folders already switched. The remaining step did not finish — retry runs only that step, without repeating the switch.",
+    upgrade_err_heal_failed:
+      "Library organization was neither accepted by the background service nor completed directly. Nothing was synced yet.",
+    upgrade_status_done_direct:
+      "Core directories switched cleanly. Library organization finished.",
+    upgrade_notice_done_direct:
+      "PaperForge: lossless cutover and library organization complete.",
+    upgrade_heavy_cache_failed:
+      "This vault's index cache could not be cleared safely, so the large folders were not moved. Close other Obsidian windows for this vault, then retry.",
+    upgrade_heavy_helper_timeout:
+      "Preparing the background folder move did not respond. The folders were not moved and this window stayed open — retry to try again.",
+    upgrade_heavy_helper_unavailable:
+      "The background folder move could not be prepared, so nothing was moved and this window stayed open. Retry in a moment — folders are never moved directly while Obsidian is open.",
+    upgrade_heavy_save_failed:
+      "Saving vault settings did not finish, so the large folders were not moved. Retry to try again.",
     upgrade_status_done:
       "Core directories switched cleanly. Remaining library organization is running silently in the background.",
     upgrade_notice_done:
@@ -1797,7 +1951,7 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_banner_title:
       "Legacy PaperForge vault detected — review upgrade & sync scope",
     upgrade_banner_desc:
-      "Auto-sync and folder layout updates stay paused until you confirm. Review lossless cutover, direct Zotero database migration, and import folders (~3s).",
+      "Auto-sync and folder layout updates stay paused until you confirm. Review lossless cutover, direct Zotero database migration, and import folders.",
     upgrade_banner_open: "Review & Upgrade",
     upgrade_banner_dismiss: "Dismiss for this session",
     upgrade_zotero_heading: "Zotero Import Source & Sync Scope",
@@ -1816,6 +1970,10 @@ const LANG: Record<string, Record<string, string>> = {
       "Select the Zotero folders to sync, or check full-library import below.",
     upgrade_zotero_pick_required:
       "Please select at least one Zotero folder, check full-library import, or choose legacy BBT JSON mode.",
+    upgrade_zotero_scan_pending:
+      "Still reading your Zotero folders. Wait for the scan to finish before applying — no scope was changed.",
+    upgrade_zotero_scan_failed:
+      "Your Zotero folders could not be read, so no import scope was applied. Check the Zotero location in Settings → Library, then retry — retry scans again.",
     upgrade_zotero_select_all: "Select all folders",
     upgrade_zotero_clear: "Clear",
     upgrade_zotero_all_label:
@@ -1852,6 +2010,32 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_followup_heading: "Follow-up items ({count})",
     upgrade_tag_critical: "Action needed",
     upgrade_tag_minor: "Optional",
+    storage_tab_overview: "Overview & Cleanup",
+    storage_tab_browser: "File Browser",
+    storage_tab_trash: "Trash",
+    storage_live_watching: "Live sync",
+    storage_scanning: "Scanning…",
+    storage_disk_free: "{mount} Free {avail} / {total}",
+    storage_rescan: "Rescan",
+    storage_cancel: "Cancel",
+    storage_cancelling: "Cancelling…",
+    storage_safety_all: "All",
+    storage_safety_cache: "Cleanable cache",
+    storage_safety_recovery: "Backups & recovery",
+    storage_safety_rebuildable: "Rebuildable",
+    storage_safety_permanent: "Permanent",
+    storage_sort_size_desc: "Size ↓",
+    storage_sort_mtime_desc: "Modified ↓",
+    storage_sort_name_asc: "Name ↑",
+    storage_search_placeholder: "Filter files or paper titles…",
+    storage_reveal_in_explorer: "Reveal in Explorer",
+    storage_move_to_trash: "Move to Trash",
+    storage_selected_summary: "{count} selected · {size}",
+    storage_clear_selection: "Clear",
+    storage_batch_restore: "Restore selected",
+    storage_batch_purge: "Delete selected permanently",
+    storage_empty_dir: "This folder is empty",
+    storage_protected_conflict: "Protected conflict backup",
     dt_legacy_after_engine_hint:
       "Legacy vault detected — one-click lossless migration will appear right after the engine is ready.",
     // ── Base View ──
@@ -2057,7 +2241,7 @@ const LANG: Record<string, Record<string, string>> = {
     phase_heal_reconcile: "Step 4/5: Reconciling library index…",
     phase_heal_verify: "Step 5/5: Verifying vault…",
     upgrade_progress_heavy_hint:
-      "Obsidian will briefly restart once to move the large OCR folder safely — keep this vault open and wait for the reload.",
+      "Obsidian will restart once to move the large OCR folder safely — keep this vault open and wait for the reload.",
     upgrade_progress_heal_hint:
       "Background organization now shows live progress in Settings and the bottom status bar; sync resumes automatically when it finishes.",
     settings_sync_upgrade_required:
@@ -2113,7 +2297,8 @@ const LANG: Record<string, Record<string, string>> = {
     dt_btn_update_engine: "Update Compute Engine",
     dt_step1_title: "Step 1: Enable the compute engine",
     dt_step1_body:
-      "No local compute engine detected yet. Click below to install it automatically and connect Zotero.",
+      "No local compute engine is installed yet. Click below to install the engine — connecting Zotero comes right after.",
+    dt_btn_install_engine: "Install compute engine",
     dt_probe_failed_title:
       "Compute engine v{version} is installed, but status check did not respond",
     dt_probe_failed_body:
@@ -2126,7 +2311,19 @@ const LANG: Record<string, Record<string, string>> = {
       "Compute engine is ready and detected {count} papers in Zotero. Confirm to start syncing.",
     dt_btn_connect_zotero: "Connect Zotero Library",
     dt_btn_check_zotero: "Check Zotero Settings",
-    dt_ready_with_count: "All ready · {count} papers synced",
+    dt_ready_imported_title: "Imported {count} papers",
+    dt_ready_empty_title: "Library synced — no papers yet",
+    dt_ready_empty_body:
+      "The compute engine is available but no papers are imported yet. Sync your Zotero library to start reading.",
+    dt_ready_engine_title: "Compute engine available",
+    dt_ready_body:
+      "The compute engine is available and the Zotero library is synced. Open the library table to start reading.",
+    dt_ready_body_counts:
+      "Compute engine available and the Zotero library is synced: {imported} imported, {pdf} with a readable PDF, {missing} without an attachment.",
+    dt_btn_open_library: "Open library table",
+    dt_heavy_deferred_title: "Large-folder move paused — sync on hold",
+    dt_heavy_deferred_body:
+      "Your existing notes, PDFs and annotations stay readable and editable. Zotero sync is paused until the remaining large folders are moved; resume the move below whenever you are ready.",
     migrate_secret_already_exists:
       "A key is already saved in your OS keyring — kept your current key (no overwrite needed).",
     migrate_secret_engine_not_ready:
@@ -2162,6 +2359,10 @@ const LANG: Record<string, Record<string, string>> = {
     status_bar_idle: "PaperForge Ready",
     cc_quick_filter_placeholder: "Quick filter settings…",
     cc_quick_filter_aria: "Quick filter control center modules",
+    cc_filter_empty_title: "No matching settings",
+    cc_filter_empty_hint:
+      "No settings match: {query}. Try fewer words, or clear the filter.",
+    cc_filter_clear: "Clear filter",
     qs_placeholder_open:
       "Jump to paper by title, author, year, journal, or domain…",
     qs_placeholder_cite: "Search paper to insert citation link…",
@@ -2196,7 +2397,7 @@ const LANG: Record<string, Record<string, string>> = {
     embed_confirm_body:
       "Generate or update vector embeddings for all OCR-completed papers in the library.",
     help_offline_manual_note:
-      "Online documentation could not be loaded. Use Copy Support Diagnostic below or open the user manual directly.",
+      "Online documentation could not be loaded. Use Copy Support Diagnostic above or open the user manual directly.",
     agent_state_unconnected: "Not Connected",
     agent_state_configured_idle: "Configured · Waiting",
     agent_state_standby: "Connected ({client}) · Standby",
@@ -2233,11 +2434,13 @@ const LANG: Record<string, Record<string, string>> = {
       "PaperForge itself is free; if you enable OCR or semantic search, you pay your chosen model provider directly by usage.",
     setup_compute_billing_hint:
       "Billed by provider usage · Only papers you explicitly index are uploaded",
-    setup_first_index_title: "Next: Try indexing 1–3 papers",
-    setup_first_index_desc_ready:
-      "In the library table, select 1–3 papers and click Index to try structured outlines, figure jump, and semantic search.",
-    setup_first_index_desc_free:
-      "Free mode is ready: Zotero sync, PDF reader & annotations, and metadata search all work now. Enable indexing anytime under Settings → Research Compute.",
+    setup_data_title: "Data ready to read",
+    setup_data_body:
+      "The wizard is finished, and the library is usable now. Open the library table to start reading — optional indexing can wait.",
+    setup_data_counts:
+      "Imported {imported} papers · {pdf} with a readable PDF · {missing} missing an attachment",
+    setup_data_counts_partial: "Imported {imported} papers",
+    setup_data_open_first_pdf: "Open the first PDF",
     pdf_toc_sections_structured: "Structured Outline",
     pdf_toc_reparse_btn: "Reparse Structure",
     pdf_toc_reparse_running: "Reparsing…",
@@ -2713,6 +2916,16 @@ const LANG: Record<string, Record<string, string>> = {
       "OCR 本地升级未完成（已升级 {current}/{total} 篇）。",
     activity_ocr_upgrade_quarantined: "{count} 篇已隔离待查看",
     activity_embed: "正在构建语义向量",
+    activity_model_install: "正在下载本地检索模型",
+    library_apply_before_sync:
+      "Zotero 设置已修改。请先到文献库点「保存并同步」应用本次选择。",
+    activity_memory: "正在建立全文索引",
+    activity_pause_pending: "已请求暂停，正在等待任务停止。",
+    activity_pause_failed: "未能暂停，请在活动中心检查任务后重试。",
+    activity_resume_failed: "未启动新任务，请在设置中查看当前构建状态。",
+    activity_interrupted: "构建中断，请在设置中检查索引状态",
+    legacy_conflict_notice:
+      "已保留现有 OCR 目录。旧版同名内容已另存至 .paperforge/backups/legacy-conflicts/，可在该目录核对。",
     activity_embed_failed: "向量索引构建失败",
     activity_embed_recovered: "重试后，向量索引已完成。",
     activity_jump: "查看",
@@ -2735,9 +2948,9 @@ const LANG: Record<string, Record<string, string>> = {
       "正在跨全文与图表检索并定位原文（可直接修改检索词重搜）…",
     local_embed_title: "启用本地语义向量检索（免费离线 · 推荐）",
     local_embed_desc_size:
-      "开启后将在后台自动下载约 270 MB 的极速多语言本地引擎（potion-multilingual-128M），普通电脑也可秒级完成全库索引，并在检索时自动高精度精排，无需 API Key、零成本。",
+      "首次开启会联网下载约 270 MB 的多语言模型（potion-multilingual-128M）。之后在本机生成向量，无需 API Key。耗时取决于文献数量和电脑性能。",
     local_embed_desc_auto:
-      "安装完成后，新增或重建 OCR 文献将全自动在后台更新向量索引；全库或跨模型重建需您手动确认，随时可暂停，不卡顿日常使用。",
+      "安装完成后，少量新增或重建的 OCR 文献将自动在后台更新向量索引。大批量构建或更换模型后重建，需先确认。",
     local_embed_status_disabled:
       "未启用本地向量模型（开启上方开关即可自动下载并后台维护）。",
     local_embed_status_checking: "正在检查本地模型与向量索引状态…",
@@ -2755,19 +2968,38 @@ const LANG: Record<string, Record<string, string>> = {
     local_embed_rebuild_prompt_backlog:
       "当前有 {count} 篇已完成 OCR 的文献待生成本地向量（预计约 {mins} 分钟，随时可暂停）。",
     local_embed_status_running: "正在生成本地向量：{cur}/{tot} 篇",
+    local_embed_status_deferred_ocr:
+      "当前正在执行 OCR，向量索引已自动排队，OCR 完成后自动继续。",
+    local_embed_status_deferred_ocr_count:
+      "当前正在执行 OCR，剩余 {pending} 篇已排队，OCR 完成后自动继续。",
     local_embed_status_running_unknown: "正在构建本地语义索引…",
     local_embed_status_paused:
       "已暂停本地向量构建（待处理 {pending} 篇）· 不影响阅读与关键词检索",
     local_embed_legacy_upgrade_title:
       "检测到旧版慢速本地模型 (gte-multilingual-base)",
     local_embed_legacy_upgrade_desc:
-      "可继续保留当前断点续建；或一键升级到极速引擎（potion-multilingual-128M），全库重建仅需约 1 分钟，原有 gte 模型会自动保留用于检索精排，重建期间不影响当前检索。",
-    local_embed_legacy_upgrade_btn: "升级到极速引擎（~1 分钟重建）",
+      "可以从当前断点续建，也可以切换到 potion-multilingual-128M 后重建。耗时取决于文献数量和电脑性能。",
+    local_embed_legacy_upgrade_btn: "切换模型并重建",
     local_embed_legacy_upgrading: "正在切换到极速引擎…",
     local_embed_checkpoint_hint:
       "已保留断点 {cur}/{tot} 篇，点击继续将从断点续建",
     local_embed_status_uptodate:
       "✓ 本地向量已与当前文献库同步 · 新增 OCR 文献将自动增量更新",
+    local_embed_status_not_started: "本地模型尚未安装 — 下载还没有开始。",
+    local_embed_install_model: "下载并安装",
+    local_embed_status_stalled: "模型下载在完成前中断 — 可重试继续。",
+    local_embed_status_unavailable: "无法读取本地向量状态。",
+    local_embed_status_no_eligible:
+      "当前没有可索引的 OCR 文献 — 先完成一篇 OCR，之后向量会自动生成。",
+    local_embed_status_external_build:
+      "向量构建正在 PaperForge 之外运行（PID {pid}）— 此处不显示其进度。",
+    local_embed_action_failed: "操作被拒绝：{err}",
+    local_embed_switch_failed: "切换服务商失败。",
+    local_embed_verify_settings: "服务商配置未完全恢复，请检查后再构建索引。",
+    local_embed_switch_local_note:
+      "本地模式完全离线：不会有数据离开本机，模型只需下载一次（约 270 MB）。",
+    local_embed_switch_cloud_note:
+      "云端模式会把文本发送到服务商接口 — 笔记与 OCR 仍保留在本机。",
     local_embed_api_key_local_na: "本地离线（无需 API Key）",
     local_embed_cloud_toggle: "云端 / 自定义向量 API（可选）",
     library_folders_retry: "重新扫描文件夹",
@@ -2897,9 +3129,7 @@ const LANG: Record<string, Record<string, string>> = {
     cc_badge_setup_required: "需要设置",
     cc_badge_action_required: "需要操作",
     cc_badge_detection_failed: "检测失败",
-    cc_summary_ready: "PaperForge 已就绪",
     cc_summary_incomplete: "设置未完成",
-    cc_summary_ready_body: "基础环境和文献库均已正常运行。",
     cc_summary_incomplete_body:
       "请完成基础环境和文献库设置后再使用 PaperForge。",
     cc_summary_checking: "正在检查 PaperForge",
@@ -2986,17 +3216,22 @@ const LANG: Record<string, Record<string, string>> = {
     agent_mcp_bin_label: "本地连接服务",
     agent_mcp_bin_ready: "就绪",
     agent_mcp_bin_missing: "待下载",
-    agent_skill_hub_label: "已连接的 AI 助手",
-    agent_skill_hub_ready: "已连接 {count} 个",
-    agent_skill_hub_unconnected:
-      "尚未连接 — 复制下方配置指令发给你的 AI 助手即可",
-    agent_skill_hub_pending: "引擎就绪后自动准备",
+    agent_fact_installed_label: "已登记客户端",
+    agent_fact_installed_value: "已登记 {count} 个",
+    agent_fact_sessions_label: "在线会话",
+    agent_fact_sessions_value: "{count} 个在线",
+    agent_fact_vault_label: "当前文献库",
+    agent_platform_current: "当前生效：{platform}",
+    agent_platform_verified: "已保存并验证：{platform}",
+    agent_platform_mismatch: "未生效——当前生效平台为 {platform}。",
+    agent_platform_failed: "无法保存目标平台：{detail}",
+    agent_platform_unavailable: "配置服务不可用，暂时无法切换平台。",
     agent_auto_update_label: "自动更新机制",
     agent_auto_update_desc:
       "已开启 — 插件升级时自动更新 MCP 二进制，并同步未魔改的 Agent Skill 副本",
     agent_copy_onboarding_btn: "复制给 AI 助手的配置指令",
     agent_onboarding_copied:
-      "已复制配置指令，直接发给你的 AI 助手即可自动完成接入。",
+      "已复制接入指令。粘贴到你的 AI 助手后，只有首次握手成功才会显示已连接。",
     agent_adv_vault_local: "高级：库内本地部署与平台切换（传统模式）",
     agent_deploy_vault_local: "写入 Skill + MCP 到当前 Vault 根目录",
     skills_system: "系统 Skills",
@@ -3089,6 +3324,8 @@ const LANG: Record<string, Record<string, string>> = {
       "已停止等待，安装仍在后台继续。重新打开此页面即可继续查看，无需重复安装。",
     runtime_cancel_rejected: "无法取消安装（{reason}），安装仍在继续。",
     runtime_cancelling: "正在取消安装…",
+    runtime_cancel_pending:
+      "已请求取消 — 正在等待本地服务确认，尚未确认已停止。",
     runtime_install_cancelled: "安装已取消。",
     runtime_daemon_swapping_resume:
       "正在切换至新版后台服务，完成后将自动继续安装引擎并导入文献…",
@@ -3154,6 +3391,7 @@ const LANG: Record<string, Record<string, string>> = {
     setup_optional_embedding_key_hint:
       "支持任意 OpenAI 兼容服务：填入密钥，必要时再改模型或 Base URL。",
     setup_optional_saved: "配置已安全保存。",
+    credential_saved_untested: "密钥已保存，尚未测试连接。",
     setup_optional_save_failed:
       "配置无法保存。请检查 Obsidian 安全存储后重试。",
     setup_opt_ocr_desc: "从 PDF 提取文本和图表",
@@ -3195,6 +3433,52 @@ const LANG: Record<string, Record<string, string>> = {
       "当前安装版本：{version}。完整变更记录请查看 GitHub。",
     help_open_release_notes: "打开版本说明",
     support_diagnostic_copied: "支持诊断已复制。",
+    support_diagnostic_copy_failed:
+      "剪贴板访问被拒绝。请在下方选择并复制诊断文本。",
+    support_diagnostic_manual_copy_label: "请手动复制以下文本（全选后复制）：",
+    ease_saving: "正在保存…",
+    ease_save_failed: "此设置保存失败，已恢复为原值，请重试。",
+    ease_retry_save: "重试保存",
+    trash_restore_action: "放回原处",
+    trash_delete_action: "删除",
+    trash_restore_failed: "恢复失败：{detail}。该文件仍在回收站中，请重试。",
+    trash_delete_failed: "删除失败：{detail}。该文件仍在回收站中，请重试。",
+    trash_delete_refused:
+      "删除被拒绝，未删除任何文件。该文件仍在回收站中，请刷新存储概况后重试。",
+    trash_purge_refused:
+      "未能删除任何文件：{n} 项无法移除。请刷新存储概况后重试。",
+    trash_op_busy: "已有存储操作正在运行。请等待完成后再重试。",
+    storage_heading: "存储空间与回收站",
+    storage_no_client_desc:
+      "连接文献库后可查看空间占用、清理缓存、优化数据库与管理回收站。",
+    trash_title: "回收站",
+    trash_empty_meta: "空",
+    trash_meta: "{n} 项 · {size}",
+    trash_empty_title: "回收站为空",
+    trash_empty_subtitle: "清理缓存或优化数据库时，旧文件会先安全暂存在这里。",
+    trash_filter_empty_title: "当前分类下暂无项目",
+    trash_filter_all: "全部",
+    trash_category_page_cache: "页面缓存",
+    trash_category_db_backup: "数据库备份",
+    trash_category_removed: "已移除文献",
+    trash_category_other: "其他文件",
+    trash_hold_empty: "按住清空回收站",
+    trash_hold_continue: "继续按住以清空…",
+    trash_purging: "清空中…",
+    trash_more_note:
+      "仅展示前 60 项（共 {n} 项），可按住右上角「按住清空回收站」一次性释放全部空间。",
+    trash_restoring: "正在放回原处…",
+    trash_restored: "已将「{name}」放回原处",
+    trash_deleting: "正在彻底删除…",
+    trash_deleted: "已彻底删除「{name}」",
+    trash_delete_confirm_title: "彻底删除「{name}」",
+    trash_delete_confirm_body: "将永久删除该项目（{size}），无法恢复。",
+    trash_purge_failed: "清空失败：{detail}。文件仍在回收站中。",
+    trash_purged_all: "已清空 {n} 项（用时 {elapsed}s），释放磁盘空间 {size}",
+    trash_already_empty: "回收站已清空，正在刷新存储概况",
+    help_section_guide: "使用指南",
+    help_section_faq: "常见问题",
+    help_section_support: "支持",
     maintenance_empty_title: "无需维护",
     maintenance_empty_body: "当前没有需要处理的未解决问题。",
     maintenance_default_impact: "此功能可能不可用，或返回不完整的结果。",
@@ -3202,6 +3486,9 @@ const LANG: Record<string, Record<string, string>> = {
     migration_banner_title: "凭据迁移通知",
     cc_summary_attention: "部分模块需要关注",
     help_load_error: "无法加载帮助内容。请检查网络连接。",
+    help_section_load_failed:
+      "此章节加载失败。其他章节与上方“复制支持诊断”仍可使用。",
+    help_retry_section: "重试加载此章节",
     cc_summary_ok_body: "PaperForge 环境已完全就绪。安装和帮助文档均正常可用。",
     cc_summary_core_ok_body:
       "安装和帮助模块已可用。文献索引、OCR、记忆层和维护模块将在后端接入后显示实时状态。",
@@ -3525,9 +3812,10 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_detail_restore_backup: "恢复备份",
     ocr_ws_detail_re_extract: "重新提取此论文",
     ocr_ws_detail_run: "运行 OCR",
+    ocr_ws_recover_job: "恢复已有 OCR 任务",
     ocr_ws_re_extract_disabled_title: "重新提取不可用",
     ocr_ws_re_extract_disabled_body:
-      "单篇论文重新提取目前会删除所有OCR数据而不创建备份。请使用OCR设置中的\u2018重新提取所有论文\u2019\u2014\u2014该路径具有内置备份。",
+      "目前无法重新提取，请检查该篇文献的 OCR 状态和服务配置。",
     ocr_ws_what_happens: "重新提取时会发生什么？",
     ocr_ws_disclosure_text:
       "重新提取会对所选论文重新运行OCR。当前版本会先备份。PDF永远不会被修改。",
@@ -3615,6 +3903,28 @@ const LANG: Record<string, Record<string, string>> = {
     ocr_ws_status_degraded: "部分解析",
     ocr_stopping_notice: "正在停止…",
     ocr_ws_status_nopdf: "无附件",
+    ocr_ws_status_pdf_missing: "本地 PDF 缺失",
+    ocr_ws_status_source_conflict: "来源冲突",
+    ocr_ws_status_source_unknown: "来源待确认",
+    ocr_ws_status_catalog_refresh_pending: "本地索引待校准",
+    ocr_ws_status_unconfirmed: "等待确认",
+    ocr_ws_status_local_rebuild: "本地重建",
+    ocr_ws_status_quality_warning: "质量警告",
+    ocr_ws_status_needs_re_ocr: "需重新解析",
+    ocr_ws_status_submitted: "已提交云端",
+    ocr_ws_status_running: "云端解析中",
+    ocr_ws_status_download_pending: "待取回结果",
+    ocr_ws_status_quarantined: "异常隔离",
+    ocr_ws_status_retry_pending: "等待重试",
+    ocr_ws_status_needs_ocr: "待首次解析",
+    ocr_plan_incomplete:
+      "检测不完整，未启动任何任务。请重新检测以生成完整计划。",
+    ocr_plan_refresh_runtime_outdated:
+      "本地 Python 计算引擎版本滞后于守护进程（缺少 sync-ocr-plan），请更新运行环境后重新检测。",
+    ocr_plan_refresh_failed: "本地索引校准失败：{err}",
+    ocr_ws_redetect: "重新检测",
+    ocr_state_blocked_dispatch: "无法对 {keys} 执行（{reason}），未派发任务。",
+    ocr_cancel_failed: "无法停止该任务，请确认状态后再试。",
     ocr_ws_status_pending: "未解析",
     paper_note_missing: "笔记文件不存在",
     ocr_ws_status_unknown: "未知",
@@ -3757,9 +4067,11 @@ const LANG: Record<string, Record<string, string>> = {
     base_inline_edit_saved: "属性已写入笔记 Frontmatter",
     base_inline_edit_hint: "双击直接编辑",
     settings_liquid_glass_label: "Liquid Glass 液态玻璃材质",
+    settings_liquid_glass_name: "液态玻璃材质",
     settings_liquid_glass_desc:
       "为工具栏与悬浮气泡开启半透折射与微光描边；暗黑模式自动切换为烟熏深灰清透层。",
     settings_reduce_motion_label: "减弱物理动效（无障碍）",
+    settings_reduce_motion_name: "减弱动效",
     settings_reduce_motion_desc:
       "跳过四档物理弹簧与微缩按压动画，仅保留瞬时状态切换。",
     // ── Parity backfill (previously EN-only or missing keys) ──
@@ -3825,10 +4137,12 @@ const LANG: Record<string, Record<string, string>> = {
       "PaperForge 正在尝试自动修复。如反复出现，请将下方目录加入 Windows 安全中心排除项：",
     main_defender_copy_path: "复制目录路径",
     main_defender_path_copied: "已复制排除目录路径到剪贴板。",
-    main_first_open_ready:
-      "PaperForge 已就绪：请前往「设置 → PaperForge」完成初始引导，或在侧边栏浏览已有文献。",
+    main_first_open_engine_missing:
+      "插件已启用，还需安装本地引擎 — 打开「设置 → PaperForge」即可安装并连接 Zotero。",
+    main_first_open_open_setup: "立即设置",
+    main_first_open_open_settings: "打开设置",
     main_new_vault_connect_zotero:
-      "PaperForge 引擎已就绪 — 打开「设置 → PaperForge」即可连接当前库的 Zotero 文献库。",
+      "本地计算引擎已可用 — 打开「设置 → PaperForge」即可连接当前库的 Zotero 文献库（尚未同步）。",
     main_activity_heal: "正在后台整理历史文献结构",
     main_syncing_library: "PaperForge：正在同步文献库…",
     main_autosync_failed_title: "后台自动同步 Zotero 暂时受阻",
@@ -3850,7 +4164,7 @@ const LANG: Record<string, Record<string, string>> = {
     // ── Upgrade Modal & Storage Maintenance ──
     upgrade_modal_title: "升级至新一代文献库引擎",
     upgrade_modal_promise:
-      "全部个人笔记、双链、PDF 批注与 Zotero 原库保持原位不动；底层索引与缓存将在数秒内安全收拢至隐藏目录 .paperforge/，并支持随时一键还原。",
+      "全部个人笔记、双链、PDF 批注与 Zotero 原库保持原位不动；底层索引与缓存将收拢至隐藏目录 .paperforge/，并可在设置中还原。",
     upgrade_metric_workspaces: "受保护文献工作区",
     upgrade_metric_auto: "可自动归拢优化项",
     upgrade_metric_salvage: "零成本离线恢复全文",
@@ -3864,11 +4178,16 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_btn_apply: "立即无损升级",
     upgrade_btn_applying: "正在执行原子切流…",
     upgrade_status_applying: "正在备份配置并归拢底层目录至 .paperforge/…",
-    upgrade_progress_phase1: "1/3 正在备份旧配置并原子切流目录至 .paperforge/…",
-    upgrade_progress_phase2: "2/3 正在写入 Zotero 导入方式与同步分组范围…",
-    upgrade_progress_phase3: "3/3 正在移交后台守护进程静默整理工作区…",
-    upgrade_progress_heavy_reload:
-      "3/3 正在重置本库索引缓存并极速切流大目录（即将自动重载窗口）…",
+    upgrade_progress_phase1: "正在备份旧配置并切流目录至 .paperforge/…",
+    upgrade_progress_phase2: "正在写入 Zotero 导入方式与同步分组范围…",
+    upgrade_progress_phase3: "正在把文献整理移交后台服务…",
+    upgrade_progress_heal_direct: "后台服务未接受移交——正在直接整理文献库…",
+    upgrade_progress_saving_settings: "正在保存库设置…",
+    upgrade_progress_clearing_cache: "正在清空当前库的索引缓存…",
+    upgrade_progress_arming_helper: "正在准备在本窗口关闭后搬移大目录…",
+    upgrade_progress_moving_folders: "正在搬移大目录…",
+    upgrade_progress_reopening: "正在重新打开当前库…",
+    upgrade_progress_heavy_reload: "正在重置本库索引缓存并搬移大目录…",
     upgrade_finalize_title: "完成剩余 OCR 目录迁移",
     upgrade_finalize_desc:
       "基础迁移已完成。PaperForge 将关闭并重新打开当前库，以搬移剩余目录。不会修改个人笔记或 Zotero 设置。",
@@ -3876,9 +4195,9 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_finalize_progress: "正在准备关闭当前库并搬移剩余目录…",
     ocr_legacy_migration_pending: "历史 OCR 结果待迁移，暂不显示已解析篇数。",
     upgrade_heavy_vault_notice:
-      "检测到旧内部目录包含 {count} 个已被 Obsidian 索引的文件。为避免直接搬迁触发数十秒卡死，点击升级后将仅清空当前文献库的 Obsidian 缓存，随后 Obsidian 将短暂重启一次，以安全迁移庞大的 OCR 文件夹（不影响其他库和任何个人笔记）。",
+      "检测到旧内部目录包含 {count} 个已被 Obsidian 索引的文件。为避免直接搬迁时界面长时间无响应，点击升级后将仅清空当前文献库的 Obsidian 缓存，随后 Obsidian 将重启一次，以安全迁移庞大的 OCR 文件夹（不影响其他库和任何个人笔记）。",
     upgrade_progress_wait_hint:
-      "通常仅需数秒；完成后将自动关闭弹窗，后台整理进度可在设置首页查看。",
+      "大库在此步骤可能耗时较久；上方会标明当前步骤。若长时间没有变化，请点下方「重试」——已完成的步骤不会重复执行。",
     upgrade_maint_open_upgrade_btn: "查看并升级文献库",
     upgrade_maint_pending_upgrade_desc:
       "检测到当前为未升级的旧版文献库，请先完成统一无损升级后再执行历史残余清理或快照还原。",
@@ -3887,12 +4206,26 @@ const LANG: Record<string, Record<string, string>> = {
       "为保护已有笔记、OCR 与 PDF 批注不被重复建库或误全库导入，请点击下方按钮在统一的「无损升级」弹窗中核对目录切流与 Zotero 分组。",
     upgrade_err_incomplete: "升级切流未完成",
     upgrade_btn_retry: "重试升级",
+    upgrade_btn_retry_remaining: "重试未完成步骤",
+    upgrade_status_base_done_retry_remaining:
+      "核心目录已切流完成，未完成的剩余步骤没有结束——重试只运行该步骤，不会重复切流。",
+    upgrade_err_heal_failed:
+      "文献整理既未被后台服务接受，也未直接完成；尚未同步任何内容。",
+    upgrade_status_done_direct: "核心目录已完成切流，文献整理已完成。",
+    upgrade_notice_done_direct: "PaperForge：无损切流与文献整理已完成。",
+    upgrade_heavy_cache_failed:
+      "当前库的索引缓存未能安全清空，因此大目录没有搬移。请关闭本库的其他 Obsidian 窗口后重试。",
+    upgrade_heavy_helper_timeout:
+      "后台搬移准备没有响应；大目录未搬移、本窗口保持打开——请重试。",
+    upgrade_heavy_helper_unavailable:
+      "后台搬移准备未成功，因此未搬移任何目录、本窗口保持打开。请稍后重试——Obsidian 打开时绝不直接搬移目录。",
+    upgrade_heavy_save_failed: "保存库设置未完成，因此大目录没有搬移。请重试。",
     upgrade_status_done: "核心目录已完成切流，剩余文献整理已在后台静默接管。",
     upgrade_notice_done:
       "PaperForge：文献库已完成无损切流，后台正在静默整理细节。",
     upgrade_banner_title: "检测到旧版文献库，请确认升级与同步范围",
     upgrade_banner_desc:
-      "在你确认前，不会自动重组目录或同步 Zotero。可一键核对无损切流、Zotero 数据库直连迁移与同步文件夹范围（约 3 秒完成）。",
+      "在你确认前，不会自动重组目录或同步 Zotero。可一键核对无损切流、Zotero 数据库直连迁移与同步文件夹范围。",
     upgrade_banner_open: "查看并升级",
     upgrade_banner_dismiss: "本次会话暂不提示",
     upgrade_zotero_heading: "Zotero 导入方式与同步范围",
@@ -3910,6 +4243,10 @@ const LANG: Record<string, Record<string, string>> = {
       "请勾选本次要同步的 Zotero 分组，或勾选下方“导入整个 Zotero 文库”。",
     upgrade_zotero_pick_required:
       "请至少勾选 1 个 Zotero 分组、勾选导入整个文库，或改选保留旧版 BBT JSON 模式。",
+    upgrade_zotero_scan_pending:
+      "仍在读取 Zotero 分组列表。等扫描完成后再应用——目前未更改任何范围。",
+    upgrade_zotero_scan_failed:
+      "无法读取 Zotero 分组列表，因此未应用任何导入范围。请在「设置 → 文献库」核对 Zotero 位置后重试——重试会重新扫描。",
     upgrade_zotero_select_all: "全选分组",
     upgrade_zotero_clear: "清空",
     upgrade_zotero_all_label:
@@ -3945,6 +4282,32 @@ const LANG: Record<string, Record<string, string>> = {
     upgrade_followup_heading: "升级后待关注项（{count} 项）",
     upgrade_tag_critical: "建议处理",
     upgrade_tag_minor: "可选项",
+    storage_tab_overview: "概览与清理",
+    storage_tab_browser: "文件浏览",
+    storage_tab_trash: "回收站",
+    storage_live_watching: "实时同步",
+    storage_scanning: "扫描中…",
+    storage_disk_free: "{mount} 剩余 {avail} / {total}",
+    storage_rescan: "重新扫描",
+    storage_cancel: "取消",
+    storage_cancelling: "正在取消…",
+    storage_safety_all: "全部",
+    storage_safety_cache: "可清理缓存",
+    storage_safety_recovery: "备份恢复",
+    storage_safety_rebuildable: "可重建",
+    storage_safety_permanent: "永久数据",
+    storage_sort_size_desc: "按体积 ↓",
+    storage_sort_mtime_desc: "按修改时间 ↓",
+    storage_sort_name_asc: "按名称 ↑",
+    storage_search_placeholder: "搜索文件名或文献标题…",
+    storage_reveal_in_explorer: "在资源管理器中显示",
+    storage_move_to_trash: "移入回收站",
+    storage_selected_summary: "已选 {count} 项 · {size}",
+    storage_clear_selection: "清空选择",
+    storage_batch_restore: "还原所选",
+    storage_batch_purge: "彻底删除所选",
+    storage_empty_dir: "当前目录为空",
+    storage_protected_conflict: "受保护的冲突备份",
     dt_legacy_after_engine_hint:
       "已检测到旧版文献库，待计算引擎就绪后将自动引导一键无损升级。",
     // ── Base View ──
@@ -4143,7 +4506,7 @@ const LANG: Record<string, Record<string, string>> = {
     phase_heal_reconcile: "步骤 4/5：正在对齐文献索引…",
     phase_heal_verify: "步骤 5/5：正在校验文献库…",
     upgrade_progress_heavy_hint:
-      "Obsidian 将短暂重启一次，以安全迁移庞大的 OCR 文件夹 — 请保持当前文献库打开并等待重载完成。",
+      "Obsidian 将重启一次，以安全迁移庞大的 OCR 文件夹 — 请保持当前文献库打开并等待重载完成。",
     upgrade_progress_heal_hint:
       "后台整理进度现在可在「设置」首页与底部状态栏实时查看；完成后同步将自动恢复。",
     settings_sync_upgrade_required:
@@ -4199,7 +4562,8 @@ const LANG: Record<string, Record<string, string>> = {
     dt_btn_update_engine: "一键更新计算引擎",
     dt_step1_title: "第 1 步：一键启用计算引擎",
     dt_step1_body:
-      "尚未检测到本地计算引擎。点击下方按钮将自动完成部署并引导连接 Zotero。",
+      "插件已启用，但本地计算引擎尚未安装。点击下方按钮先安装引擎；连接 Zotero 是下一步。",
+    dt_btn_install_engine: "安装计算引擎",
     dt_probe_failed_title: "计算引擎已安装（v{version}），但本次状态检测未响应",
     dt_probe_failed_body:
       "你的本地环境仍在，并非未安装。建议先点「刷新状态」重试；如反复出现再点「修复计算引擎」。",
@@ -4210,7 +4574,19 @@ const LANG: Record<string, Record<string, string>> = {
       "计算引擎已就绪，并自动检测到 Zotero 内有 {count} 篇文献。点击下方按钮确认即可同步。",
     dt_btn_connect_zotero: "连接 Zotero 文献库",
     dt_btn_check_zotero: "检查 Zotero 设置",
-    dt_ready_with_count: "一切就绪 · 已同步 {count} 篇文献",
+    dt_ready_imported_title: "已导入 {count} 篇文献",
+    dt_ready_empty_title: "文献库已同步，暂无文献",
+    dt_ready_empty_body:
+      "计算引擎可用，但尚未导入任何文献。同步 Zotero 文献库后即可开始阅读。",
+    dt_ready_engine_title: "计算引擎可用",
+    dt_ready_body:
+      "计算引擎可用，Zotero 文献库已同步。打开文献总表即可开始阅读。",
+    dt_ready_body_counts:
+      "计算引擎可用，Zotero 文献库已同步：已导入 {imported} 篇，其中 {pdf} 篇有 PDF 可读，{missing} 篇缺附件。",
+    dt_btn_open_library: "打开文献总表",
+    dt_heavy_deferred_title: "大文件夹迁移暂缓 — 同步暂停",
+    dt_heavy_deferred_body:
+      "已有笔记、PDF 与批注仍可正常阅读和编辑；Zotero 同步暂缓，待剩余大文件夹迁移完成后自动恢复。准备好时随时点击下方继续迁移。",
     migrate_secret_already_exists:
       "系统凭据库中已保存有密钥，已保留现有密钥（无需重复迁移）。",
     migrate_secret_engine_not_ready:
@@ -4246,6 +4622,10 @@ const LANG: Record<string, Record<string, string>> = {
     status_bar_idle: "PaperForge 就绪",
     cc_quick_filter_placeholder: "快速筛选配置…",
     cc_quick_filter_aria: "快速筛选控制中心模块",
+    cc_filter_empty_title: "没有匹配的配置项",
+    cc_filter_empty_hint:
+      "没有与「{query}」匹配的设置。可以减少关键词，或清除筛选。",
+    cc_filter_clear: "清除筛选",
     qs_placeholder_open: "按标题、作者、年份、期刊或领域快速跳转论文…",
     qs_placeholder_cite: "搜索论文并在光标处插入引用链接…",
     qs_inst_open_note: "打开笔记",
@@ -4315,11 +4695,13 @@ const LANG: Record<string, Record<string, string>> = {
       "PaperForge 本身不收费；需要深度全文检索或图表解析时，直接向所选模型服务商按实际用量付费。",
     setup_compute_billing_hint:
       "按服务商实际用量计费 · 仅上传你主动选中索引的论文",
-    setup_first_index_title: "下一步体验：选 1–3 篇论文建立索引",
-    setup_first_index_desc_ready:
-      "进入文献总表后，勾选 1–3 篇论文点击「建立索引」，即可体验结构化目录、图表跳转与跨文献语义检索。",
-    setup_first_index_desc_free:
-      "你已启用免费基础模式：Zotero 同步、PDF 阅读批注与元数据检索均可直接使用；随时可在设置 → 科研计算服务中按需开启索引。",
+    setup_data_title: "数据已可读",
+    setup_data_body:
+      "向导已结束，文献库现已可直接阅读。打开文献总表即可开始读 — 可选索引不急于一时。",
+    setup_data_counts:
+      "已导入 {imported} 篇 · {pdf} 篇有 PDF 可读 · {missing} 篇缺附件",
+    setup_data_counts_partial: "已导入 {imported} 篇",
+    setup_data_open_first_pdf: "打开第一篇 PDF",
     pdf_toc_sections_structured: "结构化目录",
     pdf_toc_reparse_btn: "重新解析结构",
     pdf_toc_reparse_running: "解析中…",

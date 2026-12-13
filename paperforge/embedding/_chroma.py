@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from pathlib import Path
 
+from paperforge.core.io import require_free_space
 from paperforge.memory.db import ensure_vec_extension, get_connection, get_memory_db_path
 from paperforge.memory.schema import ensure_schema
 
@@ -223,6 +224,14 @@ def _migrate_chroma_to_vec0_locked(vault: Path) -> int:
         return 0
 
     db_path = get_memory_db_path(vault)
+    _chroma_bytes = 0
+    for _p in chroma_dir.rglob("*"):
+        try:
+            if _p.is_file():
+                _chroma_bytes += int(_p.stat().st_size)
+        except OSError:
+            continue
+    require_free_space(db_path, required_bytes=_chroma_bytes)
     conn = get_connection(db_path)
     ensure_vec_extension(conn)
     ensure_schema(conn)

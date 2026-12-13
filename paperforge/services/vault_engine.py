@@ -13,6 +13,7 @@ Consolidates:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -425,12 +426,38 @@ def sync_workspace_registry(
     }
 
 
+def _locator_hash(locator: str | None) -> str:
+    return hashlib.sha256((locator or "").encode("utf-8")).hexdigest()
+
+
+def refresh_ocr_plan(vault: Path) -> dict[str, int]:
+    """Populate missing evidence on first upgrade or after a locator change."""
+    from paperforge.memory.db import WriterLock, get_connection, get_memory_db_path
+    from paperforge.memory.schema import ensure_schema
+
+    with WriterLock(vault), contextlib.closing(get_connection(get_memory_db_path(vault))) as db:
+        ensure_schema(db)
+        db.commit()
+        keys = [
+            key
+            for key, locator, facts in db.execute(
+                "SELECT p.zotero_key,p.pdf_path,c.plan_facts_json FROM papers p "
+                "LEFT JOIN ocr_catalog c USING(zotero_key) WHERE p.has_pdf=1"
+            )
+            if not facts or json.loads(facts).get("locator_hash") != _locator_hash(locator)
+        ]
+    if keys:
+        sync_ocr_catalog(vault, keys=keys, fast=True)
+    return {"refreshed": len(keys)}
+
+
 def sync_ocr_catalog(
     vault: Path,
     *,
     keys: list[str] | None = None,
     clear_upgrade_errors: bool = False,
     precomputed_reports: dict[str, dict[str, Any]] | None = None,
+    fast: bool = False,
 ) -> dict[str, Any]:
     """Assess OCR atom health (Tier-0 truth vs Tier-1 derived) and persist into ``ocr_catalog``.
 
@@ -446,6 +473,8 @@ def sync_ocr_catalog(
     vault_root = Path(vault).expanduser().resolve()
     ocr_root = _engine_root(vault_root) / "ocr"
     reports: list[dict[str, Any]] = []
+    if keys is not None and any(not k or k in (".", "..") or any(c in k for c in "/\\:") for k in keys):
+        raise ValueError("Invalid OCR catalog key")
     if ocr_root.is_dir():
         target_dirs = (
             [ocr_root / k for k in keys if (ocr_root / k).is_dir()]
@@ -456,7 +485,7 @@ def sync_ocr_catalog(
         missing = [d for d in target_dirs if d.name not in pre]
         assessed = (
             chunked_io_map(
-                lambda d: assess_ocr_bundle_atoms(d, fast=(keys is None)),
+                lambda d: assess_ocr_bundle_atoms(d, fast=fast or keys is None),
                 missing,
                 chunk_size=64,
                 min_parallel=32,
@@ -468,7 +497,39 @@ def sync_ocr_catalog(
         for pdir in target_dirs:
             reports.append(pre[pdir.name] if pdir.name in pre else by_dir[pdir.name])
 
+    from paperforge.core.io import require_free_space
+    from paperforge.integrations.pfocr.engine import compute_target_upgrade_sig
+    from paperforge.worker.ocr_source import source_issues
+
     db_path = get_memory_db_path(vault_root)
+    locators: dict[str, str] = {}
+    if db_path.is_file():
+        with contextlib.closing(get_connection(db_path, read_only=True)) as reader:
+            if reader.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='papers'").fetchone():
+                if keys is None:
+                    locators.update(reader.execute("SELECT zotero_key,pdf_path FROM papers WHERE has_pdf=1"))
+                else:
+                    for offset in range(0, len(keys), 500):
+                        batch = keys[offset : offset + 500]
+                        marks = ",".join("?" for _ in batch)
+                        locators.update(reader.execute(
+                            f"SELECT zotero_key,pdf_path FROM papers WHERE has_pdf=1 AND zotero_key IN ({marks})",
+                            batch,
+                        ))
+    require_free_space(db_path)
+    issues = source_issues(vault_root, locators) if locators else {}
+    target_sig = compute_target_upgrade_sig() if locators else ""
+
+    def plan_facts(key: str, facts: dict[str, Any]) -> str:
+        if key not in locators:
+            return ""
+        return json.dumps({
+            **facts,
+            "locator_hash": _locator_hash(locators[key]),
+            "source_issue": issues.get(key, "source_unknown"),
+            "quality_checked": bool(target_sig and facts.get("quality_checked_sig") == target_sig),
+        }, separators=(",", ":"))
+
     now = _utcnow_iso()
     counts = {
         "current": 0,
@@ -489,8 +550,16 @@ def sync_ocr_catalog(
             else:
                 err_update_sql = ""
             ocr_rows: list[tuple[Any, ...]] = []
+            nopdf_keys: set[str] = set()
+            if db_path.is_file():
+                nopdf_keys = {
+                    str(r[0])
+                    for r in conn.execute("SELECT zotero_key FROM papers WHERE has_pdf=0").fetchall()
+                }
             for rep in reports:
                 act = rep["salvage_action"]
+                if rep["zotero_key"] in nopdf_keys and rep.get("ocr_status") == "nopdf":
+                    act = "nopdf"
                 counts[act] = counts.get(act, 0) + 1
                 ocr_rows.append(
                     (
@@ -507,6 +576,7 @@ def sync_ocr_catalog(
                         str(rep.get("ocr_engine_version") or ""),
                         str(rep.get("stage_versions_json") or "{}"),
                         int(rep.get("signal_flags") or 0),
+                        plan_facts(rep["zotero_key"], rep.get("plan_facts", {})),
                         now,
                     )
                 )
@@ -517,8 +587,8 @@ def sync_ocr_catalog(
                         zotero_key, ocr_status, tier0_truth_intact, result_json_sha256,
                         has_blocks_raw, has_blocks_structured, has_fulltext,
                         pipeline_version, salvage_action, derived_defects_json,
-                        ocr_engine_version, stage_versions_json, signal_flags, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ocr_engine_version, stage_versions_json, signal_flags, plan_facts_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(zotero_key) DO UPDATE SET
                         ocr_status = excluded.ocr_status,
                         tier0_truth_intact = excluded.tier0_truth_intact,
@@ -532,10 +602,22 @@ def sync_ocr_catalog(
                         ocr_engine_version = excluded.ocr_engine_version,
                         stage_versions_json = excluded.stage_versions_json,
                         signal_flags = excluded.signal_flags,
+                        plan_facts_json = excluded.plan_facts_json,
                         {err_update_sql}
                         updated_at = excluded.updated_at
                     """,
                     ocr_rows,
+                )
+            # Include indexed papers without a bundle, without inventing OCR history.
+            absent = locators.keys() - {r["zotero_key"] for r in reports}
+            if absent:
+                conn.executemany(
+                    "INSERT INTO ocr_catalog(zotero_key,plan_facts_json,updated_at) VALUES (?,?,?) "
+                    "ON CONFLICT(zotero_key) DO UPDATE SET plan_facts_json=excluded.plan_facts_json, "
+                    "tier0_truth_intact=0, has_blocks_raw=0, has_blocks_structured=0, has_fulltext=0, "
+                    "salvage_action='', ocr_status='', signal_flags=0, stage_versions_json='{}', "
+                    "result_json_sha256='', updated_at=excluded.updated_at",
+                    ((key, plan_facts(key, {}), now) for key in absent),
                 )
             conn.commit()
         finally:

@@ -21,6 +21,7 @@ export interface ActivityTaskEntry {
   startedAt?: number;
   key?: string;
   jobId?: string;
+  pausable?: boolean;
 }
 
 export interface ActivityFeedItem {
@@ -42,6 +43,8 @@ export interface ActivityPopoverProps {
   embedStatusText?: string | null;
   embedStatusTone?: "idle" | "warn" | "paused";
   feed: ActivityFeedItem[];
+  ocrPaused?: boolean;
+  onResumeOcr?: ActivityPopoverProps["onResumeEmbed"];
   feedFilter?: "all" | "alerts";
   onFeedFilterChange?: (next: "all" | "alerts") => void;
   onPauseAll: () => void;
@@ -90,6 +93,47 @@ function makeActionBtn(
   return btn;
 }
 
+function taskDetail(task: ActivityTaskEntry): string {
+  const elapsed = formatElapsed(task.startedAt);
+  const counts =
+    task.total && task.total > 0 ? ` ${task.current ?? 0}/${task.total}` : "";
+  return `${task.phase || task.label}${counts}${elapsed ? ` · ${elapsed}` : ""}`;
+}
+
+function paintFill(fill: HTMLElement, task: ActivityTaskEntry): void {
+  const total = task.total ?? 0;
+  fill.className =
+    total > 0
+      ? "pf-act-progress-fill"
+      : "pf-act-progress-fill is-indeterminate";
+  fill.style.width =
+    total > 0
+      ? `${Math.min(100, Math.max(0, Math.round((100 * (task.current ?? 0)) / total)))}%`
+      : "";
+}
+
+function taskIdentity(task: ActivityTaskEntry): string {
+  return `${task.kind}:${task.jobId ?? ""}:${task.pausable !== false}:${task.label}`;
+}
+
+export function updateActivityProgress(
+  container: HTMLElement,
+  tasks: ActivityTaskEntry[]
+): boolean {
+  if (!tasks.length) return false;
+  const rows = container.querySelectorAll<HTMLElement>(
+    ".pf-act-queue-row.is-busy"
+  );
+  if (rows.length !== tasks.length) return false;
+  for (const row of Array.from(rows)) {
+    const task = tasks.find((t) => taskIdentity(t) === row.dataset.task);
+    if (!task) return false;
+    row.querySelector(".pf-act-queue-detail")!.textContent = taskDetail(task);
+    paintFill(row.querySelector<HTMLElement>(".pf-act-progress-fill")!, task);
+  }
+  return true;
+}
+
 export function renderActivityPopover(
   container: HTMLElement,
   props: ActivityPopoverProps
@@ -110,7 +154,12 @@ export function renderActivityPopover(
     (n) => n.level === "error" || n.level === "warning"
   );
   const hasAlerts = alertItems.length > 0 || Boolean(props.syncErrorMessage);
-  const hasPausable = Boolean(embedTask || (ocrTask && ocrTask.jobId));
+  // A local-stream OCR task (no daemon jobId) is pausable too; the host
+  // re-checks ownership before cancelling either source.
+  const hasPausable = Boolean(
+    (embedTask && embedTask.pausable !== false) ||
+    (ocrTask && ocrTask.pausable !== false)
+  );
 
   // ── 1. Header ──
   const head = doc.createElement("div");
@@ -143,7 +192,7 @@ export function renderActivityPopover(
       ? isZh
         ? "后台处理中"
         : "Working"
-      : props.embedPaused
+      : props.embedPaused || props.ocrPaused
         ? isZh
           ? "已暂停"
           : "Paused"
@@ -157,7 +206,7 @@ export function renderActivityPopover(
   const statusTone =
     tasks.length > 0
       ? "accent"
-      : props.embedPaused || hasAlerts
+      : props.embedPaused || props.ocrPaused || hasAlerts
         ? "warning"
         : "success";
   renderBadge(headRight, statusLabel, statusTone);
@@ -195,8 +244,7 @@ export function renderActivityPopover(
     name: string;
     detail: string;
     tone?: "idle" | "busy" | "warn" | "paused";
-    current?: number;
-    total?: number;
+    task?: ActivityTaskEntry;
     action?: { label: string; testId?: string; onClick: () => void };
   }) => {
     const row = doc.createElement("div");
@@ -222,21 +270,12 @@ export function renderActivityPopover(
     topLine.appendChild(detailEl);
     copy.appendChild(topLine);
 
-    if (opts.tone === "busy") {
+    if (opts.task) {
+      row.dataset.task = taskIdentity(opts.task);
       const track = doc.createElement("div");
       track.className = "pf-act-progress";
       const fill = doc.createElement("div");
-      const hasTotal = typeof opts.total === "number" && opts.total > 0;
-      fill.className = hasTotal
-        ? "pf-act-progress-fill"
-        : "pf-act-progress-fill is-indeterminate";
-      if (hasTotal) {
-        const pct = Math.max(
-          4,
-          Math.min(100, Math.round(((opts.current ?? 0) / opts.total!) * 100))
-        );
-        fill.style.width = `${pct}%`;
-      }
+      paintFill(fill, opts.task);
       track.appendChild(fill);
       copy.appendChild(track);
     }
@@ -259,13 +298,8 @@ export function renderActivityPopover(
   };
 
   // Service 1: Zotero Library Sync
-  const syncElapsed = syncTask ? formatElapsed(syncTask.startedAt) : "";
   const syncDetail = syncTask
-    ? `${syncTask.phase || syncTask.label}${
-        typeof syncTask.total === "number" && syncTask.total > 0
-          ? ` ${syncTask.current ?? 0}/${syncTask.total}`
-          : ""
-      }${syncElapsed ? ` · ${syncElapsed}` : ""}`
+    ? taskDetail(syncTask)
     : props.syncErrorMessage
       ? props.syncErrorMessage
       : props.paperCount !== null
@@ -280,8 +314,7 @@ export function renderActivityPopover(
     name: isZh ? "Zotero 同步" : "Zotero Sync",
     detail: syncDetail,
     tone: syncTask ? "busy" : props.syncErrorMessage ? "warn" : "idle",
-    current: syncTask?.current,
-    total: syncTask?.total,
+    task: syncTask,
     action: syncTask
       ? undefined
       : {
@@ -298,13 +331,8 @@ export function renderActivityPopover(
   });
 
   // Service 2: OCR Parsing & Local Structure Repair
-  const ocrElapsed = ocrTask ? formatElapsed(ocrTask.startedAt) : "";
   const ocrDetail = ocrTask
-    ? `${ocrTask.phase || ocrTask.label}${
-        typeof ocrTask.total === "number" && ocrTask.total > 0
-          ? ` ${ocrTask.current ?? 0}/${ocrTask.total}`
-          : ""
-      }${ocrElapsed ? ` · ${ocrElapsed}` : ""}`
+    ? taskDetail(ocrTask)
     : props.ocrIncompleteCount > 0
       ? isZh
         ? `${props.ocrIncompleteCount} 篇待本地补全`
@@ -319,40 +347,41 @@ export function renderActivityPopover(
       : props.ocrIncompleteCount > 0
         ? "warn"
         : (props.ocrStatusTone ?? "idle"),
-    current: ocrTask?.current,
-    total: ocrTask?.total,
+    task: ocrTask,
     action:
-      ocrTask && ocrTask.jobId
+      ocrTask && ocrTask.pausable !== false
         ? {
             label: isZh ? "暂停" : "Pause",
             testId: "pf-status-pause-ocr",
-            onClick: () => props.onPauseOcr(ocrTask.jobId!),
+            onClick: () => props.onPauseOcr(ocrTask.jobId ?? ""),
           }
-        : props.ocrIncompleteCount > 0
+        : props.ocrPaused && props.onResumeOcr
           ? {
-              label: isZh ? "一键修复" : "Repair",
-              testId: "pf-status-ocr-repair",
-              onClick: props.onRepairOcr,
+              label: isZh ? "继续" : "Resume",
+              testId: "pf-status-resume-ocr",
+              onClick: props.onResumeOcr,
             }
-          : {
-              label: isZh ? "设置" : "Config",
-              onClick: () => props.onOpenSettings("ocr"),
-            },
+          : props.ocrIncompleteCount > 0
+            ? {
+                label: isZh ? "一键修复" : "Repair",
+                testId: "pf-status-ocr-repair",
+                onClick: props.onRepairOcr,
+              }
+            : {
+                label: isZh ? "设置" : "Config",
+                onClick: () => props.onOpenSettings("ocr"),
+              },
   });
 
   // Service 3: Semantic Vector Indexing
-  const embedElapsed = embedTask ? formatElapsed(embedTask.startedAt) : "";
   const embedDetail = embedTask
-    ? `${embedTask.phase || embedTask.label}${
-        typeof embedTask.total === "number" && embedTask.total > 0
-          ? ` ${embedTask.current ?? 0}/${embedTask.total}`
-          : ""
-      }${embedElapsed ? ` · ${embedElapsed}` : ""}`
+    ? taskDetail(embedTask)
     : props.embedPaused
       ? isZh
         ? "已暂停（保留断点）"
         : "Paused (resumable)"
-      : props.embedStatusText || (isZh ? "空闲 · 就绪" : "Idle · Ready");
+      : props.embedStatusText ||
+        (isZh ? "暂无构建状态" : "No build status available");
   renderQueueRow({
     icon: "sparkles",
     name: isZh ? "语义向量" : "Embeddings",
@@ -362,40 +391,34 @@ export function renderActivityPopover(
       : props.embedPaused
         ? "paused"
         : (props.embedStatusTone ?? "idle"),
-    current: embedTask?.current,
-    total: embedTask?.total,
-    action: embedTask
-      ? {
-          label: isZh ? "暂停" : "Pause",
-          testId: "pf-status-pause-embed",
-          onClick: props.onPauseEmbed,
-        }
-      : props.embedPaused
+    task: embedTask,
+    action:
+      embedTask && embedTask.pausable !== false
         ? {
-            label: isZh ? "继续" : "Resume",
-            testId: "pf-status-resume-embed-row",
-            onClick: props.onResumeEmbed,
+            label: isZh ? "暂停" : "Pause",
+            testId: "pf-status-pause-embed",
+            onClick: props.onPauseEmbed,
           }
-        : {
-            label: isZh ? "设置" : "Config",
-            onClick: () => props.onOpenSettings("memory"),
-          },
+        : props.embedPaused
+          ? {
+              label: isZh ? "继续" : "Resume",
+              testId: "pf-status-resume-embed-row",
+              onClick: props.onResumeEmbed,
+            }
+          : {
+              label: isZh ? "设置" : "Config",
+              onClick: () => props.onOpenSettings("memory"),
+            },
   });
 
   // Extra active tasks (runtime update, heal, index)
   for (const extra of extraTasks) {
-    const elapsed = formatElapsed(extra.startedAt);
-    const prog =
-      typeof extra.total === "number" && extra.total > 0
-        ? ` ${extra.current ?? 0}/${extra.total}`
-        : "";
     renderQueueRow({
       icon: "wrench",
       name: extra.label,
-      detail: `${extra.phase || (isZh ? "处理中" : "Running")}${prog}${elapsed ? ` · ${elapsed}` : ""}`,
+      detail: taskDetail(extra),
       tone: "busy",
-      current: extra.current,
-      total: extra.total,
+      task: extra,
     });
   }
 

@@ -248,7 +248,6 @@ import PaperForgePlugin from "../src/main";
 import { PaperForgeBasesView } from "../src/views/paperforge-base-view";
 import { PaperForgeStatusView } from "../src/views/dashboard";
 import { scorePaperQuickMatch } from "../src/views/quick-switcher";
-import { OcrWorkspaceView } from "../src/views/ocr-workspace";
 import { PaperForgePdfView } from "../src/views/pdf-annotator";
 import { PaperForgeSettingTab } from "../src/settings";
 
@@ -626,80 +625,6 @@ describe("PaperForge Performance & Host-Impact Benchmark", () => {
     expect(bareUniversalSelectors).toEqual([]);
     expect(transitionAllMatches).toEqual([]);
     expect(sizeKb).toBeLessThan(650);
-  });
-
-  it("6. OCR Workspace paginated render + filter at 2,000 papers stays within 100 DOM rows", () => {
-    const leaf = {
-      app: {
-        vault: { on: vi.fn(), offref: vi.fn(), adapter: { basePath: "" } },
-        workspace: { on: vi.fn(), offref: vi.fn(), getLeavesOfType: () => [] },
-        keymap: { pushScope: vi.fn(), popScope: vi.fn() },
-      },
-    } as unknown as import("obsidian").WorkspaceLeaf;
-
-    const pluginMock = {
-      app: (leaf as unknown as { app: unknown }).app,
-      getClient: () => ({
-        describeAction: vi.fn(async () => null),
-      }),
-      settings: {},
-    };
-    const ws = new OcrWorkspaceView(leaf, pluginMock);
-    const papers = Array.from({ length: 2000 }, (_, i) => ({
-      key: `K${String(i).padStart(4, "0")}`,
-      title: `Stroke Biomarker Study #${i}`,
-      status: i % 3 === 0 ? "pending" : "done",
-      pipelineVersion: "2.0.0",
-      lastRun: "2026-01-01",
-      hasBackup: false,
-      authors: `Author${i % 40}`,
-      year: String(2016 + (i % 10)),
-      pages: "12",
-      backupCount: 0,
-      canRedo: false,
-      canRebuild: true,
-      recommendedAction: "run",
-      fulltextPath: `Literature/K${i}/fulltext.md`,
-      ocrFinishedAt: "",
-    }));
-    const wsAny = ws as unknown as {
-      papers: unknown[];
-      _searchQuery: string;
-      _loadState: string;
-      _render: () => void;
-      _refreshTable: () => void;
-    };
-    wsAny.papers = papers;
-    wsAny._loadState = "ready";
-
-    const tRender0 = performance.now();
-    wsAny._render();
-    const renderMs = performance.now() - tRender0;
-
-    const renderedRows = ws.contentEl.querySelectorAll(
-      "table.pf-ocr-ws-table tbody tr"
-    ).length;
-    expect(renderedRows).toBeLessThanOrEqual(100);
-
-    const tFilter0 = performance.now();
-    wsAny._searchQuery = "Study #19";
-    wsAny._refreshTable();
-    const filterMs = performance.now() - tFilter0;
-
-    const renderBudget = isStandaloneBench ? 160 : 1200;
-    const filterBudget = isStandaloneBench ? 80 : 600;
-    recordBench(
-      `OCR Workspace render (2,000 papers, ${renderedRows} visible)`,
-      `${renderMs.toFixed(2)} ms`,
-      `< ${renderBudget.toFixed(2)} ms`
-    );
-    recordBench(
-      "OCR Workspace filter refresh (2,000 papers)",
-      `${filterMs.toFixed(2)} ms`,
-      `< ${filterBudget.toFixed(2)} ms`
-    );
-    expect(renderMs).toBeLessThan(renderBudget);
-    expect(filterMs).toBeLessThan(filterBudget);
   });
 
   it("7. PDF Annotator surgical overlay update & 100-page cached search", async () => {

@@ -8,7 +8,7 @@
  * 2. Iceberg Progressive Disclosure: 1-sentence safety promise + compact
  *    tabular-numeral summary + single primary CTA (`立即无损升级`), with technical
  *    change rows tucked inside a smooth 220ms chevron disclosure drawer.
- * 3. Two-Speed Cutover + Background Handoff: executes `< 3s` O(1) `fastCutover`
+ * 3. Two-Speed Cutover + Background Handoff: executes `a bounded O(1) `fastCutover`
  *    in the modal, draws a spring completion check, and hands off progressive
  *    workspace/OCR healing to `ControlDaemon` + `.pf-global-activity-strip`.
  * 4. Deferred Storage Cleanup & Time-Machine Rollback in Settings: residual
@@ -103,20 +103,75 @@ export function countLegacyIndexedFiles(
   return count;
 }
 
+/** Hard cap so one vault's cache clear can never blast an unbounded delete set. */
+export const MAX_INDEXEDDB_CACHE_DELETIONS = 32;
+const HEAVY_CACHE_CLEAR_TIMEOUT_MS = 500;
+const HEAVY_ARM_TIMEOUT_MS = 35_000;
+const HEAVY_SAVE_TIMEOUT_MS = 10_000;
+const HELPER_ARM_COOLDOWN_MS = 30_000;
+
+/** Settle p within ms for call sites that must share one bounded, single-shot rule; a late settle is ignored and never rejects unhandled. */
+async function settleWithin<T>(
+  p: Promise<T>,
+  ms: number
+): Promise<
+  | { timedOut: true }
+  | { timedOut: false; failed: boolean; value: T | undefined }
+> {
+  const guarded = p.then(
+    (value) => ({ timedOut: false as const, failed: false, value }),
+    () => ({ timedOut: false as const, failed: true, value: undefined })
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<{ timedOut: true }>((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), Math.max(0, ms));
+  });
+  try {
+    return await Promise.race([guarded, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
- * Safely clear Obsidian IndexedDB caches scoped STRICTLY to the active vault (`app.appId`).
+ * Safely clear Obsidian IndexedDB caches scoped STRICTLY to the active vault (app.appId).
  * Other vaults in the same Obsidian profile are NEVER touched.
- * Resolves even on `onblocked` within `timeoutMs` so Chrome finalizes deletion upon window reload.
+ *
+ * Bounded total work: enumeration AND all deletions share one timeoutMs
+ * deadline, deletions run sequentially, and more than
+ * MAX_INDEXEDDB_CACHE_DELETIONS targets aborts before any delete is issued.
+ * complete is false when enumeration/any delete timed out or errored, the
+ * API is unavailable, or the appId cannot scope the clear — callers must stop
+ * instead of proceeding as if the cache were cleared. A delete reporting
+ * onblocked is queued by the browser and finalizes when the window closes,
+ * so it counts as requested (listed in blocked), not as a failure.
  */
 export async function clearCurrentVaultIndexedDbCache(
   app: App,
   timeoutMs = 500
-): Promise<{ appId: string; requested: string[] }> {
+): Promise<{
+  appId: string;
+  requested: string[];
+  complete: boolean;
+  pending: string[];
+  blocked: string[];
+}> {
   const appId = String(
     (app as unknown as { appId?: unknown })?.appId ?? ""
   ).trim();
+  const incomplete = (
+    id: string,
+    pending: string[] = [],
+    blocked: string[] = []
+  ) => ({
+    appId: id,
+    requested: [] as string[],
+    complete: false,
+    pending,
+    blocked,
+  });
   if (appId.length < 8) {
-    return { appId: "", requested: [] };
+    return incomplete("");
   }
   const idb = (globalThis as { indexedDB?: IDBFactory }).indexedDB;
   if (
@@ -124,46 +179,75 @@ export async function clearCurrentVaultIndexedDbCache(
     typeof idb.databases !== "function" ||
     typeof idb.deleteDatabase !== "function"
   ) {
-    return { appId, requested: [] };
+    return incomplete(appId);
   }
-  let allDbs: Array<{ name?: string }> = [];
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const remaining = () => Math.max(0, deadline - Date.now());
+
+  let allDbs: Array<{ name?: string }>;
   try {
-    allDbs = (await idb.databases()) ?? [];
+    const listed = await settleWithin<Array<{ name?: string }>>(
+      idb.databases(),
+      remaining()
+    );
+    if (listed.timedOut || listed.failed) return incomplete(appId);
+    allDbs = listed.value ?? [];
   } catch {
-    return { appId, requested: [] };
+    return incomplete(appId);
   }
   const targets = allDbs
     .map((d) => String(d?.name ?? ""))
     .filter(
       (name) =>
         name === appId ||
-        name.startsWith(`${appId}-`) ||
-        name.startsWith(`${appId}_`)
+        name.startsWith(appId + "-") ||
+        name.startsWith(appId + "_")
     );
-  await Promise.all(
-    targets.map(
-      (name) =>
-        new Promise<void>((resolve) => {
-          let settled = false;
-          const finish = () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            resolve();
-          };
-          const timer = setTimeout(finish, timeoutMs);
-          try {
-            const req = idb.deleteDatabase(name);
-            req.onsuccess = finish;
-            req.onerror = finish;
-            req.onblocked = finish;
-          } catch {
-            finish();
-          }
-        })
-    )
-  );
-  return { appId, requested: targets };
+  if (targets.length > MAX_INDEXEDDB_CACHE_DELETIONS) {
+    return incomplete(appId, targets.slice(0, MAX_INDEXEDDB_CACHE_DELETIONS));
+  }
+
+  const requested: string[] = [];
+  const blocked: string[] = [];
+  const pending: string[] = [];
+  for (const name of targets) {
+    const budget = remaining();
+    if (budget <= 0) {
+      pending.push(name);
+      continue;
+    }
+    const outcome = await new Promise<"deleted" | "blocked" | "failed">(
+      (resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (o: "deleted" | "blocked" | "failed") => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(o);
+        };
+        timer = setTimeout(() => finish("failed"), budget);
+        try {
+          const req = idb.deleteDatabase(name);
+          req.onsuccess = () => finish("deleted");
+          req.onerror = () => finish("failed");
+          req.onblocked = () => finish("blocked");
+        } catch {
+          finish("failed");
+        }
+      }
+    );
+    requested.push(name);
+    if (outcome === "blocked") blocked.push(name);
+    else if (outcome === "failed") pending.push(name);
+  }
+  return {
+    appId,
+    requested,
+    complete: pending.length === 0,
+    pending,
+    blocked,
+  };
 }
 
 export function triggerObsidianReload(app: App): void {
@@ -201,6 +285,15 @@ export class PaperForgeUpgradeModal extends Modal {
   private _statusSlotEl: HTMLElement | null = null;
   private _progressTimer: ReturnType<typeof setInterval> | null = null;
   private _closed = false;
+  private _runGeneration = 0;
+  private _closeRequested = false;
+  private _baseApplied = false;
+  private _zoteroCommitted = false;
+  private _healSettled = false;
+  private _healSubmitted = false;
+  private _zoteroDetectPromise: Promise<void> | null = null;
+  private _zoteroDetectFailed = false;
+  private _lastHelperArmAt = 0;
 
   constructor(
     app: App,
@@ -225,14 +318,18 @@ export class PaperForgeUpgradeModal extends Modal {
   }
 
   onOpen(): void {
+    this._runGeneration += 1;
     this._closed = false;
+    this._closeRequested = false;
     this._render();
     if (this._callbacks.zoteroContext) {
-      void this._loadZoteroCollections();
+      this._zoteroDetectPromise = this._loadZoteroCollections();
     }
   }
 
   onClose(): void {
+    // Invalidate every pending continuation from this open session.
+    this._runGeneration += 1;
     this._closed = true;
     this._clearProgressTimer();
     this._zoteroSectionEl = null;
@@ -255,13 +352,15 @@ export class PaperForgeUpgradeModal extends Modal {
   private async _loadZoteroCollections(): Promise<void> {
     const zctx = this._callbacks.zoteroContext;
     if (!zctx || typeof this._client?.zoteroDetect !== "function") return;
+    const gen = this._runGeneration;
     this._zoteroDetectLoading = true;
+    this._zoteroDetectFailed = false;
     this._renderZoteroSection();
     try {
       const detected = await this._client.zoteroDetect(
         zctx.zoteroDataDir || undefined
       );
-      if (this._closed) return;
+      if (this._isStale(gen)) return;
       this._zoteroDetectData = detected;
       if (detected.found && Array.isArray(detected.collections)) {
         const pre = computeVeteranZoteroPreselection({
@@ -273,13 +372,82 @@ export class PaperForgeUpgradeModal extends Modal {
         this._zoteroSelected = [...pre.selectedKeys];
       }
     } catch {
-      // Leave Zotero library optional if local DB probe is unavailable
+      if (!this._isStale(gen)) this._zoteroDetectFailed = true;
     } finally {
       this._zoteroDetectLoading = false;
-      if (!this._closed) {
+      if (!this._isStale(gen)) {
         this._renderZoteroSection();
       }
     }
+  }
+
+  private _isStale(gen: number): boolean {
+    return this._closed || gen !== this._runGeneration;
+  }
+
+  /** Close at most once per open session, and never from a stale continuation. */
+  private _closeOnce(gen: number): boolean {
+    if (this._isStale(gen) || this._closeRequested) return false;
+    this._closeRequested = true;
+    this.close();
+    return true;
+  }
+
+  private _resetRunButtons(
+    applyBtn: HTMLButtonElement,
+    deferBtn: HTMLButtonElement,
+    label: string
+  ): void {
+    applyBtn.disabled = false;
+    deferBtn.disabled = false;
+    applyBtn.setText(label);
+    this._busy = false;
+  }
+
+  private _failRun(
+    statusSlot: HTMLElement,
+    applyBtn: HTMLButtonElement,
+    deferBtn: HTMLButtonElement,
+    text: string
+  ): void {
+    this._clearProgressTimer();
+    this._busy = false;
+    statusSlot.empty();
+    statusSlot.createDiv({
+      cls: "pf-upgrade-error-msg",
+      attr: { "data-pf-testid": "upgrade-error-msg" },
+      text,
+    });
+    applyBtn.disabled = false;
+    deferBtn.disabled = false;
+    applyBtn.setText(
+      this._baseApplied
+        ? t("upgrade_btn_retry_remaining")
+        : t("upgrade_btn_retry")
+    );
+  }
+
+  /**
+   * Selection that may be committed. With a successful scan this is the
+   * evaluated explicit choice; with an unknown/not-found scan the
+   * full-library marker is stripped so an unknown scope never promotes
+   * itself into importing everything.
+   */
+  private _effectiveZoteroSelection(): string[] {
+    if (this._zoteroMode !== "sqlite") return [];
+    const detected = this._zoteroDetectData;
+    const cols = Array.isArray(detected?.collections)
+      ? detected.collections
+      : [];
+    if (detected?.found && cols.length > 0) {
+      const scope = evaluateZoteroImportScope({
+        totalPapers: detected.total_papers,
+        collections: cols,
+        selected: this._zoteroSelected,
+      });
+      return scope.explicitAll ? ["*"] : [...scope.selectedKeys];
+    }
+    return this._zoteroSelected.filter((k) => k !== "*");
   }
 
   private _blockingIssues(): Array<{
@@ -801,28 +969,65 @@ export class PaperForgeUpgradeModal extends Modal {
     deferBtn: HTMLButtonElement,
     statusSlot: HTMLElement
   ): Promise<void> {
+    const gen = this._runGeneration;
     const finishing = this._plan.manifest_state?.heavy_cutover_pending === true;
     const zctx = finishing ? undefined : this._callbacks.zoteroContext;
-    if (
-      zctx &&
-      this._zoteroMode === "sqlite" &&
-      this._zoteroDetectData?.found &&
-      Array.isArray(this._zoteroDetectData.collections) &&
-      this._zoteroDetectData.collections.length > 0
-    ) {
-      const scopeCheck = evaluateZoteroImportScope({
-        totalPapers: this._zoteroDetectData.total_papers,
-        collections: this._zoteroDetectData.collections,
-        selected: this._zoteroSelected,
-      });
-      if (scopeCheck.requiresFolderChoice) {
+    const applyLabel = finishing
+      ? t("upgrade_finalize_btn")
+      : t("upgrade_btn_apply");
+
+    // Zotero scan gate: a still-loading or failed scan, or no explicit
+    // choice, must never be promoted into a full-library scope.
+    if (zctx && this._zoteroMode === "sqlite" && !this._zoteroCommitted) {
+      this._busy = true;
+      applyBtn.disabled = true;
+      deferBtn.disabled = true;
+      applyBtn.setText(t("upgrade_btn_applying"));
+      if (this._zoteroDetectLoading && this._zoteroDetectPromise) {
+        statusSlot.empty();
+        statusSlot.createDiv({
+          cls: "pf-upgrade-progress-hint",
+          attr: { "data-pf-testid": "upgrade-zotero-scan-msg" },
+          text: t("upgrade_zotero_scan_pending"),
+        });
+        try {
+          await this._zoteroDetectPromise;
+        } catch {
+          // A failed scan surfaces through _zoteroDetectFailed below.
+        }
+        if (this._isStale(gen)) return;
+      }
+      if (this._zoteroDetectFailed) {
+        this._resetRunButtons(applyBtn, deferBtn, applyLabel);
         statusSlot.empty();
         statusSlot.createDiv({
           cls: "pf-upgrade-error-msg",
-          attr: { "data-pf-testid": "upgrade-zotero-guard-msg" },
-          text: t("upgrade_zotero_pick_required"),
+          attr: { "data-pf-testid": "upgrade-zotero-scan-msg" },
+          text: t("upgrade_zotero_scan_failed"),
         });
+        void this._loadZoteroCollections();
         return;
+      }
+      if (
+        this._zoteroDetectData?.found &&
+        Array.isArray(this._zoteroDetectData.collections) &&
+        this._zoteroDetectData.collections.length > 0
+      ) {
+        const scopeCheck = evaluateZoteroImportScope({
+          totalPapers: this._zoteroDetectData.total_papers,
+          collections: this._zoteroDetectData.collections,
+          selected: this._zoteroSelected,
+        });
+        if (scopeCheck.requiresFolderChoice) {
+          this._resetRunButtons(applyBtn, deferBtn, applyLabel);
+          statusSlot.empty();
+          statusSlot.createDiv({
+            cls: "pf-upgrade-error-msg",
+            attr: { "data-pf-testid": "upgrade-zotero-guard-msg" },
+            text: t("upgrade_zotero_pick_required"),
+          });
+          return;
+        }
       }
     }
 
@@ -834,6 +1039,9 @@ export class PaperForgeUpgradeModal extends Modal {
     const isHeavyVault =
       Boolean(this._plan?.provenance?.is_heavy_cutover) ||
       this._legacyIndexedCount >= HEAVY_LEGACY_INDEXED_FILE_THRESHOLD;
+    // A finishing modal means the base cutover already committed in an
+    // earlier session; retry must only rerun the heavy finalize.
+    if (finishing) this._baseApplied = true;
 
     const progressWrap = statusSlot.createDiv({
       cls: "pf-upgrade-progress-wrap",
@@ -854,10 +1062,6 @@ export class PaperForgeUpgradeModal extends Modal {
       text: "0:00",
       attr: { "data-pf-testid": "upgrade-progress-elapsed" },
     });
-    const barTrack = progressWrap.createDiv({ cls: "pf-upgrade-progress-bar" });
-    const barFill = barTrack.createDiv({ cls: "pf-upgrade-progress-fill" });
-    let pct = 25;
-    barFill.style.width = `${pct}%`;
     progressWrap.createDiv({
       cls: "pf-upgrade-progress-hint",
       text: isHeavyVault
@@ -868,115 +1072,136 @@ export class PaperForgeUpgradeModal extends Modal {
     const startedAt = Date.now();
     this._clearProgressTimer();
     this._progressTimer = setInterval(() => {
-      if (this._closed) {
+      if (this._isStale(gen)) {
         this._clearProgressTimer();
         return;
       }
       const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
       const mm = Math.floor(sec / 60);
       const ss = String(sec % 60).padStart(2, "0");
-      elapsedEl.setText(`${mm}:${ss}`);
-      if (pct < 55) {
-        pct = Math.min(55, pct + 3);
-        barFill.style.width = `${pct}%`;
-      }
+      elapsedEl.setText(mm + ":" + ss);
     }, 600);
 
+    const setStage = (key: string): void => {
+      if (!this._isStale(gen)) stageLabelEl.setText(t(key));
+    };
     const legacyEngineDir = resolveLegacyEngineDir(this._plan);
 
     try {
       if (finishing) {
-        await this._finishHeavyCutover(legacyEngineDir);
+        await this._finishHeavyCutover(legacyEngineDir, gen, setStage);
         return;
       }
-      const applyOpts: {
-        fastCutover: true;
-        deferHeavyDirs?: boolean;
-        zoteroSourceMode?: "sqlite" | "bbt";
-        zoteroSelectedCollections?: string[];
-        zoteroDataDir?: string;
-      } = {
-        fastCutover: true,
-        ...(isHeavyVault ? { deferHeavyDirs: true } : {}),
-      };
-      if (zctx) {
-        applyOpts.zoteroSourceMode = this._zoteroMode;
-        applyOpts.zoteroSelectedCollections =
-          this._zoteroMode === "sqlite" ? [...this._zoteroSelected] : [];
-        const zDir = (
-          this._zoteroDetectData?.zotero_dir ||
-          zctx.zoteroDataDir ||
-          ""
-        ).trim();
-        if (zDir) {
-          applyOpts.zoteroDataDir = zDir;
+
+      if (!this._baseApplied) {
+        const applyOpts: {
+          fastCutover: true;
+          deferHeavyDirs?: boolean;
+          zoteroSourceMode?: "sqlite" | "bbt";
+          zoteroSelectedCollections?: string[];
+          zoteroDataDir?: string;
+        } = {
+          fastCutover: true,
+          ...(isHeavyVault ? { deferHeavyDirs: true } : {}),
+        };
+        if (zctx) {
+          applyOpts.zoteroSourceMode = this._zoteroMode;
+          applyOpts.zoteroSelectedCollections =
+            this._effectiveZoteroSelection();
+          const zDir = (
+            this._zoteroDetectData?.zotero_dir ||
+            zctx.zoteroDataDir ||
+            ""
+          ).trim();
+          if (zDir) {
+            applyOpts.zoteroDataDir = zDir;
+          }
         }
-      }
-      const res = await this._client.vaultUpgradeApply(applyOpts);
-      if (this._closed) return;
-      if (!res.applied || (res.errors && res.errors.length > 0)) {
-        this._clearProgressTimer();
-        const msg =
-          res.errors?.map((e) => formatHumanError(e.error)).join("; ") ||
-          t("upgrade_err_incomplete");
-        statusSlot.empty();
-        statusSlot.createDiv({
-          cls: "pf-upgrade-error-msg",
-          text: msg,
-        });
-        applyBtn.disabled = false;
-        deferBtn.disabled = false;
-        applyBtn.setText(t("upgrade_btn_retry"));
-        this._busy = false;
-        return;
+        const res = await this._client.vaultUpgradeApply(applyOpts);
+        if (this._isStale(gen)) return;
+        if (!res?.applied || (res.errors && res.errors.length > 0)) {
+          const msg =
+            res?.errors?.map((e) => formatHumanError(e.error)).join("; ") ||
+            t("upgrade_err_incomplete");
+          this._failRun(statusSlot, applyBtn, deferBtn, msg);
+          return;
+        }
+        this._baseApplied = true;
       }
 
-      const setBarWidthPct = (w: number): void => {
-        barFill.style.width = `${w}%`;
-      };
-
-      pct = 75;
-      setBarWidthPct(75);
-      stageLabelEl.setText(t("upgrade_progress_phase2"));
-
-      if (zctx?.onCommitZoteroConfig) {
+      setStage("upgrade_progress_phase2");
+      if (zctx && !this._zoteroCommitted) {
         await zctx.onCommitZoteroConfig({
           zoteroSourceMode: this._zoteroMode,
-          zoteroSelectedCollections:
-            this._zoteroMode === "sqlite" ? [...this._zoteroSelected] : [],
+          zoteroSelectedCollections: this._effectiveZoteroSelection(),
           zoteroDataDir:
             this._zoteroDetectData?.zotero_dir || zctx.zoteroDataDir,
         });
+        if (this._isStale(gen)) return;
+        this._zoteroCommitted = true;
       }
-      if (this._closed) return;
+      if (this._isStale(gen)) return;
 
       if (isHeavyVault) {
-        pct = 90;
-        setBarWidthPct(90);
-        stageLabelEl.setText(t("upgrade_progress_heavy_reload"));
-        await this._finishHeavyCutover(legacyEngineDir);
+        setStage("upgrade_progress_heavy_reload");
+        await this._finishHeavyCutover(legacyEngineDir, gen, setStage);
         return;
       }
 
-      pct = 90;
-      setBarWidthPct(90);
-      stageLabelEl.setText(t("upgrade_progress_phase3"));
-
-      // Hand off progressive workspace normalization & zero-cost OCR salvage to ControlDaemon
-      const sub = await this._client
-        .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
-        .catch(() => ({ accepted: false }));
-      if (!sub.accepted) {
-        // No daemon job will signal completion, so the direct heal must
-        // finish here before onUpgraded triggers the first sync.
-        await this._client
-          .vaultUpgradeHeal({ backfillOcr: true })
-          .catch(() => undefined);
+      setStage("upgrade_progress_phase3");
+      if (!this._healSettled) {
+        const sub = await this._client
+          .daemonSubmitJob("upgrade.heal", { backfillOcr: true })
+          .catch(() => ({ accepted: false }));
+        if (this._isStale(gen)) return;
+        if (sub?.accepted === true) {
+          this._healSubmitted = true;
+        } else {
+          // The background handoff was refused, so the direct heal must
+          // finish and validate here before any success is shown or any
+          // sync is triggered by onUpgraded.
+          setStage("upgrade_progress_heal_direct");
+          let healRes: unknown;
+          try {
+            healRes = await this._client.vaultUpgradeHeal({
+              backfillOcr: true,
+            });
+          } catch {
+            if (this._isStale(gen)) return;
+            this._failRun(
+              statusSlot,
+              applyBtn,
+              deferBtn,
+              t("upgrade_status_base_done_retry_remaining") +
+                " " +
+                t("upgrade_err_heal_failed")
+            );
+            return;
+          }
+          if (this._isStale(gen)) return;
+          const healed =
+            healRes !== null &&
+            typeof healRes === "object" &&
+            "processed_workspaces" in healRes &&
+            typeof healRes.processed_workspaces === "number";
+          if (!healed) {
+            this._failRun(
+              statusSlot,
+              applyBtn,
+              deferBtn,
+              t("upgrade_status_base_done_retry_remaining") +
+                " " +
+                t("upgrade_err_heal_failed")
+            );
+            return;
+          }
+          this._healSubmitted = false;
+        }
+        this._healSettled = true;
       }
-      if (this._closed) return;
+      if (this._isStale(gen)) return;
 
       this._clearProgressTimer();
-      setBarWidthPct(100);
       statusSlot.empty();
       const doneRow = statusSlot.createDiv({
         cls: "pf-upgrade-done-row",
@@ -985,35 +1210,68 @@ export class PaperForgeUpgradeModal extends Modal {
       const checkBadge = doneRow.createSpan({ cls: "pf-upgrade-done-icon" });
       setPfIcon(checkBadge, "check", 15);
       doneRow.createSpan({
-        text: `${t("upgrade_status_done")} ${t("upgrade_progress_heal_hint")}`,
+        text: this._healSubmitted
+          ? t("upgrade_status_done") + " " + t("upgrade_progress_heal_hint")
+          : t("upgrade_status_done_direct"),
       });
 
       await this._callbacks.onUpgraded?.({
-        healSubmitted: Boolean(sub.accepted),
+        healSubmitted: this._healSubmitted,
       });
-      new Notice(t("upgrade_notice_done"));
-      this.close();
+      if (this._isStale(gen)) return;
+      new Notice(
+        this._healSubmitted
+          ? t("upgrade_notice_done")
+          : t("upgrade_notice_done_direct")
+      );
+      this._closeOnce(gen);
     } catch (err: unknown) {
-      if (this._closed) return;
-      this._clearProgressTimer();
-      statusSlot.empty();
-      statusSlot.createDiv({
-        cls: "pf-upgrade-error-msg",
-        text: formatHumanError(err, "upgrade_err_incomplete"),
-      });
-      applyBtn.disabled = false;
-      deferBtn.disabled = false;
-      applyBtn.setText(t("upgrade_btn_retry"));
-      this._busy = false;
+      if (this._isStale(gen)) return;
+      const keyed = err instanceof Error ? err.message : "";
+      const msg = /^upgrade_[a-z_]+$/.test(keyed)
+        ? t(keyed)
+        : this._baseApplied
+          ? t("upgrade_status_base_done_retry_remaining")
+          : formatHumanError(err, "upgrade_err_incomplete");
+      this._failRun(statusSlot, applyBtn, deferBtn, msg);
     }
   }
 
   private async _finishHeavyCutover(
-    legacyEngineDir: string | null
+    legacyEngineDir: string | null,
+    gen: number,
+    setStage?: (key: string) => void
   ): Promise<void> {
-    await this._callbacks.onBeforeHeavyReload?.();
-    await clearCurrentVaultIndexedDbCache(this.app, 500);
-    if (this._closed) return;
+    const stage = (key: string): void => {
+      setStage?.(key);
+    };
+
+    stage("upgrade_progress_saving_settings");
+    // onBeforeHeavyReload persists settings (system_dir) in main; it must
+    // stay idempotent because a retry after a later failure runs it again.
+    // Bound the wait: if saving stalls or fails, stop before touching the
+    // cache or arming any folder move.
+    const saved = await settleWithin(
+      (async () => {
+        await this._callbacks.onBeforeHeavyReload?.();
+      })(),
+      HEAVY_SAVE_TIMEOUT_MS
+    );
+    if (this._isStale(gen)) return;
+    if (saved.timedOut || saved.failed) {
+      throw new Error("upgrade_heavy_save_failed");
+    }
+
+    stage("upgrade_progress_clearing_cache");
+    const cache = await clearCurrentVaultIndexedDbCache(
+      this.app,
+      HEAVY_CACHE_CLEAR_TIMEOUT_MS
+    );
+    if (this._isStale(gen)) return;
+    if (!cache.complete) {
+      throw new Error("upgrade_heavy_cache_failed");
+    }
+
     const adapter = this.app.vault.adapter;
     const vaultBase =
       adapter && "basePath" in adapter && typeof adapter.basePath === "string"
@@ -1025,15 +1283,37 @@ export class PaperForgeUpgradeModal extends Modal {
       process.execPath.toLowerCase().includes("obsidian") &&
       typeof this._client.vaultUpgradeFinalizeOnParentExit === "function"
     ) {
-      const armed = await this._client.vaultUpgradeFinalizeOnParentExit({
-        legacyDir: legacyEngineDir ?? undefined,
-        parentPid: process.pid,
-        relaunchExe: process.execPath,
-        relaunchUri: `obsidian://open?path=${encodeURIComponent(vaultBase)}`,
-      });
-      if (this._closed) return;
-      if (armed.ok && armed.armed) {
-        this.close();
+      stage("upgrade_progress_arming_helper");
+      // The helper waits for this process to exit before moving anything.
+      // After an unsuccessful arm, a retry inside that wait window must
+      // not spawn a second helper; the window stays open and reports why.
+      if (Date.now() - this._lastHelperArmAt < HELPER_ARM_COOLDOWN_MS) {
+        throw new Error("upgrade_heavy_helper_timeout");
+      }
+      this._lastHelperArmAt = Date.now();
+      const armed = await settleWithin(
+        this._client.vaultUpgradeFinalizeOnParentExit({
+          legacyDir: legacyEngineDir ?? undefined,
+          parentPid: process.pid,
+          relaunchExe: process.execPath,
+          relaunchUri: "obsidian://open?path=" + encodeURIComponent(vaultBase),
+        }),
+        HEAVY_ARM_TIMEOUT_MS
+      );
+      if (this._isStale(gen)) return;
+      if (armed.timedOut) {
+        // Do not fall through to a direct move or a close: the helper may
+        // still arm late, and acting on that late reply could double-close
+        // or double-move. The window stays open for a safe retry.
+        throw new Error("upgrade_heavy_helper_timeout");
+      }
+      if (armed.failed) {
+        throw new Error("upgrade_heavy_helper_unavailable");
+      }
+      const armRes = armed.value;
+      if (armRes?.ok && armRes.armed) {
+        stage("upgrade_progress_reopening");
+        if (!this._closeOnce(gen)) return;
         // Settings can be a separate window. Close the vault workspace,
         // not the Settings popout that happened to render this modal.
         const vaultWindow =
@@ -1041,20 +1321,27 @@ export class PaperForgeUpgradeModal extends Modal {
         (vaultWindow ?? window).close();
         return;
       }
+      // Desktop refusal: never direct-move tens of thousands of files
+      // while Obsidian is still open. Stop with the window open; the
+      // cooldown above also prevents a duplicate helper on fast retry.
+      throw new Error("upgrade_heavy_helper_unavailable");
     }
+
+    stage("upgrade_progress_moving_folders");
     const result = await this._client.vaultUpgradeFinalizeHeavyCutover(
       legacyEngineDir ?? undefined
     );
-    if (this._closed) return;
-    if (!result.ok) throw new Error(t("upgrade_err_incomplete"));
-    this.close();
+    if (this._isStale(gen)) return;
+    if (!result?.ok) throw new Error("upgrade_err_incomplete");
+    stage("upgrade_progress_reopening");
+    if (!this._closeOnce(gen)) return;
     triggerObsidianReload(this.app);
   }
 }
 
 /**
- * Render a calm, non-blocking inline upgrade banner when `plan.provenance.needs_upgrade` is true.
- * Returns true if rendered, false if hidden (`fresh_or_foreign` / `standard_current` / dismissed).
+ * Render a calm, non-blocking inline upgrade banner when plan.provenance.needs_upgrade is true.
+ * Returns true if rendered, false if hidden (fresh_or_foreign / standard_current / dismissed).
  */
 export function renderUpgradeAvailableBanner(
   hostEl: HTMLElement,
@@ -1117,7 +1404,11 @@ export function renderStorageMigrationMaintenanceSection(
   onOpenUpgrade?: () => void
 ): void {
   if (!plan) return;
-  const hasCandidates = (plan.cleanup_candidates?.length ?? 0) > 0;
+  const visibleCandidates = (plan.cleanup_candidates ?? []).filter(
+    (c: VaultCleanupCandidateDto) =>
+      !String(c.id ?? "").startsWith("cleanup.ocr_page_cache:")
+  );
+  const hasCandidates = visibleCandidates.length > 0;
   const canRollback = plan.rollback_available === true;
   const needsUpgrade = plan.provenance?.needs_upgrade === true;
   if (!hasCandidates && !canRollback && !needsUpgrade) return;
@@ -1155,7 +1446,7 @@ export function renderStorageMigrationMaintenanceSection(
 
   if (hasCandidates) {
     const selected = new Set<string>(
-      plan.cleanup_candidates.map((c: VaultCleanupCandidateDto) => c.id)
+      visibleCandidates.map((c: VaultCleanupCandidateDto) => c.id)
     );
     const listEl = section.createDiv({ cls: "pf-upgrade-cleanup-list" });
     const baseBtnLabel = t("upgrade_maint_quarantine_btn");
@@ -1166,7 +1457,21 @@ export function renderStorageMigrationMaintenanceSection(
       quarantineBtnRef.textContent =
         selected.size > 0 ? `${baseBtnLabel} (${selected.size})` : baseBtnLabel;
     };
-    for (const cand of plan.cleanup_candidates) {
+    const localizeCandidateReason = (
+      cand: VaultCleanupCandidateDto
+    ): string => {
+      const r = String(cand.reason ?? "");
+      if (
+        cand.id === "cleanup.venv_corrupt" ||
+        r.toLowerCase().includes("corrupt")
+      ) {
+        return t("nav_close") === "关闭"
+          ? "损坏的历史虚拟环境目录（可安全移入回收站）"
+          : r;
+      }
+      return r;
+    };
+    for (const cand of visibleCandidates) {
       const row = listEl.createEl("label", { cls: "pf-upgrade-cleanup-row" });
       const cb = row.createEl("input", {
         type: "checkbox",
@@ -1181,7 +1486,7 @@ export function renderStorageMigrationMaintenanceSection(
       const info = row.createDiv({ cls: "pf-upgrade-cleanup-info" });
       info.createEl("span", {
         cls: "pf-upgrade-cleanup-reason",
-        text: cand.reason,
+        text: localizeCandidateReason(cand),
       });
       info.createEl("span", {
         cls: "pf-upgrade-cleanup-path",

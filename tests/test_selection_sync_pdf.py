@@ -321,7 +321,33 @@ def test_postprocess_writes_compat_fulltext_at_top_level(tmp_path) -> None:
         encoding="utf-8",
     )
 
-    page_num, markdown_path, json_path, fulltext_md_path, meta = postprocess_ocr_result(vault, "COMP001", [])
+    results = [
+        {
+            "layoutParsingResults": [
+                {
+                    "prunedResult": {
+                        "width": 600,
+                        "height": 800,
+                        "parsing_res_list": [
+                            {
+                                "block_label": "paragraph_title",
+                                "block_content": "1. Methods",
+                                "block_bbox": [0, 10, 300, 35],
+                                "block_order": 0,
+                            },
+                            {
+                                "block_label": "text",
+                                "block_content": "Compatibility fulltext paragraph content meeting minimum OCR validation bytes. " * 8,
+                                "block_bbox": [0, 40, 400, 120],
+                                "block_order": 1,
+                            },
+                        ],
+                    }
+                }
+            ]
+        }
+    ]
+    page_num, markdown_path, json_path, fulltext_md_path, meta = postprocess_ocr_result(vault, "COMP001", results)
 
     # Top-level fulltext.md must exist
     assert (ocr_dir / "fulltext.md").exists(), "top-level fulltext.md missing"

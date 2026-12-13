@@ -101,6 +101,7 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
         active_ep: "CUDAExecutionProvider",
         error: "",
       };
+      return { started: true };
     });
     const configSet = vi.fn(async () => ({ ok: true }));
 
@@ -131,7 +132,7 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     )._renderLocalEmbeddingCard(host1, true);
     await new Promise((r) => setTimeout(r, 15));
     expect(host1.textContent).toContain("270 MB");
-    expect(host1.textContent).toContain("全自动在后台更新向量索引");
+    expect(host1.textContent).toContain("自动在后台更新向量索引");
     const dlEl = host1.querySelector(
       '[data-pf-testid="local-embed-status-downloading"]'
     );
@@ -288,6 +289,12 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
       saveSettings: vi.fn(async () => undefined),
       getClient: () => ({
         configSet,
+        configList: async () => ({
+          fields: Object.entries(pluginFail.settings).map(([key, value]) => ({
+            key,
+            value,
+          })),
+        }),
         getLocalEmbedStatus: async () => null,
       }),
     };
@@ -696,8 +703,17 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
 
   it("renders checkpoint hint & 1-click upgrade to potion for legacy gte vaults, and pauses when toggled off", async () => {
     setLanguage("zh");
-    const configSet = vi.fn(async () => ({ ok: true }));
-    const pauseAutoEmbed = vi.fn(async () => ({ paused: true, cancelled: 1 }));
+    const backend: Record<string, string> = {
+      local_embedding_enabled: "true",
+      vector_db_provider_type: "onnx_local",
+      vector_db_api_base: "local://onnx/gte-multilingual-base",
+      vector_db_api_model: "onnx-community/gte-multilingual-base",
+    };
+    const configSet = vi.fn(async (key: string, value: string) => {
+      backend[key] = value;
+      if (key === "vector_db_api_model") currentModel = value;
+      return { ok: true };
+    });
     const resumeAutoEmbed = vi.fn(async () => ({ started: true }));
     const saveSettings = vi.fn(async () => undefined);
     let currentModel = "onnx-community/gte-multilingual-base";
@@ -741,10 +757,12 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
       getClient: () => ({
         configSet,
         getLocalEmbedStatus,
-        pauseAutoEmbed: async () => {
-          currentModel = "minishlab/potion-multilingual-128M";
-          return pauseAutoEmbed();
-        },
+        configList: async () => ({
+          fields: Object.entries(backend).map(([key, value]) => ({
+            key,
+            value,
+          })),
+        }),
         resumeAutoEmbed,
       }),
     };
@@ -774,7 +792,11 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     upgBtn.click();
 
     await vi.waitFor(() => {
-      expect(pauseAutoEmbed).toHaveBeenCalled();
+      expect(configSet).toHaveBeenNthCalledWith(
+        1,
+        "local_embedding_enabled",
+        "false"
+      );
       expect(configSet).toHaveBeenCalledWith(
         "vector_db_api_base",
         "local://onnx/potion-multilingual-128M"
@@ -792,7 +814,8 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     toggle.checked = false;
     toggle.dispatchEvent(new Event("change"));
     await vi.waitFor(() => {
-      expect(pauseAutoEmbed).toHaveBeenCalledTimes(2);
+      expect(backend.local_embedding_enabled).toBe("false");
+      expect(backend.vector_db_provider_type).toBe("openai_sdk");
       expect(configSet).toHaveBeenCalledWith(
         "local_embedding_enabled",
         "false"
@@ -800,6 +823,68 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     });
 
     host.remove();
+  });
+
+  it("retains the active card across refreshes and reports rejected pause, empty library and missing model", async () => {
+    let status: Partial<
+      import("../src/client/paperforge-client").LocalEmbedStatusDto
+    > = {
+      status: "ready",
+      active_job_kind: "embed",
+      build_current: 1,
+      build_total: 4,
+    };
+    const client = {
+      getLocalEmbedStatus: async () => status,
+      pauseAutoEmbed: async () => ({
+        paused: false,
+        reason: "permission denied",
+      }),
+    };
+    const tab = new PaperForgeSettingTab(
+      {} as never,
+      {
+        settings: {
+          local_embedding_enabled: true,
+          vector_db_provider_type: "onnx_local",
+        },
+        getClient: () => client,
+      } as never
+    );
+    const host = document.createElement("div");
+    (
+      tab as unknown as {
+        _renderLocalEmbeddingCard(host: HTMLElement, zh: boolean): void;
+      }
+    )._renderLocalEmbeddingCard(host, false);
+    await vi.waitFor(() =>
+      expect(host.querySelector(".is-running")).toBeTruthy()
+    );
+    const button = host.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="local-embed-pause-btn"]'
+    )!;
+    status = { ...status, build_current: 2 };
+    tab.refreshLocalEmbedStatus();
+    await vi.waitFor(() => expect(host.textContent).toContain("2/4"));
+    expect(host.contains(button)).toBe(true);
+    button.click();
+    await vi.waitFor(() =>
+      expect(host.textContent).toContain("permission denied")
+    );
+    expect(host.querySelector(".is-running")).toBeTruthy();
+    status = { status: "ready", ocr_done: 0 };
+    tab.refreshLocalEmbedStatus();
+    await vi.waitFor(() =>
+      expect(host.textContent).toContain(t("local_embed_status_no_eligible"))
+    );
+    status = { status: "not_installed" };
+    tab.refreshLocalEmbedStatus();
+    await vi.waitFor(() =>
+      expect(
+        host.querySelector('[data-pf-testid="local-embed-install-btn"]')
+      ).toBeTruthy()
+    );
+    expect(host.querySelector(".is-downloading [class*=progress]")).toBeNull();
   });
 
   it("updates activity strip counters surgically without recreating DOM nodes", () => {

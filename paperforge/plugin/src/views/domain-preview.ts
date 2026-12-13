@@ -30,13 +30,12 @@ export const EMBEDDING_PRESETS: readonly EmbeddingProviderPreset[] = [
     id: "local_onnx",
     shortLabelZh: "本地内置 · 免费推荐",
     shortLabelEn: "Local Built-in · Free",
-    labelZh: "极速本地多语言引擎（~270 MB · 秒级全库索引 · 零费用）",
-    labelEn:
-      "Ultra-Fast Local Engine (~270 MB · Zero Cost · Auto-Install & Rerank)",
+    labelZh: "本地多语言模型（约 270 MB · 无 API 费用）",
+    labelEn: "Local multilingual model (~270 MB · No API fees)",
     traitZh:
-      "零 API 费用 · 普通 CPU 也可 10 秒级完成全库索引 · 检索自动叠加高精度精排",
+      "首次下载需要联网，之后在本机生成向量。耗时取决于文献数量和电脑性能。",
     traitEn:
-      "Zero API cost · 100x+ faster CPU indexing · Automatic Stage-2 precision reranking",
+      "Download once, then index locally. Time depends on library size and hardware.",
     baseUrl: "local://onnx/potion-multilingual-128M",
     model: "minishlab/potion-multilingual-128M",
     models: [

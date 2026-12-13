@@ -949,6 +949,8 @@ pub fn handle_base_snapshot_with_bg(
                 sem_ready = false;
                 if matches!(v.state, "pdf_replaced" | "corrupt" | "stale" | "missing") {
                     eff_ocr_status = "done_incomplete".to_string();
+                } else if v.state == "not_applicable" && !has_pdf {
+                    eff_ocr_status = "nopdf".to_string();
                 }
             }
         }
@@ -1699,6 +1701,14 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                 ent.file_name().to_string_lossy().starts_with("upgrade-")
                     && ent.path().is_dir()
             });
+    let legacy_conflicts_preserved = {
+        let p = dot_pf.join("backups").join("legacy-conflicts");
+        !is_symlink_or_reparse(&p)
+            && p.is_dir()
+            && fs::read_dir(&p)
+                .map(|mut it| it.next().is_some())
+                .unwrap_or(false)
+    };
     let fast_cutover_count = auto_items.len();
     let db_path = dot_pf.join("indexes").join("paperforge.db");
     let conn_opt = open_readonly_db(&db_path);
@@ -1709,6 +1719,9 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
         &engine_manifest,
     );
     let ocr_engine_upgrades = json!({
+        "plan_complete": ocr_eval.plan_complete,
+        "catalog_refresh_needed": ocr_eval.catalog_refresh_needed,
+        "state_counts": ocr_eval.state_counts,
         "target_engine_version": ocr_eval.target_engine_version,
         "target_stage_versions": ocr_eval.target_stage_versions,
         "evaluated_papers": ocr_eval.evaluated_papers,
@@ -1744,6 +1757,7 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                 "heal_pending": manifest_heal_pending,
                 "post_upgrade_sync_pending": manifest_post_sync_pending,
                 "heavy_cutover_pending": manifest_heavy_pending,
+                "legacy_conflicts_preserved": legacy_conflicts_preserved,
             },
             "rollback_available": rollback_available,
             "census": {
@@ -1765,6 +1779,8 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                 "cleanup_candidate_bytes": 0,
                 "ocr_atoms": ocr_eval.ocr_atoms,
                 "ocr_engine_upgrades": {
+                    "plan_complete": ocr_eval.plan_complete,
+                    "catalog_refresh_needed": ocr_eval.catalog_refresh_needed,
                     "target_engine_version": ocr_engine_upgrades["target_engine_version"],
                     "evaluated_papers": ocr_eval.evaluated_papers,
                     "upgradeable_count": ocr_eval.upgradeable_count,
@@ -2272,6 +2288,11 @@ fn heavy_dir_is_empty(p: &Path) -> bool {
 fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut last_err: Option<std::io::Error> = None;
     for attempt in 0..20 {
+        match fs::symlink_metadata(dst) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(std::io::ErrorKind::AlreadyExists.into()),
+        }
         match fs::rename(src, dst) {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -2297,6 +2318,73 @@ fn remove_empty_dir_with_retry(p: &Path) -> bool {
     false
 }
 
+fn path_exists_no_follow(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+/// True if `root` or any entry below it is a symlink/reparse point (or cannot
+/// be inspected). Symlinked dirs are flagged at the link itself, never followed.
+fn subtree_has_symlink_or_reparse(root: &Path) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        if is_symlink_or_reparse(&p) {
+            return true;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            return true;
+        };
+        if meta.is_dir() {
+            let Ok(rd) = fs::read_dir(&p) else {
+                return true;
+            };
+            for ent in rd {
+                let Ok(ent) = ent else { return true; };
+                stack.push(ent.path());
+            }
+        }
+    }
+    false
+}
+
+/// First free destination for a preserved conflicting item under
+/// `.paperforge/backups/legacy-conflicts/SUB/NAME` (then `NAME.1`, `NAME.2`,
+/// and so on). Creates the backups/legacy-conflicts/SUB directories one step
+/// at a time and refuses any path that exists as a symlink/reparse point or a
+/// non-directory, so a preserved item can never overwrite existing content or
+/// escape the vault through a planted link. Returns None when no safe
+/// destination is available; the caller then leaves the item in place.
+fn unique_conflict_destination(
+    dot_pf: &Path,
+    sub_name: &str,
+    item_name: &std::ffi::OsStr,
+) -> Option<PathBuf> {
+    let backups = dot_pf.join("backups");
+    let root = backups.join("legacy-conflicts");
+    let sub_dir = root.join(sub_name);
+    for dir in [&backups, &root, &sub_dir] {
+        if path_exists_no_follow(dir) {
+            if is_symlink_or_reparse(dir) || !fs::symlink_metadata(dir).ok()?.is_dir() {
+                return None;
+            }
+        } else if fs::create_dir(dir).is_err() {
+            if is_symlink_or_reparse(dir) || !dir.is_dir() {
+                return None;
+            }
+        }
+    }
+    for n in 0..10_000 {
+        let mut name = item_name.to_os_string();
+        if n > 0 {
+            name.push(format!(".{n}"));
+        }
+        let cand = sub_dir.join(&name);
+        if !path_exists_no_follow(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 /// Instant `< 2ms` atomic rename of deferred heavy dirs (`ocr`, `trash`) into `.paperforge/`
 /// executed while the Obsidian renderer reloads with cleared vault cache.
 pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>) -> Result<Value, String> {
@@ -2305,6 +2393,13 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
     );
     let dot_pf = vault_root.join(".paperforge");
     fs::create_dir_all(&dot_pf).map_err(|e| format!("Failed to prepare .paperforge: {e}"))?;
+    if is_symlink_or_reparse(&dot_pf) {
+        return Err("Refusing symlink/reparse .paperforge directory".to_string());
+    }
+
+    #[cfg(windows)]
+    crate::platform::require_space(&dot_pf, 4 * 1024 * 1024)
+        .map_err(|e| format!("Cannot safely start vault migration: {e}"))?;
 
     let mut legacy_cands: Vec<PathBuf> = Vec::new();
     if let Some(arg) = legacy_dir_arg.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2334,11 +2429,14 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
     if legacy_cands.is_empty() {
         for rel in ["System/PaperForge", "99_System/PaperForge"] {
             let cand = vault_root.join(rel);
-            if !is_symlink_or_reparse(&cand) && cand.is_dir() {
-                if let Some(inside) = canonical_inside_root(&cand, &vault_root) {
-                    if inside != dot_pf && !legacy_cands.contains(&inside) {
-                        legacy_cands.push(inside);
-                    }
+            if is_symlink_or_reparse(&cand) {
+                return Err("Refusing symlink/reparse legacy engine directory".into());
+            }
+            if cand.is_dir() {
+                let inside = canonical_inside_root(&cand, &vault_root)
+                    .ok_or("Legacy directory outside vault or inaccessible")?;
+                if inside != dot_pf && !legacy_cands.contains(&inside) {
+                    legacy_cands.push(inside);
                 }
             }
         }
@@ -2346,57 +2444,104 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
 
     let mut moved: Vec<String> = Vec::new();
 
+    let conflicts_root = dot_pf.join("backups").join("legacy-conflicts");
+    let mut preserved_conflicts = Vec::new();
+    let mut failed = false;
+
     for lroot in &legacy_cands {
         if is_symlink_or_reparse(lroot) {
+            failed = true;
             continue;
         }
         for sub_name in ["ocr", "trash"] {
             let src = lroot.join(sub_name);
-            if !src.exists() || is_symlink_or_reparse(&src) || !src.is_dir() {
+            if !path_exists_no_follow(&src) {
+                continue;
+            }
+            if is_symlink_or_reparse(&src) || !src.is_dir() {
+                failed = true;
                 continue;
             }
             let dst = dot_pf.join(sub_name);
             if is_symlink_or_reparse(&dst) {
+                failed = true;
                 continue;
             }
-            if !dst.exists() {
-                if rename_with_retry(&src, &dst).is_ok() {
+            if !path_exists_no_follow(&dst) {
+                if !subtree_has_symlink_or_reparse(&src) && rename_with_retry(&src, &dst).is_ok() {
                     moved.push(sub_name.to_string());
+                } else {
+                    failed = true;
                 }
-            } else if dst.is_dir() && heavy_dir_is_empty(&dst) {
-                // Empty placeholder dir: drop it so the O(1) whole-tree rename succeeds.
-                if remove_empty_dir_with_retry(&dst) && rename_with_retry(&src, &dst).is_ok() {
+            } else if !dst.is_dir() {
+                // Blocking non-directory at the destination: leave the legacy
+                // tree untouched for a later retry; never overwrite it.
+                failed = true;
+                continue;
+            } else if heavy_dir_is_empty(&dst) {
+                if !subtree_has_symlink_or_reparse(&src)
+                    && remove_empty_dir_with_retry(&dst)
+                    && rename_with_retry(&src, &dst).is_ok()
+                {
                     moved.push(sub_name.to_string());
+                } else {
+                    failed = true;
                 }
             } else if dst.is_dir() {
-                // Partial prior migration: merge immediate children one rename each.
-                let children: Vec<PathBuf> = match fs::read_dir(&src) {
-                    Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
-                    Err(_) => Vec::new(),
+                // Partial prior migration: move each immediate item whole.
+                // Unique items are renamed into place; an item whose name is
+                // already taken is renamed intact into the legacy-conflicts
+                // inventory and the current item is left untouched. Items are
+                // never merged internally, so two OCR versions of one paper
+                // can never be mixed.
+                let mut children = match fs::read_dir(&src) {
+                    Ok(rd) => rd.filter_map(|entry| match entry {
+                        Ok(e) => Some(e.path()),
+                        Err(_) => { failed = true; None }
+                    }).collect(),
+                    Err(_) => {
+                        failed = true;
+                        Vec::new()
+                    }
                 };
-                let mut all_moved = true;
-                for child in children {
+                children.sort();
+                for child in &children {
+                    if subtree_has_symlink_or_reparse(child) {
+                        failed = true;
+                        continue;
+                    }
                     let Some(name) = child.file_name().map(|n| n.to_os_string()) else {
-                        all_moved = false;
+                        failed = true;
                         continue;
                     };
                     let dst_child = dst.join(&name);
-                    if dst_child.exists() || is_symlink_or_reparse(&dst_child) {
-                        all_moved = false;
+                    if !path_exists_no_follow(&dst_child) {
+                        if rename_with_retry(child, &dst_child).is_err() {
+                            failed = true;
+                        }
                         continue;
                     }
-                    if rename_with_retry(&child, &dst_child).is_err() {
-                        all_moved = false;
+                    if is_symlink_or_reparse(&dst_child) {
+                        failed = true;
+                        continue;
+                    }
+                    let Some(dest) = unique_conflict_destination(&dot_pf, sub_name, &name) else {
+                        failed = true;
+                        continue;
+                    };
+                    if rename_with_retry(child, &dest).is_ok() {
+                        preserved_conflicts.push(dest.to_string_lossy().to_string());
+                    } else {
+                        failed = true;
                     }
                 }
                 if heavy_dir_is_empty(&src) {
                     let _ = remove_empty_dir_with_retry(&src);
                 }
-                if all_moved && !src.exists() {
+                if !path_exists_no_follow(&src) {
                     moved.push(sub_name.to_string());
                 }
             }
-            // dst is a file / non-dir: leave src in place; recompute below flags fallback.
         }
         if heavy_dir_is_empty(lroot) {
             let _ = fs::remove_dir(lroot);
@@ -2408,12 +2553,20 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
         }
     }
 
-    // Clear `heavy_cutover_pending` iff no heavy legacy subdir remains unmoved.
-    let fallback_needed = legacy_cands.iter().any(|lroot| {
-        ["ocr", "trash"]
-            .iter()
-            .any(|sub| lroot.join(sub).is_dir())
-    });
+    // Clear `heavy_cutover_pending` iff nothing failed and no heavy legacy
+    // item remains unmoved. Conflicts preserved whole under the inventory
+    // are resolved, so they do not retain the pending flag.
+    let fallback_needed = failed
+        || legacy_cands.iter().any(|lroot| {
+            ["ocr", "trash"]
+                .iter()
+                .any(|sub| path_exists_no_follow(&lroot.join(sub)))
+        });
+    let legacy_conflicts_preserved = !is_symlink_or_reparse(&conflicts_root)
+        && conflicts_root.is_dir()
+        && fs::read_dir(&conflicts_root)
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(false);
 
     if !fallback_needed {
         let manifest_path = dot_pf.join("vault-manifest.json");
@@ -2436,6 +2589,10 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
         "moved": moved,
         "fallback_needed": fallback_needed,
         "fallback_used": false,
+        "legacy_conflicts_dir": conflicts_root.to_string_lossy(),
+        "legacy_conflicts_count": preserved_conflicts.len(),
+        "legacy_conflicts_preserved": legacy_conflicts_preserved,
+        "legacy_conflicts": preserved_conflicts,
     }))
 }
 

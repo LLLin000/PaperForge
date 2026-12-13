@@ -1,5 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
-import { renderActivityPopover } from "../src/views/activity-popover";
+import {
+  renderActivityPopover,
+  updateActivityProgress,
+} from "../src/views/activity-popover";
 
 describe("Unified Background Activity Center (renderActivityPopover)", () => {
   it("renders idle state with 3 core service queues and all 4 quick-jump footer buttons", () => {
@@ -101,6 +104,33 @@ describe("Unified Background Activity Center (renderActivityPopover)", () => {
     const fill = host.querySelector(".pf-act-progress-fill") as HTMLElement;
     expect(fill).not.toBeNull();
     expect(fill.style.width).toBe("19%");
+    const pause = host.querySelector(
+      '[data-pf-testid="pf-status-pause-embed"]'
+    );
+    expect(
+      updateActivityProgress(host, [
+        {
+          kind: "embed",
+          label: "构建向量索引",
+          current: 476,
+          total: 952,
+        },
+      ])
+    ).toBe(true);
+    expect(fill.style.width).toBe("50%");
+    expect(host.textContent).toContain("476/952");
+    expect(host.querySelector('[data-pf-testid="pf-status-pause-embed"]')).toBe(
+      pause
+    );
+    expect(
+      updateActivityProgress(host, [
+        {
+          kind: "embed",
+          label: "正在下载模型",
+          pausable: false,
+        },
+      ])
+    ).toBe(false);
 
     (
       host.querySelector(
@@ -187,5 +217,94 @@ describe("Unified Background Activity Center (renderActivityPopover)", () => {
     expect(onResumeEmbed).toHaveBeenCalledTimes(1);
     expect(onFeedFilterChange).toHaveBeenCalledWith("all");
     expect(onClearFeed).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers Resume for a manually paused OCR upgrade", () => {
+    const host = document.createElement("div");
+    const onResumeOcr = vi.fn();
+    renderActivityPopover(host, {
+      isZh: true,
+      paperCount: 12,
+      tasks: [],
+      syncErrorMessage: null,
+      ocrIncompleteCount: 0,
+      ocrPaused: true,
+      onResumeOcr,
+      embedPaused: false,
+      feed: [],
+      onPauseAll: vi.fn(),
+      onPauseEmbed: vi.fn(),
+      onResumeEmbed: vi.fn(),
+      onPauseOcr: vi.fn(),
+      onRepairOcr: vi.fn(),
+      onSyncNow: vi.fn(),
+      onClearFeed: vi.fn(),
+      onOpenCompanion: vi.fn(),
+      onOpenHub: vi.fn(),
+      onOpenSettings: vi.fn(),
+    });
+    expect(host.textContent).toContain("已暂停");
+    const resume = host.querySelector(
+      '[data-pf-testid="pf-status-resume-ocr"]'
+    ) as HTMLButtonElement;
+    expect(resume).not.toBeNull();
+    resume.click();
+    expect(onResumeOcr).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers Pause for a local-stream OCR task without a daemon jobId", () => {
+    const host = document.createElement("div");
+    const onPauseOcr = vi.fn();
+    const base = {
+      isZh: true,
+      paperCount: 12,
+      syncErrorMessage: null,
+      ocrIncompleteCount: 0,
+      embedPaused: false,
+      feed: [],
+      onPauseAll: vi.fn(),
+      onPauseEmbed: vi.fn(),
+      onResumeEmbed: vi.fn(),
+      onPauseOcr,
+      onRepairOcr: vi.fn(),
+      onSyncNow: vi.fn(),
+      onClearFeed: vi.fn(),
+      onOpenCompanion: vi.fn(),
+      onOpenHub: vi.fn(),
+      onOpenSettings: vi.fn(),
+    };
+    renderActivityPopover(host, {
+      ...base,
+      tasks: [{ kind: "ocr", label: "解析全文", phase: "解析全文" }],
+    });
+    expect(
+      host.querySelector('[data-pf-testid="pf-status-pause-all"]')
+    ).not.toBeNull();
+    const pause = host.querySelector(
+      '[data-pf-testid="pf-status-pause-ocr"]'
+    ) as HTMLButtonElement;
+    expect(pause).not.toBeNull();
+    pause.click();
+    expect(onPauseOcr).toHaveBeenCalledWith("");
+
+    // Non-pausable (cancelling/terminal) tasks show no stop action.
+    const host2 = document.createElement("div");
+    renderActivityPopover(host2, {
+      ...base,
+      tasks: [
+        {
+          kind: "ocr",
+          label: "解析全文",
+          jobId: "job-1",
+          pausable: false,
+        },
+      ],
+    });
+    expect(
+      host2.querySelector('[data-pf-testid="pf-status-pause-ocr"]')
+    ).toBeNull();
+    expect(
+      host2.querySelector('[data-pf-testid="pf-status-pause-all"]')
+    ).toBeNull();
   });
 });

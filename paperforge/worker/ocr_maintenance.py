@@ -53,6 +53,22 @@ class OCRMaintenanceRow:
     has_meta: bool = False
     meta_unreadable: bool = False
     derived_stale: bool = False
+    in_library: bool = True
+    # SourceIdentity verdict: "" | no_pdf | pdf_missing | source_conflict
+    # | source_unknown.  Stamped by collect_maintenance_rows; stub rows
+    # without the attribute are treated as "" (source-ok) via getattr.
+    source_issue: str = ""
+    # Rust ocr_catalog facts (SQLite, read-only): salvage action
+    # (current|rebuild_derived_local|backfill_from_result_json|
+    # re_ocr_needed), quality_checked (red already rebuilt+rechecked
+    # this version -> quality_warning, not another rebuild), and the
+    # upgrade-failure isolation quarantine.
+    salvage_action: str = ""
+    quality_checked: bool = False
+    upgrade_isolated: bool = False
+    has_raw: bool = False
+    has_result_json: bool = False
+
     def __post_init__(self) -> None:
         df = self.compute_display_fields(
             status=self.status, health_overall=self.health,
@@ -76,9 +92,22 @@ class OCRMaintenanceRow:
         degraded_reasons: list[str] | None = None,
         submission_state: str = "",
         has_job_id: bool = False,
+        source_issue: str = "",
+        upgrade_isolated: bool = False,
     ) -> dict:
         """Map raw OCR state to display fields for the maintenance tab."""
-        is_degraded = health_overall in ("yellow", "red") or status == "done_degraded"
+        # Hard degradation (must-fix candidate) vs yellow quality warning:
+        # a yellow overall with no hard reasons and a done status is a
+        # usable result carrying a warning — never a rebuild mandate.
+        is_hard_degraded = (
+            status == "done_degraded"
+            or health_overall == "red"
+            or bool(degraded_reasons)
+        )
+        is_degraded = is_hard_degraded
+        is_quality_warning = (
+            not is_hard_degraded and health_overall == "yellow" and status == "done"
+        )
 
         if submission_state == "submitting" and not has_job_id and status not in ("done", "done_degraded"):
             return dict(
@@ -92,6 +121,37 @@ class OCRMaintenanceRow:
                 visible_in_maintenance=True,
                 show_in_base=True,
             )
+
+        # Source defects outrank every repair action: no rebuild/retry
+        # may consume a conflicting or unverifiable source.
+        if source_issue in ("source_conflict", "source_unknown"):
+            return dict(display_action="review_source", display_label="来源需核查",
+                        display_label_key="",
+                        display_reason="源文件证据冲突或无法验证，请核查 Zotero 附件后重新同步",
+                        display_reason_key="source_issue",
+                        display_group="action_needed", display_severity="actionable",
+                        visible_in_maintenance=True, show_in_base=True)
+        if source_issue == "pdf_missing":
+            return dict(display_action="add_pdf", display_label="补充 PDF",
+                        display_label_key="",
+                        display_reason="Zotero 已记录 PDF 附件，但文件缺失，请重新下载或同步",
+                        display_reason_key="pdf_missing",
+                        display_group="external_action", display_severity="external",
+                        visible_in_maintenance=True, show_in_base=True)
+        if source_issue == "no_pdf":
+            return dict(display_action="add_pdf", display_label="补充 PDF",
+                        display_label_key="",
+                        display_reason="请去 Zotero 添加 PDF 文件",
+                        display_reason_key="",
+                        display_group="external_action", display_severity="external",
+                        visible_in_maintenance=False, show_in_base=True)
+        if upgrade_isolated:
+            return dict(display_action="review_source", display_label="隔离待查",
+                        display_label_key="",
+                        display_reason="升级多次失败已隔离，自动处理停止；请检查原因后恢复",
+                        display_reason_key="upgrade_isolated",
+                        display_group="action_needed", display_severity="actionable",
+                        visible_in_maintenance=True, show_in_base=True)
 
         if status in ("pending",):
             return dict(display_action="none", display_label="等待处理", display_label_key="",
@@ -117,6 +177,13 @@ class OCRMaintenanceRow:
                         display_reason_key="maintenance_reason_legacy",
                         display_group="legacy_optional", display_severity="optional",
                         visible_in_maintenance=True, show_in_base=True)
+        if is_quality_warning:
+            return dict(display_action="none", display_label="已完成",
+                        display_label_key="",
+                        display_reason="质量告警（黄色），结果可用，无需重建",
+                        display_reason_key="quality_warning",
+                        display_group="hidden", display_severity="normal",
+                        visible_in_maintenance=False, show_in_base=True)
         if is_degraded and can_rebuild:
             return dict(display_action="rebuild_result", display_label="重建结果",
                         display_label_key="",
@@ -202,6 +269,12 @@ class OCRMaintenanceRow:
             "fulltext_path": _safe_str(self.fulltext_path),
             "structured_content_hash": _safe_str(self.structured_content_hash),
             "derived_stale": bool(self.derived_stale),
+            "source_issue": _safe_str(getattr(self, "source_issue", "")),
+            "salvage_action": _safe_str(getattr(self, "salvage_action", "")),
+            "quality_checked": bool(getattr(self, "quality_checked", False)),
+            "upgrade_isolated": bool(getattr(self, "upgrade_isolated", False)),
+            "has_raw": bool(getattr(self, "has_raw", False)),
+            "has_result_json": bool(getattr(self, "has_result_json", False)),
         }
 
 
@@ -264,7 +337,12 @@ def _error_stage(meta: dict) -> str:
     return str(meta.get("error_stage", "") or "")
 
 
-def _can_rebuild(meta: dict, has_raw: bool, has_source_meta: bool, has_structured: bool = False) -> bool:
+def _can_rebuild(
+    meta: dict, has_raw: bool, has_source_meta: bool, has_structured: bool = False,
+    source_issue: str = "", has_result_json: bool = False,
+) -> bool:
+    if source_issue:
+        return False
     status = str(meta.get("ocr_status", "") or "").lower()
     if status in ("running", "pending", "nopdf", "blocked"):
         return False
@@ -272,6 +350,11 @@ def _can_rebuild(meta: dict, has_raw: bool, has_source_meta: bool, has_structure
         stage = _error_stage(meta)
         if stage in ("submit", "poll", "upload", "ocr_parse"):
             return False
+    # Result-only papers (no raw/structured yet) rebuild via the
+    # worker's backfill_from_result path — structured blocks are an
+    # OUTPUT of that rebuild, not a precondition.
+    if has_result_json:
+        return True
     # Legacy OCR (no structured blocks, no derived_version) cannot be rebuilt
     if not has_structured and not meta.get("derived_version"):
         return False
@@ -285,12 +368,100 @@ def _can_redo(meta: dict) -> bool:
     return True
 
 
-def _recommended_action(meta: dict, has_raw: bool, has_source_meta: bool) -> str:
+def is_hard_degraded_row(row) -> bool:
+    """Hard (must-fix) degradation vs yellow quality warning.
+
+    Yellow-only health with a done status and no hard reasons is a
+    usable result — a warning, not a rebuild mandate."""
+    if str(getattr(row, "status", "") or "").lower() == "done_degraded":
+        return True
+    if str(getattr(row, "health", "") or "").lower() == "red":
+        return True
+    return bool(getattr(row, "degraded_reasons", None))
+
+
+def is_quality_warning_row(row) -> bool:
+    return (
+        str(getattr(row, "status", "") or "").lower() == "done"
+        and str(getattr(row, "health", "") or "").lower() == "yellow"
+        and not is_hard_degraded_row(row)
+    )
+
+
+def rebuild_required(row, *, lineage_incomplete: bool = False, explicit: bool = False) -> bool:
+    """THE unified derived-rebuild candidate predicate (registry +
+    probe share it).
+
+    Auto (``explicit=False``, scope=all / probe counts): in-library,
+    source-verified (any source_issue blocks), rebuildable, not
+    upgrade-isolated, salvage != re_ocr_needed, and a real defect
+    (derived stale / unreadable meta / done_incomplete / hard
+    degradation / lineage incomplete).  Yellow quality warnings,
+    quality_checked reds, and historical (non-library) directories
+    are never candidates.
+
+    Explicit (``explicit=True``, Rust-dispatched derived_only /
+    backfill key lists): the Rust rule hit is trusted even when
+    derived_stale is False or only result.json exists — but source
+    conflict, upgrade isolation, terminal statuses, and
+    already-current salvage still re-verify here; the worker
+    re-checks the source again at execution."""
+    if not getattr(row, "in_library", True):
+        return False
+    if getattr(row, "upgrade_isolated", False):
+        return False
+    salvage = str(getattr(row, "salvage_action", "") or "")
+    if salvage == "re_ocr_needed":
+        return False
+    issue = str(getattr(row, "source_issue", "") or "")
+    status = str(getattr(row, "status", "") or "").lower()
+    hard = is_hard_degraded_row(row)
+    # Red already rebuilt + rechecked this version: quality warning.
+    already_checked = bool(getattr(row, "quality_checked", False)) and hard
+    if already_checked and not getattr(row, "derived_stale", False) and not lineage_incomplete:
+        return False
+
+    if explicit:
+        if issue == "source_conflict":
+            return False
+        if status in ("running", "queued", "processing", "blocked", "nopdf"):
+            return False
+        if status == "pending" and not getattr(row, "has_result_json", False):
+            return False
+        material = bool(
+            getattr(row, "has_raw", False)
+            or getattr(row, "has_result_json", False)
+            or getattr(row, "can_rebuild", False)
+        )
+        if not material:
+            return False
+        # NOTE: salvage=="current" only proves files exist, not that
+        # rules/versions/quality are current — a Rust rule hit
+        # (incl. yellow health) is trusted here.  quality_checked
+        # reds were excluded above; the worker re-verifies source.
+        return True
+
+    if not getattr(row, "can_rebuild", False):
+        return False
+    if issue:
+        return False
+    if getattr(row, "derived_stale", False) or getattr(row, "meta_unreadable", False):
+        return True
+    if status == "done_incomplete":
+        return True
+    if lineage_incomplete:
+        return True
+    return hard
+
+
+def _recommended_action(meta: dict, has_raw: bool, has_source_meta: bool, source_issue: str = "") -> str:
     """T9 (#170): UI PROJECTION — per-paper maintenance label for the OCR
     Workspace.  The SINGLE producer of materialization-repair INTENTS is
     reconcile (#159); ``"rebuild"`` here projects the derived-stale facet
     (ocr.rebuild_derived), ``"redo"`` the raw/OCR defect (ocr.run).  Never
     emits an action wire."""
+    if source_issue:
+        return ""
     version = _detect_version(meta, has_raw, has_source_meta)
     status = str(meta.get("ocr_status", "") or "").lower()
     sub_state = str(meta.get("submission_state", "") or "").lower()
@@ -318,6 +489,118 @@ def _recommended_action(meta: dict, has_raw: bool, has_source_meta: bool) -> str
 
     return ""
 
+
+def _source_issue_for(vault: Path, key: str, _fn=None) -> str:
+    """Single-key verdict (compat seam); batch callers must use
+    _source_issues_batch so the library loads once, not per key."""
+    fn = _fn
+    if fn is None:
+        try:
+            from paperforge.worker.ocr_source import source_issue as fn  # type: ignore
+        except ImportError:
+            return ""
+    try:
+        return str(fn(vault, key) or "")
+    except Exception:  # noqa: BLE001
+        return "source_unknown"
+
+
+def _source_issues_batch(vault: Path, keys) -> dict[str, str] | None:
+    """Batch verdicts via SourceIdentity (index/locks loaded ONCE).
+
+    None = module absent (legacy vaults keep prior behaviour); other
+    failures fail closed per key as source_unknown."""
+    key_list = [str(k) for k in keys]
+    if not key_list:
+        return {}
+    try:
+        from paperforge.worker.ocr_source import source_issues
+    except ImportError:
+        return None
+    try:
+        result = source_issues(vault, key_list)
+        return {
+            k: (str(result.get(k) or "") if k in result else "source_unknown")
+            for k in key_list
+        }
+    except Exception:  # noqa: BLE001
+        return {k: "source_unknown" for k in key_list}
+
+
+def catalog_facts(vault: Path, keys) -> dict[str, dict]:
+    """Read-only ocr_catalog facts for *keys* (one query, chunked):
+    salvage_action + plan_facts_json{source_issue,quality_checked,...}
+    + upgrade-isolation columns.  Missing DB/table/rows -> {}."""
+    import json as _json
+    import sqlite3
+
+    key_list = sorted({str(k) for k in keys})
+    if not key_list:
+        return {}
+    try:
+        from paperforge.config import paperforge_paths
+
+        db_path = paperforge_paths(vault)["paperforge"] / "indexes" / "paperforge.db"
+    except Exception:  # noqa: BLE001
+        return {}
+    if not db_path.exists():
+        return {}
+    try:
+        sig = ""
+        try:
+            from paperforge.integrations.pfocr.engine import compute_target_upgrade_sig
+
+            sig = compute_target_upgrade_sig()
+        except Exception:  # noqa: BLE001
+            sig = ""
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ocr_catalog'"
+            ).fetchone()
+            if not has_table:
+                return {}
+            out: dict[str, dict] = {}
+            for i in range(0, len(key_list), 500):
+                chunk = key_list[i : i + 500]
+                marks = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"SELECT zotero_key, salvage_action, plan_facts_json,"
+                    f" upgrade_failed_sig, upgrade_error_class, upgrade_retry_count, ocr_status"
+                    f" FROM ocr_catalog WHERE zotero_key IN ({marks})",
+                    chunk,
+                ).fetchall()
+                for key, salvage, plan_raw, failed_sig, err_class, retries, ocr_status in rows:
+                    plan: dict = {}
+                    try:
+                        parsed = _json.loads(plan_raw or "{}")
+                        if isinstance(parsed, dict):
+                            plan = parsed
+                    except Exception:  # noqa: BLE001
+                        plan = {}
+                    isolated = bool(
+                        sig
+                        and failed_sig == sig
+                        and (
+                            int(retries or 0) >= 3
+                            or str(err_class or "") in ("permanent", "user_drift", "cache_corrupt")
+                        )
+                    )
+                    out[str(key)] = {
+                        "salvage_action": str(salvage or ""),
+                        "plan": plan,
+                        "upgrade_isolated": isolated,
+                        "ocr_status": str(ocr_status or ""),
+                    }
+            return out
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — catalog is an accelerator, never a gate on reads
+        return {}
+
+# Internal alias (same-file callers/tests).
+_catalog_facts = catalog_facts
+
 _compute_display_fields = OCRMaintenanceRow.compute_display_fields
 
 
@@ -335,10 +618,26 @@ def compute_maintenance_manifest(vault: Path) -> dict[str, str]:
     if not ocr_root or not ocr_root.exists():
         return {}
 
+    _paper_dirs = [p for p in sorted(ocr_root.iterdir()) if p.is_dir()]
+    _all_keys = [p.name for p in _paper_dirs]
+    # One batch + one catalog query for the whole manifest — never a
+    # per-key library load.  Catalog plan_facts wins when present
+    # (interactive read-only accelerator); batch fills the rest.
+    _catalog = _catalog_facts(vault, _all_keys)
+    _missing = [
+        k for k in _all_keys
+        if "source_issue" not in _catalog.get(k, {}).get("plan", {})
+    ]
+    _batch = _source_issues_batch(vault, _missing) or {}
+
+    def _issue_for(key: str) -> str:
+        plan = _catalog.get(key, {}).get("plan", {})
+        if "source_issue" in plan:
+            return str(plan.get("source_issue") or "")
+        return str(_batch.get(key, "source_unknown" if _batch else ""))
+
     manifest = {}
-    for paper_dir in sorted(ocr_root.iterdir()):
-        if not paper_dir.is_dir():
-            continue
+    for paper_dir in _paper_dirs:
         key = paper_dir.name
         artifacts = artifact_paths_for_root(ocr_root, key)
         meta = read_json(artifacts.meta_json) if artifacts.meta_json.exists() else {}
@@ -352,8 +651,15 @@ def compute_maintenance_manifest(vault: Path) -> dict[str, str]:
         has_structured = artifacts.blocks_structured.exists()
         version = _detect_version(meta, has_structured, has_raw)
         can_redo = _can_redo(meta)
-        can_rebuild = _can_rebuild(meta, has_raw, has_source_meta, has_structured)
-        rec_action = _recommended_action(meta, has_raw, has_source_meta)
+        _issue = _issue_for(key)
+        _fact = _catalog.get(key, {})
+        _isolated = bool(_fact.get("upgrade_isolated"))
+        can_rebuild = _can_rebuild(
+            meta, has_raw, has_source_meta, has_structured,
+            source_issue=_issue,
+            has_result_json=artifacts.result_json.exists(),
+        )
+        rec_action = _recommended_action(meta, has_raw, has_source_meta, source_issue=_issue)
 
         submission_state = str(meta.get("submission_state", "") or "").lower()
         has_job_id = bool(str(meta.get("ocr_job_id", "") or "").strip())
@@ -367,6 +673,8 @@ def compute_maintenance_manifest(vault: Path) -> dict[str, str]:
             degraded_reasons=health.get("degraded_reasons", []) or [],
             submission_state=submission_state,
             has_job_id=has_job_id,
+            source_issue=_issue,
+            upgrade_isolated=_isolated,
         )
 
         err_summary = _error_summary(meta)
@@ -384,6 +692,10 @@ def compute_maintenance_manifest(vault: Path) -> dict[str, str]:
             str(health.get("degraded_reasons", [])),
             submission_state,
             str(has_job_id),
+            _issue,
+            str(_fact.get("salvage_action", "")),
+            str(_isolated),
+            str(bool(_fact.get("plan", {}).get("quality_checked"))),
         ])
         manifest[key] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -417,6 +729,24 @@ def collect_maintenance_rows(
     target_keys = existing | canonical.keys()
     if keys is not None:
         target_keys = target_keys & set(keys)
+    # One catalog query + one batch source load for ALL canonical
+    # target keys (never per-key): catalog plan_facts source_issue
+    # wins when present; the batch fills gaps.  Historical keys get
+    # no verdict (excluded downstream by in_library).
+    _catalog = _catalog_facts(vault, sorted(target_keys & canonical.keys()))
+    _missing = [
+        k for k in sorted(target_keys & canonical.keys())
+        if "source_issue" not in _catalog.get(k, {}).get("plan", {})
+    ]
+    _batch = _source_issues_batch(vault, _missing) or {}
+
+    def _issue_for(key: str) -> str:
+        if key not in canonical:
+            return ""
+        plan = _catalog.get(key, {}).get("plan", {})
+        if "source_issue" in plan:
+            return str(plan.get("source_issue") or "")
+        return str(_batch.get(key, "source_unknown" if _batch else ""))
 
     for key in sorted(target_keys):
         entry = canonical.get(key, {})
@@ -482,8 +812,13 @@ def collect_maintenance_rows(
                 title = ""
         if not title:
             title = entry.get("title") or key
+        _issue = _issue_for(key)
+        _fact = _catalog.get(key, {})
+        _plan = _fact.get("plan", {}) if isinstance(_fact, dict) else {}
+        _has_result = artifacts.result_json.exists()
         row = OCRMaintenanceRow(
             key=key,
+            in_library=key in canonical,
             title=_short_title(title),
             title_full=_safe_str(title),
             status=status,
@@ -500,8 +835,11 @@ def collect_maintenance_rows(
             error_summary=_error_summary(meta),
             error_stage=_error_stage(meta),
             can_redo=_can_redo({**meta, "ocr_status": status}),
-            can_rebuild=_can_rebuild(meta, has_raw, has_source_meta, has_structured),
-            recommended_action=_recommended_action(meta, has_raw, has_source_meta),
+            can_rebuild=_can_rebuild(
+                meta, has_raw, has_source_meta, has_structured,
+                source_issue=_issue, has_result_json=_has_result,
+            ),
+            recommended_action=_recommended_action(meta, has_raw, has_source_meta, source_issue=_issue),
             structured_content_hash=meta.get("structured_content_hash", ""),
         )
         row_status = status
@@ -513,7 +851,15 @@ def collect_maintenance_rows(
             degraded_reasons=degraded_reasons,
             submission_state=str(meta.get("submission_state", "") or "").lower(),
             has_job_id=bool(str(meta.get("ocr_job_id", "") or "").strip()),
+            source_issue=_issue,
+            upgrade_isolated=bool(_fact.get("upgrade_isolated")),
         )
+        row.source_issue = _issue
+        row.salvage_action = str(_fact.get("salvage_action", "") or "")
+        row.quality_checked = bool(_plan.get("quality_checked"))
+        row.upgrade_isolated = bool(_fact.get("upgrade_isolated"))
+        row.has_raw = has_raw
+        row.has_result_json = _has_result
         row.display_action = df["display_action"]
         row.display_label = df["display_label"]
         row.display_label_key = df.get("display_label_key", "")

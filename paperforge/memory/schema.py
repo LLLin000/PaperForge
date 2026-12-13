@@ -386,6 +386,7 @@ CREATE TABLE IF NOT EXISTS ocr_catalog (
     upgrade_error_code    TEXT NOT NULL DEFAULT '',
     upgrade_error_msg     TEXT NOT NULL DEFAULT '',
     upgrade_failed_sig    TEXT NOT NULL DEFAULT '',
+    plan_facts_json       TEXT NOT NULL DEFAULT '',
     upgrade_retry_count   INTEGER NOT NULL DEFAULT 0,
     updated_at            TEXT NOT NULL
 );
@@ -501,6 +502,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         ("upgrade_error_code", "TEXT NOT NULL DEFAULT ''"),
         ("upgrade_error_msg", "TEXT NOT NULL DEFAULT ''"),
         ("upgrade_failed_sig", "TEXT NOT NULL DEFAULT ''"),
+        ("plan_facts_json", "TEXT NOT NULL DEFAULT ''"),
         ("upgrade_retry_count", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if col_name not in existing_ocr_cols:
