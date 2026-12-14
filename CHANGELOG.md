@@ -6,6 +6,14 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.36] - 2026-12-14
+
+### Standards-Audit Patch: Restored PDF/Control CSS, Protocol Hardening & Performance Correction
+
+- **CSS Restorations**: Restored PDF annotation color/kind rules (highlights, agent variants, underline/strikethrough/area/textbox/note), PF-scoped checkbox/select/input styling (with working checked fill), button press transitions and scrollbars; fixed contrast on status detail and citation-key chip; fixed narrow right-sidebar search dock segmented buttons and 2-column snapshot pills.
+- **Protocol & Deep Links**: Sanitize `obsidian://paperforge` params (control chars, length caps, positive-int page, ann allowlist); escape PDF annotation IDs in selectors (`CSS.escape`); `open-companion` falls back to snapshot rows when local index cache is unbuilt; skillSync skips signature on partial errors and honors `PAPERFORGE_HOME`.
+- **Reliability/Perf**: Fixed `journal_metrics` SQLite cache wrong path + unclosed connection; removed net-negative Rust `table_columns` cache (kept PRAGMAs/mmap/`citation_key`); added bounded retry to state-seq watcher on transient read failures.
+
 ## [2.0.35] - 2026-12-14
 
 ### Right-Sidebar Companion, `[@` Citation Completion & Full-Stack Performance Slimming

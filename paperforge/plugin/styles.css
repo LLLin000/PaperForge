@@ -237,6 +237,7 @@ body.pf-theme-obsidian,
 /* Scoped UI typography & box-sizing consistency across every PaperForge view/modal */
 :is(
   .pf-settings-shell,
+  .pf-gallery-root,
   .pf-base-view-root,
   .pf-ob-bases-view-mount,
   .paperforge-status-panel,
@@ -253,6 +254,7 @@ body.pf-theme-obsidian,
 
 :is(
     .pf-settings-shell,
+    .pf-gallery-root,
     .pf-base-view-root,
     .pf-ob-bases-view-mount,
     .paperforge-status-panel,
@@ -308,6 +310,55 @@ body.pf-theme-obsidian,
 }
 .workspace-split.mod-right-split .paperforge-status-panel .pf-search-seg-btn {
   min-width: 0;
+}
+/* Search drawer: the dock shrink-wraps to the 44px orb, so the drawer's
+   cqw width collapses and the segmented labels clip. Stretching the open
+   dock lets the drawer take 100% of the panel width instead. */
+.workspace-split.mod-right-split
+  .paperforge-status-panel
+  .pf-search-dock.is-open {
+  align-self: stretch;
+}
+.workspace-split.mod-right-split .paperforge-status-panel .pf-search-drawer {
+  width: min(340px, 100%);
+}
+.workspace-split.mod-right-split
+  .paperforge-status-panel
+  .pf-search-mode-segmented {
+  width: 100%;
+  min-width: 0;
+}
+.workspace-split.mod-right-split .paperforge-status-panel .pf-search-seg-btn {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Snapshot pills: the triple-class flex rule (~line 10157) outranks the
+   @container 2-col grid, squeezing 4 pills across at 300px. */
+.workspace-split.mod-right-split
+  .paperforge-status-panel
+  .paperforge-snapshot-pills.paperforge-snapshot-pills.paperforge-snapshot-pills {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.workspace-split.mod-right-split
+  .paperforge-status-panel
+  .paperforge-snapshot-pill.paperforge-snapshot-pill.paperforge-snapshot-pill {
+  min-width: 0;
+  border-right: 1px solid var(--pf-border);
+}
+.workspace-split.mod-right-split
+  .paperforge-status-panel
+  .paperforge-snapshot-pill.paperforge-snapshot-pill.paperforge-snapshot-pill:nth-child(
+    2n
+  ) {
+  border-right: none;
+}
+.workspace-split.mod-right-split
+  .paperforge-status-panel
+  .paperforge-snapshot-pill.paperforge-snapshot-pill.paperforge-snapshot-pill:nth-child(
+    -n + 2
+  ) {
+  border-bottom: 1px solid var(--pf-border);
 }
 
 /* ── Shared AsterLab Structural Primitives ── */
@@ -3648,7 +3699,9 @@ body.pf-theme-obsidian,
 
 .paperforge-status-detail {
   font-size: 13px;
-  color: var(--text-faint);
+  /* --pf-text-muted: >=6:1 on light/dark preset surfaces (see tokens);
+     --text-faint was 3.04:1 light / failed axe color-contrast. */
+  color: var(--pf-text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -8207,6 +8260,169 @@ label.pf-kit-switch
   background-color: rgba(250, 219, 95, 0.78);
 }
 
+/* Restored annotation colors/kinds (purge dropped these dynamic-class
+   rules). Order matters: kind rules follow color rules at equal
+   specificity so transparent underline/strike and textbox/note/area
+   fills win; hl-agent color variants carry higher specificity. */
+.pf-pdf-ann-box.pf-pdf-ann--yellow {
+  background: rgba(255, 232, 117, 0.62);
+}
+.pf-pdf-ann-box.pf-pdf-ann--yellow.is-ann-hover {
+  background: rgba(255, 224, 71, 0.8);
+}
+.pf-pdf-ann-box.pf-pdf-ann--green {
+  background: rgba(167, 243, 208, 0.58);
+}
+.pf-pdf-ann-box.pf-pdf-ann--green.is-ann-hover {
+  background: rgba(134, 239, 172, 0.76);
+}
+.pf-pdf-ann-box.pf-pdf-ann--blue {
+  background: rgba(186, 230, 253, 0.62);
+}
+.pf-pdf-ann-box.pf-pdf-ann--blue.is-ann-hover {
+  background: rgba(147, 197, 253, 0.78);
+}
+.pf-pdf-ann-box.pf-pdf-ann--pink {
+  background: rgba(251, 207, 232, 0.6);
+}
+.pf-pdf-ann-box.pf-pdf-ann--pink.is-ann-hover {
+  background: rgba(249, 168, 212, 0.78);
+}
+.pf-pdf-ann-box.pf-pdf-ann--red {
+  background: rgba(254, 202, 202, 0.6);
+}
+.pf-pdf-ann-box.pf-pdf-ann--red.is-ann-hover {
+  background: rgba(252, 165, 165, 0.78);
+}
+.pf-pdf-ann-box.pf-pdf-ann--purple {
+  background: rgba(221, 214, 254, 0.58);
+}
+.pf-pdf-ann-box.pf-pdf-ann--purple.is-ann-hover {
+  background: rgba(196, 181, 253, 0.78);
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--textbox,
+.pf-pdf-ann-box.pf-pdf-ann-kind--note,
+.pf-pdf-ann-box.pf-pdf-ann-kind--area {
+  mix-blend-mode: normal;
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--underline {
+  background: transparent;
+  border-bottom: 2px solid var(--pf-accent, #5b45c9);
+  border-radius: 0;
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--underline.pf-pdf-ann--yellow {
+  border-bottom-color: #eab308;
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--underline.pf-pdf-ann--green {
+  border-bottom-color: #22c55e;
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--underline.pf-pdf-ann--blue {
+  border-bottom-color: #3b82f6;
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--underline.pf-pdf-ann--pink {
+  border-bottom-color: #ec4899;
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--underline.pf-pdf-ann--red {
+  border-bottom-color: #d64545;
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--strikethrough {
+  background: transparent;
+  background-image: linear-gradient(
+    to bottom,
+    transparent calc(50% - 1px),
+    currentColor calc(50% - 1px),
+    currentColor calc(50% + 1px),
+    transparent calc(50% + 1px)
+  );
+  color: #d64545;
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--area {
+  background: rgba(91, 69, 201, 0.08);
+  border: 1.5px dashed var(--pf-accent, var(--interactive-accent));
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--textbox {
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(28, 27, 25, 0.14);
+  padding: 2px 5px;
+  font-size: 13px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--note.pf-pdf-ann-kind--note.pf-pdf-ann-kind--note {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--pf-radius-control);
+  background: #fde047;
+  color: #1c1b19;
+  border: 1px solid rgba(28, 27, 25, 0.18);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.16);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--yellow {
+  background: rgba(254, 240, 138, 0.44);
+  border-bottom-color: rgba(202, 138, 4, 0.8);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--yellow[data-ann-line-idx="0"] {
+  box-shadow: -3px 0 0 -0.5px rgba(202, 138, 4, 0.84);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--yellow.is-ann-hover {
+  background: rgba(253, 224, 71, 0.58);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--green {
+  background: rgba(167, 243, 208, 0.36);
+  border-bottom-color: rgba(22, 163, 74, 0.8);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--green[data-ann-line-idx="0"] {
+  box-shadow: -3px 0 0 -0.5px rgba(22, 163, 74, 0.84);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--green.is-ann-hover {
+  background: rgba(134, 239, 172, 0.52);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--blue {
+  background: rgba(186, 230, 253, 0.36);
+  border-bottom-color: rgba(37, 99, 235, 0.78);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--blue[data-ann-line-idx="0"] {
+  box-shadow: -3px 0 0 -0.5px rgba(37, 99, 235, 0.82);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--blue.is-ann-hover {
+  background: rgba(147, 197, 253, 0.5);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--red {
+  background: rgba(254, 202, 202, 0.38);
+  border-bottom-color: rgba(214, 69, 69, 0.82);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--red[data-ann-line-idx="0"] {
+  box-shadow: -3px 0 0 -0.5px rgba(214, 69, 69, 0.85);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--red.is-ann-hover {
+  background: rgba(252, 165, 165, 0.52);
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--area.pf-pdf-hl-agent {
+  border: 1.5px dashed rgba(109, 86, 216, 0.82);
+  border-radius: 4px;
+  background: rgba(109, 86, 216, 0.06);
+  box-shadow: none;
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--area.pf-pdf-hl-agent.pf-pdf-ann--blue {
+  border-color: rgba(37, 99, 235, 0.82);
+  background: rgba(37, 99, 235, 0.06);
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--area.pf-pdf-hl-agent.pf-pdf-ann--red {
+  border-color: rgba(214, 69, 69, 0.85);
+  background: rgba(214, 69, 69, 0.06);
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--area.pf-pdf-hl-agent.pf-pdf-ann--green {
+  border-color: rgba(22, 163, 74, 0.82);
+  background: rgba(22, 163, 74, 0.06);
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--area.pf-pdf-hl-agent.pf-pdf-ann--yellow {
+  border-color: rgba(202, 138, 4, 0.82);
+  background: rgba(202, 138, 4, 0.07);
+}
+
 .pf-pdf-ann-box.is-flash {
   outline: 2.5px solid var(--pf-accent, var(--interactive-accent));
   outline-offset: 2px;
@@ -8847,8 +9063,7 @@ label.pf-kit-switch
   .pf-pdf-split-dot.pf-pdf-split-dot.pf-pdf-split-dot,
   .pf-pdf-prov-badge.pf-pdf-prov-badge.pf-pdf-prov-badge,
   .pf-pdf-ann-agent-badge.pf-pdf-ann-agent-badge.pf-pdf-ann-agent-badge,
-  .pf-pdf-ann-fig-badge.pf-pdf-ann-fig-badge.pf-pdf-ann-fig-badge,
-  .paperforge-status-pill.paperforge-status-pill.paperforge-status-pill {
+  .pf-pdf-ann-fig-badge.pf-pdf-ann-fig-badge.pf-pdf-ann-fig-badge {
     corner-shape: round;
   }
 }
@@ -20374,8 +20589,12 @@ body.theme-dark.pf-theme-obsidian,
   font-family: var(--font-monospace);
   font-size: 0.78em;
   font-weight: 600;
-  color: var(--interactive-accent);
+  /* Accent-on-accent-tint failed axe contrast with runtime accents;
+     --text-normal on the tint is >=13:1 in light and dark. */
+  color: var(--text-normal);
   background: color-mix(in srgb, var(--interactive-accent) 12%, transparent);
+  border: 1px solid
+    color-mix(in srgb, var(--interactive-accent) 45%, transparent);
   padding: 1px 6px;
   border-radius: 4px;
 }
@@ -20396,4 +20615,196 @@ body.theme-dark.pf-theme-obsidian,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ── Restored native form controls (dead-CSS purge dropped these scoped
+   :is() rules; .pf-ocr-workspace scope dropped as prototypes-only,
+   .pf-module-detail kept: live in settings.ts). Doubled class patterns
+   match the base checkbox rule's specificity so :hover/:checked/
+   :indeterminate actually win the cascade; checked/indeterminate use
+   the background shorthand so the accent fill is not shadowed by the
+   base `background: var(--pf-surface)` shorthand. ── */
+:is(
+    .pf-base-view-root.pf-base-view-root,
+    .paperforge-status-panel.paperforge-status-panel,
+    .paperforge-modal.paperforge-modal,
+    .pf-control-center.pf-control-center,
+    .pf-setup-journey.pf-setup-journey
+  )
+  input[type="checkbox"]:not(.pf-switch.pf-switch):not(
+    .pf-kit-switch-input.pf-kit-switch-input
+  ) {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border-radius: 4.5px;
+  border: 1.5px solid var(--pf-border-strong);
+  background: var(--pf-surface);
+  box-shadow: var(--pf-well-inset);
+  cursor: pointer;
+  flex-shrink: 0;
+  vertical-align: middle;
+  transition:
+    background-color 140ms var(--pf-ease-out),
+    border-color 140ms var(--pf-ease-out),
+    transform 160ms var(--pf-ease-overshoot);
+}
+
+:is(
+    .pf-base-view-root.pf-base-view-root,
+    .paperforge-status-panel.paperforge-status-panel,
+    .paperforge-modal.paperforge-modal,
+    .pf-control-center.pf-control-center,
+    .pf-setup-journey.pf-setup-journey
+  )
+  input[type="checkbox"]:not(.pf-switch.pf-switch):not(
+    .pf-kit-switch-input.pf-kit-switch-input
+  ):hover {
+  border-color: var(--pf-text-subtle);
+}
+
+:is(
+    .pf-base-view-root.pf-base-view-root,
+    .paperforge-status-panel.paperforge-status-panel,
+    .paperforge-modal.paperforge-modal,
+    .pf-control-center.pf-control-center,
+    .pf-setup-journey.pf-setup-journey
+  )
+  input[type="checkbox"]:not(.pf-switch.pf-switch):not(
+    .pf-kit-switch-input.pf-kit-switch-input
+  ):checked {
+  border-color: transparent;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23ffffff' stroke-width='2.1' stroke-linecap='round' stroke-linejoin='round' d='M3.7 8.4L6.7 11.3L12.5 4.8'/%3E%3C/svg%3E")
+      center / 13px 13px no-repeat,
+    linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, transparent 100%)
+      center / 100% 100% no-repeat;
+  background-color: var(--pf-accent);
+  box-shadow: var(--pf-primary-lift);
+}
+
+:is(
+    .pf-base-view-root.pf-base-view-root,
+    .paperforge-status-panel.paperforge-status-panel
+  )
+  input[type="checkbox"]:not(.pf-switch.pf-switch):not(
+    .pf-kit-switch-input.pf-kit-switch-input
+  ):indeterminate {
+  border-color: transparent;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' d='M4.2 8h7.6'/%3E%3C/svg%3E")
+      center / 13px 13px no-repeat,
+    linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, transparent 100%)
+      center / 100% 100% no-repeat;
+  background-color: var(--pf-accent);
+  box-shadow: var(--pf-primary-lift);
+}
+
+/* Custom macOS Pop-Up Selects */
+:is(
+    .pf-control-center.pf-control-center,
+    .pf-module-detail.pf-module-detail,
+    .pf-setup-journey.pf-setup-journey
+  )
+  select {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 28px 0 10px;
+  border-radius: var(--pf-radius-control);
+  border: 1px solid var(--pf-border-strong);
+  background-color: var(--pf-surface);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%235f5a52' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 4.5L6 2l2.5 2.5M3.5 7.5L6 10l2.5-2.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 11px 11px;
+  box-shadow: var(--pf-btn-lift);
+  color: var(--pf-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.theme-dark
+  :is(
+    .pf-control-center.pf-control-center,
+    .pf-module-detail.pf-module-detail,
+    .pf-setup-journey.pf-setup-journey
+  )
+  select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23a9a49a' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 4.5L6 2l2.5 2.5M3.5 7.5L6 10l2.5-2.5'/%3E%3C/svg%3E");
+}
+
+/* Recessed Text Inputs */
+:is(.pf-setup-journey.pf-setup-journey, .pf-module-detail.pf-module-detail)
+  :is(input[type="text"], input[type="password"], input[type="search"]) {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: var(--pf-radius-control);
+  border: 1px solid var(--pf-border);
+  background: var(--pf-elevated);
+  box-shadow: var(--pf-well-inset);
+  color: var(--pf-text);
+  font-size: 12.5px;
+  transition:
+    background-color 140ms var(--pf-ease-out),
+    border-color 140ms var(--pf-ease-out),
+    box-shadow 140ms var(--pf-ease-out);
+}
+
+:is(.pf-setup-journey.pf-setup-journey, .pf-module-detail.pf-module-detail)
+  :is(input[type="text"], input[type="password"], input[type="search"]):focus {
+  outline: none;
+  background: var(--pf-surface);
+  border-color: var(--pf-accent);
+  box-shadow: 0 0 0 3px var(--pf-accent-soft);
+}
+
+/* Button press feedback group. .pf-btn/.pf-action-btn/contextual keep
+   the existing translateY(1px) rule (~.pf-btn:active and the doubled
+   :is() group), so the scale group excludes them; the dead
+   .pf-segmented-item selector is dropped. */
+:is(
+  .pf-btn,
+  .pf-action-btn,
+  .pf-icon-btn,
+  .pf-pdf-icon-btn,
+  .paperforge-contextual-btn,
+  .paperforge-next-step-trigger,
+  .pf-memory-deeplink,
+  .pf-living-memory-chip,
+  .pf-activity-strip-link
+) {
+  transition:
+    background-color var(--pf-motion-micro),
+    border-color var(--pf-motion-micro),
+    color var(--pf-motion-micro),
+    box-shadow var(--pf-motion-micro),
+    transform var(--pf-motion-micro);
+}
+
+:is(
+    .pf-icon-btn,
+    .pf-pdf-icon-btn,
+    .paperforge-next-step-trigger,
+    .pf-memory-deeplink,
+    .pf-living-memory-chip,
+    .pf-activity-strip-link
+  ):active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Scoped fine scrollbars (live selectors only) */
+:is(.pf-kit-sidepeek-body, .pf-base-table-wrap)::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+:is(.pf-kit-sidepeek-body, .pf-base-table-wrap)::-webkit-scrollbar-thumb {
+  background: var(--pf-border-strong);
+  border-radius: 999px;
 }

@@ -149,6 +149,43 @@ export function computeSkillSyncSignature(input: {
   return `${input.pluginVersion}:${fp(input.hubSkillMd)}:${fp(input.agentInstalls)}`;
 }
 
+/** Sanitize untrusted `obsidian://paperforge?...` URI params before use. */
+export function sanitizePaperForgeProtocolParams(
+  params: { [key: string]: unknown } | null | undefined
+): {
+  action: string;
+  key: string;
+  query: string;
+  page: number | undefined;
+  annId: string | undefined;
+} {
+  const clean = (v: unknown, max: number): string =>
+    String(v ?? "")
+      .split("")
+      .filter((ch) => {
+        const c = ch.charCodeAt(0);
+        return c > 0x1f && c !== 0x7f;
+      })
+      .join("")
+      .trim()
+      .slice(0, max);
+  const action = clean(params?.action, 64);
+  const key = clean(params?.key, 128);
+  const query = clean(params?.q ?? params?.query, 512);
+  const rawPage = params?.page;
+  const pageNum =
+    rawPage === undefined || rawPage === null || rawPage === ""
+      ? NaN
+      : Number(rawPage);
+  const page =
+    Number.isFinite(pageNum) && Math.trunc(pageNum) > 0
+      ? Math.trunc(pageNum)
+      : undefined;
+  const annRaw = clean(params?.ann, 128);
+  const annId = /^[A-Za-z0-9_-]+$/.test(annRaw) ? annRaw : undefined;
+  return { action, key, query, page, annId };
+}
+
 export interface ActiveBackgroundTask {
   kind: "sync" | "ocr" | "embed" | "heal" | "runtime" | "index";
   label: string;
@@ -2252,23 +2289,15 @@ export default class PaperForgePlugin extends Plugin {
           if (skillSyncDone || !vaultBase || this._unloaded) return;
           skillSyncDone = true;
           const ptr = readRuntimePointer();
+          const pfHome = resolvePaperForgeHomeDir();
           const hubSkillMd = path.join(
-            os.homedir(),
-            ".paperforge",
+            pfHome,
             "skills",
             "paperforge",
             "SKILL.md"
           );
-          const agentRegFile = path.join(
-            os.homedir(),
-            ".paperforge",
-            "agent-installs.json"
-          );
-          const skillSyncSigFile = path.join(
-            os.homedir(),
-            ".paperforge",
-            ".skill-sync-sig.json"
-          );
+          const agentRegFile = path.join(pfHome, "agent-installs.json");
+          const skillSyncSigFile = path.join(pfHome, ".skill-sync-sig.json");
           const readOrNull = (p: string): Buffer | null => {
             try {
               return fs.existsSync(p) ? fs.readFileSync(p) : null;
@@ -2307,7 +2336,12 @@ export default class PaperForgePlugin extends Plugin {
               .then((res) => {
                 // Persist the signature only on success (hub present);
                 // failure leaves it stale so the next startup retries.
-                if (res?.hub_exists === false) return;
+                if (
+                  res?.hub_exists === false ||
+                  res?.ok === false ||
+                  (Array.isArray(res?.errors) && res.errors.length > 0)
+                )
+                  return;
                 try {
                   fs.writeFileSync(
                     skillSyncSigFile,
@@ -4397,30 +4431,29 @@ export default class PaperForgePlugin extends Plugin {
         .registerObsidianProtocolHandler === "function"
     ) {
       this.registerObsidianProtocolHandler("paperforge", (params) => {
-        const act = String(params?.action || "").trim();
-        const key = String(params?.key || "").trim();
-        const query = String(params?.q || params?.query || "").trim();
-        const page = params?.page ? Number(params.page) : undefined;
-        const annId = params?.ann ? String(params.ann) : undefined;
+        const {
+          action: act,
+          key,
+          query,
+          page,
+          annId,
+        } = sanitizePaperForgeProtocolParams(params);
         if (act === "open-pdf" && key) {
-          void this.openPaperPdf(key, {
-            page: Number.isFinite(page) ? page : undefined,
-            annId,
-          });
+          void this.openPaperPdf(key, { page, annId }).catch(() => undefined);
         } else if (act === "open-split" && key) {
-          void this.openPaperSplitReading(key);
+          void this.openPaperSplitReading(key).catch(() => undefined);
         } else if (act === "open-hub") {
-          void this.openLiteratureBase();
+          void this.openLiteratureBase().catch(() => undefined);
         } else if (act === "open-companion") {
           void PaperForgeStatusView.open(
             this as any,
             key ? { paperKey: key } : undefined
-          );
+          ).catch(() => undefined);
         } else if (act === "search") {
           void PaperForgeStatusView.open(
             this as any,
             query ? { query } : undefined
-          );
+          ).catch(() => undefined);
         }
       });
     }
@@ -4714,28 +4747,37 @@ export default class PaperForgePlugin extends Plugin {
     }
     if (!indexesDir || !fs.existsSync(indexesDir)) return;
     const seqFile = path.join(indexesDir, ".state-seq.json");
+    let retried = false;
     const scheduleRefresh = () => {
       if (this._stateSeqTimer) clearTimeout(this._stateSeqTimer);
+      retried = false;
       const isBatchBusy =
         this._ocrRunning ||
         this._autoSyncRunning ||
         (this._daemonJobs?.size ?? 0) > 0;
       const delayMs = isBatchBusy ? 600 : 150;
-      this._stateSeqTimer = setTimeout(() => {
+      const attempt = () => {
         this._stateSeqTimer = null;
         try {
-          if (!fs.existsSync(seqFile)) return;
+          if (!fs.existsSync(seqFile)) throw new Error("state-seq missing");
           const { seq } = JSON.parse(fs.readFileSync(seqFile, "utf-8")) as {
             seq?: unknown;
           };
+          retried = false;
           if (typeof seq !== "number" || seq === this._lastStateSeq) return;
           // The last-write-only signal cannot describe every changed row.
           this.getClient().invalidateCache();
-          void this.refreshBaseSnapshot();
+          void this.refreshBaseSnapshot().catch(() => undefined);
         } catch {
-          // Ignore transient partial/locked read during atomic replace
+          // Transient partial/locked read during atomic replace: retry once
+          // so the final state update is not lost forever.
+          if (!retried && !this._unloaded) {
+            retried = true;
+            this._stateSeqTimer = setTimeout(attempt, 400);
+          }
         }
-      }, delayMs);
+      };
+      this._stateSeqTimer = setTimeout(attempt, delayMs);
     };
     try {
       this._stateSeqWatcher = fs.watch(indexesDir, (_event, filename) => {

@@ -10,6 +10,25 @@ import {
   loadPdfJs,
 } from "obsidian";
 
+function escapeAnnIdForSelector(id: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    try {
+      return CSS.escape(id);
+    } catch {
+      // fall through to manual escaping
+    }
+  }
+  return id.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function queryAllSafe(root: Element, selector: string): HTMLElement[] {
+  try {
+    return Array.from(root.querySelectorAll(selector)) as HTMLElement[];
+  } catch {
+    return [];
+  }
+}
+
 function resolveMenuClass(): (new () => obsidian.Menu) | null {
   try {
     const mod = (obsidian as unknown as Record<string, unknown>)["Menu"];
@@ -4219,9 +4238,10 @@ export class PaperForgePdfView extends ItemView {
     ann: PdfAnnotationDto
   ): void {
     el.addEventListener("mouseenter", () => {
-      layer
-        .querySelectorAll(`[data-ann-id="${ann.ann_id}"]`)
-        .forEach((node) => node.classList.add("is-ann-hover"));
+      queryAllSafe(
+        layer,
+        `[data-ann-id="${escapeAnnIdForSelector(ann.ann_id)}"]`
+      ).forEach((node) => node.classList.add("is-ann-hover"));
       if (ann.comment?.trim() && ann.kind !== "visual") {
         if (this._hoverHideTimer) {
           clearTimeout(this._hoverHideTimer);
@@ -4235,9 +4255,10 @@ export class PaperForgePdfView extends ItemView {
       }
     });
     el.addEventListener("mouseleave", () => {
-      layer
-        .querySelectorAll(`[data-ann-id="${ann.ann_id}"]`)
-        .forEach((node) => node.classList.remove("is-ann-hover"));
+      queryAllSafe(
+        layer,
+        `[data-ann-id="${escapeAnnIdForSelector(ann.ann_id)}"]`
+      ).forEach((node) => node.classList.remove("is-ann-hover"));
       if (this._hoverShowTimer) {
         clearTimeout(this._hoverShowTimer);
         this._hoverShowTimer = null;
@@ -5799,11 +5820,11 @@ export class PaperForgePdfView extends ItemView {
     this._evictDistantCanvases(page);
 
     if (annId && el) {
-      const overlayBoxes = Array.from(
-        el.querySelectorAll(
-          `.pf-pdf-overlay-layer [data-ann-id="${annId}"], .pf-pdf-margin-card[data-ann-id="${annId}"]`
-        )
-      ) as HTMLElement[];
+      const escAnnId = escapeAnnIdForSelector(annId);
+      const overlayBoxes = queryAllSafe(
+        el,
+        `.pf-pdf-overlay-layer [data-ann-id="${escAnnId}"], .pf-pdf-margin-card[data-ann-id="${escAnnId}"]`
+      );
       const firstBox = overlayBoxes[0];
       if (firstBox) {
         firstBox.scrollIntoView?.({ behavior: "smooth", block: "center" });

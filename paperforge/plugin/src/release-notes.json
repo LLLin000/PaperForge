@@ -1,6 +1,27 @@
 {
   "versions": [
     {
+      "version": "2.0.36",
+      "date": "2026-12-14",
+      "title": "规范对照审计补丁 · 恢复 PDF 批注与控件样式 · 协议/深链加固 · 性能回退修正",
+      "breaking_or_migration": [],
+      "new_features": [],
+      "fixes": [
+        "恢复被死 CSS 清理误删的 PDF 批注盒样式：六种高亮颜色与悬停态、下划线/删除线/区域/文本框/便签及 agent 批注变体；恢复 PF 作用域原生复选框（含正确的选中填充与勾选图标）、下拉/文本输入框、按钮按压动效与滚动条样式",
+        "无障碍对比度修复：.paperforge-status-detail 与引用补全 citekey 胶囊在浅色/深色主题下均达到 4.5:1 以上；窄侧栏（300px）搜索 dock 分段按钮不再被压成 21px，统计胶囊改为两列网格不溢出",
+        "协议边界加固：obsidian://paperforge 对 key/q/ann/page 做控制字符剥离、长度上限、页码正整数截断与 ann ID 白名单校验；PDF 批注定位 selector 使用 CSS.escape 并安全兜底，消除恶意/异常 ann 导致的未捕获异常",
+        "修复本地索引尚未构建时 obsidian://paperforge?action=open-companion&key=... 误报“未找到论文”：查找逻辑在快照行存在时直接回退到快照数据",
+        "修复 Agent 技能同步部分失败（errors 非空 / ok=false）仍写入签名导致永不重试的问题，并统一遵循 PAPERFORGE_HOME 路径",
+        "修复 journal_metrics 写入 SQLite 缓存时误传 vault 目录且连接未关闭导致期刊指标永不落库的问题",
+        "移除实测为负收益的 Rust table_columns 缓存（保留只读连接 PRAGMA/mmap 与快照 citation_key 字段），恢复单次 PRAGMA table_info 快路径",
+        "state-seq 文件监听在瞬时读/解析失败时增加一次有界重试，避免丢失最终状态更新"
+      ],
+      "recommended_actions": [
+        "重载插件后可直接检查 PDF 批注颜色/类型、Base 复选框与设置中心输入框样式是否恢复",
+        "无需手动迁移；期刊指标与技能同步将在后续触发时自行补写"
+      ]
+    },
+    {
       "version": "2.0.35",
       "date": "2026-12-14",
       "title": "右侧栏科研伴读 · `[@` 引用补全 · 全链路性能瘦身与 SQLite/Rust 查询优化",

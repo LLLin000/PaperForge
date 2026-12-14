@@ -116,7 +116,10 @@ vi.mock("obsidian", () => {
 });
 
 import { ACTIONS, VIEW_TYPE_UI_GALLERY } from "../src/constants";
-import PaperForgePlugin, { computeSkillSyncSignature } from "../src/main";
+import PaperForgePlugin, {
+  computeSkillSyncSignature,
+  sanitizePaperForgeProtocolParams,
+} from "../src/main";
 
 describe("ACTIONS", () => {
   it("has exactly 5 entries", () => {
@@ -551,5 +554,71 @@ describe("computeSkillSyncSignature", () => {
         agentInstalls: Buffer.from(agents, "utf-8"),
       })
     ).toBe(present);
+  });
+});
+
+describe("sanitizePaperForgeProtocolParams", () => {
+  const ctrl = String.fromCharCode(0x00, 0x01, 0x1f, 0x7f);
+
+  it("strips ASCII control chars and trims", () => {
+    const out = sanitizePaperForgeProtocolParams({
+      action: ` open-pdf${ctrl}`,
+      key: `${ctrl} ABC123 `,
+      q: `a${ctrl}b`,
+    });
+    expect(out.action).toBe("open-pdf");
+    expect(out.key).toBe("ABC123");
+    expect(out.query).toBe("ab");
+  });
+
+  it("caps key/query/ann lengths", () => {
+    const out = sanitizePaperForgeProtocolParams({
+      key: "k".repeat(200),
+      q: "q".repeat(600),
+      ann: "a".repeat(200),
+    });
+    expect(out.key).toHaveLength(128);
+    expect(out.query).toHaveLength(512);
+    expect(out.annId).toHaveLength(128);
+  });
+
+  it("rejects invalid ann ids and accepts valid ones", () => {
+    expect(
+      sanitizePaperForgeProtocolParams({ ann: 'x"]oops' }).annId
+    ).toBeUndefined();
+    expect(
+      sanitizePaperForgeProtocolParams({ ann: "a b" }).annId
+    ).toBeUndefined();
+    expect(sanitizePaperForgeProtocolParams({ ann: "Ann_1-2" }).annId).toBe(
+      "Ann_1-2"
+    );
+  });
+
+  it("requires a finite positive integer page", () => {
+    expect(sanitizePaperForgeProtocolParams({ page: "3.9" }).page).toBe(3);
+    expect(
+      sanitizePaperForgeProtocolParams({ page: "0" }).page
+    ).toBeUndefined();
+    expect(
+      sanitizePaperForgeProtocolParams({ page: "-2" }).page
+    ).toBeUndefined();
+    expect(
+      sanitizePaperForgeProtocolParams({ page: "abc" }).page
+    ).toBeUndefined();
+    expect(
+      sanitizePaperForgeProtocolParams({ page: "Infinity" }).page
+    ).toBeUndefined();
+  });
+
+  it("returns empty action for missing/blank params", () => {
+    const out = sanitizePaperForgeProtocolParams({});
+    expect(out.action).toBe("");
+    expect(out.key).toBe("");
+    expect(out.page).toBeUndefined();
+    expect(out.annId).toBeUndefined();
+    expect(sanitizePaperForgeProtocolParams(null).action).toBe("");
+    expect(
+      sanitizePaperForgeProtocolParams({ action: `  ${ctrl} ` }).action
+    ).toBe("");
   });
 });

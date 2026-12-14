@@ -4442,6 +4442,8 @@ export class PaperForgeClient {
   /** Fast Rust auto-update across all registered external Agent Skill copies (`skill-sync-all`). */
   async skillSyncAll(): Promise<{
     hub_exists?: boolean;
+    ok?: boolean;
+    errors?: string[];
     updated?: number;
     up_to_date?: number;
     customized_preserved?: number;

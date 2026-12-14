@@ -20,6 +20,7 @@ import sqlite3
 import time
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 from paperforge.core.io import read_json
@@ -185,7 +186,7 @@ def _write_sqlite_cache(
         if not db_path.is_file():
             return
         with WriterLock(vault, timeout=2.0):
-            with get_connection(vault) as conn:
+            with closing(get_connection(db_path)) as conn:
                 _ensure_journal_metrics_table(conn)
                 now = time.time()
                 for k in {key, normalize_journal_key(journal_name, "")} - {""}:
