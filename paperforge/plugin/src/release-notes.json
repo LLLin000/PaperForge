@@ -1,6 +1,33 @@
 {
   "versions": [
     {
+      "version": "2.0.35",
+      "date": "2026-12-14",
+      "title": "右侧栏科研伴读 · `[@` 引用补全 · 全链路性能瘦身与 SQLite/Rust 查询优化",
+      "breaking_or_migration": [
+        "引用补全与“插入引用”现在插入标准引用 token `[@citekey]`（缺少 citekey 时回退 `[@zotero_key]`），不再插入 `[[笔记]]` 双链；需要插入笔记双链请使用快速切换的打开笔记模式",
+        "外观切换命令保留在 Obsidian 命令面板与插件内部统一命令面板中，既有快捷键绑定继续有效"
+      ],
+      "new_features": [
+        "科研面板默认停靠右侧边栏（优先使用 Obsidian ensureSideLeaf），与笔记/PDF 并排伴读；窄侧栏下 OCR 统计网格自动变为两列、搜索栏不溢出且搜索模式按钮不折行",
+        "写作时输入 `[@` 即时检索文献并按 citation_key / zotero_key 前缀匹配，回车插入真实引用；代码块、frontmatter、行内代码与公式内自动不触发；快照为空时自动刷新后补全",
+        "新增 `obsidian://paperforge?action=open-companion&key=...` 与 `action=search&q=...` 深链；Markdown 编辑器右键菜单新增 PaperForge: Insert Citation",
+        "性能瘦身：生产构建彻底剥离 UI Gallery 与开发命令；移除样式表/i18n 死代码与死词条；Python SQLite 连接统一启用 busy_timeout/temp_store/cache_size 与 WAL 下 synchronous=NORMAL；Rust 只读查询启用 mmap 缓存与有界 table_columns 缓存"
+      ],
+      "fixes": [
+        "恢复被误删的全局字体与表单盒模型样式规则（设置中心、Base、PDF、快速切换与弹窗的控件排版恢复一致）",
+        "恢复四个外观切换命令到 Obsidian 命令面板，修复老用户快捷键静默失效；文档与技术手册同步更新",
+        "修复 Agent 技能同步签名忽略新接入 Agent、部分失败仍写入签名以及依赖守护进程下载分支的问题",
+        "修复 `[@` 引用补全无法按 citekey 命中、选中后插入 wikilink 而非引用、非正文上下文误触发的问题",
+        "修复 Rust table_columns 缓存对同路径重建数据库返回旧列的风险并补齐回归测试；验证 Windows 只读 mmap 下数据库文件可正常替换",
+        "右侧栏深链未知论文显示本地化提示；修复窄侧栏搜索模式按钮换行"
+      ],
+      "recommended_actions": [
+        "重载 Obsidian 插件后，可点击左侧 Ribbon 图标查看右侧栏伴读面板，并在任意 Markdown 笔记中输入 `[@` 体验引用补全",
+        "若之前为外观切换命令绑定过快捷键，升级后可直接继续使用"
+      ]
+    },
+    {
       "version": "2.0.6",
       "date": "2026-11-24",
       "title": "极致低占用与零卡顿性能优化 · 消除启动阻塞与后台泄漏",

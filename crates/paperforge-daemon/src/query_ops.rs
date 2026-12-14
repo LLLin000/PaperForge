@@ -54,6 +54,7 @@ pub fn open_readonly_db(db_path: &Path) -> Option<Connection> {
     )
     .ok()?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(1500));
+    let _ = conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000; PRAGMA mmap_size=67108864;");
     Some(conn)
 }
 
@@ -84,16 +85,81 @@ struct DbPaperRow {
     do_ocr: Option<bool>,
     analyze: Option<bool>,
     collections: Option<Vec<Value>>,
+    citation_key: String,
 }
 
+fn table_columns_cache_key(
+    conn: &Connection,
+    table: &str,
+) -> Option<(String, i64, String, String)> {
+    let main_path = {
+        let mut stmt = conn.prepare("PRAGMA database_list").ok()?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .ok()?;
+        let mut found = None;
+        for row in rows.flatten() {
+            if row.0 == "main" {
+                found = Some(row.1);
+                break;
+            }
+        }
+        found?
+    };
+    // Skip caching for :memory: DBs (empty main path) so unit tests never collide.
+    if main_path.is_empty() {
+        return None;
+    }
+    let schema_version: i64 = conn
+        .query_row("PRAGMA schema_version", [], |r| r.get(0))
+        .ok()?;
+    // Include the table's CREATE SQL: a replacement DB at the same path can
+    // share schema_version yet have different columns (alter updates sql too).
+    let table_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name=?1 AND type IN ('table','view')",
+            [table],
+            |r| r.get(0),
+        )
+        .ok()?;
+    if table_sql.is_empty() {
+        return None;
+    }
+    Some((main_path, schema_version, table.to_string(), table_sql))
+}
+
+
 pub(crate) fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, i64, String, String), Vec<String>>>,
+    > = std::sync::OnceLock::new();
+    let cache = || CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = table_columns_cache_key(conn, table);
+    if let Some(k) = &key {
+        if let Ok(map) = cache().lock() {
+            if let Some(cols) = map.get(k) {
+                return cols.clone();
+            }
+        }
+    }
     let sql = format!("PRAGMA table_info({table})");
-    conn.prepare(&sql)
+    let cols: Vec<String> = conn
+        .prepare(&sql)
         .and_then(|mut st| {
             let rows = st.query_map([], |r| r.get::<_, String>(1))?;
             Ok(rows.flatten().collect())
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(k) = key {
+        if let Ok(mut map) = cache().lock() {
+            // ponytail: bounded at 64 entries; clear-all eviction, upgrade to LRU if churn matters.
+            if map.len() >= 64 {
+                map.clear();
+            }
+            map.insert(k, cols.clone());
+        }
+    }
+    cols
 }
 
 fn file_mtime_len(p: &Path) -> (u64, u64) {
@@ -233,7 +299,7 @@ pub fn handle_base_snapshot_with_bg(
                 }
             };
             let sql = format!(
-                "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM papers",
+                "SELECT zotero_key, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM papers",
                 sel("title"),
                 sel("first_author"),
                 sel("year"),
@@ -250,6 +316,7 @@ pub fn handle_base_snapshot_with_bg(
                 sel_opt_text("collections_json"),
                 sel("paper_root"),
                 sel("pdf_path"),
+                sel("citation_key"),
             );
             if let Ok(mut st) = conn.prepare(&sql) {
                 if let Ok(rows) = st.query_map([], |r| {
@@ -285,6 +352,7 @@ pub fn handle_base_snapshot_with_bg(
                             collections,
                             paper_root: r.get::<_, String>(15).unwrap_or_default(),
                             pdf_path: r.get::<_, String>(16).unwrap_or_default(),
+                            citation_key: r.get::<_, String>(17).unwrap_or_default(),
                         },
                     ))
                 }) {
@@ -983,6 +1051,7 @@ pub fn handle_base_snapshot_with_bg(
             key.clone(),
             json!({
                 "zotero_key": key,
+                "citation_key": pick_db_first(db_p.map(|p| p.citation_key.as_str()), "citation_key", ""),
                 "title": resolved_title,
                 "first_author": pick_db_first(db_p.map(|p| p.first_author.as_str()), "first_author", ""),
                 "year": pick_db_first(db_p.map(|p| p.year.as_str()), "year", ""),
@@ -3120,5 +3189,110 @@ mod heavy_cutover_tests {
         assert!(!vault.join("System/PaperForge/ocr").exists());
         assert!(pending_cleared(&vault));
         let _ = fs::remove_dir_all(&vault);
+    }
+}
+
+#[cfg(test)]
+mod table_columns_cache_tests {
+    use super::*;
+
+    #[test]
+    fn table_columns_returns_fresh_columns_after_alter_table() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pf_table_columns_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("probe.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("CREATE TABLE probe (a TEXT)", []).unwrap();
+
+        let before = table_columns(&conn, "probe");
+        assert_eq!(before, vec!["a".to_string()]);
+
+        conn.execute("ALTER TABLE probe ADD COLUMN b TEXT", [])
+            .unwrap();
+
+        let after = table_columns(&conn, "probe");
+        assert_eq!(after, vec!["a".to_string(), "b".to_string()]);
+
+        drop(conn);
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn uniq_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pf_table_columns_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn table_columns_returns_fresh_columns_after_file_replacement() {
+        // Regression: replacement DB at same path with equal schema_version
+        // but different columns must not return stale cached columns.
+        let dir = uniq_dir("replace");
+        let db_path = dir.join("probe.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("CREATE TABLE probe (a TEXT)", []).unwrap();
+            assert_eq!(table_columns(&conn, "probe"), vec!["a".to_string()]);
+        }
+        let b_path = dir.join("probe_b.db");
+        {
+            let conn = Connection::open(&b_path).unwrap();
+            conn.execute("CREATE TABLE probe (a TEXT, b TEXT)", [])
+                .unwrap();
+        }
+        fs::rename(&b_path, &db_path).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(
+            table_columns(&conn, "probe"),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        drop(conn);
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn readonly_mmap_connection_can_be_dropped_and_file_replaced() {
+        // Empirical Windows check: mmap_size on a readonly connection must
+        // not block replacing/removing the DB file after the conn is dropped.
+        let dir = uniq_dir("mmap");
+        let db_path = dir.join("probe.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("CREATE TABLE probe (a TEXT)", []).unwrap();
+        }
+        let repl_path = dir.join("probe_repl.db");
+        {
+            let conn = Connection::open(&repl_path).unwrap();
+            conn.execute("CREATE TABLE probe (a TEXT, b TEXT)", [])
+                .unwrap();
+        }
+        {
+            let conn = open_readonly_db(&db_path).expect("readonly conn");
+            let mmap: i64 = conn
+                .query_row("PRAGMA mmap_size", [], |r| r.get(0))
+                .unwrap_or(0);
+            assert_eq!(mmap, 67108864);
+        } // dropped here
+        fs::rename(&repl_path, &db_path).unwrap();
+        assert!(db_path.is_file());
+        fs::remove_file(&db_path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

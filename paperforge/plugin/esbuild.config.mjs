@@ -8,11 +8,29 @@ const pkg = JSON.parse(
 );
 const minEngineVersion = String(pkg.minEngineVersion || pkg.version || "");
 
+const stripDevGalleryPlugin = {
+  name: "strip-dev-gallery",
+  setup(build) {
+    if (!prod) return;
+    build.onResolve({ filter: /views\/ui-gallery$/ }, () => ({
+      path: "virtual:strip-dev-gallery",
+      namespace: "strip-dev-gallery",
+    }));
+    build.onLoad({ filter: /.*/, namespace: "strip-dev-gallery" }, () => ({
+      contents:
+        "export class PaperForgeGalleryView { static async open() { return null; } }",
+      loader: "js",
+    }));
+  },
+};
+
 await esbuild.build({
   entryPoints: ["src/main.ts"],
   bundle: true,
+  plugins: [stripDevGalleryPlugin],
   define: {
     "process.env.PF_MIN_ENGINE_VERSION": JSON.stringify(minEngineVersion),
+    "process.env.PF_INCLUDE_GALLERY": JSON.stringify(prod ? "0" : "1"),
   },
   external: [
     "obsidian",

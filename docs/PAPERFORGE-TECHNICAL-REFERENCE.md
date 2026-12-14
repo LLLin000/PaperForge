@@ -3,7 +3,7 @@
 
 # PaperForge 全量技术参考手册（Compiled Technical Reference）
 
-> **版本**：`2.0.34` | **章节数**：`15` | **分册指纹**：`sha256:b9d9e40ab26c81ba`
+> **版本**：`2.0.35` | **章节数**：`15` | **分册指纹**：`sha256:d0db3878871bf290`
 >
 > 本文档由 `scripts/build_technical_reference.py` 从 `docs/handbook/01`–`14` 自动汇编而成，供维护者与 AI Agent 作为单文件全景检索底本使用。所有结构、字段、CLI、Probe、Action 与 SQLite Schema 均有自动化同步门禁 `tests/test_technical_docs_sync.py` 与源码双向锁定。
 
@@ -3827,7 +3827,7 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | `paperforge-status-panel` | 打开 PaperForge Companion 面板 | `PaperForgeStatusView.open` |
 | `paperforge-open-literature-base` | 打开 `Literature Hub.base` 或回退 Companion | `openLiteratureBase()` |
-| `open-ui-gallery` | 打开 AsterLab UI Gallery & Design System | `PaperForgeGalleryView.open` |
+| `open-ui-gallery` | 打开 AsterLab UI Gallery & Design System（仅开发构建注册；生产构建通过 `PF_INCLUDE_GALLERY=0` 剥离命令与视图） | `PaperForgeGalleryView.open` |
 | `focus-companion-search` | 聚焦 Companion 搜索框 | 打开面板后 `view._searchInput?.focus()` |
 | `open-paper-split-reading` | 当前 PDF 或笔记一键垂直分栏精读 | `resolvePaperContext` -> `openPaperSplitReading` |
 | `paperforge-sync` | 同步 Zotero 文献库与生成规范笔记 | `client.sync()`（Stream / Action 队列） |
@@ -3843,11 +3843,17 @@ sequenceDiagram
 | `paperforge-ocr-current-paper` | 对当前文献执行单篇 OCR | `requestOcrRun()` |
 | `paperforge-build-embeddings` | 构建向量检索索引 | `PaperForgeClient` (`embed` / Settings 跳转) |
 | `paperforge-open-settings` | 打开 PaperForge Control Center 设置页 | `app.setting.openTabById` |
-| `paperforge-cycle-theme` / `paperforge-cycle-density` / `paperforge-toggle-liquid-glass` / `paperforge-toggle-reduce-motion` | 快速切换外观主题、密度、液态玻璃与减弱动画 | 更新 `settings` 并应用 `body` 类 |
+| `paperforge-cycle-theme` / `paperforge-cycle-density` / `paperforge-toggle-liquid-glass` / `paperforge-toggle-reduce-motion` | 快速切换外观主题、密度、液态玻璃与减弱动画（已注册为 Obsidian 命令以兼容既有 hotkeys，并镜像到内部统一命令面板） | 更新 `settings` 并应用 `body` 类（`cycleUiThemeMode` / `cycleUiDensity` / `toggleLiquidGlass` / `toggleReduceMotion`） |
 | `paperforge-check-orphans` | 扫描并清理孤儿文献工作区 | `PaperForgeOrphanModal` |
 
 > [!NOTE]
 > `constants.ts` 中定义的 `paperforge-ocr-redo` 在 `main.ts` 命令注册循环中被刻意跳过（属于内部调度入口，不暴露给普通用户命令面板）。
+
+**当前已发布行为补充**：
+
+- **Research 面板默认右侧边栏**：`PaperForgeStatusView.open` 默认经 `getRightLeaf(false)` 在右侧边栏打开 Companion，右侧叶子不可用时回退普通标签页。
+- **`[@` 引用补全**：Markdown 编辑器中输入 `[@` 触发 `PaperForgeCitationSuggest`（`registerEditorSuggest`），按 citation key 补全并插入 `[@key]`；编辑器右键菜单的「Insert Citation」仅在 Markdown 文件（`extension === "md"`）出现。
+- **外部协议 `obsidian://paperforge`**：除既有 `open-pdf` / `open-split` / `open-hub` 外，`action=open-companion`（可选 `key`）打开 Companion 面板，`action=search`（`q`/`query`）打开 Companion 并预填搜索词。
 
 #### 5.2 子进程环境变量注入与清理规则 (`paperforgeEnrichedEnv` & `stripCredentialEnv`)
 

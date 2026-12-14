@@ -3,6 +3,7 @@ import type { ProbeEnvelope } from "./client/probe-types";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { createHash } from "crypto";
 import {
   Plugin,
   Notice,
@@ -90,6 +91,7 @@ import { PaperForgeStatusView } from "./views/dashboard";
 import { PaperForgeBasesView } from "./views/paperforge-base-view";
 import { PaperForgeQuickSwitcherModal } from "./views/quick-switcher";
 import { openVaultFileSafely } from "./views/paper-interactions";
+import { PaperForgeCitationSuggest } from "./views/citation-suggest";
 import { PaperForgeGalleryView } from "./views/ui-gallery";
 import { DeepSearchSessionStore } from "./views/deep-search-session";
 import { OcrPaperDiagnosticModal } from "./views/ocr-diagnostic-modal";
@@ -129,6 +131,23 @@ import {
   type OcrUpgradesReportDto,
 } from "./client";
 import { dumpTrace, setTraceEnabled } from "./client/trace";
+
+/** Content fingerprint for the skill-sync short-circuit: plugin version plus
+ * SHA-256 of hub SKILL.md and agent-installs.json bytes (missing = "missing").
+ * Pure/testable; callers pass file contents (or null when absent). */
+export function computeSkillSyncSignature(input: {
+  pluginVersion: string;
+  hubSkillMd?: Buffer | string | null;
+  agentInstalls?: Buffer | string | null;
+}): string {
+  const fp = (v: Buffer | string | null | undefined) =>
+    v == null
+      ? "missing"
+      : createHash("sha256")
+          .update(typeof v === "string" ? Buffer.from(v, "utf-8") : v)
+          .digest("hex");
+  return `${input.pluginVersion}:${fp(input.hubSkillMd)}:${fp(input.agentInstalls)}`;
+}
 
 export interface ActiveBackgroundTask {
   kind: "sync" | "ocr" | "embed" | "heal" | "runtime" | "index";
@@ -1797,10 +1816,12 @@ export default class PaperForgePlugin extends Plugin {
       (leaf) => new PaperForgePdfView(leaf, this)
     );
 
-    this.registerView(
-      VIEW_TYPE_UI_GALLERY,
-      (leaf) => new PaperForgeGalleryView(leaf, this)
-    );
+    if (process.env.PF_INCLUDE_GALLERY !== "0") {
+      this.registerView(
+        VIEW_TYPE_UI_GALLERY,
+        (leaf) => new PaperForgeGalleryView(leaf, this)
+      );
+    }
 
     const regBases = (
       this as unknown as {
@@ -1912,13 +1933,15 @@ export default class PaperForgePlugin extends Plugin {
         void this.openLiteratureBase();
       },
     });
-    this.addCommand({
-      id: "open-ui-gallery",
-      name: t("cmd_open_ui_gallery") || "Open UI Gallery & Design System",
-      callback: () => {
-        void this.openUiGallery();
-      },
-    });
+    if (process.env.PF_INCLUDE_GALLERY !== "0") {
+      this.addCommand({
+        id: "open-ui-gallery",
+        name: t("cmd_open_ui_gallery") || "Open UI Gallery & Design System",
+        callback: () => {
+          void this.openUiGallery();
+        },
+      });
+    }
     this.addCommand({
       id: "focus-companion-search",
       name: t("cmd_focus_companion") || "Focus Companion search",
@@ -2098,6 +2121,15 @@ export default class PaperForgePlugin extends Plugin {
       },
     });
 
+    if (
+      typeof (this as { registerEditorSuggest?: unknown })
+        .registerEditorSuggest === "function"
+    ) {
+      this.registerEditorSuggest(
+        new PaperForgeCitationSuggest(this.app, this as any)
+      );
+    }
+
     this._registerExtendedCommands();
 
     this._setupEcosystemHooks();
@@ -2212,6 +2244,84 @@ export default class PaperForgePlugin extends Plugin {
           })
           .catch(() => undefined);
 
+        // Skill sync is independent of the daemon binary download/swap:
+        // it only needs vaultBase + the client. Runs at most once per
+        // startup (flag-guarded); `force` is set when the binary swapped.
+        let skillSyncDone = false;
+        const runSkillSyncCheck = (forceSync: boolean) => {
+          if (skillSyncDone || !vaultBase || this._unloaded) return;
+          skillSyncDone = true;
+          const ptr = readRuntimePointer();
+          const hubSkillMd = path.join(
+            os.homedir(),
+            ".paperforge",
+            "skills",
+            "paperforge",
+            "SKILL.md"
+          );
+          const agentRegFile = path.join(
+            os.homedir(),
+            ".paperforge",
+            "agent-installs.json"
+          );
+          const skillSyncSigFile = path.join(
+            os.homedir(),
+            ".paperforge",
+            ".skill-sync-sig.json"
+          );
+          const readOrNull = (p: string): Buffer | null => {
+            try {
+              return fs.existsSync(p) ? fs.readFileSync(p) : null;
+            } catch {
+              return null;
+            }
+          };
+          const hubBytes = readOrNull(hubSkillMd);
+          const agentBytes = readOrNull(agentRegFile);
+          const wantSkillSig = computeSkillSyncSignature({
+            pluginVersion,
+            hubSkillMd: hubBytes,
+            agentInstalls: agentBytes,
+          });
+          let prevSkillSig = "";
+          try {
+            if (fs.existsSync(skillSyncSigFile)) {
+              const sigObj = JSON.parse(
+                fs.readFileSync(skillSyncSigFile, "utf-8")
+              ) as { sig?: unknown };
+              prevSkillSig = typeof sigObj?.sig === "string" ? sigObj.sig : "";
+            }
+          } catch {
+            prevSkillSig = "";
+          }
+          if (ptr && !hubBytes) {
+            void this.getClient()
+              .skillSyncHub()
+              .catch(() => undefined);
+          } else if (
+            (forceSync || prevSkillSig !== wantSkillSig) &&
+            agentBytes
+          ) {
+            void this.getClient()
+              .skillSyncAll()
+              .then((res) => {
+                // Persist the signature only on success (hub present);
+                // failure leaves it stale so the next startup retries.
+                if (res?.hub_exists === false) return;
+                try {
+                  fs.writeFileSync(
+                    skillSyncSigFile,
+                    JSON.stringify({ sig: wantSkillSig }),
+                    "utf-8"
+                  );
+                } catch {
+                  // non-fatal cache write
+                }
+              })
+              .catch(() => undefined);
+          }
+        };
+
         this._startupDaemonCheckPending = true;
         void ensureNativeDaemonDownloaded(pluginVersion, {
           checkVersionUpdate: true,
@@ -2263,32 +2373,16 @@ export default class PaperForgePlugin extends Plugin {
               this._settingTab?._refreshAllReadModels({ background: true });
               this._refreshSettingTabIfOpen();
             }
-            if (!downloadedBin || !vaultBase) {
+            if (!vaultBase) {
+              this._notifySettingTabDaemonSwapFinished();
+              return;
+            }
+            runSkillSyncCheck(swapped);
+            if (!downloadedBin) {
               this._notifySettingTabDaemonSwapFinished();
               return;
             }
             const ptr = readRuntimePointer();
-            const hubSkillMd = path.join(
-              os.homedir(),
-              ".paperforge",
-              "skills",
-              "paperforge",
-              "SKILL.md"
-            );
-            const agentRegFile = path.join(
-              os.homedir(),
-              ".paperforge",
-              "agent-installs.json"
-            );
-            if (ptr && !fs.existsSync(hubSkillMd)) {
-              void this.getClient()
-                .skillSyncHub()
-                .catch(() => undefined);
-            } else if (swapped || fs.existsSync(agentRegFile)) {
-              void this.getClient()
-                .skillSyncAll()
-                .catch(() => undefined);
-            }
             if (
               ptr &&
               pluginVersion &&
@@ -2330,6 +2424,7 @@ export default class PaperForgePlugin extends Plugin {
               runStartupHydration();
               this._refreshSettingTabIfOpen();
             }
+            runSkillSyncCheck(false);
             this._notifySettingTabDaemonSwapFinished();
           })
           .finally(() => {
@@ -4304,6 +4399,7 @@ export default class PaperForgePlugin extends Plugin {
       this.registerObsidianProtocolHandler("paperforge", (params) => {
         const act = String(params?.action || "").trim();
         const key = String(params?.key || "").trim();
+        const query = String(params?.q || params?.query || "").trim();
         const page = params?.page ? Number(params.page) : undefined;
         const annId = params?.ann ? String(params.ann) : undefined;
         if (act === "open-pdf" && key) {
@@ -4315,6 +4411,16 @@ export default class PaperForgePlugin extends Plugin {
           void this.openPaperSplitReading(key);
         } else if (act === "open-hub") {
           void this.openLiteratureBase();
+        } else if (act === "open-companion") {
+          void PaperForgeStatusView.open(
+            this as any,
+            key ? { paperKey: key } : undefined
+          );
+        } else if (act === "search") {
+          void PaperForgeStatusView.open(
+            this as any,
+            query ? { query } : undefined
+          );
         }
       });
     }
@@ -4371,8 +4477,60 @@ export default class PaperForgePlugin extends Plugin {
       if (typeof wsAny?.on === "function") {
         this.registerEvent(wsAny.on("file-menu", addPaperItems));
         this.registerEvent(
+          wsAny.on("files-menu", (menu, files: unknown[]) => {
+            if (!Array.isArray(files) || files.length === 0) return;
+            const keys: string[] = [];
+            for (const f of files) {
+              if (!(f instanceof TFile) || f.extension !== "md") continue;
+              const row = this._resolvePaperByPath(f.path);
+              if (row?.has_pdf && row.zotero_key) keys.push(row.zotero_key);
+            }
+            if (keys.length === 0) return;
+            const uniq = Array.from(new Set(keys));
+            const m = menu as {
+              addSeparator?: () => void;
+              addItem?: (cb: (item: any) => void) => void;
+            };
+            m.addSeparator?.();
+            m.addItem?.((item) => {
+              item
+                .setTitle(
+                  `PaperForge: ${t("base_run_selected_ocr")} (${uniq.length})`
+                )
+                .setIcon("play")
+                .onClick(
+                  () =>
+                    void this.requestOcrRun({
+                      kind: "papers",
+                      keys: uniq,
+                    })
+                );
+            });
+          })
+        );
+        this.registerEvent(
           wsAny.on("editor-menu", (menu, _editor, info) => {
-            addPaperItems(menu, (info as { file?: unknown } | undefined)?.file);
+            const file = (info as { file?: unknown } | undefined)?.file;
+            addPaperItems(menu, file);
+            // Insert Citation only makes sense in Markdown editors/files.
+            if (!(file instanceof TFile) || file.extension !== "md") return;
+            const m = menu as {
+              addItem?: (cb: (item: any) => void) => void;
+            };
+            m.addItem?.((item) => {
+              item
+                .setTitle(
+                  `PaperForge: ${t("cmd_insert_citation") || "Insert Citation"}`
+                )
+                .setIcon("quote-glyph")
+                .onClick(() => {
+                  new PaperForgeQuickSwitcherModal(
+                    this.app,
+                    this,
+                    "cite"
+                  ).open();
+                });
+            });
           })
         );
         this.registerEvent(
@@ -4558,6 +4716,11 @@ export default class PaperForgePlugin extends Plugin {
     const seqFile = path.join(indexesDir, ".state-seq.json");
     const scheduleRefresh = () => {
       if (this._stateSeqTimer) clearTimeout(this._stateSeqTimer);
+      const isBatchBusy =
+        this._ocrRunning ||
+        this._autoSyncRunning ||
+        (this._daemonJobs?.size ?? 0) > 0;
+      const delayMs = isBatchBusy ? 600 : 150;
       this._stateSeqTimer = setTimeout(() => {
         this._stateSeqTimer = null;
         try {
@@ -4572,7 +4735,7 @@ export default class PaperForgePlugin extends Plugin {
         } catch {
           // Ignore transient partial/locked read during atomic replace
         }
-      }, 150);
+      }, delayMs);
     };
     try {
       this._stateSeqWatcher = fs.watch(indexesDir, (_event, filename) => {
@@ -4946,13 +5109,18 @@ export default class PaperForgePlugin extends Plugin {
         icon: "layers" as const,
         run: () => void this.openLiteratureBase(),
       },
-      {
-        id: "open-ui-gallery",
-        title: t("cmd_open_ui_gallery") || "Open UI Gallery & Design System",
-        category: t("cmd_cat_appearance") || "Appearance",
-        icon: "palette" as const,
-        run: () => void this.openUiGallery(),
-      },
+      ...(process.env.PF_INCLUDE_GALLERY !== "0"
+        ? [
+            {
+              id: "open-ui-gallery",
+              title:
+                t("cmd_open_ui_gallery") || "Open UI Gallery & Design System",
+              category: t("cmd_cat_appearance") || "Appearance",
+              icon: "palette" as const,
+              run: () => void this.openUiGallery(),
+            },
+          ]
+        : []),
       {
         id: "focus-companion-search",
         title: t("cmd_focus_companion") || "Focus Companion search",
@@ -5081,6 +5249,7 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   async openUiGallery(): Promise<void> {
+    if (process.env.PF_INCLUDE_GALLERY === "0") return;
     await PaperForgeGalleryView.open(this as any);
   }
 

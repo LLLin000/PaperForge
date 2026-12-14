@@ -111,12 +111,15 @@ export function scorePaperQuickMatch(
   const journal = (row.journal || "").toLowerCase();
   const domain = (row.domain || "").toLowerCase();
   const key = (row.zotero_key || "").toLowerCase();
+  const citekey = (row.citation_key || "").toLowerCase();
 
   let totalScore = 0;
   for (const tok of tokens) {
     let bestTok = 0;
-    if (key === tok || year === tok) {
+    if (key === tok || citekey === tok || year === tok) {
       bestTok = Math.max(bestTok, 120);
+    } else if (citekey.startsWith(tok)) {
+      bestTok = Math.max(bestTok, 115);
     }
     if (title.startsWith(tok)) {
       bestTok = Math.max(bestTok, 110);
@@ -134,7 +137,7 @@ export function scorePaperQuickMatch(
     if (domain.includes(tok)) {
       bestTok = Math.max(bestTok, 45);
     }
-    if (key.includes(tok) || year.includes(tok)) {
+    if (key.includes(tok) || citekey.includes(tok) || year.includes(tok)) {
       bestTok = Math.max(bestTok, 60);
     }
     if (bestTok === 0) {
@@ -149,9 +152,27 @@ export function scorePaperQuickMatch(
   return totalScore;
 }
 
+/** Primary citekey for a row: citation_key when present, else the Zotero key. */
+export function citationKeyOf(row: BasePaperRowDto): string {
+  return row.citation_key || row.zotero_key || "";
+}
+
 /**
- * Format an Obsidian citation/wikilink for inserting into an active Markdown editor
- * or copying to the system clipboard.
+ * Real Pandoc/Better-BibTeX citation token for a row (citekey, else Zotero
+ * key). Falls back to the wikilink form only when neither key exists.
+ */
+export function formatCitationToken(row: BasePaperRowDto): string {
+  const key = citationKeyOf(row);
+  return key ? `[@${key}]` : formatPaperCitation(row);
+}
+
+/** Alias kept short for suggest/editor call sites. */
+export const citationTokenOf = formatCitationToken;
+
+/**
+ * Format an Obsidian wikilink (or citekey fallback) for inserting into an
+ * active Markdown editor or copying to the system clipboard. Open-mode
+ * callers keep this; cite-mode callers use formatCitationToken instead.
  */
 export function formatPaperCitation(row: BasePaperRowDto): string {
   const notePath = String(row.main_note_path || "").trim();
@@ -159,7 +180,7 @@ export function formatPaperCitation(row: BasePaperRowDto): string {
     const base = notePath.replace(/^.*[\\/]/, "").replace(/\.md$/i, "");
     if (base) return `[[${base}]]`;
   }
-  return `[@${row.zotero_key}]`;
+  return `[@${citationKeyOf(row)}]`;
 }
 
 function resolveSuggestModalBase(): typeof obsidian.SuggestModal {
@@ -434,7 +455,10 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
   }
 
   private async _insertOrCopyCitation(row: BasePaperRowDto): Promise<void> {
-    const citation = formatPaperCitation(row);
+    const citation =
+      this.mode === "cite"
+        ? formatCitationToken(row)
+        : formatPaperCitation(row);
     const MdView = resolveMarkdownViewClass();
     const activeView = MdView
       ? this.app.workspace?.getActiveViewOfType?.(MdView)

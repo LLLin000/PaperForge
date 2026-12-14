@@ -104,6 +104,9 @@ def get_connection(db_path: Path, read_only: bool = False) -> sqlite3.Connection
         was_new = not db_path.exists()
         conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA cache_size=-32000;")
     if not read_only and was_new:
         # Fresh DB: initialize WAL once.  Existing DBs keep their current
         # journal mode — a shadow publish switches live to DELETE (D1) and a
@@ -112,6 +115,9 @@ def get_connection(db_path: Path, read_only: bool = False) -> sqlite3.Connection
         conn.execute("PRAGMA journal_mode=WAL;")
     if not read_only:
         conn.execute("PRAGMA foreign_keys=ON;")
+        row = conn.execute("PRAGMA journal_mode;").fetchone()
+        if row is not None and str(row[0]).lower() == "wal":
+            conn.execute("PRAGMA synchronous=NORMAL;")
     return conn
 
 

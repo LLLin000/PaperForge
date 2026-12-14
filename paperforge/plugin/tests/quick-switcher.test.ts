@@ -173,9 +173,7 @@ describe("PaperForgeQuickSwitcherModal", () => {
       rows.P1,
       new KeyboardEvent("keydown", { key: "Enter" })
     );
-    expect(replaceSelectionMock).toHaveBeenCalledWith(
-      "[[Chen 2024 Attention UNet]]"
-    );
+    expect(replaceSelectionMock).toHaveBeenCalledWith("[@P1]");
   });
 
   it("supports > prefix and command mode with match highlighting and execution", () => {
