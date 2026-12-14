@@ -44,6 +44,13 @@ jobs:
           cache: pip
       - name: Check version consistency
         run: python scripts/check_version_sync.py
+      - name: Product Behavior Contract L0 gate
+        run: python scripts/contracts_lint.py
+      - name: Product Behavior Contract PR declaration
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python scripts/contracts_lint.py --pr-body-env PR_BODY
       - name: Module dependency and boundary gate
         run: python scripts/check_module_graph.py --check
       # Undefined names only (F821/F822/F823): the full lint rule set is not a

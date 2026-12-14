@@ -1,0 +1,1137 @@
+{
+  "schema_version": 1,
+  "updated": "2026-12-15",
+  "contracts": {
+    "RT-001": {
+      "priority": "P0",
+      "required_evidence": "L1/L3",
+      "status": "COVERED"
+    },
+    "RT-002": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "RT-003": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "RT-004": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "RT-005": {
+      "priority": "P0",
+      "required_evidence": "L3/L4",
+      "status": "PARTIAL"
+    },
+    "RT-006": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "RT-007": {
+      "priority": "P0",
+      "required_evidence": "L0",
+      "status": "COVERED"
+    },
+    "RT-008": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "RT-009": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "RT-010": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "RT-011": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "RT-012": {
+      "priority": "P0",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "RT-013": {
+      "priority": "P0",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "RT-014": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "RT-015": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "RT-016": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "MISSING"
+    },
+    "CFG-001": {
+      "priority": "P0",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "CFG-002": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "CFG-003": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "CFG-004": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "CFG-005": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "CFG-006": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "CFG-007": {
+      "priority": "P0",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "CFG-008": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "PARTIAL"
+    },
+    "CFG-009": {
+      "priority": "P0",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "CFG-010": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "CFG-011": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "CFG-012": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "CFG-013": {
+      "priority": "P1",
+      "required_evidence": "L2+故障注入",
+      "status": "MISSING"
+    },
+    "LIB-001": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "LIB-002": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "LIB-003": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "LIB-004": {
+      "priority": "P0",
+      "required_evidence": "L1/L2",
+      "status": "PARTIAL"
+    },
+    "LIB-005": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "LIB-006": {
+      "priority": "P0",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "LIB-007": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "LIB-008": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "LIB-009": {
+      "priority": "P0",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "LIB-010": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "MISSING"
+    },
+    "LIB-011": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "LIB-012": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "MISSING"
+    },
+    "LIB-013": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "LIB-014": {
+      "priority": "P1",
+      "required_evidence": "L1/L3",
+      "status": "COVERED"
+    },
+    "LIB-015": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "LIB-016": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "LIB-017": {
+      "priority": "P0",
+      "required_evidence": "L1+benchmark",
+      "status": "COVERED"
+    },
+    "LIB-018": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "UI-001": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "COVERED"
+    },
+    "UI-002": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "UI-003": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "UI-004": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "UI-005": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "UI-006": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "UI-007": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "UI-008": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "UI-009": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "UI-010": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "UI-011": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "UI-012": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "DEFECT"
+    },
+    "UI-013": {
+      "priority": "P1",
+      "required_evidence": "L1/L3",
+      "status": "COVERED"
+    },
+    "UI-014": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "UI-015": {
+      "priority": "P2",
+      "required_evidence": "L0",
+      "status": "PARTIAL"
+    },
+    "UI-016": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "CITE-001": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "CITE-002": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "CITE-003": {
+      "priority": "P0",
+      "required_evidence": "L1/L3",
+      "status": "COVERED"
+    },
+    "CITE-004": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "CITE-005": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "CITE-006": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "CITE-007": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "CITE-008": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "DEFECT"
+    },
+    "CITE-009": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "MISSING"
+    },
+    "PDF-001": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "PDF-002": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "PDF-003": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "PDF-004": {
+      "priority": "P0",
+      "required_evidence": "L2+benchmark",
+      "status": "COVERED"
+    },
+    "PDF-005": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "PDF-006": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "PDF-007": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "PDF-008": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "PDF-009": {
+      "priority": "P0",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "PDF-010": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "PDF-011": {
+      "priority": "P1",
+      "required_evidence": "L1/L3",
+      "status": "PARTIAL"
+    },
+    "PDF-012": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "PDF-013": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "PDF-014": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "PDF-015": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "PDF-016": {
+      "priority": "P1",
+      "required_evidence": "L2+故障注入",
+      "status": "MISSING"
+    },
+    "PDF-017": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "PDF-018": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "MISSING"
+    },
+    "READ-001": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "READ-002": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "READ-003": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "READ-004": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "READ-005": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "READ-006": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "READ-007": {
+      "priority": "P2",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "READ-008": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "READ-009": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "READ-010": {
+      "priority": "P2",
+      "required_evidence": "L1+语料",
+      "status": "MISSING"
+    },
+    "READ-011": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "READ-012": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "OCR-001": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "OCR-002": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "OCR-003": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "OCR-004": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "OCR-005": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "OCR-006": {
+      "priority": "P0",
+      "required_evidence": "L1+语料",
+      "status": "PARTIAL"
+    },
+    "OCR-007": {
+      "priority": "P0",
+      "required_evidence": "L1+语料",
+      "status": "PARTIAL"
+    },
+    "OCR-008": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "OCR-009": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "OCR-010": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "OCR-011": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "OCR-012": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "OCR-013": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "COVERED"
+    },
+    "OCR-014": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "OCR-015": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "OCR-016": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "OCR-017": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "MISSING"
+    },
+    "OCR-018": {
+      "priority": "P1",
+      "required_evidence": "L2+故障注入",
+      "status": "COVERED"
+    },
+    "OCR-019": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "OCR-020": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "MEM-001": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "MEM-002": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "MEM-003": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "MEM-004": {
+      "priority": "P0",
+      "required_evidence": "L1+故障注入",
+      "status": "PARTIAL"
+    },
+    "MEM-005": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "MISSING"
+    },
+    "MEM-006": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "MEM-007": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "COVERED"
+    },
+    "MEM-008": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "MEM-009": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "MEM-010": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "MEM-011": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "MEM-012": {
+      "priority": "P0",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "MEM-013": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "MEM-014": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "MEM-015": {
+      "priority": "P2",
+      "required_evidence": "L1+语料",
+      "status": "MISSING"
+    },
+    "MEM-016": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "MEM-017": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "PARTIAL"
+    },
+    "MEM-018": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "COVERED"
+    },
+    "AGT-001": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "AGT-002": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "AGT-003": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "AGT-004": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "AGT-005": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "AGT-006": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "AGT-007": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "AGT-008": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "AGT-009": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "AGT-010": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "AGT-011": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "AGT-012": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "MISSING"
+    },
+    "AGT-013": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "AGT-014": {
+      "priority": "P1",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "AGT-015": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "PARTIAL"
+    },
+    "STO-001": {
+      "priority": "P0",
+      "required_evidence": "L0/L1",
+      "status": "COVERED"
+    },
+    "STO-002": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "STO-003": {
+      "priority": "P0",
+      "required_evidence": "L3/L4",
+      "status": "PARTIAL"
+    },
+    "STO-004": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "STO-005": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "STO-006": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "STO-007": {
+      "priority": "P1",
+      "required_evidence": "L1/L2",
+      "status": "COVERED"
+    },
+    "STO-008": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "COVERED"
+    },
+    "STO-009": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "MISSING"
+    },
+    "STO-010": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "STO-011": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "STO-012": {
+      "priority": "P0",
+      "required_evidence": "L1+故障注入",
+      "status": "PARTIAL"
+    },
+    "STO-013": {
+      "priority": "P1",
+      "required_evidence": "L3/L4",
+      "status": "PARTIAL"
+    },
+    "STO-014": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "STO-015": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "MISSING"
+    },
+    "STATE-001": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "STATE-002": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "STATE-003": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "STATE-004": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "STATE-005": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "STATE-006": {
+      "priority": "P0",
+      "required_evidence": "L2+故障注入",
+      "status": "MISSING"
+    },
+    "STATE-007": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "STATE-008": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "STATE-009": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "STATE-010": {
+      "priority": "P0",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "STATE-011": {
+      "priority": "P1",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "STATE-012": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "PARTIAL"
+    },
+    "STATE-013": {
+      "priority": "P1",
+      "required_evidence": "L2+故障注入",
+      "status": "PARTIAL"
+    },
+    "STATE-014": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "DEFECT"
+    },
+    "STATE-015": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "A11Y-001": {
+      "priority": "P0",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "A11Y-002": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "MISSING"
+    },
+    "A11Y-003": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "A11Y-004": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "A11Y-005": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "A11Y-006": {
+      "priority": "P2",
+      "required_evidence": "L3",
+      "status": "MISSING"
+    },
+    "A11Y-007": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "A11Y-008": {
+      "priority": "P1",
+      "required_evidence": "L1/L3",
+      "status": "PARTIAL"
+    },
+    "A11Y-009": {
+      "priority": "P0",
+      "required_evidence": "L1/L3",
+      "status": "MISSING"
+    },
+    "A11Y-010": {
+      "priority": "P2",
+      "required_evidence": "L0",
+      "status": "PARTIAL"
+    },
+    "A11Y-011": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "A11Y-012": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "A11Y-013": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "A11Y-014": {
+      "priority": "P1",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "A11Y-015": {
+      "priority": "P2",
+      "required_evidence": "L3",
+      "status": "PARTIAL"
+    },
+    "PERF-001": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "COVERED"
+    },
+    "PERF-002": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "PERF-003": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "COVERED"
+    },
+    "PERF-004": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "COVERED"
+    },
+    "PERF-005": {
+      "priority": "P0",
+      "required_evidence": "L2+benchmark",
+      "status": "COVERED"
+    },
+    "PERF-006": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "PARTIAL"
+    },
+    "PERF-007": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "PARTIAL"
+    },
+    "PERF-008": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "MISSING"
+    },
+    "PERF-009": {
+      "priority": "P2",
+      "required_evidence": "L2+benchmark",
+      "status": "PARTIAL"
+    },
+    "PERF-010": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "PARTIAL"
+    },
+    "PERF-011": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "PARTIAL"
+    },
+    "PERF-012": {
+      "priority": "P1",
+      "required_evidence": "RULE",
+      "status": "RULE"
+    },
+    "PERF-013": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "COVERED"
+    },
+    "PERF-014": {
+      "priority": "P1",
+      "required_evidence": "L2+benchmark",
+      "status": "PARTIAL"
+    },
+    "REL-001": {
+      "priority": "P0",
+      "required_evidence": "L0",
+      "status": "COVERED"
+    },
+    "REL-002": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "REL-003": {
+      "priority": "P0",
+      "required_evidence": "L2",
+      "status": "COVERED"
+    },
+    "REL-004": {
+      "priority": "P0",
+      "required_evidence": "L0",
+      "status": "COVERED"
+    },
+    "REL-005": {
+      "priority": "P1",
+      "required_evidence": "L1",
+      "status": "COVERED"
+    },
+    "REL-006": {
+      "priority": "P1",
+      "required_evidence": "L0",
+      "status": "COVERED"
+    },
+    "REL-007": {
+      "priority": "P1",
+      "required_evidence": "L0",
+      "status": "PARTIAL"
+    },
+    "REL-008": {
+      "priority": "P0",
+      "required_evidence": "L0",
+      "status": "COVERED"
+    },
+    "REL-009": {
+      "priority": "P1",
+      "required_evidence": "L3/L4",
+      "status": "PARTIAL"
+    },
+    "REL-010": {
+      "priority": "P1",
+      "required_evidence": "L3/L4",
+      "status": "PARTIAL"
+    },
+    "REL-011": {
+      "priority": "P1",
+      "required_evidence": "L4",
+      "status": "MISSING"
+    },
+    "REL-012": {
+      "priority": "P1",
+      "required_evidence": "L4",
+      "status": "PARTIAL"
+    }
+  },
+  "deprecated": {}
+}

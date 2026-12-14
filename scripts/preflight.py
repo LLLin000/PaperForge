@@ -54,6 +54,7 @@ def build_gates(*, full: bool = False) -> list[GateSpec]:
         GateSpec("backend_audit", (py, "scripts/backend_audit.py", "--strict")),
         GateSpec("module_graph", (py, "scripts/check_module_graph.py", "--check")),
         GateSpec("version_sync", (py, "scripts/check_version_sync.py")),
+        GateSpec("contracts_lint", (py, "scripts/contracts_lint.py")),
         GateSpec(
             "ci_meta_tests",
             (
