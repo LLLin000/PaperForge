@@ -247,3 +247,80 @@ describe("PaperForgeStatusView.open paperKey handling", () => {
     );
   });
 });
+
+describe("PaperForgeStatusView._findEntry snapshot fallback", () => {
+  const row = {
+    zotero_key: "SNAP1",
+    title: "Snapshot Only Paper",
+    first_author: "Ada Lovelace",
+    main_note_path: "papers/snap.md",
+    has_pdf: true,
+    ocr_status: "done",
+    index_status: "indexed",
+    valid_vector_count: 7,
+  };
+
+  function prototypeView() {
+    const view: any = Object.create(PaperForgeStatusView.prototype);
+    view._cachedItems = [];
+    view._baseSnapshot = { rows: { SNAP1: row } };
+    return view;
+  }
+
+  it("resolves a snapshot-only row when the cached index is empty", () => {
+    const view = prototypeView();
+    const entry = view._findEntry("SNAP1");
+    expect(entry).toMatchObject({
+      zotero_key: "SNAP1",
+      title: "Snapshot Only Paper",
+      main_note_path: "papers/snap.md",
+      has_pdf: true,
+      ocr_status: "done",
+      index_status: "indexed",
+      valid_vector_count: 7,
+      authors: ["Ada Lovelace"],
+    });
+  });
+
+  it("returns null when neither cache nor snapshot has the key", () => {
+    expect(prototypeView()._findEntry("NOPE")).toBeNull();
+  });
+
+  it("open({paperKey}) resolves snapshot-only row without the not-found path", async () => {
+    const view: any = mockView({
+      _cachedItems: [],
+      _baseSnapshot: { rows: { SNAP1: row } },
+    });
+    view._getCachedIndex = () => view._cachedItems ?? [];
+    view._findEntry = (key: string) =>
+      PaperForgeStatusView.prototype._findEntry.call(view, key);
+    let renderedNotFound = false;
+    view._detectAndSwitch = vi.fn(async (resolved: { key: string }) => {
+      view._currentPaperEntry = view._findEntry(resolved.key);
+      // _renderPaperMode renders dash_paper_not_found only when
+      // entry is falsy for a non-empty key.
+      renderedNotFound = !view._currentPaperEntry;
+    });
+    const leaf = leafWith(view);
+    const refreshBaseSnapshot = vi.fn(async () => null);
+    await PaperForgeStatusView.open(
+      pluginWith(
+        {
+          getLeavesOfType: () => [leaf],
+          revealLeaf: vi.fn(async () => {}),
+        },
+        {
+          refreshBaseSnapshot,
+          getBaseSnapshotCache: () => ({ rows: { SNAP1: row } }) as any,
+        }
+      ),
+      { paperKey: "SNAP1" }
+    );
+    expect(view._currentPaperEntry).toMatchObject({
+      zotero_key: "SNAP1",
+      title: "Snapshot Only Paper",
+    });
+    expect(renderedNotFound).toBe(false);
+    expect(refreshBaseSnapshot).not.toHaveBeenCalled();
+  });
+});

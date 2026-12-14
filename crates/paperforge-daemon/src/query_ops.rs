@@ -88,60 +88,9 @@ struct DbPaperRow {
     citation_key: String,
 }
 
-fn table_columns_cache_key(
-    conn: &Connection,
-    table: &str,
-) -> Option<(String, i64, String, String)> {
-    let main_path = {
-        let mut stmt = conn.prepare("PRAGMA database_list").ok()?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
-            .ok()?;
-        let mut found = None;
-        for row in rows.flatten() {
-            if row.0 == "main" {
-                found = Some(row.1);
-                break;
-            }
-        }
-        found?
-    };
-    // Skip caching for :memory: DBs (empty main path) so unit tests never collide.
-    if main_path.is_empty() {
-        return None;
-    }
-    let schema_version: i64 = conn
-        .query_row("PRAGMA schema_version", [], |r| r.get(0))
-        .ok()?;
-    // Include the table's CREATE SQL: a replacement DB at the same path can
-    // share schema_version yet have different columns (alter updates sql too).
-    let table_sql: String = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE name=?1 AND type IN ('table','view')",
-            [table],
-            |r| r.get(0),
-        )
-        .ok()?;
-    if table_sql.is_empty() {
-        return None;
-    }
-    Some((main_path, schema_version, table.to_string(), table_sql))
-}
 
 
 pub(crate) fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(String, i64, String, String), Vec<String>>>,
-    > = std::sync::OnceLock::new();
-    let cache = || CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let key = table_columns_cache_key(conn, table);
-    if let Some(k) = &key {
-        if let Ok(map) = cache().lock() {
-            if let Some(cols) = map.get(k) {
-                return cols.clone();
-            }
-        }
-    }
     let sql = format!("PRAGMA table_info({table})");
     let cols: Vec<String> = conn
         .prepare(&sql)
@@ -150,15 +99,6 @@ pub(crate) fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
             Ok(rows.flatten().collect())
         })
         .unwrap_or_default();
-    if let Some(k) = key {
-        if let Ok(mut map) = cache().lock() {
-            // ponytail: bounded at 64 entries; clear-all eviction, upgrade to LRU if churn matters.
-            if map.len() >= 64 {
-                map.clear();
-            }
-            map.insert(k, cols.clone());
-        }
-    }
     cols
 }
 
@@ -3193,7 +3133,7 @@ mod heavy_cutover_tests {
 }
 
 #[cfg(test)]
-mod table_columns_cache_tests {
+mod table_columns_tests {
     use super::*;
 
     #[test]

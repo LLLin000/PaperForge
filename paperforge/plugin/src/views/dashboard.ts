@@ -1047,7 +1047,13 @@ export class PaperForgeStatusView extends ItemView {
           valid_vector_count:
             row.valid_vector_count ?? entry.valid_vector_count,
         }
-      : entry;
+      : entry ||
+          (row
+            ? {
+                ...row,
+                authors: row.first_author ? [row.first_author] : undefined,
+              }
+            : null);
   }
 
   _patchCachedEntry(key: string, patch: any) {
