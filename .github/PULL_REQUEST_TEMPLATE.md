@@ -4,6 +4,7 @@
 ## Product Behavior Contracts
 <!-- See docs/PRODUCT-BEHAVIOR-CONTRACT.md. Map changed behavior to stable IDs. -->
 <!-- Pure docs/non-behavioral changes: write `Direct: none` and explain in Not applicable / Exceptions. -->
+<!-- Ratchet downgrade/deprecation exceptions: `- ID: reason` under Not applicable / Exceptions. -->
 
 Direct:
 - ID:

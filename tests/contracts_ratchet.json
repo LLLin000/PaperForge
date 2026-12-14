@@ -975,7 +975,7 @@
     "A11Y-010": {
       "priority": "P2",
       "required_evidence": "L0",
-      "status": "PARTIAL"
+      "status": "MISSING"
     },
     "A11Y-011": {
       "priority": "P1",

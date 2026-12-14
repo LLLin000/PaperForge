@@ -1,0 +1,33 @@
+name: Product Behavior Contracts PR
+
+# Lightweight re-check for PR body edits without re-running the full CI matrix.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contracts-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  contracts:
+    name: Contract declaration & ratchet transition
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+      - name: Validate contracts gate, transition and PR declaration
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: >-
+          python scripts/contracts_lint.py
+          --base "${{ github.event.pull_request.base.sha }}"
+          --allow-baseline-bootstrap
+          --pr-body-env PR_BODY
