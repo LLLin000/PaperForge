@@ -312,6 +312,7 @@ export interface ZoteroDetectDto {
 
 export interface BasePaperRowDto {
   zotero_key: string;
+  citation_key?: string;
   title: string;
   first_author: string;
   year: string;

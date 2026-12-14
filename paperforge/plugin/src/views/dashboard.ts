@@ -1875,7 +1875,7 @@ export class PaperForgeStatusView extends ItemView {
     if (!entry) {
       this._contentEl.createEl("div", {
         cls: "paperforge-content-placeholder",
-        text: 'Paper "' + key + '" not found in canonical index. Sync first.',
+        text: t("dash_paper_not_found").replace("{key}", key),
       });
       return;
     }
@@ -6842,22 +6842,98 @@ export class PaperForgeStatusView extends ItemView {
   }
 
   /* ── Static: open or reveal view ── */
-  static async open(plugin: IPluginRef): Promise<PaperForgeStatusView | null> {
+  static async open(
+    plugin: IPluginRef,
+    opts?: { paperKey?: string; query?: string }
+  ): Promise<PaperForgeStatusView | null> {
+    const applyFocus = async (
+      view: PaperForgeStatusView | null
+    ): Promise<PaperForgeStatusView | null> => {
+      if (!view) return null;
+      if (opts?.paperKey) {
+        const key = opts.paperKey;
+        const host = plugin as unknown as {
+          refreshBaseSnapshot?: () => Promise<unknown>;
+          getBaseSnapshotCache?: () => BaseTableSnapshotDto | null;
+        };
+        const resolvable =
+          !!view._findEntry?.(key) ||
+          !!host.getBaseSnapshotCache?.()?.rows?.[key];
+        if (!resolvable && typeof host.refreshBaseSnapshot === "function") {
+          await host.refreshBaseSnapshot();
+          view._baseSnapshot =
+            host.getBaseSnapshotCache?.() ?? view._baseSnapshot;
+        }
+        // _renderPaperMode shows the localized dash_paper_not_found
+        // placeholder when the key is still unresolved after refresh.
+        await view._detectAndSwitch({
+          mode: "paper",
+          filePath: null,
+          key,
+          domain: null,
+        });
+      }
+      if (opts?.query) {
+        // Freshly created leaves run onOpen asynchronously; rebuild the
+        // panel when the search UI is not wired up yet so query focus and
+        // executeSearch never depend on a possibly-unbuilt input.
+        if (
+          !view._searchInput &&
+          typeof view._buildPanel === "function" &&
+          typeof (view.containerEl as HTMLElement | undefined)?.createEl ===
+            "function"
+        ) {
+          view._buildPanel();
+        }
+        view._setSearchOpen?.(true);
+        view._searchQuery = opts.query;
+        if (view._searchInput) {
+          view._searchInput.value = opts.query;
+          view._searchInput.focus();
+        }
+        await view.executeSearch?.();
+      }
+      return view;
+    };
+
     const leaves = plugin.app.workspace.getLeavesOfType(VIEW_TYPE_PAPERFORGE);
     if (leaves.length > 0) {
       await plugin.app.workspace.revealLeaf(leaves[0]);
-      return (leaves[0].view as PaperForgeStatusView | undefined) ?? null;
+      return applyFocus(
+        (leaves[0].view as PaperForgeStatusView | undefined) ?? null
+      );
     }
-    // Main-area tab (same as the OCR workspace): a sidebar leaf has a fixed
-    // width, so the dashboard could not follow the window.
-    const leaf = plugin.app.workspace.getLeaf("tab") as WorkspaceLeaf;
+    // Companion panel belongs in the right sidebar by default so it stays
+    // visible alongside the active note or PDF reader.
+    const wsAny = plugin.app.workspace as unknown as {
+      ensureSideLeaf?: (
+        type: string,
+        side: string,
+        options?: { active?: boolean; split?: boolean; reveal?: boolean }
+      ) => Promise<WorkspaceLeaf | null>;
+      getRightLeaf?: (split: boolean) => WorkspaceLeaf | null;
+      getLeaf?: (newLeaf?: boolean | "tab") => WorkspaceLeaf;
+    };
+    let leaf: WorkspaceLeaf | null | undefined;
+    if (typeof wsAny.ensureSideLeaf === "function") {
+      leaf = await wsAny.ensureSideLeaf(VIEW_TYPE_PAPERFORGE, "right", {
+        active: true,
+        split: false,
+        reveal: true,
+      });
+    }
+    leaf ??=
+      wsAny.getRightLeaf?.(false) ??
+      (wsAny.getLeaf?.("tab") as WorkspaceLeaf | undefined);
     if (leaf) {
       await leaf.setViewState({
         type: VIEW_TYPE_PAPERFORGE,
         active: true,
       } as any);
       await plugin.app.workspace.revealLeaf(leaf);
-      return (leaf.view as PaperForgeStatusView | undefined) ?? null;
+      return applyFocus(
+        (leaf.view as PaperForgeStatusView | undefined) ?? null
+      );
     }
     return null;
   }

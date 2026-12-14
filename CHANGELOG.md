@@ -6,6 +6,14 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.35] - 2026-12-14
+
+### Right-Sidebar Companion, `[@` Citation Completion & Full-Stack Performance Slimming
+
+- **Obsidian Integration**: Research panel now docks in the right sidebar by default (`ensureSideLeaf` with fallback), with narrow-sidebar responsive grids/header/search rules; `[@` editor completion inserts real `[@citekey]` citations (suppressed in code blocks/frontmatter/inline code/math, refreshes empty snapshot); `obsidian://paperforge` gains `open-companion` and `search` actions; Markdown-only editor context menu adds Insert Citation.
+- **Performance**: Production build strips UI Gallery/dev commands; dead CSS/i18n removed while restoring accidentally deleted global typography/box-sizing rules; Python SQLite connections get unified PRAGMAs; Rust read-only queries enable mmap + bounded `table_columns` cache keyed by table SQL identity.
+- **Fixes**: Restored appearance-cycling commands (preserving existing hotkeys); skill-sync signature now fingerprints hub skill + `agent-installs.json` and only persists on success; localized missing-paper placeholder; regression tests for replaced-DB schema cache and Windows mmap file replacement.
+
 ## [2.0.34] - 2026-12-13
 
 ### Release Gate Fixture Alignment

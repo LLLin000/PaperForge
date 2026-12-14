@@ -115,8 +115,8 @@ vi.mock("obsidian", () => {
   };
 });
 
-import { ACTIONS } from "../src/constants";
-import PaperForgePlugin from "../src/main";
+import { ACTIONS, VIEW_TYPE_UI_GALLERY } from "../src/constants";
+import PaperForgePlugin, { computeSkillSyncSignature } from "../src/main";
 
 describe("ACTIONS", () => {
   it("has exactly 5 entries", () => {
@@ -188,11 +188,13 @@ describe("Obsidian Command Palette Registration", () => {
         "paperforge-ocr-current-paper",
         "paperforge-build-embeddings",
         "paperforge-open-settings",
+        "paperforge-check-orphans",
+        // Appearance commands are registered with Obsidian (hotkey compat)
+        // and mirrored in the internal registry below.
         "paperforge-cycle-theme",
         "paperforge-cycle-density",
         "paperforge-toggle-liquid-glass",
         "paperforge-toggle-reduce-motion",
-        "paperforge-check-orphans",
       ]) {
         expect(registeredIds).toContain(expectedId);
       }
@@ -206,10 +208,87 @@ describe("Obsidian Command Palette Registration", () => {
       expect(regIds).toContain("paperforge-open-settings");
       expect(regIds).toContain("paperforge-build-embeddings");
       expect(regIds).toContain("paperforge-cycle-theme");
+      expect(regIds).toContain("paperforge-cycle-density");
+      expect(regIds).toContain("paperforge-toggle-liquid-glass");
+      expect(regIds).toContain("paperforge-toggle-reduce-motion");
 
       plugin.onunload();
     } finally {
       fs.rmSync(tmpVault, { recursive: true, force: true });
+    }
+  });
+
+  it("registers UI Gallery by default (dev) but not when PF_INCLUDE_GALLERY='0' (production)", async () => {
+    const makePlugin = async () => {
+      const tmpVault = fs.mkdtempSync(path.join(os.tmpdir(), "pf-gallery-"));
+      const appMock = {
+        vault: {
+          adapter: { basePath: tmpVault },
+          on: vi.fn(),
+          offref: vi.fn(),
+        },
+        workspace: {
+          on: vi.fn(() => ({})),
+          offref: vi.fn(),
+          onLayoutReady: vi.fn(),
+          getLeavesOfType: vi.fn(() => []),
+          containerEl: document.createElement("div"),
+          rootSplit: {},
+        },
+        keymap: { pushScope: vi.fn(), popScope: vi.fn() },
+      } as unknown as import("obsidian").App;
+      const plugin = new PaperForgePlugin(appMock, {
+        id: "paperforge",
+        name: "PaperForge",
+        version: "2.2.0",
+        author: "PaperForge",
+        minAppVersion: "1.10.0",
+        description: "test",
+      });
+      await plugin.onload();
+      return { plugin, tmpVault };
+    };
+
+    // Default/dev: PF_INCLUDE_GALLERY unset -> gallery command + view.
+    // (The first test above already asserts the command; assert view too.)
+    const dev = await makePlugin();
+    try {
+      const viewTypes = (
+        dev.plugin.registerView as ReturnType<typeof vi.fn>
+      ).mock.calls.map((c) => String(c[0]));
+      expect(viewTypes).toContain(VIEW_TYPE_UI_GALLERY);
+    } finally {
+      dev.plugin.onunload();
+      fs.rmSync(dev.tmpVault, { recursive: true, force: true });
+    }
+
+    // Production: esbuild defines PF_INCLUDE_GALLERY='0' -> neither.
+    const prev = process.env.PF_INCLUDE_GALLERY;
+    process.env.PF_INCLUDE_GALLERY = "0";
+    try {
+      const prod = await makePlugin();
+      try {
+        const cmdIds = (
+          prod.plugin.addCommand as ReturnType<typeof vi.fn>
+        ).mock.calls.map((c) => (c[0] as { id: string }).id);
+        expect(cmdIds).not.toContain("open-ui-gallery");
+        const viewTypes = (
+          prod.plugin.registerView as ReturnType<typeof vi.fn>
+        ).mock.calls.map((c) => String(c[0]));
+        expect(viewTypes).not.toContain(VIEW_TYPE_UI_GALLERY);
+        expect(
+          prod.plugin
+            .getCommandRegistry()
+            .all()
+            .map((c) => c.id)
+        ).not.toContain("open-ui-gallery");
+      } finally {
+        prod.plugin.onunload();
+        fs.rmSync(prod.tmpVault, { recursive: true, force: true });
+      }
+    } finally {
+      if (prev === undefined) delete process.env.PF_INCLUDE_GALLERY;
+      else process.env.PF_INCLUDE_GALLERY = prev;
     }
   });
 
@@ -370,5 +449,107 @@ describe("Obsidian Command Palette Registration", () => {
       },
     });
     expect(plugin2.isRuntimeUpdating()).toBe(false);
+  });
+
+  it("opens Research Dashboard in the right sidebar by default (with tab fallback)", async () => {
+    const { PaperForgeStatusView } = await import("../src/views/dashboard");
+    const rightLeaf = {
+      setViewState: vi.fn(async () => {}),
+      view: null,
+    };
+    const tabLeaf = {
+      setViewState: vi.fn(async () => {}),
+      view: null,
+    };
+    const revealLeaf = vi.fn(async () => {});
+    const getRightLeaf = vi.fn(() => rightLeaf);
+    const getLeaf = vi.fn(() => tabLeaf);
+    await PaperForgeStatusView.open({
+      app: {
+        workspace: {
+          getLeavesOfType: () => [],
+          getRightLeaf,
+          getLeaf,
+          revealLeaf,
+        },
+      },
+    } as any);
+    expect(getRightLeaf).toHaveBeenCalledWith(false);
+    expect(rightLeaf.setViewState).toHaveBeenCalledWith({
+      type: "paperforge-status",
+      active: true,
+    });
+    expect(revealLeaf).toHaveBeenCalledWith(rightLeaf);
+    expect(getLeaf).not.toHaveBeenCalled();
+  });
+});
+
+describe("computeSkillSyncSignature", () => {
+  const hub = "# hub skill v1";
+  const agents = JSON.stringify({ agents: ["claude"] });
+
+  it("is deterministic for identical inputs and includes pluginVersion", () => {
+    const a = computeSkillSyncSignature({
+      pluginVersion: "2.2.0",
+      hubSkillMd: hub,
+      agentInstalls: agents,
+    });
+    const b = computeSkillSyncSignature({
+      pluginVersion: "2.2.0",
+      hubSkillMd: hub,
+      agentInstalls: agents,
+    });
+    expect(a).toBe(b);
+    expect(a.startsWith("2.2.0:")).toBe(true);
+  });
+
+  it("changes when agent-installs.json content changes (new Agent registered)", () => {
+    const before = computeSkillSyncSignature({
+      pluginVersion: "2.2.0",
+      hubSkillMd: hub,
+      agentInstalls: agents,
+    });
+    const after = computeSkillSyncSignature({
+      pluginVersion: "2.2.0",
+      hubSkillMd: hub,
+      agentInstalls: JSON.stringify({ agents: ["claude", "codex"] }),
+    });
+    expect(after).not.toBe(before);
+  });
+
+  it("changes when hub SKILL.md content changes", () => {
+    const before = computeSkillSyncSignature({
+      pluginVersion: "2.2.0",
+      hubSkillMd: hub,
+      agentInstalls: agents,
+    });
+    const after = computeSkillSyncSignature({
+      pluginVersion: "2.2.0",
+      hubSkillMd: "# hub skill v2",
+      agentInstalls: agents,
+    });
+    expect(after).not.toBe(before);
+  });
+
+  it("distinguishes missing files from present-but-empty/changed content", () => {
+    const missing = computeSkillSyncSignature({
+      pluginVersion: "2.2.0",
+      hubSkillMd: null,
+      agentInstalls: null,
+    });
+    const present = computeSkillSyncSignature({
+      pluginVersion: "2.2.0",
+      hubSkillMd: hub,
+      agentInstalls: agents,
+    });
+    expect(missing).not.toBe(present);
+    // Buffer and string forms of the same bytes fingerprint identically.
+    expect(
+      computeSkillSyncSignature({
+        pluginVersion: "2.2.0",
+        hubSkillMd: Buffer.from(hub, "utf-8"),
+        agentInstalls: Buffer.from(agents, "utf-8"),
+      })
+    ).toBe(present);
   });
 });
