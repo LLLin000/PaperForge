@@ -338,6 +338,7 @@ export interface BasePaperRowDto {
   body_units_count?: number;
   valid_vector_count?: number;
   main_note_path: string;
+  pdf_path?: string;
   user_ann_count: number;
   agent_ann_count: number;
   memory_facet_count: number;
@@ -2725,6 +2726,19 @@ export class PaperForgeClient {
       identity?: PaperIdentity | null;
     }>(["paper-lookup", "--from-path", vaultRelativePath, "--json"]);
     return data?.identity ?? null;
+  }
+
+  /** Resolve a citation key / DOI / zotero key to the canonical zotero key
+   * via `paper-lookup <query>` (gateway lookup_paper). Returns null when the
+   * backend has no match — callers keep the raw key as fallback. */
+  async resolvePaperKeyByQuery(query: string): Promise<string | null> {
+    const q = (query || "").trim();
+    if (!q) return null;
+    const data = await this._executePfResult<{
+      results?: Array<{ zotero_key?: string }>;
+    }>(["paper-lookup", q, "--json"]);
+    const first = data?.results?.find((r) => r?.zotero_key);
+    return first?.zotero_key ?? null;
   }
 
   /** Backend version (`paperforge --version`). argparse fires the version

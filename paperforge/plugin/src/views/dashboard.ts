@@ -6852,10 +6852,31 @@ export class PaperForgeStatusView extends ItemView {
     plugin: IPluginRef,
     opts?: { paperKey?: string; query?: string }
   ): Promise<PaperForgeStatusView | null> {
+    // Fresh leaves run onOpen asynchronously: _buildPanel/_detectAndSwitch
+    // may not exist yet when applyFocus runs. Poll briefly (25ms steps,
+    // 2s cap) instead of racing the mount; mocks without these methods
+    // pass through immediately so unit tests stay synchronous.
+    const waitForReady = async (
+      view: PaperForgeStatusView
+    ): Promise<void> => {
+      const sleep = (ms: number) =>
+        new Promise((r) => setTimeout(r, ms));
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const ready =
+          typeof view._detectAndSwitch === "function" &&
+          (typeof view._buildPanel !== "function" ||
+            typeof view._setSearchOpen === "function" ||
+            !!view._currentMode);
+        if (ready) return;
+        await sleep(25);
+      }
+    };
     const applyFocus = async (
       view: PaperForgeStatusView | null
     ): Promise<PaperForgeStatusView | null> => {
       if (!view) return null;
+      await waitForReady(view);
       if (opts?.paperKey) {
         const key = opts.paperKey;
         const host = plugin as unknown as {
@@ -6880,6 +6901,12 @@ export class PaperForgeStatusView extends ItemView {
           hostAny._logBackgroundError?.(
             "companion.target-not-found",
             new Error(`paper key not in canonical index: ${key}`)
+          );
+          // Deep links must give user-visible localized feedback even when
+          // the companion panel itself never renders the placeholder.
+          new Notice(
+            t("dash_paper_not_found").replace("{key}", key),
+            6000
           );
         }
         // _renderPaperMode shows the localized dash_paper_not_found

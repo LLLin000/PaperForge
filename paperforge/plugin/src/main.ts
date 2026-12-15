@@ -2968,16 +2968,23 @@ export default class PaperForgePlugin extends Plugin {
       state: { ...state },
     });
     await this.app.workspace.revealLeaf(leaf);
-    if (existing && opts?.page && existing.view instanceof PaperForgePdfView) {
-      if (opts.focusRects && opts.focusRects.length > 0) {
+    if (
+      existing &&
+      (opts?.page !== undefined || opts?.annId || opts?.focusRects?.length) &&
+      existing.view instanceof PaperForgePdfView
+    ) {
+      if (opts.focusRects && opts.focusRects.length > 0 && opts.page !== undefined) {
         existing.view.focusEvidenceAnchor(
           opts.page,
           opts.focusRects,
           opts.focusLabel
         );
-      } else {
-        existing.view.scrollToPage(opts.page, opts.annId);
+      } else if (opts.page !== undefined && !opts.annId) {
+        existing.view.scrollToPage(opts.page);
       }
+      // annId present: setViewState above already routed to the annotation's
+      // own page via view.setState — scrolling to the stale explicit page
+      // here would override the annotation landing.
     }
   }
 
@@ -4086,16 +4093,90 @@ export default class PaperForgePlugin extends Plugin {
   private _resolvePaperByPath(
     filePath: string
   ): import("./client/paperforge-client").BasePaperRowDto | null {
-    const norm = (filePath || "").replace(/\\/g, "/");
+    const normPath = (p: string | undefined): string => {
+      let s = (p || "").trim().replace(/\\/g, "/");
+      // Snapshot pdf_path is stored as a wikilink, sometimes with an alias.
+      const wiki = /^\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|.*)?\]\]$/.exec(s);
+      if (wiki) s = wiki[1].trim();
+      if (s.startsWith("./")) s = s.slice(2);
+      if (s.startsWith("/")) s = s.slice(1);
+      try {
+        s = decodeURI(s);
+      } catch {
+        // Keep raw path on malformed escapes.
+      }
+      return s;
+    };
+    const norm = normPath(filePath);
     if (!norm) return null;
     const rows = this._baseSnapshotCache?.rows;
     if (!rows) return null;
-    for (const row of Object.values(rows)) {
-      if ((row.main_note_path || "").replace(/\\/g, "/") === norm) {
-        return row;
+    const values = Object.values(rows);
+    for (const row of values) {
+      if (normPath(row.main_note_path) === norm) return row;
+    }
+    for (const row of values) {
+      if (normPath(row.pdf_path) === norm) return row;
+    }
+    // Workspace PDFs are named `<zotero_key>.pdf` when no locator is stored.
+    const base = norm.split("/").pop() ?? "";
+    if (/\.pdf$/i.test(base)) {
+      const stem = base.slice(0, -4);
+      for (const row of values) {
+        if (row.zotero_key && row.zotero_key.toLowerCase() === stem.toLowerCase()) {
+          return row;
+        }
       }
     }
     return null;
+  }
+
+  /** Resolve a protocol `key` (zotero key, citation key, or DOI) to the
+   * canonical zotero key: snapshot first, then backend paper-lookup. */
+  private async _resolveProtocolPaperKey(key: string): Promise<string> {
+    const k = (key || "").trim();
+    if (!k) return k;
+    const rows = this._baseSnapshotCache?.rows;
+    if (rows?.[k]) return k;
+    if (rows) {
+      const lower = k.toLowerCase();
+      for (const row of Object.values(rows)) {
+        if (
+          row.zotero_key === k ||
+          row.citation_key === k ||
+          row.citation_key?.toLowerCase() === lower
+        ) {
+          return row.zotero_key;
+        }
+      }
+    } else {
+      try {
+        await this.refreshBaseSnapshot();
+      } catch {
+        // Backend lookup below is the fallback.
+      }
+      const fresh = this._baseSnapshotCache?.rows;
+      if (fresh?.[k]) return k;
+      if (fresh) {
+        const lower = k.toLowerCase();
+        for (const row of Object.values(fresh)) {
+          if (
+            row.zotero_key === k ||
+            row.citation_key === k ||
+            row.citation_key?.toLowerCase() === lower
+          ) {
+            return row.zotero_key;
+          }
+        }
+      }
+    }
+    try {
+      const resolved = await this.getClient().resolvePaperKeyByQuery(k);
+      if (resolved) return resolved;
+    } catch {
+      // Keep the raw key; the target view surfaces not-found feedback.
+    }
+    return k;
   }
 
   private _recordDaemonNotice(
@@ -4645,9 +4726,10 @@ export default class PaperForgePlugin extends Plugin {
             new Notice(t("protocol_missing_key"), 5000);
             return;
           }
-          void this.openPaperPdf(key, { page, annId }).catch((err) =>
-            reportActionError("protocol.open-pdf", err)
-          );
+          void (async () => {
+            const resolvedKey = await this._resolveProtocolPaperKey(key);
+            await this.openPaperPdf(resolvedKey, { page, annId });
+          })().catch((err) => reportActionError("protocol.open-pdf", err));
         } else if (act === "open-split") {
           if (!key) {
             logBackgroundError(
@@ -4658,18 +4740,27 @@ export default class PaperForgePlugin extends Plugin {
             new Notice(t("protocol_missing_key"), 5000);
             return;
           }
-          void this.openPaperSplitReading(key).catch((err) =>
-            reportActionError("protocol.open-split", err)
-          );
+          void (async () => {
+            const resolvedKey = await this._resolveProtocolPaperKey(key);
+            await this.openPaperSplitReading(resolvedKey, undefined, {
+              page,
+              annId,
+            });
+          })().catch((err) => reportActionError("protocol.open-split", err));
         } else if (act === "open-hub") {
           void this.openLiteratureBase().catch((err) =>
             reportActionError("protocol.open-hub", err)
           );
         } else if (act === "open-companion") {
-          void PaperForgeStatusView.open(
-            pluginRef,
-            key ? { paperKey: key } : undefined
-          ).catch((err) => reportActionError("protocol.open-companion", err));
+          void (async () => {
+            const paperKey = key
+              ? await this._resolveProtocolPaperKey(key)
+              : undefined;
+            await PaperForgeStatusView.open(
+              pluginRef,
+              paperKey ? { paperKey } : undefined
+            );
+          })().catch((err) => reportActionError("protocol.open-companion", err));
         } else if (act === "search") {
           void PaperForgeStatusView.open(
             pluginRef,
@@ -4683,7 +4774,11 @@ export default class PaperForgePlugin extends Plugin {
       typeof (this as { registerEvent?: unknown }).registerEvent === "function"
     ) {
       const addPaperItems = (menu: unknown, file: unknown) => {
-        if (!(file instanceof TFile) || file.extension !== "md") return;
+        if (
+          !(file instanceof TFile) ||
+          (file.extension !== "md" && file.extension !== "pdf")
+        )
+          return;
         const row = this._resolvePaperByPath(file.path);
         if (!row) return;
         const m = menu as {
@@ -4735,7 +4830,11 @@ export default class PaperForgePlugin extends Plugin {
             if (!Array.isArray(files) || files.length === 0) return;
             const keys: string[] = [];
             for (const f of files) {
-              if (!(f instanceof TFile) || f.extension !== "md") continue;
+              if (
+                !(f instanceof TFile) ||
+                (f.extension !== "md" && f.extension !== "pdf")
+              )
+                continue;
               const row = this._resolvePaperByPath(f.path);
               if (row?.has_pdf && row.zotero_key) keys.push(row.zotero_key);
             }

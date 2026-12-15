@@ -1024,6 +1024,7 @@ pub fn handle_base_snapshot_with_bg(
                 "semantic_compatibility_mode": sem_compat_mode,
                 "lineage_state": lineage_state,
                 "main_note_path": main_note,
+                "pdf_path": pick_db_first(db_p.map(|p| p.pdf_path.as_str()), "pdf_path", ""),
                 "user_ann_count": u_cnt,
                 "agent_ann_count": a_cnt,
                 "memory_facet_count": m_cnt,

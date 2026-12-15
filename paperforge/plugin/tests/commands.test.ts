@@ -660,6 +660,10 @@ describe("protocol handler user-facing validation", () => {
     const plugin = Object.create(PaperForgePlugin.prototype) as any;
     plugin._lastBackgroundError = null;
     plugin.openPaperPdf = openPaperPdf;
+    plugin._baseSnapshotCache = { rows: { K1: { zotero_key: "K1" } } };
+    plugin.getClient = () => ({
+      resolvePaperKeyByQuery: vi.fn(async () => null),
+    });
     plugin.addStatusBarItem = undefined;
     plugin.registerObsidianProtocolHandler = vi.fn(
       (_name: string, cb: (params: Record<string, string>) => void) => {
@@ -679,6 +683,7 @@ describe("protocol handler user-facing validation", () => {
     expect(plugin.getLastBackgroundError()?.scope).toBe("protocol.missing-key");
 
     handler!({ action: "open-pdf", key: "K1", page: "3.9" });
+    for (let i = 0; i < 5; i++) await Promise.resolve();
     expect(plugin.getLastBackgroundError()?.scope).toBe(
       "protocol.invalid-params"
     );
@@ -726,11 +731,13 @@ describe("files-menu and editor-menu workflows", () => {
           zotero_key: "T1",
           has_pdf: true,
           main_note_path: "Literatures/T1.md",
+          pdf_path: "[[System/Zotero/storage/T1X/paper.pdf]]",
         },
         T2: {
           zotero_key: "T2",
           has_pdf: true,
           main_note_path: "Literatures/T2.md",
+          pdf_path: "System\\Zotero\\storage\\T2Y\\paper.pdf",
         },
         T3: {
           zotero_key: "T3",
@@ -749,6 +756,10 @@ describe("files-menu and editor-menu workflows", () => {
     const txt = makeFile("Literatures/plain.txt", "txt");
     const noteOutside = makeFile("Notes/plain.md");
     const t1Duplicate = makeFile("Literatures/T1.md");
+    const t1Pdf = makeFile("System/Zotero/storage/T1X/paper.pdf", "pdf");
+    const t2Pdf = makeFile("System/Zotero/storage/T2Y/paper.pdf", "pdf");
+    const t3PdfUnknown = makeFile("storage/T3.pdf", "pdf");
+    plugin.openPaperPdf = vi.fn(async () => undefined);
 
     plugin._setupEcosystemHooks();
 
@@ -781,7 +792,17 @@ describe("files-menu and editor-menu workflows", () => {
     const filesHandler = listeners.get("files-menu");
     expect(filesHandler).toBeTruthy();
     const { menu, items } = makeMenu();
-    filesHandler!(menu, [t1, t2, t1Duplicate, t3, txt, noteOutside]);
+    filesHandler!(menu, [
+      t1,
+      t2,
+      t1Duplicate,
+      t1Pdf,
+      t2Pdf,
+      t3,
+      t3PdfUnknown,
+      txt,
+      noteOutside,
+    ]);
     expect(menu.addSeparator).toHaveBeenCalledTimes(1);
     expect(items).toHaveLength(1);
     expect(items[0].title).toContain("(2)");
@@ -790,6 +811,15 @@ describe("files-menu and editor-menu workflows", () => {
       kind: "papers",
       keys: ["T1", "T2"],
     });
+
+    // Single-PDF file-menu: resolves via stored pdf_path wikilink.
+    const fileHandler = listeners.get("file-menu");
+    expect(fileHandler).toBeTruthy();
+    const pdfMenu = makeMenu();
+    fileHandler!(pdfMenu.menu, t1Pdf);
+    expect(pdfMenu.items.length).toBeGreaterThan(0);
+    pdfMenu.items[0].click();
+    expect(plugin.openPaperPdf).toHaveBeenCalledWith("T1");
 
     const editorHandler = listeners.get("editor-menu");
     expect(editorHandler).toBeTruthy();

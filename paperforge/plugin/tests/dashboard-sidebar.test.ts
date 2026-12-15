@@ -161,6 +161,37 @@ describe("PaperForgeStatusView.open query handling", () => {
     expect(view.executeSearch).toHaveBeenCalledTimes(1);
   });
 
+  it("waits for a not-yet-built view before applying the query", async () => {
+    const input = { value: "", focus: vi.fn() };
+    const view: any = mockView({ _searchInput: input });
+    // Simulate async onOpen: search-open wiring appears after 60ms.
+    delete view._setSearchOpen;
+    view._buildPanel = vi.fn();
+    view._currentMode = null;
+    vi.useFakeTimers();
+    try {
+      setTimeout(() => {
+        view._setSearchOpen = vi.fn();
+        view._currentMode = "global";
+      }, 60);
+      const leaf = leafWith(view);
+      const opened = PaperForgeStatusView.open(
+        pluginWith({
+          getLeavesOfType: () => [leaf],
+          revealLeaf: vi.fn(async () => {}),
+        }),
+        { query: "late query" }
+      );
+      await vi.advanceTimersByTimeAsync(200);
+      await opened;
+      expect(view._setSearchOpen).toHaveBeenCalledWith(true);
+      expect(input.value).toBe("late query");
+      expect(view.executeSearch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("builds the panel first on a fresh leaf whose search UI is not wired yet", async () => {
     const input = { value: "", focus: vi.fn() };
     const view: any = mockView();

@@ -121,9 +121,43 @@ vi.mock("obsidian", () => ({
 import {
   PaperForgePdfView,
   resolvePdfResourceUrl,
+  resolvePdfDeepLinkTarget,
   normalizeSelectionRects,
   multiplyPdfTransform,
 } from "../src/views/pdf-annotator";
+
+describe("resolvePdfDeepLinkTarget", () => {
+  const anns = [
+    { ann_id: "a1", page: 2 },
+    { ann_id: "a2", page: 7 },
+  ];
+  it("annotation page wins over a conflicting explicit page", () => {
+    expect(resolvePdfDeepLinkTarget(3, "a2", anns, 10)).toMatchObject({
+      page: 7,
+      annFound: true,
+      annId: "a2",
+    });
+  });
+  it("ann-only link lands on the annotation page", () => {
+    expect(resolvePdfDeepLinkTarget(undefined, "a1", anns, 10).page).toBe(2);
+  });
+  it("unknown ann falls back to the explicit page without throwing", () => {
+    expect(resolvePdfDeepLinkTarget(4, "missing", anns, 10)).toMatchObject({
+      page: 4,
+      annFound: false,
+    });
+  });
+  it("clamps an out-of-range page and flags it", () => {
+    expect(resolvePdfDeepLinkTarget(99, undefined, anns, 10)).toMatchObject({
+      page: 10,
+      clamped: true,
+      requestedPage: 99,
+    });
+  });
+  it("no page and no ann means no landing", () => {
+    expect(resolvePdfDeepLinkTarget(undefined, undefined, anns, 10).page).toBeUndefined();
+  });
+});
 
 describe("PaperForgePdfView & hidden fulltext safety (Commit 2C)", () => {
   beforeEach(() => {
