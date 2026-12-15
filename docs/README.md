@@ -50,8 +50,9 @@ PaperForge 的完整工程实现细节采用 **“15 篇专题源码核对分册
 | [系统架构概览](ARCHITECTURE.md)                                                          | 控制系统控制面、数据面、检索面与插件薄客户端的高层架构                  |
 | [Obsidian UI 与 Base 视图设计规范](OBSIDIAN-UI-AND-BASE-DESIGN.md)                       | 苹果预览 / Minimal 风格 UI 交互规范、v4 多态视觉回归基线                |
 | [跨平台安装与热更架构设计](INSTALL-AND-UPDATE-ARCHITECTURE.md)                           | 全平台 `uv` + `python-build-standalone` 与四维解耦升级设计蓝图 |
-| [OCR 对象生命周期契约](OBJECT-LIFECYCLE-CONTRACT.md)                                     | Figure / Table / Provenance 状态迁移契约                                |
-| [Reconcile 扩展契约](RECONCILE-EXTENSION-CONTRACT.md)                                    | Reconcile 只读发现者与冻结变更通道约定                                  |
+ | [OCR 对象生命周期契约](OBJECT-LIFECYCLE-CONTRACT.md)                                     | Figure / Table / Provenance 状态迁移契约                                |
+ | [Reconcile 扩展契约](RECONCILE-EXTENSION-CONTRACT.md)                                    | Reconcile 只读发现者与冻结变更通道约定                                  |
+ | [产品行为契约（Product Behavior Contract）](PRODUCT-BEHAVIOR-CONTRACT.md)                | 226 条用户可见行为契约、证据层级、变更影响映射与发布后收尾清单          |
 | [版本迁移指南（v1.2 / v1.4）](MIGRATION-v1.2.md) & [v1.4 迁移](MIGRATION-v1.4.md)        | 历史版本目录布局与命令体系升级指南                                      |
 | [OCR 高危规则审计](ocr/high-risk-rule-audit.md) & [OCR 生产路由审计](ocr/route-audit.md) | 受自动化单测锁定的 OCR 规则边界与 10 阶段路由盘点                       |
 | [PaperForge-ocr 独立引擎与伴随打包说明](ocr/paperforge-ocr-engine.md)                 | 独立 OCR 引擎架构、5 层 IR、宿主适配、开关回滚与伴随 Wheel 打包运维说明 |

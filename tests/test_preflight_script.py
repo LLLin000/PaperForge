@@ -9,6 +9,7 @@ def test_build_gates_covers_fast_and_full_modes() -> None:
         "backend_audit",
         "module_graph",
         "version_sync",
+        "contracts_lint",
         "ci_meta_tests",
         "audit_contract",
         "eslint",
