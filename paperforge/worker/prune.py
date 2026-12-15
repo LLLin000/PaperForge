@@ -333,14 +333,15 @@ def _has_workspace_provenance(sub: Path, key: str) -> bool:
         return True
     if not md_files:
         return True
-    saw_frontmatter = False
     for md in md_files:
         try:
             head = md.read_text(encoding="utf-8", errors="ignore")[:2048]
         except OSError:
             continue
-        if head.lstrip("\ufeff").startswith("---"):
-            saw_frontmatter = True
-            if re.search(r'^zotero_key:\s*\S+', head, re.MULTILINE):
-                return True
-    return not saw_frontmatter
+        if head.lstrip("\ufeff").startswith("---") and re.search(
+            r'^zotero_key:\s*\S+', head, re.MULTILINE
+        ):
+            return True
+    # Non-empty folder with markdown but no PaperForge markers/zotero_key is
+    # user-sovereign; empty orphan dirs keep the earlier True path.
+    return False
