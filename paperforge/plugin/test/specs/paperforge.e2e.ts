@@ -1283,16 +1283,116 @@ describe("PaperForge real-host gate", function () {
     }
   });
 
+  // ── PDF-011: protocol open-pdf?target+page+ann locates annotation ────────
+  it("routes protocol open-pdf target with page and annotation in the real host (PDF-011)", async function () {
+    this.timeout(180000);
+    const ann = await browser.executeObsidian(async ({ app }) => {
+      const plugin = app.plugins.plugins["paperforge"] as unknown as {
+        getClient(): {
+          addAnnotation(
+            key: string,
+            input: Record<string, unknown>
+          ): Promise<{ ann_id: string }>;
+        };
+      };
+      return await plugin.getClient().addAnnotation("TSTONE001", {
+        page: 1,
+        rects: [[0.18, 0.2, 0.62, 0.25]],
+        kind: "highlight",
+        color: "yellow",
+        intent: "general",
+        exact_text: "e2e protocol target",
+        comment: "e2e protocol target",
+        tags: ["e2e"],
+      });
+    });
+    try {
+      await browser.executeObsidian(async ({ app }, annId: string) => {
+        const proto = (
+          app.workspace as unknown as {
+            protocolHandler: {
+              dispatch(params: Record<string, string>): void;
+            };
+          }
+        ).protocolHandler;
+        proto.dispatch({
+          action: "paperforge",
+          target: "open-pdf",
+          key: "TSTONE001",
+          page: "1",
+          ann: annId,
+        });
+      }, ann.ann_id);
+      await browser.waitUntil(
+        async () =>
+          await browser.execute(
+            (id: string) =>
+              document.querySelector(`.pf-pdf-ann-box[data-ann-id="${id}"]`) !==
+              null,
+            ann.ann_id
+          ),
+        {
+          timeout: 90000,
+          timeoutMsg: "protocol open-pdf did not render annotation",
+        }
+      );
+      const state = await browser.executeObsidian(
+        async ({ app }, annId: string) => {
+          const leaves = app.workspace.getLeavesOfType("paperforge-pdf-view");
+          const leaf = leaves[leaves.length - 1];
+          const st = leaf?.getViewState().state as
+            | { paperKey?: string; page?: number; annId?: string }
+            | undefined;
+          return {
+            leaves: leaves.length,
+            paperKey: st?.paperKey ?? "",
+            page: st?.page ?? 0,
+            annId: st?.annId ?? "",
+            targetAnn: annId,
+          };
+        },
+        ann.ann_id
+      );
+      expect(state.leaves).toBeGreaterThan(0);
+      expect(state.paperKey).toBe("TSTONE001");
+      expect(state.page).toBe(1);
+      expect(state.annId).toBe(ann.ann_id);
+      appendEvidence("pdf-011-protocol-target.json", {
+        case_id: "PDF-011",
+        variant:
+          "real host protocol target=open-pdf with page+ann locates annotation",
+        required_layer: "H",
+        status: "VERIFIED",
+        source_sha: sourceSha(),
+        state,
+        observed_at: new Date().toISOString(),
+      });
+    } finally {
+      await browser
+        .executeObsidian(async ({ app }, id: string) => {
+          const plugin = app.plugins.plugins["paperforge"] as unknown as {
+            getClient(): {
+              deleteAnnotation(key: string, annId: string): Promise<unknown>;
+            };
+          };
+          await plugin.getClient().deleteAnnotation("TSTONE001", id);
+        }, ann.ann_id)
+        .catch(() => undefined);
+    }
+  });
+
   // ── UI-012: obsidian://paperforge handler feedback in the real host ──────
   // Obsidian 1.15.1 routing (verified in app.asar): `dispatch(e)` looks up
   // `handlers.get(e.action)` and a real URI's query `action` is overwritten
-  // by the host name (`e.action = t` in the URI parser), so host dispatch can
-  // only ever deliver action="paperforge" to this handler. This case proves
-  // in the real host: (1) the handler is registered, (2) host dispatch
-  // reaches it and yields invalid-action feedback, and (3) the registered
-  // callback itself rejects unknown actions / missing keys / invalid params
-  // with the plugin's Notice + background-error scope. Shell-open of a real
-  // URI is avoided: second-instance delegation timing is flaky under wdio.
+  // by the host name (`e.action = t` in the URI parser), so real links must
+  // carry the sub-action in `target`. This case proves in the real host:
+  // (1) the handler is registered and host dispatch reaches it,
+  // (2) an unknown target yields invalid-action feedback,
+  // (3) a valid target executes (open-companion) and target-not-found logs +
+  // shows localized panel text, (4) an internal exception is reported via
+  // Notice + structured log, and (5) direct callback calls reject missing
+  // keys/invalid params. Shell-open of a real URI is avoided: second-instance
+  // delegation timing is flaky under wdio.
   it("reports invalid PaperForge protocol params through real host notices (UI-012)", async function () {
     const result = await browser.executeObsidian(async ({ app }) => {
       const appAny = app as unknown as {
@@ -1332,23 +1432,101 @@ describe("PaperForge real-host gate", function () {
         return snapshot();
       };
 
-      const unknown = await call({ action: "bogus-e2e" });
-      const missingKey = await call({ action: "open-pdf" });
+      const unknown = await call({ target: "bogus-e2e" });
+      const missingKey = await call({ target: "open-pdf" });
       const invalidParams = await call({
-        action: "open-pdf",
+        target: "open-pdf",
         key: "TSTONE001",
         page: "3.9",
         ann: "bad ann!",
       });
 
       document.querySelectorAll(".notice").forEach((n) => n.remove());
-      appAny.workspace.protocolHandler.dispatch({ action: "paperforge" });
+      appAny.workspace.protocolHandler.dispatch({
+        action: "paperforge",
+        target: "bogus-e2e",
+      });
       const { promise, resolve } = Promise.withResolvers<void>();
       setTimeout(resolve, 100);
       await promise;
       const dispatched = snapshot();
+      const dispatchedUnknown = dispatched;
 
-      return { unknown, missingKey, invalidParams, dispatched };
+      // Real URI parse delivers action="paperforge" + target; a valid target
+      // must actually execute (open companion panel), not be rejected.
+      document.querySelectorAll(".notice").forEach((n) => n.remove());
+      appAny.workspace.protocolHandler.dispatch({
+        action: "paperforge",
+        target: "open-companion",
+        key: "TSTONE001",
+      });
+      const waitFor = async (fn: () => boolean, maxMs = 4000) => {
+        const end = Date.now() + maxMs;
+        while (Date.now() < end) {
+          if (fn()) return true;
+          const { promise: tick, resolve: done } =
+            Promise.withResolvers<void>();
+          setTimeout(done, 50);
+          await tick;
+        }
+        return fn();
+      };
+      const positive = await waitFor(() =>
+        (
+          document.querySelector(".paperforge-paper-view")?.textContent ?? ""
+        ).includes("TSTONE001")
+      );
+      const positiveText =
+        document.querySelector(".paperforge-paper-view")?.textContent ?? "";
+
+      // Target-not-found feedback: log scope + localized panel placeholder.
+      document.querySelectorAll(".notice").forEach((n) => n.remove());
+      appAny.workspace.protocolHandler.dispatch({
+        action: "paperforge",
+        target: "open-companion",
+        key: "E2E-NOT-FOUND-KEY",
+      });
+      await waitFor(
+        () =>
+          plugin.getLastBackgroundError()?.scope ===
+            "companion.target-not-found" &&
+          (document.body.textContent ?? "").includes("E2E-NOT-FOUND-KEY")
+      );
+      const notFoundScope = plugin.getLastBackgroundError()?.scope ?? null;
+      const notFoundText = document.body.textContent ?? "";
+
+      // Internal failure: monkeypatch the target method to throw and verify
+      // the handler turns it into a Notice + structured log.
+      const pluginAny = plugin as unknown as {
+        openPaperPdf: (key: string) => Promise<void>;
+      };
+      const originalOpenPdf = pluginAny.openPaperPdf;
+      pluginAny.openPaperPdf = async () => {
+        throw new Error("e2e-protocol-boom");
+      };
+      document.querySelectorAll(".notice").forEach((n) => n.remove());
+      appAny.workspace.protocolHandler.dispatch({
+        action: "paperforge",
+        target: "open-pdf",
+        key: "TSTONE001",
+      });
+      await waitFor(
+        () => plugin.getLastBackgroundError()?.scope === "protocol.open-pdf"
+      );
+      const internalFailure = snapshot();
+      pluginAny.openPaperPdf = originalOpenPdf;
+
+      return {
+        unknown,
+        missingKey,
+        invalidParams,
+        dispatched: dispatchedUnknown,
+        positive,
+        positiveText,
+        notFoundScope,
+        notFoundText,
+        internalFailure,
+      };
     });
 
     expect(result.unknown.scope).toBe("protocol.invalid-action");
@@ -1361,6 +1539,14 @@ describe("PaperForge real-host gate", function () {
     // construction in this Obsidian version) and still yields feedback.
     expect(result.dispatched.scope).toBe("protocol.invalid-action");
     expect(result.dispatched.notices.join(" ")).toMatch(/paperforge/i);
+    expect(result.positive).toBe(true);
+    expect(result.positiveText).toContain("TSTONE001");
+    expect(result.notFoundScope).toBe("companion.target-not-found");
+    expect(result.notFoundText).toContain("E2E-NOT-FOUND-KEY");
+    expect(result.internalFailure.scope).toBe("protocol.open-pdf");
+    expect(result.internalFailure.notices.join(" ")).toContain(
+      "e2e-protocol-boom"
+    );
 
     appendEvidence("ui-012-protocol.json", {
       case_id: "UI-012",

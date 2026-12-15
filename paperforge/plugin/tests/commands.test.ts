@@ -771,6 +771,19 @@ describe("sanitizePaperForgeProtocolParams", () => {
     );
   });
 
+  it("prefers target over action because Obsidian overwrites query action", () => {
+    const out = sanitizePaperForgeProtocolParams({
+      action: "paperforge",
+      target: "open-companion",
+      key: "K1",
+    });
+    expect(out.action).toBe("open-companion");
+    expect(out.key).toBe("K1");
+    expect(sanitizePaperForgeProtocolParams({ action: "search" }).action).toBe(
+      "search"
+    );
+  });
+
   it("returns empty action for missing/blank params", () => {
     const out = sanitizePaperForgeProtocolParams({});
     expect(out.action).toBe("");

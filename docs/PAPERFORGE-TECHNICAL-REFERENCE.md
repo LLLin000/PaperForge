@@ -3853,7 +3853,7 @@ sequenceDiagram
 
 - **Research 面板默认右侧边栏**：`PaperForgeStatusView.open` 默认经 `getRightLeaf(false)` 在右侧边栏打开 Companion，右侧叶子不可用时回退普通标签页。
 - **`[@` 引用补全**：Markdown 编辑器中输入 `[@` 触发 `PaperForgeCitationSuggest`（`registerEditorSuggest`），按 citation key 补全并插入 `[@key]`；编辑器右键菜单的「Insert Citation」仅在 Markdown 文件（`extension === "md"`）出现。
-- **外部协议 `obsidian://paperforge`**：除既有 `open-pdf` / `open-split` / `open-hub` 外，`action=open-companion`（可选 `key`）打开 Companion 面板，`action=search`（`q`/`query`）打开 Companion 并预填搜索词。
+- **外部协议 `obsidian://paperforge`**：Obsidian 会把查询参数 `action` 覆写为协议处理名 `paperforge`，因此子动作必须使用 `target`：`obsidian://paperforge?target=open-pdf&key=...&page=...&ann=...` / `target=open-split` / `target=open-hub` / `target=open-companion`（可选 `key`）/ `target=search`（`q`/`query`，打开 Companion 并预填搜索词）。旧 `action=` 仅在直接调用处理函数时兼容。
 
 #### 5.2 子进程环境变量注入与清理规则 (`paperforgeEnrichedEnv` & `stripCredentialEnv`)
 
