@@ -143,6 +143,8 @@ function ocrPhaseLabel(phase: string | undefined, isZh: boolean): string {
       return isZh ? "下载结果" : "Downloading result";
     case "postprocessing":
       return isZh ? "本地结构化" : "Post-processing";
+    case "retrying":
+      return isZh ? "等待重试" : "Retrying";
     case "indexing":
       return isZh ? "更新索引" : "Updating index";
     case "done":

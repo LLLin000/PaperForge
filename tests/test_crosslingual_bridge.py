@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,8 +15,12 @@ from types import SimpleNamespace
 import pytest
 
 from paperforge.embedding.crosslingual_bridge import (
+    bridge_cache_path,
     bridge_candidate_papers,
+    fetch_paper_titles,
     has_cjk,
+    spawn_detached_build,
+    start_title_cache_build_status,
     title_cache_warm,
 )
 from paperforge.embedding.search import hybrid_search
@@ -420,3 +425,148 @@ def test_retrieve_cli_route_explanation_carries_bridge_diagnostics(
     assert route["degraded"] is False
     unit_ids = [m["unit_id"] for m in payload["data"]["matches"]]
     assert "EN1:b1" in unit_ids
+
+
+def test_bridge_cache_path_isolates_vault_model_and_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "pf-home"
+    monkeypatch.setenv("PAPERFORGE_HOME", str(home))
+    monkeypatch.delenv("PAPERFORGE_BRIDGE_CACHE_DIR", raising=False)
+    p_a = bridge_cache_path(tmp_path / "vault_a")
+    p_b = bridge_cache_path(tmp_path / "vault_b")
+    assert p_a != p_b
+    assert str(p_a).startswith(str(home))
+    assert "gte-multilingual-base-int8_v" in p_a.name
+    assert p_a == bridge_cache_path(tmp_path / "vault_a")
+    # explicit env override still namespaces per vault
+    override = tmp_path / "override"
+    monkeypatch.setenv("PAPERFORGE_BRIDGE_CACHE_DIR", str(override))
+    assert bridge_cache_path(tmp_path / "vault_a") != bridge_cache_path(tmp_path / "vault_b")
+    assert str(bridge_cache_path(tmp_path / "vault_a")).startswith(str(override))
+
+
+def test_detached_builder_reports_already_running_and_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "c.json"
+    marker = cache.with_suffix(".building")
+    marker.write_text('{"pid": 99999, "token": "old"}', encoding="utf-8")
+
+    def boom(*args, **kwargs):
+        raise AssertionError("duplicate builder must not be spawned")
+
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    assert spawn_detached_build(tmp_path / "v", _titles(), cache_path=cache) == "already_running"
+
+    # A spawn failure releases the marker and reports "failed".
+    marker.unlink()
+    assert spawn_detached_build(tmp_path / "v", _titles(), cache_path=cache) == "failed"
+    assert not marker.exists()
+
+    # Already-running never falls back to a second in-process thread.
+    marker.write_text('{"pid": 99999, "token": "other"}', encoding="utf-8")
+    monkeypatch.setattr(
+        "paperforge.embedding.crosslingual_bridge.spawn_detached_build",
+        lambda *a, **kw: "already_running",
+    )
+    monkeypatch.setattr(
+        threading,
+        "Thread",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("thread fallback duplicated build")),
+    )
+    assert (
+        start_title_cache_build_status(
+            _titles(), lambda: _fake_encode, cache_path=cache, vault=tmp_path / "v"
+        )
+        == "already_running"
+    )
+
+
+def test_stale_build_marker_is_reclaimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / "c.json"
+    marker = cache.with_suffix(".building")
+    marker.write_text('{"pid": 1, "token": "stale"}', encoding="utf-8")
+    old = time.time() - 10_000
+    os.utime(marker, (old, old))
+    spawned: list[list[str]] = []
+
+    class _FakeProc:
+        pass
+
+    def fake_popen(cmd, **kwargs):
+        spawned.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    assert spawn_detached_build(tmp_path / "v", _titles(), cache_path=cache) == "started"
+    assert spawned and "--build-token" in spawned[0]
+
+
+def test_fetch_paper_titles_respects_domain(tmp_path: Path) -> None:
+    vault = tmp_path / "v"
+    vault.mkdir(parents=True, exist_ok=True)
+    canonical_test_config(vault)
+    _seed(vault)
+    conn = sqlite3.connect(str(get_memory_db_path(vault)))
+    try:
+        conn.execute(
+            "INSERT INTO papers (zotero_key, title, first_author, year, journal, domain) VALUES (?,?,?,?,?,?)",
+            ("NEURO1", "Synaptic pruning in Alzheimer disease", "Wang", 2024, "JNR", "neuro"),
+        )
+        conn.commit()
+        all_titles = fetch_paper_titles(conn)
+        ortho_titles = fetch_paper_titles(conn, domain="ortho")
+        neuro_titles = fetch_paper_titles(conn, domain="neuro")
+        assert set(all_titles) >= {"EN1", "ZH1", "NEURO1"}
+        assert set(ortho_titles) == {"EN1", "ZH1"}
+        assert set(neuro_titles) == {"NEURO1"}
+    finally:
+        conn.close()
+
+
+def test_hybrid_bridge_missing_gte_artifacts_reports_truthful_degraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    canonical_test_config(tmp_path)
+    _seed(tmp_path)
+    _wire_fakes(monkeypatch)
+    monkeypatch.setattr(
+        "paperforge.embedding.providers.fast_query.encode_query_fast",
+        lambda _vault, _query: [0.1, 0.2],
+    )
+    monkeypatch.setattr(
+        "paperforge.embedding.crosslingual_bridge.is_potion_active", lambda _v: True
+    )
+    monkeypatch.setattr(
+        "paperforge.embedding.crosslingual_bridge.gte_artifacts_present", lambda: False
+    )
+    hits = hybrid_search(
+        tmp_path, ZH_QUERY, limit=5, bridge_cache_path=tmp_path / "c.json"
+    )
+    assert hits
+    diag = hits[0]["_route_diagnostics"]
+    assert diag["bridge_attempted"] is True
+    assert diag["degraded"] is True
+    assert diag["degraded_reason"] == "gte_artifacts_missing"
+
+
+def test_crosslingual_eval_harness_has_30_multidomain_pairs() -> None:
+    import importlib.util
+
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts" / "dev" / "retrieval_crosslingual_eval.py"
+    spec = importlib.util.spec_from_file_location("_pf_crosslingual_eval", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert len(mod.PAIRS) == 30
+    assert len({p["id"] for p in mod.PAIRS}) == 30
+    assert len({p["domain"] for p in mod.PAIRS}) >= 15
+    result = mod.evaluate(mod._fake_encode)
+    assert result["queries"] == 30
+    assert len(result["rows"]) == 30
+    for key in ("recall@1", "recall@5", "mrr", "ndcg@5", "warm_query_p95_s"):
+        assert 0.0 <= result[key] <= 1.0 or key == "warm_query_p95_s"

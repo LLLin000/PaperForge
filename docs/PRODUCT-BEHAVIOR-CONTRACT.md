@@ -186,7 +186,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | LIB-009 | repair 修复分歧笔记时保留用户手写并只修生成区块 | P0 | L1/L2 | auto(L1) tests/test_base_preservation.py；auto(L2) tests/e2e/test_status_doctor_repair.py | COVERED | — |
 | LIB-010 | prune/孤立资产清理不误删仍被引用或有价值的文件 | P0 | L2+故障注入 | auto(L2+故障注入) tests/test_rc1_data_safety.py；auto(L1) tests/unit/worker/test_prune.py | COVERED | — |
 | LIB-011 | 文献状态计数与仪表盘/侧栏显示一致，不虚报 OCR/索引数 | P1 | L1 | auto(L1) paperforge/plugin/tests/dashboard-runtime.test.ts | COVERED | — |
-| LIB-012 | 文件浏览器多选 .md/.pdf 右键批量 OCR 菜单出现且仅处理所选 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/client/main-ocr-run-cutover.test.ts；run(L3) 2026-12-15 real workspace files-menu with two real TFiles @ commit 58e32beade | PARTIAL | 已覆盖混合 .md/.pdf 去重、wikilink pdf_path 与原生单文件菜单；真实文件浏览器 DOM 多选右键原生菜单点击仍需人工复核 |
+| LIB-012 | 文件浏览器多选 .md/.pdf 右键批量 OCR 菜单出现且仅处理所选 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/client/main-ocr-run-cutover.test.ts；run(L3) 2026-12-15 real workspace files-menu with two real TFiles @ commit 58e32beade | PARTIAL | 已覆盖混合 .md/.pdf 去重、受控目录 key 回退与歧义 fail-closed；真实文件浏览器 DOM 多选右键原生菜单点击仍需人工复核 |
 | LIB-013 | 编辑器右键菜单 Insert Citation 仅 Markdown 上下文出现，其它上下文不污染 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | LIB-014 | open-hub/open-companion 深链定位单篇/库界面正确 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2026-12-15 real-host target=open-companion citation-key focus and target=search query @ commit ed964710 | PARTIAL | 伴读 bootstrap 等待已修复，真机冒烟通过；Owner Windows Obsidian 复测待确认 |
 | LIB-015 | 相关论文/谱系关系计算与展示可追溯且不产生幻觉引用 | P1 | L1/L2 | auto(L1) paperforge/plugin/tests/ds3-related-papers.test.ts；auto(L1) tests/test_lineage.py | COVERED | — |
@@ -265,7 +265,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | READ-007 | 资产升级卡片/UI 正确提示与执行 | P2 | L1 | auto(L1) paperforge/plugin/tests/ds4-asset-upgrade-ui.test.ts | COVERED | — |
 | READ-008 | 历史版本恢复（version restore）安全、不覆盖最新错误 | P1 | L2 | auto(L2) tests/harness/test_d07_version_restore.py | COVERED | — |
 | READ-009 | Deep Search 会话、证据列表、相关论文展示可溯源 | P1 | L1 | auto(L1) paperforge/plugin/tests/deep-search-ux.test.ts；auto(L1) paperforge/plugin/tests/ds2-evidence-ui.test.ts | COVERED | — |
-| READ-010 | 中文/混合语言深读检索结果质量与召回可接受 | P2 | L1+语料 | auto(L1) tests/test_crosslingual_bridge.py；auto(L1) tests/test_e2e_embed_retrieve.py；run(L2) 2026-12-15 972-paper real-vault CJK query via GTE title bridge surfaced English evidence @ commit 9a56bac7 | PARTIAL | 已加入非阻塞 GTE 标题桥接与真实通道诊断；30 组中英等价查询的 Recall@K/MRR/nDCG 评估仍未固化 |
+| READ-010 | 中文/混合语言深读检索结果质量与召回可接受 | P2 | L1+语料 | auto(L1) tests/test_crosslingual_bridge.py；auto(L1) tests/test_e2e_embed_retrieve.py；run(L2) 2026-12-15 972-paper real-vault CJK query via GTE title bridge surfaced English evidence @ commit 9a56bac7；bench(L2) scripts/dev/retrieval_crosslingual_eval.py 30-pair multi-domain synthetic corpus Recall@5=1.0 MRR=1.0 vs potion 0.9667/0.825 on 2026-12-15 | PARTIAL | GTE bridge 仍只做标题候选桥接，正文召回仍走 potion chunk；30 组合成语料结果不代表真实全库检索质量，且跨语言桥保留为实验性能力（可禁用） |
 | READ-011 | 用户自定义记忆字段/备注不被系统重置覆盖 | P1 | L1 | auto(L1) paperforge/plugin/tests/living-memory-and-reset.test.ts | PARTIAL | 组合边界未覆盖 |
 | READ-012 | 研究记录/诊断不含敏感原始病历或凭据（隐私脱敏） | P0 | L1 | auto(L1) paperforge/plugin/tests/ocr-diagnostic-privacy.test.ts | PARTIAL | 仅覆盖 OCR 诊断路径 |
 
@@ -312,7 +312,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | MEM-012 | 混合检索 BM25 + vec0 RRF、过滤与分层检索正确 | P0 | L1/L2 | auto(L2) tests/test_e2e_embed_retrieve.py；auto(L1) tests/test_e2e_embed_retrieve.py | COVERED | — |
 | MEM-013 | paperforge_retrieve 检索结果带可溯源证据，不编造 | P0 | L2 | auto(L2) tests/test_e2e_embed_retrieve.py；auto(L1) tests/test_fast_query_embedding.py | COVERED | — |
 | MEM-014 | 检索 topK/阈值/空结果/超时/降级行为稳定 | P1 | L1 | auto(L1) tests/test_embed_eligibility.py | PARTIAL | 边界阈值与超时测试需补充 |
-| MEM-015 | 中文检索/FTS 分词查询行为符合预期 | P2 | L1+语料 | auto(L1) tests/test_crosslingual_bridge.py；run(L2) 2026-12-15 972-paper real-vault CJK query with bridge and degraded route diagnostics @ commit 9a56bac7 | PARTIAL | 中文 FTS LIKE/桥接通道已有测试；多领域 30 组语料评估尚未完成 |
+| MEM-015 | 中文检索/FTS 分词查询行为符合预期 | P2 | L1+语料 | auto(L1) tests/test_crosslingual_bridge.py；run(L2) 2026-12-15 972-paper real-vault CJK query with bridge and degraded route diagnostics @ commit 9a56bac7；bench(L2) scripts/dev/retrieval_crosslingual_eval.py 30-pair multi-domain Recall@1/5/MRR/nDCG recorded 2026-12-15 | PARTIAL | 中文 FTS LIKE/桥接通道已有测试；真实用户全库多领域 30 组标注评估仍待补，当前评估为合成标题语料 |
 | MEM-016 | 动态表列读取（table_columns）在 ALTER/替换库后返回最新且无负收益缓存 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/query_ops.rs | COVERED | — |
 | MEM-017 | 上下文包（paper_context）包含结构/全文/批注/记忆卡并可溯源 | P1 | L1/L2 | auto(L1) tests/unit/memory/test_context.py；auto(L2) tests/integration/test_memory_workflow.py | PARTIAL | 需定位到 context pack 专项用例 |
 | MEM-018 | 迁移前自动备份，失败不损坏现行库且可回退 | P0 | L2+故障注入 | auto(L2) tests/integration/test_migration_multi_step_journeys.py；auto(L2) tests/chaos/test_migration_stateful_fuzz.py | COVERED | — |

@@ -216,3 +216,60 @@ Evidence strengthened without status change:
    design; no paid calls made).
 5. 30-query cross-lingual retrieval evaluation (Recall@K/MRR/nDCG) and optional GTE
    warm-worker preloading.
+
+
+## 7. Final hardening addendum (2026-12-15)
+
+Scope stayed inside the existing RC: no new governance framework, no release/tag.
+
+### Cross-lingual bridge
+- Cache path is now isolated by vault identity + model id + cache version, under
+  `PAPERFORGE_HOME` / `PAPERFORGE_CACHE_DIR` (or OS user cache fallback). Existing
+  per-vault caches are not shared or thrashed across vaults.
+- Detached-builder launch uses a `filelock`-guarded claim/create critical section and
+  returns `started` / `already_running` / `failed`; the thread fallback only runs on
+  a real spawn failure and never duplicates an already-running cross-process build.
+  Stale markers (>300 s) are reclaimed; child/thread clear only their own token.
+- Domain scope is enforced for title candidates and per-paper bridge chunk recall.
+  Missing GTE artifacts report `gte_artifacts_missing` instead of spawning/trying
+  silently; corrupt/wrong-model cache rebuilds; `bridge_build_failed` is explicit.
+- 30-query multi-domain Chinese/English evaluation harness added at
+  `scripts/dev/retrieval_crosslingual_eval.py`.
+  - Synthetic 30-title corpus, 19 domains, real local GTE: Recall@1/5 = 1.0/1.0,
+    MRR = 1.0, nDCG@5 = 1.0; lexical Chinese-query baseline Recall@5 = 0.40.
+  - Same corpus with potion-multilingual-128M: Recall@1/5 = 0.733/0.967, MRR = 0.825,
+    nDCG@5 = 0.861.
+  - Cold title encode 2.17 s; warm query p50 1.39 s / p95 1.49 s; process RSS ~340 MB
+    (GTE int8 model loaded). Results are on an easy synthetic title corpus, not a claim
+    of full real-vault body retrieval quality; bridge remains disableable via
+    `PAPERFORGE_NO_CROSSLINGUAL_BRIDGE=1`.
+
+### Cloud OCR scheduling
+- New upload resets exponential backoff and extends the wall-clock poll budget from
+  that upload, so a large batch or last-batch upload near the old deadline is not cut
+  off; per-paper timeout and resume-from-saved-job semantics remain intact.
+- 429 `Retry-After` is parsed and honored as a minimum sleep (bounded by max(interval,
+  300 s)); polling sleep is clamped to remaining budget.
+- Prequeued/reconnected jobs emit `remote_queued`/`remote_running`; provider retry
+  emits `retrying` (UI label “等待重试” / “Retrying”); final provider failure emits
+  `failed`; per-key index failure emits `failed` and does not abort remaining keys.
+- No paid cloud OCR call was made; provider latency/throughput benchmark remains
+  owner-authorized work.
+
+### PDF selection safety
+- Canonical `main_note_path` / `pdf_path` exact matches take priority; multiple exact
+  matches fail closed.
+- `<zotero_key>.pdf` fallback is allowed only under configured/known controlled
+  roots (literature/resources/system) and only when exactly one row matches; unrelated
+  same-named PDFs and ambiguous matches are ignored.
+
+### Verification (this hardening pass)
+- Python focused: `tests/test_crosslingual_bridge.py` (18) + `tests/test_ocr_poll_phases.py`
+  (11) → 29 passed; `tests/test_ocr_batch_stress.py` → 4 passed; retrieve suites → 22
+  passed; combined contract/docs/shard/OCR/bridge run → 75 passed; `ruff check` on new
+  bridge/eval/test files → clean.
+- Plugin: full Vitest suite → **1123 passed / 1 skipped (1124)**; production build →
+  typecheck + bundle OK (`main.js` 1.2 MB).
+- Contract lint: **OK**, 226 contracts / 15 domains / COVERED=119 / PARTIAL=96 /
+  MISSING=10 / DEFECT=0 / RULE=1.
+- `python scripts/preflight.py` → 9/9 passed.

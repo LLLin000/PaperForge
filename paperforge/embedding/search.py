@@ -362,6 +362,7 @@ def hybrid_search(
             bridge_candidate_papers,
             fetch_paper_titles,
             get_gte_encoder,
+            gte_artifacts_present,
             has_cjk,
             is_potion_active,
         )
@@ -376,8 +377,10 @@ def hybrid_search(
         if use_bridge:
             bridge_attempted = True
             try:
+                if bridge_encode_fn is None and not gte_artifacts_present():
+                    raise FileNotFoundError("gte_artifacts_missing")
                 with open_live_reader(vault, db_path) as _tconn:
-                    _titles = fetch_paper_titles(_tconn)
+                    _titles = fetch_paper_titles(_tconn, domain=domain)
                 # Lazy: get_gte_encoder must not run on the cold deferred
                 # path — the detached builder loads GTE itself, and a
                 # short-lived CLI should not pay the ~190MB model load
@@ -433,7 +436,8 @@ def hybrid_search(
                 try:
                     _scoped = _vec_search(
                         conn, vault, query, BRIDGE_PER_PAPER_HITS,
-                        paper_id=_pid, query_embedding=query_embedding,
+                        paper_id=_pid, domain=domain,
+                        query_embedding=query_embedding,
                     )
                 except Exception:  # noqa: BLE001
                     _scoped = []

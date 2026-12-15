@@ -190,3 +190,110 @@ def test_ndjson_phase_item_id(capsys) -> None:
     assert lines[0] == {"schema_version": 1, "event": "phase", "operation": "ocr.run",
                         "phase": "uploading", "item_id": "KEY1"}
     assert lines[1] == {"schema_version": 1, "event": "phase", "operation": "ocr.run", "phase": "ocr"}
+
+def test_new_upload_resets_backoff_and_extends_deadline(tmp_path, monkeypatch) -> None:
+    global _CLOCK
+    _CLOCK = _install_clock(monkeypatch)
+    monkeypatch.setenv("PAPERFORGE_POLL_MAX_CYCLES", "1")  # old budget 15s
+    vault, _paths = _setup_vault_papers(
+        tmp_path, [{"key": "LONG_A"}, {"key": "LATE_B"}]
+    )
+    events: list = []
+    fake_post, fake_get, uploads, _polls = _harness(
+        events,
+        {
+            "LONG_A": ["running", "running", "running", "done"],
+            "LATE_B": ["running", "done"],
+        },
+    )
+    rc = _run(vault, monkeypatch, fake_post, fake_get)
+    assert rc == 0
+    assert uploads == {"LONG_A": 1, "LATE_B": 1}
+    # A's backoff sleeps 2+4+8=14s; B then uploaded at t=14 near the old
+    # 15s deadline. Without deadline extension + backoff reset it would
+    # stop at t=15 and fail; it must get a fresh 2s fast poll and finish.
+    assert sum(_CLOCK.sleeps) == 16.0
+    assert _CLOCK.now == 1016.0
+
+
+def test_retry_after_header_is_honored_for_queue_full(tmp_path, monkeypatch) -> None:
+    global _CLOCK
+    _CLOCK = _install_clock(monkeypatch)
+    vault, _paths = _setup_vault_papers(tmp_path, [{"key": "RATE001"}])
+    events: list = []
+    fake_post, fake_get, _uploads, _polls = _harness(events, {"RATE001": ["done"]})
+    attempts = {"n": 0}
+
+    def post_with_429(url, *, data=None, files=None, **kw):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            resp = _Resp(status_code=429, text="provider queue full 10010")
+            resp.headers = {"Retry-After": "7"}
+            return resp
+        return fake_post(url, data=data, files=files, **kw)
+
+    rc = _run(vault, monkeypatch, post_with_429, fake_get)
+    assert rc == 0
+    assert attempts["n"] == 2
+    # Fast poll default is 2s, but Retry-After: 7 must govern the sleep.
+    assert sum(_CLOCK.sleeps) == 7.0
+
+
+def test_prequeued_job_reconnect_emits_remote_queued(tmp_path, monkeypatch) -> None:
+    global _CLOCK
+    _CLOCK = _install_clock(monkeypatch)
+    vault, _paths = _setup_vault_papers(
+        tmp_path,
+        [{"key": "RECON1", "initial_status": "queued", "initial_job_id": "job-recon-1"}],
+    )
+    events: list = []
+    fake_post, _fake_get, _uploads, _polls = _harness(events, {})
+    # _harness maps job id -> key by stripping "job-"; use job-recon-1 -> RECON1?
+    # Instead patch get to poll job-recon-1 directly.
+    def get_recon(url, **kw):
+        if url.startswith("http://result.local/"):
+            return _Resp(text=_valid_jsonl_result(url.rsplit("/", 1)[-1]))
+        return _Resp(json_data={"data": {"state": "done", "resultUrl": {"jsonUrl": "http://result.local/RECON1"}}})
+    phases: list[tuple[str, str]] = []
+    monkeypatch.setattr(time, "monotonic", _CLOCK.monotonic)
+    monkeypatch.setattr(time, "sleep", _CLOCK.sleep)
+    # note: _run uses patched requests.get side_effect via fake_get; call with get_recon
+    rc = _run(vault, monkeypatch, fake_post, get_recon,
+              phase_callback=lambda k, p: phases.append((k, p)))
+    assert rc == 0
+    assert ("RECON1", "remote_queued") in phases
+    assert ("RECON1", "done") in phases
+
+
+def test_index_failure_emits_failed_phase(tmp_path, monkeypatch) -> None:
+    global _CLOCK
+    _CLOCK = _install_clock(monkeypatch)
+    vault, _paths = _setup_vault_papers(tmp_path, [{"key": "IDXFAIL"}])
+    events: list = []
+    fake_post, fake_get, _uploads, _polls = _harness(events, {"IDXFAIL": ["done"]})
+    phases: list[tuple[str, str]] = []
+
+    def boom_refresh(_vault, _key):
+        raise RuntimeError("index db locked")
+
+    monkeypatch.setattr("paperforge.worker.ocr.refresh_index_entry", boom_refresh)
+    rc = _run(vault, monkeypatch, fake_post, fake_get,
+              phase_callback=lambda k, p: phases.append((k, p)))
+    assert rc == 0
+    seq = [p for k, p in phases if k == "IDXFAIL"]
+    assert "indexing" in seq and "failed" in seq
+
+
+def test_provider_failure_retry_emits_retrying_phase(tmp_path, monkeypatch) -> None:
+    global _CLOCK
+    _CLOCK = _install_clock(monkeypatch)
+    vault, _paths = _setup_vault_papers(tmp_path, [{"key": "RETRY001"}])
+    events: list = []
+    fake_post, fake_get, uploads, _polls = _harness(events, {"RETRY001": ["failed", "done"]})
+    phases: list[tuple[str, str]] = []
+    rc = _run(vault, monkeypatch, fake_post, fake_get,
+              phase_callback=lambda k, p: phases.append((k, p)))
+    assert rc == 0
+    seq = [p for k, p in phases if k == "RETRY001"]
+    assert "retrying" in seq
+    assert seq[-1] == "done"

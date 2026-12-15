@@ -3741,6 +3741,7 @@ def _run_ocr_impl(
             continue
         if status in {"queued", "running"} and meta.get("ocr_job_id"):
             active_submitted.add(key)
+            _emit_phase(key, "remote_running" if status == "running" else "remote_queued")
             if _source_issue_safe(vault, key) == "source_conflict":
                 # Strong evidence the source changed/conflicts: never ingest
                 # the old job's result under the new source.  Keep the job
@@ -4023,6 +4024,7 @@ def _run_ocr_impl(
     )
     _cycle = 0
     _backoff_step = 0
+    _retry_after_wait = 0.0
     _refill_next = False
     while True:
         if _poll_deadline is not None:
@@ -4264,6 +4266,18 @@ def _run_ocr_impl(
                             _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                             _diag(f"OCR: {key} blocked ({'invalid API token' if _status == 401 else 'access denied'})")
                             continue
+                        # Honour Retry-After on throttling instead of
+                        # hammering the provider with the fast poll delay.
+                        _ra = 0.0
+                        try:
+                            _hdr = getattr(getattr(e, "response", None), "headers", None) or {}
+                            _raw_ra = _hdr.get("Retry-After") or _hdr.get("retry-after")
+                            if _raw_ra not in (None, ""):
+                                _ra = min(max(float(_raw_ra), 0.0), float(max(poll_interval, 300)))
+                        except (TypeError, ValueError):
+                            _ra = 0.0
+                        if _ra > 0:
+                            _retry_after_wait = max(_retry_after_wait, _ra)
                         if _status in (400, 429) and "10010" in _body:
                             # Provider queue full: nothing was accepted, no
                             # quota consumed.  Back off (poll-interval sleep
@@ -4333,6 +4347,15 @@ def _run_ocr_impl(
                 write_json(paths["ocr"] / key / "meta.json", meta)
                 changed += 1
                 active_submitted.add(key)
+                # A new task entering an active slot deserves a fresh fast
+                # polling budget: reset exponential backoff and extend the
+                # wall-clock budget from the latest upload so large batches
+                # and a last-batch upload near the old deadline still finish.
+                _backoff_step = 0
+                if poll_interval > 0:
+                    _poll_deadline = _time.monotonic() + _poll_budget_seconds(
+                        max_poll_cycles, poll_interval
+                    )
                 _emit_phase(key, "remote_queued")
                 _diag(f"OCR: {key} queued (job {meta['ocr_job_id']})")
             if _sanitized_temp is not None and _sanitized_temp.exists():
@@ -4504,6 +4527,7 @@ def _run_ocr_impl(
                 if attempt < MAX_OCR_JOB_ATTEMPTS:
                     meta["ocr_status"] = "pending"
                     queue_row["queue_status"] = "pending"
+                    _emit_phase(key, "retrying")
                     _diag(
                         f"OCR: {key} provider failed (attempt {attempt}/{MAX_OCR_JOB_ATTEMPTS}) — will resubmit: {meta['error']}"
                     )
@@ -4575,10 +4599,18 @@ def _run_ocr_impl(
             # the stream with no terminal event (exitCode 1) and leaves meta
             # running.  Sleep in 1s slices and re-check the stop token.
             _remaining_sleep = _next_poll_delay(poll_fast_interval, poll_interval, _backoff_step)
+            if _retry_after_wait > 0:
+                _remaining_sleep = max(_remaining_sleep, _retry_after_wait)
+                _retry_after_wait = 0.0
             _backoff_step += 1
             while _remaining_sleep > 0:
                 if stop_check is not None and stop_check():
                     break
+                if _poll_deadline is not None:
+                    _budget_left = _poll_deadline - _time.monotonic()
+                    if _budget_left <= 0:
+                        break
+                    _remaining_sleep = min(_remaining_sleep, _budget_left)
                 _slice = min(1.0, _remaining_sleep)
                 _time.sleep(_slice)
                 _remaining_sleep -= _slice
@@ -4670,7 +4702,12 @@ def _run_ocr_impl(
             done_keys = [k for k in _done_ocr_keys if k]
             for ocr_key in done_keys:
                 _emit_phase(ocr_key, "indexing")
-                refresh_index_entry(vault, ocr_key)
+                try:
+                    refresh_index_entry(vault, ocr_key)
+                except Exception as _idx_exc:  # noqa: BLE001 — report phase failure, keep batch moving
+                    logger.warning("Post-OCR index refresh failed for %s: %s", ocr_key, _idx_exc)
+                    _emit_phase(ocr_key, "failed")
+                    continue
                 _emit_phase(ocr_key, "done")
             if verbose and progress_callback is None:
                 _diag(f"ocr: refreshed {len(done_keys)} index entries incrementally")

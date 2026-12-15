@@ -4247,26 +4247,53 @@ export default class PaperForgePlugin extends Plugin {
     const rows = this._baseSnapshotCache?.rows;
     if (!rows) return null;
     const values = Object.values(rows);
-    for (const row of values) {
-      if (normPath(row.main_note_path) === norm) return row;
-    }
-    for (const row of values) {
-      if (normPath(row.pdf_path) === norm) return row;
-    }
+    const exactMatches = values.filter(
+      (row) =>
+        normPath(row.main_note_path) === norm || normPath(row.pdf_path) === norm
+    );
+    if (exactMatches.length > 1) return null; // ambiguous ownership: fail closed
+    if (exactMatches.length === 1) return exactMatches[0];
+
     // Workspace PDFs are named `<zotero_key>.pdf` when no locator is stored.
+    // Only allow this fallback under controlled PaperForge/literature roots;
+    // a same-named PDF in an unrelated notes folder must never be claimed.
     const base = norm.split("/").pop() ?? "";
-    if (/\.pdf$/i.test(base)) {
-      const stem = base.slice(0, -4);
-      for (const row of values) {
-        if (
-          row.zotero_key &&
-          row.zotero_key.toLowerCase() === stem.toLowerCase()
-        ) {
-          return row;
-        }
+    if (!/\.pdf$/i.test(base)) return null;
+    const settings = (
+      this as unknown as {
+        settings?: {
+          literature_dir?: string;
+          resources_dir?: string;
+          system_dir?: string;
+        };
       }
-    }
-    return null;
+    ).settings;
+    const controlledRoots = Array.from(
+      new Set(
+        [
+          settings?.literature_dir?.trim(),
+          settings?.resources_dir?.trim(),
+          settings?.system_dir?.trim(),
+          "Literature",
+          "Resources",
+          "System",
+          ".paperforge",
+        ]
+          .filter((d): d is string => Boolean(d))
+          .map((d) => normPath(d).replace(/^\/+|\/+$/g, ""))
+          .filter(Boolean)
+      )
+    );
+    const inControlledRoot = controlledRoots.some(
+      (root) => norm === root || norm.startsWith(`${root}/`)
+    );
+    if (!inControlledRoot) return null;
+    const stem = base.slice(0, -4).toLowerCase();
+    const fallbackMatches = values.filter(
+      (row) => Boolean(row.zotero_key) && row.zotero_key.toLowerCase() === stem
+    );
+    if (fallbackMatches.length !== 1) return null; // none or ambiguous: fail closed
+    return fallbackMatches[0];
   }
 
   /** Resolve a protocol `key` (zotero key, citation key, or DOI) to the

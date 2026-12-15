@@ -836,6 +836,90 @@ describe("files-menu and editor-menu workflows", () => {
       false
     );
   });
+
+  it("fails closed for PDF fallback outside controlled roots and ambiguous exact matches", async () => {
+    const obsidianMod = await import("obsidian");
+    const listeners = new Map<string, (...args: any[]) => void>();
+    const appMock = {
+      vault: { adapter: { basePath: os.tmpdir() } },
+      workspace: {
+        on: vi.fn((event: string, cb: (...args: any[]) => void) => {
+          listeners.set(event, cb);
+          return {};
+        }),
+        offref: vi.fn(),
+      },
+    } as unknown as import("obsidian").App;
+    const plugin = Object.create(PaperForgePlugin.prototype) as any;
+    plugin.app = appMock;
+    plugin.settings = {
+      literature_dir: "Literature",
+      resources_dir: "Resources",
+      system_dir: ".paperforge",
+    };
+    plugin.registerEvent = vi.fn((ref: unknown) => ref);
+    plugin.addStatusBarItem = undefined;
+    plugin.registerObsidianProtocolHandler = undefined;
+    plugin._baseSnapshotCache = {
+      rows: {
+        T4: {
+          zotero_key: "T4",
+          has_pdf: true,
+          main_note_path: "Literature/T4.md",
+          pdf_path: "",
+        },
+        T7: {
+          zotero_key: "T7",
+          has_pdf: true,
+          main_note_path: "Literature/shared.md",
+          pdf_path: "",
+        },
+        T8: {
+          zotero_key: "T8",
+          has_pdf: true,
+          main_note_path: "Literature/shared.md",
+          pdf_path: "",
+        },
+      },
+    };
+    plugin.requestOcrRun = vi.fn();
+    const makeFile = (path: string, extension = "md") =>
+      Object.assign(new obsidianMod.TFile(), { path, extension });
+    plugin._setupEcosystemHooks();
+    const items: Array<{ title: string; click: () => void }> = [];
+    const menu = {
+      addSeparator: vi.fn(),
+      addItem: vi.fn((cb: (item: any) => void) => {
+        const item: any = {};
+        item.setTitle = (title: string) => {
+          items.push({ title, click: () => undefined });
+          item._title = title;
+          return item;
+        };
+        item.setIcon = () => item;
+        item.onClick = (fn: () => void) => {
+          const entry = items.find((x) => x.title === item._title);
+          if (entry) entry.click = fn;
+          return item;
+        };
+        cb(item);
+      }),
+    };
+    const handler = listeners.get("files-menu");
+    expect(handler).toBeTruthy();
+    handler!(menu, [
+      makeFile("Resources/Literature/T4/T4.pdf", "pdf"), // controlled root fallback -> allowed
+      makeFile("Notes/T4.pdf", "pdf"), // outside controlled roots -> rejected
+      makeFile("Literature/shared.md"), // ambiguous exact ownership -> rejected
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0].title).toContain("(1)");
+    items[0].click();
+    expect(plugin.requestOcrRun).toHaveBeenCalledWith({
+      kind: "papers",
+      keys: ["T4"],
+    });
+  });
 });
 
 describe("sanitizePaperForgeProtocolParams", () => {

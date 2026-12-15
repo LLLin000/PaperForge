@@ -16,6 +16,7 @@ reason string so retrieval falls back to the existing channels.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -25,17 +26,22 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 _RE_CJK = re.compile(r"[一-鿿]")
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
 _GTE_DIM = 768
 _GTE_MODEL_ID = "gte-multilingual-base-int8"
 _ENCODER_CACHE: dict[str, Any] = {}
 _BUILD_LOCK = threading.Lock()
-_BUILDING = False
+_BUILDING_PATHS: set[str] = set()
 _BUILD_LOCK_STALE_S = 300.0
+_BUILD_STATUS_STARTED = "started"
+_BUILD_STATUS_ALREADY_RUNNING = "already_running"
+_BUILD_STATUS_FAILED = "failed"
 
 # ponytail: full-library title rebuild is O(n) encode; cap guards interactive
 # latency on huge vaults. Raise only with a measured incremental cache.
@@ -48,11 +54,39 @@ def has_cjk(text: str) -> bool:
     return bool(_RE_CJK.search(text or ""))
 
 
-def bridge_cache_path() -> Path:
+def _cache_root() -> Path:
+    """Resolve the bridge cache root without escaping the PaperForge home."""
     override = os.environ.get("PAPERFORGE_BRIDGE_CACHE_DIR", "").strip()
     if override:
-        return Path(override).expanduser() / "gte_title_vectors.json"
-    return Path.home() / ".paperforge" / "cache" / "gte_title_vectors.json"
+        return Path(override).expanduser()
+    cache_override = os.environ.get("PAPERFORGE_CACHE_DIR", "").strip()
+    if cache_override:
+        return Path(cache_override).expanduser() / "crosslingual_bridge"
+    pf_home = os.environ.get("PAPERFORGE_HOME", "").strip()
+    if pf_home:
+        return Path(pf_home).expanduser() / "cache" / "crosslingual_bridge"
+    from paperforge.core.stat_cache import resolve_user_cache_dir
+
+    return resolve_user_cache_dir() / "crosslingual_bridge"
+
+
+def _vault_cache_id(vault: Path | None) -> str:
+    if vault is None:
+        return "default"
+    try:
+        raw = os.path.normcase(str(Path(vault).expanduser().resolve()))
+    except OSError:
+        raw = os.path.normcase(str(Path(vault).expanduser()))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def bridge_cache_path(vault: Path | None = None) -> Path:
+    """Vault-, model-, and cache-version-isolated title vector cache path."""
+    return (
+        _cache_root()
+        / _vault_cache_id(vault)
+        / f"{_GTE_MODEL_ID}_v{_CACHE_VERSION}.json"
+    )
 
 
 def titles_fingerprint(titles: dict[str, str]) -> str:
@@ -113,7 +147,7 @@ def cosine(a: list[float], b: list[float]) -> float:
     if not a or len(a) != len(b):
         return 0.0
     dot = na = nb = 0.0
-    for x, y in zip(a, b):
+    for x, y in zip(a, b, strict=True):
         dot += x * y
         na += x * x
         nb += y * y
@@ -160,13 +194,17 @@ def get_gte_encoder(vault: Path) -> Callable[[list[str]], list[list[float]]]:
 
 
 def title_cache_warm(
-    titles: dict[str, str], *, cache_path: Path | None = None
+    titles: dict[str, str],
+    *,
+    cache_path: Path | None = None,
+    vault: Path | None = None,
 ) -> bool:
     """True when a valid cached title-vector set exists for *titles*."""
     if not titles:
         return False
     return _load_cache(
-        Path(cache_path) if cache_path else bridge_cache_path(), titles_fingerprint(titles)
+        Path(cache_path) if cache_path else bridge_cache_path(vault),
+        titles_fingerprint(titles),
     ) is not None
 
 
@@ -175,9 +213,10 @@ def build_title_cache(
     encode_fn: Callable[[list[str]], list[list[float]]],
     *,
     cache_path: Path | None = None,
+    vault: Path | None = None,
 ) -> bool:
     """Encode all titles and atomically write the cache. Returns success."""
-    path = Path(cache_path) if cache_path else bridge_cache_path()
+    path = Path(cache_path) if cache_path else bridge_cache_path(vault)
     pids = sorted(titles)
     try:
         encoded = encode_fn([titles[pid] for pid in pids])
@@ -191,13 +230,17 @@ def build_title_cache(
     _save_cache(
         path,
         titles_fingerprint(titles),
-        {pid: [float(x) for x in vec] for pid, vec in zip(pids, encoded)},
+        {pid: [float(x) for x in vec] for pid, vec in zip(pids, encoded, strict=True)},
     )
     return True
 
 
 def _build_lock_path(cache_path: Path) -> Path:
     return cache_path.with_suffix(".building")
+
+
+def _build_launch_lock_path(cache_path: Path) -> Path:
+    return cache_path.with_suffix(".launch.lock")
 
 
 def _build_in_progress(cache_path: Path) -> bool:
@@ -209,29 +252,74 @@ def _build_in_progress(cache_path: Path) -> bool:
         return False
 
 
+def _claim_build_marker(cache_path: Path) -> tuple[str, str | None]:
+    """Atomically claim the cross-process build marker.
+
+    ``filelock`` guards the check-and-create critical section so two
+    processes cannot both decide no build is running and spawn duplicate
+    builders. A stale marker (crashed/pre-empted builder) is reclaimed.
+    """
+    from filelock import FileLock, Timeout
+
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return _BUILD_STATUS_FAILED, None
+    guard = FileLock(str(_build_launch_lock_path(cache_path)), timeout=5)
+    try:
+        with guard:
+            if _build_in_progress(cache_path):
+                return _BUILD_STATUS_ALREADY_RUNNING, None
+            token = uuid.uuid4().hex
+            marker = _build_lock_path(cache_path)
+            tmp = marker.with_name(marker.name + ".tmp")
+            payload = {
+                "pid": os.getpid(),
+                "token": token,
+                "started_at": time.time(),
+            }
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.replace(marker)
+            return _BUILD_STATUS_STARTED, token
+    except Timeout:
+        return _BUILD_STATUS_ALREADY_RUNNING, None
+    except OSError:
+        return _BUILD_STATUS_FAILED, None
+
+
+def _release_build_marker(cache_path: Path, token: str | None = None) -> None:
+    marker = _build_lock_path(cache_path)
+    if token is not None:
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict) or data.get("token") != token:
+            return
+    with contextlib.suppress(OSError):
+        marker.unlink()
+
+
 def spawn_detached_build(
     vault: Path, titles: dict[str, str], *, cache_path: Path | None = None
-) -> bool:
+) -> str:
     """Spawn a detached builder process that survives caller exit.
 
-    A daemon thread dies when a short-lived CLI process exits, so the
-    title cache would never be built on the CLI/MCP path. The detached
-    child re-reads the titles snapshot and writes the cache itself.
-    Returns False when a build is already running or spawning fails.
+    Returns ``started``, ``already_running`` or ``failed`` so callers can
+    distinguish a duplicate-builder no-op from a spawn error and only use
+    the in-process thread fallback on a real failure.
     """
-    path = Path(cache_path) if cache_path else bridge_cache_path()
-    if _build_in_progress(path):
-        return False
+    path = Path(cache_path) if cache_path else bridge_cache_path(vault)
+    status, token = _claim_build_marker(path)
+    if status != _BUILD_STATUS_STARTED:
+        return status
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lock = _build_lock_path(path)
-        lock.write_text(str(os.getpid()), encoding="utf-8")
         titles_file = path.with_suffix(".titles.json")
         titles_file.write_text(json.dumps(titles, ensure_ascii=False), encoding="utf-8")
         cmd = [
             sys.executable, "-m", "paperforge.embedding.crosslingual_bridge",
             "--vault", str(vault), "--cache", str(path),
-            "--titles-file", str(titles_file),
+            "--titles-file", str(titles_file), "--build-token", str(token),
         ]
         kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
@@ -244,9 +332,10 @@ def spawn_detached_build(
         else:
             kwargs["start_new_session"] = True
         subprocess.Popen(cmd, **kwargs)
-        return True
+        return _BUILD_STATUS_STARTED
     except Exception:  # noqa: BLE001
-        return False
+        _release_build_marker(path, token)
+        return _BUILD_STATUS_FAILED
 
 
 def _builder_encoder(vault: Path) -> Callable[[list[str]], list[list[float]]]:
@@ -270,6 +359,7 @@ def _builder_main(argv: list[str]) -> int:
     ap.add_argument("--vault", required=True)
     ap.add_argument("--cache", required=True)
     ap.add_argument("--titles-file", required=True)
+    ap.add_argument("--build-token", default=None)
     args = ap.parse_args(argv)
     cache_path = Path(args.cache)
     try:
@@ -283,11 +373,60 @@ def _builder_main(argv: list[str]) -> int:
     except Exception:  # noqa: BLE001 - detached builder must exit quietly
         pass
     finally:
-        try:
-            _build_lock_path(cache_path).unlink()
-        except OSError:
-            pass
+        _release_build_marker(cache_path, args.build_token)
     return 0
+
+
+def start_title_cache_build_status(
+    titles: dict[str, str],
+    encode_fn_factory: Callable[[], Callable[[list[str]], list[list[float]]]],
+    *,
+    cache_path: Path | None = None,
+    vault: Path | None = None,
+) -> str:
+    """Kick off a single-flight background title-cache build.
+
+    Returns ``started``, ``already_running`` or ``failed``. With *vault*,
+    prefers a detached builder subprocess (survives CLI exit); a real
+    spawn failure may fall back to a daemon thread, but an already-running
+    cross-process build is never duplicated by a thread.
+    """
+    path = Path(cache_path) if cache_path else bridge_cache_path(vault)
+    if vault is not None:
+        detached = spawn_detached_build(vault, titles, cache_path=path)
+        if detached == _BUILD_STATUS_STARTED:
+            return _BUILD_STATUS_STARTED
+        if detached == _BUILD_STATUS_ALREADY_RUNNING:
+            return _BUILD_STATUS_ALREADY_RUNNING
+    claim, token = _claim_build_marker(path)
+    if claim != _BUILD_STATUS_STARTED:
+        return claim
+    key = str(path)
+    with _BUILD_LOCK:
+        if key in _BUILDING_PATHS:
+            _release_build_marker(path, token)
+            return _BUILD_STATUS_ALREADY_RUNNING
+        _BUILDING_PATHS.add(key)
+    snapshot = dict(titles)
+
+    def _run() -> None:
+        try:
+            build_title_cache(snapshot, encode_fn_factory(), cache_path=path)
+        except Exception:  # noqa: BLE001 - background build must never crash the process
+            pass
+        finally:
+            with _BUILD_LOCK:
+                _BUILDING_PATHS.discard(key)
+            _release_build_marker(path, token)
+
+    try:
+        threading.Thread(target=_run, name="gte-title-bridge-build", daemon=True).start()
+    except Exception:  # noqa: BLE001
+        with _BUILD_LOCK:
+            _BUILDING_PATHS.discard(key)
+        _release_build_marker(path, token)
+        return _BUILD_STATUS_FAILED
+    return _BUILD_STATUS_STARTED
 
 
 def start_title_cache_build(
@@ -297,40 +436,22 @@ def start_title_cache_build(
     cache_path: Path | None = None,
     vault: Path | None = None,
 ) -> bool:
-    """Kick off a single-flight background title-cache build.
-
-    With *vault*, prefers a detached builder subprocess (survives CLI
-    exit); falls back to a daemon thread (plugin warm-worker path, where
-    the process stays alive). Returns False when a build already runs.
-    """
-    path = Path(cache_path) if cache_path else bridge_cache_path()
-    if vault is not None and spawn_detached_build(vault, titles, cache_path=path):
-        return True
-    global _BUILDING
-    with _BUILD_LOCK:
-        if _BUILDING:
-            return False
-        _BUILDING = True
-    snapshot = dict(titles)
-
-    def _run() -> None:
-        global _BUILDING
-        try:
-            build_title_cache(snapshot, encode_fn_factory(), cache_path=path)
-        except Exception:  # noqa: BLE001 - background build must never crash the process
-            pass
-        finally:
-            with _BUILD_LOCK:
-                _BUILDING = False
-
-    threading.Thread(target=_run, name="gte-title-bridge-build", daemon=True).start()
-    return True
+    """Backwards-compatible bool wrapper; True only when a build started."""
+    return (
+        start_title_cache_build_status(
+            titles, encode_fn_factory, cache_path=cache_path, vault=vault
+        )
+        == _BUILD_STATUS_STARTED
+    )
 
 
-def fetch_paper_titles(conn) -> dict[str, str]:
-    rows = conn.execute(
-        "SELECT zotero_key, title FROM papers WHERE title IS NOT NULL AND TRIM(title) <> ''"
-    ).fetchall()
+def fetch_paper_titles(conn, *, domain: str | None = None) -> dict[str, str]:
+    sql = "SELECT zotero_key, title FROM papers WHERE title IS NOT NULL AND TRIM(title) <> ''"
+    params: list[Any] = []
+    if domain:
+        sql += " AND LOWER(domain) = LOWER(?)"
+        params.append(domain)
+    rows = conn.execute(sql, params).fetchall()
     return {str(r[0]): str(r[1]) for r in rows if r[0]}
 
 
@@ -372,7 +493,7 @@ def bridge_candidate_papers(
     if len(titles) > max_titles:
         return [], "bridge_library_too_large"
 
-    path = Path(cache_path) if cache_path else bridge_cache_path()
+    path = Path(cache_path) if cache_path else bridge_cache_path(vault)
     fingerprint = titles_fingerprint(titles)
     vectors = _load_cache(path, fingerprint)
     if vectors is None and build_mode == "deferred":
@@ -380,12 +501,14 @@ def bridge_candidate_papers(
         # full-library encode: build in the background, report building.
         # The factory is passed through, not called: the detached child
         # builds its own encoder; the thread fallback calls it off-thread.
-        start_title_cache_build(
+        build_status = start_title_cache_build_status(
             titles,
             encode_factory or (lambda: _encode()),
             cache_path=path,
             vault=vault,
         )
+        if build_status == _BUILD_STATUS_FAILED:
+            return [], "bridge_build_failed"
         return [], "bridge_building"
     if vectors is None:
         pids = sorted(titles)
@@ -398,7 +521,7 @@ def bridge_candidate_papers(
         dim = len(encoded[0])
         if any(len(v) != dim for v in encoded):
             return [], "bridge_encode_invalid"
-        vectors = {pid: [float(x) for x in vec] for pid, vec in zip(pids, encoded)}
+        vectors = {pid: [float(x) for x in vec] for pid, vec in zip(pids, encoded, strict=True)}
         _save_cache(path, fingerprint, vectors)
 
     try:
