@@ -42,6 +42,8 @@ import * as path from "node:path";
 const NOTE_PATH =
   "Resources/Literature/骨科/TSTONE001 - Biomechanical Comparison of Suture Anchor Fixations in Rotator Cuff Repair/TSTONE001.md";
 const BASE_PATH = "Bases/骨科.base";
+const CITE_E2E_NOTE_PATH = "PaperForge E2E/CITE-008 Citation.md";
+const PDF_FIXTURE_KEY = "TSTONE001";
 
 /**
  * The suite must run from the plugin directory: every artifact hash below is
@@ -934,6 +936,443 @@ describe("PaperForge real-host gate", function () {
       fixture_colors: fixture.colors,
       fixture_kinds: fixture.kinds,
       styles,
+      observed_at: new Date().toISOString(),
+    });
+  });
+
+  // ── CITE-008: real editor Tab accepts a citation suggestion ──────────────
+  // The unit Tab tests mock Obsidian's Scope/chooser; only the real host can
+  // prove the registered Tab handler fires from a focused CodeMirror editor,
+  // closes the popover, and inserts exactly `[@<citekey>]` (single closing
+  // bracket, cursor after the token). Synthetic fixture note only.
+  it("accepts a citation suggestion with Tab in the real editor (CITE-008)", async function () {
+    await openVaultFile(CITE_E2E_NOTE_PATH);
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(
+          () => document.querySelector(".cm-editor .cm-content") !== null
+        ),
+      { timeout: 60000, timeoutMsg: "markdown editor never mounted" }
+    );
+    await browser.executeObsidian(async ({ app }, notePath: string) => {
+      const leaves = app.workspace.getLeavesOfType("markdown");
+      const leaf =
+        leaves.find((l) => {
+          // Obsidian MarkdownView shape is not in the public types here.
+          const v = l.view as unknown as {
+            file?: { path?: string } | null;
+          } | null;
+          return v?.file?.path === notePath;
+        }) ?? leaves[0];
+      const view = leaf?.view as unknown as {
+        editor?: {
+          setCursor(pos: { line: number; ch: number }): void;
+          focus(): void;
+        };
+      } | null;
+      if (!view?.editor) throw new Error("markdown editor not available");
+      // Fixture line 2 is "See " — cursor right after the trailing space.
+      view.editor.setCursor({ line: 2, ch: 4 });
+      view.editor.focus();
+    }, CITE_E2E_NOTE_PATH);
+
+    await browser.keys("[@TSTO");
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(() => {
+          const items = [...document.querySelectorAll(".pf-cite-suggest-item")];
+          return items.some((el) =>
+            (el.textContent ?? "").includes("[@TSTONE001]")
+          );
+        }),
+      {
+        timeout: 60000,
+        timeoutMsg: "citation popover never offered TSTONE001",
+      }
+    );
+
+    await browser.keys("Tab");
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(
+          () => document.querySelector(".pf-cite-suggest-item") === null
+        ),
+      { timeout: 15000, timeoutMsg: "citation popover did not close on Tab" }
+    );
+
+    const state = await browser.executeObsidian(
+      async ({ app }, notePath: string) => {
+        const leaves = app.workspace.getLeavesOfType("markdown");
+        const leaf =
+          leaves.find((l) => {
+            // Obsidian MarkdownView shape is not in the public types here.
+            const v = l.view as unknown as {
+              file?: { path?: string } | null;
+            } | null;
+            return v?.file?.path === notePath;
+          }) ?? leaves[0];
+        const view = leaf?.view as unknown as {
+          editor?: {
+            getLine(n: number): string;
+            getCursor(): { line: number; ch: number };
+            getValue(): string;
+          };
+        } | null;
+        const editor = view?.editor;
+        return {
+          line: editor?.getLine(2) ?? "",
+          cursor: editor?.getCursor() ?? null,
+          value: editor?.getValue() ?? "",
+        };
+      },
+      CITE_E2E_NOTE_PATH
+    );
+    expect(state.line).toBe("See [@TSTONE001]");
+    // "See " (4) + "[@TSTONE001]" (12) — cursor right after the token.
+    expect(state.cursor).toEqual({ line: 2, ch: 16 });
+    expect(state.value).not.toContain("[@TSTONE001]]");
+
+    appendEvidence("cite-008-tab.json", {
+      case_id: "CITE-008",
+      variant: "real editor Tab acceptance closes popover, inserts token",
+      required_layer: "H",
+      status: "VERIFIED",
+      source_sha: sourceSha(),
+      note: CITE_E2E_NOTE_PATH,
+      line: state.line,
+      cursor: state.cursor,
+      observed_at: new Date().toISOString(),
+    });
+  });
+
+  // ── PDF-005/006/007/008: backend-created annotations render + persist ────
+  // H4 above proves computed styles from synthetic class names. This case
+  // creates REAL annotations through the plugin client/backend on the
+  // synthetic TSTONE001 fixture PDF (all six highlight colors + the
+  // underline/strikethrough/area/textbox/note kinds on page 1), opens the
+  // real PDF view, verifies overlay DOM/classes, restarts the host, and
+  // verifies the sidecar annotations persist and restore. Disposable vault
+  // copy; created annotations are deleted again in `finally`.
+  it("renders backend-created PDF annotations in the real PDF view and restores them after restart (PDF-005/006/007/008)", async function () {
+    this.timeout(900000);
+    const colors = ["yellow", "green", "blue", "pink", "red", "purple"];
+    type Spec = {
+      page: number;
+      rects: number[][];
+      kind: string;
+      color: string;
+      intent: string;
+      exact_text: string;
+      comment: string;
+      tags: string[];
+    };
+    const specs: Spec[] = [];
+    let row = 0;
+    const nextRect = (x0: number, x1: number, h: number): number[][] => {
+      const y = 0.08 + row * 0.045;
+      row += 1;
+      return [[x0, y, x1, y + h]];
+    };
+    for (const color of colors) {
+      specs.push({
+        page: 1,
+        rects: nextRect(0.12, 0.62, 0.025),
+        kind: "highlight",
+        color,
+        intent: "general",
+        exact_text: "e2e synthetic highlight",
+        comment: `e2e highlight ${color}`,
+        tags: ["e2e"],
+      });
+    }
+    for (const kind of ["underline", "strikethrough"]) {
+      specs.push({
+        page: 1,
+        rects: nextRect(0.12, 0.62, 0.025),
+        kind,
+        color: "yellow",
+        intent: "general",
+        exact_text: `e2e synthetic ${kind}`,
+        comment: `e2e ${kind}`,
+        tags: ["e2e"],
+      });
+    }
+    specs.push({
+      page: 1,
+      rects: nextRect(0.55, 0.85, 0.07),
+      kind: "area",
+      color: "blue",
+      intent: "general",
+      exact_text: "",
+      comment: "e2e area",
+      tags: ["e2e"],
+    });
+    specs.push({
+      page: 1,
+      rects: nextRect(0.12, 0.52, 0.06),
+      kind: "textbox",
+      color: "green",
+      intent: "general",
+      exact_text: "",
+      comment: "e2e textbox body",
+      tags: ["e2e"],
+    });
+    specs.push({
+      page: 1,
+      rects: nextRect(0.8, 0.85, 0.03),
+      kind: "note",
+      color: "pink",
+      intent: "general",
+      exact_text: "",
+      comment: "e2e note body",
+      tags: ["e2e"],
+    });
+
+    const created: { ann_id: string; kind: string; color: string }[] = [];
+    try {
+      const made = await browser.executeObsidian(
+        async (
+          { app },
+          specsIn: {
+            page: number;
+            rects: number[][];
+            kind: string;
+            color: string;
+            intent: string;
+            exact_text: string;
+            comment: string;
+            tags: string[];
+          }[]
+        ) => {
+          const plugin = app.plugins.plugins["paperforge"] as unknown as {
+            getClient(): {
+              addAnnotation(
+                key: string,
+                input: Record<string, unknown>
+              ): Promise<{
+                ann_id: string;
+                kind: string;
+                color: string;
+              }>;
+            };
+          };
+          const client = plugin.getClient();
+          const out: { ann_id: string; kind: string; color: string }[] = [];
+          for (const spec of specsIn) {
+            const ann = await client.addAnnotation("TSTONE001", spec);
+            out.push({
+              ann_id: ann.ann_id,
+              kind: ann.kind,
+              color: ann.color,
+            });
+          }
+          return out;
+        },
+        specs
+      );
+      created.push(...made);
+      expect(created.length).toBe(specs.length);
+
+      const openAndCollect = async (label: string) => {
+        await browser.executeObsidian(async ({ app }) => {
+          const plugin = app.plugins.plugins["paperforge"] as unknown as {
+            openPaperPdf(key: string): Promise<void>;
+          };
+          await plugin.openPaperPdf("TSTONE001");
+        });
+        await dismissModals();
+        const ids = created.map((c) => c.ann_id);
+        await browser.waitUntil(
+          async () =>
+            await browser.execute(
+              (annIds: string[]) =>
+                annIds.every(
+                  (id) =>
+                    document.querySelector(
+                      `.pf-pdf-ann-box[data-ann-id="${id}"]`
+                    ) !== null
+                ),
+              ids
+            ),
+          {
+            timeout: 90000,
+            timeoutMsg: `${label}: annotation overlays never rendered`,
+          }
+        );
+        return await browser.execute(
+          (annIds: string[]) =>
+            annIds.map((id) => {
+              const el = document.querySelector(
+                `.pf-pdf-ann-box[data-ann-id="${id}"]`
+              );
+              return {
+                ann_id: id,
+                classes: el ? [...el.classList] : ([] as string[]),
+              };
+            }),
+          ids
+        );
+      };
+
+      const assertBoxes = (boxes: { ann_id: string; classes: string[] }[]) => {
+        expect(boxes.length).toBe(created.length);
+        for (const box of boxes) {
+          const spec = created.find((c) => c.ann_id === box.ann_id);
+          expect(spec).toBeTruthy();
+          expect(box.classes).toContain("pf-pdf-ann-box");
+          expect(box.classes).toContain(`pf-pdf-ann--${spec?.color}`);
+          expect(box.classes).toContain(`pf-pdf-ann-kind--${spec?.kind}`);
+        }
+      };
+
+      assertBoxes(await openAndCollect("initial open"));
+
+      // Host restart on the SAME sandbox vault: sidecar persistence proof.
+      await browser.reloadObsidian();
+      await dismissModals();
+      const listed = await browser.executeObsidian(async ({ app }) => {
+        const plugin = app.plugins.plugins["paperforge"] as unknown as {
+          getClient(): {
+            listAnnotations(key: string): Promise<{ ann_id: string }[]>;
+          };
+        };
+        const list = await plugin.getClient().listAnnotations("TSTONE001");
+        return list.map((a) => a.ann_id);
+      });
+      for (const c of created) expect(listed).toContain(c.ann_id);
+
+      assertBoxes(await openAndCollect("after restart"));
+
+      appendEvidence("pdf-annotation-real-host.json", {
+        case_id: "PDF-005/PDF-006/PDF-007/PDF-008",
+        variant:
+          "backend-created annotations render in real PDF view and persist across host restart",
+        required_layer: "H",
+        status: "VERIFIED",
+        source_sha: sourceSha(),
+        paper_key: PDF_FIXTURE_KEY,
+        annotations: created,
+        observed_at: new Date().toISOString(),
+      });
+    } finally {
+      if (created.length > 0) {
+        await browser
+          .executeObsidian(
+            async ({ app }, ids: string[]) => {
+              const plugin = app.plugins.plugins["paperforge"] as unknown as {
+                getClient(): {
+                  deleteAnnotation(
+                    key: string,
+                    annId: string
+                  ): Promise<unknown>;
+                };
+              };
+              const client = plugin.getClient();
+              for (const id of ids) {
+                try {
+                  await client.deleteAnnotation("TSTONE001", id);
+                } catch {
+                  // Best-effort cleanup in a disposable vault copy.
+                }
+              }
+            },
+            created.map((c) => c.ann_id)
+          )
+          .catch(() => undefined);
+      }
+    }
+  });
+
+  // ── UI-012: obsidian://paperforge handler feedback in the real host ──────
+  // Obsidian 1.15.1 routing (verified in app.asar): `dispatch(e)` looks up
+  // `handlers.get(e.action)` and a real URI's query `action` is overwritten
+  // by the host name (`e.action = t` in the URI parser), so host dispatch can
+  // only ever deliver action="paperforge" to this handler. This case proves
+  // in the real host: (1) the handler is registered, (2) host dispatch
+  // reaches it and yields invalid-action feedback, and (3) the registered
+  // callback itself rejects unknown actions / missing keys / invalid params
+  // with the plugin's Notice + background-error scope. Shell-open of a real
+  // URI is avoided: second-instance delegation timing is flaky under wdio.
+  it("reports invalid PaperForge protocol params through real host notices (UI-012)", async function () {
+    const result = await browser.executeObsidian(async ({ app }) => {
+      const appAny = app as unknown as {
+        workspace: {
+          protocolHandler: {
+            handlers: Map<string, (params: Record<string, string>) => void>;
+            dispatch(params: Record<string, string>): void;
+          };
+        };
+        plugins: {
+          plugins: Record<
+            string,
+            {
+              getLastBackgroundError(): { scope: string } | null;
+            }
+          >;
+        };
+      };
+      const handler =
+        appAny.workspace.protocolHandler.handlers.get("paperforge");
+      if (!handler)
+        throw new Error("paperforge protocol handler not registered");
+      const plugin = appAny.plugins.plugins["paperforge"];
+
+      const snapshot = () => ({
+        scope: plugin.getLastBackgroundError()?.scope ?? null,
+        notices: [...document.querySelectorAll(".notice")].map(
+          (n) => n.textContent ?? ""
+        ),
+      });
+      const call = async (params: Record<string, string>) => {
+        document.querySelectorAll(".notice").forEach((n) => n.remove());
+        handler(params);
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 100);
+        await promise;
+        return snapshot();
+      };
+
+      const unknown = await call({ action: "bogus-e2e" });
+      const missingKey = await call({ action: "open-pdf" });
+      const invalidParams = await call({
+        action: "open-pdf",
+        key: "TSTONE001",
+        page: "3.9",
+        ann: "bad ann!",
+      });
+
+      document.querySelectorAll(".notice").forEach((n) => n.remove());
+      appAny.workspace.protocolHandler.dispatch({ action: "paperforge" });
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 100);
+      await promise;
+      const dispatched = snapshot();
+
+      return { unknown, missingKey, invalidParams, dispatched };
+    });
+
+    expect(result.unknown.scope).toBe("protocol.invalid-action");
+    expect(result.unknown.notices.join(" ")).toContain("bogus-e2e");
+    expect(result.missingKey.scope).toBe("protocol.missing-key");
+    expect(result.missingKey.notices.join(" ")).toMatch(/missing|缺少/);
+    expect(result.invalidParams.scope).toBe("protocol.invalid-params");
+    expect(result.invalidParams.notices.join(" ")).toContain("page");
+    // Host dispatch reaches the registered handler (action="paperforge" by
+    // construction in this Obsidian version) and still yields feedback.
+    expect(result.dispatched.scope).toBe("protocol.invalid-action");
+    expect(result.dispatched.notices.join(" ")).toMatch(/paperforge/i);
+
+    appendEvidence("ui-012-protocol.json", {
+      case_id: "UI-012",
+      variant:
+        "real-host protocol handler notices for unknown action, missing key, invalid page/ann; host dispatch reaches handler",
+      required_layer: "H",
+      status: "VERIFIED",
+      source_sha: sourceSha(),
+      unknown: result.unknown,
+      missing_key: result.missingKey,
+      invalid_params: result.invalidParams,
+      dispatched: result.dispatched,
       observed_at: new Date().toISOString(),
     });
   });

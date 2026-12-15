@@ -381,6 +381,15 @@ def build() -> None:
         encoding="utf-8",
     )
 
+    # Synthetic CITE-008 note (real-editor Tab acceptance): the spec opens
+    # this note, places the cursor after "See " (line 2, ch 4) and types a
+    # real `[@...` query. Synthetic content only -- never a user note.
+    cite_note_dir = VAULT / "PaperForge E2E"
+    cite_note_dir.mkdir(parents=True, exist_ok=True)
+    (cite_note_dir / "CITE-008 Citation.md").write_text(
+        "# CITE-008 citation acceptance\n\nSee ", encoding="utf-8"
+    )
+
     _assert_ocr_invariant()
     _assert_embed_eligible()
 
