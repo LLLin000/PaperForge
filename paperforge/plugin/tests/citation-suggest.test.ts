@@ -3,11 +3,37 @@ import { describe, expect, it, vi } from "vitest";
 import type { App } from "obsidian";
 import type { BasePaperRowDto } from "../src/client/paperforge-client";
 
-// Intentionally no EditorSuggest in this mock — exercises the defensive
-// resolveEditorSuggestBase() fallback (same pattern as quick-switcher).
+// EditorSuggest mock exposes scope/suggestions/close/context for Tab and
+// close tests; registerDomEvent stays off this class so host fallback is tested.
 vi.mock("obsidian", () => ({
   Notice: function Notice() {},
   MarkdownView: class MarkdownView {},
+  EditorSuggest: class EditorSuggest {
+    context: unknown = null;
+    limit = 15;
+    scope: { calls: unknown[][]; register: (...args: unknown[]) => void };
+    suggestions: { useSelectedItem: (...args: unknown[]) => boolean | undefined };
+    close: () => void;
+    constructor(public app: unknown) {
+      const self = this;
+      this.scope = {
+        calls: [],
+        register: (...args: unknown[]) => {
+          self.scope.calls.push(args);
+        },
+      };
+      this.suggestions = { useSelectedItem: () => undefined };
+      this.close = () => undefined;
+    }
+    onTrigger() {
+      return null;
+    }
+    async getSuggestions() {
+      return [];
+    }
+    renderSuggestion() {}
+    selectSuggestion() {}
+  },
   SuggestModal: class SuggestModal<T> {
     limit = 50;
     constructor(public app: unknown) {}
@@ -357,5 +383,121 @@ describe("PaperForgeCitationSuggest.onTrigger non-prose suppression", () => {
     expect(suggest.onTrigger({ line: 3, ch: 10 }, fenced)).not.toBeNull();
     const inline = makeEditor("Use `code` then [@lin") as never;
     expect(suggest.onTrigger({ line: 0, ch: 21 }, inline)).not.toBeNull();
+  });
+});
+
+describe("PaperForgeCitationSuggest Tab acceptance (CITE-008)", () => {
+  function tabHandler(suggest: PaperForgeCitationSuggest) {
+    const scope = (suggest as any).scope;
+    expect(scope.calls).toHaveLength(1);
+    expect(scope.calls[0][0]).toEqual([]);
+    expect(scope.calls[0][1]).toBe("Tab");
+    return scope.calls[0][2] as (evt: any) => boolean | undefined;
+  }
+
+  function suggestWithContext() {
+    const suggest = makeSuggest({});
+    (suggest as any).context = {
+      editor: makeEditor("See [@lin"),
+      start: { line: 0, ch: 4 },
+      end: { line: 0, ch: 10 },
+      query: "lin",
+      file: null,
+    };
+    const useSelectedItem = vi.fn();
+    (suggest as any).suggestions = { useSelectedItem };
+    return { suggest, useSelectedItem };
+  }
+
+  it("Tab handler accepts the selected item and consumes the key", () => {
+    const { suggest, useSelectedItem } = suggestWithContext();
+    const evt = { isComposing: false } as KeyboardEvent;
+    expect(tabHandler(suggest)(evt)).toBe(false);
+    expect(useSelectedItem).toHaveBeenCalledWith(evt);
+  });
+
+  it("Tab handler ignores IME-composing events", () => {
+    const { suggest, useSelectedItem } = suggestWithContext();
+    const evt = { isComposing: true } as KeyboardEvent;
+    expect(tabHandler(suggest)(evt)).toBeUndefined();
+    expect(useSelectedItem).not.toHaveBeenCalled();
+  });
+
+  it("Tab handler does not intercept when there is no context", () => {
+    const suggest = makeSuggest({});
+    const useSelectedItem = vi.fn();
+    (suggest as any).suggestions = { useSelectedItem };
+    const evt = { isComposing: false } as KeyboardEvent;
+    expect(tabHandler(suggest)(evt)).not.toBe(false);
+    expect(useSelectedItem).not.toHaveBeenCalled();
+  });
+});
+
+describe("PaperForgeCitationSuggest IME guard (CITE-009)", () => {
+  it("onTrigger returns null while composing, resumes after compositionend", () => {
+    const handlers: { [k: string]: () => void } = {};
+    const host: CitationSuggestHost = {
+      getBaseSnapshotCache: () => ({ seq: 1, updated_at: "", rows: {} }) as never,
+      registerDomEvent: (_el, type, cb) => {
+        handlers[type] = cb;
+      },
+    };
+    const suggest = new PaperForgeCitationSuggest(app, host);
+    const editor = makeEditor("See [@lin") as never;
+    expect(suggest.onTrigger({ line: 0, ch: 10 }, editor)).not.toBeNull();
+    handlers["compositionstart"]();
+    expect(suggest.onTrigger({ line: 0, ch: 10 }, editor)).toBeNull();
+    handlers["compositionend"]();
+    expect(suggest.onTrigger({ line: 0, ch: 10 }, editor)).not.toBeNull();
+  });
+
+  it("onTrigger returns null when editor cm is composing", () => {
+    const suggest = makeSuggest({});
+    const editor = {
+      ...makeEditor("See [@lin"),
+      cm: { composing: true },
+    } as never;
+    expect(suggest.onTrigger({ line: 0, ch: 10 }, editor)).toBeNull();
+  });
+});
+
+describe("PaperForgeCitationSuggest selectSuggestion close and cursor", () => {
+  it("calls close, inserts token, sets cursor and focuses editor", () => {
+    const row = makeRow({
+      zotero_key: "LIN2025X",
+      citation_key: "lin2025cartilage",
+    });
+    const suggest = makeSuggest({});
+    const editor = {
+      ...makeEditor("See [@lin"),
+      setCursor: vi.fn(),
+      focus: vi.fn(),
+    };
+    const start = { line: 0, ch: 4 };
+    const end = { line: 0, ch: 10 };
+    (suggest as any).context = { editor, start, end, query: "lin", file: null };
+    const close = vi.fn();
+    (suggest as any).close = close;
+    suggest.selectSuggestion(row);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(editor.replaceRange).toHaveBeenCalledWith(
+      "[@lin2025cartilage]",
+      start,
+      end,
+    );
+    expect(editor.setCursor).toHaveBeenCalledWith({
+      line: 0,
+      ch: 4 + "[@lin2025cartilage]".length,
+    });
+    expect(editor.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("calls close even without context", () => {
+    const suggest = makeSuggest({});
+    const close = vi.fn();
+    (suggest as any).close = close;
+    (suggest as any).context = null;
+    suggest.selectSuggestion(makeRow({ zotero_key: "K1" }));
+    expect(close).toHaveBeenCalledTimes(1);
   });
 });

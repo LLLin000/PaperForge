@@ -9,6 +9,7 @@ export interface CitationSuggestHost {
   getBaseSnapshotCache?: () => BaseTableSnapshotDto | null;
   _baseSnapshotCache?: BaseTableSnapshotDto | null;
   refreshBaseSnapshot?: () => Promise<unknown> | unknown;
+  registerDomEvent?: (el: Document, type: string, cb: () => void) => void;
 }
 
 function resolveEditorSuggestBase(): typeof obsidian.EditorSuggest {
@@ -135,17 +136,53 @@ export function isInNonProseContext(
 
 export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto> {
   plugin: CitationSuggestHost;
+  private _composing = false;
 
   constructor(app: obsidian.App, plugin: CitationSuggestHost) {
     super(app);
     this.plugin = plugin;
     this.limit = 15;
+    // Tab acceptance (CITE-008): Obsidian chooser registers arrows/Enter but not Tab.
+    const scope = (this as any).scope;
+    if (typeof scope?.register === "function") {
+      scope.register([], "Tab", (evt: KeyboardEvent) => {
+        if (evt.isComposing || this._composing) return;
+        const useSelectedItem = (this as any).suggestions?.useSelectedItem;
+        if (this.context && typeof useSelectedItem === "function") {
+          useSelectedItem.call((this as any).suggestions, evt);
+          return false;
+        }
+        return true;
+      });
+    }
+    // IME guard (CITE-009): track composition; real IME needs manual validation.
+    if (typeof document !== "undefined") {
+      const selfReg = (this as any).registerDomEvent;
+      const hostReg = plugin.registerDomEvent;
+      if (typeof selfReg === "function") {
+        selfReg.call(this, document, "compositionstart", () => {
+          this._composing = true;
+        });
+        selfReg.call(this, document, "compositionend", () => {
+          this._composing = false;
+        });
+      } else if (typeof hostReg === "function") {
+        hostReg.call(plugin, document, "compositionstart", () => {
+          this._composing = true;
+        });
+        hostReg.call(plugin, document, "compositionend", () => {
+          this._composing = false;
+        });
+      }
+    }
   }
 
   onTrigger(
     cursor: obsidian.EditorPosition,
     editor: obsidian.Editor
   ): obsidian.EditorSuggestTriggerInfo | null {
+    if (this._composing) return null;
+    if ((editor as any).cm?.composing === true) return null;
     if (isInNonProseContext(cursor, editor)) return null;
     const lineText = (editor.getLine(cursor.line) ?? "").slice(0, cursor.ch);
     const match = TRIGGER_RE.exec(lineText);
@@ -249,8 +286,12 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     }
   }
 
-  override selectSuggestion(row: BasePaperRowDto): void {
+  override selectSuggestion(
+    row: BasePaperRowDto,
+    _evt?: MouseEvent | KeyboardEvent
+  ): void {
     const ctx = this.context;
+    this.close();
     if (!ctx) return;
     // Obsidian auto-closes `[` with a trailing `]` while typing `[@...`.
     // Consume that auto-inserted bracket so the result is `[@key]`, not
@@ -264,6 +305,14 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     } catch {
       // Keep original end on unexpected editor implementations.
     }
-    ctx.editor.replaceRange(formatCitationToken(row), ctx.start, end);
+    const token = formatCitationToken(row);
+    ctx.editor.replaceRange(token, ctx.start, end);
+    if (typeof ctx.editor.setCursor === "function") {
+      ctx.editor.setCursor({
+        line: ctx.start.line,
+        ch: ctx.start.ch + token.length,
+      });
+    }
+    if (typeof ctx.editor.focus === "function") ctx.editor.focus();
   }
 }
