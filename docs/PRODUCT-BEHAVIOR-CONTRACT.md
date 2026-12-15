@@ -105,7 +105,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 契约总数 | 226 |
 | 领域数 | 15 |
 | Priority P0 / P1 / P2 | 100 / 118 / 8 |
-| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 103 / 98 / 21 / 3 / 1 |
+| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 106 / 97 / 20 / 2 / 1 |
 
 | 领域 | 代码 | 契约数 | COVERED | PARTIAL | MISSING | DEFECT | RULE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -120,7 +120,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | Memory DB、Embedding 与检索 | `MEM` | 18 | 10 | 6 | 2 | 0 | 0 |
 | Agent / MCP / Skills | `AGT` | 15 | 3 | 11 | 1 | 0 | 0 |
 | 存储、归属、迁移与恢复 | `STO` | 15 | 8 | 5 | 2 | 0 | 0 |
-| 跨进程状态、可靠性与并发 | `STATE` | 15 | 5 | 8 | 1 | 1 | 0 |
+| 跨进程状态、可靠性与并发 | `STATE` | 15 | 8 | 7 | 0 | 0 | 0 |
 | UI 规范、无障碍、主题与 i18n | `A11Y` | 15 | 2 | 9 | 4 | 0 | 0 |
 | 性能与资源预算 | `PERF` | 14 | 6 | 6 | 1 | 0 | 1 |
 | 打包、发布与跨平台 | `REL` | 12 | 7 | 4 | 1 | 0 | 0 |
@@ -365,8 +365,8 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | STATE-002 | daemon 崩溃/重启/超时后 UI 能恢复真实状态，不假死 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/managed-runtime-real-kill.test.ts；auto(L1) paperforge/plugin/tests/client/runtime-status-retry.test.ts | PARTIAL | 需真实进程击杀与恢复完整路径验证 |
 | STATE-003 | 用户取消（PAPERFORGE_STOP/cancel）协作式停止且落盘状态一致 | P0 | L2 | auto(L2) tests/harness/test_d04_ocr_stop.py；auto(L2) tests/integration/test_stop_idle_resume.py | COVERED | — |
 | STATE-004 | daemon 升级 transport swap 不丢请求/事件，旧传输正确清理 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/daemon-transport.test.ts | PARTIAL | 真机高速事件并发升级未测 |
-| STATE-005 | state-seq 作为失效通知最终一致：连续读失败、watch 丢事件、聚焦对账、seq 异常均能收敛 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/commands.test.ts；history: 2.0.36 单次 400ms 重试 @ commit 90c986c1 | PARTIAL | 仅降低概率；缺连续失败/丢事件/聚焦对账故障注入 |
-| STATE-006 | 仅在 snapshot 成功应用后确认 seq；失败保留 pending；并发刷新旧结果不覆盖新结果 | P0 | L2+故障注入 | — | MISSING | 未实现/未测试 |
+| STATE-005 | state-seq 作为失效通知最终一致：连续读失败、watch 丢事件、聚焦对账、seq 异常均能收敛 | P0 | L2+故障注入 | auto(L2+故障注入) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2+故障注入) 2026-12-15 连续读失败/丢事件/聚焦/周期对账故障注入 @ commit 786e32c6 | COVERED | — |
+| STATE-006 | 仅在 snapshot 成功应用后确认 seq；失败保留 pending；并发刷新旧结果不覆盖新结果 | P0 | L2+故障注入 | auto(L2+故障注入) paperforge/plugin/tests/state-seq-consistency.test.ts；run(L2+故障注入) 2026-12-15 pending 保留/失败重试/并发乱序保护 @ commit 786e32c6 | COVERED | — |
 | STATE-007 | UI 刷新自适应防抖（空闲短、忙碌长），事件风暴不雪崩 | P1 | L1 | auto(L1) paperforge/plugin/tests/perf-benchmark.test.ts | PARTIAL | 真实忙碌期未量化 |
 | STATE-008 | 流式 NDJSON 容错、断线重连、不因半行/异常卡死 | P0 | L1 | auto(L1) paperforge/plugin/tests/stress-stream-loops.test.ts | COVERED | — |
 | STATE-009 | PFResult/错误码/退出码/NDJSON 错误结构稳定跨 CLI/daemon | P0 | L1 | auto(L1) tests/cli/test_error_codes.py；auto(L1) tests/cli/test_json_contracts.py | COVERED | — |
@@ -374,7 +374,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | STATE-011 | 检测 plugin/daemon/runtime 版本漂移并给用户可操作提示 | P1 | L2 | auto(L1) paperforge/plugin/tests/real-upgrade-decision-tree.test.ts | PARTIAL | 三端漂移真实场景未演练 |
 | STATE-012 | 重复触发 sync/index/OCR/skillSync 幂等，不重复/不损坏 | P0 | L2 | run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1；auto(L2) tests/e2e/test_sync_pipeline.py | PARTIAL | OCR/索引重复触发故障注入未统一覆盖 |
 | STATE-013 | 多窗口/多实例并发写入不丢数据（单所有者边界） | P1 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/x03-concurrency-isolation.test.ts | PARTIAL | 多 Obsidian 窗口未测 |
-| STATE-014 | 错误不静默吞掉：协议/后台/刷新失败有结构化日志或用户反馈 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | DEFECT | 当前分支 .catch(() => undefined) 仍可能静默吞错 |
+| STATE-014 | 错误不静默吞掉：协议/后台/刷新失败有结构化日志或用户反馈 | P1 | L1 | auto(L1) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts；run(L1) 2026-12-15 结构化 console.warn/lastBackgroundError 契约测试 @ commit 786e32c6 | COVERED | — |
 | STATE-015 | 插件卸载/重载释放定时器、监听器、正在进行的请求 | P1 | L1 | auto(L1) paperforge/plugin/tests/plugin-views-regressions.test.ts | PARTIAL | 未系统性审计/测试 |
 
 ### 2.13 UI 规范、无障碍、主题与国际化（A11Y）
