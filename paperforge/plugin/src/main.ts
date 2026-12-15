@@ -172,7 +172,10 @@ export function sanitizePaperForgeProtocolParams(
       .join("")
       .trim()
       .slice(0, max);
-  const action = clean(params?.action, 64);
+  // Obsidian reserves/overwrites the query `action` key with the registered
+  // protocol handler id (`paperforge`), so real links must pass sub-actions
+  // as `target`; accept `action` as a direct-dispatch/back-compat fallback.
+  const action = clean(params?.target ?? params?.action, 64);
   const key = clean(params?.key, 128);
   const query = clean(params?.q ?? params?.query, 512);
   const issues: string[] = [];

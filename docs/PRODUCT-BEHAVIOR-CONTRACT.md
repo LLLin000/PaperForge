@@ -105,16 +105,16 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 契约总数 | 226 |
 | 领域数 | 15 |
 | Priority P0 / P1 / P2 | 100 / 118 / 8 |
-| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 116 / 93 / 16 / 0 / 1 |
+| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 118 / 91 / 16 / 0 / 1 |
 
 | 领域 | 代码 | 契约数 | COVERED | PARTIAL | MISSING | DEFECT | RULE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 运行时、安装与升级 | `RT` | 16 | 7 | 8 | 1 | 0 | 0 |
 | 配置、凭据与设置 | `CFG` | 13 | 6 | 6 | 1 | 0 | 0 |
 | 文献库同步、索引与 Base | `LIB` | 18 | 12 | 4 | 2 | 0 | 0 |
-| Companion、搜索与导航 UI | `UI` | 16 | 6 | 10 | 0 | 0 | 0 |
+| Companion、搜索与导航 UI | `UI` | 16 | 7 | 9 | 0 | 0 | 0 |
 | 引用与写作 | `CITE` | 9 | 6 | 3 | 0 | 0 | 0 |
-| PDF 阅读器与无损批注 | `PDF` | 18 | 11 | 6 | 1 | 0 | 0 |
+| PDF 阅读器与无损批注 | `PDF` | 18 | 12 | 5 | 1 | 0 | 0 |
 | 深读、Living Memory 与研究记录 | `READ` | 12 | 8 | 3 | 1 | 0 | 0 |
 | OCR 管线、对象与渲染 | `OCR` | 20 | 14 | 6 | 0 | 0 | 0 |
 | Memory DB、Embedding 与检索 | `MEM` | 18 | 10 | 6 | 2 | 0 | 0 |
@@ -208,8 +208,8 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | UI-008 | 流式 NDJSON/长任务断线或异常不导致 UI 卡死/假进度 | P0 | L1 | auto(L1) paperforge/plugin/tests/stress-stream-loops.test.ts；auto(L1) paperforge/plugin/tests/progress-parser.test.ts | COVERED | — |
 | UI-009 | 维护待办/诊断/一键修复有明确结果与错误反馈 | P1 | L1 | auto(L1) paperforge/plugin/tests/maintenance-inbox.test.ts；auto(L1) paperforge/plugin/tests/next-actions-orchestrator.test.ts | COVERED | — |
 | UI-010 | 仪表盘系统状态/权限/健康度展示真实，不误导用户 | P0 | L3 | auto(L1) paperforge/plugin/tests/dashboard-runtime.test.ts；run(L3) 2.0.36 真实库冒烟 @ commit 90c986c1 | PARTIAL | 需固化真实库状态截图矩阵 |
-| UI-011 | obsidian://paperforge 参数消毒与边界明确（控制字符、长度、action、ann 白名单、page 正整数语义） | P0 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | COVERED | — |
-| UI-012 | 深链无效参数、目标不存在、内部失败有分级反馈/结构化日志，不静默吞错 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；run(L3) 2026-12-15 real-host protocol notices invalid action/missing key/invalid page+ann @ commit 1e2c465a | PARTIAL | 真实宿主已覆盖未知动作/缺 key/非法参数与 host dispatch；目标不存在与内部失败分支的真实宿主触发仍待补 |
+| UI-011 | obsidian://paperforge 参数消毒与边界明确（控制字符、长度、target/action 子动作、ann 白名单、page 正整数语义；Obsidian 会覆写 action 故优先 target） | P0 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | COVERED | — |
+| UI-012 | 深链无效参数、目标不存在、内部失败有分级反馈/结构化日志，不静默吞错 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；run(L3) 2026-12-15 real-host protocol target routing, invalid/missing/invalid params, target-not-found & internal-failure notices @ commit 0d4cb98b | COVERED | — |
 | UI-013 | 未知 key 显示本地化提示且可回退搜索，无英文硬编码 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2.0.36 真机冒烟 @ commit 90c986c1 | COVERED | — |
 | UI-014 | 搜索 dock 打开/输入/结果/清除/历史交互流畅 | P0 | L3 | run(L3) 2.0.36 300px geometry 冒烟 @ commit 90c986c1 | PARTIAL | 中文 IME 需确认（见 CITE-009） |
 | UI-015 | Popout 窗口兼容（window.setTimeout/leaf 生命周期/事件清理） | P2 | L0 | auto(L0) scripts/verify_obsidian_review.mjs | PARTIAL | obsidian-review 仍有历史 warning，未收敛 |
@@ -243,7 +243,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | PDF-008 | 批注增改删写入 annotations.jsonl 无损事件持久化，重启不丢 | P0 | L2 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) tests/test_annotations_evidence_engine.py；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host restart restore @ commit 1e2c465a | COVERED | — |
 | PDF-009 | 3 级 PDF grounding 与证据链可追溯（文本/区域/截图） | P0 | L1/L2 | auto(L1) tests/test_annotations_evidence_engine.py；auto(L1) tests/test_ocr_evidence.py | COVERED | — |
 | PDF-010 | 侧栏批注列表/筛选/跳页/闪目标定位正确 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 真实大量批注下定位未覆盖 |
-| PDF-011 | open-pdf?page=&ann= 深链定位正确；异常 ann 不抛错 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 真实协议调用/合法 ID 兼容性待补 |
+| PDF-011 | open-pdf?page=&ann= 深链定位正确；异常 ann 不抛错 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；run(L3) 2026-12-15 real-host target=open-pdf page+ann locates annotation @ commit 0d4cb98b | COVERED | — |
 | PDF-012 | 文本选择不跨栏污染、复制/高亮选区文本准确 | P0 | L1 | auto(L1) paperforge/plugin/tests/pdf-selection-engine.test.ts | COVERED | — |
 | PDF-013 | 阅读进度/当前页保存与同步 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator-upgrade.test.ts | COVERED | — |
 | PDF-014 | 富文本/Markdown 渲染（公式、表格、图）在 PDF 旁注/笔记中正确显示 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-rich-render.test.ts | PARTIAL | 真实字体/主题未全覆盖 |

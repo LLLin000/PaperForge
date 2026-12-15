@@ -295,7 +295,7 @@
     "UI-012": {
       "priority": "P1",
       "required_evidence": "L3",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "UI-013": {
       "priority": "P1",
@@ -415,7 +415,7 @@
     "PDF-011": {
       "priority": "P1",
       "required_evidence": "L1/L3",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "PDF-012": {
       "priority": "P0",

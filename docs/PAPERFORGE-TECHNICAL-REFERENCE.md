@@ -3,7 +3,7 @@
 
 # PaperForge 全量技术参考手册（Compiled Technical Reference）
 
-> **版本**：`2.0.36` | **章节数**：`15` | **分册指纹**：`sha256:d0db3878871bf290`
+> **版本**：`2.0.36` | **章节数**：`15` | **分册指纹**：`sha256:1549b180acd12cb6`
 >
 > 本文档由 `scripts/build_technical_reference.py` 从 `docs/handbook/01`–`14` 自动汇编而成，供维护者与 AI Agent 作为单文件全景检索底本使用。所有结构、字段、CLI、Probe、Action 与 SQLite Schema 均有自动化同步门禁 `tests/test_technical_docs_sync.py` 与源码双向锁定。
 
@@ -3853,7 +3853,7 @@ sequenceDiagram
 
 - **Research 面板默认右侧边栏**：`PaperForgeStatusView.open` 默认经 `getRightLeaf(false)` 在右侧边栏打开 Companion，右侧叶子不可用时回退普通标签页。
 - **`[@` 引用补全**：Markdown 编辑器中输入 `[@` 触发 `PaperForgeCitationSuggest`（`registerEditorSuggest`），按 citation key 补全并插入 `[@key]`；编辑器右键菜单的「Insert Citation」仅在 Markdown 文件（`extension === "md"`）出现。
-- **外部协议 `obsidian://paperforge`**：除既有 `open-pdf` / `open-split` / `open-hub` 外，`action=open-companion`（可选 `key`）打开 Companion 面板，`action=search`（`q`/`query`）打开 Companion 并预填搜索词。
+- **外部协议 `obsidian://paperforge`**：Obsidian 将查询参数 `action` 覆写为协议处理名 `paperforge`，子动作必须用 `target`：`target=open-pdf` / `open-split` / `open-hub` / `open-companion`（可选 `key`）/ `search`（`q`/`query`，打开 Companion 并预填搜索词）。旧 `action=` 仅兼容直接调用处理函数。
 
 #### 5.2 子进程环境变量注入与清理规则 (`paperforgeEnrichedEnv` & `stripCredentialEnv`)
 
