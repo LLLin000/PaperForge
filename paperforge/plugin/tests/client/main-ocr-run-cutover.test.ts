@@ -242,4 +242,48 @@ describe("main.requestOcrRun production entry (#07 step 3)", () => {
     await plugin.requestOcrRun({ kind: "all" });
     expect(client.runAction).not.toHaveBeenCalled();
   });
+
+  it("tracks real OCR phase events into batch counts and clears after run", async () => {
+    let duringRun: unknown;
+    const batchSummary = () => {
+      // Private helper: test seam for the event→summary projection.
+      const seam = plugin as unknown as { _ocrBatchSummary: () => unknown };
+      return seam._ocrBatchSummary();
+    };
+    client.runAction.mockImplementation(
+      async (_req: unknown, opts?: { onEvent?: (ev: unknown) => void }) => {
+        opts?.onEvent?.({ event: "start", total: 4, scope: "papers" });
+        opts?.onEvent?.({ event: "phase", item_id: "A", phase: "uploading" });
+        opts?.onEvent?.({
+          event: "phase",
+          item_id: "B",
+          phase: "remote_running",
+        });
+        opts?.onEvent?.({
+          event: "progress",
+          current: 1,
+          total: 4,
+          item_id: "A",
+        });
+        opts?.onEvent?.({ event: "item_result", item_id: "A", status: "done" });
+        opts?.onEvent?.({
+          event: "item_result",
+          item_id: "C",
+          status: "failed",
+        });
+        duringRun = batchSummary();
+        return { ok: true, payload: { status: "done" }, exitCode: 0 };
+      }
+    );
+
+    await plugin.requestOcrRun({ kind: "papers", keys: ["A", "B", "C", "D"] });
+    expect(duringRun).toEqual({
+      completed: 1,
+      active: 1,
+      pending: 1,
+      failed: 1,
+      items: [expect.objectContaining({ key: "B", phase: "remote_running" })],
+    });
+    expect(batchSummary()).toBeUndefined();
+  });
 });

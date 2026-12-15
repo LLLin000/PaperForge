@@ -205,6 +205,9 @@ export class PaperForgeStatusView extends ItemView {
   private _scrollOffsets = new Map<string, number>();
   private _dirtyOnReveal = false;
   private _pendingRevealLeaf: WorkspaceLeaf | null = null;
+  /** Resolves after onOpen's initial dashboard bootstrap so deep links do
+   * not race the panel's first context resolution. */
+  _openReady: Promise<void> | null = null;
 
   private _setBoundedCache<K, V>(
     cache: Map<K, V>,
@@ -262,7 +265,11 @@ export class PaperForgeStatusView extends ItemView {
     this._baseSnapshot = host?.getBaseSnapshotCache?.() ?? null;
     if (!this._baseSnapshot) void host?.refreshBaseSnapshot?.();
     this._fetchVersion();
-    void this._bootstrapDashboard();
+    const bootstrap = this._bootstrapDashboard();
+    this._openReady = Promise.resolve(bootstrap)
+      .then(() => undefined)
+      .catch(() => undefined);
+    void this._openReady;
 
     // Companion-scoped "/" shortcut (never hijacks Obsidian CodeMirror or external inputs)
     this._onKeyDown = (e: KeyboardEvent) => {
@@ -6856,11 +6863,15 @@ export class PaperForgeStatusView extends ItemView {
     // may not exist yet when applyFocus runs. Poll briefly (25ms steps,
     // 2s cap) instead of racing the mount; mocks without these methods
     // pass through immediately so unit tests stay synchronous.
-    const waitForReady = async (
-      view: PaperForgeStatusView
-    ): Promise<void> => {
-      const sleep = (ms: number) =>
-        new Promise((r) => setTimeout(r, ms));
+    const waitForReady = async (view: PaperForgeStatusView): Promise<void> => {
+      const openReady = (
+        view as unknown as { _openReady?: Promise<void> | null }
+      )._openReady;
+      if (openReady && typeof openReady.then === "function") {
+        await openReady;
+        return;
+      }
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
       const deadline = Date.now() + 2000;
       while (Date.now() < deadline) {
         const ready =
@@ -6904,10 +6915,7 @@ export class PaperForgeStatusView extends ItemView {
           );
           // Deep links must give user-visible localized feedback even when
           // the companion panel itself never renders the placeholder.
-          new Notice(
-            t("dash_paper_not_found").replace("{key}", key),
-            6000
-          );
+          new Notice(t("dash_paper_not_found").replace("{key}", key), 6000);
         }
         // _renderPaperMode shows the localized dash_paper_not_found
         // placeholder when the key is still unresolved after refresh (and the

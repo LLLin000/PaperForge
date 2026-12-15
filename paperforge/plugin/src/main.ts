@@ -85,6 +85,8 @@ import { PaperForgeSettingTab } from "./settings";
 import {
   renderActivityPopover,
   updateActivityProgress,
+  type ActivityOcrBatchItem,
+  type ActivityOcrBatchSummary,
 } from "./views/activity-popover";
 import { orchestrateFromSync } from "./services/next-actions-bridge";
 import { PaperForgeStatusView } from "./views/dashboard";
@@ -247,6 +249,42 @@ export interface ActiveBackgroundTask {
   key?: string;
   jobId?: string;
   pausable?: boolean;
+  ocrBatch?: ActivityOcrBatchSummary;
+}
+
+interface OcrBatchState {
+  total: number;
+  completed: number;
+  failed: number;
+  items: Map<string, ActivityOcrBatchItem>;
+  settled: Set<string>;
+}
+
+function summarizeOcrBatch(
+  batch: OcrBatchState | null | undefined,
+  fallbackTotal = 0
+): ActivityOcrBatchSummary | undefined {
+  if (!batch) return undefined;
+  const activeItems: ActivityOcrBatchItem[] = [];
+  for (const item of batch.items.values()) {
+    if (
+      !batch.settled.has(item.key) &&
+      item.phase !== "done" &&
+      item.phase !== "failed"
+    ) {
+      activeItems.push(item);
+    }
+  }
+  const active = activeItems.length;
+  const total = batch.total || fallbackTotal || 0;
+  const pending = Math.max(0, total - batch.completed - batch.failed - active);
+  return {
+    completed: batch.completed,
+    active,
+    pending,
+    failed: batch.failed,
+    items: activeItems,
+  };
 }
 
 /** Stage labels for a daemon `index.run` job, reusing existing i18n strings. */
@@ -340,6 +378,7 @@ export default class PaperForgePlugin extends Plugin {
   >();
   _memoryStatusText: string | null = null;
   _ocrProgress = { current: 0, total: 0, key: "" };
+  private _ocrBatch: OcrBatchState | null = null;
   private _settingTab: PaperForgeSettingTab | null = null;
   private _baseSnapshotCache: BaseTableSnapshotDto | null = null;
   private _lastStateSeq = -1;
@@ -1611,6 +1650,88 @@ export default class PaperForgePlugin extends Plugin {
     await this.saveSettings();
   }
 
+  private _resetOcrBatch(total = 0): void {
+    this._ocrBatch = {
+      total: Math.max(0, Math.trunc(Number(total) || 0)),
+      completed: 0,
+      failed: 0,
+      items: new Map(),
+      settled: new Set(),
+    };
+  }
+
+  private _consumeOcrBatchEvent(event: {
+    event?: unknown;
+    total?: unknown;
+    item_id?: unknown;
+    phase?: unknown;
+    status?: unknown;
+  }): void {
+    const kind = String(event.event ?? "");
+    if (kind === "start") {
+      this._resetOcrBatch(Number(event.total) || 0);
+      return;
+    }
+    if (!this._ocrBatch) this._resetOcrBatch(0);
+    const batch = this._ocrBatch!;
+    const key = String(event.item_id ?? "").trim();
+    if (kind === "progress") {
+      if (Number.isFinite(Number(event.total)) && Number(event.total) > 0) {
+        batch.total = Math.trunc(Number(event.total));
+      }
+      if (key && !batch.settled.has(key) && !batch.items.has(key)) {
+        batch.items.set(key, { key, phase: "working", startedAt: Date.now() });
+      }
+      return;
+    }
+    if (kind === "phase") {
+      const phase = String(event.phase ?? "").trim();
+      if (
+        !key ||
+        !phase ||
+        phase === "ocr" ||
+        phase === "render" ||
+        batch.settled.has(key)
+      ) {
+        return;
+      }
+      const existing = batch.items.get(key);
+      batch.items.set(key, {
+        key,
+        phase,
+        startedAt: existing?.startedAt ?? Date.now(),
+      });
+      return;
+    }
+    if (kind === "item_result") {
+      if (!key || batch.settled.has(key)) return;
+      batch.settled.add(key);
+      const status = String(event.status ?? "")
+        .trim()
+        .toLowerCase();
+      const failed = ![
+        "succeeded",
+        "noop",
+        "skipped",
+        "done",
+        "done_degraded",
+        "ok",
+      ].includes(status);
+      if (failed) batch.failed += 1;
+      else batch.completed += 1;
+      const existing = batch.items.get(key);
+      batch.items.set(key, {
+        key,
+        phase: failed ? "failed" : "done",
+        startedAt: existing?.startedAt ?? Date.now(),
+      });
+    }
+  }
+
+  private _ocrBatchSummary(): ActivityOcrBatchSummary | undefined {
+    return summarizeOcrBatch(this._ocrBatch, this._ocrProgress?.total ?? 0);
+  }
+
   /** One user-facing OCR run path for Settings, Dashboard, and commands. */
   async requestOcrRun(
     scopeOrSkipConfirm: ActionScope | boolean = { kind: "all" }
@@ -1678,6 +1799,7 @@ export default class PaperForgePlugin extends Plugin {
       this._ocrRunning = true;
       this._indexRunLocal = false;
       this._ocrProgress = { current: 0, total: 0, key: "" };
+      this._ocrBatch = null;
       this._refreshSettingTabIfOpen();
       this._emitStateChanged();
       void (async () => {
@@ -1695,6 +1817,7 @@ export default class PaperForgePlugin extends Plugin {
         const result = await this.getClient().runAction(request, {
           onEvent: (event) => {
             if (event.event === "cancelled") sawCancelled = true;
+            this._consumeOcrBatchEvent(event);
             if (
               event.event === "start" ||
               event.event === "phase" ||
@@ -1755,6 +1878,7 @@ export default class PaperForgePlugin extends Plugin {
         }
         this._ocrRunning = false;
         this._indexRunLocal = false;
+        this._ocrBatch = null;
         this._emitStateChanged();
         this._refreshSettingTabIfOpen();
         const vaultPath = (this.app.vault.adapter as any).basePath as string;
@@ -1762,6 +1886,7 @@ export default class PaperForgePlugin extends Plugin {
       })().catch((error: Error) => {
         this._ocrRunning = false;
         this._indexRunLocal = false;
+        this._ocrBatch = null;
         this._emitStateChanged();
         new Notice(
           t("ocr_failed_notice") +
@@ -1936,6 +2061,7 @@ export default class PaperForgePlugin extends Plugin {
       })().catch((error: Error) => {
         this._ocrRunning = false;
         this._indexRunLocal = false;
+        this._ocrBatch = null;
         this._emitStateChanged();
         new Notice(
           `${t("ocr_failed_notice")}: ${formatHumanError(error, "ocr_error_notice")}`,
@@ -2973,7 +3099,11 @@ export default class PaperForgePlugin extends Plugin {
       (opts?.page !== undefined || opts?.annId || opts?.focusRects?.length) &&
       existing.view instanceof PaperForgePdfView
     ) {
-      if (opts.focusRects && opts.focusRects.length > 0 && opts.page !== undefined) {
+      if (
+        opts.focusRects &&
+        opts.focusRects.length > 0 &&
+        opts.page !== undefined
+      ) {
         existing.view.focusEvidenceAnchor(
           opts.page,
           opts.focusRects,
@@ -3673,6 +3803,8 @@ export default class PaperForgePlugin extends Plugin {
   /** Zero-idle shared background activity projection for Companion / Base UI strips. */
   getActiveBackgroundTasks(): ActiveBackgroundTask[] {
     const tasks: ActiveBackgroundTask[] = [];
+    const ocrBatch = () =>
+      summarizeOcrBatch(this._ocrBatch, this._ocrProgress?.total ?? 0);
     const stageByJob = (this._indexStageByJob ??= new Map());
     for (const jid of [...stageByJob.keys()]) {
       if (!this._daemonJobs.has(jid)) stageByJob.delete(jid);
@@ -3806,6 +3938,7 @@ export default class PaperForgePlugin extends Plugin {
         jobId: dj.job_id,
         pausable:
           dj.status !== "cancelling" && dj.kind !== "embed.model_install",
+        ocrBatch: mappedKind === "ocr" ? ocrBatch() : undefined,
       });
     }
     if (
@@ -3819,6 +3952,7 @@ export default class PaperForgePlugin extends Plugin {
         current: this._ocrProgress.current,
         total: this._ocrProgress.total,
         key: this._ocrProgress.key || undefined,
+        ocrBatch: ocrBatch(),
       });
     }
     if (this._daemonUpdating && !tasks.some((x) => x.kind === "runtime")) {
@@ -3880,6 +4014,7 @@ export default class PaperForgePlugin extends Plugin {
         current: prog?.total > 0 ? prog.current : undefined,
         total: prog?.total > 0 ? prog.total : undefined,
         key: prog?.key || undefined,
+        ocrBatch: localIndex ? undefined : ocrBatch(),
       });
     }
     if (active.startsWith("memory.") && !daemonClaimsIndex) {
@@ -4123,7 +4258,10 @@ export default class PaperForgePlugin extends Plugin {
     if (/\.pdf$/i.test(base)) {
       const stem = base.slice(0, -4);
       for (const row of values) {
-        if (row.zotero_key && row.zotero_key.toLowerCase() === stem.toLowerCase()) {
+        if (
+          row.zotero_key &&
+          row.zotero_key.toLowerCase() === stem.toLowerCase()
+        ) {
           return row;
         }
       }
@@ -4760,7 +4898,9 @@ export default class PaperForgePlugin extends Plugin {
               pluginRef,
               paperKey ? { paperKey } : undefined
             );
-          })().catch((err) => reportActionError("protocol.open-companion", err));
+          })().catch((err) =>
+            reportActionError("protocol.open-companion", err)
+          );
         } else if (act === "search") {
           void PaperForgeStatusView.open(
             pluginRef,

@@ -6,6 +6,7 @@
  * not-found handling.
  */
 import { describe, it, expect, vi } from "vitest";
+import "obsidian-test-mocks/jest-setup";
 import { I18N_DICTIONARIES } from "../src/i18n";
 import { PaperForgeStatusView } from "../src/views/dashboard";
 
