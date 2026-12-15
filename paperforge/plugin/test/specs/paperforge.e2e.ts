@@ -1045,6 +1045,91 @@ describe("PaperForge real-host gate", function () {
     });
   });
 
+  // ── CITE-009: Chromium IME composition does not trigger/steal suggest ────
+  it("guards citation suggestions during real Chromium IME composition (CITE-009)", async function () {
+    await openVaultFile(CITE_E2E_NOTE_PATH);
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(
+          () => document.querySelector(".cm-editor .cm-content") !== null
+        ),
+      { timeout: 60000, timeoutMsg: "markdown editor never mounted" }
+    );
+    await browser.executeObsidian(async ({ app }, notePath: string) => {
+      const leaves = app.workspace.getLeavesOfType("markdown");
+      const leaf =
+        leaves.find((l) => {
+          const v = l.view as unknown as {
+            file?: { path?: string } | null;
+          } | null;
+          return v?.file?.path === notePath;
+        }) ?? leaves[0];
+      const view = leaf?.view as unknown as {
+        editor?: {
+          setCursor(pos: { line: number; ch: number }): void;
+          focus(): void;
+        };
+      } | null;
+      if (!view?.editor) throw new Error("markdown editor not available");
+      view.editor.setCursor({ line: 2, ch: 4 });
+      view.editor.focus();
+    }, CITE_E2E_NOTE_PATH);
+
+    // Chromium's real IME input pipeline (not synthetic DOM events).
+    await browser.sendCommand("Input.imeSetComposition", {
+      text: "[@TSTO",
+      selectionStart: 6,
+      selectionEnd: 6,
+    });
+    await browser.pause(300);
+    const during = await browser.execute(() => ({
+      items: document.querySelectorAll(".pf-cite-suggest-item").length,
+    }));
+    expect(during.items).toBe(0);
+
+    await browser.sendCommand("Input.insertText", { text: "[@TSTO" });
+    await browser.pause(150);
+    await browser.keys("NE");
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(
+          () => document.querySelectorAll(".pf-cite-suggest-item").length > 0
+        ),
+      { timeout: 10000, timeoutMsg: "suggest did not resume after composition" }
+    );
+    const after = await browser.executeObsidian(
+      async ({ app }, notePath: string) => {
+        const leaves = app.workspace.getLeavesOfType("markdown");
+        const leaf =
+          leaves.find((l) => {
+            const v = l.view as unknown as {
+              file?: { path?: string } | null;
+            } | null;
+            return v?.file?.path === notePath;
+          }) ?? leaves[0];
+        const view = leaf?.view as unknown as {
+          editor?: { getLine(n: number): string };
+        } | null;
+        return { line: view?.editor?.getLine(2) ?? "" };
+      },
+      CITE_E2E_NOTE_PATH
+    );
+    expect(after.line).toContain("[@TSTO");
+    await browser.keys("Escape");
+    appendEvidence("cite-009-ime-composition.json", {
+      case_id: "CITE-009",
+      variant:
+        "real Chromium Input.imeSetComposition suppressed suggest during composition, resumed after commit",
+      required_layer: "H",
+      status: "VERIFIED",
+      source_sha: sourceSha(),
+      note: CITE_E2E_NOTE_PATH,
+      during,
+      after,
+      observed_at: new Date().toISOString(),
+    });
+  });
+
   // ── PDF-005/006/007/008: backend-created annotations render + persist ────
   // H4 above proves computed styles from synthetic class names. This case
   // creates REAL annotations through the plugin client/backend on the
@@ -1281,6 +1366,102 @@ describe("PaperForge real-host gate", function () {
           .catch(() => undefined);
       }
     }
+  });
+
+  // ── PDF-007: agent annotation display, AI layer toggle, real hover ──────
+  it("renders agent annotations with layer toggle and hover state in the real PDF view (PDF-007)", async function () {
+    this.timeout(180000);
+    await browser.executeObsidian(async ({ app }) => {
+      const plugin = app.plugins.plugins["paperforge"] as unknown as {
+        openPaperPdf(key: string): Promise<void>;
+      };
+      await plugin.openPaperPdf("TSTONE001");
+    });
+    await dismissModals();
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(
+          () =>
+            document.querySelector(".pf-pdf-ann-box.pf-pdf-hl-agent") !== null
+        ),
+      { timeout: 90000, timeoutMsg: "agent annotation overlay never rendered" }
+    );
+    const initial = await browser.execute(() => {
+      const box = document.querySelector(
+        ".pf-pdf-ann-box.pf-pdf-hl-agent"
+      ) as HTMLElement | null;
+      return {
+        classes: box ? [...box.classList] : [],
+        rect: box
+          ? {
+              width: box.getBoundingClientRect().width,
+              height: box.getBoundingClientRect().height,
+            }
+          : null,
+      };
+    });
+    expect(initial.classes).toContain("pf-pdf-ann-box");
+    expect(initial.classes).toContain("pf-pdf-hl-agent");
+    expect(initial.classes).toContain("pf-pdf-ann--purple");
+    expect(initial.classes).toContain("pf-pdf-ann-kind--highlight");
+    expect((initial.rect?.width ?? 0) > 0).toBe(true);
+
+    const agentBox = await browser.$(".pf-pdf-ann-box.pf-pdf-hl-agent");
+    await agentBox.moveTo();
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(
+          () =>
+            !!document.querySelector(
+              ".pf-pdf-ann-box.pf-pdf-hl-agent.is-ann-hover"
+            ) || !!document.querySelector(".pf-pdf-hover-card.is-agent")
+        ),
+      { timeout: 8000, timeoutMsg: "agent hover state never appeared" }
+    );
+    const hover = await browser.execute(() => ({
+      hoverClass: !!document.querySelector(
+        ".pf-pdf-ann-box.pf-pdf-hl-agent.is-ann-hover"
+      ),
+      hoverCard: !!document.querySelector(".pf-pdf-hover-card.is-agent"),
+    }));
+    expect(hover.hoverClass || hover.hoverCard).toBe(true);
+
+    const toggle = await browser.$('[data-pf-testid="pdf-toggle-ai-layer"]');
+    await toggle.click();
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(
+          () =>
+            document.querySelectorAll(".pf-pdf-ann-box.pf-pdf-hl-agent")
+              .length === 0
+        ),
+      {
+        timeout: 10000,
+        timeoutMsg: "AI layer toggle did not hide agent overlay",
+      }
+    );
+    await toggle.click();
+    await browser.waitUntil(
+      async () =>
+        await browser.execute(
+          () =>
+            document.querySelectorAll(".pf-pdf-ann-box.pf-pdf-hl-agent")
+              .length > 0
+        ),
+      { timeout: 10000, timeoutMsg: "AI layer toggle did not restore overlay" }
+    );
+
+    appendEvidence("pdf-007-agent-real-host.json", {
+      case_id: "PDF-007",
+      variant:
+        "real-host agent overlay class/geometry, mouse hover state and AI layer toggle",
+      required_layer: "H",
+      status: "VERIFIED",
+      source_sha: sourceSha(),
+      initial,
+      hover,
+      observed_at: new Date().toISOString(),
+    });
   });
 
   // ── PDF-011: protocol open-pdf?target+page+ann locates annotation ────────

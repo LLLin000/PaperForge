@@ -390,6 +390,23 @@ def build() -> None:
         "# CITE-008 citation acceptance\n\nSee ", encoding="utf-8"
     )
 
+    # Synthetic agent overlay for PDF-007 real-host display/toggle/hover smoke.
+    from paperforge.services.annotations_service import add_annotation  # noqa: PLC0415
+
+    add_annotation(
+        VAULT,
+        KEY,
+        page=1,
+        rects=[[0.2, 0.3, 0.7, 0.36]],
+        kind="highlight",
+        color="purple",
+        intent="method",
+        author="agent",
+        lens="skeleton",
+        exact_text="",
+        comment="E2E synthetic agent annotation",
+    )
+
     _assert_ocr_invariant()
     _assert_embed_eligible()
 
