@@ -701,6 +701,113 @@ describe("protocol handler user-facing validation", () => {
   });
 });
 
+describe("files-menu and editor-menu workflows", () => {
+  it("builds a deduplicated batch OCR menu item for multi-file selection and keeps citation insert Markdown-only", async () => {
+    const obsidianMod = await import("obsidian");
+    const listeners = new Map<string, (...args: any[]) => void>();
+    const appMock = {
+      vault: { adapter: { basePath: os.tmpdir() } },
+      workspace: {
+        on: vi.fn((event: string, cb: (...args: any[]) => void) => {
+          listeners.set(event, cb);
+          return {};
+        }),
+        offref: vi.fn(),
+      },
+    } as unknown as import("obsidian").App;
+    const plugin = Object.create(PaperForgePlugin.prototype) as any;
+    plugin.app = appMock;
+    plugin.registerEvent = vi.fn((ref: unknown) => ref);
+    plugin.addStatusBarItem = undefined;
+    plugin.registerObsidianProtocolHandler = undefined;
+    plugin._baseSnapshotCache = {
+      rows: {
+        T1: {
+          zotero_key: "T1",
+          has_pdf: true,
+          main_note_path: "Literatures/T1.md",
+        },
+        T2: {
+          zotero_key: "T2",
+          has_pdf: true,
+          main_note_path: "Literatures/T2.md",
+        },
+        T3: {
+          zotero_key: "T3",
+          has_pdf: false,
+          main_note_path: "Literatures/T3.md",
+        },
+      },
+    };
+    plugin.requestOcrRun = vi.fn();
+
+    const makeFile = (path: string, extension = "md") =>
+      Object.assign(new obsidianMod.TFile(), { path, extension });
+    const t1 = makeFile("Literatures/T1.md");
+    const t2 = makeFile("Literatures/T2.md");
+    const t3 = makeFile("Literatures/T3.md");
+    const txt = makeFile("Literatures/plain.txt", "txt");
+    const noteOutside = makeFile("Notes/plain.md");
+    const t1Duplicate = makeFile("Literatures/T1.md");
+
+    plugin._setupEcosystemHooks();
+
+    const makeMenu = () => {
+      const items: Array<{
+        title: string;
+        click: () => void;
+      }> = [];
+      const menu = {
+        addSeparator: vi.fn(),
+        addItem: vi.fn((cb: (item: any) => void) => {
+          const item: any = {};
+          item.setTitle = (title: string) => {
+            items.push({ title, click: () => undefined });
+            item._title = title;
+            return item;
+          };
+          item.setIcon = () => item;
+          item.onClick = (fn: () => void) => {
+            const entry = items.find((x) => x.title === item._title);
+            if (entry) entry.click = fn;
+            return item;
+          };
+          cb(item);
+        }),
+      };
+      return { menu, items };
+    };
+
+    const filesHandler = listeners.get("files-menu");
+    expect(filesHandler).toBeTruthy();
+    const { menu, items } = makeMenu();
+    filesHandler!(menu, [t1, t2, t1Duplicate, t3, txt, noteOutside]);
+    expect(menu.addSeparator).toHaveBeenCalledTimes(1);
+    expect(items).toHaveLength(1);
+    expect(items[0].title).toContain("(2)");
+    items[0].click();
+    expect(plugin.requestOcrRun).toHaveBeenCalledWith({
+      kind: "papers",
+      keys: ["T1", "T2"],
+    });
+
+    const editorHandler = listeners.get("editor-menu");
+    expect(editorHandler).toBeTruthy();
+    const markdownMenu = makeMenu();
+    editorHandler!(markdownMenu.menu, null, { file: t1 });
+    const citationLabel = /Citation|引用/i;
+    expect(markdownMenu.items.some((i) => citationLabel.test(i.title))).toBe(
+      true
+    );
+
+    const nonMarkdownMenu = makeMenu();
+    editorHandler!(nonMarkdownMenu.menu, null, { file: txt });
+    expect(nonMarkdownMenu.items.some((i) => citationLabel.test(i.title))).toBe(
+      false
+    );
+  });
+});
+
 describe("sanitizePaperForgeProtocolParams", () => {
   const ctrl = String.fromCharCode(0x00, 0x01, 0x1f, 0x7f);
 
