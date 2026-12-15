@@ -395,7 +395,7 @@
     "PDF-007": {
       "priority": "P1",
       "required_evidence": "L3",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "PDF-008": {
       "priority": "P0",

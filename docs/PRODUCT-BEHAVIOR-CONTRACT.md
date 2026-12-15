@@ -105,7 +105,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 契约总数 | 226 |
 | 领域数 | 15 |
 | Priority P0 / P1 / P2 | 100 / 118 / 8 |
-| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 118 / 91 / 16 / 0 / 1 |
+| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 119 / 90 / 16 / 0 / 1 |
 
 | 领域 | 代码 | 契约数 | COVERED | PARTIAL | MISSING | DEFECT | RULE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -114,7 +114,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 文献库同步、索引与 Base | `LIB` | 18 | 12 | 4 | 2 | 0 | 0 |
 | Companion、搜索与导航 UI | `UI` | 16 | 7 | 9 | 0 | 0 | 0 |
 | 引用与写作 | `CITE` | 9 | 6 | 3 | 0 | 0 | 0 |
-| PDF 阅读器与无损批注 | `PDF` | 18 | 12 | 5 | 1 | 0 | 0 |
+| PDF 阅读器与无损批注 | `PDF` | 18 | 13 | 4 | 1 | 0 | 0 |
 | 深读、Living Memory 与研究记录 | `READ` | 12 | 8 | 3 | 1 | 0 | 0 |
 | OCR 管线、对象与渲染 | `OCR` | 20 | 14 | 6 | 0 | 0 | 0 |
 | Memory DB、Embedding 与检索 | `MEM` | 18 | 10 | 6 | 2 | 0 | 0 |
@@ -211,7 +211,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | UI-011 | obsidian://paperforge 参数消毒与边界明确（控制字符、长度、target/action 子动作、ann 白名单、page 正整数语义；Obsidian 会覆写 action 故优先 target） | P0 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | COVERED | — |
 | UI-012 | 深链无效参数、目标不存在、内部失败有分级反馈/结构化日志，不静默吞错 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；run(L3) 2026-12-15 real-host protocol target routing, invalid/missing/invalid params, target-not-found & internal-failure notices @ commit 0d4cb98b | COVERED | — |
 | UI-013 | 未知 key 显示本地化提示且可回退搜索，无英文硬编码 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2.0.36 真机冒烟 @ commit 90c986c1 | COVERED | — |
-| UI-014 | 搜索 dock 打开/输入/结果/清除/历史交互流畅 | P0 | L3 | run(L3) 2.0.36 300px geometry 冒烟 @ commit 90c986c1 | PARTIAL | 中文 IME 需确认（见 CITE-009） |
+| UI-014 | 搜索 dock 打开/输入/结果/清除/历史交互流畅 | P0 | L3 | run(L3) 2.0.36 300px geometry 冒烟 @ commit 90c986c1；run(L3) 2026-12-15 real Chromium IME guard for citation suggest (shared input path) @ commit 0455541b | PARTIAL | 搜索 dock 中文 IME 真机人工复核仍待补（底层组合输入守卫见 CITE-009） |
 | UI-015 | Popout 窗口兼容（window.setTimeout/leaf 生命周期/事件清理） | P2 | L0 | auto(L0) scripts/verify_obsidian_review.mjs | PARTIAL | obsidian-review 仍有历史 warning，未收敛 |
 | UI-016 | 加载骨架/空态/错误态完整，不白屏、不无限转圈 | P1 | L3 | auto(L1) paperforge/plugin/tests/plugin-views-regressions.test.ts | PARTIAL | 真实异常路径未全覆盖 |
 
@@ -227,7 +227,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | CITE-006 | 快照为空时自动刷新后再补全；无结果有空态提示 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | 无结果反馈/冷启动体验待真机确认 |
 | CITE-007 | sync/state-seq/daemon 事件后补全数据及时刷新 | P1 | L2 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | 事件时序/快照陈旧未专项测试 |
 | CITE-008 | 方向键选择、Tab/Enter 接受、Esc 关闭等键盘交互符合预期 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts；run(L3) 2026-12-15 real editor Tab accepts suggestion, closes popover, inserts token with cursor @ commit 1e2c465a | COVERED | — |
-| CITE-009 | 中文 IME 组合输入期间不抢事件、不破坏候选输入 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | compositionstart/end 守卫、cm.composing 与 Tab isComposing 由单测覆盖；真实中文系统 IME 人工验收仍待补 |
+| CITE-009 | 中文 IME 组合输入期间不抢事件、不破坏候选输入 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts；run(L3) 2026-12-15 real Chromium Input.imeSetComposition guard, resume after commit @ commit 0455541b | PARTIAL | Chromium 真实 IME composition 输入管线已验证；物理系统中文输入法人工验收仍待补 |
 
 ### 2.6 PDF 阅读器与无损批注（PDF）
 
@@ -239,7 +239,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | PDF-004 | 80 页/240 批注/15× 缩放压力下渲染与内存满足预算 | P0 | L2+benchmark | bench(L2) paperforge/plugin/tests/perf-pdf-runtime.test.ts；auto(L0) .github/workflows/ci.yml | COVERED | — |
 | PDF-005 | 六种高亮颜色创建、渲染、持久化、重开恢复；动态 CSS 类有契约测试 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host create/render/restart restore @ commit 1e2c465a | COVERED | — |
 | PDF-006 | 下划线/删除线/区域/文本框/便签类型创建、渲染、持久化、重开恢复 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host create/render/restart restore @ commit 1e2c465a | COVERED | — |
-| PDF-007 | Agent 批注可区分显示、定位、hover 状态正确 | P1 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；run(L3) 2026-12-15 Agent 颜色/hover/首行/area real-host computed style H4 @ commit 0ed8ddd4 | PARTIAL | 计算样式与定位基线已测；真实宿主交互定位/hover 端到端仍未完整自动化 |
+| PDF-007 | Agent 批注可区分显示、定位、hover 状态正确 | P1 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；run(L3) 2026-12-15 agent overlay class/geometry, real mouse hover & AI layer toggle @ commit 0455541b | COVERED | — |
 | PDF-008 | 批注增改删写入 annotations.jsonl 无损事件持久化，重启不丢 | P0 | L2 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) tests/test_annotations_evidence_engine.py；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host restart restore @ commit 1e2c465a | COVERED | — |
 | PDF-009 | 3 级 PDF grounding 与证据链可追溯（文本/区域/截图） | P0 | L1/L2 | auto(L1) tests/test_annotations_evidence_engine.py；auto(L1) tests/test_ocr_evidence.py | COVERED | — |
 | PDF-010 | 侧栏批注列表/筛选/跳页/闪目标定位正确 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 真实大量批注下定位未覆盖 |
