@@ -366,3 +366,180 @@ def test_markup_kinds_style_json_and_sqlite_persistence(tmp_path: Path, capsys) 
     cli_payload = json.loads(capsys.readouterr().out)
     assert cli_payload["ok"] is True
     assert cli_payload["data"]["style"]["shape_type"] == "rect"
+
+
+def test_corrupt_partial_and_invalid_utf8_lines_preserve_valid_annotations(tmp_path: Path, caplog) -> None:
+    import logging
+
+    vault, ws, _pdf = _setup_annotated_paper_vault(tmp_path, key="CORRUPT01")
+    jsonl = ws / "annotations.jsonl"
+    first = add_annotation(vault, "CORRUPT01", page=1, rects=[[0.1, 0.2, 0.5, 0.3]], exact_text="before corrupt")
+    with jsonl.open("ab") as fh:
+        fh.write(b'{"op":"add","ann_id":"ann_trunc","record":{"ann_id":"ann_trunc"\n')
+        fh.write(b"\xff\xfe invalid utf8 line\n")
+        fh.write(b"not json at all\n")
+    second = add_annotation(vault, "CORRUPT01", page=1, rects=[[0.1, 0.4, 0.5, 0.5]], exact_text="after corrupt")
+    with caplog.at_level(logging.WARNING, logger="paperforge.services.annotations_service"):
+        listed = list_annotations(vault, "CORRUPT01")
+    assert {a["ann_id"] for a in listed} == {first["ann_id"], second["ann_id"]}
+    assert "annotations.jsonl" in caplog.text
+    assert "line=" in caplog.text
+    assert "corrupt_count=" in caplog.text
+
+
+def test_partial_tail_without_newline_is_separated_on_append(tmp_path: Path) -> None:
+    vault, ws, _pdf = _setup_annotated_paper_vault(tmp_path, key="PARTIAL01")
+    jsonl = ws / "annotations.jsonl"
+    first = add_annotation(vault, "PARTIAL01", page=1, rects=[[0.1, 0.2, 0.5, 0.3]], exact_text="first")
+    partial = b'{"op":"add","ann_id":"ann_partial","record":{"ann_id":"ann_partial"'
+    with jsonl.open("ab") as fh:
+        fh.write(partial)
+    second = add_annotation(vault, "PARTIAL01", page=1, rects=[[0.1, 0.4, 0.5, 0.5]], exact_text="second")
+    lines = jsonl.read_bytes().splitlines()
+    assert lines[-2] == partial
+    assert json.loads(lines[-1])["record"]["ann_id"] == second["ann_id"]
+    assert {a["ann_id"] for a in list_annotations(vault, "PARTIAL01")} == {first["ann_id"], second["ann_id"]}
+    # Same guard on the update path (replays first, then appends).
+    with jsonl.open("ab") as fh:
+        fh.write(partial)
+    update_annotation(vault, "PARTIAL01", first["ann_id"], comment="updated after partial")
+    lines = jsonl.read_bytes().splitlines()
+    assert lines[-2] == partial
+    assert json.loads(lines[-1])["op"] == "update"
+    listed = {a["ann_id"]: a for a in list_annotations(vault, "PARTIAL01")}
+    assert listed[first["ann_id"]]["comment"] == "updated after partial"
+    assert second["ann_id"] in listed
+
+
+def test_compaction_skips_and_preserves_file_with_corrupt_line(tmp_path: Path, caplog) -> None:
+    import logging
+
+    from paperforge.services.annotations_service import _maybe_compact_jsonl_locked, _replay_jsonl_events
+
+    rec = {"ann_id": "ann_keep", "created_at": "2026-01-01T00:00:00Z", "page": 1}
+    state = {"ann_keep": rec}
+    lines = [json.dumps({"op": "add", "ann_id": "ann_keep", "record": rec})]
+    lines += [json.dumps({"op": "delete", "ann_id": f"ann_dead{i}"}) for i in range(120)]
+    clean = tmp_path / "clean.jsonl"
+    clean.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert _maybe_compact_jsonl_locked(clean, state) is True
+    assert _replay_jsonl_events(clean) == state
+    assert len([ln for ln in clean.read_text(encoding="utf-8").splitlines() if ln.strip()]) == 1
+
+    corrupt_lines = lines[:10] + ['{"op":"add","ann_id":"broken"'] + lines[10:]
+    corrupt = tmp_path / "corrupt.jsonl"
+    corrupt.write_text("\n".join(corrupt_lines) + "\n", encoding="utf-8")
+    before = corrupt.read_bytes()
+    with caplog.at_level(logging.WARNING, logger="paperforge.services.annotations_service"):
+        assert _maybe_compact_jsonl_locked(corrupt, state) is False
+    assert corrupt.read_bytes() == before
+    assert _replay_jsonl_events(corrupt) == state
+    assert "compaction skipped" in caplog.text
+
+
+def test_all_highlight_colors_and_main_kinds_roundtrip_fresh_calls(tmp_path: Path) -> None:
+    vault, _ws, _pdf = _setup_annotated_paper_vault(tmp_path, key="ROUND01")
+    created_by_color = {}
+    for color in ("yellow", "green", "blue", "pink", "red", "purple"):
+        rec = add_annotation(
+            vault, "ROUND01", page=1, rects=[[0.1, 0.2, 0.5, 0.3]],
+            kind="highlight", color=color, exact_text=f"color {color}",
+        )
+        created_by_color[color] = rec["ann_id"]
+        fresh = {a["ann_id"]: a for a in list_annotations(vault, "ROUND01")}
+        assert fresh[rec["ann_id"]]["color"] == color
+        assert fresh[rec["ann_id"]]["kind"] == "highlight"
+    created_by_kind = {}
+    for kind in ("underline", "strikethrough", "area", "textbox", "note"):
+        rec = add_annotation(
+            vault, "ROUND01", page=1, rects=[[0.1, 0.45, 0.5, 0.6]],
+            kind=kind, color="blue", comment=f"kind {kind}",
+        )
+        created_by_kind[kind] = rec["ann_id"]
+        fresh = {a["ann_id"]: a for a in list_annotations(vault, "ROUND01")}
+        assert fresh[rec["ann_id"]]["kind"] == kind
+    upd = update_annotation(vault, "ROUND01", created_by_color["yellow"], color="purple", comment="recolored")
+    assert upd["color"] == "purple"
+    fresh = {a["ann_id"]: a for a in list_annotations(vault, "ROUND01")}
+    assert fresh[created_by_color["yellow"]]["color"] == "purple"
+    delete_annotation(vault, "ROUND01", created_by_kind["note"])
+    fresh_ids = {a["ann_id"] for a in list_annotations(vault, "ROUND01")}
+    assert created_by_kind["note"] not in fresh_ids
+    assert set(created_by_color.values()).issubset(fresh_ids)
+    assert set(created_by_kind.values()) - {created_by_kind["note"]} == fresh_ids - set(created_by_color.values())
+
+
+def test_ocr_derived_rebuild_preserves_annotations_note_and_reading_log(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+    key = "OCRKEEP1"
+    vault, ws, pdf_path = _setup_annotated_paper_vault(tmp_path, key=key)
+    ann = add_annotation(
+        vault, key, page=1, rects=[[0.15, 0.12, 0.7, 0.18]],
+        kind="highlight", color="yellow", exact_text="ACL graft tunnel widening was lower in group A.",
+        comment="keep me",
+    )
+    promote_to_reading_log(vault, key, ann["ann_id"], usage="evidence")
+    note_path = ws / f"{key}.md"
+    note_path.write_bytes(note_path.read_bytes() + "# Handwritten\r\nkeep byte-identical \xc3\xa9\r\n".encode("latin-1"))
+    reading_logs = sorted(vault.rglob("reading-log.jsonl"))
+    assert len(reading_logs) == 1
+    before = {
+        "annotations": (ws / "annotations.jsonl").read_bytes(),
+        "note": note_path.read_bytes(),
+        "reading_log": reading_logs[0].read_bytes(),
+    }
+    ocr_root = vault / ".paperforge" / "ocr" / key
+    (ocr_root / "canonical").mkdir(parents=True, exist_ok=True)
+    (ocr_root / "raw").mkdir(parents=True, exist_ok=True)
+    (ocr_root / "json").mkdir(parents=True, exist_ok=True)
+    (ocr_root / "canonical" / "blocks.raw.jsonl").write_text(
+        json.dumps({"paper_id": key, "page": 1, "block_id": "p1_b1", "raw_label": "text", "raw_order": 0,
+                    "text": "Example text. " * 60, "bbox": [10, 10, 100, 40], "page_width": 600, "page_height": 800}) + "\n",
+        encoding="utf-8",
+    )
+    (ocr_root / "raw" / "source_metadata.json").write_text(json.dumps({"title": "Sample ACL Study"}), encoding="utf-8")
+    (ocr_root / "json" / "result.json").write_text("x" * 1200, encoding="utf-8")
+    (ocr_root / "index" / "role-index.json").write_text("{}", encoding="utf-8")
+    (ocr_root / "meta.json").write_text(
+        json.dumps({"zotero_key": key, "page_count": 1, "ocr_status": "done", "source_pdf": "",
+                    "span_backfill_version": "2026-07-01.1", "span_visual_container_version": "2026-06-26.6",
+                    "span_pdf_fingerprint": "fp-1", "span_backfill_coverage": 1.0}),
+        encoding="utf-8",
+    )
+    from paperforge.worker.ocr_render import RenderOutput
+    monkeypatch.setattr("paperforge.worker.ocr_rebuild._resolve_source_pdf_for_rebuild", lambda *a, **k: pdf_path)
+    monkeypatch.setattr("paperforge.worker.ocr_artifacts.compute_pdf_fingerprint", lambda path: "fp-1")
+    monkeypatch.setattr("paperforge.worker.ocr_blocks.build_structured_blocks", lambda *a, **k: ([{"page": 1, "block_id": "p1_b1", "role": "body_paragraph", "text": "A"}], {}))
+    monkeypatch.setattr("paperforge.worker.ocr_blocks.write_structured_blocks_jsonl", lambda *a, **k: None)
+    monkeypatch.setattr("paperforge.worker.ocr_profiles.write_role_span_profiles", lambda *a, **k: None)
+    monkeypatch.setattr("paperforge.worker.ocr_metadata.extract_frontmatter_candidates", lambda path: {"title": "Sample ACL Study", "authors_text": None, "doi_candidates": []})
+    monkeypatch.setattr("paperforge.worker.ocr_metadata.resolve_metadata", lambda *a, **k: {})
+    monkeypatch.setattr("paperforge.worker.ocr_metadata.write_resolved_metadata", lambda *a, **k: None)
+    monkeypatch.setattr("paperforge.worker.ocr_figures.build_figure_inventory", lambda *a, **k: {"matched_figures": [], "unmatched_assets": [], "unresolved_clusters": []})
+    monkeypatch.setattr("paperforge.worker.ocr_figures.write_back_figure_roles", lambda *a, **k: None)
+    monkeypatch.setattr("paperforge.worker.ocr_figures.write_figure_inventory", lambda *a, **k: None)
+    monkeypatch.setattr("paperforge.worker.ocr_figure_reader.synthesize_reader_figures", lambda *a, **k: {})
+    monkeypatch.setattr("paperforge.worker.ocr_tables.build_table_inventory", lambda *a, **k: {"tables": [], "unmatched_assets": []})
+    monkeypatch.setattr("paperforge.worker.ocr_tables.write_back_table_roles", lambda *a, **k: None)
+    monkeypatch.setattr("paperforge.worker.ocr_tables.write_table_inventory", lambda *a, **k: None)
+    monkeypatch.setattr("paperforge.worker.ocr_render.render_fulltext_markdown", lambda *a, **k: RenderOutput(markdown="", heading_events=[], emitted_block_events=[]))
+    monkeypatch.setattr("paperforge.worker.ocr_render.write_render_outputs", lambda *a, meta=None, **k: dict(meta) if meta else {})
+    monkeypatch.setattr("paperforge.worker.ocr_health.build_ocr_health", lambda *a, **k: {})
+    monkeypatch.setattr("paperforge.worker.ocr_health.build_ocr_raw_integrity_health", lambda *a, **k: {})
+    monkeypatch.setattr("paperforge.worker.ocr_health.write_ocr_health", lambda *a, **k: None)
+    monkeypatch.setattr("paperforge.worker.ocr_decisions.collect_decisions", lambda *a, **k: [])
+    monkeypatch.setattr("paperforge.worker.ocr_decisions.write_decision_log", lambda *a, **k: None)
+    monkeypatch.setattr("paperforge.worker.ocr_index.build_role_indexes", lambda *a, **k: {})
+    monkeypatch.setattr("paperforge.worker.ocr_index.write_role_index", lambda *a, **k: None)
+    monkeypatch.setattr("paperforge.worker.ocr.validate_ocr_meta", lambda *a, **k: ("done", ""))
+
+    from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
+
+    result = run_derived_rebuild_for_keys(vault, [key], parallel=0)
+    assert result["rebuild_count"] == 1, result.get("failure_details")
+    # Sync/repair-adjacent real path: memory rebuild re-ingests annotations.
+    build_for_keys(vault)
+    assert (ws / "annotations.jsonl").read_bytes() == before["annotations"]
+    assert note_path.read_bytes() == before["note"]
+    assert reading_logs[0].read_bytes() == before["reading_log"]
+    assert [a["ann_id"] for a in list_annotations(vault, key)] == [ann["ann_id"]]

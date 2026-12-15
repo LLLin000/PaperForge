@@ -357,6 +357,30 @@ def build() -> None:
     # REAL memory build last, so FTS reflects the final state.
     _run("memory", "build", "--json")
 
+    # Synthetic PDF-annotation CSS fixture (PDF-005/006/007): the real-host
+    # computed-style smoke in paperforge.e2e.ts reads this matrix and builds
+    # overlay elements with the live plugin class names from it. Synthetic
+    # names only -- never a user paper.
+    (VAULT / ".paperforge" / "pdf-annotation-css-fixture.json").write_text(
+        json.dumps(
+            {
+                "colors": ["yellow", "green", "blue", "pink", "red", "purple"],
+                "kinds": [
+                    "highlight",
+                    "underline",
+                    "strikethrough",
+                    "area",
+                    "textbox",
+                    "note",
+                    "margin",
+                ],
+                "agent": True,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
     _assert_ocr_invariant()
     _assert_embed_eligible()
 

@@ -734,4 +734,206 @@ describe("PaperForge real-host gate", function () {
       observed_at: new Date().toISOString(),
     });
   });
+
+  // ── H4: PDF annotation overlay classes compute correctly in the real host ──
+  // PDF-005/006/007: the six highlight colors, underline/strikethrough/area/
+  // textbox/note kinds, and agent variants (highlight, hover, first-line,
+  // area, margin bracket) are built at runtime, so only the loaded plugin
+  // stylesheet in the real Obsidian host can prove their computed styles.
+  // Synthetic fixture matrix only (build_e2e_vault.py), never a user paper.
+  it("computes PDF annotation overlay styles from the loaded stylesheet", async function () {
+    const base = await sandboxBasePath();
+    const fixture = JSON.parse(
+      readFileSync(
+        path.join(base, ".paperforge", "pdf-annotation-css-fixture.json"),
+        "utf8"
+      )
+    ) as { colors: string[]; kinds: string[]; agent: boolean };
+    expect(fixture.agent).toBe(true);
+    expect(fixture.colors).toEqual([
+      "yellow",
+      "green",
+      "blue",
+      "pink",
+      "red",
+      "purple",
+    ]);
+
+    const styles = (await browser.execute((colors: string[]) => {
+      const host = document.createElement("div");
+      host.style.cssText =
+        "position:absolute;left:0;top:0;width:900px;height:700px;";
+      document.body.appendChild(host);
+      const out: { [key: string]: { [key: string]: string } } = {};
+      const snap = (key: string, classes: string[], lineIdx?: number) => {
+        const el = document.createElement("div");
+        el.className = classes.join(" ");
+        if (lineIdx !== undefined)
+          el.setAttribute("data-ann-line-idx", String(lineIdx));
+        host.appendChild(el);
+        const s = getComputedStyle(el);
+        out[key] = {
+          position: s.position,
+          backgroundColor: s.backgroundColor,
+          backgroundImage: s.backgroundImage,
+          borderBottomColor: s.borderBottomColor,
+          borderBottomWidth: s.borderBottomWidth,
+          borderBottomStyle: s.borderBottomStyle,
+          borderTopColor: s.borderTopColor,
+          borderTopStyle: s.borderTopStyle,
+          borderLeftWidth: s.borderLeftWidth,
+          borderLeftStyle: s.borderLeftStyle,
+          boxShadow: s.boxShadow,
+          color: s.color,
+          mixBlendMode: s.mixBlendMode,
+          whiteSpace: s.whiteSpace,
+        };
+      };
+      try {
+        for (const c of colors) {
+          snap("highlight-" + c, [
+            "pf-pdf-ann-box",
+            "pf-pdf-ann--" + c,
+            "pf-pdf-ann-kind--highlight",
+          ]);
+          snap("underline-" + c, [
+            "pf-pdf-ann-box",
+            "pf-pdf-ann--" + c,
+            "pf-pdf-ann-kind--underline",
+          ]);
+          snap(
+            "agent-highlight-" + c,
+            [
+              "pf-pdf-ann-box",
+              "pf-pdf-ann--" + c,
+              "pf-pdf-ann-kind--highlight",
+              "pf-pdf-hl-agent",
+            ],
+            0
+          );
+        }
+        snap("highlight-yellow-hover", [
+          "pf-pdf-ann-box",
+          "pf-pdf-ann--yellow",
+          "pf-pdf-ann-kind--highlight",
+          "is-ann-hover",
+        ]);
+        snap("strikethrough", [
+          "pf-pdf-ann-box",
+          "pf-pdf-ann--yellow",
+          "pf-pdf-ann-kind--strikethrough",
+        ]);
+        snap("area", [
+          "pf-pdf-ann-box",
+          "pf-pdf-ann--blue",
+          "pf-pdf-ann-kind--area",
+        ]);
+        snap("textbox", [
+          "pf-pdf-ann-box",
+          "pf-pdf-ann--blue",
+          "pf-pdf-ann-kind--textbox",
+        ]);
+        snap("note", [
+          "pf-pdf-ann-box",
+          "pf-pdf-ann--yellow",
+          "pf-pdf-ann-kind--note",
+        ]);
+        snap("agent-area-blue", [
+          "pf-pdf-ann-box",
+          "pf-pdf-ann--blue",
+          "pf-pdf-ann-kind--area",
+          "pf-pdf-hl-agent",
+        ]);
+        snap("agent-hover-purple", [
+          "pf-pdf-ann-box",
+          "pf-pdf-ann--purple",
+          "pf-pdf-ann-kind--highlight",
+          "pf-pdf-hl-agent",
+          "is-ann-hover",
+        ]);
+        snap(
+          "agent-margin",
+          [
+            "pf-pdf-ann-box",
+            "pf-pdf-ann--red",
+            "pf-pdf-ann-kind--margin",
+            "pf-pdf-hl-agent",
+            "pf-pdf-margin-bracket",
+          ],
+          0
+        );
+      } finally {
+        host.remove();
+      }
+      return out;
+    }, fixture.colors)) as { [key: string]: { [key: string]: string } };
+
+    const highlightBgs = fixture.colors.map(
+      (c) => styles["highlight-" + c].backgroundColor
+    );
+    expect(new Set(highlightBgs).size).toBe(6);
+    for (const c of fixture.colors) {
+      const h = styles["highlight-" + c];
+      expect(h.position).toBe("absolute");
+      expect(h.backgroundColor).toContain("rgba(");
+      expect(h.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+      expect(h.mixBlendMode).toBe("multiply");
+      const u = styles["underline-" + c];
+      expect(u.backgroundColor).toBe("rgba(0, 0, 0, 0)");
+      expect(u.borderBottomWidth).toBe("2px");
+      expect(u.borderBottomStyle).toBe("solid");
+      const a = styles["agent-highlight-" + c];
+      expect(a.borderBottomStyle).toBe("dotted");
+      expect(a.boxShadow).not.toBe("none");
+    }
+    expect(styles["highlight-yellow"].backgroundColor).toBe(
+      "rgba(255, 232, 117, 0.62)"
+    );
+    expect(styles["highlight-yellow-hover"].backgroundColor).not.toBe(
+      styles["highlight-yellow"].backgroundColor
+    );
+    expect(styles["agent-highlight-yellow"].boxShadow).toContain("202, 138, 4");
+    expect(styles["agent-hover-purple"].backgroundColor).toContain(
+      "196, 181, 253"
+    );
+
+    const strike = styles["strikethrough"];
+    expect(strike.backgroundColor).toBe("rgba(0, 0, 0, 0)");
+    expect(strike.backgroundImage).toContain("linear-gradient");
+    expect(strike.color).toBe("rgb(214, 69, 69)");
+
+    const area = styles["area"];
+    expect(area.borderTopStyle).toBe("dashed");
+    expect(area.mixBlendMode).toBe("normal");
+    const agentArea = styles["agent-area-blue"];
+    expect(agentArea.borderTopStyle).toBe("dashed");
+    expect(agentArea.borderTopColor).toBe("rgba(37, 99, 235, 0.82)");
+
+    const textbox = styles["textbox"];
+    expect(textbox.whiteSpace).toBe("pre-wrap");
+    expect(textbox.mixBlendMode).toBe("normal");
+    expect(textbox.backgroundColor).toBe("rgba(255, 255, 255, 0.88)");
+
+    const note = styles["note"];
+    expect(note.backgroundColor).toBe("rgb(253, 224, 71)");
+    expect(note.mixBlendMode).toBe("normal");
+
+    const margin = styles["agent-margin"];
+    expect(margin.borderLeftWidth).toBe("3.5px");
+    expect(margin.borderLeftStyle).toBe("solid");
+    expect(margin.boxShadow).toBe("none");
+
+    appendEvidence("pdf-annotation-css.json", {
+      case_id: "PDF-005/PDF-006/PDF-007",
+      variant:
+        "real-host computed styles for synthetic annotation overlay matrix",
+      required_layer: "H",
+      status: "VERIFIED",
+      source_sha: sourceSha(),
+      fixture_colors: fixture.colors,
+      fixture_kinds: fixture.kinds,
+      styles,
+      observed_at: new Date().toISOString(),
+    });
+  });
 });
