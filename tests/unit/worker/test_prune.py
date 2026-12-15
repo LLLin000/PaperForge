@@ -65,6 +65,17 @@ class TestCollectOrphanCandidates:
         result = _collect_orphan_candidates(lit, fresh_keys)
         assert result == []
 
+    def test_preserves_user_owned_folder_with_plain_notes(self, tmp_path: Path) -> None:
+        lit = tmp_path / "Resources" / "Literature"
+        domain = lit / "CS"
+        domain.mkdir(parents=True)
+        user_dir = domain / "NOTE1 - My reading notes"
+        user_dir.mkdir()
+        (user_dir / "personal.md").write_text("# My own notes\n", encoding="utf-8")
+        fresh_keys = set()
+        result = _collect_orphan_candidates(lit, fresh_keys)
+        assert result == []
+
     def test_handles_multiple_domains(self, tmp_path: Path) -> None:
         lit = tmp_path / "Literature"
         (lit / "CS" / "key1 - Paper One").mkdir(parents=True)
@@ -92,8 +103,8 @@ class TestPruneOrphanPapers:
         lit = tmp_path / "Resources" / "Literature" / "CS"
         ws = lit / "key1 - Orphan"
         ws.mkdir(parents=True)
-        note = ws / "note.md"
-        note.write_text("hello")
+        note = ws / "key1.md"
+        note.write_text("---\nzotero_key: key1\n---\nhello")
         fresh_index = {"schema_version": "3", "items": []}
 
         result = prune_orphan_papers(tmp_path, fresh_index=fresh_index, dry_run=True)
