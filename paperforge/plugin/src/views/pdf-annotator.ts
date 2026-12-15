@@ -171,6 +171,103 @@ const MARKUP_STROKE_SWATCHES: Array<{
 ];
 
 const STROKE_WIDTHS = [1.5, 2.5, 4];
+/**
+ * Dynamic CSS-class registry for box-rendered PDF annotations.
+ *
+ * Retention contract (PDF-005/PDF-006/PDF-007, A11Y-009): every class below
+ * is constructed at runtime, so a dead-CSS purge cannot see the usage in
+ * styles.css. Keep the matching rules in styles.css — guarded by
+ * tests/pdf-annotation-css-contract.test.ts, which fails if a live rule is
+ * deleted. The Record maps are exhaustive over the client types, so adding
+ * an AnnotationColor/BoxKind must add its class here (and its CSS rule).
+ */
+export type PdfAnnotationBoxKind =
+  | "highlight"
+  | "underline"
+  | "strikethrough"
+  | "area"
+  | "note"
+  | "textbox"
+  | "margin";
+
+/** Every AnnotationColor; exhaustive so a new client color breaks the build until registered. */
+export const PDF_ANNOTATION_COLOR_CLASSES: { [K in AnnotationColor]: string } =
+  {
+    yellow: "pf-pdf-ann--yellow",
+    green: "pf-pdf-ann--green",
+    blue: "pf-pdf-ann--blue",
+    pink: "pf-pdf-ann--pink",
+    red: "pf-pdf-ann--red",
+    purple: "pf-pdf-ann--purple",
+    ink: "pf-pdf-ann--ink",
+    gray: "pf-pdf-ann--gray",
+    transparent: "pf-pdf-ann--transparent",
+  };
+
+export const PDF_ANNOTATION_DEFAULT_COLOR: AnnotationColor = "yellow";
+export const PDF_ANNOTATION_BOX_CLASS = "pf-pdf-ann-box";
+export const PDF_ANNOTATION_AGENT_CLASS = "pf-pdf-hl-agent";
+export const PDF_ANNOTATION_MARGIN_BRACKET_CLASS = "pf-pdf-margin-bracket";
+export const PDF_ANNOTATION_KIND_CLASSES: {
+  [K in PdfAnnotationBoxKind]: string;
+} = {
+  highlight: "pf-pdf-ann-kind--highlight",
+  underline: "pf-pdf-ann-kind--underline",
+  strikethrough: "pf-pdf-ann-kind--strikethrough",
+  area: "pf-pdf-ann-kind--area",
+  note: "pf-pdf-ann-kind--note",
+  textbox: "pf-pdf-ann-kind--textbox",
+  margin: "pf-pdf-ann-kind--margin",
+};
+export const PDF_ANNOTATION_ALL_COLORS: readonly AnnotationColor[] = [
+  "yellow",
+  "green",
+  "blue",
+  "pink",
+  "red",
+  "purple",
+  "ink",
+  "gray",
+  "transparent",
+];
+export const PDF_ANNOTATION_HIGHLIGHT_COLORS: readonly AnnotationColor[] = [
+  "yellow",
+  "green",
+  "blue",
+  "pink",
+  "red",
+  "purple",
+];
+export const PDF_ANNOTATION_BOX_KINDS: readonly PdfAnnotationBoxKind[] = [
+  "highlight",
+  "underline",
+  "strikethrough",
+  "area",
+  "note",
+  "textbox",
+  "margin",
+];
+export function pdfAnnotationColorClass(color?: string | null): string {
+  const key = (color || PDF_ANNOTATION_DEFAULT_COLOR) as AnnotationColor;
+  return (
+    PDF_ANNOTATION_COLOR_CLASSES[key] ||
+    PDF_ANNOTATION_COLOR_CLASSES[PDF_ANNOTATION_DEFAULT_COLOR]
+  );
+}
+export function buildPdfAnnotationBoxClasses(ann: {
+  color?: string | null;
+  kind: PdfAnnotationBoxKind;
+  author?: string | null;
+}): string[] {
+  const classes = [
+    PDF_ANNOTATION_BOX_CLASS,
+    pdfAnnotationColorClass(ann.color),
+    PDF_ANNOTATION_KIND_CLASSES[ann.kind],
+  ];
+  if (ann.author === "agent") classes.push(PDF_ANNOTATION_AGENT_CLASS);
+  if (ann.kind === "margin") classes.push(PDF_ANNOTATION_MARGIN_BRACKET_CLASS);
+  return classes;
+}
 const TEXTBOX_FONT_SIZES = [12, 14, 16];
 
 function lbl(zh: string, en: string): string {
@@ -4382,14 +4479,11 @@ export class PaperForgePdfView extends ItemView {
         continue;
       }
 
-      const boxClasses = [
-        "pf-pdf-ann-box",
-        `pf-pdf-ann--${ann.color || "yellow"}`,
-        `pf-pdf-ann-kind--${ann.kind}`,
-      ];
-      if (ann.author === "agent") boxClasses.push("pf-pdf-hl-agent");
-      if (ann.kind === "margin") boxClasses.push("pf-pdf-margin-bracket");
-      const clsStr = boxClasses.join(" ");
+      const clsStr = buildPdfAnnotationBoxClasses({
+        color: ann.color,
+        kind: ann.kind as PdfAnnotationBoxKind,
+        author: ann.author,
+      }).join(" ");
 
       const lineRects = ann.rects || [];
       lineRects.forEach((rect, lineIdx) => {
