@@ -4444,10 +4444,13 @@ export class PaperForgeClient {
     hub_exists?: boolean;
     ok?: boolean;
     errors?: string[];
+    hub_digest?: string;
+    hub_dir?: string;
     updated?: number;
     up_to_date?: number;
     customized_preserved?: number;
     pruned?: number;
+    total_registered?: number;
   }> {
     return this._executePfResult(["skill-sync-all"], { timeoutMs: 10000 });
   }

@@ -358,6 +358,18 @@ const LANG: Record<string, Record<string, string>> = {
     dash_not_in_index: "Not found in index",
     dash_paper_not_found:
       'Paper "{key}" not found in canonical index. Sync first.',
+    protocol_invalid_action: 'Unknown PaperForge link action: "{action}".',
+    protocol_missing_key: "This PaperForge link is missing a paper key.",
+    protocol_invalid_param:
+      "Ignored invalid PaperForge link parameter(s): {param}.",
+    protocol_internal_error:
+      "PaperForge could not complete the link action: {detail}",
+    pdf_paper_not_found:
+      'Paper "{key}" was not found in the canonical index. Sync first.',
+    pdf_page_out_of_range:
+      "Requested page {page} is beyond this PDF ({total} pages); opened page {clamped}.",
+    pdf_annotation_not_found:
+      "Annotation {id} was not found; opened the PDF without highlighting it.",
     dash_status_unavailable: "Status unavailable",
     dash_issue_index: "Index missing or corrupted",
     dash_issue_exports: "No Zotero export found",
@@ -2029,6 +2041,14 @@ const LANG: Record<string, Record<string, string>> = {
     dash_score: "匹配度：",
     dash_not_in_index: "索引中未找到",
     dash_paper_not_found: '论文 "{key}" 未在正式索引中找到，请先同步。',
+    protocol_invalid_action: '未知的 PaperForge 链接动作："{action}"。',
+    protocol_missing_key: "该 PaperForge 链接缺少论文标识（key）。",
+    protocol_invalid_param: "已忽略无效的 PaperForge 链接参数：{param}。",
+    protocol_internal_error: "PaperForge 无法完成该链接动作：{detail}",
+    pdf_paper_not_found: '未在正式索引中找到论文 "{key}"，请先同步。',
+    pdf_page_out_of_range:
+      "请求的第 {page} 页超出 PDF 总页数（{total} 页），已打开第 {clamped} 页。",
+    pdf_annotation_not_found: "未找到批注 {id}，已打开 PDF 但未定位到该批注。",
     dash_status_unavailable: "状态不可用",
     dash_issue_index: "索引缺失或损坏",
     dash_issue_exports: "未找到 Zotero 导出",

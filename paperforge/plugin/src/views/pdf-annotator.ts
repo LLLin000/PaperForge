@@ -1062,10 +1062,16 @@ export class PaperForgePdfView extends ItemView {
       ctx = await this.plugin.getClient().getPdfContext(this._state.paperKey);
     } catch (err) {
       if (version !== this._loadVersion) return;
+      const message = err instanceof Error ? err.message : String(err);
+      const host = this.plugin as unknown as {
+        _logBackgroundError?: (scope: string, err: unknown) => void;
+      };
+      host._logBackgroundError?.("pdf.context", err);
+      const missing = /unknown paper key|not found/i.test(message);
       loading.setText(
-        `${t("pdf_load_failed") || "Failed to load PDF"}: ${
-          err instanceof Error ? err.message : String(err)
-        }`
+        missing
+          ? t("pdf_paper_not_found").replace("{key}", this._state.paperKey)
+          : `${t("pdf_load_failed") || "Failed to load PDF"}: ${message}`
       );
       return;
     }
@@ -1110,6 +1116,29 @@ export class PaperForgePdfView extends ItemView {
     this._buildChrome();
     await this._mountPages();
     void this._loadTocOutline();
+    const totalPages = this._doc?.numPages || ctx.page_count || 1;
+    if (this._state.page) {
+      const requested = this._state.page;
+      if (requested > totalPages) {
+        new Notice(
+          t("pdf_page_out_of_range")
+            .replace("{page}", String(requested))
+            .replace("{total}", String(totalPages))
+            .replace("{clamped}", String(totalPages)),
+          5000
+        );
+        this._state.page = totalPages;
+      }
+    }
+    if (
+      this._state.annId &&
+      !this._annotations.some((a) => a.ann_id === this._state.annId)
+    ) {
+      new Notice(
+        t("pdf_annotation_not_found").replace("{id}", this._state.annId),
+        4000
+      );
+    }
     if (this._state.page) {
       if (this._state.focusRects && this._state.focusRects.length > 0) {
         this.focusEvidenceAnchor(
@@ -5901,6 +5930,14 @@ export class PaperForgePdfView extends ItemView {
     focusRect?: number[],
     opts?: { topMargin?: number; flashTarget?: boolean }
   ): void {
+    const knownTotal = this._doc?.numPages || this._ctx?.page_count || 0;
+    const pageElsTotal =
+      this._pageEls.size > 0 ? Math.max(...this._pageEls.keys()) : 0;
+    const totalPages = knownTotal > 0 ? knownTotal : pageElsTotal || 1;
+    const requested = Number(page);
+    page = Number.isFinite(requested)
+      ? Math.max(1, Math.min(totalPages, Math.trunc(requested)))
+      : 1;
     this._currentPage = page;
     if (this._pageInputEl) {
       this._pageInputEl.value = String(page);
