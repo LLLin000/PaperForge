@@ -355,7 +355,7 @@
     "CITE-008": {
       "priority": "P1",
       "required_evidence": "L3",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "CITE-009": {
       "priority": "P1",
@@ -385,12 +385,12 @@
     "PDF-005": {
       "priority": "P0",
       "required_evidence": "L3",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "PDF-006": {
       "priority": "P0",
       "required_evidence": "L3",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "PDF-007": {
       "priority": "P1",
@@ -400,7 +400,7 @@
     "PDF-008": {
       "priority": "P0",
       "required_evidence": "L2",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "PDF-009": {
       "priority": "P0",
@@ -595,7 +595,7 @@
     "OCR-017": {
       "priority": "P0",
       "required_evidence": "L2+故障注入",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "OCR-018": {
       "priority": "P1",
@@ -750,7 +750,7 @@
     "AGT-010": {
       "priority": "P1",
       "required_evidence": "L2",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "AGT-011": {
       "priority": "P1",

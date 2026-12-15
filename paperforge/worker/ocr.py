@@ -2953,6 +2953,10 @@ def _redo_one_paper_transaction(
 
     try:
         original_text = note_file.read_text(encoding="utf-8")
+        # Byte-exact rollback snapshot: read_text/write_text_atomic would
+        # translate CRLF<->LF on the restore path and rewrite the user's
+        # handwritten note bytes even though the redo failed.
+        original_bytes = note_file.read_bytes()
     except Exception:
         logger.warning("Redo: cannot read note for %s, counting as failed", key)
         return "failed"
@@ -3048,9 +3052,7 @@ def _redo_one_paper_transaction(
             except Exception:
                 logger.warning("Redo: cannot restore workspace fulltext %s", wf)
         try:
-            from paperforge.core.io import write_text_atomic
-
-            write_text_atomic(note_file, original_text)
+            write_bytes_atomic(note_file, original_bytes)
         except Exception:
             logger.warning("Redo: cannot restore note for %s", key)
         try:

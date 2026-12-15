@@ -105,7 +105,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 契约总数 | 226 |
 | 领域数 | 15 |
 | Priority P0 / P1 / P2 | 100 / 118 / 8 |
-| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 110 / 99 / 16 / 0 / 1 |
+| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 116 / 93 / 16 / 0 / 1 |
 
 | 领域 | 代码 | 契约数 | COVERED | PARTIAL | MISSING | DEFECT | RULE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -113,12 +113,12 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 配置、凭据与设置 | `CFG` | 13 | 6 | 6 | 1 | 0 | 0 |
 | 文献库同步、索引与 Base | `LIB` | 18 | 12 | 4 | 2 | 0 | 0 |
 | Companion、搜索与导航 UI | `UI` | 16 | 6 | 10 | 0 | 0 | 0 |
-| 引用与写作 | `CITE` | 9 | 5 | 4 | 0 | 0 | 0 |
-| PDF 阅读器与无损批注 | `PDF` | 18 | 8 | 9 | 1 | 0 | 0 |
+| 引用与写作 | `CITE` | 9 | 6 | 3 | 0 | 0 | 0 |
+| PDF 阅读器与无损批注 | `PDF` | 18 | 11 | 6 | 1 | 0 | 0 |
 | 深读、Living Memory 与研究记录 | `READ` | 12 | 8 | 3 | 1 | 0 | 0 |
-| OCR 管线、对象与渲染 | `OCR` | 20 | 13 | 7 | 0 | 0 | 0 |
+| OCR 管线、对象与渲染 | `OCR` | 20 | 14 | 6 | 0 | 0 | 0 |
 | Memory DB、Embedding 与检索 | `MEM` | 18 | 10 | 6 | 2 | 0 | 0 |
-| Agent / MCP / Skills | `AGT` | 15 | 3 | 11 | 1 | 0 | 0 |
+| Agent / MCP / Skills | `AGT` | 15 | 4 | 10 | 1 | 0 | 0 |
 | 存储、归属、迁移与恢复 | `STO` | 15 | 8 | 5 | 2 | 0 | 0 |
 | 跨进程状态、可靠性与并发 | `STATE` | 15 | 8 | 7 | 0 | 0 | 0 |
 | UI 规范、无障碍、主题与 i18n | `A11Y` | 15 | 3 | 9 | 3 | 0 | 0 |
@@ -209,7 +209,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | UI-009 | 维护待办/诊断/一键修复有明确结果与错误反馈 | P1 | L1 | auto(L1) paperforge/plugin/tests/maintenance-inbox.test.ts；auto(L1) paperforge/plugin/tests/next-actions-orchestrator.test.ts | COVERED | — |
 | UI-010 | 仪表盘系统状态/权限/健康度展示真实，不误导用户 | P0 | L3 | auto(L1) paperforge/plugin/tests/dashboard-runtime.test.ts；run(L3) 2.0.36 真实库冒烟 @ commit 90c986c1 | PARTIAL | 需固化真实库状态截图矩阵 |
 | UI-011 | obsidian://paperforge 参数消毒与边界明确（控制字符、长度、action、ann 白名单、page 正整数语义） | P0 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | COVERED | — |
-| UI-012 | 深链无效参数、目标不存在、内部失败有分级反馈/结构化日志，不静默吞错 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 已修复静默吞错：未知动作/缺 key/非法参数/内部错误有本地化 Notice + 结构化日志，未知论文与缺批注有提示；真实 Obsidian 深链调用 L3 复核仍待补 |
+| UI-012 | 深链无效参数、目标不存在、内部失败有分级反馈/结构化日志，不静默吞错 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；run(L3) 2026-12-15 real-host protocol notices invalid action/missing key/invalid page+ann @ commit 1e2c465a | PARTIAL | 真实宿主已覆盖未知动作/缺 key/非法参数与 host dispatch；目标不存在与内部失败分支的真实宿主触发仍待补 |
 | UI-013 | 未知 key 显示本地化提示且可回退搜索，无英文硬编码 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2.0.36 真机冒烟 @ commit 90c986c1 | COVERED | — |
 | UI-014 | 搜索 dock 打开/输入/结果/清除/历史交互流畅 | P0 | L3 | run(L3) 2.0.36 300px geometry 冒烟 @ commit 90c986c1 | PARTIAL | 中文 IME 需确认（见 CITE-009） |
 | UI-015 | Popout 窗口兼容（window.setTimeout/leaf 生命周期/事件清理） | P2 | L0 | auto(L0) scripts/verify_obsidian_review.mjs | PARTIAL | obsidian-review 仍有历史 warning，未收敛 |
@@ -226,8 +226,8 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | CITE-005 | 编辑器右键 Insert Citation 只在 Markdown 上下文添加 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | CITE-006 | 快照为空时自动刷新后再补全；无结果有空态提示 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | 无结果反馈/冷启动体验待真机确认 |
 | CITE-007 | sync/state-seq/daemon 事件后补全数据及时刷新 | P1 | L2 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | 事件时序/快照陈旧未专项测试 |
-| CITE-008 | 方向键选择、Tab/Enter 接受、Esc 关闭等键盘交互符合预期 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | 已修复：Tab 注册到 PopoverSuggest scope 调用选中项，selectSuggestion 统一 close 并设置光标/焦点；真实 Obsidian 键盘交互 L3 复核待补 |
-| CITE-009 | 中文 IME 组合输入期间不抢事件、不破坏候选输入 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | compositionstart/end 守卫、cm.composing 与 Tab isComposing 由单测覆盖；真实中文 IME 人工验收待补 |
+| CITE-008 | 方向键选择、Tab/Enter 接受、Esc 关闭等键盘交互符合预期 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts；run(L3) 2026-12-15 real editor Tab accepts suggestion, closes popover, inserts token with cursor @ commit 1e2c465a | COVERED | — |
+| CITE-009 | 中文 IME 组合输入期间不抢事件、不破坏候选输入 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | compositionstart/end 守卫、cm.composing 与 Tab isComposing 由单测覆盖；真实中文系统 IME 人工验收仍待补 |
 
 ### 2.6 PDF 阅读器与无损批注（PDF）
 
@@ -237,10 +237,10 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | PDF-002 | 缺 PDF/路径失效时回退主笔记并给出可操作提示，不崩溃 | P0 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator-upgrade.test.ts | COVERED | — |
 | PDF-003 | 页码输入/跳转边界合法（0/负数/小数/超大/非数字）不崩不越界 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | PDF-004 | 80 页/240 批注/15× 缩放压力下渲染与内存满足预算 | P0 | L2+benchmark | bench(L2) paperforge/plugin/tests/perf-pdf-runtime.test.ts；auto(L0) .github/workflows/ci.yml | COVERED | — |
-| PDF-005 | 六种高亮颜色创建、渲染、持久化、重开恢复；动态 CSS 类有契约测试 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 synthetic matrix real-host computed style H4 @ commit 0ed8ddd4 | PARTIAL | 真实宿主计算样式与后端六色持久化已测；插件 UI 创建→保存→关闭→重开全链路仍未自动化，不以视觉测试替代持久化验收 |
-| PDF-006 | 下划线/删除线/区域/文本框/便签类型创建、渲染、持久化、重开恢复 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 synthetic matrix real-host computed style H4 @ commit 0ed8ddd4 | PARTIAL | 真实宿主计算样式与后端全类型持久化已测；插件 UI 创建→保存→关闭→重开全链路仍未自动化 |
+| PDF-005 | 六种高亮颜色创建、渲染、持久化、重开恢复；动态 CSS 类有契约测试 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host create/render/restart restore @ commit 1e2c465a | COVERED | — |
+| PDF-006 | 下划线/删除线/区域/文本框/便签类型创建、渲染、持久化、重开恢复 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host create/render/restart restore @ commit 1e2c465a | COVERED | — |
 | PDF-007 | Agent 批注可区分显示、定位、hover 状态正确 | P1 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；run(L3) 2026-12-15 Agent 颜色/hover/首行/area real-host computed style H4 @ commit 0ed8ddd4 | PARTIAL | 计算样式与定位基线已测；真实宿主交互定位/hover 端到端仍未完整自动化 |
-| PDF-008 | 批注增改删写入 annotations.jsonl 无损事件持久化，重启不丢 | P0 | L2 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) tests/test_annotations_evidence_engine.py；auto(L2) tests/unit/test_annotations_service.py | PARTIAL | 服务层增改删/重开读取、部分尾行与损坏行恢复已测；插件 UI 关闭重开与真实重启流程仍未自动化 |
+| PDF-008 | 批注增改删写入 annotations.jsonl 无损事件持久化，重启不丢 | P0 | L2 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) tests/test_annotations_evidence_engine.py；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host restart restore @ commit 1e2c465a | COVERED | — |
 | PDF-009 | 3 级 PDF grounding 与证据链可追溯（文本/区域/截图） | P0 | L1/L2 | auto(L1) tests/test_annotations_evidence_engine.py；auto(L1) tests/test_ocr_evidence.py | COVERED | — |
 | PDF-010 | 侧栏批注列表/筛选/跳页/闪目标定位正确 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 真实大量批注下定位未覆盖 |
 | PDF-011 | open-pdf?page=&ann= 深链定位正确；异常 ann 不抛错 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 真实协议调用/合法 ID 兼容性待补 |
@@ -289,7 +289,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | OCR-014 | OCR 诊断/日志不泄露 key、路径外信息、内容隐私 | P0 | L1 | auto(L1) paperforge/plugin/tests/ocr-diagnostic-privacy.test.ts | COVERED | — |
 | OCR-015 | legacy OCR backfill / page cache 迁移平滑且可回滚 | P1 | L1/L2 | auto(L1) tests/test_legacy_ocr_backfill.py；auto(L1) tests/test_ocr_page_cache_migration.py | COVERED | — |
 | OCR-016 | 独立 paperforge-ocr 引擎开关、伴随打包兼容、失败回退 | P1 | L3 | auto(L1) tests/test_ocr_control_plane.py | PARTIAL | 运行时切换/回滚真机未演练 |
-| OCR-017 | OCR 重跑/rebuild 不破坏已有用户批注与手写笔记 | P0 | L2+故障注入 | auto(L1) tests/test_base_preservation.py；auto(L2) tests/unit/test_annotations_service.py | PARTIAL | derived rebuild + memory build 保留 annotations/手写 note/reading-log 字节已测；OCR redo/sync/repair 组合与故障注入待补 |
+| OCR-017 | OCR 重跑/rebuild 不破坏已有用户批注与手写笔记 | P0 | L2+故障注入 | auto(L1) tests/test_base_preservation.py；auto(L2+故障注入) tests/unit/test_annotations_service.py；auto(L2) tests/journey/test_headless_sync_preservation.py | COVERED | — |
 | OCR-018 | 坏图/超长文档/网络失败有超时与资源上限，不挂死队列 | P1 | L2+故障注入 | auto(L1) tests/test_ocr_errors.py；auto(L2) tests/chaos/test_network_failures.py | COVERED | — |
 | OCR-019 | 图表裁剪/导出/Markdown 位置稳定，跨页/多图场景不丢对象 | P0 | L1 | auto(L1) tests/test_ocr_objects.py；auto(L1) tests/test_ocr_object_crop_fallback.py | COVERED | — |
 | OCR-020 | OCR 任务重启后能恢复/结算已完成作业，不重复扣费或重复写 | P0 | L2+故障注入 | auto(L2) tests/e2e/test_ocr_e2e.py；auto(L1) tests/test_ocr_state_machine.py | PARTIAL | 需重启/重复提交故障注入验证 |
@@ -330,7 +330,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | AGT-007 | 15 个 Agent 平台安装目录检测与注册表正确 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | PARTIAL | 需平台检测专项用例 |
 | AGT-008 | skillSync 幂等、更新、保留用户自定义、清理失效注册 | P1 | L2 | run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1；auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | AGT-009 | 签名短路（pluginVersion + hub SKILL.md + agent-installs）且新 Agent/变更能触发 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
-| AGT-010 | skillSync 仅在明确成功时写签名（成功/已最新/自定义保留是；部分失败/超时/异常结构/缺 hub 否） | P1 | L2 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1 | PARTIAL | 严格 schema/持久化契约与 PAPERFORGE_HOME 解析测试已补；当前版本真实 daemon L2 复跑待补 |
+| AGT-010 | skillSync 仅在明确成功时写签名（成功/已最新/自定义保留是；部分失败/超时/异常结构/缺 hub 否） | P1 | L2 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2) 2026-12-15 isolated daemon skill-sync-all success/missing-hub schema @ commit bbf45853 | COVERED | — |
 | AGT-011 | 插件/daemon 统一尊重 PAPERFORGE_HOME | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2) 真实 daemon CLI @ commit 90c986c1 | PARTIAL | 其它路径硬编码待审计 |
 | AGT-012 | Agent 配置注入/更新/回滚（各平台 MCP 配置）不破坏用户原配置 | P1 | L2 | — | MISSING | 缺各平台真机配置测试 |
 | AGT-013 | /pf-* 斜杠工作流（deep-reading/deep-finalize）契约可执行 | P1 | L2 | auto(L2) tests/journey/test_daily_workflow.py | PARTIAL | 无端到端 Agent 模拟验证 |
@@ -350,7 +350,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | STO-007 | 回收站 move/restore/purge 行为安全，误删可恢复 | P1 | L1/L2 | auto(L1) tests/cli/test_trash_cli.py | COVERED | — |
 | STO-008 | 缓存/DB/OCR 备份区可恢复与隔离，不静默丢数据 | P0 | L2+故障注入 | auto(L2) tests/chaos/test_backend_chaos_and_recovery.py | COVERED | — |
 | STO-009 | .state-seq.json 单调写入、跨进程可见、不损坏 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts | MISSING | 写入失败/并发组合见 STATE-005/006 |
-| STO-010 | 同步/修复/OCR 重跑保留用户手写与已有批注 | P0 | L2 | auto(L1) tests/test_base_preservation.py；auto(L2) tests/journey/test_headless_sync_preservation.py；auto(L2) tests/unit/test_annotations_service.py | COVERED | — |
+| STO-010 | 同步/修复/OCR 重跑保留用户手写与已有批注 | P0 | L2 | auto(L1) tests/test_base_preservation.py；auto(L2) tests/journey/test_headless_sync_preservation.py；auto(L2+故障注入) tests/unit/test_annotations_service.py | COVERED | — |
 | STO-011 | Zotero 等外部系统严格只读，不产生写回 | P0 | L1 | auto(L1) tests/e2e/test_sync_pipeline.py | COVERED | — |
 | STO-012 | 所有写入限制在 vault/受控目录内，防止路径遍历 | P0 | L1+故障注入 | auto(L1) tests/test_architecture_boundaries.py；auto(L1) tests/cli/test_ocr_scope_safety.py | PARTIAL | 需路径越界专项安全用例 |
 | STO-013 | Windows 文件占用/长路径/CRLF/GBK 控制台兼容，不卡死 | P1 | L3/L4 | run(L2) workflow #49324236358 @ commit 90c986c1 | PARTIAL | 真机升级文件占用/长路径未专项测试 |

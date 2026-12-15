@@ -473,6 +473,30 @@ def test_ocr_derived_rebuild_preserves_annotations_note_and_reading_log(tmp_path
     monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
     key = "OCRKEEP1"
     vault, ws, pdf_path = _setup_annotated_paper_vault(tmp_path, key=key)
+    seeded = _seed_user_owned_files(vault, ws, key)
+    ann, note_path, reading_log = seeded["ann"], seeded["note_path"], seeded["reading_log"]
+    before = seeded["before"]
+    _seed_legacy_ocr_tree(vault, key)
+    _patch_legacy_rebuild_surface(monkeypatch, pdf_path)
+
+    from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
+
+    result = run_derived_rebuild_for_keys(vault, [key], parallel=0)
+    assert result["rebuild_count"] == 1, result.get("failure_details")
+    # Sync/repair-adjacent real path: memory rebuild re-ingests annotations.
+    build_for_keys(vault)
+    assert (ws / "annotations.jsonl").read_bytes() == before["annotations"]
+    assert note_path.read_bytes() == before["note"]
+    assert reading_log.read_bytes() == before["reading_log"]
+    assert [a["ann_id"] for a in list_annotations(vault, key)] == [ann["ann_id"]]
+
+# ── OCR-017 / STO-010 residual preservation + fault-injection scenarios ──
+
+_HANDWRITTEN_SUFFIX = b"# Handwritten\r\nkeep byte-identical \xc3\xa9 \xe2\x80\x94 eq. 2\r\ntrailing LF line\n"
+
+
+def _seed_user_owned_files(vault: Path, ws: Path, key: str) -> dict:
+    """Annotation + reading-log entry + handwritten note suffix; snapshot bytes."""
     ann = add_annotation(
         vault, key, page=1, rects=[[0.15, 0.12, 0.7, 0.18]],
         kind="highlight", color="yellow", exact_text="ACL graft tunnel widening was lower in group A.",
@@ -480,14 +504,22 @@ def test_ocr_derived_rebuild_preserves_annotations_note_and_reading_log(tmp_path
     )
     promote_to_reading_log(vault, key, ann["ann_id"], usage="evidence")
     note_path = ws / f"{key}.md"
-    note_path.write_bytes(note_path.read_bytes() + "# Handwritten\r\nkeep byte-identical \xc3\xa9\r\n".encode("latin-1"))
+    note_path.write_bytes(note_path.read_bytes() + _HANDWRITTEN_SUFFIX)
     reading_logs = sorted(vault.rglob("reading-log.jsonl"))
     assert len(reading_logs) == 1
-    before = {
-        "annotations": (ws / "annotations.jsonl").read_bytes(),
-        "note": note_path.read_bytes(),
-        "reading_log": reading_logs[0].read_bytes(),
+    return {
+        "ann": ann,
+        "note_path": note_path,
+        "reading_log": reading_logs[0],
+        "before": {
+            "annotations": (ws / "annotations.jsonl").read_bytes(),
+            "note": note_path.read_bytes(),
+            "reading_log": reading_logs[0].read_bytes(),
+        },
     }
+
+
+def _seed_legacy_ocr_tree(vault: Path, key: str) -> Path:
     ocr_root = vault / ".paperforge" / "ocr" / key
     (ocr_root / "canonical").mkdir(parents=True, exist_ok=True)
     (ocr_root / "raw").mkdir(parents=True, exist_ok=True)
@@ -506,6 +538,10 @@ def test_ocr_derived_rebuild_preserves_annotations_note_and_reading_log(tmp_path
                     "span_pdf_fingerprint": "fp-1", "span_backfill_coverage": 1.0}),
         encoding="utf-8",
     )
+    return ocr_root
+
+
+def _patch_legacy_rebuild_surface(monkeypatch, pdf_path: Path) -> None:
     from paperforge.worker.ocr_render import RenderOutput
     monkeypatch.setattr("paperforge.worker.ocr_rebuild._resolve_source_pdf_for_rebuild", lambda *a, **k: pdf_path)
     monkeypatch.setattr("paperforge.worker.ocr_artifacts.compute_pdf_fingerprint", lambda path: "fp-1")
@@ -533,13 +569,139 @@ def test_ocr_derived_rebuild_preserves_annotations_note_and_reading_log(tmp_path
     monkeypatch.setattr("paperforge.worker.ocr_index.write_role_index", lambda *a, **k: None)
     monkeypatch.setattr("paperforge.worker.ocr.validate_ocr_meta", lambda *a, **k: ("done", ""))
 
+
+def _patch_redo_gates(monkeypatch) -> None:
+    """Neutralize redo's environment gates/downstream refreshes; the
+    transaction itself (snapshot/mutate/rollback) stays fully real."""
+    from paperforge.worker import ocr as ocr_mod
+
+    monkeypatch.setattr(ocr_mod, "_source_issue_safe", lambda *a, **k: "")
+    monkeypatch.setattr(ocr_mod, "require_free_space", lambda *a, **k: None)
+    monkeypatch.setattr(ocr_mod, "_sync_ocr_catalog_best_effort", lambda *a, **k: None)
+    monkeypatch.setattr(ocr_mod, "refresh_index_entry", lambda *a, **k: True)
+
+
+def _seed_redo_paper_dir(vault: Path, key: str) -> Path:
+    paper_dir = vault / ".paperforge" / "ocr" / key
+    paper_dir.mkdir(parents=True, exist_ok=True)
+    (paper_dir / "meta.json").write_text(
+        json.dumps({"zotero_key": key, "ocr_status": "done", "page_count": 1}), encoding="utf-8"
+    )
+    (paper_dir / "marker.txt").write_text("original", encoding="utf-8")
+    return paper_dir
+
+
+def test_ocr_redo_failure_rolls_back_note_annotations_and_reading_log(tmp_path: Path, monkeypatch) -> None:
+    from paperforge.worker import ocr as ocr_mod
+
+    key = "OCRFAIL1"
+    vault, ws, _pdf = _setup_annotated_paper_vault(tmp_path, key=key)
+    seeded = _seed_user_owned_files(vault, ws, key)
+    ann, note_path, reading_log = seeded["ann"], seeded["note_path"], seeded["reading_log"]
+    before = seeded["before"]
+    paper_dir = _seed_redo_paper_dir(vault, key)
+    fulltext_path = ws / "fulltext.md"
+    fulltext_before = b"# Fulltext v1\r\noriginal \xc3\xa9\n"
+    fulltext_path.write_bytes(fulltext_before)
+
+    _patch_redo_gates(monkeypatch)
+
+    def _exploding_run_ocr(_vault, **_kw):
+        # Mutate phase already deleted the OCR dir and rewrote the note as
+        # pending; leave half-written replacement output, then blow up.
+        paper_dir.mkdir(parents=True, exist_ok=True)
+        (paper_dir / "marker.txt").write_text("partial-new", encoding="utf-8")
+        raise RuntimeError("injected redo failure")
+
+    monkeypatch.setattr(ocr_mod, "run_ocr", _exploding_run_ocr)
+    outcome = ocr_mod._redo_one_paper_transaction(
+        vault, key, note_path,
+        ocr_root=paper_dir.parent, lit_root=ws.parent, paths={"ocr": paper_dir.parent},
+    )
+    assert outcome == "failed"
+    # Transaction rollback: OCR dir + workspace fulltext restored...
+    assert (paper_dir / "marker.txt").read_text(encoding="utf-8") == "original"
+    assert json.loads((paper_dir / "meta.json").read_text(encoding="utf-8"))["ocr_status"] == "done"
+    assert fulltext_path.read_bytes() == fulltext_before
+    # ...and every user-owned file byte-identical (CRLF/LF mix included).
+    assert note_path.read_bytes() == before["note"]
+    assert (ws / "annotations.jsonl").read_bytes() == before["annotations"]
+    assert reading_log.read_bytes() == before["reading_log"]
+    assert [a["ann_id"] for a in list_annotations(vault, key)] == [ann["ann_id"]]
+
+
+def test_ocr_redo_success_preserves_annotations_reading_log_and_handwritten_body(tmp_path: Path, monkeypatch) -> None:
+    from paperforge.worker import ocr as ocr_mod
+
+    key = "OCRREDO1"
+    vault, ws, _pdf = _setup_annotated_paper_vault(tmp_path, key=key)
+    seeded = _seed_user_owned_files(vault, ws, key)
+    ann, note_path, reading_log = seeded["ann"], seeded["note_path"], seeded["reading_log"]
+    before = seeded["before"]
+    paper_dir = _seed_redo_paper_dir(vault, key)
+
+    _patch_redo_gates(monkeypatch)
+    monkeypatch.setattr(ocr_mod, "validate_ocr_meta", lambda *a, **k: ("done", ""))
+
+    def _fake_run_ocr(_vault, **_kw):
+        paper_dir.mkdir(parents=True, exist_ok=True)
+        (paper_dir / "marker.txt").write_text("replacement", encoding="utf-8")
+        (paper_dir / "meta.json").write_text(
+            json.dumps({"zotero_key": key, "ocr_status": "done", "page_count": 1}), encoding="utf-8"
+        )
+        return 0
+
+    monkeypatch.setattr(ocr_mod, "run_ocr", _fake_run_ocr)
+    outcome = ocr_mod._redo_one_paper_transaction(
+        vault, key, note_path,
+        ocr_root=paper_dir.parent, lit_root=ws.parent, paths={"ocr": paper_dir.parent},
+    )
+    assert outcome == "success"
+    assert (paper_dir / "marker.txt").read_text(encoding="utf-8") == "replacement"
+    # Sidecar + reading log are never touched by redo, success or failure.
+    assert (ws / "annotations.jsonl").read_bytes() == before["annotations"]
+    assert reading_log.read_bytes() == before["reading_log"]
+    # The note legitimately gets its OCR frontmatter fields rewritten on
+    # commit, but the handwritten body must survive intact.
+    note_text = note_path.read_text(encoding="utf-8")
+    assert "keep byte-identical é — eq. 2" in note_text
+    assert "trailing LF line" in note_text
+    assert 'ocr_status: "done"' in note_text
+    assert [a["ann_id"] for a in list_annotations(vault, key)] == [ann["ann_id"]]
+
+
+def test_ocr_derived_rebuild_failure_restores_snapshot_and_preserves_user_files(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PAPERFORGE_OCR_ENGINE", "legacy")
+    key = "OCRFAIL2"
+    vault, ws, pdf_path = _setup_annotated_paper_vault(tmp_path, key=key)
+    seeded = _seed_user_owned_files(vault, ws, key)
+    ann, note_path, reading_log = seeded["ann"], seeded["note_path"], seeded["reading_log"]
+    before = seeded["before"]
+    ocr_root = _seed_legacy_ocr_tree(vault, key)
+    before_meta = (ocr_root / "meta.json").read_bytes()
+    before_result = (ocr_root / "json" / "result.json").read_bytes()
+    _patch_legacy_rebuild_surface(monkeypatch, pdf_path)
+
+    def _exploding_write_render_outputs(*_a, **_k):
+        # Phase 4 runs after earlier phases overwrote derived artifacts;
+        # corrupt snapshot-covered files, then fail mid-rebuild.
+        (ocr_root / "meta.json").write_text("corrupted mid-rebuild", encoding="utf-8")
+        (ocr_root / "json" / "result.json").unlink()
+        raise RuntimeError("injected rebuild failure")
+
+    monkeypatch.setattr("paperforge.worker.ocr_render.write_render_outputs", _exploding_write_render_outputs)
+
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
 
     result = run_derived_rebuild_for_keys(vault, [key], parallel=0)
-    assert result["rebuild_count"] == 1, result.get("failure_details")
-    # Sync/repair-adjacent real path: memory rebuild re-ingests annotations.
-    build_for_keys(vault)
+    assert result["rebuild_count"] == 0, result
+    assert result["failed_keys"] == [key], result
+    # Snapshot rollback restored the previous derived version untouched.
+    assert (ocr_root / "meta.json").read_bytes() == before_meta
+    assert (ocr_root / "json" / "result.json").read_bytes() == before_result
+    assert not list(ocr_root.glob(".rebuild-txn-*"))
+    # User-owned files were never part of the rebuild surface.
     assert (ws / "annotations.jsonl").read_bytes() == before["annotations"]
     assert note_path.read_bytes() == before["note"]
-    assert reading_logs[0].read_bytes() == before["reading_log"]
+    assert reading_log.read_bytes() == before["reading_log"]
     assert [a["ann_id"] for a in list_annotations(vault, key)] == [ann["ann_id"]]
