@@ -10,7 +10,7 @@
         "恢复被死 CSS 清理误删的 PDF 批注盒样式：六种高亮颜色与悬停态、下划线/删除线/区域/文本框/便签及 agent 批注变体；恢复 PF 作用域原生复选框（含正确的选中填充与勾选图标）、下拉/文本输入框、按钮按压动效与滚动条样式",
         "无障碍对比度修复：.paperforge-status-detail 与引用补全 citekey 胶囊在浅色/深色主题下均达到 4.5:1 以上；窄侧栏（300px）搜索 dock 分段按钮不再被压成 21px，统计胶囊改为两列网格不溢出",
         "协议边界加固：obsidian://paperforge 对 key/q/ann/page 做控制字符剥离、长度上限、页码正整数截断与 ann ID 白名单校验；PDF 批注定位 selector 使用 CSS.escape 并安全兜底，消除恶意/异常 ann 导致的未捕获异常",
-        "修复本地索引尚未构建时 obsidian://paperforge?action=open-companion&key=... 误报“未找到论文”：查找逻辑在快照行存在时直接回退到快照数据",
+        "修复本地索引尚未构建时 obsidian://paperforge?target=open-companion&key=... 误报“未找到论文”：查找逻辑在快照行存在时直接回退到快照数据",
         "修复 Agent 技能同步部分失败（errors 非空 / ok=false）仍写入签名导致永不重试的问题，并统一遵循 PAPERFORGE_HOME 路径",
         "修复 journal_metrics 写入 SQLite 缓存时误传 vault 目录且连接未关闭导致期刊指标永不落库的问题",
         "移除实测为负收益的 Rust table_columns 缓存（保留只读连接 PRAGMA/mmap 与快照 citation_key 字段），恢复单次 PRAGMA table_info 快路径",
@@ -32,7 +32,7 @@
       "new_features": [
         "科研面板默认停靠右侧边栏（优先使用 Obsidian ensureSideLeaf），与笔记/PDF 并排伴读；窄侧栏下 OCR 统计网格自动变为两列、搜索栏不溢出且搜索模式按钮不折行",
         "写作时输入 `[@` 即时检索文献并按 citation_key / zotero_key 前缀匹配，回车插入真实引用；代码块、frontmatter、行内代码与公式内自动不触发；快照为空时自动刷新后补全",
-        "新增 `obsidian://paperforge?action=open-companion&key=...` 与 `action=search&q=...` 深链；Markdown 编辑器右键菜单新增 PaperForge: Insert Citation",
+        "新增 `obsidian://paperforge?target=open-companion&key=...` 与 `target=search&q=...` 深链；Markdown 编辑器右键菜单新增 PaperForge: Insert Citation",
         "性能瘦身：生产构建彻底剥离 UI Gallery 与开发命令；移除样式表/i18n 死代码与死词条；Python SQLite 连接统一启用 busy_timeout/temp_store/cache_size 与 WAL 下 synchronous=NORMAL；Rust 只读查询启用 mmap 缓存与有界 table_columns 缓存"
       ],
       "fixes": [

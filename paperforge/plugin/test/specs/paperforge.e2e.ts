@@ -305,12 +305,59 @@ async function waitForOutcome(
   }
 }
 
+/**
+ * Protocol dispatch adapter spanning Obsidian's workspace API shapes:
+ * 1.15.1 exposes `workspace.protocolHandler.dispatch()`;
+ * 1.11.4 exposes `workspace.protocolHandlers` Map + `window.OBS_ACT`.
+ * The plugin registers through the public `registerObsidianProtocolHandler`,
+ * so this adapter only exercises host dispatch in the test.
+ */
+async function installProtocolDispatchAdapter(): Promise<void> {
+  await browser.executeObsidian(async ({ app }) => {
+    const win = window as unknown as {
+      __pfE2EProtocolDispatch?: (params: Record<string, string>) => string;
+    };
+    win.__pfE2EProtocolDispatch = (params) => {
+      const workspace = app.workspace as unknown as {
+        protocolHandler?: {
+          dispatch?: (params: Record<string, string>) => void;
+        };
+        protocolHandlers?: Map<
+          string,
+          (params: Record<string, string>) => void
+        >;
+      };
+      const message = { ...params, action: "paperforge" };
+      if (typeof workspace.protocolHandler?.dispatch === "function") {
+        workspace.protocolHandler.dispatch(message);
+        return "protocolHandler.dispatch";
+      }
+      const obsAct = (
+        window as unknown as {
+          OBS_ACT?: (params: Record<string, string>) => void;
+        }
+      ).OBS_ACT;
+      if (typeof obsAct === "function") {
+        obsAct(message);
+        return "window.OBS_ACT";
+      }
+      const legacyHandler = workspace.protocolHandlers?.get?.("paperforge");
+      if (typeof legacyHandler === "function") {
+        legacyHandler(message);
+        return "protocolHandlers.get";
+      }
+      throw new Error("no Obsidian protocol dispatch entry point found");
+    };
+  });
+}
+
 describe("PaperForge real-host gate", function () {
   beforeEach(async function () {
     // A01 immediately reloads into ./test/vaults/empty, so skip reloading e2e twice.
     if (!this.currentTest?.title?.includes("first-use journey")) {
       await browser.reloadObsidian({ vault: "./test/vaults/e2e" });
     }
+    await installProtocolDispatchAdapter();
     await browser.executeObsidian(async ({ app }) => {
       const plugin = app.plugins.plugins["paperforge"];
       if (!plugin) throw new Error("paperforge plugin not loaded");
@@ -1488,16 +1535,16 @@ describe("PaperForge real-host gate", function () {
       });
     });
     try {
-      await browser.executeObsidian(async ({ app }, annId: string) => {
-        const proto = (
-          app.workspace as unknown as {
-            protocolHandler: {
-              dispatch(params: Record<string, string>): void;
-            };
+      await browser.executeObsidian(async (_ctx, annId: string) => {
+        const dispatch = (
+          window as unknown as {
+            __pfE2EProtocolDispatch?: (
+              params: Record<string, string>
+            ) => string;
           }
-        ).protocolHandler;
-        proto.dispatch({
-          action: "paperforge",
+        ).__pfE2EProtocolDispatch;
+        if (!dispatch) throw new Error("protocol dispatch adapter missing");
+        dispatch({
           target: "open-pdf",
           key: "TSTONE001",
           page: "1",
@@ -1577,12 +1624,6 @@ describe("PaperForge real-host gate", function () {
   it("reports invalid PaperForge protocol params through real host notices (UI-012)", async function () {
     const result = await browser.executeObsidian(async ({ app }) => {
       const appAny = app as unknown as {
-        workspace: {
-          protocolHandler: {
-            handlers: Map<string, (params: Record<string, string>) => void>;
-            dispatch(params: Record<string, string>): void;
-          };
-        };
         plugins: {
           plugins: Record<
             string,
@@ -1592,10 +1633,12 @@ describe("PaperForge real-host gate", function () {
           >;
         };
       };
-      const handler =
-        appAny.workspace.protocolHandler.handlers.get("paperforge");
-      if (!handler)
-        throw new Error("paperforge protocol handler not registered");
+      const dispatch = (
+        window as unknown as {
+          __pfE2EProtocolDispatch?: (params: Record<string, string>) => string;
+        }
+      ).__pfE2EProtocolDispatch;
+      if (!dispatch) throw new Error("protocol dispatch adapter missing");
       const plugin = appAny.plugins.plugins["paperforge"];
 
       const snapshot = () => ({
@@ -1606,7 +1649,7 @@ describe("PaperForge real-host gate", function () {
       });
       const call = async (params: Record<string, string>) => {
         document.querySelectorAll(".notice").forEach((n) => n.remove());
-        handler(params);
+        dispatch(params);
         const { promise, resolve } = Promise.withResolvers<void>();
         setTimeout(resolve, 100);
         await promise;
@@ -1623,10 +1666,7 @@ describe("PaperForge real-host gate", function () {
       });
 
       document.querySelectorAll(".notice").forEach((n) => n.remove());
-      appAny.workspace.protocolHandler.dispatch({
-        action: "paperforge",
-        target: "bogus-e2e",
-      });
+      dispatch({ target: "bogus-e2e" });
       const { promise, resolve } = Promise.withResolvers<void>();
       setTimeout(resolve, 100);
       await promise;
@@ -1636,11 +1676,7 @@ describe("PaperForge real-host gate", function () {
       // Real URI parse delivers action="paperforge" + target; a valid target
       // must actually execute (open companion panel), not be rejected.
       document.querySelectorAll(".notice").forEach((n) => n.remove());
-      appAny.workspace.protocolHandler.dispatch({
-        action: "paperforge",
-        target: "open-companion",
-        key: "TSTONE001",
-      });
+      dispatch({ target: "open-companion", key: "TSTONE001" });
       const waitFor = async (fn: () => boolean, maxMs = 4000) => {
         const end = Date.now() + maxMs;
         while (Date.now() < end) {
@@ -1662,11 +1698,7 @@ describe("PaperForge real-host gate", function () {
 
       // Target-not-found feedback: log scope + localized panel placeholder.
       document.querySelectorAll(".notice").forEach((n) => n.remove());
-      appAny.workspace.protocolHandler.dispatch({
-        action: "paperforge",
-        target: "open-companion",
-        key: "E2E-NOT-FOUND-KEY",
-      });
+      dispatch({ target: "open-companion", key: "E2E-NOT-FOUND-KEY" });
       await waitFor(
         () =>
           plugin.getLastBackgroundError()?.scope ===
@@ -1686,11 +1718,7 @@ describe("PaperForge real-host gate", function () {
         throw new Error("e2e-protocol-boom");
       };
       document.querySelectorAll(".notice").forEach((n) => n.remove());
-      appAny.workspace.protocolHandler.dispatch({
-        action: "paperforge",
-        target: "open-pdf",
-        key: "TSTONE001",
-      });
+      dispatch({ target: "open-pdf", key: "TSTONE001" });
       await waitFor(
         () => plugin.getLastBackgroundError()?.scope === "protocol.open-pdf"
       );
