@@ -355,12 +355,12 @@
     "CITE-008": {
       "priority": "P1",
       "required_evidence": "L3",
-      "status": "DEFECT"
+      "status": "PARTIAL"
     },
     "CITE-009": {
       "priority": "P1",
       "required_evidence": "L3",
-      "status": "MISSING"
+      "status": "PARTIAL"
     },
     "PDF-001": {
       "priority": "P0",

@@ -105,7 +105,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 契约总数 | 226 |
 | 领域数 | 15 |
 | Priority P0 / P1 / P2 | 100 / 118 / 8 |
-| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 112 / 93 / 19 / 1 / 1 |
+| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 112 / 95 / 18 / 0 / 1 |
 
 | 领域 | 代码 | 契约数 | COVERED | PARTIAL | MISSING | DEFECT | RULE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -113,7 +113,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 配置、凭据与设置 | `CFG` | 13 | 6 | 6 | 1 | 0 | 0 |
 | 文献库同步、索引与 Base | `LIB` | 18 | 12 | 4 | 2 | 0 | 0 |
 | Companion、搜索与导航 UI | `UI` | 16 | 6 | 10 | 0 | 0 | 0 |
-| 引用与写作 | `CITE` | 9 | 5 | 2 | 1 | 1 | 0 |
+| 引用与写作 | `CITE` | 9 | 5 | 4 | 0 | 0 | 0 |
 | PDF 阅读器与无损批注 | `PDF` | 18 | 10 | 6 | 2 | 0 | 0 |
 | 深读、Living Memory 与研究记录 | `READ` | 12 | 8 | 3 | 1 | 0 | 0 |
 | OCR 管线、对象与渲染 | `OCR` | 20 | 13 | 6 | 1 | 0 | 0 |
@@ -226,8 +226,8 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | CITE-005 | 编辑器右键 Insert Citation 只在 Markdown 上下文添加 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | CITE-006 | 快照为空时自动刷新后再补全；无结果有空态提示 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | 无结果反馈/冷启动体验待真机确认 |
 | CITE-007 | sync/state-seq/daemon 事件后补全数据及时刷新 | P1 | L2 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | 事件时序/快照陈旧未专项测试 |
-| CITE-008 | 方向键选择、Tab/Enter 接受、Esc 关闭等键盘交互符合预期 | P1 | L3 | manual(L4) 审计 A 2026-12-14 记录 Tab 不接受且弹层不关闭 @ commit 90c986c1 | DEFECT | 已确认行为异常：Tab 不接续/不关闭，尚未修复与自动化 |
-| CITE-009 | 中文 IME 组合输入期间不抢事件、不破坏候选输入 | P1 | L3 | — | MISSING | 尚未进行真实 IME 人工验证 |
+| CITE-008 | 方向键选择、Tab/Enter 接受、Esc 关闭等键盘交互符合预期 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | 已修复：Tab 注册到 PopoverSuggest scope 调用选中项，selectSuggestion 统一 close 并设置光标/焦点；真实 Obsidian 键盘交互 L3 复核待补 |
+| CITE-009 | 中文 IME 组合输入期间不抢事件、不破坏候选输入 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | compositionstart/end 守卫、cm.composing 与 Tab isComposing 由单测覆盖；真实中文 IME 人工验收待补 |
 
 ### 2.6 PDF 阅读器与无损批注（PDF）
 
