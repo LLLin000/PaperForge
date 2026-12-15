@@ -471,6 +471,90 @@ def test_docs_only_and_unrelated_pr_retaining_gaps_pass() -> None:
     assert errors == []
 
 
+def test_new_contract_requires_covered_or_declared_exception() -> None:
+    rows = _rows()
+    base = _base_baseline(rows)
+    added = dict(_copy_row(rows, "PDF-005"))
+    added.update(
+        id="UI-999",
+        summary="new contract awaiting implementation",
+        status="MISSING",
+        gap="not implemented yet",
+        evidence="—",
+    )
+    errors = _transition_errors(rows + [added], base_baseline=base)
+    assert any("UI-999" in e and "new contract added with status MISSING" in e for e in errors)
+
+    declared = _transition_errors(
+        rows + [added],
+        base_baseline=base,
+        exceptions={"UI-999": "phased delivery declared in PR"},
+    )
+    assert declared == []
+
+    covered = dict(added)
+    covered.update(
+        status="COVERED",
+        evidence="auto(L3) paperforge/plugin/tests/dashboard-sidebar.test.ts",
+        gap="—",
+    )
+    # Transition check itself accepts COVERED/RULE; validate_contracts validates evidence level.
+    assert _transition_errors(rows + [covered], base_baseline=base) == []
+
+    rule = dict(added)
+    rule.update(status="RULE", required_evidence="RULE", evidence="rule", gap="—")
+    assert _transition_errors(rows + [rule], base_baseline=base) == []
+
+
+def test_changed_required_evidence_modifier_is_not_treated_as_strengthening() -> None:
+    rows = _rows()
+    swapped = _replace_row(rows, "PDF-004", required_evidence="L2+语料")
+    errors = _transition_errors(swapped, rows)
+    assert any("PDF-004" in e and "required evidence changed" in e for e in errors)
+
+    same = _replace_row(rows, "PDF-004", required_evidence="L2+benchmark")
+    assert _transition_errors(same, rows) == []
+
+
+def test_high_risk_change_with_unrelated_direct_id_still_fails_candidate_scope() -> None:
+    rows = _rows()
+    valid_ids = {r["id"] for r in rows}
+    body = _valid_pr_body(
+        direct="- RT-004",
+        related="none",
+        exceptions="- Reason: touched some CSS",
+    )
+    errors: list[str] = []
+    cl.validate_pr_body(
+        body,
+        valid_ids,
+        errors,
+        doc_text=_doc_text(),
+        changed_files=["paperforge/plugin/styles.css"],
+    )
+    assert any("high-risk code change must declare candidate contract scope" in e for e in errors)
+
+
+def test_write_baseline_keeps_baseline_when_pr_declaration_invalid(tmp_path: Path) -> None:
+    baseline = tmp_path / "ratchet.json"
+    original = json.dumps(_base_baseline(_rows())) + "\n"
+    baseline.write_text(original, encoding="utf-8")
+    bad_body = tmp_path / "body.md"
+    bad_body.write_text("## Summary\nno contract declaration here\n", encoding="utf-8")
+
+    rc = cl.main(
+        [
+            "--baseline",
+            str(baseline),
+            "--write-baseline",
+            "--pr-body",
+            str(bad_body),
+        ]
+    )
+    assert rc == 1
+    assert baseline.read_text(encoding="utf-8") == original
+
+
 def test_base_baseline_loaded_from_git(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

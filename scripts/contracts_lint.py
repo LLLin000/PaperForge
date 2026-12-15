@@ -617,7 +617,8 @@ def _required_is_strengthened(old: str, new: str) -> bool:
     if not set(new_alts).issubset(set(old_alts)):
         return False
     if old_mod:
-        return new_mod == old_mod or bool(new_mod)
+        # Different modifiers are not ordered: only an identical modifier is preserved.
+        return new_mod == old_mod
     return True if new_mod else set(new_alts) < set(old_alts)
 
 
@@ -727,6 +728,19 @@ def validate_transition(
             _require_exception(
                 cid, f"status downgraded {old_status} -> {new_status}", exceptions, errors
             )
+
+    # New contracts must enter with evidence or an explicit PR exception.
+    for cid, row in current.items():
+        if cid in base_contracts or cid in base_deprecated or cid in current_deprecated:
+            continue
+        if row["status"] == "RULE" or row["status"] == "COVERED":
+            continue
+        _require_exception(
+            cid,
+            f"new contract added with status {row['status']} (needs COVERED unless declared)",
+            exceptions,
+            errors,
+        )
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -1116,22 +1130,26 @@ def _validate_pr_scope(
                 "production code changes with Direct: none must explicitly state the "
                 "non-behavioral reason (or list Related contract IDs)"
             )
-    if high_risk and not direct_ids:
+    if high_risk:
         candidates = candidate_contracts_for_files(doc_text, high_risk)
-        declared_scope = set(related_ids) | set(ID_RE.findall(exception_text))
+        declared_scope = (
+            set(direct_ids)
+            | set(related_ids)
+            | set(ID_RE.findall(exception_text))
+        )
         if candidates:
             if not (declared_scope & candidates):
                 errors.append(
-                    "high-risk code change with Direct: none must declare candidate "
-                    f"contract scope in Related or Exceptions (candidates: {', '.join(sorted(candidates))})"
+                    "high-risk code change must declare candidate contract scope in "
+                    f"Direct, Related or Exceptions (candidates: {', '.join(sorted(candidates))})"
                 )
         elif not (
             any(f in exception_text for f in high_risk)
             or re.search(r"候选|candidate", exception_text, flags=re.I)
         ):
             errors.append(
-                "high-risk code change with Direct: none must explicitly explain "
-                "candidate contract scope in Not applicable / Exceptions"
+                "high-risk code change must explicitly explain candidate contract "
+                "scope in Not applicable / Exceptions"
             )
 
 
@@ -1178,7 +1196,36 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.write_baseline:
         decl_errors: list[str] = []
-        decl = parse_pr_declaration(pr_body, decl_errors) if pr_body is not None else {}
+        decl: dict[str, Any] = {}
+        if pr_body is not None:
+            decl = parse_pr_declaration(pr_body, decl_errors)
+            if decl_errors:
+                print(f"[contracts] FAILED ({len(decl_errors)}):", file=sys.stderr)
+                for err in decl_errors:
+                    print(f"  - {err}", file=sys.stderr)
+                return 1
+
+        pre_errors: list[str] = []
+        validate_contracts(rows, pre_errors)
+        validate_summary(doc_text, rows, pre_errors)
+        validate_all_doc_paths(doc_text, pre_errors)
+        valid_ids = {r["id"] for r in rows}
+        validate_impact_mapping(doc_text, valid_ids, pre_errors)
+        if pr_body is not None and "direct_ids" in decl:
+            pre_files = git_changed_files(args.base, errors=pre_errors) if args.base else None
+            validate_pr_body(
+                pr_body,
+                valid_ids,
+                pre_errors,
+                doc_text=doc_text,
+                changed_files=pre_files,
+            )
+        if pre_errors:
+            print(f"[contracts] FAILED ({len(pre_errors)}):", file=sys.stderr)
+            for err in pre_errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+
         errors = update_baseline(
             args.baseline,
             rows,
