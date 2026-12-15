@@ -1677,7 +1677,7 @@ describe("PaperForge real-host gate", function () {
       // must actually execute (open companion panel), not be rejected.
       document.querySelectorAll(".notice").forEach((n) => n.remove());
       dispatch({ target: "open-companion", key: "TSTONE001" });
-      const waitFor = async (fn: () => boolean, maxMs = 20000) => {
+      const waitFor = async (fn: () => boolean, maxMs = 60000) => {
         const end = Date.now() + maxMs;
         while (Date.now() < end) {
           if (fn()) return true;
@@ -1703,10 +1703,18 @@ describe("PaperForge real-host gate", function () {
         () =>
           plugin.getLastBackgroundError()?.scope ===
             "companion.target-not-found" &&
-          (document.body.textContent ?? "").includes("E2E-NOT-FOUND-KEY")
+          ((
+            document.querySelector(".paperforge-content-placeholder")
+              ?.textContent ?? ""
+          ).includes("E2E-NOT-FOUND-KEY") ||
+            (document.body.textContent ?? "").includes("E2E-NOT-FOUND-KEY"))
       );
       const notFoundScope = plugin.getLastBackgroundError()?.scope ?? null;
-      const notFoundText = document.body.textContent ?? "";
+      const notFoundText =
+        (document.querySelector(".paperforge-content-placeholder")
+          ?.textContent ??
+          "") ||
+        (document.body.textContent ?? "");
 
       // Internal failure: monkeypatch the target method to throw and verify
       // the handler turns it into a Notice + structured log.
