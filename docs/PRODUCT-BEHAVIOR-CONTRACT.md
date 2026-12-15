@@ -105,13 +105,13 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 契约总数 | 226 |
 | 领域数 | 15 |
 | Priority P0 / P1 / P2 | 100 / 118 / 8 |
-| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 119 / 90 / 16 / 0 / 1 |
+| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 122 / 91 / 12 / 0 / 1 |
 
 | 领域 | 代码 | 契约数 | COVERED | PARTIAL | MISSING | DEFECT | RULE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 运行时、安装与升级 | `RT` | 16 | 7 | 8 | 1 | 0 | 0 |
+| 运行时、安装与升级 | `RT` | 16 | 8 | 8 | 0 | 0 | 0 |
 | 配置、凭据与设置 | `CFG` | 13 | 6 | 6 | 1 | 0 | 0 |
-| 文献库同步、索引与 Base | `LIB` | 18 | 12 | 4 | 2 | 0 | 0 |
+| 文献库同步、索引与 Base | `LIB` | 18 | 13 | 5 | 0 | 0 | 0 |
 | Companion、搜索与导航 UI | `UI` | 16 | 7 | 9 | 0 | 0 | 0 |
 | 引用与写作 | `CITE` | 9 | 6 | 3 | 0 | 0 | 0 |
 | PDF 阅读器与无损批注 | `PDF` | 18 | 13 | 4 | 1 | 0 | 0 |
@@ -119,7 +119,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | OCR 管线、对象与渲染 | `OCR` | 20 | 14 | 6 | 0 | 0 | 0 |
 | Memory DB、Embedding 与检索 | `MEM` | 18 | 10 | 6 | 2 | 0 | 0 |
 | Agent / MCP / Skills | `AGT` | 15 | 4 | 10 | 1 | 0 | 0 |
-| 存储、归属、迁移与恢复 | `STO` | 15 | 8 | 5 | 2 | 0 | 0 |
+| 存储、归属、迁移与恢复 | `STO` | 15 | 9 | 5 | 1 | 0 | 0 |
 | 跨进程状态、可靠性与并发 | `STATE` | 15 | 8 | 7 | 0 | 0 | 0 |
 | UI 规范、无障碍、主题与 i18n | `A11Y` | 15 | 3 | 9 | 3 | 0 | 0 |
 | 性能与资源预算 | `PERF` | 14 | 6 | 6 | 1 | 0 | 1 |
@@ -144,14 +144,14 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | RT-006 | daemon 替换/升级等待在途任务完成，transport swap 不丢请求/事件 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/long-task-client.test.ts；auto(L1) paperforge/plugin/tests/daemon-timeout-protection.test.ts | PARTIAL | 缺任务进行中升级/transport swap 真机并发测试 |
 | RT-007 | Python/daemon/plugin/manifest/Cargo/tag 版本号一致，发布资产匹配 | P0 | L0 | auto(L0) scripts/check_version_sync.py；auto(L0) tests/test_technical_docs_sync.py；run(L2) workflow #49324236358 @ commit 90c986c1 | COVERED | — |
 | RT-008 | patch 升级是否重装 Python runtime 有明确策略（minEngineVersion 语义） | P1 | L1 | auto(L1) paperforge/plugin/tests/real-upgrade-decision-tree.test.ts | PARTIAL | 策略与升级前后差异未文档化/未专项测试 |
-| RT-009 | 插件升级保留 data.json、旧设置键与用户库文件；未知键不丢失 | P0 | L3 | run(L2) 2.0.34→2.0.35 文件级演练 @ commit 90c986c1；auto(L1) paperforge/plugin/tests/upgrade-ux.test.ts | PARTIAL | 真实 Obsidian 升级提示与数据保留未自动化，仅文件级演练 |
+| RT-009 | 插件升级保留 data.json、旧设置键与用户库文件；未知键不丢失 | P0 | L3 | run(L2) 2.0.34→2.0.35 文件级演练 @ commit 90c986c1；auto(L1) paperforge/plugin/tests/upgrade-ux.test.ts；auto(L2) tests/test_rc1_data_safety.py | PARTIAL | 真实 Obsidian 升级提示与数据保留未自动化，仅文件级演练 |
 | RT-010 | 回滚插件文件不破坏用户数据；运行时/DB 降级策略明确 | P1 | L2 | run(L2) 2.0.34→2.0.35 文件级回滚演练 @ commit 90c986c1 | PARTIAL | 运行时/DB 降级未演练 |
 | RT-011 | 版本更新后展示对应 release notes，并记忆已读版本 | P1 | L1 | auto(L1) paperforge/plugin/tests/upgrade-ux.test.ts | PARTIAL | 真机弹窗/忽略行为未覆盖 |
 | RT-012 | 旧配置/旧库/旧搬迁入口（migrate-config、vault-upgrade、migrate-storage）可用且幂等 | P0 | L1/L2 | auto(L2) tests/harness/test_a04_config_migration.py；auto(L2) tests/integration/test_migration_multi_step_journeys.py | COVERED | — |
 | RT-013 | 运行状态异常（缺凭据/缺模型/缺 daemon）在控制中心/doctor 给出结构化诊断 | P0 | L1/L2 | auto(L1) tests/test_doctor.py；auto(L2) tests/e2e/test_status_doctor_repair.py | COVERED | — |
-| RT-014 | 安装/升级失败 fail-closed，不静默破坏现有可用运行时 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts | PARTIAL | 失败路径真实演练不足 |
+| RT-014 | 安装/升级失败 fail-closed，不静默破坏现有可用运行时 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/native-rust-daemon.test.ts；auto(L2+故障注入) tests/test_rc1_data_safety.py | COVERED | — |
 | RT-015 | 生产构建不暴露开发调试入口（UI Gallery 与 dev 命令剥离） | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L0) scripts/preflight.py | COVERED | — |
-| RT-016 | 卸载/重装运行时或插件不误删用户文献库、配置与备份 | P0 | L3 | — | MISSING | 无验证；不得以清理脚本代替安全边界测试 |
+| RT-016 | 卸载/重装运行时或插件不误删用户文献库、配置与备份 | P0 | L3 | auto(L2) tests/test_rc1_data_safety.py；auto(L1) paperforge/plugin/tests/runtime-installer-launch.test.ts | PARTIAL | 运行时重装/失败隔离已测，真实宿主插件卸载重装 GUI 流程仍需人工或独立宿主测试 |
 
 ### 2.2 配置、凭据与设置（CFG）
 
@@ -184,9 +184,9 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | LIB-007 | 单一 .base 文献表列/筛选/排序/操作项与数据一致 | P0 | L3 | auto(L1) paperforge/plugin/tests/paperforge-base-view.test.ts；auto(L1) tests/test_base_views.py | PARTIAL | 真实 Obsidian Bases 渲染未在 L3 固化 |
 | LIB-008 | 本地索引缓存未构建时，深链/单篇打开不误报“未找到” | P1 | L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2.0.36 真机冒烟 @ commit 90c986c1 | PARTIAL | 冷库真实夹具测试未固化 |
 | LIB-009 | repair 修复分歧笔记时保留用户手写并只修生成区块 | P0 | L1/L2 | auto(L1) tests/test_base_preservation.py；auto(L2) tests/e2e/test_status_doctor_repair.py | COVERED | — |
-| LIB-010 | prune/孤立资产清理不误删仍被引用或有价值的文件 | P0 | L2+故障注入 | — | MISSING | 边界组合/真库演练不足 |
+| LIB-010 | prune/孤立资产清理不误删仍被引用或有价值的文件 | P0 | L2+故障注入 | auto(L2+故障注入) tests/test_rc1_data_safety.py；auto(L1) tests/unit/worker/test_prune.py | COVERED | — |
 | LIB-011 | 文献状态计数与仪表盘/侧栏显示一致，不虚报 OCR/索引数 | P1 | L1 | auto(L1) paperforge/plugin/tests/dashboard-runtime.test.ts | COVERED | — |
-| LIB-012 | 文件浏览器多选 .md/.pdf 右键批量 OCR 菜单出现且仅处理所选 | P1 | L3 | — | MISSING | 审计 A 未在真实文件浏览器验证 |
+| LIB-012 | 文件浏览器多选 .md/.pdf 右键批量 OCR 菜单出现且仅处理所选 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L3) 2026-12-15 real workspace files-menu with two real TFiles @ commit 58e32beade | PARTIAL | workspace files-menu 事件与真实 TFile 已覆盖；真实文件浏览器 DOM 多选右键原生菜单点击仍需人工复核 |
 | LIB-013 | 编辑器右键菜单 Insert Citation 仅 Markdown 上下文出现，其它上下文不污染 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | LIB-014 | open-hub/open-companion 深链定位单篇/库界面正确 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2.0.36 真机冒烟 @ commit 90c986c1 | COVERED | — |
 | LIB-015 | 相关论文/谱系关系计算与展示可追溯且不产生幻觉引用 | P1 | L1/L2 | auto(L1) paperforge/plugin/tests/ds3-related-papers.test.ts；auto(L1) tests/test_lineage.py | COVERED | — |
@@ -343,13 +343,13 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | --- | --- | --- | --- | --- | --- | --- |
 | STO-001 | .paperforge/ 隐藏布局与 resolve_paths() 为唯一路径真源 | P0 | L0/L1 | auto(L1) tests/test_migration.py；auto(L0) tests/test_architecture_boundaries.py | COVERED | — |
 | STO-002 | Vault 归属检测与四重防误触门禁，不接管/不改非本插件库 | P0 | L2 | auto(L2) tests/test_migration_sovereignty_and_healing.py | COVERED | — |
-| STO-003 | Vault 升级可分批推进、失败可恢复/回滚、不丢数据 | P0 | L3/L4 | auto(L2) tests/integration/test_migration_multi_step_journeys.py | PARTIAL | 大规模真实库升级演练缺失 |
+| STO-003 | Vault 升级可分批推进、失败可恢复/回滚、不丢数据 | P0 | L3/L4 | auto(L2) tests/integration/test_migration_multi_step_journeys.py；auto(L2) tests/test_rc1_data_safety.py | PARTIAL | 大规模真实库升级演练缺失；合成旧库升级/回滚已覆盖 |
 | STO-004 | 目录布局迁移（migrate-storage/历史布局）兼容且可重跑 | P0 | L2 | auto(L1) tests/test_migration.py；auto(L2) tests/integration/test_migration_multi_step_journeys.py | COVERED | — |
 | STO-005 | v1.2/v1.4 历史迁移通道保持幂等/可修复 | P1 | L2 | auto(L2) tests/integration/test_migration_multi_step_journeys.py；auto(L2) tests/chaos/test_migration_stateful_fuzz.py | COVERED | — |
 | STO-006 | 原子 IO 与临时文件清理：中断不会留下半个 JSON/JSONL | P0 | L2+故障注入 | auto(L2) tests/chaos/test_backend_chaos_and_recovery.py | PARTIAL | 需锚定具体故障注入测试函数 |
 | STO-007 | 回收站 move/restore/purge 行为安全，误删可恢复 | P1 | L1/L2 | auto(L1) tests/cli/test_trash_cli.py | COVERED | — |
 | STO-008 | 缓存/DB/OCR 备份区可恢复与隔离，不静默丢数据 | P0 | L2+故障注入 | auto(L2) tests/chaos/test_backend_chaos_and_recovery.py | COVERED | — |
-| STO-009 | .state-seq.json 单调写入、跨进程可见、不损坏 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts | MISSING | 写入失败/并发组合见 STATE-005/006 |
+| STO-009 | .state-seq.json 单调写入、跨进程可见、不损坏 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；auto(L2+故障注入) tests/test_rc1_data_safety.py | COVERED | — |
 | STO-010 | 同步/修复/OCR 重跑保留用户手写与已有批注 | P0 | L2 | auto(L1) tests/test_base_preservation.py；auto(L2) tests/journey/test_headless_sync_preservation.py；auto(L2+故障注入) tests/unit/test_annotations_service.py | COVERED | — |
 | STO-011 | Zotero 等外部系统严格只读，不产生写回 | P0 | L1 | auto(L1) tests/e2e/test_sync_pipeline.py | COVERED | — |
 | STO-012 | 所有写入限制在 vault/受控目录内，防止路径遍历 | P0 | L1+故障注入 | auto(L1) tests/test_architecture_boundaries.py；auto(L1) tests/cli/test_ocr_scope_safety.py | PARTIAL | 需路径越界专项安全用例 |

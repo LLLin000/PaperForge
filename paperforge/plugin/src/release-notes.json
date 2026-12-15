@@ -1,6 +1,27 @@
 {
   "versions": [
     {
+      "version": "2.0.37",
+      "date": "2026-12-15",
+      "title": "可靠性收尾：跨进程状态一致 · 引用补全键盘/IME · 深链路由与错误反馈 · 批注/OCR 数据保护",
+      "breaking_or_migration": [
+        "Obsidian 会把协议链接的查询参数 action 覆写为协议名 paperforge；子动作请使用 target=open-pdf / open-split / open-hub / open-companion / search。旧 action= 链接在真实 Obsidian 中无法路由，直接调用处理函数时仍保留 action 兼容回退"
+      ],
+      "new_features": [],
+      "fixes": [
+        "state-seq 最终一致性加固：无有效 seq 的 snapshot 不再确认 pending，较新请求返回更旧 seq 时拒绝覆盖，文件读取失败重试耗尽保留已知 pending，仅允许通过 state-seq 文件观察到的合法重置；补齐结构化后台错误日志",
+        "引用补全交互修复：Tab 可接受当前补全项，Enter/Tab/鼠标选择后弹层统一关闭并恢复光标，消费 Obsidian 自动闭合的右括号；中文 IME composition 期间不抢事件、不误触补全",
+        "深链与协议反馈：统一 target= 路由，page 仅接受 1–100000 的严格正整数，非法参数/未知动作/目标不存在/内部异常给出本地化提示与结构化日志；open-pdf 定位批注按实际页数边界处理",
+        "Agent 技能同步严格成功契约：仅当 hub_exists=true、hub_digest 非空、errors 为空且计数完整时才写入同步签名，失败/异常响应保留旧签名以便下次重试",
+        "数据保护：annotations.jsonl 按字节安全追加并隔离损坏/截断行，压缩遇损坏行拒绝覆盖；OCR 重跑失败回滚保留手写笔记/批注/阅读记录字节不变；prune 不再移动缺少 PaperForge 溯源的普通用户笔记目录，孤立文献清理继续可经回收站恢复",
+        "修复最低支持宿主 Obsidian 1.11.4 上的协议真机测试适配（workspace.protocolHandlers / window.OBS_ACT），深链在 latest 与 earliest 矩阵均通过"
+      ],
+      "recommended_actions": [
+        "重载插件后即可生效；如你在外部工具或笔记中保存过 obsidian://paperforge?action=... 链接，请改为 target=...",
+        "若曾使用中文输入法写作引用，可直接在 Obsidian 中重试 `[@` 补全与 Tab 接受"
+      ]
+    },
+    {
       "version": "2.0.36",
       "date": "2026-12-14",
       "title": "规范对照审计补丁 · 恢复 PDF 批注与控件样式 · 协议/深链加固 · 性能回退修正",

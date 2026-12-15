@@ -70,7 +70,7 @@
     "RT-014": {
       "priority": "P0",
       "required_evidence": "L2+故障注入",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "RT-015": {
       "priority": "P1",
@@ -80,7 +80,7 @@
     "RT-016": {
       "priority": "P0",
       "required_evidence": "L3",
-      "status": "MISSING"
+      "status": "PARTIAL"
     },
     "CFG-001": {
       "priority": "P0",
@@ -195,7 +195,7 @@
     "LIB-010": {
       "priority": "P0",
       "required_evidence": "L2+故障注入",
-      "status": "MISSING"
+      "status": "COVERED"
     },
     "LIB-011": {
       "priority": "P1",
@@ -205,7 +205,7 @@
     "LIB-012": {
       "priority": "P1",
       "required_evidence": "L3",
-      "status": "MISSING"
+      "status": "PARTIAL"
     },
     "LIB-013": {
       "priority": "P1",
@@ -820,7 +820,7 @@
     "STO-009": {
       "priority": "P0",
       "required_evidence": "L2+故障注入",
-      "status": "MISSING"
+      "status": "COVERED"
     },
     "STO-010": {
       "priority": "P0",
