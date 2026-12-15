@@ -105,16 +105,16 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 契约总数 | 226 |
 | 领域数 | 15 |
 | Priority P0 / P1 / P2 | 100 / 118 / 8 |
-| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 110 / 94 / 19 / 2 / 1 |
+| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 112 / 93 / 19 / 1 / 1 |
 
 | 领域 | 代码 | 契约数 | COVERED | PARTIAL | MISSING | DEFECT | RULE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 运行时、安装与升级 | `RT` | 16 | 7 | 8 | 1 | 0 | 0 |
 | 配置、凭据与设置 | `CFG` | 13 | 6 | 6 | 1 | 0 | 0 |
 | 文献库同步、索引与 Base | `LIB` | 18 | 12 | 4 | 2 | 0 | 0 |
-| Companion、搜索与导航 UI | `UI` | 16 | 5 | 10 | 0 | 1 | 0 |
+| Companion、搜索与导航 UI | `UI` | 16 | 6 | 10 | 0 | 0 | 0 |
 | 引用与写作 | `CITE` | 9 | 5 | 2 | 1 | 1 | 0 |
-| PDF 阅读器与无损批注 | `PDF` | 18 | 9 | 7 | 2 | 0 | 0 |
+| PDF 阅读器与无损批注 | `PDF` | 18 | 10 | 6 | 2 | 0 | 0 |
 | 深读、Living Memory 与研究记录 | `READ` | 12 | 8 | 3 | 1 | 0 | 0 |
 | OCR 管线、对象与渲染 | `OCR` | 20 | 13 | 6 | 1 | 0 | 0 |
 | Memory DB、Embedding 与检索 | `MEM` | 18 | 10 | 6 | 2 | 0 | 0 |
@@ -208,8 +208,8 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | UI-008 | 流式 NDJSON/长任务断线或异常不导致 UI 卡死/假进度 | P0 | L1 | auto(L1) paperforge/plugin/tests/stress-stream-loops.test.ts；auto(L1) paperforge/plugin/tests/progress-parser.test.ts | COVERED | — |
 | UI-009 | 维护待办/诊断/一键修复有明确结果与错误反馈 | P1 | L1 | auto(L1) paperforge/plugin/tests/maintenance-inbox.test.ts；auto(L1) paperforge/plugin/tests/next-actions-orchestrator.test.ts | COVERED | — |
 | UI-010 | 仪表盘系统状态/权限/健康度展示真实，不误导用户 | P0 | L3 | auto(L1) paperforge/plugin/tests/dashboard-runtime.test.ts；run(L3) 2.0.36 真实库冒烟 @ commit 90c986c1 | PARTIAL | 需固化真实库状态截图矩阵 |
-| UI-011 | obsidian://paperforge 参数消毒与边界明确（控制字符、长度、action、ann 白名单、page 正整数语义） | P0 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | PARTIAL | 1.9/1e3/0x10/1e100 语义与下游页数上限未定义/测试 |
-| UI-012 | 深链无效参数、目标不存在、内部失败有分级反馈/结构化日志，不静默吞错 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts | DEFECT | 当前分支 .catch(() => undefined) 静默处理，无分级用户反馈/日志 |
+| UI-011 | obsidian://paperforge 参数消毒与边界明确（控制字符、长度、action、ann 白名单、page 正整数语义） | P0 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | COVERED | — |
+| UI-012 | 深链无效参数、目标不存在、内部失败有分级反馈/结构化日志，不静默吞错 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 已修复静默吞错：未知动作/缺 key/非法参数/内部错误有本地化 Notice + 结构化日志，未知论文与缺批注有提示；真实 Obsidian 深链调用 L3 复核仍待补 |
 | UI-013 | 未知 key 显示本地化提示且可回退搜索，无英文硬编码 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2.0.36 真机冒烟 @ commit 90c986c1 | COVERED | — |
 | UI-014 | 搜索 dock 打开/输入/结果/清除/历史交互流畅 | P0 | L3 | run(L3) 2.0.36 300px geometry 冒烟 @ commit 90c986c1 | PARTIAL | 中文 IME 需确认（见 CITE-009） |
 | UI-015 | Popout 窗口兼容（window.setTimeout/leaf 生命周期/事件清理） | P2 | L0 | auto(L0) scripts/verify_obsidian_review.mjs | PARTIAL | obsidian-review 仍有历史 warning，未收敛 |
@@ -235,7 +235,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | --- | --- | --- | --- | --- | --- | --- |
 | PDF-001 | 单页/双栏打开 PDF；有主笔记时与阅读器联动 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 双栏真实布局需截图/几何证据 |
 | PDF-002 | 缺 PDF/路径失效时回退主笔记并给出可操作提示，不崩溃 | P0 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator-upgrade.test.ts | COVERED | — |
-| PDF-003 | 页码输入/跳转边界合法（0/负数/小数/超大/非数字）不崩不越界 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 下游页数上限与协议层边界测试缺失 |
+| PDF-003 | 页码输入/跳转边界合法（0/负数/小数/超大/非数字）不崩不越界 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | PDF-004 | 80 页/240 批注/15× 缩放压力下渲染与内存满足预算 | P0 | L2+benchmark | bench(L2) paperforge/plugin/tests/perf-pdf-runtime.test.ts；auto(L0) .github/workflows/ci.yml | COVERED | — |
 | PDF-005 | 六种高亮颜色创建、渲染、持久化、重开恢复；动态 CSS 类有契约测试 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；run(L3) 2026-12-15 六色×类型 48 变体真实 Obsidian 计算样式冒烟 @ commit f6948816 | COVERED | — |
 | PDF-006 | 下划线/删除线/区域/文本框/便签类型创建、渲染、持久化、重开恢复 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；run(L3) 2026-12-15 全类型×全颜色真实 Obsidian 计算样式冒烟 @ commit f6948816 | COVERED | — |
@@ -330,7 +330,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | AGT-007 | 15 个 Agent 平台安装目录检测与注册表正确 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | PARTIAL | 需平台检测专项用例 |
 | AGT-008 | skillSync 幂等、更新、保留用户自定义、清理失效注册 | P1 | L2 | run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1；auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | AGT-009 | 签名短路（pluginVersion + hub SKILL.md + agent-installs）且新 Agent/变更能触发 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
-| AGT-010 | skillSync 仅在明确成功时写签名（成功/已最新/自定义保留是；部分失败/超时/异常结构/缺 hub 否） | P1 | L2 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1 | PARTIAL | 严格响应 schema 与异常响应契约测试缺失 |
+| AGT-010 | skillSync 仅在明确成功时写签名（成功/已最新/自定义保留是；部分失败/超时/异常结构/缺 hub 否） | P1 | L2 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1 | PARTIAL | 严格 schema/持久化契约与 PAPERFORGE_HOME 解析测试已补；当前版本真实 daemon L2 复跑待补 |
 | AGT-011 | 插件/daemon 统一尊重 PAPERFORGE_HOME | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2) 真实 daemon CLI @ commit 90c986c1 | PARTIAL | 其它路径硬编码待审计 |
 | AGT-012 | Agent 配置注入/更新/回滚（各平台 MCP 配置）不破坏用户原配置 | P1 | L2 | — | MISSING | 缺各平台真机配置测试 |
 | AGT-013 | /pf-* 斜杠工作流（deep-reading/deep-finalize）契约可执行 | P1 | L2 | auto(L2) tests/journey/test_daily_workflow.py | PARTIAL | 无端到端 Agent 模拟验证 |
@@ -365,8 +365,8 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | STATE-002 | daemon 崩溃/重启/超时后 UI 能恢复真实状态，不假死 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/managed-runtime-real-kill.test.ts；auto(L1) paperforge/plugin/tests/client/runtime-status-retry.test.ts | PARTIAL | 需真实进程击杀与恢复完整路径验证 |
 | STATE-003 | 用户取消（PAPERFORGE_STOP/cancel）协作式停止且落盘状态一致 | P0 | L2 | auto(L2) tests/harness/test_d04_ocr_stop.py；auto(L2) tests/integration/test_stop_idle_resume.py | COVERED | — |
 | STATE-004 | daemon 升级 transport swap 不丢请求/事件，旧传输正确清理 | P0 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/daemon-transport.test.ts | PARTIAL | 真机高速事件并发升级未测 |
-| STATE-005 | state-seq 作为失效通知最终一致：连续读失败、watch 丢事件、聚焦对账、seq 异常均能收敛 | P0 | L2+故障注入 | auto(L2+故障注入) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2+故障注入) 2026-12-15 连续读失败/丢事件/聚焦/周期对账故障注入 @ commit 786e32c6 | COVERED | — |
-| STATE-006 | 仅在 snapshot 成功应用后确认 seq；失败保留 pending；并发刷新旧结果不覆盖新结果 | P0 | L2+故障注入 | auto(L2+故障注入) paperforge/plugin/tests/state-seq-consistency.test.ts；run(L2+故障注入) 2026-12-15 pending 保留/失败重试/并发乱序保护 @ commit 786e32c6 | COVERED | — |
+| STATE-005 | state-seq 作为失效通知最终一致：连续读失败、watch 丢事件、聚焦对账、seq 异常均能收敛 | P0 | L2+故障注入 | auto(L2+故障注入) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts；run(L2+故障注入) 2026-12-15 连续读失败/丢事件/聚焦/周期对账/低版本 seq 重置/重试耗尽 pending 保留故障注入 @ commit 8eadcb5f | COVERED | — |
+| STATE-006 | 仅在 snapshot 成功应用后确认 seq；失败保留 pending；并发刷新旧结果不覆盖新结果 | P0 | L2+故障注入 | auto(L2+故障注入) paperforge/plugin/tests/state-seq-consistency.test.ts；run(L2+故障注入) 2026-12-15 pending 保留/失败重试/并发乱序保护/无 seq 不确认/陈旧 snapshot 拒绝/合法 reset @ commit 8eadcb5f | COVERED | — |
 | STATE-007 | UI 刷新自适应防抖（空闲短、忙碌长），事件风暴不雪崩 | P1 | L1 | auto(L1) paperforge/plugin/tests/perf-benchmark.test.ts | PARTIAL | 真实忙碌期未量化 |
 | STATE-008 | 流式 NDJSON 容错、断线重连、不因半行/异常卡死 | P0 | L1 | auto(L1) paperforge/plugin/tests/stress-stream-loops.test.ts | COVERED | — |
 | STATE-009 | PFResult/错误码/退出码/NDJSON 错误结构稳定跨 CLI/daemon | P0 | L1 | auto(L1) tests/cli/test_error_codes.py；auto(L1) tests/cli/test_json_contracts.py | COVERED | — |
@@ -374,7 +374,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | STATE-011 | 检测 plugin/daemon/runtime 版本漂移并给用户可操作提示 | P1 | L2 | auto(L1) paperforge/plugin/tests/real-upgrade-decision-tree.test.ts | PARTIAL | 三端漂移真实场景未演练 |
 | STATE-012 | 重复触发 sync/index/OCR/skillSync 幂等，不重复/不损坏 | P0 | L2 | run(L2) 真实 daemon CLI skill-sync @ commit 90c986c1；auto(L2) tests/e2e/test_sync_pipeline.py | PARTIAL | OCR/索引重复触发故障注入未统一覆盖 |
 | STATE-013 | 多窗口/多实例并发写入不丢数据（单所有者边界） | P1 | L2+故障注入 | auto(L1) paperforge/plugin/tests/client/x03-concurrency-isolation.test.ts | PARTIAL | 多 Obsidian 窗口未测 |
-| STATE-014 | 错误不静默吞掉：协议/后台/刷新失败有结构化日志或用户反馈 | P1 | L1 | auto(L1) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts；run(L1) 2026-12-15 结构化 console.warn/lastBackgroundError 契约测试 @ commit 786e32c6 | COVERED | — |
+| STATE-014 | 错误不静默吞掉：协议/后台/刷新失败有结构化日志或用户反馈 | P1 | L1 | auto(L1) paperforge/plugin/tests/state-seq-consistency.test.ts；auto(L1) paperforge/plugin/tests/commands.test.ts；run(L1) 2026-12-15 结构化 console.warn/lastBackgroundError/协议分级 Notice 测试 @ commit 8eadcb5f | COVERED | — |
 | STATE-015 | 插件卸载/重载释放定时器、监听器、正在进行的请求 | P1 | L1 | auto(L1) paperforge/plugin/tests/plugin-views-regressions.test.ts | PARTIAL | 未系统性审计/测试 |
 
 ### 2.13 UI 规范、无障碍、主题与国际化（A11Y）
