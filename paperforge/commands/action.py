@@ -241,6 +241,7 @@ def run_dispatch(args: argparse.Namespace) -> int:
         execution_hooks = ActionExecutionHooks(
             is_stopped=_is_stopped,
             phase=lambda phase: emit_phase(action_id, phase),
+            item_phase=lambda item_id, phase: emit_phase(action_id, phase, item_id=item_id),
             progress=lambda current, progress_total, item_id: emit_progress(
                 action_id, current, progress_total, item_id
             ),

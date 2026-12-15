@@ -56,6 +56,7 @@ class ActionExecutionHooks:
     item_result: Callable[[str, str], None] | None = None
     paper_settled: Callable[[str, str, str | None], None] | None = None
     heartbeat: Callable[[int, int], None] | None = None
+    item_phase: Callable[[str, str], None] | None = None
 
 @dataclass(frozen=True)
 class ActionContext:

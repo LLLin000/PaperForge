@@ -228,6 +228,24 @@ def _emit_settlement_progress(
         progress_callback(key)
 
 
+def _poll_budget_seconds(max_poll_cycles: int, max_interval: float) -> float:
+    """Wall-clock poll budget: old cycles * max interval (never shortened
+    by a fast initial interval). 0 when max_interval==0 (test semantics:
+    fixed-cycle bound instead of a deadline)."""
+    return float(max_poll_cycles) * float(max_interval) if max_interval > 0 else 0.0
+
+
+def _next_poll_delay(fast_interval: float, max_interval: float, step: int) -> float:
+    """Exponential backoff fast -> max. max==0 -> 0 (tests); fast>max
+    clamps to max; fast==0 with max>0 falls back to max (no busy loop)."""
+    if max_interval > 0:
+        fast = float(fast_interval)
+        if fast > 0:
+            return min(float(max_interval), fast * (2 ** min(max(int(step), 0), 30)))
+        return float(max_interval)
+    return 0.0
+
+
 # P0-1 (owner review 2026-08-16): a terminal PROVIDER failure (state
 # error/failed) is a dead job — polling it again can never succeed.  The
 # paper resubmits with a fresh job up to MAX_OCR_JOB_ATTEMPTS, then fails
@@ -3318,6 +3336,7 @@ def run_ocr(
     selected_keys: set[str] | None = None,
     stop_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    phase_callback: Callable[[str, str], None] | None = None,
     result_sink: dict | None = None,
     batch_id: str | None = None,
     allow_unselected_all: bool = True,
@@ -3342,6 +3361,7 @@ def run_ocr(
             selected_keys=selected_keys,
             stop_check=stop_check,
             progress_callback=progress_callback,
+            phase_callback=phase_callback,
             result_sink=result_sink,
             batch_id=batch_id,
             allow_unselected_all=allow_unselected_all,
@@ -3362,6 +3382,7 @@ def _run_ocr_impl(
     selected_keys: set[str] | None = None,
     stop_check: Callable[[], bool] | None = None,
     progress_callback: Callable[[str], None] | None = None,
+    phase_callback: Callable[[str, str], None] | None = None,
     result_sink: dict | None = None,
     batch_id: str | None = None,
     allow_unselected_all: bool = True,
@@ -3693,6 +3714,20 @@ def _run_ocr_impl(
         active_submitted.discard(paper_key)
         write_json(meta_file, meta_obj)
 
+    # Real per-paper phase telemetry (observable stages only, no fake
+    # percent/ETA); consecutive duplicates suppressed, callback failures
+    # never break OCR.
+    _last_phase: dict[str, str] = {}
+
+    def _emit_phase(key: str, phase: str) -> None:
+        if phase_callback is None or not key or _last_phase.get(key) == phase:
+            return
+        _last_phase[key] = phase
+        try:
+            phase_callback(key, phase)
+        except Exception:  # noqa: BLE001 — telemetry must not break OCR
+            pass
+
     for queue_row in progress_bar(ocr_queue, desc="Processing OCR", disable=no_progress):
         if stop_check is not None and stop_check():
             _stopped = True
@@ -3756,6 +3791,7 @@ def _run_ocr_impl(
                 active_submitted.discard(key)
                 continue
             if state in {"pending", "running"}:
+                _emit_phase(key, "remote_running" if state == "running" else "remote_queued")
                 if _paper_timed_out(meta):
                     meta["ocr_status"] = "running" if state == "running" else "queued"
                     meta["error"] = f"OCR job exceeded per-paper timeout ({_paper_timeout_minutes(meta)} min); remote job may still run"
@@ -3789,6 +3825,7 @@ def _run_ocr_impl(
                         )
                         continue
                     try:
+                        _emit_phase(key, "downloading")
                         result_response = requests.get(result_url, timeout=120)
                         result_response.raise_for_status()
                     except requests.RequestException:
@@ -3820,6 +3857,7 @@ def _run_ocr_impl(
                         _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                         continue
                     all_results = [p["result"] for p in parsed_lines]
+                    _emit_phase(key, "postprocessing")
                     page_num, markdown_path, json_path, fulltext_md_path, meta = postprocess_ocr_result(
                         vault, key, all_results, meta=meta
                     )
@@ -3971,11 +4009,28 @@ def _run_ocr_impl(
     import time as _time
 
     poll_interval = int(os.environ.get("PAPERFORGE_POLL_INTERVAL", "15"))
+    poll_fast_interval = int(os.environ.get("PAPERFORGE_POLL_FAST_INTERVAL", "2"))
     max_poll_cycles = int(os.environ.get("PAPERFORGE_POLL_MAX_CYCLES", "60"))
     _completed_count = 0
     _failed_count = 0
     _token_warned = False
-    for _cycle in range(max_poll_cycles):
+    # Wall-clock deadline preserves the old budget (cycles * max interval)
+    # under fast polling; max_interval==0 keeps fixed-cycle test semantics.
+    _poll_deadline = (
+        _time.monotonic() + _poll_budget_seconds(max_poll_cycles, poll_interval)
+        if poll_interval > 0
+        else None
+    )
+    _cycle = 0
+    _backoff_step = 0
+    _refill_next = False
+    while True:
+        if _poll_deadline is not None:
+            if _time.monotonic() >= _poll_deadline:
+                break
+        elif _cycle >= max_poll_cycles:
+            break
+        _refill_next = False
         if stop_check is not None and stop_check():
             # Ctrl+C / PAPERFORGE_STOP detaches the LOCAL watcher
             # immediately: no new uploads, no further polling, no sleep.
@@ -4023,6 +4078,7 @@ def _run_ocr_impl(
                     queue_row["queue_status"] = "queued"
                     active_submitted.add(key)
                     write_json(paths["ocr"] / key / "meta.json", meta)
+                    _emit_phase(key, "remote_queued")
                     continue
                 if sub_state in ("submitting", "unconfirmed", "submitted"):
                     unconfirmed_keys.add(key)
@@ -4146,6 +4202,7 @@ def _run_ocr_impl(
                     changed += 1
                     _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                     continue
+                _emit_phase(key, "uploading")
                 _diag(f"OCR: {key} uploading to PaddleOCR...")
                 # M1.1 write-ahead (owner review): persist the SUBMISSION
                 # INTENT before the remote POST — a crash between 'provider
@@ -4276,6 +4333,7 @@ def _run_ocr_impl(
                 write_json(paths["ocr"] / key / "meta.json", meta)
                 changed += 1
                 active_submitted.add(key)
+                _emit_phase(key, "remote_queued")
                 _diag(f"OCR: {key} queued (job {meta['ocr_job_id']})")
             if _sanitized_temp is not None and _sanitized_temp.exists():
                 _sanitized_temp.unlink(missing_ok=True)
@@ -4306,6 +4364,7 @@ def _run_ocr_impl(
                 _batch_states[_jid] = (_s, _pl)
         except Exception:  # noqa: BLE001 — batch observer degrades to per-job
             _batch_states = {}
+        _active_before_poll = len(active_submitted)
         for queue_row in poll_items:
             key = queue_row["zotero_key"]
             meta = ensure_ocr_meta(vault, queue_row)
@@ -4336,6 +4395,7 @@ def _run_ocr_impl(
                         )
                         continue
                     try:
+                        _emit_phase(key, "downloading")
                         result_response = requests.get(result_url, timeout=120)
                         result_response.raise_for_status()
                     except requests.RequestException:
@@ -4366,6 +4426,7 @@ def _run_ocr_impl(
                         _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                         continue
                     results = [p["result"] for p in parsed_lines]
+                    _emit_phase(key, "postprocessing")
                     page_num, md_path, json_path, fulltext_md_path, meta = postprocess_ocr_result(
                         vault, key, results, meta=meta
                     )
@@ -4458,6 +4519,7 @@ def _run_ocr_impl(
                     )
                 _failed_count += 1
             else:
+                _emit_phase(key, "remote_running" if state == "running" else "remote_queued")
                 if _paper_timed_out(meta):
                     meta["ocr_status"] = "running" if state == "running" else "queued"
                     meta["error"] = f"OCR job exceeded per-paper timeout ({_paper_timeout_minutes(meta)} min); remote job may still run"
@@ -4473,16 +4535,27 @@ def _run_ocr_impl(
                     queue_row["queue_status"] = meta["ocr_status"]
             write_json(paths["ocr"] / key / "meta.json", meta)
             changed += 1
+            if queue_row.get("queue_status") == "fatal_error":
+                _emit_phase(key, "failed")
             _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+        # Same-cycle refill: a settled/timed-out job freed a slot — loop
+        # back to upload BEFORE any sleep (and without consuming a poll
+        # cycle or advancing backoff), instead of waiting out the interval.
+        _has_uploadable = any(
+            r.get("queue_status", "") not in OCR_SETTLED_STATUSES
+            and r.get("queue_status", "") not in ("queued", "running")
+            and str(r.get("zotero_key", "")) not in unconfirmed_keys
+            and str(r.get("zotero_key", "")) not in no_reupload_keys
+            for r in ocr_queue
+        )
+        _refill_next = bool(not _stopped and len(active_submitted) != _active_before_poll and _has_uploadable)
+        if not _refill_next:
+            _cycle += 1
+        if _refill_next:
+            continue
         if any(
-            (
-                r.get("queue_status") in ("queued", "running")
-                and str(r.get("zotero_key", "")) not in timed_out_keys
-            )
-            or (
-                r.get("queue_status") == "pending"
-                and str(r.get("zotero_key", "")) in rate_limited_keys
-            )
+            (r.get("queue_status") in ("queued", "running") and str(r.get("zotero_key", "")) not in timed_out_keys)
+            or (r.get("queue_status") == "pending" and str(r.get("zotero_key", "")) in rate_limited_keys)
             for r in ocr_queue
         ):
             # Periodic live summary (owner: 'no status while waiting is
@@ -4501,7 +4574,8 @@ def _run_ocr_impl(
             # (5s): a full-interval sleep is always hard-killed, which ends
             # the stream with no terminal event (exitCode 1) and leaves meta
             # running.  Sleep in 1s slices and re-check the stop token.
-            _remaining_sleep = float(poll_interval)
+            _remaining_sleep = _next_poll_delay(poll_fast_interval, poll_interval, _backoff_step)
+            _backoff_step += 1
             while _remaining_sleep > 0:
                 if stop_check is not None and stop_check():
                     break
@@ -4595,7 +4669,9 @@ def _run_ocr_impl(
         if _done_ocr_keys:
             done_keys = [k for k in _done_ocr_keys if k]
             for ocr_key in done_keys:
+                _emit_phase(ocr_key, "indexing")
                 refresh_index_entry(vault, ocr_key)
+                _emit_phase(ocr_key, "done")
             if verbose and progress_callback is None:
                 _diag(f"ocr: refreshed {len(done_keys)} index entries incrementally")
         else:
