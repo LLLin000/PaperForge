@@ -94,7 +94,7 @@ Obsidian 1.11.4 的 workspace 协议 API 形态与 1.15.x 不同：
 - `paperforge/plugin/main.js`（1,245,824 B，生产剥离 gallery）
 - `paperforge/plugin/manifest.json`（318 B，version 2.0.37）
 - `paperforge/plugin/styles.css`（501,348 B）
-- `paperforge-2.0.37-py3-none-any.whl`（3,706,577 B）
+- `paperforge-2.0.37-py3-none-any.whl`（3,706,577 B；以发布 workflow 重建的 checksum 为准）
 - Windows x64 `paperforge-daemon.exe`（4,093,440 B；其他平台由发布 workflow 构建）
 
 ### 演练结果（隔离目录，不触碰生产库）
@@ -117,7 +117,7 @@ Obsidian 1.11.4 的 workspace 协议 API 形态与 1.15.x 不同：
   "main.js": "d4323895a8b8ca7da18f6683632c8a28a376a70c50c381648eb111a2ca54012e",
   "styles.css": "845f89f46592ca9e2035bc9ce8bc53ee3a5f279cf08deb93faeb10df4bf8c85f",
   "manifest.json": "564dd18ad9d80e70c58a04617d68b0a676aa442e5d1e704bedd92ec6e9db57fe",
-  "paperforge-2.0.37-py3-none-any.whl": "3e22018cbc8abda8da537d74f415bb98091b2254628c1dec7d8413288a860941",
+  "paperforge-2.0.37-py3-none-any.whl": "97d0639beba0bd30d354af0212e7f8521d035145252d1027966b0f478d1e49d4",
   "paperforge-daemon-x86_64-pc-windows-msvc.exe": "2d595e2fae690bba765dcc33e7988c84e02259c1943a556ecc337e943535f483"
 }
 ```
