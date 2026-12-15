@@ -60,11 +60,87 @@ def _sha256_file(path: Path) -> str:
 _COMPACT_MIN_LINES = 100
 
 
+def _scan_jsonl_objects(jsonl_path: Path) -> tuple[list[tuple[int, dict[str, Any]]], list[int]]:
+    """Decode JSONL per line (bytes) so one corrupt line never loses the rest.
+
+    Returns ``(valid (lineno, object) pairs, corrupt linenumbers)`` and logs a
+    structured warning per corrupt line (path + line + running count).
+    """
+    if not jsonl_path.exists():
+        return [], []
+    objects: list[tuple[int, dict[str, Any]]] = []
+    corrupt: list[int] = []
+    for lineno, raw_bytes in enumerate(jsonl_path.read_bytes().splitlines(), 1):
+        if not raw_bytes.strip():
+            continue
+        try:
+            raw = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            corrupt.append(lineno)
+            logger.warning(
+                "annotations jsonl skipped undecodable line: path=%s line=%d corrupt_count=%d error=%s",
+                jsonl_path, lineno, len(corrupt), exc,
+            )
+            continue
+        try:
+            ev = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            corrupt.append(lineno)
+            logger.warning(
+                "annotations jsonl skipped corrupt line: path=%s line=%d corrupt_count=%d error=%s",
+                jsonl_path, lineno, len(corrupt), exc,
+            )
+            continue
+        if not isinstance(ev, dict):
+            corrupt.append(lineno)
+            logger.warning(
+                "annotations jsonl skipped non-object line: path=%s line=%d corrupt_count=%d",
+                jsonl_path, lineno, len(corrupt),
+            )
+            continue
+        objects.append((lineno, ev))
+    return objects, corrupt
+
+
+def _append_jsonl_events(jsonl_path: Path, events: list[dict[str, Any]]) -> None:
+    """Append events under the caller's FileLock, guarding a partial tail.
+
+    If the existing file is non-empty and lacks a trailing newline (a prior
+    partial write), insert one first so the new event is its own line.
+    """
+    if not events:
+        return
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = ""
+    try:
+        if jsonl_path.exists() and jsonl_path.stat().st_size > 0:
+            with jsonl_path.open("rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) not in (b"\n", b"\r"):
+                    prefix = "\n"
+    except OSError as exc:
+        logger.warning("annotations jsonl tail check failed: path=%s error=%s", jsonl_path, exc)
+    with jsonl_path.open("a", encoding="utf-8", newline="\n") as fh:
+        if prefix:
+            fh.write(prefix)
+        for ev in events:
+            fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def _maybe_compact_jsonl_locked(jsonl_path: Path, state: dict[str, dict[str, Any]]) -> bool:
     """Compact tombstoned ``annotations.jsonl`` logs under ``FileLock`` once log bloat exceeds 2x active."""
     if not jsonl_path.exists():
         return False
-    raw_lines = [line for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    objects, corrupt_lines = _scan_jsonl_objects(jsonl_path)
+    if corrupt_lines and len(objects) + len(corrupt_lines) >= _COMPACT_MIN_LINES:
+        logger.warning(
+            "annotations jsonl compaction skipped (corrupt lines preserved): path=%s corrupt_lines=%s corrupt_count=%d",
+            jsonl_path, corrupt_lines, len(corrupt_lines),
+        )
+        return False
+    raw_lines = [1] * (len(objects) + len(corrupt_lines))
     if len(raw_lines) < _COMPACT_MIN_LINES or len(raw_lines) <= 2 * len(state):
         return False
     ordered = sorted(
@@ -280,17 +356,15 @@ def _replay_jsonl_events(jsonl_path: Path) -> dict[str, dict[str, Any]]:
     if not jsonl_path.exists():
         return {}
     state: dict[str, dict[str, Any]] = {}
-    for line in jsonl_path.read_text(encoding="utf-8").splitlines():
-        raw = line.strip()
-        if not raw:
-            continue
-        try:
-            ev = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
+    objects, corrupt_lines = _scan_jsonl_objects(jsonl_path)
+    for lineno, ev in objects:
         op = ev.get("op", "add")
         ann_id = str(ev.get("ann_id") or "")
         if not ann_id:
+            logger.warning(
+                "annotations jsonl skipped event without ann_id: path=%s line=%d corrupt_count=%d",
+                jsonl_path, lineno, len(corrupt_lines) + 1,
+            )
             continue
         if op == "add":
             rec = dict(ev.get("record") or ev)
@@ -772,8 +846,7 @@ def add_annotation(
     jsonl_path = _annotations_file_for_workspace(ws_dir)
     lock = FileLock(str(jsonl_path) + ".lock", timeout=10)
     with lock:
-        with jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"op": "add", "ann_id": ann_id, "record": record}, ensure_ascii=False) + "\n")
+        _append_jsonl_events(jsonl_path, [{"op": "add", "ann_id": ann_id, "record": record}])
 
     _sync_sqlite_annotation(vault_root, record)
     _bump_seq_safe(vault_root, "annotations.add", paper_key)
@@ -830,14 +903,10 @@ def update_annotation(
         state[ann_id].update(patch)
         state[ann_id]["updated_at"] = now
         updated_rec = dict(state[ann_id])
-        with jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps(
-                    {"op": "update", "ann_id": ann_id, "patch": patch, "updated_at": now},
-                    ensure_ascii=False,
-                )
-                + "\n"
-            )
+        _append_jsonl_events(
+            jsonl_path,
+            [{"op": "update", "ann_id": ann_id, "patch": patch, "updated_at": now}],
+        )
         _maybe_compact_jsonl_locked(jsonl_path, state)
 
     _sync_sqlite_annotation(vault_root, updated_rec)
@@ -860,10 +929,10 @@ def delete_annotation(vault: Path, paper_key: str, ann_id: str) -> dict[str, Any
         if ann_id not in state:
             raise ValueError(f"Annotation not found: {ann_id}")
         state.pop(ann_id, None)
-        with jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps({"op": "delete", "ann_id": ann_id, "updated_at": now}, ensure_ascii=False) + "\n"
-            )
+        _append_jsonl_events(
+            jsonl_path,
+            [{"op": "delete", "ann_id": ann_id, "updated_at": now}],
+        )
         _maybe_compact_jsonl_locked(jsonl_path, state)
     _sync_sqlite_annotation(vault_root, None, delete_id=ann_id)
     _bump_seq_safe(vault_root, "annotations.delete", paper_key)
@@ -1459,28 +1528,23 @@ def agent_apply_annotations(
                 state: dict[str, dict[str, Any]] | None = (
                     _replay_jsonl_events(jsonl_path) if (replace_lens and jsonl_path.exists()) else None
                 )
-                with jsonl_path.open("a", encoding="utf-8") as fh:
-                    if replace_lens and state:
-                        targets = [
-                            aid
-                            for aid, rec in state.items()
-                            if rec.get("author") == "agent"
-                            and (not default_lens or str(rec.get("lens") or "") == default_lens)
-                        ]
-                        for aid in targets:
-                            fh.write(
-                                json.dumps({"op": "delete", "ann_id": aid, "updated_at": now}, ensure_ascii=False)
-                                + "\n"
-                            )
-                            state.pop(aid, None)
-                            deleted_ids.append(aid)
-                    for rec in created:
-                        fh.write(
-                            json.dumps({"op": "add", "ann_id": rec["ann_id"], "record": rec}, ensure_ascii=False)
-                            + "\n"
-                        )
-                        if state is not None:
-                            state[rec["ann_id"]] = rec
+                batch_events: list[dict[str, Any]] = []
+                if replace_lens and state:
+                    targets = [
+                        aid
+                        for aid, rec in state.items()
+                        if rec.get("author") == "agent"
+                        and (not default_lens or str(rec.get("lens") or "") == default_lens)
+                    ]
+                    for aid in targets:
+                        batch_events.append({"op": "delete", "ann_id": aid, "updated_at": now})
+                        state.pop(aid, None)
+                        deleted_ids.append(aid)
+                for rec in created:
+                    batch_events.append({"op": "add", "ann_id": rec["ann_id"], "record": rec})
+                    if state is not None:
+                        state[rec["ann_id"]] = rec
+                _append_jsonl_events(jsonl_path, batch_events)
                 if state is not None:
                     _maybe_compact_jsonl_locked(jsonl_path, state)
 
@@ -1521,14 +1585,10 @@ def adopt_agent_annotation(vault: Path, paper_key: str, ann_id: str) -> dict[str
         state[ann_id].update(patch)
         state[ann_id]["updated_at"] = now
         updated_rec = dict(state[ann_id])
-        with jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps(
-                    {"op": "update", "ann_id": ann_id, "patch": patch, "updated_at": now},
-                    ensure_ascii=False,
-                )
-                + "\n"
-            )
+        _append_jsonl_events(
+            jsonl_path,
+            [{"op": "update", "ann_id": ann_id, "patch": patch, "updated_at": now}],
+        )
         _maybe_compact_jsonl_locked(jsonl_path, state)
     _sync_sqlite_annotation(vault_root, updated_rec)
     _bump_seq_safe(vault_root, "annotations.adopt", paper_key)
@@ -1564,13 +1624,13 @@ def clear_agent_annotations(
             and (not lens_filter or str(rec.get("lens") or "") == lens_filter)
         ]
         if targets:
-            with jsonl_path.open("a", encoding="utf-8") as fh:
-                for aid in targets:
-                    fh.write(
-                        json.dumps({"op": "delete", "ann_id": aid, "updated_at": now}, ensure_ascii=False) + "\n"
-                    )
-                    state.pop(aid, None)
-                    deleted_ids.append(aid)
+            _append_jsonl_events(
+                jsonl_path,
+                [{"op": "delete", "ann_id": aid, "updated_at": now} for aid in targets],
+            )
+            for aid in targets:
+                state.pop(aid, None)
+                deleted_ids.append(aid)
             _maybe_compact_jsonl_locked(jsonl_path, state)
     for aid in deleted_ids:
         _sync_sqlite_annotation(vault_root, None, delete_id=aid)

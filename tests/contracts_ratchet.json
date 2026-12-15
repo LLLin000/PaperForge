@@ -385,17 +385,17 @@
     "PDF-005": {
       "priority": "P0",
       "required_evidence": "L3",
-      "status": "COVERED"
+      "status": "PARTIAL"
     },
     "PDF-006": {
       "priority": "P0",
       "required_evidence": "L3",
-      "status": "COVERED"
+      "status": "PARTIAL"
     },
     "PDF-007": {
       "priority": "P1",
       "required_evidence": "L3",
-      "status": "COVERED"
+      "status": "PARTIAL"
     },
     "PDF-008": {
       "priority": "P0",
@@ -440,7 +440,7 @@
     "PDF-016": {
       "priority": "P1",
       "required_evidence": "L2+故障注入",
-      "status": "MISSING"
+      "status": "COVERED"
     },
     "PDF-017": {
       "priority": "P1",
@@ -595,7 +595,7 @@
     "OCR-017": {
       "priority": "P0",
       "required_evidence": "L2+故障注入",
-      "status": "MISSING"
+      "status": "PARTIAL"
     },
     "OCR-018": {
       "priority": "P1",
