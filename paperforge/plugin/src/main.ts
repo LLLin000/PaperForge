@@ -215,6 +215,48 @@ function formatIndexTaskPhase(phase?: string | null): string {
   }
 }
 
+type RefreshHost = {
+  refreshBaseSnapshot?: PaperForgePlugin["refreshBaseSnapshot"];
+  _baseSnapshotCache?: BaseTableSnapshotDto | null;
+  _lastBackgroundError?: {
+    scope: string;
+    message: string;
+    at: number;
+  } | null;
+};
+
+function logBackgroundError(host: unknown, scope: string, err: unknown): void {
+  const message =
+    err instanceof Error ? err.message : String(err ?? "unknown error");
+  const at = Date.now();
+  const plugin = host as RefreshHost | null | undefined;
+  if (plugin) plugin._lastBackgroundError = { scope, message, at };
+  console.warn(`[paperforge] background error (${scope}): ${message}`, {
+    scope,
+    message,
+    at,
+  });
+}
+
+function refreshBaseSnapshotLogged(
+  host: unknown,
+  changedKeys: string[],
+  scope: string
+) {
+  const plugin = host as RefreshHost;
+  try {
+    return Promise.resolve(plugin.refreshBaseSnapshot?.(changedKeys)).catch(
+      (err) => {
+        logBackgroundError(plugin, scope, err);
+        return plugin._baseSnapshotCache ?? null;
+      }
+    );
+  } catch (err) {
+    logBackgroundError(plugin, scope, err);
+    return Promise.resolve(plugin._baseSnapshotCache ?? null);
+  }
+}
+
 export default class PaperForgePlugin extends Plugin {
   /** agent_platform choices from Python's config list (#142) — empty until hydrated. */
   agentPlatformChoices: string[] = [];
@@ -255,6 +297,26 @@ export default class PaperForgePlugin extends Plugin {
   private _baseAppliedReadId = 0;
   private _refreshAssetsOnReconnect = false;
   private _stateSeqWatcher: fs.FSWatcher | null = null;
+  private _pendingStateSeq: number | null = null;
+  private _stateSeqFile: string | null = null;
+  private _stateSeqReconcileTimer: ReturnType<typeof setInterval> | null = null;
+  private _stateSeqFocusTarget: Window | null = null;
+  private _stateSeqFocusHandler: (() => void) | null = null;
+  private _stateSeqRetryAttempt = 0;
+  private _snapshotRefreshInFlight: Promise<BaseTableSnapshotDto | null> | null =
+    null;
+  private _snapshotRefreshQueued = false;
+  private _snapshotRefreshQueuedKeys: string[] = [];
+  private _snapshotRefreshQueuedPromise: Promise<BaseTableSnapshotDto | null> | null =
+    null;
+  private _snapshotRefreshQueuedResolve:
+    | ((value: BaseTableSnapshotDto | null) => void)
+    | null = null;
+  private _lastBackgroundError: {
+    scope: string;
+    message: string;
+    at: number;
+  } | null = null;
   private _stateSeqTimer: ReturnType<typeof setTimeout> | null = null;
   private _agentPresence: AgentPresenceSnapshotDto | null = null;
   readonly deepSearchSession = new DeepSearchSessionStore();
@@ -576,7 +638,7 @@ export default class PaperForgePlugin extends Plugin {
       if (this._refreshAssetsOnReconnect && !this._unloaded) {
         this._refreshAssetsOnReconnect = false;
         this._client?.invalidateCache();
-        void this.refreshBaseSnapshot();
+        void refreshBaseSnapshotLogged(this, [], "daemon.connected");
       }
       return;
     }
@@ -640,19 +702,27 @@ export default class PaperForgePlugin extends Plugin {
               String(job.error ?? "")
             );
             if (job.status === "succeeded") {
-              void this.refreshBaseSnapshot?.().catch(() => undefined);
+              void refreshBaseSnapshotLogged(
+                this,
+                [],
+                "daemon.runtime-succeeded"
+              );
               void this.refreshUpgradePlan?.()
                 .then(() => {
                   if (!this._unloaded) this._refreshSettingTabIfOpen?.();
                 })
-                .catch(() => undefined);
+                .catch((err) =>
+                  logBackgroundError(this, "refreshUpgradePlan", err)
+                );
               const vb = (
                 this.app?.vault?.adapter as unknown as
                   | { basePath?: string }
                   | undefined
               )?.basePath;
               if (vb && !isConfigHydrated()) {
-                void this._hydrateConfigMirrors(vb).catch(() => undefined);
+                void this._hydrateConfigMirrors(vb).catch((err) =>
+                  logBackgroundError(this, "hydrateConfigMirrors", err)
+                );
               }
             }
             this._settingTab?._refreshAllReadModels({ background: true });
@@ -728,9 +798,11 @@ export default class PaperForgePlugin extends Plugin {
               this._refreshLocalActivity?.();
             }
             this._client?.invalidateCache();
-            void this.refreshBaseSnapshot(
-              job.item_id ? [job.item_id] : []
-            ).catch(() => undefined);
+            void refreshBaseSnapshotLogged(
+              this,
+              job.item_id ? [job.item_id] : [],
+              "daemon.terminal-job"
+            );
             this._settingTab?._refreshAllReadModels({ background: true });
             this._refreshSettingTabIfOpen();
             this._refreshStatusPopoverIfOpen();
@@ -822,9 +894,16 @@ export default class PaperForgePlugin extends Plugin {
     }
     if (ev.event === "state.changed") {
       const seq = ev.data?.seq;
-      if (typeof seq === "number" && seq >= 0 && seq !== this._lastStateSeq) {
+      if (
+        typeof seq === "number" &&
+        Number.isFinite(seq) &&
+        seq >= 0 &&
+        seq !== this._lastStateSeq
+      ) {
+        const pending = this._pendingStateSeq;
+        this._pendingStateSeq = pending === null ? seq : Math.max(pending, seq);
         this._client?.invalidateCache();
-        void this.refreshBaseSnapshot().catch(() => undefined);
+        void refreshBaseSnapshotLogged(this, [], "daemon.state.changed");
       }
       void this.refreshAgentPresence();
     }
@@ -954,7 +1033,7 @@ export default class PaperForgePlugin extends Plugin {
                 await this.refreshUpgradePlan();
               }
             })
-            .catch(() => undefined);
+            .catch((err) => logBackgroundError(this, "vaultUpgradeHeal", err));
         } else if (
           plan.manifest_state?.heal_pending !== true &&
           !this.isHealing() &&
@@ -1376,7 +1455,9 @@ export default class PaperForgePlugin extends Plugin {
           } else {
             this._autoSync(vaultBase);
           }
-          void this._hydrateConfigMirrors(vaultBase).catch(() => undefined);
+          void this._hydrateConfigMirrors(vaultBase).catch((err) =>
+            logBackgroundError(this, "hydrateConfigMirrors", err)
+          );
         }
         this._settingTab?._refreshAllReadModels({ background: true });
         this._settingTab?.display();
@@ -1384,8 +1465,8 @@ export default class PaperForgePlugin extends Plugin {
           .then(() => {
             this._settingTab?.display();
           })
-          .catch(() => undefined);
-        void this.refreshBaseSnapshot().catch(() => undefined);
+          .catch((err) => logBackgroundError(this, "refreshUpgradePlan", err));
+        void refreshBaseSnapshotLogged(this, [], "heal.refreshBaseSnapshot");
       },
     });
     try {
@@ -1800,7 +1881,7 @@ export default class PaperForgePlugin extends Plugin {
         ) {
           // The worker may publish even when cancelled or partially failed.
           this.getClient().invalidateCache();
-          void this.refreshBaseSnapshot();
+          void refreshBaseSnapshotLogged(this, [], "ocr.changed-keys");
         }
       })().catch((error: Error) => {
         this._ocrRunning = false;
@@ -2326,7 +2407,7 @@ export default class PaperForgePlugin extends Plugin {
           if (ptr && !hubBytes) {
             void this.getClient()
               .skillSyncHub()
-              .catch(() => undefined);
+              .catch((err) => logBackgroundError(this, "skillSyncHub", err));
           } else if (
             (forceSync || prevSkillSig !== wantSkillSig) &&
             agentBytes
@@ -2392,7 +2473,9 @@ export default class PaperForgePlugin extends Plugin {
             if (needsDaemonSwap) {
               this._lastAutoSyncError = null;
               runStartupHydration();
-              void this.reconcileDaemonJobs().catch(() => undefined);
+              void this.reconcileDaemonJobs().catch((err) =>
+                logBackgroundError(this, "reconcileDaemonJobs", err)
+              );
               this._settingTab?._refreshAllReadModels({ background: true });
               this._refreshSettingTabIfOpen();
             } else if (swapped && vaultBase) {
@@ -2401,9 +2484,13 @@ export default class PaperForgePlugin extends Plugin {
                 .then(() => {
                   if (!this._unloaded) this._refreshSettingTabIfOpen();
                 })
-                .catch(() => undefined);
-              void this.reconcileDaemonJobs().catch(() => undefined);
-              void this.refreshBaseSnapshot().catch(() => undefined);
+                .catch((err) =>
+                  logBackgroundError(this, "refreshUpgradePlan", err)
+                );
+              void this.reconcileDaemonJobs().catch((err) =>
+                logBackgroundError(this, "reconcileDaemonJobs", err)
+              );
+              void refreshBaseSnapshotLogged(this, [], "daemon.swapped");
               this._settingTab?._refreshAllReadModels({ background: true });
               this._refreshSettingTabIfOpen();
             }
@@ -2708,7 +2795,11 @@ export default class PaperForgePlugin extends Plugin {
               this.app as unknown as { workspace?: { trigger?: unknown } }
             )?.workspace?.trigger === "function"
           ) {
-            void this.refreshBaseSnapshot().catch(() => undefined);
+            void refreshBaseSnapshotLogged(
+              this,
+              [],
+              "sync.refreshBaseSnapshot"
+            );
           }
         } else {
           const errObj = (
@@ -2726,7 +2817,9 @@ export default class PaperForgePlugin extends Plugin {
             if (vaultBlock) {
               void this.refreshUpgradePlan()
                 .then(() => this._refreshSettingTabIfOpen())
-                .catch(() => undefined);
+                .catch((err) =>
+                  logBackgroundError(this, "refreshUpgradePlan", err)
+                );
             }
           } else {
             this._lastAutoSyncError = {
@@ -2747,7 +2840,9 @@ export default class PaperForgePlugin extends Plugin {
           this._lastAutoSyncError = null;
           void this.refreshUpgradePlan()
             .then(() => this._refreshSettingTabIfOpen())
-            .catch(() => undefined);
+            .catch((err) =>
+              logBackgroundError(this, "refreshUpgradePlan", err)
+            );
         } else if (isZoteroUnconfigured) {
           this._lastAutoSyncError = null;
         } else if (
@@ -4310,7 +4405,7 @@ export default class PaperForgePlugin extends Plugin {
       tabMeta._refreshAllReadModels({ silent: true, allowClosed: true });
     }
     if (this._baseSnapshotCache == null) {
-      void this.refreshBaseSnapshot().catch(() => undefined);
+      void refreshBaseSnapshotLogged(this, [], "popover.open");
     }
 
     const onDocDown = (ev: MouseEvent) => {
@@ -4439,21 +4534,29 @@ export default class PaperForgePlugin extends Plugin {
           annId,
         } = sanitizePaperForgeProtocolParams(params);
         if (act === "open-pdf" && key) {
-          void this.openPaperPdf(key, { page, annId }).catch(() => undefined);
+          void this.openPaperPdf(key, { page, annId }).catch((err) =>
+            logBackgroundError(this, "protocol.open-pdf", err)
+          );
         } else if (act === "open-split" && key) {
-          void this.openPaperSplitReading(key).catch(() => undefined);
+          void this.openPaperSplitReading(key).catch((err) =>
+            logBackgroundError(this, "protocol.open-split", err)
+          );
         } else if (act === "open-hub") {
-          void this.openLiteratureBase().catch(() => undefined);
+          void this.openLiteratureBase().catch((err) =>
+            logBackgroundError(this, "protocol.open-hub", err)
+          );
         } else if (act === "open-companion") {
           void PaperForgeStatusView.open(
             this as any,
             key ? { paperKey: key } : undefined
-          ).catch(() => undefined);
+          ).catch((err) =>
+            logBackgroundError(this, "protocol.open-companion", err)
+          );
         } else if (act === "search") {
           void PaperForgeStatusView.open(
             this as any,
             query ? { query } : undefined
-          ).catch(() => undefined);
+          ).catch((err) => logBackgroundError(this, "protocol.search", err));
         }
       });
     }
@@ -4583,24 +4686,249 @@ export default class PaperForgePlugin extends Plugin {
     }
   }
 
-  async refreshBaseSnapshot(
+  async refreshBaseSnapshot(changedKeys: string[] = []) {
+    if (this._snapshotRefreshInFlight) {
+      if (!this._snapshotRefreshQueued) {
+        this._snapshotRefreshQueued = true;
+        this._snapshotRefreshQueuedKeys = [...changedKeys];
+        this._snapshotRefreshQueuedPromise = new Promise((resolve) => {
+          this._snapshotRefreshQueuedResolve = resolve;
+        }) as unknown as PaperForgePlugin["_snapshotRefreshQueuedPromise"];
+      } else {
+        this._snapshotRefreshQueuedKeys = Array.from(
+          new Set([...this._snapshotRefreshQueuedKeys, ...changedKeys])
+        );
+      }
+      const queuedPromise = this._snapshotRefreshQueuedPromise;
+      if (queuedPromise) return queuedPromise;
+      return this._baseSnapshotCache ?? null;
+    }
+    const run = this._runRefreshBaseSnapshot(changedKeys);
+    this._snapshotRefreshInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this._snapshotRefreshInFlight === run)
+        this._snapshotRefreshInFlight = null;
+      if (this._snapshotRefreshQueued) {
+        const queuedKeys = this._snapshotRefreshQueuedKeys;
+        const resolveQueued = this._snapshotRefreshQueuedResolve;
+        this._snapshotRefreshQueued = false;
+        this._snapshotRefreshQueuedKeys = [];
+        this._snapshotRefreshQueuedPromise = null;
+        this._snapshotRefreshQueuedResolve = null;
+        void this.refreshBaseSnapshot(queuedKeys).then(
+          (value) => resolveQueued?.(value ?? null),
+          () => resolveQueued?.(this._baseSnapshotCache ?? null)
+        );
+      }
+    }
+  }
+
+  private async _runRefreshBaseSnapshot(
     changedKeys: string[] = []
   ): Promise<BaseTableSnapshotDto | null> {
-    const readId = ++this._baseReadId;
+    const readId = (this._baseReadId || 0) + 1;
+    this._baseReadId = readId;
     try {
       const snap = await this.getClient().getBaseTableSnapshot();
       if (this._unloaded || readId < this._baseAppliedReadId)
         return this._baseSnapshotCache;
       this._baseAppliedReadId = readId;
       this._baseSnapshotCache = snap;
-      if (typeof snap?.seq === "number") {
-        this._lastStateSeq = snap.seq;
+      const snapSeq =
+        typeof snap?.seq === "number" &&
+        Number.isFinite(snap.seq) &&
+        snap.seq >= 0
+          ? snap.seq
+          : null;
+      let retainPending = false;
+      if (snapSeq !== null) {
+        this._lastStateSeq = snapSeq;
+        const pending = this._pendingStateSeq;
+        if (pending !== null) {
+          if (pending > snapSeq) retainPending = true;
+          else this._pendingStateSeq = null;
+        }
+      } else if (this._pendingStateSeq !== null) {
+        this._lastStateSeq = this._pendingStateSeq;
+        this._pendingStateSeq = null;
       }
+      if (this._pendingStateSeq === null) this._stateSeqRetryAttempt = 0;
       this._emitStateChanged(changedKeys, true);
+      if (retainPending) this._scheduleStateSeqRetry();
       return snap;
-    } catch {
-      return this._baseSnapshotCache;
+    } catch (err) {
+      this._logBackgroundError("refreshBaseSnapshot", err);
+      if (
+        this._pendingStateSeq !== null &&
+        this._pendingStateSeq !== this._lastStateSeq
+      ) {
+        this._scheduleStateSeqRetry();
+      }
+      return this._baseSnapshotCache ?? null;
     }
+  }
+
+  private _logBackgroundError(scope: string, err: unknown): void {
+    logBackgroundError(this, scope, err);
+  }
+
+  getLastBackgroundError() {
+    return this._lastBackgroundError ?? null;
+  }
+
+  private _refreshBaseSnapshotLogged(
+    changedKeys: string[] = [],
+    scope = "refreshBaseSnapshot"
+  ) {
+    return refreshBaseSnapshotLogged(this, changedKeys, scope);
+  }
+
+  private _readObservedStateSeq(seqFile: string): number {
+    const parsed = JSON.parse(fs.readFileSync(seqFile, "utf-8")) as {
+      seq?: unknown;
+    };
+    const seq = parsed?.seq;
+    if (typeof seq !== "number" || !Number.isFinite(seq) || !(seq >= 0)) {
+      throw new Error(`invalid state-seq: ${String(seq)}`);
+    }
+    return seq;
+  }
+
+  private _scheduleStateSeqRetry(): void {
+    if (this._unloaded || !this._stateSeqFile || this._stateSeqTimer) return;
+    const delays = [100, 200, 400, 800, 1600];
+    const attempt = this._stateSeqRetryAttempt || 0;
+    if (attempt >= delays.length) return;
+    const delay = delays[attempt];
+    this._stateSeqRetryAttempt = attempt + 1;
+    this._stateSeqTimer = setTimeout(() => {
+      this._stateSeqTimer = null;
+      this._attemptStateSeqRead(0);
+    }, delay);
+  }
+
+  private _scheduleStateSeqDebounce(): void {
+    if (this._unloaded || !this._stateSeqFile) return;
+    if (this._stateSeqTimer) clearTimeout(this._stateSeqTimer);
+    this._stateSeqRetryAttempt = 0;
+    const isBatchBusy =
+      this._ocrRunning ||
+      this._autoSyncRunning ||
+      (this._daemonJobs?.size ?? 0) > 0;
+    const delayMs = isBatchBusy ? 600 : 150;
+    this._stateSeqTimer = setTimeout(() => {
+      this._stateSeqTimer = null;
+      this._attemptStateSeqRead(0);
+    }, delayMs);
+  }
+
+  private _attemptStateSeqRead(attempt: number): void {
+    if (this._unloaded || !this._stateSeqFile) return;
+    const seqFile = this._stateSeqFile;
+    let seq: number;
+    try {
+      seq = this._readObservedStateSeq(seqFile);
+    } catch (err) {
+      this._logBackgroundError("state-seq.read", err);
+      const delays = [100, 200, 400, 800, 1600];
+      if (attempt >= delays.length) {
+        // Final state file never became readable: fall back to the snapshot
+        // authority and let the periodic reconcile retry later.
+        this._pendingStateSeq = null;
+        this._stateSeqRetryAttempt = 0;
+        try {
+          this.getClient()?.invalidateCache?.();
+        } catch (invalidateErr) {
+          this._logBackgroundError("state-seq.invalidateCache", invalidateErr);
+        }
+        void this._refreshBaseSnapshotLogged([], "state-seq.read-exhausted");
+        return;
+      }
+      if (this._stateSeqTimer) clearTimeout(this._stateSeqTimer);
+      this._stateSeqTimer = setTimeout(() => {
+        this._stateSeqTimer = null;
+        this._attemptStateSeqRead(attempt + 1);
+      }, delays[attempt]);
+      return;
+    }
+    if (seq === this._lastStateSeq && this._pendingStateSeq === null) return;
+    const pending = this._pendingStateSeq;
+    this._pendingStateSeq = pending === null ? seq : Math.max(pending, seq);
+    try {
+      this.getClient()?.invalidateCache?.();
+    } catch (err) {
+      this._logBackgroundError("state-seq.invalidateCache", err);
+    }
+    void this._refreshBaseSnapshotLogged([], "state-seq.refresh");
+  }
+
+  private _reconcileStateSeq(): void {
+    this._attemptStateSeqRead(0);
+  }
+
+  private _ensureStateSeqReconciliation(): void {
+    if (this._unloaded) return;
+    if (!this._stateSeqReconcileTimer) {
+      this._stateSeqReconcileTimer = setInterval(
+        () => this._reconcileStateSeq(),
+        15000
+      );
+      const timer = this._stateSeqReconcileTimer as unknown as {
+        unref?: () => void;
+      };
+      timer?.unref?.();
+    }
+    if (this._stateSeqFocusHandler) return;
+    const handler = () => this._reconcileStateSeq();
+    const doc =
+      this._statusBarEl?.ownerDocument ??
+      (typeof document !== "undefined" ? document : null);
+    const win =
+      doc?.defaultView ?? (typeof window !== "undefined" ? window : null);
+    if (win && typeof win.addEventListener === "function") {
+      win.addEventListener("focus", handler);
+      this._stateSeqFocusTarget = win;
+      this._stateSeqFocusHandler = handler;
+    } else if (doc && typeof this.registerDomEvent === "function") {
+      (
+        this as unknown as {
+          registerDomEvent: (el: unknown, ev: string, cb: () => void) => void;
+        }
+      ).registerDomEvent(doc, "focus", handler);
+      this._stateSeqFocusHandler = handler;
+    }
+  }
+
+  private _stopStateSeqWatcher(): void {
+    if (this._stateSeqTimer) {
+      clearTimeout(this._stateSeqTimer);
+      this._stateSeqTimer = null;
+    }
+    if (this._stateSeqReconcileTimer) {
+      clearInterval(this._stateSeqReconcileTimer);
+      this._stateSeqReconcileTimer = null;
+    }
+    if (this._stateSeqFocusTarget && this._stateSeqFocusHandler) {
+      try {
+        this._stateSeqFocusTarget.removeEventListener(
+          "focus",
+          this._stateSeqFocusHandler
+        );
+      } catch {
+        // ignore focus listener removal errors
+      }
+    }
+    this._stateSeqFocusTarget = null;
+    this._stateSeqFocusHandler = null;
+    try {
+      this._stateSeqWatcher?.close?.();
+    } catch {
+      // ignore watcher close errors
+    }
+    this._stateSeqWatcher = null;
+    this._stateSeqFile = null;
   }
 
   triggerManualSync(): void {
@@ -4747,47 +5075,19 @@ export default class PaperForgePlugin extends Plugin {
     }
     if (!indexesDir || !fs.existsSync(indexesDir)) return;
     const seqFile = path.join(indexesDir, ".state-seq.json");
-    let retried = false;
-    const scheduleRefresh = () => {
-      if (this._stateSeqTimer) clearTimeout(this._stateSeqTimer);
-      retried = false;
-      const isBatchBusy =
-        this._ocrRunning ||
-        this._autoSyncRunning ||
-        (this._daemonJobs?.size ?? 0) > 0;
-      const delayMs = isBatchBusy ? 600 : 150;
-      const attempt = () => {
-        this._stateSeqTimer = null;
-        try {
-          if (!fs.existsSync(seqFile)) throw new Error("state-seq missing");
-          const { seq } = JSON.parse(fs.readFileSync(seqFile, "utf-8")) as {
-            seq?: unknown;
-          };
-          retried = false;
-          if (typeof seq !== "number" || seq === this._lastStateSeq) return;
-          // The last-write-only signal cannot describe every changed row.
-          this.getClient().invalidateCache();
-          void this.refreshBaseSnapshot().catch(() => undefined);
-        } catch {
-          // Transient partial/locked read during atomic replace: retry once
-          // so the final state update is not lost forever.
-          if (!retried && !this._unloaded) {
-            retried = true;
-            this._stateSeqTimer = setTimeout(attempt, 400);
-          }
-        }
-      };
-      this._stateSeqTimer = setTimeout(attempt, delayMs);
-    };
+    this._stateSeqFile = seqFile;
     try {
       this._stateSeqWatcher = fs.watch(indexesDir, (_event, filename) => {
         if (!filename || filename === ".state-seq.json") {
-          scheduleRefresh();
+          this._scheduleStateSeqDebounce();
         }
       });
-    } catch {
+    } catch (err) {
       this._stateSeqWatcher = null;
+      this._logBackgroundError("state-seq.watch", err);
     }
+    this._ensureStateSeqReconciliation();
+    this._scheduleStateSeqDebounce();
   }
 
   private _startAgentSessionsWatcher(): void {
@@ -5408,16 +5708,7 @@ export default class PaperForgePlugin extends Plugin {
       clearInterval(this._pollTimer);
       this._pollTimer = null;
     }
-    if (this._stateSeqTimer) {
-      clearTimeout(this._stateSeqTimer);
-      this._stateSeqTimer = null;
-    }
-    try {
-      this._stateSeqWatcher?.close?.();
-    } catch {
-      // ignore watcher close errors
-    }
-    this._stateSeqWatcher = null;
+    this._stopStateSeqWatcher();
     if (this._agentSessionsWatchTimer) {
       clearTimeout(this._agentSessionsWatchTimer);
       this._agentSessionsWatchTimer = null;

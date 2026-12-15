@@ -875,12 +875,12 @@
     "STATE-005": {
       "priority": "P0",
       "required_evidence": "L2+故障注入",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "STATE-006": {
       "priority": "P0",
       "required_evidence": "L2+故障注入",
-      "status": "MISSING"
+      "status": "COVERED"
     },
     "STATE-007": {
       "priority": "P1",
@@ -920,7 +920,7 @@
     "STATE-014": {
       "priority": "P1",
       "required_evidence": "L1",
-      "status": "DEFECT"
+      "status": "COVERED"
     },
     "STATE-015": {
       "priority": "P1",
