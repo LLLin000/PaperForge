@@ -105,19 +105,19 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 契约总数 | 226 |
 | 领域数 | 15 |
 | Priority P0 / P1 / P2 | 100 / 118 / 8 |
-| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 122 / 91 / 12 / 0 / 1 |
+| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 119 / 96 / 10 / 0 / 1 |
 
 | 领域 | 代码 | 契约数 | COVERED | PARTIAL | MISSING | DEFECT | RULE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 运行时、安装与升级 | `RT` | 16 | 8 | 8 | 0 | 0 | 0 |
 | 配置、凭据与设置 | `CFG` | 13 | 6 | 6 | 1 | 0 | 0 |
-| 文献库同步、索引与 Base | `LIB` | 18 | 13 | 5 | 0 | 0 | 0 |
+| 文献库同步、索引与 Base | `LIB` | 18 | 12 | 6 | 0 | 0 | 0 |
 | Companion、搜索与导航 UI | `UI` | 16 | 7 | 9 | 0 | 0 | 0 |
-| 引用与写作 | `CITE` | 9 | 6 | 3 | 0 | 0 | 0 |
-| PDF 阅读器与无损批注 | `PDF` | 18 | 13 | 4 | 1 | 0 | 0 |
-| 深读、Living Memory 与研究记录 | `READ` | 12 | 8 | 3 | 1 | 0 | 0 |
+| 引用与写作 | `CITE` | 9 | 5 | 4 | 0 | 0 | 0 |
+| PDF 阅读器与无损批注 | `PDF` | 18 | 12 | 5 | 1 | 0 | 0 |
+| 深读、Living Memory 与研究记录 | `READ` | 12 | 8 | 4 | 0 | 0 | 0 |
 | OCR 管线、对象与渲染 | `OCR` | 20 | 14 | 6 | 0 | 0 | 0 |
-| Memory DB、Embedding 与检索 | `MEM` | 18 | 10 | 6 | 2 | 0 | 0 |
+| Memory DB、Embedding 与检索 | `MEM` | 18 | 10 | 7 | 1 | 0 | 0 |
 | Agent / MCP / Skills | `AGT` | 15 | 4 | 10 | 1 | 0 | 0 |
 | 存储、归属、迁移与恢复 | `STO` | 15 | 9 | 5 | 1 | 0 | 0 |
 | 跨进程状态、可靠性与并发 | `STATE` | 15 | 8 | 7 | 0 | 0 | 0 |
@@ -186,9 +186,9 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | LIB-009 | repair 修复分歧笔记时保留用户手写并只修生成区块 | P0 | L1/L2 | auto(L1) tests/test_base_preservation.py；auto(L2) tests/e2e/test_status_doctor_repair.py | COVERED | — |
 | LIB-010 | prune/孤立资产清理不误删仍被引用或有价值的文件 | P0 | L2+故障注入 | auto(L2+故障注入) tests/test_rc1_data_safety.py；auto(L1) tests/unit/worker/test_prune.py | COVERED | — |
 | LIB-011 | 文献状态计数与仪表盘/侧栏显示一致，不虚报 OCR/索引数 | P1 | L1 | auto(L1) paperforge/plugin/tests/dashboard-runtime.test.ts | COVERED | — |
-| LIB-012 | 文件浏览器多选 .md/.pdf 右键批量 OCR 菜单出现且仅处理所选 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；run(L3) 2026-12-15 real workspace files-menu with two real TFiles @ commit 58e32beade | PARTIAL | workspace files-menu 事件与真实 TFile 已覆盖；真实文件浏览器 DOM 多选右键原生菜单点击仍需人工复核 |
+| LIB-012 | 文件浏览器多选 .md/.pdf 右键批量 OCR 菜单出现且仅处理所选 | P1 | L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/client/main-ocr-run-cutover.test.ts；run(L3) 2026-12-15 real workspace files-menu with two real TFiles @ commit 58e32beade | PARTIAL | 已覆盖混合 .md/.pdf 去重、wikilink pdf_path 与原生单文件菜单；真实文件浏览器 DOM 多选右键原生菜单点击仍需人工复核 |
 | LIB-013 | 编辑器右键菜单 Insert Citation 仅 Markdown 上下文出现，其它上下文不污染 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
-| LIB-014 | open-hub/open-companion 深链定位单篇/库界面正确 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2.0.36 真机冒烟 @ commit 90c986c1 | COVERED | — |
+| LIB-014 | open-hub/open-companion 深链定位单篇/库界面正确 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts；run(L3) 2026-12-15 real-host target=open-companion citation-key focus and target=search query @ commit ed964710 | PARTIAL | 伴读 bootstrap 等待已修复，真机冒烟通过；Owner Windows Obsidian 复测待确认 |
 | LIB-015 | 相关论文/谱系关系计算与展示可追溯且不产生幻觉引用 | P1 | L1/L2 | auto(L1) paperforge/plugin/tests/ds3-related-papers.test.ts；auto(L1) tests/test_lineage.py | COVERED | — |
 | LIB-016 | 领域/分类归类与筛选一致，跨领域同名不误配 | P1 | L2 | auto(L2) tests/e2e/test_multi_domain_sync.py | COVERED | — |
 | LIB-017 | 搜索（标题/作者/摘要）与 Quick Switcher 结果准确、延迟可接受 | P0 | L1+benchmark | auto(L1) paperforge/plugin/tests/quick-switcher.test.ts；bench(L2) paperforge/plugin/tests/perf-benchmark.test.ts | COVERED | — |
@@ -226,7 +226,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | CITE-005 | 编辑器右键 Insert Citation 只在 Markdown 上下文添加 | P1 | L1 | auto(L1) paperforge/plugin/tests/commands.test.ts | COVERED | — |
 | CITE-006 | 快照为空时自动刷新后再补全；无结果有空态提示 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | 无结果反馈/冷启动体验待真机确认 |
 | CITE-007 | sync/state-seq/daemon 事件后补全数据及时刷新 | P1 | L2 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts | PARTIAL | 事件时序/快照陈旧未专项测试 |
-| CITE-008 | 方向键选择、Tab/Enter 接受、Esc 关闭等键盘交互符合预期 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts；run(L3) 2026-12-15 real editor Tab accepts suggestion, closes popover, inserts token with cursor @ commit 1e2c465a | COVERED | — |
+| CITE-008 | 方向键选择、Tab/Enter 接受、Esc 关闭等键盘交互符合预期 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts；run(L3) 2026-12-15 real-host first-use [@ popup 15 items, ArrowDown selection, Tab/Enter insert+close @ commit ed964710 | PARTIAL | 首次快照未就绪导致空弹层已通过预热/加载态修复，真机冒烟通过；Owner Windows Obsidian 复测待确认 |
 | CITE-009 | 中文 IME 组合输入期间不抢事件、不破坏候选输入 | P1 | L3 | auto(L1) paperforge/plugin/tests/citation-suggest.test.ts；run(L3) 2026-12-15 real Chromium Input.imeSetComposition guard, resume after commit @ commit 0455541b | PARTIAL | Chromium 真实 IME composition 输入管线已验证；物理系统中文输入法人工验收仍待补 |
 
 ### 2.6 PDF 阅读器与无损批注（PDF）
@@ -243,7 +243,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | PDF-008 | 批注增改删写入 annotations.jsonl 无损事件持久化，重启不丢 | P0 | L2 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) tests/test_annotations_evidence_engine.py；auto(L2) tests/unit/test_annotations_service.py；run(L3) 2026-12-15 real-host restart restore @ commit 1e2c465a | COVERED | — |
 | PDF-009 | 3 级 PDF grounding 与证据链可追溯（文本/区域/截图） | P0 | L1/L2 | auto(L1) tests/test_annotations_evidence_engine.py；auto(L1) tests/test_ocr_evidence.py | COVERED | — |
 | PDF-010 | 侧栏批注列表/筛选/跳页/闪目标定位正确 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 真实大量批注下定位未覆盖 |
-| PDF-011 | open-pdf?page=&ann= 深链定位正确；异常 ann 不抛错 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；run(L3) 2026-12-15 real-host target=open-pdf page+ann locates annotation @ commit 0d4cb98b | COVERED | — |
+| PDF-011 | open-pdf?page=&ann= 深链定位正确；异常 ann 不抛错 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/commands.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator-upgrade.test.ts；run(L3) 2026-12-15 real-host target=open-pdf page=2 lands page 2 @ commit ed964710 | PARTIAL | 新增加载后 ann 页优先/旧 page 不再二次覆盖；真实带批注 PDF 的 Owner 复测与异常 ann 真机确认待补 |
 | PDF-012 | 文本选择不跨栏污染、复制/高亮选区文本准确 | P0 | L1 | auto(L1) paperforge/plugin/tests/pdf-selection-engine.test.ts | COVERED | — |
 | PDF-013 | 阅读进度/当前页保存与同步 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator-upgrade.test.ts | COVERED | — |
 | PDF-014 | 富文本/Markdown 渲染（公式、表格、图）在 PDF 旁注/笔记中正确显示 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-rich-render.test.ts | PARTIAL | 真实字体/主题未全覆盖 |
@@ -265,7 +265,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | READ-007 | 资产升级卡片/UI 正确提示与执行 | P2 | L1 | auto(L1) paperforge/plugin/tests/ds4-asset-upgrade-ui.test.ts | COVERED | — |
 | READ-008 | 历史版本恢复（version restore）安全、不覆盖最新错误 | P1 | L2 | auto(L2) tests/harness/test_d07_version_restore.py | COVERED | — |
 | READ-009 | Deep Search 会话、证据列表、相关论文展示可溯源 | P1 | L1 | auto(L1) paperforge/plugin/tests/deep-search-ux.test.ts；auto(L1) paperforge/plugin/tests/ds2-evidence-ui.test.ts | COVERED | — |
-| READ-010 | 中文/混合语言深读检索结果质量与召回可接受 | P2 | L1+语料 | — | MISSING | 人工/评估集缺口 |
+| READ-010 | 中文/混合语言深读检索结果质量与召回可接受 | P2 | L1+语料 | auto(L1) tests/test_crosslingual_bridge.py；auto(L1) tests/test_e2e_embed_retrieve.py；run(L2) 2026-12-15 972-paper real-vault CJK query via GTE title bridge surfaced English evidence @ commit 9a56bac7 | PARTIAL | 已加入非阻塞 GTE 标题桥接与真实通道诊断；30 组中英等价查询的 Recall@K/MRR/nDCG 评估仍未固化 |
 | READ-011 | 用户自定义记忆字段/备注不被系统重置覆盖 | P1 | L1 | auto(L1) paperforge/plugin/tests/living-memory-and-reset.test.ts | PARTIAL | 组合边界未覆盖 |
 | READ-012 | 研究记录/诊断不含敏感原始病历或凭据（隐私脱敏） | P0 | L1 | auto(L1) paperforge/plugin/tests/ocr-diagnostic-privacy.test.ts | PARTIAL | 仅覆盖 OCR 诊断路径 |
 
@@ -275,7 +275,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | --- | --- | --- | --- | --- | --- | --- |
 | OCR-001 | OCR 提交/批轮询/并发/取消/恢复/重试与 Paddle 异步协议一致 | P0 | L2 | auto(L2) tests/harness/test_d04_ocr_stop.py；auto(L2) tests/e2e/test_ocr_e2e.py | COVERED | — |
 | OCR-002 | OCR 范围安全：只处理用户选择范围，不越界扫描/写入 | P0 | L1 | auto(L1) tests/cli/test_ocr_scope_safety.py | COVERED | — |
-| OCR-003 | OCR 进度/状态 NDJSON 契约与 UI 展示一致 | P0 | L1 | auto(L1) tests/cli/test_ocr_progress_contracts.py | COVERED | — |
+| OCR-003 | OCR 进度/状态 NDJSON 契约与 UI 展示一致 | P0 | L1 | auto(L1) tests/cli/test_ocr_progress_contracts.py；auto(L1) tests/test_ocr_poll_phases.py | COVERED | — |
 | OCR-004 | OCR 版本/redo/rebuild/冲突检测与解析可用且可追溯 | P0 | L2 | auto(L2) tests/harness/test_d05_ocr_redo.py；auto(L1) tests/test_ocr_conflicts.py | COVERED | — |
 | OCR-005 | canonical blocks.raw.jsonl/derived 写入与 result-hash 契约稳定 | P0 | L1 | auto(L1) tests/test_ocr_hash_contract.py；auto(L1) tests/test_ocr_artifacts.py | COVERED | — |
 | OCR-006 | V3 阶段顺序不可破坏（raw→structured→pre_match→match→post_match→writeback→inventory→objects→render） | P0 | L1+语料 | auto(L1) tests/test_ocr_object_writeback.py；auto(L1) tests/test_ocr_layout_first_regressions.py | PARTIAL | 结构变更需代表性语料 diff 对照并固化 |
@@ -312,7 +312,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | MEM-012 | 混合检索 BM25 + vec0 RRF、过滤与分层检索正确 | P0 | L1/L2 | auto(L2) tests/test_e2e_embed_retrieve.py；auto(L1) tests/test_e2e_embed_retrieve.py | COVERED | — |
 | MEM-013 | paperforge_retrieve 检索结果带可溯源证据，不编造 | P0 | L2 | auto(L2) tests/test_e2e_embed_retrieve.py；auto(L1) tests/test_fast_query_embedding.py | COVERED | — |
 | MEM-014 | 检索 topK/阈值/空结果/超时/降级行为稳定 | P1 | L1 | auto(L1) tests/test_embed_eligibility.py | PARTIAL | 边界阈值与超时测试需补充 |
-| MEM-015 | 中文检索/FTS 分词查询行为符合预期 | P2 | L1+语料 | — | MISSING | 无专项测试/评估语料 |
+| MEM-015 | 中文检索/FTS 分词查询行为符合预期 | P2 | L1+语料 | auto(L1) tests/test_crosslingual_bridge.py；run(L2) 2026-12-15 972-paper real-vault CJK query with bridge and degraded route diagnostics @ commit 9a56bac7 | PARTIAL | 中文 FTS LIKE/桥接通道已有测试；多领域 30 组语料评估尚未完成 |
 | MEM-016 | 动态表列读取（table_columns）在 ALTER/替换库后返回最新且无负收益缓存 | P0 | L1 | auto(L1) crates/paperforge-daemon/src/query_ops.rs | COVERED | — |
 | MEM-017 | 上下文包（paper_context）包含结构/全文/批注/记忆卡并可溯源 | P1 | L1/L2 | auto(L1) tests/unit/memory/test_context.py；auto(L2) tests/integration/test_memory_workflow.py | PARTIAL | 需定位到 context pack 专项用例 |
 | MEM-018 | 迁移前自动备份，失败不损坏现行库且可回退 | P0 | L2+故障注入 | auto(L2) tests/integration/test_migration_multi_step_journeys.py；auto(L2) tests/chaos/test_migration_stateful_fuzz.py | COVERED | — |

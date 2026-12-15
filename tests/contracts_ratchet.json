@@ -215,7 +215,7 @@
     "LIB-014": {
       "priority": "P1",
       "required_evidence": "L1/L3",
-      "status": "COVERED"
+      "status": "PARTIAL"
     },
     "LIB-015": {
       "priority": "P1",
@@ -355,7 +355,7 @@
     "CITE-008": {
       "priority": "P1",
       "required_evidence": "L3",
-      "status": "COVERED"
+      "status": "PARTIAL"
     },
     "CITE-009": {
       "priority": "P1",
@@ -415,7 +415,7 @@
     "PDF-011": {
       "priority": "P1",
       "required_evidence": "L1/L3",
-      "status": "COVERED"
+      "status": "PARTIAL"
     },
     "PDF-012": {
       "priority": "P0",
@@ -500,7 +500,7 @@
     "READ-010": {
       "priority": "P2",
       "required_evidence": "L1+语料",
-      "status": "MISSING"
+      "status": "PARTIAL"
     },
     "READ-011": {
       "priority": "P1",
@@ -685,7 +685,7 @@
     "MEM-015": {
       "priority": "P2",
       "required_evidence": "L1+语料",
-      "status": "MISSING"
+      "status": "PARTIAL"
     },
     "MEM-016": {
       "priority": "P0",
