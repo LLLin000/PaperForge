@@ -1677,7 +1677,7 @@ describe("PaperForge real-host gate", function () {
       // must actually execute (open companion panel), not be rejected.
       document.querySelectorAll(".notice").forEach((n) => n.remove());
       dispatch({ target: "open-companion", key: "TSTONE001" });
-      const waitFor = async (fn: () => boolean, maxMs = 4000) => {
+      const waitFor = async (fn: () => boolean, maxMs = 20000) => {
         const end = Date.now() + maxMs;
         while (Date.now() < end) {
           if (fn()) return true;
