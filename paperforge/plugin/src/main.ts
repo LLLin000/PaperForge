@@ -149,6 +149,8 @@ export function computeSkillSyncSignature(input: {
   return `${input.pluginVersion}:${fp(input.hubSkillMd)}:${fp(input.agentInstalls)}`;
 }
 
+export const MAX_PROTOCOL_PAGE = 100000;
+
 /** Sanitize untrusted `obsidian://paperforge?...` URI params before use. */
 export function sanitizePaperForgeProtocolParams(
   params: { [key: string]: unknown } | null | undefined
@@ -158,6 +160,7 @@ export function sanitizePaperForgeProtocolParams(
   query: string;
   page: number | undefined;
   annId: string | undefined;
+  issues: string[];
 } {
   const clean = (v: unknown, max: number): string =>
     String(v ?? "")
@@ -172,18 +175,62 @@ export function sanitizePaperForgeProtocolParams(
   const action = clean(params?.action, 64);
   const key = clean(params?.key, 128);
   const query = clean(params?.q ?? params?.query, 512);
-  const rawPage = params?.page;
-  const pageNum =
-    rawPage === undefined || rawPage === null || rawPage === ""
-      ? NaN
-      : Number(rawPage);
+  const issues: string[] = [];
+  const pageRaw = clean(params?.page, 32);
+  const pageDigits = /^[0-9]+$/.test(pageRaw) ? Number(pageRaw) : NaN;
   const page =
-    Number.isFinite(pageNum) && Math.trunc(pageNum) > 0
-      ? Math.trunc(pageNum)
+    Number.isSafeInteger(pageDigits) &&
+    pageDigits > 0 &&
+    pageDigits <= MAX_PROTOCOL_PAGE
+      ? pageDigits
       : undefined;
+  if (pageRaw.length > 0 && page === undefined) issues.push("page");
   const annRaw = clean(params?.ann, 128);
-  const annId = /^[A-Za-z0-9_-]+$/.test(annRaw) ? annRaw : undefined;
-  return { action, key, query, page, annId };
+  const annId =
+    annRaw.length > 0 && /^[A-Za-z0-9_-]+$/.test(annRaw) ? annRaw : undefined;
+  if (annRaw.length > 0 && annId === undefined) issues.push("ann");
+  return { action, key, query, page, annId, issues };
+}
+
+/** Explicit success contract for daemon `skill-sync-all` data payload. */
+export function isSkillSyncResponseSuccessful(res: unknown): boolean {
+  if (!res || typeof res !== "object" || Array.isArray(res)) return false;
+  const r = res as Record<string, unknown>;
+  if (r.ok === false) return false;
+  if (r.hub_exists !== true) return false;
+  if (typeof r.hub_digest !== "string" || r.hub_digest.length === 0)
+    return false;
+  if (!Array.isArray(r.errors) || r.errors.length > 0) return false;
+  for (const key of [
+    "updated",
+    "up_to_date",
+    "customized_preserved",
+    "pruned",
+    "total_registered",
+  ]) {
+    const value = r[key];
+    if (!Number.isInteger(value) || (value as number) < 0) return false;
+  }
+  return true;
+}
+
+/** Persist the skill-sync signature only when the daemon response is explicit success. */
+export function persistSkillSyncSignatureIfSuccessful(params: {
+  res: unknown;
+  sigFile: string;
+  sig: string;
+}): boolean {
+  if (!isSkillSyncResponseSuccessful(params.res)) return false;
+  try {
+    fs.writeFileSync(
+      params.sigFile,
+      JSON.stringify({ sig: params.sig }),
+      "utf-8"
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export interface ActiveBackgroundTask {
@@ -2415,25 +2462,31 @@ export default class PaperForgePlugin extends Plugin {
             void this.getClient()
               .skillSyncAll()
               .then((res) => {
-                // Persist the signature only on success (hub present);
-                // failure leaves it stale so the next startup retries.
-                if (
-                  res?.hub_exists === false ||
-                  res?.ok === false ||
-                  (Array.isArray(res?.errors) && res.errors.length > 0)
-                )
-                  return;
-                try {
-                  fs.writeFileSync(
-                    skillSyncSigFile,
-                    JSON.stringify({ sig: wantSkillSig }),
-                    "utf-8"
+                // Persist the signature only on an explicit success schema;
+                // failure/anomalous responses leave it stale for next startup.
+                if (!isSkillSyncResponseSuccessful(res)) {
+                  this._logBackgroundError(
+                    "skillSyncAll.invalid-response",
+                    new Error(
+                      "skill-sync-all returned an unsuccessful or unexpected response"
+                    )
                   );
-                } catch {
-                  // non-fatal cache write
+                  return;
+                }
+                if (
+                  !persistSkillSyncSignatureIfSuccessful({
+                    res,
+                    sigFile: skillSyncSigFile,
+                    sig: wantSkillSig,
+                  })
+                ) {
+                  this._logBackgroundError(
+                    "skillSyncAll.write-signature",
+                    new Error("failed to persist skill sync signature")
+                  );
                 }
               })
-              .catch(() => undefined);
+              .catch((err) => this._logBackgroundError("skillSyncAll", err));
           }
         };
 
@@ -4532,31 +4585,93 @@ export default class PaperForgePlugin extends Plugin {
           query,
           page,
           annId,
+          issues,
         } = sanitizePaperForgeProtocolParams(params);
-        if (act === "open-pdf" && key) {
-          void this.openPaperPdf(key, { page, annId }).catch((err) =>
-            logBackgroundError(this, "protocol.open-pdf", err)
+        const validActions: Record<string, true> = {
+          "open-pdf": true,
+          "open-split": true,
+          "open-hub": true,
+          "open-companion": true,
+          search: true,
+        };
+        if (!act || validActions[act] !== true) {
+          const msg = t("protocol_invalid_action").replace(
+            "{action}",
+            act || "(empty)"
           );
-        } else if (act === "open-split" && key) {
+          logBackgroundError(
+            this,
+            "protocol.invalid-action",
+            new Error(`unknown protocol action: ${act || "<empty>"}`)
+          );
+          new Notice(msg, 5000);
+          return;
+        }
+        if (issues.length > 0) {
+          const detail = issues.join(", ");
+          logBackgroundError(
+            this,
+            "protocol.invalid-params",
+            new Error(`invalid protocol parameters: ${detail}`)
+          );
+          new Notice(
+            t("protocol_invalid_param").replace("{param}", detail),
+            5000
+          );
+        }
+        const pluginRef = this as unknown as Parameters<
+          typeof PaperForgeStatusView.open
+        >[0];
+        const reportActionError = (scope: string, err: unknown) => {
+          logBackgroundError(this, scope, err);
+          new Notice(
+            t("protocol_internal_error").replace(
+              "{detail}",
+              err instanceof Error ? err.message : String(err ?? "unknown")
+            ),
+            6000
+          );
+        };
+        if (act === "open-pdf") {
+          if (!key) {
+            logBackgroundError(
+              this,
+              "protocol.missing-key",
+              new Error("open-pdf requires key")
+            );
+            new Notice(t("protocol_missing_key"), 5000);
+            return;
+          }
+          void this.openPaperPdf(key, { page, annId }).catch((err) =>
+            reportActionError("protocol.open-pdf", err)
+          );
+        } else if (act === "open-split") {
+          if (!key) {
+            logBackgroundError(
+              this,
+              "protocol.missing-key",
+              new Error("open-split requires key")
+            );
+            new Notice(t("protocol_missing_key"), 5000);
+            return;
+          }
           void this.openPaperSplitReading(key).catch((err) =>
-            logBackgroundError(this, "protocol.open-split", err)
+            reportActionError("protocol.open-split", err)
           );
         } else if (act === "open-hub") {
           void this.openLiteratureBase().catch((err) =>
-            logBackgroundError(this, "protocol.open-hub", err)
+            reportActionError("protocol.open-hub", err)
           );
         } else if (act === "open-companion") {
           void PaperForgeStatusView.open(
-            this as any,
+            pluginRef,
             key ? { paperKey: key } : undefined
-          ).catch((err) =>
-            logBackgroundError(this, "protocol.open-companion", err)
-          );
+          ).catch((err) => reportActionError("protocol.open-companion", err));
         } else if (act === "search") {
           void PaperForgeStatusView.open(
-            this as any,
+            pluginRef,
             query ? { query } : undefined
-          ).catch((err) => logBackgroundError(this, "protocol.search", err));
+          ).catch((err) => reportActionError("protocol.search", err));
         }
       });
     }
@@ -4734,25 +4849,48 @@ export default class PaperForgePlugin extends Plugin {
       const snap = await this.getClient().getBaseTableSnapshot();
       if (this._unloaded || readId < this._baseAppliedReadId)
         return this._baseSnapshotCache;
-      this._baseAppliedReadId = readId;
-      this._baseSnapshotCache = snap;
       const snapSeq =
         typeof snap?.seq === "number" &&
         Number.isFinite(snap.seq) &&
         snap.seq >= 0
           ? snap.seq
           : null;
+      const pending = this._pendingStateSeq;
+      if (snapSeq !== null && snapSeq < this._lastStateSeq) {
+        // A lower seq is normally a stale cached response. Adopt it only when
+        // the file signal itself observed a reset (pending low-water mark);
+        // restored vaults / rebuilt indexes reset .state-seq.json to 0.
+        const resetObserved = pending !== null && pending <= snapSeq;
+        if (!resetObserved) {
+          this._logBackgroundError(
+            "state-seq.stale-snapshot",
+            new Error(
+              `snapshot seq ${snapSeq} is older than applied seq ${this._lastStateSeq}`
+            )
+          );
+          if (pending !== null && pending !== this._lastStateSeq) {
+            this._scheduleStateSeqRetry();
+          }
+          return this._baseSnapshotCache;
+        }
+      }
       let retainPending = false;
+      this._baseAppliedReadId = readId;
+      this._baseSnapshotCache = snap;
       if (snapSeq !== null) {
         this._lastStateSeq = snapSeq;
-        const pending = this._pendingStateSeq;
         if (pending !== null) {
           if (pending > snapSeq) retainPending = true;
           else this._pendingStateSeq = null;
         }
-      } else if (this._pendingStateSeq !== null) {
-        this._lastStateSeq = this._pendingStateSeq;
-        this._pendingStateSeq = null;
+      } else if (pending !== null) {
+        // Production snapshots always carry seq. If metadata is missing we
+        // may apply the data, but cannot confirm an observed pending seq.
+        this._logBackgroundError(
+          "state-seq.missing-snapshot-seq",
+          new Error("snapshot response is missing a valid seq")
+        );
+        retainPending = true;
       }
       if (this._pendingStateSeq === null) this._stateSeqRetryAttempt = 0;
       this._emitStateChanged(changedKeys, true);
@@ -4834,10 +4972,16 @@ export default class PaperForgePlugin extends Plugin {
       this._logBackgroundError("state-seq.read", err);
       const delays = [100, 200, 400, 800, 1600];
       if (attempt >= delays.length) {
-        // Final state file never became readable: fall back to the snapshot
-        // authority and let the periodic reconcile retry later.
-        this._pendingStateSeq = null;
-        this._stateSeqRetryAttempt = 0;
+        // Preserve a previously observed pending seq; when no observation
+        // exists, a reset to 0 is the legitimate "signal was removed/reset"
+        // case. Fall back to the snapshot authority and let periodic
+        // reconciliation retry later.
+        this._logBackgroundError(
+          "state-seq.read-exhausted",
+          err instanceof Error ? err : new Error(String(err))
+        );
+        if (this._pendingStateSeq === null) this._pendingStateSeq = 0;
+        this._stateSeqRetryAttempt = delays.length;
         try {
           this.getClient()?.invalidateCache?.();
         } catch (invalidateErr) {
@@ -4856,6 +5000,7 @@ export default class PaperForgePlugin extends Plugin {
     if (seq === this._lastStateSeq && this._pendingStateSeq === null) return;
     const pending = this._pendingStateSeq;
     this._pendingStateSeq = pending === null ? seq : Math.max(pending, seq);
+    this._stateSeqRetryAttempt = 0;
     try {
       this.getClient()?.invalidateCache?.();
     } catch (err) {

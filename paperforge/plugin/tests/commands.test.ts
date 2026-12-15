@@ -118,8 +118,11 @@ vi.mock("obsidian", () => {
 import { ACTIONS, VIEW_TYPE_UI_GALLERY } from "../src/constants";
 import PaperForgePlugin, {
   computeSkillSyncSignature,
+  isSkillSyncResponseSuccessful,
+  persistSkillSyncSignatureIfSuccessful,
   sanitizePaperForgeProtocolParams,
 } from "../src/main";
+import { resolvePaperForgeHomeDir } from "../src/client/paperforge-client";
 
 describe("ACTIONS", () => {
   it("has exactly 5 entries", () => {
@@ -557,6 +560,147 @@ describe("computeSkillSyncSignature", () => {
   });
 });
 
+describe("skillSync success contract", () => {
+  const okResponse = {
+    hub_exists: true,
+    hub_digest: "abc123",
+    hub_dir: "/tmp/hub",
+    updated: 1,
+    up_to_date: 2,
+    customized_preserved: 1,
+    pruned: 0,
+    total_registered: 4,
+    errors: [],
+  };
+
+  it("accepts only an explicit successful daemon schema", () => {
+    expect(isSkillSyncResponseSuccessful(okResponse)).toBe(true);
+    expect(isSkillSyncResponseSuccessful({ ...okResponse, updated: 0 })).toBe(
+      true
+    );
+    for (const bad of [
+      null,
+      undefined,
+      [],
+      {},
+      { ...okResponse, ok: false },
+      { ...okResponse, hub_exists: false },
+      { ...okResponse, hub_exists: undefined },
+      { ...okResponse, errors: ["one failed"] },
+      { ...okResponse, errors: undefined },
+      { ...okResponse, hub_digest: "" },
+      { ...okResponse, updated: "1" },
+      { ...okResponse, pruned: -1 },
+      { ...okResponse, total_registered: 1.5 },
+      { ...okResponse, customized_preserved: undefined },
+    ]) {
+      expect(isSkillSyncResponseSuccessful(bad)).toBe(false);
+    }
+  });
+
+  it("resolves a consistent PaperForge home from PAPERFORGE_HOME or the user home", () => {
+    const prev = process.env.PAPERFORGE_HOME;
+    try {
+      process.env.PAPERFORGE_HOME = path.join(os.tmpdir(), "pf-custom-home");
+      expect(resolvePaperForgeHomeDir("/unused")).toBe(
+        path.join(os.tmpdir(), "pf-custom-home")
+      );
+      delete process.env.PAPERFORGE_HOME;
+      expect(resolvePaperForgeHomeDir("/tmp/user-home")).toBe(
+        path.join("/tmp/user-home", ".paperforge")
+      );
+    } finally {
+      if (prev === undefined) delete process.env.PAPERFORGE_HOME;
+      else process.env.PAPERFORGE_HOME = prev;
+    }
+  });
+
+  it("writes the signature only for explicit success and leaves prior state intact on failure", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pf-skill-sig-"));
+    const sigFile = path.join(dir, ".skill-sync-sig.json");
+    try {
+      expect(
+        persistSkillSyncSignatureIfSuccessful({
+          res: { ...okResponse, errors: ["oops"] },
+          sigFile,
+          sig: "bad",
+        })
+      ).toBe(false);
+      expect(fs.existsSync(sigFile)).toBe(false);
+
+      expect(
+        persistSkillSyncSignatureIfSuccessful({
+          res: okResponse,
+          sigFile,
+          sig: "good-1",
+        })
+      ).toBe(true);
+      expect(JSON.parse(fs.readFileSync(sigFile, "utf-8")).sig).toBe("good-1");
+
+      expect(
+        persistSkillSyncSignatureIfSuccessful({
+          res: { ...okResponse, hub_exists: false },
+          sigFile,
+          sig: "good-2",
+        })
+      ).toBe(false);
+      expect(JSON.parse(fs.readFileSync(sigFile, "utf-8")).sig).toBe("good-1");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("protocol handler user-facing validation", () => {
+  it("notifies for unknown actions, missing keys and invalid params while logging scope", async () => {
+    const obsidianMod = await import("obsidian");
+    vi.mocked(obsidianMod.Notice).mockClear();
+    let handler: ((params: Record<string, string>) => void) | null = null;
+    const openPaperPdf = vi.fn(async () => undefined);
+    const plugin = Object.create(PaperForgePlugin.prototype) as any;
+    plugin._lastBackgroundError = null;
+    plugin.openPaperPdf = openPaperPdf;
+    plugin.addStatusBarItem = undefined;
+    plugin.registerObsidianProtocolHandler = vi.fn(
+      (_name: string, cb: (params: Record<string, string>) => void) => {
+        handler = cb;
+      }
+    );
+    plugin._setupEcosystemHooks();
+    expect(handler).toBeTruthy();
+
+    handler!({ action: "bogus" });
+    expect(openPaperPdf).not.toHaveBeenCalled();
+    expect(plugin.getLastBackgroundError()?.scope).toBe(
+      "protocol.invalid-action"
+    );
+
+    handler!({ action: "open-pdf" });
+    expect(plugin.getLastBackgroundError()?.scope).toBe("protocol.missing-key");
+
+    handler!({ action: "open-pdf", key: "K1", page: "3.9" });
+    expect(plugin.getLastBackgroundError()?.scope).toBe(
+      "protocol.invalid-params"
+    );
+    expect(openPaperPdf).toHaveBeenCalledWith("K1", {
+      page: undefined,
+      annId: undefined,
+    });
+
+    const notices = vi
+      .mocked(obsidianMod.Notice)
+      .mock.calls.map((c) => String(c[0]));
+    expect(notices.length).toBeGreaterThanOrEqual(3);
+    expect(notices.some((m) => /Unknown PaperForge link action/.test(m))).toBe(
+      true
+    );
+    expect(notices.some((m) => /missing a paper key/.test(m))).toBe(true);
+    expect(notices.some((m) => /Invalid|invalid.*page|page/i.test(m))).toBe(
+      true
+    );
+  });
+});
+
 describe("sanitizePaperForgeProtocolParams", () => {
   const ctrl = String.fromCharCode(0x00, 0x01, 0x1f, 0x7f);
 
@@ -594,20 +738,37 @@ describe("sanitizePaperForgeProtocolParams", () => {
     );
   });
 
-  it("requires a finite positive integer page", () => {
-    expect(sanitizePaperForgeProtocolParams({ page: "3.9" }).page).toBe(3);
-    expect(
-      sanitizePaperForgeProtocolParams({ page: "0" }).page
-    ).toBeUndefined();
-    expect(
-      sanitizePaperForgeProtocolParams({ page: "-2" }).page
-    ).toBeUndefined();
-    expect(
-      sanitizePaperForgeProtocolParams({ page: "abc" }).page
-    ).toBeUndefined();
-    expect(
-      sanitizePaperForgeProtocolParams({ page: "Infinity" }).page
-    ).toBeUndefined();
+  it("accepts only a strict positive decimal integer page within bounds", () => {
+    expect(sanitizePaperForgeProtocolParams({ page: "3" }).page).toBe(3);
+    expect(sanitizePaperForgeProtocolParams({ page: " 3 " }).page).toBe(3);
+    for (const bad of [
+      "3.9",
+      "1e3",
+      "0x10",
+      "1e100",
+      "0",
+      "-2",
+      "abc",
+      "Infinity",
+      "100001",
+      "01x",
+    ]) {
+      const out = sanitizePaperForgeProtocolParams({ page: bad });
+      expect(out.page, bad).toBeUndefined();
+      expect(out.issues, bad).toContain("page");
+    }
+    expect(sanitizePaperForgeProtocolParams({ page: "100000" }).page).toBe(
+      100000
+    );
+  });
+
+  it("reports invalid ann ids in issues without throwing", () => {
+    const bad = sanitizePaperForgeProtocolParams({ ann: 'x"]oops' });
+    expect(bad.annId).toBeUndefined();
+    expect(bad.issues).toContain("ann");
+    expect(sanitizePaperForgeProtocolParams({ ann: "Ann_1-2" }).issues).toEqual(
+      []
+    );
   });
 
   it("returns empty action for missing/blank params", () => {

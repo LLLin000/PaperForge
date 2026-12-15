@@ -6862,7 +6862,7 @@ export class PaperForgeStatusView extends ItemView {
           refreshBaseSnapshot?: () => Promise<unknown>;
           getBaseSnapshotCache?: () => BaseTableSnapshotDto | null;
         };
-        const resolvable =
+        let resolvable =
           !!view._findEntry?.(key) ||
           !!host.getBaseSnapshotCache?.()?.rows?.[key];
         if (!resolvable && typeof host.refreshBaseSnapshot === "function") {
@@ -6870,8 +6870,21 @@ export class PaperForgeStatusView extends ItemView {
           view._baseSnapshot =
             host.getBaseSnapshotCache?.() ?? view._baseSnapshot;
         }
+        resolvable =
+          !!view._findEntry?.(key) ||
+          !!host.getBaseSnapshotCache?.()?.rows?.[key];
+        if (!resolvable) {
+          const hostAny = plugin as unknown as {
+            _logBackgroundError?: (scope: string, err: unknown) => void;
+          };
+          hostAny._logBackgroundError?.(
+            "companion.target-not-found",
+            new Error(`paper key not in canonical index: ${key}`)
+          );
+        }
         // _renderPaperMode shows the localized dash_paper_not_found
-        // placeholder when the key is still unresolved after refresh.
+        // placeholder when the key is still unresolved after refresh (and the
+        // target-not-found failure is logged above for diagnostics).
         await view._detectAndSwitch({
           mode: "paper",
           filePath: null,

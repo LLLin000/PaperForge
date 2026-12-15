@@ -723,6 +723,14 @@ describe("PaperForgePdfView & hidden fulltext safety (Commit 2C)", () => {
     expect(progressFill.style.width).toBe("50%");
     expect(progressFill.getAttribute("aria-valuenow")).toBe("50");
 
+    // Out-of-range page requests clamp to the document bounds.
+    view.scrollToPage(999);
+    expect(view._currentPage).toBe(12);
+    expect(view._pageInputEl.value).toBe("12");
+    view.scrollToPage(-5);
+    expect(view._currentPage).toBe(1);
+    expect(view._pageInputEl.value).toBe("1");
+
     // Highlight dropdown closes on outside pointerdown
     const caret = view.contentEl.querySelector(
       '[data-pf-testid="pdf-highlight-menu-btn"]'

@@ -409,6 +409,84 @@ describe("state-seq final consistency", () => {
     expect(emitted).toHaveLength(1);
   });
 
+  it("does not confirm pending when the snapshot response has no valid seq", async () => {
+    let calls = 0;
+    const { plugin, seqFile } = createPlugin(async () => {
+      calls += 1;
+      if (calls === 1) return { updated_at: "", rows: { a: {} } };
+      return makeSnapshot(6);
+    });
+    fs.writeFileSync(seqFile, '{"seq":6}');
+    plugin._stateSeqFile = seqFile;
+
+    plugin._attemptStateSeqRead(0);
+    await flush();
+
+    expect(plugin._lastStateSeq).toBe(-1);
+    expect(plugin._pendingStateSeq).toBe(6);
+    expect(plugin._baseSnapshotCache).toEqual({
+      updated_at: "",
+      rows: { a: {} },
+    });
+    expect(warnScopes()).toContain("state-seq.missing-snapshot-seq");
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(plugin._lastStateSeq).toBe(6);
+    expect(plugin._pendingStateSeq).toBeNull();
+  });
+
+  it("rejects a newer request that returns an older snapshot seq instead of overwriting applied data", async () => {
+    let current = makeSnapshot(5, "new");
+    const { plugin, emitted } = createPlugin(async () => current);
+    const first = await plugin.refreshBaseSnapshot();
+    expect(first).toBe(current);
+    expect(plugin._lastStateSeq).toBe(5);
+    expect(emitted).toHaveLength(1);
+
+    current = makeSnapshot(3, "stale");
+    const stale = await plugin._runRefreshBaseSnapshot([]);
+    expect(stale).toBe(first);
+    expect(plugin._baseSnapshotCache).toBe(first);
+    expect(plugin._lastStateSeq).toBe(5);
+    expect(emitted).toHaveLength(1);
+    expect(warnScopes()).toContain("state-seq.stale-snapshot");
+  });
+
+  it("allows a legitimate sequence reset observed through the state-seq file", async () => {
+    let current = makeSnapshot(5, "before");
+    const { plugin, seqFile } = createPlugin(async () => current);
+    plugin._lastStateSeq = 5;
+    plugin._baseSnapshotCache = current as never;
+    plugin._pendingStateSeq = null;
+    current = makeSnapshot(0, "reset");
+    fs.writeFileSync(seqFile, '{"seq":0}');
+    plugin._stateSeqFile = seqFile;
+
+    plugin._attemptStateSeqRead(0);
+    await flush();
+
+    expect(plugin._lastStateSeq).toBe(0);
+    expect(plugin._pendingStateSeq).toBeNull();
+    expect(plugin._baseSnapshotCache).toBe(current);
+  });
+
+  it("keeps a known pending seq after read retries are exhausted when snapshot cannot catch up", async () => {
+    const { plugin, seqFile } = createPlugin(async () =>
+      makeSnapshot(4, "lag")
+    );
+    plugin._pendingStateSeq = 9;
+    plugin._lastStateSeq = -1;
+    fs.writeFileSync(seqFile, "{broken");
+    plugin._stateSeqFile = seqFile;
+
+    plugin._attemptStateSeqRead(5);
+    await flush();
+
+    expect(plugin._pendingStateSeq).toBe(9);
+    expect(plugin._lastStateSeq).toBe(4);
+    expect(warnScopes()).toContain("state-seq.read-exhausted");
+  });
+
   it("logs refresh failures via console.warn instead of swallowing them silently", async () => {
     const { plugin } = createPlugin(async () => {
       throw new Error("boom");
