@@ -385,17 +385,17 @@
     "PDF-005": {
       "priority": "P0",
       "required_evidence": "L3",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "PDF-006": {
       "priority": "P0",
       "required_evidence": "L3",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "PDF-007": {
       "priority": "P1",
       "required_evidence": "L3",
-      "status": "PARTIAL"
+      "status": "COVERED"
     },
     "PDF-008": {
       "priority": "P0",
@@ -970,7 +970,7 @@
     "A11Y-009": {
       "priority": "P0",
       "required_evidence": "L1/L3",
-      "status": "MISSING"
+      "status": "COVERED"
     },
     "A11Y-010": {
       "priority": "P2",

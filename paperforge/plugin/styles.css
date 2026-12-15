@@ -8325,6 +8325,9 @@ label.pf-kit-switch
 .pf-pdf-ann-box.pf-pdf-ann-kind--underline.pf-pdf-ann--red {
   border-bottom-color: #d64545;
 }
+.pf-pdf-ann-box.pf-pdf-ann-kind--underline.pf-pdf-ann--purple {
+  border-bottom-color: #8b5cf6;
+}
 .pf-pdf-ann-box.pf-pdf-ann-kind--strikethrough {
   background: transparent;
   background-image: linear-gradient(
@@ -8400,6 +8403,26 @@ label.pf-kit-switch
 .pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--red.is-ann-hover {
   background: rgba(252, 165, 165, 0.52);
 }
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--pink {
+  background: rgba(251, 207, 232, 0.36);
+  border-bottom-color: rgba(219, 39, 119, 0.8);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--pink[data-ann-line-idx="0"] {
+  box-shadow: -3px 0 0 -0.5px rgba(219, 39, 119, 0.84);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--pink.is-ann-hover {
+  background: rgba(249, 168, 212, 0.52);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--purple {
+  background: rgba(221, 214, 254, 0.36);
+  border-bottom-color: rgba(124, 58, 237, 0.8);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--purple[data-ann-line-idx="0"] {
+  box-shadow: -3px 0 0 -0.5px rgba(124, 58, 237, 0.84);
+}
+.pf-pdf-ann-box.pf-pdf-hl-agent.pf-pdf-ann--purple.is-ann-hover {
+  background: rgba(196, 181, 253, 0.52);
+}
 .pf-pdf-ann-box.pf-pdf-ann-kind--area.pf-pdf-hl-agent {
   border: 1.5px dashed rgba(109, 86, 216, 0.82);
   border-radius: 4px;
@@ -8421,6 +8444,14 @@ label.pf-kit-switch
 .pf-pdf-ann-box.pf-pdf-ann-kind--area.pf-pdf-hl-agent.pf-pdf-ann--yellow {
   border-color: rgba(202, 138, 4, 0.82);
   background: rgba(202, 138, 4, 0.07);
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--area.pf-pdf-hl-agent.pf-pdf-ann--pink {
+  border-color: rgba(219, 39, 119, 0.82);
+  background: rgba(219, 39, 119, 0.06);
+}
+.pf-pdf-ann-box.pf-pdf-ann-kind--area.pf-pdf-hl-agent.pf-pdf-ann--purple {
+  border-color: rgba(124, 58, 237, 0.82);
+  background: rgba(124, 58, 237, 0.06);
 }
 
 .pf-pdf-ann-box.is-flash {

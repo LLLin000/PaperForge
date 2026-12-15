@@ -105,7 +105,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 契约总数 | 226 |
 | 领域数 | 15 |
 | Priority P0 / P1 / P2 | 100 / 118 / 8 |
-| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 106 / 97 / 20 / 2 / 1 |
+| Status COVERED / PARTIAL / MISSING / DEFECT / RULE | 110 / 94 / 19 / 2 / 1 |
 
 | 领域 | 代码 | 契约数 | COVERED | PARTIAL | MISSING | DEFECT | RULE |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -114,14 +114,14 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | 文献库同步、索引与 Base | `LIB` | 18 | 12 | 4 | 2 | 0 | 0 |
 | Companion、搜索与导航 UI | `UI` | 16 | 5 | 10 | 0 | 1 | 0 |
 | 引用与写作 | `CITE` | 9 | 5 | 2 | 1 | 1 | 0 |
-| PDF 阅读器与无损批注 | `PDF` | 18 | 6 | 10 | 2 | 0 | 0 |
+| PDF 阅读器与无损批注 | `PDF` | 18 | 9 | 7 | 2 | 0 | 0 |
 | 深读、Living Memory 与研究记录 | `READ` | 12 | 8 | 3 | 1 | 0 | 0 |
 | OCR 管线、对象与渲染 | `OCR` | 20 | 13 | 6 | 1 | 0 | 0 |
 | Memory DB、Embedding 与检索 | `MEM` | 18 | 10 | 6 | 2 | 0 | 0 |
 | Agent / MCP / Skills | `AGT` | 15 | 3 | 11 | 1 | 0 | 0 |
 | 存储、归属、迁移与恢复 | `STO` | 15 | 8 | 5 | 2 | 0 | 0 |
 | 跨进程状态、可靠性与并发 | `STATE` | 15 | 8 | 7 | 0 | 0 | 0 |
-| UI 规范、无障碍、主题与 i18n | `A11Y` | 15 | 2 | 9 | 4 | 0 | 0 |
+| UI 规范、无障碍、主题与 i18n | `A11Y` | 15 | 3 | 9 | 3 | 0 | 0 |
 | 性能与资源预算 | `PERF` | 14 | 6 | 6 | 1 | 0 | 1 |
 | 打包、发布与跨平台 | `REL` | 12 | 7 | 4 | 1 | 0 | 0 |
 <!-- CONTRACT-SUMMARY:END -->
@@ -237,9 +237,9 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | PDF-002 | 缺 PDF/路径失效时回退主笔记并给出可操作提示，不崩溃 | P0 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator-upgrade.test.ts | COVERED | — |
 | PDF-003 | 页码输入/跳转边界合法（0/负数/小数/超大/非数字）不崩不越界 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 下游页数上限与协议层边界测试缺失 |
 | PDF-004 | 80 页/240 批注/15× 缩放压力下渲染与内存满足预算 | P0 | L2+benchmark | bench(L2) paperforge/plugin/tests/perf-pdf-runtime.test.ts；auto(L0) .github/workflows/ci.yml | COVERED | — |
-| PDF-005 | 六种高亮颜色创建、渲染、持久化、重开恢复；动态 CSS 类有契约测试 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；run(L3) 2.0.36 计算样式冒烟 @ commit 90c986c1 | PARTIAL | 动态 CSS 类保留与渲染契约测试缺失（P0 回归根因） |
-| PDF-006 | 下划线/删除线/区域/文本框/便签类型创建、渲染、持久化、重开恢复 | P0 | L3 | run(L3) 2.0.36 代表值冒烟 @ commit 90c986c1 | PARTIAL | 全类型/全颜色视觉回归未固化 |
-| PDF-007 | Agent 批注可区分显示、定位、hover 状态正确 | P1 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 全变体视觉未覆盖 |
+| PDF-005 | 六种高亮颜色创建、渲染、持久化、重开恢复；动态 CSS 类有契约测试 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；run(L3) 2026-12-15 六色×类型 48 变体真实 Obsidian 计算样式冒烟 @ commit f6948816 | COVERED | — |
+| PDF-006 | 下划线/删除线/区域/文本框/便签类型创建、渲染、持久化、重开恢复 | P0 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；run(L3) 2026-12-15 全类型×全颜色真实 Obsidian 计算样式冒烟 @ commit f6948816 | COVERED | — |
+| PDF-007 | Agent 批注可区分显示、定位、hover 状态正确 | P1 | L3 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；run(L3) 2026-12-15 Agent 颜色/hover/首行/area 真实 Obsidian 计算样式冒烟 @ commit f6948816 | COVERED | — |
 | PDF-008 | 批注增改删写入 annotations.jsonl 无损事件持久化，重启不丢 | P0 | L2 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；auto(L1) tests/test_annotations_evidence_engine.py | PARTIAL | 仅 L1 持久化证据；缺 L2 重启/部分写入恢复测试 |
 | PDF-009 | 3 级 PDF grounding 与证据链可追溯（文本/区域/截图） | P0 | L1/L2 | auto(L1) tests/test_annotations_evidence_engine.py；auto(L1) tests/test_ocr_evidence.py | COVERED | — |
 | PDF-010 | 侧栏批注列表/筛选/跳页/闪目标定位正确 | P1 | L1 | auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts | PARTIAL | 真实大量批注下定位未覆盖 |
@@ -389,7 +389,7 @@ PR 必须填写 `## Product Behavior Contracts` 声明（模板见 `.github/PULL
 | A11Y-006 | 200% 缩放/放大/高 DPI 下不截断关键操作 | P2 | L3 | — | MISSING | 无验证 |
 | A11Y-007 | i18n en/zh 词条完整一致，无裸 key 泄漏 | P1 | L1 | auto(L1) paperforge/plugin/tests/feedback-i18n-unification.test.ts | COVERED | — |
 | A11Y-008 | 用户可见错误/空态/提示均本地化，不混英文硬编码 | P1 | L1/L3 | auto(L1) paperforge/plugin/tests/feedback-i18n-unification.test.ts | PARTIAL | 其它遗漏文案未全扫 |
-| A11Y-009 | 动态生成 CSS 类有显式保留机制；死码清理不得删运行中样式；有真实渲染回归 | P0 | L1/L3 | — | MISSING | 2.0.34→36 P0 回归根因；缺动态类保留契约测试与渲染回归 |
+| A11Y-009 | 动态生成 CSS 类有显式保留机制；死码清理不得删运行中样式；有真实渲染回归 | P0 | L1/L3 | auto(L1) paperforge/plugin/tests/pdf-annotation-css-contract.test.ts；auto(L1) paperforge/plugin/tests/pdf-annotator.test.ts；run(L3) 2026-12-15 动态 PDF 批注样式真实 Obsidian 计算样式冒烟 @ commit f6948816 | COVERED | — |
 | A11Y-010 | 控制 CSS specificity 债务（禁止无故重复类；布局响应式统一 container query） | P2 | L0 | — | MISSING | 技术债已登记，未重构；尚无自动化检查/专项测试 |
 | A11Y-011 | 响应式布局：窄侧栏/宽屏/分屏/长语言不溢出 | P1 | L3 | run(L3) 2.0.36 300px 冒烟 @ commit 90c986c1；auto(L1) paperforge/plugin/tests/dashboard-sidebar.test.ts | PARTIAL | 需 280/360/宽屏/长语言截图矩阵 |
 | A11Y-012 | 加载态/空态/错误态完整且提供下一步操作 | P1 | L3 | auto(L1) paperforge/plugin/tests/plugin-views-regressions.test.ts | PARTIAL | 真实错误路径未全覆盖 |
