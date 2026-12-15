@@ -1771,4 +1771,158 @@ describe("PaperForge real-host gate", function () {
       observed_at: new Date().toISOString(),
     });
   });
+
+  // ── LIB-012: real workspace files-menu multi-select & editor-menu ────────
+  it("builds batch OCR menu for multi-selected paper notes in the real host (LIB-012)", async function () {
+    this.timeout(120000);
+    const result = await browser.executeObsidian(
+      async ({ app }, notePath: string) => {
+        const appAny = app as unknown as {
+          vault: {
+            getAbstractFileByPath(path: string): unknown;
+            create(path: string, data: string): Promise<any>;
+            delete(file: unknown): Promise<void>;
+          };
+          workspace: {
+            trigger(event: string, ...args: unknown[]): void;
+          };
+          plugins: { plugins: Record<string, any> };
+        };
+        const plugin = appAny.plugins.plugins["paperforge"];
+        const firstFile = appAny.vault.getAbstractFileByPath(notePath);
+        if (!firstFile) throw new Error(`paper note missing: ${notePath}`);
+
+        const secondPath = "PaperForge E2E/LIB-012 Batch Note.md";
+        let secondFile = appAny.vault.getAbstractFileByPath(secondPath) as {
+          path: string;
+        } | null;
+        let createdSecond = false;
+        if (!secondFile) {
+          secondFile = await appAny.vault.create(
+            secondPath,
+            "---\nzotero_key: TSTONE002\n---\n"
+          );
+          createdSecond = true;
+        }
+
+        const previousSnapshot = plugin._baseSnapshotCache;
+        const snapshot =
+          previousSnapshot && previousSnapshot.rows
+            ? previousSnapshot
+            : { seq: 0, rows: {} };
+        plugin._baseSnapshotCache = snapshot;
+        const oldRows = {
+          TSTONE001: snapshot.rows.TSTONE001,
+          TSTONE002: snapshot.rows.TSTONE002,
+        };
+        snapshot.rows.TSTONE001 = {
+          ...(oldRows.TSTONE001 ?? {}),
+          zotero_key: "TSTONE001",
+          has_pdf: true,
+          main_note_path: notePath,
+        };
+        snapshot.rows.TSTONE002 = {
+          zotero_key: "TSTONE002",
+          has_pdf: true,
+          main_note_path: secondPath,
+        };
+
+        const originalRequestOcrRun = plugin.requestOcrRun;
+        let capturedRequest: unknown = null;
+        plugin.requestOcrRun = async (request: unknown) => {
+          capturedRequest = request;
+        };
+
+        const makeMenu = () => {
+          const items: Array<{ title: string; click: () => void }> = [];
+          const menu = {
+            addSeparator() {},
+            addItem(cb: (item: any) => void) {
+              const item: any = { title: "" };
+              item.setTitle = (title: string) => {
+                item.title = title;
+                items.push({
+                  title,
+                  click: () => undefined,
+                });
+                return item;
+              };
+              item.setIcon = () => item;
+              item.onClick = (fn: () => void) => {
+                const entry = items.find((x) => x.title === item.title);
+                if (entry) entry.click = fn;
+                return item;
+              };
+              cb(item);
+            },
+          };
+          return { menu, items };
+        };
+
+        try {
+          const multiMenu = makeMenu();
+          appAny.workspace.trigger("files-menu", multiMenu.menu, [
+            firstFile,
+            secondFile,
+          ]);
+          const batchItem = multiMenu.items.find((i) =>
+            /\(\d+\)/.test(i.title)
+          );
+          batchItem?.click();
+          await new Promise<void>((resolve) => setTimeout(resolve, 50));
+
+          const editorMenu = makeMenu();
+          appAny.workspace.trigger("editor-menu", editorMenu.menu, null, {
+            file: firstFile,
+          });
+          const citationItem = editorMenu.items.find((i) =>
+            /Citation|引用/.test(i.title)
+          );
+
+          return {
+            firstFileClass: String((firstFile as any).constructor.name),
+            multiTitles: multiMenu.items.map((i) => i.title),
+            capturedRequest,
+            editorTitles: editorMenu.items.map((i) => i.title),
+            hasCitationItem: Boolean(citationItem),
+          };
+        } finally {
+          plugin.requestOcrRun = originalRequestOcrRun;
+          if (oldRows.TSTONE001 === undefined) {
+            delete snapshot.rows.TSTONE001;
+          } else {
+            snapshot.rows.TSTONE001 = oldRows.TSTONE001;
+          }
+          if (oldRows.TSTONE002 === undefined) {
+            delete snapshot.rows.TSTONE002;
+          } else {
+            snapshot.rows.TSTONE002 = oldRows.TSTONE002;
+          }
+          plugin._baseSnapshotCache = previousSnapshot ?? snapshot;
+          if (createdSecond) {
+            await appAny.vault.delete(secondFile).catch(() => undefined);
+          }
+        }
+      },
+      NOTE_PATH
+    );
+
+    expect(result.multiTitles.some((t) => t.includes("(2)"))).toBe(true);
+    expect(result.capturedRequest).toEqual({
+      kind: "papers",
+      keys: ["TSTONE001", "TSTONE002"],
+    });
+    expect(result.hasCitationItem).toBe(true);
+
+    appendEvidence("lib-012-menu.json", {
+      case_id: "LIB-012",
+      variant:
+        "real workspace files-menu multi-select (real TFile) builds deduplicated batch OCR request",
+      required_layer: "H",
+      status: "VERIFIED",
+      source_sha: sourceSha(),
+      result,
+      observed_at: new Date().toISOString(),
+    });
+  });
 });
