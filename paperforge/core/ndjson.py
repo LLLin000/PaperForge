@@ -63,8 +63,11 @@ def emit_start(operation: str, total: int | None = None, scope: Any = None) -> N
     emit("start", operation, total=total, scope=scope)
 
 
-def emit_phase(operation: str, phase: str) -> None:
-    emit("phase", operation, phase=phase)
+def emit_phase(operation: str, phase: str, item_id: str | None = None) -> None:
+    fields: dict[str, Any] = {"phase": phase}
+    if item_id is not None:
+        fields["item_id"] = item_id
+    emit("phase", operation, **fields)
 
 
 def emit_progress(operation: str, current: int, total: int | None, item_id: str | None = None) -> None:

@@ -131,6 +131,7 @@ class CandidatePool:
     body_vec_hits: list[dict[str, Any]]
     object_vec_hits: list[dict[str, Any]]
     unified_candidates: list[dict[str, Any]]
+    bridge_hits: list[dict[str, Any]] | None = None
 
 
 class Reranker(Protocol):
@@ -158,6 +159,7 @@ def build_candidate_pool(
     bm25_hits: list[dict[str, Any]],
     body_vec_hits: list[dict[str, Any]],
     object_vec_hits: list[dict[str, Any]],
+    bridge_hits: list[dict[str, Any]] | None = None,
 ) -> CandidatePool:
     """Merge 3 independent recall channels into a deduplicated CandidatePool."""
     intent = detect_query_intent(query)
@@ -186,6 +188,20 @@ def build_candidate_pool(
             entry["query_intent"] = intent
             merged[k] = entry
         return merged[k]
+
+    # Bridge hits first so their bridge_rank fields win on merge; body/object
+    # loops below still add their own ranks/channels to the same entries.
+    for item in bridge_hits or []:
+        ent = _ensure_entry(item, _canon_source(item.get("source")))
+        vs = round(float(item.get("vec_score") or 0.0), 4)
+        src = _canon_source(item.get("source"))
+        if src == "object":
+            ent["object_vec_score"] = max(float(ent.get("object_vec_score") or 0.0), vs)
+        else:
+            ent["body_vec_score"] = max(float(ent.get("body_vec_score") or 0.0), vs)
+        ent["vec_score"] = round(max(float(ent.get("vec_score") or 0.0), vs), 4)
+        if "crosslingual_bridge" not in ent["channels"]:
+            ent["channels"].append("crosslingual_bridge")
 
     for rank, item in enumerate(bm25_hits, start=1):
         ent = _ensure_entry(item, "body")
@@ -222,6 +238,7 @@ def build_candidate_pool(
         body_vec_hits=list(body_vec_hits),
         object_vec_hits=list(object_vec_hits),
         unified_candidates=list(merged.values()),
+        bridge_hits=list(bridge_hits or []),
     )
 
 
@@ -262,6 +279,10 @@ class RuleReranker:
                 rrf += w_body / (k + float(cand["body_vec_rank"]))
             if "object_vec_rank" in cand:
                 rrf += w_obj / (k + float(cand["object_vec_rank"]))
+            if "bridge_rank" in cand:
+                # Cross-lingual title bridge: comparable to a top body_vec rank
+                # so scoped English chunks can surface for CJK queries.
+                rrf += 1.2 / (k + float(cand["bridge_rank"]))
 
             bonus = 0.0
             n_chan = len(cand.get("channels") or [])

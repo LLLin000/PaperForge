@@ -12,6 +12,20 @@
 import { renderBadge } from "../uikit/primitives";
 import { setPfIcon, type PfIconName } from "./icons";
 
+export interface ActivityOcrBatchItem {
+  key: string;
+  phase?: string;
+  startedAt?: number;
+}
+
+export interface ActivityOcrBatchSummary {
+  completed: number;
+  active: number;
+  pending: number;
+  failed: number;
+  items?: ActivityOcrBatchItem[];
+}
+
 export interface ActivityTaskEntry {
   kind: "sync" | "ocr" | "embed" | "runtime" | "index" | "heal";
   label: string;
@@ -22,6 +36,7 @@ export interface ActivityTaskEntry {
   key?: string;
   jobId?: string;
   pausable?: boolean;
+  ocrBatch?: ActivityOcrBatchSummary;
 }
 
 export interface ActivityFeedItem {
@@ -114,6 +129,80 @@ function paintFill(fill: HTMLElement, task: ActivityTaskEntry): void {
 
 function taskIdentity(task: ActivityTaskEntry): string {
   return `${task.kind}:${task.jobId ?? ""}:${task.pausable !== false}:${task.label}`;
+}
+
+function ocrPhaseLabel(phase: string | undefined, isZh: boolean): string {
+  switch ((phase ?? "").trim().toLowerCase()) {
+    case "uploading":
+      return isZh ? "上传中" : "Uploading";
+    case "remote_queued":
+      return isZh ? "云端排队" : "Queued in cloud";
+    case "remote_running":
+      return isZh ? "云端识别中" : "Recognizing in cloud";
+    case "downloading":
+      return isZh ? "下载结果" : "Downloading result";
+    case "postprocessing":
+      return isZh ? "本地结构化" : "Post-processing";
+    case "retrying":
+      return isZh ? "等待重试" : "Retrying";
+    case "indexing":
+      return isZh ? "更新索引" : "Updating index";
+    case "done":
+      return isZh ? "已完成" : "Done";
+    case "failed":
+      return isZh ? "失败" : "Failed";
+    default:
+      return isZh ? "处理中" : "Working";
+  }
+}
+
+function renderOcrBatchDetails(
+  container: HTMLElement,
+  task: ActivityTaskEntry,
+  isZh: boolean
+): void {
+  const batch = task.ocrBatch;
+  if (!batch) return;
+  const doc = container.ownerDocument || document;
+  const details = doc.createElement("div");
+  details.className = "pf-act-ocr-batch";
+  container.appendChild(details);
+  const summary = doc.createElement("div");
+  summary.className = "pf-act-ocr-summary";
+  summary.setAttribute("data-pf-testid", "pf-act-ocr-summary");
+  summary.textContent = isZh
+    ? `${batch.completed} 完成 · ${batch.active} 活跃 · ${batch.pending} 待处理 · ${batch.failed} 失败`
+    : `${batch.completed} done · ${batch.active} active · ${batch.pending} pending · ${batch.failed} failed`;
+  details.appendChild(summary);
+  const activeItems = (batch.items ?? [])
+    .filter(
+      (item) => item.phase && item.phase !== "done" && item.phase !== "failed"
+    )
+    .slice(0, 4);
+  if (activeItems.length === 0) return;
+  const list = doc.createElement("div");
+  list.className = "pf-act-ocr-items";
+  list.setAttribute("data-pf-testid", "pf-act-ocr-items");
+  details.appendChild(list);
+  for (const item of activeItems) {
+    const row = doc.createElement("div");
+    row.className = "pf-act-ocr-item";
+    const key = doc.createElement("span");
+    key.className = "pf-act-ocr-item-key";
+    key.textContent = item.key;
+    row.appendChild(key);
+    const phase = doc.createElement("span");
+    phase.className = "pf-act-ocr-item-phase";
+    phase.textContent = ocrPhaseLabel(item.phase, isZh);
+    row.appendChild(phase);
+    if (item.startedAt && item.startedAt > 0) {
+      const elapsed = doc.createElement("span");
+      elapsed.className = "pf-act-ocr-item-elapsed pf-tnum";
+      elapsed.textContent = formatElapsed(item.startedAt);
+      row.appendChild(elapsed);
+    }
+    list.appendChild(row);
+  }
 }
 
 export function updateActivityProgress(
@@ -372,6 +461,7 @@ export function renderActivityPopover(
                 onClick: () => props.onOpenSettings("ocr"),
               },
   });
+  if (ocrTask?.ocrBatch) renderOcrBatchDetails(queues, ocrTask, isZh);
 
   // Service 3: Semantic Vector Indexing
   const embedDetail = embedTask

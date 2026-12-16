@@ -290,6 +290,17 @@ def _derive_summary(layers: dict) -> dict:
     }
 
 
+def _supports_crosslingual_retrieval() -> bool:
+    try:
+        from paperforge.embedding.crosslingual_bridge import (  # noqa: F401
+            bridge_cache_path,
+            has_cjk,
+        )
+    except Exception:
+        return False
+    return True
+
+
 def _derive_capabilities(layers: dict) -> dict:
     read_ok = layers["read"]["status"] == "ok"
     write_ok = layers["write"]["status"] == "ok"
@@ -300,4 +311,5 @@ def _derive_capabilities(layers: dict) -> dict:
         "project_log_write": write_ok,
         "fts_search": read_ok,
         "vector_retrieve": vector_ok,
+        "crosslingual_retrieval": _supports_crosslingual_retrieval(),
     }

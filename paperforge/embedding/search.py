@@ -290,6 +290,17 @@ def _hydrate_paper_metadata(conn: sqlite3.Connection, hits: list[dict]) -> None:
                     r[fld] = prow[fld] or ""
 
 
+def _hk_bridge_enabled(query: str) -> bool:
+    """Cross-lingual bridge gate: CJK query, not disabled via env."""
+    import os
+
+    if os.environ.get("PAPERFORGE_NO_CROSSLINGUAL_BRIDGE", "").strip().lower() in {"1", "true", "yes"}:
+        return False
+    from paperforge.embedding.crosslingual_bridge import has_cjk
+
+    return has_cjk(query)
+
+
 def hybrid_search(
     vault: Path,
     query: str,
@@ -301,6 +312,8 @@ def hybrid_search(
     max_per_paper: int | None = 2,
     reranker: Reranker | None = None,
     evidence_type: str | None = None,
+    bridge_encode_fn=None,
+    bridge_cache_path: Path | None = None,
 ) -> list[dict]:
     """Hybrid search: 3-channel recall (BM25 + Body Vec + Object Vec) with DS-1A R6 ranking.
 
@@ -336,6 +349,58 @@ def hybrid_search(
             ).encode_single(query)
         except Exception:
             query_embedding = None
+    # Cross-lingual bridge (pre-lock): for CJK queries on the weak potion
+    # model, rank paper titles with the stronger cached GTE vectors. Only
+    # the fast warm path runs here; a cold cache builds in the background
+    # and this query proceeds degraded (bridge_building) instead of freezing.
+    bridge_papers: list[tuple[str, float]] = []
+    bridge_degraded: str | None = None
+    bridge_attempted = False
+    bridge_model_weak = False
+    if paper_id is None and _hk_bridge_enabled(query):
+        from paperforge.embedding.crosslingual_bridge import (
+            bridge_candidate_papers,
+            fetch_paper_titles,
+            get_gte_encoder,
+            gte_artifacts_present,
+            has_cjk,
+            is_potion_active,
+        )
+
+        use_bridge = bridge_encode_fn is not None
+        if not use_bridge:
+            try:
+                bridge_model_weak = is_potion_active(vault)
+                use_bridge = bridge_model_weak
+            except Exception:  # noqa: BLE001
+                use_bridge = False
+        if use_bridge:
+            bridge_attempted = True
+            try:
+                if bridge_encode_fn is None and not gte_artifacts_present():
+                    raise FileNotFoundError("gte_artifacts_missing")
+                with open_live_reader(vault, db_path) as _tconn:
+                    _titles = fetch_paper_titles(_tconn, domain=domain)
+                # Lazy: get_gte_encoder must not run on the cold deferred
+                # path — the detached builder loads GTE itself, and a
+                # short-lived CLI should not pay the ~190MB model load
+                # just to return bridge_building.
+                bridge_papers, bridge_degraded = bridge_candidate_papers(
+                    _titles,
+                    query,
+                    bridge_encode_fn,
+                    cache_path=bridge_cache_path,
+                    build_mode="sync" if bridge_encode_fn is not None else "deferred",
+                    vault=None if bridge_encode_fn is not None else vault,
+                    encode_factory=None
+                    if bridge_encode_fn is not None
+                    else (lambda: get_gte_encoder(vault)),
+                )
+            except FileNotFoundError:
+                bridge_degraded = "gte_artifacts_missing"
+            except Exception as exc:  # noqa: BLE001
+                bridge_degraded = f"bridge_unavailable: {str(exc)[:80]}"
+
     from paperforge.core.stat_cache import batch_stat_cache
 
     with batch_stat_cache(), open_live_reader(vault, db_path) as conn:
@@ -351,13 +416,36 @@ def hybrid_search(
             if ev_filter == "object"
             else _bm25_search(conn, query_variants, cand_limit, paper_id=paper_id, domain=domain)
         )
+        vec_error: str | None = None
         try:
             vec_results: list[dict] = _vec_search(
                 conn, vault, query, cand_limit, paper_id=paper_id,
                 domain=domain, query_embedding=query_embedding,
             )
-        except Exception:
+        except Exception as exc:
             vec_results = []
+            vec_error = str(exc)[:120]
+
+        # Scoped potion chunk search inside bridge-selected papers: same
+        # embedding space as stored chunks, bounded per paper.
+        bridge_hits: list[dict] = []
+        if bridge_papers:
+            from paperforge.embedding.crosslingual_bridge import BRIDGE_PER_PAPER_HITS
+
+            for _rank, (_pid, _bscore) in enumerate(bridge_papers, start=1):
+                try:
+                    _scoped = _vec_search(
+                        conn, vault, query, BRIDGE_PER_PAPER_HITS,
+                        paper_id=_pid, domain=domain,
+                        query_embedding=query_embedding,
+                    )
+                except Exception:  # noqa: BLE001
+                    _scoped = []
+                for _hit in _scoped or []:
+                    _hit = dict(_hit)
+                    _hit["bridge_rank"] = _rank
+                    _hit["bridge_score"] = round(float(_bscore), 4)
+                    bridge_hits.append(_hit)
 
         obj_lex_results: list[dict] = (
             []
@@ -372,7 +460,7 @@ def hybrid_search(
 
         candidate_pids = list(dict.fromkeys(
             str(r.get("paper_id") or "").strip()
-            for r in (bm25_results + vec_results + obj_lex_results)
+            for r in (bm25_results + vec_results + obj_lex_results + bridge_hits)
             if str(r.get("paper_id") or "").strip()
         ))
         is_patched = (
@@ -397,10 +485,11 @@ def hybrid_search(
         effective_cap = None if paper_id else max_per_paper
 
         def _build_and_rank() -> list[dict]:
-            nonlocal bm25_results, vec_results, obj_lex_results
+            nonlocal bm25_results, vec_results, obj_lex_results, bridge_hits
             bm25_results = [r for r in bm25_results if _not_invalidated(str(r.get("paper_id") or ""))]
             vec_results = [r for r in vec_results if _not_invalidated(str(r.get("paper_id") or ""))]
             obj_lex_results = [r for r in obj_lex_results if _not_invalidated(str(r.get("paper_id") or ""))]
+            bridge_hits = [r for r in bridge_hits if _not_invalidated(str(r.get("paper_id") or ""))]
 
             body_vec_hits = (
                 []
@@ -422,7 +511,16 @@ def hybrid_search(
                     if key not in seen_obj:
                         seen_obj.add(key)
                         object_vec_hits.append(o_hit)
-            pool = build_candidate_pool(query, bm25_results, body_vec_hits, object_vec_hits)
+            if ev_filter == "object":
+                _bridge_pool = [h for h in bridge_hits if _canon_source(h.get("source")) == "object"]
+            elif ev_filter == "body":
+                _bridge_pool = [h for h in bridge_hits if _canon_source(h.get("source")) != "object"]
+            else:
+                _bridge_pool = bridge_hits
+            pool = build_candidate_pool(
+                query, bm25_results, body_vec_hits, object_vec_hits,
+                bridge_hits=_bridge_pool,
+            )
             effective_reranker = reranker
             if effective_reranker is None and not is_provider_patched:
                 try:
@@ -518,6 +616,30 @@ def hybrid_search(
             r["status"] = contract["status"]
             if contract.get("page_span") and not r.get("page_span"):
                 r["page_span"] = contract["page_span"]
+
+        # Truthful channel diagnostics: what actually ran / contributed.
+        _body_n = sum(1 for r in vec_results if _canon_source(r.get("source")) == "body")
+        _obj_n = sum(1 for r in vec_results if _canon_source(r.get("source")) == "object") + len(obj_lex_results)
+        _degraded_reason = bridge_degraded
+        if not _degraded_reason and vec_error:
+            _degraded_reason = f"vector_unavailable: {vec_error}"
+        if not _degraded_reason and query_embedding is None and not vec_results and not bridge_hits:
+            _degraded_reason = "vector_query_encoding_failed"
+        if not _degraded_reason and bridge_model_weak and has_cjk(query) and not bridge_hits:
+            _degraded_reason = "weak_crosslingual_model"
+        _diag = {
+            "bm25": bool(bm25_results),
+            "body_vec": bool(_body_n),
+            "object_vec": bool(_obj_n),
+            "crosslingual_bridge": bool(bridge_hits),
+            "bridge_attempted": bridge_attempted,
+            "bridge_paper_count": len(bridge_papers),
+            "bridge_hit_count": len(bridge_hits),
+            "degraded": bool(_degraded_reason),
+            "degraded_reason": _degraded_reason,
+        }
+        for r in fused:
+            r["_route_diagnostics"] = dict(_diag)
 
         return fused
 def _escape_like(term: str) -> str:

@@ -338,6 +338,7 @@ export interface BasePaperRowDto {
   body_units_count?: number;
   valid_vector_count?: number;
   main_note_path: string;
+  pdf_path?: string;
   user_ann_count: number;
   agent_ann_count: number;
   memory_facet_count: number;
@@ -1322,6 +1323,48 @@ export interface EvidenceQualityStatusDto {
   quality_hints: string[];
 }
 
+/** Capability facts reported by the runtime that actually served a retrieve.
+ * `runtime` is absent on pre-2.0.37 runtimes; absence is treated as
+ * unsupported (not a normal zero-result search). */
+export interface RetrievalMetaDto {
+  runtimeVersion?: string;
+  crosslingualRetrieval: boolean;
+  degraded: boolean;
+  degradedReason?: string;
+}
+
+export function parseRetrievalMeta(raw: unknown): RetrievalMetaDto {
+  const obj =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  const runtime =
+    obj.runtime && typeof obj.runtime === "object"
+      ? (obj.runtime as Record<string, unknown>)
+      : null;
+  const caps =
+    runtime?.capabilities &&
+    typeof runtime.capabilities === "object" &&
+    !Array.isArray(runtime.capabilities)
+      ? (runtime.capabilities as Record<string, unknown>)
+      : null;
+  const route =
+    obj.route_explanation && typeof obj.route_explanation === "object"
+      ? (obj.route_explanation as Record<string, unknown>)
+      : null;
+  const reason = route?.degraded_reason;
+  return {
+    runtimeVersion:
+      typeof runtime?.package_version === "string" && runtime.package_version
+        ? runtime.package_version
+        : undefined,
+    crosslingualRetrieval: caps?.crosslingual_retrieval === true,
+    degraded: route?.degraded === true,
+    degradedReason:
+      typeof reason === "string" && reason.trim() ? reason.trim() : undefined,
+  };
+}
+
 export interface EvidenceResultDto extends SearchResult {
   paper_id?: string;
   zotero_key?: string;
@@ -1482,6 +1525,7 @@ export class PaperForgeClient {
   private readonly _inFlightReads = new Map<string, InFlightRead<unknown>>();
 
   private _activeOperation: ActiveOperation | null = null;
+  private _lastRetrievalMeta: RetrievalMetaDto | null = null;
 
   private readonly _syncBlockReason?: () => string | null;
 
@@ -2727,6 +2771,19 @@ export class PaperForgeClient {
     return data?.identity ?? null;
   }
 
+  /** Resolve a citation key / DOI / zotero key to the canonical zotero key
+   * via `paper-lookup <query>` (gateway lookup_paper). Returns null when the
+   * backend has no match — callers keep the raw key as fallback. */
+  async resolvePaperKeyByQuery(query: string): Promise<string | null> {
+    const q = (query || "").trim();
+    if (!q) return null;
+    const data = await this._executePfResult<{
+      results?: Array<{ zotero_key?: string }>;
+    }>(["paper-lookup", q, "--json"]);
+    const first = data?.results?.find((r) => r?.zotero_key);
+    return first?.zotero_key ?? null;
+  }
+
   /** Backend version (`paperforge --version`). argparse fires the version
    * action during parse (before --vault validation), printing a plain
    * `paperforge X.Y.Z` line — not a PFResult. */
@@ -3217,6 +3274,10 @@ export class PaperForgeClient {
     });
   }
 
+  getLastRetrievalMeta(): RetrievalMetaDto | null {
+    return this._lastRetrievalMeta;
+  }
+
   async retrieve(
     query: string,
     options?: number | RetrieveOptions
@@ -3244,8 +3305,8 @@ export class PaperForgeClient {
       throw err;
     }
     const cacheKey = `retrieve:${cleanQuery}:${limit}:${offset}:${deep}:${paper}:${domain}:${expand}:${evidenceType}`;
-    const runFetch = () =>
-      this._cachedRead(cacheKey, 30000, async () => {
+    const runFetch = async () => {
+      const bundle = await this._cachedRead(cacheKey, 30000, async () => {
         const argv = ["retrieve", cleanQuery, "--limit", String(limit)];
         if (offset > 0) argv.push("--offset", String(offset));
         if (deep) argv.push("--deep");
@@ -3255,8 +3316,15 @@ export class PaperForgeClient {
         if (evidenceType !== "all") argv.push("--evidence-type", evidenceType);
         argv.push("--json");
         const data = await this._executePfResult<unknown>(argv);
-        return unwrapMatches({ data }) as EvidenceResultDto[];
+        return {
+          matches: unwrapMatches({ data }) as EvidenceResultDto[],
+          meta: parseRetrievalMeta(data),
+        };
       });
+      this._lastRetrievalMeta = bundle.meta;
+      return bundle.matches;
+    };
+    this._lastRetrievalMeta = null;
     if (!signal) {
       return runFetch();
     }

@@ -6,6 +6,16 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.37] - 2026-12-15
+
+### Reliability & User-Experience Release Candidate Closure
+
+- **State Consistency**: state-seq pending confirmation now requires a valid snapshot seq; stale lower-seq snapshots cannot overwrite applied data unless a reset is observed through `.state-seq.json`; read-exhausted fallback retains previously observed pending; concurrent refresh serialized; structured background error logging.
+- **Citations & IME**: Tab accepts the selected citation suggestion; Enter/Tab/mouse selection consistently closes the popover and restores the cursor; Obsidian auto-closed `]` consumed; compositionstart/end and `editor.cm.composing` guards prevent IME interference.
+- **Deep Links & Errors**: Real Obsidian overwrites query `action` with the protocol name, so links now use `target=`; strict positive page range, sanitized params, localized notices and structured logs for invalid action/params/missing key/target-not-found/internal failures; PDF page bounds respected.
+- **Data Safety**: strict skill-sync success schema before signature persistence; byte-safe `annotations.jsonl` append/recovery and compaction protection; OCR redo rollback preserves user notes/annotations/reading logs byte-for-byte; prune preserves user-owned folders without PaperForge provenance and keeps trash recovery.
+- **Host Compatibility**: protocol E2E dispatch adapter supports both Obsidian 1.11.4 (`protocolHandlers` / `window.OBS_ACT`) and newer `protocolHandler.dispatch`; verified in latest and earliest H1 matrix cells; real-host multi-select files-menu batch OCR and editor-menu citation tests added.
+
 ## [2.0.36] - 2026-12-14
 
 ### Standards-Audit Patch: Restored PDF/Control CSS, Protocol Hardening & Performance Correction

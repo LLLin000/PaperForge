@@ -130,6 +130,60 @@ def _check_paper_scope_locked(conn, paper_key: str, allow_bm25_only: bool) -> di
     return None
 
 
+def _route_explanation(chunks: list[dict], base: dict) -> dict:
+    """Truthful route diagnostics from hybrid_search's per-hit channel report.
+
+    Falls back to deriving channel presence from hit scores when the
+    diagnostics payload is absent (patched merge_retrieve path).
+    """
+    diag = None
+    for c in chunks or []:
+        d = c.get("_route_diagnostics") if isinstance(c, dict) else None
+        if isinstance(d, dict):
+            diag = d
+            break
+    if diag is not None:
+        channels = [
+            k for k in ("bm25", "body_vec", "object_vec", "crosslingual_bridge") if diag.get(k)
+        ]
+        core = [k for k in channels if k != "crosslingual_bridge"]
+        return {
+            **base,
+            "bm25": bool(diag.get("bm25")),
+            "body_vec": bool(diag.get("body_vec")),
+            "object_vec": bool(diag.get("object_vec")),
+            "crosslingual_bridge": bool(diag.get("crosslingual_bridge")),
+            "bridge_attempted": bool(diag.get("bridge_attempted")),
+            "bridge_hit_count": int(diag.get("bridge_hit_count") or 0),
+            "channels_run": channels,
+            "hybrid": len(core) >= 2,
+            "degraded": bool(diag.get("degraded")),
+            "degraded_reason": diag.get("degraded_reason"),
+        }
+    def _src(c: dict) -> str:
+        return str(c.get("source") or c.get("source_kind") or "body").strip().lower()
+
+    bm25 = any(float(c.get("bm25_score") or 0.0) > 0 for c in chunks or [])
+    body_vec = any(_src(c) != "object" and float(c.get("vec_score") or 0.0) > 0 for c in chunks or [])
+    object_vec = any(_src(c) == "object" and float(c.get("vec_score") or 0.0) > 0 for c in chunks or [])
+    channels = [
+        k for k, v in (("bm25", bm25), ("body_vec", body_vec), ("object_vec", object_vec)) if v
+    ]
+    return {
+        **base,
+        "bm25": bm25,
+        "body_vec": body_vec,
+        "object_vec": object_vec,
+        "crosslingual_bridge": False,
+        "bridge_attempted": False,
+        "bridge_hit_count": 0,
+        "channels_run": channels,
+        "hybrid": len(channels) >= 2,
+        "degraded": False,
+        "degraded_reason": None,
+    }
+
+
 def _filter_hybrid_readable(vault: Path, raw_chunks: list[dict], limit: int) -> list[dict]:
     """Apply #159 §6 reader gate while permitting BM25-only hits when vectors are absent."""
     from paperforge.reader_gate import filter_readable
@@ -243,13 +297,15 @@ def run(args: argparse.Namespace) -> int:
             "matches": matches,
             "count": len(matches),
             "deep": True,
-            "route_explanation": {
-                "primary_arm": "deep_search",
-                "engine": "ds1a_r6",
-                "query_intent": detected_intent,
-                "query_rewrite": True,
-                "hybrid": True,
-            },
+            "route_explanation": _route_explanation(
+                raw_chunks,
+                {
+                    "primary_arm": "deep_search",
+                    "engine": "ds1a_r6",
+                    "query_intent": detected_intent,
+                    "query_rewrite": True,
+                },
+            ),
         }
         if paper_key:
             data["scoped_paper"] = paper_key
@@ -303,7 +359,9 @@ def run(args: argparse.Namespace) -> int:
             from paperforge.reader_gate import filter_readable
 
             chunks = filter_readable(vault, chunks, require_vector=True)
-            route_explanation: dict = {"primary_arm": "vector_retrieve", "compatibility_mode": False}
+            route_explanation: dict = _route_explanation(
+                chunks, {"primary_arm": "vector_retrieve", "compatibility_mode": True}
+            )
         else:
             hybrid_fn = hybrid_search if callable(hybrid_search) else _embedding_search.hybrid_search
             chunks = _invoke_search_fn(
@@ -322,13 +380,15 @@ def run(args: argparse.Namespace) -> int:
             detected_intent = (
                 chunks[0].get("query_intent") if chunks else None
             ) or detect_query_intent(query)
-            route_explanation = {
-                "primary_arm": "vector_retrieve",
-                "engine": "ds1a_r6",
-                "query_intent": detected_intent,
-                "hybrid": True,
-                "compatibility_mode": False,
-            }
+            route_explanation = _route_explanation(
+                chunks,
+                {
+                    "primary_arm": "vector_retrieve",
+                    "engine": "ds1a_r6",
+                    "query_intent": detected_intent,
+                    "compatibility_mode": False,
+                },
+            )
     except Exception as e:
         result = PFResult(
             ok=False,
@@ -393,15 +453,33 @@ def _normalize_matches(chunks: list[dict], source_prefix: str = "") -> list[dict
             match["caption_text"] = c["caption_text"]
         if "page_span" in c:
             match["page_span"] = c["page_span"]
-        for opt_key in ("evidence_type", "source_block_ids", "pdf_anchor", "retrieval_scores", "status", "query_intent"):
+        for opt_key in ("evidence_type", "source_block_ids", "pdf_anchor", "retrieval_scores", "status", "query_intent", "bridge_rank", "bridge_score", "channels"):
             if opt_key in c:
                 match[opt_key] = c[opt_key]
         matches.append(match)
     return matches
 
 
+def _runtime_capabilities() -> dict:
+    """Describe the runtime that actually served this response.
+
+    Clients (the Obsidian plugin) need to tell "the library has no matching
+    evidence" apart from "this runtime predates cross-lingual retrieval".
+    The capability marker is emitted only by runtimes that implement the
+    bridge; an older runtime simply omits the block, which clients treat as
+    unsupported rather than a normal empty result.
+    """
+    return {
+        "package_version": PF_VERSION,
+        "capabilities": {
+            "crosslingual_retrieval": True,
+        },
+    }
+
+
 def _build_result(query: str, data: dict, matches: list[dict], vault: Path) -> PFResult:
     """Build PFResult with warnings and next actions."""
+    data.setdefault("runtime", _runtime_capabilities())
     warnings: list[str] = []
     next_actions: list[dict] = []
     is_scoped = bool(data.get("scoped_paper"))

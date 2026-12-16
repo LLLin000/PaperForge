@@ -57,6 +57,14 @@ def test_write_layer(tmp_path):
     assert any("writable" in e for e in present["evidence"])
 
 
+def test_runtime_health_reports_crosslingual_capability(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    canonical_test_config(vault)
+    health = get_runtime_health(vault)
+    assert health["capabilities"]["crosslingual_retrieval"] is True
+
+
 def test_runtime_health_summary_has_expected_keys(tmp_path):
     vault = tmp_path / "vault"
     vault.mkdir()

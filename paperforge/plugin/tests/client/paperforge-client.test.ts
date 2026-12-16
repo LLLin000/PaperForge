@@ -175,52 +175,97 @@ describe("PaperForgeClient", () => {
     });
 
     it.each([
-      { raw: JSON.stringify({ ok: false, error: { code: "action.scope_invalid", message: "Unknown paper", details: { keys: ["MISSING"] } } }), exitCode: 2, expectedCode: "action.scope_invalid" },
-      { raw: JSON.stringify({ ok: false, error: { code: "action.confirmation_required", message: "Confirm affected papers" } }), exitCode: 0, expectedCode: "action.confirmation_required" },
-      { raw: JSON.stringify({ ok: true, data: {} }), exitCode: 2, expectedCode: "protocol_contradiction" },
+      {
+        raw: JSON.stringify({
+          ok: false,
+          error: {
+            code: "action.scope_invalid",
+            message: "Unknown paper",
+            details: { keys: ["MISSING"] },
+          },
+        }),
+        exitCode: 2,
+        expectedCode: "action.scope_invalid",
+      },
+      {
+        raw: JSON.stringify({
+          ok: false,
+          error: {
+            code: "action.confirmation_required",
+            message: "Confirm affected papers",
+          },
+        }),
+        exitCode: 0,
+        expectedCode: "action.confirmation_required",
+      },
+      {
+        raw: JSON.stringify({ ok: true, data: {} }),
+        exitCode: 2,
+        expectedCode: "protocol_contradiction",
+      },
       { raw: "not JSON", exitCode: 0, expectedCode: "protocol_error" },
-      { raw: JSON.stringify({ data: {} }), exitCode: 0, expectedCode: "protocol_error" },
-    ])("keeps action rejection authoritative ($expectedCode, rc=$exitCode)", async ({ raw, exitCode, expectedCode }) => {
-      transport.executeHandler = (argv) => {
-        if (argv.includes("describe")) {
-          return JSON.stringify({ ok: true, data: { execution_mode: "result" } });
+      {
+        raw: JSON.stringify({ data: {} }),
+        exitCode: 0,
+        expectedCode: "protocol_error",
+      },
+    ])(
+      "keeps action rejection authoritative ($expectedCode, rc=$exitCode)",
+      async ({ raw, exitCode, expectedCode }) => {
+        transport.executeHandler = (argv) => {
+          if (argv.includes("describe")) {
+            return JSON.stringify({
+              ok: true,
+              data: { execution_mode: "result" },
+            });
+          }
+          if (exitCode !== 0) {
+            throw Object.assign(new Error("Process failed"), {
+              exitCode,
+              stdout: raw,
+            });
+          }
+          return raw;
+        };
+        const result = await client.runAction({
+          action_id: "memory.build",
+          scope: { kind: "papers", keys: ["MISSING"] },
+        });
+        expect(result.ok).toBe(false);
+        expect(result.exitCode).toBe(exitCode);
+        expect(result.payload?.error).toMatchObject({ code: expectedCode });
+        if (expectedCode === "action.scope_invalid") {
+          expect(result.payload?.error).toEqual({
+            code: "action.scope_invalid",
+            message: "Unknown paper",
+            details: { keys: ["MISSING"] },
+          });
         }
-        if (exitCode !== 0) {
-          throw Object.assign(new Error("Process failed"), { exitCode, stdout: raw });
-        }
-        return raw;
-      };
-      const result = await client.runAction({
-        action_id: "memory.build",
-        scope: { kind: "papers", keys: ["MISSING"] },
-      });
-      expect(result.ok).toBe(false);
-      expect(result.exitCode).toBe(exitCode);
-      expect(result.payload?.error).toMatchObject({ code: expectedCode });
-      if (expectedCode === "action.scope_invalid") {
-        expect(result.payload?.error).toEqual({
-          code: "action.scope_invalid",
-          message: "Unknown paper",
-          details: { keys: ["MISSING"] },
+      }
+    );
+
+    it.each(["unavailable", "busy"])(
+      "keeps %s preflight failures machine-readable without dispatch",
+      async (availability) => {
+        transport.executeHandler = (argv) => {
+          if (!argv.includes("describe")) throw new Error("Must not dispatch");
+          return JSON.stringify({
+            ok: true,
+            data: {
+              execution_mode: "result",
+              availability,
+              availability_reason: "Resolve preflight first",
+            },
+          });
+        };
+        const result = await client.runAction({ action_id: "memory.build" });
+        expect(result.ok).toBe(false);
+        expect(result.payload?.error).toMatchObject({
+          code: availability === "busy" ? "action.busy" : "action.unavailable",
+          message: "Resolve preflight first",
         });
       }
-    });
-
-    it.each(["unavailable", "busy"])("keeps %s preflight failures machine-readable without dispatch", async (availability) => {
-      transport.executeHandler = (argv) => {
-        if (!argv.includes("describe")) throw new Error("Must not dispatch");
-        return JSON.stringify({
-          ok: true,
-          data: { execution_mode: "result", availability, availability_reason: "Resolve preflight first" },
-        });
-      };
-      const result = await client.runAction({ action_id: "memory.build" });
-      expect(result.ok).toBe(false);
-      expect(result.payload?.error).toMatchObject({
-        code: availability === "busy" ? "action.busy" : "action.unavailable",
-        message: "Resolve preflight first",
-      });
-    });
+    );
 
     it("routes execution_mode=stream to stream and never executes action run directly", async () => {
       let actionRunExecuteCalls = 0;
@@ -506,17 +551,34 @@ describe("PaperForgeClient", () => {
     });
 
     it("returns action.busy without replacing the current operation", async () => {
-      transport.executeHandler = () => JSON.stringify({
-        ok: true, data: { action_id: "ocr.run", execution_mode: "stream", availability: "available" },
+      transport.executeHandler = () =>
+        JSON.stringify({
+          ok: true,
+          data: {
+            action_id: "ocr.run",
+            execution_mode: "stream",
+            availability: "available",
+          },
+        });
+      transport.streamHandler = () => ({
+        delayMs: 50,
+        events: [],
+        outcome: { ok: true, exitCode: 0 },
       });
-      transport.streamHandler = () => ({ delayMs: 50, events: [], outcome: { ok: true, exitCode: 0 } });
       const active = client.streamOperation("first.operation", ["ocr", "run"]);
       try {
-        const result = await client.runAction({ action_id: "ocr.run", scope: { kind: "papers", keys: ["A"] } });
+        const result = await client.runAction({
+          action_id: "ocr.run",
+          scope: { kind: "papers", keys: ["A"] },
+        });
         expect(result.ok).toBe(false);
-        expect(result.payload).toMatchObject({ error: { code: "action.busy" } });
+        expect(result.payload).toMatchObject({
+          error: { code: "action.busy" },
+        });
         expect(client.activeOperationId).toBe("first.operation");
-        expect(transport.calls.filter((call) => call.kind === "stream")).toHaveLength(1);
+        expect(
+          transport.calls.filter((call) => call.kind === "stream")
+        ).toHaveLength(1);
       } finally {
         await active.outcome;
       }
@@ -524,17 +586,29 @@ describe("PaperForgeClient", () => {
     });
 
     it("keeps a truncated action stream diagnosable without exposing raw output", async () => {
-      transport.executeHandler = () => JSON.stringify({
-        ok: true, data: { action_id: "ocr.run", execution_mode: "stream", availability: "available" },
-      });
+      transport.executeHandler = () =>
+        JSON.stringify({
+          ok: true,
+          data: {
+            action_id: "ocr.run",
+            execution_mode: "stream",
+            availability: "available",
+          },
+        });
       transport.streamHandler = () => ({
         events: [{ schema_version: 1, event: "start", operation: "ocr.run" }],
         outcome: { ok: false, exitCode: 1 },
         failProtocol: "PRIVATE_OUTPUT: EOF without terminal event",
       });
-      const result = await client.runAction({ action_id: "ocr.run", scope: { kind: "papers", keys: ["A"] } });
+      const result = await client.runAction({
+        action_id: "ocr.run",
+        scope: { kind: "papers", keys: ["A"] },
+      });
       expect(result.ok).toBe(false);
-      expect(result.payload).toMatchObject({ ok: false, error: { code: "protocol_failure" } });
+      expect(result.payload).toMatchObject({
+        ok: false,
+        error: { code: "protocol_failure" },
+      });
       expect(JSON.stringify(result)).not.toContain("PRIVATE_OUTPUT");
       expect(client.isOperationActive()).toBe(false);
     });
@@ -627,6 +701,67 @@ describe("PaperForgeClient", () => {
         ]);
       });
 
+      it("exposes served runtime capability metadata and treats missing runtime block as unsupported", async () => {
+        transport.executeHandler = (argv) => {
+          if (argv[1] === "modern") {
+            return JSON.stringify({
+              ok: true,
+              data: {
+                matches: [],
+                runtime: {
+                  package_version: "2.0.37",
+                  capabilities: { crosslingual_retrieval: true },
+                },
+                route_explanation: { degraded: false },
+              },
+            });
+          }
+          if (argv[1] === "degraded") {
+            return JSON.stringify({
+              ok: true,
+              data: {
+                matches: [],
+                runtime: {
+                  package_version: "2.0.37",
+                  capabilities: { crosslingual_retrieval: true },
+                },
+                route_explanation: {
+                  degraded: true,
+                  degraded_reason: "gte_artifacts_missing",
+                },
+              },
+            });
+          }
+          return JSON.stringify({ ok: true, data: { matches: [] } });
+        };
+
+        await client.retrieve("modern", { deep: true });
+        expect(client.getLastRetrievalMeta()).toEqual({
+          runtimeVersion: "2.0.37",
+          crosslingualRetrieval: true,
+          degraded: false,
+          degradedReason: undefined,
+        });
+        // A cached repeat keeps the served capability metadata, not null.
+        await client.retrieve("modern", { deep: true });
+        expect(client.getLastRetrievalMeta()?.crosslingualRetrieval).toBe(true);
+
+        await client.retrieve("degraded", { deep: true });
+        expect(client.getLastRetrievalMeta()).toMatchObject({
+          degraded: true,
+          degradedReason: "gte_artifacts_missing",
+        });
+
+        // Old runtime response has no `runtime` block: explicitly unsupported.
+        await client.retrieve("legacy", { deep: true });
+        expect(client.getLastRetrievalMeta()).toEqual({
+          runtimeVersion: undefined,
+          crosslingualRetrieval: false,
+          degraded: false,
+          degradedReason: undefined,
+        });
+      });
+
       it("PRESERVES code+vector_state on search/retrieve rejections (zero AND nonzero exits)", async () => {
         const mkRejection = (code: string, data: unknown, exitCode: number) => {
           const e: Error & { exitCode?: number; stdout?: string } = new Error(
@@ -646,15 +781,23 @@ describe("PaperForgeClient", () => {
         transport.executeHandler = () => {
           throw mkRejection("PATH_NOT_FOUND", null, 1);
         };
-        const missing: { code?: unknown; data?: unknown } = await client.search("q").catch((e) => e);
+        const missing: { code?: unknown; data?: unknown } = await client
+          .search("q")
+          .catch((e) => e);
         expect(missing.code).toBe("PATH_NOT_FOUND");
         // missing DB is not missing vectors: data stays null, never vector_state.
         expect(missing.data).toBeNull();
 
         transport.executeHandler = () => {
-          throw mkRejection("PRECONDITION_FAILED", { vector_state: "not_built" }, 1);
+          throw mkRejection(
+            "PRECONDITION_FAILED",
+            { vector_state: "not_built" },
+            1
+          );
         };
-        const stale: { code?: unknown; data?: unknown } = await client.retrieve("q", { deep: true }).catch((e) => e);
+        const stale: { code?: unknown; data?: unknown } = await client
+          .retrieve("q", { deep: true })
+          .catch((e) => e);
         expect(stale.code).toBe("PRECONDITION_FAILED");
         expect(stale.data).toEqual({ vector_state: "not_built" });
 
@@ -665,7 +808,9 @@ describe("PaperForgeClient", () => {
             data: { vector_state: "stale" },
             error: { code: "PRECONDITION_FAILED", message: "stale" },
           });
-        const rc0: { code?: unknown; data?: unknown } = await client.retrieve("q").catch((e) => e);
+        const rc0: { code?: unknown; data?: unknown } = await client
+          .retrieve("q")
+          .catch((e) => e);
         expect(rc0.code).toBe("PRECONDITION_FAILED");
         expect(rc0.data).toEqual({ vector_state: "stale" });
       });
@@ -674,7 +819,10 @@ describe("PaperForgeClient", () => {
         let calls = 0;
         transport.executeHandler = () => {
           calls += 1;
-          return JSON.stringify({ ok: true, data: { matches: [{ id: calls }] } });
+          return JSON.stringify({
+            ok: true,
+            data: { matches: [{ id: calls }] },
+          });
         };
         const a = await client.search("same", { limit: 7 });
         const b = await client.search("same", { limit: 7 });
@@ -1060,20 +1208,38 @@ describe("PaperForgeClient", () => {
       const seen: string[][] = [];
       transport.executeHandler = (argv) => {
         seen.push([...argv]);
-        return JSON.stringify({ schema_version: 2, module: "all", modules: {} });
+        return JSON.stringify({
+          schema_version: 2,
+          module: "all",
+          modules: {},
+        });
       };
 
       await client.probeAll({ expectedVersion: "2.0.0-rc.5" });
       await client.probeAll({ expectedVersion: "2.0.0-rc.5" });
       await client.probeAll({ expectedVersion: "2.0.0-rc.4" });
 
-      const probeCalls = seen.filter((argv) => argv.includes("probe") && argv.includes("all"));
+      const probeCalls = seen.filter(
+        (argv) => argv.includes("probe") && argv.includes("all")
+      );
       expect(probeCalls).toHaveLength(2);
       expect(probeCalls[0]).toEqual(
-        expect.arrayContaining(["probe", "all", "--json", "--expected-version", "2.0.0-rc.5"])
+        expect.arrayContaining([
+          "probe",
+          "all",
+          "--json",
+          "--expected-version",
+          "2.0.0-rc.5",
+        ])
       );
       expect(probeCalls[1]).toEqual(
-        expect.arrayContaining(["probe", "all", "--json", "--expected-version", "2.0.0-rc.4"])
+        expect.arrayContaining([
+          "probe",
+          "all",
+          "--json",
+          "--expected-version",
+          "2.0.0-rc.4",
+        ])
       );
     });
   });

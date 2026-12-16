@@ -106,6 +106,46 @@ export interface PdfAnnotatorOpenState {
   focusLabel?: string;
 }
 
+/**
+ * Deep-link landing resolution: when an annotation id is supplied its own
+ * page wins over an explicit page param (callers often carry a stale page
+ * from list position). Page is clamped to [1, totalPages]; unknown ann is
+ * reported, never thrown.
+ */
+export function resolvePdfDeepLinkTarget(
+  page: number | undefined,
+  annId: string | undefined,
+  annotations: ReadonlyArray<{ ann_id: string; page: number }>,
+  totalPages: number
+): {
+  page: number | undefined;
+  requestedPage: number | undefined;
+  annId: string | undefined;
+  annFound: boolean;
+  clamped: boolean;
+} {
+  const total = Math.max(1, Math.trunc(totalPages) || 1);
+  const ann = annId ? annotations.find((a) => a.ann_id === annId) : undefined;
+  const requestedPage = page;
+  let effective: number | undefined;
+  let clamped = false;
+  if (ann) {
+    effective = Math.max(1, Math.min(total, Math.trunc(ann.page) || 1));
+    clamped = ann.page < 1 || ann.page > total;
+  } else if (page !== undefined) {
+    const p = Math.trunc(page);
+    effective = Math.max(1, Math.min(total, Number.isFinite(p) ? p : 1));
+    clamped = effective !== p;
+  }
+  return {
+    page: effective,
+    requestedPage,
+    annId: ann ? ann.ann_id : annId,
+    annFound: !!ann,
+    clamped,
+  };
+}
+
 interface PdfPluginHost {
   getClient(): PaperForgeClient;
 }
@@ -536,6 +576,64 @@ export class PaperForgePdfView extends ItemView {
     }
   }
 
+  private _tracePdfDeepLink(
+    stage: string,
+    extra: Record<string, unknown> = {}
+  ): void {
+    if (this._state.page === undefined && !this._state.annId) return;
+    console.debug(`[paperforge] pdf-deep-link ${stage}`, {
+      paperKey: this._state.paperKey,
+      page: this._state.page,
+      annId: this._state.annId,
+      ...extra,
+    });
+  }
+
+  private _landDeepLinkTarget(focus?: {
+    rects?: number[][];
+    label?: string;
+  }): void {
+    const total = this._doc?.numPages || this._ctx?.page_count || 1;
+    const annId = this._state.annId;
+    const landing = resolvePdfDeepLinkTarget(
+      this._state.page,
+      annId,
+      this._annotations,
+      total
+    );
+    this._tracePdfDeepLink("land", {
+      resolvedPage: landing.page,
+      annFound: landing.annFound,
+      clamped: landing.clamped,
+      totalPages: total,
+    });
+    if (landing.clamped && landing.requestedPage !== undefined) {
+      new Notice(
+        t("pdf_page_out_of_range")
+          .replace("{page}", String(landing.requestedPage))
+          .replace("{total}", String(total))
+          .replace("{clamped}", String(landing.page ?? total)),
+        5000
+      );
+    }
+    if (annId && !landing.annFound) {
+      new Notice(t("pdf_annotation_not_found").replace("{id}", annId), 4000);
+    }
+    if (landing.page !== undefined) {
+      this._state.page = landing.page;
+      if (focus?.rects && focus.rects.length > 0) {
+        this.focusEvidenceAnchor(landing.page, focus.rects, focus.label);
+      } else {
+        this.scrollToPage(
+          landing.page,
+          landing.annFound ? landing.annId : undefined
+        );
+      }
+    }
+    this._state.focusRects = undefined;
+    this._state.focusLabel = undefined;
+  }
+
   async setState(state: unknown, result: { history: boolean }): Promise<void> {
     const raw = (state ?? {}) as Partial<PdfAnnotatorOpenState>;
     const nextKey = String(raw.paperKey ?? "").trim();
@@ -555,14 +653,9 @@ export class PaperForgePdfView extends ItemView {
       focusLabel,
     };
     await super.setState(state, result);
-    if (samePaper && this._state.page) {
-      if (focusRects && focusRects.length > 0) {
-        this.focusEvidenceAnchor(this._state.page, focusRects, focusLabel);
-      } else {
-        this.scrollToPage(this._state.page, this._state.annId);
-      }
-      this._state.focusRects = undefined;
-      this._state.focusLabel = undefined;
+    if (samePaper && (this._state.page !== undefined || this._state.annId)) {
+      this._tracePdfDeepLink("reuse.land");
+      this._landDeepLinkTarget({ rects: focusRects, label: focusLabel });
       return;
     }
     await this._loadAndRender();
@@ -1036,6 +1129,7 @@ export class PaperForgePdfView extends ItemView {
   private async _loadAndRender(): Promise<void> {
     const version = ++this._loadVersion;
     const root = this.contentEl;
+    this._tracePdfDeepLink("load.start");
     this._clearEvidenceFocus();
     this._teardownDocument();
     root.empty();
@@ -1116,47 +1210,16 @@ export class PaperForgePdfView extends ItemView {
     this._buildChrome();
     await this._mountPages();
     void this._loadTocOutline();
-    const totalPages = this._doc?.numPages || ctx.page_count || 1;
-    if (this._state.page) {
-      const requested = this._state.page;
-      if (requested > totalPages) {
-        new Notice(
-          t("pdf_page_out_of_range")
-            .replace("{page}", String(requested))
-            .replace("{total}", String(totalPages))
-            .replace("{clamped}", String(totalPages)),
-          5000
-        );
-        this._state.page = totalPages;
-      }
-    }
-    if (
-      this._state.annId &&
-      !this._annotations.some((a) => a.ann_id === this._state.annId)
-    ) {
-      new Notice(
-        t("pdf_annotation_not_found").replace("{id}", this._state.annId),
-        4000
-      );
-    }
-    if (this._state.page) {
-      if (this._state.focusRects && this._state.focusRects.length > 0) {
-        this.focusEvidenceAnchor(
-          this._state.page,
-          this._state.focusRects,
-          this._state.focusLabel
-        );
-        this._state.focusRects = undefined;
-        this._state.focusLabel = undefined;
-      } else {
-        this.scrollToPage(this._state.page, this._state.annId);
-      }
-    } else if (this._state.annId) {
-      const target = this._annotations.find(
-        (a) => a.ann_id === this._state.annId
-      );
-      if (target) this.scrollToPage(target.page, target.ann_id);
-    }
+    this._tracePdfDeepLink("mount.ready", {
+      totalPages: this._doc?.numPages || ctx.page_count || 1,
+    });
+    // One landing implementation for both fresh loads and reused leaves:
+    // annotation page wins over explicit page, out-of-range pages clamp
+    // with a localized notice, unknown annotations are reported.
+    this._landDeepLinkTarget({
+      rects: this._state.focusRects,
+      label: this._state.focusLabel,
+    });
   }
 
   private _buildChrome(): void {

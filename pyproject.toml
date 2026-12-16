@@ -54,7 +54,7 @@ vector = [
     "numpy>=1.24.0",
     "onnxruntime-directml>=1.18.0; sys_platform == 'win32' and python_version < '3.15'",
     "onnxruntime>=1.18.0; sys_platform != 'win32' and python_version < '3.15'",
-    "tokenizers>=0.19.0",
+    "tokenizers>=0.19.0,<1.0",
     "pypdfium2>=5.0",
 ]
 legacy-vector = [

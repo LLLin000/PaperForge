@@ -94,6 +94,76 @@ describe("Deep Search & Narrow Split-PDF UX", () => {
     ).not.toBeNull();
   });
 
+  it("distinguishes an unsupported runtime from a normal empty deep search", async () => {
+    setLanguage("zh");
+    const makeView = async (meta: {
+      runtimeVersion?: string;
+      crosslingualRetrieval: boolean;
+      degraded: boolean;
+      degradedReason?: string;
+    }) => {
+      const retrieveSpy = vi.fn().mockResolvedValue([]);
+      const clientMock = {
+        search: vi.fn().mockResolvedValue([]),
+        retrieve: retrieveSpy,
+        getLastRetrievalMeta: vi.fn(() => meta),
+        readingRecords: vi.fn().mockResolvedValue({ matches: [] }),
+      };
+      const view = new PaperForgeStatusView({} as never, {
+        app: { scope: undefined, keymap: undefined } as never,
+        getClient: () => clientMock as never,
+      });
+      vi.spyOn(
+        view as unknown as { _getClient: () => unknown },
+        "_getClient"
+      ).mockReturnValue(clientMock);
+      const host = document.createElement("div");
+      view.renderSearchSection(host);
+      view._searchInput!.value = "中文检索";
+      await view.executeSearch(true);
+      return { view, host };
+    };
+
+    const unsupported = await makeView({
+      runtimeVersion: "2.0.36",
+      crosslingualRetrieval: false,
+      degraded: false,
+    });
+    expect(unsupported.view._searchState).toBe("runtime-unsupported");
+    expect(
+      unsupported.host.querySelector(
+        '[data-pf-testid="dash-search-runtime-unsupported"]'
+      )
+    ).not.toBeNull();
+    expect(unsupported.host.textContent).toContain("2.0.36");
+
+    const empty = await makeView({
+      runtimeVersion: "2.0.37",
+      crosslingualRetrieval: true,
+      degraded: false,
+    });
+    expect(empty.view._searchState).toBe("empty");
+    expect(
+      empty.host.querySelector(
+        '[data-pf-testid="dash-search-runtime-unsupported"]'
+      )
+    ).toBeNull();
+
+    const degraded = await makeView({
+      runtimeVersion: "2.0.37",
+      crosslingualRetrieval: true,
+      degraded: true,
+      degradedReason: "gte_artifacts_missing",
+    });
+    expect(degraded.view._searchState).toBe("degraded-empty");
+    expect(
+      degraded.host.querySelector(
+        '[data-pf-testid="dash-search-degraded-empty"]'
+      )
+    ).not.toBeNull();
+    expect(degraded.host.textContent).toContain("gte_artifacts_missing");
+  });
+
   it("keeps search input editable and renders skeleton cards during deep search", () => {
     setLanguage("zh");
     const statusView = new PaperForgeStatusView({} as never, {

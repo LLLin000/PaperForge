@@ -121,6 +121,83 @@ function makeBaseContext(annotations: any[] = [], pageCount = 1) {
   };
 }
 
+describe("PaperForgePdfView deep-link landing (page vs annotation)", () => {
+  beforeEach(() => {
+    notices.length = 0;
+    mockLoadPdfJs.mockReset();
+    mockLoadPdfJs.mockResolvedValue({
+      getDocument: () => ({
+        promise: Promise.resolve({
+          numPages: 8,
+          getPage: async () => ({
+            getViewport: ({ scale }: { scale: number }) => ({
+              width: 600 * scale,
+              height: 800 * scale,
+              transform: [scale, 0, 0, scale, 0, 0],
+            }),
+            render: () => ({ promise: Promise.resolve() }),
+            getTextContent: async () => ({ items: [] }),
+          }),
+        }),
+      }),
+    });
+  });
+
+  it("same-paper setState with page=2 but ann on page 5 lands on page 5", async () => {
+    const ann = {
+      ann_id: "ann_p5",
+      paper_id: "P_UPG",
+      page: 5,
+      kind: "highlight",
+      color: "green",
+      intent: "general",
+      author: "user",
+      exact_text: "target text",
+      comment: "",
+      tags: [],
+      rects: [[0.1, 0.2, 0.5, 0.24]],
+      section_path: "",
+      block_id: "b1",
+      figure_id: "",
+      crop_asset_rel: "",
+      embed_wikilink: "",
+      pdf_sha256: "sha_upg",
+      created_at: "2026-11-18T00:00:00Z",
+      updated_at: "2026-11-18T00:00:00Z",
+      provenance_status: "verified",
+    };
+    const client: any = {
+      getPdfContext: vi.fn().mockResolvedValue(makeBaseContext([ann], 8)),
+      listAnnotations: vi.fn().mockResolvedValue([]),
+    };
+    const view = new PaperForgePdfView({} as any, {
+      getClient: () => client,
+    }) as any;
+    view.app = {
+      vault: { adapter: { getResourcePath: (p: string) => p } },
+      workspace: { on: vi.fn().mockReturnValue({}), offref: vi.fn() },
+    };
+    // Initial load of the same paper.
+    await view.setState({ paperKey: "P_UPG", page: 1 }, { history: false });
+    expect(view._currentPage).toBe(1);
+    // Deep link: stale page=2, annotation actually on page 5.
+    await view.setState(
+      { paperKey: "P_UPG", page: 2, annId: "ann_p5" },
+      { history: false }
+    );
+    expect(view._currentPage).toBe(5);
+    // Unknown ann: falls back to explicit page, no crash.
+    await view.setState(
+      { paperKey: "P_UPG", page: 3, annId: "ann_missing" },
+      { history: false }
+    );
+    expect(view._currentPage).toBe(3);
+    expect(
+      notices.some((n) => String(n.msg).includes("ann_missing"))
+    ).toBe(true);
+  });
+});
+
 describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and perf invariants", () => {
   beforeEach(() => {
     notices.length = 0;

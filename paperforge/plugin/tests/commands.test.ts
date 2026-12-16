@@ -660,6 +660,10 @@ describe("protocol handler user-facing validation", () => {
     const plugin = Object.create(PaperForgePlugin.prototype) as any;
     plugin._lastBackgroundError = null;
     plugin.openPaperPdf = openPaperPdf;
+    plugin._baseSnapshotCache = { rows: { K1: { zotero_key: "K1" } } };
+    plugin.getClient = () => ({
+      resolvePaperKeyByQuery: vi.fn(async () => null),
+    });
     plugin.addStatusBarItem = undefined;
     plugin.registerObsidianProtocolHandler = vi.fn(
       (_name: string, cb: (params: Record<string, string>) => void) => {
@@ -679,6 +683,7 @@ describe("protocol handler user-facing validation", () => {
     expect(plugin.getLastBackgroundError()?.scope).toBe("protocol.missing-key");
 
     handler!({ action: "open-pdf", key: "K1", page: "3.9" });
+    for (let i = 0; i < 5; i++) await Promise.resolve();
     expect(plugin.getLastBackgroundError()?.scope).toBe(
       "protocol.invalid-params"
     );
@@ -698,6 +703,222 @@ describe("protocol handler user-facing validation", () => {
     expect(notices.some((m) => /Invalid|invalid.*page|page/i.test(m))).toBe(
       true
     );
+  });
+});
+
+describe("files-menu and editor-menu workflows", () => {
+  it("builds a deduplicated batch OCR menu item for multi-file selection and keeps citation insert Markdown-only", async () => {
+    const obsidianMod = await import("obsidian");
+    const listeners = new Map<string, (...args: any[]) => void>();
+    const appMock = {
+      vault: { adapter: { basePath: os.tmpdir() } },
+      workspace: {
+        on: vi.fn((event: string, cb: (...args: any[]) => void) => {
+          listeners.set(event, cb);
+          return {};
+        }),
+        offref: vi.fn(),
+      },
+    } as unknown as import("obsidian").App;
+    const plugin = Object.create(PaperForgePlugin.prototype) as any;
+    plugin.app = appMock;
+    plugin.registerEvent = vi.fn((ref: unknown) => ref);
+    plugin.addStatusBarItem = undefined;
+    plugin.registerObsidianProtocolHandler = undefined;
+    plugin._baseSnapshotCache = {
+      rows: {
+        T1: {
+          zotero_key: "T1",
+          has_pdf: true,
+          main_note_path: "Literatures/T1.md",
+          pdf_path: "[[System/Zotero/storage/T1X/paper.pdf]]",
+        },
+        T2: {
+          zotero_key: "T2",
+          has_pdf: true,
+          main_note_path: "Literatures/T2.md",
+          pdf_path: "System\\Zotero\\storage\\T2Y\\paper.pdf",
+        },
+        T3: {
+          zotero_key: "T3",
+          has_pdf: false,
+          main_note_path: "Literatures/T3.md",
+        },
+      },
+    };
+    plugin.requestOcrRun = vi.fn();
+
+    const makeFile = (path: string, extension = "md") =>
+      Object.assign(new obsidianMod.TFile(), { path, extension });
+    const t1 = makeFile("Literatures/T1.md");
+    const t2 = makeFile("Literatures/T2.md");
+    const t3 = makeFile("Literatures/T3.md");
+    const txt = makeFile("Literatures/plain.txt", "txt");
+    const noteOutside = makeFile("Notes/plain.md");
+    const t1Duplicate = makeFile("Literatures/T1.md");
+    const t1Pdf = makeFile("System/Zotero/storage/T1X/paper.pdf", "pdf");
+    const t2Pdf = makeFile("System/Zotero/storage/T2Y/paper.pdf", "pdf");
+    const t3PdfUnknown = makeFile("storage/T3.pdf", "pdf");
+    plugin.openPaperPdf = vi.fn(async () => undefined);
+
+    plugin._setupEcosystemHooks();
+
+    const makeMenu = () => {
+      const items: Array<{
+        title: string;
+        click: () => void;
+      }> = [];
+      const menu = {
+        addSeparator: vi.fn(),
+        addItem: vi.fn((cb: (item: any) => void) => {
+          const item: any = {};
+          item.setTitle = (title: string) => {
+            items.push({ title, click: () => undefined });
+            item._title = title;
+            return item;
+          };
+          item.setIcon = () => item;
+          item.onClick = (fn: () => void) => {
+            const entry = items.find((x) => x.title === item._title);
+            if (entry) entry.click = fn;
+            return item;
+          };
+          cb(item);
+        }),
+      };
+      return { menu, items };
+    };
+
+    const filesHandler = listeners.get("files-menu");
+    expect(filesHandler).toBeTruthy();
+    const { menu, items } = makeMenu();
+    filesHandler!(menu, [
+      t1,
+      t2,
+      t1Duplicate,
+      t1Pdf,
+      t2Pdf,
+      t3,
+      t3PdfUnknown,
+      txt,
+      noteOutside,
+    ]);
+    expect(menu.addSeparator).toHaveBeenCalledTimes(1);
+    expect(items).toHaveLength(1);
+    expect(items[0].title).toContain("(2)");
+    items[0].click();
+    expect(plugin.requestOcrRun).toHaveBeenCalledWith({
+      kind: "papers",
+      keys: ["T1", "T2"],
+    });
+
+    // Single-PDF file-menu: resolves via stored pdf_path wikilink.
+    const fileHandler = listeners.get("file-menu");
+    expect(fileHandler).toBeTruthy();
+    const pdfMenu = makeMenu();
+    fileHandler!(pdfMenu.menu, t1Pdf);
+    expect(pdfMenu.items.length).toBeGreaterThan(0);
+    pdfMenu.items[0].click();
+    expect(plugin.openPaperPdf).toHaveBeenCalledWith("T1");
+
+    const editorHandler = listeners.get("editor-menu");
+    expect(editorHandler).toBeTruthy();
+    const markdownMenu = makeMenu();
+    editorHandler!(markdownMenu.menu, null, { file: t1 });
+    const citationLabel = /Citation|引用/i;
+    expect(markdownMenu.items.some((i) => citationLabel.test(i.title))).toBe(
+      true
+    );
+
+    const nonMarkdownMenu = makeMenu();
+    editorHandler!(nonMarkdownMenu.menu, null, { file: txt });
+    expect(nonMarkdownMenu.items.some((i) => citationLabel.test(i.title))).toBe(
+      false
+    );
+  });
+
+  it("fails closed for PDF fallback outside controlled roots and ambiguous exact matches", async () => {
+    const obsidianMod = await import("obsidian");
+    const listeners = new Map<string, (...args: any[]) => void>();
+    const appMock = {
+      vault: { adapter: { basePath: os.tmpdir() } },
+      workspace: {
+        on: vi.fn((event: string, cb: (...args: any[]) => void) => {
+          listeners.set(event, cb);
+          return {};
+        }),
+        offref: vi.fn(),
+      },
+    } as unknown as import("obsidian").App;
+    const plugin = Object.create(PaperForgePlugin.prototype) as any;
+    plugin.app = appMock;
+    plugin.settings = {
+      literature_dir: "Literature",
+      resources_dir: "Resources",
+      system_dir: ".paperforge",
+    };
+    plugin.registerEvent = vi.fn((ref: unknown) => ref);
+    plugin.addStatusBarItem = undefined;
+    plugin.registerObsidianProtocolHandler = undefined;
+    plugin._baseSnapshotCache = {
+      rows: {
+        T4: {
+          zotero_key: "T4",
+          has_pdf: true,
+          main_note_path: "Literature/T4.md",
+          pdf_path: "",
+        },
+        T7: {
+          zotero_key: "T7",
+          has_pdf: true,
+          main_note_path: "Literature/shared.md",
+          pdf_path: "",
+        },
+        T8: {
+          zotero_key: "T8",
+          has_pdf: true,
+          main_note_path: "Literature/shared.md",
+          pdf_path: "",
+        },
+      },
+    };
+    plugin.requestOcrRun = vi.fn();
+    const makeFile = (path: string, extension = "md") =>
+      Object.assign(new obsidianMod.TFile(), { path, extension });
+    plugin._setupEcosystemHooks();
+    const items: Array<{ title: string; click: () => void }> = [];
+    const menu = {
+      addSeparator: vi.fn(),
+      addItem: vi.fn((cb: (item: any) => void) => {
+        const item: any = {};
+        item.setTitle = (title: string) => {
+          items.push({ title, click: () => undefined });
+          item._title = title;
+          return item;
+        };
+        item.setIcon = () => item;
+        item.onClick = (fn: () => void) => {
+          const entry = items.find((x) => x.title === item._title);
+          if (entry) entry.click = fn;
+          return item;
+        };
+        cb(item);
+      }),
+    };
+    const handler = listeners.get("files-menu");
+    expect(handler).toBeTruthy();
+    handler!(menu, [
+      makeFile("Resources/Literature/T4/T4.pdf", "pdf"), // controlled root fallback -> allowed
+      makeFile("Notes/T4.pdf", "pdf"), // outside controlled roots -> rejected
+      makeFile("Literature/shared.md"), // ambiguous exact ownership -> rejected
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0].title).toContain("(1)");
+    items[0].click();
+    expect(plugin.requestOcrRun).toHaveBeenCalledWith({
+      kind: "papers",
+      keys: ["T4"],
+    });
   });
 });
 

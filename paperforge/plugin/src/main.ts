@@ -85,6 +85,8 @@ import { PaperForgeSettingTab } from "./settings";
 import {
   renderActivityPopover,
   updateActivityProgress,
+  type ActivityOcrBatchItem,
+  type ActivityOcrBatchSummary,
 } from "./views/activity-popover";
 import { orchestrateFromSync } from "./services/next-actions-bridge";
 import { PaperForgeStatusView } from "./views/dashboard";
@@ -247,6 +249,42 @@ export interface ActiveBackgroundTask {
   key?: string;
   jobId?: string;
   pausable?: boolean;
+  ocrBatch?: ActivityOcrBatchSummary;
+}
+
+interface OcrBatchState {
+  total: number;
+  completed: number;
+  failed: number;
+  items: Map<string, ActivityOcrBatchItem>;
+  settled: Set<string>;
+}
+
+function summarizeOcrBatch(
+  batch: OcrBatchState | null | undefined,
+  fallbackTotal = 0
+): ActivityOcrBatchSummary | undefined {
+  if (!batch) return undefined;
+  const activeItems: ActivityOcrBatchItem[] = [];
+  for (const item of batch.items.values()) {
+    if (
+      !batch.settled.has(item.key) &&
+      item.phase !== "done" &&
+      item.phase !== "failed"
+    ) {
+      activeItems.push(item);
+    }
+  }
+  const active = activeItems.length;
+  const total = batch.total || fallbackTotal || 0;
+  const pending = Math.max(0, total - batch.completed - batch.failed - active);
+  return {
+    completed: batch.completed,
+    active,
+    pending,
+    failed: batch.failed,
+    items: activeItems,
+  };
 }
 
 /** Stage labels for a daemon `index.run` job, reusing existing i18n strings. */
@@ -340,6 +378,7 @@ export default class PaperForgePlugin extends Plugin {
   >();
   _memoryStatusText: string | null = null;
   _ocrProgress = { current: 0, total: 0, key: "" };
+  private _ocrBatch: OcrBatchState | null = null;
   private _settingTab: PaperForgeSettingTab | null = null;
   private _baseSnapshotCache: BaseTableSnapshotDto | null = null;
   private _lastStateSeq = -1;
@@ -1611,6 +1650,88 @@ export default class PaperForgePlugin extends Plugin {
     await this.saveSettings();
   }
 
+  private _resetOcrBatch(total = 0): void {
+    this._ocrBatch = {
+      total: Math.max(0, Math.trunc(Number(total) || 0)),
+      completed: 0,
+      failed: 0,
+      items: new Map(),
+      settled: new Set(),
+    };
+  }
+
+  private _consumeOcrBatchEvent(event: {
+    event?: unknown;
+    total?: unknown;
+    item_id?: unknown;
+    phase?: unknown;
+    status?: unknown;
+  }): void {
+    const kind = String(event.event ?? "");
+    if (kind === "start") {
+      this._resetOcrBatch(Number(event.total) || 0);
+      return;
+    }
+    if (!this._ocrBatch) this._resetOcrBatch(0);
+    const batch = this._ocrBatch!;
+    const key = String(event.item_id ?? "").trim();
+    if (kind === "progress") {
+      if (Number.isFinite(Number(event.total)) && Number(event.total) > 0) {
+        batch.total = Math.trunc(Number(event.total));
+      }
+      if (key && !batch.settled.has(key) && !batch.items.has(key)) {
+        batch.items.set(key, { key, phase: "working", startedAt: Date.now() });
+      }
+      return;
+    }
+    if (kind === "phase") {
+      const phase = String(event.phase ?? "").trim();
+      if (
+        !key ||
+        !phase ||
+        phase === "ocr" ||
+        phase === "render" ||
+        batch.settled.has(key)
+      ) {
+        return;
+      }
+      const existing = batch.items.get(key);
+      batch.items.set(key, {
+        key,
+        phase,
+        startedAt: existing?.startedAt ?? Date.now(),
+      });
+      return;
+    }
+    if (kind === "item_result") {
+      if (!key || batch.settled.has(key)) return;
+      batch.settled.add(key);
+      const status = String(event.status ?? "")
+        .trim()
+        .toLowerCase();
+      const failed = ![
+        "succeeded",
+        "noop",
+        "skipped",
+        "done",
+        "done_degraded",
+        "ok",
+      ].includes(status);
+      if (failed) batch.failed += 1;
+      else batch.completed += 1;
+      const existing = batch.items.get(key);
+      batch.items.set(key, {
+        key,
+        phase: failed ? "failed" : "done",
+        startedAt: existing?.startedAt ?? Date.now(),
+      });
+    }
+  }
+
+  private _ocrBatchSummary(): ActivityOcrBatchSummary | undefined {
+    return summarizeOcrBatch(this._ocrBatch, this._ocrProgress?.total ?? 0);
+  }
+
   /** One user-facing OCR run path for Settings, Dashboard, and commands. */
   async requestOcrRun(
     scopeOrSkipConfirm: ActionScope | boolean = { kind: "all" }
@@ -1678,6 +1799,7 @@ export default class PaperForgePlugin extends Plugin {
       this._ocrRunning = true;
       this._indexRunLocal = false;
       this._ocrProgress = { current: 0, total: 0, key: "" };
+      this._ocrBatch = null;
       this._refreshSettingTabIfOpen();
       this._emitStateChanged();
       void (async () => {
@@ -1695,6 +1817,7 @@ export default class PaperForgePlugin extends Plugin {
         const result = await this.getClient().runAction(request, {
           onEvent: (event) => {
             if (event.event === "cancelled") sawCancelled = true;
+            this._consumeOcrBatchEvent(event);
             if (
               event.event === "start" ||
               event.event === "phase" ||
@@ -1755,6 +1878,7 @@ export default class PaperForgePlugin extends Plugin {
         }
         this._ocrRunning = false;
         this._indexRunLocal = false;
+        this._ocrBatch = null;
         this._emitStateChanged();
         this._refreshSettingTabIfOpen();
         const vaultPath = (this.app.vault.adapter as any).basePath as string;
@@ -1762,6 +1886,7 @@ export default class PaperForgePlugin extends Plugin {
       })().catch((error: Error) => {
         this._ocrRunning = false;
         this._indexRunLocal = false;
+        this._ocrBatch = null;
         this._emitStateChanged();
         new Notice(
           t("ocr_failed_notice") +
@@ -1936,6 +2061,7 @@ export default class PaperForgePlugin extends Plugin {
       })().catch((error: Error) => {
         this._ocrRunning = false;
         this._indexRunLocal = false;
+        this._ocrBatch = null;
         this._emitStateChanged();
         new Notice(
           `${t("ocr_failed_notice")}: ${formatHumanError(error, "ocr_error_notice")}`,
@@ -2968,16 +3094,27 @@ export default class PaperForgePlugin extends Plugin {
       state: { ...state },
     });
     await this.app.workspace.revealLeaf(leaf);
-    if (existing && opts?.page && existing.view instanceof PaperForgePdfView) {
-      if (opts.focusRects && opts.focusRects.length > 0) {
+    if (
+      existing &&
+      (opts?.page !== undefined || opts?.annId || opts?.focusRects?.length) &&
+      existing.view instanceof PaperForgePdfView
+    ) {
+      if (
+        opts.focusRects &&
+        opts.focusRects.length > 0 &&
+        opts.page !== undefined
+      ) {
         existing.view.focusEvidenceAnchor(
           opts.page,
           opts.focusRects,
           opts.focusLabel
         );
-      } else {
-        existing.view.scrollToPage(opts.page, opts.annId);
+      } else if (opts.page !== undefined && !opts.annId) {
+        existing.view.scrollToPage(opts.page);
       }
+      // annId present: setViewState above already routed to the annotation's
+      // own page via view.setState — scrolling to the stale explicit page
+      // here would override the annotation landing.
     }
   }
 
@@ -3666,6 +3803,8 @@ export default class PaperForgePlugin extends Plugin {
   /** Zero-idle shared background activity projection for Companion / Base UI strips. */
   getActiveBackgroundTasks(): ActiveBackgroundTask[] {
     const tasks: ActiveBackgroundTask[] = [];
+    const ocrBatch = () =>
+      summarizeOcrBatch(this._ocrBatch, this._ocrProgress?.total ?? 0);
     const stageByJob = (this._indexStageByJob ??= new Map());
     for (const jid of [...stageByJob.keys()]) {
       if (!this._daemonJobs.has(jid)) stageByJob.delete(jid);
@@ -3799,6 +3938,7 @@ export default class PaperForgePlugin extends Plugin {
         jobId: dj.job_id,
         pausable:
           dj.status !== "cancelling" && dj.kind !== "embed.model_install",
+        ocrBatch: mappedKind === "ocr" ? ocrBatch() : undefined,
       });
     }
     if (
@@ -3812,6 +3952,7 @@ export default class PaperForgePlugin extends Plugin {
         current: this._ocrProgress.current,
         total: this._ocrProgress.total,
         key: this._ocrProgress.key || undefined,
+        ocrBatch: ocrBatch(),
       });
     }
     if (this._daemonUpdating && !tasks.some((x) => x.kind === "runtime")) {
@@ -3873,6 +4014,7 @@ export default class PaperForgePlugin extends Plugin {
         current: prog?.total > 0 ? prog.current : undefined,
         total: prog?.total > 0 ? prog.total : undefined,
         key: prog?.key || undefined,
+        ocrBatch: localIndex ? undefined : ocrBatch(),
       });
     }
     if (active.startsWith("memory.") && !daemonClaimsIndex) {
@@ -4086,16 +4228,120 @@ export default class PaperForgePlugin extends Plugin {
   private _resolvePaperByPath(
     filePath: string
   ): import("./client/paperforge-client").BasePaperRowDto | null {
-    const norm = (filePath || "").replace(/\\/g, "/");
+    const normPath = (p: string | undefined): string => {
+      let s = (p || "").trim().replace(/\\/g, "/");
+      // Snapshot pdf_path is stored as a wikilink, sometimes with an alias.
+      const wiki = /^\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|.*)?\]\]$/.exec(s);
+      if (wiki) s = wiki[1].trim();
+      if (s.startsWith("./")) s = s.slice(2);
+      if (s.startsWith("/")) s = s.slice(1);
+      try {
+        s = decodeURI(s);
+      } catch {
+        // Keep raw path on malformed escapes.
+      }
+      return s;
+    };
+    const norm = normPath(filePath);
     if (!norm) return null;
     const rows = this._baseSnapshotCache?.rows;
     if (!rows) return null;
-    for (const row of Object.values(rows)) {
-      if ((row.main_note_path || "").replace(/\\/g, "/") === norm) {
-        return row;
+    const values = Object.values(rows);
+    const exactMatches = values.filter(
+      (row) =>
+        normPath(row.main_note_path) === norm || normPath(row.pdf_path) === norm
+    );
+    if (exactMatches.length > 1) return null; // ambiguous ownership: fail closed
+    if (exactMatches.length === 1) return exactMatches[0];
+
+    // Workspace PDFs are named `<zotero_key>.pdf` when no locator is stored.
+    // Only allow this fallback under controlled PaperForge/literature roots;
+    // a same-named PDF in an unrelated notes folder must never be claimed.
+    const base = norm.split("/").pop() ?? "";
+    if (!/\.pdf$/i.test(base)) return null;
+    const settings = (
+      this as unknown as {
+        settings?: {
+          literature_dir?: string;
+          resources_dir?: string;
+          system_dir?: string;
+        };
+      }
+    ).settings;
+    const controlledRoots = Array.from(
+      new Set(
+        [
+          settings?.literature_dir?.trim(),
+          settings?.resources_dir?.trim(),
+          settings?.system_dir?.trim(),
+          "Literature",
+          "Resources",
+          "System",
+          ".paperforge",
+        ]
+          .filter((d): d is string => Boolean(d))
+          .map((d) => normPath(d).replace(/^\/+|\/+$/g, ""))
+          .filter(Boolean)
+      )
+    );
+    const inControlledRoot = controlledRoots.some(
+      (root) => norm === root || norm.startsWith(`${root}/`)
+    );
+    if (!inControlledRoot) return null;
+    const stem = base.slice(0, -4).toLowerCase();
+    const fallbackMatches = values.filter(
+      (row) => Boolean(row.zotero_key) && row.zotero_key.toLowerCase() === stem
+    );
+    if (fallbackMatches.length !== 1) return null; // none or ambiguous: fail closed
+    return fallbackMatches[0];
+  }
+
+  /** Resolve a protocol `key` (zotero key, citation key, or DOI) to the
+   * canonical zotero key: snapshot first, then backend paper-lookup. */
+  private async _resolveProtocolPaperKey(key: string): Promise<string> {
+    const k = (key || "").trim();
+    if (!k) return k;
+    const rows = this._baseSnapshotCache?.rows;
+    if (rows?.[k]) return k;
+    if (rows) {
+      const lower = k.toLowerCase();
+      for (const row of Object.values(rows)) {
+        if (
+          row.zotero_key === k ||
+          row.citation_key === k ||
+          row.citation_key?.toLowerCase() === lower
+        ) {
+          return row.zotero_key;
+        }
+      }
+    } else {
+      try {
+        await this.refreshBaseSnapshot();
+      } catch {
+        // Backend lookup below is the fallback.
+      }
+      const fresh = this._baseSnapshotCache?.rows;
+      if (fresh?.[k]) return k;
+      if (fresh) {
+        const lower = k.toLowerCase();
+        for (const row of Object.values(fresh)) {
+          if (
+            row.zotero_key === k ||
+            row.citation_key === k ||
+            row.citation_key?.toLowerCase() === lower
+          ) {
+            return row.zotero_key;
+          }
+        }
       }
     }
-    return null;
+    try {
+      const resolved = await this.getClient().resolvePaperKeyByQuery(k);
+      if (resolved) return resolved;
+    } catch {
+      // Keep the raw key; the target view surfaces not-found feedback.
+    }
+    return k;
   }
 
   private _recordDaemonNotice(
@@ -4645,9 +4891,10 @@ export default class PaperForgePlugin extends Plugin {
             new Notice(t("protocol_missing_key"), 5000);
             return;
           }
-          void this.openPaperPdf(key, { page, annId }).catch((err) =>
-            reportActionError("protocol.open-pdf", err)
-          );
+          void (async () => {
+            const resolvedKey = await this._resolveProtocolPaperKey(key);
+            await this.openPaperPdf(resolvedKey, { page, annId });
+          })().catch((err) => reportActionError("protocol.open-pdf", err));
         } else if (act === "open-split") {
           if (!key) {
             logBackgroundError(
@@ -4658,18 +4905,29 @@ export default class PaperForgePlugin extends Plugin {
             new Notice(t("protocol_missing_key"), 5000);
             return;
           }
-          void this.openPaperSplitReading(key).catch((err) =>
-            reportActionError("protocol.open-split", err)
-          );
+          void (async () => {
+            const resolvedKey = await this._resolveProtocolPaperKey(key);
+            await this.openPaperSplitReading(resolvedKey, undefined, {
+              page,
+              annId,
+            });
+          })().catch((err) => reportActionError("protocol.open-split", err));
         } else if (act === "open-hub") {
           void this.openLiteratureBase().catch((err) =>
             reportActionError("protocol.open-hub", err)
           );
         } else if (act === "open-companion") {
-          void PaperForgeStatusView.open(
-            pluginRef,
-            key ? { paperKey: key } : undefined
-          ).catch((err) => reportActionError("protocol.open-companion", err));
+          void (async () => {
+            const paperKey = key
+              ? await this._resolveProtocolPaperKey(key)
+              : undefined;
+            await PaperForgeStatusView.open(
+              pluginRef,
+              paperKey ? { paperKey } : undefined
+            );
+          })().catch((err) =>
+            reportActionError("protocol.open-companion", err)
+          );
         } else if (act === "search") {
           void PaperForgeStatusView.open(
             pluginRef,
@@ -4683,7 +4941,11 @@ export default class PaperForgePlugin extends Plugin {
       typeof (this as { registerEvent?: unknown }).registerEvent === "function"
     ) {
       const addPaperItems = (menu: unknown, file: unknown) => {
-        if (!(file instanceof TFile) || file.extension !== "md") return;
+        if (
+          !(file instanceof TFile) ||
+          (file.extension !== "md" && file.extension !== "pdf")
+        )
+          return;
         const row = this._resolvePaperByPath(file.path);
         if (!row) return;
         const m = menu as {
@@ -4735,7 +4997,11 @@ export default class PaperForgePlugin extends Plugin {
             if (!Array.isArray(files) || files.length === 0) return;
             const keys: string[] = [];
             for (const f of files) {
-              if (!(f instanceof TFile) || f.extension !== "md") continue;
+              if (
+                !(f instanceof TFile) ||
+                (f.extension !== "md" && f.extension !== "pdf")
+              )
+                continue;
               const row = this._resolvePaperByPath(f.path);
               if (row?.has_pdf && row.zotero_key) keys.push(row.zotero_key);
             }

@@ -37,6 +37,7 @@ import {
   type PaperMemoryCardDto,
   type PaperVersionInfoDTO,
   type RelatedPapersResponseDto,
+  type RetrievalMetaDto,
   type VersionEntryDTO,
 } from "../client/paperforge-client";
 import { diffFulltext } from "../services/version-diff";
@@ -167,6 +168,7 @@ export class PaperForgeStatusView extends ItemView {
   _searchModeBadgeEl: HTMLButtonElement | null = null;
   _searchEnterHintEl: HTMLElement | null = null;
   _searchResults: unknown[] | null = null;
+  _searchRetrievalMeta: RetrievalMetaDto | null = null;
   _searchActiveIndex: number = -1;
   _searchDeep = false;
   _searchDockEl: HTMLElement | null = null;
@@ -205,6 +207,9 @@ export class PaperForgeStatusView extends ItemView {
   private _scrollOffsets = new Map<string, number>();
   private _dirtyOnReveal = false;
   private _pendingRevealLeaf: WorkspaceLeaf | null = null;
+  /** Resolves after onOpen's initial dashboard bootstrap so deep links do
+   * not race the panel's first context resolution. */
+  _openReady: Promise<void> | null = null;
 
   private _setBoundedCache<K, V>(
     cache: Map<K, V>,
@@ -262,7 +267,11 @@ export class PaperForgeStatusView extends ItemView {
     this._baseSnapshot = host?.getBaseSnapshotCache?.() ?? null;
     if (!this._baseSnapshot) void host?.refreshBaseSnapshot?.();
     this._fetchVersion();
-    void this._bootstrapDashboard();
+    const bootstrap = this._bootstrapDashboard();
+    this._openReady = Promise.resolve(bootstrap)
+      .then(() => undefined)
+      .catch(() => undefined);
+    void this._openReady;
 
     // Companion-scoped "/" shortcut (never hijacks Obsidian CodeMirror or external inputs)
     this._onKeyDown = (e: KeyboardEvent) => {
@@ -379,6 +388,7 @@ export class PaperForgeStatusView extends ItemView {
     this._recordResultsEl = null;
     this._searchState = "idle";
     this._searchResults = null;
+    this._searchRetrievalMeta = null;
     this._searchActiveIndex = -1;
   }
 
@@ -5318,6 +5328,84 @@ export class PaperForgeStatusView extends ItemView {
         });
         break;
       }
+      case "runtime-unsupported": {
+        const warn = this._searchResultsEl.createEl("div", {
+          cls: "paperforge-search-state-card",
+          attr: {
+            role: "alert",
+            "data-pf-testid": "dash-search-runtime-unsupported",
+          },
+        });
+        warn.addClass("error-soft");
+        warn.createEl("div", {
+          cls: "paperforge-search-state-title",
+          text: t("retrieval_runtime_unsupported"),
+        });
+        warn.createEl("div", {
+          cls: "paperforge-search-state-desc",
+          text: t("retrieval_runtime_unsupported_desc").replace(
+            "{version}",
+            this._searchRetrievalMeta?.runtimeVersion || "?"
+          ),
+        });
+        const actions = warn.createEl("div", {
+          cls: "paperforge-search-state-actions",
+        });
+        const settingsBtn = actions.createEl("button", {
+          cls: "pf-btn-primary",
+          text: t("retrieval_open_runtime_settings"),
+        });
+        settingsBtn.addEventListener("click", () => {
+          this._openModuleDetail("installation");
+        });
+        const retryBtn = actions.createEl("button", {
+          cls: "pf-btn-secondary",
+          text: t("retrieval_retry"),
+        });
+        retryBtn.addEventListener("click", () => {
+          void this.executeSearch(true);
+        });
+        break;
+      }
+      case "degraded-empty": {
+        const warn = this._searchResultsEl.createEl("div", {
+          cls: "paperforge-search-state-card",
+          attr: {
+            role: "alert",
+            "data-pf-testid": "dash-search-degraded-empty",
+          },
+        });
+        warn.addClass("warning-soft");
+        warn.createEl("div", {
+          cls: "paperforge-search-state-title",
+          text: t("retrieval_degraded_empty"),
+        });
+        warn.createEl("div", {
+          cls: "paperforge-search-state-desc",
+          text: t("retrieval_degraded_empty_desc").replace(
+            "{reason}",
+            this._searchRetrievalMeta?.degradedReason || "unknown"
+          ),
+        });
+        const actions = warn.createEl("div", {
+          cls: "paperforge-search-state-actions",
+        });
+        const retryBtn = actions.createEl("button", {
+          cls: "pf-btn-primary",
+          text: t("retrieval_retry"),
+        });
+        retryBtn.addEventListener("click", () => {
+          void this.executeSearch(true);
+        });
+        const settingsBtn = actions.createEl("button", {
+          cls: "pf-btn-secondary",
+          text: t("retrieval_open_vector_settings"),
+        });
+        settingsBtn.addEventListener("click", () => {
+          this._openMemoryDetail();
+        });
+        break;
+      }
       case "vectors-not-built": {
         const warn = this._searchResultsEl.createEl("div", {
           cls: "paperforge-search-state-card",
@@ -5532,7 +5620,7 @@ export class PaperForgeStatusView extends ItemView {
    * module detail through the Plugin-owned entrypoint. Never dispatches an
    * action, never starts a build/embedding — navigation only.
    */
-  _openMemoryDetail(): void {
+  _openModuleDetail(module: string): void {
     const plugin = (
       this.app as unknown as {
         plugins?: { plugins?: Record<string, unknown> };
@@ -5545,10 +5633,14 @@ export class PaperForgeStatusView extends ItemView {
         ? plugin.openModuleSettings
         : undefined;
     if (typeof open === "function") {
-      open.call(plugin, "memory");
+      open.call(plugin, module);
       return;
     }
     new Notice(t("retrieval_navigation_unavailable"), 6000);
+  }
+
+  _openMemoryDetail(): void {
+    this._openModuleDetail("memory");
   }
 
   async executeSearch(forceDeep = false) {
@@ -5579,6 +5671,7 @@ export class PaperForgeStatusView extends ItemView {
     // Set searching state immediately; escalate to animated cold-start hint after 250ms
     this._searchState = "searching";
     this._searchResults = null;
+    this._searchRetrievalMeta = null;
     this._searchActiveIndex = -1;
     this._renderSearchState();
     if (isDeep) {
@@ -5676,9 +5769,33 @@ export class PaperForgeStatusView extends ItemView {
         this._searchSlowTimer = null;
       }
       this._searchSlowCold = false;
+      const metaSource = client as unknown as {
+        getLastRetrievalMeta?: () => RetrievalMetaDto | null;
+      };
+      const retrievalMeta =
+        typeof metaSource.getLastRetrievalMeta === "function"
+          ? metaSource.getLastRetrievalMeta()
+          : null;
+      this._searchRetrievalMeta = retrievalMeta;
       this._searchResults = results;
       this._searchHasMore = isDeep && results.length >= 5;
-      this._searchState = results.length > 0 ? "results" : "empty";
+      if (
+        isDeep &&
+        results.length === 0 &&
+        retrievalMeta &&
+        !retrievalMeta.crosslingualRetrieval
+      ) {
+        this._searchState = "runtime-unsupported";
+      } else if (
+        isDeep &&
+        results.length === 0 &&
+        retrievalMeta?.degraded &&
+        retrievalMeta.degradedReason
+      ) {
+        this._searchState = "degraded-empty";
+      } else {
+        this._searchState = results.length > 0 ? "results" : "empty";
+      }
       this._syncToSession();
       this._renderSearchState();
     } catch (err: unknown) {
@@ -6852,10 +6969,35 @@ export class PaperForgeStatusView extends ItemView {
     plugin: IPluginRef,
     opts?: { paperKey?: string; query?: string }
   ): Promise<PaperForgeStatusView | null> {
+    // Fresh leaves run onOpen asynchronously: _buildPanel/_detectAndSwitch
+    // may not exist yet when applyFocus runs. Poll briefly (25ms steps,
+    // 2s cap) instead of racing the mount; mocks without these methods
+    // pass through immediately so unit tests stay synchronous.
+    const waitForReady = async (view: PaperForgeStatusView): Promise<void> => {
+      const openReady = (
+        view as unknown as { _openReady?: Promise<void> | null }
+      )._openReady;
+      if (openReady && typeof openReady.then === "function") {
+        await openReady;
+        return;
+      }
+      const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const ready =
+          typeof view._detectAndSwitch === "function" &&
+          (typeof view._buildPanel !== "function" ||
+            typeof view._setSearchOpen === "function" ||
+            !!view._currentMode);
+        if (ready) return;
+        await sleep(25);
+      }
+    };
     const applyFocus = async (
       view: PaperForgeStatusView | null
     ): Promise<PaperForgeStatusView | null> => {
       if (!view) return null;
+      await waitForReady(view);
       if (opts?.paperKey) {
         const key = opts.paperKey;
         const host = plugin as unknown as {
@@ -6881,6 +7023,9 @@ export class PaperForgeStatusView extends ItemView {
             "companion.target-not-found",
             new Error(`paper key not in canonical index: ${key}`)
           );
+          // Deep links must give user-visible localized feedback even when
+          // the companion panel itself never renders the placeholder.
+          new Notice(t("dash_paper_not_found").replace("{key}", key), 6000);
         }
         // _renderPaperMode shows the localized dash_paper_not_found
         // placeholder when the key is still unresolved after refresh (and the

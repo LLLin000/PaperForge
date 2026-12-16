@@ -47,7 +47,11 @@ vi.mock("obsidian", () => ({
   },
 }));
 
-import { PaperForgeCitationSuggest } from "../src/views/citation-suggest";
+import {
+  PaperForgeCitationSuggest,
+  CITATION_LOADING_KEY,
+  citationLoadingRow,
+} from "../src/views/citation-suggest";
 import { formatCitationToken } from "../src/views/quick-switcher";
 import type { CitationSuggestHost } from "../src/views/citation-suggest";
 
@@ -411,15 +415,25 @@ describe("PaperForgeCitationSuggest Tab acceptance (CITE-008)", () => {
 
   it("Tab handler accepts the selected item and consumes the key", () => {
     const { suggest, useSelectedItem } = suggestWithContext();
+    useSelectedItem.mockReturnValue(true);
     const evt = { isComposing: false } as KeyboardEvent;
     expect(tabHandler(suggest)(evt)).toBe(false);
     expect(useSelectedItem).toHaveBeenCalledWith(evt);
   });
 
-  it("Tab handler ignores IME-composing events", () => {
+  it("Tab handler does not swallow Tab when useSelectedItem declines", () => {
     const { suggest, useSelectedItem } = suggestWithContext();
+    useSelectedItem.mockReturnValue(false);
+    const evt = { isComposing: false } as KeyboardEvent;
+    expect(tabHandler(suggest)(evt)).toBe(true);
+    expect(useSelectedItem).toHaveBeenCalledWith(evt);
+  });
+
+  it("Tab handler ignores IME-composing events without consuming Tab", () => {
+    const { suggest, useSelectedItem } = suggestWithContext();
+    useSelectedItem.mockReturnValue(true);
     const evt = { isComposing: true } as KeyboardEvent;
-    expect(tabHandler(suggest)(evt)).toBeUndefined();
+    expect(tabHandler(suggest)(evt)).toBe(true);
     expect(useSelectedItem).not.toHaveBeenCalled();
   });
 
@@ -499,5 +513,72 @@ describe("PaperForgeCitationSuggest selectSuggestion close and cursor", () => {
     (suggest as any).context = null;
     suggest.selectSuggestion(makeRow({ zotero_key: "K1" }));
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("selecting the loading sentinel closes without inserting", () => {
+    const suggest = makeSuggest({});
+    const editor = makeEditor("See [@lin");
+    (suggest as any).context = {
+      editor,
+      start: { line: 0, ch: 4 },
+      end: { line: 0, ch: 10 },
+      query: "lin",
+      file: null,
+    };
+    const close = vi.fn();
+    (suggest as any).close = close;
+    suggest.selectSuggestion(citationLoadingRow());
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(editor.replaceRange).not.toHaveBeenCalled();
+  });
+});
+
+describe("PaperForgeCitationSuggest first-use async snapshot", () => {
+  it("warms the snapshot at construction when rows are empty", () => {
+    const refresh = vi.fn(async () => null);
+    const host: CitationSuggestHost = {
+      getBaseSnapshotCache: () => null,
+      refreshBaseSnapshot: refresh,
+    };
+    new PaperForgeCitationSuggest(app, host);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns the loading sentinel (not empty) while the first refresh is still pending", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = new Promise<never>(() => undefined);
+      const host: CitationSuggestHost = {
+        getBaseSnapshotCache: () => null,
+        refreshBaseSnapshot: () => pending,
+      };
+      const suggest = new PaperForgeCitationSuggest(app, host);
+      const outPromise = suggest.getSuggestions({ query: "" } as never);
+      await vi.advanceTimersByTimeAsync(600);
+      const out = await outPromise;
+      expect(out).toHaveLength(1);
+      expect(out[0].zotero_key).toBe(CITATION_LOADING_KEY);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns real rows when the first refresh resolves within the window", async () => {
+    const row = makeRow({
+      zotero_key: "K9",
+      citation_key: "lin2025",
+      title: "Late Paper",
+    });
+    let snap: unknown = null;
+    const host: CitationSuggestHost = {
+      getBaseSnapshotCache: () => snap as never,
+      refreshBaseSnapshot: async () => {
+        snap = { seq: 1, updated_at: "", rows: { K9: row } };
+        return snap;
+      },
+    };
+    const suggest = new PaperForgeCitationSuggest(app, host);
+    const out = await suggest.getSuggestions({ query: "lin" } as never);
+    expect(out.map((r) => r.zotero_key)).toEqual(["K9"]);
   });
 });

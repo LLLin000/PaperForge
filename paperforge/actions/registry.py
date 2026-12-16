@@ -754,6 +754,11 @@ def _ocr_run_handler(ctx: ActionContext, request: ActionRequest) -> PFResult:
             selected_keys=set(keys) if keys is not None else None,
             stop_check=hooks.is_stopped if hooks is not None else None,
             progress_callback=_progress if hooks is not None else None,
+            phase_callback=(
+                (lambda key, phase: hooks.item_phase(key, phase))
+                if hooks is not None and hooks.item_phase is not None
+                else None
+            ),
             result_sink=sink,
         )
     except Exception as exc:  # noqa: BLE001 — structured boundary

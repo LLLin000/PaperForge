@@ -13689,6 +13689,63 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   gap: 4px;
 }
 
+.pf-act-ocr-batch {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 11px 9px 42px;
+  border-bottom: 1px solid var(--pf-border, var(--background-modifier-border));
+  background: color-mix(
+    in srgb,
+    var(--pf-surface, var(--background-primary)) 55%,
+    transparent
+  );
+}
+
+.pf-act-ocr-batch:last-child {
+  border-bottom: none;
+}
+
+.pf-act-ocr-summary {
+  font-size: 11px;
+  color: var(--pf-text-muted, var(--text-muted));
+  line-height: 1.35;
+}
+
+.pf-act-ocr-items {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pf-act-ocr-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-act-ocr-item-key {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-act-ocr-item-phase {
+  flex: 0 0 auto;
+  color: var(--pf-accent, var(--interactive-accent));
+}
+
+.pf-act-ocr-item-elapsed {
+  flex: 0 0 auto;
+  color: var(--pf-text-faint, var(--text-faint));
+}
+
 .pf-act-queue-top {
   display: flex;
   align-items: center;

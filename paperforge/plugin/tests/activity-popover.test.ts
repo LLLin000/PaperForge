@@ -307,4 +307,71 @@ describe("Unified Background Activity Center (renderActivityPopover)", () => {
       host2.querySelector('[data-pf-testid="pf-status-pause-all"]')
     ).toBeNull();
   });
+
+  it("renders OCR batch counts and real active phases without fake percentages", () => {
+    const host = document.createElement("div");
+    const base = {
+      isZh: true,
+      paperCount: 12,
+      syncErrorMessage: null,
+      ocrIncompleteCount: 0,
+      embedPaused: false,
+      feed: [],
+      onPauseAll: vi.fn(),
+      onPauseEmbed: vi.fn(),
+      onResumeEmbed: vi.fn(),
+      onPauseOcr: vi.fn(),
+      onRepairOcr: vi.fn(),
+      onSyncNow: vi.fn(),
+      onClearFeed: vi.fn(),
+      onOpenCompanion: vi.fn(),
+      onOpenHub: vi.fn(),
+      onOpenSettings: vi.fn(),
+    };
+    renderActivityPopover(host, {
+      ...base,
+      tasks: [
+        {
+          kind: "ocr",
+          label: "OCR 解析",
+          current: 5,
+          total: 12,
+          ocrBatch: {
+            completed: 5,
+            active: 3,
+            pending: 3,
+            failed: 1,
+            items: [
+              {
+                key: "ROTATOR001",
+                phase: "remote_running",
+                startedAt: Date.now() - 12000,
+              },
+              { key: "TENDON002", phase: "downloading" },
+              { key: "HEAL003", phase: "postprocessing" },
+              { key: "DONE004", phase: "done" },
+            ],
+          },
+        },
+      ],
+    });
+    const summary = host.querySelector(
+      '[data-pf-testid="pf-act-ocr-summary"]'
+    ) as HTMLElement;
+    expect(summary).not.toBeNull();
+    expect(summary.textContent).toContain("5 完成");
+    expect(summary.textContent).toContain("3 活跃");
+    expect(summary.textContent).toContain("3 待处理");
+    expect(summary.textContent).toContain("1 失败");
+    const items = host.querySelector(
+      '[data-pf-testid="pf-act-ocr-items"]'
+    ) as HTMLElement;
+    expect(items).not.toBeNull();
+    expect(items.querySelectorAll(".pf-act-ocr-item")).toHaveLength(3);
+    expect(items.textContent).toContain("云端识别中");
+    expect(items.textContent).toContain("下载结果");
+    expect(items.textContent).toContain("本地结构化");
+    expect(items.textContent).not.toContain("DONE004");
+    expect(host.textContent).not.toMatch(/\d+%/);
+  });
 });

@@ -4,6 +4,36 @@ import type {
   BaseTableSnapshotDto,
 } from "../client/paperforge-client";
 import { citationKeyOf, formatCitationToken } from "./quick-switcher";
+import { t } from "../i18n";
+import { deferred } from "../services/deferred";
+
+/** Sentinel row shown while the base snapshot is still initializing on
+ * first use, so `[@` never silently no-ops before the daemon answers.
+ * Selecting it inserts nothing. */
+export const CITATION_LOADING_KEY = "__paperforge_loading__";
+
+export function citationLoadingRow(): BasePaperRowDto {
+  return {
+    zotero_key: CITATION_LOADING_KEY,
+    title: t("ev_loading_more") || "Loading…",
+    first_author: "",
+    year: "",
+    journal: "",
+    impact_factor: "",
+    domain: "",
+    has_pdf: false,
+    do_ocr: false,
+    analyze: false,
+    ocr_status: "",
+    deep_reading_status: "",
+    main_note_path: "",
+    user_ann_count: 0,
+    agent_ann_count: 0,
+    memory_facet_count: 0,
+    memory_updated_at: "",
+    needs_diagnostic: false,
+  };
+}
 
 export interface CitationSuggestHost {
   getBaseSnapshotCache?: () => BaseTableSnapshotDto | null;
@@ -142,18 +172,39 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     super(app);
     this.plugin = plugin;
     this.limit = 15;
-    // Tab acceptance (CITE-008): Obsidian chooser registers arrows/Enter but not Tab.
+    // Tab acceptance (CITE-008): Obsidian's PopoverSuggest registers
+    // arrows/Enter/Esc on its chooser scope but not Tab, so mirror the
+    // official pattern: consume Tab only when useSelectedItem accepts it.
+    // Returning true lets Tab fall through (focus move) when there is no
+    // active suggestion — swallowing it would trap keyboard users.
     const scope = (this as any).scope;
     if (typeof scope?.register === "function") {
       scope.register([], "Tab", (evt: KeyboardEvent) => {
-        if (evt.isComposing || this._composing) return;
-        const useSelectedItem = (this as any).suggestions?.useSelectedItem;
-        if (this.context && typeof useSelectedItem === "function") {
-          useSelectedItem.call((this as any).suggestions, evt);
+        if (evt.isComposing || this._composing) return true;
+        if (
+          this.context &&
+          (this as any).suggestions?.useSelectedItem?.(evt)
+        ) {
           return false;
         }
         return true;
       });
+    }
+    // First-use warm-up: kick the snapshot load at registration time so a
+    // `[@` typed seconds after plugin load does not wait on a cold daemon.
+    // The plugin coalesces concurrent refreshes, so this is cheap when a
+    // daemon-connected refresh is already in flight.
+    if (
+      this._rows().length === 0 &&
+      typeof this.plugin.refreshBaseSnapshot === "function"
+    ) {
+      try {
+        void Promise.resolve(this.plugin.refreshBaseSnapshot()).catch(
+          () => undefined
+        );
+      } catch {
+        // A later trigger retries the refresh.
+      }
     }
     // IME guard (CITE-009): track composition; real IME needs manual validation.
     if (typeof document !== "undefined") {
@@ -194,12 +245,43 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
     };
   }
 
-  private _rows(): BasePaperRowDto[] {
-    const snap =
+  private _snapshot(): BaseTableSnapshotDto | null {
+    return (
       this.plugin.getBaseSnapshotCache?.() ??
       this.plugin._baseSnapshotCache ??
-      null;
-    return Object.values(snap?.rows ?? {});
+      null
+    );
+  }
+
+  private _rows(): BasePaperRowDto[] {
+    return Object.values(this._snapshot()?.rows ?? {});
+  }
+
+  /**
+   * First-use path: await the snapshot refresh, but never hang the chooser
+   * on a cold daemon. Returns null while still initializing (caller shows
+   * the loading sentinel; the next keystroke re-queries real rows).
+   */
+  private async _awaitFirstRows(): Promise<BasePaperRowDto[] | null> {
+    const refresh = this.plugin.refreshBaseSnapshot;
+    if (!refresh) return this._rows();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refreshed = (async () => {
+      try {
+        await refresh.call(this.plugin);
+      } catch {
+        // Fall through to whatever rows exist now.
+      }
+      return this._rows();
+    })();
+    const timeout = deferred<null>();
+    timer = setTimeout(() => timeout.resolve(null), 500);
+    const raced = await Promise.race([refreshed, timeout.promise]);
+    clearTimeout(timer);
+    if (raced !== null) return raced;
+    // Timed out: a loaded-but-empty snapshot is a genuine empty result;
+    // no snapshot at all means still initializing.
+    return this._snapshot() ? this._rows() : null;
   }
 
   override async getSuggestions(
@@ -207,12 +289,9 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
   ): Promise<BasePaperRowDto[]> {
     let rows = this._rows();
     if (rows.length === 0 && this.plugin.refreshBaseSnapshot) {
-      try {
-        await this.plugin.refreshBaseSnapshot();
-      } catch {
-        // Keep empty result; a later trigger retries the refresh.
-      }
-      rows = this._rows();
+      const awaited = await this._awaitFirstRows();
+      if (awaited === null) return [citationLoadingRow()];
+      rows = awaited;
     }
     const q = (context.query ?? "").trim().toLowerCase();
 
@@ -264,6 +343,11 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
   override renderSuggestion(row: BasePaperRowDto, el: HTMLElement): void {
     el.textContent = "";
     el.classList.add("pf-cite-suggest-item");
+    if (row.zotero_key === CITATION_LOADING_KEY) {
+      el.classList.add("pf-cite-suggest-loading");
+      el.textContent = row.title || t("ev_loading_more") || "Loading…";
+      return;
+    }
     const top = document.createElement("div");
     top.className = "pf-cite-suggest-top";
     const keyEl = document.createElement("span");
@@ -292,7 +376,7 @@ export class PaperForgeCitationSuggest extends BaseEditorSuggest<BasePaperRowDto
   ): void {
     const ctx = this.context;
     this.close();
-    if (!ctx) return;
+    if (!ctx || row.zotero_key === CITATION_LOADING_KEY) return;
     // Obsidian auto-closes `[` with a trailing `]` while typing `[@...`.
     // Consume that auto-inserted bracket so the result is `[@key]`, not
     // `[@key]]`.

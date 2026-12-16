@@ -6,6 +6,7 @@
  * not-found handling.
  */
 import { describe, it, expect, vi } from "vitest";
+import "obsidian-test-mocks/jest-setup";
 import { I18N_DICTIONARIES } from "../src/i18n";
 import { PaperForgeStatusView } from "../src/views/dashboard";
 
@@ -159,6 +160,37 @@ describe("PaperForgeStatusView.open query handling", () => {
     expect(input.focus).toHaveBeenCalledTimes(1);
     expect(view._searchQuery).toBe("graph neural nets");
     expect(view.executeSearch).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a not-yet-built view before applying the query", async () => {
+    const input = { value: "", focus: vi.fn() };
+    const view: any = mockView({ _searchInput: input });
+    // Simulate async onOpen: search-open wiring appears after 60ms.
+    delete view._setSearchOpen;
+    view._buildPanel = vi.fn();
+    view._currentMode = null;
+    vi.useFakeTimers();
+    try {
+      setTimeout(() => {
+        view._setSearchOpen = vi.fn();
+        view._currentMode = "global";
+      }, 60);
+      const leaf = leafWith(view);
+      const opened = PaperForgeStatusView.open(
+        pluginWith({
+          getLeavesOfType: () => [leaf],
+          revealLeaf: vi.fn(async () => {}),
+        }),
+        { query: "late query" }
+      );
+      await vi.advanceTimersByTimeAsync(200);
+      await opened;
+      expect(view._setSearchOpen).toHaveBeenCalledWith(true);
+      expect(input.value).toBe("late query");
+      expect(view.executeSearch).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("builds the panel first on a fresh leaf whose search UI is not wired yet", async () => {

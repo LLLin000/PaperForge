@@ -233,6 +233,14 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_vectors_not_built_desc:
       "Build vectors to enable @ deep search with semantic matching.",
     retrieval_open_vector_settings: "Open Vector Settings",
+    retrieval_open_runtime_settings: "Open Runtime Settings",
+    retrieval_runtime_unsupported:
+      "Current runtime does not support cross-lingual search",
+    retrieval_runtime_unsupported_desc:
+      "Loaded runtime {version} predates cross-lingual Deep Search. Update or restart PaperForge, then retry.",
+    retrieval_degraded_empty: "Deep search is degraded",
+    retrieval_degraded_empty_desc:
+      "No results were returned while the semantic bridge was unavailable ({reason}). Retry after it finishes building, or rebuild vectors.",
     retrieval_memory_index_missing: "Local memory index not built",
     retrieval_memory_index_missing_desc:
       "Metadata search needs the local Memory index. Reading notes remain available; this step does not use embeddings or paid services.",
@@ -2270,6 +2278,13 @@ const LANG: Record<string, Record<string, string>> = {
     retrieval_vectors_not_built: "向量索引未构建",
     retrieval_vectors_not_built_desc: "构建向量索引以启用 @ 深度语义搜索。",
     retrieval_open_vector_settings: "打开向量设置",
+    retrieval_open_runtime_settings: "打开运行时设置",
+    retrieval_runtime_unsupported: "当前运行时版本不支持跨语言检索",
+    retrieval_runtime_unsupported_desc:
+      "实际加载的运行时 {version} 早于跨语言深度检索版本。请更新或重启 PaperForge 后重试。",
+    retrieval_degraded_empty: "深度检索当前处于降级模式",
+    retrieval_degraded_empty_desc:
+      "语义桥接暂不可用（{reason}），因此未返回结果。可等待构建完成后重试，或重建向量。",
     retrieval_memory_index_missing: "本地记忆索引尚未构建",
     retrieval_memory_index_missing_desc:
       "元数据搜索需要本地 Memory 索引；阅读笔记仍可用；此步骤不调用 Embedding 或收费服务。",
