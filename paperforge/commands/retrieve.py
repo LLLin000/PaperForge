@@ -460,8 +460,26 @@ def _normalize_matches(chunks: list[dict], source_prefix: str = "") -> list[dict
     return matches
 
 
+def _runtime_capabilities() -> dict:
+    """Describe the runtime that actually served this response.
+
+    Clients (the Obsidian plugin) need to tell "the library has no matching
+    evidence" apart from "this runtime predates cross-lingual retrieval".
+    The capability marker is emitted only by runtimes that implement the
+    bridge; an older runtime simply omits the block, which clients treat as
+    unsupported rather than a normal empty result.
+    """
+    return {
+        "package_version": PF_VERSION,
+        "capabilities": {
+            "crosslingual_retrieval": True,
+        },
+    }
+
+
 def _build_result(query: str, data: dict, matches: list[dict], vault: Path) -> PFResult:
     """Build PFResult with warnings and next actions."""
+    data.setdefault("runtime", _runtime_capabilities())
     warnings: list[str] = []
     next_actions: list[dict] = []
     is_scoped = bool(data.get("scoped_paper"))

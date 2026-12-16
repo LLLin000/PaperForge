@@ -418,6 +418,9 @@ def test_retrieve_cli_route_explanation_carries_bridge_diagnostics(
 
     assert retrieve_run(args) == 0
     payload = json.loads(capsys.readouterr().out)
+    runtime = payload["data"]["runtime"]
+    assert runtime["package_version"]
+    assert runtime["capabilities"]["crosslingual_retrieval"] is True
     route = payload["data"]["route_explanation"]
     assert route["crosslingual_bridge"] is True
     assert route["bridge_attempted"] is True

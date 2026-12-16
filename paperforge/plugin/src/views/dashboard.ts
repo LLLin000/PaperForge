@@ -37,6 +37,7 @@ import {
   type PaperMemoryCardDto,
   type PaperVersionInfoDTO,
   type RelatedPapersResponseDto,
+  type RetrievalMetaDto,
   type VersionEntryDTO,
 } from "../client/paperforge-client";
 import { diffFulltext } from "../services/version-diff";
@@ -167,6 +168,7 @@ export class PaperForgeStatusView extends ItemView {
   _searchModeBadgeEl: HTMLButtonElement | null = null;
   _searchEnterHintEl: HTMLElement | null = null;
   _searchResults: unknown[] | null = null;
+  _searchRetrievalMeta: RetrievalMetaDto | null = null;
   _searchActiveIndex: number = -1;
   _searchDeep = false;
   _searchDockEl: HTMLElement | null = null;
@@ -386,6 +388,7 @@ export class PaperForgeStatusView extends ItemView {
     this._recordResultsEl = null;
     this._searchState = "idle";
     this._searchResults = null;
+    this._searchRetrievalMeta = null;
     this._searchActiveIndex = -1;
   }
 
@@ -5325,6 +5328,84 @@ export class PaperForgeStatusView extends ItemView {
         });
         break;
       }
+      case "runtime-unsupported": {
+        const warn = this._searchResultsEl.createEl("div", {
+          cls: "paperforge-search-state-card",
+          attr: {
+            role: "alert",
+            "data-pf-testid": "dash-search-runtime-unsupported",
+          },
+        });
+        warn.addClass("error-soft");
+        warn.createEl("div", {
+          cls: "paperforge-search-state-title",
+          text: t("retrieval_runtime_unsupported"),
+        });
+        warn.createEl("div", {
+          cls: "paperforge-search-state-desc",
+          text: t("retrieval_runtime_unsupported_desc").replace(
+            "{version}",
+            this._searchRetrievalMeta?.runtimeVersion || "?"
+          ),
+        });
+        const actions = warn.createEl("div", {
+          cls: "paperforge-search-state-actions",
+        });
+        const settingsBtn = actions.createEl("button", {
+          cls: "pf-btn-primary",
+          text: t("retrieval_open_runtime_settings"),
+        });
+        settingsBtn.addEventListener("click", () => {
+          this._openModuleDetail("installation");
+        });
+        const retryBtn = actions.createEl("button", {
+          cls: "pf-btn-secondary",
+          text: t("retrieval_retry"),
+        });
+        retryBtn.addEventListener("click", () => {
+          void this.executeSearch(true);
+        });
+        break;
+      }
+      case "degraded-empty": {
+        const warn = this._searchResultsEl.createEl("div", {
+          cls: "paperforge-search-state-card",
+          attr: {
+            role: "alert",
+            "data-pf-testid": "dash-search-degraded-empty",
+          },
+        });
+        warn.addClass("warning-soft");
+        warn.createEl("div", {
+          cls: "paperforge-search-state-title",
+          text: t("retrieval_degraded_empty"),
+        });
+        warn.createEl("div", {
+          cls: "paperforge-search-state-desc",
+          text: t("retrieval_degraded_empty_desc").replace(
+            "{reason}",
+            this._searchRetrievalMeta?.degradedReason || "unknown"
+          ),
+        });
+        const actions = warn.createEl("div", {
+          cls: "paperforge-search-state-actions",
+        });
+        const retryBtn = actions.createEl("button", {
+          cls: "pf-btn-primary",
+          text: t("retrieval_retry"),
+        });
+        retryBtn.addEventListener("click", () => {
+          void this.executeSearch(true);
+        });
+        const settingsBtn = actions.createEl("button", {
+          cls: "pf-btn-secondary",
+          text: t("retrieval_open_vector_settings"),
+        });
+        settingsBtn.addEventListener("click", () => {
+          this._openMemoryDetail();
+        });
+        break;
+      }
       case "vectors-not-built": {
         const warn = this._searchResultsEl.createEl("div", {
           cls: "paperforge-search-state-card",
@@ -5539,7 +5620,7 @@ export class PaperForgeStatusView extends ItemView {
    * module detail through the Plugin-owned entrypoint. Never dispatches an
    * action, never starts a build/embedding — navigation only.
    */
-  _openMemoryDetail(): void {
+  _openModuleDetail(module: string): void {
     const plugin = (
       this.app as unknown as {
         plugins?: { plugins?: Record<string, unknown> };
@@ -5552,10 +5633,14 @@ export class PaperForgeStatusView extends ItemView {
         ? plugin.openModuleSettings
         : undefined;
     if (typeof open === "function") {
-      open.call(plugin, "memory");
+      open.call(plugin, module);
       return;
     }
     new Notice(t("retrieval_navigation_unavailable"), 6000);
+  }
+
+  _openMemoryDetail(): void {
+    this._openModuleDetail("memory");
   }
 
   async executeSearch(forceDeep = false) {
@@ -5586,6 +5671,7 @@ export class PaperForgeStatusView extends ItemView {
     // Set searching state immediately; escalate to animated cold-start hint after 250ms
     this._searchState = "searching";
     this._searchResults = null;
+    this._searchRetrievalMeta = null;
     this._searchActiveIndex = -1;
     this._renderSearchState();
     if (isDeep) {
@@ -5683,9 +5769,33 @@ export class PaperForgeStatusView extends ItemView {
         this._searchSlowTimer = null;
       }
       this._searchSlowCold = false;
+      const metaSource = client as unknown as {
+        getLastRetrievalMeta?: () => RetrievalMetaDto | null;
+      };
+      const retrievalMeta =
+        typeof metaSource.getLastRetrievalMeta === "function"
+          ? metaSource.getLastRetrievalMeta()
+          : null;
+      this._searchRetrievalMeta = retrievalMeta;
       this._searchResults = results;
       this._searchHasMore = isDeep && results.length >= 5;
-      this._searchState = results.length > 0 ? "results" : "empty";
+      if (
+        isDeep &&
+        results.length === 0 &&
+        retrievalMeta &&
+        !retrievalMeta.crosslingualRetrieval
+      ) {
+        this._searchState = "runtime-unsupported";
+      } else if (
+        isDeep &&
+        results.length === 0 &&
+        retrievalMeta?.degraded &&
+        retrievalMeta.degradedReason
+      ) {
+        this._searchState = "degraded-empty";
+      } else {
+        this._searchState = results.length > 0 ? "results" : "empty";
+      }
       this._syncToSession();
       this._renderSearchState();
     } catch (err: unknown) {

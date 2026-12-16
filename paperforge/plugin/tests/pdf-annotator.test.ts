@@ -54,10 +54,15 @@ const mockLoadPdfJs = vi.fn();
 const openedModals: Array<{ title: string; text: string }> = [];
 const contextMenuItems: string[] = [];
 const contextMenuShowSpy = vi.fn();
+const notices: Array<{ msg: unknown; duration?: number }> = [];
 
 vi.mock("obsidian", () => ({
   App: class {},
-  Notice: class {},
+  Notice: class {
+    constructor(msg: unknown, duration?: number) {
+      notices.push({ msg, duration });
+    }
+  },
   Menu: class {
     addItem(cb: (item: any) => void) {
       const entry = {
@@ -155,13 +160,16 @@ describe("resolvePdfDeepLinkTarget", () => {
     });
   });
   it("no page and no ann means no landing", () => {
-    expect(resolvePdfDeepLinkTarget(undefined, undefined, anns, 10).page).toBeUndefined();
+    expect(
+      resolvePdfDeepLinkTarget(undefined, undefined, anns, 10).page
+    ).toBeUndefined();
   });
 });
 
 describe("PaperForgePdfView & hidden fulltext safety (Commit 2C)", () => {
   beforeEach(() => {
     openedModals.length = 0;
+    notices.length = 0;
     mockLoadPdfJs.mockReset();
     mockLoadPdfJs.mockResolvedValue({
       getDocument: () => ({
@@ -183,6 +191,46 @@ describe("PaperForgePdfView & hidden fulltext safety (Commit 2C)", () => {
         }),
       }),
     });
+  });
+
+  it("reports out-of-range page notice on both fresh load and reused leaf", async () => {
+    const client = {
+      getPdfContext: vi.fn().mockResolvedValue({
+        paper_id: "POUT",
+        title: "Out Of Range PDF",
+        pdf_abs_path: "C:/Zotero/storage/X/out.pdf",
+        pdf_vault_rel: "",
+        pdf_locator: "storage:X/out.pdf",
+        is_vault_relative: false,
+        pdf_sha256: "sha-out",
+        page_count: 2,
+        workspace_rel: "Resources/Literature/Ortho/POUT",
+        note_rel_path: "Resources/Literature/Ortho/POUT/POUT.md",
+        annotations: [],
+      }),
+      listAnnotations: vi.fn().mockResolvedValue([]),
+    };
+    const view = new PaperForgePdfView({} as any, {
+      getClient: () => client as any,
+    });
+    view.app = {
+      vault: {
+        adapter: { getResourcePath: (p: string) => `app://vault/${p}` },
+        getAbstractFileByPath: () => null,
+      },
+      workspace: {
+        getLeaf: () => ({ openFile: vi.fn() }),
+        openLinkText: vi.fn(),
+      },
+    } as any;
+
+    await view.setState({ paperKey: "POUT", page: 99 }, { history: false });
+    expect(notices.some((n) => String(n.msg).includes("99"))).toBe(true);
+    expect(notices.some((n) => String(n.msg).includes("2"))).toBe(true);
+
+    notices.length = 0;
+    await view.setState({ paperKey: "POUT", page: 999 }, { history: false });
+    expect(notices.some((n) => String(n.msg).includes("999"))).toBe(true);
   });
 
   it("keeps views/pdf-annotator.ts free of Node fs and child_process imports", () => {
