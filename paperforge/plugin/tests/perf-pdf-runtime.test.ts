@@ -31,7 +31,9 @@ if (typeof protoAny.empty !== "function") {
 if (typeof protoAny.addClass !== "function") {
   protoAny.addClass = function (this: HTMLElement, ...cls: string[]) {
     for (const c of cls) {
-      for (const tok of String(c || "").split(/\s+/).filter(Boolean)) {
+      for (const tok of String(c || "")
+        .split(/\s+/)
+        .filter(Boolean)) {
         this.classList.add(tok);
       }
     }
@@ -40,7 +42,9 @@ if (typeof protoAny.addClass !== "function") {
 if (typeof protoAny.removeClass !== "function") {
   protoAny.removeClass = function (this: HTMLElement, ...cls: string[]) {
     for (const c of cls) {
-      for (const tok of String(c || "").split(/\s+/).filter(Boolean)) {
+      for (const tok of String(c || "")
+        .split(/\s+/)
+        .filter(Boolean)) {
         this.classList.remove(tok);
       }
     }
@@ -316,15 +320,14 @@ function createHarnessView(opts?: {
             };
           },
           getTextContent: async () => ({
-            items:
-              opts?.itemsPerPage ?? [
-                {
-                  str: `Page ${pageNumber} sample medical text`,
-                  transform: [10, 0, 0, 10, 50, 720],
-                  width: 180,
-                  height: 10,
-                },
-              ],
+            items: opts?.itemsPerPage ?? [
+              {
+                str: `Page ${pageNumber} sample medical text`,
+                transform: [10, 0, 0, 10, 50, 720],
+                width: 180,
+                height: 10,
+              },
+            ],
             styles: {},
           }),
         }),
@@ -405,7 +408,9 @@ function createHarnessView(opts?: {
     },
   } as unknown as import("obsidian").WorkspaceLeaf;
 
-  const view = new PaperForgePdfView(leaf, { getClient: () => client as never });
+  const view = new PaperForgePdfView(leaf, {
+    getClient: () => client as never,
+  });
   view.app = (leaf as unknown as { app: import("obsidian").App }).app;
   document.body.appendChild(view.contentEl);
 
@@ -486,9 +491,8 @@ describe("PaperForge PDF Real-Runtime Performance & Memory Benchmark", () => {
     (view as unknown as { _scale: number })._scale = 1.8;
     await view.setState({ paperKey: "BENCHPDF", page: 1 }, { history: false });
 
-    const pageEls = (
-      view as unknown as { _pageEls: Map<number, HTMLElement> }
-    )._pageEls;
+    const pageEls = (view as unknown as { _pageEls: Map<number, HTMLElement> })
+      ._pageEls;
     expect(pageEls.size).toBe(100);
 
     let peakCanvases = 0;
@@ -503,7 +507,8 @@ describe("PaperForge PDF Real-Runtime Performance & Memory Benchmark", () => {
       // Flush async _ensurePageRendered microtasks
       await new Promise((r) => setTimeout(r, 0));
       const snap = measureMountedCanvases(view.contentEl);
-      if (snap.activeCanvases > peakCanvases) peakCanvases = snap.activeCanvases;
+      if (snap.activeCanvases > peakCanvases)
+        peakCanvases = snap.activeCanvases;
       if (snap.totalPixels > peakPixels) peakPixels = snap.totalPixels;
       if (snap.totalBytes > peakBytes) peakBytes = snap.totalBytes;
       if (snap.maxSinglePixels > maxSinglePixels) {
@@ -521,7 +526,9 @@ describe("PaperForge PDF Real-Runtime Performance & Memory Benchmark", () => {
 
     // Measure high-end scale=2.0 single page & peak budget
     (view as unknown as { _scale: number })._scale = 2.0;
-    (view as unknown as { _renderedPages: Set<number> })._renderedPages.delete(100);
+    (view as unknown as { _renderedPages: Set<number> })._renderedPages.delete(
+      100
+    );
     await (
       view as unknown as {
         _ensurePageRendered: (p: number) => Promise<void>;
@@ -683,8 +690,11 @@ describe("PaperForge PDF Real-Runtime Performance & Memory Benchmark", () => {
 
     const rendersDuringBurst = totalRenderCalls;
 
-    // Wait for debounced final zoom render to settle
-    await new Promise((r) => setTimeout(r, 250));
+    // Wait for debounced final zoom render to settle (tolerate slow Windows CI timers)
+    const settleDeadline = Date.now() + 900;
+    while (totalRenderCalls === 0 && Date.now() < settleDeadline) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
 
     recordMetric(
       "Ctrl+wheel zoom burst (15x/150ms) renders launched during burst",
@@ -800,11 +810,7 @@ describe("PaperForge PDF Real-Runtime Performance & Memory Benchmark", () => {
 
     const tSel0 = performance.now();
     // Try pointer/mouse drag first (exercised by geometric pdf-selection-engine)
-    const dispatchEvt = (
-      type: string,
-      clientX: number,
-      clientY: number
-    ) => {
+    const dispatchEvt = (type: string, clientX: number, clientY: number) => {
       page1El.dispatchEvent(
         new MouseEvent(type, {
           bubbles: true,

@@ -106,7 +106,9 @@ function attachDomHelpers(): void {
   if (!proto.createDiv) {
     proto.createDiv = function (
       this: HTMLElement,
-      opts?: string | { cls?: string; text?: string; attr?: Record<string, string> }
+      opts?:
+        | string
+        | { cls?: string; text?: string; attr?: Record<string, string> }
     ) {
       return (this as unknown as { createEl: Function }).createEl("div", opts);
     };
@@ -114,7 +116,9 @@ function attachDomHelpers(): void {
   if (!proto.createSpan) {
     proto.createSpan = function (
       this: HTMLElement,
-      opts?: string | { cls?: string; text?: string; attr?: Record<string, string> }
+      opts?:
+        | string
+        | { cls?: string; text?: string; attr?: Record<string, string> }
     ) {
       return (this as unknown as { createEl: Function }).createEl("span", opts);
     };
@@ -139,7 +143,8 @@ function attachDomHelpers(): void {
       } else if (opts) {
         if (opts.cls) el.className = opts.cls;
         if (opts.text !== undefined) el.textContent = opts.text;
-        if (opts.type && "type" in el) (el as HTMLInputElement).type = opts.type;
+        if (opts.type && "type" in el)
+          (el as HTMLInputElement).type = opts.type;
         if (opts.placeholder && "placeholder" in el)
           (el as HTMLInputElement).placeholder = opts.placeholder;
         if (opts.attr) {
@@ -184,8 +189,8 @@ describe("Wave 0+1 CSS Cascade Rescue & WCAG AA", () => {
   it("scopes pf-theme-zinc strictly to PaperForge containers", () => {
     expect(css).not.toMatch(/body\.pf-theme-zinc\s*,/);
     expect(css).not.toMatch(/body\.theme-dark\.pf-theme-zinc\s*,/);
-    expect(css).toContain("body.pf-theme-zinc :is(");
-    expect(css).toContain("body.theme-dark.pf-theme-zinc :is(");
+    expect(css).toMatch(/body\.pf-theme-zinc\s+:is\(/);
+    expect(css).toMatch(/body\.theme-dark\.pf-theme-zinc\s+:is\(/);
   });
 
   it("eliminates --pf-well-inset box-shadow vs color collision", () => {
@@ -197,7 +202,9 @@ describe("Wave 0+1 CSS Cascade Rescue & WCAG AA", () => {
   });
 
   it("removes hardcoded purple RGBA overrides in body.pf-theme-obsidian", () => {
-    const obsidianIdx = css.indexOf("body.pf-theme-obsidian,\n.pf-scope-obsidian {");
+    const obsidianIdx = css.indexOf(
+      "body.pf-theme-obsidian,\n.pf-scope-obsidian {"
+    );
     expect(obsidianIdx).toBeGreaterThan(0);
     const tail = css.slice(obsidianIdx, obsidianIdx + 2400);
     expect(tail).not.toContain("rgba(91, 69, 201");
@@ -326,7 +333,13 @@ describe("Wave 0+1 UX Views, Bilingual i18n & Recovery Lists", () => {
             active: 1,
             pending: 1,
             failed: 0,
-            items: [{ key: "ABC99", title: "Shoulder Instability Trial", phase: "remote_running" }],
+            items: [
+              {
+                key: "ABC99",
+                title: "Shoulder Instability Trial",
+                phase: "remote_running",
+              },
+            ],
           },
         },
       ],
@@ -452,7 +465,8 @@ describe("Wave 0+1 UX Views, Bilingual i18n & Recovery Lists", () => {
       { v2: "New text", v1: "Old text" }
     );
     modal.open();
-    const entries = modal.contentEl.querySelectorAll<HTMLElement>(".pf-vr-entry");
+    const entries =
+      modal.contentEl.querySelectorAll<HTMLElement>(".pf-vr-entry");
     entries[1].click();
     expect(modal.contentEl.textContent).not.toContain("renderer v3.2");
     const restoreBtn = modal.contentEl.querySelector<HTMLButtonElement>(
@@ -488,8 +502,20 @@ describe("Wave 0+1 UX Views, Bilingual i18n & Recovery Lists", () => {
           disk_free_bytes: 1024 * 1024 * 500,
           disk_total_bytes: 1024 * 1024 * 1000,
           components: [
-            { id: "ocr_pages", kind: "cache", bytes: 1024 * 1024 * 20, files: 10, pct: 40 },
-            { id: "ocr_raw", kind: "permanent", bytes: 1024 * 1024 * 30, files: 10, pct: 60 },
+            {
+              id: "ocr_pages",
+              kind: "cache",
+              bytes: 1024 * 1024 * 20,
+              files: 10,
+              pct: 40,
+            },
+            {
+              id: "ocr_raw",
+              kind: "permanent",
+              bytes: 1024 * 1024 * 30,
+              files: 10,
+              pct: 60,
+            },
           ],
           page_cache: {
             png_valid_header: { pages: 10, bytes: 1024 * 1024 * 20 },

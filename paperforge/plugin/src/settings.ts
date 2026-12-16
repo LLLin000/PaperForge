@@ -17,7 +17,15 @@ import {
   resolveNativeDaemonBinary,
   syncStableDaemonEntry,
 } from "./services/native-daemon";
-import { t, setLanguage, langFromApp, getActiveLang } from "./i18n";
+import {
+  t,
+  setLanguage,
+  setLanguagePreference,
+  getLanguagePreference,
+  langFromApp,
+  getActiveLang,
+  type LanguagePreference,
+} from "./i18n";
 import {
   classifyVaultUpgradeSyncError,
   formatElapsedDuration,
@@ -920,8 +928,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       const isSelected = tab.id === this.activeTab;
       const btn = tabCenter.createEl("button", {
         cls:
-          "pf-cc-topbar-tab" +
-          (isSelected ? " pf-cc-topbar-tab--active" : ""),
+          "pf-cc-topbar-tab" + (isSelected ? " pf-cc-topbar-tab--active" : ""),
         text: tab.label,
         attr: {
           type: "button",
@@ -4637,12 +4644,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         const val = keyInput.value.trim();
         if (!val && !this.plugin.settings._paddleocr_configured) {
           keyStatus.className = "pf-test-conn-status is-err";
-          keyStatus.textContent = isZhOcr ? "请先填写密钥" : "Enter a key first";
+          keyStatus.textContent = isZhOcr
+            ? "请先填写密钥"
+            : "Enter a key first";
           return;
         }
         saveKeyBtn.disabled = keyInput.disabled = true;
         keyStatus.className = "pf-test-conn-status";
-        keyStatus.textContent = isZhOcr ? "正在保存并测试…" : "Saving & testing…";
+        keyStatus.textContent = isZhOcr
+          ? "正在保存并测试…"
+          : "Saving & testing…";
         void (async () => {
           try {
             if (val) {
@@ -5840,7 +5851,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       cls: "pf-agent-copy-card-desc",
       text: t("agent_onboarding_preview_hint"),
     });
-    const primaryActions = copyCard.createDiv({ cls: "pf-agent-config-actions" });
+    const primaryActions = copyCard.createDiv({
+      cls: "pf-agent-config-actions",
+    });
 
     // Collapse the raw MCP/CLI prompt wall inside a clean disclosure
     const promptDetails = box.createEl("details", {
@@ -6707,10 +6720,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       attr: { "data-pf-testid": "sr-provider-type-select" },
     }) as HTMLSelectElement;
     for (const [val, label] of [
-      [
-        "openai_sdk",
-        isZhMem ? "标准模式（推荐）" : "Standard (Recommended)",
-      ],
+      ["openai_sdk", isZhMem ? "标准模式（推荐）" : "Standard (Recommended)"],
       [
         "requests",
         isZhMem
@@ -7860,9 +7870,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // Loading indicator for live online docs
     const loading = containerEl.createEl("p", {
       cls: "pf-help-loading",
-      text: isZhHelp
-        ? "正在加载在线帮助文档…"
-        : "Loading help content\u2026",
+      text: isZhHelp ? "正在加载在线帮助文档…" : "Loading help content\u2026",
     });
 
     const lang = getActiveLang(this.app);
@@ -9787,30 +9795,45 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       opt.value = val;
     }
     const rawLang = (this.plugin.settings.language || "").trim().toLowerCase();
-    const curLangVal = rawLang.startsWith("zh")
+    const persistedPref = getLanguagePreference();
+    const curLangVal: LanguagePreference = rawLang.startsWith("zh")
       ? "zh"
       : rawLang.startsWith("en")
         ? "en"
-        : "auto";
+        : persistedPref;
     langSelect.value = curLangVal;
     langSelect.addEventListener("change", () => {
-      const nextVal = langSelect.value;
+      const nextVal: LanguagePreference =
+        langSelect.value === "zh" || langSelect.value === "en"
+          ? langSelect.value
+          : "auto";
       const prevRaw = this.plugin.settings.language || "";
+      const prevPref: LanguagePreference = prevRaw
+        .trim()
+        .toLowerCase()
+        .startsWith("zh")
+        ? "zh"
+        : prevRaw.trim().toLowerCase().startsWith("en")
+          ? "en"
+          : "auto";
       const nextStored = nextVal === "auto" ? "" : nextVal;
       void runSave({
         apply: () => {
           this.plugin.settings.language = nextStored;
-          setLanguage(this.app, nextStored);
+          setLanguagePreference(nextVal, this.app);
           langSelect.value = nextVal;
         },
         revert: () => {
           this.plugin.settings.language = prevRaw;
-          setLanguage(this.app, prevRaw);
+          setLanguagePreference(prevPref, this.app);
           langSelect.value = curLangVal;
         },
       }).then(() => {
         if (this.plugin.settings.language === nextStored) {
           this.display();
+          (
+            this.plugin as unknown as { _emitStateChanged?: () => void }
+          )?._emitStateChanged?.();
         }
       });
     });

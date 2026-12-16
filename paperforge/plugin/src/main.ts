@@ -99,6 +99,7 @@ import { PaperForgeGalleryView } from "./views/ui-gallery";
 import { DeepSearchSessionStore } from "./views/deep-search-session";
 import { OcrPaperDiagnosticModal } from "./views/ocr-diagnostic-modal";
 import { VersionRestoreModal } from "./views/version-restore-modal";
+import { PaperForgeWelcomeModal } from "./views/welcome-modal";
 import {
   PaperForgePdfView,
   type PdfAnnotatorOpenState,
@@ -449,6 +450,7 @@ export default class PaperForgePlugin extends Plugin {
   > | null = null;
   private _lastSettingTabRefreshAt = 0;
   private _unloaded = false;
+  private _welcomeModalShown = false;
   readonly vaultStore = new VaultStateStore();
   private _startupDeferTimer: ReturnType<typeof setTimeout> | null = null;
   private _splitPdfLeaf: WorkspaceLeaf | null = null;
@@ -2451,32 +2453,32 @@ export default class PaperForgePlugin extends Plugin {
           if (
             this.settings._setup_complete === false &&
             this.settings._setup_journey_started !== true &&
-            !plan?.provenance?.needs_upgrade
+            !plan?.provenance?.needs_upgrade &&
+            !this._welcomeModalShown
           ) {
-            if (!readRuntimePointer()) {
-              // No engine yet: say exactly that (plugin enabled, engine
-              // missing) and give a direct route into the installer instead
-              // of a decorative "ready" claim with no action behind it.
-              const notice = new Notice(t("main_first_open_engine_missing"), 0);
-              const action = document.createElement("button");
-              action.type = "button";
-              action.textContent = t("main_first_open_open_setup");
-              action.addEventListener("click", () => {
-                notice.hide();
-                this.openSetupJourney();
-              });
-              notice.noticeEl.appendChild(action);
-            } else {
-              const notice = new Notice(t("main_new_vault_connect_zotero"), 0);
-              const action = document.createElement("button");
-              action.type = "button";
-              action.textContent = t("main_first_open_open_settings");
-              action.addEventListener("click", () => {
-                notice.hide();
-                this.openSettingsControlCenter();
-              });
-              notice.noticeEl.appendChild(action);
-            }
+            this._welcomeModalShown = true;
+            const engineInstalled = Boolean(readRuntimePointer());
+            new PaperForgeWelcomeModal(this.app, {
+              engineInstalled,
+              onStartSetup: ({ consentDownload }) => {
+                if (
+                  consentDownload &&
+                  this.settings.engine_download_consented !== true
+                ) {
+                  void this.grantEngineDownloadConsent({
+                    triggerDownload: !engineInstalled,
+                  }).catch(() => undefined);
+                }
+                if (engineInstalled) {
+                  this.openSettingsControlCenter();
+                } else {
+                  this.openSetupJourney();
+                }
+              },
+              onRemindLater: () => {
+                // User dismissed; keep setup available from Settings or ribbon
+              },
+            }).open();
           }
         })
         .catch(() => undefined);
@@ -3108,11 +3110,8 @@ export default class PaperForgePlugin extends Plugin {
     if (meta) return true;
     const resolvedVault =
       vaultBase ||
-      (
-        this.app?.vault?.adapter as unknown as
-          | { basePath?: string }
-          | undefined
-      )?.basePath ||
+      (this.app?.vault?.adapter as unknown as { basePath?: string } | undefined)
+        ?.basePath ||
       "";
     if (resolvedVault) {
       try {
@@ -3353,10 +3352,7 @@ export default class PaperForgePlugin extends Plugin {
         mod?: boolean | "tab" | "split" | "window"
       ) => WorkspaceLeaf | null;
       revealLeaf?: (leaf: WorkspaceLeaf) => Promise<void> | void;
-      setActiveLeaf?: (
-        leaf: WorkspaceLeaf,
-        opts?: { focus?: boolean }
-      ) => void;
+      setActiveLeaf?: (leaf: WorkspaceLeaf, opts?: { focus?: boolean }) => void;
     };
 
     if (targetFile && typeof ws?.getLeaf === "function") {
@@ -3386,8 +3382,9 @@ export default class PaperForgePlugin extends Plugin {
         reusableNoteLeaf = this._splitNoteLeaf;
       } else {
         // 3. Another live Markdown leaf in a sibling split group -> reuse it
-        const pdfParent = (pdfLeaf as unknown as { parent?: unknown } | undefined)
-          ?.parent;
+        const pdfParent = (
+          pdfLeaf as unknown as { parent?: unknown } | undefined
+        )?.parent;
         reusableNoteLeaf =
           mdLeaves.find((l) => {
             if (l === pdfLeaf) return false;
@@ -3401,8 +3398,9 @@ export default class PaperForgePlugin extends Plugin {
       const noteLeaf = reusableNoteLeaf ?? ws.getLeaf("split");
       if (
         noteLeaf &&
-        typeof (noteLeaf as unknown as { openFile?: (f: TFile) => Promise<void> })
-          .openFile === "function"
+        typeof (
+          noteLeaf as unknown as { openFile?: (f: TFile) => Promise<void> }
+        ).openFile === "function"
       ) {
         this._splitNoteLeaf = noteLeaf;
         await (

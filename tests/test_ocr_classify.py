@@ -21,7 +21,8 @@ class TestClassifyError:
         exc = requests.exceptions.ConnectionError("Connection refused")
         state, suggestion = classify_error(exc, None)
         assert state == "blocked"
-        assert "PADDLEOCR_JOB_URL" in suggestion
+        assert "paddleocr_job_url" in suggestion.lower()
+        assert ".env" not in suggestion
 
     def test_timeout_error(self):
         """Timeout → error, retry suggestion."""
