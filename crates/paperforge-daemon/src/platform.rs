@@ -4,14 +4,168 @@
 //! - Isolated process-group worker spawning & tree termination (`kill_process_tree`)
 //! - Crash-safe atomic file writes preserving POSIX permissions (`atomic_write_bytes`)
 
+use std::any::Any;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Monotonic sequence counter for `atomic_write_bytes` temp filenames so concurrent
+/// writers within the same OS clock tick (especially on Windows) never collide.
+static ATOMIC_WRITE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Windows reparse tag for NTFS symbolic links (`IO_REPARSE_TAG_SYMLINK`).
+pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+/// Windows reparse tag for NTFS directory junctions / mount points (`IO_REPARSE_TAG_MOUNT_POINT`).
+pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+
+/// Acquire a `Mutex` guard, recovering inner state if a prior holder panicked
+/// instead of cascading a panic across the daemon.
+#[inline]
+pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Consume a `Mutex`, recovering inner state if poisoned.
+#[inline]
+pub fn into_inner_or_recover<T>(mutex: Mutex<T>) -> T {
+    mutex.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Extension trait for poison-safe `Mutex` locking with zero syntactic overhead.
+pub trait MutexRecoverExt<T> {
+    fn lock_recover(&self) -> MutexGuard<'_, T>;
+    fn into_inner_recover(self) -> T;
+}
+
+impl<T> MutexRecoverExt<T> for Mutex<T> {
+    #[inline]
+    fn lock_recover(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    fn into_inner_recover(self) -> T {
+        self.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Extract a human-readable message from a `std::panic::catch_unwind` payload.
+pub fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+/// Zero-dependency bounded counting semaphore for throttling concurrent subprocess spawns.
+pub struct CountingSemaphore {
+    permits: Mutex<usize>,
+    cvar: Condvar,
+}
+
+pub struct SemaphorePermit {
+    sem: Arc<CountingSemaphore>,
+}
+
+impl CountingSemaphore {
+    pub fn new(max_permits: usize) -> Arc<Self> {
+        Arc::new(Self {
+            permits: Mutex::new(max_permits.max(1)),
+            cvar: Condvar::new(),
+        })
+    }
+
+    pub fn acquire(self: &Arc<Self>) -> SemaphorePermit {
+        let mut count = lock_or_recover(&self.permits);
+        while *count == 0 {
+            count = self.cvar.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+        *count -= 1;
+        SemaphorePermit {
+            sem: Arc::clone(self),
+        }
+    }
+}
+
+impl Drop for SemaphorePermit {
+    fn drop(&mut self) {
+        let mut count = lock_or_recover(&self.sem.permits);
+        *count += 1;
+        self.sem.cvar.notify_one();
+    }
+}
+
+/// Returns true ONLY for actual symlink or directory-junction/mount-point reparse tags.
+/// Cloud placeholder tags (such as OneDrive Files On-Demand `IO_REPARSE_TAG_CLOUD*`,
+/// `0x9000001A`..`0x9000F01A`) return `false` so cloud-backed vaults remain readable.
+#[inline]
+pub fn is_symlink_or_mount_reparse_tag(tag: u32) -> bool {
+    matches!(tag, IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT)
+}
+
+#[cfg(windows)]
+pub fn windows_reparse_tag(path: &Path) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    // Strip trailing path separators (except drive roots like `C:\`) because
+    // FindFirstFileW fails with ERROR_FILE_NOT_FOUND on trailing slashes.
+    let raw_str = path.to_string_lossy();
+    let trimmed = if raw_str.len() > 3 {
+        raw_str.trim_end_matches(['\\', '/'])
+    } else {
+        raw_str.as_ref()
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(trimmed)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data: win_ffi::Win32FindDataW = unsafe { std::mem::zeroed() };
+    let handle = unsafe { win_ffi::FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle.is_null() || handle == win_ffi::INVALID_HANDLE_VALUE {
+        return None;
+    }
+    unsafe {
+        let _ = win_ffi::FindClose(handle);
+    }
+    if (data.dw_file_attributes & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        Some(data.dw_reserved0)
+    } else {
+        None
+    }
+}
+
+/// Cross-platform check for symlinks and NTFS directory junctions/mount points.
+/// Unlike a raw `0x0400` (`FILE_ATTRIBUTE_REPARSE_POINT`) bit check, this inspects
+/// `WIN32_FIND_DATAW.dwReserved0` on Windows so OneDrive Files On-Demand placeholders
+/// (`IO_REPARSE_TAG_CLOUD_*`) are NOT misclassified as symlinks.
+pub fn is_symlink_or_junction(path: &Path, md: &fs::Metadata) -> bool {
+    if md.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (md.file_attributes() & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return match windows_reparse_tag(path) {
+                Some(tag) => is_symlink_or_mount_reparse_tag(tag),
+                // Fail closed only if we cannot inspect the reparse tag of a 0x0400 entry.
+                None => true,
+            };
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    false
+}
 
 pub fn now_unix_secs() -> f64 {
     SystemTime::now()
@@ -69,6 +223,27 @@ mod win_ffi {
     pub const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
     pub const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
     pub const WAIT_OBJECT_0: u32 = 0;
+    pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    #[repr(C)]
+    pub struct FileTime {
+        pub dw_low_date_time: u32,
+        pub dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    pub struct Win32FindDataW {
+        pub dw_file_attributes: u32,
+        pub ft_creation_time: FileTime,
+        pub ft_last_access_time: FileTime,
+        pub ft_last_write_time: FileTime,
+        pub n_file_size_high: u32,
+        pub n_file_size_low: u32,
+        pub dw_reserved0: u32,
+        pub dw_reserved1: u32,
+        pub c_file_name: [u16; 260],
+        pub c_alternate_file_name: [u16; 14],
+    }
 
     #[repr(C)]
     pub struct FileNotifyInformation {
@@ -192,6 +367,11 @@ mod win_ffi {
             b_wait: i32,
         ) -> i32;
         pub fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *mut Overlapped) -> i32;
+        pub fn FindFirstFileW(
+            lp_file_name: *const u16,
+            lp_find_file_data: *mut Win32FindDataW,
+        ) -> *mut c_void;
+        pub fn FindClose(h_find_file: *mut c_void) -> i32;
     }
 }
 
@@ -820,11 +1000,12 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
-    let nonce = SystemTime::now()
+    let ts_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_name = format!(".{file_name}.{}.{nonce}.tmp", std::process::id());
+    let seq = ATOMIC_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.{}.{ts_nanos}.{seq}.tmp", std::process::id());
     let tmp_path = path.with_file_name(tmp_name);
 
     {
@@ -945,5 +1126,161 @@ pub fn acquire_advisory_lock(lock_path: &Path, timeout_ms: u64) -> io::Result<Ad
             ));
         }
         thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn reparse_tag_allows_onedrive_cloud_and_blocks_symlinks_and_junctions() {
+        // Real symlinks & directory junctions MUST be classified as true
+        assert!(is_symlink_or_mount_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+        assert!(is_symlink_or_mount_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+
+        // OneDrive Files On-Demand cloud placeholder tags MUST NOT be treated as symlinks
+        for cloud_tag in [
+            0x9000_001Au32, // IO_REPARSE_TAG_CLOUD
+            0x9000_101A,    // IO_REPARSE_TAG_CLOUD_1
+            0x9000_201A,    // IO_REPARSE_TAG_CLOUD_2
+            0x9000_301A,    // IO_REPARSE_TAG_CLOUD_3
+            0x9000_601A,    // IO_REPARSE_TAG_CLOUD_6
+            0x9000_F01A,    // IO_REPARSE_TAG_CLOUD_F
+            0x8000_001A,    // IO_REPARSE_TAG_CLOUD_MASK variant
+            0x9000_001C,    // IO_REPARSE_TAG_PROJFS
+            0x0000_0000,
+        ] {
+            assert!(
+                !is_symlink_or_mount_reparse_tag(cloud_tag),
+                "cloud/non-link tag 0x{cloud_tag:08X} must not be treated as symlink"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_detected_via_find_first_file_and_regular_dir_allowed() {
+        let base = std::env::temp_dir().join(format!(
+            "pf-reparse-win-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let target_dir = base.join("real_target");
+        let junction_dir = base.join("dir_junction");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join("hello.txt"), b"ok").unwrap();
+
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J must succeed without elevation");
+
+        let real_md = fs::symlink_metadata(&target_dir).unwrap();
+        assert!(!is_symlink_or_junction(&target_dir, &real_md));
+        assert_eq!(windows_reparse_tag(&target_dir), None);
+
+        let junc_md = fs::symlink_metadata(&junction_dir).unwrap();
+        assert_eq!(
+            windows_reparse_tag(&junction_dir),
+            Some(IO_REPARSE_TAG_MOUNT_POINT)
+        );
+        assert!(is_symlink_or_junction(&junction_dir, &junc_md));
+
+        let _ = fs::remove_dir(&junction_dir);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomic_write_bytes_concurrent_same_tick_never_collides() {
+        let dir = std::env::temp_dir().join(format!(
+            "pf-atomic-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("shared.json");
+
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let p = target.clone();
+            handles.push(thread::spawn(move || {
+                for iter in 0..10usize {
+                    let payload = format!(r#"{{"t":{tid},"i":{iter}}}"#);
+                    // On Windows, concurrent rename to the exact same destination may
+                    // rarely hit AccessDenied under heavy contention, but must NEVER
+                    // hit AlreadyExists from temp-filename collision!
+                    if let Err(e) = atomic_write_bytes(&p, payload.as_bytes()) {
+                        assert_ne!(
+                            e.kind(),
+                            io::ErrorKind::AlreadyExists,
+                            "temp filename collided on same clock tick: {e}"
+                        );
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(target.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counting_semaphore_bounds_concurrency_and_recovers_on_panic() {
+        let sem = CountingSemaphore::new(4);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for i in 0..12usize {
+            let s = sem.clone();
+            let a = active.clone();
+            let p = peak.clone();
+            let c = completed.clone();
+            handles.push(thread::spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _permit = s.acquire();
+                    let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    p.fetch_max(cur, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(10));
+                    a.fetch_sub(1, Ordering::SeqCst);
+                    if i == 2 {
+                        panic!("simulated worker panic");
+                    }
+                    c.fetch_add(1, Ordering::SeqCst);
+                }));
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(peak.load(Ordering::SeqCst) <= 4, "peak exceeded 4 permits");
+        assert_eq!(completed.load(Ordering::SeqCst), 11);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mutex_lock_recover_survives_poisoned_mutex() {
+        let m = Arc::new(Mutex::new(41u32));
+        let m2 = m.clone();
+        let _ = thread::spawn(move || {
+            let mut g = m2.lock().unwrap();
+            *g = 42;
+            panic!("poison mutex intentionally");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*m.lock_recover(), 42);
     }
 }

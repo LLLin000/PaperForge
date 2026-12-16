@@ -33,6 +33,7 @@ use mcp::{
     handle_mcp_config, handle_mcp_install, handle_skill_sync_all, maybe_reexec_latest_binary,
     serve_mcp,
 };
+use platform::{lock_or_recover, panic_payload_message, CountingSemaphore};
 use query_ops::{
     finalize_heavy_cutover_native, handle_zero_python_upgrade_plan, try_handle_annotations_cli,
     try_handle_search_cli,
@@ -56,6 +57,31 @@ enum DispatchOutcome {
         argv: Vec<String>,
         stdin_text: Option<String>,
     },
+}
+
+const MAX_CONCURRENT_PYTHON_DELEGATIONS: usize = 4;
+
+/// Guard `dispatch_request` with `catch_unwind` so a panic in any native RPC
+/// handler returns a structured error response instead of crashing the daemon.
+fn dispatch_request_guarded(
+    daemon: &NativeControlDaemon,
+    req: &Value,
+    push_sink: Option<PushSink>,
+) -> DispatchOutcome {
+    let req_id = req.get("id").cloned().unwrap_or(Value::Null);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dispatch_request(daemon, req, push_sink)
+    })) {
+        Ok(outcome) => outcome,
+        Err(payload) => DispatchOutcome::Immediate(
+            json_err_resp(
+                req_id,
+                &format!("Internal daemon panic: {}", panic_payload_message(payload)),
+                1,
+            ),
+            false,
+        ),
+    }
 }
 
 fn json_ok_resp(id: Value, payload: Value) -> Value {
@@ -1612,10 +1638,9 @@ fn main() {
         let out_ref = stdout_lock.clone();
         move |frame: Value| {
             if let Ok(line) = serde_json::to_string(&frame) {
-                if let Ok(mut guard) = out_ref.lock() {
-                    let _ = writeln!(guard, "{line}");
-                    let _ = guard.flush();
-                }
+                let mut guard = lock_or_recover(&out_ref);
+                let _ = writeln!(guard, "{line}");
+                let _ = guard.flush();
             }
         }
     };
@@ -1629,6 +1654,7 @@ fn main() {
 
     let daemon = NativeControlDaemon::new(parent_pid, push_sink);
     let inflight = Arc::new(AtomicUsize::new(0));
+    let delegation_sem = CountingSemaphore::new(MAX_CONCURRENT_PYTHON_DELEGATIONS);
     let stop = Arc::new(AtomicBool::new(false));
     let start_instant = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));
@@ -1681,7 +1707,9 @@ fn main() {
 
         let parsed = serde_json::from_str::<Value>(trimmed);
         let outcome = match parsed {
-            Ok(val) if val.is_object() => dispatch_request(&daemon, &val, Some(frame_sink.clone())),
+            Ok(val) if val.is_object() => {
+                dispatch_request_guarded(&daemon, &val, Some(frame_sink.clone()))
+            }
             Ok(_) => DispatchOutcome::Immediate(
                 json_err_resp(Value::Null, "Invalid daemon request: expected JSON object", 2),
                 false,
@@ -1708,30 +1736,48 @@ fn main() {
                 argv,
                 stdin_text,
             } => {
-                // Non-blocking worker thread: keeps stdin loop responsive to
-                // health checks, native queries, job.cancel, and shutdown.
+                // Non-blocking worker thread bounded by `delegation_sem` (max 4 concurrent
+                // Python subprocess spawns) so bursts cannot trigger fork/RSS storms while
+                // keeping the stdin loop responsive to health checks, job.cancel, and shutdown.
                 let d_worker = daemon.clone();
                 let wf = write_frame.clone();
                 let inf = inflight.clone();
+                let sem = delegation_sem.clone();
                 let la = last_activity_ms.clone();
                 inf.fetch_add(1, Ordering::Relaxed);
                 thread::spawn(move || {
-                    let is_retrieve = argv.first().map(|s| s.as_str()) == Some("retrieve");
-                    let (rc, out, err) = if is_retrieve {
-                        if let Some(ref vp) = vault_path {
-                            let seq = d_worker.begin_retrieve_slot(vp);
-                            let use_warm = crate::config_ops::load_canonical_config(vp)
-                                .ok()
-                                .and_then(|c| {
-                                    c.doc
-                                        .get("vector_db_provider_type")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s == "onnx_local")
-                                })
-                                .unwrap_or(false);
-                            if use_warm {
-                                if let Some(res) = d_worker.execute_warm_retrieve(vp, &argv, seq) {
-                                    res
+                    struct InflightGuard(Arc<AtomicUsize>);
+                    impl Drop for InflightGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _inf_guard = InflightGuard(inf);
+                    let _permit = sem.acquire();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let is_retrieve = argv.first().map(|s| s.as_str()) == Some("retrieve");
+                        if is_retrieve {
+                            if let Some(ref vp) = vault_path {
+                                let seq = d_worker.begin_retrieve_slot(vp);
+                                let use_warm = crate::config_ops::load_canonical_config(vp)
+                                    .ok()
+                                    .and_then(|c| {
+                                        c.doc
+                                            .get("vector_db_provider_type")
+                                            .and_then(|v| v.as_str())
+                                            .map(|s| s == "onnx_local")
+                                    })
+                                    .unwrap_or(false);
+                                if use_warm {
+                                    if let Some(res) = d_worker.execute_warm_retrieve(vp, &argv, seq) {
+                                        res
+                                    } else {
+                                        d_worker.delegate_to_python(
+                                            vault_path.as_deref(),
+                                            &argv,
+                                            stdin_text.as_deref(),
+                                        )
+                                    }
                                 } else {
                                     d_worker.delegate_to_python(
                                         vault_path.as_deref(),
@@ -1753,14 +1799,15 @@ fn main() {
                                 stdin_text.as_deref(),
                             )
                         }
-                    } else {
-                        d_worker.delegate_to_python(
-                            vault_path.as_deref(),
-                            &argv,
-                            stdin_text.as_deref(),
-                        )
+                    }));
+                    let (rc, out, err) = match result {
+                        Ok(res) => res,
+                        Err(payload) => (
+                            1,
+                            String::new(),
+                            format!("Internal delegation panic: {}", panic_payload_message(payload)),
+                        ),
                     };
-                    inf.fetch_sub(1, Ordering::Relaxed);
                     la.store(start_instant.elapsed().as_millis() as u64, Ordering::Relaxed);
                     wf(json!({
                         "id": id,
@@ -2629,7 +2676,7 @@ mod tests {
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .unwrap();
-        assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(tools_resp["result"]["tools"].as_array().unwrap().len(), 16);
 
         let lib_resp = mcp::process_mcp_message(
             &daemon,
@@ -3341,7 +3388,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
             .collect();
-        assert_eq!(tool_names.len(), 15);
+        assert_eq!(tool_names.len(), 16);
         for expected in [
             "paperforge_brief",
             "paperforge_search",
@@ -3357,6 +3404,7 @@ mod tests {
             "paperforge_annotations",
             "paperforge_memory_refine",
             "paperforge_log_write",
+            "paperforge_deep_read",
             "paperforge_job",
         ] {
             assert!(
@@ -4389,6 +4437,250 @@ mod tests {
         let data = serde_json::from_str::<Value>(&stdout).unwrap();
         assert_eq!(data["data"]["provenance"]["legacy_engine_dir"], "System/PaperForge");
         assert_eq!(data["data"]["provenance"]["is_heavy_cutover"], true);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave0_mcp_pull_log_write_memory_refine_deep_read_and_env_overrides() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let tmp = env::temp_dir().join(format!("pf-wave0-mcp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pf_home = tmp.join("custom_pf_home");
+        let vault = tmp.join("vault");
+        let eng = vault.join(".paperforge");
+        let idx = eng.join("indexes");
+        let ws = vault.join("Resources").join("Literature").join("Bio").join("W0KEY01");
+        fs::create_dir_all(&pf_home).unwrap();
+        fs::create_dir_all(&idx).unwrap();
+        fs::create_dir_all(ws.join("ai")).unwrap();
+
+        // 1. runtime_ops::paperforge_home_dir() honors PAPERFORGE_HOME
+        {
+            let _pf_guard = EnvVarGuard::set("PAPERFORGE_HOME", &pf_home);
+            assert_eq!(runtime_ops::paperforge_home_dir().unwrap(), pf_home);
+            assert_eq!(
+                runtime_ops::installer_log_path_for_pf_home(&pf_home),
+                pf_home.join("runtime").join("installer.log")
+            );
+        }
+
+        // 2. config_ops env override sets is_set=true and invalid env fails closed
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge", "resources_dir": "Resources", "literature_dir": "Literature" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            let _env_ok = EnvVarGuard::set("PAPERFORGE_AGENT_PLATFORM", std::path::Path::new("claude"));
+            let (rc, out, _) = config_ops::try_handle_config_cli(
+                &vault,
+                &["config".into(), "get".into(), "agent_platform".into(), "--json".into()],
+            )
+            .unwrap();
+            assert_eq!(rc, 0);
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["data"]["field"]["source"], "environment");
+            assert_eq!(parsed["data"]["field"]["is_set"], true);
+        }
+        {
+            let _env_bad = EnvVarGuard::set("PAPERFORGE_AGENT_PLATFORM", std::path::Path::new("bogus_platform"));
+            let (rc, out, _) = config_ops::try_handle_config_cli(
+                &vault,
+                &["config".into(), "get".into(), "agent_platform".into(), "--json".into()],
+            )
+            .unwrap();
+            assert_eq!(rc, 1);
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["error"]["message"], "config.invalid_environment");
+        }
+
+        // Seed SQLite + Living Memory Card for MCP pull & log_write provenance tests
+        let conn = Connection::open(idx.join("paperforge.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY, citation_key TEXT, title TEXT, year TEXT,
+                doi TEXT, journal TEXT, first_author TEXT, domain TEXT,
+                ocr_status TEXT, deep_reading_status TEXT, has_pdf INTEGER,
+                main_note_path TEXT, paper_root TEXT, pdf_path TEXT, updated_at TEXT
+            );
+            CREATE TABLE paper_memory_cards (
+                zotero_key TEXT, facet TEXT, content TEXT, revision INTEGER, updated_at TEXT,
+                PRIMARY KEY (zotero_key, facet)
+            );
+            INSERT INTO papers VALUES (
+                'W0KEY01', 'Smith2025', 'Wave0 Test Paper', '2025',
+                '10.1/w0', 'Nature', 'Smith', 'Bio',
+                'done', 'pending', 1,
+                'Resources/Literature/Bio/W0KEY01/W0KEY01.md',
+                'Resources/Literature/Bio/W0KEY01/',
+                'storage:AB12CD34/paper.pdf', '2025-01-01T00:00:00Z'
+            );
+            INSERT INTO paper_memory_cards VALUES
+                ('W0KEY01', 'overview', 'Overview text', 1, '2025-01-01T00:00:00Z'),
+                ('W0KEY01', 'idea_logic', 'Logic text', 1, '2025-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        drop(conn);
+        fs::write(
+            ws.join("ai").join("memory-card.json"),
+            json!({
+                "paper_id": "W0KEY01",
+                "facets": {
+                    "overview": { "label": "Overview", "content": "Overview text", "revision": 1 },
+                    "idea_logic": { "label": "Logic", "content": "Logic text", "revision": 1 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+
+        // 3. paperforge_pull accepts singular `id` without dumping all facets
+        let pull_single = mcp::process_mcp_message(
+            &daemon,
+            Some(&vault),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "paperforge_pull",
+                    "arguments": { "paper_key": "W0KEY01", "kind": "memory", "id": "overview" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(pull_single["result"]["isError"], false);
+        let pull_single_json: Value =
+            serde_json::from_str(pull_single["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let single_items = pull_single_json["data"]["items"].as_array().unwrap();
+        assert_eq!(single_items.len(), 1);
+        assert_eq!(single_items[0]["facet"], "overview");
+
+        // Empty `id` fails closed instead of dumping all facets
+        let pull_empty_id = mcp::process_mcp_message(
+            &daemon,
+            Some(&vault),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "paperforge_pull",
+                    "arguments": { "paper_key": "W0KEY01", "kind": "memory", "id": "   " }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(pull_empty_id["result"]["isError"], true);
+
+        // Plural `ids` still works
+        let pull_plural = mcp::process_mcp_message(
+            &daemon,
+            Some(&vault),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "paperforge_pull",
+                    "arguments": { "paper_key": "W0KEY01", "kind": "memory", "ids": ["idea_logic"] }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(pull_plural["result"]["isError"], false);
+        let pull_plural_json: Value =
+            serde_json::from_str(pull_plural["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let plural_items = pull_plural_json["data"]["items"].as_array().unwrap();
+        assert_eq!(plural_items.len(), 1);
+        assert_eq!(plural_items[0]["facet"], "idea_logic");
+
+        // 4. paperforge_log_write forwards `context` and physical-page provenance
+        let log_payload = mcp::build_reading_log_payload(
+            &vault,
+            "W0KEY01",
+            &json!({
+                "excerpt": "Verbatim clinical quote.",
+                "section": "Results",
+                "context": "Cohort baseline comparison",
+                "usage": "Table 1 reference",
+                "page": 4,
+                "printed_page": "p. 112",
+                "basis": "recorded"
+            }),
+            &["clinical".to_string()],
+        )
+        .unwrap();
+        assert_eq!(log_payload["context"], "Cohort baseline comparison");
+        assert_eq!(log_payload["source"]["physical_page"], 4);
+        assert_eq!(log_payload["source"]["printed_page"], "p. 112");
+        assert_eq!(log_payload["source"]["basis"], "recorded");
+        assert_eq!(log_payload["source"]["path"], "storage:AB12CD34/paper.pdf");
+
+        // 5. paperforge_memory_refine allows custom facet slugs & batch facets[]
+        let (single_custom, is_batch_s) = mcp::parse_memory_refine_items(&json!({
+            "facet": "biomarker-assay_v2",
+            "content": "Measured via ELISA"
+        }))
+        .unwrap();
+        assert!(!is_batch_s);
+        assert_eq!(single_custom, vec![("biomarker_assay_v2".to_string(), "Measured via ELISA".to_string())]);
+
+        let (batch_items, is_batch_b) = mcp::parse_memory_refine_items(&json!({
+            "facets": [
+                { "facet": "overview", "content": "Summary" },
+                { "facet": "clinical_endpoints", "content": "OS and PFS" }
+            ]
+        }))
+        .unwrap();
+        assert!(is_batch_b);
+        assert_eq!(batch_items.len(), 2);
+        assert_eq!(batch_items[1].0, "clinical_endpoints");
+
+        assert!(mcp::parse_memory_refine_items(&json!({ "facet": "x", "content": "too short" })).is_err());
+        assert!(mcp::parse_memory_refine_items(&json!({ "facet": "bad slug!", "content": "nope" })).is_err());
+
+        // 6. paperforge_deep_read validates action and path-safe key
+        let bad_action = mcp::process_mcp_message(
+            &daemon,
+            Some(&vault),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "paperforge_deep_read",
+                    "arguments": { "action": "delete_all", "key": "W0KEY01" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_action["result"]["isError"], true);
+
+        let bad_key = mcp::process_mcp_message(
+            &daemon,
+            Some(&vault),
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "paperforge_deep_read",
+                    "arguments": { "action": "prepare", "key": "../escape" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_key["result"]["isError"], true);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

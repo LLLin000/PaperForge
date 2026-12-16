@@ -74,6 +74,7 @@ struct Facts {
 
 pub(super) struct Paper {
     pub key: String,
+    pub title: String,
     pub salvage: String,
     pub intact: bool,
     pub engine: String,
@@ -268,6 +269,7 @@ pub(super) fn read(
         ("pdf_path", "''"),
         ("ocr_status", "''"),
         ("ocr_job_id", "''"),
+        ("title", "''"),
     ] {
         fields.push(field("p", &papers, name, default));
     }
@@ -314,6 +316,7 @@ pub(super) fn read(
                 || facts.locator_hash != format!("{:x}", Sha256::digest(locator.as_bytes())));
         let mut paper = Paper {
             key,
+            title: r.get::<_, String>(19)?,
             in_catalog,
             salvage: r.get(2)?,
             intact: r.get(3)?,

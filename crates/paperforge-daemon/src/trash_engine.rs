@@ -7,6 +7,7 @@
 //! containment before any destructive delete.
 
 use crate::fs_arena::{is_os_junk_name, is_reparse_or_symlink, sys_time_to_unix};
+use crate::platform::MutexRecoverExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -62,7 +63,7 @@ pub fn dir_disk_bytes(path: &Path) -> u64 {
     let Ok(md) = fs::symlink_metadata(path) else {
         return 0;
     };
-    if is_reparse_or_symlink(&md) {
+    if is_reparse_or_symlink(path, &md) {
         return 0;
     }
     if md.is_file() {
@@ -75,14 +76,15 @@ pub fn dir_disk_bytes(path: &Path) -> u64 {
             continue;
         };
         for ent in rd.flatten() {
-            let Ok(emd) = fs::symlink_metadata(ent.path()) else {
+            let ep = ent.path();
+            let Ok(emd) = fs::symlink_metadata(&ep) else {
                 continue;
             };
-            if is_reparse_or_symlink(&emd) {
+            if is_reparse_or_symlink(&ep, &emd) {
                 continue;
             }
             if emd.is_dir() {
-                stack.push(ent.path());
+                stack.push(ep);
             } else {
                 total += emd.len();
             }
@@ -98,7 +100,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         let sp = ent.path();
         let dp = dst.join(ent.file_name());
         let md = fs::symlink_metadata(&sp)?;
-        if is_reparse_or_symlink(&md) {
+        if is_reparse_or_symlink(&sp, &md) {
             continue;
         }
         if md.is_dir() {
@@ -119,7 +121,7 @@ pub fn move_with_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
         Ok(()) => Ok(()),
         Err(e) => {
             let md = fs::symlink_metadata(src)?;
-            if is_reparse_or_symlink(&md) {
+            if is_reparse_or_symlink(src, &md) {
                 return Err(e);
             }
             if md.is_dir() {
@@ -335,7 +337,7 @@ impl TrashIndex {
                         s.spawn(|| {
                             let mut local = Vec::new();
                             loop {
-                                let next = { queue.lock().unwrap().pop() };
+                                let next = { queue.lock_recover().pop() };
                                 let Some((stamp_name, ename, ed)) = next else { break };
                                 let mf_path = ed.join("manifest.json");
                                 let Ok(raw) = fs::read_to_string(&mf_path) else {
@@ -421,12 +423,12 @@ impl TrashIndex {
                                 });
                             }
                             if !local.is_empty() {
-                                parsed.lock().unwrap().extend(local);
+                                parsed.lock_recover().extend(local);
                             }
                         });
                     }
                 });
-                for it in parsed.into_inner().unwrap() {
+                for it in parsed.into_inner_recover() {
                     legacy_buckets
                         .entry((it.trashed_at.clone().chars().take(10).collect(), it.category.clone()))
                         .or_default()
@@ -813,7 +815,7 @@ where
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let next = { queue.lock().unwrap().pop() };
+                let next = { queue.lock_recover().pop() };
                 let Some(target) = next else { break };
                 let (path, sz, lbl, maybe_stamp) = match target {
                     PurgeTarget::BatchDir(p, b, l) => (p, b, l, None),
@@ -839,12 +841,12 @@ where
                         moved.fetch_add(1, Ordering::Relaxed);
                         freed.fetch_add(sz, Ordering::Relaxed);
                         if let Some(st) = maybe_stamp {
-                            parent_stamps.lock().unwrap().insert(st);
+                            parent_stamps.lock_recover().insert(st);
                         }
                     }
                     Err(e) => {
                         failed.fetch_add(1, Ordering::Relaxed);
-                        let mut eg = errs.lock().unwrap();
+                        let mut eg = errs.lock_recover();
                         if eg.len() < 10 {
                             eg.push(e);
                         }
@@ -852,7 +854,7 @@ where
                 }
                 done_f.fetch_add(1, Ordering::Relaxed);
                 done_b.fetch_add(sz, Ordering::Relaxed);
-                *last_label.lock().unwrap() = lbl;
+                *last_label.lock_recover() = lbl;
             });
         }
 
@@ -861,7 +863,7 @@ where
             let db = done_b.load(Ordering::Relaxed);
             let mv = moved.load(Ordering::Relaxed);
             let fl = failed.load(Ordering::Relaxed);
-            let lbl = last_label.lock().unwrap().clone();
+            let lbl = last_label.lock_recover().clone();
             on_progress(df, total_files, db, total_bytes, &lbl, mv, fl);
             if df >= total_files || cancel.load(Ordering::Relaxed) {
                 emitter_done.store(true, Ordering::Relaxed);
@@ -871,7 +873,7 @@ where
         }
     });
 
-    for stamp_dir in parent_stamps.into_inner().unwrap() {
+    for stamp_dir in parent_stamps.into_inner_recover() {
         remove_dir_if_effectively_empty(&stamp_dir);
     }
 
@@ -879,7 +881,7 @@ where
         moved.load(Ordering::Relaxed),
         failed.load(Ordering::Relaxed),
         freed.load(Ordering::Relaxed),
-        errs.into_inner().unwrap(),
+        errs.into_inner_recover(),
     )
 }
 

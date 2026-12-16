@@ -3833,11 +3833,13 @@ pub fn try_retrieve_bm25_native(
             "hybrid": false,
         },
     });
-    if let Some(pk) = resolved_pk {
-        out.as_object_mut().unwrap().insert("scoped_paper".into(), json!(pk));
-    }
-    if let Some(dom) = domain.filter(|s| !s.is_empty()) {
-        out.as_object_mut().unwrap().insert("domain".into(), json!(dom));
+    if let Some(obj) = out.as_object_mut() {
+        if let Some(pk) = resolved_pk {
+            obj.insert("scoped_paper".into(), json!(pk));
+        }
+        if let Some(dom) = domain.filter(|s| !s.is_empty()) {
+            obj.insert("domain".into(), json!(dom));
+        }
     }
     Some(Ok(out))
 }

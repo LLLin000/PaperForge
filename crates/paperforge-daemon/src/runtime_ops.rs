@@ -84,10 +84,31 @@ pub fn normalize_pep440(version: &str) -> String {
 }
 
 pub fn user_home_dir() -> Result<PathBuf, String> {
-    env::var("HOME")
-        .or_else(|_| env::var("USERPROFILE"))
+    #[cfg(windows)]
+    let raw = env::var("USERPROFILE").or_else(|_| env::var("HOME"));
+    #[cfg(not(windows))]
+    let raw = env::var("HOME").or_else(|_| env::var("USERPROFILE"));
+    raw.ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .map_err(|_| "Cannot determine user home directory".to_string())
+        .ok_or_else(|| "Cannot determine user home directory".to_string())
+}
+
+/// Resolve PaperForge's home root (`~/.paperforge`), honoring `PAPERFORGE_HOME`
+/// when set and non-empty.
+pub fn paperforge_home_dir() -> Result<PathBuf, String> {
+    if let Ok(pf) = env::var("PAPERFORGE_HOME") {
+        let trimmed = pf.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    Ok(user_home_dir()?.join(".paperforge"))
+}
+
+pub fn installer_log_path_for_pf_home(pf_home: &Path) -> PathBuf {
+    pf_home.join("runtime").join("installer.log")
 }
 
 pub fn installer_log_path(home: &Path) -> PathBuf {
@@ -519,6 +540,10 @@ fn http_get_bytes_cancellable_with_proxy(
         .map(|s| s.to_string());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        // NOTE: Uses rustls + webpki-roots by default (`ureq` feature `tls`).
+        // For corporate/hospital TLS-inspecting proxies with OS-installed custom CAs,
+        // enable `ureq` feature `native-certs` in `Cargo.toml` (requires vendoring
+        // `rustls-native-certs` in `Cargo.lock`).
         let mut builder = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(10))
             .timeout_read(Duration::from_secs(timeout_secs))
@@ -784,6 +809,22 @@ fn prefer_cn_mirrors() -> bool {
     prefer_cn_mirrors_with_override(None)
 }
 
+pub(crate) fn pypi_mirror_order(prefer_cn: bool) -> [&'static str; 3] {
+    if prefer_cn {
+        [
+            "https://pypi.tuna.tsinghua.edu.cn/simple",
+            "https://mirrors.aliyun.com/pypi/simple/",
+            "",
+        ]
+    } else {
+        [
+            "",
+            "https://pypi.tuna.tsinghua.edu.cn/simple",
+            "https://mirrors.aliyun.com/pypi/simple/",
+        ]
+    }
+}
+
 fn prefer_cn_mirrors_with_override(override_val: Option<bool>) -> bool {
     if let Some(explicit) = override_val {
         if explicit {
@@ -873,7 +914,7 @@ fn extract_uv_from_targz(archive_bytes: &[u8], dest_bin: &Path) -> Result<(), St
 }
 
 fn find_or_install_uv(
-    home: &Path,
+    pf_home: &Path,
     log_path: &Path,
     cancel_flag: Option<&AtomicBool>,
     proxy_override: Option<&str>,
@@ -883,7 +924,7 @@ fn find_or_install_uv(
         return Err("Runtime job cancelled".into());
     }
     let bin_name = if cfg!(windows) { "uv.exe" } else { "uv" };
-    let local_uv = home.join(".paperforge").join("runtime").join("bin").join(bin_name);
+    let local_uv = pf_home.join("runtime").join("bin").join(bin_name);
     if local_uv.is_file() {
         return Ok(local_uv);
     }
@@ -1069,8 +1110,8 @@ pub fn install_runtime_native_with_opts<F>(
 where
     F: Fn(&str, i64, i64),
 {
-    let home = user_home_dir()?;
-    let log_path = installer_log_path(&home);
+    let pf_home = paperforge_home_dir()?;
+    let log_path = installer_log_path_for_pf_home(&pf_home);
     if let Ok(meta) = fs::metadata(&log_path) {
         if meta.len() > 1_048_576 {
             let _ = fs::rename(&log_path, log_path.with_extension("log.1"));
@@ -1095,7 +1136,7 @@ where
         .filter(|s| !s.is_empty());
     let prefer_cn = prefer_cn_mirrors_with_override(opts.prefer_cn_mirror);
 
-    let rt_root = home.join(".paperforge").join("runtime");
+    let rt_root = pf_home.join("runtime");
     let cache_dir = rt_root.join("cache").join("uv");
     let wheel_dir = rt_root.join("cache").join("wheels");
     let py_dir = rt_root.join("python");
@@ -1106,7 +1147,7 @@ where
 
     let res: Result<PathBuf, String> = (|| {
         on_phase("downloading_uv", 1, 5);
-        let uv_bin = find_or_install_uv(&home, &log_path, cancel_flag, explicit_proxy, prefer_cn)?;
+        let uv_bin = find_or_install_uv(&pf_home, &log_path, cancel_flag, explicit_proxy, prefer_cn)?;
 
         let cache_str = cache_dir.to_string_lossy().into_owned();
         let py_dir_str = py_dir.to_string_lossy().into_owned();
@@ -1245,19 +1286,7 @@ where
             .unwrap_or(false);
         let wheel_dir_str = wheel_dir.to_string_lossy().into_owned();
 
-        let mirrors: [&str; 3] = if prefer_cn_mirrors() {
-            [
-                "https://pypi.tuna.tsinghua.edu.cn/simple",
-                "https://mirrors.aliyun.com/pypi/simple/",
-                "",
-            ]
-        } else {
-            [
-                "",
-                "https://pypi.tuna.tsinghua.edu.cn/simple",
-                "https://mirrors.aliyun.com/pypi/simple/",
-            ]
-        };
+        let mirrors = pypi_mirror_order(prefer_cn);
         let mut installed = false;
         for idx in mirrors {
             if is_cancelled(cancel_flag) {
@@ -1423,5 +1452,16 @@ deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef  paperforge-2.0
             ))
         );
         assert_eq!(find_checksum_by_prefix(txt, "missing-", ".whl"), None);
+    }
+
+    #[test]
+    fn pypi_mirror_order_honors_prefer_cn_override() {
+        let cn = super::pypi_mirror_order(true);
+        assert_eq!(cn[0], "https://pypi.tuna.tsinghua.edu.cn/simple");
+        assert_eq!(cn[2], "");
+
+        let global = super::pypi_mirror_order(false);
+        assert_eq!(global[0], "");
+        assert_eq!(global[1], "https://pypi.tuna.tsinghua.edu.cn/simple");
     }
 }

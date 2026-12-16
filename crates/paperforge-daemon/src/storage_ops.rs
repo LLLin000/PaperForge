@@ -7,7 +7,7 @@
 //! parity with `paperforge/worker/trash.py`.
 
 use crate::config_ops::load_canonical_config;
-use crate::platform::{disk_space_stats, now_unix_secs, watch_directory_changes};
+use crate::platform::{disk_space_stats, is_symlink_or_junction, now_unix_secs, watch_directory_changes, MutexRecoverExt};
 use crate::supervisor::NativeControlDaemon;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -33,18 +33,8 @@ fn sys_time_to_unix(t: SystemTime) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn is_reparse_or_symlink(md: &fs::Metadata) -> bool {
-    if md.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if md.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    false
+fn is_reparse_or_symlink(path: &Path, md: &fs::Metadata) -> bool {
+    is_symlink_or_junction(path, md)
 }
 
 fn norm_rel(parts: &[String]) -> String {
@@ -215,10 +205,11 @@ fn scan_subtree_dir(
 
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
-        let Ok(md) = fs::symlink_metadata(ent.path()) else {
+        let ep = ent.path();
+        let Ok(md) = fs::symlink_metadata(&ep) else {
             continue;
         };
-        if is_reparse_or_symlink(&md) {
+        if is_reparse_or_symlink(&ep, &md) {
             continue;
         }
         let mut child_parts = rel_parts.clone();
@@ -354,7 +345,7 @@ fn dir_disk_bytes(path: &Path) -> u64 {
     let Ok(md) = fs::symlink_metadata(path) else {
         return 0;
     };
-    if is_reparse_or_symlink(&md) {
+    if is_reparse_or_symlink(path, &md) {
         return 0;
     }
     if md.is_file() {
@@ -367,14 +358,15 @@ fn dir_disk_bytes(path: &Path) -> u64 {
             continue;
         };
         for ent in rd.flatten() {
-            let Ok(emd) = fs::symlink_metadata(ent.path()) else {
+            let ep = ent.path();
+            let Ok(emd) = fs::symlink_metadata(&ep) else {
                 continue;
             };
-            if is_reparse_or_symlink(&emd) {
+            if is_reparse_or_symlink(&ep, &emd) {
                 continue;
             }
             if emd.is_dir() {
-                stack.push(ent.path());
+                stack.push(ep);
             } else {
                 total += emd.len();
             }
@@ -737,14 +729,15 @@ fn read_backups_cleanup(engine_root: &Path) -> Value {
             if name == "legacy-conflicts" {
                 continue;
             }
-            let Ok(md) = fs::symlink_metadata(ent.path()) else {
+            let ep = ent.path();
+            let Ok(md) = fs::symlink_metadata(&ep) else {
                 continue;
             };
-            if is_reparse_or_symlink(&md) {
+            if is_reparse_or_symlink(&ep, &md) {
                 continue;
             }
             count += 1;
-            total_bytes += dir_disk_bytes(&ent.path());
+            total_bytes += dir_disk_bytes(&ep);
         }
     }
     if let Ok(rd) = fs::read_dir(engine_root.join("indexes")) {
@@ -753,14 +746,15 @@ fn read_backups_cleanup(engine_root: &Path) -> Value {
             if !name.contains(".bak") {
                 continue;
             }
-            let Ok(md) = fs::symlink_metadata(ent.path()) else {
+            let ep = ent.path();
+            let Ok(md) = fs::symlink_metadata(&ep) else {
                 continue;
             };
-            if is_reparse_or_symlink(&md) {
+            if is_reparse_or_symlink(&ep, &md) {
                 continue;
             }
             count += 1;
-            total_bytes += dir_disk_bytes(&ent.path());
+            total_bytes += dir_disk_bytes(&ep);
         }
     }
 
@@ -861,7 +855,7 @@ fn move_to_trash_native(
 ) -> Result<Value, String> {
     let canon_engine = fs::canonicalize(engine_root).map_err(|e| e.to_string())?;
     let md = fs::symlink_metadata(target).map_err(|e| format!("target unavailable: {e}"))?;
-    if is_reparse_or_symlink(&md) {
+    if is_reparse_or_symlink(target, &md) {
         return Err(format!("refusing symlink/reparse target: {}", target.display()));
     }
     let canon_target = fs::canonicalize(target).map_err(|e| e.to_string())?;
@@ -1081,7 +1075,7 @@ impl VaultStorageState {
         let op_json = self
             .active_op
             .as_ref()
-            .map(|op| op.progress.lock().unwrap().to_json())
+            .map(|op| op.progress.lock_recover().to_json())
             .unwrap_or(Value::Null);
 
         let mount = self
@@ -1165,10 +1159,11 @@ fn perform_full_scan(engine_root: &Path) -> (
     if let Ok(rd) = fs::read_dir(engine_root) {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
-            let Ok(md) = fs::symlink_metadata(ent.path()) else {
+            let ep = ent.path();
+            let Ok(md) = fs::symlink_metadata(&ep) else {
                 continue;
             };
-            if is_reparse_or_symlink(&md) {
+            if is_reparse_or_symlink(&ep, &md) {
                 continue;
             }
             let mtime = md.modified().map(sys_time_to_unix).unwrap_or(0.0);
@@ -1181,10 +1176,11 @@ fn perform_full_scan(engine_root: &Path) -> (
                     if let Ok(ord) = fs::read_dir(ent.path()) {
                         for oent in ord.flatten() {
                             let oname = oent.file_name().to_string_lossy().into_owned();
-                            let Ok(omd) = fs::symlink_metadata(oent.path()) else {
+                            let oep = oent.path();
+                            let Ok(omd) = fs::symlink_metadata(&oep) else {
                                 continue;
                             };
-                            if is_reparse_or_symlink(&omd) {
+                            if is_reparse_or_symlink(&oep, &omd) {
                                 continue;
                             }
                             let omtime = omd.modified().map(sys_time_to_unix).unwrap_or(0.0);
@@ -1391,7 +1387,7 @@ impl StorageManager {
     fn get_or_create_vault(&self, vault: &Path) -> (String, Arc<Mutex<VaultStorageState>>) {
         let vkey = NativeControlDaemon::norm_vault(vault);
         let engine_root = resolve_engine_root(vault);
-        let mut map = self.vaults.lock().unwrap();
+        let mut map = self.vaults.lock_recover();
         let state = map
             .entry(vkey.clone())
             .or_insert_with(|| Arc::new(Mutex::new(VaultStorageState::new(vault.to_path_buf(), engine_root))))
@@ -1402,7 +1398,7 @@ impl StorageManager {
     fn ensure_watcher(&self, vault: &Path, daemon: &NativeControlDaemon) {
         let (vkey, state_arc) = self.get_or_create_vault(vault);
         let (engine_root, should_start) = {
-            let mut st = state_arc.lock().unwrap();
+            let mut st = state_arc.lock_recover();
             if st.watching || !st.engine_root.is_dir() {
                 return;
             }
@@ -1428,7 +1424,7 @@ impl StorageManager {
                     break;
                 }
                 let batch = {
-                    let mut g = pending_clone.lock().unwrap();
+                    let mut g = pending_clone.lock_recover();
                     if g.is_empty() {
                         continue;
                     }
@@ -1437,8 +1433,7 @@ impl StorageManager {
                 rescan_dirty_paths(&state_for_flush, &engine_for_flush, &batch);
                 let barrier = daemon_clone.has_exclusive_barrier(Path::new(&vkey_for_flush));
                 let snap = state_for_flush
-                    .lock()
-                    .unwrap()
+                    .lock_recover()
                     .snapshot_json(barrier.as_deref());
                 daemon_clone.emit_push("storage.updated", Some(&vkey_for_flush), snap);
             }
@@ -1446,7 +1441,7 @@ impl StorageManager {
 
         thread::spawn(move || {
             watch_directory_changes(engine_root, should_start, move |paths| {
-                let mut g = pending_paths.lock().unwrap();
+                let mut g = pending_paths.lock_recover();
                 if g.len() < 4096 {
                     g.extend(paths);
                 }
@@ -1457,7 +1452,7 @@ impl StorageManager {
     pub fn snapshot(&self, vault: &Path, daemon: &NativeControlDaemon, refresh: bool) -> Value {
         let (vkey, state_arc) = self.get_or_create_vault(vault);
         let engine_root = {
-            let st = state_arc.lock().unwrap();
+            let st = state_arc.lock_recover();
             if !refresh && st.initialized {
                 let barrier = daemon.has_exclusive_barrier(vault);
                 let snap = st.snapshot_json(barrier.as_deref());
@@ -1482,7 +1477,7 @@ impl StorageManager {
         ) = perform_full_scan(&engine_root);
 
         let snap = {
-            let mut st = state_arc.lock().unwrap();
+            let mut st = state_arc.lock_recover();
             st.tree = tree;
             st.component_totals = comp_totals;
             st.page_cache = page_cache;
@@ -1507,7 +1502,7 @@ impl StorageManager {
 
     pub fn browse(&self, vault: &Path, daemon: &NativeControlDaemon, req: &Value) -> Value {
         let (_vkey, state_arc) = self.get_or_create_vault(vault);
-        let is_init = state_arc.lock().unwrap().initialized;
+        let is_init = state_arc.lock_recover().initialized;
         if !is_init {
             let _ = self.snapshot(vault, daemon, false);
         }
@@ -1535,7 +1530,7 @@ impl StorageManager {
             .unwrap_or(200)
             .clamp(1, 1000) as usize;
 
-        let st = state_arc.lock().unwrap();
+        let st = state_arc.lock_recover();
         let node = st.tree.get(&norm_path).cloned().unwrap_or_default();
         let parent_bytes = node.bytes.max(1);
 
@@ -1632,16 +1627,16 @@ impl StorageManager {
 
     pub fn op_status(&self, vault: &Path) -> Value {
         let (_vkey, state_arc) = self.get_or_create_vault(vault);
-        let st = state_arc.lock().unwrap();
+        let st = state_arc.lock_recover();
         st.active_op
             .as_ref()
-            .map(|op| op.progress.lock().unwrap().to_json())
+            .map(|op| op.progress.lock_recover().to_json())
             .unwrap_or(Value::Null)
     }
 
     pub fn op_cancel(&self, vault: &Path, job_id: &str) -> Value {
         let (_vkey, state_arc) = self.get_or_create_vault(vault);
-        let st = state_arc.lock().unwrap();
+        let st = state_arc.lock_recover();
         if let Some(op) = &st.active_op {
             if job_id.is_empty() || op.job_id == job_id {
                 op.cancel.store(true, Ordering::Relaxed);
@@ -1669,9 +1664,9 @@ impl StorageManager {
         }
         let (vkey, state_arc) = self.get_or_create_vault(vault);
         let engine_root = {
-            let mut st = state_arc.lock().unwrap();
+            let mut st = state_arc.lock_recover();
             if let Some(active) = &st.active_op {
-                let status = active.progress.lock().unwrap().status.clone();
+                let status = active.progress.lock_recover().status.clone();
                 if status == "running" {
                     return Err((
                         "STORAGE_OP_BUSY".into(),
@@ -1698,15 +1693,15 @@ impl StorageManager {
                 disk_freed_bytes: 0,
                 errors: Vec::new(),
             };
-            st.active_op = Some(Arc::new(StorageOpRuntime {
+            let runtime = Arc::new(StorageOpRuntime {
                 job_id: job_id.clone(),
                 cancel,
                 progress: Mutex::new(progress),
-            }));
-            st.engine_root.clone()
+            });
+            st.active_op = Some(Arc::clone(&runtime));
+            (st.engine_root.clone(), runtime)
         };
-
-        let runtime = state_arc.lock().unwrap().active_op.clone().unwrap();
+        let (engine_root, runtime) = engine_root;
         let req_clone = req.clone();
         let daemon_clone = daemon.clone();
         let state_clone = state_arc.clone();
@@ -1788,7 +1783,7 @@ fn rescan_dirty_paths(state_arc: &Arc<Mutex<VaultStorageState>>, engine_root: &P
     if dirty_roots.contains(&vec!["ocr".to_string()]) {
         let (tree, comp_totals, page_cache, trash_items, db_stats, backups_cleanup, papers_summary, paper_titles, disk_avail, disk_total) =
             perform_full_scan(engine_root);
-        let mut st = state_arc.lock().unwrap();
+        let mut st = state_arc.lock_recover();
         st.tree = tree;
         st.component_totals = comp_totals;
         st.page_cache = page_cache;
@@ -1819,7 +1814,7 @@ fn rescan_dirty_paths(state_arc: &Arc<Mutex<VaultStorageState>>, engine_root: &P
     let new_backups = if touch_backups { Some(read_backups_cleanup(engine_root)) } else { None };
     let disk_pair = disk_space_stats(engine_root);
 
-    let mut st = state_arc.lock().unwrap();
+    let mut st = state_arc.lock_recover();
     for (parts, res) in scans {
         let key = norm_rel(&parts);
         let prefix = format!("{key}/");
@@ -1860,7 +1855,7 @@ fn rescan_dirty_paths(state_arc: &Arc<Mutex<VaultStorageState>>, engine_root: &P
                     protected_conflict,
                 });
             } else if let Ok(md) = fs::symlink_metadata(&child_abs) {
-                if !is_reparse_or_symlink(&md) && md.is_file() {
+                if !is_reparse_or_symlink(&child_abs, &md) && md.is_file() {
                     parent.children.push(ChildEntry {
                         name: child_name,
                         rel_path: key,
@@ -1944,7 +1939,7 @@ fn emit_op_progress(
     vkey: &str,
     runtime: &StorageOpRuntime,
 ) {
-    let payload = runtime.progress.lock().unwrap().to_json();
+    let payload = runtime.progress.lock_recover().to_json();
     daemon.emit_push("storage.op.progress", Some(vkey), payload);
 }
 
@@ -1969,7 +1964,7 @@ fn run_storage_op(
         let speed = done_b as f64 / elapsed;
         let rem_bytes = total_b.saturating_sub(done_b);
         let eta = if speed > 1.0 { rem_bytes as f64 / speed } else { 0.0 };
-        let mut p = runtime.progress.lock().unwrap();
+        let mut p = runtime.progress.lock_recover();
         p.done_files = done_f;
         p.total_files = total_f;
         p.done_bytes = done_b;
@@ -1997,11 +1992,12 @@ fn run_storage_op(
                         if !name.to_ascii_lowercase().ends_with(".png") {
                             continue;
                         }
-                        if let Ok(md) = fs::symlink_metadata(fent.path()) {
-                            if !is_reparse_or_symlink(&md) && md.is_file() {
+                        let fep = fent.path();
+                        if let Ok(md) = fs::symlink_metadata(&fep) {
+                            if !is_reparse_or_symlink(&fep, &md) && md.is_file() {
                                 let sz = md.len();
                                 total_bytes += sz;
-                                targets.push((fent.path(), key.clone(), sz));
+                                targets.push((fep, key.clone(), sz));
                             }
                         }
                     }
@@ -2009,7 +2005,7 @@ fn run_storage_op(
             }
             let total_files = targets.len() as u64;
             {
-                let mut p = runtime.progress.lock().unwrap();
+                let mut p = runtime.progress.lock_recover();
                 p.phase = "moving".into();
                 p.total_files = total_files;
                 p.total_bytes = total_bytes;
@@ -2031,7 +2027,7 @@ fn run_storage_op(
                     }
                     Err(e) => {
                         failed += 1;
-                        let mut p = runtime.progress.lock().unwrap();
+                        let mut p = runtime.progress.lock_recover();
                         if p.errors.len() < 10 {
                             p.errors.push(e);
                         }
@@ -2057,7 +2053,7 @@ fn run_storage_op(
                     .and_then(|v| v.as_str())
                     .unwrap_or("Backup cleanup blocked")
                     .to_string();
-                let mut p = runtime.progress.lock().unwrap();
+                let mut p = runtime.progress.lock_recover();
                 p.status = "failed".into();
                 p.phase = "blocked".into();
                 p.errors.push(reason);
@@ -2090,7 +2086,7 @@ fn run_storage_op(
             }
             let total_files = targets.len() as u64;
             {
-                let mut p = runtime.progress.lock().unwrap();
+                let mut p = runtime.progress.lock_recover();
                 p.phase = "moving".into();
                 p.total_files = total_files;
                 p.total_bytes = total_bytes;
@@ -2112,7 +2108,7 @@ fn run_storage_op(
                     }
                     Err(e) => {
                         failed += 1;
-                        let mut p = runtime.progress.lock().unwrap();
+                        let mut p = runtime.progress.lock_recover();
                         if p.errors.len() < 10 {
                             p.errors.push(e);
                         }
@@ -2147,7 +2143,7 @@ fn run_storage_op(
             }
             let total_files = targets.len() as u64;
             {
-                let mut p = runtime.progress.lock().unwrap();
+                let mut p = runtime.progress.lock_recover();
                 p.phase = "moving".into();
                 p.total_files = total_files;
                 p.total_bytes = total_bytes;
@@ -2173,7 +2169,7 @@ fn run_storage_op(
                     }
                     Err(e) => {
                         failed += 1;
-                        let mut p = runtime.progress.lock().unwrap();
+                        let mut p = runtime.progress.lock_recover();
                         if p.errors.len() < 10 {
                             p.errors.push(e);
                         }
@@ -2199,7 +2195,7 @@ fn run_storage_op(
             let total_files = targets.len() as u64;
             let total_bytes: u64 = targets.iter().map(|t| t.bytes).sum();
             {
-                let mut p = runtime.progress.lock().unwrap();
+                let mut p = runtime.progress.lock_recover();
                 p.phase = "restoring".into();
                 p.total_files = total_files;
                 p.total_bytes = total_bytes;
@@ -2248,7 +2244,7 @@ fn run_storage_op(
                     }
                     Err(e) => {
                         failed += 1;
-                        let mut p = runtime.progress.lock().unwrap();
+                        let mut p = runtime.progress.lock_recover();
                         if p.errors.len() < 10 {
                             p.errors.push(e);
                         }
@@ -2290,7 +2286,7 @@ fn run_storage_op(
             let total_files = targets.len() as u64;
             let total_bytes: u64 = targets.iter().map(|t| t.bytes).sum();
             {
-                let mut p = runtime.progress.lock().unwrap();
+                let mut p = runtime.progress.lock_recover();
                 p.phase = "purging".into();
                 p.total_files = total_files;
                 p.total_bytes = total_bytes;
@@ -2324,7 +2320,7 @@ fn run_storage_op(
                     Ok(()) => moved += 1,
                     Err(e) => {
                         failed += 1;
-                        let mut p = runtime.progress.lock().unwrap();
+                        let mut p = runtime.progress.lock_recover();
                         if p.errors.len() < 10 {
                             p.errors.push(e);
                         }
@@ -2344,7 +2340,7 @@ fn run_storage_op(
         }
         "db_compact" => {
             {
-                let mut p = runtime.progress.lock().unwrap();
+                let mut p = runtime.progress.lock_recover();
                 p.phase = "compacting".into();
                 p.total_files = 1;
             }
@@ -2360,7 +2356,7 @@ fn run_storage_op(
             }
             let (rc, _out, err) = daemon.delegate_to_python(Some(vault), &argv, None);
             {
-                let mut p = runtime.progress.lock().unwrap();
+                let mut p = runtime.progress.lock_recover();
                 p.done_files = 1;
                 if rc == 0 {
                     p.moved_count = 1;
@@ -2375,7 +2371,7 @@ fn run_storage_op(
             dirty_paths.push(PathBuf::from("trash"));
         }
         other => {
-            let mut p = runtime.progress.lock().unwrap();
+            let mut p = runtime.progress.lock_recover();
             p.status = "failed".into();
             p.errors.push(format!("unknown op: {other}"));
             emit_op_progress(daemon, vkey, runtime);
@@ -2390,7 +2386,7 @@ fn run_storage_op(
     let freed = disk_after.saturating_sub(disk_before);
     let cancelled = runtime.cancel.load(Ordering::Relaxed);
     {
-        let mut p = runtime.progress.lock().unwrap();
+        let mut p = runtime.progress.lock_recover();
         p.status = if cancelled {
             "cancelled".into()
         } else if p.failed_count > 0 && p.moved_count == 0 {
@@ -2405,7 +2401,7 @@ fn run_storage_op(
     emit_op_progress(daemon, vkey, runtime);
 
     let barrier = daemon.has_exclusive_barrier(vault);
-    let snap = state_arc.lock().unwrap().snapshot_json(barrier.as_deref());
+    let snap = state_arc.lock_recover().snapshot_json(barrier.as_deref());
     daemon.emit_push("storage.updated", Some(vkey), snap);
 }
 

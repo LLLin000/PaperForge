@@ -2,6 +2,7 @@
 //! warm checkpoint persistence, and self-write echo suppression.
 
 use serde::{Deserialize, Serialize};
+use crate::platform::{into_inner_or_recover, is_symlink_or_junction, lock_or_recover};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -247,19 +248,16 @@ impl EchoSuppressor {
     pub fn begin_bulk(&self, prefix: &str) {
         self.active_ops.fetch_add(1, Ordering::AcqRel);
         if !prefix.is_empty() {
-            self.suppressed_prefixes
-                .lock()
-                .unwrap()
-                .insert(prefix.to_string());
+            lock_or_recover(&self.suppressed_prefixes).insert(prefix.to_string());
         }
     }
 
     pub fn end_bulk(&self, prefix: &str) {
         let prev = self.active_ops.fetch_sub(1, Ordering::AcqRel);
         if prev <= 1 && !prefix.is_empty() {
-            self.suppressed_prefixes.lock().unwrap().remove(prefix);
+            lock_or_recover(&self.suppressed_prefixes).remove(prefix);
         } else if !prefix.is_empty() {
-            self.suppressed_prefixes.lock().unwrap().remove(prefix);
+            lock_or_recover(&self.suppressed_prefixes).remove(prefix);
         }
     }
 
@@ -268,7 +266,7 @@ impl EchoSuppressor {
             return false;
         }
         let norm = rel.replace('\\', "/");
-        let prefixes = self.suppressed_prefixes.lock().unwrap();
+        let prefixes = lock_or_recover(&self.suppressed_prefixes);
         prefixes.iter().any(|p| norm == *p || norm.starts_with(&format!("{p}/")))
     }
 }
@@ -279,18 +277,8 @@ pub fn sys_time_to_unix(t: SystemTime) -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn is_reparse_or_symlink(md: &fs::Metadata) -> bool {
-    if md.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if md.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    false
+pub fn is_reparse_or_symlink(path: &Path, md: &fs::Metadata) -> bool {
+    is_symlink_or_junction(path, md)
 }
 
 pub fn split_rel(rel: &str) -> Vec<String> {
@@ -385,10 +373,11 @@ fn scan_dir_recursive_raw(
         if is_os_junk_name(&name) {
             continue;
         }
-        let Ok(md) = fs::symlink_metadata(ent.path()) else {
+        let ep = ent.path();
+        let Ok(md) = fs::symlink_metadata(&ep) else {
             continue;
         };
-        if is_reparse_or_symlink(&md) {
+        if is_reparse_or_symlink(&ep, &md) {
             continue;
         }
         rel_parts.push(name.clone());
@@ -449,7 +438,7 @@ fn scan_dir_recursive_raw(
 fn scan_subtree_raw(engine_root: &Path, rel_parts: Vec<String>) -> Option<RawSubtree> {
     let abs = rel_parts.iter().fold(engine_root.to_path_buf(), |p, s| p.join(s));
     let md = fs::symlink_metadata(&abs).ok()?;
-    if is_reparse_or_symlink(&md) || !md.is_dir() {
+    if is_reparse_or_symlink(&abs, &md) || !md.is_dir() {
         return None;
     }
     let rel_path = rel_parts.join("/");
@@ -551,10 +540,11 @@ impl FsArena {
             if is_os_junk_name(&name) {
                 continue;
             }
-            let Ok(md) = fs::symlink_metadata(ent.path()) else {
+            let ep = ent.path();
+            let Ok(md) = fs::symlink_metadata(&ep) else {
                 continue;
             };
-            if is_reparse_or_symlink(&md) {
+            if is_reparse_or_symlink(&ep, &md) {
                 continue;
             }
             if md.is_dir() {
@@ -571,13 +561,14 @@ impl FsArena {
                         String::new(),
                         false,
                     );
-                    if let Ok(ocr_rd) = fs::read_dir(ent.path()) {
+                    if let Ok(ocr_rd) = fs::read_dir(&ep) {
                         for oent in ocr_rd.flatten() {
                             let oname = oent.file_name().to_string_lossy().into_owned();
-                            let Ok(omd) = fs::symlink_metadata(oent.path()) else {
+                            let oep = oent.path();
+                            let Ok(omd) = fs::symlink_metadata(&oep) else {
                                 continue;
                             };
-                            if is_reparse_or_symlink(&omd) {
+                            if is_reparse_or_symlink(&oep, &omd) {
                                 continue;
                             }
                             if omd.is_dir() {
@@ -625,16 +616,16 @@ impl FsArena {
         thread::scope(|s| {
             for _ in 0..worker_count {
                 s.spawn(|| loop {
-                    let next = { queue.lock().unwrap().pop() };
+                    let next = { lock_or_recover(&queue).pop() };
                     let Some(parts) = next else { break };
                     if let Some(sub) = scan_subtree_raw(engine_root, parts) {
-                        results.lock().unwrap().push(sub);
+                        lock_or_recover(&results).push(sub);
                     }
                 });
             }
         });
 
-        for sub in results.into_inner().unwrap() {
+        for sub in into_inner_or_recover(results) {
             arena.attach_raw_subtree(sub);
         }
         arena.recompute_aggregates();

@@ -10,7 +10,7 @@ use crate::fs_arena::{
     is_os_junk_name, is_reparse_or_symlink, split_rel, sys_time_to_unix, ComponentId,
     EchoSuppressor, FsArena, PaperStorageStats,
 };
-use crate::platform::{disk_space_stats, watch_directory_changes};
+use crate::platform::{disk_space_stats, watch_directory_changes, MutexRecoverExt};
 use crate::supervisor::NativeControlDaemon;
 use crate::trash_engine::{
     dir_disk_bytes, quarantine_into_batch, restore_entries, PurgeTarget, TrashEntryItem,
@@ -671,7 +671,7 @@ impl VaultWorldManager {
 
     pub fn shutdown_all(&self) {
         self.activity_runtime.cancel_all();
-        let vaults = self.vaults.lock().unwrap();
+        let vaults = self.vaults.lock_recover();
         for st_arc in vaults.values() {
             if let Ok(mut st) = st_arc.lock() {
                 if let Some(ref stop) = st.watcher_stop {
@@ -685,7 +685,7 @@ impl VaultWorldManager {
     fn get_or_create(&self, vault: &Path) -> Arc<Mutex<VaultWorldState>> {
         let (engine_root, lit_dir) = resolve_engine_and_lit(vault);
         let vkey = vault.to_string_lossy().into_owned();
-        let mut map = self.vaults.lock().unwrap();
+        let mut map = self.vaults.lock_recover();
         if let Some(existing) = map.get(&vkey) {
             return existing.clone();
         }
@@ -720,7 +720,7 @@ impl VaultWorldManager {
         daemon: &NativeControlDaemon,
     ) {
         let (should_start, engine_root, lit_dir, vkey, suppressor) = {
-            let mut st = st_arc.lock().unwrap();
+            let mut st = st_arc.lock_recover();
             if st.watcher_active || !st.engine_root.is_dir() {
                 return;
             }
@@ -841,7 +841,7 @@ impl VaultWorldManager {
                 }
 
                 let (vault_p, eng_p, lit_p) = {
-                    let st = st_strong.lock().unwrap();
+                    let st = st_strong.lock_recover();
                     (st.vault_path.clone(), st.engine_root.clone(), st.literature_dir.clone())
                 };
 
@@ -854,7 +854,7 @@ impl VaultWorldManager {
                 let disk = disk_space_stats(&eng_p);
 
                 {
-                    let mut st = st_strong.lock().unwrap();
+                    let mut st = st_strong.lock_recover();
                     for sub in &dirty_subtrees {
                         if sub == "ocr" && overflow {
                             st.arena = FsArena::scan_full(&eng_p);
@@ -895,7 +895,7 @@ impl VaultWorldManager {
 
         // Fast path: already populated in memory & refresh not requested
         {
-            let mut st = st_arc.lock().unwrap();
+            let mut st = st_arc.lock_recover();
             st.last_access = Instant::now();
             if !refresh && !st.arena.nodes.is_empty() && (st.arena.agg.total_files > 0 || !st.arena.is_checkpoint_only) {
                 if st.revision > 0 && st.watcher_active {
@@ -905,7 +905,7 @@ impl VaultWorldManager {
         }
 
         let (vault_p, eng_p, lit_p, vkey) = {
-            let st = st_arc.lock().unwrap();
+            let st = st_arc.lock_recover();
             (
                 st.vault_path.clone(),
                 st.engine_root.clone(),
@@ -923,7 +923,7 @@ impl VaultWorldManager {
                     read_db_and_papers(&vault_p, &eng_p, lit_p.as_deref(), &cp_arena);
                 let disk = disk_space_stats(&eng_p);
                 let snap = {
-                    let mut st = st_arc.lock().unwrap();
+                    let mut st = st_arc.lock_recover();
                     st.arena = cp_arena;
                     st.trash = trash;
                     st.db_stats = db;
@@ -951,7 +951,7 @@ impl VaultWorldManager {
                     let (db, papers, titles) =
                         read_db_and_papers(&vault_p, &eng_p, lit_p.as_deref(), &full);
                     let disk = disk_space_stats(&eng_p);
-                    let mut st = st_bg.lock().unwrap();
+                    let mut st = st_bg.lock_recover();
                     st.arena = full;
                     st.trash = trash;
                     st.db_stats = db;
@@ -984,7 +984,7 @@ impl VaultWorldManager {
         let (db, papers, titles) = read_db_and_papers(&vault_p, &eng_p, lit_p.as_deref(), &arena);
         let disk = disk_space_stats(&eng_p);
         let snap = {
-            let mut st = st_arc.lock().unwrap();
+            let mut st = st_arc.lock_recover();
             st.arena = arena;
             st.trash = trash;
             st.db_stats = db;
@@ -1005,7 +1005,7 @@ impl VaultWorldManager {
     pub fn browse(&self, vault: &Path, req: &Value, daemon: &NativeControlDaemon) -> Value {
         let st_arc = self.get_or_create(vault);
         {
-            let st = st_arc.lock().unwrap();
+            let st = st_arc.lock_recover();
             if st.arena.is_checkpoint_only && req.get("path").and_then(|v| v.as_str()).unwrap_or("") != "" {
                 drop(st);
                 let _ = self.snapshot(vault, true, daemon);
@@ -1022,12 +1022,12 @@ impl VaultWorldManager {
         let offset = req.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
 
-        let mut st = st_arc.lock().unwrap();
+        let mut st = st_arc.lock_recover();
         st.last_access = Instant::now();
         if st.arena.nodes.len() <= 1 {
             drop(st);
             let _ = self.snapshot(vault, false, daemon);
-            st = st_arc.lock().unwrap();
+            st = st_arc.lock_recover();
         }
         st.arena
             .browse(path, sort_by, sort_dir, query, safety, offset, limit, &st.paper_titles)
@@ -1036,7 +1036,7 @@ impl VaultWorldManager {
     pub fn trash_items(&self, vault: &Path, req: &Value, daemon: &NativeControlDaemon) -> Value {
         let st_arc = self.get_or_create(vault);
         {
-            let st = st_arc.lock().unwrap();
+            let st = st_arc.lock_recover();
             if st.revision == 1 && st.trash.total_items == 0 {
                 drop(st);
                 let _ = self.snapshot(vault, false, daemon);
@@ -1047,7 +1047,7 @@ impl VaultWorldManager {
         let offset = req.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
 
-        let mut st = st_arc.lock().unwrap();
+        let mut st = st_arc.lock_recover();
         st.last_access = Instant::now();
         st.trash.list_group_items(group_id, query, offset, limit)
     }
@@ -1055,7 +1055,7 @@ impl VaultWorldManager {
     pub fn papers_window(&self, vault: &Path, req: &Value, daemon: &NativeControlDaemon) -> Value {
         let st_arc = self.get_or_create(vault);
         {
-            let st = st_arc.lock().unwrap();
+            let st = st_arc.lock_recover();
             if st.papers.is_empty() {
                 drop(st);
                 let _ = self.snapshot(vault, false, daemon);
@@ -1068,7 +1068,7 @@ impl VaultWorldManager {
         let sort_by = req.get("sort_by").and_then(|v| v.as_str()).unwrap_or("size");
         let sort_dir = req.get("sort_dir").and_then(|v| v.as_str()).unwrap_or("desc");
 
-        let mut st = st_arc.lock().unwrap();
+        let mut st = st_arc.lock_recover();
         st.last_access = Instant::now();
         st.papers_window_json(offset, limit, state_filter, query, sort_by, sort_dir)
     }
@@ -1083,7 +1083,7 @@ impl VaultWorldManager {
             .trim()
             .to_ascii_lowercase();
         let (vkey, eng_p, lit_p, suppressor) = {
-            let st = st_arc.lock().unwrap();
+            let st = st_arc.lock_recover();
             (
                 st.vault_key.clone(),
                 st.engine_root.clone(),
@@ -1133,11 +1133,11 @@ impl VaultWorldManager {
         let art_bg = self.activity_runtime.clone();
         let vault_bg = vault.to_path_buf();
         let op_bg = op.clone();
-        let job_id = rec.lock().unwrap().id.clone();
+        let job_id = rec.lock_recover().id.clone();
 
         thread::spawn(move || {
             let t0 = Instant::now();
-            let cancel = rec.lock().unwrap().cancel.clone();
+            let cancel = rec.lock_recover().cancel.clone();
 
             let emit_prog = |done_f: u64,
                              tot_f: u64,
@@ -1202,7 +1202,7 @@ impl VaultWorldManager {
                                         continue;
                                     }
                                     if let Ok(md) = fs::symlink_metadata(&p) {
-                                        if md.is_file() && !is_reparse_or_symlink(&md) {
+                                        if md.is_file() && !is_reparse_or_symlink(&p, &md) {
                                             let rel = format!("ocr/{pkey}/pages/{fname}");
                                             targets.push((p, pkey.clone(), md.len(), rel));
                                         }
@@ -1229,7 +1229,7 @@ impl VaultWorldManager {
                     errs_total = errs;
                     let moved_rels: Vec<String> = targets.into_iter().take(mv as usize).map(|x| x.3).collect();
                     if !moved_rels.is_empty() {
-                        let mut st = st_bg.lock().unwrap();
+                        let mut st = st_bg.lock_recover();
                         st.arena.remove_rel_paths_in_place(&moved_rels);
                         st.arena.rescan_subtree(&eng_p, "trash");
                     }
@@ -1248,7 +1248,7 @@ impl VaultWorldManager {
                             }
                             let p = ent.path();
                             if let Ok(md) = fs::symlink_metadata(&p) {
-                                if !is_reparse_or_symlink(&md) {
+                                if !is_reparse_or_symlink(&p, &md) {
                                     let sz = dir_disk_bytes(&p);
                                     targets.push((p, String::new(), sz, format!("backups/{name}")));
                                 }
@@ -1265,7 +1265,7 @@ impl VaultWorldManager {
                             }
                             let p = ent.path();
                             if let Ok(md) = fs::symlink_metadata(&p) {
-                                if !is_reparse_or_symlink(&md) {
+                                if !is_reparse_or_symlink(&p, &md) {
                                     let sz = dir_disk_bytes(&p);
                                     targets.push((p, String::new(), sz, format!("indexes/{name}")));
                                 }
@@ -1290,7 +1290,7 @@ impl VaultWorldManager {
                     errs_total = errs;
                     let moved_rels: Vec<String> = targets.into_iter().take(mv as usize).map(|x| x.3).collect();
                     if !moved_rels.is_empty() {
-                        let mut st = st_bg.lock().unwrap();
+                        let mut st = st_bg.lock_recover();
                         st.arena.remove_rel_paths_in_place(&moved_rels);
                         st.arena.rescan_subtree(&eng_p, "trash");
                     }
@@ -1368,7 +1368,7 @@ impl VaultWorldManager {
                     errs_total = errs;
                     let moved_rels: Vec<String> = targets.into_iter().take(mv as usize).map(|x| x.3).collect();
                     if !moved_rels.is_empty() {
-                        let mut st = st_bg.lock().unwrap();
+                        let mut st = st_bg.lock_recover();
                         st.arena.remove_rel_paths_in_place(&moved_rels);
                         st.arena.rescan_subtree(&eng_p, "trash");
                     }
@@ -1382,7 +1382,7 @@ impl VaultWorldManager {
                         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
                         .unwrap_or_default();
                     let items: Vec<TrashEntryItem> = {
-                        let st = st_bg.lock().unwrap();
+                        let st = st_bg.lock_recover();
                         st.trash
                             .groups
                             .iter()
@@ -1409,7 +1409,7 @@ impl VaultWorldManager {
                     moved_total = mv;
                     failed_total = fl;
                     errs_total = errs;
-                    let mut st = st_bg.lock().unwrap();
+                    let mut st = st_bg.lock_recover();
                     st.arena = FsArena::scan_full(&eng_p);
                 }
                 "trash_purge" => {
@@ -1423,7 +1423,7 @@ impl VaultWorldManager {
                         .unwrap_or_default();
 
                     let (targets, batch_entries): (Vec<PurgeTarget>, HashMap<String, HashSet<String>>) = {
-                        let st = st_bg.lock().unwrap();
+                        let st = st_bg.lock_recover();
                         let mut out = Vec::new();
                         let mut bentries: HashMap<String, HashSet<String>> = HashMap::new();
                         for g in &st.trash.groups {
@@ -1495,7 +1495,7 @@ impl VaultWorldManager {
                     failed_total = fl;
                     freed_total = freed;
                     errs_total = errs;
-                    let mut st = st_bg.lock().unwrap();
+                    let mut st = st_bg.lock_recover();
                     st.arena.rescan_subtree(&eng_p, "trash");
                 }
                 "db_compact" => {
@@ -1541,7 +1541,7 @@ impl VaultWorldManager {
                             errs_total.push("无法打开检索数据库".into());
                         }
                     }
-                    let mut st = st_bg.lock().unwrap();
+                    let mut st = st_bg.lock_recover();
                     st.arena.rescan_subtree(&eng_p, "indexes");
                 }
                 _ => {}
@@ -1559,7 +1559,7 @@ impl VaultWorldManager {
             };
 
             {
-                let mut r = rec.lock().unwrap();
+                let mut r = rec.lock_recover();
                 r.progress.moved_count = moved_total;
                 r.progress.failed_count = failed_total;
                 r.progress.disk_freed_bytes = freed_total;
@@ -1570,7 +1570,7 @@ impl VaultWorldManager {
             let settled_payload = art_bg.finish_activity(&rec, final_status);
 
             let snap = {
-                let mut st = st_bg.lock().unwrap();
+                let mut st = st_bg.lock_recover();
                 new_trash.save_checkpoint(&eng_p);
                 st.trash = new_trash;
                 if let Some((av, tot)) = disk {
