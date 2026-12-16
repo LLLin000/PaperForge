@@ -6,6 +6,29 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.38] - 2026-12-17
+
+### Offline Local Ingestion, Retrieval & Knowledge Accuracy
+
+- **Zero-API Born-Digital PDF Extraction (`NativePdfTextProvider`)**: Added `paperforge/providers/native_pdf.py` backed by Apache-2.0 `pypdfium2` (lazy-imported), enabling offline, zero-API-key, HIPAA/IRB-safe text + bbox + reading-order extraction for born-digital PDFs (~2–5 ms/paper warm) alongside full OCR reliability fixes (HTTP 429 `Retry-After` backoff, pooled `requests.Session`, explicit HTTP timeouts, `pfocr` degradation propagation, streaming 64 KB PDF hashing, in-memory `--diagnose --live` probe, Table 1 HTML/Markdown preservation with `colspan`/`rowspan`, and reduced `.pfocr-bundle/` duplication).
+- **Vector Math & Local ONNX / Keyless Ollama Fixes**: Fixed critical L2-vs-cosine similarity conversion in `embedding/search.py` (`1 - d²/2` for L2 `vec0` tables), unblocked `onnx_local` and keyless localhost Ollama across CLI, `runtime_health.py`, and `index_pipeline.py`, added SHA-256 verification and `PAPERFORGE_HOME` support in `local_model_manager.py`, switched `vec0` writes to packed binary float32 with single-connection batched commits, added Contextual Retrieval prefixes + CJK-safe chunking, and removed duplicate `vec_*_meta.text` storage on new builds.
+- **Biomedical & CJK Search Quality**: Removed the erroneous global `"RCT" -> "rotator cuff"` rewrite, fixed `query_planning.py` 8-letter English word misclassification (`patients`/`diabetes`) and hardcoded domain terms, added FTS5 hyphen quoting (`"PD-1"`, `"COVID-19"`) and mixed EN+CJK fallback, and prevented AI `critique` annotations from leaking into `user_annotations`.
+
+### Rust Daemon, Sync Safety & Control Plane
+
+- **Crash-Proof Rust Sidecar & 16-Tool MCP Parity**: Switched `paperforge-daemon` release profile to `panic = "unwind"` with per-request `catch_unwind` and removed fatal `.unwrap()` paths (`config_ops.rs`, `fs_arena.rs`), added bounded Python delegation semaphore and atomic-write `AtomicU64` nonces, fixed `paperforge_pull` (`id`/`ids`), `paperforge_log_write` provenance, `paperforge_memory_refine` custom/batch facets, added `paperforge_deep_read` (16 MCP tools total), and populated paper `title` on `QuarantinedPaperItem`.
+- **Windows OneDrive & Multi-Device Safety**: Fixed Windows `FILE_ATTRIBUTE_REPARSE_POINT` (`0x0400`) detection via `st_reparse_tag` across all 6 Python + Rust (`fs_arena.rs`) locations so OneDrive Files On-Demand vaults scan accurately; relocated cloud-unsafe SQLite WAL / lock files safely with cloud-sync detection, `STO-015` schema forward-compatibility refusal, and bounded `WriterLock` timeouts for UI annotations.
+- **Sync, Repair & Startup Performance**: Lazy-loaded `filelock` in `config.py` (cutting Python CLI cold start from ~230 ms to ~121 ms), eliminated O(N²) `repair.py` reloads, fixed 3 GB `lineage.py` full-table loads, fixed `asset_index.py` broken-frontmatter preservation / `export_hash` fastpath / multi-collection aggregation, diff-guarded `paper_meta.py` writes, added `zotero_sqlite.py` `libraryID` filtering, fixed `actions/chain.py` O2 failure scope and `SetupChecker` seedless `uv` support, and cut fastpath Zotero sync snapshot/walk churn.
+
+### Human-Centered Reading & Control Center UX
+
+- **PDF Reader, Base Table & Companion Overhaul**: Added Paper / Sepia / Dark PDF reading themes (with smart image counter-inversion), real on-page search highlight boxes (`Enter`/`Shift+Enter`/`Esc`), multi-line quote unwrap for clean Markdown blockquotes, keyboard capture shortcuts (`1–5`/`H`/`U`/`N`/`Alt+←/→`/`Alt+Drag`), and a dedicated visual Figures & Tables inspector tab; collapsed Companion author walls, normalized negative BM25 scores, docked search into `.nav-header`, and restored MCP-aware `/pf-deep` + `"Ask AI"` handoffs; enforced 34 px single-line Base rows with `Q1`/CAS pills, UIKit `FilterBar`, and `Space` `SidePeek` preview.
+- **CSS Cascade Rescue, Onboarding & Bilingual Ops**: Eliminated Obsidian host-variable writes on `body` (fixing Dark Mode `--text-on-accent` cycle and `pf-theme-zinc` theme hijack), raised `--pf-text-subtle` to WCAG AA across all 4 presets, fixed Settings single-line labels and recovery-title ellipsis, added `WelcomeModal` with Store-compliant opt-in engine download consent, fixed `local_onnx` Express fall-through, inlined OCR API key with eye toggle, added live `Auto / 中文 / English` Language switcher, localized `storage-explorer.ts` and `ocr-diagnostic-modal.ts`, and rendered clickable paper titles in recovery lists.
+
+### Store Compliance, CI & Documentation
+
+- Removed `builtin-modules` from plugin dependencies, aligned `scripts/bump.py` 4D `minEngineVersion` decoupling, fixed `scripts/ci_shard.py` 4-shard CI parity, tightened `PF_BENCH_STRICT=1` performance budgets, reconciled v3 16-tool MCP Agent Skills + O(1) `finalize.py`, and refreshed `README.md` + bilingual in-app `docs/help/` guides.
+
 ## [2.0.37] - 2026-12-15
 
 ### Reliability & User-Experience Release Candidate Closure
