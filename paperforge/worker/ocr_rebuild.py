@@ -391,6 +391,14 @@ def _rebuild_one_paper(vault: Path, key: str, *, structure_only: bool = False) -
             return res
 
         if isinstance(res, dict) and res.get("status") == "ok":
+            if use_pfocr:
+                try:
+                    from paperforge.worker._utils import pipeline_paths as _pp
+                    from paperforge.worker.ocr_artifacts import prune_pfocr_bundle_duplicates
+
+                    prune_pfocr_bundle_duplicates(Path(_pp(vault)["ocr"]) / key)
+                except Exception:  # noqa: BLE001 — dedup must never break rebuild
+                    logger.debug("pfocr bundle duplicate prune skipped after rebuild for %s", key, exc_info=True)
             return res
         err_cls, err_code, err_msg = classify_rebuild_failure(res)
         last_res = dict(res) if isinstance(res, dict) else {"key": key, "status": "failed"}

@@ -68,6 +68,16 @@ class PaddleOCRProvider:
         self._timeout: int = timeout
         self._session: requests.Session = requests.Session()
 
+    def close(self) -> None:
+        """Close the underlying pooled HTTP session cleanly."""
+        self._session.close()
+
+    def __enter__(self) -> PaddleOCRProvider:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"bearer {self._token}"}
 

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 from paperforge.worker.ocr_math import normalize_ocr_math_text
 
-from paperforge.worker.ocr_render import _table_html_to_lines
+from paperforge.worker.ocr_render import _table_html_to_lines, table_html_to_markdown_lines
 
 
 _RENDER_LOCKS: dict[tuple[str, int], threading.Lock] = {}
@@ -93,18 +93,27 @@ def render_table_object_markdown(table: dict[str, Any]) -> str:
         parts.append("## Notes")
         parts.extend(note_texts)
     assistive = str(table.get("assistive_text", "") or "").strip()
-    if assistive and not cropped:
-        # No crop geometry: the table source is absent as an image, but the
-        # provider-supplied cell HTML/text is real content and stays visible.
-        # An explicit marker names the inability to crop instead of hiding it.
-        parts.append("")
-        parts.append("> Table image unavailable: source asset geometry missing; showing extracted content below.")
-        parts.append("")
-        parts.append("## Extracted content")
-        if assistive.strip().lower().startswith("<table"):
-            for line in _table_html_to_lines(assistive):
-                if line.strip():
-                    parts.append(line)
+    if assistive:
+        if cropped:
+            # Preserve structured Markdown table data alongside the cropped
+            # image so clinical Table 1 values remain searchable by humans,
+            # Agents, and hybrid RAG.
+            parts.append("")
+            parts.append("## Table Data")
+        else:
+            # No crop geometry: the table source is absent as an image, but the
+            # provider-supplied cell HTML/text is real content and stays visible.
+            # An explicit marker names the inability to crop instead of hiding it.
+            parts.append("")
+            parts.append("> Table image unavailable: source asset geometry missing; showing extracted content below.")
+            parts.append("")
+            parts.append("## Extracted content")
+        if "<table" in assistive.lower():
+            rendered_lines = table_html_to_markdown_lines(assistive)
+            if rendered_lines:
+                parts.extend(line for line in rendered_lines if line.strip())
+            else:
+                parts.append(normalize_ocr_math_text(assistive))
         else:
             parts.append(normalize_ocr_math_text(assistive))
     if table.get("page"):
