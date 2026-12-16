@@ -713,7 +713,9 @@ export class PaperForgePdfView extends ItemView {
 
   private _readPersistedReadingTheme(): PdfReadingTheme {
     try {
-      const saved = this._domWin()?.localStorage?.getItem(PDF_THEME_STORAGE_KEY);
+      const saved = this._domWin()?.localStorage?.getItem(
+        PDF_THEME_STORAGE_KEY
+      );
       if (saved === "paper" || saved === "sepia" || saved === "dark") {
         return saved;
       }
@@ -757,17 +759,26 @@ export class PaperForgePdfView extends ItemView {
       > = {
         paper: {
           icon: "sun",
-          label: lbl("阅读主题：纸白 (点击切换护眼)", "Reading theme: Paper (click for Sepia)"),
+          label: lbl(
+            "阅读主题：纸白 (点击切换护眼)",
+            "Reading theme: Paper (click for Sepia)"
+          ),
           short: lbl("纸白", "Paper"),
         },
         sepia: {
           icon: "book-open",
-          label: lbl("阅读主题：护眼 (点击切换暗色)", "Reading theme: Sepia (click for Dark)"),
+          label: lbl(
+            "阅读主题：护眼 (点击切换暗色)",
+            "Reading theme: Sepia (click for Dark)"
+          ),
           short: lbl("护眼", "Sepia"),
         },
         dark: {
           icon: "moon",
-          label: lbl("阅读主题：暗色 (点击切换纸白)", "Reading theme: Dark (click for Paper)"),
+          label: lbl(
+            "阅读主题：暗色 (点击切换纸白)",
+            "Reading theme: Dark (click for Paper)"
+          ),
           short: lbl("暗色", "Dark"),
         },
       };
@@ -913,7 +924,10 @@ export class PaperForgePdfView extends ItemView {
         return;
       }
       if (ev.key === "Escape") {
-        if (target === this._searchInputEl && (this._searchQuery || this._searchInputEl?.value)) {
+        if (
+          target === this._searchInputEl &&
+          (this._searchQuery || this._searchInputEl?.value)
+        ) {
           ev.preventDefault();
           this._clearSearch(true);
           return;
@@ -965,7 +979,11 @@ export class PaperForgePdfView extends ItemView {
           ev.preventDefault();
           const sel = this._activeSelection;
           this._dismissSelectionBar();
-          void this._commitQuickTextMarkup(sel, this._highlightColor, "highlight");
+          void this._commitQuickTextMarkup(
+            sel,
+            this._highlightColor,
+            "highlight"
+          );
           this._clearVisualSelection();
           return;
         }
@@ -973,7 +991,11 @@ export class PaperForgePdfView extends ItemView {
           ev.preventDefault();
           const sel = this._activeSelection;
           this._dismissSelectionBar();
-          void this._commitQuickTextMarkup(sel, this._highlightColor, "underline");
+          void this._commitQuickTextMarkup(
+            sel,
+            this._highlightColor,
+            "underline"
+          );
           this._clearVisualSelection();
           return;
         }
@@ -992,7 +1014,12 @@ export class PaperForgePdfView extends ItemView {
         }
       }
 
-      if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.toLowerCase() === "d") {
+      if (
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        !ev.altKey &&
+        ev.key.toLowerCase() === "d"
+      ) {
         ev.preventDefault();
         this._cycleReadingTheme();
         return;
@@ -1826,9 +1853,9 @@ export class PaperForgePdfView extends ItemView {
       testid: "pdf-search-clear",
       size: 12,
     });
-    this._searchPrevBtn.style.display = "none";
-    this._searchNextBtn.style.display = "none";
-    this._searchClearBtn.style.display = "none";
+    this._searchPrevBtn.classList.add("pf-is-hidden");
+    this._searchNextBtn.classList.add("pf-is-hidden");
+    this._searchClearBtn.classList.add("pf-is-hidden");
     this._searchPrevBtn.addEventListener("click", () => {
       void this._runSearch(true, -1);
     });
@@ -3483,12 +3510,36 @@ export class PaperForgePdfView extends ItemView {
       doc.removeEventListener("keydown", onEscapeKey);
     };
 
-    const palette: Array<{ color: AnnotationColor; label: string; keyHint: string }> = [
-      { color: "yellow", label: lbl("黄色高亮 (1)", "Yellow highlight (1)"), keyHint: "1" },
-      { color: "green", label: lbl("绿色高亮 (2)", "Green highlight (2)"), keyHint: "2" },
-      { color: "blue", label: lbl("蓝色高亮 (3)", "Blue highlight (3)"), keyHint: "3" },
-      { color: "pink", label: lbl("粉色高亮 (4)", "Pink highlight (4)"), keyHint: "4" },
-      { color: "purple", label: lbl("紫色高亮 (5)", "Purple highlight (5)"), keyHint: "5" },
+    const palette: Array<{
+      color: AnnotationColor;
+      label: string;
+      keyHint: string;
+    }> = [
+      {
+        color: "yellow",
+        label: lbl("黄色高亮 (1)", "Yellow highlight (1)"),
+        keyHint: "1",
+      },
+      {
+        color: "green",
+        label: lbl("绿色高亮 (2)", "Green highlight (2)"),
+        keyHint: "2",
+      },
+      {
+        color: "blue",
+        label: lbl("蓝色高亮 (3)", "Blue highlight (3)"),
+        keyHint: "3",
+      },
+      {
+        color: "pink",
+        label: lbl("粉色高亮 (4)", "Pink highlight (4)"),
+        keyHint: "4",
+      },
+      {
+        color: "purple",
+        label: lbl("紫色高亮 (5)", "Purple highlight (5)"),
+        keyHint: "5",
+      },
     ];
     for (const item of palette) {
       const dot = bar.createEl("button", {
@@ -3500,7 +3551,9 @@ export class PaperForgePdfView extends ItemView {
           title: item.label,
         },
       });
-      const swatchHex = PREVIEW_HIGHLIGHT_SWATCHES.find((s) => s.id === item.color)?.hex;
+      const swatchHex = PREVIEW_HIGHLIGHT_SWATCHES.find(
+        (s) => s.id === item.color
+      )?.hex;
       if (swatchHex) dot.style.background = swatchHex;
       dot.addEventListener("mousedown", (e) => e.stopPropagation());
       dot.addEventListener("click", (e) => {
@@ -3523,7 +3576,11 @@ export class PaperForgePdfView extends ItemView {
     underlineBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       this._dismissSelectionBar();
-      void this._commitQuickTextMarkup(selData, this._highlightColor, "underline");
+      void this._commitQuickTextMarkup(
+        selData,
+        this._highlightColor,
+        "underline"
+      );
       this._clearVisualSelection();
     });
 
@@ -4108,8 +4165,7 @@ export class PaperForgePdfView extends ItemView {
         });
         this._refreshOverlays(saved.page ?? pageNumber);
         this._renderSidebarBody();
-        const payload =
-          saved.embed_wikilink || this._buildCitationText(saved);
+        const payload = saved.embed_wikilink || this._buildCitationText(saved);
         if (mode === "insert_or_copy") {
           const inserted = payload
             ? this._insertIntoAdjacentSplitNote(payload)
@@ -4361,7 +4417,10 @@ export class PaperForgePdfView extends ItemView {
       cls: "pf-pdf-popover-comment",
       placeholder:
         t("pdf_comment_placeholder") ||
-        lbl("写下你的批注… (⌘/Ctrl+Enter 保存)", "Write a note… (⌘/Ctrl+Enter to save)"),
+        lbl(
+          "写下你的批注… (⌘/Ctrl+Enter 保存)",
+          "Write a note… (⌘/Ctrl+Enter to save)"
+        ),
       attr: { "data-pf-testid": "pdf-popover-comment" },
     });
     commentBox.value = params.existingAnn?.comment ?? "";
@@ -5310,7 +5369,8 @@ export class PaperForgePdfView extends ItemView {
         const idxBtn = empty.createEl("button", {
           cls: "pf-btn pf-btn-secondary pf-btn-sm",
           type: "button",
-          text: t("pdf_toc_index_btn") || lbl("为本篇建立索引", "Index this paper"),
+          text:
+            t("pdf_toc_index_btn") || lbl("为本篇建立索引", "Index this paper"),
         });
         idxBtn.addEventListener("click", () => {
           const host = this.plugin as unknown as {
@@ -5378,7 +5438,10 @@ export class PaperForgePdfView extends ItemView {
               cls: "pf-pdf-fig-canvas",
             });
             const targetW = 220;
-            const targetH = Math.max(60, Math.min(180, Math.round((sh / sw) * targetW)));
+            const targetH = Math.max(
+              60,
+              Math.min(180, Math.round((sh / sw) * targetW))
+            );
             cropCanvas.width = targetW;
             cropCanvas.height = targetH;
             const c2d = cropCanvas.getContext("2d");
@@ -5421,9 +5484,7 @@ export class PaperForgePdfView extends ItemView {
       copyBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         void navigator.clipboard?.writeText?.(embed).catch(() => {});
-        new Notice(
-          lbl(`已复制嵌入引用 ${embed}`, `Copied embed ${embed}`)
-        );
+        new Notice(lbl(`已复制嵌入引用 ${embed}`, `Copied embed ${embed}`));
       });
 
       meta.createEl("div", {
@@ -6515,13 +6576,13 @@ export class PaperForgePdfView extends ItemView {
     const hasText = Boolean(this._searchQuery || this._searchInputEl?.value);
     const hasMatches = this._searchMatches.length > 0;
     if (this._searchPrevBtn) {
-      this._searchPrevBtn.style.display = hasMatches ? "inline-flex" : "none";
+      this._searchPrevBtn.classList.toggle("pf-is-hidden", !hasMatches);
     }
     if (this._searchNextBtn) {
-      this._searchNextBtn.style.display = hasMatches ? "inline-flex" : "none";
+      this._searchNextBtn.classList.toggle("pf-is-hidden", !hasMatches);
     }
     if (this._searchClearBtn) {
-      this._searchClearBtn.style.display = hasText ? "inline-flex" : "none";
+      this._searchClearBtn.classList.toggle("pf-is-hidden", !hasText);
     }
   }
 
@@ -6740,12 +6801,7 @@ export class PaperForgePdfView extends ItemView {
         .onClick(() => {
           const prompt = this._buildAskAiSelectionPrompt(selData);
           void navigator.clipboard?.writeText?.(prompt);
-          new Notice(
-            lbl(
-              "已复制 MCP AI 提问指令",
-              "Copied MCP AI prompt"
-            )
-          );
+          new Notice(lbl("已复制 MCP AI 提问指令", "Copied MCP AI prompt"));
         });
     });
     menu.showAtMouseEvent(ev);

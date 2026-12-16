@@ -3098,7 +3098,7 @@ export default class PaperForgePlugin extends Plugin {
   ): boolean {
     if (this.settings?.engine_download_consented === true) return true;
     if (this.settings?._setup_complete === true) return true;
-    if (Boolean(this.settings?.last_seen_version)) return true;
+    if (this.settings?.last_seen_version) return true;
     if (readRuntimePointer()) return true;
     const nativeBin =
       preResolvedNativeBin !== undefined

@@ -339,6 +339,7 @@ export function mountStorageExplorer(
   // Persistent Trash Manager Card (NEVER recreated on snapshot push so hold-to-confirm never aborts!)
   const trashOuter = overviewPane.createDiv({
     cls: "pf-storage-card pf-storage-trash",
+    attr: { "data-pf-testid": "storage-trash-card" },
   });
   const trashHeaderRow = trashOuter.createDiv({ cls: "pf-kit-section-header" });
   const trashHeaderLeft = trashHeaderRow.createDiv({
@@ -626,7 +627,8 @@ export function mountStorageExplorer(
         "Compacting and verifying search database"
       ),
     };
-    const title = opTitles[opName] ?? L("正在处理存储任务", "Processing storage task");
+    const title =
+      opTitles[opName] ?? L("正在处理存储任务", "Processing storage task");
 
     opBusy = true;
     transferDock.classList.remove("is-hidden");
@@ -1569,6 +1571,7 @@ export function mountStorageExplorer(
     if (destroyed) return;
     currentRep = rep;
     store.applySnapshot(rep);
+    root.setAttribute("data-pf-storage-ready", "1");
     statusLine.classList.add("is-hidden");
     statusLine.textContent = "";
 
@@ -1899,10 +1902,7 @@ export function mountStorageExplorer(
                     return;
                   }
                   const done = await startNativeOrLegacyOp(
-                    L(
-                      "正在将页面缓存移入回收站",
-                      "Moving page cache to Trash"
-                    ),
+                    L("正在将页面缓存移入回收站", "Moving page cache to Trash"),
                     null,
                     () => api.storageCacheQuarantine!(true)
                   );
@@ -2049,10 +2049,7 @@ export function mountStorageExplorer(
               `可清理 ${bkuCount} 项历史备份（约 ${fmtBytes(bkuBytes)}，含升级快照与旧库备份），将先安全移入下方回收站，可随时还原。`,
               `${bkuCount} historical backup(s) (~${fmtBytes(bkuBytes)}) can be safely moved to Trash and restored anytime.`
             )
-          : L(
-              "当前没有可清理的历史备份。",
-              "No historical backups to clean."
-            ),
+          : L("当前没有可清理的历史备份。", "No historical backups to clean."),
     });
     if (
       typeof api.storageBackupsQuarantine === "function" ||

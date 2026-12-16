@@ -3861,15 +3861,15 @@ def _run_ocr_impl(
     except ValueError:
         _max_429_retries = 3
 
-    def _http_get(url: str, **kwargs):
+    def _http_get(url: str, *, timeout: float | tuple[float, float] = 60, **kwargs):
         if _http_session is not None and requests.get is _REAL_REQUESTS_GET:
-            return _http_session.get(url, **kwargs)
-        return requests.get(url, **kwargs)
+            return _http_session.get(url, timeout=timeout, **kwargs)
+        return requests.get(url, timeout=timeout, **kwargs)
 
-    def _http_post(url: str, **kwargs):
+    def _http_post(url: str, *, timeout: float | tuple[float, float] = 120, **kwargs):
         if _http_session is not None and requests.post is _REAL_REQUESTS_POST:
-            return _http_session.post(url, **kwargs)
-        return requests.post(url, **kwargs)
+            return _http_session.post(url, timeout=timeout, **kwargs)
+        return requests.post(url, timeout=timeout, **kwargs)
 
     def _do_poll(job_id: str, token_val: str) -> requests.Response:
         resp = _http_get(f"{job_url}/{job_id}", headers={"Authorization": f"bearer {token_val}"}, timeout=60)

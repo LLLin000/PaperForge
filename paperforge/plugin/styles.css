@@ -5461,6 +5461,8 @@ label.pf-kit-switch
 .pf-config-key {
   font-size: var(--font-ui-small);
   color: var(--text-normal);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .pf-config-value {
   font-size: var(--font-ui-small);
@@ -5939,6 +5941,7 @@ label.pf-kit-switch
 .pf-module-fact {
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
   gap: 16px;
   padding: 8px 0;
   border-bottom: 1px solid var(--background-modifier-border);
@@ -5946,6 +5949,13 @@ label.pf-kit-switch
 }
 .pf-module-fact > :first-child {
   color: var(--text-muted);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.pf-module-fact > :last-child {
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
 }
 .pf-module-switcher {
   display: none;
@@ -6642,12 +6652,17 @@ label.pf-kit-switch
 .pf-config-right {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--size-4-2, 8px);
-  flex-shrink: 0;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 .pf-config-value {
   font-size: var(--font-ui-small, 12px);
   color: var(--text-muted);
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
 }
 
 .pf-config-right .pf-status-ok,
@@ -21145,6 +21160,8 @@ body.theme-dark.pf-theme-obsidian,
   justify-content: space-between;
   gap: 10px;
   padding: 8px 10px;
+  min-width: 0;
+  overflow: hidden;
   border-radius: var(--pf-radius-control, 6px);
   border: 1px solid var(--pf-border);
   background: var(--pf-surface);
@@ -21153,15 +21170,18 @@ body.theme-dark.pf-theme-obsidian,
 .pf-recovery-main {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 2px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 0%;
 }
 
-.pf-recovery-title-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+button.pf-recovery-title-btn {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
   padding: 0;
   border: none;
   background: transparent;
@@ -21170,13 +21190,14 @@ body.theme-dark.pf-theme-obsidian,
   font-size: 13px;
   font-weight: 550;
   text-align: left;
+  justify-content: flex-start;
   cursor: pointer;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.pf-recovery-title-btn:hover {
+button.pf-recovery-title-btn:hover {
   color: var(--pf-accent);
   text-decoration: underline;
 }
@@ -21184,6 +21205,9 @@ body.theme-dark.pf-theme-obsidian,
 .pf-recovery-meta {
   font-size: 11.5px;
   color: var(--pf-text-subtle);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pf-recovery-actions {
@@ -22204,9 +22228,11 @@ tr.pf-base-row:focus-within .pf-base-row-actions.pf-base-row-actions--floating {
 /* --------------------------------------------------------------------------
    9. Reduced Motion Coverage across Reading Workspace
    -------------------------------------------------------------------------- */
-body.pf-reduce-motion .pf-pdf-view *,
-body.pf-reduce-motion .pf-base-view-root *,
-body.pf-reduce-motion .paperforge-status-panel * {
-  transition-duration: 0.01ms !important;
-  animation-duration: 0.01ms !important;
+body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-pdf-view *,
+body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-base-view-root *,
+body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
+  .paperforge-status-panel
+  * {
+  transition-duration: 0.01ms;
+  animation-duration: 0.01ms;
 }
