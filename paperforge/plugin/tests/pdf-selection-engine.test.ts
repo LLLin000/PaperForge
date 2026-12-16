@@ -1,7 +1,10 @@
 import { describe, it, expect } from "vitest";
 import {
   buildPageTextModel,
+  findTextMatchesInModel,
+  formatMarkdownBlockquote,
   hitTestPoint,
+  normalizeQuoteText,
   selectRange,
   selectWordAt,
   selectLineOrParagraphAt,
@@ -171,13 +174,49 @@ describe("pdf-selection-engine (Option B geometric engine)", () => {
     expect(wordSel!.rects[0][0]).toBeCloseTo(108 / 600, 4);
     expect(wordSel!.rects[0][2]).toBeCloseTo(180 / 600, 4);
 
-    // Triple-click on line 1 selects Paragraph 1 (both lines), stopping before Paragraph 2
+    // Triple-click on line 1 selects Paragraph 1 (both lines collapsed into clean prose), stopping before Paragraph 2
     const paraSel = selectLineOrParagraphAt(model, 130 / 600, 96 / 800);
     expect(paraSel).not.toBeNull();
     expect(paraSel!.exactText).toBe(
-      "Hello radiomics world.\nSecond line of para one."
+      "Hello radiomics world. Second line of para one."
     );
     expect(paraSel!.rects).toHaveLength(2);
+  });
+
+  it("finds all on-page search match rects in reading order and formats clean Markdown blockquotes", () => {
+    const tc: PdfTextContentLike = {
+      items: [
+        makeItem("Hazard ratio was 0.62 in the primary cohort.", 60, 100, 320, 12),
+        makeItem("Adjusted hazard ratio remained significant.", 60, 120, 320, 12),
+      ],
+    };
+    const model = buildPageTextModel(tc, BASE_VP);
+    const matches = findTextMatchesInModel(model, "hazard ratio");
+    expect(matches).toHaveLength(2);
+    expect(matches[0].rects).toHaveLength(1);
+    expect(matches[1].rects).toHaveLength(1);
+    expect(matches[0].rects[0][1]).toBeLessThan(matches[1].rects[0][1]);
+
+    // Multi-line quote normalization collapses intra-paragraph wraps & preserves paragraph breaks
+    expect(
+      normalizeQuoteText("Line one wraps\nonto line two\n\nSecond para\ncontinues.")
+    ).toBe("Line one wraps onto line two\n\nSecond para continues.");
+    const bq = formatMarkdownBlockquote(
+      "Intra-paragraph wrap\nstays inside blockquote.",
+      "[[Paper|P1 p.3]]"
+    );
+    expect(bq).toBe(
+      '> "Intra-paragraph wrap stays inside blockquote." — [[Paper|P1 p.3]]'
+    );
+    expect(bq.split("\n").every((line) => line.startsWith(">"))).toBe(true);
+
+    const multiParaBq = formatMarkdownBlockquote(
+      "First para\nline two.\n\nSecond para\nline four.",
+      "[[Paper|P1 p.3]]"
+    );
+    expect(multiParaBq.split("\n").every((line) => line.startsWith(">"))).toBe(
+      true
+    );
   });
 
   it("joins hyphenated line-wraps cleanly on selection copy and keeps single-column layouts intact", () => {
