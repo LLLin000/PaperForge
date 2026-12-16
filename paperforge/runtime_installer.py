@@ -454,9 +454,9 @@ def _record_pointer_ocr_engine_version(home: Path | None, ocr_engine_version: st
     if not isinstance(data, dict):
         return
     data["ocr_engine_version"] = ocr_engine_version
-    tmp = ptr_file.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(str(tmp), str(ptr_file))
+    from paperforge.core.io import write_text_atomic
+
+    write_text_atomic(ptr_file, json.dumps(data, indent=2, sort_keys=True))
 
 
 def _base_interpreter_candidates(preferred: str | None) -> list[str]:
@@ -996,10 +996,9 @@ def _install_runtime_locked(
             installer_backend=installer_backend,
             python_source=python_source,
             runtime_abi=current_abi,
+            ocr_engine_version=ocr_engine_version or None,
             home=home,
         )
-        if ocr_engine_version:
-            _record_pointer_ocr_engine_version(home, ocr_engine_version)
         if _sync_skill_hub_from_candidate(candidate, home=home):
             actions.append("skill_hub_synced")
         installed = True
@@ -1023,3 +1022,110 @@ def _install_runtime_locked(
     finally:
         if not installed:
             _discard_candidate(candidate, runtime_dir)
+
+
+def list_previous_environments(*, home: Path | None = None) -> list[Path]:
+    """Return retained installer-owned environments other than the currently published one, newest first."""
+    runtime_dir = pointer_dir(home)
+    if not runtime_dir.is_dir():
+        return []
+    current_ptr = read_pointer(home)
+    current_resolved: Path | None = None
+    if current_ptr and current_ptr.get("environment_root"):
+        current_resolved = _managed_dir(Path(str(current_ptr["environment_root"])), runtime_dir)
+
+    candidates: list[tuple[float, Path]] = []
+    try:
+        entries = list(runtime_dir.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir() or not entry.name.startswith(ENV_DIR_PREFIXES):
+            continue
+        resolved = _managed_dir(entry, runtime_dir)
+        if resolved is None or resolved == current_resolved:
+            continue
+        if not _managed_python(resolved).is_file():
+            continue
+        try:
+            candidates.append((entry.stat().st_mtime, resolved))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return [p for _, p in candidates]
+
+
+def rollback_runtime(
+    *,
+    home: Path | None = None,
+    target_env: Path | None = None,
+) -> RuntimeInstallResult:
+    """Atomically roll back ``pointer.json`` to the newest retained previous verified environment.
+
+    Leverages the previous environment retained by ``_prune_environments(..., keep_previous=1)``.
+    Fails closed if no verified previous environment is available, leaving the current pointer intact.
+    """
+    runtime_dir = pointer_dir(home)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    with install_lock(runtime_dir):
+        if target_env is not None:
+            resolved_target = _managed_dir(Path(target_env), runtime_dir)
+            if resolved_target is None or not resolved_target.is_dir():
+                raise RuntimeInstallError(
+                    "runtime.rollback_unavailable",
+                    "Requested rollback environment is not a managed runtime directory.",
+                    str(target_env),
+                )
+            candidates = [resolved_target]
+        else:
+            candidates = list_previous_environments(home=home)
+
+        if not candidates:
+            raise RuntimeInstallError(
+                "runtime.rollback_unavailable",
+                "No previous managed runtime environment is available to roll back to.",
+                str(runtime_dir),
+            )
+
+        last_detail = ""
+        for prev_env in candidates:
+            prev_python = _managed_python(prev_env)
+            if not prev_python.is_file():
+                last_detail = f"missing python executable in {prev_env}"
+                continue
+            verified, observed, detail = _fresh_verify(str(prev_python), cwd=runtime_dir)
+            if not verified or not observed:
+                last_detail = f"{prev_env.name}: {detail or 'verify failed'}"
+                continue
+            if not _vector_imports_ok(str(prev_python), cwd=runtime_dir):
+                last_detail = f"{prev_env.name}: vector imports missing"
+                continue
+
+            ocr_engine_version = _probe_ocr_engine_version(str(prev_python), cwd=runtime_dir)
+            publish_pointer(
+                python_path=str(prev_python.resolve()),
+                environment_root=str(prev_env.resolve()),
+                paperforge_version=observed,
+                runtime_abi=runtime_abi_tag(),
+                ocr_engine_version=ocr_engine_version or None,
+                home=home,
+            )
+            actions = ["rolled_back"]
+            if _sync_skill_hub_from_candidate(prev_env, home=home):
+                actions.append("skill_hub_synced")
+            return RuntimeInstallResult(
+                ok=True,
+                code="runtime.rolled_back",
+                message=f"Rolled back PaperForge runtime to {observed}.",
+                python_path=str(prev_python.resolve()),
+                environment_root=str(prev_env.resolve()),
+                paperforge_version=observed,
+                base_python=str(prev_python.resolve()),
+                actions_taken=actions,
+            )
+
+        raise RuntimeInstallError(
+            "runtime.rollback_failed",
+            "Previous runtime environment failed verification; active pointer unchanged.",
+            last_detail,
+        )

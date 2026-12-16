@@ -4,6 +4,10 @@ import logging
 import re
 from pathlib import Path
 
+from paperforge.adapters.obsidian_frontmatter import (
+    set_frontmatter_flag,
+    split_frontmatter_block,
+)
 from paperforge.config import resolve_paths
 from paperforge.core.fs_safe import LITERATURE_SKIP_DIRS, safe_rglob
 from paperforge.core.io import write_text_atomic
@@ -20,6 +24,52 @@ from paperforge.worker.sync import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_note_domain(record_path: Path, literature_root: Path, text: str) -> str:
+    """Resolve the paper's domain for both workspace (``<lit>/<domain>/<KEY> - <slug>/<KEY>.md``)
+    and legacy flat (``<lit>/<domain>/<KEY>.md``) layouts."""
+    split = split_frontmatter_block(text)
+    fm_block = split[0] if split is not None else text
+    dom_match = re.search(r'^domain:\s*"?(.+?)"?\s*$', fm_block, re.MULTILINE)
+    if dom_match:
+        fm_dom = dom_match.group(1).strip()
+        if fm_dom:
+            return fm_dom
+    try:
+        rel = record_path.relative_to(literature_root)
+        if len(rel.parts) >= 2:
+            return rel.parts[0]
+    except ValueError:
+        pass
+    return record_path.parent.name
+
+
+def _load_index_ocr_status_map(index_path: Path) -> dict[str, str | None]:
+    """Parse ``formal-library.json`` ONCE into a ``{zotero_key: ocr_status}`` map (O(N), not O(N^2))."""
+    if not index_path.exists():
+        return {}
+    try:
+        index_data = read_json(index_path)
+    except Exception as e:
+        logger.warning("Failed to load index %s: %s", index_path, e)
+        return {}
+    if isinstance(index_data, dict):
+        items = index_data.get("items", [])
+    elif isinstance(index_data, list):
+        items = index_data
+    else:
+        items = []
+    out: dict[str, str | None] = {}
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        zkey = str(entry.get("zotero_key") or "").strip()
+        if not zkey or zkey in out:
+            continue
+        idx_status = entry.get("ocr_status", "")
+        out[zkey] = str(idx_status).strip().lower() if idx_status else None
+    return out
 
 
 def _find_export_for_domain(paths: dict[str, Path], domain: str) -> Path | None:
@@ -60,7 +110,7 @@ def _detect_path_errors(paths: dict[str, Path], verbose: bool = False) -> dict:
         if not key_match:
             continue
         zotero_key = key_match.group(1).strip()
-        domain = record_path.parent.name
+        domain = _resolve_note_domain(record_path, paths["literature"], text)
         bbt_match = re.search(r'^bbt_path_raw:\s*"(.*?)"\s*$', text, re.MULTILINE)
         bbt_path_raw = bbt_match.group(1) if bbt_match else ""
         result["total"] += 1
@@ -194,6 +244,7 @@ def run_repair(vault: Path, paths: dict, verbose: bool = False, fix: bool = Fals
         dict with scanned, divergent, fixed, errors counts
     """
     result = {"scanned": 0, "divergent": [], "fixed": 0, "errors": [], "rebuilt": 0}
+    index_ocr_by_key = _load_index_ocr_status_map(paths["index"])
     record_paths = [
         p
         for p in safe_rglob(paths["literature"], suffix=".md", skip_dirs=LITERATURE_SKIP_DIRS)
@@ -209,26 +260,11 @@ def run_repair(vault: Path, paths: dict, verbose: bool = False, fix: bool = Fals
         if not key_match:
             continue
         zotero_key = key_match.group(1).strip()
-        domain = record_path.parent.name
+        domain = _resolve_note_domain(record_path, paths["literature"], record_text)
         result["scanned"] += 1
         note_ocr_match = re.search('^ocr_status:\\s*"?(.+?)"?\\s*$', record_text, re.MULTILINE)
         note_ocr_status = note_ocr_match.group(1).strip() if note_ocr_match else "pending"
-        index_ocr_status = None
-        try:
-            index_data = read_json(paths["index"])
-            if isinstance(index_data, dict):
-                items = index_data.get("items", [])
-            elif isinstance(index_data, list):
-                items = index_data
-            else:
-                items = []
-            for entry in items:
-                if isinstance(entry, dict) and entry.get("zotero_key") == zotero_key:
-                    idx_status = entry.get("ocr_status", "")
-                    index_ocr_status = str(idx_status).strip().lower() if idx_status else None
-                    break
-        except Exception as e:
-            logger.warning("Failed to load index for %s: %s", zotero_key, e)
+        index_ocr_status = index_ocr_by_key.get(zotero_key)
         meta_path = paths["ocr"] / zotero_key / "meta.json"
         meta_ocr_status = None
         meta_validated_status = None
@@ -299,10 +335,10 @@ def run_repair(vault: Path, paths: dict, verbose: bool = False, fix: bool = Fals
                                 fixed_meta = True
                             except Exception as e:
                                 logger.warning("Failed to reset meta ocr_status for %s: %s", zotero_key, e)
-                    record_do_ocr_match = re.search(r"^do_ocr:\s*(true|false)$", new_record_text, re.MULTILINE)
-                    is_do_ocr = record_do_ocr_match and record_do_ocr_match.group(1) == "true"
+                    record_do_ocr_match = re.search(r"^do_ocr:\s*(true|false)\s*$", new_record_text, re.MULTILINE)
+                    is_do_ocr = bool(record_do_ocr_match and record_do_ocr_match.group(1) == "true")
                     if not is_do_ocr:
-                        final_record_text = update_frontmatter_field(new_record_text, "do_ocr", "true")
+                        final_record_text = set_frontmatter_flag(new_record_text, "do_ocr", True)
                         if final_record_text != new_record_text:
                             write_text_atomic(record_path, final_record_text)
                             fixed_formal_note_primary = True
@@ -320,10 +356,10 @@ def run_repair(vault: Path, paths: dict, verbose: bool = False, fix: bool = Fals
                             fixed_meta = True
                         except Exception as e:
                             logger.warning("Failed to reset meta ocr_status for %s: %s", zotero_key, e)
-                    record_do_ocr_match = re.search(r"^do_ocr:\s*(true|false)$", new_record_text, re.MULTILINE)
-                    is_do_ocr = record_do_ocr_match and record_do_ocr_match.group(1) == "true"
+                    record_do_ocr_match = re.search(r"^do_ocr:\s*(true|false)\s*$", new_record_text, re.MULTILINE)
+                    is_do_ocr = bool(record_do_ocr_match and record_do_ocr_match.group(1) == "true")
                     if not is_do_ocr:
-                        final_record_text = update_frontmatter_field(new_record_text, "do_ocr", "true")
+                        final_record_text = set_frontmatter_flag(new_record_text, "do_ocr", True)
                         if final_record_text != new_record_text:
                             write_text_atomic(record_path, final_record_text)
                             fixed_formal_note_primary = True

@@ -141,11 +141,14 @@ def _settle_w2(context: ActionContext, intent: dict[str, Any], result: Any) -> N
 
 def _successful_keys(scope: ActionScope, result: Any) -> list[str] | None:
     """#167 P0-5 successful-scope seam: per-key results report their own
-    successful keys; all-or-nothing results fall back to the request scope.
-    Never action-id branching."""
+    successful keys; all-or-nothing results fall back to the request scope
+    ONLY when ``result.ok`` is True (O2: a failed action with unspecified
+    ``successful_keys`` must return ``[]``, never ``scope.keys``)."""
     per_key = getattr(result, "successful_keys", None)
     if per_key is not None:
         return sorted(set(per_key))
+    if not getattr(result, "ok", True):
+        return []
     if scope.kind == "papers":
         return sorted(set(scope.keys))
     return None

@@ -537,7 +537,12 @@ def uv_pip_install(
     if find_links is not None and find_links.is_dir():
         base_cmd.extend(["--find-links", str(find_links)])
 
-    if os.environ.get("PIP_INDEX_URL") or os.environ.get("PIP_FIND_LINKS") or spec.lower().endswith(".whl"):
+    if (
+        os.environ.get("UV_INDEX_URL")
+        or os.environ.get("PIP_INDEX_URL")
+        or os.environ.get("PIP_FIND_LINKS")
+        or spec.lower().endswith(".whl")
+    ):
         return runner([*base_cmd, spec], runtime_dir=runtime_dir, timeout=1800)
 
     last_res: subprocess.CompletedProcess[str] | None = None

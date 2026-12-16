@@ -507,7 +507,7 @@ class TestRepairExceptionLogging:
     """REPAIR-03: Verify bare except:pass blocks replaced with logger.warning()."""
 
     def test_index_load_failure_logs_warning(self, tmp_path, caplog):
-        """Index load exception at line 223 logs warning."""
+        """Index load exception logs a single warning when formal-library.json is corrupt."""
         import logging
         caplog.set_level(logging.WARNING, logger="paperforge.worker.repair")
         vault = _make_vault(tmp_path)
@@ -518,7 +518,7 @@ class TestRepairExceptionLogging:
         paths["index"].write_text("{corrupt_json}", encoding="utf-8")
         run_repair(vault, paths, verbose=False, fix=False)
         assert "Failed to load index" in caplog.text
-        assert "KEY001" in caplog.text
+        assert "formal-library.json" in caplog.text
 
     def test_index_write_failure_first_branch_logs_warning(self, tmp_path, caplog, monkeypatch):
         """Index write exception in first --fix branch at line 306 logs warning."""

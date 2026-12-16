@@ -21,14 +21,18 @@ from pathlib import Path
 
 #: Never trust cached mtime/size for files modified within the last 2 seconds.
 RACY_WINDOW_NS = 2_000_000_000
-_MEMORY_MAX_ENTRIES = 8192
+_MEMORY_MAX_ENTRIES = 16384
+_BATCH_PRELOAD_MAX_ENTRIES = 16384
+_DB_MAX_ENTRIES = 50000
+_DB_PRUNE_CHECK_INTERVAL = 256
 _COMPOSITE_PREFIX = "concat::"
 _NONE_SENTINEL = "__NONE__"
 
 _LOCK = threading.Lock()
 _MEM_CACHE: OrderedDict[str, tuple[int, int, int, str]] = OrderedDict()
 _THREAD_STATE = threading.local()
-_POOLED_CONNS: list[sqlite3.Connection] = []
+_POOLED_CONNS_BY_TID: dict[int, dict[str, sqlite3.Connection]] = {}
+_DB_WRITE_COUNTER = 0
 
 
 def resolve_user_cache_dir() -> Path:
@@ -82,7 +86,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             size_bytes INTEGER NOT NULL,
             mtime_ns INTEGER NOT NULL,
             ctime_ns INTEGER NOT NULL,
-            sha256 TEXT NOT NULL
+            sha256 TEXT NOT NULL,
+            last_accessed_at INTEGER NOT NULL DEFAULT 0
         );
         """
     )
@@ -93,10 +98,31 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             size_bytes INTEGER NOT NULL,
             mtime_ns INTEGER NOT NULL,
             ctime_ns INTEGER NOT NULL,
-            verdict TEXT NOT NULL
+            verdict TEXT NOT NULL,
+            last_accessed_at INTEGER NOT NULL DEFAULT 0
         );
         """
     )
+    for tbl in ("file_stat_hashes", "file_stat_verdicts"):
+        cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        if "last_accessed_at" not in cols:
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute(
+                    f"ALTER TABLE {tbl} ADD COLUMN last_accessed_at INTEGER NOT NULL DEFAULT 0"
+                )
+
+
+def _reap_dead_thread_conns_locked() -> None:
+    """Close SQLite connections owned by threads that have already exited."""
+    if not _POOLED_CONNS_BY_TID:
+        return
+    alive_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+    dead_tids = [tid for tid in list(_POOLED_CONNS_BY_TID) if tid not in alive_tids]
+    for tid in dead_tids:
+        conns = _POOLED_CONNS_BY_TID.pop(tid, {})
+        for conn in conns.values():
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
 
 
 def _get_thread_conns() -> dict[str, sqlite3.Connection]:
@@ -110,6 +136,7 @@ def _get_thread_conns() -> dict[str, sqlite3.Connection]:
 def _db_connect() -> sqlite3.Connection:
     db_path = _stat_cache_db_path().resolve()
     key = str(db_path)
+    tid = threading.get_ident()
     conns = _get_thread_conns()
     conn = conns.get(key)
     if conn is not None:
@@ -118,12 +145,19 @@ def _db_connect() -> sqlite3.Connection:
             return conn
         except sqlite3.Error:
             conns.pop(key, None)
+            with _LOCK:
+                per_tid = _POOLED_CONNS_BY_TID.get(tid)
+                if per_tid is not None:
+                    per_tid.pop(key, None)
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=2.0)
     _init_schema(conn)
     conns[key] = conn
     with _LOCK:
-        _POOLED_CONNS.append(conn)
+        _reap_dead_thread_conns_locked()
+        _POOLED_CONNS_BY_TID.setdefault(tid, {})[key] = conn
     return conn
 
 
@@ -133,12 +167,11 @@ def reset_stat_cache_connections() -> None:
     if conns is not None:
         conns.clear()
     with _LOCK:
-        for conn in _POOLED_CONNS:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
-        _POOLED_CONNS.clear()
+        for per_tid in _POOLED_CONNS_BY_TID.values():
+            for conn in per_tid.values():
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+        _POOLED_CONNS_BY_TID.clear()
 
 
 atexit.register(reset_stat_cache_connections)
@@ -173,17 +206,57 @@ def _mix_stat_identity(stats: Sequence[os.stat_result]) -> int:
     return int.from_bytes(h.digest()[:8], "big") & ((1 << 62) - 1)
 
 
+def _batch_lru_put(
+    cache: OrderedDict[str, tuple[int, int, int, str]],
+    key: str,
+    entry: tuple[int, int, int, str],
+    limit: int = _BATCH_PRELOAD_MAX_ENTRIES,
+) -> None:
+    cache[key] = entry
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _load_bounded_batch_table(
+    conn: sqlite3.Connection,
+    table: str,
+    val_col: str,
+    *,
+    limit: int = _BATCH_PRELOAD_MAX_ENTRIES,
+) -> tuple[OrderedDict[str, tuple[int, int, int, str]], bool]:
+    """Load at most *limit* most-recently-accessed rows into a bounded LRU OrderedDict.
+
+    Returns ``(lru_dict, is_complete)`` where ``is_complete`` is True only when
+    the entire SQLite table fit within *limit*.
+    """
+    rows = conn.execute(
+        f"SELECT cache_key, size_bytes, mtime_ns, ctime_ns, {val_col} "
+        f"FROM {table} ORDER BY last_accessed_at DESC, rowid DESC LIMIT ?",
+        (limit + 1,),
+    ).fetchall()
+    complete = len(rows) <= limit
+    out: OrderedDict[str, tuple[int, int, int, str]] = OrderedDict()
+    for r in reversed(rows[:limit]):
+        out[str(r[0])] = (int(r[1]), int(r[2]), int(r[3]), str(r[4]))
+    return out, complete
+
+
 @contextlib.contextmanager
-def batch_stat_cache() -> Iterator[None]:
-    """Preload stat-cache tables and defer SQLite commits on this thread."""
+def batch_stat_cache(*, max_entries: int | None = None) -> Iterator[None]:
+    """Preload bounded stat-cache LRU tables and defer SQLite commits on this thread."""
     depth = getattr(_THREAD_STATE, "batch_depth", 0)
     _THREAD_STATE.batch_depth = depth + 1
     if depth == 0:
-        _THREAD_STATE.batch_resolved = {}
-        _THREAD_STATE.batch_stats = {}
+        limit = max(1, int(max_entries)) if max_entries is not None else _BATCH_PRELOAD_MAX_ENTRIES
+        _THREAD_STATE.batch_limit = limit
+        _THREAD_STATE.batch_resolved = OrderedDict()
+        _THREAD_STATE.batch_stats = OrderedDict()
         _THREAD_STATE.batch_db_key = None
         _THREAD_STATE.batch_hashes = None
+        _THREAD_STATE.batch_hashes_complete = False
         _THREAD_STATE.batch_verdicts = None
+        _THREAD_STATE.batch_verdicts_complete = False
         if not _is_stat_cache_bypassed():
             try:
                 db_path = _stat_cache_db_path()
@@ -191,21 +264,17 @@ def batch_stat_cache() -> Iterator[None]:
                     resolved_db = str(db_path.resolve())
                     _THREAD_STATE.batch_db_key = resolved_db
                     conn = _db_connect()
-                    _THREAD_STATE.batch_hashes = {
-                        str(r[0]): (int(r[1]), int(r[2]), int(r[3]), str(r[4]))
-                        for r in conn.execute(
-                            "SELECT cache_key, size_bytes, mtime_ns, ctime_ns, sha256 FROM file_stat_hashes"
-                        )
-                    }
-                    _THREAD_STATE.batch_verdicts = {
-                        str(r[0]): (int(r[1]), int(r[2]), int(r[3]), str(r[4]))
-                        for r in conn.execute(
-                            "SELECT cache_key, size_bytes, mtime_ns, ctime_ns, verdict FROM file_stat_verdicts"
-                        )
-                    }
+                    _THREAD_STATE.batch_hashes, _THREAD_STATE.batch_hashes_complete = (
+                        _load_bounded_batch_table(conn, "file_stat_hashes", "sha256", limit=limit)
+                    )
+                    _THREAD_STATE.batch_verdicts, _THREAD_STATE.batch_verdicts_complete = (
+                        _load_bounded_batch_table(conn, "file_stat_verdicts", "verdict", limit=limit)
+                    )
             except (sqlite3.Error, OSError):
                 _THREAD_STATE.batch_hashes = None
+                _THREAD_STATE.batch_hashes_complete = False
                 _THREAD_STATE.batch_verdicts = None
+                _THREAD_STATE.batch_verdicts_complete = False
     try:
         yield
     finally:
@@ -226,7 +295,9 @@ def batch_stat_cache() -> Iterator[None]:
             _THREAD_STATE.batch_stats = None
             _THREAD_STATE.batch_db_key = None
             _THREAD_STATE.batch_hashes = None
+            _THREAD_STATE.batch_hashes_complete = False
             _THREAD_STATE.batch_verdicts = None
+            _THREAD_STATE.batch_verdicts_complete = False
 
 
 def _maybe_commit(conn: sqlite3.Connection, db_key: str) -> None:
@@ -240,18 +311,49 @@ def _maybe_commit(conn: sqlite3.Connection, db_key: str) -> None:
         conn.commit()
 
 
+def _prune_table_if_needed(conn: sqlite3.Connection, table: str) -> None:
+    """Enforce bounded SQLite table size by evicting least-recently-accessed rows."""
+    global _DB_WRITE_COUNTER
+    with _LOCK:
+        _DB_WRITE_COUNTER += 1
+        should_check = (_DB_WRITE_COUNTER % _DB_PRUNE_CHECK_INTERVAL) == 0
+    if not should_check:
+        return
+    try:
+        cnt_row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+        count = int(cnt_row[0]) if cnt_row else 0
+        if count > _DB_MAX_ENTRIES:
+            excess = count - _DB_MAX_ENTRIES
+            conn.execute(
+                f"DELETE FROM {table} WHERE rowid IN ("
+                f"SELECT rowid FROM {table} ORDER BY last_accessed_at ASC, rowid ASC LIMIT ?"
+                f")",
+                (excess,),
+            )
+    except sqlite3.Error:
+        pass
+
+
 def _db_get(key: str, sig: tuple[int, int, int], *, table: str = "file_stat_hashes", val_col: str = "sha256") -> str | None:
-    if getattr(_THREAD_STATE, "batch_depth", 0) > 0:
-        preloaded = (
-            getattr(_THREAD_STATE, "batch_verdicts", None)
-            if table == "file_stat_verdicts"
-            else getattr(_THREAD_STATE, "batch_hashes", None)
-        )
+    in_batch = getattr(_THREAD_STATE, "batch_depth", 0) > 0
+    preloaded: OrderedDict[str, tuple[int, int, int, str]] | None = None
+    is_complete = False
+    if in_batch:
+        if table == "file_stat_verdicts":
+            preloaded = getattr(_THREAD_STATE, "batch_verdicts", None)
+            is_complete = bool(getattr(_THREAD_STATE, "batch_verdicts_complete", False))
+        else:
+            preloaded = getattr(_THREAD_STATE, "batch_hashes", None)
+            is_complete = bool(getattr(_THREAD_STATE, "batch_hashes_complete", False))
         if preloaded is not None:
             row = preloaded.get(key)
-            if row is not None and row[:3] == sig:
-                return row[3]
-            return None
+            if row is not None:
+                preloaded.move_to_end(key)
+                if row[:3] == sig:
+                    return row[3]
+                return None
+            if is_complete:
+                return None
     try:
         db_path = _stat_cache_db_path()
         if not db_path.is_file():
@@ -263,7 +365,11 @@ def _db_get(key: str, sig: tuple[int, int, int], *, table: str = "file_stat_hash
             (key,),
         ).fetchone()
         if row and (int(row[0]), int(row[1]), int(row[2])) == sig:
-            return str(row[3])
+            val = str(row[3])
+            if preloaded is not None:
+                limit = int(getattr(_THREAD_STATE, "batch_limit", _BATCH_PRELOAD_MAX_ENTRIES))
+                _batch_lru_put(preloaded, key, (sig[0], sig[1], sig[2], val), limit=limit)
+            return val
     except (sqlite3.Error, OSError):
         return None
     return None
@@ -277,7 +383,13 @@ def _db_put(key: str, sig: tuple[int, int, int], val: str, *, table: str = "file
             else getattr(_THREAD_STATE, "batch_hashes", None)
         )
         if preloaded is not None:
-            preloaded[key] = (sig[0], sig[1], sig[2], val)
+            limit = int(getattr(_THREAD_STATE, "batch_limit", _BATCH_PRELOAD_MAX_ENTRIES))
+            _batch_lru_put(preloaded, key, (sig[0], sig[1], sig[2], val), limit=limit)
+            if len(preloaded) >= limit:
+                if table == "file_stat_verdicts":
+                    _THREAD_STATE.batch_verdicts_complete = False
+                else:
+                    _THREAD_STATE.batch_hashes_complete = False
     try:
         db_key = getattr(_THREAD_STATE, "batch_db_key", None) if getattr(_THREAD_STATE, "batch_depth", 0) > 0 else None
         if not db_key:
@@ -285,33 +397,43 @@ def _db_put(key: str, sig: tuple[int, int, int], val: str, *, table: str = "file
             if getattr(_THREAD_STATE, "batch_depth", 0) > 0:
                 _THREAD_STATE.batch_db_key = db_key
         conn = _db_connect()
+        now_sec = int(time.time())
         conn.execute(
             f"""
             INSERT OR REPLACE INTO {table}
-                (cache_key, size_bytes, mtime_ns, ctime_ns, {val_col})
-            VALUES (?, ?, ?, ?, ?)
+                (cache_key, size_bytes, mtime_ns, ctime_ns, {val_col}, last_accessed_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (key, sig[0], sig[1], sig[2], val),
+            (key, sig[0], sig[1], sig[2], val, now_sec),
         )
+        _prune_table_if_needed(conn, table)
         _maybe_commit(conn, db_key)
     except (sqlite3.Error, OSError):
         pass
 
 
 def _batch_resolve_and_stat(raw: Path | str) -> tuple[Path, os.stat_result | None]:
-    """Resolve and stat *raw*, memoized per batch when not bypassed."""
+    """Resolve and stat *raw*, memoized per batch (bounded LRU) when not bypassed."""
     in_batch = getattr(_THREAD_STATE, "batch_depth", 0) > 0 and not _is_stat_cache_bypassed()
     if in_batch:
+        limit = int(getattr(_THREAD_STATE, "batch_limit", _BATCH_PRELOAD_MAX_ENTRIES))
         raw_key = str(raw)
-        res_map: dict[str, Path] | None = getattr(_THREAD_STATE, "batch_resolved", None)
-        st_map: dict[str, os.stat_result | None] | None = getattr(_THREAD_STATE, "batch_stats", None)
+        res_map: OrderedDict[str, Path] | None = getattr(_THREAD_STATE, "batch_resolved", None)
+        st_map: OrderedDict[str, os.stat_result | None] | None = getattr(_THREAD_STATE, "batch_stats", None)
         resolved = res_map.get(raw_key) if res_map is not None else None
         if resolved is None:
             resolved = Path(raw).resolve()
             if res_map is not None:
                 res_map[raw_key] = resolved
+                res_map.move_to_end(raw_key)
+                while len(res_map) > limit:
+                    res_map.popitem(last=False)
+        else:
+            if res_map is not None:
+                res_map.move_to_end(raw_key)
         r_key = str(resolved)
         if st_map is not None and r_key in st_map:
+            st_map.move_to_end(r_key)
             return resolved, st_map[r_key]
         try:
             st: os.stat_result | None = resolved.stat()
@@ -319,6 +441,9 @@ def _batch_resolve_and_stat(raw: Path | str) -> tuple[Path, os.stat_result | Non
             st = None
         if st_map is not None:
             st_map[r_key] = st
+            st_map.move_to_end(r_key)
+            while len(st_map) > limit:
+                st_map.popitem(last=False)
         return resolved, st
     resolved = Path(raw).resolve()
     try:

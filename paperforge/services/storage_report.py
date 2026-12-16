@@ -61,7 +61,9 @@ def _engine(vault: Path) -> Path:
 
 
 def _is_reparse(st: os.stat_result) -> bool:
-    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+    from paperforge.core.fs_safe import stat_is_symlink_or_junction
+
+    return stat_is_symlink_or_junction(st)
 
 
 def _classify(rel_parts: tuple[str, ...]) -> str:

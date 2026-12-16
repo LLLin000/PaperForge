@@ -68,12 +68,19 @@ def get_process_rss_bytes() -> int:
 
             counters = PROCESS_MEMORY_COUNTERS()
             counters.cb = ctypes.sizeof(PROCESS_MEMORY_COUNTERS)
-            h_proc = ctypes.windll.kernel32.GetCurrentProcess()
-            fn = getattr(ctypes.windll.kernel32, "K32GetProcessMemoryInfo", None) or getattr(
-                ctypes.windll.psapi, "GetProcessMemoryInfo", None
-            )
-            if fn is not None and fn(h_proc, ctypes.byref(counters), counters.cb):
-                return int(counters.WorkingSetSize)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentProcess.argtypes = []
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            h_proc = kernel32.GetCurrentProcess()
+            fn = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+            if fn is None:
+                psapi = ctypes.WinDLL("psapi", use_last_error=True)
+                fn = getattr(psapi, "GetProcessMemoryInfo", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+                fn.restype = ctypes.c_int
+                if fn(h_proc, ctypes.byref(counters), counters.cb):
+                    return int(counters.WorkingSetSize)
         except Exception:  # noqa: BLE001
             return 0
         return 0
@@ -123,10 +130,16 @@ def is_pid_alive(pid: int | None) -> bool:
         SYNCHRONIZE = 0x00100000
         WAIT_TIMEOUT = 0x00000102
         ERROR_ACCESS_DENIED = 5
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
         handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(pid))
         if not handle:
-            return int(kernel32.GetLastError()) == ERROR_ACCESS_DENIED
+            return int(ctypes.get_last_error()) == ERROR_ACCESS_DENIED
         try:
             rc = kernel32.WaitForSingleObject(handle, 0)
             return int(rc) == WAIT_TIMEOUT
@@ -535,8 +548,9 @@ class ControlDaemon:
         with self._lock:
             job._proc = proc
             job.pid = proc.pid
+            initial_snap = job.to_dict()
 
-        self._emit_push("task.updated", vault=vkey, data=job.to_dict())
+        self._emit_push("task.updated", vault=vkey, data=initial_snap)
         self._write_heartbeat(Path(vkey))
 
         threading.Thread(
@@ -551,7 +565,7 @@ class ControlDaemon:
             daemon=True,
             name=f"pf-job-out-{job_id}",
         ).start()
-        return {"accepted": True, "coalesced": False, "job": job.to_dict()}
+        return {"accepted": True, "coalesced": False, "job": initial_snap}
 
     def _drain_stderr(self, job: SupervisedJob, proc: subprocess.Popen[str]) -> None:
         if proc.stderr is None:
@@ -569,24 +583,29 @@ class ControlDaemon:
                     if not isinstance(ev, dict):
                         continue
                     phase_changed = False
-                    if ev.get("phase"):
-                        phase_changed = str(ev["phase"]) != last_phase
-                        job.phase = str(ev["phase"])
-                        last_phase = job.phase
-                    if ev.get("current") is not None:
-                        with contextlib.suppress(TypeError, ValueError):
-                            job.current = int(ev["current"])
-                    if ev.get("total") is not None:
-                        with contextlib.suppress(TypeError, ValueError):
-                            job.total = int(ev["total"])
-                    if ev.get("detail"):
-                        job.item_id = str(ev["detail"])
-                    now = time.monotonic()
-                    if phase_changed or (now - last_push_at) >= 0.12:
-                        last_push_at = now
-                        self._emit_push("task.updated", vault=job.vault, data=job.to_dict())
+                    snap: dict[str, Any] | None = None
+                    with self._lock:
+                        if ev.get("phase"):
+                            phase_changed = str(ev["phase"]) != last_phase
+                            job.phase = str(ev["phase"])
+                            last_phase = job.phase
+                        if ev.get("current") is not None:
+                            with contextlib.suppress(TypeError, ValueError):
+                                job.current = int(ev["current"])
+                        if ev.get("total") is not None:
+                            with contextlib.suppress(TypeError, ValueError):
+                                job.total = int(ev["total"])
+                        if ev.get("detail"):
+                            job.item_id = str(ev["detail"])
+                        now = time.monotonic()
+                        if phase_changed or (now - last_push_at) >= 0.12:
+                            last_push_at = now
+                            snap = job.to_dict()
+                    if snap is not None:
+                        self._emit_push("task.updated", vault=job.vault, data=snap)
                     continue
-                job.stderr_tail = (job.stderr_tail + line)[-4000:]
+                with self._lock:
+                    job.stderr_tail = (job.stderr_tail + line)[-4000:]
         except Exception:  # noqa: BLE001
             pass
 
@@ -601,17 +620,19 @@ class ControlDaemon:
                         ev = json.loads(line)
                         if isinstance(ev, dict) and ev.get("schema_version") == 1:
                             ev_type = str(ev.get("event") or "")
-                            if "current" in ev and ev["current"] is not None:
-                                job.current = int(ev["current"])
-                            if "total" in ev and ev["total"] is not None:
-                                job.total = int(ev["total"])
-                            if "phase" in ev and ev["phase"]:
-                                job.phase = str(ev["phase"])
-                            if "item_id" in ev and ev["item_id"]:
-                                job.item_id = str(ev["item_id"])
-                            if ev_type == "cancelled":
-                                job.status = "cancelled"
-                            self._emit_push("task.updated", vault=job.vault, data=job.to_dict())
+                            with self._lock:
+                                if "current" in ev and ev["current"] is not None:
+                                    job.current = int(ev["current"])
+                                if "total" in ev and ev["total"] is not None:
+                                    job.total = int(ev["total"])
+                                if "phase" in ev and ev["phase"]:
+                                    job.phase = str(ev["phase"])
+                                if "item_id" in ev and ev["item_id"]:
+                                    job.item_id = str(ev["item_id"])
+                                if ev_type == "cancelled":
+                                    job.status = "cancelled"
+                                snap = job.to_dict()
+                            self._emit_push("task.updated", vault=job.vault, data=snap)
             except Exception:  # noqa: BLE001
                 pass
 

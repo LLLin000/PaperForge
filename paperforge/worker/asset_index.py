@@ -694,10 +694,25 @@ def _build_entry(
                     target_text = new_fm + body
                 else:
                     target_text = new_full
+                if target_text != text:
+                    write_text_atomic(main_note_path, target_text)
+            elif not text.strip():
+                # Empty placeholder note: safe to initialize frontmatter.
+                write_text_atomic(main_note_path, frontmatter_note(entry, ""))
             else:
-                target_text = frontmatter_note(entry, text)
-            if target_text != text:
-                write_text_atomic(main_note_path, target_text)
+                # Fail-closed on broken/missing YAML frontmatter fence: NEVER wipe
+                # the user's prose body. Preserve file verbatim and record a warning.
+                logger.warning(
+                    "Skipping frontmatter sync for %s (%s): broken or missing YAML "
+                    "frontmatter fence; preserving existing user content.",
+                    key,
+                    main_note_path,
+                )
+                health = entry.get("health")
+                if isinstance(health, dict):
+                    warnings_list = health.setdefault("warnings", [])
+                    if isinstance(warnings_list, list) and "broken_frontmatter_fence" not in warnings_list:
+                        warnings_list.append("broken_frontmatter_fence")
     else:
         existing_text = fm_cached_text if not fm_was_main and fm_cached_text else (
             note_path.read_text(encoding="utf-8") if note_path.exists() else ""
@@ -1022,32 +1037,56 @@ def build_index(vault: Path, verbose: bool = False, force_rebuild: bool = False)
             existing_workspaces[dom_dir.name] = ws_map
             existing_stale_notes[dom_dir.name] = stale_map
 
-    index_rows: list[dict] = []
-    seen_keys: set[str] = set()
+    def _merge_item_collections(base: dict, extra: dict) -> dict:
+        merged_cols: list[str] = list(base.get("collections") or [])
+        seen_cols = set(merged_cols)
+        for c in extra.get("collections") or []:
+            if c not in seen_cols:
+                merged_cols.append(c)
+                seen_cols.add(c)
+        if merged_cols != list(base.get("collections") or []):
+            out = dict(base)
+            out["collections"] = merged_cols
+            return out
+        return base
+
+    # Pre-aggregate multi-collection membership across export slices so papers
+    # appearing in >1 selected collection retain ALL collection paths instead of
+    # silently dropping secondary memberships.
+    canonical_items: list[tuple[str, dict]] = []
+    seen_pos: dict[str, int] = {}
     for domain, export_rows in staged_exports:
         for item in export_rows:
             item_key = str(item.get("key") or "")
-            if item_key and item_key in seen_keys:
-                logger.warning(
-                    "Duplicate zotero_key %s in domain '%s'; keeping first export entry",
+            if item_key and item_key in seen_pos:
+                pos = seen_pos[item_key]
+                prev_domain, prev_item = canonical_items[pos]
+                canonical_items[pos] = (prev_domain, _merge_item_collections(prev_item, item))
+                logger.info(
+                    "Aggregated multi-collection membership for %s (primary domain '%s', also in '%s')",
                     item_key,
+                    prev_domain,
                     domain,
                 )
                 continue
             if item_key:
-                seen_keys.add(item_key)
-            entry = _build_entry(
-                item,
-                vault,
-                paths,
-                domain,
-                zotero_dir,
-                active_domain_keys=active_domain_keys,
-                allow_journal_network=False,
-                existing_workspaces=existing_workspaces,
-                existing_stale_notes=existing_stale_notes,
-            )
-            index_rows.append(entry)
+                seen_pos[item_key] = len(canonical_items)
+            canonical_items.append((domain, item))
+
+    index_rows: list[dict] = []
+    for domain, item in canonical_items:
+        entry = _build_entry(
+            item,
+            vault,
+            paths,
+            domain,
+            zotero_dir,
+            active_domain_keys=active_domain_keys,
+            allow_journal_network=False,
+            existing_workspaces=existing_workspaces,
+            existing_stale_notes=existing_stale_notes,
+        )
+        index_rows.append(entry)
 
     index_path = paths["index"]
     envelope = build_envelope(index_rows, export_hash)
@@ -1106,18 +1145,25 @@ def refresh_index_entry(vault: Path, key: str) -> bool:
     domain_lookup = {entry["export_file"]: entry["domain"] for entry in config["domains"]}
     zotero_dir = paths.get("zotero_dir") or (Path(paths.get("paperforge", vault / ".paperforge")) / "Zotero")
 
-    found_item = None
+    found_item: dict | None = None
     found_domain = ""
     for export_path in sorted(paths["exports"].glob("*.json")):
         domain = domain_lookup.get(export_path.name, export_path.stem)
         export_rows = load_export_rows(export_path)
         for item in export_rows:
             if item["key"] == key:
-                found_item = item
-                found_domain = domain
+                if found_item is None:
+                    found_item = dict(item)
+                    found_domain = domain
+                else:
+                    existing_cols = list(found_item.get("collections") or [])
+                    seen_cols = set(existing_cols)
+                    for c in item.get("collections") or []:
+                        if c not in seen_cols:
+                            existing_cols.append(c)
+                            seen_cols.add(c)
+                    found_item["collections"] = existing_cols
                 break
-        if found_item:
-            break
 
     if found_item is None:
         logger.warning("Key %s not found in any export -- cannot refresh", key)
@@ -1157,7 +1203,8 @@ def refresh_index_entry(vault: Path, key: str) -> bool:
                 break
         if not replaced:
             items.append(new_entry)
-        return build_envelope(items)
+        preserved_export_hash = str(current.get("export_hash") or "")
+        return build_envelope(items, export_hash=preserved_export_hash)
 
     if not mutate_index(vault, _apply):
         build_index(vault)

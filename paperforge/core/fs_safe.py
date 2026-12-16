@@ -23,6 +23,61 @@ _WIN_RESERVED_NAMES = frozenset(
 DEFAULT_SKIP_DIRS = frozenset({".obsidian", ".trash", ".git", "node_modules"})
 LITERATURE_SKIP_DIRS = DEFAULT_SKIP_DIRS | frozenset({"assets", "ai", "render", "figures", "tables"})
 
+# Windows reparse-point & cloud-placeholder constants.
+# OneDrive Files On-Demand and iCloud Drive set FILE_ATTRIBUTE_REPARSE_POINT
+# (0x0400) with IO_REPARSE_TAG_CLOUD_* (0x9000001A..0x9000F01A) on ordinary
+# user folders/files — checking st_reparse_tag ensures ONLY true symlinks and
+# NTFS directory junctions are treated as symlinks/junctions.
+FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_SYMLINK_OR_JUNCTION_REPARSE_TAGS = frozenset(
+    {IO_REPARSE_TAG_SYMLINK, IO_REPARSE_TAG_MOUNT_POINT}
+)
+FILE_ATTRIBUTE_OFFLINE = 0x00001000
+FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
+_CLOUD_PLACEHOLDER_ATTRS = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+
+
+def stat_is_symlink_or_junction(st: os.stat_result) -> bool:
+    """Return True if *st* (from ``os.lstat`` or ``DirEntry.stat(follow_symlinks=False)``)
+    represents a POSIX symlink, Windows symlink, or Windows NTFS junction/mount point.
+
+    OneDrive Files On-Demand / iCloud Drive cloud reparse points carry
+    ``FILE_ATTRIBUTE_REPARSE_POINT`` with ``IO_REPARSE_TAG_CLOUD_*`` and return ``False``.
+    """
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
+        tag = getattr(st, "st_reparse_tag", 0)
+        return tag in _SYMLINK_OR_JUNCTION_REPARSE_TAGS
+    return False
+
+
+def is_symlink_or_junction(path: Path) -> bool:
+    """Return True if *path* is a symlink or Windows NTFS junction (never OneDrive cloud folders)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat_is_symlink_or_junction(st)
+
+
+def stat_is_cloud_placeholder(st: os.stat_result) -> bool:
+    """Return True if *st* indicates an unhydrated cloud-only file placeholder (OneDrive/iCloud)."""
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _CLOUD_PLACEHOLDER_ATTRS)
+
+
+def is_cloud_placeholder(path: Path) -> bool:
+    """Return True if *path* is an unhydrated cloud-only placeholder (avoids blocking hydration)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat_is_cloud_placeholder(st)
+
 
 def chunked_io_map(
     fn,

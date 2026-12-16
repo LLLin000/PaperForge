@@ -34,10 +34,14 @@ def write_paper_meta(
     workspace_dir.mkdir(parents=True, exist_ok=True)
     meta_path = workspace_dir / META_FILENAME
 
-    existing = {}
+    existing: dict = {}
+    existing_valid = False
     if meta_path.exists():
         try:
-            existing = json.loads(meta_path.read_text(encoding="utf-8"))
+            parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing = parsed
+                existing_valid = True
         except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             pass
 
@@ -48,7 +52,7 @@ def write_paper_meta(
         "paperforge_version": paperforge_version or existing.get("paperforge_version", ""),
         "zotero_key": entry.get("zotero_key", existing.get("zotero_key", "")),
         "created_at": existing.get("created_at", now),
-        "updated_at": now,
+        "updated_at": existing.get("updated_at", now),
         # OCR infrastructure (internal, not in frontmatter)
         "ocr_job_id": entry.get("ocr_job_id", existing.get("ocr_job_id", "")),
         "ocr_md_path": entry.get("ocr_md_path", existing.get("ocr_md_path", "")),
@@ -68,6 +72,15 @@ def write_paper_meta(
         meta["migrated_from"] = migrated_from
     elif "migrated_from" in existing:
         meta["migrated_from"] = existing["migrated_from"]
+
+    # Diff-guard: skip disk rewrite & fsync when no semantic field changed.
+    if existing_valid and "updated_at" in existing:
+        semantic_new = {k: v for k, v in meta.items() if k != "updated_at"}
+        semantic_old = {k: v for k, v in existing.items() if k != "updated_at"}
+        if semantic_new == semantic_old:
+            return meta_path
+
+    meta["updated_at"] = now
 
     from paperforge.core.io import write_json_atomic
 

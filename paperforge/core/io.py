@@ -7,8 +7,8 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import shutil
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -80,18 +80,32 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _open_atomic_temp(path: Path) -> tuple[int, Path]:
+    """Create a unique sibling temp file via ``os.open`` (thread-safe, no ``os.umask()`` race).
+
+    Opening with mode ``0o666`` lets the OS kernel apply the process umask
+    atomically on POSIX without ever mutating global umask state.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    pid = os.getpid()
+    for _ in range(32):
+        tmp_path = path.parent / f".{path.name}.{pid}.{secrets.token_hex(6)}.tmp"
+        try:
+            fd = os.open(str(tmp_path), flags, 0o666)
+            return fd, tmp_path
+        except FileExistsError:
+            continue
+    raise OSError(errno.EEXIST, "Failed to allocate unique atomic temp filename", str(path))
+
+
 def _preserve_or_default_posix_mode(tmp_path: Path, dst_path: Path) -> None:
-    """Ensure mkstemp (0600) preserves existing mode or respects umask on macOS/Linux."""
+    """Preserve existing POSIX mode via ``os.chmod`` without touching process-global ``os.umask()``."""
     if _IS_WINDOWS:
         return
     try:
         if dst_path.exists():
             mode = dst_path.stat().st_mode & 0o777
-        else:
-            umask = os.umask(0o022)
-            os.umask(umask)
-            mode = 0o666 & ~umask
-        os.chmod(tmp_path, mode)
+            os.chmod(tmp_path, mode)
     except OSError:
         pass
 
@@ -103,8 +117,7 @@ def write_text_atomic(path: Path, text: str, *, newline: str | None = None) -> N
     # payload itself fits, so recovery/unlock is never sealed by the reserve.
     require_free_space(path, required_bytes=len(text.encode("utf-8")), headroom_bytes=0)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_str)
+    fd, tmp_path = _open_atomic_temp(path)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as fh:
             fh.write(text)
@@ -125,8 +138,7 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
     path = Path(path)
     require_free_space(path, required_bytes=len(data), headroom_bytes=0)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_str)
+    fd, tmp_path = _open_atomic_temp(path)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)

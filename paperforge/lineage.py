@@ -352,6 +352,43 @@ def _canonical_pdf_map(
         return {}
 
 
+_BODY_UNIT_HASH_COLS = (
+    "unit_id",
+    "node_id",
+    "section_path",
+    "section_path_json",
+    "section_level",
+    "section_title",
+    "unit_kind",
+    "part_ordinal",
+    "unit_text",
+)
+_OBJECT_UNIT_HASH_COLS = (
+    "unit_id",
+    "paper_id",
+    "node_id",
+    "section_path",
+    "section_path_json",
+    "object_kind",
+    "object_label",
+    "caption_text",
+    "nearby_body_text",
+)
+
+
+def _select_hash_columns(
+    conn: sqlite3.Connection, table: str, wanted: tuple[str, ...]
+) -> tuple[str, ...] | None:
+    try:
+        cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return None
+    if not cols:
+        return None
+    chosen = tuple(c for c in wanted if c in cols)
+    return chosen or None
+
+
 def _load_lineage_bulk_caches(
     conn: sqlite3.Connection,
     keys: list[str],
@@ -396,33 +433,35 @@ def _load_lineage_bulk_caches(
             pass
 
     unit_counts_map: dict[str, int] | None = None
-    body_units_map: dict[str, list[dict[str, Any]]] | None = None
-    object_units_map: dict[str, list[dict[str, Any]]] | None = None
+    body_stats_map: dict[str, tuple[int, int]] | None = None
+    object_stats_map: dict[str, tuple[int, int]] | None = None
     if len(keys) > 20:
         unit_counts_map = {}
-        for tbl in ("body_units", "object_units"):
-            try:
-                for pid, cnt in conn.execute(
-                    f"SELECT paper_id, COUNT(*) FROM {tbl} GROUP BY paper_id"
-                ).fetchall():
-                    s_pid = str(pid)
-                    unit_counts_map[s_pid] = unit_counts_map.get(s_pid, 0) + int(cnt)
-            except sqlite3.OperationalError:
-                pass
         try:
-            body_units_map = {}
-            for row in conn.execute("SELECT * FROM body_units"):
-                d = dict(row)
-                body_units_map.setdefault(str(d.get("paper_id") or ""), []).append(d)
+            body_stats_map = {}
+            for pid, cnt, dcnt in conn.execute(
+                "SELECT paper_id, COUNT(*), COUNT(DISTINCT unit_id) FROM body_units GROUP BY paper_id"
+            ).fetchall():
+                s_pid = str(pid)
+                c_int = int(cnt)
+                body_stats_map[s_pid] = (c_int, int(dcnt))
+                unit_counts_map[s_pid] = unit_counts_map.get(s_pid, 0) + c_int
         except sqlite3.OperationalError:
-            body_units_map = None
+            body_stats_map = None
         try:
-            object_units_map = {}
-            for row in conn.execute("SELECT * FROM object_units"):
-                d = dict(row)
-                object_units_map.setdefault(str(d.get("paper_id") or ""), []).append(d)
+            object_stats_map = {}
+            for pid, cnt, dcnt in conn.execute(
+                "SELECT paper_id, COUNT(*), COUNT(DISTINCT unit_id) FROM object_units GROUP BY paper_id"
+            ).fetchall():
+                s_pid = str(pid)
+                c_int = int(cnt)
+                object_stats_map[s_pid] = (c_int, int(dcnt))
+                unit_counts_map[s_pid] = unit_counts_map.get(s_pid, 0) + c_int
         except sqlite3.OperationalError:
-            object_units_map = None
+            object_stats_map = None
+
+    body_hash_cols = _select_hash_columns(conn, "body_units", _BODY_UNIT_HASH_COLS)
+    object_hash_cols = _select_hash_columns(conn, "object_units", _OBJECT_UNIT_HASH_COLS)
 
     return {
         "manifest_map": manifest_map,
@@ -430,8 +469,12 @@ def _load_lineage_bulk_caches(
         "has_vec_tables": has_vec_tables,
         "papers_with_vec": papers_with_vec,
         "unit_counts_map": unit_counts_map,
-        "body_units_map": body_units_map,
-        "object_units_map": object_units_map,
+        "body_stats_map": body_stats_map,
+        "object_stats_map": object_stats_map,
+        "body_hash_cols": body_hash_cols,
+        "object_hash_cols": object_hash_cols,
+        "body_units_map": None,
+        "object_units_map": None,
     }
 
 
@@ -497,6 +540,10 @@ def _probe_lineage(
         has_vec_tables = bulk["has_vec_tables"]
         papers_with_vec = bulk["papers_with_vec"]
         unit_counts_map = bulk["unit_counts_map"]
+        body_stats_map = bulk["body_stats_map"]
+        object_stats_map = bulk["object_stats_map"]
+        body_hash_cols = bulk["body_hash_cols"]
+        object_hash_cols = bulk["object_hash_cols"]
         body_units_map = bulk["body_units_map"]
         object_units_map = bulk["object_units_map"]
         integrity_cache: dict[str, dict[str, str]] = {}
@@ -607,6 +654,10 @@ def _probe_lineage(
                 _manifest_map=manifest_map,
                 _body_units_map=body_units_map,
                 _object_units_map=object_units_map,
+                _body_stats_map=body_stats_map,
+                _object_stats_map=object_stats_map,
+                _body_hash_cols=body_hash_cols,
+                _object_hash_cols=object_hash_cols,
                 _integrity_cache=integrity_cache,
             )
             vector_state = _probe_vector_state(
@@ -631,6 +682,10 @@ def _probe_lineage(
                     _manifest_map=manifest_map,
                     _body_units_map=body_units_map,
                     _object_units_map=object_units_map,
+                    _body_stats_map=body_stats_map,
+                    _object_stats_map=object_stats_map,
+                    _body_hash_cols=body_hash_cols,
+                    _object_hash_cols=object_hash_cols,
                 )
             )
             state = {
@@ -1275,13 +1330,22 @@ def _retrieval_integrity_facts(
     _manifest_map: dict[str, dict[str, Any] | None] | None = None,
     _body_units_map: dict[str, list[dict[str, Any]]] | None = None,
     _object_units_map: dict[str, list[dict[str, Any]]] | None = None,
+    _body_stats_map: dict[str, tuple[int, int]] | None = None,
+    _object_stats_map: dict[str, tuple[int, int]] | None = None,
+    _body_hash_cols: tuple[str, ...] | None = None,
+    _object_hash_cols: tuple[str, ...] | None = None,
 ) -> dict[str, str]:
     """P1-D orthogonal retrieval facts: snapshot integrity, policy
     currency, lineage trust — independent of the flat current/stale state.
 
-    Queries the DB per paper (counts + rows, cheap at paper scale) and
-    judges via materialization/retrieval.py."""
+    Uses lightweight SQLite aggregate count checks first and streams only the
+    targeted hash columns for a single paper when manifest counts match
+    (O(1 paper) peak RAM; never loads full-vault unit tables into memory).
+    """
     from paperforge.materialization.retrieval import (
+        SNAPSHOT_ABSENT,
+        SNAPSHOT_CORRUPT,
+        SNAPSHOT_UNKNOWN,
         lineage_trust,
         policy_currency,
         snapshot_integrity,
@@ -1307,35 +1371,116 @@ def _retrieval_integrity_facts(
                 manifest = json.loads(row[0])
             except (TypeError, ValueError):
                 manifest = None
+
+    facts["policy_currency"] = policy_currency(manifest)
+    facts["lineage_trust"] = lineage_trust(manifest, retrieval_identity)
+
+    if manifest is None:
+        facts["snapshot_integrity"] = SNAPSHOT_ABSENT
+        return facts
+
+    try:
+        exp_body = int(manifest.get("body_unit_count", 0) or 0)
+        exp_obj = int(manifest.get("object_unit_count", 0) or 0)
+        man_body_hash = str(manifest.get("body_units_hash", "") or "")
+        man_obj_hash = str(manifest.get("object_units_hash", "") or "")
+    except (TypeError, ValueError):
+        facts["snapshot_integrity"] = SNAPSHOT_UNKNOWN
+        return facts
+
+    if not man_body_hash and not man_obj_hash:
+        facts["snapshot_integrity"] = SNAPSHOT_UNKNOWN
+        return facts
+
+    # Fast SQLite aggregate pre-check: reject count or duplicate-unit_id mismatches
+    # without fetching any unit text into Python RAM.
     try:
         if _body_units_map is not None:
-            body_units = _body_units_map.get(key, [])
+            body_units: list[dict[str, Any]] | None = _body_units_map.get(key, [])
+            body_count = len(body_units)
+            body_distinct = len({u.get("unit_id", "") for u in body_units})
         else:
-            body_units = [
-                dict(r) for r in conn.execute(
-                    "SELECT * FROM body_units WHERE paper_id = ?", (key,)
-                )
-            ]
+            body_units = None
+            if _body_stats_map is not None:
+                body_count, body_distinct = _body_stats_map.get(key, (0, 0))
+            else:
+                r = conn.execute(
+                    "SELECT COUNT(*), COUNT(DISTINCT unit_id) FROM body_units WHERE paper_id = ?",
+                    (key,),
+                ).fetchone()
+                body_count = int(r[0]) if r else 0
+                body_distinct = int(r[1]) if r else 0
+
         if _object_units_map is not None:
-            object_units = _object_units_map.get(key, [])
+            object_units: list[dict[str, Any]] | None = _object_units_map.get(key, [])
+            object_count = len(object_units)
+            object_distinct = len({u.get("unit_id", "") for u in object_units})
         else:
-            object_units = [
-                dict(r) for r in conn.execute(
-                    "SELECT * FROM object_units WHERE paper_id = ?", (key,)
-                )
-            ]
-        body_count = len(body_units)
-        object_count = len(object_units)
+            object_units = None
+            if _object_stats_map is not None:
+                object_count, object_distinct = _object_stats_map.get(key, (0, 0))
+            else:
+                r = conn.execute(
+                    "SELECT COUNT(*), COUNT(DISTINCT unit_id) FROM object_units WHERE paper_id = ?",
+                    (key,),
+                ).fetchone()
+                object_count = int(r[0]) if r else 0
+                object_distinct = int(r[1]) if r else 0
+    except Exception:  # noqa: BLE001
+        facts["snapshot_integrity"] = snapshot_integrity(
+            manifest, None, None, body_count=-1, object_count=-1
+        )
+        return facts
+
+    if (
+        body_count != exp_body
+        or object_count != exp_obj
+        or (man_body_hash and body_distinct != body_count)
+        or (man_obj_hash and object_distinct != object_count)
+    ):
+        facts["snapshot_integrity"] = SNAPSHOT_CORRUPT
+        return facts
+
+    # Counts & uniqueness match: load ONLY the targeted hash columns for THIS paper.
+    try:
+        if body_units is None and man_body_hash:
+            if body_count == 0:
+                body_units = []
+            else:
+                cols = _body_hash_cols or _select_hash_columns(conn, "body_units", _BODY_UNIT_HASH_COLS)
+                col_sql = ", ".join(cols) if cols else "*"
+                body_units = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT {col_sql} FROM body_units WHERE paper_id = ?",
+                        (key,),
+                    )
+                ]
+        if object_units is None and man_obj_hash:
+            if object_count == 0:
+                object_units = []
+            else:
+                cols = _object_hash_cols or _select_hash_columns(conn, "object_units", _OBJECT_UNIT_HASH_COLS)
+                col_sql = ", ".join(cols) if cols else "*"
+                object_units = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT {col_sql} FROM object_units WHERE paper_id = ?",
+                        (key,),
+                    )
+                ]
     except Exception:  # noqa: BLE001
         body_units = None
         object_units = None
         body_count = object_count = -1
+
     facts["snapshot_integrity"] = snapshot_integrity(
-        manifest, body_units, object_units,
-        body_count=body_count, object_count=object_count,
+        manifest,
+        body_units,
+        object_units,
+        body_count=body_count,
+        object_count=object_count,
     )
-    facts["policy_currency"] = policy_currency(manifest)
-    facts["lineage_trust"] = lineage_trust(manifest, retrieval_identity)
     return facts
 
 
@@ -1348,6 +1493,10 @@ def _probe_retrieval_state(
     _manifest_map: dict[str, dict[str, Any] | None] | None = None,
     _body_units_map: dict[str, list[dict[str, Any]]] | None = None,
     _object_units_map: dict[str, list[dict[str, Any]]] | None = None,
+    _body_stats_map: dict[str, tuple[int, int]] | None = None,
+    _object_stats_map: dict[str, tuple[int, int]] | None = None,
+    _body_hash_cols: tuple[str, ...] | None = None,
+    _object_hash_cols: tuple[str, ...] | None = None,
     _integrity_cache: dict[str, dict[str, str]] | None = None,
 ) -> tuple[str, str | None]:
     """(state, current_retrieval_identity) — current | stale | missing | unknown.
@@ -1417,6 +1566,10 @@ def _probe_retrieval_state(
         _manifest_map=_manifest_map,
         _body_units_map=_body_units_map,
         _object_units_map=_object_units_map,
+        _body_stats_map=_body_stats_map,
+        _object_stats_map=_object_stats_map,
+        _body_hash_cols=_body_hash_cols,
+        _object_hash_cols=_object_hash_cols,
     )
     if _integrity_cache is not None:
         _integrity_cache[key] = facts
