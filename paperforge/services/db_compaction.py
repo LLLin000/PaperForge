@@ -128,7 +128,13 @@ def _unlink_temp_files(tmp: Path) -> None:
 
 
 def compact_database(vault: Path, *, apply: bool = False, force: bool = False) -> dict[str, Any]:
-    from paperforge.memory.db import WriterLock, get_connection, get_memory_db_path
+    from paperforge.memory.db import (
+        WriterLock,
+        get_connection,
+        get_memory_db_path,
+        reader_barrier,
+        restore_journal_mode_if_safe,
+    )
     from paperforge.services.storage_report import _db_stats
     from paperforge.worker.trash import DangerousPathError, restore_trash, trash_remove
 
@@ -163,7 +169,8 @@ def compact_database(vault: Path, *, apply: bool = False, force: bool = False) -
                 src.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 before_counts = _all_table_counts(src)
                 before_hashes = _content_hashes(src, set(before_counts))
-                src.execute(f"VACUUM INTO '{tmp.as_posix()}'")
+                safe_tmp = tmp.as_posix().replace("'", "''")
+                src.execute(f"VACUUM INTO '{safe_tmp}'")
             finally:
                 src.close()
 
@@ -186,12 +193,17 @@ def compact_database(vault: Path, *, apply: bool = False, force: bool = False) -
             engine = db.parent.parent
             moved: list[tuple[Path, dict[str, Any]]] = []
             try:
-                for part in (db, Path(str(db) + "-wal"), Path(str(db) + "-shm")):
-                    if part.exists():
-                        rec = trash_remove(part, vault=vault, allowed_root=engine, operation="db_compaction")
-                        if rec:
-                            moved.append((part, rec))
-                os.replace(tmp, db)
+                with reader_barrier(db, timeout=15.0):
+                    for part in (db, Path(str(db) + "-wal"), Path(str(db) + "-shm")):
+                        if part.exists():
+                            rec = trash_remove(part, vault=vault, allowed_root=engine, operation="db_compaction")
+                            if rec:
+                                moved.append((part, rec))
+                    os.replace(tmp, db)
+                    try:
+                        restore_journal_mode_if_safe(db)
+                    except Exception:  # noqa: BLE001 — best-effort WAL restore post-swap
+                        pass
             except (OSError, DangerousPathError) as exc:
                 # Honest rollback: restore every moved part, re-verify the restored DB
                 # via PRAGMA integrity_check, and never claim rolled_back unless verified.

@@ -33,6 +33,18 @@ def is_fast_local_model(model_name: str | None) -> bool:
     return "potion" in low or "model2vec" in low
 
 
+def is_local_keyless_endpoint(base_url: str | None) -> bool:
+    """Return True for local loopback OpenAI-compatible endpoints (e.g. Ollama) that do not require an API key."""
+    raw = str(base_url or "").strip()
+    if not raw:
+        return False
+    import urllib.parse
+
+    parsed = urllib.parse.urlparse(raw)
+    host = (parsed.hostname or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
 def _snapshot_values(vault: Path) -> dict[str, str | bool]:
     try:
         snapshot = load_config(vault)

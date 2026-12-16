@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -31,15 +33,109 @@ _FAST_ARTIFACTS: tuple[tuple[str, str], ...] = (
     ("model.safetensors", "model.safetensors"),
 )
 _STALE_DOWNLOAD_SECONDS = 180.0
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+
+# Optional pinned SHA-256 manifest keyed by (model_id, local_name).
+# Populated via release pinning or overridden by PAPERFORGE_MODEL_SHA256_MANIFEST /
+# <model_dir>/checksums.json / HuggingFace X-Linked-Etag LFS SHA-256 header.
+MODEL_ARTIFACT_SHA256: dict[tuple[str, str], str] = {}
 
 
 def _models_root() -> Path:
     root_override = os.environ.get("PAPERFORGE_MODELS_DIR", "").strip()
-    return (
-        Path(root_override).expanduser().resolve()
-        if root_override
-        else Path.home() / ".paperforge" / "models"
-    )
+    if root_override:
+        return Path(root_override).expanduser().resolve()
+    home_override = os.environ.get("PAPERFORGE_HOME", "").strip()
+    if home_override:
+        return Path(home_override).expanduser().resolve() / "models"
+    return Path.home() / ".paperforge" / "models"
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Stream-compute lowercase hex SHA-256 digest of a file."""
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
+
+
+def _normalize_sha256_candidate(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = str(raw).strip().strip('"').strip("'").lower()
+    if cleaned.startswith("w/"):
+        cleaned = cleaned[2:].strip().strip('"').lower()
+    if cleaned.startswith("sha256:"):
+        cleaned = cleaned[7:].strip().lower()
+    return cleaned if _SHA256_HEX_RE.fullmatch(cleaned) else None
+
+
+def resolve_expected_sha256(
+    model_id: str,
+    local_name: str,
+    *,
+    model_dir: Path | None = None,
+    manifest_override: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve an expected SHA-256 digest for a model artifact if pinned.
+
+    Lookup priority:
+    1. Explicit ``manifest_override`` dict (``{local_name: sha256}``)
+    2. ``PAPERFORGE_MODEL_SHA256_MANIFEST`` JSON file (``{"<model_id>/<local_name>": sha256}`` or ``{local_name: sha256}``)
+    3. ``<model_dir>/checksums.json``
+    4. Built-in ``MODEL_ARTIFACT_SHA256[(model_id, local_name)]``
+    """
+    if manifest_override:
+        val = manifest_override.get(f"{model_id}/{local_name}") or manifest_override.get(local_name)
+        norm = _normalize_sha256_candidate(val)
+        if norm:
+            return norm
+
+    env_manifest = os.environ.get("PAPERFORGE_MODEL_SHA256_MANIFEST", "").strip()
+    if env_manifest:
+        mpath = Path(env_manifest).expanduser()
+        if mpath.is_file():
+            try:
+                data = json.loads(mpath.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    val = data.get(f"{model_id}/{local_name}") or data.get(local_name)
+                    norm = _normalize_sha256_candidate(val)
+                    if norm:
+                        return norm
+            except (OSError, ValueError, TypeError):
+                pass
+
+    if model_dir is not None:
+        local_manifest = model_dir / "checksums.json"
+        if local_manifest.is_file():
+            try:
+                data = json.loads(local_manifest.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    val = data.get(f"{model_id}/{local_name}") or data.get(local_name)
+                    norm = _normalize_sha256_candidate(val)
+                    if norm:
+                        return norm
+            except (OSError, ValueError, TypeError):
+                pass
+
+    return _normalize_sha256_candidate(MODEL_ARTIFACT_SHA256.get((model_id, local_name)))
+
+
+def verify_file_sha256(path: Path, expected_sha256: str) -> str:
+    """Verify *path* matches *expected_sha256*; raise ValueError on mismatch."""
+    expected = _normalize_sha256_candidate(expected_sha256)
+    if not expected:
+        raise ValueError(f"Invalid expected SHA-256 digest: {expected_sha256!r}")
+    actual = compute_file_sha256(path)
+    if actual != expected:
+        raise ValueError(
+            f"SHA-256 checksum mismatch for {path.name}: expected {expected}, got {actual}"
+        )
+    return actual
 
 
 def resolve_local_model_dir(
@@ -335,9 +431,12 @@ def _download_one_artifact(
     prior_bytes: int,
     est_total_bytes: int,
     emit_progress: Callable[[int, int], None],
+    *,
+    expected_sha256: str | None = None,
 ) -> int:
     part = dest.with_name(f".{dest.name}.part")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    header_sha256: str | None = None
 
     for attempt in range(2):
         existing_bytes = part.stat().st_size if part.is_file() else 0
@@ -360,6 +459,11 @@ def _download_one_artifact(
                 cr_total = _parse_content_range_total(resp.headers.get("Content-Range"))
                 artifact_total = cr_total if cr_total > 0 else (base_offset + rem_len)
                 total_bytes = max(est_total_bytes, prior_bytes + artifact_total)
+
+                # HuggingFace LFS / Xet serves canonical 64-hex SHA-256 in X-Linked-Etag or ETag.
+                header_sha256 = _normalize_sha256_candidate(
+                    resp.headers.get("X-Linked-Etag") or resp.headers.get("ETag")
+                )
 
                 if resumed:
                     emit_progress(prior_bytes + base_offset, total_bytes)
@@ -391,6 +495,18 @@ def _download_one_artifact(
             except OSError:
                 pass
             raise RuntimeError(f"Empty download received from {url}")
+
+        target_sha256 = _normalize_sha256_candidate(expected_sha256) or header_sha256
+        if target_sha256:
+            try:
+                verify_file_sha256(part, target_sha256)
+            except ValueError:
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+
         os.replace(part, dest)
         emit_progress(prior_bytes + final_size, max(est_total_bytes, prior_bytes + final_size))
         return final_size
@@ -404,6 +520,7 @@ def install_local_model(
     model_id: str | None = None,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     endpoints: tuple[str, ...] | list[str] | None = None,
+    expected_sha256: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Download local embedding model artifacts atomically with mirror failover."""
     target_dir = resolve_local_model_dir(model_dir, model_id=model_id)
@@ -444,18 +561,53 @@ def install_local_model(
 
     try:
         downloaded_acc = 0
+        artifact_digests: dict[str, str] = {}
         for hf_rel, local_name in artifacts:
             dest = target_dir / local_name
+            pinned_digest = resolve_expected_sha256(
+                eff_id,
+                local_name,
+                model_dir=target_dir,
+                manifest_override=expected_sha256,
+            )
             if dest.is_file() and dest.stat().st_size > 0:
-                downloaded_acc += dest.stat().st_size
-                _emit(downloaded_acc, max(est_total, downloaded_acc))
-                continue
+                if pinned_digest:
+                    try:
+                        artifact_digests[local_name] = verify_file_sha256(dest, pinned_digest)
+                    except ValueError:
+                        dest.unlink(missing_ok=True)
+                    else:
+                        downloaded_acc += dest.stat().st_size
+                        _emit(downloaded_acc, max(est_total, downloaded_acc))
+                        continue
+                else:
+                    artifact_digests[local_name] = compute_file_sha256(dest)
+                    downloaded_acc += dest.stat().st_size
+                    _emit(downloaded_acc, max(est_total, downloaded_acc))
+                    continue
 
             last_err: Exception | None = None
             for ep in list(resolved_eps):
                 url = f"{ep}/{eff_repo}/resolve/main/{hf_rel}"
                 try:
-                    n_bytes = _download_one_artifact(url, dest, downloaded_acc, est_total, _emit)
+                    if pinned_digest:
+                        n_bytes = _download_one_artifact(
+                            url,
+                            dest,
+                            downloaded_acc,
+                            est_total,
+                            _emit,
+                            expected_sha256=pinned_digest,
+                        )
+                    else:
+                        n_bytes = _download_one_artifact(
+                            url,
+                            dest,
+                            downloaded_acc,
+                            est_total,
+                            _emit,
+                        )
+                    artifact_digests[local_name] = compute_file_sha256(dest)
                     downloaded_acc += n_bytes
                     last_err = None
                     if resolved_eps and resolved_eps[0] != ep:
@@ -501,6 +653,7 @@ def install_local_model(
             "error": "",
             "active_ep": active_ep,
             "reranker_ready": _has_local_reranker_artifacts(),
+            "artifact_sha256": artifact_digests,
             "updated_at": time.time(),
         }
         _write_install_state(target_dir, ready_state)

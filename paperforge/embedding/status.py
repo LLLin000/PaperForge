@@ -94,10 +94,12 @@ def get_embed_status_for_path(vault: Path, db_path: Path, *, probe: bool = False
 
                 total_valid = valid_body + valid_object
                 if probe and total_valid > 0 and dimension > 0:
-                    zero_json = _json.dumps([0.0] * dimension)
+                    from paperforge.embedding.vectors import pack_float32_vector
+
+                    probe_vec = [1.0] + [0.0] * (dimension - 1)
                     conn.execute(
                         "SELECT 1 FROM vec_body WHERE embedding MATCH ? AND k = 1",
-                        (zero_json,),
+                        (pack_float32_vector(probe_vec),),
                     )
         except Exception as exc:
             healthy = False

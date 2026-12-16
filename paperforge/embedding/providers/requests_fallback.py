@@ -24,14 +24,19 @@ class OpenAICompatibleProvider(EmbeddingProvider):
     """
 
     def __init__(self, vault: Path):
+        from paperforge.embedding._config import is_local_keyless_endpoint
+
+        self._base_url = (get_api_base_url(vault) or "https://api.openai.com/v1").rstrip("/")
         self._api_key = get_api_key(vault)
         if not api_key_check(self._api_key):
-            raise ValueError(
-                "No API key configured for embedding. "
-                "Please enter your API key in Settings -> PaperForge."
-            )
+            if is_local_keyless_endpoint(self._base_url):
+                self._api_key = "ollama"
+            else:
+                raise ValueError(
+                    "No API key configured for embedding. "
+                    "Please enter your API key in Settings -> PaperForge."
+                )
         self._model = get_api_model(vault)
-        self._base_url = (get_api_base_url(vault) or "https://api.openai.com/v1").rstrip("/")
         self._dimensions = get_api_dimensions(vault)
         logger.info("Embedding provider (requests fallback): model=%s, base_url=%s", self._model, self._base_url)
 

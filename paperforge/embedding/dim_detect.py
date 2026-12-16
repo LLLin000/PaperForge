@@ -310,7 +310,10 @@ def ensure_vec_tables(conn, vault: Path, *, allow_recreate: bool = False) -> int
             conn.execute(f"DROP TABLE IF EXISTS \"{name}\"")
         except Exception:
             pass
-        ddl = f"CREATE VIRTUAL TABLE IF NOT EXISTS \"{name}\" USING vec0(embedding float[{required_dim}]);"
+        ddl = (
+            f'CREATE VIRTUAL TABLE IF NOT EXISTS "{name}" '
+            f"USING vec0(embedding float[{required_dim}] distance_metric=cosine);"
+        )
         conn.execute(ddl)
 
     logger.info("Recreated vec0 tables with dimension %d", required_dim)

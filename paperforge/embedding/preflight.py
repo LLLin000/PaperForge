@@ -29,22 +29,33 @@ def _preflight_check(vault: Path, settings: dict | None = None) -> dict:
     else:
         # 3. API key (#173/C1: credential authority; the preflight consumes the
         #    STATUS read model so backend faults are distinguishable from a
-        #    genuinely missing credential)
-        from paperforge.credentials import CredentialKey, status as credential_status
+        #    genuinely missing credential). Local loopback endpoints (e.g.
+        #    Ollama on 127.0.0.1/localhost) do not require a cloud API key.
+        from paperforge.embedding._config import (
+            get_effective_api_base_url,
+            is_local_keyless_endpoint,
+        )
 
-        cred_state = credential_status(CredentialKey("embedding")).state
-        if cred_state == "missing":
-            return {
-                "ok": False,
-                "error": "API key not configured",
-                "fix": "Run `paperforge auth set embedding --stdin` or supply PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT",
-            }
-        if cred_state != "available":
-            return {
-                "ok": False,
-                "error": f"Embedding credential unavailable ({cred_state})",
-                "fix": "Run `paperforge auth status embedding` for remediation",
-            }
+        try:
+            _base = get_effective_api_base_url(vault)
+        except Exception:  # noqa: BLE001
+            _base = ""
+        if not is_local_keyless_endpoint(_base):
+            from paperforge.credentials import CredentialKey, status as credential_status
+
+            cred_state = credential_status(CredentialKey("embedding")).state
+            if cred_state == "missing":
+                return {
+                    "ok": False,
+                    "error": "API key not configured",
+                    "fix": "Run `paperforge auth set embedding --stdin` or supply PAPERFORGE_CREDENTIAL_EMBEDDING__DEFAULT",
+                }
+            if cred_state != "available":
+                return {
+                    "ok": False,
+                    "error": f"Embedding credential unavailable ({cred_state})",
+                    "fix": "Run `paperforge auth status embedding` for remediation",
+                }
         # #173 review: preflight stays a pure presence/status read model — the
         # secret value is never retrieved here; handlers resolve it.
 

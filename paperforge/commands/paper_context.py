@@ -146,6 +146,9 @@ def _build_paper_context(vault: Path, key: str, structure: bool = False) -> dict
             paper["body_units_count"] = 0
             paper["fulltext_available"] = False
 
+        user_annotations, agent_annotations = _load_partitioned_annotations(
+            vault, resolved_key, conn
+        )
         result = {
             "warning": "Prior reading notes are not verified facts. Re-check source before reuse.",
             "paper": paper,
@@ -153,7 +156,8 @@ def _build_paper_context(vault: Path, key: str, structure: bool = False) -> dict
             "prior_notes": prior_notes,
             "corrections": corrections,
             "recheck_targets": recheck_targets,
-            "user_annotations": _load_user_annotations(vault, resolved_key, conn),
+            "user_annotations": user_annotations,
+            "agent_annotations": agent_annotations,
         }
         if structure:
             result["structure"] = _build_compact_tree(vault, resolved_key, conn)
@@ -167,6 +171,7 @@ def _project_annotation(ann: dict) -> dict:
     """Project a sidecar or DB annotation record into a compact agent-facing dict."""
     return {
         "ann_id": str(ann.get("ann_id") or ""),
+        "author": str(ann.get("author") or "user"),
         "page": ann.get("page"),
         "kind": str(ann.get("kind") or "highlight"),
         "intent": str(ann.get("intent") or "general"),
@@ -225,8 +230,12 @@ def _load_living_memory(vault: Path, zotero_key: str, conn: sqlite3.Connection) 
     }
 
 
-def _load_user_annotations(vault: Path, zotero_key: str, conn: sqlite3.Connection) -> dict:
-    """Load non-destructive user PDF annotations from sidecar JSONL with SQLite fallback."""
+def _is_agent_annotation(ann: dict) -> bool:
+    return str(ann.get("author") or "user").strip().lower() == "agent"
+
+
+def _load_raw_annotations(vault: Path, zotero_key: str, conn: sqlite3.Connection) -> list[dict]:
+    """Load annotations from sidecar JSONL with SQLite fallback (including author)."""
     rows: list[dict] = []
     try:
         from paperforge.services.annotations_service import list_annotations
@@ -241,11 +250,16 @@ def _load_user_annotations(vault: Path, zotero_key: str, conn: sqlite3.Connectio
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_annotations'"
             ).fetchone()
             if has_table is not None:
+                cols = {
+                    str(r[1]).lower()
+                    for r in conn.execute("PRAGMA table_info(paper_annotations)").fetchall()
+                }
+                author_expr = "author" if "author" in cols else "'user' AS author"
                 db_rows = conn.execute(
-                    "SELECT ann_id, kind, color, intent, page, exact_text, comment, "
-                    "section_path, figure_id, crop_asset_rel, embed_wikilink, pdf_sha256 "
-                    "FROM paper_annotations WHERE paper_id = ? "
-                    "ORDER BY page ASC, created_at ASC",
+                    f"SELECT ann_id, kind, color, intent, page, exact_text, comment, "
+                    f"section_path, figure_id, crop_asset_rel, embed_wikilink, pdf_sha256, {author_expr} "
+                    f"FROM paper_annotations WHERE paper_id = ? "
+                    f"ORDER BY page ASC, created_at ASC",
                     (zotero_key,),
                 ).fetchall()
                 rows = [
@@ -258,12 +272,36 @@ def _load_user_annotations(vault: Path, zotero_key: str, conn: sqlite3.Connectio
         except Exception:
             rows = []
 
-    projected = [_project_annotation(r) for r in rows]
-    return {
-        "total": len(projected),
-        "questions": [a for a in projected if a.get("intent") == "question"],
-        "highlights": [a for a in projected if a.get("intent") != "question"],
+    return rows
+
+
+def _load_partitioned_annotations(
+    vault: Path, zotero_key: str, conn: sqlite3.Connection
+) -> tuple[dict, dict]:
+    """Partition annotations strictly into Tier-2 human ``user_annotations`` and Tier-3 ``agent_annotations``.
+
+    AI-authored annotations (``author == 'agent'``, including critique marks whose
+    ``intent == 'question'``) are NEVER mixed into ``user_annotations``.
+    """
+    rows = _load_raw_annotations(vault, zotero_key, conn)
+    user_proj = [_project_annotation(r) for r in rows if not _is_agent_annotation(r)]
+    agent_proj = [_project_annotation(r) for r in rows if _is_agent_annotation(r)]
+    user_bucket = {
+        "total": len(user_proj),
+        "questions": [a for a in user_proj if a.get("intent") == "question"],
+        "highlights": [a for a in user_proj if a.get("intent") != "question"],
     }
+    agent_bucket = {
+        "total": len(agent_proj),
+        "items": agent_proj,
+    }
+    return user_bucket, agent_bucket
+
+
+def _load_user_annotations(vault: Path, zotero_key: str, conn: sqlite3.Connection) -> dict:
+    """Load non-destructive human PDF annotations (strictly filtering out ``author == 'agent'``)."""
+    user_bucket, _ = _load_partitioned_annotations(vault, zotero_key, conn)
+    return user_bucket
 
 
 def run(args: argparse.Namespace) -> int:

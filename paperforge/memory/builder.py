@@ -792,7 +792,7 @@ def _full_rebuild(
     # Import logs with orphan guard
     valid_keys = {e["zotero_key"] for e in items if e.get("zotero_key")}
     reading_result = _import_reading_log(conn, vault, valid_keys)
-    _import_project_log(conn, vault)
+    project_result = _import_project_log(conn, vault)
     _import_paper_annotations(conn, vault, items, valid_keys)
     _import_paper_memory_cards(conn, vault, items, valid_keys)
     conn.execute("DELETE FROM paper_events WHERE event_type = 'correction_note';")
@@ -865,7 +865,7 @@ def _full_rebuild(
         "assets_indexed": len(asset_rows),
         "aliases_indexed": len(alias_rows),
         "reading_notes_imported": reading_result.get("imported", 0),
-        "project_entries_imported": 0,
+        "project_entries_imported": project_result.get("imported", 0) if isinstance(project_result, dict) else int(project_result or 0),
         "corrections_imported": correction_result.get("imported", 0),
         "schema_version": str(CURRENT_SCHEMA_VERSION),
         "body_units_built": body_unit_count,
@@ -1112,11 +1112,11 @@ def _invalidate_unit_vectors(
             except Exception:
                 raise
             for (rid,) in [(r,) for r in rowids]:
-                conn.execute("DELETE FROM vec_body_meta WHERE rowid=?", (rid,))
                 try:
                     conn.execute('DELETE FROM "vec_body" WHERE rowid=?', (rid,))
                 except sqlite3.DatabaseError as exc:
                     logger.debug("vec_body cleanup skipped for %s (rowid=%s): %s", key, rid, exc)
+                conn.execute("DELETE FROM vec_body_meta WHERE rowid=?", (rid,))
         for uid in stale_obj:
             try:
                 rowids = [
@@ -1129,11 +1129,11 @@ def _invalidate_unit_vectors(
             except Exception:
                 raise
             for (rid,) in [(r,) for r in rowids]:
-                conn.execute("DELETE FROM vec_objects_meta WHERE rowid=?", (rid,))
                 try:
                     conn.execute('DELETE FROM "vec_objects" WHERE rowid=?', (rid,))
                 except sqlite3.DatabaseError as exc:
                     logger.debug("vec_objects cleanup skipped for %s (rowid=%s): %s", key, rid, exc)
+                conn.execute("DELETE FROM vec_objects_meta WHERE rowid=?", (rid,))
     except Exception:
         # Selective path failed (missing tables/extension) — wipe the paper's
         # vectors so nothing stale survives. Re-encode cost, never stale reads.

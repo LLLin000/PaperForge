@@ -44,15 +44,26 @@ def _resolve_provider_labels(vault: Path) -> tuple[str, str]:
         if host and "aistudio.baidu.com" not in host:
             ocr_label = f"PaddleOCR ({host})"
 
+    provider_cv = vals.get("vector_db_provider_type")
+    provider_type = str(provider_cv.value if provider_cv is not None else "").strip().lower()
     base_cv = vals.get("vector_db_api_base")
     model_cv = vals.get("vector_db_api_model")
     base_url = str(base_cv.value if base_cv is not None else "").strip()
     model = str(model_cv.value if model_cv is not None else "").strip()
-    if base_url:
+    if provider_type == "onnx_local":
+        eff_model = model or "potion-multilingual-128M"
+        low_model = eff_model.lower()
+        if "potion" in low_model or "model2vec" in low_model:
+            embed_label = f"Local Built-in ({eff_model})"
+        else:
+            embed_label = f"Local ONNX ({eff_model})"
+    elif base_url:
         parsed = urllib.parse.urlparse(base_url)
         host = parsed.hostname or base_url
-        if host in {"127.0.0.1", "localhost"} and parsed.port == 11434:
-            embed_label = f"本地 Ollama ({model or 'default'})"
+        if host in {"127.0.0.1", "localhost", "::1"} and parsed.port == 11434:
+            embed_label = f"Local Ollama ({model or 'default'})"
+        elif host in {"127.0.0.1", "localhost", "::1"}:
+            embed_label = f"Local ({model or host})"
         elif model:
             embed_label = f"{model} ({host})"
         else:
@@ -110,19 +121,27 @@ def _resolve_auth_binding_context(vault: Path) -> dict[str, str]:
 
 
 def _is_embedding_configured(vault: Path) -> bool:
-    """Return True when an embedding API key or local Ollama endpoint is configured."""
+    """Return True when local ONNX, an embedding API key, or a local loopback endpoint is configured."""
+    try:
+        vals = load_config(vault).values
+    except ConfigError as exc:
+        logger.debug("embedding config check skipped: %s", exc)
+        vals = {}
+
+    provider_cv = vals.get("vector_db_provider_type")
+    provider_type = str(provider_cv.value if provider_cv is not None else "").strip().lower()
+    if provider_type == "onnx_local":
+        return True
+
     if credential_status(CredentialKey("embedding")).state == "available":
         return True
-    try:
-        cv = load_config(vault).values.get("vector_db_api_base")
-        base_url = str(cv.value if cv is not None else "").strip()
-    except ConfigError as exc:
-        logger.debug("embedding base url check skipped: %s", exc)
-        return False
+
+    cv = vals.get("vector_db_api_base")
+    base_url = str(cv.value if cv is not None else "").strip()
     if not base_url:
         return False
     parsed = urllib.parse.urlparse(base_url)
-    return parsed.hostname in {"127.0.0.1", "localhost"} and parsed.port == 11434
+    return (parsed.hostname or "").strip().lower() in {"127.0.0.1", "localhost", "::1"}
 
 
 def _resolve_entry_pdf(vault: Path, entry: dict[str, Any]) -> Path | None:

@@ -125,9 +125,22 @@ def _restore_backup_locked(vault: Path) -> PFResult:
             ),
         )
 
-    # ── Atomic replace temp → db_path ──
+    # ── Atomic replace temp → db_path under .read.lock publication barrier ──
+    from paperforge.memory.db import reader_barrier, restore_journal_mode_if_safe
+
     try:
-        os.replace(str(temp_path), str(db_path))
+        with reader_barrier(db_path, timeout=15.0):
+            for sidecar in (Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
+                if sidecar.exists():
+                    try:
+                        sidecar.unlink()
+                    except OSError:
+                        pass
+            os.replace(str(temp_path), str(db_path))
+            try:
+                restore_journal_mode_if_safe(db_path)
+            except Exception:  # noqa: BLE001 — best-effort WAL restore post-restore
+                pass
     except OSError as e:
         # Clean temp on failure
         if temp_path.exists():
@@ -248,7 +261,8 @@ def run(args: argparse.Namespace) -> int:
             if _db_p.exists():
                 with open_live_reader(vault, _db_p) as conn2:
                     _row = conn2.execute(
-                        "SELECT value FROM meta WHERE key = 'last_full_build'"
+                        "SELECT value FROM meta WHERE key IN ('last_full_build_at', 'last_full_build') "
+                        "ORDER BY CASE key WHEN 'last_full_build_at' THEN 0 ELSE 1 END LIMIT 1"
                     ).fetchone()
                     _last_full_build = _row["value"] if _row else ""
                     _schema_ver = get_schema_version(conn2)

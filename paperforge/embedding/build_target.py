@@ -286,6 +286,15 @@ class ShadowBuild:
                         p.unlink()
                 except OSError:
                     logger.warning("publish: could not delete %s", p)
+            # Restore WAL + synchronous=NORMAL when live DB is NOT inside a
+            # cloud-synced folder (OneDrive/iCloud/Dropbox/Google Drive/Syncthing);
+            # keep DELETE journal mode safely when cloud-synced.
+            try:
+                from paperforge.memory.db import restore_journal_mode_if_safe
+
+                restore_journal_mode_if_safe(live)
+            except Exception as exc:  # noqa: BLE001 — best-effort post-commit tuning
+                logger.warning("publish: could not restore journal mode on %s: %s", live, exc)
     def __enter__(self) -> "ShadowBuild":
         return self
 
@@ -370,11 +379,13 @@ def verify_candidate(
             if probe_table is None:
                 return _fail("non-zero total but no non-empty vec table")
             d = layout.dimensions[probe_table] or dimension
-            zero = json.dumps([0.0] * d)
+            from paperforge.embedding.vectors import pack_float32_vector
+
+            probe_blob = pack_float32_vector([1.0] + [0.0] * max(0, d - 1))
             try:
                 conn.execute(
                     f"SELECT 1 FROM {probe_table} WHERE embedding MATCH ? AND k = 1",
-                    (zero,),
+                    (probe_blob,),
                 ).fetchone()
             except Exception as exc:
                 return _fail(f"KNN probe failed on {probe_table}: {exc}")

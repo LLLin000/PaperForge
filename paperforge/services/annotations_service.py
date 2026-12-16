@@ -617,13 +617,21 @@ def _upsert_sqlite_annotation(conn: Any, record: dict[str, Any]) -> None:
     )
 
 
+ANNOTATION_SQLITE_LOCK_TIMEOUT = 2.0
+
+
+class DatabaseBusyError(TimeoutError):
+    """Raised when SQLite WriterLock is held by another build beyond the bounded UI wait."""
+
+
 def _sync_sqlite_annotation_batch(
     vault: Path,
     records: list[dict[str, Any]],
     *,
     delete_ids: list[str] | None = None,
+    lock_timeout: float = ANNOTATION_SQLITE_LOCK_TIMEOUT,
 ) -> None:
-    """Best-effort single-transaction sync of batch annotation writes/deletes into ``paperforge.db``."""
+    """Bounded-lock single-transaction sync of batch annotation writes/deletes into ``paperforge.db``."""
     if not records and not delete_ids:
         return
     try:
@@ -632,24 +640,33 @@ def _sync_sqlite_annotation_batch(
         return
     if not db_path.exists():
         return
-    with WriterLock(vault):
-        conn = get_connection(db_path)
-        try:
-            ensure_schema(conn)
-            for did in delete_ids or []:
-                conn.execute("DELETE FROM paper_annotations WHERE ann_id = ?", (did,))
-            if records:
-                paper_id = records[0]["paper_id"]
-                paper_row = conn.execute(
-                    "SELECT 1 FROM papers WHERE zotero_key = ?",
-                    (paper_id,),
-                ).fetchone()
-                if paper_row is not None:
-                    for rec in records:
-                        _upsert_sqlite_annotation(conn, rec)
-            conn.commit()
-        finally:
-            conn.close()
+    from filelock import Timeout as FileLockTimeout
+
+    try:
+        lock = WriterLock(vault, timeout=lock_timeout)
+        with lock:
+            conn = get_connection(db_path)
+            try:
+                ensure_schema(conn)
+                for did in delete_ids or []:
+                    conn.execute("DELETE FROM paper_annotations WHERE ann_id = ?", (did,))
+                if records:
+                    paper_id = records[0]["paper_id"]
+                    paper_row = conn.execute(
+                        "SELECT 1 FROM papers WHERE zotero_key = ?",
+                        (paper_id,),
+                    ).fetchone()
+                    if paper_row is not None:
+                        for rec in records:
+                            _upsert_sqlite_annotation(conn, rec)
+                conn.commit()
+            finally:
+                conn.close()
+    except FileLockTimeout as exc:
+        raise DatabaseBusyError(
+            f"Database is busy (WriterLock timed out after {lock_timeout:.1f}s); "
+            "sidecar annotations.jsonl was saved safely — wait for the active index/embed build to finish."
+        ) from exc
 
 
 def _sync_sqlite_annotation(vault: Path, record: dict[str, Any] | None, delete_id: str | None = None) -> None:

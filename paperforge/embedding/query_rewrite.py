@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import re
 
-# Common orthopedic/medical abbreviations used in literature
+# Unambiguous biomedical/clinical abbreviations used in literature.
+# Ambiguous acronyms like RCT (randomized controlled trial vs rotator cuff tear),
+# ASA (aspirin vs anesthesiology), CCI, and RSA are intentionally excluded from
+# global expansion so they never corrupt cross-specialty queries.
 ABBREVIATIONS: dict[str, str] = {
     "ACL": "anterior cruciate ligament",
     "PCL": "posterior cruciate ligament",
@@ -12,19 +15,15 @@ ABBREVIATIONS: dict[str, str] = {
     "LCL": "lateral collateral ligament",
     "VTE": "venous thromboembolism",
     "DVT": "deep vein thrombosis",
-    "RCT": "rotator cuff",
     "OA": "osteoarthritis",
     "THA": "total hip arthroplasty",
     "TKA": "total knee arthroplasty",
     "ROM": "range of motion",
     "BMI": "body mass index",
     "NSAID": "nonsteroidal anti-inflammatory drug",
-    "RSA": "reverse shoulder arthroplasty",
     "TSA": "total shoulder arthroplasty",
     "ORIF": "open reduction internal fixation",
     "TFCC": "triangular fibrocartilage complex",
-    "CCI": "charlson comorbidity index",
-    "ASA": "american society of anesthesiologists",
     "PROM": "patient reported outcome measure",
     "PROMIS": "patient reported outcomes measurement information system",
 }

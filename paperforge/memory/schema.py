@@ -241,7 +241,10 @@ Overridden at runtime if the model produces a different dimension.
 """
 
 def _vec_table_ddl(name: str, dim: int = VEC_EMBEDDING_DIM) -> str:
-    return f"CREATE VIRTUAL TABLE IF NOT EXISTS {name} USING vec0(embedding float[{dim}]);"
+    return (
+        f"CREATE VIRTUAL TABLE IF NOT EXISTS {name} "
+        f"USING vec0(embedding float[{dim}] distance_metric=cosine);"
+    )
 
 CREATE_VEC_FULLTEXT = _vec_table_ddl("vec_fulltext")
 CREATE_VEC_BODY = _vec_table_ddl("vec_body")
@@ -263,6 +266,7 @@ CREATE TABLE IF NOT EXISTS vec_body_meta (
   chunk_index INTEGER,
   unit_id TEXT NOT NULL DEFAULT '',
   text TEXT,
+  text_sha256 TEXT NOT NULL DEFAULT '',
   body_units_hash TEXT,
   retrieval_policy_version TEXT
 );
@@ -274,6 +278,7 @@ CREATE TABLE IF NOT EXISTS vec_objects_meta (
   chunk_index INTEGER,
   unit_id TEXT NOT NULL DEFAULT '',
   text TEXT,
+  text_sha256 TEXT NOT NULL DEFAULT '',
   object_units_hash TEXT,
   retrieval_policy_version TEXT
 );
@@ -682,6 +687,17 @@ def migrate_schema(conn: sqlite3.Connection, stored_version: int, target_version
                 if "duplicate column" not in str(e).lower():
                     raise
         current_version = 7
+
+    # Additive non-breaking columns for v7 DBs (text deduplication via text_sha256)
+    for col_sql in [
+        "ALTER TABLE vec_body_meta ADD COLUMN text_sha256 TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE vec_objects_meta ADD COLUMN text_sha256 TEXT NOT NULL DEFAULT ''",
+    ]:
+        try:
+            conn.execute(col_sql)
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e).lower():
+                raise
 
     _set_schema_version(conn, current_version)
     return "additive" if current_version > stored_version else "none"

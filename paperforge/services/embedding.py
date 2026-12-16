@@ -50,6 +50,9 @@ from paperforge.embedding.builder import (
 
 _ORIG_DELETE_PAPER_VECTORS = delete_paper_vectors
 _ORIG_WRITE_ENCODED_PAYLOAD = write_encoded_payload
+_ORIG_GET_BODY_UNITS = get_body_units_for_embedding
+_ORIG_GET_OBJECT_UNITS = get_object_units_for_embedding
+_ORIG_SPLIT_PAYLOAD_FOR_REUSE = split_payload_for_reuse
 from paperforge.memory.db import WriterLock, ensure_vec_extension, get_connection, get_memory_db_path, open_live_reader
 from paperforge.memory.schema import ensure_schema
 from paperforge.retrieval.manifest import RETRIEVAL_POLICY_VERSION, compute_body_units_hash, compute_object_units_hash
@@ -94,14 +97,55 @@ def assess_embedding_preconditions(vault: Path) -> dict:
     authority ONLY.  Obsidian plugin settings are NOT configuration
     authority and are never read (the old CLI preflight read
     .obsidian/plugins/paperforge/data.json).  Returns {ok, error, fix}."""
+    from paperforge.embedding._config import (
+        get_effective_api_base_url,
+        get_provider_type,
+        is_local_keyless_endpoint,
+    )
+    from paperforge.embedding.providers import check_embedding_provider_prereqs
+
     try:
-        import openai  # noqa: F401
-    except ImportError:
-        return {
-            "ok": False,
-            "error": "openai is not installed",
-            "fix": 'Run: pip install "paperforge[vector]"',
-        }
+        provider_type = get_provider_type(vault).strip().lower() or "openai_sdk"
+    except Exception:  # noqa: BLE001 — fallback to default provider check
+        provider_type = "openai_sdk"
+
+    if provider_type == "onnx_local":
+        prereq = check_embedding_provider_prereqs(vault)
+        if not prereq.get("ok"):
+            return prereq
+        from paperforge.embedding.local_model_manager import get_active_local_model_status
+
+        st = get_active_local_model_status(vault)
+        if st.get("status") != "ready":
+            detail = st.get("error") or f"status={st.get('status', 'not_installed')}"
+            return {
+                "ok": False,
+                "error": f"Local ONNX embedding model is not ready ({detail})",
+                "fix": "Run `paperforge embed-model install` or wait for background download in Settings.",
+            }
+        return {"ok": True}
+
+    if provider_type == "requests":
+        prereq = check_embedding_provider_prereqs(vault)
+        if not prereq.get("ok"):
+            return prereq
+    else:
+        try:
+            import openai  # noqa: F401
+        except ImportError:
+            return {
+                "ok": False,
+                "error": "openai is not installed",
+                "fix": 'Run: pip install "paperforge[vector]"',
+            }
+
+    try:
+        base_url = get_effective_api_base_url(vault)
+    except Exception:  # noqa: BLE001
+        base_url = ""
+    if is_local_keyless_endpoint(base_url):
+        return {"ok": True}
+
     from paperforge.credentials import CredentialKey, status as credential_status
 
     cred_state = credential_status(CredentialKey("embedding")).state
@@ -210,6 +254,10 @@ def _has_object_units_in_db(vault: Path, key: str) -> bool:
             (key,),
         ).fetchone()[0]
         return cnt > 0
+
+
+_ORIG_HAS_BODY_UNITS_IN_DB = _has_body_units_in_db
+_ORIG_HAS_OBJECT_UNITS_IN_DB = _has_object_units_in_db
 
 
 # #137: the embed control sidecar (embed-control.json / `embed stop`) is
@@ -992,15 +1040,65 @@ def run_embedding_build(
                     except Exception:  # noqa: BLE001 — already aborting/stopping
                         pass
 
-            # Per-unit reuse sidecars: paper_id -> live unit ids per collection.
-            # Populated at schedule time (main thread, under the writer lock);
-            # consumed by _complete_one when the worker's fresh bundle lands.
-            # Papers with zero pending units never enter in_flight — they are
-            # published (removed-unit cleanup) inline at schedule time.
+            # Single-connection batched writer/reader consolidation:
+            # Reuse one connection for live incremental writes & reuse-splits
+            # (running ensure_schema/ensure_vec_tables ONCE instead of 3-4x per
+            # paper) and batch commits every _EMBED_COMMIT_BATCH_SIZE papers.
+            _EMBED_COMMIT_BATCH_SIZE = 16
             _reuse_live_ids: dict[str, dict[str, set[str]]] = {}
+            _live_writer_conn = None
+            _live_vec_tables_ensured = False
+            _uncommitted_writes = 0
+            _unpatched_unit_readers = (
+                _has_body_units_in_db is _ORIG_HAS_BODY_UNITS_IN_DB
+                and _has_object_units_in_db is _ORIG_HAS_OBJECT_UNITS_IN_DB
+                and get_body_units_for_embedding is _ORIG_GET_BODY_UNITS
+                and get_object_units_for_embedding is _ORIG_GET_OBJECT_UNITS
+            )
+
+            def _get_live_writer_conn(*, require_vec_tables: bool = False):
+                nonlocal _live_writer_conn, _live_vec_tables_ensured
+                if _live_writer_conn is None:
+                    _live_writer_conn = get_connection(_db_path)
+                    ensure_vec_extension(_live_writer_conn)
+                    ensure_schema(_live_writer_conn)
+                if require_vec_tables and not _live_vec_tables_ensured:
+                    ensure_vec_tables(_live_writer_conn, vault, allow_recreate=False)
+                    _live_vec_tables_ensured = True
+                return _live_writer_conn
+
+            def _flush_batched_commits(*, force: bool = False) -> None:
+                nonlocal _uncommitted_writes
+                if _uncommitted_writes <= 0:
+                    return
+                if not force and _uncommitted_writes < _EMBED_COMMIT_BATCH_SIZE:
+                    return
+                if _candidate_conn is not None:
+                    _candidate_conn.commit()
+                elif _live_writer_conn is not None:
+                    _live_writer_conn.commit()
+                _uncommitted_writes = 0
+
+            def _close_live_writer_conn(*, rollback: bool = False) -> None:
+                nonlocal _live_writer_conn, _live_vec_tables_ensured, _uncommitted_writes
+                if _live_writer_conn is not None:
+                    try:
+                        if rollback:
+                            _live_writer_conn.rollback()
+                        elif _uncommitted_writes > 0:
+                            _live_writer_conn.commit()
+                    except Exception:
+                        pass
+                    try:
+                        _live_writer_conn.close()
+                    except Exception:
+                        pass
+                    _live_writer_conn = None
+                    _live_vec_tables_ensured = False
+                    _uncommitted_writes = 0
 
             def _complete_one(pool, block: bool = True) -> bool:
-                nonlocal processed_count, papers_embedded, chunks_embedded, _expected_counts, first_worker_error
+                nonlocal processed_count, papers_embedded, chunks_embedded, _expected_counts, first_worker_error, _uncommitted_writes
                 if not in_flight:
                     return True
                 done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
@@ -1022,10 +1120,19 @@ def run_embedding_build(
                         return False  # abort: worker failure must not mark success
                     _live_ids: dict[str, set[str]] = {p.collection_name: set(p.ids) for p in bundle.payloads}
                     if _candidate_conn is not None:
-                        delete_paper_vectors_in_conn(_candidate_conn, bundle.paper_id)
-                        for payload in bundle.payloads:
-                            write_encoded_payload_to_conn(_candidate_conn, payload)
-                        _candidate_conn.commit()
+                        _sp_name = f"sp_paper_{processed_count}"
+                        _candidate_conn.execute(f"SAVEPOINT {_sp_name}")
+                        try:
+                            delete_paper_vectors_in_conn(_candidate_conn, bundle.paper_id)
+                            for payload in bundle.payloads:
+                                write_encoded_payload_to_conn(_candidate_conn, payload)
+                            _candidate_conn.execute(f"RELEASE SAVEPOINT {_sp_name}")
+                        except Exception:
+                            _candidate_conn.execute(f"ROLLBACK TO SAVEPOINT {_sp_name}")
+                            _candidate_conn.execute(f"RELEASE SAVEPOINT {_sp_name}")
+                            raise
+                        _uncommitted_writes += 1
+                        _flush_batched_commits(force=False)
                     elif (
                         delete_paper_vectors is not _ORIG_DELETE_PAPER_VECTORS
                         or write_encoded_payload is not _ORIG_WRITE_ENCODED_PAYLOAD
@@ -1034,26 +1141,24 @@ def run_embedding_build(
                         for payload in bundle.payloads:
                             write_encoded_payload(vault, payload)
                     else:
-                        # Live incremental path: per-unit reuse. The worker
-                        # encoded ONLY changed/new units (pending); stored rows
-                        # for identical units are untouched. One transaction
-                        # deletes replaced/removed rows and inserts fresh rows;
-                        # a failure rolls back to the pre-paper vectors.
+                        # Live incremental path: per-unit reuse on consolidated
+                        # single writer connection with per-paper SAVEPOINT
+                        # rollback and batched commits.
                         _live_ids = _reuse_live_ids.pop(bundle.paper_id, _live_ids)
-                        _conn_paper = get_connection(_db_path)
+                        _conn_paper = _get_live_writer_conn(require_vec_tables=True)
+                        _sp_name = f"sp_paper_{processed_count}"
+                        _conn_paper.execute(f"SAVEPOINT {_sp_name}")
                         try:
-                            ensure_vec_extension(_conn_paper)
-                            ensure_vec_tables(_conn_paper, vault, allow_recreate=False)
-                            ensure_schema(_conn_paper)
                             publish_paper_vectors(
                                 _conn_paper, bundle.paper_id, bundle.payloads, _live_ids
                             )
-                            _conn_paper.commit()
+                            _conn_paper.execute(f"RELEASE SAVEPOINT {_sp_name}")
                         except Exception:
-                            _conn_paper.rollback()
+                            _conn_paper.execute(f"ROLLBACK TO SAVEPOINT {_sp_name}")
+                            _conn_paper.execute(f"RELEASE SAVEPOINT {_sp_name}")
                             raise
-                        finally:
-                            _conn_paper.close()
+                        _uncommitted_writes += 1
+                        _flush_batched_commits(force=False)
 
                     processed_count += 1
                     papers_embedded += 1
@@ -1094,12 +1199,19 @@ def run_embedding_build(
                         _cancel_pending_futures()
                         break
 
-                    has_body = _has_body_units_in_db(vault, key)
-                    has_object = _has_object_units_in_db(vault, key)
-
-                    if has_body or has_object:
+                    if _unpatched_unit_readers and _db_path.exists():
+                        _unit_conn = _candidate_conn if _candidate_conn is not None else _get_live_writer_conn()
+                        body_units = get_body_units_for_embedding(vault, key, conn=_unit_conn)
+                        object_units = get_object_units_for_embedding(vault, key, conn=_unit_conn)
+                        has_body = bool(body_units)
+                        has_object = bool(object_units)
+                    else:
+                        has_body = _has_body_units_in_db(vault, key)
+                        has_object = _has_object_units_in_db(vault, key)
                         body_units = get_body_units_for_embedding(vault, key) if has_body else []
                         object_units = get_object_units_for_embedding(vault, key) if has_object else []
+
+                    if has_body or has_object:
 
                         # A live resume needs per-unit coverage and lineage publication.
                         # A matching collection hash on one row proves neither.
@@ -1251,63 +1363,63 @@ def run_embedding_build(
                     )
                     if _can_reuse:
                         try:
-                            _split_conn = get_connection(_db_path)
-                            try:
-                                ensure_vec_extension(_split_conn)
-                                ensure_schema(_split_conn)
-                                _pending_all: list = []
-                                _live_ids_for_key: dict[str, set[str]] = {}
-                                for _pl in payloads:
-                                    _live_ids_for_key[_pl.collection_name] = set(_pl.ids)
+                            _split_conn = _get_live_writer_conn()
+                            _pending_all: list = []
+                            _live_ids_for_key: dict[str, set[str]] = {}
+                            for _pl in payloads:
+                                _live_ids_for_key[_pl.collection_name] = set(_pl.ids)
+                                if split_payload_for_reuse is _ORIG_SPLIT_PAYLOAD_FOR_REUSE:
+                                    _, _pend, _ = split_payload_for_reuse(
+                                        _pl,
+                                        _split_conn,
+                                        expected_dim=int(_stored_dim or 0),
+                                        decode_vectors=False,
+                                    )
+                                else:
                                     _, _pend, _ = split_payload_for_reuse(
                                         _pl,
                                         _split_conn,
                                         expected_dim=int(_stored_dim or 0),
                                     )
-                                    if _pend is not None:
-                                        _pending_all.append(_pend)
-                                if not _pending_all:
-                                    # Pure reuse: no provider call. The vec tables
-                                    # already exist (verified by split_payload_for_reuse),
-                                    # so avoid ensure_vec_tables() probing the remote API.
-                                    _pub_conn = get_connection(_db_path)
-                                    try:
-                                        ensure_vec_extension(_pub_conn)
-                                        ensure_schema(_pub_conn)
-                                        publish_paper_vectors(
-                                            _pub_conn, key, [], _live_ids_for_key
-                                        )
-                                        _pub_conn.commit()
-                                    except Exception:
-                                        try:
-                                            _pub_conn.rollback()
-                                        except Exception:
-                                            pass
-                                        raise
-                                    finally:
-                                        _pub_conn.close()
-                                    regenerated_papers.add(key)
-                                    processed_count += 1
-                                    papers_skipped += 1
-                                    for _coll_name, _ids in _live_ids_for_key.items():
-                                        _ck = {
-                                            "paperforge_fulltext": "fulltext",
-                                            "paperforge_body": "body",
-                                            "paperforge_objects": "objects",
-                                        }.get(_coll_name)
-                                        if _ck:
-                                            _expected_counts[_ck] += len(_ids)
-                                    _emit_paper_event(key, "noop")
-                                    _mark(
-                                        current=processed_count,
-                                        paper_id=key,
-                                        last_update=_now(),
+                                if _pend is not None:
+                                    _pending_all.append(_pend)
+                            if not _pending_all:
+                                # Pure reuse: no provider call. The vec tables
+                                # already exist (verified by split_payload_for_reuse),
+                                # so avoid ensure_vec_tables() probing the remote API.
+                                _sp_name = f"sp_reuse_{processed_count}"
+                                _split_conn.execute(f"SAVEPOINT {_sp_name}")
+                                try:
+                                    publish_paper_vectors(
+                                        _split_conn, key, [], _live_ids_for_key
                                     )
-                                    continue
-                                payloads = _pending_all
-                                _reuse_live_ids[key] = _live_ids_for_key
-                            finally:
-                                _split_conn.close()
+                                    _split_conn.execute(f"RELEASE SAVEPOINT {_sp_name}")
+                                except Exception:
+                                    _split_conn.execute(f"ROLLBACK TO SAVEPOINT {_sp_name}")
+                                    _split_conn.execute(f"RELEASE SAVEPOINT {_sp_name}")
+                                    raise
+                                _uncommitted_writes += 1
+                                _flush_batched_commits(force=False)
+                                regenerated_papers.add(key)
+                                processed_count += 1
+                                papers_skipped += 1
+                                for _coll_name, _ids in _live_ids_for_key.items():
+                                    _ck = {
+                                        "paperforge_fulltext": "fulltext",
+                                        "paperforge_body": "body",
+                                        "paperforge_objects": "objects",
+                                    }.get(_coll_name)
+                                    if _ck:
+                                        _expected_counts[_ck] += len(_ids)
+                                _emit_paper_event(key, "noop")
+                                _mark(
+                                    current=processed_count,
+                                    paper_id=key,
+                                    last_update=_now(),
+                                )
+                                continue
+                            payloads = _pending_all
+                            _reuse_live_ids[key] = _live_ids_for_key
                         except Exception as exc:
                             logger.warning(
                                 "Per-unit reuse split failed for %s (%s); encoding all units",
@@ -1347,7 +1459,11 @@ def run_embedding_build(
                             ) from cause
                         raise RuntimeError("Embed worker failed; build aborted")
 
+                _flush_batched_commits(force=True)
+                _close_live_writer_conn(rollback=False)
+
         except CredentialError as exc:
+            _close_live_writer_conn(rollback=True)
             # #173 corrective: backend credential faults (locked/unavailable/
             # denied) fail loud with the credential code — never reported as
             # a generic missing-key or INTERNAL_ERROR.  Inlined here so the
@@ -1390,6 +1506,7 @@ def run_embedding_build(
                 )
             return 1
         except Exception as e:
+            _close_live_writer_conn(rollback=True)
             try:
                 _actual = get_embed_status(vault).get("chunk_count", chunks_embedded)
                 _mode = get_embed_status(vault).get("mode", "")

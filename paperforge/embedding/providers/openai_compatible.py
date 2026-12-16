@@ -24,17 +24,23 @@ class OpenAICompatibleProvider(EmbeddingProvider):
             self._delegate = Fallback(vault)
             return
 
-        api_key = get_api_key(vault)
-        if not api_key:
-            raise ValueError(
-                "No API key configured for embedding. "
-                "Please enter your API key in Settings -> PaperForge."
-            )
-        self._model = get_api_model(vault)
-        self._dimensions = get_api_dimensions(vault)
-        from paperforge.embedding._config import get_effective_api_base_url
+        from paperforge.embedding._config import (
+            get_effective_api_base_url,
+            is_local_keyless_endpoint,
+        )
 
         base_url = get_effective_api_base_url(vault)
+        api_key = get_api_key(vault)
+        if not api_key:
+            if is_local_keyless_endpoint(base_url):
+                api_key = "ollama"
+            else:
+                raise ValueError(
+                    "No API key configured for embedding. "
+                    "Please enter your API key in Settings -> PaperForge."
+                )
+        self._model = get_api_model(vault)
+        self._dimensions = get_api_dimensions(vault)
         try:
             import openai
         except ImportError as exc:

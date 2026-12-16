@@ -46,18 +46,41 @@ def detect_doi(text: str) -> str | None:
 
 
 def detect_zotero_key(text: str) -> str | None:
-    if re.fullmatch(r"[A-Z0-9]{8}", text.strip().upper()):
-        return text.strip().upper()
-    return None
+    """Detect an 8-character Zotero item key without misclassifying ordinary 8-letter English words.
+
+    Real Zotero keys are 8-character uppercase base-32-like tokens (e.g. ``8LZUYXMH``,
+    ``3CEUN7T3``). Requiring at least one digit prevents plain 8-letter English words
+    such as ``patients``, ``diabetes``, ``cortisol``, or ``fracture`` from being
+    routed as exact Zotero identifiers.
+    """
+    raw = text.strip()
+    if not re.fullmatch(r"[A-Za-z0-9]{8}", raw):
+        return None
+    if not any(ch.isdigit() for ch in raw):
+        return None
+    return raw.upper()
+
+
+_RE_YEAR_4 = re.compile(r"(?:19|20)\d{2}")
 
 
 def detect_citation_key(text: str) -> str | None:
+    """Detect a BetterBibTeX/BibTeX citation key while rejecting biomedical hyphenated terms.
+
+    Biomedical symbols like ``COVID-19``, ``PD-1``, ``IL-6``, ``anti-PD-1``,
+    ``T2-weighted``, ``BRCA1-mut``, and ``SARS-CoV-2`` must NOT be classified
+    as citation keys. A valid citation key contains either a 4-digit publication
+    year (e.g. ``lin2024electrical``, ``smith_2023_rct``) or an underscore-delimited
+    lowercase author/title slug (e.g. ``smith_etal_study``).
+    """
     candidate = text.strip()
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{5,}", candidate):
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_:-]{5,}", candidate):
         return None
-    if not any(ch.isdigit() for ch in candidate) and "-" not in candidate and "_" not in candidate:
-        return None
-    return candidate
+    if _RE_YEAR_4.search(candidate):
+        return candidate
+    if "_" in candidate and candidate[0].islower() and any(ch.isalpha() for ch in candidate):
+        return candidate
+    return None
 
 
 def extract_years(text: str) -> list[int]:
@@ -83,26 +106,28 @@ def classify_signals(query: str) -> QuerySignals:
     content_terms: list[str] = []
 
     _lowered = [t.lower() for t in raw_tokens]
+    # Generic scientific measurement units and method terms only (no specialty hardcoding).
     content_keywords = {
         "hz",
+        "khz",
+        "mhz",
         "v/cm",
         "v",
         "ma",
         "mv",
-        "galvanotaxis",
-        "electrotaxis",
-        "dc",
-        "ac",
-        "cc",
-        "pemf",
-        "field",
-        "scaffold",
-        "stimulation",
-        "migration",
-        "chondrocyte",
-        "cartilage",
+        "mg",
+        "ug",
+        "ml",
+        "mm",
+        "cm",
+        "nm",
+        "um",
         "method",
         "parameter",
+        "protocol",
+        "dose",
+        "dosage",
+        "concentration",
     }
 
     for token in raw_tokens:
@@ -116,16 +141,28 @@ def classify_signals(query: str) -> QuerySignals:
             content_terms.append(token)
             title_like_tokens.append(token)
             continue
-        if token[0].isupper() and len(token) >= 3 and not year_tokens:
-            author_tokens.append(token)
-            continue
-        if token[0].isupper() and len(token) >= 3 and year_tokens and not author_tokens:
+        # Only infer author surname tokens when paired with a publication year
+        # and not an all-caps acronym (e.g. MRI, CRISPR, RCT).
+        is_titlecase_surname = (
+            token[0].isupper()
+            and not token.isupper()
+            and len(token) >= 2
+            and token.isascii()
+        )
+        if is_titlecase_surname and year_tokens and not author_tokens:
             author_tokens.append(token)
             continue
         title_like_tokens.append(token)
 
     if not author_tokens and year_tokens:
-        author_tokens = [t for t in raw_tokens if t.lower() not in content_keywords and len(t) >= 3][:1]
+        author_tokens = [
+            t
+            for t in raw_tokens
+            if t.lower() not in content_keywords
+            and len(t) >= 2
+            and not t.isupper()
+            and not any(ch.isdigit() for ch in t)
+        ][:1]
 
     return QuerySignals(
         doi=doi,
@@ -280,11 +317,15 @@ def build_query_plan(query: str, intent: str) -> dict:
     return {
         "intent": intent,
         "query": query,
+        "query_class": query_class,
         "scope": "library",
         "paper_key": None,
         "identifier": identifier,
         "primary": primary,
         "fallback": fallback,
+        "query_rules": query_rules,
+        "fallback_plan": fallback_plan,
+        "suggested_modes": suggested_modes,
     }
 
 

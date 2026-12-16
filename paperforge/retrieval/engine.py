@@ -242,6 +242,28 @@ def build_candidate_pool(
     )
 
 
+def _apply_max_per_paper(
+    ordered: list[dict[str, Any]],
+    max_per_paper: int | None,
+    window: int,
+) -> list[dict[str, Any]]:
+    """Enforce per-paper diversity cap within the top *window* results, deferring excess hits."""
+    if max_per_paper is None or max_per_paper <= 0 or not ordered:
+        return ordered
+    top_diverse: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    per_paper: dict[str, int] = defaultdict(int)
+    for item in ordered:
+        pid = str(item.get("paper_id") or "")
+        if len(top_diverse) < window and pid and per_paper[pid] >= max_per_paper:
+            deferred.append(item)
+        else:
+            top_diverse.append(item)
+            if pid:
+                per_paper[pid] += 1
+    return top_diverse + deferred
+
+
 class RuleReranker:
     """Deterministic R6 rule reranker (adaptive RRF + consensus + param boost + diversity)."""
 
@@ -310,37 +332,38 @@ class RuleReranker:
         window = safe_offset + safe_limit
 
         # Scene-aware paper diversity (enabled for cross-paper exploration; None disables for single-paper reading)
-        if self.policy.max_per_paper is not None and self.policy.max_per_paper > 0:
-            cap = self.policy.max_per_paper
-            top_diverse: list[dict[str, Any]] = []
-            deferred: list[dict[str, Any]] = []
-            per_paper: dict[str, int] = defaultdict(int)
-            for item in ordered:
-                pid = str(item.get("paper_id") or "")
-                if len(top_diverse) < window and pid and per_paper[pid] >= cap:
-                    deferred.append(item)
-                else:
-                    top_diverse.append(item)
-                    if pid:
-                        per_paper[pid] += 1
-            ordered = top_diverse + deferred
+        ordered = _apply_max_per_paper(ordered, self.policy.max_per_paper, window)
 
         windowed = ordered[:window]
         # Calibrate monotonic display score in [0, 1] preserving exact R6 order
-        # while honoring BM25-only raw confidence when no vectors participated.
+        # AND anchored to absolute channel evidence strength so low-confidence
+        # pools truthfully score below 0.62 instead of always clamping >= 0.85.
         has_any_vec = any(float(x.get("vec_score") or 0.0) > 0.0 for x in windowed)
         if not has_any_vec:
             for item in windowed:
-                item["score"] = round(float(item.get("bm25_score") or 0.0), 4)
+                bm25 = round(float(item.get("bm25_score") or 0.0), 4)
+                item["score"] = bm25
+                item["evidence_confidence"] = bm25
                 item.pop("_r6_rank_score", None)
         else:
             max_r6 = max((float(x.get("_r6_rank_score") or 0.0) for x in windowed), default=1.0) or 1.0
-            for idx, item in enumerate(windowed):
+            abs_confs: list[float] = []
+            for item in windowed:
+                ev_floor = min(
+                    1.0,
+                    max(0.0, float(item.get("vec_score") or 0.0), float(item.get("bm25_score") or 0.0)),
+                )
+                n_chan = len(item.get("channels") or [])
+                consensus_lift = 0.10 * max(0, n_chan - 1)
+                abs_conf = min(1.0, max(0.0, ev_floor + consensus_lift))
+                abs_confs.append(abs_conf)
+            top_anchor = max(abs_confs, default=0.0)
+            for idx, (item, abs_conf) in enumerate(zip(windowed, abs_confs)):
                 raw_r6 = float(item.pop("_r6_rank_score", 0.0))
-                ev_floor = max(float(item.get("vec_score") or 0.0), float(item.get("bm25_score") or 0.0))
                 rel = raw_r6 / max_r6
-                # Monotonic blend anchored to channel evidence strength
-                display = min(1.0, max(0.0, 0.85 * rel + 0.15 * min(1.0, ev_floor) - idx * 1e-4))
+                item["evidence_confidence"] = round(abs_conf, 4)
+                # Monotonic display score bounded by true top evidence confidence
+                display = min(1.0, max(0.0, top_anchor * (0.25 + 0.75 * rel) - idx * 1e-4))
                 item["score"] = round(display, 4)
 
         return windowed[safe_offset:window]
@@ -354,7 +377,11 @@ def rank_candidate_pool(
     policy: RetrievalPolicy | None = None,
     reranker: Reranker | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank a CandidatePool using RuleReranker (R6) and optional DS-5 Reranker."""
+    """Rank a CandidatePool using RuleReranker (R6) and optional DS-5 Reranker.
+
+    Re-applies ``policy.max_per_paper`` diversity AFTER cross-encoder / bi-encoder
+    reranking so post-rerank results never collapse onto a single paper.
+    """
     active_policy = policy or RetrievalPolicy()
     safe_offset = max(0, int(offset))
     safe_limit = max(0, int(limit))
@@ -367,10 +394,13 @@ def rank_candidate_pool(
             limit=safe_limit,
             offset=safe_offset,
         )
+    window = safe_offset + safe_limit
     rule_ranked = RuleReranker(active_policy, query_intent=pool.query_intent).rerank(
         pool.query,
         pool.unified_candidates,
-        limit=max(safe_offset + safe_limit, len(pool.unified_candidates)),
+        limit=max(window, len(pool.unified_candidates)),
     )
-    reranked = reranker.rerank(pool.query, rule_ranked, limit=safe_offset + safe_limit)
-    return reranked[safe_offset : safe_offset + safe_limit]
+    rerank_k = max(window * 3, len(rule_ranked)) if active_policy.max_per_paper else window
+    reranked = reranker.rerank(pool.query, rule_ranked, limit=min(len(rule_ranked), rerank_k))
+    diverse = _apply_max_per_paper(reranked, active_policy.max_per_paper, window)
+    return diverse[safe_offset:window]

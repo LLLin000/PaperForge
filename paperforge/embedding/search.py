@@ -8,6 +8,11 @@ from pathlib import Path
 
 from paperforge.embedding.providers import resolve_embedding_provider
 from paperforge.embedding.providers.openai_compatible import OpenAICompatibleProvider
+from paperforge.embedding.vectors import (
+    detect_vec_distance_metric,
+    pack_float32_vector,
+    vec_distance_to_cosine,
+)
 from paperforge.memory.db import (
     ensure_vec_extension,
     get_connection,  # noqa: F401 - kept for backward-compat test monkeypatching
@@ -64,13 +69,14 @@ def retrieve_chunks(vault: Path, query: str, limit: int = 5, expand: bool = True
     db_path = get_memory_db_path(vault)
     with open_live_reader(vault, db_path) as conn:
         ensure_vec_extension(conn)
-        q_emb_json = json.dumps(query_embedding)
+        q_emb_blob = pack_float32_vector(query_embedding)
+        metric = detect_vec_distance_metric(conn, "vec_fulltext")
         rows = conn.execute(
             """SELECT m.paper_id, m.chunk_index, m.text, v.distance
                FROM vec_fulltext v
                JOIN vec_fulltext_meta m ON v.rowid = m.rowid
                WHERE v.embedding MATCH ? AND v.k = ?""",
-            (q_emb_json, n),
+            (q_emb_blob, n),
         ).fetchall()
 
     results = []
@@ -82,7 +88,7 @@ def retrieve_chunks(vault: Path, query: str, limit: int = 5, expand: bool = True
                 "page_number": 1,
                 "chunk_index": row[1],
                 "chunk_text": row[2],
-                "score": round(1.0 - row[3], 4),
+                "score": round(vec_distance_to_cosine(row[3], metric), 4),
             }
         )
     results.sort(key=lambda r: r["score"], reverse=True)
@@ -181,6 +187,41 @@ def enrich_retrieval_hit(conn, *, paper_id: str, source_kind: str, unit_id: str)
     return enrichment
 
 
+def _build_vec_meta_select(conn: sqlite3.Connection, vec_table: str, meta_table: str) -> str:
+    """Build SELECT ... FROM vec_table JOIN meta_table that falls back to body_units/object_units when meta.text is deduplicated."""
+    if vec_table == "vec_body":
+        has_units = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='body_units'"
+        ).fetchone() is not None
+        if has_units:
+            return (
+                f"SELECT m.paper_id, m.unit_id, "
+                f"COALESCE(NULLIF(m.text, ''), bu.unit_text, '') AS resolved_text, "
+                f"v.distance "
+                f"FROM {vec_table} v "
+                f"JOIN {meta_table} m ON v.rowid = m.rowid "
+                f"LEFT JOIN body_units bu ON bu.unit_id = m.unit_id AND bu.paper_id = m.paper_id"
+            )
+    elif vec_table == "vec_objects":
+        has_units = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='object_units'"
+        ).fetchone() is not None
+        if has_units:
+            return (
+                f"SELECT m.paper_id, m.unit_id, "
+                f"COALESCE(NULLIF(m.text, ''), NULLIF(ou.caption_text, ''), ou.nearby_body_text, '') AS resolved_text, "
+                f"v.distance "
+                f"FROM {vec_table} v "
+                f"JOIN {meta_table} m ON v.rowid = m.rowid "
+                f"LEFT JOIN object_units ou ON ou.unit_id = m.unit_id AND ou.paper_id = m.paper_id"
+            )
+    return (
+        f"SELECT m.paper_id, m.unit_id, COALESCE(m.text, '') AS resolved_text, v.distance "
+        f"FROM {vec_table} v "
+        f"JOIN {meta_table} m ON v.rowid = m.rowid"
+    )
+
+
 def merge_retrieve(
     vault: Path,
     query: str,
@@ -200,17 +241,18 @@ def merge_retrieve(
     db_path = get_memory_db_path(vault)
     with open_live_reader(vault, db_path) as conn:
         ensure_vec_extension(conn)
-        q_emb_json = json.dumps(q_emb)
+        q_emb_blob = pack_float32_vector(q_emb)
 
         all_results: list[dict] = []
         for vec_table, source in _VEC_SOURCE_MAP.items():
             meta_table = _VEC_META_MAP[vec_table]
+            metric = detect_vec_distance_metric(conn, vec_table)
             try:
-                base_sql = f"""SELECT m.paper_id, m.unit_id, m.text, v.distance
-                               FROM {vec_table} v
-                               JOIN {meta_table} m ON v.rowid = m.rowid
-                               WHERE v.embedding MATCH ? AND v.k = ? AND m.unit_id <> ''"""
-                params: list = [q_emb_json, n]
+                base_sql = (
+                    _build_vec_meta_select(conn, vec_table, meta_table)
+                    + " WHERE v.embedding MATCH ? AND v.k = ? AND m.unit_id <> ''"
+                )
+                params: list = [q_emb_blob, n]
                 if paper_id:
                     base_sql += f""" AND v.rowid IN (
                         SELECT rowid FROM {meta_table}
@@ -237,7 +279,7 @@ def merge_retrieve(
                         "unit_id": row[1],
                         "section_path": "",
                         "chunk_text": row[2],
-                        "score": round(1.0 - row[3], 4),
+                        "score": round(vec_distance_to_cosine(row[3], metric), 4),
                         "source": source,
                         "object_kind": "",
                         "object_label": "",
@@ -699,10 +741,12 @@ def _bm25_search(
 ) -> list[dict]:
     """Run BM25 (FTS5) search across body_units_fts for each query variant.
 
-    Falls back to SQL LIKE substring matching on ``body_units`` when FTS5
-    returns 0 hits (e.g., unbroken CJK/Chinese queries under ``unicode61``).
-    Returns results with BM25 scores normalized to [0, 1].
+    Uses INTEGER ``rowid`` joins for speed and handles CJK / mixed EN+CJK queries
+    (e.g. ``"MRI 肝细胞癌"``) so CJK terms are never silently dropped by an English
+    FTS5 OR match.
     """
+    from paperforge.memory.fts import cjk_ngrams, extract_biomedical_tokens, has_cjk
+
     seen: set[tuple[str, str]] = set()
     results: list[dict] = []
 
@@ -719,9 +763,9 @@ def _bm25_search(
                 p.year,
                 p.journal,
                 p.domain,
-                rank as bm25_raw
+                bu_fts.rank as bm25_raw
                FROM body_units_fts bu_fts
-               JOIN body_units bu ON bu_fts.unit_id = bu.unit_id
+               JOIN body_units bu ON bu_fts.rowid = bu.rowid
                JOIN papers p ON bu.paper_id = p.zotero_key
                WHERE body_units_fts MATCH ?
                  AND bu.indexable = 1"""
@@ -731,7 +775,7 @@ def _bm25_search(
         if domain:
             sql += " AND LOWER(p.domain) = LOWER(?)"
             params.append(domain)
-        sql += " ORDER BY rank LIMIT ?"
+        sql += " ORDER BY bu_fts.rank LIMIT ?"
         params.append(limit)
         return conn.execute(sql, params).fetchall()
 
@@ -764,8 +808,153 @@ def _bm25_search(
             )
         return added
 
+    def _run_like_tokens(tokens: list[str], *, score: float, joiner: str = "AND") -> int:
+        if not tokens:
+            return 0
+        like_clauses = []
+        params: list = []
+        for tok in tokens:
+            pat = f"%{_escape_like(tok)}%"
+            like_clauses.append(
+                "(LOWER(bu.unit_text) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(bu.section_path) LIKE LOWER(?) ESCAPE '\\')"
+            )
+            params.extend([pat, pat])
+        sql = f"""SELECT
+                bu.unit_id,
+                bu.paper_id,
+                bu.section_path,
+                bu.section_title,
+                bu.unit_text,
+                p.title,
+                p.first_author,
+                p.year,
+                p.journal,
+                p.domain
+               FROM body_units bu
+               JOIN papers p ON bu.paper_id = p.zotero_key
+               WHERE bu.indexable = 1 AND ({f' {joiner} '.join(like_clauses)})"""
+        if paper_id:
+            sql += " AND bu.paper_id = ?"
+            params.append(paper_id)
+        if domain:
+            sql += " AND LOWER(p.domain) = LOWER(?)"
+            params.append(domain)
+        sql += " LIMIT ?"
+        params.append(limit)
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except Exception as exc:
+            logger.warning("BM25 LIKE query failed for %r: %s", tokens, exc)
+            return 0
+        added = 0
+        for row in rows:
+            key = (row["unit_id"], row["paper_id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            added += 1
+            results.append(
+                {
+                    "unit_id": row["unit_id"],
+                    "paper_id": row["paper_id"],
+                    "source": "body",
+                    "title": row["title"],
+                    "first_author": row["first_author"],
+                    "year": row["year"],
+                    "journal": row["journal"],
+                    "domain": row["domain"],
+                    "text": row["unit_text"],
+                    "heading": row["section_title"],
+                    "bm25_score": round(score, 4),
+                    "vec_score": 0.0,
+                }
+            )
+        return added
+
     recall_target = min(5, max(1, limit))
+    any_cjk_variant = False
     for qv in query_variants:
+        qv_has_cjk = has_cjk(qv)
+        if qv_has_cjk:
+            any_cjk_variant = True
+            tokens = extract_biomedical_tokens(qv)
+            if not tokens:
+                raw = qv.strip()
+                tokens = [raw] if raw else []
+            # Mixed EN+CJK (e.g. "MRI 肝细胞癌") or pure CJK: always require ALL
+            # tokens first so English FTS5 hits never silently drop CJK terms.
+            like_score = min(0.88, 0.45 + 0.1 * len(tokens))
+            cjk_hits = _run_like_tokens(tokens, score=like_score, joiner="AND")
+            if cjk_hits == 0:
+                # CJK trigram / bigram fallback (requiring any ASCII tokens alongside CJK n-grams)
+                cjk_toks = [t for t in tokens if has_cjk(t)]
+                ascii_toks = [t for t in tokens if not has_cjk(t)]
+                grams: list[str] = []
+                for ct in cjk_toks:
+                    g3 = cjk_ngrams(ct, 3) if len(ct) >= 3 else []
+                    grams.extend(g3 if g3 else cjk_ngrams(ct, 2))
+                if grams:
+                    gram_clauses = []
+                    params: list = []
+                    for g in grams[:12]:
+                        pat = f"%{_escape_like(g)}%"
+                        gram_clauses.append(
+                            "(bu.unit_text LIKE ? ESCAPE '\\' OR bu.section_path LIKE ? ESCAPE '\\')"
+                        )
+                        params.extend([pat, pat])
+                    where = "(" + " OR ".join(gram_clauses) + ")"
+                    if ascii_toks:
+                        ascii_clauses = []
+                        ascii_params: list = []
+                        for at in ascii_toks:
+                            pat = f"%{_escape_like(at)}%"
+                            ascii_clauses.append(
+                                "(LOWER(bu.unit_text) LIKE LOWER(?) ESCAPE '\\' "
+                                "OR LOWER(bu.section_path) LIKE LOWER(?) ESCAPE '\\')"
+                            )
+                            ascii_params.extend([pat, pat])
+                        where = f"({' AND '.join(ascii_clauses)}) AND {where}"
+                        params = ascii_params + params
+                    sql_g = f"""SELECT
+                            bu.unit_id, bu.paper_id, bu.section_path, bu.section_title, bu.unit_text,
+                            p.title, p.first_author, p.year, p.journal, p.domain
+                           FROM body_units bu
+                           JOIN papers p ON bu.paper_id = p.zotero_key
+                           WHERE bu.indexable = 1 AND {where}"""
+                    if paper_id:
+                        sql_g += " AND bu.paper_id = ?"
+                        params.append(paper_id)
+                    if domain:
+                        sql_g += " AND LOWER(p.domain) = LOWER(?)"
+                        params.append(domain)
+                    sql_g += " LIMIT ?"
+                    params.append(limit)
+                    try:
+                        for row in conn.execute(sql_g, params).fetchall():
+                            key = (row["unit_id"], row["paper_id"])
+                            if key not in seen:
+                                seen.add(key)
+                                results.append(
+                                    {
+                                        "unit_id": row["unit_id"],
+                                        "paper_id": row["paper_id"],
+                                        "source": "body",
+                                        "title": row["title"],
+                                        "first_author": row["first_author"],
+                                        "year": row["year"],
+                                        "journal": row["journal"],
+                                        "domain": row["domain"],
+                                        "text": row["unit_text"],
+                                        "heading": row["section_title"],
+                                        "bm25_score": 0.42,
+                                        "vec_score": 0.0,
+                                    }
+                                )
+                    except Exception as exc:
+                        logger.warning("BM25 CJK ngram fallback failed for %r: %s", qv, exc)
+            continue
+
         exprs = _build_fts5_expressions(qv)
         if not exprs:
             continue
@@ -780,69 +969,16 @@ def _bm25_search(
             except Exception as exc:
                 logger.warning("BM25 OR fallback failed for %r (%s): %s", qv, exprs[1], exc)
 
-    if not results:
+    if not results and not any_cjk_variant:
         for qv in query_variants:
-            tokens = re.findall(r"[\w\u4e00-\u9fff]+", qv)
+            tokens = extract_biomedical_tokens(qv)
             if not tokens:
                 raw = qv.strip()
                 tokens = [raw] if raw else []
             if not tokens:
                 continue
-            like_clauses = []
-            params = []
-            for tok in tokens:
-                pat = f"%{_escape_like(tok)}%"
-                like_clauses.append("(bu.unit_text LIKE ? ESCAPE '\\' OR bu.section_path LIKE ? ESCAPE '\\')")
-                params.extend([pat, pat])
-            sql = f"""SELECT
-                    bu.unit_id,
-                    bu.paper_id,
-                    bu.section_path,
-                    bu.section_title,
-                    bu.unit_text,
-                    p.title,
-                    p.first_author,
-                    p.year,
-                    p.journal,
-                    p.domain
-                   FROM body_units bu
-                   JOIN papers p ON bu.paper_id = p.zotero_key
-                   WHERE bu.indexable = 1 AND ({" AND ".join(like_clauses)})"""
-            if paper_id:
-                sql += " AND bu.paper_id = ?"
-                params.append(paper_id)
-            if domain:
-                sql += " AND LOWER(p.domain) = LOWER(?)"
-                params.append(domain)
-            sql += " LIMIT ?"
-            params.append(limit)
-            try:
-                rows = conn.execute(sql, params).fetchall()
-            except Exception as exc:
-                logger.warning("BM25 LIKE fallback failed for %r: %s", qv, exc)
-                continue
             like_score = round(min(0.85, 0.35 + 0.1 * len(tokens)), 4)
-            for row in rows:
-                key = (row["unit_id"], row["paper_id"])
-                if key in seen:
-                    continue
-                seen.add(key)
-                results.append(
-                    {
-                        "unit_id": row["unit_id"],
-                        "paper_id": row["paper_id"],
-                        "source": "body",
-                        "title": row["title"],
-                        "first_author": row["first_author"],
-                        "year": row["year"],
-                        "journal": row["journal"],
-                        "domain": row["domain"],
-                        "text": row["unit_text"],
-                        "heading": row["section_title"],
-                        "bm25_score": like_score,
-                        "vec_score": 0.0,
-                    }
-                )
+            _run_like_tokens(tokens, score=like_score, joiner="AND")
 
     results.sort(key=lambda r: r["bm25_score"], reverse=True)
     return results[:limit]
@@ -951,17 +1087,18 @@ def _vec_search(
     if query_embedding is None:
         provider = resolve_embedding_provider(vault, default_cls=OpenAICompatibleProvider)
         query_embedding = provider.encode_single(query)
-    q_emb_json = json.dumps(query_embedding)
+    q_emb_blob = pack_float32_vector(query_embedding)
 
     results: list[dict] = []
     for vec_table, source in _VEC_SOURCE_MAP.items():
         meta_table = _VEC_META_MAP[vec_table]
+        metric = detect_vec_distance_metric(conn, vec_table)
         try:
-            base_sql = f"""SELECT m.paper_id, m.unit_id, m.text, v.distance
-                           FROM {vec_table} v
-                           JOIN {meta_table} m ON v.rowid = m.rowid
-                           WHERE v.embedding MATCH ? AND v.k = ? AND m.unit_id <> ''"""
-            params: list = [q_emb_json, limit]
+            base_sql = (
+                _build_vec_meta_select(conn, vec_table, meta_table)
+                + " WHERE v.embedding MATCH ? AND v.k = ? AND m.unit_id <> ''"
+            )
+            params: list = [q_emb_blob, limit]
             if paper_id:
                 base_sql += f""" AND v.rowid IN (
                     SELECT rowid FROM {meta_table}
@@ -982,7 +1119,7 @@ def _vec_search(
             continue
 
         for row in rows:
-            vec_sim = round(1.0 - row[3], 4)
+            vec_sim = round(vec_distance_to_cosine(row[3], metric), 4)
             results.append(
                 {
                     "paper_id": row[0],

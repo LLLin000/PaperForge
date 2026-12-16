@@ -242,12 +242,17 @@ def encode_query_fast(vault: Path, query: str) -> list[float]:
 
         return resolve_embedding_provider(vault, default_cls=OpenAICompatibleProvider).encode_single(query)
 
+    base_url = get_effective_api_base_url(vault)
     api_key = get_api_key(vault)
     if not api_key:
-        raise ValueError("No API key configured for embedding.")
+        from paperforge.embedding._config import is_local_keyless_endpoint
+
+        if is_local_keyless_endpoint(base_url):
+            api_key = "ollama"
+        else:
+            raise ValueError("No API key configured for embedding.")
     model = get_api_model(vault)
     dimensions = get_api_dimensions(vault)
-    base_url = get_effective_api_base_url(vault)
 
     bypass = os.environ.get("PAPERFORGE_BYPASS_QUERY_CACHE", "").strip() == "1"
     cache_key = _make_cache_key(base_url, model, dimensions, query)

@@ -175,8 +175,32 @@ def _check_vector(vault: Path) -> dict:
         # Import the actual runtime capabilities, not just their distribution
         # metadata. A partially installed package can pass find_spec() while
         # failing here (for example, an OpenAI module file missing from RECORD).
-        import openai  # noqa: F401
         import sqlite_vec  # noqa: F401
+
+        provider_type = "openai_sdk"
+        try:
+            from paperforge.config import load_config
+
+            cv = load_config(vault).values.get("vector_db_provider_type")
+            provider_type = str(cv.value if cv is not None else "").strip().lower() or "openai_sdk"
+        except Exception:  # noqa: BLE001 — fall back to default provider check
+            provider_type = "openai_sdk"
+
+        if provider_type == "onnx_local":
+            from paperforge.embedding.providers import check_embedding_provider_prereqs
+
+            prereq = check_embedding_provider_prereqs(vault)
+            if not prereq.get("ok"):
+                return {**_layer(
+                    "degraded",
+                    [f"Vector runtime unavailable: {prereq.get('error', 'local onnx prereq missing')}"],
+                    str(prereq.get("fix") or "Repair vector runtime dependencies"),
+                    "paperforge repair --runtime --json",
+                ), "enabled": True}
+        elif provider_type == "requests":
+            import requests  # noqa: F401
+        else:
+            import openai  # noqa: F401
 
         merged = _check_vector_backend(vault)
         merged["enabled"] = True

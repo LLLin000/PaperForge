@@ -283,19 +283,29 @@ def find_related_papers(
                 ).fetchall()
                 centroid = compute_normalized_centroid([r[0] for r in blob_rows if r and r[0]])
                 if centroid:
+                    from paperforge.embedding.vectors import (
+                        detect_vec_distance_metric,
+                        pack_float32_vector,
+                        vec_distance_to_cosine,
+                    )
+
                     knn_k = min(250, max(safe_limit * 16, 120))
+                    vec_metric = detect_vec_distance_metric(conn, "vec_body")
                     knn_rows = conn.execute(
-                        """SELECT m.paper_id, m.unit_id, m.text, v.distance
+                        """SELECT m.paper_id, m.unit_id,
+                                  COALESCE(NULLIF(m.text, ''), bu.unit_text, '') AS unit_text,
+                                  v.distance
                            FROM vec_body v
                            JOIN vec_body_meta m ON v.rowid = m.rowid
+                           LEFT JOIN body_units bu ON bu.unit_id = m.unit_id AND bu.paper_id = m.paper_id
                            WHERE v.embedding MATCH ? AND v.k = ? AND m.unit_id <> ''
                            ORDER BY v.distance""",
-                        (json.dumps(centroid), knn_k),
+                        (pack_float32_vector(centroid), knn_k),
                     ).fetchall()
                     for pid, uid, txt, dist in knn_rows:
                         if not pid or pid == center_key:
                             continue
-                        sim = l2_distance_to_cosine(float(dist))
+                        sim = max(0.0, vec_distance_to_cosine(float(dist), vec_metric))
                         cand_sem.setdefault(pid, []).append(sim)
                         cand_texts.setdefault(pid, []).append(txt or "")
                         cand_hits.setdefault(pid, []).append(
