@@ -170,3 +170,59 @@ def test_content_hash_is_recomputable_and_time_stable():
 def test_identity_defects_are_incomplete(mutation):
     result = decide(MATRIX, {"A06": [record(**mutation)]})
     assert result["content"]["verdict"] == "incomplete"
+
+
+def _load_bump_module():
+    bump_spec = importlib.util.spec_from_file_location("bump", REPO / "scripts" / "bump.py")
+    assert bump_spec is not None and bump_spec.loader is not None
+    mod = importlib.util.module_from_spec(bump_spec)
+    bump_spec.loader.exec_module(mod)
+    return mod
+
+
+def test_bump_version_preserves_min_engine_version_by_default():
+    bump = _load_bump_module()
+    pkg = (
+        '{\n'
+        '  "name": "paperforge-plugin",\n'
+        '  "version": "2.0.37",\n'
+        '  "minEngineVersion": "2.0.37"\n'
+        '}\n'
+    )
+    updated = bump.bump_version_content(Path("paperforge/plugin/package.json"), pkg, "2.0.37", "2.0.38")
+    assert '"version": "2.0.38"' in updated
+    assert '"minEngineVersion": "2.0.37"' in updated
+
+
+def test_bump_version_updates_min_engine_version_only_when_requested():
+    bump = _load_bump_module()
+    pkg = (
+        '{\n'
+        '  "name": "paperforge-plugin",\n'
+        '  "version": "2.0.37",\n'
+        '  "minEngineVersion": "2.0.35"\n'
+        '}\n'
+    )
+    updated = bump.bump_version_content(
+        Path("paperforge/plugin/package.json"),
+        pkg,
+        "2.0.37",
+        "2.1.0",
+        bump_min_engine=True,
+    )
+    assert '"version": "2.1.0"' in updated
+    assert '"minEngineVersion": "2.1.0"' in updated
+
+
+def test_bump_version_targets_only_version_fields_across_manifests():
+    bump = _load_bump_module()
+    manifest = '{\n  "id": "paperforge",\n  "version": "1.11.4",\n  "minAppVersion": "1.11.4"\n}\n'
+    updated_manifest = bump.bump_version_content(Path("manifest.json"), manifest, "1.11.4", "1.11.5")
+    assert '"version": "1.11.5"' in updated_manifest
+    assert '"minAppVersion": "1.11.4"' in updated_manifest
+
+    cargo = '[package]\nname = "paperforge-daemon"\nversion = "2.0.37"\n'
+    assert 'version = "2.0.38"' in bump.bump_version_content(Path("Cargo.toml"), cargo, "2.0.37", "2.0.38")
+
+    init_py = '__version__ = "2.0.37"\n'
+    assert '__version__ = "2.0.38"' in bump.bump_version_content(Path("__init__.py"), init_py, "2.0.37", "2.0.38")

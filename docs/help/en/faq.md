@@ -2,55 +2,60 @@
 
 ## Why is the library not ready?
 
-The Library module needs three things: a valid Zotero data directory path, a BBT JSON export file in the vault, and a successful sync run.
+The Library module needs two things: a valid Zotero data directory path (containing `zotero.sqlite`) and a successful sync run.
 
-Check your **Setup → Library** stage to verify the path, ensure Zotero is running and BBT is installed, then re-export the BBT JSON file from Zotero (`File → Export Library → Better BibTeX JSON`). Finally, click **Sync** from the Overview.
+PaperForge reads **`zotero.sqlite` directly** via read-only online backup snapshots — **Better BibTeX (BBT) is NOT required**. Check **Settings → PaperForge → Setup / Library** to verify your Zotero data directory path, then click **Sync Library** from the Overview or Control Center.
+
+---
+
+## What works 100% free & offline vs. what needs optional cloud OCR?
+
+- **100% Free & Offline Core (Zero API Keys)**:
+  - Direct read-only `zotero.sqlite` sync and the native Obsidian `.base` workbench (`Bases/Literature Hub.base`).
+  - Desktop-grade PDF reader with `multiply` highlights, dual-layer Human/AI annotations, and 6-dimension Living Paper Memory.
+  - Fast SQLite FTS5 metadata search (titles, abstracts, authors, journals) plus **local offline born-digital PDF text extraction (`native_pdf` via `pypdfium2`)** and built-in local ONNX semantic search (`potion-multilingual-128M` + `sqlite-vec`, or local Ollama).
+  - All **16 native MCP tools** for AI agent integration.
+- **Optional Cloud Layout OCR (PaddleOCR BYOK)**:
+  - Needed only when you want deep layout parsing for scanned PDFs, complex multi-column equations, hierarchical OCR heading trees, or cropped figure/table catalogs.
+  - Raw Tier-0 OCR blocks are cached permanently inside `.paperforge/ocr/<key>/`, so future `paperforge-ocr` structural upgrades re-run locally at **zero API cost**.
 
 ---
 
 ## Why did OCR extraction fail?
 
-OCR failures typically come from: missing PDF attachments in Zotero, corrupted PDF files, or PaddleOCR API misconfiguration.
+OCR failures typically come from: missing PDF attachments in Zotero, corrupted or password-protected PDF files, rate limits, or PaddleOCR API key misconfiguration (when cloud OCR is selected).
 
-Check the OCR Workspace for the paper's status badge — "Failed" indicates a processing error. Try re-running OCR on the specific paper. If failures persist, check your PaddleOCR API key in Setup and ensure the PDF file exists in Zotero.
+Check the paper's status badge in **`Bases/Literature Hub.base`** or **Settings → PaperForge → Modules → Document Parsing (OCR)** (and run **OCR Diagnostics** if needed). Try re-running parsing on that paper, verify the PDF exists in Zotero, or switch born-digital PDFs to offline local extraction if you do not use a cloud OCR key.
 
 ---
 
 ## How do I rebuild the vector index?
 
-Open **Smart Retrieval** from the Overview and click **Build Index**. The index is rebuilt from scratch, re-embedding every paper's full text.
+Open **Settings → PaperForge → Modules → Smart Retrieval** (or the Control Center) and click **Rebuild Index**.
 
-A rebuild may be needed after: adding many new papers, changing the embedding model, or if the index is marked stale. The process streams progress in real time.
+A rebuild may be needed after adding many papers, switching between local ONNX (`potion-multilingual-128M` / `gte-multilingual-base`), Ollama, or cloud embedding models, or when the index is marked stale. Progress streams in real time.
 
 ---
 
-## How do I update the BBT JSON file?
+## Do I still need Better BibTeX (BBT) JSON export?
 
-PaperForge uses a Better BibTeX JSON export of your Zotero library as its paper index source.
+**No.** PaperForge connects directly to `zotero.sqlite` using safe read-only SQLite snapshots and never locks or modifies your Zotero database.
 
-If you have BBT **auto-export** configured in Zotero, the file stays up to date automatically — no manual action needed.
-
-To update manually:
-1. Open Zotero with the Better BibTeX plugin installed.
-2. Right-click your library or collection → **Export Library…**
-3. Choose **Better BibTeX JSON** as the format.
-4. Save the file to your vault's configured path, overwriting the existing file.
-5. In PaperForge, go to Overview and click **Sync Library**.
-
-You only need to update when you add, remove, or modify papers in Zotero.
+Better BibTeX JSON export is only retained as an optional legacy source if you explicitly switch the sync source to BBT in Settings. In default `zotero.sqlite` mode, simply click **Sync Library** whenever you add or update papers in Zotero.
 
 ---
 
 ## How do I uninstall PaperForge?
 
-Disable the plugin in **Obsidian Settings → Community Plugins → PaperForge**. To fully remove: delete the plugin folder from `.obsidian/plugins/paperforge/` and the PaperForge runtime directory from your vault's System folder.
+1. Disable and remove the plugin in **Obsidian Settings → Community Plugins → PaperForge** (or delete `<vault>/.obsidian/plugins/paperforge/`).
+2. Remove PaperForge's hidden vault metadata directory: **`<vault>/.paperforge/`** (indexes, OCR cache, and soft-delete trash).
+3. *(Optional)* Remove the shared machine runtime (`paperforge-daemon`, isolated `uv` Python, and local ONNX models) at **`~/.paperforge/`**.
 
-Your Zotero data, PDFs, and notes are never modified by PaperForge and remain untouched.
+Your Zotero database, original PDFs, and Markdown literature notes are never modified destructively and remain intact.
 
 ---
 
-## Why doesn't PaperForge have built-in literature search capabilities?
+## Why doesn't PaperForge have built-in online paper downloading?
 
-1. Current AI Agents still face obstacles in fully retrieving and downloading literature.
-2. Human-controlled literature searching and downloading ensures the most complete collection of materials.
-3. There are already powerful literature search and download Skills available that work alongside PaperForge.
+1. Human-controlled literature search and Zotero collection curation ensures complete, reproducible bibliographic metadata.
+2. PaperForge focuses on being your local-first reading, PDF annotation, semantic memory, and MCP evidence layer on top of Zotero and Obsidian, working seamlessly alongside dedicated literature-search skills.

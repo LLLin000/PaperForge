@@ -4,9 +4,9 @@
 
 PaperForge 为 AI Agent 与研究者提供了统一的本地文献基础设施：
 
-1. **OCR 结构化提取（`paperforge-ocr`）** — 通过独立可热升级的 `paperforge-ocr` 引擎提取原文段落、多级结构目录与高精度图表资产，原始 Tier-0 块永久缓存，未来升级规则可零 API 费本地重建（`--structure-only`）。
-2. **零 API 费本地混合检索** — 内置轻量极速本地语义模型（`potion-multilingual-128M` + 本地 ONNX 重排器）与 SQLite FTS5 + `sqlite-vec`，无需外部 API Key 即可跨正文段落与图表标题混合检索，并在 OCR 完成后自动增量补全向量。
-3. **15 个原生 MCP 工具与 6 维活研究记忆** — Agent 可通过原生 Rust MCP 服务（`paperforge_paper_board`、`paperforge_pull`、`paperforge_retrieve`、`paperforge_related` 等）按精确页码坐标溯源阅读，并将结论沉淀至 6 维 Living Paper Memory。
+1. **本地离线文本提取 + 可选云端版面 OCR（`paperforge-ocr`）** — 原生数字 PDF 支持基于 `pypdfium2` 的**零 API 费本地离线提取（`native_pdf`）**；需要解析扫描版 PDF、复杂公式、多级目录树与高精度图表裁剪时，可按需开启云端版面 OCR（PaddleOCR），由独立可热升级的 `paperforge-ocr` 引擎完成结构化提取，原始 Tier-0 块永久缓存，未来升级规则可零 API 费本地重建（`--structure-only`）。
+2. **零 API 费本地混合检索** — 内置轻量极速本地语义模型（`potion-multilingual-128M` + 本地 ONNX 重排器）与 SQLite FTS5 + `sqlite-vec`，无需外部 API Key 即可跨题录、正文段落与图表标题混合检索，并在提取/OCR 完成后自动增量补全向量。
+3. **16 个原生 MCP 工具与 6 维活研究记忆** — Agent 可通过原生 Rust MCP 服务（`paperforge_paper_board`、`paperforge_pull`、`paperforge_retrieve`、`paperforge_related`、`paperforge_deep_read` 等）按精确页码坐标溯源阅读、零 Shell 完成三阶段精读，并将结论沉淀至 6 维 Living Paper Memory。
 
 ---
 
@@ -36,7 +36,7 @@ PaperForge 默认内置本地 `potion-multilingual-128M` 模型与 FTS5 + `sqlit
 
 ---
 
-## Agent 集成（15 个原生 MCP 工具）
+## Agent 集成（16 个原生 MCP 工具）
 
 在 **设置 → PaperForge → 模块配置 → Agent 集成** 一键配置，或执行：
 

@@ -67,7 +67,7 @@
    - 单条支持字段：
      - `anchor_id` / `quote` / `figure_id` / `page_hint`
      - `comment`: 区分作者报告与 Agent 判断的分析评注；支持 Markdown，内嵌 ```` ```mermaid ```` 或 ```` ```svg ```` 图示块。
-     - `kind`: `"highlight"` | `"note"` | `"question"` | `"visual"`（视觉图示批注，可选 `visual_placement: "inline" | "card"`）
+     - `kind`: `"highlight"` | `"underline"` | `"area"` | `"margin"` | `"visual"`（仅允许这 5 个枚举值；`"visual"` 为视觉图示批注，可选 `visual_placement: "inline" | "card"`；存疑/审稿质疑请用 `lens: "critique"` 或在侧车 `intent` 字段标识，切勿传 `"note"` 或 `"question"` 作为 `kind`）
      - `linked_anchors`: `[{ "anchor_id": "p2_b008", "page": 2, "quote": "...", "label": "Methods n=60" }]`（读者在侧卡/浮卡中点击即可直跳对照原文）
      - `color`: `purple` / `blue` / `red` / `green` / `yellow`
 

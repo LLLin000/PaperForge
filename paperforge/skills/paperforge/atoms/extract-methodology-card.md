@@ -6,7 +6,7 @@
 
 ## 前置条件
 
-- bootstrap 已完成（有 `$VAULT`、`$PYTHON`）
+- 已通过 `paperforge_brief` 确认 `capabilities.safe_write == true`（MCP 环境可直接调用 `paperforge_log_write(kind="methodology", ...)`；纯 CLI 回退时使用 `$VAULT` / `$PYTHON`）
 - 已知 project 名称
 - 目标项目有至少一条 `type: "session_summary"` 或 `type: "note"` 的日志
 
@@ -31,7 +31,7 @@ $PYTHON -m paperforge --vault "$VAULT" project-log --list --project "<project>" 
 
 ### Step 3: 读取方法论卡片模板
 
-从 skill 自带的 `atoms/method-card-template.md` 读取模板，并从 bootstrap 返回的 `paths.paperforge_dir`（新库默认 `.paperforge`，旧库为 `System/PaperForge`）获取归档目录 `$PF_DIR`：
+从 skill 自带的 `atoms/method-card-template.md` 读取模板，并从 `paperforge_brief` 返回的 `paths.paperforge_dir`（新库默认 `.paperforge`，旧库为 `System/PaperForge`）获取归档目录 `$PF_DIR`：
 
 ```bash
 cat "$SKILL_DIR/atoms/method-card-template.md"

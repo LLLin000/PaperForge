@@ -4,9 +4,8 @@
 
 ## Pre-flight Checklist
 
-- [ ] SKILL.md Section 1a Pre-flight 全部通过
-- [ ] `$VAULT`、`$PYTHON` 已从 bootstrap 获取
-- [ ] 待保存的内容已就绪（证据/讨论/方法论）
+- [ ] `SKILL.md` §1b Pre-flight 全部通过（已调用 `paperforge_brief`，`capabilities.safe_write == true`）
+- [ ] 待保存的内容已就绪（证据/讨论/方法论）；MCP 环境优先通过 `paperforge_log_write` 写入，零引号转义问题
 - [ ] intent 已确定为 `capture_project_knowledge`
 
  或作为 post-action（在其他 molecule 输出后用户要求保存）

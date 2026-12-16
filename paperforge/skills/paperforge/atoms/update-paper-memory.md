@@ -7,7 +7,7 @@
 ## 核心原则
 
 1. **Board-first 按分面懒加载（先看指针、按需 Pull，避免全量加载污染上下文）**
-   在更新记忆前，先看 `paperforge_paper_board(paper_key=<KEY>)` 返回的 Tier 3 `living_memory` 折叠指针；仅对本次准备演化的目标 `facet`，调用 `paperforge_pull(paper_key=<KEY>, kind="memory", id="<facet>")` 拉取该分面的既有内容（**不再默认调用完整 `paper-context` 或全量 `memory-card get`**）。
+   在更新记忆前，先看 `paperforge_paper_board(paper_key=<KEY>)` 返回的 Tier 3 `living_memory` 折叠指针；仅对本次准备演化的目标 `facet`，调用 `paperforge_pull(paper_key=<KEY>, kind="memory", ids=["<facet>"])` 拉取该分面的既有内容（**不再默认调用完整 `paper-context` 或全量 `memory-card get`**）。
    - 如果该分面此前已沉淀了方法参数、硬伤或课题联想，在核对 Tier 1 原文后**自然衔接并深化**，而不是重新泛泛概括。
    - **安全红线**：`living_memory` 反映历史认知沉淀；任何数值与事实主张必须对照 Tier 1 原文/图表核实后再修订（`refine`）。
 
@@ -36,7 +36,7 @@
 ### 1. 按分面读取现有记忆（MCP-First）
 
 1. 先从本会话已获取的 `paperforge_paper_board(paper_key=<KEY>)` 查看 Tier 3 哪些 `facet` 已有记录；
-2. 仅对本次需要融合更新的 `facet`，调用 `paperforge_pull(paper_key=<KEY>, kind="memory", id="<facet>")` 拉取该分面原文；若目标分面尚未建立，则直接写入。
+2. 仅对本次需要融合更新的 `facet`，调用 `paperforge_pull(paper_key=<KEY>, kind="memory", ids=["<facet>"])` 拉取该分面原文；若目标分面尚未建立，则直接写入。
 
 > CLI 回退（仅无 MCP 环境）：`$PYTHON -m paperforge --vault "$VAULT" memory-card get <KEY> --json`。
 
@@ -44,7 +44,7 @@
 
 仅更新在本次交流/精读/PDF 批注中**产生了新洞见、新参数或纠正了旧认知**的维度：
 
-- **MCP 首选**：调用 `paperforge_memory_refine(paper_key=<KEY>, facet="<facet>", content="...")`；
+- **MCP 首选**：调用 `paperforge_memory_refine(paper_key=<KEY>, facet="<facet>", content="...")`（支持自定义分面及批量 `facets` 更新）；
 - **CLI 回退**：
 ```bash
 $PYTHON -m paperforge --vault "$VAULT" memory-card refine <KEY> \

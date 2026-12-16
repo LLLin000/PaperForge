@@ -17,9 +17,8 @@ Keshav 三阶段精读。在 formal note 中写入结构化的 `## 精读` 区�
 
 ## Pre-flight Checklist
 
-- [ ] SKILL.md Section 1a Pre-flight 全部通过
-- [ ] `$VAULT`、`$PYTHON` 已从 bootstrap 获取
-- [ ] OCR status 为 `done`（否则无法精读）
+- [ ] `SKILL.md` §1b Pre-flight 全部通过（已调用 `paperforge_brief(paper_key=...)`，`capabilities.safe_read == true` 且 `capabilities.safe_write == true`）
+- [ ] OCR status 为 `done`（或原生 PDF 可读，若需完整图表资产精读则需 OCR `done`）
 - [ ] intent 已确定为 `deep_analyze_paper`
 
 ---
@@ -29,15 +28,15 @@ Keshav 三阶段精读。在 formal note 中写入结构化的 `## 精读` 区�
 > **图表处理说明：** Pass 2 已包含完整图表上下文化（读 caption → 读图像 → 查正文 → 逐图分析），
 > 不重复执行 `atoms/retrieval-routing.md` §5 的通用 Object Context Resolution Protocol。
 
-如果尚未有唯一 zotero_key，先定位：
+如果尚未有唯一 `zotero_key`，先定位：
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  query-plan "<identifier>" \
-  --intent locate --json
-```
+- **MCP 首选**：调用 `paperforge_search(query="<identifier>")` 或 `paperforge_library_query(query="<identifier>")` 定位候选；多候选时让用户选择。
+- **CLI 回退（仅无 MCP 的纯终端环境）**：
+  ```bash
+  paperforge --vault "$VAULT" query-plan "<identifier>" --intent locate --json
+  ```
+  执行 `data.primary`（同 `atoms/retrieval-routing.md` §2–§3）。
 
-执行 `data.primary`（同 `atoms/retrieval-routing.md` §2–§3）。多候选则让用户选择。
 获得唯一 KEY 后进入 Step 0。
 
 如果已有唯一 KEY，直接进入 Step 0。
@@ -66,11 +65,13 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 ## 执行流程
 
-### Step 1: Prepare（跑脚本）
+### Step 1: Prepare（MCP-First，零 Shell）
 
-```bash
-$PYTHON "$SKILL_DIR/scripts/pf_deep.py" prepare --key <zotero_key> --vault "$VAULT"
-```
+- **MCP 首选**：调用 `paperforge_deep_read(action="prepare", key="<zotero_key>")`。
+- **CLI 回退（仅无 MCP 环境）**：
+  ```bash
+  $PYTHON "$SKILL_DIR/scripts/pf_deep.py" prepare --key <zotero_key> --vault "$VAULT"
+  ```
 
 > [!warning] `--force` 禁止在精读过程中使用。仅在用户明确要求重读时才能用。
 
@@ -126,16 +127,13 @@ $PYTHON "$SKILL_DIR/scripts/pf_deep.py" prepare --key <zotero_key> --vault "$VAU
 
 #### 跨章节定向检索
 
-在每个 Pass 内可用 retrieve 做定向提取：
+在每个 Pass 内可用单篇定向检索确认具体参数或结论：
 
-```
-# Pass 2 中需要确认具体参数时
-$PYTHON -m paperforge --vault "$VAULT" \
-  retrieve "experimental design" --paper <KEY> --deep --json
-
-$PYTHON -m paperforge --vault "$VAULT" \
-  retrieve "main findings" --paper <KEY> --deep --json
-```
+- **MCP 首选**：`paperforge_retrieve(query="experimental design", paper="<KEY>", deep=true)` / `paperforge_retrieve(query="main findings", paper="<KEY>", deep=true)`
+- **CLI 回退**：
+  ```bash
+  paperforge --vault "$VAULT" retrieve "experimental design" --paper <KEY> --deep --json
+  ```
 
 但不能只依赖 top-k retrieve 宣称已经完整分析整篇。
 
@@ -145,11 +143,12 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 ---
 
-### Step 4: Postprocess
+### Step 4: Postprocess / Pass 2 校验
 
-```bash
-$PYTHON "$SKILL_DIR/scripts/pf_deep.py" postprocess-pass2 "<formal_note_path>" --figures <N>
-```
+- **MCP 首选**：调用 `paperforge_deep_read(action="validate", key="<zotero_key>")` 检查骨架、callout 间距与空段；若需按图数量细查（CLI 回退）：
+  ```bash
+  $PYTHON "$SKILL_DIR/scripts/pf_deep.py" postprocess-pass2 "<formal_note_path>" --figures <N>
+  ```
 
 - `OK` → 继续 Step 5
 - 错误列表 → 按提示修正，修正后重新跑
@@ -171,20 +170,24 @@ $PYTHON "$SKILL_DIR/scripts/pf_deep.py" postprocess-pass2 "<formal_note_path>" -
 
 ### Step 6: Final Validation
 
-```bash
-$PYTHON "$SKILL_DIR/scripts/pf_deep.py" validate-note "<formal_note_path>" --fulltext "<fulltext_path>"
-```
+- **MCP 首选**：调用 `paperforge_deep_read(action="validate", key="<zotero_key>")`。
+- **CLI 回退**：
+  ```bash
+  $PYTHON "$SKILL_DIR/scripts/pf_deep.py" validate-note "<formal_note_path>" --fulltext "<fulltext_path>"
+  ```
 
 - `OK` → 进入 Step 7
 - 错误 → 修正缺失项，直到通过（最多 3 轮）
 
 ---
 
-### Step 7: Finalize (`deep-finalize`) & 同步演进单篇记忆与 PDF 原页批注
+### Step 7: Finalize (`paperforge_deep_read`) & 同步演进单篇记忆与 PDF 原页批注
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" deep-finalize <zotero_key> --json
-```
+- **MCP 首选**：调用 `paperforge_deep_read(action="finalize", key="<zotero_key>")`（校验精读内容、将 `deep_reading_status` 原子更新为 `"done"` 并刷新索引）。
+- **CLI 回退**：
+  ```bash
+  paperforge --vault "$VAULT" deep-finalize <zotero_key> --json
+  ```
 
 确认返回 `ok: true` 后：
 1. 按 `atoms/update-paper-memory.md` 将本轮精读沉淀的关键内容分别融合更新至 `overview`、`idea_logic`、`methods_params`、`research_craft`、`critique_limits`、`my_connection` 对应分面；

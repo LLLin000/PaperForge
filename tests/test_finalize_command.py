@@ -99,3 +99,98 @@ def test_deep_finalize_refuses_incomplete_content_without_writing(tmp_path, monk
     assert payload["ok"] is False
     assert "incomplete" in payload["error"]["message"]
     assert note.read_bytes() == before
+
+
+def test_deep_finalize_resolves_note_in_o1_via_formal_library_without_rglob(
+    tmp_path, monkeypatch, capsys
+):
+    from paperforge.commands.finalize import run
+    from paperforge.worker.asset_index import atomic_write_index, build_envelope, get_index_path
+
+    vault, note = _make_vault(tmp_path, complete=True)
+    rel_note = str(note.relative_to(vault)).replace("\\", "/")
+    atomic_write_index(
+        get_index_path(vault),
+        build_envelope([{"zotero_key": KEY, "main_note_path": rel_note}]),
+    )
+
+    monkeypatch.setattr(
+        "paperforge.core.fs_safe.safe_rglob",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("safe_rglob must not run when formal-library.json resolves the note")
+        ),
+    )
+    monkeypatch.setattr(
+        "paperforge.worker.asset_index.refresh_index_entry",
+        lambda _vault, _key: True,
+    )
+
+    assert run(_args(vault)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["note_path"] == rel_note
+    assert 'deep_reading_status: "done"' in note.read_text(encoding="utf-8")
+
+
+def test_deep_finalize_resolves_note_in_o1_via_sqlite_without_rglob(
+    tmp_path, monkeypatch, capsys
+):
+    from paperforge.commands.finalize import run
+    from paperforge.memory.db import get_connection, get_memory_db_path
+    from paperforge.memory.schema import CREATE_PAPERS
+
+    vault, note = _make_vault(tmp_path, complete=True)
+    rel_note = str(note.relative_to(vault)).replace("\\", "/")
+    db_path = get_memory_db_path(vault)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = get_connection(db_path)
+    try:
+        conn.execute(CREATE_PAPERS)
+        conn.execute(
+            "INSERT INTO papers (zotero_key, title, main_note_path) VALUES (?, ?, ?)",
+            (KEY, "Finalize test", rel_note),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(
+        "paperforge.core.fs_safe.safe_rglob",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("safe_rglob must not run when SQLite resolves the note")
+        ),
+    )
+    monkeypatch.setattr(
+        "paperforge.worker.asset_index.refresh_index_entry",
+        lambda _vault, _key: True,
+    )
+
+    assert run(_args(vault)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["note_path"] == rel_note
+
+
+def test_deep_finalize_ignores_vault_escaping_index_path_and_falls_back(
+    tmp_path, monkeypatch, capsys
+):
+    from paperforge.commands.finalize import run
+    from paperforge.worker.asset_index import atomic_write_index, build_envelope, get_index_path
+
+    vault, note = _make_vault(tmp_path, complete=True)
+    outside = tmp_path / "outside.md"
+    outside.write_text(_note_text(complete=True), encoding="utf-8")
+    atomic_write_index(
+        get_index_path(vault),
+        build_envelope([{"zotero_key": KEY, "main_note_path": "../outside.md"}]),
+    )
+    monkeypatch.setattr(
+        "paperforge.worker.asset_index.refresh_index_entry",
+        lambda _vault, _key: True,
+    )
+
+    assert run(_args(vault)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["note_path"] == str(note.relative_to(vault)).replace("\\", "/")
+    assert 'deep_reading_status: "pending"' in outside.read_text(encoding="utf-8")

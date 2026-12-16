@@ -27,10 +27,74 @@ def run(*argv: str, stdout: int | None = None) -> None:
     subprocess.run(argv, cwd=ROOT, check=True, stdout=stdout)
 
 
+def bump_version_content(
+    path: Path,
+    content: str,
+    old: str,
+    new: str,
+    *,
+    bump_min_engine: bool = False,
+) -> str:
+    """Update only the package version in *content* while preserving decoupled
+    fields such as ``minEngineVersion`` (4D version decoupling)."""
+    if old == new and not bump_min_engine:
+        return content
+
+    name = path.name
+    if name == "__init__.py":
+        updated, count = re.subn(
+            rf'(__version__\s*=\s*)"{re.escape(old)}"',
+            rf'\1"{new}"',
+            content,
+            count=1,
+        )
+        if count == 0:
+            raise ValueError(f"__version__ = {old!r} missing from {path}")
+        return updated
+
+    if name == "Cargo.toml":
+        updated, count = re.subn(
+            rf'(?m)^(version\s*=\s*)"{re.escape(old)}"',
+            rf'\1"{new}"',
+            content,
+            count=1,
+        )
+        if count == 0:
+            raise ValueError(f"version = {old!r} missing from {path}")
+        return updated
+
+    if name in ("package.json", "manifest.json"):
+        updated, count = re.subn(
+            rf'("version"\s*:\s*)"{re.escape(old)}"',
+            rf'\1"{new}"',
+            content,
+            count=1,
+        )
+        if count == 0 and old != new:
+            raise ValueError(f'"version": "{old}" missing from {path}')
+        if bump_min_engine and name == "package.json" and '"minEngineVersion"' in updated:
+            updated = re.sub(
+                r'("minEngineVersion"\s*:\s*)"[^"]+"',
+                rf'\1"{new}"',
+                updated,
+                count=1,
+            )
+        return updated
+
+    if f'"{old}"' not in content:
+        raise ValueError(f'Version "{old}" missing from {path}')
+    return content.replace(f'"{old}"', f'"{new}"', 1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version", help="Version (e.g. 2.0.29) or bump part (major/minor/patch)")
     parser.add_argument("--ocr-version", help="Published PaperForge-ocr release to bundle")
+    parser.add_argument(
+        "--bump-min-engine",
+        action="store_true",
+        help="Also bump plugin package.json minEngineVersion (only for breaking engine changes)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Preview without network or disk writes")
     args = parser.parse_args()
 
@@ -48,9 +112,18 @@ def main() -> None:
         parser.error("expected X.Y.Z or a PEP 440 prerelease (e.g. X.Y.Zrc1)")
 
     files = {path: path.read_text(encoding="utf-8") for path in VERSION_FILES}
+    updated_files: dict[Path, str] = {}
     for path, content in files.items():
-        if f'"{old}"' not in content:
-            raise SystemExit(f"Version {old} missing from {path.relative_to(ROOT)}")
+        try:
+            updated_files[path] = bump_version_content(
+                path,
+                content,
+                old,
+                new,
+                bump_min_engine=bool(args.bump_min_engine),
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
     min_app = json.loads(files[PLUGIN / "manifest.json"])["minAppVersion"]
     versions = {
         path: {**json.loads(path.read_text(encoding="utf-8")), new: min_app}
@@ -66,9 +139,9 @@ def main() -> None:
     run(sys.executable, "scripts/backend_audit.py", "--strict")
     if args.ocr_version:
         run(sys.executable, "scripts/bump_ocr_engine.py", args.ocr_version)
-    if old != new:
-        for path, content in files.items():
-            path.write_text(content.replace(f'"{old}"', f'"{new}"'), encoding="utf-8")
+    if old != new or args.bump_min_engine:
+        for path, updated in updated_files.items():
+            path.write_text(updated, encoding="utf-8")
     for path, mapping in versions.items():
         path.write_text(json.dumps(mapping, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 

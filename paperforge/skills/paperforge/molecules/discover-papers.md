@@ -8,35 +8,35 @@
 
 ## Pre-flight Checklist
 
-- [ ] SKILL.md Section 1a Pre-flight 全部通过
-- [ ] `$VAULT`、`$PYTHON` 已从 bootstrap 获取
+- [ ] `SKILL.md` §1b Pre-flight 全部通过（已调用 `paperforge_brief`，`capabilities.safe_read == true`）
 - [ ] intent 已确定为 `discover_papers`
 
 ---
 
 ## 步骤
 
-### Step 1: 解析搜索意图 + 调用 planner
+### Step 1: 解析搜索意图与执行首选检索（MCP-First）
 
 提取用户搜索意图中的要素（缺什么就问用户）：
 - **搜索词**：关键词、作者名、年份
-- **范围**：domain（如"骨科"）、不指定 = 全库
+- **范围**：domain（如"骨科"）、collection、不指定 = 全库
 - **过滤**：年份范围、OCR 状态
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  query-plan "<user_query>" \
-  --intent discover --json
-```
+- **MCP 首选**：
+  - 按关键词/标题/摘要检索：`paperforge_search(query="<user_query>", domain=..., year_from=..., year_to=..., ocr=...)`
+  - 按 collection / 状态分页盘点：`paperforge_library_query(collection=..., domain=..., ocr_status=..., limit=30)`
+  - 零结果或需正文回退时（至多一次 fallback）：`paperforge_retrieve(query="<user_query>", deep=true)`
+- **CLI 回退（仅无 MCP 环境）**：
+  ```bash
+  paperforge --vault "$VAULT" query-plan "<user_query>" --intent discover --json
+  ```
+  打开 `atoms/retrieval-routing.md`，按 **Planner Protocol**（§2）和 **Safe Executor**（§3）执行 `data.primary`。
 
-打开 `atoms/retrieval-routing.md`，按 **Planner Protocol**（§2）和 **Safe Executor**（§3）执行 `data.primary`。
+通常 primary 是 `paperforge_search`（已直接返回 `fulltext_available`、`ocr_status`），不需要额外调用 `paperforge_paper_context` 做 enrichment。
 
-通常 primary 是 `search`。search 已直接返回 `fulltext_available`、`body_units_count`、`ocr_status`——不需要额外调用 paper-context 做 enrichment。
+### Step 2: 评估结果（至多一次 Fallback）
 
-### Step 2: 执行 + 评估结果
-
-打开 `atoms/retrieval-routing.md`，按 **Planner Protocol**（§2）和 **Safe Executor**（§3）执行 `data.primary`。
-然后按 §4 评估结果。可能的 fallback trigger 为 `zero_results` 或 `no_direct_answer`。
+按 `atoms/retrieval-routing.md` §4 评估结果。可能的 fallback trigger 为 `zero_results` 或 `no_direct_answer`。
 本 molecule 不重新定义 trigger 规则。
 
 ### Step 3: 按 zotero_key 去重
@@ -75,8 +75,7 @@ $PYTHON -m paperforge --vault "$VAULT" \
 不展开 object 的正文引用——discover 只返回候选，图表上下文由 `read-known-paper` 或
 `find-supporting-evidence` 中的 Object Context Resolution Protocol 处理。
 
-用户选中某篇后，由 `read-known-paper` 走 Board-first（`brief → board → read_paper`）获取完整信息。
-只有用户选中某篇后，才进入 `read-known-paper` 并调用 paper-context 取指针与结构树。
+用户选中某篇后，进入 `read-known-paper` 并走 Board-first（`paperforge_brief` → `paperforge_paper_board` → `paperforge_read_paper`）获取完整信息（**不再默认调用 `paperforge_paper_context`**）。
 ### Step 5: 等待用户选择
 
 展示后不要自己决定下一步。等用户说：
