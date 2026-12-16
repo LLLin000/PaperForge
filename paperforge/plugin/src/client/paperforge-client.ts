@@ -20,7 +20,6 @@ import {
   type LongTaskOutcome,
   type StreamDiagnostics,
   type DaemonPushEvent,
-  AsyncEventQueue,
 } from "./transport";
 import type {
   OcrPaperStateDto,
@@ -1206,21 +1205,368 @@ function ocrRowsFromPayload(payload: unknown): OcrPaperRow[] {
   return Array.isArray(object.rows) ? (object.rows as OcrPaperRow[]) : [];
 }
 
+export type OperationLane =
+  | "read"
+  | "sync"
+  | "ocr"
+  | "embed"
+  | "storage"
+  | "runtime"
+  | "maintenance";
+
+export function resolveOperationLane(
+  operationId: string,
+  argv?: readonly string[]
+): OperationLane {
+  const norm = String(operationId || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^action\./, "");
+  const head = String(argv?.[0] || "")
+    .trim()
+    .toLowerCase();
+  if (
+    norm === "read" ||
+    norm.startsWith("read.") ||
+    norm.startsWith("search") ||
+    norm.startsWith("retrieve") ||
+    norm.startsWith("probe")
+  ) {
+    return "read";
+  }
+  if (
+    norm.startsWith("ocr.") ||
+    norm === "ocr" ||
+    norm.startsWith("index.") ||
+    head === "ocr"
+  ) {
+    return "ocr";
+  }
+  if (norm.startsWith("embed.") || norm === "embed" || head === "embed") {
+    return "embed";
+  }
+  if (
+    norm === "sync" ||
+    norm.startsWith("sync.") ||
+    norm.startsWith("library.") ||
+    norm.startsWith("zotero.") ||
+    head === "sync"
+  ) {
+    return "sync";
+  }
+  if (norm.startsWith("storage.") || head === "storage") {
+    return "storage";
+  }
+  if (
+    norm.startsWith("runtime.") ||
+    norm === "foundation.setup" ||
+    norm.startsWith("setup.") ||
+    head === "runtime" ||
+    head === "setup"
+  ) {
+    return "runtime";
+  }
+  return "maintenance";
+}
+
+function invalidationTagsForOperation(
+  operationId: string,
+  argv?: readonly string[]
+): string[] | undefined {
+  const lane = resolveOperationLane(operationId, argv);
+  switch (lane) {
+    case "read":
+      return [];
+    case "ocr":
+      return ["ocr", "library", "search", "probe:ocr", "probe:all"];
+    case "embed":
+      return ["embed", "memory", "retrieve", "probe:memory", "probe:all"];
+    case "sync":
+      return ["library", "search", "ocr", "probe:library", "probe:all"];
+    case "storage":
+      return ["storage", "library", "ocr"];
+    case "runtime":
+      // Setup / runtime mutations can alter global readiness and action availability
+      return undefined;
+    case "maintenance":
+    default:
+      return undefined;
+  }
+}
+
 interface CacheEntry<T> {
   data: T;
   expiresAt: number;
-  epoch: number;
+  globalEpoch: number;
+  tags: ReadonlySet<string>;
+  tagEpochs: ReadonlyMap<string, number>;
 }
 
 interface InFlightRead<T> {
   promise: Promise<T>;
-  epoch: number;
+  globalEpoch: number;
+  tags: ReadonlySet<string>;
+  tagEpochs: ReadonlyMap<string, number>;
 }
 
-interface ActiveOperation {
+export interface ActiveOperation {
   operationId: string;
+  lane: OperationLane;
   stop: () => void;
   outcome: Promise<LongTaskOutcome>;
+}
+
+interface QueuedLaneEntry {
+  operationId: string;
+  controller: AbortController;
+  start: () => void;
+  abort: (err: Error) => void;
+}
+
+/**
+ * Lane-scoped cancellable operation queue.
+ * - `"read"` lane tasks execute immediately and concurrently with background
+ *   mutating streams (OCR/embed/sync/storage/runtime/maintenance).
+ * - Distinct mutating lanes execute concurrently with each other while writes
+ *   within the same lane stay strictly serialized and cooperatively cancellable.
+ */
+export class OperationQueue {
+  private readonly _activeByLane = new Map<OperationLane, ActiveOperation>();
+  private readonly _activeOrder: OperationLane[] = [];
+  private readonly _waitingByLane = new Map<OperationLane, QueuedLaneEntry[]>();
+
+  isAnyActive(): boolean {
+    return this._activeByLane.size > 0;
+  }
+
+  isLaneActive(lane: OperationLane): boolean {
+    return this._activeByLane.has(lane);
+  }
+
+  getActiveOperation(lane?: OperationLane): ActiveOperation | null {
+    if (lane) {
+      return this._activeByLane.get(lane) ?? null;
+    }
+    for (let i = this._activeOrder.length - 1; i >= 0; i--) {
+      const op = this._activeByLane.get(this._activeOrder[i]);
+      if (op) return op;
+    }
+    return null;
+  }
+
+  getActiveOperations(): ActiveOperation[] {
+    return [...this._activeByLane.values()];
+  }
+
+  acquireStreamSlot(lane: OperationLane, op: ActiveOperation): void {
+    const existing = this._activeByLane.get(lane);
+    if (existing) {
+      throw new Error(
+        `Another operation is already active in lane "${lane}": ${existing.operationId}`
+      );
+    }
+    this._activeByLane.set(lane, op);
+    const idx = this._activeOrder.indexOf(lane);
+    if (idx >= 0) this._activeOrder.splice(idx, 1);
+    this._activeOrder.push(lane);
+  }
+
+  releaseStreamSlot(lane: OperationLane, op: ActiveOperation): void {
+    if (this._activeByLane.get(lane) !== op) return;
+    this._activeByLane.delete(lane);
+    const idx = this._activeOrder.indexOf(lane);
+    if (idx >= 0) this._activeOrder.splice(idx, 1);
+    this._pumpLane(lane);
+  }
+
+  /**
+   * Enqueue a cancellable async task onto `lane`.
+   * - `"read"` lane never blocks on mutating lanes and runs immediately.
+   * - Mutating lanes serialize FIFO within the same lane while other lanes run
+   *   in parallel. Calling `cancel()` (or aborting `options.signal`) aborts the
+   *   active AbortController or drops a queued entry before it starts.
+   */
+  enqueue<T>(
+    lane: OperationLane,
+    operationId: string,
+    runner: (signal: AbortSignal) => Promise<T>,
+    options?: { signal?: AbortSignal }
+  ): { promise: Promise<T>; cancel: () => void } {
+    const controller = new AbortController();
+    const makeAbortErr = () => {
+      const err = new Error(`Operation cancelled: ${operationId}`);
+      err.name = "AbortError";
+      return err;
+    };
+
+    if (options?.signal?.aborted) {
+      controller.abort();
+      return {
+        promise: Promise.reject(makeAbortErr()),
+        cancel: () => {},
+      };
+    }
+
+    if (lane === "read") {
+      const onExternalAbort = () => controller.abort();
+      options?.signal?.addEventListener("abort", onExternalAbort, {
+        once: true,
+      });
+      const promise = Promise.resolve()
+        .then(() => runner(controller.signal))
+        .finally(() => {
+          options?.signal?.removeEventListener("abort", onExternalAbort);
+        });
+      return {
+        promise,
+        cancel: () => controller.abort(),
+      };
+    }
+
+    let resolveOut!: (v: T) => void;
+    let rejectOut!: (e: unknown) => void;
+    const promise = new Promise<T>((resolve, reject) => {
+      resolveOut = resolve;
+      rejectOut = reject;
+    });
+
+    let started = false;
+    let settled = false;
+    let activeHandle: ActiveOperation | null = null;
+
+    const cleanupExternal = () => {
+      options?.signal?.removeEventListener("abort", onCancel);
+    };
+
+    const start = () => {
+      if (settled || controller.signal.aborted) {
+        if (!settled) {
+          settled = true;
+          cleanupExternal();
+          rejectOut(makeAbortErr());
+        }
+        return;
+      }
+      started = true;
+      activeHandle = {
+        operationId,
+        lane,
+        stop: () => controller.abort(),
+        outcome: promise.then(
+          () => ({ ok: true, exitCode: 0, cancelled: false, events: [] }),
+          () => ({
+            ok: false,
+            exitCode: 1,
+            cancelled: controller.signal.aborted,
+            events: [],
+          })
+        ),
+      };
+      this.acquireStreamSlot(lane, activeHandle);
+      void Promise.resolve()
+        .then(() => runner(controller.signal))
+        .then(
+          (val) => {
+            if (!settled) {
+              settled = true;
+              resolveOut(val);
+            }
+          },
+          (err) => {
+            if (!settled) {
+              settled = true;
+              rejectOut(err);
+            }
+          }
+        )
+        .finally(() => {
+          cleanupExternal();
+          if (activeHandle) {
+            this.releaseStreamSlot(lane, activeHandle);
+          }
+        });
+    };
+
+    const entry: QueuedLaneEntry = {
+      operationId,
+      controller,
+      start,
+      abort: (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanupExternal();
+        rejectOut(err);
+      },
+    };
+
+    const onCancel = () => {
+      controller.abort();
+      if (!started) {
+        const list = this._waitingByLane.get(lane);
+        if (list) {
+          const i = list.indexOf(entry);
+          if (i >= 0) list.splice(i, 1);
+          if (list.length === 0) this._waitingByLane.delete(lane);
+        }
+        entry.abort(makeAbortErr());
+      }
+    };
+
+    options?.signal?.addEventListener("abort", onCancel, { once: true });
+
+    if (!this._activeByLane.has(lane)) {
+      start();
+    } else {
+      let list = this._waitingByLane.get(lane);
+      if (!list) {
+        list = [];
+        this._waitingByLane.set(lane, list);
+      }
+      list.push(entry);
+    }
+
+    return { promise, cancel: onCancel };
+  }
+
+  cancelLane(lane: OperationLane): boolean {
+    let cancelledAny = false;
+    const queued = this._waitingByLane.get(lane);
+    if (queued && queued.length > 0) {
+      this._waitingByLane.delete(lane);
+      for (const entry of queued) {
+        cancelledAny = true;
+        entry.controller.abort();
+        const err = new Error(`Operation cancelled: ${entry.operationId}`);
+        err.name = "AbortError";
+        entry.abort(err);
+      }
+    }
+    const active = this._activeByLane.get(lane);
+    if (active) {
+      cancelledAny = true;
+      active.stop();
+    }
+    return cancelledAny;
+  }
+
+  cancelAll(): void {
+    const lanes = new Set<OperationLane>([
+      ...this._activeByLane.keys(),
+      ...this._waitingByLane.keys(),
+    ]);
+    for (const lane of lanes) {
+      this.cancelLane(lane);
+    }
+  }
+
+  private _pumpLane(lane: OperationLane): void {
+    if (this._activeByLane.has(lane)) return;
+    const list = this._waitingByLane.get(lane);
+    if (!list || list.length === 0) return;
+    const next = list.shift()!;
+    if (list.length === 0) this._waitingByLane.delete(lane);
+    next.start();
+  }
 }
 
 export interface SetupArgs {
@@ -1516,15 +1862,19 @@ export function unwrapMatches(raw: unknown): SearchResult[] {
   if (Array.isArray(parsed)) return parsed as SearchResult[];
   return [];
 }
+const MAX_CACHE_ENTRIES = 256;
+
 export class PaperForgeClient {
   private readonly _transport: Transport;
   private readonly _clock: () => number;
 
   private _epoch = 0;
+  private _globalEpoch = 0;
+  private readonly _tagEpochs = new Map<string, number>();
   private readonly _cache = new Map<string, CacheEntry<unknown>>();
   private readonly _inFlightReads = new Map<string, InFlightRead<unknown>>();
 
-  private _activeOperation: ActiveOperation | null = null;
+  readonly operationQueue = new OperationQueue();
   private _lastRetrievalMeta: RetrievalMetaDto | null = null;
 
   private readonly _syncBlockReason?: () => string | null;
@@ -1542,11 +1892,63 @@ export class PaperForgeClient {
     return this._epoch;
   }
 
-  /** Invalidate memory cache and advance epoch to discard in-flight reads. */
-  invalidateCache(): void {
+  private _tagsMatch(
+    entryTags: ReadonlySet<string>,
+    targetTags: ReadonlySet<string>
+  ): boolean {
+    for (const tag of targetTags) {
+      if (entryTags.has(tag)) return true;
+    }
+    return false;
+  }
+
+  private _isEntryFresh(
+    globalEpoch: number,
+    tagEpochs: ReadonlyMap<string, number>
+  ): boolean {
+    if (globalEpoch !== this._globalEpoch) return false;
+    for (const [tag, ver] of tagEpochs.entries()) {
+      if ((this._tagEpochs.get(tag) ?? 0) !== ver) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Invalidate memory cache and advance epoch to discard stale in-flight reads.
+   * When `tags` is provided and non-empty, performs tag-scoped invalidation so
+   * unrelated expensive caches (e.g. 25–145s `probe:*` and `action:list`) stay
+   * warm. When omitted, clears the entire cache.
+   */
+  invalidateCache(tags?: readonly string[]): void {
     this._epoch++;
-    this._cache.clear();
-    this._inFlightReads.clear();
+    if (!tags || tags.length === 0) {
+      this._globalEpoch++;
+      this._cache.clear();
+      this._inFlightReads.clear();
+      return;
+    }
+    const targetTags = new Set(
+      tags.map((t) => String(t || "").trim()).filter(Boolean)
+    );
+    if (targetTags.size === 0) return;
+    for (const tag of targetTags) {
+      this._tagEpochs.set(tag, (this._tagEpochs.get(tag) ?? 0) + 1);
+    }
+    for (const [key, entry] of [...this._cache.entries()]) {
+      if (this._tagsMatch(entry.tags, targetTags)) {
+        this._cache.delete(key);
+      }
+    }
+    for (const [key, entry] of [...this._inFlightReads.entries()]) {
+      if (this._tagsMatch(entry.tags, targetTags)) {
+        this._inFlightReads.delete(key);
+      }
+    }
+  }
+
+  /** Tag-scoped cache invalidation helper (never nukes unrelated probe caches). */
+  invalidateTags(tags: readonly string[]): void {
+    this.invalidateCache(tags);
   }
 
   /** Evict cached reads scoped to a single paper without clearing global probes. */
@@ -1556,17 +1958,28 @@ export class PaperForgeClient {
       this.invalidateCache();
       return;
     }
+    this._epoch++;
+    const paperTag = `paper:${clean}`;
+    this._tagEpochs.set(paperTag, (this._tagEpochs.get(paperTag) ?? 0) + 1);
     const candidates = new Set<string>([
       `paper-status:${clean}`,
       `paper-context:${clean}`,
     ]);
-    for (const key of [...this._cache.keys()]) {
-      if (candidates.has(key) || key.includes(`:${clean}:`)) {
+    for (const [key, entry] of [...this._cache.entries()]) {
+      if (
+        candidates.has(key) ||
+        key.includes(`:${clean}:`) ||
+        entry.tags.has(paperTag)
+      ) {
         this._cache.delete(key);
       }
     }
-    for (const key of [...this._inFlightReads.keys()]) {
-      if (candidates.has(key) || key.includes(`:${clean}:`)) {
+    for (const [key, entry] of [...this._inFlightReads.entries()]) {
+      if (
+        candidates.has(key) ||
+        key.includes(`:${clean}:`) ||
+        entry.tags.has(paperTag)
+      ) {
         this._inFlightReads.delete(key);
       }
     }
@@ -1574,43 +1987,69 @@ export class PaperForgeClient {
 
   /**
    * Internal cached read engine:
-   * 1. Returns fresh cached value if epoch matches and not expired.
-   * 2. Merges concurrent in-flight reads for the same key and epoch.
-   * 3. Anti-resurrection guard: discards late reads that cross an epoch boundary.
+   * 1. Returns fresh cached value if global + tag epochs match and not expired.
+   * 2. Merges concurrent in-flight reads for the same key and epoch snapshot.
+   * 3. Anti-resurrection guard: discards late reads that cross a matching epoch boundary.
+   * 4. Bounded LRU eviction (MAX_CACHE_ENTRIES) prevents unbounded Map growth.
    */
   private async _cachedRead<T>(
     key: string,
     ttlMs: number,
-    fetcher: () => Promise<T>
+    fetcher: () => Promise<T>,
+    tags: readonly string[] = []
   ): Promise<T> {
     const now = this._clock();
 
     // 1. Check memory cache
     const cached = this._cache.get(key) as CacheEntry<T> | undefined;
-    if (cached && cached.epoch === this._epoch && cached.expiresAt > now) {
+    if (
+      cached &&
+      cached.expiresAt > now &&
+      this._isEntryFresh(cached.globalEpoch, cached.tagEpochs)
+    ) {
+      // Refresh LRU position on hit
+      this._cache.delete(key);
+      this._cache.set(key, cached);
       return cached.data;
+    }
+    if (cached) {
+      this._cache.delete(key);
     }
 
     // 2. Check in-flight read
     const inFlight = this._inFlightReads.get(key) as
       | InFlightRead<T>
       | undefined;
-    if (inFlight && inFlight.epoch === this._epoch) {
+    if (
+      inFlight &&
+      this._isEntryFresh(inFlight.globalEpoch, inFlight.tagEpochs)
+    ) {
       return inFlight.promise;
     }
 
-    // 3. Initiate fresh read tagged with request epoch
-    const reqEpoch = this._epoch;
+    // 3. Initiate fresh read tagged with global + per-tag epoch snapshot
+    const reqGlobalEpoch = this._globalEpoch;
+    const tagSet = new Set<string>(tags.filter(Boolean));
+    const reqTagEpochs = new Map<string, number>();
+    for (const tag of tagSet) {
+      reqTagEpochs.set(tag, this._tagEpochs.get(tag) ?? 0);
+    }
     let inFlightEntry: InFlightRead<T> | undefined = undefined;
     const promise = (async (): Promise<T> => {
       try {
         const data = await fetcher();
-        // Anti-resurrection guard: only cache if no mutation occurred during fetch
-        if (this._epoch === reqEpoch) {
+        // Anti-resurrection guard: only cache if neither global nor any matching tag mutated during fetch
+        if (this._isEntryFresh(reqGlobalEpoch, reqTagEpochs)) {
+          if (this._cache.size >= MAX_CACHE_ENTRIES && !this._cache.has(key)) {
+            const oldestKey = this._cache.keys().next().value;
+            if (oldestKey !== undefined) this._cache.delete(oldestKey);
+          }
           this._cache.set(key, {
             data,
             expiresAt: this._clock() + ttlMs,
-            epoch: reqEpoch,
+            globalEpoch: reqGlobalEpoch,
+            tags: tagSet,
+            tagEpochs: reqTagEpochs,
           });
         }
         return data;
@@ -1621,16 +2060,28 @@ export class PaperForgeClient {
       }
     })();
 
-    inFlightEntry = { promise, epoch: reqEpoch };
+    inFlightEntry = {
+      promise,
+      globalEpoch: reqGlobalEpoch,
+      tags: tagSet,
+      tagEpochs: reqTagEpochs,
+    };
     this._inFlightReads.set(key, inFlightEntry);
     return promise;
   }
 
-  // ── Operation Lock & Execution Ownership ──────────────────────────────────
+  // ── Lane-Scoped OperationQueue & Execution Ownership ──────────────────────
 
-  /** Whether this client instance currently owns an active streaming operation. */
-  isOperationActive(): boolean {
-    return this._activeOperation !== null;
+  /** Whether this client currently owns an active streaming operation (optionally scoped to a lane). */
+  isOperationActive(lane?: OperationLane): boolean {
+    return lane
+      ? this.operationQueue.isLaneActive(lane)
+      : this.operationQueue.isAnyActive();
+  }
+
+  /** Whether a specific resource lane is currently busy. */
+  isLaneActive(lane: OperationLane): boolean {
+    return this.operationQueue.isLaneActive(lane);
   }
 
   /** Last completed streamed operation (child stderr/exit code/events), for
@@ -1638,47 +2089,62 @@ export class PaperForgeClient {
    * The CLI's job files are the durable record; this is the process view. */
   lastStreamDiagnostics: StreamDiagnostics | null = null;
 
-  /** Operation ID of the currently active long task, or null if idle. */
+  /** Operation ID of the most recently started active long task, or null if idle. */
   get activeOperationId(): string | null {
-    return this._activeOperation?.operationId ?? null;
+    return this.operationQueue.getActiveOperation()?.operationId ?? null;
   }
 
-  /** Send cooperative cancellation signal to the active operation. */
-  cancelActiveOperation(): void {
-    if (this._activeOperation) {
-      this._activeOperation.stop();
+  /** Map of active lane -> operationId for all currently executing lanes. */
+  getActiveOperationIds(): Partial<Record<OperationLane, string>> {
+    const out: Partial<Record<OperationLane, string>> = {};
+    for (const op of this.operationQueue.getActiveOperations()) {
+      out[op.lane] = op.operationId;
+    }
+    return out;
+  }
+
+  /** Send cooperative cancellation signal to a specific lane or all active operations. */
+  cancelActiveOperation(lane?: OperationLane): void {
+    if (lane) {
+      this.operationQueue.cancelLane(lane);
+    } else {
+      this.operationQueue.cancelAll();
     }
   }
 
   /**
-   * Start a long-running streaming operation with mutual-exclusion lock.
-   * Lock releases on all terminal states (result, error, cancelled, EOF, exception).
+   * Enqueue a cancellable operation on a resource lane. Interactive `"read"`
+   * operations run concurrently with active background OCR/embed streams,
+   * while writes within the same mutating lane serialize FIFO.
+   */
+  enqueueLaneOperation<T>(
+    lane: OperationLane,
+    operationId: string,
+    runner: (signal: AbortSignal) => Promise<T>,
+    options?: { signal?: AbortSignal }
+  ): { promise: Promise<T>; cancel: () => void } {
+    return this.operationQueue.enqueue(lane, operationId, runner, options);
+  }
+
+  /**
+   * Start a long-running streaming operation scoped to its resource lane.
+   * Same-lane contention is rejected; distinct lanes & interactive reads run
+   * concurrently. Slot releases deterministically on all terminal states.
    */
   streamOperation(
     operationId: string,
     argv: string[],
-    options?: StreamOptions
+    options?: StreamOptions & { lane?: OperationLane }
   ): StreamHandle {
-    if (this._activeOperation) {
+    const lane = options?.lane ?? resolveOperationLane(operationId, argv);
+    if (this.operationQueue.isLaneActive(lane)) {
+      const existing = this.operationQueue.getActiveOperation(lane);
       throw new Error(
-        `Another operation is already active: ${this._activeOperation.operationId}`
+        `Another operation is already active in lane "${lane}": ${existing?.operationId ?? lane}`
       );
     }
 
     const rawHandle = this._transport.stream(argv, options);
-    const queue = new AsyncEventQueue<any>();
-
-    // Forward events through wrapped queue
-    (async () => {
-      try {
-        for await (const ev of rawHandle.events) {
-          queue.push(ev);
-        }
-        queue.finish();
-      } catch (err: any) {
-        queue.fail(err);
-      }
-    })();
 
     const streamStartedAt = Date.now();
     traceRecord({
@@ -1687,8 +2153,10 @@ export class PaperForgeClient {
       op: `${operationId} ${commandIdentity(argv)}`,
       ok: undefined,
       epoch: this._epoch,
-      detail: "start",
+      detail: `start lane=${lane}`,
     });
+
+    let activeEntry!: ActiveOperation;
     const wrappedOutcome = (async (): Promise<LongTaskOutcome> => {
       try {
         const outcome = await rawHandle.outcome;
@@ -1731,10 +2199,6 @@ export class PaperForgeClient {
         return outcome;
       } catch (err: unknown) {
         const code = rejectionCode(err) ?? "transport_error";
-        // The transport-level promise can reject (spawn/stream teardown).
-        // Keep the failure reachable from the diagnostics surface, and emit
-        // the single stream terminal record (fixed metadata only; a
-        // user-cancelled stream is an expected state, never an error).
         this.lastStreamDiagnostics = {
           operationId,
           argv,
@@ -1766,21 +2230,29 @@ export class PaperForgeClient {
         });
         throw err;
       } finally {
-        // Deterministic release across all outcomes!
-        this._activeOperation = null;
-        // Mutations bump epoch and clear cache
-        this.invalidateCache();
+        // Deterministic lane release across all outcomes!
+        this.operationQueue.releaseStreamSlot(lane, activeEntry);
+        // Tag-scoped cache invalidation so unrelated probe caches stay warm
+        const tags = invalidationTagsForOperation(operationId, argv);
+        if (tags === undefined) {
+          this.invalidateCache();
+        } else if (tags.length > 0) {
+          this.invalidateCache(tags);
+        }
       }
     })();
 
-    this._activeOperation = {
+    activeEntry = {
       operationId,
+      lane,
       stop: rawHandle.stop,
       outcome: wrappedOutcome,
     };
+    this.operationQueue.acquireStreamSlot(lane, activeEntry);
 
     return {
-      events: queue,
+      // Return rawHandle.events directly (eliminates redundant second AsyncEventQueue copy)
+      events: rawHandle.events,
       stop: rawHandle.stop,
       outcome: wrappedOutcome,
     };
@@ -1813,15 +2285,20 @@ export class PaperForgeClient {
       );
     }
     const cacheKey = `probe:${module}:${options?.expectedVersion ?? ""}:${options?.minEngineVersion ?? ""}:${options?.lastOperationExitCode ?? ""}`;
-    return this._cachedRead(cacheKey, 60000, async () => {
-      return this._executePfResult<ProbeEnvelope>(
-        ["probe", module, "--json", ...extraArgs],
-        // A module probe walks every paper's lineage (measured: 25s on a
-        // 969-paper vault, plus cold-import cost on the first run after an
-        // install) — the 120s default reported a false failure there.
-        { timeoutMs: 300000 }
-      );
-    });
+    return this._cachedRead(
+      cacheKey,
+      60000,
+      async () => {
+        return this._executePfResult<ProbeEnvelope>(
+          ["probe", module, "--json", ...extraArgs],
+          // A module probe walks every paper's lineage (measured: 25s on a
+          // 969-paper vault, plus cold-import cost on the first run after an
+          // install) — the 120s default reported a false failure there.
+          { timeoutMs: 300000 }
+        );
+      },
+      ["probe", `probe:${module}`]
+    );
   }
 
   async probeAll(options?: {
@@ -1836,16 +2313,21 @@ export class PaperForgeClient {
       extraArgs.push("--min-engine-version", options.minEngineVersion);
     }
     const cacheKey = `probe:all:${options?.expectedVersion ?? ""}:${options?.minEngineVersion ?? ""}`;
-    return this._cachedRead(cacheKey, 60000, async () => {
-      return this._executePfResult<ProbeAllEnvelope>(
-        ["probe", "all", "--json", ...extraArgs],
-        // `probe all` walks every module's lineage in one process.  Measured
-        // 145s on a 969-paper vault with a fresh venv (bytecode compilation
-        // dominates), so the old 120s default reported a false "检测失败"
-        // for every module — the module probe got this budget already.
-        { timeoutMs: 300000 }
-      );
-    });
+    return this._cachedRead(
+      cacheKey,
+      60000,
+      async () => {
+        return this._executePfResult<ProbeAllEnvelope>(
+          ["probe", "all", "--json", ...extraArgs],
+          // `probe all` walks every module's lineage in one process.  Measured
+          // 145s on a 969-paper vault with a fresh venv (bytecode compilation
+          // dominates), so the old 120s default reported a false "检测失败"
+          // for every module — the module probe got this budget already.
+          { timeoutMs: 300000 }
+        );
+      },
+      ["probe", "probe:all"]
+    );
   }
   /** Read managed runtime health without resolving or reading a Vault.
    *
@@ -1922,7 +2404,8 @@ export class PaperForgeClient {
         argv.push("--json");
         const raw = await this._executeRaw(argv);
         return JSON.parse(raw);
-      }
+      },
+      ["reconcile", "probe", ...(keys ?? []).map((k) => `paper:${k}`)]
     );
   }
 
@@ -2232,14 +2715,22 @@ export class PaperForgeClient {
   }
 
   async embedStatus(): Promise<EmbedStatusData> {
-    return this._cachedRead("embed:status", 30000, async () =>
-      this._executePfResult<EmbedStatusData>(["embed", "status", "--json"])
+    return this._cachedRead(
+      "embed:status",
+      30000,
+      async () =>
+        this._executePfResult<EmbedStatusData>(["embed", "status", "--json"]),
+      ["embed", "probe:memory"]
     );
   }
 
   async memoryStatus(): Promise<MemoryDetailData> {
-    return this._cachedRead("memory:status", 30000, async () =>
-      this._executePfResult<MemoryDetailData>(["memory", "status", "--json"])
+    return this._cachedRead(
+      "memory:status",
+      30000,
+      async () =>
+        this._executePfResult<MemoryDetailData>(["memory", "status", "--json"]),
+      ["memory", "probe:memory"]
     );
   }
 
@@ -2248,12 +2739,17 @@ export class PaperForgeClient {
   async credentialAvailable(
     service: "embedding" | "ocr" | "easyscholar"
   ): Promise<boolean> {
-    return this._cachedRead(`auth-status:${service}`, 60000, async () => {
-      const data = await this._executePfResult<{
-        credentials?: Array<{ state?: string }>;
-      }>(["auth", "status", service, "--json"]);
-      return data.credentials?.some((c) => c.state === "available") ?? false;
-    });
+    return this._cachedRead(
+      `auth-status:${service}`,
+      60000,
+      async () => {
+        const data = await this._executePfResult<{
+          credentials?: Array<{ state?: string }>;
+        }>(["auth", "status", service, "--json"]);
+        return data.credentials?.some((c) => c.state === "available") ?? false;
+      },
+      ["auth", `auth:${service}`]
+    );
   }
 
   /** #173/C1: `paperforge auth set <kind> --stdin` — the secret travels
@@ -2486,11 +2982,15 @@ export class PaperForgeClient {
   async storageReport(refresh = false): Promise<Record<string, unknown>> {
     const argv = ["storage", "report", "--json"];
     if (refresh) argv.splice(2, 0, "--refresh");
-    if (refresh) this.invalidateCache();
-    return this._cachedRead("storage:report", 30000, async () =>
-      this._executePfResult<Record<string, unknown>>(argv, {
-        timeoutMs: 120000,
-      })
+    if (refresh) this.invalidateTags(["storage"]);
+    return this._cachedRead(
+      "storage:report",
+      30000,
+      async () =>
+        this._executePfResult<Record<string, unknown>>(argv, {
+          timeoutMs: 120000,
+        }),
+      ["storage"]
     );
   }
 
@@ -2506,7 +3006,7 @@ export class PaperForgeClient {
         timeoutMs: 300000,
       });
     } finally {
-      if (apply) this.invalidateCache();
+      if (apply) this.invalidateTags(["storage", "library", "ocr"]);
     }
   }
 
@@ -2531,7 +3031,7 @@ export class PaperForgeClient {
         timeoutMs: 120000,
       });
     } finally {
-      this.invalidateCache();
+      this.invalidateTags(["storage", "library", "ocr"]);
     }
   }
 
@@ -2542,7 +3042,7 @@ export class PaperForgeClient {
         { timeoutMs: 60000 }
       );
     } finally {
-      this.invalidateCache();
+      this.invalidateTags(["storage", "library", "ocr"]);
     }
   }
 
@@ -2559,7 +3059,7 @@ export class PaperForgeClient {
         timeoutMs: 300000,
       });
     } finally {
-      if (apply) this.invalidateCache();
+      if (apply) this.invalidateTags(["storage", "ocr"]);
     }
   }
 
@@ -2574,7 +3074,7 @@ export class PaperForgeClient {
         timeoutMs: 180000,
       });
     } finally {
-      if (apply) this.invalidateCache();
+      if (apply) this.invalidateTags(["storage"]);
     }
   }
 
@@ -2585,7 +3085,7 @@ export class PaperForgeClient {
         timeoutMs: 600000,
       });
     } finally {
-      this.invalidateCache();
+      this.invalidateTags(["embed", "memory", "retrieve", "probe:memory"]);
     }
   }
 
@@ -2705,7 +3205,7 @@ export class PaperForgeClient {
         provenance_persisted: data?.provenance_persisted === true,
       };
     } finally {
-      this.invalidateCache();
+      this.invalidateTags([`paper:${key}`, "ocr", "library"]);
     }
   }
 
@@ -2723,7 +3223,7 @@ export class PaperForgeClient {
         provenance_cleared: data?.provenance_cleared === true,
       };
     } finally {
-      this.invalidateCache();
+      this.invalidateTags([`paper:${key}`, "ocr", "library"]);
     }
   }
 
@@ -2751,10 +3251,9 @@ export class PaperForgeClient {
       ]);
       return { changed: data?.changed === true };
     } finally {
-      // Frozen client-core invariant: an authority mutation settles by
-      // advancing the epoch — stale in-flight reads (probe/reconcile/
-      // action descriptors) can never resurrect across the boundary.
-      this.invalidateCache();
+      // Tag-scoped invalidation: advances epoch & evicts this paper's cached
+      // status + OCR queue without nuking 25–145s global probe caches.
+      this.invalidateTags([`paper:${key}`, "ocr", "library"]);
     }
   }
 
@@ -2823,23 +3322,33 @@ export class PaperForgeClient {
   }
 
   async listActions(): Promise<ActionDescriptor[]> {
-    return this._cachedRead("action:list", 300000, async () => {
-      const data = await this._executePfResult<{
-        actions?: ActionDescriptor[];
-      }>(["action", "list", "--json"]);
-      return Array.isArray(data?.actions) ? data.actions : [];
-    });
+    return this._cachedRead(
+      "action:list",
+      300000,
+      async () => {
+        const data = await this._executePfResult<{
+          actions?: ActionDescriptor[];
+        }>(["action", "list", "--json"]);
+        return Array.isArray(data?.actions) ? data.actions : [];
+      },
+      ["action"]
+    );
   }
 
   async describeAction(actionId: string): Promise<ActionDescriptor> {
-    return this._cachedRead(`action:describe:${actionId}`, 300000, async () => {
-      return this._executePfResult<ActionDescriptor>([
-        "action",
-        "describe",
-        actionId,
-        "--json",
-      ]);
-    });
+    return this._cachedRead(
+      `action:describe:${actionId}`,
+      300000,
+      async () => {
+        return this._executePfResult<ActionDescriptor>([
+          "action",
+          "describe",
+          actionId,
+          "--json",
+        ]);
+      },
+      ["action", `action:${actionId}`]
+    );
   }
 
   async preflightAction(
@@ -2907,8 +3416,9 @@ export class PaperForgeClient {
     } else {
       desc = await this.describeAction(req.action_id);
     }
+    const actionLane = resolveOperationLane(req.action_id);
     const localBusy =
-      desc?.execution_mode === "stream" && this.isOperationActive();
+      desc?.execution_mode === "stream" && this.isOperationActive(actionLane);
     if (
       localBusy ||
       (desc?.availability && desc.availability !== ACTION_AVAILABLE)
@@ -3130,7 +3640,12 @@ export class PaperForgeClient {
         exitCode: exitNum,
       };
     } finally {
-      this.invalidateCache();
+      const tags = invalidationTagsForOperation(req.action_id, argv);
+      if (tags === undefined) {
+        this.invalidateCache();
+      } else if (tags.length > 0) {
+        this.invalidateTags(tags);
+      }
     }
   }
 
@@ -3169,7 +3684,15 @@ export class PaperForgeClient {
     try {
       return await this._executePfResult(argv, { timeoutMs: 300_000 }, false);
     } finally {
-      this.invalidateCache();
+      if (!dryRun) {
+        this.invalidateTags([
+          "library",
+          "search",
+          "ocr",
+          "probe:library",
+          "probe:all",
+        ]);
+      }
     }
   }
 
@@ -3260,18 +3783,23 @@ export class PaperForgeClient {
     const limit = opts.limit ?? 20;
     const cleanQuery = query.trim();
     const cacheKey = `search:${cleanQuery}:${limit}`;
-    return this._cachedRead(cacheKey, 30000, async () => {
-      // Structured path: PFResult rejections keep code/data for the
-      // dashboard card mapping; unwrapMatches still parses the data shape.
-      const data = await this._executePfResult<unknown>([
-        "search",
-        cleanQuery,
-        "--limit",
-        String(limit),
-        "--json",
-      ]);
-      return unwrapMatches({ data });
-    });
+    return this._cachedRead(
+      cacheKey,
+      30000,
+      async () => {
+        // Structured path: PFResult rejections keep code/data for the
+        // dashboard card mapping; unwrapMatches still parses the data shape.
+        const data = await this._executePfResult<unknown>([
+          "search",
+          cleanQuery,
+          "--limit",
+          String(limit),
+          "--json",
+        ]);
+        return unwrapMatches({ data });
+      },
+      ["search", "library"]
+    );
   }
 
   getLastRetrievalMeta(): RetrievalMetaDto | null {
@@ -3306,21 +3834,26 @@ export class PaperForgeClient {
     }
     const cacheKey = `retrieve:${cleanQuery}:${limit}:${offset}:${deep}:${paper}:${domain}:${expand}:${evidenceType}`;
     const runFetch = async () => {
-      const bundle = await this._cachedRead(cacheKey, 30000, async () => {
-        const argv = ["retrieve", cleanQuery, "--limit", String(limit)];
-        if (offset > 0) argv.push("--offset", String(offset));
-        if (deep) argv.push("--deep");
-        if (paper) argv.push("--paper", paper);
-        if (domain) argv.push("--domain", domain);
-        if (!expand) argv.push("--no-expand");
-        if (evidenceType !== "all") argv.push("--evidence-type", evidenceType);
-        argv.push("--json");
-        const data = await this._executePfResult<unknown>(argv);
-        return {
-          matches: unwrapMatches({ data }) as EvidenceResultDto[],
-          meta: parseRetrievalMeta(data),
-        };
-      });
+      const bundle = await this._cachedRead(
+        cacheKey,
+        30000,
+        async () => {
+          const argv = ["retrieve", cleanQuery, "--limit", String(limit)];
+          if (offset > 0) argv.push("--offset", String(offset));
+          if (deep) argv.push("--deep");
+          if (paper) argv.push("--paper", paper);
+          if (domain) argv.push("--domain", domain);
+          if (!expand) argv.push("--no-expand");
+          if (evidenceType !== "all") argv.push("--evidence-type", evidenceType);
+          argv.push("--json");
+          const data = await this._executePfResult<unknown>(argv);
+          return {
+            matches: unwrapMatches({ data }) as EvidenceResultDto[],
+            meta: parseRetrievalMeta(data),
+          };
+        },
+        ["retrieve", "embed", "memory", ...(paper ? [`paper:${paper}`] : [])]
+      );
       this._lastRetrievalMeta = bundle.meta;
       return bundle.matches;
     };
@@ -3442,22 +3975,32 @@ export class PaperForgeClient {
   }
 
   async paperStatus(query: string): Promise<PaperStatusDTO> {
-    return this._cachedRead(`paper-status:${query}`, 30000, async () => {
-      const raw = await this._executeRaw(["paper-status", query, "--json"]);
-      return JSON.parse(raw) as PaperStatusDTO;
-    });
+    return this._cachedRead(
+      `paper-status:${query}`,
+      30000,
+      async () => {
+        const raw = await this._executeRaw(["paper-status", query, "--json"]);
+        return JSON.parse(raw) as PaperStatusDTO;
+      },
+      [`paper:${query}`, "library"]
+    );
   }
 
   async queryOcrPapers(keys?: string[]): Promise<OcrPaperRow[]> {
     const sortedKeys = keys ? [...keys].sort() : [];
     const keyPart = sortedKeys.join(",");
-    return this._cachedRead(`ocr-papers:${keyPart}`, 10000, async () => {
-      const argv = ["ocr", "list", "--json"];
-      if (sortedKeys.length > 0) {
-        argv.push("--keys", ...sortedKeys);
-      }
-      return ocrRowsFromPayload(await this._executePfResult(argv));
-    });
+    return this._cachedRead(
+      `ocr-papers:${keyPart}`,
+      10000,
+      async () => {
+        const argv = ["ocr", "list", "--json"];
+        if (sortedKeys.length > 0) {
+          argv.push("--keys", ...sortedKeys);
+        }
+        return ocrRowsFromPayload(await this._executePfResult(argv));
+      },
+      ["ocr", "library", ...sortedKeys.map((k) => `paper:${k}`)]
+    );
   }
 
   // ── 6. Authority Actions (Render Quality) ──────────────────────────────────

@@ -3,6 +3,7 @@
  * Mirrors `cellplanner-replica/prototypes/mygo-run/internal/uikit/kit/side_peek.go`.
  */
 
+import { t } from "../i18n";
 import { createPfIconBtn, setPfIcon, type PfIconName } from "../views/icons";
 import { applyElevation } from "./elevation";
 import type { LayerStack } from "./layer-stack";
@@ -124,7 +125,8 @@ export class SidePeekController {
     const scrim = doc.createElement("button");
     scrim.type = "button";
     scrim.className = "pf-kit-sidepeek-scrim";
-    scrim.setAttribute("aria-label", "关闭侧滑详情");
+    scrim.tabIndex = -1;
+    scrim.setAttribute("aria-label", t("uikit_sidepeek_close_scrim"));
     scrim.addEventListener("click", () => this.close());
     root.appendChild(scrim);
 
@@ -167,7 +169,7 @@ export class SidePeekController {
 
     const closeBtn = createPfIconBtn(header, {
       icon: "x",
-      label: "关闭侧滑面板",
+      label: t("uikit_sidepeek_close_panel"),
       size: 15,
       cls: "pf-kit-sidepeek-close",
     });
@@ -190,9 +192,36 @@ export class SidePeekController {
     this._hostEl.appendChild(root);
     this._rootEl = root;
 
-    const firstFocusable = panel.querySelector<HTMLElement>(
-      'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
-    );
+    const focusableSelector =
+      'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+    // Focus trap inside modal side-peek drawer so Tab / Shift+Tab cannot escape behind scrim
+    panel.addEventListener("keydown", (ev: KeyboardEvent) => {
+      if (ev.key !== "Tab") return;
+      const focusables = Array.from(
+        panel.querySelectorAll<HTMLElement>(focusableSelector)
+      ).filter((el) => !el.hasAttribute("disabled") && el.tabIndex !== -1);
+      if (focusables.length === 0) {
+        ev.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = doc.activeElement as HTMLElement | null;
+      if (ev.shiftKey) {
+        if (!active || active === first || !panel.contains(active)) {
+          ev.preventDefault();
+          last.focus();
+        }
+      } else {
+        if (!active || active === last || !panel.contains(active)) {
+          ev.preventDefault();
+          first.focus();
+        }
+      }
+    });
+
+    const firstFocusable = panel.querySelector<HTMLElement>(focusableSelector);
     if (firstFocusable && typeof firstFocusable.focus === "function") {
       try {
         firstFocusable.focus();

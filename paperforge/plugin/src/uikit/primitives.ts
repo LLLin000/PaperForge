@@ -6,6 +6,7 @@
  * - renderInlineBanner / renderEmptyState / renderBadge / renderHoldToConfirm
  */
 
+import { t } from "../i18n";
 import { setPfIcon, type PfIconName } from "../views/icons";
 import { applyElevation, applyFocusRing } from "./elevation";
 
@@ -33,7 +34,13 @@ export function renderListItem(
   const base = doc.createElement(
     opts.onClick && !opts.renderHoverEnd ? "button" : "div"
   );
-  if (base instanceof HTMLButtonElement) base.type = "button";
+  if (base instanceof HTMLButtonElement) {
+    base.type = "button";
+  } else if (opts.onClick) {
+    base.setAttribute("role", "button");
+    base.tabIndex = opts.disabled ? -1 : 0;
+    if (opts.disabled) base.setAttribute("aria-disabled", "true");
+  }
   const row = base as HTMLButtonElement;
   row.className = "pf-kit-list-item";
   if (opts.selected) row.classList.add("is-selected");
@@ -98,6 +105,15 @@ export function renderListItem(
 
   if (!opts.disabled && opts.onClick) {
     row.addEventListener("click", opts.onClick);
+    if (!(base instanceof HTMLButtonElement)) {
+      row.addEventListener("keydown", (ev: KeyboardEvent) => {
+        if (ev.target !== row) return;
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          opts.onClick?.();
+        }
+      });
+    }
   }
   parent.appendChild(row);
   return row;
@@ -337,6 +353,7 @@ export function renderHoldToConfirm(
   let resetTimer: ReturnType<typeof setTimeout> | undefined;
   let startAt = 0;
   let active = false;
+  let wasConnectedAtStart = false;
   let capturedPointerId: number | null = null;
 
   const resetVisual = () => {
@@ -374,6 +391,10 @@ export function renderHoldToConfirm(
 
   const step = () => {
     if (!active) return;
+    if ((wasConnectedAtStart && !btn.isConnected) || !btn.parentElement) {
+      cancelHold();
+      return;
+    }
     const elapsed = Date.now() - startAt;
     const ratio = Math.min(1, Math.max(0, elapsed / durationMs));
     fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
@@ -387,7 +408,7 @@ export function renderHoldToConfirm(
       btn.disabled = true;
       setHoldScale(fill, 1);
       btn.dataset.holdProgress = "100";
-      lbl.textContent = opts.confirmedLabel || "已确认";
+      lbl.textContent = opts.confirmedLabel || t("uikit_hold_confirmed");
       clearTimeout(resetTimer);
       let res: unknown;
       try {
@@ -412,6 +433,7 @@ export function renderHoldToConfirm(
   const startHold = (pointerId?: number) => {
     if (active || btn.disabled) return;
     active = true;
+    wasConnectedAtStart = btn.isConnected;
     startAt = Date.now();
     if (btn.offsetWidth > 0) {
       btn.style.minWidth = `${btn.offsetWidth}px`;
@@ -447,6 +469,18 @@ export function renderHoldToConfirm(
     if (capturedPointerId === null) cancelHold();
   });
   btn.addEventListener("blur", cancelHold);
+  btn.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (ev.repeat) return;
+    if (ev.key === " " || ev.key === "Enter") {
+      ev.preventDefault();
+      startHold();
+    }
+  });
+  btn.addEventListener("keyup", (ev: KeyboardEvent) => {
+    if (ev.key === " " || ev.key === "Enter") {
+      cancelHold();
+    }
+  });
 
   parent.appendChild(btn);
   return btn;

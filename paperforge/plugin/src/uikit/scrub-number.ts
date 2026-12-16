@@ -4,6 +4,8 @@
  * Mirrors `cellplanner-replica/prototypes/mygo-run/internal/uikit/kit/scrub_number.go`.
  */
 
+import { t } from "../i18n";
+
 export interface ScrubNumberOptions {
   label: string;
   unit?: string;
@@ -63,7 +65,7 @@ export function renderScrubNumber(
   pill.className = "pf-kit-scrub-pill";
   pill.setAttribute(
     "aria-label",
-    `${opts.label}: 拖拽横向微调数值（Shift 精细 / Ctrl 快速），点击精确输入`
+    t("uikit_scrub_aria_hint").replace("{label}", opts.label)
   );
 
   const labelSpan = doc.createElement("span");

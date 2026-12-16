@@ -1895,6 +1895,18 @@ const LANG: Record<string, Record<string, string>> = {
     pdf_toc_index_hint:
       "Index this paper to unlock structured sections and one-click Figure/Table jump",
     pdf_toc_index_btn: "Index This Paper",
+    uikit_filter_search_placeholder: "Search or filter…",
+    uikit_filter_add: "+ Filter",
+    uikit_filter_popover_title: "Filter Conditions",
+    uikit_filter_remove_pill: "Click to remove filter",
+    uikit_filter_clear: "Clear filters",
+    uikit_toast_undo: "Undo",
+    uikit_toast_close: "Dismiss notification",
+    uikit_sidepeek_close_scrim: "Close detail drawer",
+    uikit_sidepeek_close_panel: "Close side panel",
+    uikit_scrub_aria_hint:
+      "{label}: drag horizontally to adjust (Shift for fine, Ctrl for fast), click to enter exact value",
+    uikit_hold_confirmed: "Confirmed",
   },
   zh: {
     record_save: "保存研究记录",
@@ -3634,17 +3646,76 @@ const LANG: Record<string, Record<string, string>> = {
     pdf_toc_objects_heading: "图表目录",
     pdf_toc_index_hint: "建立索引后可自动解锁结构化章节目录与图表一键跳转",
     pdf_toc_index_btn: "为本篇建立索引",
+    uikit_filter_search_placeholder: "搜索或筛选条件…",
+    uikit_filter_add: "+ 筛选",
+    uikit_filter_popover_title: "组合条件筛选",
+    uikit_filter_remove_pill: "点击移除筛选条件",
+    uikit_filter_clear: "清空筛选",
+    uikit_toast_undo: "撤销",
+    uikit_toast_close: "关闭提示",
+    uikit_sidepeek_close_scrim: "关闭侧滑详情",
+    uikit_sidepeek_close_panel: "关闭侧滑面板",
+    uikit_scrub_aria_hint:
+      "{label}: 拖拽横向微调数值（Shift 精细 / Ctrl 快速），点击精确输入",
+    uikit_hold_confirmed: "已确认",
   },
 };
 
 export const I18N_DICTIONARIES = LANG;
 
-let T: Record<string, string> | null = null;
+export type LanguagePreference = "auto" | "en" | "zh";
 
-export function langFromApp(app: App): "zh" | "en" {
+const LANG_PREF_STORAGE_KEY = "paperforge:language-preference";
+
+let T: Record<string, string> | null = null;
+let _languagePreference: LanguagePreference | null = null;
+let _boundApp: App | null = null;
+
+function normalizeLanguagePreference(raw: unknown): LanguagePreference {
+  const s = String(raw ?? "")
+    .trim()
+    .toLowerCase();
+  if (s === "en" || s.startsWith("en-")) return "en";
+  if (s === "zh" || s.startsWith("zh-")) return "zh";
+  return "auto";
+}
+
+function readPersistedLanguagePreference(): LanguagePreference {
   try {
-    const vault = app.vault as unknown as Record<string, unknown>;
-    if (typeof vault.getConfig === "function") {
+    if (
+      typeof globalThis !== "undefined" &&
+      "localStorage" in globalThis &&
+      globalThis.localStorage &&
+      typeof globalThis.localStorage.getItem === "function"
+    ) {
+      const saved = globalThis.localStorage.getItem(LANG_PREF_STORAGE_KEY);
+      if (saved) return normalizeLanguagePreference(saved);
+    }
+  } catch {
+    // Ignore storage access errors in headless/private environments
+  }
+  return "auto";
+}
+
+function writePersistedLanguagePreference(pref: LanguagePreference): void {
+  try {
+    if (
+      typeof globalThis !== "undefined" &&
+      "localStorage" in globalThis &&
+      globalThis.localStorage &&
+      typeof globalThis.localStorage.setItem === "function"
+    ) {
+      globalThis.localStorage.setItem(LANG_PREF_STORAGE_KEY, pref);
+    }
+  } catch {
+    // Ignore storage write errors in headless/private environments
+  }
+}
+
+export function langFromApp(app?: App | null): "zh" | "en" {
+  try {
+    const vault = app?.vault as unknown as Record<string, unknown> | undefined;
+    if (vault && typeof vault.getConfig === "function") {
       const l = vault.getConfig("language") as string;
       if (l && String(l).startsWith("zh")) return "zh";
     }
@@ -3659,7 +3730,7 @@ export function langFromApp(app: App): "zh" | "en" {
   try {
     const appAny = app as unknown as {
       loadLocalStorage?: (key: string) => unknown;
-    };
+    } | null;
     if (typeof appAny?.loadLocalStorage === "function") {
       const l = appAny.loadLocalStorage("language");
       if (typeof l === "string" && l.startsWith("zh")) return "zh";
@@ -3672,15 +3743,58 @@ export function langFromApp(app: App): "zh" | "en" {
   return "en";
 }
 
+/** Return the active runtime language preference (`"auto" | "en" | "zh"`). */
+export function getLanguagePreference(): LanguagePreference {
+  if (_languagePreference === null) {
+    _languagePreference = readPersistedLanguagePreference();
+  }
+  return _languagePreference;
+}
+
+/**
+ * Set and persist the runtime language preference (`"auto" | "en" | "zh"`),
+ * immediately updating the active i18n dictionary and returning the resolved locale.
+ */
+export function setLanguagePreference(
+  pref: LanguagePreference,
+  app?: App
+): "en" | "zh" {
+  const normalized = normalizeLanguagePreference(pref);
+  _languagePreference = normalized;
+  if (app) _boundApp = app;
+  writePersistedLanguagePreference(normalized);
+  const resolved: "en" | "zh" =
+    normalized === "auto" ? langFromApp(app ?? _boundApp) : normalized;
+  T = resolved === "zh" ? LANG.zh : LANG.en;
+  return resolved;
+}
+
 export function setLanguage(app: App, override = ""): void {
-  const language = override || langFromApp(app);
-  T = language.startsWith("zh") ? LANG.zh : LANG.en;
+  _boundApp = app;
+  const trimmed = String(override || "").trim();
+  if (trimmed && trimmed.toLowerCase() !== "auto") {
+    const pref = normalizeLanguagePreference(trimmed);
+    _languagePreference = pref;
+    const resolved = pref === "auto" ? langFromApp(app) : pref;
+    T = resolved === "zh" ? LANG.zh : LANG.en;
+    return;
+  }
+  const persisted = getLanguagePreference();
+  const resolved = persisted === "auto" ? langFromApp(app) : persisted;
+  T = resolved === "zh" ? LANG.zh : LANG.en;
 }
 
 export function getActiveLang(app?: App): "zh" | "en" {
   if (T === LANG.zh) return "zh";
   if (T === LANG.en) return "en";
-  return app ? langFromApp(app) : "en";
+  const pref = getLanguagePreference();
+  if (pref === "zh" || pref === "en") return pref;
+  return langFromApp(app ?? _boundApp);
+}
+
+/** Clean exported accessor for active resolved locale (`"en" | "zh"`). */
+export function getLanguage(app?: App): "en" | "zh" {
+  return getActiveLang(app);
 }
 
 export function t(key: string): string {

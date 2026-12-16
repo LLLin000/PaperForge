@@ -180,7 +180,7 @@ describe("Plugin streaming stress loops", () => {
     expect(outcome.events[outcome.events.length - 1].event).toBe("error");
   });
 
-  it("enforces OperationLock during 16-paper stream and unlocks for subsequent embed.build", async () => {
+  it("enforces same-lane serialization during 16-paper OCR stream while allowing concurrent embed.build lane and reads", async () => {
     const transport = new MockTransport();
     transport.executeHandler = async (argv) => {
       if (argv.includes("describe") && argv.includes("ocr.run")) {
@@ -188,6 +188,16 @@ describe("Plugin streaming stress loops", () => {
           ok: true,
           data: {
             action_id: "ocr.run",
+            availability: "available",
+            execution_mode: "stream",
+          },
+        });
+      }
+      if (argv.includes("describe") && argv.includes("ocr.redo")) {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            action_id: "ocr.redo",
             availability: "available",
             execution_mode: "stream",
           },
@@ -203,7 +213,7 @@ describe("Plugin streaming stress loops", () => {
           },
         });
       }
-      return JSON.stringify({ ok: true, data: {} });
+      return JSON.stringify({ ok: true, data: { matches: [] } });
     };
 
     const mixedEvents = make16PaperMixedOcrEvents();
@@ -253,29 +263,34 @@ describe("Plugin streaming stress loops", () => {
       }
     );
 
-    // Wait briefly so describeAction settles and stream starts, then assert contention rejection
+    // Wait briefly so describeAction settles and OCR stream starts
     await new Promise((r) => setTimeout(r, 10));
-    expect(client.isOperationActive()).toBe(true);
-    const busyRes = await client.runAction({
-      action_id: "embed.build",
+    expect(client.isOperationActive("ocr")).toBe(true);
+
+    // Same-lane OCR contention MUST be rejected with action.busy
+    const sameLaneBusy = await client.runAction({
+      action_id: "ocr.redo",
       scope: { kind: "all" },
-      confirm: "embed.build",
+      confirm: "ocr.redo",
     });
-    expect(busyRes.ok).toBe(false);
-    expect((busyRes.payload?.error as any)?.code).toBe("action.busy");
+    expect(sameLaneBusy.ok).toBe(false);
+    expect((sameLaneBusy.payload?.error as any)?.code).toBe("action.busy");
+
+    // Interactive reads and independent embed lane proceed concurrently without blocking!
+    const [searchHits, concurrentEmbed] = await Promise.all([
+      client.search("radiology"),
+      client.runAction({
+        action_id: "embed.build",
+        scope: { kind: "all" },
+        confirm: "embed.build",
+      }),
+    ]);
+    expect(Array.isArray(searchHits)).toBe(true);
+    expect(concurrentEmbed.ok).toBe(true);
 
     const ocrRes = await ocrPromise;
     expect(ocrRes.ok).toBe(false);
     expect(received).toHaveLength(16);
-    expect(client.isOperationActive()).toBe(false);
-
-    // Follow-up embed.build proceeds once lock released
-    const embedRes = await client.runAction({
-      action_id: "embed.build",
-      scope: { kind: "all" },
-      confirm: "embed.build",
-    });
-    expect(embedRes.ok).toBe(true);
     expect(client.isOperationActive()).toBe(false);
   });
 

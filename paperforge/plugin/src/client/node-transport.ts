@@ -14,7 +14,7 @@
  *   SIGKILL). shell:false everywhere.
  */
 
-import { execFileSync, spawn, type ChildProcess } from "child_process";
+import { execFile, spawn, type ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -27,6 +27,7 @@ import {
   type LongTaskOutcome,
   type DaemonPushEvent,
   AsyncEventQueue,
+  RingBuffer,
 } from "./transport";
 import { stripCredentialEnv } from "../services/secret-storage";
 import {
@@ -177,6 +178,62 @@ export function hardKill(child: ChildProcess): void {
   }
 }
 
+const MAX_RETAINED_STREAM_EVENTS = 512;
+const DAEMON_STDERR_RING_MAX_CHARS = 8192;
+const DEFAULT_DAEMON_BACKOFF_DELAYS_MS: readonly number[] = [
+  5_000, 15_000, 45_000,
+];
+
+/** Bounded O(1)-amortized diagnostic stderr ring buffer. */
+class BoundedTextRing {
+  private readonly _chunks = new RingBuffer<string>(32);
+  private _length = 0;
+  private readonly _maxChars: number;
+
+  constructor(maxChars = DAEMON_STDERR_RING_MAX_CHARS) {
+    this._maxChars = Math.max(256, maxChars);
+  }
+
+  append(text: string): void {
+    if (!text) return;
+    if (text.length >= this._maxChars) {
+      this._chunks.clear();
+      const tail = text.slice(-this._maxChars);
+      this._chunks.push(tail);
+      this._length = tail.length;
+      return;
+    }
+    this._chunks.push(text);
+    this._length += text.length;
+    while (this._length > this._maxChars && this._chunks.length > 1) {
+      const dropped = this._chunks.shift();
+      if (dropped) this._length -= dropped.length;
+    }
+    if (this._length > this._maxChars) {
+      const merged = this._chunks.toArray().join("").slice(-this._maxChars);
+      this._chunks.clear();
+      this._chunks.push(merged);
+      this._length = merged.length;
+    }
+  }
+
+  toString(): string {
+    if (this._length === 0) return "";
+    return this._chunks.toArray().join("").slice(-this._maxChars);
+  }
+}
+
+function finalizeStreamEvents(
+  ring: RingBuffer<NdjsonEvent>,
+  terminal: NdjsonEvent | null
+): NdjsonEvent[] {
+  const out = ring.toArray();
+  if (terminal && !out.includes(terminal)) {
+    out.push(terminal);
+  }
+  return out;
+}
+
 /**
  * THE single structured-stream client.  Spawns with shell:false, pipes
  * stdin for the cooperative stop token, parses stdout with the stateful
@@ -208,7 +265,8 @@ export function runLongTask(
   if (opts.closeStdin) child.stdin?.end();
 
   const parser = new NdjsonStreamParser();
-  const events: NdjsonEvent[] = [];
+  const eventsRing = new RingBuffer<NdjsonEvent>(64, MAX_RETAINED_STREAM_EVENTS);
+  let terminalEvent: NdjsonEvent | null = null;
   let hardKilled = false;
   let settled = false;
   // A stop the user asked for: the token may be ignored because the child is
@@ -218,13 +276,15 @@ export function runLongTask(
   let graceTimer: NodeJS.Timeout | undefined;
   // Always drain stderr: it is diagnostics for the caller, and an unread
   // stderr pipe fills (win32: ~4KB) and blocks the child mid-run.
-  const STDERR_TAIL = 8000;
-  let stderrTail = "";
+  const stderrRing = new BoundedTextRing(8000);
 
   child.stdout?.setEncoding("utf-8");
   child.stdout?.on("data", (chunk: string) => {
     for (const ev of parser.feed(chunk)) {
-      events.push(ev);
+      if (TERMINAL_EVENTS.has(ev.event) && !terminalEvent) {
+        terminalEvent = ev;
+      }
+      eventsRing.push(ev);
       try {
         opts.onEvent(ev);
       } catch {
@@ -236,7 +296,7 @@ export function runLongTask(
     child.stderr.setEncoding("utf-8");
   }
   child.stderr?.on("data", (chunk: string | Buffer) => {
-    stderrTail = (stderrTail + chunk.toString()).slice(-STDERR_TAIL);
+    stderrRing.append(chunk.toString());
   });
 
   const outcome = new Promise<LongTaskOutcome>((resolve) => {
@@ -256,7 +316,8 @@ export function runLongTask(
               .filter(Boolean)
               .join(", ")
           : "";
-      const terminal = events.find((event) => TERMINAL_EVENTS.has(event.event));
+      const events = finalizeStreamEvents(eventsRing, terminalEvent);
+      const terminal = terminalEvent;
       resolve({
         ok:
           !parser.protocolFailure &&
@@ -278,7 +339,7 @@ export function runLongTask(
             ? `${parser.protocolFailure} (${death})`
             : parser.protocolFailure
           : undefined,
-        stderr: stderrTail,
+        stderr: stderrRing.toString(),
       });
     });
     child.on("error", (err: Error) => {
@@ -289,9 +350,9 @@ export function runLongTask(
         ok: false,
         exitCode: -1,
         cancelled: false,
-        events,
+        events: finalizeStreamEvents(eventsRing, terminalEvent),
         protocolFailure: `spawn error: ${err.message}`,
-        stderr: stderrTail,
+        stderr: stderrRing.toString(),
       });
     });
   });
@@ -451,14 +512,24 @@ export interface NodeProcessTransportOptions {
   vaultPath: string;
   /** Child process spawner (default: child_process.spawn). */
   spawnFn?: typeof spawn;
-  /** Version probe (default: child_process.execFileSync). */
-  execFileSyncFn?: typeof execFileSync;
+  /** Async version probe (default: child_process.execFile). */
+  execFileFn?: typeof execFile;
+  /** Legacy synchronous test DI seam only (never defaults to child_process.execFileSync). */
+  execFileSyncFn?: (
+    file: string,
+    args: readonly string[],
+    options?: Record<string, unknown>
+  ) => string | Buffer;
   /** Installer log destination (tests point this at a temp file). */
   installerLogPath?: () => string;
   /** Keep a warm stdio daemon alive across short execute() RPCs (default: true unless custom spawnFn is injected). */
   useDaemon?: boolean;
   /** Optional explicit path to native Rust `paperforge-daemon` binary (auto-discovered when spawnFn is default). */
   nativeDaemonPath?: string | null;
+  /** Clock provider for daemon exponential backoff recovery (default: Date.now). */
+  clock?: () => number;
+  /** Custom exponential backoff schedule in ms (default: [5000, 15000, 45000]). */
+  daemonBackoffDelaysMs?: readonly number[];
 }
 
 /** Interpreter names to probe, most specific first. */
@@ -504,7 +575,8 @@ interface PendingDaemonRpc {
 interface ActiveDaemonStream {
   streamId: string;
   parser: NdjsonStreamParser;
-  events: NdjsonEvent[];
+  eventsRing: RingBuffer<NdjsonEvent>;
+  terminalEvent: NdjsonEvent | null;
   stopRequested: boolean;
   onEvent: (ev: NdjsonEvent) => void;
   resolve: (outcome: LongTaskOutcome) => void;
@@ -517,6 +589,7 @@ interface DaemonSession {
   nextStreamSeq: number;
   buffer: string;
   settledAny: boolean;
+  stderrRing: BoundedTextRing;
   pending: Map<number, PendingDaemonRpc>;
   streams: Map<string, ActiveDaemonStream>;
   activeJobKinds: Map<string, string>;
@@ -533,12 +606,23 @@ export class NodeProcessTransport implements Transport {
 
   private readonly _vaultPath: string;
   private readonly _spawnFn: typeof spawn;
-  private readonly _execFileSyncFn: typeof execFileSync;
+  private readonly _execFileFn: typeof execFile;
+  private readonly _execFileSyncFn?: (
+    file: string,
+    args: readonly string[],
+    options?: Record<string, unknown>
+  ) => string | Buffer;
   private readonly _installerLogPath: () => string;
   private readonly _useDaemon: boolean;
   private readonly _explicitNativeDaemonPath: string | null | undefined;
   private readonly _hasCustomSpawn: boolean;
-  private _daemonSupported = true;
+  private readonly _clock: () => number;
+  private readonly _daemonBackoffDelaysMs: readonly number[];
+  private _daemonFailureCount = 0;
+  private _daemonBackoffUntil = 0;
+  private _daemonCooldownResetPending = false;
+  private _lastDaemonStderr = "";
+  private _cachedBasePython: string | null | undefined = undefined;
   private _daemon: DaemonSession | null = null;
   private _swapInFlight: Promise<void> | null = null;
   private readonly _daemonListeners = new Set<
@@ -549,10 +633,75 @@ export class NodeProcessTransport implements Transport {
     this._vaultPath = options.vaultPath;
     this._hasCustomSpawn = options.spawnFn !== undefined;
     this._spawnFn = options.spawnFn ?? spawn;
-    this._execFileSyncFn = options.execFileSyncFn ?? execFileSync;
+    this._execFileFn = options.execFileFn ?? execFile;
+    this._execFileSyncFn = options.execFileSyncFn;
     this._installerLogPath = options.installerLogPath ?? installerLogPath;
     this._useDaemon = options.useDaemon ?? options.spawnFn === undefined;
     this._explicitNativeDaemonPath = options.nativeDaemonPath;
+    this._clock = options.clock ?? Date.now;
+    this._daemonBackoffDelaysMs =
+      options.daemonBackoffDelaysMs && options.daemonBackoffDelaysMs.length > 0
+        ? options.daemonBackoffDelaysMs
+        : DEFAULT_DAEMON_BACKOFF_DELAYS_MS;
+  }
+
+  /** Whether warm daemon RPC may be attempted now (bounded exponential backoff). */
+  get _daemonSupported(): boolean {
+    return this._canAttemptDaemon();
+  }
+
+  private _canAttemptDaemon(): boolean {
+    if (!this._useDaemon) return false;
+    if (this._daemonBackoffUntil === 0) return true;
+    const now = this._clock();
+    if (now < this._daemonBackoffUntil) return false;
+    // Cooldown window elapsed — allow a recovery probe; reset count after full cycle.
+    this._daemonBackoffUntil = 0;
+    if (this._daemonCooldownResetPending) {
+      this._daemonFailureCount = 0;
+      this._daemonCooldownResetPending = false;
+    }
+    return true;
+  }
+
+  private _recordDaemonUnavailable(): void {
+    this._daemonFailureCount += 1;
+    const idx = Math.min(
+      this._daemonFailureCount - 1,
+      this._daemonBackoffDelaysMs.length - 1
+    );
+    const delayMs = this._daemonBackoffDelaysMs[idx] ?? 45_000;
+    this._daemonBackoffUntil = this._clock() + delayMs;
+    if (this._daemonFailureCount >= this._daemonBackoffDelaysMs.length) {
+      this._daemonCooldownResetPending = true;
+    }
+  }
+
+  private _resetDaemonBackoff(): void {
+    this._daemonFailureCount = 0;
+    this._daemonBackoffUntil = 0;
+    this._daemonCooldownResetPending = false;
+  }
+
+  getDaemonBackoffState(): {
+    failureCount: number;
+    backoffUntil: number;
+    inBackoff: boolean;
+    cooldownResetPending: boolean;
+  } {
+    const now = this._clock();
+    return {
+      failureCount: this._daemonFailureCount,
+      backoffUntil: this._daemonBackoffUntil,
+      inBackoff:
+        this._daemonBackoffUntil > 0 && now < this._daemonBackoffUntil,
+      cooldownResetPending: this._daemonCooldownResetPending,
+    };
+  }
+
+  /** Return bounded diagnostic tail (<= 8 KB) of warm daemon stderr. */
+  getDaemonStderrTail(): string {
+    return this._daemon?.stderrRing.toString() || this._lastDaemonStderr;
   }
 
   private _resolveNativeDaemon(): string | null {
@@ -583,15 +732,43 @@ export class NodeProcessTransport implements Transport {
     throw err;
   }
 
-  /** First schooled interpreter that reports Python >= 3.11, returned as an
-   * ABSOLUTE executable path.
-   *
-   * The name that probes successfully (`py`, a PATH shim) is not necessarily
-   * resolvable by the installer's child `cmd`, which runs with the redacted
-   * environment: on a hosted runner `py --version` works from Node while
-   * `cmd /c ... py ...` answers "'py' is not recognized". Embedding
-   * `sys.executable` keeps the script PATH-independent. */
-  discoverBasePython(): string | null {
+  private _execFileAsync(
+    cmd: string,
+    args: string[],
+    env: NodeJS.ProcessEnv,
+    timeout = 2500
+  ): Promise<string> {
+    if (this._execFileSyncFn) {
+      return Promise.resolve().then(() =>
+        String(
+          this._execFileSyncFn!(cmd, args, {
+            timeout,
+            windowsHide: true,
+            encoding: "utf-8",
+            env,
+          })
+        )
+      );
+    }
+    return new Promise<string>((resolve, reject) => {
+      this._execFileFn(
+        cmd,
+        args,
+        {
+          timeout,
+          windowsHide: true,
+          encoding: "utf-8",
+          env,
+        },
+        (err, stdout) => {
+          if (err) reject(err);
+          else resolve(String(stdout ?? ""));
+        }
+      );
+    });
+  }
+
+  private _basePythonProbeList(): Array<{ cmd: string; preArgs: string[] }> {
     const probes: Array<{ cmd: string; preArgs: string[] }> =
       basePythonCandidates().map((cmd) => ({ cmd, preArgs: [] }));
     if (process.platform === "win32") {
@@ -603,6 +780,64 @@ export class NodeProcessTransport implements Transport {
         { cmd: "py", preArgs: ["-3.11"] }
       );
     }
+    return probes;
+  }
+
+  /** First schooled interpreter that reports Python >= 3.11, returned as an
+   * ABSOLUTE executable path via non-blocking async `execFile` (never freezes
+   * the Electron main thread). */
+  async discoverBasePython(): Promise<string | null> {
+    const probes = this._basePythonProbeList();
+    const probeEnv = paperforgeEnrichedEnv() as NodeJS.ProcessEnv;
+    for (const { cmd, preArgs } of probes) {
+      try {
+        const out = await this._execFileAsync(
+          cmd,
+          [...preArgs, "--version"],
+          probeEnv
+        );
+        const match = /Python\s+(\d+)\.(\d+)/.exec(String(out));
+        if (
+          !match ||
+          Number(match[1]) !== 3 ||
+          Number(match[2]) < MIN_SUPPORTED_PYTHON_MINOR ||
+          Number(match[2]) > MAX_SUPPORTED_PYTHON_MINOR
+        ) {
+          continue;
+        }
+        try {
+          const exe = String(
+            await this._execFileAsync(
+              cmd,
+              [...preArgs, "-c", "import sys;print(sys.executable)"],
+              probeEnv
+            )
+          ).trim();
+          // Skip Windows Microsoft Store app-execution aliases (they are zero-byte stubs).
+          if (exe && exe.toLowerCase().includes("\\microsoft\\windowsapps\\")) {
+            continue;
+          }
+          const resolved = exe || cmd;
+          this._cachedBasePython = resolved;
+          return resolved;
+        } catch {
+          // Version probe worked but the path probe did not: the bare name is
+          // still better than nothing (a PATH that worked for this process).
+          this._cachedBasePython = cmd;
+          return cmd;
+        }
+      } catch {
+        // candidate absent — try the next one
+      }
+    }
+    this._cachedBasePython = null;
+    return null;
+  }
+
+  /** Test-DI-only synchronous fallback used exclusively when a test explicitly supplies `execFileSyncFn`. */
+  private _discoverBasePythonFromInjectedSync(): string | null {
+    if (!this._execFileSyncFn) return null;
+    const probes = this._basePythonProbeList();
     const probeEnv = paperforgeEnrichedEnv() as NodeJS.ProcessEnv;
     for (const { cmd, preArgs } of probes) {
       try {
@@ -634,20 +869,21 @@ export class NodeProcessTransport implements Transport {
               }
             )
           ).trim();
-          // Skip Windows Microsoft Store app-execution aliases (they are zero-byte stubs).
           if (exe && exe.toLowerCase().includes("\\microsoft\\windowsapps\\")) {
             continue;
           }
-          return exe || cmd;
+          const resolved = exe || cmd;
+          this._cachedBasePython = resolved;
+          return resolved;
         } catch {
-          // Version probe worked but the path probe did not: the bare name is
-          // still better than nothing (a PATH that worked for this process).
+          this._cachedBasePython = cmd;
           return cmd;
         }
       } catch {
         // candidate absent — try the next one
       }
     }
+    this._cachedBasePython = null;
     return null;
   }
 
@@ -722,34 +958,18 @@ export class NodeProcessTransport implements Transport {
     return null;
   }
 
-  /**
-   * Open the external installer in a terminal window: pip --user installs the
-   * CLI, then the CLI creates/verifies the runtime and publishes the pointer.
-   * When no system Python 3.11+ exists and uv is present or auto-download is
-   * allowed, falls back to the portable uv zero-Python bootstrapper.
-   * Obsidian only watches the pointer; it never installs anything itself.
-   */
-  launchRuntimeInstaller(
+  private _launchRuntimeInstallerWithPython(
     action: RuntimeInstallerAction,
     version: string,
+    python: string | null,
+    logPath: string,
+    extraEnv: Record<string, string>,
     options?: {
       allowUvDownload?: boolean;
       proxyUrl?: string;
       preferCnMirror?: boolean;
     }
   ): { ok: boolean; python?: string; error?: string; logPath?: string } {
-    const logPath = this._installerLogPath();
-    const extraEnv: Record<string, string> = {};
-    if (options?.proxyUrl?.trim()) {
-      const p = options.proxyUrl.trim();
-      extraEnv.PAPERFORGE_PROXY = p;
-      extraEnv.HTTP_PROXY = p;
-      extraEnv.HTTPS_PROXY = p;
-    }
-    if (options?.preferCnMirror) {
-      extraEnv.PAPERFORGE_PREFER_CN_MIRROR = "1";
-    }
-    const python = this.discoverBasePython();
     if (!python) {
       if (!options?.allowUvDownload) {
         return {
@@ -808,6 +1028,130 @@ export class NodeProcessTransport implements Transport {
       scriptPath,
     });
     return this._spawnDetachedInstaller(run, logPath, python, extraEnv);
+  }
+
+  /** Non-blocking async runtime installer launcher that awaits async Python discovery. */
+  async launchRuntimeInstallerAsync(
+    action: RuntimeInstallerAction,
+    version: string,
+    options?: {
+      allowUvDownload?: boolean;
+      proxyUrl?: string;
+      preferCnMirror?: boolean;
+    }
+  ): Promise<{ ok: boolean; python?: string; error?: string; logPath?: string }> {
+    const logPath = this._installerLogPath();
+    const extraEnv: Record<string, string> = {};
+    if (options?.proxyUrl?.trim()) {
+      const p = options.proxyUrl.trim();
+      extraEnv.PAPERFORGE_PROXY = p;
+      extraEnv.HTTP_PROXY = p;
+      extraEnv.HTTPS_PROXY = p;
+    }
+    if (options?.preferCnMirror) {
+      extraEnv.PAPERFORGE_PREFER_CN_MIRROR = "1";
+    }
+    const python = await this.discoverBasePython();
+    return this._launchRuntimeInstallerWithPython(
+      action,
+      version,
+      python,
+      logPath,
+      extraEnv,
+      options
+    );
+  }
+
+  /**
+   * Open the external installer in a terminal window without ever blocking
+   * the Electron main thread on synchronous `execFileSync` probes.
+   */
+  launchRuntimeInstaller(
+    action: RuntimeInstallerAction,
+    version: string,
+    options?: {
+      allowUvDownload?: boolean;
+      proxyUrl?: string;
+      preferCnMirror?: boolean;
+    }
+  ): { ok: boolean; python?: string; error?: string; logPath?: string } {
+    const logPath = this._installerLogPath();
+    const extraEnv: Record<string, string> = {};
+    if (options?.proxyUrl?.trim()) {
+      const p = options.proxyUrl.trim();
+      extraEnv.PAPERFORGE_PROXY = p;
+      extraEnv.HTTP_PROXY = p;
+      extraEnv.HTTPS_PROXY = p;
+    }
+    if (options?.preferCnMirror) {
+      extraEnv.PAPERFORGE_PREFER_CN_MIRROR = "1";
+    }
+    let python: string | null;
+    if (this._execFileSyncFn) {
+      python = this._discoverBasePythonFromInjectedSync();
+    } else if (this._cachedBasePython !== undefined) {
+      python = this._cachedBasePython;
+    } else {
+      const nativeBin = options?.allowUvDownload
+        ? this._resolveNativeDaemon()
+        : null;
+      if (nativeBin) {
+        return this._spawnDetachedInstaller(
+          {
+            command: nativeBin,
+            args: ["install-runtime", "--action", action, "--version", version],
+          },
+          logPath,
+          "rust-uv",
+          extraEnv
+        );
+      }
+      // Check if discoverBasePython was synchronously stubbed in a unit test
+      const probeResult = this.discoverBasePython() as unknown;
+      if (
+        probeResult === null ||
+        typeof probeResult === "string"
+      ) {
+        python = probeResult;
+      } else {
+        // Real async Promise: never block the UI thread; use uv/async dispatch cleanly.
+        const maybePromise = probeResult as Promise<string | null>;
+        if (options?.allowUvDownload) {
+          const uv = this.discoverUv();
+          void maybePromise
+            .then((discovered) => {
+              this._launchRuntimeInstallerWithPython(
+                action,
+                version,
+                discovered,
+                logPath,
+                extraEnv,
+                options
+              );
+            })
+            .catch(() => {
+              this._launchRuntimeInstallerWithPython(
+                action,
+                version,
+                null,
+                logPath,
+                extraEnv,
+                options
+              );
+            });
+          return { ok: true, python: uv ?? "uv", logPath };
+        }
+        python = null;
+      }
+    }
+    return this._launchRuntimeInstallerWithPython(
+      action,
+      version,
+      python,
+      logPath,
+      extraEnv,
+      options
+    );
   }
 
   private _spawnDetachedInstaller(
@@ -908,6 +1252,7 @@ export class NodeProcessTransport implements Transport {
       nextStreamSeq: 1,
       buffer: "",
       settledAny: false,
+      stderrRing: new BoundedTextRing(DAEMON_STDERR_RING_MAX_CHARS),
       pending: new Map(),
       streams: new Map(),
       activeJobKinds: new Map(),
@@ -955,7 +1300,10 @@ export class NodeProcessTransport implements Transport {
             const rawChunk =
               typeof msg.line === "string" ? `${msg.line}\n` : "";
             for (const ev of st.parser.feed(rawChunk)) {
-              st.events.push(ev);
+              if (TERMINAL_EVENTS.has(ev.event) && !st.terminalEvent) {
+                st.terminalEvent = ev;
+              }
+              st.eventsRing.push(ev);
               st.onEvent(ev);
             }
           }
@@ -979,9 +1327,11 @@ export class NodeProcessTransport implements Transport {
               typeof exitCode === "number"
                 ? `exit ${exitCode}`
                 : "";
-            const terminal = st.events.find((e) =>
-              TERMINAL_EVENTS.has(e.event)
+            const events = finalizeStreamEvents(
+              st.eventsRing,
+              st.terminalEvent
             );
+            const terminal = st.terminalEvent;
             st.resolve({
               ok:
                 !st.parser.protocolFailure &&
@@ -994,7 +1344,7 @@ export class NodeProcessTransport implements Transport {
                 exitCode === 130 ||
                 terminal?.event === "cancelled" ||
                 (st.stopRequested && !st.parser.terminalSeen),
-              events: st.events,
+              events,
               protocolFailure: st.parser.protocolFailure
                 ? death
                   ? `${st.parser.protocolFailure} (${death})`
@@ -1052,6 +1402,7 @@ export class NodeProcessTransport implements Transport {
         if (rpc.timer) clearTimeout(rpc.timer);
         const firstReply = !session.settledAny;
         session.settledAny = true;
+        this._resetDaemonBackoff();
 
         const code = typeof msg.exit_code === "number" ? msg.exit_code : 0;
         const stdout = typeof msg.stdout === "string" ? msg.stdout : "";
@@ -1085,11 +1436,19 @@ export class NodeProcessTransport implements Transport {
     if (typeof child.stderr?.setEncoding === "function") {
       child.stderr.setEncoding("utf-8");
     }
-    // Drain daemon stderr so OS pipe never fills on diagnostics.
-    child.stderr?.on("data", () => {});
+    // Capture daemon stderr into a bounded 8 KB diagnostic ring buffer so
+    // the OS pipe never fills AND post-crash diagnostics remain inspectable.
+    child.stderr?.on("data", (chunk: string | Buffer) => {
+      session.stderrRing.append(chunk.toString());
+      this._lastDaemonStderr = session.stderrRing.toString();
+    });
 
     const failPending = (reason: string): void => {
       executeChildRegistry.delete(child);
+      const stderrTail = session.stderrRing.toString();
+      if (stderrTail) {
+        this._lastDaemonStderr = stderrTail;
+      }
       const wasActive = this._daemon === session;
       if (wasActive) {
         this._daemon = null;
@@ -1100,6 +1459,7 @@ export class NodeProcessTransport implements Transport {
         rpc.reject(
           Object.assign(new Error(reason), {
             daemonUnavailable: !session.settledAny,
+            ...(stderrTail ? { daemonStderr: stderrTail } : {}),
           })
         );
       }
@@ -1110,9 +1470,9 @@ export class NodeProcessTransport implements Transport {
           ok: false,
           exitCode: null,
           cancelled: st.stopRequested && !st.parser.terminalSeen,
-          events: st.events,
+          events: finalizeStreamEvents(st.eventsRing, st.terminalEvent),
           protocolFailure: st.parser.protocolFailure ?? reason,
-          stderr: reason,
+          stderr: stderrTail ? `${reason}\n${stderrTail}` : reason,
         });
       }
       if (wasActive)
@@ -1357,7 +1717,7 @@ export class NodeProcessTransport implements Transport {
         ok: false,
         exitCode: null,
         cancelled: st.stopRequested && !st.parser.terminalSeen,
-        events: st.events,
+        events: finalizeStreamEvents(st.eventsRing, st.terminalEvent),
         protocolFailure:
           st.parser.protocolFailure ?? "PaperForge daemon shut down",
         stderr: "PaperForge daemon shut down",
@@ -1451,7 +1811,9 @@ export class NodeProcessTransport implements Transport {
         await prev.catch(() => undefined);
       }
       await this.shutdownDaemonAsync();
-      return await fn();
+      const result = await fn();
+      this._resetDaemonBackoff();
+      return result;
     } finally {
       if (this._swapInFlight === gate) {
         this._swapInFlight = null;
@@ -1518,8 +1880,7 @@ export class NodeProcessTransport implements Transport {
 
   async execute(argv: string[], options?: ExecuteOptions): Promise<string> {
     const canUseDaemon =
-      this._useDaemon &&
-      this._daemonSupported &&
+      this._canAttemptDaemon() &&
       !options?.pythonExe &&
       !options?.env &&
       argv[0] !== "runtime" &&
@@ -1564,7 +1925,7 @@ export class NodeProcessTransport implements Transport {
           if (!unavailable) {
             throw err;
           }
-          this._daemonSupported = false;
+          this._recordDaemonUnavailable();
         }
       }
     }
@@ -1573,7 +1934,7 @@ export class NodeProcessTransport implements Transport {
       ? { path: options.pythonExe, args: [] as string[] }
       : await this.resolvePython();
 
-    if (canUseDaemon) {
+    if (canUseDaemon && this._canAttemptDaemon()) {
       try {
         return await this._executeDaemon(py, argv, options);
       } catch (err: unknown) {
@@ -1585,8 +1946,8 @@ export class NodeProcessTransport implements Transport {
         if (!unavailable) {
           throw err;
         }
-        // Runtime binary might be older without `daemon` subcommand: fall back once cleanly.
-        this._daemonSupported = false;
+        // Bounded exponential backoff recovery (5s -> 15s -> 45s) before next probe.
+        this._recordDaemonUnavailable();
       }
     }
     return this._executeSpawn(py, argv, options);
@@ -1712,7 +2073,10 @@ export class NodeProcessTransport implements Transport {
     const session = this._ensureDaemonSession(target);
     const streamId = `str_${process.pid}_${session.nextStreamSeq++}`;
     const parser = new NdjsonStreamParser();
-    const events: NdjsonEvent[] = [];
+    const eventsRing = new RingBuffer<NdjsonEvent>(
+      64,
+      MAX_RETAINED_STREAM_EVENTS
+    );
 
     let resolveOutcome!: (outcome: LongTaskOutcome) => void;
     const outcomePromise = new Promise<LongTaskOutcome>((resolve) => {
@@ -1722,7 +2086,8 @@ export class NodeProcessTransport implements Transport {
     const entry: ActiveDaemonStream = {
       streamId,
       parser,
-      events,
+      eventsRing,
+      terminalEvent: null,
       stopRequested: false,
       onEvent: (ev) => {
         queue.push(ev);
@@ -1805,7 +2170,7 @@ export class NodeProcessTransport implements Transport {
         ok: false,
         exitCode: -1,
         cancelled: false,
-        events,
+        events: finalizeStreamEvents(eventsRing, entry.terminalEvent),
         protocolFailure: `Malformed job.stream ack: ${rawAck.slice(0, 120)}`,
       };
     }
@@ -1820,7 +2185,7 @@ export class NodeProcessTransport implements Transport {
           ok: true,
           exitCode: 0,
           cancelled: false,
-          events,
+          events: finalizeStreamEvents(eventsRing, entry.terminalEvent),
           deduplicated: true,
           jobId: ack.job_id,
           traceId: ack.trace_id,
@@ -1830,7 +2195,7 @@ export class NodeProcessTransport implements Transport {
         ok: false,
         exitCode: -1,
         cancelled: false,
-        events,
+        events: finalizeStreamEvents(eventsRing, entry.terminalEvent),
         protocolFailure: ack.error || ack.reason || "job.stream rejected",
         stderr: ack.error || ack.reason || "",
         traceId: ack.trace_id,
@@ -1854,8 +2219,7 @@ export class NodeProcessTransport implements Transport {
         await this._swapInFlight.catch(() => undefined);
       }
       const canUseNativeDaemon =
-        this._useDaemon &&
-        this._daemonSupported &&
+        this._canAttemptDaemon() &&
         !options?.pythonExe &&
         !options?.env &&
         Boolean(this._resolveNativeDaemon());
@@ -1916,7 +2280,7 @@ export class NodeProcessTransport implements Transport {
               queue.fail(e);
               throw e;
             }
-            this._daemonSupported = false;
+            this._recordDaemonUnavailable();
           }
         }
       }

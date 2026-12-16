@@ -523,7 +523,7 @@ describe("PaperForgeClient", () => {
   });
 
   describe("OperationLock & Execution Ownership", () => {
-    it("locks client during active streaming operations and rejects concurrent long tasks", async () => {
+    it("serializes same-lane streaming operations while permitting concurrent independent lanes", async () => {
       transport.streamHandler = () => ({
         delayMs: 50,
         events: [
@@ -537,15 +537,28 @@ describe("PaperForgeClient", () => {
 
       const handle = client.streamOperation("ocr.task", ["ocr", "run"]);
       expect(client.isOperationActive()).toBe(true);
+      expect(client.isOperationActive("ocr")).toBe(true);
+      expect(client.isOperationActive("embed")).toBe(false);
       expect(client.activeOperationId).toBe("ocr.task");
 
-      // Second streaming operation must be rejected
+      // Second streaming operation in the SAME lane must be rejected
       expect(() => {
-        client.streamOperation("another.task", ["embed", "build"]);
+        client.streamOperation("ocr.redo", ["ocr", "redo"]);
       }).toThrow(/Another operation is already active/);
 
-      const outcome = await handle.outcome;
+      // Distinct lane ("embed") proceeds concurrently!
+      const embedHandle = client.streamOperation("embed.task", [
+        "embed",
+        "build",
+      ]);
+      expect(client.isOperationActive("embed")).toBe(true);
+
+      const [outcome, embedOutcome] = await Promise.all([
+        handle.outcome,
+        embedHandle.outcome,
+      ]);
       expect(outcome.ok).toBe(true);
+      expect(embedOutcome.ok).toBe(true);
       expect(client.isOperationActive()).toBe(false);
       expect(client.activeOperationId).toBeNull();
     });

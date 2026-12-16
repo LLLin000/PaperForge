@@ -11,6 +11,7 @@ import {
   Setting,
   App,
   TFile,
+  WorkspaceLeaf,
   requestUrl,
 } from "obsidian";
 
@@ -450,6 +451,8 @@ export default class PaperForgePlugin extends Plugin {
   private _unloaded = false;
   readonly vaultStore = new VaultStateStore();
   private _startupDeferTimer: ReturnType<typeof setTimeout> | null = null;
+  private _splitPdfLeaf: WorkspaceLeaf | null = null;
+  private _splitNoteLeaf: WorkspaceLeaf | null = null;
   private _lastSyncedZoteroSig: string | null = null;
   private _statusBarEl: HTMLElement | null = null;
   private _recentDaemonNotices: Array<{
@@ -2515,6 +2518,25 @@ export default class PaperForgePlugin extends Plugin {
           vaultPath: vaultBase,
         });
         const prevMeta = readNativeDaemonMeta();
+
+        // Obsidian Store Compliance: never silently download native executables
+        // or phone home on onload() before explicit user opt-in. Existing
+        // installed/configured vaults are automatically grandfathered.
+        const engineConsented = this.hasEngineDownloadConsent(
+          vaultBase,
+          prevNativeBin,
+          prevMeta
+        );
+        if (!engineConsented) {
+          this._startupDaemonCheckPending = false;
+          runStartupHydration();
+          this._notifySettingTabDaemonSwapFinished();
+          return;
+        }
+        if (this.settings.engine_download_consented !== true) {
+          this.settings.engine_download_consented = true;
+        }
+
         const needsDaemonSwap = Boolean(
           pluginVersion &&
           (!prevNativeBin ||
@@ -3061,6 +3083,103 @@ export default class PaperForgePlugin extends Plugin {
     // stub: no Console noise, no behavior change.
   }
 
+  /**
+   * Obsidian Community Plugin Store compliance: explicit opt-in consent gate
+   * for native engine downloads and remote version checks. Existing configured
+   * or installed vaults are auto-treated as consented so current users are
+   * never disrupted.
+   */
+  hasEngineDownloadConsent(
+    vaultBase?: string,
+    preResolvedNativeBin?: string | null,
+    preReadMeta?: ReturnType<typeof readNativeDaemonMeta>
+  ): boolean {
+    if (this.settings?.engine_download_consented === true) return true;
+    if (this.settings?._setup_complete === true) return true;
+    if (Boolean(this.settings?.last_seen_version)) return true;
+    if (readRuntimePointer()) return true;
+    const nativeBin =
+      preResolvedNativeBin !== undefined
+        ? preResolvedNativeBin
+        : resolveNativeDaemonBinary({ vaultPath: vaultBase });
+    if (nativeBin) return true;
+    const meta =
+      preReadMeta !== undefined ? preReadMeta : readNativeDaemonMeta();
+    if (meta) return true;
+    const resolvedVault =
+      vaultBase ||
+      (
+        this.app?.vault?.adapter as unknown as
+          | { basePath?: string }
+          | undefined
+      )?.basePath ||
+      "";
+    if (resolvedVault) {
+      try {
+        if (
+          fs.existsSync(path.join(resolvedVault, "paperforge.json")) ||
+          fs.existsSync(path.join(resolvedVault, ".paperforge"))
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore filesystem stat errors on fresh/virtual vaults
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Persist explicit user consent for downloading the PaperForge native engine
+   * and optionally trigger the initial download immediately.
+   */
+  async grantEngineDownloadConsent(opts?: {
+    triggerDownload?: boolean;
+  }): Promise<string | null> {
+    this.settings.engine_download_consented = true;
+    await this.saveSettings();
+    if (opts?.triggerDownload === false) return null;
+    const pluginVersion = String(this.manifest?.version || "").trim();
+    return ensureNativeDaemonDownloaded(pluginVersion, {
+      checkVersionUpdate: true,
+      useRemoteTtl: true,
+      fetchBuffer:
+        typeof requestUrl === "function"
+          ? createObsidianRequestFetcher(requestUrl)
+          : undefined,
+      onBeforeReplace: () => {
+        this._daemonJobs.clear();
+        return this._client?.shutdownTransportAsync();
+      },
+      onReplace: (swapFn) =>
+        this._client
+          ? this._client.runWithTransportSwap(swapFn)
+          : Promise.resolve(swapFn()),
+    });
+  }
+
+  private _isLeafAlive(
+    leaf: WorkspaceLeaf | null | undefined,
+    expectedViewType?: string
+  ): leaf is WorkspaceLeaf {
+    if (!leaf) return false;
+    try {
+      const ws = this.app?.workspace;
+      if (expectedViewType && typeof ws?.getLeavesOfType === "function") {
+        const leaves = ws.getLeavesOfType(expectedViewType);
+        if (Array.isArray(leaves) && leaves.includes(leaf)) return true;
+      }
+      const container = (leaf as unknown as { containerEl?: HTMLElement })
+        .containerEl;
+      if (container && typeof container.isConnected === "boolean") {
+        return container.isConnected;
+      }
+      return Boolean((leaf as unknown as { parent?: unknown }).parent);
+    } catch {
+      return false;
+    }
+  }
+
   /** Open a paper inside the built-in Obsidian sidecar PDF annotator tab. */
   async openPaperPdf(
     paperKey: string,
@@ -3071,7 +3190,20 @@ export default class PaperForgePlugin extends Plugin {
       focusLabel?: string;
     }
   ): Promise<void> {
-    if (!paperKey) return;
+    await this._openPaperPdfLeaf(paperKey, opts);
+  }
+
+  private async _openPaperPdfLeaf(
+    paperKey: string,
+    opts?: {
+      page?: number;
+      annId?: string;
+      focusRects?: number[][];
+      focusLabel?: string;
+      reuseSplitLeaf?: boolean;
+    }
+  ): Promise<WorkspaceLeaf | undefined> {
+    if (!paperKey) return undefined;
     const state: PdfAnnotatorOpenState = {
       paperKey,
       page: opts?.page,
@@ -3079,15 +3211,26 @@ export default class PaperForgePlugin extends Plugin {
       focusRects: opts?.focusRects,
       focusLabel: opts?.focusLabel,
     };
-    const existing = this.app.workspace
-      .getLeavesOfType(VIEW_TYPE_PAPERFORGE_PDF)
-      .find((leaf) => {
-        const st = leaf.getViewState().state as
-          | Partial<PdfAnnotatorOpenState>
-          | undefined;
-        return st?.paperKey === paperKey;
-      });
-    const leaf = existing ?? this.app.workspace.getLeaf("tab");
+    const pdfLeaves = this.app.workspace.getLeavesOfType(
+      VIEW_TYPE_PAPERFORGE_PDF
+    );
+    const existing = pdfLeaves.find((leaf) => {
+      const st = leaf.getViewState().state as
+        | Partial<PdfAnnotatorOpenState>
+        | undefined;
+      return st?.paperKey === paperKey;
+    });
+    const reusableSplitPdf =
+      !existing &&
+      opts?.reuseSplitLeaf &&
+      this._isLeafAlive(this._splitPdfLeaf, VIEW_TYPE_PAPERFORGE_PDF)
+        ? this._splitPdfLeaf
+        : null;
+    const leaf =
+      existing ?? reusableSplitPdf ?? this.app.workspace.getLeaf("tab");
+    if (opts?.reuseSplitLeaf) {
+      this._splitPdfLeaf = leaf;
+    }
     await leaf.setViewState({
       type: VIEW_TYPE_PAPERFORGE_PDF,
       active: true,
@@ -3116,9 +3259,56 @@ export default class PaperForgePlugin extends Plugin {
       // own page via view.setState — scrolling to the stale explicit page
       // here would override the annotation landing.
     }
+    return leaf;
   }
 
-  /** Open PDF reader side-by-side with its formal Markdown note in a vertical split. */
+  /** Resolve a vault note TFile by path or zoteroKey without creating phantom files. */
+  private _resolveVaultNoteFile(
+    filePath: string,
+    paperKey: string
+  ): TFile | null {
+    const vaultApi = this.app?.vault as unknown as {
+      getAbstractFileByPath?: (p: string) => unknown;
+      getMarkdownFiles?: () => TFile[];
+    };
+    const normPath = String(filePath || "")
+      .replace(/\\/g, "/")
+      .trim();
+    const isFile = (node: unknown): node is TFile =>
+      Boolean(node) &&
+      typeof node === "object" &&
+      "extension" in (node as Record<string, unknown>);
+    const direct =
+      normPath && typeof vaultApi?.getAbstractFileByPath === "function"
+        ? vaultApi.getAbstractFileByPath(normPath)
+        : null;
+    if (
+      isFile(direct) &&
+      ((direct as unknown as { stat?: { size?: number } })?.stat?.size ?? 1) > 0
+    ) {
+      return direct;
+    }
+    if (paperKey && typeof vaultApi?.getMarkdownFiles === "function") {
+      const matches = vaultApi
+        .getMarkdownFiles()
+        .filter(
+          (f) =>
+            f.basename === paperKey ||
+            (typeof f.basename === "string" &&
+              f.basename.startsWith(`${paperKey} - `))
+        );
+      const healthy = matches.find(
+        (f) =>
+          ((f as unknown as { stat?: { size?: number } })?.stat?.size ?? 1) > 0
+      );
+      if (healthy) return healthy;
+      if (isFile(direct)) return direct;
+      if (matches[0]) return matches[0];
+    }
+    return isFile(direct) ? direct : null;
+  }
+
+  /** Open PDF reader side-by-side with its formal Markdown note, reusing an existing split leaf instead of spawning infinite tabs. */
   async openPaperSplitReading(
     paperKey: string,
     notePath?: string,
@@ -3130,7 +3320,10 @@ export default class PaperForgePlugin extends Plugin {
     }
   ): Promise<void> {
     if (!paperKey) return;
-    await this.openPaperPdf(paperKey, pdfOpts);
+    const pdfLeaf = await this._openPaperPdfLeaf(paperKey, {
+      ...pdfOpts,
+      reuseSplitLeaf: true,
+    });
     let targetPath =
       notePath ||
       this._baseSnapshotCache?.rows?.[paperKey]?.main_note_path ||
@@ -3152,6 +3345,75 @@ export default class PaperForgePlugin extends Plugin {
         // Ignore fallback lookup errors
       }
     }
+
+    const targetFile = this._resolveVaultNoteFile(targetPath, paperKey);
+    const ws = this.app?.workspace as unknown as {
+      getLeavesOfType?: (t: string) => WorkspaceLeaf[];
+      getLeaf?: (
+        mod?: boolean | "tab" | "split" | "window"
+      ) => WorkspaceLeaf | null;
+      revealLeaf?: (leaf: WorkspaceLeaf) => Promise<void> | void;
+      setActiveLeaf?: (
+        leaf: WorkspaceLeaf,
+        opts?: { focus?: boolean }
+      ) => void;
+    };
+
+    if (targetFile && typeof ws?.getLeaf === "function") {
+      const mdLeaves =
+        typeof ws.getLeavesOfType === "function"
+          ? ws.getLeavesOfType("markdown")
+          : [];
+      // 1. Exact note already open -> reuse and focus it (zero new split)
+      const exactLeaf = mdLeaves.find((l) => {
+        const file = (l.view as { file?: { path?: string } } | undefined)?.file;
+        return file?.path === targetFile.path;
+      });
+      if (exactLeaf && exactLeaf !== pdfLeaf) {
+        this._splitNoteLeaf = exactLeaf;
+        await ws.revealLeaf?.(exactLeaf);
+        ws.setActiveLeaf?.(exactLeaf, { focus: true });
+        return;
+      }
+
+      // 2. Previously opened split note leaf still alive -> reuse it
+      let reusableNoteLeaf: WorkspaceLeaf | null = null;
+      if (
+        this._splitNoteLeaf &&
+        this._splitNoteLeaf !== pdfLeaf &&
+        this._isLeafAlive(this._splitNoteLeaf, "markdown")
+      ) {
+        reusableNoteLeaf = this._splitNoteLeaf;
+      } else {
+        // 3. Another live Markdown leaf in a sibling split group -> reuse it
+        const pdfParent = (pdfLeaf as unknown as { parent?: unknown } | undefined)
+          ?.parent;
+        reusableNoteLeaf =
+          mdLeaves.find((l) => {
+            if (l === pdfLeaf) return false;
+            const lParent = (l as unknown as { parent?: unknown }).parent;
+            return pdfParent !== undefined && lParent !== undefined
+              ? lParent !== pdfParent
+              : false;
+          }) ?? null;
+      }
+
+      const noteLeaf = reusableNoteLeaf ?? ws.getLeaf("split");
+      if (
+        noteLeaf &&
+        typeof (noteLeaf as unknown as { openFile?: (f: TFile) => Promise<void> })
+          .openFile === "function"
+      ) {
+        this._splitNoteLeaf = noteLeaf;
+        await (
+          noteLeaf as unknown as { openFile: (f: TFile) => Promise<void> }
+        ).openFile(targetFile);
+        await ws.revealLeaf?.(noteLeaf);
+        ws.setActiveLeaf?.(noteLeaf, { focus: true });
+        return;
+      }
+    }
+
     await openVaultFileSafely(this.app, {
       filePath: targetPath || null,
       zoteroKey: paperKey,
@@ -5385,7 +5647,7 @@ export default class PaperForgePlugin extends Plugin {
 
   async requestOcrRebuildDerived(paperKey: string): Promise<void> {
     const client = this.getClient();
-    if (client.isOperationActive()) {
+    if (client.isOperationActive("ocr")) {
       new Notice(t("ocr_already_running") || "OCR operation already running");
       return;
     }
@@ -5395,7 +5657,7 @@ export default class PaperForgePlugin extends Plugin {
         scope: { kind: "papers", keys: [paperKey] },
         follow: "auto",
       });
-      client.invalidateCache();
+      client.invalidateCache([`paper:${paperKey}`, "ocr", "library"]);
       if (result.ok) {
         new Notice(t("action_ocr_rebuild_derived") || "Rebuilt OCR output");
       } else {
@@ -6091,6 +6353,8 @@ export default class PaperForgePlugin extends Plugin {
       clearTimeout(this._startupDeferTimer);
       this._startupDeferTimer = null;
     }
+    this._splitPdfLeaf = null;
+    this._splitNoteLeaf = null;
     if (this._autoHealTimer) {
       clearTimeout(this._autoHealTimer);
       this._autoHealTimer = null;

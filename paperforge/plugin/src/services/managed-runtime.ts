@@ -14,13 +14,13 @@ export interface RuntimeRun {
 }
 
 /** Read the Python-owned schema-v1 pointer. Never creates or changes runtime state. */
-export function readRuntimePointer(home = os.homedir()): PointerInfo | null {
-  const pointerPath = path.join(
-    home,
-    ".paperforge",
-    "runtime",
-    "pointer.json"
-  );
+export function readRuntimePointer(home?: string): PointerInfo | null {
+  const baseDir =
+    home !== undefined
+      ? path.join(home, ".paperforge")
+      : process.env.PAPERFORGE_HOME?.trim() ||
+        path.join(os.homedir(), ".paperforge");
+  const pointerPath = path.join(baseDir, "runtime", "pointer.json");
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(pointerPath, "utf8"));
