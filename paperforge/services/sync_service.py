@@ -6,6 +6,7 @@ import re
 import sqlite3
 import sys as _sync_progress_sys
 from pathlib import Path
+from typing import Any
 
 from paperforge import __version__
 from paperforge.adapters.bbt import (
