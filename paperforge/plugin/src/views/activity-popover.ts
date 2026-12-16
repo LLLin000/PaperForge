@@ -14,6 +14,7 @@ import { setPfIcon, type PfIconName } from "./icons";
 
 export interface ActivityOcrBatchItem {
   key: string;
+  title?: string;
   phase?: string;
   startedAt?: number;
 }
@@ -72,6 +73,8 @@ export interface ActivityPopoverProps {
   onOpenCompanion: () => void;
   onOpenHub: () => void;
   onOpenSettings: (moduleId?: string) => void;
+  resolvePaperTitle?: (key: string) => string;
+  onOpenPaper?: (key: string) => void;
 }
 
 function formatRelativeAge(ts: number, isZh: boolean): string {
@@ -159,7 +162,8 @@ function ocrPhaseLabel(phase: string | undefined, isZh: boolean): string {
 function renderOcrBatchDetails(
   container: HTMLElement,
   task: ActivityTaskEntry,
-  isZh: boolean
+  isZh: boolean,
+  props: Pick<ActivityPopoverProps, "resolvePaperTitle" | "onOpenPaper">
 ): void {
   const batch = task.ocrBatch;
   if (!batch) return;
@@ -187,10 +191,27 @@ function renderOcrBatchDetails(
   for (const item of activeItems) {
     const row = doc.createElement("div");
     row.className = "pf-act-ocr-item";
-    const key = doc.createElement("span");
-    key.className = "pf-act-ocr-item-key";
-    key.textContent = item.key;
-    row.appendChild(key);
+    const displayLabel =
+      item.title?.trim() ||
+      props.resolvePaperTitle?.(item.key)?.trim() ||
+      item.key;
+    if (props.onOpenPaper) {
+      const keyBtn = doc.createElement("button");
+      keyBtn.type = "button";
+      keyBtn.className = "pf-act-ocr-item-key pf-recovery-title-btn";
+      keyBtn.textContent = displayLabel;
+      keyBtn.title =
+        displayLabel !== item.key ? `${displayLabel} (${item.key})` : item.key;
+      keyBtn.addEventListener("click", () => props.onOpenPaper?.(item.key));
+      row.appendChild(keyBtn);
+    } else {
+      const key = doc.createElement("span");
+      key.className = "pf-act-ocr-item-key";
+      key.textContent = displayLabel;
+      key.title =
+        displayLabel !== item.key ? `${displayLabel} (${item.key})` : item.key;
+      row.appendChild(key);
+    }
     const phase = doc.createElement("span");
     phase.className = "pf-act-ocr-item-phase";
     phase.textContent = ocrPhaseLabel(item.phase, isZh);
@@ -318,6 +339,16 @@ export function renderActivityPopover(
         "pf-kit-btn pf-kit-btn--ghost pf-act-master-btn",
         props.onResumeEmbed,
         "pf-status-resume-embed"
+      )
+    );
+  } else if (props.ocrPaused && props.onResumeOcr) {
+    headRight.appendChild(
+      makeActionBtn(
+        doc,
+        isZh ? "继续解析" : "Resume",
+        "pf-kit-btn pf-kit-btn--ghost pf-act-master-btn",
+        props.onResumeOcr,
+        "pf-status-resume-ocr-head"
       )
     );
   }
@@ -461,7 +492,7 @@ export function renderActivityPopover(
                 onClick: () => props.onOpenSettings("ocr"),
               },
   });
-  if (ocrTask?.ocrBatch) renderOcrBatchDetails(queues, ocrTask, isZh);
+  if (ocrTask?.ocrBatch) renderOcrBatchDetails(queues, ocrTask, isZh, props);
 
   // Service 3: Semantic Vector Indexing
   const embedDetail = embedTask
@@ -471,7 +502,7 @@ export function renderActivityPopover(
         ? "已暂停（保留断点）"
         : "Paused (resumable)"
       : props.embedStatusText ||
-        (isZh ? "暂无构建状态" : "No build status available");
+        (isZh ? "就绪 · 等待已解析文献" : "Ready · Waiting for indexed papers");
   renderQueueRow({
     icon: "sparkles",
     name: isZh ? "语义向量" : "Embeddings",
@@ -573,8 +604,20 @@ export function renderActivityPopover(
       4
     );
     for (const item of visibleItems) {
+      const isAlertRow = item.level === "error" || item.level === "warning";
       const row = doc.createElement("div");
-      row.className = `pf-act-feed-row is-${item.level}`;
+      row.className = `pf-act-feed-row is-${item.level}${isAlertRow ? " is-clickable" : ""}`;
+      if (isAlertRow) {
+        row.setAttribute("role", "button");
+        row.setAttribute("tabindex", "0");
+        row.addEventListener("click", () => props.onOpenSettings("ocr"));
+        row.addEventListener("keydown", (e: KeyboardEvent) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            props.onOpenSettings("ocr");
+          }
+        });
+      }
       const fDot = doc.createElement("span");
       fDot.className = "pf-act-feed-dot";
       const msg = doc.createElement("span");

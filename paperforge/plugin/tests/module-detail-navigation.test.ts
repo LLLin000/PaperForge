@@ -1962,14 +1962,17 @@ describe("_dispatchMemoryBuild (Issue #78)", () => {
 
 // ════════════════════════════════ 7. Focus/back ══════════════════════
 describe("focus and back navigation (Issue #78)", () => {
-  it("heading tabindex=-1, back sets focus target", () => {
+  it("heading tabindex=-1, single topbar _goHome sets focus target without duplicate .pf-back-btn", () => {
     const tab = makeTab();
+    (tab as any).activeTab = "module-detail";
+    (tab as any)._selectedDetailModule = "library";
     const el = dom.window.document.createElement("div");
     (tab as any)._renderLibraryDetail(el);
     expect(
       el.querySelector("#pf-library-detail-heading")?.getAttribute("tabindex")
     ).toBe("-1");
-    (el.querySelector(".pf-back-btn") as HTMLButtonElement)?.click();
+    expect(el.querySelector(".pf-back-btn")).toBeNull();
+    (tab as any)._goHome();
     expect((tab as any)._focusTargetId).toContain("library");
   });
 });

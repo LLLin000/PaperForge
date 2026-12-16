@@ -82,7 +82,18 @@ export interface StorageExplorerDeps {
   api: StorageApiClient;
   vaultStore?: VaultStateStore;
   initialRefresh?: boolean;
+  resolvePaperTitle?: (key: string) => string;
+  onOpenPaper?: (key: string) => void;
+  onRunOcrForKeys?: (keys: string[]) => void;
   onActiveOpChange?: (op: { label: string; startedAt: number } | null) => void;
+}
+
+function isZhStorage(): boolean {
+  return t("nav_close") === "关闭";
+}
+
+function L(zh: string, en: string): string {
+  return isZhStorage() ? zh : en;
 }
 
 function fmtBytes(n: unknown): string {
@@ -120,15 +131,22 @@ function formatDiskLabel(
   totalBytes: number
 ): string {
   const winDrive = /^([A-Za-z]:)/.exec(vaultPath);
-  const prefix = winDrive ? `${winDrive[1].toUpperCase()} ` : "磁盘";
-  return `${prefix}剩余 ${fmtBytes(freeBytes)} / ${fmtBytes(totalBytes)}`;
+  const zh = isZhStorage();
+  const prefix = winDrive
+    ? `${winDrive[1].toUpperCase()} `
+    : zh
+      ? "磁盘"
+      : "Disk ";
+  return zh
+    ? `${prefix}剩余 ${fmtBytes(freeBytes)} / ${fmtBytes(totalBytes)}`
+    : `${prefix}${fmtBytes(freeBytes)} free / ${fmtBytes(totalBytes)}`;
 }
 
 function revealButtonLabel(): string {
   const plat =
     typeof process !== "undefined" ? String(process.platform ?? "") : "";
-  if (plat === "darwin") return "在访达中显示";
-  if (plat === "linux") return "在文件管理器中显示";
+  if (plat === "darwin") return L("在访达中显示", "Reveal in Finder");
+  if (plat === "linux") return L("在文件管理器中显示", "Show in Files");
   return t("storage_reveal_in_explorer");
 }
 
@@ -425,7 +443,9 @@ export function mountStorageExplorer(
   const devDetails = overviewPane.createEl("details", {
     cls: "pf-storage-details",
   });
-  devDetails.createEl("summary", { text: "开发者存储明细" });
+  devDetails.createEl("summary", {
+    text: L("开发者存储明细", "Technical storage breakdown"),
+  });
   const devBody = devDetails.createDiv({ cls: "pf-storage-dev-body" });
 
   const setWriteControlsDisabled = (disabled: boolean) => {
@@ -457,21 +477,42 @@ export function mountStorageExplorer(
     dockCancelBtn.classList.add("is-hidden");
 
     if (summary.status === "cancelled") {
-      new Notice(`已取消：已完成 ${summary.movedCount} 项`, 4000);
+      new Notice(
+        L(
+          `已取消：已完成 ${summary.movedCount} 项`,
+          `Cancelled: completed ${summary.movedCount} item(s)`
+        ),
+        4000
+      );
     } else if (summary.status === "failed") {
-      new Notice(`操作失败：${summary.errors[0] ?? "请查看日志"}`, 6000);
+      new Notice(
+        L(
+          `操作失败：${summary.errors[0] ?? "请查看日志"}`,
+          `Operation failed: ${summary.errors[0] ?? "check logs"}`
+        ),
+        6000
+      );
     } else if (summary.status === "succeeded") {
       if (summary.op === "trash_purge") {
         new Notice(
-          `已彻底删除 ${summary.movedCount} 项${summary.diskFreedBytes > 0 ? `，释放空间 ${fmtBytes(summary.diskFreedBytes)}` : ""}`
+          L(
+            `已彻底删除 ${summary.movedCount} 项${summary.diskFreedBytes > 0 ? `，释放空间 ${fmtBytes(summary.diskFreedBytes)}` : ""}`,
+            `Permanently deleted ${summary.movedCount} item(s)${summary.diskFreedBytes > 0 ? `, freed ${fmtBytes(summary.diskFreedBytes)}` : ""}`
+          )
         );
       } else if (summary.op === "trash_restore") {
         new Notice(
-          `已还原 ${summary.movedCount} 项${summary.failedCount > 0 ? `（失败 ${summary.failedCount} 项）` : ""}`
+          L(
+            `已还原 ${summary.movedCount} 项${summary.failedCount > 0 ? `（失败 ${summary.failedCount} 项）` : ""}`,
+            `Restored ${summary.movedCount} item(s)${summary.failedCount > 0 ? ` (${summary.failedCount} failed)` : ""}`
+          )
         );
       } else {
         new Notice(
-          `操作完成：已处理 ${summary.movedCount} 项${summary.failedCount > 0 ? `（失败 ${summary.failedCount} 项）` : ""}`
+          L(
+            `操作完成：已处理 ${summary.movedCount} 项${summary.failedCount > 0 ? `（失败 ${summary.failedCount} 项）` : ""}`,
+            `Completed: processed ${summary.movedCount} item(s)${summary.failedCount > 0 ? ` (${summary.failedCount} failed)` : ""}`
+          )
         );
       }
     }
@@ -566,14 +607,26 @@ export function mountStorageExplorer(
     const opName = String(prog.op ?? "");
 
     const opTitles: Record<string, string> = {
-      cache_quarantine: "正在将页面缓存移入回收站",
-      backups_quarantine: "正在将历史备份移入回收站",
-      trash_move: "正在将所选项目移入回收站",
+      cache_quarantine: L(
+        "正在将页面缓存移入回收站",
+        "Moving page cache to Trash"
+      ),
+      backups_quarantine: L(
+        "正在将历史备份移入回收站",
+        "Moving historical backups to Trash"
+      ),
+      trash_move: L(
+        "正在将所选项目移入回收站",
+        "Moving selected items to Trash"
+      ),
       trash_restore: t("trash_restoring"),
       trash_purge: t("trash_purging"),
-      db_compact: "正在压缩并校验检索数据库",
+      db_compact: L(
+        "正在压缩并校验检索数据库",
+        "Compacting and verifying search database"
+      ),
     };
-    const title = opTitles[opName] ?? "正在处理存储任务";
+    const title = opTitles[opName] ?? L("正在处理存储任务", "Processing storage task");
 
     opBusy = true;
     transferDock.classList.remove("is-hidden");
@@ -587,10 +640,17 @@ export function mountStorageExplorer(
     dockFill.style.width = `${Math.max(4, pct)}%`;
     dockFill.classList.remove("is-indeterminate");
     const parts = [
-      totalFiles > 0 ? `${doneFiles} / ${totalFiles} 文件` : "",
+      totalFiles > 0
+        ? L(
+            `${doneFiles} / ${totalFiles} 文件`,
+            `${doneFiles} / ${totalFiles} files`
+          )
+        : "",
       totalBytes > 0 ? `${fmtBytes(doneBytes)} / ${fmtBytes(totalBytes)}` : "",
       speedBps > 1024 ? `${fmtBytes(speedBps)}/s` : "",
-      etaSec > 1 ? `剩余 ${Math.ceil(etaSec)}s` : "",
+      etaSec > 1
+        ? L(`剩余 ${Math.ceil(etaSec)}s`, `${Math.ceil(etaSec)}s left`)
+        : "",
     ].filter(Boolean);
     dockText.textContent = `${title}${parts.length ? ` · ${parts.join(" · ")}` : "…"}`;
     dockSub.textContent = curPath ? curPath.slice(-90) : "";
@@ -700,7 +760,10 @@ export function mountStorageExplorer(
     let total = 0;
     for (const b of selectedBrowsePaths.values()) total += b;
     batchBar.classList.remove("is-hidden");
-    batchInfo.textContent = `已选 ${selectedBrowsePaths.size} 项 · ${fmtBytes(total)}`;
+    batchInfo.textContent = L(
+      `已选 ${selectedBrowsePaths.size} 项 · ${fmtBytes(total)}`,
+      `Selected ${selectedBrowsePaths.size} item(s) · ${fmtBytes(total)}`
+    );
   };
 
   batchClearBtn.addEventListener("click", () => {
@@ -718,18 +781,24 @@ export function mountStorageExplorer(
       app,
       {
         title: t("storage_move_to_trash"),
-        effectLabel: `将所选 ${paths.length} 项（约 ${fmtBytes(total)}）安全移入回收站，可在回收站随时还原。`,
+        effectLabel: L(
+          `将所选 ${paths.length} 项（约 ${fmtBytes(total)}）安全移入回收站，可在回收站随时还原。`,
+          `Safely move ${paths.length} selected item(s) (~${fmtBytes(total)}) to Trash. You can restore them anytime.`
+        ),
       },
       () => {
         selectedBrowsePaths.clear();
         updateBatchBar();
         void startNativeOrLegacyOp(
-          "正在将所选项目移入回收站",
+          L("正在将所选项目移入回收站", "Moving selected items to Trash"),
           { op: "trash_move", paths },
           async () => ({})
         ).catch((err) => {
           new Notice(
-            `移入回收站失败：${err instanceof Error ? err.message : String(err)}`
+            L(
+              `移入回收站失败：${err instanceof Error ? err.message : String(err)}`,
+              `Failed to move to Trash: ${err instanceof Error ? err.message : String(err)}`
+            )
           );
         });
       }
@@ -847,7 +916,7 @@ export function mountStorageExplorer(
       mk(
         "div",
         "pf-storage-br-size-txt pf-tnum",
-        `${fmtBytes(bytes)}${isDir && files > 0 ? ` · ${files} 项` : ""}`
+        `${fmtBytes(bytes)}${isDir && files > 0 ? L(` · ${files} 项`, ` · ${files} items`) : ""}`
       )
     );
     const ratio =
@@ -887,16 +956,22 @@ export function mountStorageExplorer(
           app,
           {
             title: t("storage_move_to_trash"),
-            effectLabel: `将 ${name} (${fmtBytes(bytes)}) 移入 .paperforge/trash 回收站，可随时还原。`,
+            effectLabel: L(
+              `将 ${name} (${fmtBytes(bytes)}) 移入 .paperforge/trash 回收站，可随时还原。`,
+              `Move ${name} (${fmtBytes(bytes)}) to Trash (.paperforge/trash). You can restore it anytime.`
+            ),
           },
           () => {
             void startNativeOrLegacyOp(
-              "正在移入回收站",
+              L("正在移入回收站", "Moving to Trash"),
               { op: "trash_move", paths: [rel] },
               async () => ({})
             ).catch((err) => {
               new Notice(
-                `移入回收站失败：${err instanceof Error ? err.message : String(err)}`
+                L(
+                  `移入回收站失败：${err instanceof Error ? err.message : String(err)}`,
+                  `Failed to move to Trash: ${err instanceof Error ? err.message : String(err)}`
+                )
               );
             });
           }
@@ -939,7 +1014,10 @@ export function mountStorageExplorer(
       browserEmptyHost.empty();
       renderEmptyState(browserEmptyHost, {
         icon: "folder",
-        title: "当前目录没有符合条件的项目",
+        title: L(
+          "当前目录没有符合条件的项目",
+          "No matching items in this folder"
+        ),
       });
       return;
     }
@@ -1069,7 +1147,15 @@ export function mountStorageExplorer(
               ]
             : []),
           ...(catCounts.other
-            ? [{ id: "other", label: `其他 (${catCounts.other})` }]
+            ? [
+                {
+                  id: "other",
+                  label: L(
+                    `其他 (${catCounts.other})`,
+                    `Other (${catCounts.other})`
+                  ),
+                },
+              ]
             : []),
         ];
         trashChipGroup.empty();
@@ -1127,7 +1213,7 @@ export function mountStorageExplorer(
         const info = row.createDiv({ cls: "pf-trash-group-info" });
         info.createEl("div", {
           cls: "pf-trash-group-title",
-          text: `${disp}${count > 1 ? ` · ${count} 项` : ""}`,
+          text: `${disp}${count > 1 ? L(` · ${count} 项`, ` · ${count} items`) : ""}`,
         });
         info.createEl("div", {
           cls: "pf-trash-group-meta pf-tnum",
@@ -1141,7 +1227,9 @@ export function mountStorageExplorer(
           const isExpanded = expandedGroups.has(gid);
           const expandBtn = actions.createEl("button", {
             cls: "pf-kit-btn pf-kit-btn--ghost",
-            text: isExpanded ? "收起" : "展开明细",
+            text: isExpanded
+              ? L("收起", "Collapse")
+              : L("展开明细", "View items"),
             attr: {
               type: "button",
               "data-pf-testid": "trash-group-expand-btn",
@@ -1156,15 +1244,24 @@ export function mountStorageExplorer(
 
         const restoreBtn = actions.createEl("button", {
           cls: "pf-kit-btn pf-kit-btn--ghost",
-          text: count > 1 ? "整批还原" : t("trash_restore_action"),
+          text:
+            count > 1
+              ? L("整批还原", "Restore all")
+              : t("trash_restore_action"),
           attr: { type: "button" },
         });
         restoreBtn.addEventListener("click", () => {
           new PaperForgeConfirmModal(
             app,
             {
-              title: count > 1 ? "整批还原" : t("trash_restore_action"),
-              effectLabel: `将 ${disp}（${count} 项，${fmtBytes(bytes)}）还原到原位置。`,
+              title:
+                count > 1
+                  ? L("整批还原", "Restore all")
+                  : t("trash_restore_action"),
+              effectLabel: L(
+                `将 ${disp}（${count} 项，${fmtBytes(bytes)}）还原到原位置。`,
+                `Restore ${disp} (${count} item(s), ${fmtBytes(bytes)}) to their original location.`
+              ),
             },
             () => {
               void startNativeOrLegacyOp(
@@ -1175,7 +1272,10 @@ export function mountStorageExplorer(
                 async () => ({})
               ).catch((err) => {
                 new Notice(
-                  `还原失败：${err instanceof Error ? err.message : String(err)}`
+                  L(
+                    `还原失败：${err instanceof Error ? err.message : String(err)}`,
+                    `Restore failed: ${err instanceof Error ? err.message : String(err)}`
+                  )
                 );
               });
             }
@@ -1184,7 +1284,10 @@ export function mountStorageExplorer(
 
         const purgeBtn = actions.createEl("button", {
           cls: "pf-kit-btn pf-kit-btn--ghost pf-trash-del-btn",
-          text: count > 1 ? "彻底删除" : t("trash_delete_action"),
+          text:
+            count > 1
+              ? L("彻底删除", "Delete permanently")
+              : t("trash_delete_action"),
           attr: {
             type: "button",
             ...(singleTid ? { "data-pf-testid": "trash-delete-btn" } : {}),
@@ -1195,7 +1298,10 @@ export function mountStorageExplorer(
             app,
             {
               title: t("trash_delete_confirm_title").replace("{name}", disp),
-              effectLabel: `彻底删除 ${disp}（${count} 项，${fmtBytes(bytes)}）？此操作不可撤销。`,
+              effectLabel: L(
+                `彻底删除 ${disp}（${count} 项，${fmtBytes(bytes)}）？此操作不可撤销。`,
+                `Permanently delete ${disp} (${count} item(s), ${fmtBytes(bytes)})? This cannot be undone.`
+              ),
             },
             () => {
               void startNativeOrLegacyOp(
@@ -1206,7 +1312,10 @@ export function mountStorageExplorer(
                 async () => ({})
               ).catch((err) => {
                 new Notice(
-                  `删除失败：${err instanceof Error ? err.message : String(err)}`
+                  L(
+                    `删除失败：${err instanceof Error ? err.message : String(err)}`,
+                    `Delete failed: ${err instanceof Error ? err.message : String(err)}`
+                  )
                 );
               });
             }
@@ -1532,21 +1641,21 @@ export function mountStorageExplorer(
     }> = [
       {
         id: "library",
-        label: "文献与检索数据",
+        label: L("文献与检索数据", "Library & Search Data"),
         colorClass: "is-library",
         targetPath: "",
         targetSafety: "all",
       },
       {
         id: "cache",
-        label: "页面缓存",
+        label: L("页面缓存", "Page Cache"),
         colorClass: "is-cache",
         targetPath: "ocr",
         targetSafety: "cache",
       },
       {
         id: "backups",
-        label: "备份与历史",
+        label: L("备份与历史", "Backups & History"),
         colorClass: "is-backups",
         targetPath: "backups",
         targetSafety: "recovery",
@@ -1609,18 +1718,21 @@ export function mountStorageExplorer(
       const strip = paperStripWrap.createDiv({ cls: "pf-storage-paper-strip" });
       strip.createEl("span", {
         cls: "pf-storage-paper-total pf-tnum",
-        text: `共 ${totalPapers} 篇文献`,
+        text: L(`共 ${totalPapers} 篇文献`, `${totalPapers} papers total`),
       });
       const drawerHost = paperStripWrap.createDiv({
         cls: "pf-storage-key-drawer is-hidden",
       });
       let openedKey = "";
       for (const sm of [
-        { key: "searchable", label: "已就绪" },
-        { key: "never_ocr", label: "未 OCR" },
-        { key: "ocr_incomplete", label: "OCR 未完成" },
-        { key: "pdf_missing", label: "缺少 PDF" },
-        { key: "ocr_done_no_text_units", label: "无正文单元" },
+        { key: "searchable", label: L("已就绪", "Ready") },
+        { key: "never_ocr", label: L("未 OCR", "Not parsed") },
+        { key: "ocr_incomplete", label: L("OCR 未完成", "Incomplete OCR") },
+        { key: "pdf_missing", label: L("缺少 PDF", "Missing PDF") },
+        {
+          key: "ocr_done_no_text_units",
+          label: L("未提取到正文文字", "No readable text extracted"),
+        },
       ]) {
         const st = states[sm.key];
         const count = Number(st?.count ?? 0);
@@ -1649,11 +1761,65 @@ export function mountStorageExplorer(
             openedKey = sm.key;
             drawerHost.classList.remove("is-hidden");
             drawerHost.empty();
-            drawerHost.createEl("div", {
+            const hdrRow = drawerHost.createDiv({
               cls: "pf-storage-key-drawer-title",
-              text: `${sm.label} (${keysList.length}${st?.truncated ? "+" : ""} 篇)：`,
+              text: L(
+                `${sm.label} (${keysList.length}${st?.truncated ? "+" : ""} 篇)：`,
+                `${sm.label} (${keysList.length}${st?.truncated ? "+" : ""} paper(s)):`
+              ),
             });
-            drawerHost.createEl("code", { text: keysList.join(", ") });
+            const canRunOcr =
+              sm.key !== "pdf_missing" &&
+              typeof deps.onRunOcrForKeys === "function";
+            if (canRunOcr) {
+              const runAllBtn = hdrRow.createEl("button", {
+                cls: "pf-btn pf-btn-secondary",
+                text: L("一键解析全部", "Run OCR on all"),
+                attr: {
+                  type: "button",
+                  "data-pf-testid": `storage-readiness-run-${sm.key}`,
+                },
+              });
+              runAllBtn.addEventListener("click", () => {
+                deps.onRunOcrForKeys?.(keysList);
+              });
+            }
+            const listEl = drawerHost.createDiv({ cls: "pf-recovery-list" });
+            for (const k of keysList.slice(0, 20)) {
+              const row = listEl.createDiv({
+                cls: "pf-recovery-row",
+                attr: { "data-paper-key": k },
+              });
+              const resolvedTitle = deps.resolvePaperTitle?.(k)?.trim() || k;
+              const main = row.createDiv({ cls: "pf-recovery-main" });
+              if (typeof deps.onOpenPaper === "function") {
+                const titleBtn = main.createEl("button", {
+                  cls: "pf-recovery-title-btn",
+                  text: resolvedTitle,
+                  attr: {
+                    type: "button",
+                    title: resolvedTitle !== k ? `${resolvedTitle} (${k})` : k,
+                  },
+                });
+                titleBtn.addEventListener("click", () => deps.onOpenPaper?.(k));
+              } else {
+                main.createSpan({
+                  cls: "pf-recovery-title-btn",
+                  text: resolvedTitle,
+                });
+              }
+              if (canRunOcr) {
+                const actWrap = row.createDiv({ cls: "pf-recovery-actions" });
+                const oneBtn = actWrap.createEl("button", {
+                  cls: "pf-btn pf-btn-ghost",
+                  text: L("运行 OCR", "Run OCR"),
+                  attr: { type: "button" },
+                });
+                oneBtn.addEventListener("click", () => {
+                  deps.onRunOcrForKeys?.([k]);
+                });
+              }
+            }
           });
         } else {
           const badge = renderBadge(strip, `${sm.label} ${count}`, tone);
@@ -1681,55 +1847,79 @@ export function mountStorageExplorer(
     const cacheInfo = cacheRow.createDiv({ cls: "pf-storage-opt-info" });
     cacheInfo.createEl("div", {
       cls: "pf-storage-opt-title",
-      text: "清理页面缓存",
+      text: L("清理页面缓存", "Clean page cache"),
     });
     const otherNote =
       otherImgCount > 0
-        ? `（另有 ${otherImgCount} 个非 PNG 渲染图片约 ${fmtBytes(otherImgBytes)} 保留）`
+        ? L(
+            `（另有 ${otherImgCount} 个非 PNG 渲染图片约 ${fmtBytes(otherImgBytes)} 保留）`,
+            ` (${otherImgCount} non-PNG images ~${fmtBytes(otherImgBytes)} kept)`
+          )
         : "";
     cacheInfo.createEl("div", {
       cls: "pf-storage-opt-desc",
       text:
         cachedPagesCount > 0
-          ? `发现 ${cachedPagesCount} 张可从原 PDF 重新生成的临时页面图像（约 ${fmtBytes(cachedPagesBytes)}），将打包移入下方回收站，不影响原文与批注。${otherNote}`
-          : `当前没有可清理的临时页面缓存。${otherNote}`,
+          ? L(
+              `发现 ${cachedPagesCount} 张可从原 PDF 重新生成的临时页面图像（约 ${fmtBytes(cachedPagesBytes)}），将打包移入下方回收站，不影响原文与批注。${otherNote}`,
+              `Found ${cachedPagesCount} temporary page image(s) (~${fmtBytes(cachedPagesBytes)}) regenerable from original PDFs. Moving them to Trash keeps full text and annotations intact.${otherNote}`
+            )
+          : L(
+              `当前没有可清理的临时页面缓存。${otherNote}`,
+              `No temporary page cache to clean.${otherNote}`
+            ),
     });
     if (typeof api.storageCacheQuarantine === "function" || isNativeCapable()) {
       renderActionButton(cacheRow, {
-        label: "移入回收站",
+        label: L("移入回收站", "Move to Trash"),
         variant: "secondary",
         disabled: cachedPagesCount === 0,
         onClick: () => {
           new PaperForgeConfirmModal(
             app,
             {
-              title: "清理页面缓存",
-              effectLabel: `将 ${cachedPagesCount} 张临时整页图片（约 ${fmtBytes(cachedPagesBytes)}）打包移入回收站。文献正文、笔记和批注不会受影响，需要时也可从回收站还原或由 PDF 重新生成。`,
+              title: L("清理页面缓存", "Clean page cache"),
+              effectLabel: L(
+                `将 ${cachedPagesCount} 张临时整页图片（约 ${fmtBytes(cachedPagesBytes)}）打包移入回收站。文献正文、笔记和批注不会受影响，需要时也可从回收站还原或由 PDF 重新生成。`,
+                `Move ${cachedPagesCount} temporary page image(s) (~${fmtBytes(cachedPagesBytes)}) to Trash. Full text, notes, and annotations are untouched, and images can be restored or regenerated from PDFs anytime.`
+              ),
             },
             () => {
               void (async () => {
                 try {
                   if (isNativeCapable()) {
                     await startNativeOrLegacyOp(
-                      "正在将页面缓存移入回收站",
+                      L(
+                        "正在将页面缓存移入回收站",
+                        "Moving page cache to Trash"
+                      ),
                       { op: "cache_quarantine" },
                       async () => ({})
                     );
                     return;
                   }
                   const done = await startNativeOrLegacyOp(
-                    "正在将页面缓存移入回收站",
+                    L(
+                      "正在将页面缓存移入回收站",
+                      "Moving page cache to Trash"
+                    ),
                     null,
                     () => api.storageCacheQuarantine!(true)
                   );
                   if (!done) return;
                   new Notice(
-                    `已将 ${Number(done.quarantined_files ?? cachedPagesCount)} 张页面缓存（${fmtBytes(done.quarantined_bytes ?? cachedPagesBytes)}）移入回收站`
+                    L(
+                      `已将 ${Number(done.quarantined_files ?? cachedPagesCount)} 张页面缓存（${fmtBytes(done.quarantined_bytes ?? cachedPagesBytes)}）移入回收站`,
+                      `Moved ${Number(done.quarantined_files ?? cachedPagesCount)} cached page(s) (${fmtBytes(done.quarantined_bytes ?? cachedPagesBytes)}) to Trash`
+                    )
                   );
                   await loadAndRender(true);
                 } catch (err) {
                   new Notice(
-                    `清理失败：${err instanceof Error ? err.message : String(err)}`
+                    L(
+                      `清理失败：${err instanceof Error ? err.message : String(err)}`,
+                      `Cleanup failed: ${err instanceof Error ? err.message : String(err)}`
+                    )
                   );
                 }
               })();
@@ -1749,53 +1939,78 @@ export function mountStorageExplorer(
     const dbInfo = dbRow.createDiv({ cls: "pf-storage-opt-info" });
     dbInfo.createEl("div", {
       cls: "pf-storage-opt-title",
-      text: "优化检索数据库",
+      text: L("优化检索数据库", "Optimize search database"),
     });
     dbInfo.createEl("div", {
       cls: "pf-storage-opt-desc",
       text: dbWorthIt
-        ? `可回收约 ${fmtBytes(dbReclaim)}（${dbPct}%）空闲空间，优化前自动备份旧库到回收站。`
-        : `当前数据库体积 ${fmtBytes(dbBytes)}，结构紧凑，暂无明显冗余空间。`,
+        ? L(
+            `可回收约 ${fmtBytes(dbReclaim)}（${dbPct}%）空闲空间，优化前自动备份旧库到回收站。`,
+            `Can reclaim ~${fmtBytes(dbReclaim)} (${dbPct}%) of free space. A backup is placed in Trash automatically before optimizing.`
+          )
+        : L(
+            `当前数据库体积 ${fmtBytes(dbBytes)}，结构紧凑，暂无明显冗余空间。`,
+            `Current database size is ${fmtBytes(dbBytes)} and already compact.`
+          ),
     });
     if (typeof api.storageCompact === "function" || isNativeCapable()) {
       renderActionButton(dbRow, {
-        label: dbWorthIt ? "立即优化" : "无需优化",
+        label: dbWorthIt
+          ? L("立即优化", "Optimize now")
+          : L("无需优化", "Already compact"),
         variant: dbWorthIt ? "primary" : "secondary",
         disabled: !dbWorthIt,
         onClick: () => {
           new PaperForgeConfirmModal(
             app,
             {
-              title: "优化检索数据库",
-              effectLabel:
+              title: L("优化检索数据库", "Optimize search database"),
+              effectLabel: L(
                 "将在临时副本重建并校验全部数据完整后替换；原数据库会先自动移入回收站，可随时放回原处。",
+                "Rebuilds and verifies a temporary copy before swapping safely. The previous copy is moved to Trash first so you can restore it anytime."
+              ),
             },
             () => {
               void (async () => {
                 try {
                   if (isNativeCapable()) {
                     await startNativeOrLegacyOp(
-                      "正在压缩并校验检索数据库",
+                      L(
+                        "正在压缩并校验检索数据库",
+                        "Compacting and verifying search database"
+                      ),
                       { op: "db_compact", force: true },
                       async () => ({})
                     );
                     return;
                   }
                   const done = await startNativeOrLegacyOp(
-                    "正在压缩并校验检索数据库（重建副本 → 行数校验 → 安全替换）",
+                    L(
+                      "正在压缩并校验检索数据库（重建副本 → 行数校验 → 安全替换）",
+                      "Compacting and verifying search database"
+                    ),
                     null,
                     () => api.storageCompact!(true, true)
                   );
                   if (!done) return;
                   new Notice(
                     done.applied
-                      ? `数据库优化完成（用时 ${Number(done._elapsedSec ?? 0).toFixed(1)}s），当前大小 ${fmtBytes((done.after as Record<string, unknown>)?.file_bytes)}`
-                      : `未执行优化：${String(done.reason ?? "无需优化")}`
+                      ? L(
+                          `数据库优化完成（用时 ${Number(done._elapsedSec ?? 0).toFixed(1)}s），当前大小 ${fmtBytes((done.after as Record<string, unknown>)?.file_bytes)}`,
+                          `Database optimized in ${Number(done._elapsedSec ?? 0).toFixed(1)}s (now ${fmtBytes((done.after as Record<string, unknown>)?.file_bytes)})`
+                        )
+                      : L(
+                          `未执行优化：${String(done.reason ?? "无需优化")}`,
+                          `Skipped optimization: ${String(done.reason ?? "already compact")}`
+                        )
                   );
                   await loadAndRender(true);
                 } catch (err) {
                   new Notice(
-                    `优化失败：${err instanceof Error ? err.message : String(err)}`
+                    L(
+                      `优化失败：${err instanceof Error ? err.message : String(err)}`,
+                      `Optimization failed: ${err instanceof Error ? err.message : String(err)}`
+                    )
                   );
                 }
               })();
@@ -1819,23 +2034,34 @@ export function mountStorageExplorer(
     const bkuInfo = bkuRow.createDiv({ cls: "pf-storage-opt-info" });
     bkuInfo.createEl("div", {
       cls: "pf-storage-opt-title",
-      text: "清理历史备份",
+      text: L("清理历史备份", "Clean historical backups"),
     });
     bkuInfo.createEl("div", {
       cls: "pf-storage-opt-desc",
       text: !bkuEligible
         ? bkuBlockedReason ||
-          "需等整个迁移完成且文献库状态正常后，才允许清理历史升级与旧库备份。"
+          L(
+            "需等整个迁移完成且文献库状态正常后，才允许清理历史升级与旧库备份。",
+            "Historical upgrade snapshots can be cleaned once the current upgrade finishes and the library is healthy."
+          )
         : bkuCount > 0
-          ? `可清理 ${bkuCount} 项历史备份（约 ${fmtBytes(bkuBytes)}，含升级快照与旧库备份），将先安全移入下方回收站，可随时还原。`
-          : "当前没有可清理的历史备份。",
+          ? L(
+              `可清理 ${bkuCount} 项历史备份（约 ${fmtBytes(bkuBytes)}，含升级快照与旧库备份），将先安全移入下方回收站，可随时还原。`,
+              `${bkuCount} historical backup(s) (~${fmtBytes(bkuBytes)}) can be safely moved to Trash and restored anytime.`
+            )
+          : L(
+              "当前没有可清理的历史备份。",
+              "No historical backups to clean."
+            ),
     });
     if (
       typeof api.storageBackupsQuarantine === "function" ||
       isNativeCapable()
     ) {
       const bkuBtn = renderActionButton(bkuRow, {
-        label: bkuEligible ? "移入回收站" : "迁移未完成",
+        label: bkuEligible
+          ? L("移入回收站", "Move to Trash")
+          : L("迁移未完成", "Upgrade pending"),
         variant: "secondary",
         disabled: !bkuEligible || bkuCount === 0,
         onClick: () => {
@@ -1843,42 +2069,60 @@ export function mountStorageExplorer(
           new PaperForgeConfirmModal(
             app,
             {
-              title: "清理历史备份",
-              effectLabel: `将把 ${bkuCount} 项历史升级快照与旧检索库备份（约 ${fmtBytes(bkuBytes)}）安全移入回收站，现用数据库与文献库不受影响，可在回收站随时还原或彻底清空。`,
+              title: L("清理历史备份", "Clean historical backups"),
+              effectLabel: L(
+                `将把 ${bkuCount} 项历史升级快照与旧检索库备份（约 ${fmtBytes(bkuBytes)}）安全移入回收站，现用数据库与文献库不受影响，可在回收站随时还原或彻底清空。`,
+                `Move ${bkuCount} historical backup(s) (~${fmtBytes(bkuBytes)}) to Trash. Your active library and database are unaffected, and backups can be restored anytime.`
+              ),
             },
             () => {
               void (async () => {
                 try {
                   if (isNativeCapable()) {
                     await startNativeOrLegacyOp(
-                      "正在将历史备份移入回收站",
+                      L(
+                        "正在将历史备份移入回收站",
+                        "Moving historical backups to Trash"
+                      ),
                       { op: "backups_quarantine" },
                       async () => ({})
                     );
                     return;
                   }
                   const done = await startNativeOrLegacyOp(
-                    "正在将历史备份移入回收站",
+                    L(
+                      "正在将历史备份移入回收站",
+                      "Moving historical backups to Trash"
+                    ),
                     null,
                     () => api.storageBackupsQuarantine!(true)
                   );
                   if (!done) return;
                   if (done.applied) {
                     new Notice(
-                      `已将 ${Number(done.quarantined ?? bkuCount)} 项历史备份（${fmtBytes(done.bytes)}）移入回收站（用时 ${Number(done._elapsedSec ?? 0).toFixed(1)}s）`
+                      L(
+                        `已将 ${Number(done.quarantined ?? bkuCount)} 项历史备份（${fmtBytes(done.bytes)}）移入回收站（用时 ${Number(done._elapsedSec ?? 0).toFixed(1)}s）`,
+                        `Moved ${Number(done.quarantined ?? bkuCount)} backup(s) (${fmtBytes(done.bytes)}) to Trash in ${Number(done._elapsedSec ?? 0).toFixed(1)}s`
+                      )
                     );
                   } else {
                     new Notice(
                       String(
                         done.blocked_reason ||
-                          "未执行清理：需等迁移完成且状态正常后再操作"
+                          L(
+                            "未执行清理：需等迁移完成且状态正常后再操作",
+                            "Skipped cleanup: wait until the upgrade finishes and the library is healthy"
+                          )
                       )
                     );
                   }
                   await loadAndRender(true);
                 } catch (err) {
                   new Notice(
-                    `清理历史备份失败：${err instanceof Error ? err.message : String(err)}`
+                    L(
+                      `清理历史备份失败：${err instanceof Error ? err.message : String(err)}`,
+                      `Backup cleanup failed: ${err instanceof Error ? err.message : String(err)}`
+                    )
                   );
                 }
               })();
@@ -1946,8 +2190,8 @@ export function mountStorageExplorer(
       statusLine.classList.remove("is-hidden");
       statusLine.className = "setting-item-description pf-storage-status-line";
       statusLine.textContent = refresh
-        ? "正在重新计算存储空间…"
-        : "正在读取存储概况…";
+        ? L("正在重新计算存储空间…", "Recalculating storage usage…")
+        : L("正在读取存储概况…", "Loading storage overview…");
     } else if (refresh) {
       livePill.classList.remove("is-hidden");
       livePill.textContent = `● ${t("storage_scanning")}`;
@@ -1964,7 +2208,10 @@ export function mountStorageExplorer(
       if (destroyed) return;
       statusLine.classList.remove("is-hidden");
       statusLine.className = "pf-status-err pf-storage-status-line";
-      statusLine.textContent = `存储信息加载失败：${err instanceof Error ? err.message : String(err)}`;
+      statusLine.textContent = L(
+        `存储信息加载失败：${err instanceof Error ? err.message : String(err)}`,
+        `Failed to load storage info: ${err instanceof Error ? err.message : String(err)}`
+      );
     }
   }
 

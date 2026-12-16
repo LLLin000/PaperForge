@@ -10,6 +10,7 @@ export interface RenderAssetUpgradeRuleDetail {
 
 export interface RenderAssetUpgradeQuarantinedItem {
   zotero_key: string;
+  title?: string;
   error_class: string;
   error_code: string;
   error_msg: string;
@@ -26,10 +27,12 @@ export interface RenderAssetUpgradeCardOptions {
   ruleDetails?: RenderAssetUpgradeRuleDetail[];
   quarantinedItems?: RenderAssetUpgradeQuarantinedItem[];
   needsReOcrCount?: number;
-  needsReOcrItems?: { zotero_key: string; reason_code?: string }[];
+  needsReOcrItems?: { zotero_key: string; title?: string; reason_code?: string }[];
   onReOcrNeeds?: (keys: string[]) => void;
   quarantineOpen?: boolean;
   onToggleQuarantine?: (open: boolean) => void;
+  resolvePaperTitle?: (key: string) => string;
+  onOpenPaper?: (key: string) => void;
   progress?: { current: number; total: number; key: string } | null;
   canStop?: boolean;
   /** Exact execution list when known; overrides the count for display too. */
@@ -269,49 +272,91 @@ export function renderAssetUpgradeCard(
         ]
           .filter(Boolean)
           .join(" · ");
-    const sumEl = qBox.createEl("summary", {
+    qBox.createEl("summary", {
       cls: "pf-asset-upgrade-quarantine-summary pf-tnum",
       text: summaryText,
     });
-    if (qItems.length > 0 && opts.onRetryQuarantined && !planIncomplete) {
-      const retryAllBtn = sumEl.createEl("button", {
-        cls: "pf-asset-upgrade-retry-btn",
-        attr: {
-          type: "button",
-          "data-pf-testid": "ocr-quarantine-retry-all",
-        },
-        text: isZhCard ? "重试隔离文献" : "Retry quarantined",
-      });
-      retryAllBtn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        opts.onRetryQuarantined?.(qItems.map((q) => q.zotero_key));
-      });
-    }
     const reOcrItems = opts.needsReOcrItems ?? [];
-    if (reOcrItems.length > 0 && opts.onReOcrNeeds && !planIncomplete) {
-      const reOcrBtn = sumEl.createEl("button", {
-        cls: "pf-asset-upgrade-retry-btn",
-        attr: { type: "button", "data-pf-testid": "ocr-reocr-btn" },
-        text: isZhCard
-          ? `重新解析 OCR（${reOcrItems.length} 篇）`
-          : `Re-OCR (${reOcrItems.length})`,
-      });
-      reOcrBtn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        opts.onReOcrNeeds?.(reOcrItems.map((q) => q.zotero_key));
-      });
+    const showRetryAll =
+      qItems.length > 0 && Boolean(opts.onRetryQuarantined) && !planIncomplete;
+    const showReOcrAll =
+      reOcrItems.length > 0 && Boolean(opts.onReOcrNeeds) && !planIncomplete;
+    // Keep interactive <button> controls OUTSIDE <summary> (valid HTML / accessible)
+    if (showRetryAll || showReOcrAll) {
+      const toolbar = qBox.createDiv({ cls: "pf-quarantine-toolbar" });
+      if (showRetryAll) {
+        const retryAllBtn = toolbar.createEl("button", {
+          cls: "pf-asset-upgrade-retry-btn",
+          attr: {
+            type: "button",
+            "data-pf-testid": "ocr-quarantine-retry-all",
+          },
+          text: isZhCard ? "重试隔离文献" : "Retry quarantined",
+        });
+        retryAllBtn.addEventListener("click", () => {
+          opts.onRetryQuarantined?.(qItems.map((q) => q.zotero_key));
+        });
+      }
+      if (showReOcrAll) {
+        const reOcrBtn = toolbar.createEl("button", {
+          cls: "pf-asset-upgrade-retry-btn",
+          attr: { type: "button", "data-pf-testid": "ocr-reocr-btn" },
+          text: isZhCard
+            ? `重新解析 OCR（${reOcrItems.length} 篇）`
+            : `Re-OCR (${reOcrItems.length})`,
+        });
+        reOcrBtn.addEventListener("click", () => {
+          opts.onReOcrNeeds?.(reOcrItems.map((q) => q.zotero_key));
+        });
+      }
     }
+    const formatTitle = (key: string, explicitTitle?: string): string => {
+      const tStr = explicitTitle?.trim();
+      if (tStr) return tStr;
+      const resolved = opts.resolvePaperTitle?.(key)?.trim();
+      return resolved || key;
+    };
+    const formatReOcrReasonLabel = (code?: string): string => {
+      if (code === "source_missing") {
+        return isZhCard ? "缺少 PDF" : "Missing PDF";
+      }
+      if (code === "tier0_missing") {
+        return isZhCard ? "原始解析缺失" : "Missing OCR source";
+      }
+      return isZhCard ? "需重新解析" : "Needs re-OCR";
+    };
     const listEl = qBox.createDiv({ cls: "pf-asset-upgrade-quarantine-list" });
     for (const q of qItems.slice(0, 20)) {
       const row = listEl.createDiv({ cls: "pf-asset-upgrade-quarantine-row" });
       const top = row.createDiv({ cls: "pf-asset-upgrade-quarantine-top" });
-      top.createSpan({ cls: "pf-tnum pf-quarantine-key", text: q.zotero_key });
+      const label = formatTitle(q.zotero_key, q.title);
+      if (opts.onOpenPaper) {
+        const titleBtn = top.createEl("button", {
+          cls: "pf-recovery-title-btn pf-quarantine-key",
+          text: label,
+          attr: {
+            type: "button",
+            title: label !== q.zotero_key ? `${label} (${q.zotero_key})` : q.zotero_key,
+          },
+        });
+        titleBtn.addEventListener("click", () => opts.onOpenPaper?.(q.zotero_key));
+      } else {
+        top.createSpan({ cls: "pf-tnum pf-quarantine-key", text: label });
+      }
       top.createSpan({
         cls: "pf-quarantine-badge",
         text: `${q.error_class}${q.error_code ? ` · ${q.error_code}` : ""}`,
       });
+      if (opts.onRetryQuarantined && !planIncomplete) {
+        const oneRetry = top.createEl("button", {
+          cls: "pf-btn pf-btn-ghost",
+          text: isZhCard ? "重试" : "Retry",
+          attr: { type: "button" },
+        });
+        oneRetry.addEventListener("click", () => {
+          opts.onRetryQuarantined?.([q.zotero_key]);
+        });
+      }
       row.createDiv({
         cls: "pf-quarantine-rem",
         text: isZhCard ? q.remediation_zh : q.remediation_en,
@@ -323,14 +368,42 @@ export function renderAssetUpgradeCard(
     for (const item of reOcrItems.slice(0, 20)) {
       const row = listEl.createDiv({ cls: "pf-asset-upgrade-quarantine-row" });
       const top = row.createDiv({ cls: "pf-asset-upgrade-quarantine-top" });
-      top.createSpan({
-        cls: "pf-tnum pf-quarantine-key",
-        text: item.zotero_key,
-      });
+      const label = formatTitle(item.zotero_key, item.title);
+      if (opts.onOpenPaper) {
+        const titleBtn = top.createEl("button", {
+          cls: "pf-recovery-title-btn pf-quarantine-key",
+          text: label,
+          attr: {
+            type: "button",
+            title:
+              label !== item.zotero_key
+                ? `${label} (${item.zotero_key})`
+                : item.zotero_key,
+          },
+        });
+        titleBtn.addEventListener("click", () =>
+          opts.onOpenPaper?.(item.zotero_key)
+        );
+      } else {
+        top.createSpan({
+          cls: "pf-tnum pf-quarantine-key",
+          text: label,
+        });
+      }
       top.createSpan({
         cls: "pf-quarantine-badge",
-        text: item.reason_code || "re_ocr_needed",
+        text: formatReOcrReasonLabel(item.reason_code),
       });
+      if (opts.onReOcrNeeds && !planIncomplete) {
+        const oneReOcr = top.createEl("button", {
+          cls: "pf-btn pf-btn-ghost",
+          text: isZhCard ? "重新解析" : "Re-OCR",
+          attr: { type: "button" },
+        });
+        oneReOcr.addEventListener("click", () => {
+          opts.onReOcrNeeds?.([item.zotero_key]);
+        });
+      }
       row.createDiv({
         cls: "pf-quarantine-rem",
         text:

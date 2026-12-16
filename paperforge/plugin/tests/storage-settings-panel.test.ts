@@ -185,7 +185,9 @@ describe("Settings Storage & Lifecycle panel", () => {
     );
     expect(pill).toBeTruthy();
     pill?.click();
-    expect(host.textContent).toContain("NO_OCR_1, NO_OCR_2");
+    expect(host.textContent).toContain("NO_OCR_1");
+    expect(host.textContent).toContain("NO_OCR_2");
+    expect(host.querySelectorAll(".pf-recovery-row").length).toBe(2);
   });
 
   it("renders dedicated Storage tab with merged migration maintenance & working hold-to-empty trash", async () => {

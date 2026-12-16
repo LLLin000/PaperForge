@@ -215,7 +215,10 @@ import {
 } from "./services/managed-runtime";
 import { isEngineVersionCompatible } from "./services/setup-decision-tree";
 import type { RuntimeStatus } from "./client";
-import { stripCredentialEnv } from "./services/secret-storage";
+import {
+  legacyEmbeddingSecretIds,
+  stripCredentialEnv,
+} from "./services/secret-storage";
 import { processProgressChunk } from "./services/progress-parser";
 import type { RuntimeInstallerAction } from "./services/runtime-installer-launcher";
 import {
@@ -509,16 +512,58 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     };
   }
 
+  /** Resolve a human-readable paper title from the cached Base table snapshot,
+   *  falling back to the raw key only if no title is available. */
+  private _resolvePaperTitle(key: string): string {
+    const k = String(key || "").trim();
+    if (!k) return k;
+    const host = this.plugin as unknown as {
+      getBaseSnapshotCache?: () => {
+        rows?: Record<
+          string,
+          { title?: string; zotero_key?: string; citekey?: string }
+        >;
+      } | null;
+      _baseSnapshotCache?: {
+        rows?: Record<
+          string,
+          { title?: string; zotero_key?: string; citekey?: string }
+        >;
+      } | null;
+    };
+    const snap = host?.getBaseSnapshotCache?.() ?? host?._baseSnapshotCache;
+    const rows = snap?.rows;
+    if (!rows) return k;
+    const direct = rows[k];
+    if (direct?.title?.trim()) return direct.title.trim();
+    const lower = k.toLowerCase();
+    for (const row of Object.values(rows)) {
+      if (
+        (row.zotero_key && row.zotero_key.toLowerCase() === lower) ||
+        (row.citekey && row.citekey.toLowerCase() === lower)
+      ) {
+        if (row.title?.trim()) return row.title.trim();
+      }
+    }
+    return k;
+  }
+
   /** ONE way home from anywhere in the tab: clear the detail selection,
    *  leave the setup journey for this session, and re-render the Control
    *  Center.  Without this, leaving a deep wizard stage meant clicking
    *  "back" once per stage (#87 UX). */
   _goHome(): void {
     if (this._setupOperation === "running") return;
-    this.activeTab = "overview";
+    const prevMod = this._selectedDetailModule;
+    const prevReturn = this._detailReturn;
+    this.activeTab = prevReturn ? prevReturn.tab : "overview";
     this._selectedDetailModule = "";
     this._detailReturn = null;
-    this._focusTargetId = null;
+    this._focusTargetId = prevReturn
+      ? prevReturn.selector
+      : prevMod
+        ? `.pf-open-module-btn[data-module="${prevMod}"]`
+        : null;
     this._setupStage = 1;
     this._setupOperation = "idle";
     this._setupFeedback = null;
@@ -858,7 +903,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
 
     // Center: 5 focused pages — Overview, Modules, Storage, Appearance, Help
-    const tabCenter = topbar.createDiv({ cls: "pf-cc-topbar-center" });
+    const tabCenter = topbar.createDiv({
+      cls: "pf-cc-topbar-center",
+      attr: { role: "tablist" },
+    });
     const tabs = [
       { id: "overview", label: t("tab_overview") || "Overview" },
       { id: "module-detail", label: t("tab_modules") || "Modules" },
@@ -869,12 +917,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const tabContents: Record<string, HTMLDivElement> = {};
 
     tabs.forEach((tab) => {
+      const isSelected = tab.id === this.activeTab;
       const btn = tabCenter.createEl("button", {
         cls:
           "pf-cc-topbar-tab" +
-          (tab.id === this.activeTab ? " pf-cc-topbar-tab--active" : ""),
+          (isSelected ? " pf-cc-topbar-tab--active" : ""),
         text: tab.label,
-        attr: { type: "button", "data-pf-tab": tab.id },
+        attr: {
+          type: "button",
+          role: "tab",
+          "aria-selected": String(isSelected),
+          "data-pf-tab": tab.id,
+        },
       });
       btn.addEventListener("click", () => {
         this._detailReturn = null;
@@ -2649,7 +2703,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       hasZotero ? "pf-status-ok" : "pf-status-error"
     );
 
-    // API keys — check SecretStorage configured flags, not raw key values
+    // API keys — optional services use calm neutral pills (never false-red errors)
+    const isZhFound = getActiveLang(this.app) === "zh";
     const hasPaddle = !!this.plugin.settings._paddleocr_configured;
     // #173/C1: presence comes from the credential authority (auth status);
     // process-env checks in the browser are gone.
@@ -2662,9 +2717,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       t("foundation_paddle_key"),
       hasPaddle
         ? t("config_configured") || "Configured"
-        : t("cc_badge_not_enabled") || "Not Set",
-      hasPaddle ? t("config_configured") : t("foundation_paddle_missing"),
-      hasPaddle ? "pf-status-ok" : "pf-status-error"
+        : isZhFound
+          ? "可选"
+          : "Optional",
+      hasPaddle
+        ? t("config_configured")
+        : isZhFound
+          ? "可选 · 仅用于云端 PDF 版面与图表解析"
+          : "Optional — only needed for cloud PDF layout & figure parsing",
+      hasPaddle ? "pf-status-ok" : "pf-status-muted"
     );
     addCheck(
       t("foundation_openai_key"),
@@ -2672,29 +2733,75 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         ? isLocalEmbed && !hasOpenai
           ? t("cc_badge_ready") || "Ready"
           : t("config_configured") || "Configured"
-        : t("cc_badge_not_enabled") || "Not Set",
+        : isZhFound
+          ? "可选"
+          : "Optional",
       hasOpenai
         ? t("config_configured")
         : isLocalEmbed
           ? t("local_embed_api_key_local_na")
-          : t("foundation_openai_missing"),
-      hasOpenai || isLocalEmbed ? "pf-status-ok" : "pf-status-error"
+          : isZhFound
+            ? "可选 · 可免费开启本地离线语义检索或配置云端 API"
+            : "Optional — enable free local semantic search or add a cloud key",
+      hasOpenai || isLocalEmbed ? "pf-status-ok" : "pf-status-muted"
     );
 
     // #173 corrective: explicit SecretStorage → keyring migration bridge.
-    // User-mediated, one-time; runtime never reads SecretStorage.
-    const migrateRow = checks.createDiv({ cls: "pf-config-row" });
-    migrateRow.createEl("span", {
-      cls: "pf-config-key",
-      text: t("md_foundation_legacy_migrate") ?? "Migrate legacy credentials",
-    });
-    const migrateRight = migrateRow.createDiv({ cls: "pf-config-right" });
-    const migrateBtn = migrateRight.createEl("button", {
-      cls: "paperforge-refresh-btn",
-      text: t("foundation_migrate_btn"),
-    });
-    migrateBtn.title = t("foundation_migrate_hint");
-    migrateBtn.onclick = () => this._migrateLegacyCredentials(migrateBtn);
+    // Hidden by default so brand-new installs never see legacy migration jargon;
+    // revealed automatically only when actual legacy keys exist in SecretStorage.
+    let legacyStorage:
+      | { getSecret?: (id: string) => Promise<string | null> }
+      | undefined;
+    try {
+      legacyStorage = (
+        this.app as unknown as {
+          secretStorage?: {
+            getSecret?: (id: string) => Promise<string | null>;
+          };
+        }
+      )?.secretStorage;
+    } catch {
+      legacyStorage = undefined;
+    }
+    if (legacyStorage && typeof legacyStorage.getSecret === "function") {
+      const migrateRow = checks.createDiv({
+        cls: "pf-config-row pf-is-hidden",
+        attr: { "data-pf-testid": "foundation-legacy-migrate-row" },
+      });
+      migrateRow.createEl("span", {
+        cls: "pf-config-key",
+        text: isZhFound
+          ? "迁移旧版本保存的密钥"
+          : "Import saved keys from older version",
+      });
+      const migrateRight = migrateRow.createDiv({ cls: "pf-config-right" });
+      const migrateBtn = migrateRight.createEl("button", {
+        cls: "paperforge-refresh-btn",
+        text: t("foundation_migrate_btn"),
+      });
+      migrateBtn.title = t("foundation_migrate_hint");
+      migrateBtn.onclick = () => this._migrateLegacyCredentials(migrateBtn);
+      void (async () => {
+        try {
+          const embedIds = await legacyEmbeddingSecretIds(
+            this.plugin.settings.vector_db_api_base ?? "",
+            this.plugin.settings.vector_db_api_model ?? ""
+          );
+          const candidateIds = ["paddleocr-api-key", ...embedIds];
+          for (const id of candidateIds) {
+            const val = await legacyStorage.getSecret?.(id);
+            if (typeof val === "string" && val.trim().length > 0) {
+              if (migrateRow.isConnected) {
+                migrateRow.classList.remove("pf-is-hidden");
+              }
+              break;
+            }
+          }
+        } catch {
+          // No legacy keys detectable; keep row hidden.
+        }
+      })();
+    }
 
     // Obsidian version check removed (RC UX Seam): the previous block
     // hardcoded `obsidianOk = true` — a false green. Obsidian compatibility
@@ -3804,8 +3911,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               ? "完整"
               : "Complete",
       });
+      const pfPluginHost = this.plugin as unknown as {
+        openPaperPdf?: (key: string) => void;
+        openOcrDiagnostic?: (key: string) => void;
+      };
       for (const [state, count] of Object.entries(paperStateCounts)) {
         const next = NEXT_BY_STATE[state];
+        const stateKeys = paperStateKeys[state] ?? [];
         const rState = facts.createDiv({
           cls: "pf-module-fact",
           attr: {
@@ -3822,7 +3934,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 : {}),
           },
         });
-        const sample = (paperStateKeys[state] ?? []).slice(0, 3).join(", ");
         rState.createEl("span", {
           text:
             state === "no_pdf"
@@ -3831,12 +3942,82 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 ? state
                 : t(`ocr_ws_status_${state}`),
         });
+        const sampleTitles = stateKeys
+          .slice(0, 3)
+          .map((k) => this._resolvePaperTitle(k))
+          .join(", ");
         rState.createEl("span", {
           text:
             (isZhOcr ? `${count} 篇` : `${count}`) +
-            (sample ? ` · ${sample}` : "") +
+            (sampleTitles ? ` · ${sampleTitles}` : "") +
             (next ? ` — ${next[isZhOcr ? "zh" : "en"]}` : ""),
         });
+
+        // Actionable clickable paper-title recovery list for non-done states
+        if (
+          stateKeys.length > 0 &&
+          state !== "done" &&
+          state !== "current" &&
+          state !== "no_pdf"
+        ) {
+          const recList = facts.createDiv({
+            cls: "pf-recovery-list",
+            attr: { "data-pf-testid": `ocr-recovery-list-${state}` },
+          });
+          for (const k of stateKeys.slice(0, 6)) {
+            const row = recList.createDiv({
+              cls: "pf-recovery-row",
+              attr: { "data-paper-key": k },
+            });
+            const main = row.createDiv({ cls: "pf-recovery-main" });
+            const resolvedTitle = this._resolvePaperTitle(k);
+            const titleBtn = main.createEl("button", {
+              cls: "pf-recovery-title-btn",
+              text: resolvedTitle,
+              attr: {
+                type: "button",
+                title: resolvedTitle !== k ? `${resolvedTitle} (${k})` : k,
+              },
+            });
+            titleBtn.addEventListener("click", () => {
+              if (typeof pfPluginHost?.openPaperPdf === "function") {
+                pfPluginHost.openPaperPdf(k);
+              } else {
+                pfPluginHost?.openOcrDiagnostic?.(k);
+              }
+            });
+            if (next) {
+              main.createEl("span", {
+                cls: "pf-recovery-meta",
+                text: next[isZhOcr ? "zh" : "en"],
+              });
+            }
+            const actionsEl = row.createDiv({ cls: "pf-recovery-actions" });
+            if (typeof pfPluginHost?.openOcrDiagnostic === "function") {
+              const inspBtn = actionsEl.createEl("button", {
+                cls: "pf-btn pf-btn-ghost",
+                text: isZhOcr ? "查看详情" : "Inspect",
+                attr: { type: "button" },
+              });
+              inspBtn.addEventListener("click", () => {
+                pfPluginHost.openOcrDiagnostic?.(k);
+              });
+            }
+            if (state !== "pdf_missing") {
+              const retryOneBtn = actionsEl.createEl("button", {
+                cls: "pf-btn pf-btn-secondary",
+                text: isZhOcr ? "重试解析" : "Retry OCR",
+                attr: {
+                  type: "button",
+                  "data-pf-testid": `ocr-retry-paper-${k}`,
+                },
+              });
+              retryOneBtn.addEventListener("click", () => {
+                void this._runOcrForKeys([k], { mode: "run" });
+              });
+            }
+          }
+        }
       }
       if (noPdfCount > 0 && !(paperStateCounts["no_pdf"] > 0)) {
         const r4 = facts.createDiv({
@@ -3893,6 +4074,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         quarantineOpen: this._ocrQuarantineOpen,
         onToggleQuarantine: (open) => {
           this._ocrQuarantineOpen = open;
+        },
+        resolvePaperTitle: (key) => this._resolvePaperTitle(key),
+        onOpenPaper: (key) => {
+          const h = this.plugin as unknown as {
+            openPaperPdf?: (k: string) => void;
+            openOcrDiagnostic?: (k: string) => void;
+          };
+          if (typeof h?.openPaperPdf === "function") h.openPaperPdf(key);
+          else h?.openOcrDiagnostic?.(key);
         },
         onReOcrNeeds: (keys) => this._runOcrForKeys(keys),
         progress: mergedProgress,
@@ -3958,6 +4148,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         quarantineOpen: this._ocrQuarantineOpen,
         onToggleQuarantine: (open) => {
           this._ocrQuarantineOpen = open;
+        },
+        resolvePaperTitle: (key) => this._resolvePaperTitle(key),
+        onOpenPaper: (key) => {
+          const h = this.plugin as unknown as {
+            openPaperPdf?: (k: string) => void;
+            openOcrDiagnostic?: (k: string) => void;
+          };
+          if (typeof h?.openPaperPdf === "function") h.openPaperPdf(key);
+          else h?.openOcrDiagnostic?.(key);
         },
         onReOcrNeeds: (keys) => this._runOcrForKeys(keys),
         onRetryQuarantined: (keys) => {
@@ -4213,8 +4412,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             const tagText =
               item.conflict_kind === "fingerprint_drift"
                 ? isZhOcr
-                  ? "同名同页指纹变化"
-                  : "Same file · fingerprint drift"
+                  ? "PDF 已修改（页数未变）"
+                  : "PDF edited (same pages)"
                 : item.conflict_kind === "pdf_selection_conflict"
                   ? isZhOcr
                     ? "多 PDF 待指定"
@@ -4374,13 +4573,127 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     const ocrActionRow = body.createDiv({ cls: "pf-module-action-row" });
     if (!isRunning) {
-      renderActionButton(ocrActionRow, {
-        label: t("ocr_configure_credential"),
-        variant: "secondary",
-        onClick: () => this._startSetupJourney(3),
+      // Inline PaddleOCR API Key field with visibility eye toggle (no wizard hijack!)
+      const keyCfg = body.createDiv({
+        cls: "pf-sr-cfg pf-ocr-inline-key-cfg",
+        attr: { "data-pf-testid": "ocr-inline-credential-box" },
+      });
+      const keyLabelRow = keyCfg.createDiv({ cls: "pf-sr-cfg-row" });
+      keyLabelRow.createEl("label", {
+        text: isZhOcr ? "PaddleOCR API 密钥" : "PaddleOCR API Key",
+        cls: "pf-sr-cfg-lbl",
+        attr: { for: "pf-ocr-inline-key-input" },
+      });
+      const keyRow = keyLabelRow.createDiv({ cls: "pf-inline-key-row" });
+      const keyInput = keyRow.createEl("input", {
+        cls: "pf-inline-key-input",
+        attr: {
+          id: "pf-ocr-inline-key-input",
+          type: "password",
+          autocomplete: "off",
+          "data-pf-testid": "ocr-inline-key-input",
+          placeholder: this.plugin.settings._paddleocr_configured
+            ? t("settings_secret_saved_placeholder")
+            : isZhOcr
+              ? "输入 PaddleOCR API 密钥…"
+              : "Enter PaddleOCR API key…",
+        },
+      }) as HTMLInputElement;
+      const eyeBtn = keyRow.createEl("button", {
+        cls: "pf-btn pf-btn-ghost",
+        text: isZhOcr ? "显示" : "Show",
+        attr: {
+          type: "button",
+          "aria-label": isZhOcr ? "显示或隐藏密钥" : "Toggle key visibility",
+          "aria-pressed": "false",
+          "data-pf-testid": "ocr-inline-key-toggle",
+        },
+      });
+      eyeBtn.addEventListener("click", () => {
+        const revealed = keyInput.type === "text";
+        keyInput.type = revealed ? "password" : "text";
+        eyeBtn.textContent = revealed
+          ? isZhOcr
+            ? "显示"
+            : "Show"
+          : isZhOcr
+            ? "隐藏"
+            : "Hide";
+        eyeBtn.setAttribute("aria-pressed", String(!revealed));
+      });
+      const saveKeyBtn = keyRow.createEl("button", {
+        cls: "pf-btn pf-btn-secondary",
+        text: isZhOcr ? "保存并测试" : "Save & Test",
+        attr: {
+          type: "button",
+          "data-pf-testid": "ocr-inline-key-save",
+        },
+      }) as HTMLButtonElement;
+      const keyStatus = keyCfg.createEl("span", {
+        cls: "pf-test-conn-status",
+        attr: { role: "status" },
+      });
+      saveKeyBtn.addEventListener("click", () => {
+        const val = keyInput.value.trim();
+        if (!val && !this.plugin.settings._paddleocr_configured) {
+          keyStatus.className = "pf-test-conn-status is-err";
+          keyStatus.textContent = isZhOcr ? "请先填写密钥" : "Enter a key first";
+          return;
+        }
+        saveKeyBtn.disabled = keyInput.disabled = true;
+        keyStatus.className = "pf-test-conn-status";
+        keyStatus.textContent = isZhOcr ? "正在保存并测试…" : "Saving & testing…";
+        void (async () => {
+          try {
+            if (val) {
+              const saved = await this._storeSetupSecret(
+                "paddleocr-api-key",
+                val
+              );
+              if (!saved) {
+                throw new Error(isZhOcr ? "保存失败" : "Failed to save key");
+              }
+              keyInput.value = "";
+            }
+            const cli = this.getClient();
+            if (typeof cli?.ocrTestConnection === "function") {
+              const res = await cli.ocrTestConnection();
+              if (res?.passed) {
+                keyStatus.className = "pf-test-conn-status is-ok";
+                keyStatus.textContent = isZhOcr ? "✓ 已连通" : "✓ Connected";
+              } else {
+                keyStatus.className = "pf-test-conn-status is-err";
+                keyStatus.textContent =
+                  res?.error ||
+                  res?.fix ||
+                  (isZhOcr ? "连接测试未通过" : "Connection test failed");
+              }
+            } else {
+              keyStatus.className = "pf-test-conn-status is-ok";
+              keyStatus.textContent = isZhOcr ? "✓ 已保存" : "✓ Saved";
+            }
+          } catch (err) {
+            keyStatus.className = "pf-test-conn-status is-err";
+            keyStatus.textContent = formatHumanError(err);
+          } finally {
+            saveKeyBtn.disabled = keyInput.disabled = false;
+          }
+        })();
       });
 
-      const ocrCfg = body.createDiv({ cls: "pf-sr-cfg pf-ocr-endpoint-cfg" });
+      // Collapse rarely edited Job URL & Model under a clean disclosure toggle
+      const advOcrDetails = body.createEl("details", {
+        cls: "pf-adv-inline-details pf-ocr-advanced-details",
+        attr: { "data-pf-testid": "ocr-advanced-details" },
+      });
+      advOcrDetails.createEl("summary", {
+        text: isZhOcr
+          ? "高级接口设置（Job URL / 模型名）"
+          : "Advanced endpoint settings (Job URL / Model)",
+      });
+      const ocrCfg = advOcrDetails.createDiv({
+        cls: "pf-sr-cfg pf-ocr-endpoint-cfg",
+      });
       const ocrUrlRow = ocrCfg.createDiv({ cls: "pf-sr-cfg-row" });
       ocrUrlRow.createEl("label", {
         text: t("ocr_job_url_label") || "PaddleOCR Job URL",
@@ -4994,9 +5307,20 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
         return;
       }
+      const rawEp = String(st.active_ep || "");
+      const friendlyEp =
+        !rawEp ||
+        rawEp === "CPUExecutionProvider" ||
+        rawEp.toLowerCase().includes("cpu")
+          ? isZh
+            ? "本地 CPU（免费离线）"
+            : "Local CPU (free offline)"
+          : rawEp;
       const epLabel = st.reranker_ready
-        ? `${st.active_ep || "Model2Vec-CPU"} · 自动精度精排`
-        : st.active_ep || "CPUExecutionProvider";
+        ? isZh
+          ? `${friendlyEp} · 自动精度精排`
+          : `${friendlyEp} · Precision reranker`
+        : friendlyEp;
       statusHost.createDiv({
         cls: "pf-local-embed-status is-ready",
         text: t("local_embed_status_ready").replace("{ep}", epLabel),
@@ -5504,11 +5828,31 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       cls: "pf-agent-onboarding-box",
       attr: { "data-pf-testid": "agent-onboarding-box" },
     });
-    box.createEl("p", {
-      cls: "pf-agent-onboarding-hint",
+    const copyCard = box.createDiv({ cls: "pf-agent-copy-card" });
+    const copyInfo = copyCard.createDiv({ cls: "pf-agent-copy-card-info" });
+    copyInfo.createEl("div", {
+      cls: "pf-agent-copy-card-title",
+      text: isZh
+        ? "一键连接你的 AI 编程助手"
+        : "Connect Your AI Research Assistant in 1 Click",
+    });
+    copyInfo.createEl("div", {
+      cls: "pf-agent-copy-card-desc",
       text: t("agent_onboarding_preview_hint"),
     });
-    const preview = box.createEl("textarea", {
+    const primaryActions = copyCard.createDiv({ cls: "pf-agent-config-actions" });
+
+    // Collapse the raw MCP/CLI prompt wall inside a clean disclosure
+    const promptDetails = box.createEl("details", {
+      cls: "pf-agent-prompt-details",
+      attr: { "data-pf-testid": "agent-prompt-details" },
+    });
+    promptDetails.createEl("summary", {
+      text: isZh
+        ? "查看将要复制的完整指令（高级）"
+        : "Preview full onboarding prompt (Advanced)",
+    });
+    const preview = promptDetails.createEl("textarea", {
       cls: "pf-agent-prompt-preview",
       attr: {
         readonly: "true",
@@ -5535,7 +5879,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         .catch(() => undefined);
     }
 
-    const primaryActions = box.createDiv({ cls: "pf-agent-config-actions" });
     const copyOnboardingBtn = renderActionButton(primaryActions, {
       label: t("agent_copy_onboarding_primary"),
       variant: "primary",
@@ -6031,7 +6374,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const panelDetails = env.details ?? {};
     const bsStatus = (panelDetails.build_state?.status as string) ?? "idle";
     const dbStatus = this._memoryDbStatusText(env, bsStatus);
-    const backend = isZhMem ? "sqlite-vec 本地引擎" : "sqlite-vec (Local)";
+    const backend = isZhMem ? "内置本地索引" : "Built-in local index";
     const apiKeyConfigured = Boolean(panelDetails.api_key_configured);
     const apiKeyStatus = isLocalMem
       ? t("local_embed_api_key_local_na")
@@ -6364,8 +6707,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       attr: { "data-pf-testid": "sr-provider-type-select" },
     }) as HTMLSelectElement;
     for (const [val, label] of [
-      ["openai_sdk", "openai_sdk (OpenAI SDK)"],
-      ["requests", "requests (HTTP Direct / Proxy)"],
+      [
+        "openai_sdk",
+        isZhMem ? "标准模式（推荐）" : "Standard (Recommended)",
+      ],
+      [
+        "requests",
+        isZhMem
+          ? "兼容直连（适合代理/中转）"
+          : "Direct HTTP (for proxies / gateways)",
+      ],
     ]) {
       const opt = pi.createEl("option", { text: label, attr: { value: val } });
       opt.selected =
@@ -6536,6 +6887,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       api: api!,
       vaultStore: this.plugin?.vaultStore,
       initialRefresh,
+      resolvePaperTitle: (key) => this._resolvePaperTitle(key),
+      onOpenPaper: (key) => {
+        const h = this.plugin as unknown as {
+          openPaperPdf?: (k: string) => void;
+          openOcrDiagnostic?: (k: string) => void;
+        };
+        if (typeof h?.openPaperPdf === "function") h.openPaperPdf(key);
+        else h?.openOcrDiagnostic?.(key);
+      },
+      onRunOcrForKeys: (keys) => {
+        void this._runOcrForKeys(keys, { mode: "run" });
+      },
       onActiveOpChange: (op) => {
         this._storageActiveOp = op;
       },
@@ -7265,24 +7628,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     containerEl.classList.add("pf-module-detail");
 
     const topNav = containerEl.createDiv({ cls: "pf-module-detail-nav" });
-    const backBtn = topNav.createEl("button", {
-      cls: "pf-back-btn",
-      text: t("btn_back_to_overview"),
-      attr: { type: "button" },
-    });
-    backBtn.addEventListener("click", () => {
-      if (this._detailReturn) {
-        this.activeTab = this._detailReturn.tab;
-        this._focusTargetId = this._detailReturn.selector;
-        this._detailReturn = null;
-      } else {
-        this.activeTab = "overview";
-        this._focusTargetId = `.pf-open-module-btn[data-module="${mod}"]`;
-      }
-      this._selectedDetailModule = "";
-      this.display();
-    });
-
     const detailModules = this._getOverviewModules();
     const selector = topNav.createDiv({
       cls: "pf-module-detail-selector",
@@ -7470,42 +7815,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         onClick: () => this._dispatchModuleAction("help", helpEnvelope),
       });
     }
-    // Developer UI Gallery moved out of Appearance into Help -> Developer Tools
-    const isZhHelp = t("nav_close") === "关闭";
-    const devDetails = containerEl.createEl("details", {
-      cls: "pf-help-section pf-help-dev-details",
-      attr: { "data-pf-testid": "help-developer-tools" },
-    });
-    devDetails.createEl("summary", {
-      cls: "pf-help-section-title",
-      text: isZhHelp
-        ? "开发者与界面调试（UI 组件画廊）"
-        : "Developer & UI Debugging",
-    });
-    const devBody = devDetails.createDiv({ cls: "pf-help-section-body" });
-    const devRow = devBody.createDiv({ cls: "pf-cc-theme-bar" });
-    const devCopy = devRow.createDiv({ cls: "pf-cc-theme-copy" });
-    devCopy.createEl("div", {
-      cls: "pf-cc-theme-label",
-      text: t("settings_gallery_label"),
-    });
-    devCopy.createEl("div", {
-      cls: "pf-cc-theme-desc",
-      text: t("settings_gallery_desc"),
-    });
-    const galleryBtn = devRow.createEl("button", {
-      cls: "pf-btn pf-btn-secondary",
-      text: t("settings_gallery_btn"),
-      attr: { type: "button", "data-pf-testid": "settings-open-gallery" },
-    });
-    galleryBtn.addEventListener("click", () => {
-      void (
-        this.plugin as unknown as { openUiGallery?: () => Promise<void> }
-      ).openUiGallery?.();
-    });
+    const isZhHelp = getActiveLang(this.app) === "zh";
 
-    // Support & Diagnostics section is always rendered locally BEFORE remote doc fetch
-    // so users offline or behind firewalls never lose Copy Support Diagnostic (PF-UI-004).
+    // Support & Diagnostics section is rendered FIRST locally BEFORE remote doc fetch
+    // so users offline or behind firewalls immediately see Support & Guide (PF-UI-004).
     const supportCard = containerEl.createEl("details", {
       cls: "pf-help-section pf-help-support-card",
       attr: { open: "true", "data-pf-testid": "help-support-section" },
@@ -7547,10 +7860,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // Loading indicator for live online docs
     const loading = containerEl.createEl("p", {
       cls: "pf-help-loading",
-      text:
-        getActiveLang(this.app) === "zh"
-          ? "正在加载在线帮助文档…"
-          : "Loading help content\u2026",
+      text: isZhHelp
+        ? "正在加载在线帮助文档…"
+        : "Loading help content\u2026",
     });
 
     const lang = getActiveLang(this.app);
@@ -7559,6 +7871,39 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const files = ["guide", "faq", "support"];
     const self = this;
     const docsHost = containerEl.createDiv({ cls: "pf-help-docs-host" });
+
+    // Developer UI Gallery tucked into a subtle collapsed footer at the bottom of Help
+    const devDetails = containerEl.createEl("details", {
+      cls: "pf-help-section pf-help-dev-details pf-help-dev-footer",
+      attr: { "data-pf-testid": "help-developer-tools" },
+    });
+    devDetails.createEl("summary", {
+      cls: "pf-help-section-title",
+      text: isZhHelp
+        ? "开发者工具（UI 组件画廊）"
+        : "Developer Tools (UI Component Gallery)",
+    });
+    const devBody = devDetails.createDiv({ cls: "pf-help-section-body" });
+    const devRow = devBody.createDiv({ cls: "pf-cc-theme-bar" });
+    const devCopy = devRow.createDiv({ cls: "pf-cc-theme-copy" });
+    devCopy.createEl("div", {
+      cls: "pf-cc-theme-label",
+      text: t("settings_gallery_label"),
+    });
+    devCopy.createEl("div", {
+      cls: "pf-cc-theme-desc",
+      text: t("settings_gallery_desc"),
+    });
+    const galleryBtn = devRow.createEl("button", {
+      cls: "pf-btn pf-btn-secondary",
+      text: t("settings_gallery_btn"),
+      attr: { type: "button", "data-pf-testid": "settings-open-gallery" },
+    });
+    galleryBtn.addEventListener("click", () => {
+      void (
+        this.plugin as unknown as { openUiGallery?: () => Promise<void> }
+      ).openUiGallery?.();
+    });
 
     const fetchHelpDoc = async (url: string): Promise<{ content: string }> => {
       if (typeof requestUrl === "function") {
@@ -7697,14 +8042,27 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           });
           errBox.createEl("p", {
             cls: "pf-help-error-title",
-            text: t("help_load_error") || "Failed to load help content.",
+            text: isZhHelp
+              ? "离线快速上手指南（在线文档暂不可达）"
+              : "Offline Quick-Start Guide (online docs unavailable)",
           });
-          errBox.createEl("p", {
-            cls: "setting-item-description",
-            text:
-              t("help_offline_manual_note") ||
-              "Online documentation could not be loaded. Use Copy Support Diagnostic above or open the user manual directly.",
-          });
+          const ul = errBox.createEl("ul", { cls: "setting-item-description" });
+          const tips = isZhHelp
+            ? [
+                "同步文献：在控制中心点击「同步 Zotero」，直接以只读方式读取本地 Zotero 数据库，无需安装 Better BibTeX。",
+                "阅读与批注：点击文献表中的论文标题即可打开内置 PDF 阅读器与右侧伴读栏，高亮与笔记实时保存在当前库中。",
+                "按需解析与检索：在「模块 → 文献解析 (OCR)」粘贴密钥即可提取图表；在「语义检索」可零费用开启本地离线模型。",
+                "排查问题：点击上方「复制支持诊断信息」可安全导出不含隐私与密钥的排障报告。",
+              ]
+            : [
+                "Sync Library: Click 'Sync Zotero' in Control Center to read your local Zotero database directly (read-only, no Better BibTeX required).",
+                "Read & Annotate: Click any paper in the Library Table to open the built-in PDF reader and companion sidebar.",
+                "Optional OCR & Search: Paste a PaddleOCR key under Modules → OCR for structured figures/tables, or enable free offline semantic search under Smart Retrieval.",
+                "Troubleshooting: Click 'Copy Support Diagnostic' above to export a privacy-redacted diagnostic report.",
+              ];
+          for (const tip of tips) {
+            ul.createEl("li", { text: tip });
+          }
         }
       }
     );
@@ -8926,7 +9284,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       }
     };
 
-    if (decision.primaryAction || decision.secondaryAction) {
+    const showReadySyncCta =
+      decision.id === "ready" && !decision.secondaryAction && !syncActive;
+    if (
+      decision.primaryAction ||
+      decision.secondaryAction ||
+      showReadySyncCta
+    ) {
       const actionRow = summaryEl.createDiv({ cls: "pf-cc-summary-actions" });
       if (decision.primaryAction) {
         const pAct = decision.primaryAction;
@@ -8942,6 +9306,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           variant: "ghost",
           onClick: () => runDecisionAction(sAct.kind),
         });
+      } else if (showReadySyncCta) {
+        const syncBtn = renderActionButton(actionRow, {
+          label: isZh ? "同步 Zotero" : "Sync Zotero",
+          variant: "secondary",
+          onClick: () => this._runManualSync(),
+        });
+        syncBtn.setAttribute("data-pf-testid", "cc-hero-sync-zotero");
       }
     }
 
@@ -9220,95 +9591,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       agentEnv,
       this._getAgentPresenceSentence(agentPresence)
     );
-
-    // ── VS Code Walkthrough-style Dismissible Exploration Checklist (when core is ready) ──
-    if (decision.id === "ready" && !this._exploreChecklistDismissed) {
-      const nextTasks: Array<{
-        id: string;
-        title: string;
-        desc: string;
-        targetMod: string;
-      }> = [];
-      if (ocrUnconfigured) {
-        nextTasks.push({
-          id: "ocr",
-          title: isZh
-            ? "配置文献解析服务 (OCR) · 解锁建立索引"
-            : "Configure Document Parsing (OCR) · Unlock Indexing",
-          desc: isZh
-            ? "填入 PaddleOCR 密钥后，选中论文点击「建立索引」即可提取章节结构与图表。"
-            : "Add a PaddleOCR key and click Index on selected papers to extract sections and figures.",
-          targetMod: "ocr",
-        });
-      }
-      if (memEnv.user_state !== "ready") {
-        nextTasks.push({
-          id: "memory",
-          title: isZh
-            ? "配置语义检索服务 (Embedding)"
-            : "Configure Semantic Retrieval (Embedding)",
-          desc: isZh
-            ? "可选硅基流动等云端预设或本地 Ollama，为已索引论文启用语义深检。"
-            : "Choose SiliconFlow or local Ollama to enable semantic search on indexed papers.",
-          targetMod: "memory",
-        });
-      }
-      if (!this.plugin.settings._easyscholar_configured) {
-        nextTasks.push({
-          id: "easyscholar",
-          title: isZh
-            ? "补全精确 JCR 影响因子与分区"
-            : "Add Exact JCR IF & Partitions",
-          desc: isZh
-            ? "目前已有开源学术指标 ≈，填入 EasyScholar 密钥即可精确对齐。"
-            : "Upgrade from open ≈ metrics with an optional EasyScholar key.",
-          targetMod: "library",
-        });
-      }
-      if (nextTasks.length > 0) {
-        const expCard = cc.createDiv({
-          cls: "pf-cc-explore-card",
-          attr: { "data-pf-testid": "cc-explore-checklist" },
-        });
-        const expHead = expCard.createDiv({ cls: "pf-cc-explore-head" });
-        expHead.createEl("span", {
-          cls: "pf-cc-explore-title",
-          text: isZh
-            ? "按需解锁进阶科研能力（不用也能正常管理文献与批注 PDF）"
-            : "Unlock Optional Research Superpowers (Optional)",
-        });
-        const dismissBtn = expHead.createEl("button", {
-          cls: "pf-btn pf-btn-ghost",
-          text: isZh ? "暂不需要" : "Dismiss",
-          attr: { type: "button", "data-pf-testid": "cc-explore-dismiss" },
-        });
-        dismissBtn.addEventListener("click", () => {
-          this._exploreChecklistDismissed = true;
-          this.display();
-        });
-        const expList = expCard.createDiv({ cls: "pf-cc-explore-list" });
-        for (const task of nextTasks) {
-          const itemBtn = expList.createEl("button", {
-            cls: "pf-cc-explore-item",
-            attr: {
-              type: "button",
-              "data-pf-testid": `cc-explore-${task.id}`,
-            },
-          });
-          itemBtn.createEl("span", {
-            cls: "pf-cc-explore-item-title",
-            text: `${task.title} →`,
-          });
-          itemBtn.createEl("span", {
-            cls: "pf-cc-explore-item-desc",
-            text: task.desc,
-          });
-          itemBtn.addEventListener("click", () => {
-            this._handleCardNavigation(task.targetMod);
-          });
-        }
-      }
-    }
   }
 
   private _renderOverviewNavRow(
@@ -9472,6 +9754,66 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     });
 
     const appearanceGroup = page.createDiv({ cls: "pf-cc-appearance-group" });
+
+    // Language switcher (Auto / 中文 / English) persisted in settings.language
+    const isZhPref = getActiveLang(this.app) === "zh";
+    const langBar = appearanceGroup.createDiv({ cls: "pf-cc-theme-bar" });
+    const langCopy = langBar.createDiv({ cls: "pf-cc-theme-copy" });
+    langCopy.createEl("label", {
+      cls: "pf-cc-theme-label",
+      text: isZhPref ? "界面语言" : "Language",
+      attr: { for: "pf-settings-language" },
+    });
+    langCopy.createEl("div", {
+      cls: "pf-cc-theme-desc",
+      text: isZhPref
+        ? "切换 PaperForge 界面显示语言（自动跟随 Obsidian 或手动指定）"
+        : "Choose PaperForge display language (follow Obsidian automatically or override)",
+    });
+    const langSelect = langBar.createEl("select", {
+      cls: "dropdown pf-select pf-cc-theme-select",
+      attr: {
+        id: "pf-settings-language",
+        "data-pf-testid": "settings-language-select",
+        "aria-label": isZhPref ? "界面语言" : "Language",
+      },
+    }) as HTMLSelectElement;
+    for (const [val, label] of [
+      ["auto", isZhPref ? "自动（跟随 Obsidian）" : "Auto (Follow Obsidian)"],
+      ["zh", "中文"],
+      ["en", "English"],
+    ] as const) {
+      const opt = langSelect.createEl("option", { text: label });
+      opt.value = val;
+    }
+    const rawLang = (this.plugin.settings.language || "").trim().toLowerCase();
+    const curLangVal = rawLang.startsWith("zh")
+      ? "zh"
+      : rawLang.startsWith("en")
+        ? "en"
+        : "auto";
+    langSelect.value = curLangVal;
+    langSelect.addEventListener("change", () => {
+      const nextVal = langSelect.value;
+      const prevRaw = this.plugin.settings.language || "";
+      const nextStored = nextVal === "auto" ? "" : nextVal;
+      void runSave({
+        apply: () => {
+          this.plugin.settings.language = nextStored;
+          setLanguage(this.app, nextStored);
+          langSelect.value = nextVal;
+        },
+        revert: () => {
+          this.plugin.settings.language = prevRaw;
+          setLanguage(this.app, prevRaw);
+          langSelect.value = curLangVal;
+        },
+      }).then(() => {
+        if (this.plugin.settings.language === nextStored) {
+          this.display();
+        }
+      });
+    });
 
     const themeBar = appearanceGroup.createDiv({ cls: "pf-cc-theme-bar" });
     const themeCopy = themeBar.createDiv({ cls: "pf-cc-theme-copy" });
@@ -11427,11 +11769,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           cls: "pf-embed-trait",
           text: isZh ? activePreset.traitZh : activePreset.traitEn,
         });
-        pane.createDiv({
-          cls: "pf-setup-compute-billing",
-          text: t("setup_compute_billing_hint"),
-        });
-        if (curP !== "custom" && activePreset.models.length > 0) {
+        if (curP !== "local_onnx" && curP !== "ollama") {
+          pane.createDiv({
+            cls: "pf-setup-compute-billing",
+            text: t("setup_compute_billing_hint"),
+          });
+        }
+        if (
+          curP !== "custom" &&
+          curP !== "local_onnx" &&
+          activePreset.models.length > 0
+        ) {
           const modelCandidates = Array.from(
             new Set([
               ...activePreset.models,
@@ -11463,7 +11811,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
 
         // Row 3: Adaptive Action Area
-        if (curP === "ollama") {
+        if (curP === "local_onnx") {
+          const localInfo = pane.createDiv({
+            cls: "pf-secret-input-row",
+            attr: { "data-pf-testid": "express-embed-local-free-banner" },
+          });
+          localInfo.createEl("span", {
+            cls: "pf-test-conn-status is-ok",
+            text: isZh
+              ? "✓ 已选择免费本地离线模型，无需 API 密钥，无云端费用。"
+              : "✓ Free built-in local offline model selected — no API key or cloud billing required.",
+          });
+        } else if (curP === "ollama") {
           const olRow = pane.createDiv({ cls: "pf-secret-input-row" });
           const probeBtn = olRow.createEl("button", {
             cls: "pf-btn pf-btn-secondary",
@@ -11778,6 +12137,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         esSaveBtn.addEventListener("click", () => {
           const val = esKeyIn.value.trim();
           if (!val) return;
+          if (!rtReady) {
+            esMsg.className = "pf-test-conn-status is-err";
+            esMsg.textContent = isZh
+              ? "请先点击下方按钮安装本地引擎，完成后再保存 EasyScholar 密钥。"
+              : "Install the local engine below first, then save your EasyScholar key.";
+            return;
+          }
           esSaveBtn.disabled = true;
           void this.getClient()
             .authSetSecret("easyscholar", val)
@@ -13180,12 +13546,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           }) as HTMLOptionElement;
           o.selected = p.id === matchedPreset;
         }
-        config.createEl("label", { text: t("feat_openai_key") });
-        config.createEl("p", {
+        const keySection = config.createDiv({ cls: "pf-stage3-cloud-key" });
+        keySection.createEl("label", { text: t("feat_openai_key") });
+        keySection.createEl("p", {
           cls: "caption",
           text: t("setup_optional_embedding_key_hint"),
         });
-        const key = config.createEl("input", {
+        const key = keySection.createEl("input", {
           cls: "pf-setup-input",
           attr: {
             type: "password",
@@ -13195,6 +13562,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : "sk-...",
           },
         }) as HTMLInputElement;
+        const localFreeNote = config.createEl("p", {
+          cls: "caption pf-is-hidden",
+          text: isZhOpt
+            ? "✓ 本地离线模型无需 API 密钥，完全免费。"
+            : "✓ Local offline model requires no API key and has no cloud cost.",
+        });
+        const syncStage3KeyVisibility = (presetId: string) => {
+          const isLocal = presetId === "local_onnx" || presetId === "ollama";
+          keySection.classList.toggle("pf-is-hidden", isLocal);
+          localFreeNote.classList.toggle("pf-is-hidden", !isLocal);
+        };
+        syncStage3KeyVisibility(matchedPreset);
         const memAdv = config.createEl("details", {
           cls: "pf-adv-inline-details",
         });
@@ -13234,8 +13613,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           cls: "pf-setup-select",
         }) as HTMLSelectElement;
         for (const [val, label] of [
-          ["openai_sdk", "openai_sdk (OpenAI SDK)"],
-          ["requests", "requests (HTTP Direct / Proxy)"],
+          [
+            "openai_sdk",
+            isZhOpt ? "标准模式（推荐）" : "Standard (Recommended)",
+          ],
+          [
+            "requests",
+            isZhOpt
+              ? "兼容直连（适合代理/中转）"
+              : "Direct HTTP (for proxies / gateways)",
+          ],
         ]) {
           const option = ptype.createEl("option", {
             text: label,
@@ -13250,6 +13637,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         });
         presetSelect.addEventListener("change", () => {
           void (async () => {
+            syncStage3KeyVisibility(presetSelect.value);
             const picked = EMBEDDING_PRESETS.find(
               (p) => p.id === presetSelect.value
             );
@@ -13259,6 +13647,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 base.value,
                 model.value
               );
+              syncStage3KeyVisibility(presetSelect.value);
               return;
             }
             model.value = picked.model;
