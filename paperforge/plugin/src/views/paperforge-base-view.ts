@@ -315,6 +315,14 @@ interface RenderItem {
   entry?: obsidian.BasesEntry;
 }
 
+interface StateChangedPayload {
+  changedKeys?: string[];
+  assetsChanged?: boolean;
+  progressOnly?: boolean;
+  snapshot?: BaseTableSnapshotDto | null;
+  seq?: number;
+}
+
 interface RenderGroup {
   groupLabel: string | null;
   items: RenderItem[];
@@ -409,7 +417,10 @@ export class PaperForgeBasesView extends RuntimeBasesView {
 
   // Performance & surgical update state
   private _searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  private _rafRenderId: number | null = null;
+  private _renderCoalesceTimer: ReturnType<typeof setTimeout> | null = null;
+  private _lastHandledDataSig = "";
+  private _lastHandledDataRef: unknown = null;
+  private _renderedSnapshotKeyCount = 0;
   private _loadMoreObserver: IntersectionObserver | null = null;
   private _shellMounted = false;
   private _activitySlotEl: HTMLElement | null = null;
@@ -641,7 +652,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     };
     if (typeof ws?.on === "function") {
       this._stateRef = ws.on("paperforge:state-changed", (payload) => {
-        this._handleStateChanged(payload);
+        this._handleStateChanged(payload as StateChangedPayload | undefined);
       });
     }
     if (!this.plugin.getBaseSnapshotCache() && !this._loadingSnapshot) {
@@ -657,20 +668,43 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this.render();
   }
 
-  private _handleStateChanged(payload?: { changedKeys?: string[] }): void {
+  private _handleStateChanged(payload?: StateChangedPayload): void {
     const changed = Array.isArray(payload?.changedKeys)
       ? payload!.changedKeys.filter(Boolean)
       : [];
-    if (
-      changed.length > 0 &&
-      this._shellMounted &&
-      this._tbodyEl &&
-      this._tbodyEl.isConnected
-    ) {
-      if (this._patchChangedRows(changed)) {
+    if (payload?.progressOnly) {
+      // Background progress ticks only touch live activity/status affordances;
+      // they must never rebuild the table or other views.
+      if (changed.length > 0) {
+        this._patchChangedRows(changed);
+      }
+      this._renderActivityStrip(this._lastRawItems);
+      return;
+    }
+    if (changed.length > 0) {
+      if (this._shellMounted && this._tbodyEl && this._tbodyEl.isConnected) {
+        if (this._patchChangedRows(changed)) {
+          this._renderActivityStrip(this._lastRawItems);
+          return;
+        }
+      }
+      const rows = this.plugin.getBaseSnapshotCache()?.rows ?? {};
+      const allKnown = changed.every((k) => Boolean(rows[k]));
+      if (
+        allKnown &&
+        Object.keys(rows).length === this._renderedSnapshotKeyCount
+      ) {
+        // Rows hidden by the current filter or not yet mounted do not justify
+        // a full table rebuild.
         this._renderActivityStrip(this._lastRawItems);
         return;
       }
+      this._scheduleRender();
+      return;
+    }
+    if (payload?.assetsChanged === false) {
+      this._renderActivityStrip(this._lastRawItems);
+      return;
     }
     this._scheduleRender();
   }
@@ -681,18 +715,23 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const snapshot = this.plugin.getBaseSnapshotCache();
     const rowsByKey = snapshot?.rows;
     if (!rowsByKey) return false;
+    const filters = this._getFilters();
     let patchedAny = false;
     for (const key of changedKeys) {
       const fresh = rowsByKey[key];
       if (!fresh) continue;
-      const tr = tbody.querySelector<HTMLTableRowElement>(
-        `tr.pf-base-row[data-paper-key="${CSS?.escape ? CSS.escape(key) : key.replace(/"/g, '\\"')}"]`
-      );
-      if (!tr) continue;
       const flatItem = this._currentFlatItems.find(
         (it) => it.row.zotero_key === key
       );
+      const previousRow = flatItem?.row;
       if (flatItem) flatItem.row = fresh;
+      const tr = tbody.querySelector<HTMLTableRowElement>(
+        `tr.pf-base-row[data-paper-key="${CSS?.escape ? CSS.escape(key) : key.replace(/"/g, '\\"')}"]`
+      );
+      if (!tr) {
+        if (flatItem) patchedAny = true;
+        continue;
+      }
       const statusCell = tr.querySelector<HTMLElement>(
         "td.pf-base-cell-ocr_status"
       );
@@ -719,8 +758,43 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         annCell.classList.toggle("pf-base-muted", parts.length === 0);
         patchedAny = true;
       }
+      if (
+        previousRow &&
+        this._rowNeedsFullRender(previousRow, fresh, filters)
+      ) {
+        this._scheduleRender();
+      }
     }
     return patchedAny;
+  }
+
+  private _rowNeedsFullRender(
+    previous: BasePaperRowDto,
+    next: BasePaperRowDto,
+    filters: BaseFilterState
+  ): boolean {
+    if (this._hasActiveFilters(filters)) {
+      const was = this._matchesFilters(previous, filters);
+      const now = this._matchesFilters(next, filters);
+      if (was !== now) return true;
+    }
+    const fields: Array<keyof BasePaperRowDto> = [
+      "title",
+      "first_author",
+      "year",
+      "journal",
+      "impact_factor",
+      "impact_factor_source",
+      "journal_partition",
+      "domain",
+      "has_pdf",
+      "main_note_path",
+      "pdf_path",
+    ];
+    for (const field of fields) {
+      if (previous[field] !== next[field]) return true;
+    }
+    return false;
   }
 
   onunload(): void {
@@ -728,12 +802,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       clearTimeout(this._searchDebounceTimer);
       this._searchDebounceTimer = null;
     }
-    if (
-      this._rafRenderId !== null &&
-      typeof cancelAnimationFrame === "function"
-    ) {
-      cancelAnimationFrame(this._rafRenderId);
-      this._rafRenderId = null;
+    if (this._renderCoalesceTimer !== null) {
+      clearTimeout(this._renderCoalesceTimer);
+      this._renderCoalesceTimer = null;
     }
     if (
       this._virtualRafId !== null &&
@@ -764,20 +835,27 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   }
 
   private _scheduleRender(): void {
-    if (
-      typeof requestAnimationFrame === "function" &&
-      this.containerEl?.isConnected
-    ) {
-      if (this._rafRenderId !== null) return;
-      this._rafRenderId = requestAnimationFrame(() => {
-        this._rafRenderId = null;
-        if (this.containerEl?.isConnected) {
-          this.render();
-        }
-      });
+    const root = this.containerEl;
+    if (!root) return;
+    if (!root.isConnected) {
+      this.render();
       return;
     }
-    this.render();
+    if (this._renderCoalesceTimer !== null) return;
+    this._renderCoalesceTimer = setTimeout(() => {
+      this._renderCoalesceTimer = null;
+      if (this.containerEl?.isConnected) this.render();
+    }, 80);
+  }
+
+  private _dataRenderSig(): string {
+    const raw = this.data as unknown as
+      | { data?: unknown[]; groupedData?: unknown[] }
+      | undefined;
+    const entries = Array.isArray(raw?.data) ? raw.data.length : 0;
+    const groups = Array.isArray(raw?.groupedData) ? raw.groupedData.length : 0;
+    const snapshot = this.plugin.getBaseSnapshotCache();
+    return `${entries}:${groups}:${snapshot?.seq ?? ""}:${snapshot?.updated_at ?? ""}`;
   }
 
   onDataUpdated(): void {
@@ -790,6 +868,13 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           this._loadingSnapshot = false;
           this._scheduleRender();
         });
+    }
+    if (
+      this._shellMounted &&
+      this.data === this._lastHandledDataRef &&
+      this._dataRenderSig() === this._lastHandledDataSig
+    ) {
+      return;
     }
     this._scheduleRender();
   }
@@ -864,9 +949,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const hasUserOrder = Array.isArray(rawOrder) && rawOrder.length > 0;
     const pool = rawItems ?? this._lastRawItems;
     const distinctDomains = new Set(
-      pool
-        .map((it) => String(it.row.domain || "").trim())
-        .filter(Boolean)
+      pool.map((it) => String(it.row.domain || "").trim()).filter(Boolean)
     );
     const hideRedundantSingleDomain =
       !hasUserOrder && pool.length >= 2 && distinctDomains.size === 1;
@@ -1062,7 +1145,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _syncKitFilterStateFromBase(f: BaseFilterState): void {
     const nextActive: Array<{ fieldKey: string; value: string }> = [];
     if (f.year) nextActive.push({ fieldKey: "year", value: f.year });
-    if (f.quartile) nextActive.push({ fieldKey: "quartile", value: f.quartile });
+    if (f.quartile)
+      nextActive.push({ fieldKey: "quartile", value: f.quartile });
     if (f.minIf && f.minIf > 0) {
       nextActive.push({ fieldKey: "minIf", value: String(f.minIf) });
     }
@@ -1141,11 +1225,31 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         key: "status",
         label: isZh ? "状态" : "Status",
         options: [
-          { value: "pending", label: t("index_status_pdf_only") || (isZh ? "仅 PDF" : "PDF Only") },
-          { value: "ocr_only", label: t("index_status_ocr_only") || (isZh ? "已 OCR" : "OCR Ready") },
-          { value: "indexed", label: t("index_status_indexed") || (isZh ? "已索引" : "Indexed") },
-          { value: "deep_done", label: t("base_filter_status_deep_done") || (isZh ? "已精读" : "Deep Read") },
-          { value: "needs_repair", label: t("index_status_needs_repair") || (isZh ? "待修复" : "Needs Repair") },
+          {
+            value: "pending",
+            label: t("index_status_pdf_only") || (isZh ? "仅 PDF" : "PDF Only"),
+          },
+          {
+            value: "ocr_only",
+            label:
+              t("index_status_ocr_only") || (isZh ? "已 OCR" : "OCR Ready"),
+          },
+          {
+            value: "indexed",
+            label: t("index_status_indexed") || (isZh ? "已索引" : "Indexed"),
+          },
+          {
+            value: "deep_done",
+            label:
+              t("base_filter_status_deep_done") ||
+              (isZh ? "已精读" : "Deep Read"),
+          },
+          {
+            value: "needs_repair",
+            label:
+              t("index_status_needs_repair") ||
+              (isZh ? "待修复" : "Needs Repair"),
+          },
         ],
       },
       {
@@ -2669,7 +2773,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       }
       this._renderStatusBadge(metaRow, row);
 
-      const statsRow = mkEl(bodyEl, "div", { cls: "pf-sidepeek-stats pf-tnum" });
+      const statsRow = mkEl(bodyEl, "div", {
+        cls: "pf-sidepeek-stats pf-tnum",
+      });
       const totalAnns = (row.user_ann_count || 0) + (row.agent_ann_count || 0);
       const memCount = row.memory_facet_count || 0;
       mkEl(statsRow, "span", {
@@ -2914,6 +3020,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     this._ensureCollapsedGroupsLoaded();
 
     const snapshot = this.plugin.getBaseSnapshotCache();
+    this._renderedSnapshotKeyCount = Object.keys(snapshot?.rows ?? {}).length;
     const rawGroups = this._collectGroups(snapshot);
     const rawFlatItems = rawGroups.flatMap((g) => g.items);
     this._lastRawItems = rawFlatItems;
@@ -3218,5 +3325,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     }
 
     this._renderBodyOnly();
+    this._lastHandledDataRef = this.data;
+    this._lastHandledDataSig = this._dataRenderSig();
   }
 }

@@ -997,7 +997,9 @@ export default class PaperForgePlugin extends Plugin {
         const pending = this._pendingStateSeq;
         this._pendingStateSeq = pending === null ? seq : Math.max(pending, seq);
         this._client?.invalidateCache();
-        void refreshBaseSnapshotLogged(this, [], "daemon.state.changed");
+        const hint = this._readStateSeqHint();
+        const keys = hint && hint.seq === seq ? hint.changedKeys : [];
+        void refreshBaseSnapshotLogged(this, keys, "daemon.state.changed");
       }
       void this.refreshAgentPresence();
     }
@@ -2061,7 +2063,11 @@ export default class PaperForgePlugin extends Plugin {
         ) {
           // The worker may publish even when cancelled or partially failed.
           this.getClient().invalidateCache();
-          void refreshBaseSnapshotLogged(this, [], "ocr.changed-keys");
+          void refreshBaseSnapshotLogged(
+            this,
+            changed.filter((k): k is string => typeof k === "string"),
+            "ocr.changed-keys"
+          );
         }
       })().catch((error: Error) => {
         this._ocrRunning = false;
@@ -4319,6 +4325,8 @@ export default class PaperForgePlugin extends Plugin {
         snapshot: this._baseSnapshotCache,
         changedKeys,
         assetsChanged,
+        progressOnly,
+        seq: this._baseSnapshotCache?.seq,
       });
     }
   }
@@ -5375,6 +5383,7 @@ export default class PaperForgePlugin extends Plugin {
     const readId = (this._baseReadId || 0) + 1;
     this._baseReadId = readId;
     try {
+      const previous = this._baseSnapshotCache;
       const snap = await this.getClient().getBaseTableSnapshot();
       if (this._unloaded || readId < this._baseAppliedReadId)
         return this._baseSnapshotCache;
@@ -5422,7 +5431,14 @@ export default class PaperForgePlugin extends Plugin {
         retainPending = true;
       }
       if (this._pendingStateSeq === null) this._stateSeqRetryAttempt = 0;
-      this._emitStateChanged(changedKeys, true);
+      const diffKeys = this._diffSnapshotChangedKeys(previous, snap);
+      const effectiveKeys = Array.from(
+        new Set([...changedKeys, ...diffKeys].filter(Boolean))
+      );
+      this._emitStateChanged(
+        effectiveKeys,
+        previous == null || diffKeys.length > 0
+      );
       if (retainPending) this._scheduleStateSeqRetry();
       return snap;
     } catch (err) {
@@ -5452,15 +5468,120 @@ export default class PaperForgePlugin extends Plugin {
     return refreshBaseSnapshotLogged(this, changedKeys, scope);
   }
 
-  private _readObservedStateSeq(seqFile: string): number {
+  private _readObservedStateRecord(seqFile: string): {
+    seq: number;
+    changedKeys: string[];
+  } {
     const parsed = JSON.parse(fs.readFileSync(seqFile, "utf-8")) as {
       seq?: unknown;
+      changed_keys?: unknown;
     };
     const seq = parsed?.seq;
     if (typeof seq !== "number" || !Number.isFinite(seq) || !(seq >= 0)) {
       throw new Error(`invalid state-seq: ${String(seq)}`);
     }
-    return seq;
+    const rawKeys = Array.isArray(parsed?.changed_keys)
+      ? parsed.changed_keys
+      : [];
+    const changedKeys = rawKeys
+      .filter((k): k is string => typeof k === "string" && k.trim().length > 0)
+      .map((k) => k.trim())
+      .slice(0, 50);
+    return { seq, changedKeys };
+  }
+
+  private _readStateSeqHint(): {
+    seq: number;
+    changedKeys: string[];
+  } | null {
+    try {
+      let seqFile = this._stateSeqFile;
+      if (!seqFile) {
+        const adapter: unknown = this.app?.vault?.adapter;
+        const base =
+          adapter &&
+          typeof adapter === "object" &&
+          "basePath" in adapter &&
+          typeof adapter.basePath === "string"
+            ? adapter.basePath
+            : "";
+        if (!base) return null;
+        seqFile = path.join(
+          resolveVaultPaths(base).indexesDir,
+          ".state-seq.json"
+        );
+      }
+      if (!seqFile || !fs.existsSync(seqFile)) return null;
+      return this._readObservedStateRecord(seqFile);
+    } catch {
+      return null;
+    }
+  }
+
+  private _diffSnapshotChangedKeys(
+    previous: BaseTableSnapshotDto | null,
+    next: BaseTableSnapshotDto | null
+  ): string[] {
+    if (!previous || !next) return [];
+    const prevRows = previous.rows ?? {};
+    const nextRows = next.rows ?? {};
+    const changed: string[] = [];
+    for (const key of Object.keys(nextRows)) {
+      const nextRow = nextRows[key];
+      const prevRow = prevRows[key];
+      if (!prevRow || !this._sameSnapshotRow(prevRow, nextRow)) {
+        changed.push(key);
+      }
+    }
+    for (const key of Object.keys(prevRows)) {
+      if (!(key in nextRows)) changed.push(key);
+    }
+    return changed;
+  }
+
+  private _sameSnapshotRow(a: unknown, b: unknown): boolean {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object")
+      return false;
+    const left = a as Record<string, unknown>;
+    const right = b as Record<string, unknown>;
+    const fields = [
+      "zotero_key",
+      "citation_key",
+      "title",
+      "first_author",
+      "year",
+      "journal",
+      "impact_factor",
+      "impact_factor_source",
+      "journal_partition",
+      "domain",
+      "has_pdf",
+      "do_ocr",
+      "analyze",
+      "ocr_status",
+      "deep_reading_status",
+      "index_status",
+      "body_units_count",
+      "valid_vector_count",
+      "main_note_path",
+      "pdf_path",
+      "user_ann_count",
+      "agent_ann_count",
+      "memory_facet_count",
+      "memory_updated_at",
+      "needs_diagnostic",
+    ];
+    for (const field of fields) {
+      if (left[field] !== right[field]) return false;
+    }
+    const lc = Array.isArray(left.collections) ? left.collections : [];
+    const rc = Array.isArray(right.collections) ? right.collections : [];
+    if (lc.length !== rc.length) return false;
+    for (let i = 0; i < lc.length; i += 1) {
+      if (lc[i] !== rc[i]) return false;
+    }
+    return true;
   }
 
   private _scheduleStateSeqRetry(): void {
@@ -5495,8 +5616,11 @@ export default class PaperForgePlugin extends Plugin {
     if (this._unloaded || !this._stateSeqFile) return;
     const seqFile = this._stateSeqFile;
     let seq: number;
+    let observedChangedKeys: string[] = [];
     try {
-      seq = this._readObservedStateSeq(seqFile);
+      const observed = this._readObservedStateRecord(seqFile);
+      seq = observed.seq;
+      observedChangedKeys = observed.changedKeys;
     } catch (err) {
       this._logBackgroundError("state-seq.read", err);
       const delays = [100, 200, 400, 800, 1600];
@@ -5535,7 +5659,10 @@ export default class PaperForgePlugin extends Plugin {
     } catch (err) {
       this._logBackgroundError("state-seq.invalidateCache", err);
     }
-    void this._refreshBaseSnapshotLogged([], "state-seq.refresh");
+    void this._refreshBaseSnapshotLogged(
+      observedChangedKeys,
+      "state-seq.refresh"
+    );
   }
 
   private _reconcileStateSeq(): void {

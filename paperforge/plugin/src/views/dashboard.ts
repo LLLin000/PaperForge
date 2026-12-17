@@ -43,11 +43,17 @@ export function formatNormalizedRelevance(
   if (num < 0) {
     // SQLite FTS5 bm25(): more negative = stronger match
     const mag = Math.abs(num);
-    pct = Math.max(15, Math.min(99, Math.round((1 - Math.exp(-mag / 6.5)) * 100)));
+    pct = Math.max(
+      15,
+      Math.min(99, Math.round((1 - Math.exp(-mag / 6.5)) * 100))
+    );
   } else if (num <= 1) {
     pct = Math.max(10, Math.min(99, Math.round(num * 100)));
   } else {
-    pct = Math.max(15, Math.min(99, Math.round((1 - Math.exp(-num / 6.5)) * 100)));
+    pct = Math.max(
+      15,
+      Math.min(99, Math.round((1 - Math.exp(-num / 6.5)) * 100))
+    );
   }
   const tier: "high" | "medium" | "low" =
     pct >= 75 ? "high" : pct >= 45 ? "medium" : "low";
@@ -75,7 +81,10 @@ export function formatNormalizedRelevance(
  * Claude Desktop, Cursor, OpenCode, Codex, and Antigravity without relying
  * on legacy slash commands like /pf-deep.
  */
-export function buildMcpDeepReadPrompt(paperKey: string, title?: string): string {
+export function buildMcpDeepReadPrompt(
+  paperKey: string,
+  title?: string
+): string {
   const safeKey = String(paperKey || "").trim();
   const titleHint = title ? ` ("${String(title).trim().slice(0, 120)}")` : "";
   return `Deep read paper ${safeKey}${titleHint} using PaperForge MCP (paperforge_deep_read / paperforge_paper_board / paperforge_read_paper): run a 3-pass critical appraisal, refine Living Memory facets via paperforge_memory_refine, and record verified reading-log evidence.`;
@@ -98,6 +107,7 @@ import {
   type RelatedPapersResponseDto,
   type RetrievalMetaDto,
   type VersionEntryDTO,
+  type VaultUpgradePlanDto,
 } from "../client/paperforge-client";
 import { diffFulltext } from "../services/version-diff";
 import { openVaultFileSafely } from "./paper-interactions";
@@ -190,6 +200,9 @@ export class PaperForgeStatusView extends ItemView {
   _messageEl: HTMLElement | null = null;
   _activityStripEl: HTMLElement | null = null;
   private _activityStripSig = "";
+  private _upgradeBannerSig = "";
+  private _librarySnapshotHost: HTMLElement | null = null;
+  private _librarySnapshotSig = "";
   _upgradeBannerEl: HTMLElement | null = null;
   _recoveryBannerEl: HTMLElement | null = null;
   private _recoveryState: {
@@ -591,6 +604,9 @@ export class PaperForgeStatusView extends ItemView {
       attr: { "data-pf-testid": "global-activity-strip" },
     });
     this._activityStripSig = "";
+    this._upgradeBannerSig = "";
+    this._librarySnapshotHost = null;
+    this._librarySnapshotSig = "";
     this._upgradeBannerEl = root.createEl("div", {
       cls: "pf-upgrade-banner-host",
       attr: { "data-pf-testid": "upgrade-banner-host" },
@@ -790,16 +806,13 @@ export class PaperForgeStatusView extends ItemView {
 
   private _renderUpgradeBanner(): void {
     if (!this._upgradeBannerEl) return;
-    this._upgradeBannerEl.empty();
     const plugin = (
       this.app as unknown as {
         plugins?: {
           plugins?: Record<
             string,
             {
-              getUpgradePlanCache?: () =>
-                | import("../client").VaultUpgradePlanDto
-                | null;
+              getUpgradePlanCache?: () => VaultUpgradePlanDto | null;
               isUpgradeBannerDismissed?: () => boolean;
               dismissUpgradeBannerForSession?: () => void;
               openUpgradeModal?: () => Promise<void>;
@@ -809,6 +822,11 @@ export class PaperForgeStatusView extends ItemView {
       }
     )?.plugins?.plugins?.["paperforge"];
     const plan = plugin?.getUpgradePlanCache?.() ?? null;
+    const dismissed = Boolean(plugin?.isUpgradeBannerDismissed?.());
+    const sig = `${plan?.provenance?.needs_upgrade ? "1" : "0"}:${dismissed ? "1" : "0"}`;
+    if (sig === this._upgradeBannerSig) return;
+    this._upgradeBannerSig = sig;
+    this._upgradeBannerEl.empty();
     renderUpgradeAvailableBanner(this._upgradeBannerEl, plan, {
       dismissed: Boolean(plugin?.isUpgradeBannerDismissed?.()),
       onOpenModal: () => {
@@ -1530,7 +1548,6 @@ export class PaperForgeStatusView extends ItemView {
   }
 
   private _renderLibrarySnapshot(view: HTMLElement): void {
-    view.empty();
     const items = this._baseSnapshot
       ? Object.values(this._baseSnapshot.rows)
       : this._getCachedIndex();
@@ -1564,6 +1581,26 @@ export class PaperForgeStatusView extends ItemView {
     }
     // Recovery guidance is rendered by the mode shell (#244), so it is
     // visible in every mode — not only here.
+    const snapSig = [
+      totalPapers,
+      pdfReady,
+      ocrDone,
+      deepReadDone,
+      indexedCount,
+      ocrOnlyCount,
+      indexingCount,
+      needsRepairCount,
+      pdfOnlyCount,
+    ].join(":");
+    if (
+      view === this._librarySnapshotHost &&
+      snapSig === this._librarySnapshotSig
+    ) {
+      return;
+    }
+    this._librarySnapshotHost = view;
+    this._librarySnapshotSig = snapSig;
+    view.empty();
 
     const snapshot = view.createEl("div", {
       cls: "paperforge-library-snapshot",
@@ -2270,9 +2307,7 @@ export class PaperForgeStatusView extends ItemView {
         attr: {
           type: "button",
           "data-pf-testid": "paper-ai-handoff-btn",
-          title: isZh
-            ? "复制 MCP AI 精读指令"
-            : "Copy MCP AI deep-read prompt",
+          title: isZh ? "复制 MCP AI 精读指令" : "Copy MCP AI deep-read prompt",
         },
       });
       const aiIcon = aiHandoffBtn.createEl("span", {
@@ -2296,11 +2331,7 @@ export class PaperForgeStatusView extends ItemView {
             );
           })
           .catch(() => {
-            this._setRecoveryError(
-              t("dash_clipboard_failed"),
-              prompt,
-              []
-            );
+            this._setRecoveryError(t("dash_clipboard_failed"), prompt, []);
           });
       });
     }
@@ -3214,9 +3245,7 @@ export class PaperForgeStatusView extends ItemView {
     bodyHost: HTMLElement
   ): void {
     const isZh = getActiveLang(this.app) === "zh";
-    const msg = isZh
-      ? `已清除「${facetLabel}」`
-      : `Cleared "${facetLabel}"`;
+    const msg = isZh ? `已清除「${facetLabel}」` : `Cleared "${facetLabel}"`;
     const client = this._getClient() as {
       refineMemoryCard?: (
         k: string,
@@ -3248,8 +3277,7 @@ export class PaperForgeStatusView extends ItemView {
       };
       undoBtn.addEventListener("click", () => {
         undoBtn.disabled = true;
-        void client
-          .refineMemoryCard!(paperKey, facet, previousContent)
+        void client.refineMemoryCard!(paperKey, facet, previousContent)
           .then((restored) => {
             this._setBoundedCache(this._memoryCardCache, paperKey, restored);
             if (bodyHost.isConnected) {
@@ -3267,7 +3295,10 @@ export class PaperForgeStatusView extends ItemView {
   }
 
   /* ── Companion Paper Mode: Visual OCR Figures & Tables Inspector ── */
-  private _renderPaperFiguresSection(container: HTMLElement, key: string): void {
+  private _renderPaperFiguresSection(
+    container: HTMLElement,
+    key: string
+  ): void {
     const client = this._getClient() as {
       paperBoard?: (k: string) => Promise<{
         tier1_inventory?: {
@@ -3316,7 +3347,9 @@ export class PaperForgeStatusView extends ItemView {
       });
       head.createEl("span", {
         cls: "pf-companion-figures-title",
-        text: isZh ? `图表与表格 (${objs.length})` : `Figures & Tables (${objs.length})`,
+        text: isZh
+          ? `图表与表格 (${objs.length})`
+          : `Figures & Tables (${objs.length})`,
       });
       const grid = section.createEl("div", {
         cls: "pf-companion-figures-grid",
@@ -3334,7 +3367,11 @@ export class PaperForgeStatusView extends ItemView {
               {
                 openPaperPdf?: (
                   k: string,
-                  opts?: { page?: number; focusRects?: number[][]; focusLabel?: string }
+                  opts?: {
+                    page?: number;
+                    focusRects?: number[][];
+                    focusLabel?: string;
+                  }
                 ) => Promise<void>;
               }
             >;
@@ -3422,9 +3459,7 @@ export class PaperForgeStatusView extends ItemView {
         copyBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
           void navigator.clipboard?.writeText?.(embedLink).catch(() => {});
-          new Notice(
-            isZh ? `已复制 ${embedLink}` : `Copied ${embedLink}`
-          );
+          new Notice(isZh ? `已复制 ${embedLink}` : `Copied ${embedLink}`);
         });
         meta.createEl("div", {
           cls: "pf-companion-fig-caption",
@@ -3589,7 +3624,9 @@ export class PaperForgeStatusView extends ItemView {
             attr: {
               "data-pf-testid": `memory-deeplink-${isTable ? "table" : "fig"}${numTok}`,
               "data-object-ref": `${objKind}:${numTok}`,
-              title: isTable ? `Jump to Table ${numTok}` : `Jump to Fig. ${numTok}`,
+              title: isTable
+                ? `Jump to Table ${numTok}`
+                : `Jump to Fig. ${numTok}`,
             },
           });
           chip.addEventListener("click", () => {
@@ -3616,8 +3653,7 @@ export class PaperForgeStatusView extends ItemView {
 
     const lines = raw.replace(/\r\n?/g, "\n").split("\n");
     let currentList: HTMLElement | null = null;
-    const isMultiLineStructured =
-      lines.length > 1 || /^\s*[-*•]\s+/.test(raw);
+    const isMultiLineStructured = lines.length > 1 || /^\s*[-*•]\s+/.test(raw);
     if (!isMultiLineStructured) {
       appendInlineWithLinks(container, raw);
       return;
@@ -7502,14 +7538,17 @@ export class PaperForgeStatusView extends ItemView {
     )?.on?.("paperforge:state-changed", (payload?: unknown) => {
       if (!this.containerEl?.isConnected) return;
       this._renderGlobalActivityStrip();
-      this._renderUpgradeBanner();
       const state = payload as
         | {
             changedKeys?: string[];
             assetsChanged?: boolean;
+            progressOnly?: boolean;
             snapshot?: BaseTableSnapshotDto | null;
           }
         | undefined;
+      // Progress ticks only touch the activity strip; they never publish data.
+      if (state?.progressOnly) return;
+      this._renderUpgradeBanner();
       // Progress can carry a paper key, but it is not an asset publication.
       if (state?.assetsChanged === false) return;
       const changed = state?.changedKeys;

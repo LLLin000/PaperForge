@@ -631,6 +631,33 @@ describe("PaperForgeBasesView (AsterLab native Base + multi-select header)", () 
     view.onunload();
   });
 
+  it("keeps table DOM intact for progress-only and non-data state broadcasts", () => {
+    const container = dom.window.document.createElement("div");
+    const view = new PaperForgeBasesView({} as any, container, host);
+    view.onload();
+    const tableBefore = container.querySelector("table.pf-base-table");
+    expect(tableBefore).not.toBeNull();
+    expect(stateListeners.length).toBeGreaterThan(0);
+    const publish = stateListeners[0];
+
+    snapshot.rows.K_DONE.memory_facet_count = 8;
+    publish({
+      progressOnly: true,
+      changedKeys: ["K_DONE"],
+      assetsChanged: false,
+      snapshot,
+    });
+    expect(container.querySelector("table.pf-base-table")).toBe(tableBefore);
+    expect(container.textContent).toContain("8 memory");
+
+    publish({ progressOnly: true, assetsChanged: false });
+    expect(container.querySelector("table.pf-base-table")).toBe(tableBefore);
+
+    publish({ assetsChanged: false, changedKeys: [], snapshot });
+    expect(container.querySelector("table.pf-base-table")).toBe(tableBefore);
+    view.onunload();
+  });
+
   it("supports modifier-key opening and hidden filter/checkbox options", () => {
     const container = dom.window.document.createElement("div");
     const view = new PaperForgeBasesView({} as any, container, host);
