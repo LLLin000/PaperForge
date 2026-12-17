@@ -223,6 +223,27 @@ describe("convergence tick cutover (Ticket 07 Stage 2 step 1)", () => {
     expect(orchestrateFromSync).not.toHaveBeenCalled();
   });
 
+  it("skips auto-sync while another background daemon job is active", async () => {
+    transport.executeHandler = (argv) =>
+      argv[0] === "sync" ? JSON.stringify(SYNC_RESULT) : "{}";
+    const plugin = makePlugin(client) as ReturnType<typeof makePlugin> & {
+      _daemonJobs: Map<string, Record<string, unknown>>;
+    };
+    plugin._daemonJobs = new Map([
+      [
+        "idx1",
+        {
+          job_id: "idx1",
+          kind: "index.run",
+          status: "running",
+        },
+      ],
+    ]);
+    plugin._autoSync("/vault");
+    await Promise.resolve();
+    expect(transport.calls.some((c) => c.argv[0] === "sync")).toBe(false);
+  });
+
   it("skips auto-sync when setup is incomplete and suppresses unconfigured Zotero errors", async () => {
     const plugin = makePlugin(client) as ReturnType<typeof makePlugin> & {
       settings: {

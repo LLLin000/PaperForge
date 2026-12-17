@@ -6,6 +6,15 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.39] - 2026-12-18
+
+### Background Update Isolation & Faster Release Pipeline
+
+- **Frontend/Background Decoupling**: `paperforge:state-changed` now carries `progressOnly`, `assetsChanged` and precise `changedKeys` derived from `.state-seq.json` hints plus snapshot row diffs; Base table progress ticks only patch the live row/activity strip and never rebuild the table, non-data events are ignored by tables, companion and PDF reader, and data renders are coalesced (80 ms) with redundant `onDataUpdated` renders skipped.
+- **Companion & PDF Scope Reduction**: Companion progress ticks update only the activity strip; the upgrade banner and library snapshot rebuild only when their signatures change (no more clearing the memory cache or rebuilding global mode on every refresh). PDF annotation reloads only when the changed keys include the open paper or a broad data refresh occurs.
+- **Background Contention Guards**: Convergence auto-sync / auto-embed ticks skip while another daemon/OCR/index job is active; while Settings is open, background read-model invalidation coalesces into one debounced `probeAll` instead of spawning Python per terminal/notice event.
+- **Faster, Fail-Closed Release Pipeline**: `stage-candidate` builds core artifacts immediately in parallel with CI; a new `freeze-candidate` job combines core + 6 native daemons; Windows real-Obsidian verification overlaps the full CI run; the `All Checks Passed` gate moved to the `publish` job so no release is created before full CI is green, while `chaos-gate`, `cross-os-desktop-gate`, checksums and immutable-asset verification remain mandatory. Duplicate plugin test/lint reruns were removed from staging (already gated by the same-SHA check), and Cargo/Obsidian caches were added.
+
 ## [2.0.38] - 2026-12-17
 
 ### Offline Local Ingestion, Retrieval & Knowledge Accuracy

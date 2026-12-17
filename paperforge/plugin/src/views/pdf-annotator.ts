@@ -1249,16 +1249,30 @@ export class PaperForgePdfView extends ItemView {
         (payload?: unknown) => {
           const key = this._state.paperKey;
           if (!key || !this._doc) return;
-          const changedKeys = (
-            payload as { changedKeys?: string[] } | undefined
-          )?.changedKeys;
-          if (
-            !Array.isArray(changedKeys) ||
-            changedKeys.length === 0 ||
-            changedKeys.includes(key)
-          ) {
-            this._scheduleReloadAnnotations();
+          const state =
+            payload && typeof payload === "object"
+              ? (payload as {
+                  changedKeys?: unknown;
+                  assetsChanged?: unknown;
+                  progressOnly?: unknown;
+                })
+              : undefined;
+          if (state?.progressOnly === true) return;
+          const changedKeys = Array.isArray(state?.changedKeys)
+            ? state.changedKeys.filter(
+                (k): k is string => typeof k === "string"
+              )
+            : [];
+          if (changedKeys.length > 0) {
+            if (changedKeys.includes(key)) {
+              this._scheduleReloadAnnotations();
+            }
+            return;
           }
+          // Non-data UI state broadcasts (banner/permission updates, etc.)
+          // must not trigger an annotation reload.
+          if (state?.assetsChanged === false) return;
+          this._scheduleReloadAnnotations();
         }
       );
     }

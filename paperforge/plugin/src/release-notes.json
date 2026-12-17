@@ -1,6 +1,24 @@
 {
   "versions": [
     {
+      "version": "2.0.39",
+      "date": "2026-12-18",
+      "title": "后台更新与前端解耦 · Base 单行局部刷新 · Companion/PDF 事件降噪 · 发版流水线提速",
+      "breaking_or_migration": [],
+      "new_features": [],
+      "fixes": [
+        "Base 文献表格与后台更新解耦：索引/OCR/嵌入进度只刷新当前行状态与活动条，不再重建整表 DOM；非数据状态事件不再触发整表重绘；数据刷新按 80ms 合并并跳过重复的 onDataUpdated 渲染",
+        "精准失效传播：state-seq 的 changed_keys 与快照行差异共同生成最小变更 key 集合，Companion 只清理受影响论文缓存、库概览按签名局部更新，升级横幅不再每次事件清空重建",
+        "PDF 阅读器事件降噪：仅当当前论文发生变化或出现宽泛数据刷新时才重载批注、目录与侧栏，后台进度 tick 不再打断阅读与批注操作",
+        "后台任务错峰：自动同步与自动嵌入在已有 daemon/OCR/索引任务运行时跳过本轮触发；设置页打开时后台读模型刷新 600ms 合并为一次 probeAll，减少后台 Python 进程争抢",
+        "发版流水线提速但门禁不降级：构建候选产物与 CI 并行、原生守护进程与核心产物由 freeze-candidate 合并校验、Windows 真机 Obsidian 验证与 CI 并行；All Checks Passed、chaos、cross-OS 与不可变 checksums 仍在 publish 创建 Release 前强制通过"
+      ],
+      "recommended_actions": [
+        "重载插件后即可生效，无需迁移数据",
+        "后台建库/OCR 期间可继续流畅浏览 Base 表格、Companion 与 PDF，不再随进度刷新整表或反复重载批注"
+      ]
+    },
+    {
       "version": "2.0.38",
       "date": "2026-12-17",
       "title": "零 API 本地离线检索与 PDF 直提 · Rust 守护进程防崩溃 · 阅读器暗色/页内高亮/图表侧栏 · 控制中心与无障碍美学重塑",

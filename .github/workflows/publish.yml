@@ -78,6 +78,18 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Cache Cargo registry & target (${{ matrix.target }})
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            crates/paperforge-daemon/target/${{ matrix.target }}/
+          key: cargo-publish-${{ matrix.target }}-${{ hashFiles('crates/paperforge-daemon/Cargo.lock') }}
+          restore-keys: |
+            cargo-publish-${{ matrix.target }}-
+
       - name: Install musl cross toolchain (Linux static zero-glibc dependency)
         if: runner.os == 'Linux'
         run: |
@@ -141,11 +153,9 @@ jobs:
     uses: ./.github/workflows/ci-cross-os-desktop.yml
 
   stage-candidate:
-    needs: [build-native-daemon, chaos-gate, cross-os-desktop-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      checks: read
       id-token: write
       attestations: write
     outputs:
@@ -260,64 +270,14 @@ jobs:
           fi
           echo "Release Identity Gate passed (tag=${RELEASE_TAG}, sha=${{ github.sha }})."
 
-      # ── Gate 1.5: wait for the SAME SHA's latest full CI (All Checks Passed)
-      # before building/publishing — a tag pushed alongside the bump commit must
-      # not publish while unit/protocol/OCR/plugin suites are still running.
-      - name: Wait for All Checks Passed on this SHA
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          SHA="${{ github.sha }}"
-          for i in $(seq 1 60); do
-            GREEN=$(gh api "repos/${{ github.repository }}/commits/$SHA/check-runs" \
-              --jq '[.check_runs[] | select(.name == "All Checks Passed")] | sort_by(.id) | last | .conclusion // "missing"' 2>/dev/null || echo "missing")
-            if [ "$GREEN" = "success" ]; then
-              echo "All Checks Passed: success on $SHA"
-              exit 0
-            fi
-            if [ "$GREEN" = "failure" ] || [ "$GREEN" = "cancelled" ] || [ "$GREEN" = "timed_out" ]; then
-              echo "::error::All Checks Passed: $GREEN on $SHA — refusing to publish"
-              exit 1
-            fi
-            echo "waiting for CI on $SHA (attempt $i/60, state=$GREEN)..."
-            sleep 15
-          done
-          echo "::error::All Checks Passed did not finish within 15 minutes on $SHA"
-          exit 1
-
-      # ── Gate 2: plugin tests + typecheck + bundle build + prerelease projection
-      # MUST run BEFORE building the Python wheel so the wheel embeds the exact
-      # built main.js and projected manifest/versions metadata.
-      - name: Install package with plugin test deps
-        run: python -m pip install -e ".[test]"
-
-      - name: Point plugin protocol tests at the job interpreter
-        run: echo "PF_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
-
+      # ── Gate 2: build the exact bundle + prerelease metadata that the wheel
+      # embeds. Full plugin suites / typecheck / review lint already gate this
+      # SHA via the "All Checks Passed" check verified in the publish job; here
+      # we only build the artifact needed by the release candidate so staging
+      # runs in parallel with CI instead of serializing after it.
       - name: Install plugin deps
         working-directory: paperforge/plugin
         run: npm ci --prefer-offline --no-audit --no-fund
-
-      - name: Run plugin tests
-        working-directory: paperforge/plugin
-        env:
-          PF_PERF_ENFORCE_BUDGETS: "1"
-        run: npx vitest run --reporter=verbose
-
-      - name: Typecheck plugin
-        working-directory: paperforge/plugin
-        run: npm run typecheck
-
-      - name: Verify Obsidian community plugin review gates (ESLint 0.6 + 0.4.x + CSS)
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          npm run build
-          test -s main.js
-          npm run lint
-          npm run lint:css
-          npm run lint:obsidian-review
-          rm -f main.js
 
       - name: Build plugin bundle
         working-directory: paperforge/plugin
@@ -465,19 +425,52 @@ jobs:
           /tmp/paperforge-release-smoke/bin/python -I -c \
             "import paperforge, paperforge_ocr, openai, sqlite_vec; print('vector+ocr deps ok:', paperforge.__version__, paperforge_ocr.__version__)"
 
-      - name: Download native Rust daemon binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Upload staged release core
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: paperforge-release-core
+          path: |
+            paperforge/plugin/main.js
+            paperforge/plugin/manifest.json
+            paperforge/plugin/styles.css
+            versions.json
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  freeze-candidate:
+    name: Freeze release candidate
+    needs: [stage-candidate, build-native-daemon]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ needs.stage-candidate.outputs.release_tag }}
+      release_kind: ${{ needs.stage-candidate.outputs.release_kind }}
+      core_version: ${{ needs.stage-candidate.outputs.core_version }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: paperforge-release-core
+          path: .
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: native-daemon-*
           path: dist-daemon
           merge-multiple: true
-
       - name: Freeze desktop and Python release assets
         run: |
           set -euo pipefail
+          test -s paperforge/plugin/main.js
+          test -s paperforge/plugin/manifest.json
+          test -s paperforge/plugin/styles.css
+          test -f versions.json
+          ls dist/paperforge-*.whl >/dev/null
+          ls dist/paperforge_ocr-*.whl >/dev/null
+          daemon_count="$(ls dist-daemon/paperforge-daemon-* 2>/dev/null | wc -l)"
+          test "$daemon_count" -ge 6
           sha256sum paperforge/plugin/{main.js,manifest.json,styles.css} versions.json \
             dist/*.whl dist/*.tar.gz dist-daemon/paperforge-daemon-* > candidate.SHA256SUMS
-
       - name: Upload frozen release candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -495,7 +488,7 @@ jobs:
 
   candidate-desktop:
     name: Verify staged release in real Windows Obsidian
-    needs: [stage-candidate]
+    needs: [stage-candidate, freeze-candidate]
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
@@ -515,6 +508,13 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: paperforge/plugin/package-lock.json
+      - name: Cache Obsidian desktop binaries for release verification
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: paperforge/plugin/.obsidian-cache
+          key: obsidian-${{ runner.os }}-1.15.1-latest-v1
+          restore-keys: |
+            obsidian-${{ runner.os }}-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: paperforge-release-candidate
@@ -607,10 +607,16 @@ jobs:
           if-no-files-found: warn
 
   publish:
-    needs: [stage-candidate, candidate-desktop]
+    needs:
+      - stage-candidate
+      - freeze-candidate
+      - candidate-desktop
+      - chaos-gate
+      - cross-os-desktop-gate
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      checks: read
       id-token: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -618,6 +624,33 @@ jobs:
           name: paperforge-release-candidate
       - name: Verify the tested release assets
         run: sha256sum -c candidate.SHA256SUMS
+
+      # ── Gate 1.5: final fail-closed gate — the SAME SHA's full CI
+      # (All Checks Passed) must be green before any GitHub Release is created.
+      # Running it in parallel with staging/desktop verification keeps the
+      # release fast without dropping any merge-gate coverage.
+      - name: Wait for All Checks Passed on this SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHA="${{ github.sha }}"
+          for i in $(seq 1 60); do
+            GREEN=$(gh api "repos/${{ github.repository }}/commits/$SHA/check-runs" \
+              --jq '[.check_runs[] | select(.name == "All Checks Passed")] | sort_by(.id) | last | .conclusion // "missing"' 2>/dev/null || echo "missing")
+            if [ "$GREEN" = "success" ]; then
+              echo "All Checks Passed: success on $SHA"
+              exit 0
+            fi
+            if [ "$GREEN" = "failure" ] || [ "$GREEN" = "cancelled" ] || [ "$GREEN" = "timed_out" ]; then
+              echo "::error::All Checks Passed: $GREEN on $SHA — refusing to publish"
+              exit 1
+            fi
+            echo "waiting for CI on $SHA (attempt $i/60, state=$GREEN)..."
+            sleep 15
+          done
+          echo "::error::All Checks Passed did not finish within 15 minutes on $SHA"
+          exit 1
 
       # ── Gate 4: ONE GitHub Release with fail-closed checksums and idempotent retry.
       - name: Determine release type

@@ -487,6 +487,36 @@ describe("state-seq final consistency", () => {
     expect(warnScopes()).toContain("state-seq.read-exhausted");
   });
 
+  it("passes state-seq changed_keys and snapshot row diffs to scoped state events", async () => {
+    const rowA = { zotero_key: "A", title: "A", main_note_path: "A.md" };
+    const rowB = { zotero_key: "B", title: "B", main_note_path: "B.md" };
+    let current: {
+      seq: number;
+      updated_at: string;
+      rows: Record<string, unknown>;
+    } = { seq: 1, updated_at: "t1", rows: { A: rowA } };
+    const { plugin, seqFile } = createPlugin(async () => current);
+    const emit = vi.fn();
+    plugin._emitStateChanged = emit;
+
+    await plugin.refreshBaseSnapshot();
+    emit.mockClear();
+
+    current = { seq: 2, updated_at: "t2", rows: { A: rowA, B: rowB } };
+    fs.writeFileSync(seqFile, JSON.stringify({ seq: 2, changed_keys: ["A"] }));
+    plugin._stateSeqFile = seqFile;
+    plugin._attemptStateSeqRead(0);
+    await flush();
+    expect(emit).toHaveBeenCalledWith(expect.arrayContaining(["A", "B"]), true);
+
+    emit.mockClear();
+    current = { seq: 3, updated_at: "t3", rows: { A: rowA, B: rowB } };
+    fs.writeFileSync(seqFile, JSON.stringify({ seq: 3, changed_keys: [] }));
+    plugin._attemptStateSeqRead(0);
+    await flush();
+    expect(emit).toHaveBeenCalledWith([], false);
+  });
+
   it("logs refresh failures via console.warn instead of swallowing them silently", async () => {
     const { plugin } = createPlugin(async () => {
       throw new Error("boom");

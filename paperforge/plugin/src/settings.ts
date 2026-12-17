@@ -477,6 +477,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _ocrConflictAutoRefreshedThisOpen = false;
   private _ocrProgressRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private _lastOcrProgressRefreshAt = 0;
+  private _backgroundReadModelsTimer: ReturnType<typeof setTimeout> | null =
+    null;
   private _ocrQuarantineOpen = false;
 
   /** #86: Five operational modules in display order with user-facing names. */
@@ -10272,6 +10274,24 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const silent =
       typeof lastLibraryExitCodeOrOpts === "object" &&
       lastLibraryExitCodeOrOpts?.silent === true;
+    if (background && this._isOpen && !allowClosed) {
+      // Coalesce bursts of background terminal/notice events into ONE probeAll
+      // instead of spawning a fresh Python probe per event while Settings is open.
+      this._readModelsDirty = true;
+      if (this._backgroundReadModelsTimer) {
+        clearTimeout(this._backgroundReadModelsTimer);
+      }
+      this._backgroundReadModelsTimer = setTimeout(() => {
+        this._backgroundReadModelsTimer = null;
+        if (!this._isOpen) return;
+        this._refreshAllReadModels({
+          silent,
+          background: true,
+          allowClosed: true,
+        });
+      }, 600);
+      return;
+    }
     const client = this.getClient();
     if (!client || typeof client.probeAll !== "function") {
       this._probing.clear();
@@ -13992,6 +14012,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     if (this._liveActivityTimer) {
       clearInterval(this._liveActivityTimer);
       this._liveActivityTimer = null;
+    }
+    if (this._backgroundReadModelsTimer) {
+      clearTimeout(this._backgroundReadModelsTimer);
+      this._backgroundReadModelsTimer = null;
     }
     this._liveElapsedEl = null;
     this._liveElapsedStartedAt = null;
