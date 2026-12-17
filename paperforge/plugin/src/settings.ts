@@ -738,10 +738,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   display() {
     this._isOpen = true;
     this._displayInProgress = true;
-    if (this._backgroundReadModelsTimer) {
-      clearTimeout(this._backgroundReadModelsTimer);
-      this._backgroundReadModelsTimer = null;
-    }
     const wsPresence = (
       this.app as unknown as {
         workspace?: {
