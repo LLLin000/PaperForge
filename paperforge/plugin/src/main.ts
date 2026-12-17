@@ -2883,6 +2883,25 @@ export default class PaperForgePlugin extends Plugin {
     }
   }
 
+  private _hasActiveBackgroundWork(): boolean {
+    if (this._autoSyncRunning || this._ocrRunning || this._indexRunLocal) {
+      return true;
+    }
+    if (this._daemonJobs) {
+      for (const job of this._daemonJobs.values()) {
+        const status = String(job.status ?? "").toLowerCase();
+        if (
+          status === "queued" ||
+          status === "running" ||
+          status === "cancelling"
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /** Periodic convergence check: skips Python sync completely if Zotero DB hasn't changed. */
   private _maybeAutoSync(vaultPath: string): void {
     if (
@@ -2893,6 +2912,7 @@ export default class PaperForgePlugin extends Plugin {
     ) {
       return;
     }
+    if (this._hasActiveBackgroundWork()) return;
     if (this.settings?._setup_complete === false) return;
     if (this._hasUnmigratedLegacyLayoutSync(vaultPath)) return;
     if (this._upgradePlanCache?.provenance?.needs_upgrade === true) {
@@ -2949,6 +2969,7 @@ export default class PaperForgePlugin extends Plugin {
         !this._daemonUpdating &&
         !this.isRuntimeUpdating() &&
         !this.isHealing() &&
+        !this._hasActiveBackgroundWork() &&
         this.settings?._setup_complete !== false
       ) {
         void this.getClient()
@@ -2970,6 +2991,7 @@ export default class PaperForgePlugin extends Plugin {
     ) {
       return;
     }
+    if (this._hasActiveBackgroundWork()) return;
     if (this.settings?._setup_complete === false) return;
     if (this._hasUnmigratedLegacyLayoutSync(vaultPath)) return;
     if (
