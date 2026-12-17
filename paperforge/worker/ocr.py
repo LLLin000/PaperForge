@@ -390,6 +390,10 @@ _LEGACY_HARD_DEGRADE_PREFIXES = (
     "rendered text gaps",
 )
 
+# pfocr emits quality warnings in its ``degradations`` list; these are not
+# fatal-quality degradations and must not flip a settled paper to degraded.
+_SOFT_PFOCR_DEGRADATIONS = frozenset({"weak_span_coverage"})
+
 
 def _extract_hard_degraded_reasons(health_report: dict) -> list[str]:
     reasons: list[str] = []
@@ -398,7 +402,11 @@ def _extract_hard_degraded_reasons(health_report: dict) -> list[str]:
         reasons.extend(str(r).strip() for r in hard if str(r or "").strip())
     pfocr_degs = health_report.get("degradations")
     if isinstance(pfocr_degs, (list, tuple)):
-        reasons.extend(str(r).strip() for r in pfocr_degs if str(r or "").strip())
+        reasons.extend(
+            str(r).strip()
+            for r in pfocr_degs
+            if str(r or "").strip() and str(r).strip() not in _SOFT_PFOCR_DEGRADATIONS
+        )
     if hard is None and not isinstance(pfocr_degs, (list, tuple)):
         legacy = health_report.get("degraded_reasons", []) or []
         reasons.extend(
