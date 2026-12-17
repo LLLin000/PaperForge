@@ -238,7 +238,7 @@ describe("external runtime installer launcher", () => {
 
   it.runIf(process.platform === "win32")(
     "enriches Windows PATH with standard python.org locations and discovers py -3.12 when default is <3.11",
-    () => {
+    async () => {
       const env = paperforgeEnrichedEnv();
       expect(env.PATH).toContain("Python312");
       const execFileSyncFn = vi.fn((cmd: string, args: string[]) => {
@@ -256,7 +256,7 @@ describe("external runtime installer launcher", () => {
         vaultPath: "C:\\vault",
         execFileSyncFn,
       });
-      expect(transport.discoverBasePython()).toBe(
+      expect(await transport.discoverBasePython()).toBe(
         "C:\\Users\\张三\\AppData\\Local\\Programs\\Python\\Python312\\python.exe"
       );
     }
@@ -264,7 +264,7 @@ describe("external runtime installer launcher", () => {
 
   it.runIf(process.platform === "win32")(
     "skips unsupported Python 3.15+ (no onnxruntime wheels) and selects supported 3.11-3.14",
-    () => {
+    async () => {
       const execFileSyncFn = vi.fn((cmd: string, args: string[]) => {
         if (cmd === "py" && args[0] === "--version") return "Python 3.15.2";
         if (cmd === "python" && args[0] === "--version") return "Python 3.11.9";
@@ -277,7 +277,7 @@ describe("external runtime installer launcher", () => {
         vaultPath: "C:\\vault",
         execFileSyncFn,
       });
-      expect(transport.discoverBasePython()).toBe(
+      expect(await transport.discoverBasePython()).toBe(
         "C:\\hostedtoolcache\\windows\\Python\\3.11.9\\x64\\python.exe"
       );
     }

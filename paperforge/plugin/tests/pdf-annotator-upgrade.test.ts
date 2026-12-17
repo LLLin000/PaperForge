@@ -339,7 +339,7 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
         })
       );
       expect(writeClip).toHaveBeenCalledWith(
-        "Left first line\nLeft second line"
+        "Left first line Left second line"
       );
 
       // 2. Double-click selects a single word ("first")
@@ -372,7 +372,7 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
         })
       );
       const paraData = (view as any)._getSelectionData();
-      expect(paraData?.exactText).toBe("Left first line\nLeft second line");
+      expect(paraData?.exactText).toBe("Left first line Left second line");
 
       await view.onClose();
     } finally {
@@ -1011,7 +1011,7 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       expect(overlayBox).not.toBeNull();
       expect(overlayBox!.classList.contains("is-flash")).toBe(true);
 
-      // b) Hovering over the highlight box opens the hover card after 150ms
+      // b) Hovering over the highlight box opens the hover card after 380ms calm delay
       overlayBox!.getBoundingClientRect = () =>
         ({
           left: 100,
@@ -1024,7 +1024,7 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       overlayBox!.dispatchEvent(
         new dom.window.MouseEvent("mouseenter", { bubbles: true })
       );
-      await vi.advanceTimersByTimeAsync(160);
+      await vi.advanceTimersByTimeAsync(400);
       const hoverCard = view.contentEl.querySelector(
         '[data-pf-testid="pdf-hover-card"]'
       ) as HTMLElement | null;

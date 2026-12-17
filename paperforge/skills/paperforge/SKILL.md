@@ -30,16 +30,16 @@ PaperForge 将文献、阅读痕迹、工作过程、方法论和产物
 
 **第一步始终直接调用 `paperforge_brief`**（如已锁定单篇论文，传入 `paper_key`），一次性获取库路径、能力状态（含 `index_counts`）、活跃作业与高优先级提示。
 
-核心 MCP 工具全集（14 个，参数细则以 MCP Tool Schema 为准）：
+核心 MCP 工具全集（16 个，参数细则以 MCP Tool Schema 为准）：
 
 | 类别 | MCP 工具 | 用途 |
 |---|---|---|
-| 状态板与按需拉取 | `paperforge_brief` / `paperforge_library_query` / `paperforge_paper_board` / `paperforge_pull` | 会话交接、分页盘点、单篇轻状态板（Tier 1 索引、Tier 2 用户信号、Tier 3 折叠指针）与按 ID 懒加载 |
-| 检索与定位 | `paperforge_search` / `paperforge_retrieve` | 元数据 FTS5 与全库正文 BM25/向量检索（均由 Rust/混合路由加速） |
+| 状态板与按需拉取 | `paperforge_brief` / `paperforge_library_query` / `paperforge_paper_board` / `paperforge_pull` | 会话交接、分页盘点、单篇轻状态板（Tier 1 索引、Tier 2 用户信号、Tier 3 折叠指针）与按 `ids` 懒加载 |
+| 检索与关联发现 | `paperforge_search` / `paperforge_retrieve` / `paperforge_related` | 元数据 FTS5、全库/单篇正文 BM25+向量检索，以及基于局部质心与引文的相关论文及桥接证据发现 |
 | 读原文与看原图 | `paperforge_read_paper` / `paperforge_view_pdf` / `paperforge_paper_context` | 已建库论文由 Rust 直接返回 `[p.N·anchor_id]` 与图表清单，未建库/失效回退原生 PDF；按需调 `paperforge_view_pdf` 直接查看图表/区域 PNG |
-| 批注读写 | `paperforge_annotate_batch` / `paperforge_annotations` | `dry_run`+`strict` 证据校验与原子提交（支持 `anchor_id`、`linked_anchors` 与 `visual`/Mermaid/SVG）；`list`/`adopt`/`clear_agent`/`delete` |
-| 记忆与日志 | `paperforge_memory_refine` / `paperforge_log_write` | 演化 Living Paper Memory Card；写入 `reading_log` / `project_log` / `methodology` |
-| 流水线作业 | `paperforge_job` | 查询或触发 `status` / `index`（须先 `dry_run=true` 向用户披露范围/费用并获取 `plan_token`，由 MCP Host 取得用户同意后传 `confirm=true` + `plan_token` 执行） / `ocr` / `embed` / `sync` / `reconcile` / `cancel` |
+| 批注读写 | `paperforge_annotate_batch` / `paperforge_annotations` | `dry_run`+`strict` 证据校验与原子提交（支持 `anchor_id`、`linked_anchors`、`kind` 枚举 `highlight\|underline\|area\|margin\|visual` 与 Mermaid/SVG）；`list`/`adopt`/`clear_agent`/`delete` |
+| 记忆与日志 | `paperforge_memory_refine` / `paperforge_log_write` | 演化 Living Paper Memory Card（含自定义分面与批量更新）；写入 `reading_log`（含 `context` 与物理页码溯源）/ `project_log` / `methodology` |
+| 精读与流水线作业 | `paperforge_deep_read` / `paperforge_job` | `paperforge_deep_read`（`action`: `prepare` / `validate` / `finalize`, `key`）让 MCP-only Agent 零 Shell 完成三阶段精读与 `deep_reading_status: "done"` 收尾；`paperforge_job` 查询或触发 `status` / `index`（先 `dry_run=true` 披露并取得 `plan_token`，经用户同意后再 `confirm=true`） / `ocr` / `embed` / `sync` / `reconcile` / `cancel` |
 
 > **CLI 回退（仅在无 MCP 的纯终端环境使用）**：`paperforge-daemon agent-brief` / `paperforge-daemon paper-board --vault "$VAULT" --key <KEY>` 或 `python -m paperforge --vault "$VAULT" <command> --json`；在 Windows PowerShell 传中文/多行 JSON 时优先使用 `--input <file>` 或 stdin `--input -`。
 
@@ -78,11 +78,11 @@ PaperForge 将文献、阅读痕迹、工作过程、方法论和产物
 3. 事实断言必须回 Tier 1 原文：`paperforge_read_paper(paper_key=<KEY>, with_anchors=true)` 分页读原文，图表/版面疑点按需 `paperforge_view_pdf` 核对；
 4. `paperforge_pull` 仅按 ID 懒加载 Board 上已折叠的 facet/annotation/log/object。**禁止在 `paperforge_paper_board` 之后默认再调用 `paperforge_paper_context`**；`paperforge_paper_context` 仅作为无 MCP/Board 时的兼容回退，或旧 `pf_deep.py` 明确需要路径字段时按需调用，且绝不作为证据来源。
 
-- **记忆只做导航，不做证据**：`living_memory` / 旧 AI 批注 / `reading_log` 只能决定优先复查什么（记入 `recheck_targets`），任何事实回答都必须标注已回 Tier 1 原文复核（见 §5）。
+- **记忆只做导航，不做证据**：`living_memory` / 旧 AI 批注 / `reading_log` 只能决定优先复查什么（记入 `recheck_targets`），任何事实回答都必须标注已回 Tier 1 原文复核（见 §3）。
 - **单篇范围钉死**：`paperforge_retrieve` 使用 `paper=<KEY>`；`paperforge_read_paper` 使用 `paper_key=<KEY>`。检索回退也必须保留同一论文范围；KEY 非法或未知时停止，不降级为全库检索。
 - 全库范围（discover / 未指向单篇的 evidence）仍走 `atoms/retrieval-routing.md` 的 planner → primary → 至多一次 fallback；一旦用户选中单篇，立即切回 Board-first（见 `molecules/read-known-paper.md` 阶段 A）。
 
-## 4. 意图路由
+## 2. 意图路由
 
 用户输入按以下顺序判定并路由到 molecule。
 
@@ -136,7 +136,7 @@ PaperForge 将文献、阅读痕迹、工作过程、方法论和产物
 
 ---
 
-## 5. Reading-Log Safety Rule — 全局规则，所有 workflow 必须遵守
+## 3. Reading-Log Safety Rule — 全局规则，所有 workflow 必须遵守
 
 Reading-log 不是事实源。它记录的是**之前的关注点、解读和预期用途**。
 
@@ -149,7 +149,7 @@ Reading-log 不是事实源。它记录的是**之前的关注点、解读和预
 
 ---
 
-## 6. 全局禁止规则
+## 4. 全局禁止规则
 
 - **禁止自行拼接文件路径**。所有读取、批注与写入通过 MCP 工具或 PaperForge CLI 完成。
 - **禁止绕过工具直接扫描库文件**。检索用 `paperforge_search` / `paperforge_retrieve`，不用 glob/grep 扫库。

@@ -6,7 +6,7 @@
 
 ## 前置条件
 
-- bootstrap 已完成（有 `$VAULT`、`$PYTHON`）
+- 已通过 `paperforge_brief` 确认 `capabilities.safe_write == true`（MCP 环境直接调用 `paperforge_log_write(kind="project_log", ...)`；纯 CLI 环境回退时使用 `$VAULT` / `$PYTHON`）
 - 已知 project 名称
 - 对话上下文中已有会话内容可回顾
 

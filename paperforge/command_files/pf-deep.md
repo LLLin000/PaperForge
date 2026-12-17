@@ -7,10 +7,7 @@
 1. 解析 `/pf-deep <query>` 中的查询词
 2. 支持 Zotero key、标题片段、DOI、PMID、关键词
 3. 优先搜索本地 Zotero 并锁定单篇论文
-4. 绑定该论文对应的：
-   - `<system_dir>/PaperForge/ocr/<KEY>/fulltext.md`
-   - `<system_dir>/PaperForge/ocr/<KEY>/meta.json`
-   - `<resources_dir>/<literature_dir>/.../KEY - Title.md`
+4. 通过 MCP（`paperforge_brief` → `paperforge_paper_board` → `paperforge_read_paper` → `paperforge_deep_read`）或 CLI（`paperforge paths --json`）解析该论文对应的 OCR 文本与正式笔记（禁止手动拼接旧 `<system_dir>` 路径）
 5. 在正式文献卡片中检查或创建 `## 精读`
 6. 以"研究思路 + figure-by-figure"方式一次性完成精读写回
 
@@ -65,8 +62,8 @@ paperforge deep-reading  # 查看精读队列状态
 
 当不提供具体 key/标题时，`<prefix>pf-deep` 无参数自动检测精读队列：
 
-1. 运行 `paperforge --vault {{VAULT}} deep-reading` 同步精读状态
-2. 运行 `python .opencode/skills/pf-deep/scripts/ld_deep.py queue --vault "{{VAULT}}"` 获取 JSON 格式队列
+1. 运行 `paperforge --vault {{VAULT}} deep-reading --json`（或在 MCP 环境调用 `paperforge_library_query`）同步精读状态并获取队列
+2. 如需在纯终端使用脚本检查队列，运行 `python "<skill_dir>/scripts/pf_deep.py" queue --vault "{{VAULT}}"` 获取 JSON 格式队列
 3. 解析队列状态（`analyze=true` + `deep_reading_status != done` + `ocr_status`）
 4. 按 OCR 状态分组展示：
    - **就绪**：OCR 已完成，可直接精读
@@ -85,10 +82,13 @@ Agent 在正式笔记中创建或更新 `## 精读` 区域，包含：
 
 ## Post-Processing (必须执行)
 
-精读内容全部写完后，Agent **必须**调用以下命令完成收尾：
+精读内容全部写完后，Agent **必须**完成收尾：
+
+- **MCP 首选**：调用 `paperforge_deep_read(action="finalize", key="<zotero_key>")`
+- **CLI 回退**：
 
 ```bash
-paperforge deep-finalize <zotero_key>
+paperforge deep-finalize <zotero_key> --json
 ```
 
 该命令会：
@@ -118,68 +118,25 @@ paperforge deep-finalize <zotero_key>
 
 ## Platform Notes
 
-### OpenCode
+### MCP-First 支持平台（Claude Code / Cursor / Codex / OpenCode 等）
 
-- `/pf-deep` 在对话窗口直接输入
-- Agent 使用 `paperforge paths --json` 获取 Vault 路径配置
-- 多篇文章并行时使用 `Task` tool 启动 subagent，每篇独立处理
-- 需要文件系统访问权限读取 OCR 结果和写入正式笔记
+- 优先通过原生 Rust MCP 服务（`paperforge-daemon --mcp`）执行完整精读链路：`paperforge_brief` → `paperforge_paper_board` → `paperforge_read_paper` / `paperforge_view_pdf` → `paperforge_deep_read(action="prepare"|"validate"|"finalize", key=...)` → `paperforge_annotate_batch` / `paperforge_memory_refine`。
+- 纯终端 / 无 MCP 环境可使用 `paperforge paths --json` 获取 Vault 与 Skill 路径配置，并调用 `paperforge/skills/paperforge/scripts/pf_deep.py`（`prepare` / `postprocess-pass2` / `validate-note`）与 `paperforge deep-finalize <KEY>`。
+- 多篇并行精读时，每个子任务加载 `paperforge/skills/paperforge/molecules/deep-analyze-paper.md`，独立传入目标 `{{ZOTERO_KEY}}`，并在每篇验证通过后分别调用 `paperforge_deep_read(action="finalize", key="<KEY>")` 或 `paperforge deep-finalize <KEY>`。
 
-#### Subagent Spawn 指南（多篇并行时使用）
-
-当需要并行处理多篇论文时，使用 Task tool 启动 subagent，每个 subagent 独立处理一篇。
-
-**变量替换**：
-
-| 变量 | 示例值 | 获取方式 |
-|------|--------|---------|
-| `{{ZOTERO_KEY}}` | `Y5KQ4JQ7` | 从 JSON 导出中获取 |
-| `{{FORMAL_NOTE}}` | `<Vault>/<resources_dir>/<literature_dir>/骨科/Y5KQ4JQ7 - title.md` | 从 `paperforge paths --json` 中获取 |
-| `{{FULLTEXT_MD}}` | `<Vault>/<system_dir>/PaperForge/ocr/Y5KQ4JQ7/fulltext.md` | 由 OCR worker 生成在 ocr 目录下 |
-| `{{SCRIPT}}` | `<Vault>/<skill_dir>/literature-qa/scripts/ld_deep.py` | 从 `paperforge paths --json` 获取 `ld_deep_script` 字段 |
-
-**Spawn 命令格式**：
-
-获取路径信息：
 ```bash
+# CLI 回退获取路径信息
 paperforge paths --json
-# 返回 JSON，包含 worker_script, ld_deep_script, skill_dir 等字段
 ```
-
-然后使用以下格式启动 subagent：
-```
-Task(
-  description="pf-deep {{ZOTERO_KEY}}",
-  prompt="加载 subagent prompt: <Vault>/<skill_dir>/literature-qa/prompt_deep_subagent.md\n\n填入以下变量：\n- ZOTERO_KEY: {{ZOTERO_KEY}}\n- FORMAL_NOTE: {{FORMAL_NOTE}}\n- FULLTEXT_MD: {{FULLTEXT_MD}}\n- SCRIPT: {{SCRIPT}}",
-  subagent_type="general"
-)
-```
-
-**多篇并行示例**：
-
-假设要对 LMD5YVLP、NDPUMMCI、Y5KQ4JQ7、UBM39DTB 四篇并行精读：
-
-1. 先行查询 formal-library.json 或检查文件系统，确认每篇的 FORMAL_NOTE 路径
-2. 用 Bash tool 预跑 `python {{SCRIPT}} figure-index {{FULLTEXT_MD}}` 确认 OCR 存在
-3. 四个 Task 并行启动，每篇独立
-4. 等待所有 Task 完成，收集各篇的写入行数和验证结果
-5. 对每篇已完成精读的论文，调用 `paperforge deep-finalize <zotero_key>` 标记完成并触发 Dashboard 刷新
 
 **预检（必须）**：
 
-在 spawn 之前，确认：
-- `{{FULLTEXT_MD}}` 存在且非空（OCR 已完成）
-- `{{FORMAL_NOTE}}` 所在目录存在（note 已被 selection-sync 创建）
+在开始精读之前，通过 `paperforge_brief` + `paperforge_paper_board(paper_key=<KEY>)` 确认：
+- `capabilities.safe_read == true` 且 `capabilities.safe_write == true`
+- 目标论文 OCR 已完成（`ocr_status == "done"`）或已确认原生 PDF 可读
+- 正式笔记已由 `paperforge sync` 创建
 
-如有任何一项不满足，subagent 应报错退出，不静默失败。
-
-### Codex
-
-> **Future**：计划支持。预计通过 API 调用实现类似功能。
-
-### Claude Code
-
-> **Future**：计划支持。预计通过工具调用或文件附件实现。
+如有任何一项不满足，应报错退出，不静默失败。
 
 ## 精读结构参考
 

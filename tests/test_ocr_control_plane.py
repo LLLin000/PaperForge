@@ -341,16 +341,14 @@ def test_provider_final_attempt_settles_fatal(tmp_path, monkeypatch) -> None:
             }
         },
     )
-    # The pre-poll loop polls queued jobs directly (no batch observer) —
-    # keep it "running" there so the MAIN loop's batch observer drives the
-    # terminal provider failure.
+    # Pre-poll returns "running", then main poll observes terminal provider failure.
+    poll_responses = iter([
+        _resp({"data": {"state": "running"}}),
+        _resp({"data": {"state": "failed", "errorMsg": "boom"}}),
+    ])
     monkeypatch.setattr(
         ocr_mod.requests, "get",
-        lambda *a, **k: _resp({"data": {"state": "running"}}),
-    )
-    monkeypatch.setattr(
-        "paperforge.providers.paddleocr.PaddleOCRProvider.get_batch_status",
-        lambda self, batch: {"j1": (ProviderStatus.FAILED, {"state": "failed", "errorMsg": "boom"})},
+        lambda *a, **k: next(poll_responses, _resp({"data": {"state": "failed", "errorMsg": "boom"}})),
     )
     rc = ocr_mod.run_ocr(vault)
     meta = _read_meta(vault, "AAAA1111")
@@ -374,15 +372,6 @@ def test_unexpected_postprocess_exception_persists_and_releases(tmp_path, monkey
     def boom(*a, **k):
         raise RuntimeError("postprocess exploded")
 
-    monkeypatch.setattr(
-        "paperforge.providers.paddleocr.PaddleOCRProvider.get_batch_status",
-        lambda self, batch: {
-            "j1": (
-                ProviderStatus.DONE,
-                {"state": "done", "resultUrl": {"jsonUrl": "http://x/result"}},
-            )
-        },
-    )
     monkeypatch.setattr(ocr_mod, "postprocess_ocr_result", boom)
     monkeypatch.setattr(
         ocr_mod.requests, "get",

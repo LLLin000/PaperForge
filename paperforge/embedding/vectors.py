@@ -8,13 +8,70 @@ the transaction boundary.
 from __future__ import annotations
 
 import logging
+import math
+import re
 import sqlite3
+import struct
+from collections.abc import Sequence
 from pathlib import Path
 
 from paperforge.memory.db import ensure_vec_extension, get_memory_db_path, get_connection
 from paperforge.memory.schema import ensure_schema
 
 logger = logging.getLogger(__name__)
+
+_RE_DISTANCE_METRIC = re.compile(r"distance_metric\s*=\s*([a-zA-Z0-9_]+)", re.IGNORECASE)
+
+
+def pack_float32_vector(vec: Sequence[float]) -> bytes:
+    """Pack a sequence of floats into little-endian IEEE-754 float32 bytes for sqlite-vec."""
+    return struct.pack(f"<{len(vec)}f", *(float(x) for x in vec))
+
+
+def detect_vec_distance_metric(conn: sqlite3.Connection, vec_table: str) -> str:
+    """Inspect sqlite_master DDL for a vec0 virtual table and return its distance metric.
+
+    Returns ``"cosine"`` when ``distance_metric=cosine`` is declared, ``"l1"`` when
+    ``distance_metric=l1`` is declared, and ``"l2"`` otherwise (sqlite-vec default).
+    """
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = ? AND type = 'table'",
+            (vec_table,),
+        ).fetchone()
+    except Exception:
+        return "l2"
+    if not row or not row[0]:
+        return "l2"
+    match = _RE_DISTANCE_METRIC.search(str(row[0]))
+    if not match:
+        return "l2"
+    metric = match.group(1).strip().lower()
+    if metric in ("cosine", "l2", "l1"):
+        return metric
+    return "l2"
+
+
+def vec_distance_to_cosine(distance: float | None, metric: str = "l2") -> float:
+    """Convert a sqlite-vec distance value into exact cosine similarity in [-1.0, 1.0].
+
+    - ``distance_metric=cosine``: ``distance = 1 - cos`` -> ``cos = 1.0 - distance``
+    - default L2 (Euclidean on unit vectors): ``d^2 = 2(1 - cos)`` -> ``cos = 1.0 - (d*d)/2.0``
+    """
+    if distance is None:
+        return 0.0
+    try:
+        d = float(distance)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(d):
+        return 0.0
+    d = max(0.0, d)
+    if str(metric or "l2").strip().lower() == "cosine":
+        cos = 1.0 - d
+    else:
+        cos = 1.0 - (d * d) / 2.0
+    return max(-1.0, min(1.0, cos))
 
 _VEC_TABLE_MAP = {
     "paperforge_fulltext": ("vec_fulltext", "vec_fulltext_meta"),

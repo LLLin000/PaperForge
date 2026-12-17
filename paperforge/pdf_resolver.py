@@ -28,9 +28,9 @@ def _is_foreign_os_absolute(raw: str) -> bool:
 @functools.lru_cache(maxsize=1)
 def _cached_local_zotero_dir() -> Path | None:
     try:
-        from paperforge.adapters.zotero_sqlite import detect_zotero_data_dir
+        from paperforge.adapters.zotero_sqlite import auto_detect_zotero_data_dir
 
-        detected = detect_zotero_data_dir()
+        detected = auto_detect_zotero_data_dir()
         return Path(detected) if detected else None
     except Exception:
         return None
@@ -124,6 +124,11 @@ def resolve_source_pdf(vault_root: Path, locator: str | None) -> Path | None:
         if direct.exists():
             candidate = direct
     if candidate is None:
+        return None
+    from paperforge.core.fs_safe import is_cloud_placeholder
+
+    if is_cloud_placeholder(candidate):
+        logger.warning("Skipping unhydrated cloud-only PDF placeholder: %s", candidate)
         return None
     try:
         import pymupdf
@@ -248,18 +253,51 @@ def resolve_junction(path: Path) -> Path:
     if resolved != path and resolved.exists():
         return resolved
 
-    # Windows-specific: resolve directory junction reparse points
-    if os.name == "nt" and path.is_dir():
+    # Windows-specific: resolve directory junction / reparse points safely on Win64
+    if os.name == "nt":
         try:
-            kernel32 = ctypes.windll.kernel32
-            buf = ctypes.create_unicode_buffer(1024)
-            handle = kernel32.CreateFileW(str(path), 0, 0, None, 3, 0x02000000, None)
-            if handle != -1:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateFileW.argtypes = [
+                ctypes.c_wchar_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+            ]
+            kernel32.CreateFileW.restype = ctypes.c_void_p
+            kernel32.GetFinalPathNameByHandleW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+            ]
+            kernel32.GetFinalPathNameByHandleW.restype = ctypes.c_uint32
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+            FILE_SHARE_ALL = 0x00000007
+            OPEN_EXISTING = 3
+            FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+
+            handle = kernel32.CreateFileW(
+                str(path), 0, FILE_SHARE_ALL, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None
+            )
+            if handle and handle != INVALID_HANDLE_VALUE:
                 try:
-                    res = kernel32.GetFinalPathNameByHandleW(handle, buf, 1024, 0)
+                    buf_len = 1024
+                    buf = ctypes.create_unicode_buffer(buf_len)
+                    res = kernel32.GetFinalPathNameByHandleW(handle, buf, buf_len, 0)
+                    if res > buf_len:
+                        buf = ctypes.create_unicode_buffer(res + 1)
+                        res = kernel32.GetFinalPathNameByHandleW(handle, buf, res + 1, 0)
                     if res > 0:
-                        target = buf[:res]
-                        if target.startswith("\\\\?\\"):
+                        target = buf.value
+                        if target.startswith("\\\\?\\UNC\\"):
+                            target = "\\\\" + target[8:]
+                        elif target.startswith("\\\\?\\"):
                             target = target[4:]
                         target_path = Path(target)
                         if target_path.exists():
@@ -277,8 +315,12 @@ _PAGE_COUNT_CACHE: dict[tuple[str, int, int], int] = {}
 
 def pdf_page_count(pdf_path: Path) -> int:
     """Page count of a readable PDF, stat-cached in-process; 0 when unverifiable."""
+    from paperforge.core.fs_safe import stat_is_cloud_placeholder
+
     try:
         st = pdf_path.stat()
+        if stat_is_cloud_placeholder(st):
+            return 0
         cache_key = (str(pdf_path), int(st.st_mtime_ns), int(st.st_size))
     except OSError:
         return 0
@@ -301,6 +343,10 @@ def pdf_page_count(pdf_path: Path) -> int:
 
 def cached_pdf_fingerprint(pdf_path: Path) -> str:
     """``sha256:<hex>`` via the shared stat cache, or ``"unknown"`` when unreadable."""
+    from paperforge.core.fs_safe import is_cloud_placeholder
+
+    if is_cloud_placeholder(pdf_path):
+        return "unknown"
     try:
         from paperforge.core.stat_cache import cached_sha256_hex
 
@@ -311,9 +357,13 @@ def cached_pdf_fingerprint(pdf_path: Path) -> str:
 
 
 def is_valid_pdf(path: Path) -> bool:
-    """Check if path points to an existing, non-empty, regular file in one syscall."""
+    """Check if path points to an existing, locally hydrated, non-empty regular file in one syscall."""
+    from paperforge.core.fs_safe import stat_is_cloud_placeholder
+
     try:
         st = path.stat()
+        if stat_is_cloud_placeholder(st):
+            return False
         return stat.S_ISREG(st.st_mode) and st.st_size > 0
     except (OSError, PermissionError):
         return False

@@ -122,11 +122,11 @@ export class PaperForgeOrphanModal extends Modal {
 
       const left = row.createEl("div", { cls: "paperforge-orphan-info" });
 
-      // Header: citation key + tags
+      // Header: paper title first (fall back to citekey/key only if title missing)
       const hdr = left.createEl("div", { cls: "paperforge-orphan-header" });
       hdr.createEl("span", {
         cls: "paperforge-orphan-key",
-        text: o.citation_key || o.key,
+        text: o.title || o.citation_key || o.key,
       });
       const tags = hdr.createEl("span", { cls: "paperforge-orphan-tags" });
       tags.createEl("span", {
@@ -139,9 +139,9 @@ export class PaperForgeOrphanModal extends Modal {
           text: o.collection_path,
         });
 
-      if (o.title)
-        left.createEl("div", { cls: "paperforge-orphan-title", text: o.title });
       const meta = [];
+      if (o.title && (o.citation_key || o.key))
+        meta.push(o.citation_key || o.key);
       if (o.authors) meta.push(o.authors);
       if (o.year) meta.push(o.year);
       if (meta.length > 0)
@@ -180,8 +180,8 @@ export class PaperForgeOrphanModal extends Modal {
 
     this._countEl = btnRow.createEl("button", {
       cls: "paperforge-step-btn mod-cta paperforge-orphan-delete-btn",
-      text: t("modal_delete_selected").replace(
-        "{n}",
+      text: t("orphan_delete_selected").replace(
+        "{count}",
         String(this.orphans.length)
       ),
     });
@@ -693,8 +693,11 @@ export class PaperForgeIssueDraftModal extends Modal {
       cls: "paperforge-issue-draft-preview-label",
       text: (t("maintenance_issue_draft_included") || "Included") + ": ",
     });
+    const isZhDraft = t("nav_close") === "关闭";
     includedEl.createEl("span", {
-      text: `Title, Body, Labels (${this._draft.labels.join(", ")})`,
+      text: isZhDraft
+        ? `标题、正文、标签（${this._draft.labels.join("、")}）`
+        : `Title, Body, Labels (${this._draft.labels.join(", ")})`,
     });
 
     const redactedEl = preview.createEl("div", {
@@ -794,6 +797,9 @@ export class PaperForgeSetupWizardModal extends Modal {
 
   onOpen(): void {
     const { contentEl } = this;
+    const modalShell = (this as unknown as { modalEl?: HTMLElement }).modalEl;
+    modalShell?.addClass?.("pf-setup-wizard-modal");
+    modalShell?.classList?.add("pf-setup-wizard-modal");
     contentEl.addClass("paperforge-modal", "pf-setup-wizard-modal");
     this._origDisplay = this._settingTab.display;
     const origDisplay = this._origDisplay;

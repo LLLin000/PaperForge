@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
 
 from paperforge.worker.ocr_banding import LayoutBandEstimate, decide_usable_content
@@ -221,25 +222,155 @@ def _heading_number_depth_text(text: str) -> int:
     return match.group(1).count(".") + 1
 
 
-def _table_html_to_lines(text: str) -> list[str]:
-    rows = re.findall(r"<tr[^>]*>(.*?)</tr>", text, flags=re.IGNORECASE | re.DOTALL)
-    lines: list[str] = []
-    for row in rows:
-        # Header AND data cells: provider payloads emit <th> header rows.
-        # The closing tag backreference enforces matching pairs, so a
-        # mismatched <th>x</td> never produces a false cell.
-        cells = [
-            unescape(re.sub(r"<[^>]+>", "", body)).strip()
-            for _tag, body in re.findall(r"<t([dh])[^>]*>(.*?)</t\1>", row, flags=re.IGNORECASE | re.DOTALL)
-        ]
-        cells = [cell for cell in cells if cell]
-        if not cells:
-            continue
-        if len(cells) == 1:
-            lines.append(cells[0])
+_MAX_TABLE_SPAN = 64
+
+
+class _HTMLTableGridParser(HTMLParser):
+    """Stdlib HTML table parser preserving ``colspan`` and ``rowspan`` grid geometry."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._grid: dict[int, dict[int, str]] = {}
+        self._occupied: set[tuple[int, int]] = set()
+        self._row_idx: int = -1
+        self._col_idx: int = 0
+        self._in_row: bool = False
+        self._in_cell: bool = False
+        self._cell_buf: list[str] = []
+        self._cell_colspan: int = 1
+        self._cell_rowspan: int = 1
+        self._max_col: int = 0
+
+    @staticmethod
+    def _parse_span(raw: str | None) -> int:
+        if not raw:
+            return 1
+        try:
+            val = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return 1
+        return max(1, min(_MAX_TABLE_SPAN, val))
+
+    def _finish_cell(self) -> None:
+        if not self._in_cell:
+            return
+        raw_text = "".join(self._cell_buf)
+        clean = " ".join(unescape(raw_text).split()).strip()
+        if clean:
+            clean = normalize_ocr_math_text(clean)
+        while (self._row_idx, self._col_idx) in self._occupied:
+            self._col_idx += 1
+        start_col = self._col_idx
+        for dr in range(self._cell_rowspan):
+            r = self._row_idx + dr
+            row_map = self._grid.setdefault(r, {})
+            for dc in range(self._cell_colspan):
+                c = start_col + dc
+                self._occupied.add((r, c))
+                row_map[c] = clean if (dr == 0 and dc == 0) else ""
+                if c + 1 > self._max_col:
+                    self._max_col = c + 1
+        self._col_idx = start_col + self._cell_colspan
+        self._in_cell = False
+        self._cell_buf = []
+        self._cell_colspan = 1
+        self._cell_rowspan = 1
+
+    def _finish_row(self) -> None:
+        self._finish_cell()
+        self._in_row = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "tr":
+            if self._in_row:
+                self._finish_row()
+            self._row_idx += 1
+            self._col_idx = 0
+            self._in_row = True
+        elif t in ("td", "th"):
+            if not self._in_row:
+                self._row_idx += 1
+                self._col_idx = 0
+                self._in_row = True
+            if self._in_cell:
+                self._finish_cell()
+            attr_map = {k.lower(): v for k, v in attrs}
+            self._cell_colspan = self._parse_span(attr_map.get("colspan"))
+            self._cell_rowspan = self._parse_span(attr_map.get("rowspan"))
+            self._cell_buf = []
+            self._in_cell = True
+        elif t == "br" and self._in_cell:
+            self._cell_buf.append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "br" and self._in_cell:
+            self._cell_buf.append(" ")
         else:
-            lines.append(" | ".join(cells))
+            self.handle_starttag(tag, attrs)
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("td", "th"):
+            self._finish_cell()
+        elif t == "tr":
+            self._finish_row()
+
+    def handle_data(self, data: str) -> None:
+        if self._in_cell:
+            self._cell_buf.append(data)
+
+    def to_rows(self) -> list[list[str]]:
+        self._finish_row()
+        if not self._grid or self._max_col <= 0:
+            return []
+        rows: list[list[str]] = []
+        for r in sorted(self._grid):
+            row_map = self._grid[r]
+            cells = [row_map.get(c, "") for c in range(self._max_col)]
+            if any(cell.strip() for cell in cells):
+                rows.append(cells)
+        return rows
+
+
+def _parse_html_table_grid(text: str) -> list[list[str]]:
+    """Parse an HTML ``<table>`` string into a rectangular, span-aligned grid."""
+    if not text or "<" not in text:
+        return []
+    parser = _HTMLTableGridParser()
+    parser.feed(text)
+    parser.close()
+    return parser.to_rows()
+
+
+def table_html_to_markdown_lines(text: str) -> list[str]:
+    """Convert an HTML ``<table>`` into clean GFM Markdown table lines.
+
+    Preserves ``colspan`` / ``rowspan`` column alignment so clinical Table 1
+    rows stay searchable and structured for humans, Agents, and hybrid RAG.
+    Single-column tables emit plain lines without pipe borders.
+    """
+    grid = _parse_html_table_grid(text)
+    if not grid:
+        return []
+    ncols = max(len(row) for row in grid)
+    if ncols <= 1:
+        return [row[0] for row in grid if row and row[0].strip()]
+
+    def _fmt_row(cells: list[str]) -> str:
+        padded = cells + [""] * (ncols - len(cells))
+        escaped = [c.replace("|", r"\|") for c in padded]
+        return "| " + " | ".join(escaped) + " |"
+
+    lines = [_fmt_row(grid[0]), "| " + " | ".join(["---"] * ncols) + " |"]
+    for row in grid[1:]:
+        lines.append(_fmt_row(row))
     return lines
+
+
+def _table_html_to_lines(text: str) -> list[str]:
+    return table_html_to_markdown_lines(text)
 
 
 def _find_owning_heading(

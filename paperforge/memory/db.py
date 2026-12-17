@@ -1,15 +1,107 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
 from paperforge.config import paperforge_paths
 
 logger = logging.getLogger(__name__)
+
+_CLOUD_SYNC_MARKERS = (
+    "onedrive",
+    "icloud",
+    "mobile documents",
+    "com~apple~clouddocs",
+    "dropbox",
+    "google drive",
+    "googledrive",
+    "my drive",
+    "cloudstorage",
+    "syncthing",
+    "nutstore",
+    "jianguoyun",
+    "nextcloud",
+    "owncloud",
+)
+
+
+def is_cloud_synced_path(path: Path) -> bool:
+    """Return True if *path* resides inside a known cloud-synced folder (OneDrive/iCloud/Dropbox/Google Drive/Syncthing).
+
+    SQLite WAL sidecars (``-wal``/``-shm``) are unsafe when synced asynchronously
+    across devices; keeping ``DELETE`` journal mode inside cloud-synced folders
+    prevents cross-device ``SQLITE_CORRUPT``.
+    """
+    if os.environ.get("PAPERFORGE_FORCE_DELETE_JOURNAL", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    if os.environ.get("PAPERFORGE_ALLOW_WAL", "").strip().lower() in {"1", "true", "yes"}:
+        return False
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except OSError:
+        resolved = Path(path)
+
+    for part in resolved.parts:
+        low = part.strip().lower()
+        if any(marker in low for marker in _CLOUD_SYNC_MARKERS):
+            return True
+
+    # Detect Syncthing folders via .stfolder marker in parent chain (bounded depth)
+    cur = resolved if resolved.is_dir() else resolved.parent
+    for _ in range(8):
+        try:
+            if (cur / ".stfolder").exists():
+                return True
+        except OSError:
+            pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+def restore_journal_mode_if_safe(db_path: Path) -> str:
+    """Restore ``WAL`` + ``synchronous=NORMAL`` when *db_path* is NOT cloud-synced; keep ``DELETE`` otherwise.
+
+    Returns the resulting lowercase journal mode string (``"wal"`` or ``"delete"``).
+    """
+    target_mode = "delete" if is_cloud_synced_path(db_path) else "wal"
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=5000;")
+        if target_mode == "wal":
+            row = conn.execute("PRAGMA journal_mode=WAL;").fetchone()
+            mode = str(row[0]).lower() if row else "wal"
+            if mode == "wal":
+                conn.execute("PRAGMA synchronous=NORMAL;")
+            return mode
+        row = conn.execute("PRAGMA journal_mode=DELETE;").fetchone()
+        return str(row[0]).lower() if row else "delete"
+    finally:
+        conn.close()
+
+
+@contextmanager
+def reader_barrier(db_path: Path, *, timeout: float = 15.0):
+    """Acquire the exclusive ``.read.lock`` publication barrier before swapping *db_path* on disk.
+
+    Quiesces all ``open_live_reader`` connections so atomic replace/compaction/restore
+    cannot race active readers (critical on Windows where open files block ``os.replace``).
+    """
+    from filelock import FileLock
+
+    lock = FileLock(str(db_path) + ".read.lock", timeout=timeout)
+    lock.acquire()
+    try:
+        yield lock
+    finally:
+        lock.release()
 
 
 def get_memory_db_path(vault: Path) -> Path:
@@ -108,11 +200,13 @@ def get_connection(db_path: Path, read_only: bool = False) -> sqlite3.Connection
     conn.execute("PRAGMA temp_store=MEMORY;")
     conn.execute("PRAGMA cache_size=-32000;")
     if not read_only and was_new:
-        # Fresh DB: initialize WAL once.  Existing DBs keep their current
-        # journal mode — a shadow publish switches live to DELETE (D1) and a
-        # later rw connection must NOT flip it back to WAL (which resurrects
-        # -wal/-shm sidecars the publish explicitly cleared).
-        conn.execute("PRAGMA journal_mode=WAL;")
+        # Fresh DB: initialize WAL unless located inside a cloud-synced folder
+        # (OneDrive/iCloud/Dropbox/Google Drive/Syncthing), where DELETE mode
+        # prevents cross-device -wal/-shm corruption.
+        if is_cloud_synced_path(db_path):
+            conn.execute("PRAGMA journal_mode=DELETE;")
+        else:
+            conn.execute("PRAGMA journal_mode=WAL;")
     if not read_only:
         conn.execute("PRAGMA foreign_keys=ON;")
         row = conn.execute("PRAGMA journal_mode;").fetchone()

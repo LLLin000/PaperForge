@@ -691,8 +691,9 @@ describe("Local ONNX Embedding UX & Rapid-Fire Search Cancellation", () => {
     tab._renderMemoryDetail(memEl, { inline: true });
     const infoCardText =
       memEl.querySelector(".pf-sr-info-card")?.textContent || "";
-    expect(infoCardText).toContain("sqlite-vec 本地引擎");
+    expect(infoCardText).toContain("内置本地索引");
     expect(infoCardText).not.toContain("vec0");
+    expect(infoCardText).not.toContain("sqlite-vec");
     // OCR is running, NOT memory — Memory must not show Stop button or duplicate build button
     const buttons = Array.from(memEl.querySelectorAll("button")).map((b) =>
       (b.textContent || "").trim()

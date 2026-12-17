@@ -4,6 +4,7 @@
  * Mirrors `cellplanner-replica/prototypes/mygo-run/internal/uikit/kit/toast.go`.
  */
 
+import { t } from "../i18n";
 import { createPfIconBtn, setPfIcon, type PfIconName } from "../views/icons";
 import { applyElevation } from "./elevation";
 
@@ -60,7 +61,7 @@ export class ToastQueue {
       id,
       tone: input.tone ?? "info",
       message: input.message,
-      undoLabel: input.undoLabel || "撤销",
+      undoLabel: input.undoLabel || t("uikit_toast_undo"),
       onUndo: input.onUndo,
       durationMs,
       createdAt: Date.now(),
@@ -193,7 +194,7 @@ export class ToastQueue {
 
     const closeBtn = createPfIconBtn(actions, {
       icon: "x",
-      label: "关闭提示",
+      label: t("uikit_toast_close"),
       size: 13,
       cls: "pf-kit-toast-close",
     });

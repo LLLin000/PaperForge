@@ -739,7 +739,10 @@ for (const lang of ["zh", "en"] as const) {
       expect(hero?.textContent).toContain(
         lang === "zh" ? "有 PDF 可读" : "readable PDF"
       );
-      expect(buttons).toHaveLength(1);
+      expect(buttons).toHaveLength(2);
+      expect(
+        buttons[1].getAttribute("data-pf-testid")
+      ).toBe("cc-hero-sync-zotero");
       expect(() => buttons[0].click()).not.toThrow();
       expect(plugin.openLiteratureBase).toHaveBeenCalledOnce();
     });

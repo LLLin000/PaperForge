@@ -16,6 +16,9 @@ from pathlib import Path
 
 import requests
 
+_REAL_REQUESTS_GET = requests.get
+_REAL_REQUESTS_POST = requests.post
+
 from paperforge.adapters.bbt import load_export_rows
 from paperforge.config import paperforge_paths
 from paperforge.core.fs_safe import LITERATURE_SKIP_DIRS, safe_rglob
@@ -387,17 +390,166 @@ _LEGACY_HARD_DEGRADE_PREFIXES = (
     "rendered text gaps",
 )
 
+# pfocr emits quality warnings in its ``degradations`` list; these are not
+# fatal-quality degradations and must not flip a settled paper to degraded.
+_SOFT_PFOCR_DEGRADATIONS = frozenset({"weak_span_coverage"})
+
 
 def _extract_hard_degraded_reasons(health_report: dict) -> list[str]:
+    reasons: list[str] = []
     hard = health_report.get("hard_degraded_reasons")
     if hard is not None:
-        return [str(r) for r in hard if str(r or "").strip()]
-    legacy = health_report.get("degraded_reasons", []) or []
-    return [
-        str(r)
-        for r in legacy
-        if str(r or "").strip() and str(r).startswith(_LEGACY_HARD_DEGRADE_PREFIXES)
-    ]
+        reasons.extend(str(r).strip() for r in hard if str(r or "").strip())
+    pfocr_degs = health_report.get("degradations")
+    if isinstance(pfocr_degs, (list, tuple)):
+        reasons.extend(
+            str(r).strip()
+            for r in pfocr_degs
+            if str(r or "").strip() and str(r).strip() not in _SOFT_PFOCR_DEGRADATIONS
+        )
+    if hard is None and not isinstance(pfocr_degs, (list, tuple)):
+        legacy = health_report.get("degraded_reasons", []) or []
+        reasons.extend(
+            str(r).strip()
+            for r in legacy
+            if str(r or "").strip() and str(r).startswith(_LEGACY_HARD_DEGRADE_PREFIXES)
+        )
+    return list(dict.fromkeys(reasons))
+
+
+def _parse_retry_after_seconds(headers: object, *, max_wait: float = 300.0) -> float:
+    """Parse HTTP ``Retry-After`` header (delta-seconds or RFC-7231 HTTP-date)."""
+    if not isinstance(headers, dict) and not hasattr(headers, "get"):
+        return 0.0
+    raw = headers.get("Retry-After") or headers.get("retry-after")  # type: ignore[union-attr]
+    if raw in (None, ""):
+        return 0.0
+    try:
+        return min(max(float(raw), 0.0), float(max_wait))
+    except (TypeError, ValueError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        dt = parsedate_to_datetime(str(raw))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return min(max(delta, 0.0), float(max_wait))
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _compute_rate_limit_backoff(
+    attempt: int,
+    retry_after: float,
+    *,
+    base_interval: float,
+    max_delay: float = 300.0,
+) -> float:
+    """Compute bounded wait delay for HTTP 429 honoring ``Retry-After`` + exponential backoff."""
+    capped_ra = min(max(float(retry_after or 0.0), 0.0), float(max_delay))
+    if base_interval <= 0:
+        return capped_ra
+    exp_delay = min(float(base_interval) * (2 ** max(0, int(attempt) - 1)), float(max_delay))
+    return max(capped_ra, exp_delay)
+
+
+def _is_quota_exhausted_429(body: str, retry_after: float) -> bool:
+    """Return True when HTTP 429 indicates non-transient quota exhaustion (not throttling)."""
+    if retry_after > 0:
+        return False
+    low = (body or "").lower()
+    if "10010" in low:
+        return False
+    return any(tok in low for tok in ("quota", "insufficient", "balance", "credit"))
+
+
+def resolve_ocr_provider_name(
+    vault: Path,
+    *,
+    explicit_provider: str | None = None,
+) -> str:
+    """Resolve active OCR provider name: ``'paddleocr'``, ``'native_pdf'``, or ``'auto'``."""
+    raw = str(explicit_provider or "").strip().lower()
+    if not raw:
+        raw = os.environ.get("PAPERFORGE_OCR_PROVIDER", "").strip().lower()
+    if not raw:
+        try:
+            from paperforge.config import load_vault_config
+
+            vc = load_vault_config(vault)
+            raw = str(vc.get("ocr_provider", "") or "").strip().lower()
+        except Exception:  # noqa: BLE001
+            raw = ""
+    if raw in ("native_pdf", "native", "pdfium", "local_native"):
+        return "native_pdf"
+    if raw in ("paddleocr", "paddle"):
+        return "paddleocr"
+    return "auto"
+
+
+def _native_fallback_enabled() -> bool:
+    val = os.environ.get("PAPERFORGE_OCR_NATIVE_FALLBACK", "").strip().lower()
+    if val in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
+def run_native_pdf_ocr_for_key(
+    vault: Path,
+    key: str,
+    pdf_path: Path | None = None,
+    *,
+    meta: dict | None = None,
+) -> tuple[int, str, str, str, dict]:
+    """Run Tier-1 offline ``NativePdfTextProvider`` -> V3/pfocr postprocess for one paper.
+
+    Zero cloud API keys, zero network calls, publishes canonical ``result-hash.txt``.
+    """
+    from paperforge.pdf_resolver import resolve_source_pdf
+    from paperforge.providers import resolve_ocr_provider
+
+    paths = pipeline_paths(vault)
+    meta_path = paths["ocr"] / key / "meta.json"
+    if meta is None:
+        meta = read_json(meta_path) if meta_path.exists() else {"zotero_key": key}
+
+    resolved_pdf = Path(pdf_path) if pdf_path is not None else resolve_source_pdf(vault, meta.get("source_pdf"))
+    if resolved_pdf is None or not resolved_pdf.is_file():
+        raise OCRPDFResolveError(f"PDF not found for native extraction: {key}")
+
+    provider = resolve_ocr_provider("native_pdf")
+    meta["ocr_provider"] = "native_pdf"
+    meta["ocr_model"] = "native-pdfium-v1"
+    meta["mode"] = "local"
+    meta["submission_pdf_fingerprint"] = compute_pdf_fingerprint(resolved_pdf)
+    if not meta.get("source_pdf"):
+        meta["source_pdf"] = str(resolved_pdf)
+    meta["ocr_started_at"] = datetime.now(timezone.utc).isoformat()
+
+    results = provider.extract_pdf(resolved_pdf)  # type: ignore[attr-defined]
+    page_num, md_path, json_path, fulltext_md_path, meta = postprocess_ocr_result(
+        vault, key, results, meta=meta
+    )
+    health_path = paths["ocr"] / key / "health" / "ocr_health.json"
+    health_report = read_json(health_path) if health_path.exists() else {}
+    hard_reasons = _extract_hard_degraded_reasons(health_report)
+    if hard_reasons:
+        meta["ocr_status"] = "done_degraded"
+        meta["degraded_reason"] = "; ".join(hard_reasons)
+    else:
+        meta["ocr_status"] = "done"
+        meta.pop("degraded_reason", None)
+    meta.pop("submission_state", None)
+    meta["ocr_finished_at"] = datetime.now(timezone.utc).isoformat()
+    meta["page_count"] = page_num
+    meta["markdown_path"] = md_path
+    meta["json_path"] = json_path
+    meta["fulltext_md_path"] = fulltext_md_path
+    meta["error"] = ""
+    write_json(meta_path, meta)
+    return (page_num, md_path, json_path, fulltext_md_path, meta)
 
 
 def _resolve_zotero_data_dir(vault: Path) -> Path | None:
@@ -2375,14 +2527,20 @@ def postprocess_ocr_result(
 
     if resolve_ocr_engine() == "pfocr":
         from paperforge.integrations.pfocr.adapter import postprocess_with_pfocr
+        from paperforge.worker.ocr_artifacts import prune_pfocr_bundle_duplicates
 
-        return postprocess_with_pfocr(
+        _pfocr_res = postprocess_with_pfocr(
             vault,
             key,
             all_results,
             meta=meta,
             preserve_raw_result=preserve_raw_result,
         )
+        try:
+            prune_pfocr_bundle_duplicates(pipeline_paths(vault)["ocr"] / key)
+        except Exception:  # noqa: BLE001 — storage dedup must never fail published OCR
+            logger.debug("pfocr bundle duplicate prune skipped for %s", key, exc_info=True)
+        return _pfocr_res
     _result = _postprocess_ocr_result_legacy(
         vault,
         key,
@@ -2789,7 +2947,11 @@ def _postprocess_ocr_result_legacy(
 
         _raw_path = ocr_root / "canonical" / "blocks.raw.jsonl"
         if _raw_path.exists():
-            raw_blocks_hash = "sha256:" + _hashlib.sha256(_raw_path.read_bytes()).hexdigest()
+            _h = _hashlib.sha256()
+            with _raw_path.open("rb") as _rf:
+                while _chunk := _rf.read(65536):
+                    _h.update(_chunk)
+            raw_blocks_hash = "sha256:" + _h.hexdigest()
     except OSError:
         pass
     version_payload = build_version_payload(
@@ -3340,6 +3502,7 @@ def run_ocr(
     result_sink: dict | None = None,
     batch_id: str | None = None,
     allow_unselected_all: bool = True,
+    ocr_provider: str | None = None,
 ) -> int:
     """#174 RC: cooperative stop at paper boundaries + per-paper progress —
     the #137 NDJSON stream (ocr.run) needs both.  Returns 130 when stopped.
@@ -3353,6 +3516,7 @@ def run_ocr(
     logical execution (ocr resume --batch) — jobs submitted by this run
     join that batch instead of creating a new one."""
     _held_controller_locks: list[Path] = []
+    _http_session = requests.Session()
     try:
         return _run_ocr_impl(
             vault,
@@ -3365,9 +3529,12 @@ def run_ocr(
             result_sink=result_sink,
             batch_id=batch_id,
             allow_unselected_all=allow_unselected_all,
+            ocr_provider=ocr_provider,
             _held_controller_locks=_held_controller_locks,
+            _http_session=_http_session,
         )
     finally:
+        _http_session.close()
         for _lock_path in _held_controller_locks:
             try:
                 _lock_path.unlink(missing_ok=True)
@@ -3386,7 +3553,9 @@ def _run_ocr_impl(
     result_sink: dict | None = None,
     batch_id: str | None = None,
     allow_unselected_all: bool = True,
+    ocr_provider: str | None = None,
     _held_controller_locks: list[Path] | None = None,
+    _http_session: requests.Session | None = None,
 ) -> int:
     _stopped = False
     from paperforge.pdf_resolver import resolve_pdf_path
@@ -3686,15 +3855,32 @@ def _run_ocr_impl(
             max_items = max(1, int(max_items_raw))
         except ValueError:
             max_items = 3
-    token = _resolve_paddleocr_token(vault)
+    effective_provider = resolve_ocr_provider_name(vault, explicit_provider=ocr_provider)
+    token = "" if effective_provider == "native_pdf" else _resolve_paddleocr_token(vault)
     job_url, model = resolve_paddleocr_endpoint(vault)
     optional_payload = {"useDocOrientationClassify": False, "useDocUnwarping": False, "useChartRecognition": False}
     changed = 0
     active_submitted: set[str] = set()
     queue_changed = False
     _submitted: set[str] = set()  # keys newly uploaded in this run
+    _rate_limit_attempts: dict[str, int] = {}
+    try:
+        _max_429_retries = max(1, int(os.environ.get("PAPERFORGE_OCR_429_MAX_RETRIES", "3")))
+    except ValueError:
+        _max_429_retries = 3
+
+    def _http_get(url: str, *, timeout: float | tuple[float, float] = 60, **kwargs):
+        if _http_session is not None and requests.get is _REAL_REQUESTS_GET:
+            return _http_session.get(url, timeout=timeout, **kwargs)
+        return requests.get(url, timeout=timeout, **kwargs)
+
+    def _http_post(url: str, *, timeout: float | tuple[float, float] = 120, **kwargs):
+        if _http_session is not None and requests.post is _REAL_REQUESTS_POST:
+            return _http_session.post(url, timeout=timeout, **kwargs)
+        return requests.post(url, timeout=timeout, **kwargs)
+
     def _do_poll(job_id: str, token_val: str) -> requests.Response:
-        resp = requests.get(f"{job_url}/{job_id}", headers={"Authorization": f"bearer {token_val}"}, timeout=60)
+        resp = _http_get(f"{job_url}/{job_id}", headers={"Authorization": f"bearer {token_val}"}, timeout=60)
         resp.raise_for_status()
         return resp
 
@@ -3827,7 +4013,7 @@ def _run_ocr_impl(
                         continue
                     try:
                         _emit_phase(key, "downloading")
-                        result_response = requests.get(result_url, timeout=120)
+                        result_response = _http_get(result_url, timeout=120)
                         result_response.raise_for_status()
                     except requests.RequestException:
                         _mark_ocr_result_unavailable(
@@ -3934,7 +4120,7 @@ def _run_ocr_impl(
                 meta["json_path"] = json_path
                 meta["fulltext_md_path"] = fulltext_md_path
                 meta["error"] = ""
-                queue_row["queue_status"] = "done"
+                queue_row["queue_status"] = meta["ocr_status"]
                 queue_changed = True
                 active_submitted.discard(key)
             else:
@@ -3958,7 +4144,7 @@ def _run_ocr_impl(
         if stop_check is not None and stop_check():
             raise _UploadStopped
         with open(pdf_path, "rb") as file_handle:
-            resp = requests.post(
+            resp = _http_post(
                 job_url,
                 headers={"Authorization": f"bearer {token_val}"},
                 data={
@@ -4111,16 +4297,28 @@ def _run_ocr_impl(
                     changed += 1
                     _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                     continue
-                if not token:
-                    meta["ocr_status"] = "blocked"
-                    queue_row["queue_status"] = "blocked"
-                    write_json(paths["ocr"] / key / "meta.json", meta)
-                    changed += 1
-                    _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
-                    if not _token_warned:
-                        _diag("OCR: no API token configured — run `paperforge auth set ocr --stdin`")
-                        _token_warned = True
-                    continue
+                _use_native_pdf = effective_provider == "native_pdf"
+                if not _use_native_pdf and not token:
+                    if (
+                        effective_provider == "auto"
+                        and _native_fallback_enabled()
+                        and Path(resolved_pdf).is_file()
+                    ):
+                        from paperforge.providers.native_pdf import is_born_digital_pdf
+
+                        _is_bd, _bd_stats = is_born_digital_pdf(Path(resolved_pdf))
+                        if _is_bd:
+                            _use_native_pdf = True
+                    if not _use_native_pdf:
+                        meta["ocr_status"] = "blocked"
+                        queue_row["queue_status"] = "blocked"
+                        write_json(paths["ocr"] / key / "meta.json", meta)
+                        changed += 1
+                        _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+                        if not _token_warned:
+                            _diag("OCR: no API token configured — run `paperforge auth set ocr --stdin`")
+                            _token_warned = True
+                        continue
                 # Confirm-upload gate: source identity + free space, BEFORE
                 # the write-ahead submission marker and any POST.  A blocked
                 # source/storage result never uploads and never clears a
@@ -4154,6 +4352,47 @@ def _run_ocr_impl(
                     changed += 1
                     _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
                     _diag(f"OCR: {key} blocked (storage): {_exc}")
+                    continue
+                if _use_native_pdf:
+                    canonical_locator = str(queue_row.get("pdf_path", "") or "")
+                    if canonical_locator and str(meta.get("source_pdf", "")) != canonical_locator:
+                        meta["source_pdf"] = canonical_locator
+                    _emit_phase(key, "postprocessing")
+                    _diag(f"OCR: {key} extracting locally via NativePdfTextProvider (pypdfium2)...")
+                    try:
+                        page_num, md_path, json_path, fulltext_md_path, meta = run_native_pdf_ocr_for_key(
+                            vault,
+                            key,
+                            Path(resolved_pdf),
+                            meta=meta,
+                        )
+                        if not _postprocess_output_ok(paths, key, page_num):
+                            from paperforge.worker.ocr_errors import OCRAPISchemaError
+
+                            error_state = classify_ocr_error(
+                                OCRAPISchemaError("Native PDF postprocess output invalid or incomplete"),
+                                stage="postprocess",
+                            )
+                            apply_ocr_error_state(queue_row, meta, error_state)
+                            write_json(paths["ocr"] / key / "meta.json", meta)
+                            changed += 1
+                            _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+                            continue
+                        queue_row["queue_status"] = meta["ocr_status"]
+                        queue_changed = True
+                        changed += 1
+                        _completed_count += 1
+                        _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+                        _diag(f"OCR: {key} completed locally ({page_num} pages, native_pdf)")
+                    except Exception as _native_exc:  # noqa: BLE001
+                        error_state = classify_ocr_error(
+                            OCRPostprocessError(str(_native_exc)), stage="postprocess"
+                        )
+                        apply_ocr_error_state(queue_row, meta, error_state)
+                        write_json(paths["ocr"] / key / "meta.json", meta)
+                        changed += 1
+                        _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+                        _diag(f"OCR: {key} native_pdf extraction failed: {_native_exc}")
                     continue
                 upload_pdf = resolved_pdf
                 # P1-3 (owner review): the canonical locator is the
@@ -4268,14 +4507,10 @@ def _run_ocr_impl(
                             continue
                         # Honour Retry-After on throttling instead of
                         # hammering the provider with the fast poll delay.
-                        _ra = 0.0
-                        try:
-                            _hdr = getattr(getattr(e, "response", None), "headers", None) or {}
-                            _raw_ra = _hdr.get("Retry-After") or _hdr.get("retry-after")
-                            if _raw_ra not in (None, ""):
-                                _ra = min(max(float(_raw_ra), 0.0), float(max(poll_interval, 300)))
-                        except (TypeError, ValueError):
-                            _ra = 0.0
+                        _hdr = getattr(getattr(e, "response", None), "headers", None) or {}
+                        _ra = _parse_retry_after_seconds(
+                            _hdr, max_wait=float(max(poll_interval, 300))
+                        )
                         if _ra > 0:
                             _retry_after_wait = max(_retry_after_wait, _ra)
                         if _status in (400, 429) and "10010" in _body:
@@ -4295,21 +4530,54 @@ def _run_ocr_impl(
                             changed += 1
                             _diag(f"OCR: {key} provider queue full (10010) — backing off")
                             continue
-                        if _status in (400, 429):
+                        if _status == 429:
+                            meta.pop("submission_state", None)
+                            _rl_attempt = _rate_limit_attempts.get(key, 0) + 1
+                            _rate_limit_attempts[key] = _rl_attempt
+                            rate_limited_keys.add(key)
+                            _rl_wait = _compute_rate_limit_backoff(
+                                _rl_attempt,
+                                _ra,
+                                base_interval=float(poll_fast_interval if poll_interval > 0 else 0.0),
+                                max_delay=float(max(poll_interval, 300)),
+                            )
+                            if _rl_wait > 0:
+                                _retry_after_wait = max(_retry_after_wait, _rl_wait)
+                            meta["error_stage"] = "upload"
+                            meta["provider_error"] = _body
+                            meta["provider_error_status"] = 429
+                            if not _is_quota_exhausted_429(_body, _ra) and _rl_attempt < _max_429_retries:
+                                meta["ocr_status"] = "pending"
+                                meta["error"] = (
+                                    f"rate limited (429, attempt {_rl_attempt}/{_max_429_retries}): {_body[:200]}"
+                                )
+                                queue_row["queue_status"] = "pending"
+                                write_json(paths["ocr"] / key / "meta.json", meta)
+                                changed += 1
+                                _diag(
+                                    f"OCR: {key} rate limited (429, attempt {_rl_attempt}/{_max_429_retries}) — backing off"
+                                )
+                                continue
+                            # Persistent 429 across all bounded retries settles as error
+                            meta["error"] = f"upload rejected (429): {_body[:200]}"
+                            meta["ocr_status"] = "error"
+                            queue_row["queue_status"] = "error"
+                            write_json(paths["ocr"] / key / "meta.json", meta)
+                            changed += 1
+                            _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
+                            _diag(f"OCR: {key} upload rejected (429): {_body[:120]}")
+                            continue
+                        if _status == 400:
                             meta.pop("submission_state", None)
                             # 400: provider error codes 10001-10008 (empty /
-                            # size / format / pages / params); 429: quota or
-                            # rate limit.  Persist the body so the failure is
-                            # diagnosable without re-running (recovery hit
-                            # batch-wide 400s with no error detail).
+                            # size / format / pages / params). Persist the body
+                            # so the failure is diagnosable without re-running.
                             meta["error_stage"] = "upload"
                             meta["error"] = f"upload rejected ({_status}): {_body[:200]}"
                             meta["provider_error"] = _body
                             meta["provider_error_status"] = _status
                             meta["ocr_status"] = "error"
                             queue_row["queue_status"] = "error"
-                            if _status == 429:
-                                rate_limited_keys.add(key)
                             write_json(paths["ocr"] / key / "meta.json", meta)
                             changed += 1
                             _emit_settlement_progress(progress_callback, _reported_progress_keys, queue_row)
@@ -4367,26 +4635,12 @@ def _run_ocr_impl(
                       and str(r.get("zotero_key", "")) not in timed_out_keys]
         if not poll_items and not _cycle_progressed:
             break
-        # F3 (Control Plane Closure): batch observer — ONE provider request
-        # per cycle for the whole logical batch; per-paper settle below is
-        # unchanged.  If the batch endpoint is unavailable, or a done job's
-        # payload lacks the result URL, that job falls back to the existing
-        # per-job poll (never a single point of failure).
-        _batch_states: dict[str, tuple[str, dict]] = {}
-        from paperforge.providers.paddleocr import (
-            PaddleOCRProvider,
-            extract_paddleocr_result_url,
-        )
+        # Per-job observation over the reused pooled HTTP session: PaddleOCR
+        # uploads intentionally omit batchId (jobs submitted with batchId fail
+        # silently on the provider), so querying /batch/{batch_id} every cycle
+        # wasted a round-trip and leaked a requests.Session.
+        from paperforge.providers.paddleocr import extract_paddleocr_result_url
 
-        try:
-            _prov = PaddleOCRProvider(token, job_url, model, optional_payload)
-            for _jid, (_st, _pl) in _prov.get_batch_status(batch_id).items():
-                _s = _st.value
-                if _s == "done" and not _prov.extract_result_url(_pl):
-                    continue  # no result URL in batch payload → per-job fetch
-                _batch_states[_jid] = (_s, _pl)
-        except Exception:  # noqa: BLE001 — batch observer degrades to per-job
-            _batch_states = {}
         _active_before_poll = len(active_submitted)
         for queue_row in poll_items:
             key = queue_row["zotero_key"]
@@ -4394,17 +4648,12 @@ def _run_ocr_impl(
             job_id = meta.get("ocr_job_id", "")
             if not job_id:
                 continue
-            _bh = _batch_states.get(str(job_id))
-            if _bh is not None:
-                state = _bh[0]
-                payload = _bh[1]
-            else:
-                try:
-                    response = retry_with_meta(_do_poll, paths["ocr"] / key / "meta.json", job_id, token)
-                    payload = response.json()["data"]
-                    state = payload["state"]
-                except Exception:
-                    continue
+            try:
+                response = retry_with_meta(_do_poll, paths["ocr"] / key / "meta.json", job_id, token)
+                payload = response.json()["data"]
+                state = payload["state"]
+            except Exception:
+                continue
             if state == "done":
                 try:
                     result_url = extract_paddleocr_result_url(payload)
@@ -4419,7 +4668,7 @@ def _run_ocr_impl(
                         continue
                     try:
                         _emit_phase(key, "downloading")
-                        result_response = requests.get(result_url, timeout=120)
+                        result_response = _http_get(result_url, timeout=120)
                         result_response.raise_for_status()
                     except requests.RequestException:
                         _mark_ocr_result_unavailable(
@@ -4501,7 +4750,7 @@ def _run_ocr_impl(
                 meta["json_path"] = json_path
                 meta["fulltext_md_path"] = fulltext_md_path
                 meta["error"] = ""
-                queue_row["queue_status"] = "done"
+                queue_row["queue_status"] = meta["ocr_status"]
                 queue_changed = True
                 active_submitted.discard(key)
                 _completed_count += 1
@@ -4572,7 +4821,12 @@ def _run_ocr_impl(
             and str(r.get("zotero_key", "")) not in no_reupload_keys
             for r in ocr_queue
         )
-        _refill_next = bool(not _stopped and len(active_submitted) != _active_before_poll and _has_uploadable)
+        _refill_next = bool(
+            not _stopped
+            and _retry_after_wait <= 0
+            and len(active_submitted) != _active_before_poll
+            and _has_uploadable
+        )
         if not _refill_next:
             _cycle += 1
         if _refill_next:

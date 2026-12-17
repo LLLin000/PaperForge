@@ -115,16 +115,10 @@ def _norm_abs_path(path: Path) -> Path:
 
 
 def is_reparse_or_symlink(path: Path) -> bool:
-    """Return True if *path* is a symlink or Windows NTFS junction/reparse point (1 lstat syscall)."""
-    try:
-        st = os.lstat(path)
-        if stat.S_ISLNK(st.st_mode):
-            return True
-        if getattr(st, "st_file_attributes", 0) & 0x0400:  # FILE_ATTRIBUTE_REPARSE_POINT
-            return True
-    except OSError:
-        return False
-    return False
+    """Return True if *path* is a symlink or Windows NTFS junction (never OneDrive cloud folders)."""
+    from paperforge.core.fs_safe import is_symlink_or_junction
+
+    return is_symlink_or_junction(path)
 
 
 def is_sync_conflict_artifact(path: Path) -> bool:

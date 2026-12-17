@@ -7,6 +7,7 @@ and optional live PDF round-trip before queueing real OCR jobs.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -18,12 +19,42 @@ import requests
 logger = logging.getLogger(__name__)
 
 
-def _find_live_fixture_pdf() -> Path | None:
-    """Locate the live-doctor blank PDF fixture.
+def _build_minimal_blank_pdf_bytes() -> bytes:
+    """Build a minimal, spec-compliant 1-page blank PDF 1.4 in memory.
 
-    Prefer a fixture shipped alongside the source tree, but also fall back to the
-    current working tree when PaperForge is imported from site-packages during tests.
+    Used by ``ocr_doctor(live=True)`` so ``paperforge ocr --diagnose --live``
+    never depends on unpackaged ``tests/fixtures/blank.pdf`` in installed wheels.
     """
+    header = b"%PDF-1.4\n"
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << >> >>\nendobj\n",
+        b"4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n",
+    ]
+    offsets: list[int] = []
+    body = bytearray(header)
+    for obj in objects:
+        offsets.append(len(body))
+        body.extend(obj)
+    xref_offset = len(body)
+    xref_parts = [
+        f"xref\n0 {len(objects) + 1}\n".encode("ascii"),
+        b"0000000000 65535 f \n",
+    ]
+    for off in offsets:
+        xref_parts.append(f"{off:010d} 00000 n \n".encode("ascii"))
+    trailer = (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_offset}\n%%EOF\n"
+    ).encode("ascii")
+    body.extend(b"".join(xref_parts))
+    body.extend(trailer)
+    return bytes(body)
+
+
+def _find_live_fixture_pdf() -> Path | None:
+    """Locate the live-doctor blank PDF fixture if present in a source checkout."""
     candidates = [
         Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "blank.pdf",
         Path.cwd() / "tests" / "fixtures" / "blank.pdf",
@@ -220,23 +251,15 @@ def ocr_doctor(
 
     # L4 — Live PDF test (only if live=True)
     if live:
-        fixture_pdf = _find_live_fixture_pdf()
-        if fixture_pdf is None:
-            return {
-                "level": 4,
-                "passed": False,
-                "error": "Live test fixture PDF not found",
-                "fix": "Install test fixtures or run without --live flag.",
-            }
         try:
-            with open(fixture_pdf, "rb") as f:
-                resp = requests.post(
-                    job_url,
-                    headers={"Authorization": f"bearer {token}"},
-                    data={"model": ocr_model},
-                    files={"file": f},
-                    timeout=120,
-                )
+            pdf_stream = io.BytesIO(_build_minimal_blank_pdf_bytes())
+            resp = requests.post(
+                job_url,
+                headers={"Authorization": f"bearer {token}"},
+                data={"model": ocr_model},
+                files={"file": ("blank.pdf", pdf_stream, "application/pdf")},
+                timeout=120,
+            )
             resp.raise_for_status()
             data = resp.json()
             job_id = data["data"]["jobId"]
@@ -295,7 +318,7 @@ def classify_error(exception: Exception, response) -> tuple[str, str]:
     if isinstance(exception, requests.exceptions.ConnectionError):
         return (
             "blocked",
-            "Check PADDLEOCR_JOB_URL in .env and re-run `paperforge ocr`",
+            "Check PaddleOCR Job URL in PaperForge Settings (or run `paperforge config set paddleocr_job_url <URL>`) and re-run `paperforge ocr`",
         )
     if isinstance(exception, (requests.exceptions.Timeout, requests.exceptions.ReadTimeout)):
         return (

@@ -2,7 +2,7 @@
 //! fine-grained `ResourceScope` conflict matrix, monotonic `event_seq`,
 //! cancellation tokens, and exactly-once `activity.settled` notifications.
 
-use crate::platform::now_unix_secs;
+use crate::platform::{now_unix_secs, MutexRecoverExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -221,9 +221,9 @@ impl ActivityRuntime {
     }
 
     pub fn conflict_for(&self, vault_key: &str, requested: &[ResourceScope]) -> Option<(String, String)> {
-        let active = self.active.lock().unwrap();
+        let active = self.active.lock_recover();
         for rec_arc in active.values() {
-            let rec = rec_arc.lock().unwrap();
+            let rec = rec_arc.lock_recover();
             if rec.vault_key != vault_key || rec.status.is_terminal() {
                 continue;
             }
@@ -265,7 +265,7 @@ impl ActivityRuntime {
             seq: self.next_seq(),
             cancel: Arc::new(AtomicBool::new(false)),
         }));
-        self.active.lock().unwrap().insert(id, rec.clone());
+        self.active.lock_recover().insert(id, rec.clone());
         Ok(rec)
     }
 
@@ -275,7 +275,7 @@ impl ActivityRuntime {
         progress: ActivityProgress,
     ) -> Value {
         let seq = self.next_seq();
-        let mut rec = rec_arc.lock().unwrap();
+        let mut rec = rec_arc.lock_recover();
         rec.seq = seq;
         rec.progress = progress;
         rec.to_json()
@@ -291,14 +291,14 @@ impl ActivityRuntime {
     ) -> Value {
         let seq = self.next_seq();
         let (id, payload) = {
-            let mut rec = rec_arc.lock().unwrap();
+            let mut rec = rec_arc.lock_recover();
             rec.seq = seq;
             rec.status = status;
             rec.finished_at = Some(now_unix_secs());
             (rec.id.clone(), rec.to_json())
         };
-        self.active.lock().unwrap().remove(&id);
-        let mut hist = self.recent_settled.lock().unwrap();
+        self.active.lock_recover().remove(&id);
+        let mut hist = self.recent_settled.lock_recover();
         if hist.len() >= MAX_SETTLED_HISTORY {
             hist.pop_front();
         }
@@ -334,7 +334,7 @@ impl ActivityRuntime {
             seq: self.next_seq(),
             cancel: Arc::new(AtomicBool::new(false)),
         }));
-        self.active.lock().unwrap().insert(id.to_string(), rec);
+        self.active.lock_recover().insert(id.to_string(), rec);
     }
 
     pub fn update_external_progress(
@@ -344,7 +344,7 @@ impl ActivityRuntime {
         total: u64,
         current_path: &str,
     ) {
-        let rec_opt = self.active.lock().unwrap().get(id).cloned();
+        let rec_opt = self.active.lock_recover().get(id).cloned();
         if let Some(rec_arc) = rec_opt {
             let seq = self.next_seq();
             if let Ok(mut rec) = rec_arc.lock() {
@@ -364,10 +364,10 @@ impl ActivityRuntime {
         status: ActivityStatus,
         error: Option<&str>,
     ) -> Option<Value> {
-        let rec_arc = self.active.lock().unwrap().remove(id)?;
+        let rec_arc = self.active.lock_recover().remove(id)?;
         let seq = self.next_seq();
         let payload = {
-            let mut rec = rec_arc.lock().unwrap();
+            let mut rec = rec_arc.lock_recover();
             rec.seq = seq;
             rec.status = status;
             rec.finished_at = Some(now_unix_secs());
@@ -377,7 +377,7 @@ impl ActivityRuntime {
             }
             rec.to_json()
         };
-        let mut hist = self.recent_settled.lock().unwrap();
+        let mut hist = self.recent_settled.lock_recover();
         if hist.len() >= MAX_SETTLED_HISTORY {
             hist.pop_front();
         }
@@ -386,9 +386,9 @@ impl ActivityRuntime {
     }
 
     pub fn active_storage_op_json(&self, vault_key: Option<&str>) -> Option<Value> {
-        let active = self.active.lock().unwrap();
+        let active = self.active.lock_recover();
         for rec_arc in active.values() {
-            let rec = rec_arc.lock().unwrap();
+            let rec = rec_arc.lock_recover();
             if rec.kind == "storage"
                 && !rec.status.is_terminal()
                 && vault_key.map(|v| v == rec.vault_key).unwrap_or(true)
@@ -400,10 +400,10 @@ impl ActivityRuntime {
     }
 
     pub fn cancel(&self, id: &str, vault_key: Option<&str>) -> bool {
-        let active = self.active.lock().unwrap();
+        let active = self.active.lock_recover();
         let mut found = false;
         for rec_arc in active.values() {
-            let mut rec = rec_arc.lock().unwrap();
+            let mut rec = rec_arc.lock_recover();
             if rec.status.is_terminal() || !rec.cancellable {
                 continue;
             }
@@ -426,20 +426,20 @@ impl ActivityRuntime {
     }
 
     pub fn cancel_all(&self) {
-        let active = self.active.lock().unwrap();
+        let active = self.active.lock_recover();
         for rec_arc in active.values() {
-            let rec = rec_arc.lock().unwrap();
+            let rec = rec_arc.lock_recover();
             rec.cancel.store(true, Ordering::Relaxed);
         }
     }
 
     pub fn list_json(&self, vault_key: Option<&str>) -> Value {
         let active_list: Vec<Value> = {
-            let active = self.active.lock().unwrap();
+            let active = self.active.lock_recover();
             active
                 .values()
                 .filter_map(|r| {
-                    let g = r.lock().unwrap();
+                    let g = r.lock_recover();
                     if vault_key.map(|v| v == g.vault_key).unwrap_or(true) {
                         Some(g.to_json())
                     } else {
@@ -449,7 +449,7 @@ impl ActivityRuntime {
                 .collect()
         };
         let settled_list: Vec<Value> = {
-            let hist = self.recent_settled.lock().unwrap();
+            let hist = self.recent_settled.lock_recover();
             hist.iter()
                 .rev()
                 .filter(|v| {

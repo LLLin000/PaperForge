@@ -118,6 +118,8 @@ pub struct OcrUpgradeStateCounts {
 #[derive(Debug, Clone, Serialize)]
 pub struct QuarantinedPaperItem {
     pub zotero_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub error_class: String,
     pub error_code: String,
     pub error_msg: String,
@@ -529,8 +531,17 @@ impl VaultOcrUpgradeReport {
             Quarantined => {
                 counts.quarantined += 1;
                 let (zh, en) = remediation_for_error_class(&p.error_class);
+                let title = {
+                    let t = p.title.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    }
+                };
                 self.quarantined_items.push(QuarantinedPaperItem {
                     zotero_key: p.key.clone(),
+                    title,
                     error_class: p.error_class,
                     error_code: p.error_code,
                     error_msg: p.error_msg,
@@ -604,6 +615,9 @@ pub fn evaluate_vault_ocr_upgrades(
     report
         .quarantined_items
         .sort_unstable_by(|a, b| a.zotero_key.cmp(&b.zotero_key));
+    if report.quarantined_items.iter().any(|it| it.title.is_none()) {
+        populate_quarantined_titles(vault, conn, &mut report.quarantined_items);
+    }
     report.derived_only_count = report.derived_only_keys.len();
     report.needs_re_ocr_count = report.needs_re_ocr_items.len();
     report.quarantined_count = report.quarantined_items.len();
@@ -631,6 +645,143 @@ pub fn evaluate_vault_ocr_upgrades(
 
     report.rule_summaries = rule_summaries;
     report
+}
+
+fn extract_frontmatter_title(note_text: &str) -> Option<String> {
+    let mut lines = note_text.lines();
+    let first = lines.next()?.trim_start_matches('\u{feff}').trim();
+    if first != "---" {
+        return None;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("title:") {
+            let val = rest.trim();
+            if val.is_empty() || val == "null" || val == "~" {
+                return None;
+            }
+            let unquoted = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+                || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+            {
+                &val[1..val.len() - 1]
+            } else {
+                val
+            };
+            let cleaned = unquoted.trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_note_title_from_dir(dir: &Path) -> Option<String> {
+    let rd = fs::read_dir(dir).ok()?;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".md")
+            || matches!(name.as_str(), "fulltext.md" | "deep-reading.md" | "discussion.md")
+        {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&p) {
+            if let Some(t) = extract_frontmatter_title(&text) {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn populate_quarantined_titles(
+    vault: &Path,
+    conn: Option<&Connection>,
+    items: &mut [QuarantinedPaperItem],
+) {
+    let eng = resolve_engine_dir(vault);
+    let mut index_titles: BTreeMap<String, String> = BTreeMap::new();
+    let mut index_notes: BTreeMap<String, String> = BTreeMap::new();
+
+    // 1. Try formal-library.json
+    let formal_idx = eng.join("indexes").join("formal-library.json");
+    if let Ok(raw) = fs::read_to_string(&formal_idx) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let arr = val
+                .get("items")
+                .and_then(|v| v.as_array())
+                .or_else(|| val.as_array());
+            if let Some(entries) = arr {
+                for entry in entries {
+                    let Some(k) = entry.get("zotero_key").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if let Some(t) = entry
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        index_titles.insert(k.to_string(), t.to_string());
+                    }
+                    if let Some(np) = entry
+                        .get("main_note_path")
+                        .or_else(|| entry.get("note_path"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        index_notes.insert(k.to_string(), np.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fill from formal-library.json titles or note frontmatter
+    for item in items.iter_mut() {
+        if item.title.is_some() {
+            continue;
+        }
+        if let Some(t) = index_titles.get(&item.zotero_key) {
+            item.title = Some(t.clone());
+            continue;
+        }
+        if let Some(note_rel) = index_notes.get(&item.zotero_key) {
+            let note_abs = vault.join(note_rel);
+            if let Ok(text) = fs::read_to_string(&note_abs) {
+                if let Some(t) = extract_frontmatter_title(&text) {
+                    item.title = Some(t);
+                    continue;
+                }
+            }
+        }
+        // 3. Fallback: workspace_registry -> workspace note frontmatter
+        if let Some(db) = conn {
+            if table_exists(db, "workspace_registry") {
+                if let Ok(ws_rel) = db.query_row(
+                    "SELECT COALESCE(workspace_relpath, '') FROM workspace_registry WHERE zotero_key = ?1 LIMIT 1",
+                    [item.zotero_key.as_str()],
+                    |r| r.get::<_, String>(0),
+                ) {
+                    let ws_rel = ws_rel.trim();
+                    if !ws_rel.is_empty() {
+                        if let Some(t) = read_note_title_from_dir(&vault.join(ws_rel)) {
+                            item.title = Some(t);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn handle_ocr_upgrades_native(vault: &Path, key: Option<&str>) -> Value {
@@ -1152,5 +1303,77 @@ mod tests {
             report.state_counts.other.get(&State::SourceUnknown).copied().unwrap_or(0),
             0
         );
+    }
+
+    #[test]
+    fn quarantined_paper_item_populates_title_from_db_formal_library_and_frontmatter() {
+        use sha2::{Digest, Sha256};
+        let tmp = std::env::temp_dir().join(format!(
+            "pf_test_quarantine_titles_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let idx_dir = tmp.join(".paperforge").join("indexes");
+        let ws_dir = tmp.join("Resources").join("Literature").join("Bio").join("Q_FM");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        fs::write(
+            idx_dir.join("formal-library.json"),
+            json!({
+                "items": [
+                    { "zotero_key": "Q_IDX", "title": "Title From Formal Index" },
+                    { "zotero_key": "Q_FM", "title": "", "main_note_path": "Resources/Literature/Bio/Q_FM/Q_FM.md" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.join("Q_FM.md"),
+            "---\nzotero_key: Q_FM\ntitle: \"Title From Frontmatter\"\n---\nBody\n",
+        )
+        .unwrap();
+
+        let db = Connection::open_in_memory().unwrap();
+        let m = test_manifest();
+        let sig = compute_target_upgrade_sig(&m);
+        let hash = format!("{:x}", Sha256::digest(b"p.pdf"));
+        let facts = json!({"locator_hash": hash}).to_string();
+        db.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, title TEXT, has_pdf INTEGER, pdf_path TEXT);
+             CREATE TABLE ocr_catalog (
+                zotero_key TEXT PRIMARY KEY, salvage_action TEXT, tier0_truth_intact INTEGER,
+                ocr_status TEXT, plan_facts_json TEXT, upgrade_error_class TEXT,
+                upgrade_error_code TEXT, upgrade_error_msg TEXT, upgrade_failed_sig TEXT,
+                upgrade_retry_count INTEGER
+             );",
+        )
+        .unwrap();
+        for (k, title) in [("Q_DB", "Title From SQLite"), ("Q_IDX", ""), ("Q_FM", "")] {
+            db.execute(
+                "INSERT INTO papers VALUES (?1, ?2, 1, 'p.pdf')",
+                rusqlite::params![k, title],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO ocr_catalog VALUES (?1, 'rebuild_derived_local', 1, 'done', ?2, 'cache_corrupt', 'ERR', 'boom', ?3, 3)",
+                rusqlite::params![k, facts, sig],
+            )
+            .unwrap();
+        }
+
+        let report = evaluate_vault_ocr_upgrades(&tmp, Some(&db), &m);
+        assert_eq!(report.quarantined_items.len(), 3);
+        let by_key: BTreeMap<String, Option<String>> = report
+            .quarantined_items
+            .iter()
+            .map(|it| (it.zotero_key.clone(), it.title.clone()))
+            .collect();
+        assert_eq!(by_key["Q_DB"].as_deref(), Some("Title From SQLite"));
+        assert_eq!(by_key["Q_IDX"].as_deref(), Some("Title From Formal Index"));
+        assert_eq!(by_key["Q_FM"].as_deref(), Some("Title From Frontmatter"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

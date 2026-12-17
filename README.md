@@ -8,7 +8,7 @@
 
 <p>
   <a href="https://github.com/LLLin000/PaperForge/releases"><img src="https://img.shields.io/github/v/release/LLLin000/PaperForge?style=for-the-badge&label=PaperForge" alt="PaperForge Release" /></a>
-  <a href="https://github.com/LLLin000/PaperForge-ocr"><img src="https://img.shields.io/badge/OCR_Engine-PaperForge--ocr_v0.1.2_(Apache--2.0)-0EA5E9?style=for-the-badge" alt="PaperForge-ocr" /></a>
+  <a href="https://github.com/LLLin000/PaperForge-ocr"><img src="https://img.shields.io/badge/OCR_Engine-PaperForge--ocr_v0.1.5_(Apache--2.0)-0EA5E9?style=for-the-badge" alt="PaperForge-ocr" /></a>
   <a href="https://python.org"><img src="https://img.shields.io/badge/Python-%3E%3D3.11-3775A9?style=for-the-badge&logo=python&logoColor=white" alt="Python" /></a>
   <a href="https://obsidian.md"><img src="https://img.shields.io/badge/Obsidian-%3E%3D1.11.4-7C3AED?style=for-the-badge&logo=obsidian&logoColor=white" alt="Obsidian Plugin" /></a>
   <a href="https://github.com/LLLin000/PaperForge/releases"><img src="https://img.shields.io/badge/Rust_Daemon-6_Platforms-EA580C?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Daemon" /></a>
@@ -26,7 +26,7 @@
   <a href="#feature-showcase">Showcase</a> ·
   <a href="#system-architecture--vault-layout">Architecture</a> ·
   <a href="#system-requirements--installation">Quick Start</a> ·
-  <a href="#ai-agent-integration-15-native-mcp-tools--skills">MCP &amp; Agents</a> ·
+  <a href="#ai-agent-integration-16-native-mcp-tools--skills">MCP &amp; Agents</a> ·
   <a href="#security-privacy--reliability">Security</a> ·
   <a href="#faq">FAQ</a> ·
   <a href="#documentation">Docs</a>
@@ -47,8 +47,8 @@ PaperForge is **local-first and free out of the box**. You can sync Zotero, read
 
 | Tier | What Works | Requirements |
 | :--- | :--- | :--- |
-| **100% Free & Offline Core** | • Read-only `zotero.sqlite` snapshot sync (no Better BibTeX)<br />• Native Obsidian `.base` workbench (Domain, Collection, Status, Annotations)<br />• Desktop-grade PDF reader (`multiply` highlights, TOC & figure coordinate jump, dual-layer human/AI marks)<br />• Built-in local semantic search (`minishlab/potion-multilingual-128M` ONNX + local reranker + SQLite FTS5 + `sqlite-vec`)<br />• Local Ollama embeddings (`http://127.0.0.1:11434/v1`)<br />• **15 native MCP tools** + Agent Skills (`/pf-deep`, `/pf-paper`)<br />• Open-source journal IF estimates (`≈`) & safe `.paperforge/trash/` governance | Obsidian Desktop `>= 1.11.4` + Zotero `6 / 7 / 8` |
-| **Optional BYOK Enhancements** | • **Cloud Layout OCR**: PaddleOCR API feeds `PaperForge-ocr` for full-text structuring, heading trees & cropped figure/table catalogs<br />• **Cloud Embeddings**: SiliconFlow, Alibaba DashScope, Zhipu AI, OpenAI, or any OpenAI-compatible gateway<br />• **Exact JCR Metrics**: EasyScholar key upgrades open-source estimates (`≈`) to exact JCR Impact Factors & quartiles | API token stored in OS Keyring (never plaintext config) |
+| **100% Free & Offline Core** | • Read-only `zotero.sqlite` snapshot sync (no Better BibTeX)<br />• Native Obsidian `.base` workbench (Domain, Collection, Status, Annotations)<br />• Desktop-grade PDF reader (`multiply` highlights, TOC & figure coordinate jump, dual-layer human/AI marks)<br />• **Tier-1 offline PDF text extraction** (`native_pdf` via `pypdfium2` for born-digital PDFs, zero cloud upload)<br />• Built-in local semantic search (`minishlab/potion-multilingual-128M` ONNX + local reranker + SQLite FTS5 + `sqlite-vec`)<br />• Local Ollama embeddings (`http://127.0.0.1:11434/v1`)<br />• **16 native MCP tools** (including shell-free `paperforge_deep_read`) + Agent Skills (`/pf-deep`, `/pf-paper`)<br />• Open-source journal IF estimates (`≈`) & safe `.paperforge/trash/` governance | Obsidian Desktop `>= 1.11.4` + Zotero `6 / 7 / 8` |
+| **Optional BYOK Enhancements** | • **Cloud Layout OCR**: PaddleOCR API feeds `PaperForge-ocr` for scanned PDFs, complex equations, hierarchical heading trees & cropped figure/table catalogs (Tier-0 cached locally for free re-parsing)<br />• **Cloud Embeddings**: SiliconFlow, Alibaba DashScope, Zhipu AI, OpenAI, or any OpenAI-compatible gateway<br />• **Exact JCR Metrics**: EasyScholar key upgrades open-source estimates (`≈`) to exact JCR Impact Factors & quartiles | API token stored in OS Keyring (never plaintext config) |
 
 ---
 
@@ -58,7 +58,7 @@ PaperForge is **local-first and free out of the box**. You can sync Zotero, read
 | :--- | :--- | :--- |
 | **Library discovery & Zotero sync** | Fragile Better BibTeX scripts, Zotero DB locks, hunting across folders for high-IF papers | Read-only `zotero.sqlite` online snapshot sync + instant `.base` filtering by Domain, IF, Annotations, and Status |
 | **PDF highlights & note traceability** | Highlights trapped inside PDFs; scrolling 15 pages to verify one claim while writing | Native PDF reader with `multiply` highlights, intra-page TOC/figure coordinate jump, and 1-click jump from Memory Cards |
-| **Semantic recall & AI hallucination** | Remembering a method but not the keyword; LLMs inventing citations or numbers | Zero-API local `potion-multilingual-128M` + `sqlite-vec` hybrid search + 15 MCP tools grounded in Tier-1 page coordinates |
+| **Semantic recall & AI hallucination** | Remembering a method but not the keyword; LLMs inventing citations or numbers | Zero-API local `potion-multilingual-128M` + `sqlite-vec` hybrid search + 16 MCP tools grounded in Tier-1 page coordinates |
 | **Setup & OCR re-parsing cost** | Half a day debugging Python/conda; paying twice when OCR parsers improve | Rust daemon auto-bootstraps isolated `uv` Python 3.12 + decoupled [`PaperForge-ocr`](https://github.com/LLLin000/PaperForge-ocr) caches Tier-0 truth for free local upgrades |
 | **Vault performance & privacy** | Putting thousands of cache files in your vault slows Obsidian startup; plaintext `.env` leaks keys | Hidden `.paperforge/` keeps Obsidian's indexer fast; credentials live in OS Keyring; collision guard protects existing folders |
 
@@ -70,13 +70,13 @@ PaperForge separates the **research workbench** from the **academic OCR structur
 
 | Repository | License | Role |
 | :--- | :--- | :--- |
-| **`LLLin000/PaperForge`** *(this repo, `v2.0.24`)* | `CC BY-NC-SA 4.0` | Full Obsidian × Zotero × Rust Daemon × Hybrid Search × 15-Tool MCP research workbench. Manages vault sync, UI, SQLite/vector indexes, credentials, and agent workflows. |
-| **[`LLLin000/PaperForge-ocr`](https://github.com/LLLin000/PaperForge-ocr)** *(`v0.1.2`)* | `Apache-2.0` | Standalone, zero-host-coupling, ML-first academic document structuring engine. Handles 5-layer frozen IR (`L1→L5`), fast XY-Cut++ multi-column ordering, hybrid ONNX+NPZ role/object arbitration, and figure/table association & cropping on pure `pypdfium2` (zero `PyMuPDF`). |
+| **`LLLin000/PaperForge`** *(this repo, `v2.0.37`)* | `CC BY-NC-SA 4.0` | Full Obsidian × Zotero × Rust Daemon × Hybrid Search × 16-Tool MCP research workbench. Manages vault sync, UI, SQLite/vector indexes, credentials, and agent workflows. |
+| **[`LLLin000/PaperForge-ocr`](https://github.com/LLLin000/PaperForge-ocr)** *(`v0.1.5`)* | `Apache-2.0` | Standalone, zero-host-coupling, ML-first academic document structuring engine. Handles 5-layer frozen IR (`L1→L5`), fast XY-Cut++ multi-column ordering, hybrid ONNX+NPZ role/object arbitration, and figure/table association & cropping on pure `pypdfium2` (zero `PyMuPDF`). |
 
 ### How They Work Together
 
 1. **Pinned Companion Wheel & Unified Checksums (Zero Manual Install)**
-   - [`paperforge/integrations/pfocr/ocr-engine.lock.json`](paperforge/integrations/pfocr/ocr-engine.lock.json) pins the exact `paperforge-ocr` version (`0.1.2`), compatibility protocol (`v2`), model bundle (`2026.12.05-v2-depolluted`), commit SHA, and `wheel_sha256`.
+   - [`paperforge/integrations/pfocr/ocr-engine.lock.json`](paperforge/integrations/pfocr/ocr-engine.lock.json) pins the exact `paperforge-ocr` version (`0.1.5`), compatibility protocol (`v2`), model bundle (`2026.12.11-v7-voe-unified`), commit SHA, and `wheel_sha256`.
    - Every PaperForge GitHub Release bundles **both** `paperforge-*.whl` and `paperforge_ocr-*.whl` under a single `checksums.txt`. The Express Setup installer verifies SHA-256 and caches the companion wheel locally (0-byte cache hit on minor updates).
 2. **Parse Once, Upgrade Forever at Zero OCR Cost (`Tier-0` Truth Cache)**
    - `PaperForge-ocr` runs a strict 5-layer frozen IR pipeline: `L1 Observation → L2 Evidence → L3 Candidate → L4 Decision → L5 Projection`.
@@ -84,7 +84,7 @@ PaperForge separates the **research workbench** from the **academic OCR structur
 3. **Zero-Risk Engine Routing**
    - PaperForge integrates `paperforge_ocr` through a thin adapter (`paperforge/integrations/pfocr/`), with `PAPERFORGE_OCR_ENGINE=auto|pfocr|legacy` (`auto` by default) for instant fallback if needed.
 
-### `PaperForge-ocr v0.1.2` Measured Benchmarks
+### `PaperForge-ocr v0.1.5` Measured Benchmarks
 
 Measured on pure Apache-2.0 `PdfiumBackend` across a **187-paper dual-track evaluation** and **300-paper extreme corpus stress test**:
 
@@ -139,7 +139,7 @@ For full architectural details of the 5-layer IR and host adapter, see [`docs/oc
 
 ---
 
-### 3. Zero-API Local Hybrid Search × 15 Native MCP Tools × 6-Dimension Living Paper Memory
+### 3. Zero-API Local Hybrid Search × 16 Native MCP Tools × 6-Dimension Living Paper Memory
 - **Search by research question, not brittle keywords**: Ships a fast local multilingual embedding engine (`minishlab/potion-multilingual-128M` + Stage-2 local reranker) that indexes your library on CPU in seconds with **zero API cost**, combining SQLite FTS5 + `sqlite-vec` across **body paragraphs and extracted figure/table captions**.
 - **Related Papers Graph**: Discovers related literature via local centroid k-NN, citation mentions, and metadata affinity with explicit bridge evidence.
 - **Compounding research memory**: Captures and lets you inline-edit **6 structured dimensions** (*Overview, Study Logic & Hypothesis, Experimental Methods & Parameters, Clever Techniques, Limitations & Caveats, Follow-up Ideas*) ready to reuse when drafting manuscripts or grants.
@@ -176,10 +176,9 @@ For full architectural details of the 5-layer IR and host adapter, see [`docs/oc
 
 ### Option A — Obsidian Express Setup (Recommended, 3 Steps, Zero Terminal)
 
-1. **Install the plugin**:
-   - Search **PaperForge** in Obsidian **Community Plugins** and enable it, **or**
-   - Install via **BRAT** using `https://github.com/LLLin000/PaperForge`, **or**
-   - Download `main.js`, `manifest.json`, and `styles.css` from [GitHub Releases](https://github.com/LLLin000/PaperForge/releases) into `<vault>/.obsidian/plugins/paperforge/`.
+1. **Install the plugin** *(Obsidian Community Plugins Store submission is pending review — use BRAT or manual release files today)*:
+   - **Recommended (BRAT)**: Install via **BRAT** using `https://github.com/LLLin000/PaperForge`, **or**
+   - **Manual Release Install**: Download `main.js`, `manifest.json`, and `styles.css` from [GitHub Releases](https://github.com/LLLin000/PaperForge/releases) into `<vault>/.obsidian/plugins/paperforge/`, then enable **PaperForge** in **Settings → Community Plugins**.
 2. **One-click setup**: Open **Settings → PaperForge → Overview**, click **Enable Engine & Sync Library**, and select your Zotero data directory (`zotero.sqlite`). PaperForge automatically installs the verified Rust daemon, isolated Python runtime + `paperforge-ocr`, syncs your library, and builds the local semantic index.
 3. **Start reading**: Open `Bases/Literature Hub.base`, filter to your target papers, and click any row to launch the unified PDF + TOC + Research Memory workspace.
 
@@ -225,7 +224,7 @@ https://raw.githubusercontent.com/LLLin000/PaperForge/master/docs/ai-agent-setup
 
 ---
 
-## AI Agent Integration (15 Native MCP Tools & Skills)
+## AI Agent Integration (16 Native MCP Tools & Skills)
 
 Connect **Claude Code, Cursor, Codex, OpenCode, Windsurf, Cline, GitHub Copilot, Augment, or Trae** to your library via the native Rust MCP server (`paperforge-daemon --mcp`):
 
@@ -248,7 +247,7 @@ PaperForge prevents old AI summaries from drifting or contaminating new conclusi
 3. **Tier 3 (Folded Secondary Reference)**: Historical `living_memory`, prior AI annotations, and `reading_log` entries — returned as collapsed IDs on `paperforge_paper_board` and hydrated only on demand via `paperforge_pull`.
 
 <details>
-<summary>Complete Reference: All 15 Native MCP Tools</summary>
+<summary>Complete Reference: All 16 Native MCP Tools</summary>
 
 | Category | Tool Name | Purpose |
 | :--- | :--- | :--- |
@@ -262,10 +261,11 @@ PaperForge prevents old AI summaries from drifting or contaminating new conclusi
 | | `paperforge_read_paper` | Page-range & section reading with `[p.N·anchor_id]` tags (falls back to native PDF before OCR) |
 | | `paperforge_view_pdf` | Visual inspection returning cropped figure/table PNGs or on-demand crisp PDF page renders |
 | | `paperforge_retrieve` | Fulltext evidence retrieval across body units and `sqlite-vec` embeddings (`deep=true` forces BM25) |
-| **Annotations & Memory** | `paperforge_annotate_batch` | `dry_run` + `strict` coordinate pre-verification & atomic write of AI PDF highlights / visual Mermaid/SVG cards |
+| **Annotations, Deep Read & Memory** | `paperforge_annotate_batch` | `dry_run` + `strict` coordinate pre-verification & atomic write of AI PDF highlights / visual Mermaid/SVG cards |
 | | `paperforge_annotations` | List user/AI sidecar annotations, adopt AI marks as user highlights, clear lens, or delete |
-| | `paperforge_memory_refine` | Evolve any of the 6 Living Paper Memory Card dimensions |
-| | `paperforge_log_write` | Persist `reading_log`, `project_log`, or reusable `methodology` cards without shell-escaping issues |
+| | `paperforge_deep_read` | Shell-free 3-pass deep-reading lifecycle (`prepare`, `validate`, `finalize`) updating `deep_reading_status: "done"` |
+| | `paperforge_memory_refine` | Evolve Living Paper Memory Card dimensions (standard 6 facets, custom facets, or batch updates) |
+| | `paperforge_log_write` | Persist `reading_log` (with `context` & physical-page provenance), `project_log`, or reusable `methodology` cards |
 | **Pipeline Control** | `paperforge_job` | Inspect or trigger `status`, `index` (two-phase confirmation), `ocr`, `embed`, `sync`, `reconcile`, or `cancel` |
 
 </details>
@@ -279,7 +279,7 @@ PaperForge prevents old AI summaries from drifting or contaminating new conclusi
 | Component | Artifact | Core Responsibilities | Location |
 | :--- | :--- | :--- | :--- |
 | **Obsidian Plugin** | `main.js` + `manifest.json` + `styles.css` | Thin-client UI: `.base` workbench, `multiply` PDF reader, Companion, 5-tab Control Center | `<vault>/.obsidian/plugins/paperforge/` |
-| **Native Rust Daemon** | `paperforge-daemon` (6-platform binary) | Zero-Python fast-path (`base-snapshot`, `search`, `paper-board`, `config`), `--mcp` server (15 tools), job supervisor & self-healing | `~/.paperforge/bin/` |
+| **Native Rust Daemon** | `paperforge-daemon` (6-platform binary) | Zero-Python fast-path (`base-snapshot`, `search`, `paper-board`, `config`), `--mcp` server (16 tools), job supervisor & self-healing | `~/.paperforge/bin/` |
 | **Managed Python Core + OCR** | `paperforge` + `paperforge-ocr` (`uv` Python 3.12) | Read-only `zotero.sqlite` sync, `PaperForge-ocr` V3 structuring & figure extraction, SQLite FTS5 + `sqlite-vec` hybrid retrieval | `~/.paperforge/runtime/` |
 
 ### Vault & Home Directory Layout
@@ -290,7 +290,8 @@ PaperForge prevents old AI summaries from drifting or contaminating new conclusi
 ├── Resources/
 │   └── Literature/                # Markdown literature notes & Living Paper Memory cards
 └── .paperforge/                   # Hidden from Obsidian indexer (zero startup drag)
-    ├── paperforge.db              # SQLite SSOT + FTS5 + sqlite-vec embeddings
+    ├── indexes/
+    │   └── paperforge.db          # SQLite SSOT + FTS5 + sqlite-vec embeddings
     ├── ocr/<key>/                 # Tier-0 raw OCR truth, L2 cache, fulltext & cropped figures
     └── trash/                     # Safe soft-delete & version rollback recovery
 
@@ -307,8 +308,8 @@ flowchart TB
     UI["Obsidian Plugin (Thin-Client UI: Base Workbench, Dual-Layer PDF Reader, Companion, Control Center)"]
     Daemon["Native Rust Daemon (paperforge-daemon: 6-Platform Binary, Fast-Path Queries, Job Supervisor)"]
     Core["Managed Python 3.12 Core via uv (paperforge: Zotero Sync, Hybrid Retrieval, Living Memory)"]
-    OCR["Companion Engine: PaperForge-ocr v0.1.2 (5-Layer Frozen IR, XY-Cut++, ONNX+NPZ Arbiter, PdfiumBackend)"]
-    Agents["AI Agents (Claude Code, Cursor, Codex, OpenCode, Windsurf) via 15 Native MCP Tools"]
+    OCR["Companion Engine: PaperForge-ocr v0.1.5 (5-Layer Frozen IR, XY-Cut++, ONNX+NPZ Arbiter, PdfiumBackend)"]
+    Agents["AI Agents (Claude Code, Cursor, Codex, OpenCode, Windsurf) via 16 Native MCP Tools"]
     Zotero["Zotero Data Dir (zotero.sqlite Read-Only Snapshot + PDFs)"]
     Vault["Vault Hidden Store (.paperforge/: SQLite FTS5, sqlite-vec, Tier-0 OCR Cache, Trash)"]
     Keyring["OS Keyring (Optional BYOK: PaddleOCR, EasyScholar, Cloud Embedding Keys)"]
@@ -353,7 +354,7 @@ No. PaperForge reads `zotero.sqlite` through read-only online backup snapshots a
 <details>
 <summary>3. Can I use PaperForge completely free without any cloud API keys?</summary>
 
-Yes. Zotero sync, the `.base` workbench, native PDF reading and highlights, local semantic search (`potion-multilingual-128M` + `sqlite-vec`), local Ollama embeddings, and all 15 MCP tools work 100% offline with zero API keys. Cloud keys are only needed if you opt into cloud OCR (PaddleOCR), cloud embedding APIs, or exact EasyScholar JCR metrics.
+Yes. Zotero sync, the `.base` workbench, native PDF reading and highlights, Tier-1 offline born-digital PDF text extraction (`native_pdf` via `pypdfium2`), local semantic search (`potion-multilingual-128M` + `sqlite-vec`), local Ollama embeddings, and all 16 MCP tools work 100% offline with zero API keys. Cloud keys are only needed if you opt into cloud layout OCR (PaddleOCR for scanned PDFs, complex equations & figure crops), cloud embedding APIs, or exact EasyScholar JCR metrics.
 
 </details>
 

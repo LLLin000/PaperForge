@@ -989,6 +989,7 @@ export function selectRange(
     if (lineTxt) textLines.push(lineTxt);
   }
 
+  const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
   let exactText = "";
   for (let i = 0; i < textLines.length; i++) {
     const cur = textLines[i];
@@ -1001,7 +1002,28 @@ export function selectRange(
     ) {
       exactText = exactText.slice(0, -1) + cur;
     } else {
-      exactText += "\n" + cur;
+      const prevSeg = segs[i - 1];
+      const curSeg = segs[i];
+      const sameCol =
+        prevSeg &&
+        curSeg &&
+        prevSeg.runs[0]?.run.columnId === curSeg.runs[0]?.run.columnId;
+      const lineH = prevSeg
+        ? Math.max(0.006, prevSeg.b - prevSeg.t)
+        : 0.015;
+      const vGap = prevSeg && curSeg ? curSeg.t - prevSeg.b : 0;
+      if (sameCol && vGap > lineH * 1.15) {
+        exactText += "\n\n" + cur;
+      } else {
+        const lastCh = exactText.slice(-1);
+        const firstCh = cur.slice(0, 1);
+        const joinCjk = CJK_CHAR_RE.test(lastCh) && CJK_CHAR_RE.test(firstCh);
+        if (joinCjk || exactText.endsWith(" ") || cur.startsWith(" ")) {
+          exactText += cur;
+        } else {
+          exactText += " " + cur;
+        }
+      }
     }
   }
 
@@ -1009,6 +1031,175 @@ export function selectRange(
 }
 
 const WORD_CHAR_RE = /[\p{L}\p{N}_'-]/u;
+const CJK_IDEOGRAPH_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+
+/**
+ * Collapse intra-paragraph hard line wraps while preserving intentional
+ * double-newline paragraph boundaries, so copied PDF quotes stay valid
+ * single- or multi-paragraph Markdown blockquotes.
+ */
+export function normalizeQuoteText(raw: string): string {
+  const normalized = String(raw || "").replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return "";
+  const paragraphs = normalized.split(/\n{2,}/);
+  return paragraphs
+    .map((para) => {
+      const lines = para
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
+      let out = "";
+      for (let i = 0; i < lines.length; i++) {
+        const cur = lines[i];
+        if (i === 0) {
+          out = cur;
+        } else if (
+          out.endsWith("-") &&
+          !out.endsWith(" -") &&
+          /^[a-zA-Z]/.test(cur)
+        ) {
+          out = out.slice(0, -1) + cur;
+        } else if (
+          CJK_IDEOGRAPH_RE.test(out.slice(-1)) &&
+          CJK_IDEOGRAPH_RE.test(cur.slice(0, 1))
+        ) {
+          out += cur;
+        } else {
+          out += " " + cur;
+        }
+      }
+      return out.replace(/[ \t]{2,}/g, " ").trim();
+    })
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/** Format a PDF excerpt as a clean Obsidian Markdown blockquote that never breaks across lines. */
+export function formatMarkdownBlockquote(
+  rawExcerpt: string,
+  citationSuffix: string
+): string {
+  const cleaned = normalizeQuoteText(rawExcerpt);
+  const suffix = citationSuffix.trim();
+  if (!cleaned) {
+    return suffix ? `> ${suffix}` : "";
+  }
+  const paragraphs = cleaned.split(/\n{2,}/);
+  if (paragraphs.length === 1) {
+    return suffix
+      ? `> "${paragraphs[0]}" — ${suffix}`
+      : `> "${paragraphs[0]}"`;
+  }
+  const quoted = paragraphs.map((p, idx) => {
+    const open = idx === 0 ? '"' : "";
+    const close = idx === paragraphs.length - 1 ? '"' : "";
+    const tail =
+      idx === paragraphs.length - 1 && suffix ? ` — ${suffix}` : "";
+    return `> ${open}${p}${close}${tail}`;
+  });
+  return quoted.join("\n>\n");
+}
+
+export interface PageTextSearchMatch {
+  rects: number[][];
+  text: string;
+}
+
+/**
+ * Locate every case-insensitive occurrence of `query` inside a `PageTextModel`,
+ * returning normalized [x0, y0, x1, y1] highlight boxes in exact reading order.
+ */
+export function findTextMatchesInModel(
+  model: PageTextModel,
+  query: string
+): PageTextSearchMatch[] {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q || !model || model.runs.length === 0) return [];
+
+  let haystack = "";
+  const charMap: Array<TextPosition | null> = [];
+
+  for (let i = 0; i < model.runs.length; i++) {
+    const run = model.runs[i];
+    if (!run || !run.str) continue;
+    if (i > 0) {
+      const prev = model.runs[i - 1];
+      if (prev) {
+        const sameLine = prev.lineIndex === run.lineIndex;
+        const avgCharW =
+          (prev.r - prev.l) / Math.max(1, prev.str.length) || 0.005;
+        const gap = run.l - prev.r;
+        const needsSpace =
+          !haystack.endsWith(" ") &&
+          !run.str.startsWith(" ") &&
+          (!sameLine || gap > avgCharW * 0.22);
+        if (needsSpace) {
+          const prevLast = haystack.slice(-1);
+          const curFirst = run.str.slice(0, 1);
+          const hyphenWrap =
+            !sameLine &&
+            prevLast === "-" &&
+            !haystack.endsWith(" -") &&
+            /^[a-zA-Z]/.test(curFirst);
+          const cjkJoin =
+            !sameLine &&
+            CJK_IDEOGRAPH_RE.test(prevLast) &&
+            CJK_IDEOGRAPH_RE.test(curFirst);
+          if (hyphenWrap) {
+            // Strip soft line-wrap hyphen for matching across wrapped words
+            haystack = haystack.slice(0, -1);
+            charMap.pop();
+          } else if (!cjkJoin) {
+            haystack += " ";
+            charMap.push(null);
+          }
+        }
+      }
+    }
+    for (let c = 0; c < run.str.length; c++) {
+      haystack += run.str[c];
+      charMap.push({ runIndex: i, charOffset: c });
+    }
+  }
+
+  const lower = haystack.toLowerCase();
+  const matches: PageTextSearchMatch[] = [];
+  let from = 0;
+  while (from <= lower.length - q.length) {
+    const hitIdx = lower.indexOf(q, from);
+    if (hitIdx < 0) break;
+    const hitEnd = hitIdx + q.length;
+    from = hitIdx + Math.max(1, q.length);
+
+    let startPos: TextPosition | null = null;
+    for (let k = hitIdx; k < hitEnd; k++) {
+      if (charMap[k]) {
+        startPos = charMap[k];
+        break;
+      }
+    }
+    let endPos: TextPosition | null = null;
+    for (let k = hitEnd - 1; k >= hitIdx; k--) {
+      if (charMap[k]) {
+        endPos = {
+          runIndex: charMap[k]!.runIndex,
+          charOffset: charMap[k]!.charOffset + 1,
+        };
+        break;
+      }
+    }
+    if (!startPos || !endPos) continue;
+    const sel = selectRange(model, startPos, endPos);
+    if (sel.rects.length > 0) {
+      matches.push({
+        rects: sel.rects,
+        text: sel.exactText || haystack.slice(hitIdx, hitEnd),
+      });
+    }
+  }
+
+  return matches;
+}
 
 /** Double-click word selection in normalized coordinates. */
 export function selectWordAt(
@@ -1059,7 +1250,38 @@ export function selectWordAt(
   const isWord = WORD_CHAR_RE.test(targetCh);
   let left = targetFlatIdx;
   let right = targetFlatIdx;
-  if (isWord) {
+  if (
+    CJK_IDEOGRAPH_RE.test(targetCh) &&
+    typeof Intl !== "undefined" &&
+    typeof (Intl as unknown as { Segmenter?: unknown }).Segmenter === "function"
+  ) {
+    try {
+      const fullStr = flatChars.map((fc) => fc.ch).join("");
+      const SegmenterCtor = (
+        Intl as unknown as {
+          Segmenter: new (
+            locale: string,
+            opts: { granularity: "word" }
+          ) => {
+            segment: (
+              input: string
+            ) => Iterable<{ index: number; segment: string }>;
+          };
+        }
+      ).Segmenter;
+      const seg = new SegmenterCtor("zh", { granularity: "word" });
+      for (const part of seg.segment(fullStr)) {
+        const segEnd = part.index + part.segment.length - 1;
+        if (targetFlatIdx >= part.index && targetFlatIdx <= segEnd) {
+          left = part.index;
+          right = segEnd;
+          break;
+        }
+      }
+    } catch {
+      // Fallback to regex bounds below
+    }
+  } else if (isWord) {
     while (left > 0 && WORD_CHAR_RE.test(flatChars[left - 1].ch)) left--;
     while (
       right + 1 < flatChars.length &&

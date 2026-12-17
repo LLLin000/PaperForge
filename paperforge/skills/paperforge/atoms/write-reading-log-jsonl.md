@@ -8,7 +8,7 @@
 
 ## 前置条件
 
-- bootstrap 已完成（有 `$VAULT`、`$PYTHON`）
+- 已通过 `paperforge_brief` 确认 `capabilities.safe_write == true`（MCP 环境直接调用 `paperforge_log_write(kind="reading_log", ...)`，支持 `context` 与物理页码溯源；纯 CLI 环境回退时使用 `$VAULT` / `$PYTHON`）
 - 已知 `paper_id`（zotero_key）
 - 上下文中有待记录的 excerpt 和相关信息
 

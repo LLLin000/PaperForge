@@ -6,6 +6,7 @@ import re
 import sqlite3
 import sys as _sync_progress_sys
 from pathlib import Path
+from typing import Any
 
 from paperforge import __version__
 from paperforge.adapters.bbt import (
@@ -307,9 +308,40 @@ class SyncService:
                 logger.error("Failed to build candidate: %s", e)
         return candidates
 
-    def _compute_sync_fastpath_digest(self, paths: dict[str, Path]) -> str:
-        """Stat-based digest across exports, OCR meta.json, paperforge.json, workspace notes, and Zotero storage."""
+    def _collect_missing_pdf_storage_keys(self, exports: dict[str, dict[str, dict]]) -> list[str]:
+        """Collect Zotero storage keys whose PDF attachment is currently missing/0-byte locally."""
+        import re as _re
+
+        missing: set[str] = set()
+        for domain_rows in exports.values():
+            for row in domain_rows.values():
+                if not isinstance(row, dict):
+                    continue
+                for att in row.get("attachments") or []:
+                    if not isinstance(att, dict):
+                        continue
+                    if att.get("contentType") != "application/pdf":
+                        continue
+                    if int(att.get("size") or 0) > 0:
+                        continue
+                    raw_p = str(att.get("path") or "")
+                    m = _re.search(r"storage[:/\\]([A-Za-z0-9]{8})", raw_p, _re.IGNORECASE)
+                    if m:
+                        missing.add(m.group(1))
+                if row.get("path_error") == "not_found" and row.get("zotero_storage_key"):
+                    missing.add(str(row["zotero_storage_key"]).strip())
+        return sorted(k for k in missing if k)
+
+    def _compute_sync_fastpath_digest(
+        self,
+        paths: dict[str, Path],
+        *,
+        missing_storage_keys: list[str] | None = None,
+    ) -> str:
+        """Stat-based digest across exports, OCR meta.json, paperforge.json, workspace notes,
+        and Zotero SQLite metadata without scanning all ``zotero_dir/storage/*/*`` subdirectories."""
         import hashlib
+        import json as _json
         import os as _os
 
         h = hashlib.sha256()
@@ -379,16 +411,31 @@ class SyncService:
             storage_dir = zdir / "storage"
             if storage_dir.is_dir():
                 try:
+                    # O(1) top-level storage directory mtime check (avoids walking all
+                    # zotero_dir/storage/*/* subdirectories on clean fastpath hits).
                     h.update(f"zst:{storage_dir.stat().st_mtime_ns}\n".encode("utf-8"))
-                    with _os.scandir(storage_dir) as s_it:
-                        for se in sorted(s_it, key=lambda x: x.name):
-                            if se.is_dir():
-                                h.update(f"zsd:{se.name}:{_os.stat(se.path).st_mtime_ns}\n".encode("utf-8"))
-                                with _os.scandir(se.path) as f_it:
-                                    for fe in sorted(f_it, key=lambda x: x.name):
-                                        if fe.is_file():
-                                            fst = fe.stat()
-                                            h.update(f"zsf:{se.name}/{fe.name}:{fst.st_size}:{fst.st_mtime_ns}\n".encode("utf-8"))
+                    watch_keys = missing_storage_keys
+                    if watch_keys is None:
+                        fp_file = paths["paperforge"] / "indexes" / ".sync-fastpath.json"
+                        if fp_file.is_file():
+                            try:
+                                cached_fp = _json.loads(fp_file.read_text(encoding="utf-8"))
+                                raw_keys = cached_fp.get("missing_storage_keys")
+                                if isinstance(raw_keys, list):
+                                    watch_keys = [str(k) for k in raw_keys if k]
+                            except (OSError, ValueError):
+                                watch_keys = []
+                    for skey in sorted(set(watch_keys or [])):
+                        sdir = storage_dir / skey
+                        if sdir.is_dir():
+                            h.update(f"zsd:{skey}:{sdir.stat().st_mtime_ns}\n".encode("utf-8"))
+                            with _os.scandir(sdir) as f_it:
+                                for fe in sorted(f_it, key=lambda x: x.name):
+                                    if fe.is_file():
+                                        fst = fe.stat()
+                                        h.update(
+                                            f"zsf:{skey}/{fe.name}:{fst.st_size}:{fst.st_mtime_ns}\n".encode("utf-8")
+                                        )
                 except OSError:
                     pass
         return h.hexdigest()
@@ -396,22 +443,30 @@ class SyncService:
     def _materialize_sqlite_exports_if_enabled(
         self, paths: dict[str, Path], *, all_collections: bool = False
     ) -> None:
-        """Direct read-only sync from zotero.sqlite when enabled. Fails closed on DB/scope errors."""
-        enabled, zdir, domain_mode, selected = self._validate_sqlite_source_if_enabled(
+        """Direct read-only sync from zotero.sqlite using ONE shared SQLite snapshot."""
+        enabled, zdir, domain_mode, selected = self._check_sqlite_config_and_header(
             paths, all_collections=all_collections
         )
         if not enabled or zdir is None:
             return
-        from paperforge.adapters.zotero_sqlite import materialize_zotero_sqlite_exports
-
-        materialize_zotero_sqlite_exports(
-            self.vault,
-            paths["exports"],
-            zdir,
-            selected_collections=selected,
-            domain_mode=domain_mode,
-            allow_all=all_collections,
+        from paperforge.adapters.zotero_sqlite import (
+            materialize_zotero_sqlite_exports,
+            open_zotero_snapshot_ro,
         )
+
+        # Single shared SQLite snapshot for BOTH collection-scope validation AND export materialization.
+        with open_zotero_snapshot_ro(zdir) as snapshot:
+            if selected != ["*"]:
+                self._validate_sqlite_selected_collections(zdir, selected or [], _snapshot=snapshot)
+            materialize_zotero_sqlite_exports(
+                self.vault,
+                paths["exports"],
+                zdir,
+                selected_collections=selected,
+                domain_mode=domain_mode,
+                allow_all=all_collections,
+                _snapshot=snapshot,
+            )
 
     def _check_vault_sync_authorization(self) -> PFResult | None:
         """Authoritative backend gate: refuse sync on unmigrated/unknown/healing vaults."""
@@ -649,6 +704,7 @@ class SyncService:
         index_count = 0
         orphaned = 0
         flat_cleaned = 0
+        missing_pdf_storage_keys: list[str] = []
 
         if not selection_only:
             from paperforge.worker._domain import load_domain_config
@@ -669,6 +725,7 @@ class SyncService:
                     domain = domain_lookup.get(export_path.name, export_path.stem)
                     export_rows = load_export_rows(export_path)
                     exports[domain] = {row["key"]: row for row in export_rows}
+            missing_pdf_storage_keys = self._collect_missing_pdf_storage_keys(exports)
 
             from paperforge.worker.sync import migrate_to_workspace
 
@@ -869,9 +926,18 @@ class SyncService:
                 _fp_paths = fastpath_paths or self.resolve_paths()
                 _fp_file = _fp_paths["paperforge"] / "indexes" / ".sync-fastpath.json"
                 _fp_file.parent.mkdir(parents=True, exist_ok=True)
-                _new_digest = self._compute_sync_fastpath_digest(_fp_paths)
+                _new_digest = self._compute_sync_fastpath_digest(
+                    _fp_paths, missing_storage_keys=missing_pdf_storage_keys
+                )
                 _fp_file.write_text(
-                    _json.dumps({"digest": _new_digest, "data": result.data}, ensure_ascii=False),
+                    _json.dumps(
+                        {
+                            "digest": _new_digest,
+                            "data": result.data,
+                            "missing_storage_keys": missing_pdf_storage_keys,
+                        },
+                        ensure_ascii=False,
+                    ),
                     encoding="utf-8",
                 )
             except Exception:
@@ -909,14 +975,13 @@ class SyncService:
         """Alias for run(). Returns PFResult (not int|dict)."""
         return self.run(verbose=verbose, json_output=json_output)
 
-    def _validate_sqlite_source_if_enabled(
+    def _check_sqlite_config_and_header(
         self, paths: dict[str, Path], *, all_collections: bool = False
     ) -> tuple[bool, Path | None, str, list[str] | None]:
-        """Check Zotero SQLite configuration & readability; fail closed on DB or scope errors."""
+        """Lightweight Zotero SQLite config, header, and scope-syntax check (ZERO DB backup)."""
         from paperforge.adapters.zotero_sqlite import (
             ZoteroScopeInvalidError,
             ZoteroScopeRequiredError,
-            list_zotero_collections,
         )
         from paperforge.config import load_config
 
@@ -977,25 +1042,49 @@ class SyncService:
             raise ZoteroScopeRequiredError(
                 "Zotero sync scope is empty []. Select at least one collection or explicitly authorize ['*'] / --all-collections."
             )
+        return (True, zdir, domain_mode, selected)
 
+    def _validate_sqlite_selected_collections(
+        self,
+        zdir: Path,
+        selected: list[str],
+        *,
+        _snapshot: tuple[Any, Any] | None = None,
+    ) -> None:
+        """Verify selected collection tokens exist in Zotero (reusing *_snapshot* when provided)."""
+        from paperforge.adapters.zotero_sqlite import (
+            ZoteroScopeInvalidError,
+            list_zotero_collections,
+        )
+
+        listed = list_zotero_collections(zdir, _snapshot=_snapshot)
+        if not listed.get("found"):
+            raise RuntimeError(f"Failed to probe Zotero collections in {zdir}: {listed.get('error', 'unknown')}")
+        valid_tokens: set[str] = set()
+        for col in listed.get("collections", []):
+            if col.get("key"):
+                valid_tokens.add(str(col["key"]).strip())
+            if col.get("name"):
+                valid_tokens.add(str(col["name"]).strip())
+            if col.get("path"):
+                valid_tokens.add(str(col["path"]).strip())
+        invalid = [tok for tok in selected if tok not in valid_tokens]
+        if invalid:
+            raise ZoteroScopeInvalidError(
+                f"Configured zotero_selected_collections key(s) not found or expired: {', '.join(invalid)}"
+            )
+
+    def _validate_sqlite_source_if_enabled(
+        self, paths: dict[str, Path], *, all_collections: bool = False
+    ) -> tuple[bool, Path | None, str, list[str] | None]:
+        """Check Zotero SQLite configuration & readability; fail closed on DB or scope errors."""
+        enabled, zdir, domain_mode, selected = self._check_sqlite_config_and_header(
+            paths, all_collections=all_collections
+        )
+        if not enabled or zdir is None:
+            return (False, None, "per_collection", None)
         if selected != ["*"]:
-            listed = list_zotero_collections(zdir)
-            if not listed.get("found"):
-                raise RuntimeError(f"Failed to probe Zotero collections in {zdir}: {listed.get('error', 'unknown')}")
-            valid_tokens: set[str] = set()
-            for col in listed.get("collections", []):
-                if col.get("key"):
-                    valid_tokens.add(str(col["key"]).strip())
-                if col.get("name"):
-                    valid_tokens.add(str(col["name"]).strip())
-                if col.get("path"):
-                    valid_tokens.add(str(col["path"]).strip())
-            invalid = [tok for tok in selected if tok not in valid_tokens]
-            if invalid:
-                raise ZoteroScopeInvalidError(
-                    f"Configured zotero_selected_collections key(s) not found or expired: {', '.join(invalid)}"
-                )
-
+            self._validate_sqlite_selected_collections(zdir, selected or [])
         return (True, zdir, domain_mode, selected)
 
     def _check_fastpath_or_sqlite_preflight(
@@ -1006,12 +1095,20 @@ class SyncService:
 
         try:
             fastpath_paths = self.resolve_paths()
-            self._validate_sqlite_source_if_enabled(fastpath_paths, all_collections=all_collections)
+            # Lightweight config/header/scope-syntax check FIRST (ZERO SQLite backup).
+            self._check_sqlite_config_and_header(fastpath_paths, all_collections=all_collections)
             fp_file = fastpath_paths["paperforge"] / "indexes" / ".sync-fastpath.json"
             idx_file = fastpath_paths["index"]
             if fp_file.exists() and idx_file.exists():
-                fastpath_digest = self._compute_sync_fastpath_digest(fastpath_paths)
                 cached = _json.loads(fp_file.read_text(encoding="utf-8"))
+                watch_keys = (
+                    [str(k) for k in cached.get("missing_storage_keys", []) if k]
+                    if isinstance(cached.get("missing_storage_keys"), list)
+                    else []
+                )
+                fastpath_digest = self._compute_sync_fastpath_digest(
+                    fastpath_paths, missing_storage_keys=watch_keys
+                )
                 if cached.get("digest") == fastpath_digest and isinstance(cached.get("data"), dict):
                     from paperforge.worker import asset_index
 

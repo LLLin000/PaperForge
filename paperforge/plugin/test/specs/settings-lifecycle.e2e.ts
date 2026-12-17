@@ -950,7 +950,7 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
     expect(zot1Rel).toBeTruthy();
     expect(litFiles.some((f) => f.includes("ZOTKEY02"))).toBe(true);
 
-    // Control Center Overview: ready contract + 5 module rows + dismissible checklist
+    // Control Center Overview: ready contract + 5 module rows + Ready Hero Sync CTA (duplicate Explore card retired)
     await browser.executeObsidian(async ({ app }) => {
       const plugin = app.plugins.plugins["paperforge"] as unknown as {
         _settingTab: { _goHome(): void };
@@ -979,25 +979,21 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
           ).trim(),
         })
       );
-      const checklistBefore = Boolean(
+      const checklistPresent = Boolean(
         tabEl.querySelector('[data-pf-testid="cc-explore-checklist"]')
       );
-      const dismissBtn = tabEl.querySelector(
-        '[data-pf-testid="cc-explore-dismiss"]'
-      ) as HTMLButtonElement | null;
-      dismissBtn?.click();
-      const checklistAfter = Boolean(
-        tabEl.querySelector('[data-pf-testid="cc-explore-checklist"]')
+      const heroSyncPresent = Boolean(
+        tabEl.querySelector('[data-pf-testid="cc-hero-sync-zotero"]')
       );
-      return { rows, checklistBefore, checklistAfter };
+      return { rows, checklistPresent, heroSyncPresent };
     });
     expect(overviewWidgets.rows).toHaveLength(5);
     for (const row of overviewWidgets.rows) {
       expect(row.name.length).toBeGreaterThan(0);
       expect(row.sentence.length).toBeGreaterThan(0);
     }
-    expect(overviewWidgets.checklistBefore).toBe(true);
-    expect(overviewWidgets.checklistAfter).toBe(false);
+    expect(overviewWidgets.checklistPresent).toBe(false);
+    expect(overviewWidgets.heroSyncPresent).toBe(true);
 
     // ── Post-Install Closed Loops (Companion + Live Search + Note Flag + Quick Switcher) ──
     await closeSettingsModal();

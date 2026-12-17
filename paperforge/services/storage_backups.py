@@ -27,16 +27,18 @@ def _engine_dir(vault_root: Path) -> Path:
 
 
 def _is_reparse(path: Path) -> bool:
+    from paperforge.core.fs_safe import stat_is_symlink_or_junction
+
     try:
         st = os.lstat(path)
     except OSError:
         return True
-    if path.is_symlink():
-        return True
-    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+    return stat_is_symlink_or_junction(st)
 
 
 def _entry_bytes(path: Path) -> int:
+    from paperforge.core.fs_safe import stat_is_symlink_or_junction
+
     if _is_reparse(path):
         return 0
     try:
@@ -55,9 +57,7 @@ def _entry_bytes(path: Path) -> int:
                         st = ent.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    if getattr(st, "st_file_attributes", 0) & 0x400:
-                        continue
-                    if ent.is_symlink():
+                    if stat_is_symlink_or_junction(st) or ent.is_symlink():
                         continue
                     if ent.is_dir(follow_symlinks=False):
                         stack.append(Path(ent.path))
@@ -254,29 +254,37 @@ def quarantine_historical_backups(vault: Path) -> dict[str, Any]:
             "errors": [],
         }
 
-    lock_ctx: Any = contextlib.nullcontext()
-    with contextlib.suppress(Exception):
-        from paperforge.core.locking import VaultOperationLock
-
-        lock_ctx = VaultOperationLock(vault_root, operation="backup-cleanup", timeout=0.0, create_dir=False)
+    from paperforge.services.vault_engine import VaultOperationConflictError, VaultOperationLock
 
     trash_ids: list[str] = []
     moved_bytes = 0
     errors: list[dict[str, str]] = []
-    with lock_ctx:
-        for item in items:
-            target = engine / str(item["rel_path"])
-            try:
-                rec = trash_remove(
-                    target,
-                    vault=vault_root,
-                    allowed_root=engine,
-                    operation="backup_cleanup",
-                )
-                trash_ids.append(str(rec.get("trash_id") or ""))
-                moved_bytes += int(item["bytes"])
-            except (DangerousPathError, OSError) as exc:
-                errors.append({"path": str(item["rel_path"]), "error": str(exc)})
+    try:
+        with VaultOperationLock(vault_root, operation="backup-cleanup", timeout=0.0, create_dir=False):
+            for item in items:
+                target = engine / str(item["rel_path"])
+                try:
+                    rec = trash_remove(
+                        target,
+                        vault=vault_root,
+                        allowed_root=engine,
+                        operation="backup_cleanup",
+                    )
+                    trash_ids.append(str(rec.get("trash_id") or ""))
+                    moved_bytes += int(item["bytes"])
+                except (DangerousPathError, OSError) as exc:
+                    errors.append({"path": str(item["rel_path"]), "error": str(exc)})
+    except VaultOperationConflictError as exc:
+        return {
+            "applied": False,
+            "eligible": False,
+            "blocked_code": "backup_cleanup.vault_busy",
+            "blocked_reason": str(exc),
+            "quarantined": 0,
+            "bytes": 0,
+            "trash_ids": [],
+            "errors": [],
+        }
 
     return {
         "applied": len(trash_ids) > 0,

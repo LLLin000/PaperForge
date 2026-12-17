@@ -66,12 +66,11 @@ def route_gateway(
 # ---------------------------------------------------------------------------
 
 
-def _tokenize_for_fts(q: str) -> str:
-    """Tokenize a query string into safe FTS5 match terms."""
-    tokens = re.findall(r"[\w\u4e00-\u9fff]+", q)
-    if not tokens:
-        return q
-    return " OR ".join(f'"{t}"' for t in tokens)
+def _tokenize_for_fts(q: str, *, operator: str = "AND") -> str:
+    """Tokenize a query string into safe FTS5 phrase terms (preserving hyphenated bio-terms)."""
+    from paperforge.memory.fts import tokenize_for_fts
+
+    return tokenize_for_fts(q, operator=operator)
 
 
 def _get_body_coverage(conn) -> dict:
@@ -197,8 +196,10 @@ def _escape_like(term: str) -> str:
 
 
 def _like_body_unit_discovery(conn, query: str, limit: int) -> list[dict]:
-    """SQL LIKE fallback on body_units when FTS5 returns 0 hits (e.g., CJK substrings)."""
-    tokens = re.findall(r"[\w\u4e00-\u9fff]+", query)
+    """SQL LIKE fallback on body_units (handles CJK substrings, mixed EN+CJK, and n-grams)."""
+    from paperforge.memory.fts import cjk_ngrams, extract_biomedical_tokens, has_cjk
+
+    tokens = extract_biomedical_tokens(query)
     if not tokens:
         raw = query.strip()
         tokens = [raw] if raw else []
@@ -208,12 +209,12 @@ def _like_body_unit_discovery(conn, query: str, limit: int) -> list[dict]:
     seen: set[str] = set()
     results: list[dict] = []
 
-    def _collect(joiner: str) -> None:
+    def _collect(tok_list: list[str], joiner: str) -> None:
         clauses = []
         params: list[Any] = []
-        for t in tokens:
+        for t in tok_list:
             pat = f"%{_escape_like(t)}%"
-            clauses.append("(unit_text LIKE ? ESCAPE '\\' OR section_path LIKE ? ESCAPE '\\')")
+            clauses.append("(LOWER(unit_text) LIKE LOWER(?) ESCAPE '\\' OR LOWER(section_path) LIKE LOWER(?) ESCAPE '\\')")
             params.extend([pat, pat])
         where = f" {joiner} ".join(clauses)
         params.append(limit)
@@ -233,9 +234,50 @@ def _like_body_unit_discovery(conn, query: str, limit: int) -> list[dict]:
                 seen.add(uid)
             results.append(d)
 
-    _collect("AND")
-    if not results and len(tokens) > 1:
-        _collect("OR")
+    _collect(tokens, "AND")
+    if not results and has_cjk(query):
+        cjk_toks = [t for t in tokens if has_cjk(t)]
+        ascii_toks = [t for t in tokens if not has_cjk(t)]
+        grams: list[str] = []
+        for ct in cjk_toks:
+            g3 = cjk_ngrams(ct, 3) if len(ct) >= 3 else []
+            grams.extend(g3 if g3 else cjk_ngrams(ct, 2))
+        if grams:
+            gram_clauses = []
+            params: list[Any] = []
+            for g in grams[:12]:
+                pat = f"%{_escape_like(g)}%"
+                gram_clauses.append("(unit_text LIKE ? ESCAPE '\\' OR section_path LIKE ? ESCAPE '\\')")
+                params.extend([pat, pat])
+            where = "(" + " OR ".join(gram_clauses) + ")"
+            if ascii_toks:
+                a_clauses = []
+                a_params: list[Any] = []
+                for at in ascii_toks:
+                    pat = f"%{_escape_like(at)}%"
+                    a_clauses.append(
+                        "(LOWER(unit_text) LIKE LOWER(?) ESCAPE '\\' OR LOWER(section_path) LIKE LOWER(?) ESCAPE '\\')"
+                    )
+                    a_params.extend([pat, pat])
+                where = f"({' AND '.join(a_clauses)}) AND {where}"
+                params = a_params + params
+            params.append(limit)
+            for r in conn.execute(
+                f"""SELECT unit_id, paper_id, section_path, unit_text, 0.0 AS rank
+                    FROM body_units
+                    WHERE indexable = 1 AND {where}
+                    LIMIT ?""",
+                params,
+            ).fetchall():
+                d = dict(r)
+                uid = str(d.get("unit_id") or "")
+                if uid and uid in seen:
+                    continue
+                if uid:
+                    seen.add(uid)
+                results.append(d)
+    if not results and len(tokens) > 1 and not has_cjk(query):
+        _collect(tokens, "OR")
     return results[:limit]
 
 
@@ -270,18 +312,39 @@ def _run_body_unit_discovery(
             if has_fts is None:
                 fallback_to_compat = True
             else:
-                fts_query = _tokenize_for_fts(query)
-                rows = conn.execute(
-                    """SELECT bu_fts.unit_id, bu_fts.paper_id, bu_fts.section_path, bu_fts.unit_text, bu_fts.rank
-                       FROM body_units_fts bu_fts
-                       JOIN body_units bu ON bu_fts.rowid = bu.rowid
-                       WHERE body_units_fts MATCH ?
-                         AND bu.indexable = 1
-                       ORDER BY bu_fts.rank
-                       LIMIT ?""",
-                    (fts_query, limit),
-                ).fetchall()
-                results = [dict(r) for r in rows]
+                from paperforge.memory.fts import extract_biomedical_tokens, has_cjk
+
+                results: list[dict] = []
+                if has_cjk(query):
+                    results = _like_body_unit_discovery(conn, query, limit)
+                if not results:
+                    fts_query = _tokenize_for_fts(query, operator="AND")
+                    if fts_query:
+                        rows = conn.execute(
+                            """SELECT bu_fts.unit_id, bu_fts.paper_id, bu_fts.section_path, bu_fts.unit_text, bu_fts.rank
+                               FROM body_units_fts bu_fts
+                               JOIN body_units bu ON bu_fts.rowid = bu.rowid
+                               WHERE body_units_fts MATCH ?
+                                 AND bu.indexable = 1
+                               ORDER BY bu_fts.rank
+                               LIMIT ?""",
+                            (fts_query, limit),
+                        ).fetchall()
+                        results = [dict(r) for r in rows]
+                if not results and not has_cjk(query) and len(extract_biomedical_tokens(query)) >= 2:
+                    fts_or = _tokenize_for_fts(query, operator="OR")
+                    if fts_or:
+                        rows = conn.execute(
+                            """SELECT bu_fts.unit_id, bu_fts.paper_id, bu_fts.section_path, bu_fts.unit_text, bu_fts.rank
+                               FROM body_units_fts bu_fts
+                               JOIN body_units bu ON bu_fts.rowid = bu.rowid
+                               WHERE body_units_fts MATCH ?
+                                 AND bu.indexable = 1
+                               ORDER BY bu_fts.rank
+                               LIMIT ?""",
+                            (fts_or, limit),
+                        ).fetchall()
+                        results = [dict(r) for r in rows]
                 if not results:
                     results = _like_body_unit_discovery(conn, query, limit)
                 # #159 §6 / #168 T7 P0-3: body_units_fts is RETRIEVAL

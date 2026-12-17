@@ -4,6 +4,7 @@
  * Mirrors `cellplanner-replica/prototypes/mygo-run/internal/uikit/kit/filter_bar.go`.
  */
 
+import { t } from "../i18n";
 import { setPfIcon } from "../views/icons";
 import { applyElevation } from "./elevation";
 import type { LayerStack } from "./layer-stack";
@@ -115,7 +116,8 @@ export function renderFilterBar(
   searchInput.type = "search";
   searchInput.className = "pf-kit-filterbar-input";
   searchInput.value = st.query;
-  searchInput.placeholder = opts.searchPlaceholder ?? "搜索或筛选条件…";
+  searchInput.placeholder =
+    opts.searchPlaceholder ?? t("uikit_filter_search_placeholder");
   searchInput.addEventListener("input", () => {
     st.query = searchInput.value;
     opts.onChange?.();
@@ -166,7 +168,7 @@ export function renderFilterBar(
     const addBtn = doc.createElement("button");
     addBtn.type = "button";
     addBtn.className = "pf-kit-btn pf-kit-btn--secondary";
-    addBtn.textContent = "+ 筛选";
+    addBtn.textContent = t("uikit_filter_add");
     addBtn.setAttribute("aria-expanded", String(st.pickerOpen));
     addBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -193,7 +195,7 @@ export function renderFilterBar(
 
       const popTitle = doc.createElement("div");
       popTitle.className = "pf-kit-filterbar-pop-title";
-      popTitle.textContent = "组合条件筛选";
+      popTitle.textContent = t("uikit_filter_popover_title");
       popover.appendChild(popTitle);
 
       const fieldTabs = doc.createElement("div");
@@ -267,7 +269,7 @@ export function renderFilterBar(
       const pill = doc.createElement("button");
       pill.type = "button";
       pill.className = "pf-kit-filterbar-pill";
-      pill.title = "点击移除筛选条件";
+      pill.title = t("uikit_filter_remove_pill");
 
       const txt = doc.createElement("span");
       txt.textContent = `${fieldLabel}: ${optLabel}`;
@@ -288,7 +290,7 @@ export function renderFilterBar(
     const clearBtn = doc.createElement("button");
     clearBtn.type = "button";
     clearBtn.className = "pf-kit-btn pf-kit-btn--ghost pf-kit-filterbar-clear";
-    clearBtn.textContent = "清空筛选";
+    clearBtn.textContent = t("uikit_filter_clear");
     clearBtn.addEventListener("click", () => {
       st.query = "";
       st.clearFilters();

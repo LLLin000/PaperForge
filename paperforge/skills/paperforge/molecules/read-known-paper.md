@@ -14,8 +14,7 @@
 
 ## Pre-flight Checklist
 
-- [ ] SKILL.md Section 1a Pre-flight 全部通过
-- [ ] `$VAULT`、`$PYTHON` 已从 bootstrap 获取
+- [ ] `SKILL.md` §1b Pre-flight 全部通过（已调用 `paperforge_brief`，`capabilities.safe_read == true`）
 - [ ] intent 已确定为 `read_known_paper`
 
 ---
@@ -79,10 +78,11 @@ StructureTree: available / unavailable
 
 如"用了多少 Hz"、"样本量是多少"、"用的什么材料"、"随访多久"：
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  retrieve "<question>" --paper <KEY> --json
-```
+- **MCP 首选**：`paperforge_retrieve(query="<question>", paper="<KEY>")`
+- **CLI 回退**：
+  ```bash
+  paperforge --vault "$VAULT" retrieve "<question>" --paper <KEY> --json
+  ```
 
 - 不重新调用 query-plan
 - 不加载整篇 fulltext.md
@@ -107,22 +107,17 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 如"Figure 3 表明什么"、"这张图在哪个章节讨论"：
 
-先做初始检索：
+先做初始检索（MCP 首选 `paperforge_retrieve(query="<用户原问题，包含 Figure 3>", paper="<KEY>")`，需要看原图时直接 `paperforge_view_pdf(paper_key="<KEY>", object_id="figure_003")`）：
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  retrieve "<用户原问题，包含 Figure 3>" --paper <KEY> --json
-```
+- **CLI 回退**：
+  ```bash
+  paperforge --vault "$VAULT" retrieve "<用户原问题，包含 Figure 3>" --paper <KEY> --json
+  ```
 
 拿到 object hit 后，按 `atoms/retrieval-routing.md` §5 **Object Context Resolution Protocol** 处理：
 
 - Caption 已直接回答问题 → 直接使用，标注"图表 caption 信息"
-- 需要作者解释/正文论证 → 执行一次 contextual retrieve:
-  ```bash
-  $PYTHON -m paperforge --vault "$VAULT" \
-    retrieve "Figure 3 <caption 关键词>" --paper <KEY> --deep --json
-  ```
-  只取 `source_kind=body` 的结果作为正文讨论
+- 需要作者解释/正文论证 → 执行一次 contextual retrieve（MCP `paperforge_retrieve(query="Figure 3 <caption 关键词>", paper="<KEY>", deep=true)`，CLI 回退 `paperforge --vault "$VAULT" retrieve "Figure 3 <caption 关键词>" --paper <KEY> --deep --json`），只取 `source_kind=body` 的结果作为正文讨论
 - 同一 session 同一图不重复补查
 #### 总结型 / 整篇问题
 
@@ -144,16 +139,14 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 1. **动态单篇认知沉淀（`atoms/update-paper-memory.md`）**
    若讨论中针对论文的实验技术参数、研究逻辑、巧思设计、审稿硬伤或课题启发产生了新的已核实洞见（或用户明确说"记住这个理解/记进这张文献卡片"）：
-   - 按 `atoms/update-paper-memory.md` 读取现有分面，融合后执行 `memory-card refine <KEY> --facet <...> --content "..." --json`；
+   - 按 `atoms/update-paper-memory.md` 用 `paperforge_pull(paper_key=<KEY>, kind="memory", ids=["<facet>"])` 读取现有分面，融合后调用 `paperforge_memory_refine(paper_key=<KEY>, facet="<...>", content="...")`（CLI 回退：`paperforge --vault "$VAULT" memory-card refine <KEY> --facet <...> --content "..." --json`）；
    - **禁止**把逐字问答对话直接贴进记忆卡片，始终提炼为紧凑的多维度认知演变摘要。
    - 若用户明确希望顺手在 PDF 原页高亮关键句段或图表，可路由至 `molecules/annotate-paper-pdf.md`。
 
 2. **保存问答对 / 项目知识库**
    用户明确说"保存讨论"、"结束"、"归档项目"时：
-   1. 收集 Q&A 对，序列化为 JSON 数组
-   2. 调用 `paperforge.worker.discussion record` 或对应的保存 atom
-   3. 返回 ok → 告知用户已保存
-   4. 返回 error → 重试一次，仍失败则告知用户
+   - **MCP 首选**：调用 `paperforge_log_write(kind="reading_log" | "project_log", ...)` 或跳转至 `capture-project-knowledge.md`；
+   - **CLI 回退**：收集 Q&A 对并调用 `python -m paperforge.worker.discussion record`。
 
 如果用户要求保存到项目知识库，跳转至 `capture-project-knowledge.md`。
 

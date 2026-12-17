@@ -66,7 +66,11 @@ vi.mock("obsidian", () => {
 
 import { PaperForgeClient } from "../src/client/paperforge-client";
 import type { Transport } from "../src/client/transport";
-import { PaperForgeStatusView } from "../src/views/dashboard";
+import {
+  PaperForgeStatusView,
+  buildMcpDeepReadPrompt,
+  formatNormalizedRelevance,
+} from "../src/views/dashboard";
 import { VersionRestoreModal } from "../src/views/version-restore-modal";
 
 describe("Living Paper Memory interactive controls & versionsResetLive", () => {
@@ -437,5 +441,124 @@ describe("Living Paper Memory interactive controls & versionsResetLive", () => {
       expect(resetLive).toHaveBeenCalledTimes(1);
       expect(onRestored).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("collapses 18+ author walls, normalizes negative BM25 scores, restores MCP deep-read handoff, renders Companion Figures & Living Memory Markdown/Fig deep links", async () => {
+    // 1. Normalized relevance pill replaces raw -10.46 BM25 scores
+    const highRel = formatNormalizedRelevance(-10.46, false);
+    expect(highRel).not.toBeNull();
+    expect(highRel!.pct).toBeGreaterThanOrEqual(75);
+    expect(highRel!.label).toMatch(/^\d+%$/);
+    expect(highRel!.label).not.toContain("-");
+
+    // 2. MCP-aware deep-read prompt mentions paperforge_deep_read / paperforge_paper_board
+    const prompt = buildMcpDeepReadPrompt("PAPER99", "Rotator Cuff Repair");
+    expect(prompt).toContain("PAPER99");
+    expect(prompt).toContain("paperforge_deep_read");
+    expect(prompt).toContain("paperforge_paper_board");
+
+    // 3. Companion Paper Mode: collapsible 18+ authors, restored MCP handoff, Figures & Living Memory Markdown + Fig. 2 DeepLink
+    const openPaperPdf = vi.fn(async () => undefined);
+    const mockClient = {
+      getMemoryCard: vi.fn(async () => ({
+        paper_id: "PAPER99",
+        updated_at: "2026-12-01T00:00:00Z",
+        facet_count: 1,
+        facets: [
+          {
+            facet: "idea_logic",
+            label: "Idea & Logic",
+            content:
+              "- **Primary finding**: Survival improved (see Fig. 2 and [p.4]).\n- Baseline in Table 1.",
+            revision: 1,
+            updated_at: "2026-12-01T00:00:00Z",
+          },
+        ],
+      })),
+      paperBoard: vi.fn(async () => ({
+        tier1_inventory: {
+          objects: [
+            {
+              id: "figure_02",
+              kind: "figure",
+              page: 4,
+              caption: "Fig. 2 Kaplan-Meier survival curve",
+              bbox_norm: [0.1, 0.2, 0.9, 0.6],
+              embed_wikilink: "![[PAPER99_figure_02.jpg]]",
+            },
+          ],
+        },
+      })),
+    };
+
+    const view = new PaperForgeStatusView({} as never);
+    Object.assign(view, {
+      app: {
+        vault: { getFiles: () => [], adapter: { getResourcePath: (p: string) => `app://${p}` } },
+        workspace: { activeLeaf: null },
+        plugins: {
+          plugins: {
+            paperforge: { getClient: () => mockClient, openPaperPdf, settings: {} },
+          },
+        },
+      },
+    });
+    view._contentEl = document.createElement("div");
+    document.body.append(view._contentEl);
+    view._currentPaperKey = "PAPER99";
+    view._currentPaperEntry = {
+      title: "Large Clinical Trial",
+      authors: Array.from({ length: 18 }, (_, i) => `Author ${i + 1}`),
+      year: 2025,
+      journal: "NEJM",
+      journal_partition: "Q1",
+      ocr_status: "done",
+      index_status: "indexed",
+      next_step: "/pf-deep",
+    };
+    view._renderPaperMode();
+
+    // Collapsible author pill
+    const authorsText = view._contentEl.querySelector(
+      '[data-pf-testid="paper-authors-text"]'
+    );
+    const expandBtn = view._contentEl.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="paper-authors-expand"]'
+    );
+    expect(authorsText?.textContent).toBe("Author 1, Author 2");
+    expect(expandBtn?.textContent).toContain("+16");
+    expandBtn!.click();
+    expect(authorsText?.textContent).toContain("Author 18");
+
+    // Restored MCP deep-read card (previously suppressed by !== "/pf-deep")
+    expect(
+      view._contentEl.querySelector('[data-pf-testid="copy-mcp-deep-read"]')
+    ).not.toBeNull();
+    expect(
+      view._contentEl.querySelector('[data-pf-testid="paper-ai-handoff-btn"]')
+    ).not.toBeNull();
+
+    // Living Memory Markdown bullets + bold + Fig. 2 DeepLink + Companion Figures section
+    await vi.waitFor(() => {
+      expect(view._contentEl.querySelector("ul.pf-memory-md-list")).not.toBeNull();
+      expect(view._contentEl.querySelector("strong")?.textContent).toBe(
+        "Primary finding"
+      );
+      expect(
+        view._contentEl.querySelector('[data-pf-testid="memory-deeplink-fig2"]')
+      ).not.toBeNull();
+      expect(
+        view._contentEl.querySelector('[data-pf-testid="companion-figure-card"]')
+      ).not.toBeNull();
+    });
+
+    // Clicking Fig. 2 DeepLink jumps directly to page 4 via cached board object
+    view._contentEl
+      .querySelector<HTMLButtonElement>('[data-pf-testid="memory-deeplink-fig2"]')!
+      .click();
+    expect(openPaperPdf).toHaveBeenCalledWith(
+      "PAPER99",
+      expect.objectContaining({ page: 4 })
+    );
   });
 });

@@ -1,5 +1,5 @@
 import * as obsidian from "obsidian";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 import type {
   BasePaperRowDto,
   BaseTableSnapshotDto,
@@ -8,6 +8,88 @@ import type { CommandRegistry, CommandSpec } from "../uikit/commands";
 import { renderKeycap } from "../uikit/primitives";
 import { setPfIcon } from "./icons";
 import { openVaultFileSafely } from "./paper-interactions";
+
+const CJK_TOKEN_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+
+/**
+ * Map paper index/OCR/deep-read state to refined localized semantic badges
+ * (never exposing raw uppercase machine tokens like DONE / PENDING / NOPDF).
+ */
+export function formatQuickSwitcherStatusBadge(
+  row: BasePaperRowDto,
+  isZh: boolean
+): { text: string; variant: string } | null {
+  if (
+    row.deep_reading_status === "done" ||
+    row.deep_reading_status === "complete"
+  ) {
+    return {
+      text: isZh ? "已精读" : "Deep Read",
+      variant: "deep",
+    };
+  }
+  const raw = String(row.ocr_status || "").toLowerCase();
+  const idx = String(row.index_status || "").toLowerCase();
+  if (idx === "needs_repair" || raw === "failed" || raw === "done_incomplete") {
+    return {
+      text: isZh ? "待修复" : "Needs Repair",
+      variant: raw === "failed" ? "failed" : "warn",
+    };
+  }
+  if (idx === "indexing" || raw === "queued" || raw === "processing") {
+    return {
+      text: isZh ? "索引中" : "Indexing",
+      variant: "running",
+    };
+  }
+  if (
+    idx === "indexed" ||
+    (raw === "done" && (row.valid_vector_count ?? 0) > 0)
+  ) {
+    return {
+      text: isZh ? "已索引" : "Indexed",
+      variant: "done",
+    };
+  }
+  if (idx === "indexed_text_only" || raw === "done") {
+    return {
+      text: isZh ? "已解析" : "Parsed",
+      variant: "info",
+    };
+  }
+  if (idx === "no_pdf" || raw === "nopdf" || !row.has_pdf) {
+    if (!raw || raw === "none") return null;
+    return {
+      text: isZh ? "无 PDF" : "No PDF",
+      variant: "muted",
+    };
+  }
+  if (idx === "pdf_only" || raw === "pending") {
+    return {
+      text: isZh ? "仅 PDF" : "PDF Only",
+      variant: "pending",
+    };
+  }
+  return null;
+}
+
+function isFuzzySubsequenceMatch(haystack: string, needle: string): boolean {
+  if (needle.length < 4 || needle.length > haystack.length) return false;
+  let hi = 0;
+  let misses = 0;
+  for (let ni = 0; ni < needle.length; ni++) {
+    const ch = needle[ni];
+    const found = haystack.indexOf(ch, hi);
+    if (found < 0) {
+      misses++;
+      if (misses > 1) return false;
+    } else {
+      hi = found + 1;
+    }
+  }
+  // Must match at least 75% of characters in order within a tight window
+  return misses <= 1 && hi <= needle.length * 2.5 + 12;
+}
 
 export interface PaperForgeQuickSwitcherHost {
   getBaseSnapshotCache(): BaseTableSnapshotDto | null;
@@ -63,7 +145,11 @@ function renderHighlightedText(
     return;
   }
   const tokens = Array.from(
-    new Set(cleanQ.split(/\s+/).filter((tok) => tok.length >= 2))
+    new Set(
+      cleanQ
+        .split(/\s+/)
+        .filter((tok) => tok.length >= 2 || CJK_TOKEN_RE.test(tok))
+    )
   );
   if (tokens.length === 0) {
     el.textContent = text;
@@ -141,7 +227,16 @@ export function scorePaperQuickMatch(
       bestTok = Math.max(bestTok, 60);
     }
     if (bestTok === 0) {
-      return 0;
+      // Gentle typo-tolerant fuzzy fallback on title/author/journal for >=4-char Latin tokens
+      if (
+        isFuzzySubsequenceMatch(title, tok) ||
+        isFuzzySubsequenceMatch(author, tok) ||
+        isFuzzySubsequenceMatch(journal, tok)
+      ) {
+        bestTok = 30;
+      } else {
+        return 0;
+      }
     }
     totalScore += bestTok;
   }
@@ -385,16 +480,19 @@ export class PaperForgeQuickSwitcherModal extends BaseSuggestModal<QuickSwitcher
     badges.className = "pf-qs-badges";
     el.appendChild(badges);
 
+    const isZh = getActiveLang(this.app) === "zh";
     if (row.domain) {
       const domBadge = document.createElement("span");
       domBadge.className = "pf-qs-badge pf-qs-badge-domain";
       domBadge.textContent = row.domain;
       badges.appendChild(domBadge);
     }
-    if (row.ocr_status && row.ocr_status !== "none") {
+    const statusBadge = formatQuickSwitcherStatusBadge(row, isZh);
+    if (statusBadge) {
       const stBadge = document.createElement("span");
-      stBadge.className = `pf-qs-badge pf-qs-badge-${row.ocr_status}`;
-      stBadge.textContent = row.ocr_status.toUpperCase();
+      stBadge.className = `pf-qs-badge pf-qs-badge-${statusBadge.variant}`;
+      stBadge.setAttribute("data-pf-testid", "qs-status-badge");
+      stBadge.textContent = statusBadge.text;
       badges.appendChild(stBadge);
     }
     if (row.has_pdf) {

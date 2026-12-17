@@ -313,11 +313,9 @@ _SYNC_CONFLICT_RE = re.compile(
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
-    try:
-        st = os.lstat(path)
-        return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x0400)
-    except OSError:
-        return False
+    from paperforge.core.fs_safe import is_symlink_or_junction
+
+    return is_symlink_or_junction(path)
 
 
 def _has_workspace_provenance(sub: Path, key: str) -> bool:

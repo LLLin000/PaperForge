@@ -17,8 +17,8 @@ import re
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Iterator
 
 from paperforge.core.date_utils import extract_year
 from paperforge.core.fs_safe import clear_readonly_best_effort
@@ -320,18 +320,79 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return row is not None
 
 
-def list_zotero_collections(zotero_dir: Path) -> dict:
+def _column_exists(conn: sqlite3.Connection, table_name: str, column_name: str) -> bool:
+    try:
+        cols = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    except sqlite3.Error:
+        return False
+    return any(str(c["name"]) == column_name for c in cols)
+
+
+def _resolve_target_library_ids(
+    conn: sqlite3.Connection,
+    *,
+    library_ids: Sequence[int] | None = None,
+) -> tuple[int, ...] | None:
+    """Resolve allowed Zotero ``libraryID`` values (personal user library by default).
+
+    Prevents Group Libraries (``type='group'``) and RSS Feeds (``type='feed'``) from
+    bleeding into personal library sync. Returns ``None`` only for minimal synthetic
+    schemas that lack an ``items.libraryID`` column.
+    """
+    if not _column_exists(conn, "items", "libraryID"):
+        return None
+    if library_ids is not None:
+        return tuple(int(x) for x in library_ids)
+    if _table_exists(conn, "libraries") and _column_exists(conn, "libraries", "type"):
+        rows = conn.execute(
+            "SELECT libraryID FROM libraries WHERE type = 'user' ORDER BY libraryID"
+        ).fetchall()
+        if rows:
+            return tuple(int(r["libraryID"]) for r in rows)
+        rows = conn.execute(
+            "SELECT libraryID FROM libraries WHERE type NOT IN ('feed', 'group') ORDER BY libraryID"
+        ).fetchall()
+        if rows:
+            return tuple(int(r["libraryID"]) for r in rows)
+    return (1,)
+
+
+def _library_id_sql_clause(column_expr: str, target_lib_ids: tuple[int, ...] | None) -> str:
+    if not target_lib_ids:
+        return ""
+    id_list = ", ".join(str(int(lid)) for lid in target_lib_ids)
+    return f"AND {column_expr} IN ({id_list})"
+
+
+def list_zotero_collections(
+    zotero_dir: Path,
+    *,
+    library_ids: Sequence[int] | None = None,
+    _snapshot: tuple[sqlite3.Connection, sqlite3.Connection | None] | None = None,
+) -> dict:
     """List Zotero collections (with hierarchy & item counts) for UI selection."""
-    if not (zotero_dir / "zotero.sqlite").is_file():
+    if _snapshot is None and not (zotero_dir / "zotero.sqlite").is_file():
         return {"found": False, "zotero_dir": str(zotero_dir), "total_papers": 0, "collections": []}
 
-    with open_zotero_snapshot_ro(zotero_dir) as (conn, _):
+    snap_cm = (
+        contextlib.nullcontext(_snapshot)
+        if _snapshot is not None
+        else open_zotero_snapshot_ro(zotero_dir)
+    )
+    with snap_cm as (conn, _):
         has_deleted_items = _table_exists(conn, "deletedItems")
         has_deleted_cols = _table_exists(conn, "deletedCollections")
+        target_lib_ids = _resolve_target_library_ids(conn, library_ids=library_ids)
+        items_lib_clause = _library_id_sql_clause("i.libraryID", target_lib_ids)
+        cols_lib_clause = (
+            _library_id_sql_clause("libraryID", target_lib_ids)
+            if _column_exists(conn, "collections", "libraryID")
+            else ""
+        )
 
         deleted_items_clause = "AND i.itemID NOT IN (SELECT itemID FROM deletedItems)" if has_deleted_items else ""
-        deleted_cols_clause = (
-            "WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections)"
+        deleted_cols_and = (
+            "AND collectionID NOT IN (SELECT collectionID FROM deletedCollections)"
             if has_deleted_cols
             else ""
         )
@@ -342,6 +403,7 @@ def list_zotero_collections(zotero_dir: Path) -> dict:
             FROM items i
             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
             WHERE it.typeName NOT IN ('attachment', 'note', 'annotation')
+              {items_lib_clause}
               {deleted_items_clause}
             """
         ).fetchone()
@@ -351,7 +413,9 @@ def list_zotero_collections(zotero_dir: Path) -> dict:
             f"""
             SELECT collectionID, key, collectionName, parentCollectionID
             FROM collections
-            {deleted_cols_clause}
+            WHERE 1=1
+              {cols_lib_clause}
+              {deleted_cols_and}
             ORDER BY collectionName COLLATE NOCASE
             """
         ).fetchall()
@@ -394,6 +458,7 @@ def list_zotero_collections(zotero_dir: Path) -> dict:
             JOIN items i ON ci.itemID = i.itemID
             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
             WHERE it.typeName NOT IN ('attachment', 'note', 'annotation')
+              {items_lib_clause}
               {deleted_items_clause}
             """
         ).fetchall()
@@ -507,6 +572,8 @@ def build_bbt_export_documents_from_sqlite(
     domain_mode: str = "per_collection",
     unified_domain: str = "Literature",
     allow_all: bool = False,
+    library_ids: Sequence[int] | None = None,
+    _snapshot: tuple[sqlite3.Connection, sqlite3.Connection | None] | None = None,
 ) -> dict[str, dict]:
     """Read zotero.sqlite and return ``{DomainName: <BBT-JSON-compatible doc>}``.
 
@@ -516,23 +583,37 @@ def build_bbt_export_documents_from_sqlite(
     """
     base_att_dir = read_zotero_base_attachment_path(zotero_dir)
 
-    with open_zotero_snapshot_ro(zotero_dir) as (conn, bbt_conn):
+    snap_cm = (
+        contextlib.nullcontext(_snapshot)
+        if _snapshot is not None
+        else open_zotero_snapshot_ro(zotero_dir)
+    )
+    with snap_cm as (conn, bbt_conn):
         has_deleted_items = _table_exists(conn, "deletedItems")
         has_deleted_cols = _table_exists(conn, "deletedCollections")
-        deleted_cols_clause = (
-            "WHERE collectionID NOT IN (SELECT collectionID FROM deletedCollections)"
+        target_lib_ids = _resolve_target_library_ids(conn, library_ids=library_ids)
+        items_lib_clause = _library_id_sql_clause("i.libraryID", target_lib_ids)
+        cols_lib_clause = (
+            _library_id_sql_clause("libraryID", target_lib_ids)
+            if _column_exists(conn, "collections", "libraryID")
+            else ""
+        )
+        deleted_cols_and = (
+            "AND collectionID NOT IN (SELECT collectionID FROM deletedCollections)"
             if has_deleted_cols
             else ""
         )
         deleted_items_and = "AND i.itemID NOT IN (SELECT itemID FROM deletedItems)" if has_deleted_items else ""
         deleted_att_and = "AND ia.itemID NOT IN (SELECT itemID FROM deletedItems)" if has_deleted_items else ""
 
-        # 1. Collection hierarchy (excluding deletedCollections)
+        # 1. Collection hierarchy (excluding deletedCollections and non-target libraries)
         col_rows = conn.execute(
             f"""
             SELECT collectionID, key, collectionName, parentCollectionID
             FROM collections
-            {deleted_cols_clause}
+            WHERE 1=1
+              {cols_lib_clause}
+              {deleted_cols_and}
             """
         ).fetchall()
         cols_by_id: dict[int, dict] = {}
@@ -574,13 +655,14 @@ def build_bbt_export_documents_from_sqlite(
                 col_items_by_cid.setdefault(cid, []).append(iid)
                 item_to_col_keys.setdefault(iid, []).append(cols_by_id[cid]["key"])
 
-        # 4. Items (non-deleted documents)
+        # 4. Items (non-deleted documents within target libraries only)
         doc_rows = conn.execute(
             f"""
             SELECT i.itemID, i.key, it.typeName
             FROM items i
             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID
             WHERE it.typeName NOT IN ('attachment', 'note', 'annotation')
+              {items_lib_clause}
               {deleted_items_and}
             ORDER BY i.itemID
             """
@@ -640,6 +722,7 @@ def build_bbt_export_documents_from_sqlite(
             FROM itemAttachments ia
             JOIN items i ON ia.itemID = i.itemID
             WHERE ia.parentItemID IS NOT NULL
+              {items_lib_clause}
               {deleted_att_and}
             """
         ).fetchall()
@@ -880,6 +963,8 @@ def materialize_zotero_sqlite_exports(
     domain_mode: str = "per_collection",
     unified_domain: str = "Literature",
     allow_all: bool = False,
+    library_ids: Sequence[int] | None = None,
+    _snapshot: tuple[sqlite3.Connection, sqlite3.Connection | None] | None = None,
 ) -> list[Path]:
     """Write canonical materialized export files into ``exports_dir`` from ``zotero.sqlite``.
 
@@ -892,6 +977,8 @@ def materialize_zotero_sqlite_exports(
         domain_mode=domain_mode,
         unified_domain=unified_domain,
         allow_all=allow_all,
+        library_ids=library_ids,
+        _snapshot=_snapshot,
     )
     exports_dir.mkdir(parents=True, exist_ok=True)
     target_names = {f"{dom}.json": doc for dom, doc in docs.items()}

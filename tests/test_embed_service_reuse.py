@@ -153,12 +153,29 @@ def test_service_40_to_3_sends_only_changed(body_vault) -> None:
     assert rc == 0
     assert calls == ["text 37 revised", "text 38 revised", "text 39 revised"]
 
+    from paperforge.embedding.builder import compute_text_sha256
+
     after = _meta_texts(db_path)
     assert len(after) == 40
     for uid in (f"u{i}" for i in range(37)):
         assert after[uid] == before[uid], f"reused row {uid} must stay byte-identical"
+    # Freshly embedded rows deduplicate text (empty text + deterministic text_sha256)
+    conn = get_connection(db_path)
+    try:
+        sha_map = {
+            r["unit_id"]: (r["text"], r["text_sha256"])
+            for r in conn.execute(
+                "SELECT unit_id, text, text_sha256 FROM vec_body_meta WHERE paper_id='P1'"
+            ).fetchall()
+        }
+    finally:
+        conn.close()
     for i in (37, 38, 39):
-        assert after[f"u{i}"][1] == f"text {i} revised"
+        assert sha_map[f"u{i}"][0] == ""
+        assert sha_map[f"u{i}"][1] == compute_text_sha256(f"text {i} revised")
+    # Re-running with no further edits must reuse all 40 units via text_sha256 + legacy text
+    rc2, calls2 = _run(tmp_path)
+    assert rc2 == 0 and calls2 == []
 
 
 def test_service_no_change_sends_zero_and_keeps_rowids(body_vault) -> None:

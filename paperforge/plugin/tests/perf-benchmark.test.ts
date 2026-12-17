@@ -250,6 +250,7 @@ import { PaperForgeStatusView } from "../src/views/dashboard";
 import { scorePaperQuickMatch } from "../src/views/quick-switcher";
 import { PaperForgePdfView } from "../src/views/pdf-annotator";
 import { PaperForgeSettingTab } from "../src/settings";
+import { VirtualList } from "../src/views/virtual-list";
 
 function makeBenchmarkRows(count: number): Record<string, BasePaperRowDto> {
   const rows: Record<string, BasePaperRowDto> = {};
@@ -290,9 +291,9 @@ interface BenchmarkRecord {
 
 const scorecard: BenchmarkRecord[] = [];
 
-const isStandaloneBench = process.argv.some((a) =>
-  a.includes("perf-benchmark")
-);
+const isStandaloneBench =
+  process.env.PF_BENCH_STRICT === "1" ||
+  process.argv.some((a) => a.includes("perf-benchmark"));
 
 function recordBench(metric: string, measured: string, budget: string) {
   scorecard.push({ metric, measured, budget });
@@ -799,6 +800,56 @@ describe("PaperForge Performance & Host-Impact Benchmark", () => {
 
     expect(collMs).toBeLessThan(collBudget);
     expect(dispMs).toBeLessThan(dispBudget);
+  });
+
+  it("8b. VirtualList 2,000-row keyed recycling scroll stays < 16ms/frame under 60 scroll ticks", () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const items = Array.from({ length: 2000 }, (_, i) => ({
+      id: `ROW-${i}`,
+      title: `Paper #${i}`,
+    }));
+    const vlist = new VirtualList(host, {
+      rowHeight: 32,
+      overscan: 4,
+      maxHeightPx: 320,
+      renderRow: (el, item) => {
+        el.textContent = `${item.id}: ${item.title}`;
+      },
+    });
+    vlist.setItems(items);
+    const initialNodes = vlist.root.querySelectorAll(".pf-vlist-row").length;
+    expect(initialNodes).toBeGreaterThan(0);
+    expect(initialNodes).toBeLessThanOrEqual(24);
+
+    // Flush rAF synchronously in jsdom to measure pure reconciliation cost
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(16);
+      return 1;
+    }) as typeof window.requestAnimationFrame;
+
+    const t0 = performance.now();
+    for (let step = 1; step <= 60; step += 1) {
+      vlist.root.scrollTop = step * 16; // 16px per frame (sub-row + row-boundary mix)
+      vlist.root.dispatchEvent(new Event("scroll"));
+    }
+    const elapsedMs = performance.now() - t0;
+    const perFrameMs = elapsedMs / 60;
+
+    window.requestAnimationFrame = origRaf;
+    const finalNodes = vlist.root.querySelectorAll(".pf-vlist-row").length;
+    expect(finalNodes).toBeLessThanOrEqual(24);
+    vlist.destroy();
+    host.remove();
+
+    const frameBudget = isStandaloneBench ? 4 : 30;
+    recordBench(
+      "VirtualList 60x scroll frame avg (2,000 rows)",
+      `${perFrameMs.toFixed(2)} ms/frame (${elapsedMs.toFixed(1)} ms total)`,
+      `< ${frameBudget.toFixed(2)} ms/frame`
+    );
+    expect(perFrameMs).toBeLessThan(frameBudget);
   });
 
   it("9. main.js production bundle size check + Scorecard summary", () => {

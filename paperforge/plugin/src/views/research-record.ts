@@ -1,10 +1,20 @@
 import { App, Modal } from "obsidian";
-import { t } from "../i18n";
+import { getActiveLang, t } from "../i18n";
 import type {
   PaperForgeClient,
   ResearchRecord,
   ResearchSource,
 } from "../client/paperforge-client";
+
+export interface ResearchRecordDraft {
+  excerpt?: string;
+  usage?: string;
+  section?: string;
+  context?: string;
+  note?: string;
+  page?: number;
+  printed?: string;
+}
 
 export class ResearchRecordCaptureModal extends Modal {
   constructor(
@@ -12,71 +22,147 @@ export class ResearchRecordCaptureModal extends Modal {
     private client: PaperForgeClient,
     private readonly paper: string,
     private readonly pdfPath: string,
-    private saved: () => void
+    private saved: () => void,
+    private readonly initialDraft?: ResearchRecordDraft
   ) {
     super(app);
   }
 
   onOpen() {
     const el = this.contentEl;
-    el.addClass("paperforge-record-modal");
-    el.createEl("h2", { text: t("record_save") });
-    el.createEl("p", { text: this.paper });
-    const form = el.createEl("form");
+    el.empty();
+    el.addClass("paperforge-record-modal", "pf-record-modal-v2");
+    const isZh = getActiveLang(this.app) === "zh";
+
+    const head = el.createDiv({ cls: "pf-record-modal-head" });
+    head.createEl("h2", { cls: "pf-record-modal-title", text: t("record_save") });
+    head.createEl("span", { cls: "pf-record-paper-pill pf-tnum", text: this.paper });
+
+    const form = el.createEl("form", { cls: "pf-record-form" });
     const fields: Record<string, HTMLInputElement | HTMLTextAreaElement> = {};
-    for (const name of [
-      "excerpt",
-      "usage",
-      "section",
-      "context",
-      "note",
-      "pdf",
-      "page",
-      "printed",
-    ]) {
-      const label = form.createEl("label", { text: t("record_" + name) });
-      const input =
-        name === "excerpt" ||
-        name === "usage" ||
-        name === "context" ||
-        name === "note"
-          ? label.createEl("textarea", {
-              attr: { name, "aria-label": t("record_" + name) },
-            })
-          : label.createEl("input", {
-              attr: {
-                name,
-                "aria-label": t("record_" + name),
-                type: name === "page" ? "number" : "text",
-              },
-            });
-      if (name === "excerpt" || name === "usage") input.required = true;
+
+    const createField = (
+      parent: HTMLElement,
+      name: string,
+      opts: { multiline?: boolean; required?: boolean; placeholder?: string } = {}
+    ) => {
+      const wrap = parent.createEl("label", { cls: `pf-record-field pf-record-field--${name}` });
+      wrap.createEl("span", { cls: "pf-record-field-label", text: t("record_" + name) });
+      const input = opts.multiline
+        ? wrap.createEl("textarea", {
+            cls: "pf-record-textarea",
+            attr: {
+              name,
+              "aria-label": t("record_" + name),
+              rows: name === "excerpt" ? "3" : "2",
+              ...(opts.placeholder ? { placeholder: opts.placeholder } : {}),
+            },
+          })
+        : wrap.createEl("input", {
+            cls: "pf-record-input",
+            attr: {
+              name,
+              "aria-label": t("record_" + name),
+              type: name === "page" ? "number" : "text",
+              ...(opts.placeholder ? { placeholder: opts.placeholder } : {}),
+            },
+          });
+      if (opts.required) input.required = true;
       if (name === "page") {
         input.setAttribute("min", "1");
         input.setAttribute("step", "1");
       }
       fields[name] = input;
-    }
-    fields.pdf.value = this.pdfPath;
-    const label = form.createEl("label", { text: t("record_basis") });
-    const basis = label.createEl("select", {
+      return input;
+    };
+
+    // Primary 2-field focus: Quote + Research Use
+    const primaryGroup = form.createDiv({ cls: "pf-record-primary-group" });
+    createField(primaryGroup, "excerpt", {
+      multiline: true,
+      required: true,
+      placeholder: isZh
+        ? "粘贴或输入论文原句…"
+        : "Paste or enter the exact quote from the paper…",
+    });
+    createField(primaryGroup, "usage", {
+      multiline: true,
+      required: true,
+      placeholder: isZh
+        ? "说明该证据将如何用于你的研究或稿件…"
+        : "How will this evidence be used in your study or manuscript?",
+    });
+
+    // Secondary metadata & source provenance (neatly collapsible, always in DOM for accessibility)
+    const metaDetails = form.createEl("details", {
+      cls: "pf-record-meta-details",
+    });
+    metaDetails.open = Boolean(
+      this.pdfPath || this.initialDraft?.page || this.initialDraft?.section
+    );
+    metaDetails.createEl("summary", {
+      cls: "pf-record-meta-summary",
+      text: isZh ? "来源定位与补充上下文" : "Source location & extra context",
+    });
+    const metaGrid = metaDetails.createDiv({ cls: "pf-record-meta-grid" });
+    createField(metaGrid, "section");
+    createField(metaGrid, "page");
+    createField(metaGrid, "printed");
+    createField(metaGrid, "pdf");
+    createField(metaGrid, "context", { multiline: true });
+    createField(metaGrid, "note", { multiline: true });
+
+    const basisLabel = metaGrid.createEl("label", {
+      cls: "pf-record-field pf-record-field--basis",
+    });
+    basisLabel.createEl("span", {
+      cls: "pf-record-field-label",
+      text: t("record_basis"),
+    });
+    const basis = basisLabel.createEl("select", {
+      cls: "pf-record-select",
       attr: { name: "basis", "aria-label": t("record_basis") },
     });
     for (const value of ["recorded", "user_confirmed", "exact_text"]) {
       basis.createEl("option", { text: t("record_" + value), value });
     }
+
+    fields.pdf.value = this.pdfPath;
+    if (this.initialDraft) {
+      if (this.initialDraft.excerpt) fields.excerpt.value = this.initialDraft.excerpt;
+      if (this.initialDraft.usage) fields.usage.value = this.initialDraft.usage;
+      if (this.initialDraft.section) fields.section.value = this.initialDraft.section;
+      if (this.initialDraft.context) fields.context.value = this.initialDraft.context;
+      if (this.initialDraft.note) fields.note.value = this.initialDraft.note;
+      if (this.initialDraft.page) fields.page.value = String(this.initialDraft.page);
+      if (this.initialDraft.printed) fields.printed.value = this.initialDraft.printed;
+    }
+
     const status = el.createEl("p", {
+      cls: "pf-record-status",
       attr: { role: "status", "aria-live": "polite" },
     });
-    const submit = form.createEl("button", {
-      text: t("record_save"),
-      attr: { type: "submit" },
-    });
-    const close = el.createEl("button", {
+
+    const footer = form.createDiv({ cls: "pf-record-footer" });
+    const close = footer.createEl("button", {
+      cls: "pf-btn pf-btn-secondary",
       text: t("record_cancel"),
       attr: { type: "button" },
     });
+    const submit = footer.createEl("button", {
+      cls: "pf-btn pf-btn-primary",
+      text: t("record_save"),
+      attr: { type: "submit" },
+    });
     close.onclick = () => this.close();
+
+    form.addEventListener("keydown", (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        submit.click();
+      }
+    });
+
     form.onsubmit = async (event) => {
       event.preventDefault();
       if (!form.reportValidity()) return;
@@ -102,6 +188,8 @@ export class ResearchRecordCaptureModal extends Modal {
         status.setText(
           `${t("record_saved")}: ${result.id} — ${t("record_" + result.provenance.status)}`
         );
+        status.classList.remove("is-error");
+        status.classList.add("is-ok");
         // Keep durable identity visible, and prevent accidental duplicate submits.
         for (const field of Object.values(fields)) field.disabled = true;
         basis.disabled = true;
@@ -110,6 +198,7 @@ export class ResearchRecordCaptureModal extends Modal {
         status.setText(
           `${t("record_failed")}: ${error instanceof Error ? error.message : String(error)}`
         );
+        status.classList.add("is-error");
         submit.disabled = false;
       }
     };
@@ -131,61 +220,105 @@ export class ResearchRecordModal extends Modal {
   onOpen() {
     const el = this.contentEl;
     el.empty();
-    el.addClass("paperforge-record-modal");
+    el.addClass("paperforge-record-modal", "pf-record-modal-v2");
+    const isZh = getActiveLang(this.app) === "zh";
     const record = this.record;
-    el.createEl("h2", { text: record.id });
-    el.createEl("p", {
+
+    const head = el.createDiv({ cls: "pf-record-modal-head" });
+    head.createEl("h2", { cls: "pf-record-modal-title pf-tnum", text: record.id });
+    head.createEl("span", {
+      cls: `pf-badge-outline ${record.record_status === "corrected" ? "is-warn" : "is-done"}`,
       text: `${record.paper_id} — ${t("record_" + record.record_status)}`,
     });
-    for (const field of [
-      "excerpt",
-      "usage",
-      "context",
-      "section",
-      "note",
-    ] as const) {
-      el.createEl("h3", { text: t("record_" + field) });
-      el.createEl("p", { text: record[field] });
+
+    if (record.excerpt) {
+      const bq = el.createEl("blockquote", { cls: "pf-record-excerpt-quote" });
+      bq.createEl("p", { text: record.excerpt });
     }
-    el.createEl("p", { text: t("record_" + record.provenance.status) });
+
+    const detailGrid = el.createDiv({ cls: "pf-record-kv-list" });
+    for (const field of ["usage", "context", "section", "note"] as const) {
+      const val = String(record[field] || "").trim();
+      if (!val) continue;
+      const row = detailGrid.createDiv({ cls: "pf-record-kv-row" });
+      row.createEl("span", {
+        cls: "pf-record-kv-key",
+        text: t("record_" + field),
+      });
+      row.createEl("span", { cls: "pf-record-kv-val", text: val });
+    }
+
+    const provCard = el.createDiv({ cls: "pf-record-prov-card" });
+    provCard.createEl("div", {
+      cls: "pf-record-prov-status",
+      text: t("record_" + record.provenance.status),
+    });
     if (record.source) {
-      el.createEl("p", {
+      provCard.createEl("div", {
+        cls: "pf-record-prov-source pf-tnum",
         text: `${record.source.path} — ${t("record_page")}: ${record.source.physical_page}; ${t("record_printed")}: ${record.source.printed_page || "—"}`,
       });
     }
-    const details = el.createEl("details");
-    details.createEl("summary", { text: t("record_details") });
-    details.createEl("pre", {
-      text: JSON.stringify(
-        {
-          legacy_verified: record.verified,
-          source: record.source,
-          current_provenance: record.provenance,
-          corrections: record.corrections,
-        },
-        null,
-        2
-      ),
+
+    // Structured human-readable details (replaces raw JSON <pre> dump)
+    const details = el.createEl("details", { cls: "pf-record-meta-details" });
+    details.createEl("summary", {
+      cls: "pf-record-meta-summary",
+      text: t("record_details"),
     });
-    for (const correction of record.corrections) {
-      el.createEl("p", {
-        text: `${correction.id}: ${correction.correction} — ${correction.reason}`,
-      });
+    const provDl = details.createEl("dl", {
+      cls: "pf-record-prov-dl",
+      attr: { "data-pf-testid": "record-provenance-summary" },
+    });
+    const addDl = (k: string, v: string) => {
+      provDl.createEl("dt", { text: k });
+      provDl.createEl("dd", { cls: "pf-tnum", text: v || "—" });
+    };
+    addDl(isZh ? "溯源状态" : "Verification", t("record_" + record.provenance.status));
+    if (record.source) {
+      addDl(isZh ? "源文件" : "Source PDF", record.source.path);
+      addDl(isZh ? "物理页码" : "Physical page", String(record.source.physical_page));
+      addDl(isZh ? "依据方式" : "Basis", t("record_" + record.source.basis));
     }
+    addDl(
+      isZh ? "更正记录数" : "Corrections",
+      String(record.corrections?.length ?? 0)
+    );
+
+    if (record.corrections.length > 0) {
+      const corrList = el.createDiv({ cls: "pf-record-corrections" });
+      for (const correction of record.corrections) {
+        corrList.createEl("p", {
+          cls: "pf-record-correction-item",
+          text: `${correction.id}: ${correction.correction} — ${correction.reason}`,
+        });
+      }
+    }
+
     const status = el.createEl("p", {
+      cls: "pf-record-status",
       attr: { role: "status", "aria-live": "polite" },
     });
-    const parent = el.createEl("button", { text: t("record_parent") });
+
+    const actionRow = el.createDiv({ cls: "pf-record-actions-row" });
+    const parent = actionRow.createEl("button", {
+      cls: "pf-btn pf-btn-secondary",
+      type: "button",
+      text: t("record_parent"),
+    });
     parent.onclick = () => {
       this.openParent(record.paper_id);
       this.close();
     };
-    const source = el.createEl("button", { text: t("record_open_source") });
+    const source = actionRow.createEl("button", {
+      cls: "pf-btn pf-btn-secondary",
+      type: "button",
+      text: t("record_open_source"),
+    });
     source.onclick = async () => {
       source.disabled = true;
       try {
         const checked = await this.client.readingRecordSource(record);
-        // Prefer built-in Obsidian PDF annotator (supports external Zotero PDFs too).
         const pfPlugin = (
           this.app as unknown as {
             plugins?: { plugins?: Record<string, unknown> };
@@ -203,7 +336,6 @@ export class ResearchRecordModal extends Modal {
             page: checked.physical_page,
           });
         } else {
-          // The backend checks canonical paper, vault containment, current hash and physical bounds.
           await this.app.workspace.openLinkText(
             `${checked.path}#page=${checked.physical_page}`,
             "",
@@ -219,22 +351,33 @@ export class ResearchRecordModal extends Modal {
         source.disabled = false;
       }
     };
-    const form = el.createEl("form");
-    const correctionLabel = form.createEl("label", {
+
+    const form = el.createEl("form", { cls: "pf-record-form pf-record-correction-form" });
+    const correctionLabel = form.createEl("label", { cls: "pf-record-field" });
+    correctionLabel.createEl("span", {
+      cls: "pf-record-field-label",
       text: t("record_correction"),
     });
     const correction = correctionLabel.createEl("textarea", {
+      cls: "pf-record-textarea",
       attr: {
         name: "correction",
         required: "",
+        rows: "2",
         "aria-label": t("record_correction"),
       },
     });
-    const reasonLabel = form.createEl("label", { text: t("record_reason") });
+    const reasonLabel = form.createEl("label", { cls: "pf-record-field" });
+    reasonLabel.createEl("span", {
+      cls: "pf-record-field-label",
+      text: t("record_reason"),
+    });
     const reason = reasonLabel.createEl("input", {
+      cls: "pf-record-input",
       attr: { name: "reason", "aria-label": t("record_reason") },
     });
     const submit = form.createEl("button", {
+      cls: "pf-btn pf-btn-primary",
       text: t("record_append_correction"),
       attr: { type: "submit" },
     });

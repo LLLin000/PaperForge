@@ -1095,7 +1095,7 @@ def migrate_to_workspace(vault: Path, paths: dict) -> int:
     flat_notes: list[tuple[Path, str, str]] = []
     lit_root = paths.get("literature")
     if lit_root and lit_root.exists():
-        import stat as _stat
+        from paperforge.core.fs_safe import is_symlink_or_junction
 
         _conflict_re = re.compile(
             r"(?:\.sync-conflict-|conflicted copy|冲突副本|\bconflict\b.*\(\d+\))",
@@ -1103,11 +1103,7 @@ def migrate_to_workspace(vault: Path, paths: dict) -> int:
         )
 
         def _is_reparse(p: Path) -> bool:
-            try:
-                st = os.lstat(p)
-                return _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x0400)
-            except OSError:
-                return False
+            return is_symlink_or_junction(p)
 
         for note_path in safe_rglob(lit_root, suffix=".md", skip_dirs=LITERATURE_SKIP_DIRS):
             if note_path.name in ("fulltext.md", "deep-reading.md", "discussion.md"):

@@ -287,9 +287,10 @@ def test_rust_deleted_paper_no_resurrection_and_mcp_14_tools_with_index(tmp_path
     lines = [json.loads(line) for line in mcp_proc.stdout.splitlines() if line.strip()]
     tools_resp = next(m for m in lines if m.get("id") == 2)
     tools = tools_resp["result"]["tools"]
-    assert len(tools) == 15
+    assert len(tools) == 16
     by_name = {t["name"]: t for t in tools}
     assert "paperforge_related" in by_name
+    assert "paperforge_deep_read" in by_name
     assert by_name["paperforge_paper_board"]["annotations"]["readOnlyHint"] is True
     assert by_name["paperforge_job"]["annotations"]["readOnlyHint"] is False
     assert "index" in by_name["paperforge_job"]["inputSchema"]["properties"]["action"]["enum"]

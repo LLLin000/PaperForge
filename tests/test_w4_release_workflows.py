@@ -376,7 +376,7 @@ def test_w4_06_cross_paper_relations_and_bridge_evidence(tmp_path: Path) -> None
 
 
 def test_w4_07_agent_strict_annotate_and_mcp_15_tools_parity(tmp_path: Path) -> None:
-    """7. Strict agent annotation rejects unverified quotes and MCP catalog preserves 15 tools."""
+    """7. Strict agent annotation rejects unverified quotes and MCP catalog preserves 16 tools."""
     import pymupdf
 
     canonical_test_config(tmp_path)
@@ -424,13 +424,19 @@ def test_w4_07_agent_strict_annotate_and_mcp_15_tools_parity(tmp_path: Path) -> 
     assert len(res.get("rejected") or []) == 1
     assert len(list_annotations(tmp_path, "P_ANN")) == 1
 
-    # Verify Rust MCP tool catalog parity (15 tools including paperforge_related & paperforge_view_pdf)
+    # Verify Rust MCP tool catalog parity (16 tools including paperforge_related, paperforge_view_pdf & paperforge_deep_read)
     mcp_src = (Path(__file__).resolve().parents[1] / "crates" / "paperforge-daemon" / "src" / "mcp.rs").read_text(
         encoding="utf-8"
     )
     tool_names = set(re.findall(r'"name":\s*"(paperforge_[a-z0-9_]+)"', mcp_src))
-    assert len(tool_names) == 15
-    assert {"paperforge_search", "paperforge_related", "paperforge_view_pdf", "paperforge_brief"}.issubset(tool_names)
+    assert len(tool_names) == 16
+    assert {
+        "paperforge_search",
+        "paperforge_related",
+        "paperforge_view_pdf",
+        "paperforge_brief",
+        "paperforge_deep_read",
+    }.issubset(tool_names)
 
 
 def test_w4_08_deep_reading_and_paper_memory_card_lifecycle(tmp_path: Path) -> None:

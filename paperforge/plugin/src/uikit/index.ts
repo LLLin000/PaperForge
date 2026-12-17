@@ -8,3 +8,4 @@ export * from "./filter-bar";
 export * from "./context-menu";
 export * from "./scrub-number";
 export * from "./primitives";
+export { VirtualList, type VirtualListOptions } from "../views/virtual-list";

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -10,11 +11,45 @@ from pathlib import Path
 from paperforge.embedding.dim_detect import ensure_vec_tables
 from paperforge.embedding.providers import EmbeddingProvider, resolve_embedding_provider
 from paperforge.embedding.providers.openai_compatible import OpenAICompatibleProvider
+from paperforge.embedding.vectors import pack_float32_vector
 from paperforge.memory.db import ensure_vec_extension, get_connection, get_memory_db_path, open_live_reader
 from paperforge.memory.schema import ensure_schema
 from paperforge.retrieval.manifest import RETRIEVAL_POLICY_VERSION, compute_body_units_hash, compute_object_units_hash
 
 logger = logging.getLogger(__name__)
+
+
+def compute_text_sha256(text: str) -> str:
+    """Deterministic SHA-256 hex digest of an outbound embedding text."""
+    return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
+
+def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    try:
+        cols = {str(r[1]).lower() for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        return column.lower() in cols
+    except Exception:
+        return False
+
+
+def format_contextual_prefix(u: dict) -> str:
+    """Build Anthropic-style Contextual Retrieval header ``[Title | Year | Section]``.
+
+    Emitted whenever paper-level context (``paper_title`` or ``paper_year``) is
+    attached to the unit; omitted cleanly for bare synthetic unit dicts that lack
+    paper metadata so legacy unit fixtures stay unaffected.
+    """
+    title = str(u.get("paper_title") or u.get("title") or "").strip()
+    year = str(u.get("paper_year") or u.get("year") or "").strip()
+    if not title and not year:
+        return ""
+    section = str(u.get("section_path") or u.get("section_title") or "").strip()
+    if len(title) > 160:
+        title = title[:157].rstrip() + "..."
+    parts = [p for p in (title, year, section) if p]
+    if not parts:
+        return ""
+    return "[" + " | ".join(parts) + "]"
 
 
 @dataclass
@@ -130,9 +165,12 @@ def object_outbound_text(u: dict) -> str:
     """Exact outbound text sent to the provider for one object unit.
 
     Single source of truth shared by payload prep and reuse comparison —
-    reuse compares stored text against THIS, never a reconstruction.
+    reuse compares stored text/hash against THIS, never a reconstruction.
+    Prepends ``[Title | Year | Section]`` contextual retrieval prefix when
+    paper metadata is attached.
     """
-    return "\n".join(
+    prefix = format_contextual_prefix(u)
+    body = "\n".join(
         x
         for x in [
             u.get("object_label", ""),
@@ -141,11 +179,22 @@ def object_outbound_text(u: dict) -> str:
         ]
         if x
     )
+    if prefix and body:
+        return f"{prefix}\n{body}"
+    return body or prefix
 
 
 def body_outbound_text(u: dict) -> str:
-    """Exact outbound text sent to the provider for one body unit."""
-    return u.get("unit_text", "")
+    """Exact outbound text sent to the provider for one body unit.
+
+    Prepends ``[Title | Year | Section]`` contextual retrieval prefix when
+    paper metadata is attached.
+    """
+    prefix = format_contextual_prefix(u)
+    body = str(u.get("unit_text", "") or "")
+    if prefix and body:
+        return f"{prefix}\n{body}"
+    return body or prefix
 
 
 _REUSE_META_COLS = {
@@ -188,10 +237,15 @@ def read_stored_unit_rows(
             except Exception:
                 continue
         return out
+    has_sha = _table_has_column(conn, meta_table, "text_sha256")
+    select_cols = (
+        "rowid, unit_id, text, text_sha256, retrieval_policy_version"
+        if has_sha
+        else "rowid, unit_id, text, '' AS text_sha256, retrieval_policy_version"
+    )
     try:
         rows = conn.execute(
-            f"SELECT rowid, unit_id, text, retrieval_policy_version FROM {meta_table}"
-            " WHERE paper_id=?",
+            f"SELECT {select_cols} FROM {meta_table} WHERE paper_id=?",
             (paper_id,),
         ).fetchall()
     except Exception:
@@ -202,11 +256,46 @@ def read_stored_unit_rows(
             out[str(r["unit_id"])] = {
                 "rowid": r["rowid"],
                 "text": r["text"],
+                "text_sha256": r["text_sha256"] or "",
                 "retrieval_policy_version": r["retrieval_policy_version"],
             }
         except Exception:
             continue
     return out
+
+
+def _stored_embedding_valid_fast(
+    conn: sqlite3.Connection, collection_name: str, rowid: int, expected_dim: int
+) -> bool:
+    """Check that a stored vector row exists with valid binary/JSON length without unpacking floats."""
+    if collection_name not in _VEC_TABLE_MAP:
+        return False
+    vec_table, _ = _VEC_TABLE_MAP[collection_name]
+    try:
+        row = conn.execute(
+            f'SELECT embedding FROM "{vec_table}" WHERE rowid=?', (rowid,)
+        ).fetchone()
+    except Exception:
+        return False
+    if not row or row[0] is None:
+        return False
+    raw = row[0]
+    if isinstance(raw, (bytes, bytearray)):
+        n_bytes = len(raw)
+        if n_bytes == 0 or (n_bytes % 4) != 0:
+            return False
+        if expected_dim and n_bytes != expected_dim * 4:
+            return False
+        return True
+    try:
+        vec = json.loads(raw)
+        if not isinstance(vec, list) or not vec:
+            return False
+        if expected_dim and len(vec) != expected_dim:
+            return False
+        return True
+    except Exception:
+        return False
 
 
 def read_stored_embedding(
@@ -236,21 +325,22 @@ def read_stored_embedding(
 
 
 def split_payload_for_reuse(
-    payload: EmbeddingPayload, conn: sqlite3.Connection, *, expected_dim: int = 0
+    payload: EmbeddingPayload,
+    conn: sqlite3.Connection,
+    *,
+    expected_dim: int = 0,
+    decode_vectors: bool = True,
 ) -> tuple[EncodedPayload | None, EmbeddingPayload | None, list[str]]:
     """Split one payload into reusable vs must-encode units.
 
-    Reuse requires ALL of: identical outbound text, identical preprocessing
-    policy version, finite stored embedding, matching dimension (when known).
-    Anything else fails closed to must-encode. Pure function over the
-    caller-owned connection — no commit, no delete.
+    Reuse requires ALL of: identical outbound text (via ``text_sha256`` or legacy
+    ``text`` column), identical preprocessing policy version, finite stored
+    embedding, matching dimension (when known). Anything else fails closed to
+    must-encode. Pure function over the caller-owned connection — no commit, no
+    delete.
 
-    The whole-payload unit hash is deliberately NOT compared per unit: it
-    fingerprints the entire unit set, so any sibling add/remove/change would
-    void every unit's reuse. Set membership is covered by the removed list;
-    content identity is covered by the exact-text match. Model/endpoint
-    identity is a caller precondition (the live build only reuses on a
-    compatible substrate; anything else routes through shadow).
+    When ``decode_vectors=False``, callers that do not need ``reuse_encoded``
+    avoid unpacking every unchanged float32 vector into Python lists.
 
     Returns (reuse_encoded, pending_payload, removed_unit_ids).
     """
@@ -268,7 +358,12 @@ def split_payload_for_reuse(
             pending_idx.append(i)
             continue
         meta = payload.metadatas[i]
-        if s.get("text") != payload.texts[i]:
+        stored_sha = str(s.get("text_sha256") or "")
+        if stored_sha:
+            if stored_sha != compute_text_sha256(payload.texts[i]):
+                pending_idx.append(i)
+                continue
+        elif s.get("text") != payload.texts[i]:
             pending_idx.append(i)
             continue
         # Legacy fulltext has no policy column (stored None): exact-text +
@@ -276,6 +371,14 @@ def split_payload_for_reuse(
         # also match the preprocessing policy version.
         if _policy_col is not None and s.get("retrieval_policy_version") != meta.get("retrieval_policy_version"):
             pending_idx.append(i)
+            continue
+        if not decode_vectors:
+            if not _stored_embedding_valid_fast(
+                conn, payload.collection_name, s["rowid"], expected_dim
+            ):
+                pending_idx.append(i)
+                continue
+            reuse_idx.append(i)
             continue
         vec = read_stored_embedding(conn, payload.collection_name, s["rowid"])
         if vec is None:
@@ -292,7 +395,7 @@ def split_payload_for_reuse(
         reuse_idx.append(i)
         reuse_vecs.append([float(x) for x in vec])
     reuse: EncodedPayload | None = None
-    if reuse_idx:
+    if reuse_idx and decode_vectors:
         reuse = EncodedPayload(
             collection_name=payload.collection_name,
             texts=[payload.texts[i] for i in reuse_idx],
@@ -489,38 +592,72 @@ def write_encoded_payload_to_conn(conn: sqlite3.Connection, encoded: EncodedPayl
         raise ValueError(f"Unknown collection name: {name}")
 
     vec_table, meta_table = _VEC_TABLE_MAP[name]
+    has_text_sha = (
+        meta_table in ("vec_body_meta", "vec_objects_meta")
+        and _table_has_column(conn, meta_table, "text_sha256")
+    )
 
     for i, embedding in enumerate(encoded.embeddings):
-        embedding_json = json.dumps(embedding)
-        cur = conn.execute(f"INSERT INTO {vec_table}(embedding) VALUES (?)", [embedding_json])
+        embedding_blob = pack_float32_vector(embedding)
+        cur = conn.execute(f"INSERT INTO {vec_table}(embedding) VALUES (?)", [embedding_blob])
         rowid = cur.lastrowid
         meta = encoded.metadatas[i]
         if meta_table == "vec_body_meta":
-            conn.execute(
-                f"INSERT INTO {meta_table}(rowid, paper_id, chunk_index, unit_id, text, body_units_hash, retrieval_policy_version) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [
-                    rowid,
-                    meta.get("paper_id", ""),
-                    meta.get("chunk_index", i),
-                    meta.get("unit_id", ""),
-                    encoded.texts[i],
-                    meta.get("body_units_hash"),
-                    meta.get("retrieval_policy_version"),
-                ],
-            )
+            if has_text_sha:
+                conn.execute(
+                    f"INSERT INTO {meta_table}(rowid, paper_id, chunk_index, unit_id, text, text_sha256, body_units_hash, retrieval_policy_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        rowid,
+                        meta.get("paper_id", ""),
+                        meta.get("chunk_index", i),
+                        meta.get("unit_id", ""),
+                        "",
+                        compute_text_sha256(encoded.texts[i]),
+                        meta.get("body_units_hash"),
+                        meta.get("retrieval_policy_version"),
+                    ],
+                )
+            else:
+                conn.execute(
+                    f"INSERT INTO {meta_table}(rowid, paper_id, chunk_index, unit_id, text, body_units_hash, retrieval_policy_version) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        rowid,
+                        meta.get("paper_id", ""),
+                        meta.get("chunk_index", i),
+                        meta.get("unit_id", ""),
+                        encoded.texts[i],
+                        meta.get("body_units_hash"),
+                        meta.get("retrieval_policy_version"),
+                    ],
+                )
         elif meta_table == "vec_objects_meta":
-            conn.execute(
-                f"INSERT INTO {meta_table}(rowid, paper_id, chunk_index, unit_id, text, object_units_hash, retrieval_policy_version) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [
-                    rowid,
-                    meta.get("paper_id", ""),
-                    meta.get("chunk_index", i),
-                    meta.get("unit_id", ""),
-                    encoded.texts[i],
-                    meta.get("object_units_hash"),
-                    meta.get("retrieval_policy_version"),
-                ],
-            )
+            if has_text_sha:
+                conn.execute(
+                    f"INSERT INTO {meta_table}(rowid, paper_id, chunk_index, unit_id, text, text_sha256, object_units_hash, retrieval_policy_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        rowid,
+                        meta.get("paper_id", ""),
+                        meta.get("chunk_index", i),
+                        meta.get("unit_id", ""),
+                        "",
+                        compute_text_sha256(encoded.texts[i]),
+                        meta.get("object_units_hash"),
+                        meta.get("retrieval_policy_version"),
+                    ],
+                )
+            else:
+                conn.execute(
+                    f"INSERT INTO {meta_table}(rowid, paper_id, chunk_index, unit_id, text, object_units_hash, retrieval_policy_version) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        rowid,
+                        meta.get("paper_id", ""),
+                        meta.get("chunk_index", i),
+                        meta.get("unit_id", ""),
+                        encoded.texts[i],
+                        meta.get("object_units_hash"),
+                        meta.get("retrieval_policy_version"),
+                    ],
+                )
         else:
             conn.execute(
                 f"INSERT INTO {meta_table}(rowid, paper_id, chunk_index, text) VALUES (?, ?, ?, ?)",
@@ -588,12 +725,21 @@ def embed_body_units(vault: Path, zotero_key: str, body_units: list[dict]) -> in
     return len(body_units)
 
 
-def get_body_units_for_embedding(vault: Path, key: str) -> list[dict]:
-    """Read indexable body_units from paperforge.db for a paper."""
-    db_path = get_memory_db_path(vault)
-    if not db_path.exists():
-        return []
-    with open_live_reader(vault, db_path) as conn:
+def _query_body_units_for_embedding(conn: sqlite3.Connection, key: str) -> list[dict]:
+    try:
+        rows = conn.execute(
+            """SELECT bu.unit_id, bu.paper_id, bu.section_path, bu.section_level,
+                      bu.section_title, bu.unit_text, bu.unit_kind, bu.part_ordinal,
+                      bu.page_span_json, bu.token_estimate,
+                      COALESCE(p.title, '') AS paper_title,
+                      COALESCE(p.year, '') AS paper_year
+               FROM body_units bu
+               LEFT JOIN papers p ON p.zotero_key = bu.paper_id
+               WHERE bu.paper_id=? AND bu.indexable=1
+               ORDER BY bu.unit_id""",
+            (key,),
+        ).fetchall()
+    except sqlite3.OperationalError:
         rows = conn.execute(
             """SELECT unit_id, paper_id, section_path, section_level,
                       section_title, unit_text, unit_kind, part_ordinal,
@@ -603,15 +749,37 @@ def get_body_units_for_embedding(vault: Path, key: str) -> list[dict]:
                ORDER BY unit_id""",
             (key,),
         ).fetchall()
-        return [dict(r) for r in rows]
+    return [dict(r) for r in rows]
 
 
-def get_object_units_for_embedding(vault: Path, key: str) -> list[dict]:
-    """Fetch object_units from the memory DB for a given paper."""
+def get_body_units_for_embedding(
+    vault: Path, key: str, *, conn: sqlite3.Connection | None = None
+) -> list[dict]:
+    """Read indexable body_units from paperforge.db for a paper (with paper title/year context)."""
+    if conn is not None:
+        return _query_body_units_for_embedding(conn, key)
     db_path = get_memory_db_path(vault)
     if not db_path.exists():
         return []
-    with open_live_reader(vault, db_path) as conn:
+    with open_live_reader(vault, db_path) as rconn:
+        return _query_body_units_for_embedding(rconn, key)
+
+
+def _query_object_units_for_embedding(conn: sqlite3.Connection, key: str) -> list[dict]:
+    try:
+        rows = conn.execute(
+            """SELECT ou.unit_id, ou.paper_id, ou.section_path,
+                      ou.object_kind, ou.object_label, ou.caption_text, ou.nearby_body_text,
+                      ou.page_span_json, ou.token_estimate,
+                      COALESCE(p.title, '') AS paper_title,
+                      COALESCE(p.year, '') AS paper_year
+               FROM object_units ou
+               LEFT JOIN papers p ON p.zotero_key = ou.paper_id
+               WHERE ou.paper_id=? AND ou.indexable=1
+               ORDER BY ou.unit_id""",
+            (key,),
+        ).fetchall()
+    except sqlite3.OperationalError:
         rows = conn.execute(
             """SELECT unit_id, paper_id, section_path,
                       object_kind, object_label, caption_text, nearby_body_text,
@@ -621,7 +789,20 @@ def get_object_units_for_embedding(vault: Path, key: str) -> list[dict]:
                ORDER BY unit_id""",
             (key,),
         ).fetchall()
-        return [dict(r) for r in rows]
+    return [dict(r) for r in rows]
+
+
+def get_object_units_for_embedding(
+    vault: Path, key: str, *, conn: sqlite3.Connection | None = None
+) -> list[dict]:
+    """Fetch object_units from the memory DB for a given paper (with paper title/year context)."""
+    if conn is not None:
+        return _query_object_units_for_embedding(conn, key)
+    db_path = get_memory_db_path(vault)
+    if not db_path.exists():
+        return []
+    with open_live_reader(vault, db_path) as rconn:
+        return _query_object_units_for_embedding(rconn, key)
 
 
 def embed_object_units(vault: Path, zotero_key: str, object_units: list[dict]) -> int:

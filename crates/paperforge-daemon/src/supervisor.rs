@@ -4,7 +4,7 @@
 use crate::config_ops::{pf_err, strip_verbatim_prefix, PF_VERSION};
 use crate::platform::{
     atomic_write_bytes, attach_child_to_job, configure_worker_command, current_ppid, is_pid_alive,
-    kill_pid_tree, kill_process_tree, now_unix_secs, process_rss_bytes,
+    kill_pid_tree, kill_process_tree, now_unix_secs, process_rss_bytes, MutexRecoverExt,
 };
 use crate::query_ops::{open_readonly_db, read_state_seq, resolve_engine_dir};
 use serde_json::{json, Value};
@@ -456,14 +456,14 @@ fn spawn_supervised_stderr_drain(
         for line in reader.lines().map_while(Result::ok) {
             if line.trim_start().starts_with("PF_PROGRESS:") {
                 let (last_cur, last_tot) = {
-                    let j = job.lock().unwrap();
+                    let j = job.lock_recover();
                     (j.current, j.total)
                 };
                 if let Some(ev) = parse_pf_progress_line(&line, last_cur, last_tot) {
                     let should_emit = ev.phase != last_phase
                         || last_emit.map_or(true, |t| t.elapsed() >= Duration::from_millis(120));
                     let snap = {
-                        let mut j = job.lock().unwrap();
+                        let mut j = job.lock_recover();
                         j.phase = ev.phase.clone();
                         j.current = ev.current;
                         j.total = ev.total;
@@ -483,7 +483,7 @@ fn spawn_supervised_stderr_drain(
                     continue;
                 }
             }
-            let mut j = job.lock().unwrap();
+            let mut j = job.lock_recover();
             append_stderr_tail(&mut j.stderr_tail, &line, 8000);
         }
     })
@@ -633,7 +633,7 @@ impl NativeControlDaemon {
         if let Some(t) = caller_trace.map(str::trim).filter(|s| !s.is_empty()) {
             return t.to_string();
         }
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_recover();
         g.trace_counter += 1;
         format!("tr_{}_{}", std::process::id(), g.trace_counter)
     }
@@ -669,7 +669,7 @@ impl NativeControlDaemon {
 
     pub fn emit_push(&self, event: &str, vault: Option<&str>, data: Value) {
         let (seq, sink) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             g.event_seq += 1;
             (g.event_seq, g.push_sink.clone())
         };
@@ -714,34 +714,53 @@ impl NativeControlDaemon {
         let vkey = Self::norm_vault(vault);
         let (seq, _) = read_state_seq(vault);
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             if let Some(pos) = g.vault_lru.iter().position(|e| e.vault_key == vkey) {
                 if g.vault_lru[pos].last_seq == seq {
-                    let mut entry = g.vault_lru.remove(pos).unwrap();
-                    entry.hits += 1;
-                    entry.last_access = Instant::now();
-                    let cloned = entry.clone();
-                    g.vault_lru.push_back(entry);
-                    return cloned;
+                    if let Some(mut entry) = g.vault_lru.remove(pos) {
+                        entry.hits += 1;
+                        entry.last_access = Instant::now();
+                        let cloned = entry.clone();
+                        g.vault_lru.push_back(entry);
+                        return cloned;
+                    }
                 }
             }
         }
 
         let (ws_map, ocr_counts) = Self::query_bounded_sqlite(vault);
         let (out_entry, prev_seq) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             if let Some(pos) = g.vault_lru.iter().position(|e| e.vault_key == vkey) {
-                let mut entry = g.vault_lru.remove(pos).unwrap();
-                let prev = entry.last_seq;
-                entry.misses += 1;
-                entry.last_seq = seq;
-                entry.workspace_map = ws_map;
-                entry.ocr_salvage_counts = ocr_counts;
-                entry.refreshed_at = now_unix_secs();
-                entry.last_access = Instant::now();
-                let cloned = entry.clone();
-                g.vault_lru.push_back(entry);
-                (cloned, Some(prev))
+                if let Some(mut entry) = g.vault_lru.remove(pos) {
+                    let prev = entry.last_seq;
+                    entry.misses += 1;
+                    entry.last_seq = seq;
+                    entry.workspace_map = ws_map;
+                    entry.ocr_salvage_counts = ocr_counts;
+                    entry.refreshed_at = now_unix_secs();
+                    entry.last_access = Instant::now();
+                    let cloned = entry.clone();
+                    g.vault_lru.push_back(entry);
+                    (cloned, Some(prev))
+                } else {
+                    while g.vault_lru.len() >= MAX_CACHED_VAULTS {
+                        g.vault_lru.pop_front();
+                    }
+                    let entry = VaultCacheEntry {
+                        vault_key: vkey.clone(),
+                        last_seq: seq,
+                        workspace_map: ws_map,
+                        ocr_salvage_counts: ocr_counts,
+                        hits: 0,
+                        misses: 1,
+                        refreshed_at: now_unix_secs(),
+                        last_access: Instant::now(),
+                    };
+                    let cloned = entry.clone();
+                    g.vault_lru.push_back(entry);
+                    (cloned, None)
+                }
             } else {
                 while g.vault_lru.len() >= MAX_CACHED_VAULTS {
                     g.vault_lru.pop_front();
@@ -801,18 +820,19 @@ impl NativeControlDaemon {
         let vkey = Self::norm_vault(vault);
         let fp = crate::query_ops::base_snapshot_fingerprint(vault);
         let cur_epoch = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             let ep = *g.verify_epochs.get(&vkey).unwrap_or(&0);
             if let Some(pos) = g
                 .base_snapshot_cache
                 .iter()
                 .position(|c| c.vault_key == vkey && c.fingerprint == fp && c.verify_epoch == ep)
             {
-                let mut entry = g.base_snapshot_cache.remove(pos).unwrap();
-                entry.last_access = Instant::now();
-                let res = entry.payload.clone();
-                g.base_snapshot_cache.push_back(entry);
-                return res;
+                if let Some(mut entry) = g.base_snapshot_cache.remove(pos) {
+                    entry.last_access = Instant::now();
+                    let res = entry.payload.clone();
+                    g.base_snapshot_cache.push_back(entry);
+                    return res;
+                }
             }
             ep
         };
@@ -820,7 +840,7 @@ impl NativeControlDaemon {
         let fresh = (rc, out, err);
         let mut spawn_bg = false;
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             if let Some(pos) = g
                 .base_snapshot_cache
                 .iter()
@@ -878,14 +898,14 @@ impl NativeControlDaemon {
                         processed += 1;
                         if processed % 50 == 0 {
                             cache.flush_writes();
-                            let mut g = inner.lock().unwrap();
+                            let mut g = inner.lock_recover();
                             let ep = g.verify_epochs.entry(vk.clone()).or_insert(0);
                             *ep += 1;
                             g.base_snapshot_cache.retain(|c| c.vault_key != vk);
                         }
                     }
                     cache.flush_writes();
-                    let mut g = inner.lock().unwrap();
+                    let mut g = inner.lock_recover();
                     let ep = g.verify_epochs.entry(vk.clone()).or_insert(0);
                     *ep += 1;
                     g.base_snapshot_cache.retain(|c| c.vault_key != vk);
@@ -896,7 +916,7 @@ impl NativeControlDaemon {
     }
 
     pub fn invalidate_vault(&self, vault: Option<&Path>) -> usize {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_recover();
         if let Some(v) = vault {
             let vkey = Self::norm_vault(v);
             g.base_snapshot_cache.retain(|c| c.vault_key != vkey);
@@ -916,7 +936,7 @@ impl NativeControlDaemon {
     pub fn trim_idle_memory(&self, idle_secs: f64) -> Value {
         let mut evicted = 0usize;
         if idle_secs >= 120.0 {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             if g.active_jobs.is_empty() {
                 let before = g.vault_lru.len();
                 g.vault_lru
@@ -945,7 +965,7 @@ impl NativeControlDaemon {
         };
         let tid = self.next_trace_id(trace_id);
         let notice = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             g.notice_counter += 1;
             let nid = format!("ntc_{}_{}", std::process::id(), g.notice_counter);
             let n = json!({
@@ -974,7 +994,7 @@ impl NativeControlDaemon {
 
     pub fn list_notices(&self, vault: Option<&Path>, include_acked: bool) -> Vec<Value> {
         let vkey = vault.map(Self::norm_vault);
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock_recover();
         g.notices
             .iter()
             .filter(|n| {
@@ -993,7 +1013,7 @@ impl NativeControlDaemon {
     }
 
     pub fn ack_notice(&self, notice_id: &str) -> bool {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_recover();
         for n in g.notices.iter_mut() {
             if n.get("notice_id").and_then(|v| v.as_str()) == Some(notice_id) {
                 if let Some(obj) = n.as_object_mut() {
@@ -1008,8 +1028,7 @@ impl NativeControlDaemon {
     pub fn has_exclusive_barrier(&self, vault: &Path) -> Option<String> {
         let vkey = Self::norm_vault(vault);
         self.inner
-            .lock()
-            .unwrap()
+            .lock_recover()
             .exclusive_barriers
             .get(&vkey)
             .cloned()
@@ -1018,13 +1037,13 @@ impl NativeControlDaemon {
     pub fn acquire_exclusive_barrier(&self, vault: &Path, reason: &str) {
         let vkey = Self::norm_vault(vault);
         let (to_cancel, delegated_to_reap): (Vec<String>, Vec<u32>) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             g.exclusive_barriers.insert(vkey.clone(), reason.to_string());
             let jobs = g
                 .active_jobs
                 .iter()
                 .filter_map(|(jid, job_arc)| {
-                    let j = job_arc.lock().unwrap();
+                    let j = job_arc.lock_recover();
                     if j.vault == vkey && !j.status.is_terminal() {
                         Some(jid.clone())
                     } else {
@@ -1053,7 +1072,7 @@ impl NativeControlDaemon {
                 }
                 thread::sleep(Duration::from_millis(40));
             }
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             for pid in delegated_to_reap {
                 g.delegated_pids.remove(&pid);
             }
@@ -1062,7 +1081,7 @@ impl NativeControlDaemon {
 
     pub fn release_exclusive_barrier(&self, vault: &Path) {
         let vkey = Self::norm_vault(vault);
-        self.inner.lock().unwrap().exclusive_barriers.remove(&vkey);
+        self.inner.lock_recover().exclusive_barriers.remove(&vkey);
         self.write_heartbeat(vault);
     }
 
@@ -1126,9 +1145,9 @@ impl NativeControlDaemon {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let runtime_child_pid = Arc::new(AtomicU32::new(0));
         let (job_id, job_arc) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             for active in g.active_jobs.values() {
-                let aj = active.lock().unwrap();
+                let aj = active.lock_recover();
                 if aj.kind.starts_with("runtime.") && aj.status == JobStatus::Running {
                     return json!({
                         "accepted": true,
@@ -1170,7 +1189,7 @@ impl NativeControlDaemon {
             (jid, rec)
         };
 
-        let snap = job_arc.lock().unwrap().to_json();
+        let snap = job_arc.lock_recover().to_json();
         self.emit_push("task.updated", Some(&vkey), snap.clone());
 
         let daemon_clone = self.clone();
@@ -1189,7 +1208,7 @@ impl NativeControlDaemon {
                 Some(rpid_worker.as_ref()),
                 |phase, cur, tot| {
                     let ev_snap = {
-                        let mut j = job_worker.lock().unwrap();
+                        let mut j = job_worker.lock_recover();
                         if !j.status.is_terminal() {
                             j.phase = phase.to_string();
                             j.current = cur;
@@ -1202,7 +1221,7 @@ impl NativeControlDaemon {
             );
 
             let (final_status, err_msg, final_snap) = {
-                let mut j = job_worker.lock().unwrap();
+                let mut j = job_worker.lock_recover();
                 j.finished_at = Some(now_unix_secs());
                 match res {
                     Ok(_) if !cf_worker.load(Ordering::SeqCst) && j.status != JobStatus::Cancelling => {
@@ -1232,7 +1251,7 @@ impl NativeControlDaemon {
             };
 
             {
-                let mut g = daemon_clone.inner.lock().unwrap();
+                let mut g = daemon_clone.inner.lock_recover();
                 g.active_jobs.remove(&job_id);
                 if g.recent_jobs.len() >= MAX_RECENT_JOBS {
                     g.recent_jobs.pop_front();
@@ -1282,7 +1301,7 @@ impl NativeControlDaemon {
     /// Live raster-capable jobs across all vaults (aggregate pixel-byte
     /// reservation, not RSS).
     pub fn active_raster_jobs(&self) -> usize {
-        Self::count_active_raster_locked(&self.inner.lock().unwrap().active_jobs)
+        Self::count_active_raster_locked(&self.inner.lock_recover().active_jobs)
     }
 
     pub fn submit_structure_rebuild(&self, vault: &Path, key: &str, lazy: bool) -> Value {
@@ -1294,7 +1313,7 @@ impl NativeControlDaemon {
         let cd_key = format!("{}::{}", vkey, clean_key);
         let now = now_unix_secs() as u64;
         {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_recover();
             if lazy {
                 if let Some(&prev) = g.lazy_structure_cooldowns.get(&cd_key) {
                     if now.saturating_sub(prev) < 1800 {
@@ -1302,7 +1321,7 @@ impl NativeControlDaemon {
                     }
                 }
                 for active in g.active_jobs.values() {
-                    let aj = active.lock().unwrap();
+                    let aj = active.lock_recover();
                     if aj.vault == vkey
                         && matches!(aj.status, JobStatus::Queued | JobStatus::Running)
                         && matches!(aj.kind.as_str(), "ocr" | "index" | "upgrade.heal")
@@ -1332,7 +1351,7 @@ impl NativeControlDaemon {
             false,
         );
         if result["accepted"] == true {
-            self.inner.lock().unwrap().lazy_structure_cooldowns.insert(cd_key, now);
+            self.inner.lock_recover().lazy_structure_cooldowns.insert(cd_key, now);
         }
         result
     }
@@ -1369,7 +1388,7 @@ impl NativeControlDaemon {
         let trace_id = self.next_trace_id(None);
 
         let (job_id, job_arc) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             if let Some(barrier) = g.exclusive_barriers.get(&vkey) {
                 return json!({
                     "accepted": false,
@@ -1384,7 +1403,7 @@ impl NativeControlDaemon {
             let mut pipeline_conflict: Option<Value> = None;
             let mut coalesced: Option<(Value, Option<String>)> = None;
             for active in g.active_jobs.values() {
-                let aj = active.lock().unwrap();
+                let aj = active.lock_recover();
                 let same_bucket = aj.vault == vkey
                     && aj.kind == kind
                     && (kind == "upgrade.heal" || aj.scope_key == scope_key)
@@ -1489,7 +1508,7 @@ impl NativeControlDaemon {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = self.inner.lock_recover();
                 g.active_jobs.remove(&job_id);
                 return json!({ "accepted": false, "reason": "spawn_failed", "error": e.to_string() });
             }
@@ -1499,7 +1518,7 @@ impl NativeControlDaemon {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let snap = {
-            let mut j = job_arc.lock().unwrap();
+            let mut j = job_arc.lock_recover();
             let _ = j.transition(JobStatus::Running);
             j.pid = Some(child.id());
             j.child = Some(child);
@@ -1538,7 +1557,7 @@ impl NativeControlDaemon {
                         continue;
                     }
                     let (v_str, snap_ev) = {
-                        let mut j = job_out.lock().unwrap();
+                        let mut j = job_out.lock_recover();
                         if let Some(c) = ev.get("current").and_then(|v| v.as_i64()) {
                             j.current = c;
                         }
@@ -1567,7 +1586,7 @@ impl NativeControlDaemon {
             }
 
             let rc = {
-                let mut child_opt = job_out.lock().unwrap().child.take();
+                let mut child_opt = job_out.lock_recover().child.take();
                 if let Some(ref mut c) = child_opt {
                     c.wait().ok().and_then(|s| s.code()).unwrap_or(1)
                 } else {
@@ -1576,7 +1595,7 @@ impl NativeControlDaemon {
             };
 
             let (vault_str, kind_str, final_status, err_msg, final_snap) = {
-                let mut j = job_out.lock().unwrap();
+                let mut j = job_out.lock_recover();
                 j.exit_code = Some(rc);
                 j.finished_at = Some(now_unix_secs());
                 if !j.status.is_terminal() {
@@ -1599,7 +1618,7 @@ impl NativeControlDaemon {
             };
 
             let followup_prio = {
-                let mut g = daemon_clone.inner.lock().unwrap();
+                let mut g = daemon_clone.inner.lock_recover();
                 g.active_jobs.remove(&job_id);
                 if g.recent_jobs.len() >= MAX_RECENT_JOBS {
                     g.recent_jobs.pop_front();
@@ -1638,7 +1657,7 @@ impl NativeControlDaemon {
             if final_status == JobStatus::Failed {
                 if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
                     {
-                        let mut g = daemon_clone.inner.lock().unwrap();
+                        let mut g = daemon_clone.inner.lock_recover();
                         let cnt = g.auto_embed_failures.entry(vault_str.clone()).or_insert(0);
                         *cnt = cnt.saturating_add(1);
                     }
@@ -1654,7 +1673,7 @@ impl NativeControlDaemon {
                 );
             } else if final_status == JobStatus::Succeeded {
                 if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
-                    daemon_clone.inner.lock().unwrap().auto_embed_failures.insert(vault_str.clone(), 0);
+                    daemon_clone.inner.lock_recover().auto_embed_failures.insert(vault_str.clone(), 0);
                     daemon_clone.clear_auto_embed_error(&v_path);
                     if kind_str == "embed" {
                         let db_p = resolve_engine_dir(&v_path).join("indexes").join("paperforge.db");
@@ -1665,8 +1684,7 @@ impl NativeControlDaemon {
                             let ep = Self::resolve_local_model_spec(Some(&v_path)).endpoint;
                             daemon_clone
                                 .inner
-                                .lock()
-                                .unwrap()
+                                .lock_recover()
                                 .auto_embed_settled
                                 .insert(vault_str.clone(), (elig, emb, stale, ep));
                         }
@@ -1702,7 +1720,7 @@ impl NativeControlDaemon {
                 && matches!(kind_str.as_str(), "ocr" | "ocr.rebuild_structure" | "index" | "sync" | "upgrade.heal")
             {
                 let was_deferred = {
-                    let mut g = daemon_clone.inner.lock().unwrap();
+                    let mut g = daemon_clone.inner.lock_recover();
                     let had = g.deferred_auto_embed.remove(&vault_str);
                     if had {
                         g.auto_embed_cooldowns.remove(&vault_str);
@@ -1756,7 +1774,7 @@ impl NativeControlDaemon {
         let plan_token_digest = extract_plan_token_digest(&argv);
 
         let (job_id, job_arc) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             // Deduplicate concurrent duplicate clicks while an identical authorized
             // plan is actively executing. Once settled, a new explicit user request
             // may legitimately re-verify and run again (plan_token is a plan integrity
@@ -1795,7 +1813,7 @@ impl NativeControlDaemon {
             // Streams and background jobs share the writer gate, including
             // cancellation while the old process is still unwinding.
             for active in g.active_jobs.values() {
-                let j = active.lock().unwrap();
+                let j = active.lock_recover();
                 if j.vault == vkey && !j.status.is_terminal() && pipeline_kinds_conflict(&kind, &j.kind) {
                     return json!({
                         "accepted":false, "reason":"pipeline_job_conflict", "trace_id":trace_id,
@@ -1862,7 +1880,7 @@ impl NativeControlDaemon {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = self.inner.lock_recover();
                 g.active_jobs.remove(&job_id);
                 return json!({
                     "accepted": false,
@@ -1877,7 +1895,7 @@ impl NativeControlDaemon {
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let snap = {
-            let mut j = job_arc.lock().unwrap();
+            let mut j = job_arc.lock_recover();
             let _ = j.transition(JobStatus::Running);
             j.pid = Some(child.id());
             j.child = Some(child);
@@ -1944,7 +1962,7 @@ impl NativeControlDaemon {
                         }
                     }
                     let (v_str, snap_ev) = {
-                        let mut j = job_out.lock().unwrap();
+                        let mut j = job_out.lock_recover();
                         if let Some(c) = ev.get("current").and_then(|v| v.as_i64()) {
                             j.current = c;
                         }
@@ -1973,7 +1991,7 @@ impl NativeControlDaemon {
             }
 
             let rc = {
-                let mut child_opt = job_out.lock().unwrap().child.take();
+                let mut child_opt = job_out.lock_recover().child.take();
                 if let Some(ref mut c) = child_opt {
                     c.wait().ok().and_then(|s| s.code()).unwrap_or(1)
                 } else {
@@ -1985,7 +2003,7 @@ impl NativeControlDaemon {
             }
 
             let (vault_str, kind_str, final_status, err_msg, stderr_full, final_snap) = {
-                let mut j = job_out.lock().unwrap();
+                let mut j = job_out.lock_recover();
                 j.exit_code = Some(rc);
                 j.finished_at = Some(now_unix_secs());
                 if !j.status.is_terminal() {
@@ -2018,7 +2036,7 @@ impl NativeControlDaemon {
             }
 
             {
-                let mut g = daemon_clone.inner.lock().unwrap();
+                let mut g = daemon_clone.inner.lock_recover();
                 g.active_jobs.remove(&jid_out);
                 if g.recent_jobs.len() >= MAX_RECENT_JOBS {
                     g.recent_jobs.pop_front();
@@ -2062,7 +2080,7 @@ impl NativeControlDaemon {
             if final_status == JobStatus::Failed {
                 if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
                     {
-                        let mut g = daemon_clone.inner.lock().unwrap();
+                        let mut g = daemon_clone.inner.lock_recover();
                         let cnt = g.auto_embed_failures.entry(vault_str.clone()).or_insert(0);
                         *cnt = cnt.saturating_add(1);
                     }
@@ -2070,7 +2088,7 @@ impl NativeControlDaemon {
                 }
             } else if final_status == JobStatus::Succeeded {
                 if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
-                    daemon_clone.inner.lock().unwrap().auto_embed_failures.insert(vault_str.clone(), 0);
+                    daemon_clone.inner.lock_recover().auto_embed_failures.insert(vault_str.clone(), 0);
                     daemon_clone.clear_auto_embed_error(&v_path);
                     if kind_str == "embed" {
                         let db_p = resolve_engine_dir(&v_path).join("indexes").join("paperforge.db");
@@ -2081,8 +2099,7 @@ impl NativeControlDaemon {
                             let ep = Self::resolve_local_model_spec(Some(&v_path)).endpoint;
                             daemon_clone
                                 .inner
-                                .lock()
-                                .unwrap()
+                                .lock_recover()
                                 .auto_embed_settled
                                 .insert(vault_str.clone(), (elig, emb, stale, ep));
                         }
@@ -2104,7 +2121,7 @@ impl NativeControlDaemon {
                 && matches!(kind_str.as_str(), "ocr" | "ocr.rebuild_structure" | "index" | "sync" | "upgrade.heal")
             {
                 let was_deferred = {
-                    let mut g = daemon_clone.inner.lock().unwrap();
+                    let mut g = daemon_clone.inner.lock_recover();
                     let had = g.deferred_auto_embed.remove(&vault_str);
                     if had {
                         g.auto_embed_cooldowns.remove(&vault_str);
@@ -2131,7 +2148,7 @@ impl NativeControlDaemon {
 
     pub fn cancel_job(&self, job_or_stream_id: &str, grace_ms: u64, wait: bool) -> Value {
         let (resolved_id, job_arc) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_recover();
             if let Some(ja) = g.active_jobs.get(job_or_stream_id).cloned() {
                 (job_or_stream_id.to_string(), ja)
             } else if let Some((jid, ja)) = g.active_jobs.iter().find(|(_, arc)| {
@@ -2148,7 +2165,7 @@ impl NativeControlDaemon {
         };
 
         let (vault_str, snap, transitioned, is_runtime_job, rt_child_pid) = {
-            let mut j = job_arc.lock().unwrap();
+            let mut j = job_arc.lock_recover();
             let ok = j.transition(JobStatus::Cancelling).is_ok();
             let mut rt_pid = 0u32;
             if ok {
@@ -2190,7 +2207,7 @@ impl NativeControlDaemon {
             let deadline = Instant::now() + Duration::from_millis(grace_ms.max(200));
             while Instant::now() < deadline {
                 let done = {
-                    let mut j = job_arc.lock().unwrap();
+                    let mut j = job_arc.lock_recover();
                     if is_runtime_job {
                         if let Some(ref rpid) = j.runtime_child_pid {
                             let p = rpid.load(Ordering::SeqCst);
@@ -2211,7 +2228,7 @@ impl NativeControlDaemon {
                 }
                 thread::sleep(Duration::from_millis(30));
             }
-            let mut j = job_arc.lock().unwrap();
+            let mut j = job_arc.lock_recover();
             if is_runtime_job {
                 if !j.status.is_terminal() {
                     let _ = j.transition(JobStatus::Cancelled);
@@ -2235,7 +2252,7 @@ impl NativeControlDaemon {
         self.vault_world.shutdown_all();
         self.shutdown_warm_worker();
         let (ids, delegated): (Vec<String>, Vec<u32>) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_recover();
             (
                 g.active_jobs.keys().cloned().collect(),
                 g.delegated_pids.keys().copied().collect(),
@@ -2251,12 +2268,12 @@ impl NativeControlDaemon {
 
     pub fn list_jobs(&self, vault: Option<&Path>, include_recent: bool) -> Value {
         let vkey = vault.map(Self::norm_vault);
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock_recover();
         let active: Vec<Value> = g
             .active_jobs
             .values()
             .filter_map(|ja| {
-                let j = ja.lock().unwrap();
+                let j = ja.lock_recover();
                 if vkey.as_deref().is_none_or(|vk| j.vault == vk) {
                     Some(j.to_json())
                 } else {
@@ -2301,16 +2318,16 @@ impl NativeControlDaemon {
     }
 
     pub fn has_active_jobs(&self) -> bool {
-        !self.inner.lock().unwrap().active_jobs.is_empty()
+        !self.inner.lock_recover().active_jobs.is_empty()
     }
 
     pub fn parent_pid(&self) -> Option<u32> {
-        self.inner.lock().unwrap().parent_pid
+        self.inner.lock_recover().parent_pid
     }
 
     pub fn check_parent_alive(&self) -> bool {
         let (ppid, init_ppid) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_recover();
             (g.parent_pid, g.initial_ppid)
         };
         match ppid {
@@ -2326,12 +2343,12 @@ impl NativeControlDaemon {
         }
         let vkey = Self::norm_vault(vault);
         let (parent_pid, active, exclusive_barrier, recent_notices) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_recover();
             let act: Vec<Value> = g
                 .active_jobs
                 .values()
                 .filter_map(|ja| {
-                    let j = ja.lock().unwrap();
+                    let j = ja.lock_recover();
                     if j.vault == vkey {
                         Some(j.to_json())
                     } else {
@@ -2382,7 +2399,7 @@ impl NativeControlDaemon {
         let jobs = self.list_jobs(vault, false);
         let notices = self.list_notices(vault, false);
         let (started_at, parent_pid, cached) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_recover();
             let c: Vec<Value> = g
                 .vault_lru
                 .iter()
@@ -2503,7 +2520,7 @@ impl NativeControlDaemon {
                 attach_child_to_job(&child);
                 let pid = child.id();
                 {
-                    let mut g = self.inner.lock().unwrap();
+                    let mut g = self.inner.lock_recover();
                     g.delegated_pids.insert(pid, vkey_str.clone());
                     if is_retrieve_cmd {
                         g.active_retrieve_pids.insert(pid, vkey_str.clone());
@@ -2614,7 +2631,7 @@ impl NativeControlDaemon {
                     }
                 };
                 {
-                    let mut g = self.inner.lock().unwrap();
+                    let mut g = self.inner.lock_recover();
                     g.delegated_pids.remove(&pid);
                     g.active_retrieve_pids.remove(&pid);
                 }
@@ -2634,8 +2651,7 @@ impl NativeControlDaemon {
 
     pub fn cached_vault_paths(&self) -> Vec<PathBuf> {
         self.inner
-            .lock()
-            .unwrap()
+            .lock_recover()
             .vault_lru
             .iter()
             .map(|e| PathBuf::from(&e.vault_key))
@@ -2730,7 +2746,7 @@ impl NativeControlDaemon {
 
     fn reap_same_parent_orphan_daemon(&self, vault: &Path) {
         let my_ppid = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_recover();
             g.parent_pid
         };
         let Some(ppid) = my_ppid else {
@@ -2769,7 +2785,7 @@ impl NativeControlDaemon {
     pub fn begin_retrieve_slot(&self, vault: &Path) -> u64 {
         let vkey = Self::norm_vault(vault);
         let (seq, pids_to_kill) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             let entry = g.latest_retrieve_seq.entry(vkey.clone()).or_insert(0);
             *entry = entry.saturating_add(1);
             let seq = *entry;
@@ -2793,8 +2809,7 @@ impl NativeControlDaemon {
     pub fn is_retrieve_current(&self, vault: &Path, seq: u64) -> bool {
         let vkey = Self::norm_vault(vault);
         self.inner
-            .lock()
-            .unwrap()
+            .lock_recover()
             .latest_retrieve_seq
             .get(&vkey)
             .copied()
@@ -2804,7 +2819,7 @@ impl NativeControlDaemon {
 
     pub fn cancel_retrieve(&self, vault: Option<&Path>) -> usize {
         let pids_to_kill = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             if let Some(v) = vault {
                 let vkey = Self::norm_vault(v);
                 let entry = g.latest_retrieve_seq.entry(vkey.clone()).or_insert(0);
@@ -2898,7 +2913,7 @@ impl NativeControlDaemon {
 
     fn active_auto_embed_job(&self, vault: &Path) -> Option<(String, JobStatus)> {
         let vkey = Self::norm_vault(vault);
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock_recover();
         g.active_jobs.values().find_map(|arc| {
             let j = arc.lock().ok()?;
             if j.vault == vkey
@@ -2942,7 +2957,7 @@ impl NativeControlDaemon {
         }
         let vkey = Self::norm_vault(vault);
         let job_ids: Vec<String> = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_recover();
             g.active_jobs
                 .values()
                 .filter_map(|arc| {
@@ -3139,7 +3154,7 @@ impl NativeControlDaemon {
 
     pub fn clear_auto_embed_throttle(&self, vault: &Path) {
         let vkey = Self::norm_vault(vault);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock_recover();
         g.auto_embed_cooldowns.remove(&vkey);
         g.auto_embed_settled.remove(&vkey);
     }
@@ -3274,7 +3289,7 @@ impl NativeControlDaemon {
     pub fn reset_auto_embed_circuit(&self, vault: &Path) {
         let vkey = Self::norm_vault(vault);
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             g.auto_embed_failures.insert(vkey.clone(), 0);
             g.auto_embed_cooldowns.remove(&vkey);
             g.auto_embed_settled.remove(&vkey);
@@ -3350,7 +3365,7 @@ impl NativeControlDaemon {
                 .to_string();
             let vkey = Self::norm_vault(vp);
             let (active_k, active_id, a_cur, a_tot) = {
-                let g = self.inner.lock().unwrap();
+                let g = self.inner.lock_recover();
                 g.active_jobs
                     .values()
                     .find_map(|arc| {
@@ -3613,7 +3628,7 @@ impl NativeControlDaemon {
 
         let (active_ocr_kind, has_deferred_flag) = if let Some(vp) = vault {
             let vkey = Self::norm_vault(vp);
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_recover();
             let ocr_k = g
                 .active_jobs
                 .values()
@@ -3724,7 +3739,7 @@ impl NativeControlDaemon {
     }
 
     pub fn shutdown_warm_worker(&self) {
-        let mut slot = self.warm_worker.lock().unwrap();
+        let mut slot = self.warm_worker.lock_recover();
         if let Some(mut hw) = slot.take() {
             let _ = hw.stdin.write_all(b"{\"cmd\":\"shutdown\"}\n");
             let _ = hw.stdin.flush();
@@ -3734,7 +3749,7 @@ impl NativeControlDaemon {
     }
 
     pub fn warmup_local_worker(&self, vault: Option<&Path>) -> Value {
-        let mut slot = self.warm_worker.lock().unwrap();
+        let mut slot = self.warm_worker.lock_recover();
         let Some(hw) = Self::ensure_warm_worker_locked(&mut slot) else {
             return json!({ "ok": false, "reason": "NO_PYTHON" });
         };
@@ -3825,7 +3840,7 @@ impl NativeControlDaemon {
             return None;
         }
 
-        let mut slot = self.warm_worker.lock().unwrap();
+        let mut slot = self.warm_worker.lock_recover();
         if !self.is_retrieve_current(vault, seq) {
             let err = pf_err(
                 "retrieve",
@@ -3905,7 +3920,7 @@ impl NativeControlDaemon {
         }
         let vkey = Self::norm_vault(vault);
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock_recover();
             if g.auto_embed_failures.get(&vkey).copied().unwrap_or(0) >= 2 {
                 return;
             }
@@ -4004,7 +4019,7 @@ impl NativeControlDaemon {
             return;
         }
         {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.lock_recover();
             if g.auto_embed_settled.get(&vkey)
                 == Some(&(ocr_done, embedded_papers, stale_papers, spec.endpoint.clone()))
             {

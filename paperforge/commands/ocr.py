@@ -1405,14 +1405,17 @@ def _run_ocr_dispatch(args, vault, json_output, ocr_action, keys, diagnose_only)
         # Keep machine JSON stdout pure; route _diag() lines to stderr (PF-OCR-008).
         _prev_diag_stream = set_stream_diagnostics(True)
     try:
-        exit_code = run_ocr(
-            vault,
-            verbose=getattr(args, "verbose", False),
-            no_progress=getattr(args, "no_progress", False),
-            selected_keys=selected_keys,
-            stop_check=_is_stopped,
-            progress_callback=_progress,
-        )
+        _run_kwargs: dict[str, object] = {
+            "verbose": getattr(args, "verbose", False),
+            "no_progress": getattr(args, "no_progress", False),
+            "selected_keys": selected_keys,
+            "stop_check": _is_stopped,
+            "progress_callback": _progress,
+        }
+        _explicit_provider = str(getattr(args, "provider", "") or "").strip()
+        if _explicit_provider:
+            _run_kwargs["ocr_provider"] = _explicit_provider
+        exit_code = run_ocr(vault, **_run_kwargs)
     except _CredentialError as exc:
         if _stream:
             _restore()

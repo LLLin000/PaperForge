@@ -36,6 +36,7 @@ vi.mock("obsidian", () => ({
 import {
   PaperForgeQuickSwitcherModal,
   formatPaperCitation,
+  formatQuickSwitcherStatusBadge,
   isCommandSuggestion,
   scorePaperQuickMatch,
 } from "../src/views/quick-switcher";
@@ -202,5 +203,44 @@ describe("PaperForgeQuickSwitcherModal", () => {
 
     modal.onChooseSuggestion(cmdHits[0], new MouseEvent("click"));
     expect(runSync).toHaveBeenCalledOnce();
+  });
+
+  it("renders refined localized semantic status badges instead of raw DONE/PENDING/NOPDF tokens", () => {
+    const modal = new PaperForgeQuickSwitcherModal(app, host, "open");
+    const cases: Array<Partial<BasePaperRowDto> & { zotero_key: string }> = [
+      { zotero_key: "S1", ocr_status: "done", deep_reading_status: "pending", valid_vector_count: 10 },
+      { zotero_key: "S2", ocr_status: "pending", deep_reading_status: "pending", has_pdf: true },
+      { zotero_key: "S3", ocr_status: "nopdf", deep_reading_status: "pending", has_pdf: false },
+      { zotero_key: "S4", ocr_status: "done_incomplete", deep_reading_status: "pending" },
+      { zotero_key: "S5", ocr_status: "done", deep_reading_status: "done" },
+    ];
+    for (const c of cases) {
+      const el = document.createElement("div");
+      modal.renderSuggestion(makeRow(c), el);
+      const badge = el.querySelector('[data-pf-testid="qs-status-badge"]');
+      expect(badge).not.toBeNull();
+      const txt = badge!.textContent || "";
+      expect(txt).not.toMatch(/^(DONE|PENDING|NOPDF|DONE_INCOMPLETE|FAILED)$/);
+    }
+    expect(
+      formatQuickSwitcherStatusBadge(
+        makeRow({ zotero_key: "Z1", ocr_status: "pending", deep_reading_status: "pending" }),
+        true
+      )?.text
+    ).toBe("仅 PDF");
+    expect(
+      formatQuickSwitcherStatusBadge(
+        makeRow({ zotero_key: "Z2", ocr_status: "done", deep_reading_status: "done" }),
+        false
+      )?.text
+    ).toBe("Deep Read");
+
+    // Fuzzy typo matching & 1-char CJK highlighting
+    expect(scorePaperQuickMatch(rows.P1, "atention")).toBeGreaterThan(0);
+    const cjkRow = makeRow({ zotero_key: "C1", title: "脑卒中磁共振影像分析" });
+    modal.getSuggestions("脑");
+    const cjkEl = document.createElement("div");
+    modal.renderSuggestion(cjkRow, cjkEl);
+    expect(cjkEl.querySelector(".pf-qs-hl")?.textContent).toBe("脑");
   });
 });

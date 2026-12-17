@@ -72,7 +72,7 @@ function resolveInterpreter(): string {
       // the source through PYTHONPATH while lacking the package's own
       // dependencies (filelock), and the failure then looks like a broken
       // product. Prove the CLI entry point actually loads.
-      execFileSync(candidate, ["-m", "paperforge", "--version"], {
+      execFileSync(candidate, ["-c", "import paperforge, filelock, yaml"], {
         stdio: "ignore",
         cwd: REPO_ROOT,
       });

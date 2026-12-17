@@ -845,7 +845,7 @@ describe("PaperForgePdfView & hidden fulltext safety (Commit 2C)", () => {
       })
     );
     expect(contextMenuShowSpy).toHaveBeenCalledTimes(1);
-    expect(contextMenuItems.length).toBe(4);
+    expect(contextMenuItems.length).toBe(5);
 
     // Non-empty text selection in normal "select" mode shows floating mini-bar and saves highlight in 1 click
     const addAnnotationSpy = vi.fn().mockResolvedValue({
@@ -1023,6 +1023,229 @@ describe("PaperForgePdfView & hidden fulltext safety (Commit 2C)", () => {
       annotations: [],
     });
     await setStatePromise;
+    await view.onClose();
+  });
+
+  it("supports PDF reading themes (Paper/Sepia/Dark), on-page search highlights + Esc clear, Figures tab, Note auto-focus + Ctrl+Enter, and Alt+Left/Right jump history", async () => {
+    const addAnnotation = vi.fn(async (_k: string, payload: any) => ({
+      ann_id: "ann_new_1",
+      paper_id: "P_UX",
+      page: payload.page,
+      kind: payload.kind,
+      color: payload.color,
+      intent: payload.intent,
+      exact_text: payload.exact_text || "",
+      comment: payload.comment || "",
+      tags: [],
+      rects: payload.rects,
+      section_path: "",
+      block_id: "",
+      figure_id: "",
+      crop_asset_rel: "",
+      embed_wikilink: "![[P_UX_crop.png]]",
+      provenance_status: "verified",
+    }));
+
+    mockLoadPdfJs.mockImplementationOnce(async () => ({
+      getDocument: () => ({
+        promise: Promise.resolve({
+          numPages: 3,
+          getPage: async (p: number) => ({
+            getViewport: () => ({
+              width: 600,
+              height: 800,
+              transform: [1, 0, 0, -1, 0, 800],
+            }),
+            render: () => ({ promise: Promise.resolve() }),
+            getTextContent: async () => ({
+              items:
+                p === 1
+                  ? [
+                      {
+                        str: "Hazard ratio was 0.62 and hazard ratio remained stable.",
+                        transform: [1, 0, 0, 12, 50, 700],
+                        width: 400,
+                        height: 12,
+                      },
+                    ]
+                  : [
+                      {
+                        str: `Page ${p} clinical cohort text`,
+                        transform: [1, 0, 0, 12, 50, 700],
+                        width: 240,
+                        height: 12,
+                      },
+                    ],
+            }),
+          }),
+        }),
+      }),
+    }));
+
+    const replaceSelection = vi.fn();
+    const view = new PaperForgePdfView(
+      {} as any,
+      {
+        getClient: () => ({
+          getPdfContext: async () => ({
+            paper_id: "P_UX",
+            title: "UX Reading Paper",
+            pdf_abs_path: "/tmp/ux.pdf",
+            pdf_vault_rel: "System/ux.pdf",
+            pdf_locator: "System/ux.pdf",
+            is_vault_relative: true,
+            pdf_sha256: "ux123",
+            page_count: 3,
+            workspace_rel: "Resources/Literature/Ortho/P_UX",
+            note_rel_path: "Resources/Literature/Ortho/P_UX/P_UX.md",
+            annotations: [],
+          }),
+          paperBoard: async () => ({
+            tier1_inventory: {
+              index_status: "indexed",
+              objects: [
+                {
+                  id: "figure_01",
+                  kind: "figure",
+                  page: 2,
+                  caption: "Figure 1. Survival curve",
+                  bbox_norm: [0.1, 0.2, 0.9, 0.5],
+                  embed_wikilink: "![[P_UX_figure_01.jpg]]",
+                },
+              ],
+            },
+          }),
+          addAnnotation,
+        }),
+      } as any
+    );
+    (view as any).app = {
+      vault: {
+        getFiles: () => [],
+        getAbstractFileByPath: () => null,
+        adapter: { getResourcePath: (p: string) => `app://v/${p}` },
+      },
+      workspace: {
+        on: () => ({}),
+        getLeavesOfType: (t: string) =>
+          t === "markdown"
+            ? [
+                {
+                  view: {
+                    file: { path: "Resources/Literature/Ortho/P_UX/P_UX.md" },
+                    editor: { replaceSelection },
+                  },
+                },
+              ]
+            : [],
+      },
+    };
+
+    await view.onOpen();
+    await view.setState({ paperKey: "P_UX" }, { history: false });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 1. Reading Theme toggle cycles Paper -> Sepia -> Dark and updates root theme attribute
+    expect(view.contentEl.classList.contains("pf-pdf-theme-paper")).toBe(true);
+    const themeBtn = view.contentEl.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="pdf-theme-toggle"]'
+    )!;
+    themeBtn.click();
+    expect(view.contentEl.classList.contains("pf-pdf-theme-sepia")).toBe(true);
+    expect(view.contentEl.getAttribute("data-pf-pdf-theme")).toBe("sepia");
+    themeBtn.click();
+    expect(view.contentEl.classList.contains("pf-pdf-theme-dark")).toBe(true);
+    expect(view.contentEl.getAttribute("data-pf-pdf-theme")).toBe("dark");
+    // Reset back to paper
+    themeBtn.click();
+    expect(view.contentEl.classList.contains("pf-pdf-theme-paper")).toBe(true);
+
+    // 2. Real on-page search highlighting + counter + Next + Esc clear
+    const searchInput = view.contentEl.querySelector<HTMLInputElement>(
+      '[data-pf-testid="pdf-search-input"]'
+    )!;
+    searchInput.value = "hazard ratio";
+    (view as any)._searchQuery = "hazard ratio";
+    await (view as any)._runSearch(false);
+    expect(
+      view.contentEl.querySelector('[data-pf-testid="pdf-search-count"]')
+        ?.textContent
+    ).toBe("1 / 2");
+    expect(
+      view.contentEl.querySelectorAll(".pf-pdf-search-match").length
+    ).toBeGreaterThanOrEqual(2);
+    expect(
+      view.contentEl.querySelector('[data-pf-testid="pdf-search-match-active"]')
+    ).not.toBeNull();
+
+    // Advance via Enter
+    await (view as any)._runSearch(true, 1);
+    expect(
+      view.contentEl.querySelector('[data-pf-testid="pdf-search-count"]')
+        ?.textContent
+    ).toBe("2 / 2");
+
+    // Esc clears search highlights
+    searchInput.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+    );
+    expect(view.contentEl.querySelectorAll(".pf-pdf-search-match")).toHaveLength(
+      0
+    );
+
+    // 3. Visual Figures & Tables Inspector Tab + jump history Alt+Left
+    const figTab = view.contentEl.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="pdf-tab-figures"]'
+    )!;
+    figTab.click();
+    const figCard = view.contentEl.querySelector<HTMLElement>(
+      '[data-pf-testid="pdf-figure-card"]'
+    );
+    expect(figCard).not.toBeNull();
+    expect(figCard!.textContent).toContain("Figure 1. Survival curve");
+    figCard!.click();
+    expect((view as any)._currentPage).toBe(2);
+    view.contentEl.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "ArrowLeft",
+        altKey: true,
+        bubbles: true,
+      })
+    );
+    expect((view as any)._currentPage).toBe(1);
+
+    // 4. Note Popover auto-focus + Ctrl+Enter save
+    const page1El = (view as any)._pageEls.get(1) as HTMLElement;
+    view._openCreatePopover({
+      anchorEl: page1El,
+      page: 1,
+      rects: [[0.1, 0.2, 0.4, 0.24]],
+      kind: "highlight",
+      exactText: "Important finding",
+    });
+    const commentBox = view.contentEl.querySelector<HTMLTextAreaElement>(
+      '[data-pf-testid="pdf-popover-comment"]'
+    )!;
+    commentBox.value = "Key methodological note";
+    commentBox.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "Enter",
+        ctrlKey: true,
+        bubbles: true,
+      })
+    );
+    await vi.waitFor(() => expect(addAnnotation).toHaveBeenCalled());
+
+    // 5. Area crop inserts directly into open split Markdown note
+    (view as any)._showAreaFloatActions(page1El, 1, [0.1, 0.2, 0.5, 0.5]);
+    const insertBtn = view.contentEl.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="pdf-area-insert-note"]'
+    )!;
+    insertBtn.click();
+    await vi.waitFor(() =>
+      expect(replaceSelection).toHaveBeenCalledWith("\n![[P_UX_crop.png]]\n")
+    );
+
     await view.onClose();
   });
 });

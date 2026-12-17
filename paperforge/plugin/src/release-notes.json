@@ -1,6 +1,29 @@
 {
   "versions": [
     {
+      "version": "2.0.38",
+      "date": "2026-12-17",
+      "title": "零 API 本地离线检索与 PDF 直提 · Rust 守护进程防崩溃 · 阅读器暗色/页内高亮/图表侧栏 · 控制中心与无障碍美学重塑",
+      "breaking_or_migration": [],
+      "new_features": [
+        "零 API 本地离线 PDF 直提（NativePdfTextProvider）：基于 Apache-2.0 pypdfium2 在本地毫秒级提取电子原生 PDF 文本与版面顺序，配合修复后的 L2/余弦向量打分、本地 ONNX（含 SHA-256 校验）与无密钥本机 Ollama 支持，彻底打通零 API Key 开箱即用离线语义检索",
+        "沉浸式 PDF 阅读器升级：新增纸质 / 护眼 / 暗色三态阅读主题（暗色自动保护插图与图表原色）、页内真实搜索高亮框与上下跳转（Enter / Shift+Enter / Esc）、多行摘录自动去硬换行、1–5 / H / U / N / Alt+←/→ / Alt+拖拽框选快捷操作，以及独立视觉「图表与表格」侧栏",
+        "Base 文献工作台与伴读面板进化：接入组合筛选条 FilterBar 与空格键 SidePeek 快览面板、34px 单行状态徽章与 Q1/中科院分区标签；伴读折叠冗长作者墙、BM25 负分归一化为直观相关度、悬浮搜索收回顶栏并恢复 MCP 感知 AI 精读入口",
+        "全新居中欢迎向导（WelcomeModal）与商店合规授权：明确 Opt-In 本地计算引擎下载确认；外观设置新增实时「自动 / 中文 / English」界面语言切换，存储浏览器与 OCR 诊断全量中英双语化"
+      ],
+      "fixes": [
+        "Rust 守护进程防崩溃与 MCP 闭环：切换 panic=\"unwind\" + catch_unwind 并清理生产 .unwrap()；修复 paperforge_pull 单复数参数、log_write 溯源与自定义维度批写，新增 paperforge_deep_read 工具（MCP 全量 16 工具）；为隔离恢复项补充可点击论文标题",
+        "Windows OneDrive 按需文件与多端同步安全：修复 Python 与 Rust（fs_arena.rs）共 6 处 0x0400 重解析点误判，避免 OneDrive 库被扫为空库；修复 repair.py O(N²) 性能炸弹、lineage.py 全表拉取、asset_index.py 防误删正文与 fastpath 缓存、zotero_sqlite libraryID 过滤与 O2 动作链边界",
+        "医学与中英混合检索纠偏：移除全局错误的 RCT→rotator cuff 改写与 8 字母英文词误判，修复 FTS5 连字符报错及中英混合检索静默丢字，阻断 AI 批注泄漏进用户待解答问题，向量写入切换为二进制 float32（提速 24–29×）",
+        "CSS 级联与实机视觉修复：消除暗色模式主按钮循环变量失效与 pf-theme-zinc 宿主主题劫持，提升浅/深色 WCAG AA 对比度；修复控制中心顶栏换行、基础环境长路径挤压左侧标签及 OCR 恢复列表长标题溢出裁剪；清除最后 2 处 !important 与商店 lint 告警"
+      ],
+      "recommended_actions": [
+        "更新后可在「外观」页随时切换界面语言（自动 / 中文 / English），无需重启即可生效",
+        "打开任意 PDF 可通过工具栏按钮或快捷键 D 体验护眼/暗色阅读模式与新「图表与表格」侧栏",
+        "无云端 API Key 的研究者现在可直接开启本地模型与原生 PDF 提取，离线使用全库语义检索"
+      ]
+    },
+    {
       "version": "2.0.37",
       "date": "2026-12-15",
       "title": "可靠性收尾：跨进程状态一致 · 引用补全键盘/IME · 深链路由与错误反馈 · 批注/OCR 数据保护",

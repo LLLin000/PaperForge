@@ -723,15 +723,30 @@ describe("PaperForgeBasesView (AsterLab native Base + multi-select header)", () 
         ?.classList.contains("is-kb-active")
     ).toBe(true);
 
-    // Space toggles checkbox selection
+    // x toggles checkbox selection; Space toggles SidePeek preview drawer
     wrap.dispatchEvent(
-      new dom.window.KeyboardEvent("keydown", { key: " ", bubbles: true })
+      new dom.window.KeyboardEvent("keydown", { key: "x", bubbles: true })
     );
     expect(
       container
         .querySelector('tr.pf-base-row[data-paper-key="K_DONE"]')
         ?.classList.contains("is-selected")
     ).toBe(true);
+
+    wrap.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", { key: " ", bubbles: true })
+    );
+    expect(
+      container.querySelector('[data-pf-testid="base-sidepeek-body"]')
+    ).not.toBeNull();
+
+    // First Escape closes SidePeek, second Escape clears active row & selection
+    wrap.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+    );
+    expect(
+      container.querySelector('[data-pf-testid="base-sidepeek-body"]')
+    ).toBeNull();
 
     // p opens PDF
     wrap.dispatchEvent(
@@ -1244,6 +1259,104 @@ describe("PaperForgeBasesView (AsterLab native Base + multi-select header)", () 
 
     const chip = container.querySelector(".pf-base-domain-label");
     expect(chip?.textContent).toBe("运动医学");
+    view.onunload();
+  });
+
+  it("enforces single-line status cell, exposes journal_partition pill, auto-hides single-domain column, and wires UIKit FilterBar + SidePeek", () => {
+    const singleDomainSnap: BaseTableSnapshotDto = {
+      seq: 5,
+      updated_at: "2026-12-01T00:00:00Z",
+      rows: {
+        S1: {
+          zotero_key: "S1",
+          title: "Arthroscopic Repair Cohort",
+          first_author: "Lin H",
+          year: "2025",
+          journal: "AJSM",
+          impact_factor: "6.2",
+          journal_partition: "Q1",
+          domain: "SportsMed",
+          has_pdf: true,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "done",
+          index_status: "indexed",
+          deep_reading_status: "done",
+          main_note_path: "Literature/SportsMed/S1.md",
+          user_ann_count: 3,
+          agent_ann_count: 1,
+          memory_facet_count: 2,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+        S2: {
+          zotero_key: "S2",
+          title: "Anterior Cruciate Graft Biomechanics",
+          first_author: "Wang Y",
+          year: "2020",
+          journal: "KSSTA",
+          impact_factor: "3.4",
+          journal_partition: "Q2",
+          domain: "SportsMed",
+          has_pdf: true,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "pending",
+          index_status: "pdf_only",
+          deep_reading_status: "pending",
+          main_note_path: "Literature/SportsMed/S2.md",
+          user_ann_count: 0,
+          agent_ann_count: 0,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+      },
+    };
+    const localHost = {
+      ...host,
+      getBaseSnapshotCache: () => singleDomainSnap,
+    };
+    const container = dom.window.document.createElement("div");
+    const view = new PaperForgeBasesView({} as any, container, localHost);
+    view.render();
+
+    // Auto-hides redundant single-domain column
+    expect(container.querySelector('th[data-pf-col="domain"]')).toBeNull();
+
+    // Exposes visible Q1/Q2 journal_partition pills
+    const qPills = Array.from(
+      container.querySelectorAll('[data-pf-testid="base-quartile-pill"]')
+    ).map((el) => el.textContent);
+    expect(qPills).toContain("Q1");
+    expect(qPills).toContain("Q2");
+
+    // Single-line 34px status cell: deep-read row renders exactly 1 pill inside .pf-base-status-singleline
+    const s1Status = container.querySelector(
+      'tr.pf-base-row[data-paper-key="S1"] .pf-base-status-singleline'
+    );
+    expect(s1Status).not.toBeNull();
+    expect(s1Status!.querySelectorAll(".pf-badge-outline")).toHaveLength(1);
+
+    // UIKit FilterBar mounted & filters by Quartile/Year
+    const kitBar = container.querySelector(
+      '[data-pf-testid="base-uikit-filterbar"]'
+    );
+    expect(kitBar).not.toBeNull();
+    (view as any)._updateFilters({ quartile: "Q1" });
+    expect(container.querySelectorAll("tr.pf-base-row")).toHaveLength(1);
+    expect(container.textContent).toContain("Arthroscopic Repair Cohort");
+
+    // Hover eye button opens SidePeekController preview
+    const peekBtn = container.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="base-row-peek"]'
+    );
+    expect(peekBtn).not.toBeNull();
+    peekBtn!.click();
+    expect(
+      container.querySelector('[data-pf-testid="base-sidepeek-body"]')
+    ).not.toBeNull();
+
     view.onunload();
   });
 });

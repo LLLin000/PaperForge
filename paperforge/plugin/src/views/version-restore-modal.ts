@@ -30,6 +30,7 @@ export class VersionRestoreModal extends Modal {
     | (() => ReturnType<PaperForgeClient["versionsResetLive"]>)
     | null;
   private restoreFeedback: string | null = null;
+  private pendingRestoreVer: VersionEntryDTO | null = null;
   private selectedIdx: number = 0;
   private onRestored: (() => void) | null;
   private contentCache: Map<string, string> = new Map();
@@ -147,6 +148,7 @@ export class VersionRestoreModal extends Modal {
         });
       entry.addEventListener("click", () => {
         this.selectedIdx = i;
+        this.pendingRestoreVer = null;
         this.renderAll();
       });
     });
@@ -174,16 +176,52 @@ export class VersionRestoreModal extends Modal {
       });
     }
     info.createEl("br");
-    const rendererPart = ver.renderer_version
-      ? " · renderer " +
-        (ver.renderer_version.startsWith("v")
-          ? ver.renderer_version
-          : "v" + ver.renderer_version)
-      : "";
     info.createEl("span", {
       cls: "pf-vr-info-meta",
-      text: `${date} · ${ver.source} · ${sizeStr}${rendererPart}`,
+      text: `${date} · ${sizeStr}`,
     });
+
+    // Inline confirmation bar (eliminates modal-over-modal stacking!)
+    if (
+      this.pendingRestoreVer &&
+      this.pendingRestoreVer.label === ver.label &&
+      !isCurrent
+    ) {
+      const isZhVr = t("nav_close") === "关闭";
+      const confirmBar = preview.createDiv({
+        cls: "pf-inline-confirm-bar",
+        attr: {
+          role: "alert",
+          "data-pf-testid": "version-restore-inline-confirm",
+        },
+      });
+      confirmBar.createEl("span", {
+        cls: "pf-inline-confirm-msg",
+        text: t("ocr_ws_restore_confirm_body"),
+      });
+      const cActions = confirmBar.createDiv({
+        cls: "pf-inline-confirm-actions",
+      });
+      const cancelBtn = cActions.createEl("button", {
+        cls: "btn-secondary pf-vr-btn",
+        text: isZhVr ? "取消" : "Cancel",
+        attr: { type: "button" },
+      });
+      cancelBtn.addEventListener("click", () => {
+        this.pendingRestoreVer = null;
+        this.renderAll();
+      });
+      const confirmBtn = cActions.createEl("button", {
+        cls: "btn-primary pf-vr-btn mod-warning",
+        attr: { type: "button", "data-pf-testid": "version-restore-confirm" },
+        text: t("ocr_ws_restore_confirm_btn"),
+      });
+      confirmBtn.addEventListener("click", () => {
+        const target = this.pendingRestoreVer;
+        this.pendingRestoreVer = null;
+        if (target) void this._executeRestore(target);
+      });
+    }
 
     const contentArea = preview.createDiv({ cls: "pf-vr-content" });
     const diffArea = preview.createDiv({ cls: "pf-vr-diff" });
@@ -258,10 +296,11 @@ export class VersionRestoreModal extends Modal {
       restoreBtn.addEventListener("click", () => this.doRestore(ver));
     }
     if (this.resetLive) {
+      const isZhVr = t("nav_close") === "关闭";
       const resetLiveBtn = actionsDiv.createEl("button", {
         cls: "btn-secondary pf-vr-btn pf-vr-reset-live-btn",
         attr: { "data-pf-testid": "version-reset-live" },
-        text: t("ocr_ws_reset_canonical"),
+        text: isZhVr ? "恢复最新解析版本" : "Restore latest auto-parsed version",
       });
       resetLiveBtn.addEventListener("click", () => {
         void this._executeResetLive();
@@ -269,35 +308,11 @@ export class VersionRestoreModal extends Modal {
     }
   }
 
-  private doRestore(ver: VersionEntry) {
+  private doRestore(ver: VersionEntryDTO) {
     if (ver.label === this.currentLabel) return;
-    // #129: confirmation dialog states the display-only boundary before any
-    // copy — structure/index/retrieval are never touched.
-    const modal = new Modal(this.app);
-    modal.contentEl.addClass("paperforge-modal");
-    modal.contentEl.createEl("h2", {
-      text: t("ocr_ws_restore_confirm_title"),
-    });
-    modal.contentEl.createEl("div", {
-      cls: "pf-vr-confirm-body",
-      text: t("ocr_ws_restore_confirm_body"),
-    });
-    const row = modal.contentEl.createDiv({ cls: "pf-vr-confirm-actions" });
-    const cancel = row.createEl("button", {
-      cls: "btn-secondary pf-vr-btn",
-      text: t("next_action_cancel") || "Later",
-    });
-    cancel.addEventListener("click", () => modal.close());
-    const confirm = row.createEl("button", {
-      cls: "btn-primary pf-vr-btn mod-warning",
-      attr: { "data-pf-testid": "version-restore-confirm" },
-      text: t("ocr_ws_restore_confirm_btn"),
-    });
-    confirm.addEventListener("click", () => {
-      modal.close();
-      this._executeRestore(ver);
-    });
-    modal.open();
+    // Inline confirmation inside the same modal — never stack modal-over-modal
+    this.pendingRestoreVer = ver;
+    this.renderAll();
   }
 
   private async _executeRestore(ver: VersionEntryDTO): Promise<void> {

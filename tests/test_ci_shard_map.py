@@ -80,3 +80,80 @@ def test_shards_are_balanced_by_file_count() -> None:
     assert large - small <= max(10, large * 0.1), (
         f"shards are lopsided: {counts}; regenerate with `--write --of {shard_count}`"
     )
+
+
+def test_shard_count_matches_ci_workflow() -> None:
+    import re
+    import yaml
+
+    workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    job = workflow["jobs"]["python-suite"]
+    matrix_shards = list(job["strategy"]["matrix"]["shard"])
+    data = json.loads(MAP_PATH.read_text(encoding="utf-8"))
+    map_shards = int(data["shards"])
+    assert map_shards == len(matrix_shards), (
+        f"tests/ci-shards.json has shards={map_shards}, but ci.yml python-suite matrix has "
+        f"{len(matrix_shards)} shards ({matrix_shards})"
+    )
+    scripts = "\n".join(str(step.get("run") or "") for step in job.get("steps") or [])
+    of_matches = [int(m) for m in re.findall(r"scripts/ci_shard\.py\b[^\n]*--of\s+(\d+)", scripts)]
+    assert of_matches and all(n == map_shards for n in of_matches), (
+        f"ci.yml --of values {of_matches} disagree with tests/ci-shards.json shards={map_shards}"
+    )
+
+
+def test_ci_shard_select_honors_of_and_rejects_mismatch(tmp_path: Path, capsys) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("ci_shard", REPO_ROOT / "scripts" / "ci_shard.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    data = json.loads(MAP_PATH.read_text(encoding="utf-8"))
+    map_shards = int(data["shards"])
+    assert mod.DEFAULT_SHARDS == map_shards
+
+    # Mismatched --of must fail closed (never write an empty argfile).
+    bad_file = tmp_path / "bad.txt"
+    rc = mod.select(0, map_shards + 1, str(bad_file))
+    assert rc == 2
+    assert not bad_file.exists()
+    assert "--of" in capsys.readouterr().err
+
+    # Out-of-range shard index must fail closed.
+    assert mod.select(map_shards, map_shards, str(bad_file)) == 2
+    assert mod.select(-1, map_shards, str(bad_file)) == 2
+    assert not bad_file.exists()
+
+    # Valid shards partition the full suite cleanly with non-empty argfiles.
+    seen: list[str] = []
+    for idx in range(map_shards):
+        argfile = tmp_path / f"shard-{idx}.txt"
+        assert mod.select(idx, map_shards, str(argfile)) == 0
+        lines = [line.strip() for line in argfile.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert lines, f"shard {idx} produced empty argfile"
+        seen.extend(lines)
+    assert len(seen) == len(set(seen))
+    assert set(seen) == set(data["files"])
+
+
+def test_ci_jobs_wire_companion_paperforge_ocr_wheel() -> None:
+    import yaml
+
+    workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
+    expected_jobs = (
+        "j-matrix",
+        "python-suite",
+        "e2e-tests",
+        "obsidian-e2e",
+        "obsidian-settings-matrix",
+        "cli-acceptance",
+        "cli-acceptance-heavy",
+    )
+    for name in expected_jobs:
+        scripts = "\n".join(str(step.get("run") or "") for step in jobs[name].get("steps") or [])
+        assert "ocr-engine.lock.json" in scripts, (
+            f"CI job {name!r} does not install the locked companion paperforge-ocr wheel"
+        )

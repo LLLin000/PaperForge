@@ -31,16 +31,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from filelock import FileLock, Timeout
-
 from paperforge.core.io import write_bytes_atomic
 
 SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSION = SCHEMA_VERSION
 CONFIG_FILE = "paperforge.json"
+MACHINE_CONFIG_FILE = "machine-config.json"
 LOCK_FILE = "paperforge.json.lock"
 LOCK_TIMEOUT_SECONDS = 5.0
 
 PAPERFORGE_VAULT_ENV = "PAPERFORGE_VAULT"
+PAPERFORGE_HOME_ENV = "PAPERFORGE_HOME"
+
+MACHINE_LOCAL_FIELDS = frozenset({
+    "zotero_data_dir",
+    "proxy",
+    "http_proxy",
+    "https_proxy",
+    "prefer_cn_mirror",
+})
 
 _SECRET_KEY_PARTS = ("api_key", "api_token", "token", "password", "secret")
 
@@ -159,7 +168,7 @@ def _main_pdf_locks_error(value: object) -> str | None:
     if not isinstance(value, dict):
         return "must be an object mapping paper key -> locator"
     for k, v in value.items():
-        if not isinstance(k, str) or not k.strip() or _is_secret_like(k):
+        if not isinstance(k, str) or not k.strip():
             return "keys must be non-empty paper keys"
         if not isinstance(v, str) or not v.strip():
             return f"locator for '{k}' must be a non-empty string"
@@ -195,6 +204,7 @@ class ConfigError(Exception):
 
 SOURCE_DEFAULT = "default"
 SOURCE_FILE = "file"
+SOURCE_MACHINE = "machine"
 SOURCE_ENVIRONMENT = "environment"
 SOURCE_OVERRIDE = "override"
 
@@ -289,16 +299,142 @@ def _write_document_atomic(path: Path, data: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def resolve_paperforge_home(env: Mapping[str, str] | None = None) -> Path:
+    """Return machine-local PaperForge home dir, honoring ``PAPERFORGE_HOME``."""
+    effective_env = env if env is not None else os.environ
+    override = str(effective_env.get(PAPERFORGE_HOME_ENV, "") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".paperforge"
+
+
+def machine_config_path(env: Mapping[str, str] | None = None) -> Path:
+    """Return path to the optional per-machine config overlay (``~/.paperforge/machine-config.json``)."""
+    return resolve_paperforge_home(env) / MACHINE_CONFIG_FILE
+
+
+def _vault_machine_keys(vault: Path | None) -> tuple[str, ...]:
+    if vault is None:
+        return ()
+    candidates: list[str] = []
+    raw_str = str(vault)
+    candidates.append(raw_str)
+    try:
+        resolved = str(vault.expanduser().resolve())
+        if resolved not in candidates:
+            candidates.append(resolved)
+        norm = os.path.normcase(resolved)
+        if norm not in candidates:
+            candidates.append(norm)
+        vid = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+        candidates.append(vid)
+    except OSError:
+        pass
+    return tuple(candidates)
+
+
+def load_machine_config(
+    vault: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Load optional machine-local overlay fields (``zotero_data_dir``, proxy, ``prefer_cn_mirror``).
+
+    Supports top-level machine defaults plus optional per-vault overrides under
+    ``{"vaults": {"<vault_path_or_id>": {...}}}``. Returns ``{}`` when absent
+    or unreadable for 100% backward compatibility.
+    """
+    path = machine_config_path(env)
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+
+    merged: dict[str, Any] = {}
+    for k, v in raw.items():
+        if k in MACHINE_LOCAL_FIELDS and v is not None:
+            merged[k] = v
+
+    vaults_map = raw.get("vaults")
+    if vault is not None and isinstance(vaults_map, dict):
+        for vkey in _vault_machine_keys(vault):
+            sub = vaults_map.get(vkey)
+            if isinstance(sub, dict):
+                for k, v in sub.items():
+                    if k in MACHINE_LOCAL_FIELDS and v is not None:
+                        merged[k] = v
+                break
+    return merged
+
+
+def save_machine_config(
+    updates: Mapping[str, Any],
+    *,
+    vault: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    """Atomically update machine-local fields in ``~/.paperforge/machine-config.json``."""
+    for key in updates:
+        if _is_secret_like(key):
+            raise ConfigError("config.secret_field", {"key": key})
+        if key not in MACHINE_LOCAL_FIELDS:
+            raise ConfigError("config.unknown_key", {"key": key, "reason": "not a machine-local field"})
+        spec = FIELD_BY_KEY.get(key)
+        if spec is not None and updates[key] is not None:
+            _, err = validate_field_value(spec, updates[key], f"machine field '{key}'")
+            if err:
+                raise ConfigError("config.invalid", {"key": key, "reason": err})
+
+    path = machine_config_path(env)
+    existing: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+
+    if vault is not None:
+        vkey = str(vault.expanduser().resolve())
+        vaults_map = existing.setdefault("vaults", {})
+        if not isinstance(vaults_map, dict):
+            vaults_map = {}
+            existing["vaults"] = vaults_map
+        target = vaults_map.setdefault(vkey, {})
+        if not isinstance(target, dict):
+            target = {}
+            vaults_map[vkey] = target
+    else:
+        target = existing
+
+    for key, value in updates.items():
+        if value is None:
+            target.pop(key, None)
+        else:
+            target[key] = value
+
+    _write_document_atomic(path, existing)
+    return path
+
+
 def _schema_version_of(data: dict[str, Any]) -> tuple[int, str | None]:
-    """Return ``(version, error_code)``.  String ``"2"`` normalizes; missing or
-    non-integer values are legacy (migration_required)."""
+    """Return ``(version, error_code)``.  Numeric strings normalize so future
+    versions like ``"3"`` trigger STO-015 forward-compatibility refusal instead
+    of legacy migration."""
     raw = data.get("schema_version", "1")
     if isinstance(raw, bool):
         return 0, "config.migration_required"
     if isinstance(raw, int):
         return raw, None
-    if isinstance(raw, str) and raw.strip() == "2":
-        return 2, None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.isdigit():
+            return int(stripped), None
     return 0, "config.migration_required"
 
 
@@ -436,9 +572,26 @@ def _classify_document(data: dict[str, Any], path: Path) -> ConfigValidation:
         return ConfigValidation("migration_required", None,
                                 ({"code": verr, "path": str(path)},), (),
                                 migration={"reason": "missing or legacy schema_version"})
-    if version > SCHEMA_VERSION:
-        return ConfigValidation("future_schema", None,
-                                ({"code": "config.future_schema", "path": str(path)},), ())
+    if version > SUPPORTED_SCHEMA_VERSION:
+        return ConfigValidation(
+            "future_schema",
+            None,
+            (
+                {
+                    "code": "config.future_schema",
+                    "sto": "STO-015",
+                    "schema_version": version,
+                    "supported_schema_version": SUPPORTED_SCHEMA_VERSION,
+                    "path": str(path),
+                    "reason": (
+                        f"STO-015: schema_version {version} exceeds supported "
+                        f"version {SUPPORTED_SCHEMA_VERSION}; upgrade PaperForge "
+                        "to open this vault without losing data"
+                    ),
+                },
+            ),
+            (),
+        )
     if version < SCHEMA_VERSION:
         return ConfigValidation("migration_required", None,
                                 ({"code": "config.migration_required", "path": str(path)},), ())
@@ -514,7 +667,8 @@ def validate_config(vault: Path) -> ConfigValidation:
 # ---------------------------------------------------------------------------
 
 def _snapshot_from(data: dict[str, Any], revision: str, env: Mapping[str, str],
-                   overrides: Mapping[str, object]) -> ConfigSnapshot:
+                   overrides: Mapping[str, object],
+                   *, machine_overlay: Mapping[str, Any] | None = None) -> ConfigSnapshot:
     values: dict[str, ConfigValue] = {}
     warnings: list[str] = []
     unknown: list[str] = []
@@ -535,6 +689,7 @@ def _snapshot_from(data: dict[str, Any], revision: str, env: Mapping[str, str],
                 unknown.append(f"vault_config.{key}")
                 warnings.append(f"unknown field 'vault_config.{key}' preserved but not interpreted")
 
+    overlay = machine_overlay or {}
     for spec in FIELD_SPECS:
         source = SOURCE_DEFAULT
         stored_value: str | bool | None = None
@@ -549,6 +704,14 @@ def _snapshot_from(data: dict[str, Any], revision: str, env: Mapping[str, str],
             raw = parsed
             stored_value = parsed
             source = SOURCE_FILE
+
+        if spec.key in MACHINE_LOCAL_FIELDS and spec.key in overlay and overlay[spec.key] is not None:
+            parsed, err = validate_field_value(spec, overlay[spec.key], f"machine config '{spec.key}'")
+            if err:
+                raise ConfigError("config.invalid", {"key": spec.key, "reason": err})
+            assert parsed is not None
+            raw = parsed
+            source = SOURCE_MACHINE
 
         if spec.env is not None and spec.env in env:
             parsed, err = validate_field_value(spec, env[spec.env], f"environment '{spec.env}'")
@@ -605,14 +768,22 @@ def load_config(vault: Path, *, env: Mapping[str, str] | None = None,
     assert data is not None
     validation = _classify_document(data, path)
     if validation.state == "future_schema":
-        raise ConfigError("config.future_schema", {"path": str(path)})
+        first_err = validation.errors[0] if validation.errors else {"path": str(path)}
+        raise ConfigError("config.future_schema", dict(first_err))
     if validation.state == "migration_required":
         raise ConfigError("config.migration_required",
                           {"path": str(path), "hint": "run 'paperforge config migrate'"})
     if validation.state == "invalid":
         _raise_invalid_document(validation)
-    return _snapshot_from(data, revision, env if env is not None else os.environ,
-                          overrides if overrides is not None else {})
+    effective_env = env if env is not None else os.environ
+    machine_overlay = load_machine_config(vault, env=effective_env)
+    return _snapshot_from(
+        data,
+        revision,
+        effective_env,
+        overrides if overrides is not None else {},
+        machine_overlay=machine_overlay,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -625,6 +796,8 @@ def _transaction(vault: Path, mutator, *, allow_missing: bool = False,
     """One locked transaction: filelock -> fresh re-read -> strict classify ->
     mutate -> canonicalize -> full candidate validate -> atomic replace ->
     read-back (restoring prior bytes on failure)."""
+    from filelock import FileLock, Timeout
+
     path = vault / CONFIG_FILE
     lock_path = vault / LOCK_FILE
     lock = FileLock(str(lock_path), timeout=LOCK_TIMEOUT_SECONDS)
@@ -639,7 +812,8 @@ def _transaction(vault: Path, mutator, *, allow_missing: bool = False,
             if data:
                 validation = _classify_document(data, path)
                 if validation.state == "future_schema":
-                    raise ConfigError("config.future_schema", {"path": str(path)})
+                    first_err = validation.errors[0] if validation.errors else {"path": str(path)}
+                    raise ConfigError("config.future_schema", dict(first_err))
                 if validation.state == "migration_required" and not allow_legacy:
                     raise ConfigError("config.migration_required",
                                       {"path": str(path), "hint": "run 'paperforge config migrate'"})
@@ -660,7 +834,8 @@ def _transaction(vault: Path, mutator, *, allow_missing: bool = False,
             if check.state == "invalid":
                 raise ConfigError("config.invalid", {"errors": list(check.errors)})
             if check.state == "future_schema":
-                raise ConfigError("config.future_schema", {"path": str(path)})
+                first_err = check.errors[0] if check.errors else {"path": str(path)}
+                raise ConfigError("config.future_schema", dict(first_err))
 
             prior = path.read_bytes() if path.exists() else None
             if changed:
@@ -682,7 +857,13 @@ def _transaction(vault: Path, mutator, *, allow_missing: bool = False,
             assert data2 is not None
             return MutationResult(
                 changed,
-                _snapshot_from(data2, revision2, os.environ, {}),
+                _snapshot_from(
+                    data2,
+                    revision2,
+                    os.environ,
+                    {},
+                    machine_overlay=load_machine_config(vault, env=os.environ),
+                ),
                 warnings=tuple(extras),
             )
     except Timeout:
@@ -753,7 +934,7 @@ def set_main_pdf_lock(vault: Path, key: str, locator: str) -> MutationResult:
     """Atomically lock one paper's main-PDF locator (same writer as set_config)."""
     paper_key = str(key or "").strip()
     lock_value = str(locator or "").strip()
-    if not paper_key or _is_secret_like(paper_key):
+    if not paper_key:
         raise ConfigError("config.invalid", {"key": MAIN_PDF_LOCKS_KEY, "reason": "paper key must be non-empty"})
     if not lock_value:
         raise ConfigError("config.invalid", {"key": MAIN_PDF_LOCKS_KEY, "reason": "locator must be non-empty; use unset for removal"})
@@ -879,6 +1060,10 @@ def migrate_config(vault: Path, *, dry_run: bool = False) -> MutationResult:
         if err is not None:
             raise ConfigError(err, {"path": str(vault / CONFIG_FILE)})
         assert data is not None
+        check = _classify_document(data, vault / CONFIG_FILE)
+        if check.state == "future_schema":
+            first_err = check.errors[0] if check.errors else {"path": str(vault / CONFIG_FILE)}
+            raise ConfigError("config.future_schema", dict(first_err))
         for key in data:
             if key == "vault_config":
                 continue

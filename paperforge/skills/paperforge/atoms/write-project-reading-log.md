@@ -16,7 +16,7 @@
 
 ## 前置条件
 
-- bootstrap 已完成（有 `$VAULT`、`$PYTHON`）
+- 已通过 `paperforge_brief` 确认 `capabilities.safe_write == true`（纯 CLI 回退时使用 `$VAULT` / `$PYTHON`）
 - 已知 `project` 名称
 - 目标文件路径：`$VAULT/Resources/Projects/<project>/reading-log.md`
 

@@ -4,9 +4,9 @@
 
 PaperForge provides a unified, local-first literature workbench for both researchers and AI Agents:
 
-1. **Structured OCR Extraction (`paperforge-ocr`)** — Powered by the decoupled `paperforge-ocr` engine, PaperForge extracts body blocks, hierarchical outlines, and cropped figures/tables. Raw Tier-0 blocks are cached locally so future structural upgrades re-run at **zero API cost** (`--structure-only`).
-2. **Zero-API Local Hybrid Retrieval** — Ships a fast built-in local multilingual embedding engine (`potion-multilingual-128M` + local ONNX reranker) paired with SQLite FTS5 + `sqlite-vec`, searching across both body passages and figure/table captions with **no external API key required**, and automatically building incremental vectors after OCR.
-3. **15 Native MCP Tools & 6-Dimension Living Memory** — Agents connect via the native Rust MCP server (`paperforge_paper_board`, `paperforge_pull`, `paperforge_retrieve`, `paperforge_related`, etc.) to cite exact page coordinates and write into 6-dimension Living Paper Memory.
+1. **Local-First Text Extraction & Optional Cloud Layout OCR (`paperforge-ocr`)** — Born-digital PDFs can be extracted **100% locally and offline** via `pypdfium2` (`native_pdf`, zero API keys) for immediate full-text indexing; optional cloud layout OCR (PaddleOCR BYOK) feeds the decoupled `paperforge-ocr` engine for scanned PDFs, complex equations, hierarchical outlines, and cropped figures/tables. Raw Tier-0 blocks are cached locally so future structural upgrades re-run at **zero API cost** (`--structure-only`).
+2. **Zero-API Local Hybrid Retrieval** — Ships a fast built-in local multilingual embedding engine (`potion-multilingual-128M` + local ONNX reranker) paired with SQLite FTS5 + `sqlite-vec`, searching across metadata, extracted body passages, and figure/table captions with **no external API key required**, and automatically building incremental vectors after extraction/OCR.
+3. **16 Native MCP Tools & 6-Dimension Living Memory** — Agents connect via the native Rust MCP server (`paperforge_paper_board`, `paperforge_pull`, `paperforge_retrieve`, `paperforge_related`, `paperforge_deep_read`, etc.) to cite exact page coordinates, run shell-free 3-pass deep reading, and write into 6-dimension Living Paper Memory.
 
 ---
 
@@ -36,7 +36,7 @@ Built-in `potion-multilingual-128M` + FTS5 + `sqlite-vec` hybrid retrieval works
 
 ---
 
-## Agent Integration (15 Native MCP Tools)
+## Agent Integration (16 Native MCP Tools)
 
 Configure in **Settings → PaperForge → Modules → Agent Integration**, or run:
 

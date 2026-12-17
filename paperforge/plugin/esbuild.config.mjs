@@ -1,6 +1,14 @@
 import fs from "node:fs";
+import { builtinModules } from "node:module";
 import esbuild from "esbuild";
-import builtins from "builtin-modules";
+
+const builtins = Array.from(
+  new Set(
+    builtinModules.flatMap((m) =>
+      m.startsWith("node:") ? [m, m.slice(5)] : [m, `node:${m}`]
+    )
+  )
+);
 
 const prod = process.argv[2] === "production";
 const pkg = JSON.parse(

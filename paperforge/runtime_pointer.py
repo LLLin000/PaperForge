@@ -30,9 +30,13 @@ DEFAULT_HOME_DIR_NAME = ".paperforge"
 
 
 def pointer_dir(home: Path | None = None) -> Path:
-    """~/.paperforge/runtime — the canonical pointer directory."""
-    base = home or Path.home()
-    return base / DEFAULT_HOME_DIR_NAME / DEFAULT_ENVIRONMENT_ROOT_NAME
+    """~/.paperforge/runtime — the canonical pointer directory (honors PAPERFORGE_HOME when home is None)."""
+    if home is not None:
+        return home / DEFAULT_HOME_DIR_NAME / DEFAULT_ENVIRONMENT_ROOT_NAME
+    pf_home = os.environ.get("PAPERFORGE_HOME", "").strip()
+    if pf_home:
+        return Path(pf_home).expanduser() / DEFAULT_ENVIRONMENT_ROOT_NAME
+    return Path.home() / DEFAULT_HOME_DIR_NAME / DEFAULT_ENVIRONMENT_ROOT_NAME
 
 
 def pointer_path(home: Path | None = None) -> Path:
@@ -75,6 +79,7 @@ def publish_pointer(
     installer_backend: str | None = None,
     python_source: str | None = None,
     runtime_abi: str | None = None,
+    ocr_engine_version: str | None = None,
     home: Path | None = None,
 ) -> Path:
     """Atomically publish the runtime pointer (tmp + os.replace) — the ONLY
@@ -122,9 +127,10 @@ def publish_pointer(
         payload["python_source"] = python_source
     if runtime_abi:
         payload["runtime_abi"] = runtime_abi
+    if ocr_engine_version:
+        payload["ocr_engine_version"] = ocr_engine_version
     path = pointer_path(home)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    from paperforge.core.io import write_text_atomic
+
+    write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True))
     return path

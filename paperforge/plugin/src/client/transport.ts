@@ -116,6 +116,9 @@ export interface Transport {
    */
   onDaemonEvent?(listener: (event: DaemonPushEvent) => void): () => void;
 
+  /** Optional diagnostic helper returning bounded tail of warm daemon stderr. */
+  getDaemonStderrTail?(): string;
+
   /**
    * Open the external runtime installer in a terminal window. Optional: only
    * hosts that can spawn a visible console (desktop) implement it.
@@ -132,22 +135,113 @@ export interface Transport {
 }
 
 /**
+ * O(1) circular ring buffer (zero `Array.prototype.shift()` O(n) copies).
+ * Supports both bounded eviction (overwrite oldest on overflow) and unbounded
+ * power-of-two dynamic growth.
+ */
+export class RingBuffer<T> {
+  private _buf: Array<T | undefined>;
+  private _head = 0;
+  private _tail = 0;
+  private _size = 0;
+  private _mask: number;
+  private readonly _maxCapacity: number;
+
+  constructor(initialCapacity = 64, maxCapacity = 0) {
+    let cap = 1;
+    const minCap = Math.max(8, initialCapacity);
+    while (cap < minCap) cap <<= 1;
+    this._buf = new Array<T | undefined>(cap);
+    this._mask = cap - 1;
+    this._maxCapacity = maxCapacity > 0 ? maxCapacity : 0;
+  }
+
+  get length(): number {
+    return this._size;
+  }
+
+  push(item: T): void {
+    if (this._maxCapacity > 0 && this._size >= this._maxCapacity) {
+      // Bounded ring: evict oldest in O(1)
+      this._buf[this._head] = undefined;
+      this._head = (this._head + 1) & this._mask;
+      this._size -= 1;
+    } else if (this._size === this._buf.length) {
+      this._grow();
+    }
+    this._buf[this._tail] = item;
+    this._tail = (this._tail + 1) & this._mask;
+    this._size += 1;
+  }
+
+  shift(): T | undefined {
+    if (this._size === 0) return undefined;
+    const item = this._buf[this._head];
+    this._buf[this._head] = undefined;
+    this._head = (this._head + 1) & this._mask;
+    this._size -= 1;
+    return item;
+  }
+
+  peekLast(): T | undefined {
+    if (this._size === 0) return undefined;
+    return this._buf[(this._tail - 1) & this._mask];
+  }
+
+  toArray(): T[] {
+    const out = new Array<T>(this._size);
+    for (let i = 0; i < this._size; i++) {
+      out[i] = this._buf[(this._head + i) & this._mask] as T;
+    }
+    return out;
+  }
+
+  clear(): void {
+    this._buf.fill(undefined);
+    this._head = 0;
+    this._tail = 0;
+    this._size = 0;
+  }
+
+  private _grow(): void {
+    const nextCap = this._buf.length << 1;
+    const nextBuf = new Array<T | undefined>(nextCap);
+    for (let i = 0; i < this._size; i++) {
+      nextBuf[i] = this._buf[(this._head + i) & this._mask];
+    }
+    this._buf = nextBuf;
+    this._head = 0;
+    this._tail = this._size;
+    this._mask = nextCap - 1;
+  }
+}
+
+/**
  * Lightweight, dependency-free async queue implementing AsyncIterable.
- * Used by stream handles to allow `for await (const ev of handle.events)` loops.
+ * Backed by O(1) circular RingBuffers (zero O(n) Array.shift()) with a bounded
+ * default capacity so unconsumed streams cannot grow unbounded in memory.
  */
 export class AsyncEventQueue<T> implements AsyncIterable<T> {
-  private _queue: T[] = [];
-  private _resolvers: {
+  private readonly _queue: RingBuffer<T>;
+  private readonly _resolvers = new RingBuffer<{
     resolve: (value: IteratorResult<T>) => void;
     reject: (error: Error) => void;
-  }[] = [];
+  }>(16);
   private _done = false;
   private _error: Error | null = null;
 
+  constructor(maxBufferedEvents = 4096) {
+    this._queue = new RingBuffer<T>(64, maxBufferedEvents);
+  }
+
+  get bufferedCount(): number {
+    return this._queue.length;
+  }
+
   push(item: T): void {
     if (this._done) return;
-    if (this._resolvers.length > 0) {
-      const pending = this._resolvers.shift()!;
+    const pending = this._resolvers.shift();
+    if (pending) {
       pending.resolve({ value: item, done: false });
     } else {
       this._queue.push(item);

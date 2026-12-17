@@ -7,8 +7,8 @@
 1. 解析 `/pf-paper <query>` 中的查询词
 2. 支持 Zotero key、标题片段、DOI、PMID、关键词
 3. 优先搜索本地 Zotero，解析到单篇目标论文
-4. 根据 Vault 根目录的 `paperforge.json` 加载 `<system_dir>/PaperForge/ocr/<KEY>/fulltext.md` 作为主文本
-5. 读取 `meta.json` 显示论文标题、作者、期刊、年份
+4. 通过 MCP（`paperforge_brief` → `paperforge_paper_board` → `paperforge_read_paper` / `paperforge_retrieve`）按 Board-first 读取论文状态与带锚点原文（禁止自行拼接文件路径；无 MCP 环境回退至 `paperforge` CLI）
+5. 展示论文标题、作者、期刊、年份、正文可用性与 StructureTree 状态
 6. 进入 Q&A 模式，用中文回答用户关于该论文的问题
 7. 在当前论文上下文中，用户可再说"精读这篇文章"切换到 deep 层
 
@@ -96,21 +96,11 @@ Zotero Key: [key]
 
 ## Platform Notes
 
-### OpenCode
+### MCP-First 支持平台（Claude Code / Cursor / Codex / OpenCode 等）
 
-- `/pf-paper` 在对话窗口直接输入
-- Agent 使用 `paperforge paths --json` 获取 Vault 路径配置
-- 单篇加载时直接读取文件内容到对话上下文
-- 多篇加载时分别读取每篇的 `fulltext.md`
-- 用户可在同一上下文中说"精读这篇文章"无缝切换到 `/pf-deep` 模式
-
-### Codex
-
-> **Future**：计划支持。预计通过 API 调用实现类似功能。
-
-### Claude Code
-
-> **Future**：计划支持。预计通过工具调用或文件附件实现。
+- 优先通过原生 Rust MCP 服务（`paperforge-daemon --mcp`）执行 Board-first 问答：`paperforge_brief` → `paperforge_paper_board` → `paperforge_read_paper` / `paperforge_retrieve` / `paperforge_view_pdf`。
+- 用户可在同一上下文中说"精读这篇文章"无缝切换到 `deep_analyze_paper`（`/pf-deep`）流程，或调用 `paperforge_memory_refine` / `paperforge_log_write` 沉淀结论。
+- 纯终端 / 无 MCP 环境可使用 `paperforge paths --json` 获取配置并回退到 `paperforge` CLI。
 
 ## Saving Discussion Record
 

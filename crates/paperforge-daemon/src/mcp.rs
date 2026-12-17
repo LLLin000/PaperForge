@@ -4,7 +4,7 @@
 //!
 //! Zero external dependencies beyond `serde_json` + `rusqlite`:
 //! - Dual-framing JSON-RPC 2.0 on stdin/stdout (`NDJSON` + `Content-Length` LSP framing)
-//! - Exposes 11 high-signal tools backed by Rust `<5ms` queries and
+//! - Exposes high-signal MCP tools backed by Rust `<5ms` queries and
 //!   on-demand Python worker delegation
 //! - Non-destructive vault-local MCP config installation (`.mcp.json`,
 //!   `.cursor/mcp.json`, `opencode.json`) that never clobbers unrelated servers
@@ -16,10 +16,10 @@ use crate::board_ops::{
 use crate::brief::{build_agent_brief, discover_vault_from_cwd, query_library_filtered};
 use crate::config_ops::{load_canonical_config, pf_err, pf_ok, strip_verbatim_prefix, PF_VERSION};
 use crate::platform::{
-    acquire_advisory_lock, atomic_write_bytes, attach_child_to_job, is_pid_alive,
-    kill_process_tree, now_unix_secs,
+    acquire_advisory_lock, atomic_write_bytes, attach_child_to_job, configure_worker_command,
+    is_pid_alive, kill_process_tree, now_unix_secs, panic_payload_message,
 };
-use crate::query_ops::{resolve_engine_dir, try_handle_annotations_cli, try_handle_search_cli};
+use crate::query_ops::{open_readonly_db, resolve_engine_dir, try_handle_annotations_cli, try_handle_search_cli};
 use crate::supervisor::NativeControlDaemon;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -446,9 +446,9 @@ pub fn handle_mcp_config(vault: &Path, platform: &str, binary_override: Option<&
         "config_snippet": snippet,
     });
     if let Some(toml) = toml_snippet {
-        data.as_object_mut()
-            .unwrap()
-            .insert("toml_snippet".into(), json!(toml));
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("toml_snippet".into(), json!(toml));
+        }
     }
     pf_ok("mcp-config", data)
 }
@@ -547,7 +547,21 @@ pub fn handle_mcp_install(
     };
     section_obj.insert("paperforge".to_string(), entry_val);
 
-    let mut out_bytes = serde_json::to_vec_pretty(&Value::Object(root_obj)).unwrap();
+    let mut out_bytes = match serde_json::to_vec_pretty(&Value::Object(root_obj)) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                1,
+                pf_err(
+                    "mcp-install",
+                    "INTERNAL_ERROR",
+                    &format!("Failed to serialize {}: {e}", target_file.display()),
+                    json!({ "target_file": target_file.to_string_lossy() }),
+                    &[],
+                ),
+            );
+        }
+    };
     out_bytes.push(b'\n');
     if let Err(e) = atomic_write_bytes(&target_file, &out_bytes) {
         return (
@@ -572,9 +586,9 @@ pub fn handle_mcp_install(
         "target_relpath": rel,
     });
     if let Some(toml) = toml_snippet {
-        data.as_object_mut()
-            .unwrap()
-            .insert("toml_snippet".into(), json!(toml));
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("toml_snippet".into(), json!(toml));
+        }
     }
     (0, pf_ok("mcp-install", data))
 }
@@ -1005,6 +1019,11 @@ pub fn handle_agent_onboarding(
         "\"{bin_str}\" mcp-check --vault \"{vault_str}\" --mcp-config \"<MCP_CONFIG_PATH>\" --probe-mcp --json"
     );
 
+    let tool_count = mcp_tools_list()
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(16);
     let prompt = if is_zh {
         format!(
             "请为当前 Agent 环境接入 PaperForge 全局轻量 MCP 服务（**推荐写入你自身平台的全局 MCP 配置**以便在任意科研/实验代码项目中随时调用；连接后在无关编程/闲聊中保持完全静默，**不要往用户的 Obsidian Vault 根目录写入 `.agents/` 或 `.mcp.json` 等杂项文件**）：\n\n\
@@ -1013,7 +1032,7 @@ pub fn handle_agent_onboarding(
 - MCP 可执行文件：`{bin_str}`\n\
 - MCP 启动参数：`[\"--mcp\", \"--vault\", \"{vault_str}\"]`\n\n\
 ### 操作步骤\n\
-1. **非破坏性合并注册 `paperforge` 全局 stdio MCP 服务**（如 Claude/Cursor/Antigravity 的 `mcpServers` JSON、OpenCode 的 `mcp` JSON、Codex 的 `[mcp_servers.paperforge]` TOML），保留用户已有其他服务。连接后服务端会在握手时自动注入全部操作规程、11 个 MCP 工具与提示模板（无需额外安装本地 Skill）。\n\
+1. **非破坏性合并注册 `paperforge` 全局 stdio MCP 服务**（如 Claude/Cursor/Antigravity 的 `mcpServers` JSON、OpenCode 的 `mcp` JSON、Codex 的 `[mcp_servers.paperforge]` TOML），保留用户已有其他服务。连接后服务端会在握手时自动注入全部操作规程、{tool_count} 个 MCP 工具与提示模板（无需额外安装本地 Skill）。\n\
 2. **运行握手自检**：\n\
    ```bash\n\
    {self_check_tpl}\n\
@@ -1028,7 +1047,7 @@ pub fn handle_agent_onboarding(
 - MCP binary: `{bin_str}`\n\
 - MCP args: `[\"--mcp\", \"--vault\", \"{vault_str}\"]`\n\n\
 ### Steps\n\
-1. **Register the `paperforge` stdio MCP server globally** and non-destructively in your native config (`mcpServers` JSON, OpenCode `mcp` JSON, or Codex `[mcp_servers.paperforge]` TOML). On handshake, PaperForge auto-injects concise instructions, resources, prompts, and all 12 tools (local Skill install is optional).\n\
+1. **Register the `paperforge` stdio MCP server globally** and non-destructively in your native config (`mcpServers` JSON, OpenCode `mcp` JSON, or Codex `[mcp_servers.paperforge]` TOML). On handshake, PaperForge auto-injects concise instructions, resources, prompts, and all {tool_count} tools (local Skill install is optional).\n\
 2. **Verify MCP handshake**:\n\
    ```bash\n\
    {self_check_tpl}\n\
@@ -1682,14 +1701,14 @@ pub fn handle_mcp_check_with_options(
         "next_steps": next_steps,
     });
     if let Some(ok) = mcp_handshake_ok {
-        data.as_object_mut()
-            .unwrap()
-            .insert("mcp_handshake_ok".into(), json!(ok));
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("mcp_handshake_ok".into(), json!(ok));
+        }
     }
     if let Some(cnt) = mcp_tool_count {
-        data.as_object_mut()
-            .unwrap()
-            .insert("mcp_tool_count".into(), json!(cnt));
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("mcp_tool_count".into(), json!(cnt));
+        }
     }
     pf_ok("mcp-check", data)
 }
@@ -1703,25 +1722,25 @@ pub fn mcp_tools_list() -> Value {
     let mut tools = vec![
             json!({
                 "name": "paperforge_brief",
-                "description": "Fast session handoff returning vault paths, runtime health, live Obsidian daemon jobs/barriers, library stats, collection hierarchy, capabilities, blocked actions, actionable hints, and optional single-paper snapshot. Automatically heals missing logs/ or unbuilt SQLite index in-place.",
+                "description": "Session preflight: vault paths, health, jobs, library stats, collections, capabilities, and optional paper snapshot. Auto-heals missing logs/index.",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "vault": { "type": "string", "description": "Optional vault root path; defaults to daemon vault or CWD discovery." },
-                        "paper_key": { "type": "string", "description": "Optional canonical Zotero key, citation_key, or DOI for single-paper preflight context." }
+                        "vault": { "type": "string" },
+                        "paper_key": { "type": "string", "description": "Zotero key, citation_key, or DOI." }
                     }
                 }
             }),
             json!({
                 "name": "paperforge_search",
-                "description": "Fast metadata FTS5 search over title, abstract, authors, journal, domain, and collections.",
+                "description": "Metadata FTS5 search over title, abstract, authors, journal, domain, and collections.",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["query"],
                     "properties": {
-                        "query": { "type": "string", "description": "Search query string." },
+                        "query": { "type": "string" },
                         "vault": { "type": "string" },
                         "domain": { "type": "string" },
                         "year_from": { "type": "integer" },
@@ -1735,19 +1754,19 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_library_query",
-                "description": "Filtered and paginated SQLite SSOT library snapshot (Base table view) without flooding context.",
+                "description": "Filtered, paginated SQLite library table snapshot.",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "vault": { "type": "string" },
                         "domain": { "type": "string" },
-                        "collection": { "type": "string", "description": "Substring filter on collection path." },
+                        "collection": { "type": "string", "description": "Collection path substring." },
                         "ocr_status": { "type": "string" },
                         "deep_reading_status": { "type": "string" },
                         "needs_diagnostic": { "type": "boolean" },
                         "has_pdf": { "type": "boolean" },
-                        "query": { "type": "string", "description": "Case-insensitive substring match across key/title/author/journal." },
+                        "query": { "type": "string", "description": "Substring across key/title/author/journal." },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 30 },
                         "offset": { "type": "integer", "minimum": 0, "default": 0 }
                     }
@@ -1755,29 +1774,30 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_paper_board",
-                "description": "Native Rust Blackboard for a single paper with strict epistemic separation: Tier 1 primary source inventory (index_status, structure tree, figure/table objects), Tier 2 user highlights & questions, and Tier 3 historical AI memory/annotations/reading-log pointers only (call paperforge_pull to hydrate by ID).",
+                "description": "3-tier single-paper blackboard: Tier 1 primary inventory/structure/objects, Tier 2 user highlights/questions, Tier 3 folded AI artifact pointers (hydrate via paperforge_pull).",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key"],
                     "properties": {
-                        "paper_key": { "type": "string", "description": "Canonical Zotero key, citation_key, or DOI." },
+                        "paper_key": { "type": "string", "description": "Zotero key, citation_key, or DOI." },
                         "vault": { "type": "string" }
                     }
                 }
             }),
             json!({
                 "name": "paperforge_pull",
-                "description": "Pull-by-ID accessor for lazy hydration of folded Paper Board items (memory facets, annotations, reading_log, structure nodes, or figure/table objects).",
+                "description": "Lazy-load folded Paper Board artifacts by ID (memory facets, annotations, reading_log, structure nodes, objects).",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key", "kind"],
                     "properties": {
-                        "paper_key": { "type": "string", "description": "Canonical Zotero key, citation_key, or DOI." },
+                        "paper_key": { "type": "string", "description": "Zotero key, citation_key, or DOI." },
                         "kind": { "type": "string", "enum": ["memory", "annotations", "reading_log", "structure", "objects"] },
-                        "ids": { "type": "array", "items": { "type": "string" }, "description": "Optional facet slugs, ann_ids, log IDs, node_ids, or object_ids to pull." },
-                        "author": { "type": "string", "enum": ["user", "agent"], "description": "Optional filter when kind='annotations'." },
+                        "id": { "type": "string", "description": "Single item ID (facet slug, ann_id, log/node/object ID)." },
+                        "ids": { "type": "array", "items": { "type": "string" }, "description": "List of item IDs to pull." },
+                        "author": { "type": "string", "enum": ["user", "agent"] },
                         "lens": { "type": "string", "enum": ["skeleton", "methods", "critique", "custom"] },
                         "page": { "type": "integer", "minimum": 1 },
                         "vault": { "type": "string" }
@@ -1786,7 +1806,7 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_paper_context",
-                "description": "Load full context pack for a single paper including structure tree, fulltext path, user PDF annotations/questions, AI annotations, and Living Paper Memory Card facets.",
+                "description": "Load full single-paper context pack (structure, fulltext path, annotations, Living Memory Card).",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
@@ -1800,39 +1820,39 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_read_paper",
-                "description": "Read paper fulltext cleanly from OCR fulltext.md OR directly from native PDF pages when OCR is pending/incomplete. Supports page ranges (e.g. '1-3' or '2'), section filtering, lightweight [p.N·anchor_id] tags, and figure/table object catalogs.",
+                "description": "Read paper text from OCR fulltext or native PDF with page/section filters, [p.N·anchor_id] tags, and object catalog.",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key"],
                     "properties": {
-                        "paper_key": { "type": "string", "description": "Canonical Zotero key, citation_key, or DOI." },
-                        "pages": { "type": "string", "description": "Optional 1-based page or page range, e.g. '1-3' or '2'." },
-                        "section": { "type": "string", "description": "Optional section title substring filter." },
+                        "paper_key": { "type": "string", "description": "Zotero key, citation_key, or DOI." },
+                        "pages": { "type": "string", "description": "1-based page or range, e.g. '1-3'." },
+                        "section": { "type": "string", "description": "Section title substring." },
                         "max_chars": { "type": "integer", "minimum": 500, "maximum": 200000 },
                         "source": { "type": "string", "enum": ["auto", "fulltext", "pdf"], "default": "auto" },
-                        "with_anchors": { "type": "boolean", "default": true, "description": "Prefix blocks with [p.N·anchor_id] tags and return figure/table object IDs." },
+                        "with_anchors": { "type": "boolean", "default": true },
                         "vault": { "type": "string" }
                     }
                 }
             }),
             json!({
                 "name": "paperforge_view_pdf",
-                "description": "Inspect a PDF figure, table, page region, or full page visually (returns cropped OCR image when available or renders crisp PNG on demand).",
+                "description": "Visually inspect a figure, table, page bbox, or full PDF page as PNG.",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key"],
                     "properties": {
-                        "paper_key": { "type": "string", "description": "Canonical Zotero key, citation_key, or DOI." },
-                        "object_id": { "type": "string", "description": "Figure or table ID (e.g. figure_001, table_001)." },
-                        "page": { "type": "integer", "minimum": 1, "description": "1-based page number (when object_id is omitted)." },
+                        "paper_key": { "type": "string", "description": "Zotero key, citation_key, or DOI." },
+                        "object_id": { "type": "string", "description": "e.g. figure_001, table_001." },
+                        "page": { "type": "integer", "minimum": 1 },
                         "bbox": {
                             "type": "array",
                             "minItems": 4,
                             "maxItems": 4,
                             "items": { "type": "number", "minimum": 0, "maximum": 1 },
-                            "description": "Optional normalized [x0, y0, x1, y1] region inside the page."
+                            "description": "Normalized [x0, y0, x1, y1]."
                         },
                         "dpi": { "type": "integer", "minimum": 72, "maximum": 300, "default": 150 },
                         "vault": { "type": "string" }
@@ -1841,17 +1861,17 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_retrieve",
-                "description": "Fulltext evidence retrieval across OCR body units and vector embeddings (use deep=true to force FTS5 BM25 when vectors are disabled/building).",
+                "description": "Hybrid/BM25 fulltext retrieval across OCR body units and vectors (deep=true forces FTS5 BM25).",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["query"],
                     "properties": {
                         "query": { "type": "string" },
-                        "paper": { "type": "string", "description": "Optional canonical Zotero key, citation_key, or DOI scoping retrieval to a single paper; omitted searches the whole library." },
+                        "paper": { "type": "string", "description": "Optional single-paper scope (key/citation_key/DOI)." },
                         "vault": { "type": "string" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
-                        "offset": { "type": "integer", "minimum": 0, "description": "Optional pagination offset into ranked results." },
+                        "offset": { "type": "integer", "minimum": 0 },
                         "deep": { "type": "boolean" },
                         "domain": { "type": "string" }
                     }
@@ -1859,13 +1879,13 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_related",
-                "description": "Discover related papers for a target paper using local centroid k-NN, citation mentions, and metadata affinity, returning a hub-and-spoke graph with DS-1B bridge_evidence.",
+                "description": "Find related papers via centroid k-NN, citation mentions, and metadata affinity.",
                 "annotations": { "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper"],
                     "properties": {
-                        "paper": { "type": "string", "description": "Target paper zotero_key, citation_key, or DOI." },
+                        "paper": { "type": "string", "description": "Zotero key, citation_key, or DOI." },
                         "vault": { "type": "string" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
                         "min_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
@@ -1876,7 +1896,7 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_annotate_batch",
-                "description": "Verify and atomically save AI review annotations onto the PDF sidecar layer (supports anchor_id/quote/figure_id/linked_anchors, dry_run pre-verification, Mermaid/SVG visual cards, and strict non-guessing mode).",
+                "description": "Ground and atomically save AI PDF sidecar annotations (supports dry_run, strict, linked_anchors, Mermaid/SVG visual cards).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["paper_key", "items"],
@@ -1885,8 +1905,8 @@ pub fn mcp_tools_list() -> Value {
                         "vault": { "type": "string" },
                         "lens": { "type": "string", "enum": ["skeleton", "methods", "critique", "custom"], "default": "skeleton" },
                         "replace_lens": { "type": "boolean", "default": false },
-                        "dry_run": { "type": "boolean", "default": false, "description": "Pre-verify grounding (resolved page, matched text, ambiguity) without writing annotations." },
-                        "strict": { "type": "boolean", "default": false, "description": "Reject ambiguous or unverified anchors instead of falling back to margin brackets." },
+                        "dry_run": { "type": "boolean", "default": false },
+                        "strict": { "type": "boolean", "default": false },
                         "max_items": { "type": "integer", "minimum": 1, "maximum": 25, "default": 15 },
                         "items": {
                             "type": "array",
@@ -1896,11 +1916,11 @@ pub fn mcp_tools_list() -> Value {
                                 "type": "object",
                                 "required": ["comment"],
                                 "properties": {
-                                    "anchor_id": { "type": "string", "description": "Lightweight block/object ID from paperforge_read_paper (e.g. B042 or p3_b002)." },
-                                    "quote": { "type": "string", "description": "Verbatim substring copied from fulltext or PDF text layer (optional when anchor_id or figure_id is given)." },
-                                    "figure_id": { "type": "string", "description": "Figure/table ID such as figure_001 or table_001." },
-                                    "kind": { "type": "string", "enum": ["highlight", "underline", "area", "margin", "visual"], "description": "Optional annotation kind ('visual' pins a standalone Mermaid/SVG card directly on the page)." },
-                                    "visual_placement": { "type": "string", "enum": ["card", "inline"], "description": "Show rich Mermaid/SVG diagrams in card only or pinned inline on the PDF page." },
+                                    "anchor_id": { "type": "string" },
+                                    "quote": { "type": "string" },
+                                    "figure_id": { "type": "string" },
+                                    "kind": { "type": "string", "enum": ["highlight", "underline", "area", "margin", "visual"] },
+                                    "visual_placement": { "type": "string", "enum": ["card", "inline"] },
                                     "visual_rect": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "type": "number", "minimum": 0, "maximum": 1 } },
                                     "linked_anchors": {
                                         "type": "array",
@@ -1913,10 +1933,9 @@ pub fn mcp_tools_list() -> Value {
                                                 "page_hint": { "type": "integer", "minimum": 1 },
                                                 "label": { "type": "string" }
                                             }
-                                        },
-                                        "description": "Cross-section evidence links (e.g. comparing Abstract vs Results vs Table 1) with one-click jump."
+                                        }
                                     },
-                                    "comment": { "type": "string", "description": "Rich Markdown/Mermaid/SVG analytical insight (>=8 chars, non-paraphrase)." },
+                                    "comment": { "type": "string" },
                                     "color": { "type": "string", "enum": ["yellow", "green", "blue", "red", "purple"] },
                                     "lens": { "type": "string", "enum": ["skeleton", "methods", "critique", "custom"] },
                                     "page_hint": { "type": "integer", "minimum": 1 },
@@ -1930,7 +1949,7 @@ pub fn mcp_tools_list() -> Value {
             }),
             json!({
                 "name": "paperforge_annotations",
-                "description": "Inspect or manage PDF sidecar annotations for a paper: list user/AI annotations, adopt an AI mark as permanent user highlight, clear AI marks by lens, or delete a specific annotation.",
+                "description": "Manage PDF sidecar annotations: list, adopt AI mark, clear_agent by lens, or delete.",
                 "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
@@ -1938,30 +1957,43 @@ pub fn mcp_tools_list() -> Value {
                     "properties": {
                         "paper_key": { "type": "string" },
                         "action": { "type": "string", "enum": ["list", "adopt", "clear_agent", "delete"] },
-                        "ann_id": { "type": "string", "description": "Annotation ID (required for adopt and delete)." },
-                        "lens": { "type": "string", "enum": ["skeleton", "methods", "critique", "custom"], "description": "Optional lens filter for clear_agent." },
+                        "ann_id": { "type": "string" },
+                        "lens": { "type": "string", "enum": ["skeleton", "methods", "critique", "custom"] },
                         "vault": { "type": "string" }
                     }
                 }
             }),
             json!({
                 "name": "paperforge_memory_refine",
-                "description": "Evolve one cognitive facet of a paper's Living Paper Memory Card.",
+                "description": "Update one or multiple Living Paper Memory Card facets (6 canonical or custom ^[a-z0-9_]{2,32}$).",
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
-                    "required": ["paper_key", "facet", "content"],
+                    "required": ["paper_key"],
                     "properties": {
                         "paper_key": { "type": "string" },
-                        "facet": { "type": "string", "enum": ["overview", "idea_logic", "methods_params", "research_craft", "critique_limits", "my_connection"] },
+                        "facet": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{2,32}$", "description": "Canonical (overview|idea_logic|methods_params|research_craft|critique_limits|my_connection) or custom slug." },
                         "content": { "type": "string" },
+                        "facets": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 20,
+                            "items": {
+                                "type": "object",
+                                "required": ["facet", "content"],
+                                "properties": {
+                                    "facet": { "type": "string", "pattern": "^[a-zA-Z0-9_-]{2,32}$" },
+                                    "content": { "type": "string" }
+                                }
+                            }
+                        },
                         "vault": { "type": "string" }
                     }
                 }
             }),
             json!({
                 "name": "paperforge_log_write",
-                "description": "Persist structured research records without shell escaping: reading_log entries (verified excerpt + usage), project_log entries (decisions/detours/reusable insights), or reusable methodology cards.",
+                "description": "Append reading_log (with optional PDF physical-page provenance), project_log, or methodology card.",
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
                 "inputSchema": {
                     "type": "object",
@@ -1971,8 +2003,26 @@ pub fn mcp_tools_list() -> Value {
                         "paper_key": { "type": "string" },
                         "section": { "type": "string" },
                         "excerpt": { "type": "string" },
+                        "context": { "type": "string" },
                         "note": { "type": "string" },
                         "usage": { "type": "string" },
+                        "page": { "type": "integer", "minimum": 1, "description": "1-based PDF physical page (alias for physical_page)." },
+                        "physical_page": { "type": "integer", "minimum": 1 },
+                        "printed_page": { "type": "string" },
+                        "source_path": { "type": "string", "description": "Vault-relative or storage: PDF locator." },
+                        "basis": { "type": "string", "enum": ["recorded", "user_confirmed", "exact_text"] },
+                        "anchor": { "type": "string" },
+                        "source": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "physical_page": { "type": "integer", "minimum": 1 },
+                                "page": { "type": "integer", "minimum": 1 },
+                                "printed_page": { "type": "string" },
+                                "basis": { "type": "string", "enum": ["recorded", "user_confirmed", "exact_text"] },
+                                "anchor": { "type": "string" }
+                            }
+                        },
                         "project": { "type": "string" },
                         "title": { "type": "string" },
                         "content": { "type": "string" },
@@ -1982,8 +2032,25 @@ pub fn mcp_tools_list() -> Value {
                 }
             }),
             json!({
+                "name": "paperforge_deep_read",
+                "description": "Run 3-pass formal-note deep-reading steps without shell access: prepare scaffold/figure-map, validate note, or finalize status.",
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false },
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action", "key"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["prepare", "validate", "finalize"] },
+                        "key": { "type": "string", "description": "Paper Zotero key." },
+                        "force": { "type": "boolean", "default": false },
+                        "figures": { "type": "string", "description": "Comma-separated figure numbers (validate)." },
+                        "tables": { "type": "string", "description": "Comma-separated table numbers (validate)." },
+                        "vault": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
                 "name": "paperforge_job",
-                "description": "Inspect or control PaperForge background pipeline jobs: check live daemon/OCR/embedding/per-paper status, run unified incremental indexing (`index`: OCR -> Memory -> Embedding), trigger standalone OCR or vector embeddings, sync Zotero, reconcile vault state, or cancel an active job.",
+                "description": "Inspect or control pipeline jobs: status, index (OCR->Memory->Embed), ocr, embed, sync, reconcile, or cancel.",
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true },
                 "inputSchema": {
                     "type": "object",
@@ -1998,9 +2065,9 @@ pub fn mcp_tools_list() -> Value {
                         "embed_mode": { "type": "string", "enum": ["incremental", "rebuild"], "default": "incremental" },
                         "job_id": { "type": "string" },
                         "dry_run": { "type": "boolean" },
-                        "confirm": { "type": "boolean", "default": false, "description": "Explicit user authorization collected by the MCP Host after presenting the dry_run disclosure (MCP Host enforces interactive consent)." },
-                        "plan_token": { "type": "string", "description": "Cryptographic TOCTOU integrity token returned by action='index', dry_run=true; binds vault, target PDFs, content versions, and provider endpoints/models." },
-                        "allow_all_library": { "type": "boolean", "default": false, "description": "Must be true to allow whole-library indexing when paper_keys is omitted." },
+                        "confirm": { "type": "boolean", "default": false },
+                        "plan_token": { "type": "string" },
+                        "allow_all_library": { "type": "boolean", "default": false },
                         "vault": { "type": "string" }
                     }
                 }
@@ -2722,6 +2789,405 @@ fn tool_err(msg: &str) -> Value {
     })
 }
 
+pub(crate) fn normalize_and_validate_memory_facet(raw: &str) -> Result<String, String> {
+    let slug = raw.trim().to_ascii_lowercase().replace('-', "_");
+    let valid_custom = slug.len() >= 2
+        && slug.len() <= 32
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if valid_custom {
+        Ok(slug)
+    } else {
+        Err(format!(
+            "Invalid `facet` value '{raw}': expected one of overview, idea_logic, methods_params, research_craft, critique_limits, my_connection or custom slug matching ^[a-z0-9_]{{2,32}}$"
+        ))
+    }
+}
+
+pub(crate) fn parse_memory_refine_items(args: &Value) -> Result<(Vec<(String, String)>, bool), String> {
+    if let Some(raw_facets) = args.get("facets") {
+        let Some(arr) = raw_facets.as_array() else {
+            return Err("`facets` must be a non-empty array of `{facet, content}` objects.".into());
+        };
+        if arr.is_empty() || arr.len() > 20 {
+            return Err("`facets` must contain between 1 and 20 items.".into());
+        }
+        let mut items = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                return Err(format!("`facets[{idx}]` must be an object with `facet` and `content`."));
+            };
+            let raw_facet = obj.get("facet").and_then(|v| v.as_str()).unwrap_or("");
+            let content = obj
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if raw_facet.trim().is_empty() || content.is_empty() {
+                return Err(format!("`facets[{idx}]` requires non-empty `facet` and `content`."));
+            }
+            validate_no_nul(raw_facet, "facet")?;
+            validate_no_nul(content, "content")?;
+            let slug = normalize_and_validate_memory_facet(raw_facet)?;
+            items.push((slug, content.to_string()));
+        }
+        return Ok((items, true));
+    }
+    let raw_facet = args.get("facet").and_then(|v| v.as_str()).unwrap_or("");
+    let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if raw_facet.trim().is_empty() || content.is_empty() {
+        return Err("Provide (`facet` and `content`) or a non-empty `facets` array.".into());
+    }
+    validate_no_nul(raw_facet, "facet")?;
+    validate_no_nul(content, "content")?;
+    let slug = normalize_and_validate_memory_facet(raw_facet)?;
+    Ok((vec![(slug, content.to_string())], false))
+}
+
+fn resolve_canonical_pdf_locator(vault: &Path, key: &str) -> Option<String> {
+    let eng = resolve_engine_dir(vault);
+    let db_path = eng.join("indexes").join("paperforge.db");
+    if let Some(conn) = open_readonly_db(&db_path) {
+        if let Ok(raw) = conn.query_row(
+            "SELECT COALESCE(pdf_path, '') FROM papers WHERE zotero_key = ?1 LIMIT 1",
+            [key],
+            |r| r.get::<_, String>(0),
+        ) {
+            let cleaned = raw
+                .trim()
+                .strip_prefix("[[")
+                .and_then(|s| s.strip_suffix("]]"))
+                .unwrap_or(raw.trim());
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    let idx_path = eng.join("indexes").join("formal-library.json");
+    if let Ok(raw) = fs::read_to_string(&idx_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let items = val
+                .get("items")
+                .and_then(|v| v.as_array())
+                .or_else(|| val.as_array());
+            if let Some(arr) = items {
+                for item in arr {
+                    if item.get("zotero_key").and_then(|v| v.as_str()) == Some(key) {
+                        if let Some(p) = item.get("pdf_path").and_then(|v| v.as_str()) {
+                            let cleaned = p
+                                .trim()
+                                .strip_prefix("[[")
+                                .and_then(|s| s.strip_suffix("]]"))
+                                .unwrap_or(p.trim());
+                            if !cleaned.is_empty() {
+                                return Some(cleaned.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn build_reading_log_payload(
+    vault: &Path,
+    key: &str,
+    args: &Value,
+    tags: &[String],
+) -> Result<Value, String> {
+    let excerpt = args
+        .get("excerpt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if key.is_empty() || excerpt.is_empty() {
+        return Err("`paper_key` and `excerpt` are required for `reading_log`.".into());
+    }
+    validate_no_nul(key, "paper_key")?;
+    validate_no_nul(excerpt, "excerpt")?;
+    let mut payload = Map::new();
+    payload.insert("excerpt".into(), json!(excerpt));
+    if let Some(sec) = args.get("section").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("section".into(), json!(sec));
+    }
+    if let Some(usg) = args.get("usage").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("usage".into(), json!(usg));
+    }
+    if let Some(ctx) = args.get("context").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        validate_no_nul(ctx, "context")?;
+        payload.insert("context".into(), json!(ctx));
+    }
+    if let Some(nt) = args.get("note").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("note".into(), json!(nt));
+    }
+    if let Some(proj) = args.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("project".into(), json!(proj));
+    }
+    if !tags.is_empty() {
+        payload.insert("tags".into(), json!(tags));
+    }
+
+    let mut src_obj = match args.get("source") {
+        Some(Value::Object(m)) => m.clone(),
+        Some(Value::Null) | None => Map::new(),
+        Some(_) => return Err("`source` must be a JSON object.".into()),
+    };
+    let mut has_provenance = !src_obj.is_empty();
+
+    // Normalize `source.page` -> `source.physical_page` when present.
+    if !src_obj.contains_key("physical_page") {
+        if let Some(pg) = src_obj.remove("page") {
+            src_obj.insert("physical_page".into(), pg);
+        }
+    }
+
+    let top_page = args.get("physical_page").or_else(|| args.get("page"));
+    if let Some(pg_val) = top_page.filter(|v| !v.is_null()) {
+        let Some(pg) = pg_val.as_i64().filter(|&n| n >= 1) else {
+            return Err("`physical_page` / `page` must be a 1-based positive integer.".into());
+        };
+        src_obj.insert("physical_page".into(), json!(pg));
+        has_provenance = true;
+    } else if let Some(pg_val) = src_obj.get("physical_page") {
+        if pg_val.as_i64().filter(|&n| n >= 1).is_none() {
+            return Err("`source.physical_page` must be a 1-based positive integer.".into());
+        }
+    }
+
+    if let Some(pp) = args
+        .get("printed_page")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        src_obj.insert("printed_page".into(), json!(pp));
+        has_provenance = true;
+    }
+    if let Some(sp) = args
+        .get("source_path")
+        .or_else(|| args.get("pdf_path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_no_nul(sp, "source_path")?;
+        src_obj.insert("path".into(), json!(sp));
+        has_provenance = true;
+    }
+    if let Some(basis) = args
+        .get("basis")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_enum(basis, &["recorded", "user_confirmed", "exact_text"], "basis")?;
+        src_obj.insert("basis".into(), json!(basis));
+        has_provenance = true;
+    }
+    if let Some(anchor) = args
+        .get("anchor")
+        .or_else(|| args.get("anchor_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_no_nul(anchor, "anchor")?;
+        src_obj.insert("anchor".into(), json!(anchor));
+        has_provenance = true;
+    }
+
+    if has_provenance {
+        if !src_obj
+            .get("path")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            if let Some(resolved_pdf) = resolve_canonical_pdf_locator(vault, key) {
+                src_obj.insert("path".into(), json!(resolved_pdf));
+            }
+        }
+        payload.insert("source".into(), Value::Object(src_obj));
+    }
+
+    Ok(Value::Object(payload))
+}
+
+const DEEP_READ_PY_SHIM: &str = r#"
+import contextlib, importlib.util, json, sys
+from pathlib import Path
+import paperforge
+from paperforge import __version__ as PF_VERSION
+from paperforge.config import load_config, resolve_paths
+
+action, vault_s, key, force_s, figures_s, tables_s = sys.argv[1:7]
+vault = Path(vault_s)
+
+candidates = [
+    Path(paperforge.__file__).resolve().parent / "skills" / "paperforge" / "scripts" / "pf_deep.py",
+]
+with contextlib.suppress(Exception):
+    snap = load_config(vault)
+    p = resolve_paths(vault, snap).get("pf_deep_script")
+    if p:
+        candidates.append(Path(p))
+
+script_path = next((c for c in candidates if c.is_file()), None)
+if script_path is None:
+    print(json.dumps({
+        "ok": False, "command": "deep-read", "version": PF_VERSION, "data": None,
+        "error": {"code": "PATH_NOT_FOUND", "message": "pf_deep.py helper script not found"},
+    }, ensure_ascii=False))
+    sys.exit(1)
+
+spec = importlib.util.spec_from_file_location("pf_deep_mcp", str(script_path))
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+if action == "prepare":
+    res = mod.prepare_deep_reading(vault, key, force=(force_s == "1"))
+    ok = res.get("status") == "ok"
+    print(json.dumps({
+        "ok": ok, "command": "deep-read", "version": PF_VERSION, "data": res,
+        "error": None if ok else {"code": "VALIDATION_ERROR", "message": res.get("message", "prepare failed")},
+    }, ensure_ascii=False))
+    sys.exit(0 if ok else 1)
+
+if action == "validate":
+    from paperforge.commands.finalize import _find_note
+    from paperforge.worker._utils import pipeline_paths
+    found = _find_note(vault, key)
+    if found is None:
+        print(json.dumps({
+            "ok": False, "command": "deep-read", "version": PF_VERSION, "data": None,
+            "error": {"code": "PATH_NOT_FOUND", "message": f"formal note not found for {key}"},
+        }, ensure_ascii=False))
+        sys.exit(1)
+    note_path, note_text = found
+    ocr_dir = pipeline_paths(vault)["ocr"] / key
+    fulltext_md = ocr_dir / "fulltext.md"
+    if not fulltext_md.is_file():
+        print(json.dumps({
+            "ok": False, "command": "deep-read", "version": PF_VERSION, "data": None,
+            "error": {"code": "PATH_NOT_FOUND", "message": f"OCR fulltext not found: {fulltext_md}"},
+        }, ensure_ascii=False))
+        sys.exit(1)
+    fulltext = fulltext_md.read_text(encoding="utf-8")
+    figure_map = None
+    fmp = ocr_dir / "figure-map.json"
+    if fmp.is_file():
+        with contextlib.suppress(Exception):
+            figure_map = json.loads(fmp.read_text(encoding="utf-8"))
+    fig_cands = mod.extract_figures_from_fulltext(fulltext, figure_map)
+    tbl_cands = mod.extract_tables_from_fulltext(fulltext, figure_map)
+    mod._rewrite_entries_for_workspace(fig_cands, tbl_cands, key, note_path.parent)
+    sel_f = {x.strip() for x in figures_s.split(",") if x.strip()}
+    sel_t = {x.strip() for x in tables_s.split(",") if x.strip()}
+    figs = mod.select_entries_by_numbers(fig_cands, sel_f, attr="image_id") if sel_f else mod.build_figure_plan(fig_cands)
+    tbls = mod.select_entries_by_numbers(tbl_cands, sel_t) if sel_t else []
+    issues = mod.validate_deep_note(note_text, figs, tbls)
+    ok = len(issues) == 0
+    print(json.dumps({
+        "ok": ok, "command": "deep-read", "version": PF_VERSION,
+        "data": {
+            "zotero_key": key,
+            "valid": ok,
+            "issues": issues,
+            "note_path": str(note_path.relative_to(vault)).replace("\\", "/"),
+            "fulltext_path": str(fulltext_md.relative_to(vault)).replace("\\", "/"),
+        },
+        "error": None if ok else {"code": "VALIDATION_ERROR", "message": "; ".join(issues[:5])},
+    }, ensure_ascii=False))
+    sys.exit(0 if ok else 1)
+
+print(json.dumps({
+    "ok": False, "command": "deep-read", "version": PF_VERSION, "data": None,
+    "error": {"code": "VALIDATION_ERROR", "message": f"Unsupported action: {action}"},
+}, ensure_ascii=False))
+sys.exit(2)
+"#;
+
+fn run_deep_read_python_helper(
+    vault: &Path,
+    action: &str,
+    key: &str,
+    force: bool,
+    figures: &str,
+    tables: &str,
+) -> Value {
+    let Some(py_exe) = NativeControlDaemon::resolve_python_exe() else {
+        return tool_ok(pf_err(
+            "deep-read",
+            "NO_PYTHON",
+            "PaperForge Python runtime not ready. Run `paperforge runtime install` or setup in Obsidian.",
+            json!({ "native_daemon": true }),
+            &["Open PaperForge Settings -> Setup to install the Python worker environment via uv"],
+        ));
+    };
+    let mut cmd = Command::new(py_exe);
+    cmd.args([
+        "-c",
+        DEEP_READ_PY_SHIM,
+        action,
+        &vault.to_string_lossy(),
+        key,
+        if force { "1" } else { "0" },
+        figures,
+        tables,
+    ])
+    .env("PYTHONUTF8", "1")
+    .env("PYTHONIOENCODING", "utf-8")
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    if vault.is_dir() {
+        cmd.current_dir(vault);
+    }
+    configure_worker_command(&mut cmd);
+
+    match cmd.spawn() {
+        Ok(child) => {
+            attach_child_to_job(&child);
+            match child.wait_with_output() {
+                Ok(out) => {
+                    let rc = out.status.code().unwrap_or(1);
+                    let stdout_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&stdout_s) {
+                        let ok_flag = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(rc == 0);
+                        return json!({
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&parsed).unwrap_or(stdout_s) }],
+                            "isError": !ok_flag || rc != 0,
+                        });
+                    }
+                    if rc == 0 {
+                        json!({
+                            "content": [{ "type": "text", "text": if stdout_s.is_empty() { "{}".into() } else { stdout_s } }],
+                            "isError": false,
+                        })
+                    } else {
+                        tool_err(if !stderr_s.is_empty() {
+                            &stderr_s
+                        } else if !stdout_s.is_empty() {
+                            &stdout_s
+                        } else {
+                            "deep-read helper failed"
+                        })
+                    }
+                }
+                Err(e) => tool_err(&format!("Failed waiting for deep-read helper: {e}")),
+            }
+        }
+        Err(e) => tool_err(&format!("Failed to launch Python deep-read helper: {e}")),
+    }
+}
+
 fn call_python_tool(
     daemon: &NativeControlDaemon,
     vault: &Path,
@@ -2904,15 +3370,30 @@ fn execute_mcp_tool_with_meta(
             ) {
                 return (Ok(tool_err(&e)), Some(vault), None);
             }
-            let ids: Vec<String> = args
-                .get("ids")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut ids: Vec<String> = Vec::new();
+            if let Some(raw_ids) = args.get("ids") {
+                if let Some(arr) = raw_ids.as_array() {
+                    for x in arr {
+                        if let Some(s) = x.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if !ids.iter().any(|existing| existing == s) {
+                                ids.push(s.to_string());
+                            }
+                        }
+                    }
+                } else if !raw_ids.is_null() {
+                    return (Ok(tool_err("`ids` must be an array of strings.")), Some(vault), None);
+                }
+            }
+            if let Some(raw_id) = args.get("id") {
+                if !raw_id.is_null() {
+                    let Some(s) = raw_id.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return (Ok(tool_err("`id` must be a non-empty string.")), Some(vault), None);
+                    };
+                    if !ids.iter().any(|existing| existing == s) {
+                        ids.push(s.to_string());
+                    }
+                }
+            }
             let author = args.get("author").and_then(|v| v.as_str());
             let lens = args.get("lens").and_then(|v| v.as_str());
             let page = args.get("page").and_then(|v| v.as_i64());
@@ -3504,39 +3985,16 @@ fn execute_mcp_tool_with_meta(
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or("");
-            let facet = args
-                .get("facet")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            let content = args
-                .get("content")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            if key.is_empty() || facet.is_empty() || content.is_empty() {
-                return (Ok(tool_err("`paper_key`, `facet`, and `content` are required.")), Some(vault), reconciled_now);
+            if key.is_empty() {
+                return (Ok(tool_err("`paper_key` is required.")), Some(vault), reconciled_now);
             }
             if let Err(e) = validate_no_nul(key, "paper_key") {
                 return (Ok(tool_err(&e)), Some(vault), reconciled_now);
             }
-            if let Err(e) = validate_enum(
-                facet,
-                &[
-                    "overview",
-                    "idea_logic",
-                    "methods_params",
-                    "research_craft",
-                    "critique_limits",
-                    "my_connection",
-                ],
-                "facet",
-            ) {
-                return (Ok(tool_err(&e)), Some(vault), reconciled_now);
-            }
-            if let Err(e) = validate_no_nul(content, "content") {
-                return (Ok(tool_err(&e)), Some(vault), reconciled_now);
-            }
+            let (items, is_batch) = match parse_memory_refine_items(args) {
+                Ok(parsed) => parsed,
+                Err(e) => return (Ok(tool_err(&e)), Some(vault), reconciled_now),
+            };
             let argv = vec![
                 "memory-card".into(),
                 "refine".into(),
@@ -3546,12 +4004,73 @@ fn execute_mcp_tool_with_meta(
                 "--".into(),
                 key.into(),
             ];
-            let stdin_payload = json!({
-                "facet": facet,
-                "content": content,
-            })
-            .to_string();
-            Ok(call_python_tool(daemon, &vault, &argv, Some(&stdin_payload)))
+            if !is_batch {
+                let (facet, content) = &items[0];
+                let stdin_payload = json!({
+                    "facet": facet,
+                    "content": content,
+                })
+                .to_string();
+                Ok(call_python_tool(daemon, &vault, &argv, Some(&stdin_payload)))
+            } else {
+                let mut updated_facets: Vec<String> = Vec::with_capacity(items.len());
+                let mut last_card = Value::Null;
+                for (facet, content) in &items {
+                    let stdin_payload = json!({
+                        "facet": facet,
+                        "content": content,
+                    })
+                    .to_string();
+                    let (rc, out, err) =
+                        daemon.delegate_to_python(Some(&vault), &argv, Some(&stdin_payload));
+                    let parsed = serde_json::from_str::<Value>(out.trim()).ok();
+                    let ok_flag = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                        .unwrap_or(rc == 0);
+                    if rc != 0 || !ok_flag {
+                        let msg = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("error").and_then(|e| e.get("message")).and_then(|s| s.as_str()))
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                if !err.trim().is_empty() {
+                                    err.trim().to_string()
+                                } else {
+                                    format!("memory-card refine failed for facet '{facet}' (rc={rc})")
+                                }
+                            });
+                        return (
+                            Ok(tool_ok(pf_err(
+                                "memory-card",
+                                "VALIDATION_ERROR",
+                                &msg,
+                                json!({
+                                    "paper_key": key,
+                                    "failed_facet": facet,
+                                    "updated_before_error": updated_facets,
+                                }),
+                                &[],
+                            ))),
+                            Some(vault),
+                            reconciled_now,
+                        );
+                    }
+                    updated_facets.push(facet.clone());
+                    if let Some(card) = parsed.and_then(|v| v.get("data").cloned()) {
+                        last_card = card;
+                    }
+                }
+                Ok(tool_ok(pf_ok(
+                    "memory-card",
+                    json!({
+                        "paper_key": key,
+                        "updated_facets": updated_facets,
+                        "count": updated_facets.len(),
+                        "card": last_card,
+                    }),
+                )))
+            }
         }
         "paperforge_log_write" => {
             if let Some(barrier) = active_exclusive_barrier(daemon, &vault) {
@@ -3591,38 +4110,10 @@ fn execute_mcp_tool_with_meta(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .unwrap_or("");
-                    let excerpt = args
-                        .get("excerpt")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or("");
-                    if key.is_empty() || excerpt.is_empty() {
-                        return (
-                            Ok(tool_err("`paper_key` and `excerpt` are required for `reading_log`.")),
-                            Some(vault),
-                            reconciled_now,
-                        );
-                    }
-                    if let Err(e) = validate_no_nul(key, "paper_key") {
-                        return (Ok(tool_err(&e)), Some(vault), reconciled_now);
-                    }
-                    let mut payload = Map::new();
-                    payload.insert("excerpt".into(), json!(excerpt));
-                    if let Some(sec) = args.get("section").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                        payload.insert("section".into(), json!(sec));
-                    }
-                    if let Some(usg) = args.get("usage").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                        payload.insert("usage".into(), json!(usg));
-                    }
-                    if let Some(nt) = args.get("note").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                        payload.insert("note".into(), json!(nt));
-                    }
-                    if let Some(proj) = args.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                        payload.insert("project".into(), json!(proj));
-                    }
-                    if !tags.is_empty() {
-                        payload.insert("tags".into(), json!(tags));
-                    }
+                    let payload = match build_reading_log_payload(&vault, key, args, &tags) {
+                        Ok(p) => p,
+                        Err(e) => return (Ok(tool_err(&e)), Some(vault), reconciled_now),
+                    };
                     let argv = vec![
                         "reading-log".into(),
                         "--write".into(),
@@ -3631,7 +4122,7 @@ fn execute_mcp_tool_with_meta(
                         "-".into(),
                         "--json".into(),
                     ];
-                    let stdin_str = Value::Object(payload).to_string();
+                    let stdin_str = payload.to_string();
                     Ok(call_python_tool(daemon, &vault, &argv, Some(&stdin_str)))
                 }
                 "project_log" => {
@@ -4078,6 +4569,67 @@ fn execute_mcp_tool_with_meta(
                 _ => unreachable!(),
             }
         }
+        "paperforge_deep_read" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if let Err(e) = validate_enum(action, &["prepare", "validate", "finalize"], "action") {
+                return (Ok(tool_err(&e)), Some(vault), None);
+            }
+            if key.is_empty() {
+                return (Ok(tool_err("`key` is required.")), Some(vault), None);
+            }
+            if let Err(e) = validate_no_nul(key, "key") {
+                return (Ok(tool_err(&e)), Some(vault), None);
+            }
+            if key.contains(['/', '\\']) || key == "." || key == ".." {
+                return (
+                    Ok(tool_err("Invalid `key`: path separators are not allowed.")),
+                    Some(vault),
+                    None,
+                );
+            }
+            if matches!(action, "prepare" | "finalize") {
+                if let Some(barrier) = active_exclusive_barrier(daemon, &vault) {
+                    return (
+                        Ok(tool_err(&format!(
+                            "Vault exclusive upgrade barrier active ({barrier}); write operations are temporarily locked."
+                        ))),
+                        Some(vault),
+                        None,
+                    );
+                }
+                reconciled_now = Some(self_heal_vault_in_place(daemon, &vault));
+            }
+            match action {
+                "finalize" => {
+                    let argv = vec!["deep-finalize".into(), "--json".into(), "--".into(), key.into()];
+                    Ok(call_python_tool(daemon, &vault, &argv, None))
+                }
+                "prepare" | "validate" => {
+                    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let figures = args
+                        .get("figures")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let tables = args
+                        .get("tables")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    Ok(run_deep_read_python_helper(&vault, action, key, force, figures, tables))
+                }
+                _ => unreachable!(),
+            }
+        }
         _ => Err((-32602, format!("Unknown tool: {name}"))),
     };
     (res, Some(vault), reconciled_now)
@@ -4262,10 +4814,12 @@ pub fn process_mcp_message_with_session(
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
     // Notifications (no id, or notifications/*) MUST NOT receive a response frame
-    if id_opt.is_none() || method.starts_with("notifications/") {
+    if method.starts_with("notifications/") {
         return None;
     }
-    let id = id_opt.unwrap();
+    let Some(id) = id_opt else {
+        return None;
+    };
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
     let ok_resp = |res: Value| -> Option<Value> {
@@ -4283,7 +4837,7 @@ pub fn process_mcp_message_with_session(
         }))
     };
 
-    match method {
+    let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match method {
         "initialize" => {
             let client_ver = params
                 .get("protocolVersion")
@@ -4349,6 +4903,13 @@ pub fn process_mcp_message_with_session(
             }
         }
         _ => err_resp(-32601, format!("Method not found: {method}")),
+    }));
+    match guarded {
+        Ok(resp) => resp,
+        Err(payload) => err_resp(
+            -32603,
+            format!("Internal MCP handler error: {}", panic_payload_message(payload)),
+        ),
     }
 }
 

@@ -16,6 +16,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as http from "http";
 import * as https from "https";
+import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import * as tls from "tls";
@@ -48,17 +49,35 @@ export function nativeDaemonAssetName(
   return `paperforge-daemon-${triple}${ext}`;
 }
 
+/**
+ * Resolve the PaperForge home directory (`~/.paperforge` by default), honoring
+ * `PAPERFORGE_HOME` when no explicit `home` directory override is supplied.
+ */
+export function resolvePaperForgeDataDir(
+  home?: string,
+  env: Record<string, string | undefined> = process.env
+): string {
+  if (home !== undefined) {
+    return path.join(home, ".paperforge");
+  }
+  const envHome = env.PAPERFORGE_HOME?.trim();
+  if (envHome) {
+    return envHome;
+  }
+  return path.join(os.homedir(), ".paperforge");
+}
+
 export function managedNativeDaemonPath(
-  home: string = os.homedir(),
+  home?: string,
   platform: NodeJS.Platform = process.platform
 ): string {
   const exe =
     platform === "win32" ? "paperforge-daemon.exe" : "paperforge-daemon";
-  return path.join(home, ".paperforge", "bin", exe);
+  return path.join(resolvePaperForgeDataDir(home), "bin", exe);
 }
 
 export function nativeDaemonMetaFile(
-  home: string = os.homedir(),
+  home?: string,
   platform: NodeJS.Platform = process.platform
 ): string {
   return path.join(
@@ -75,7 +94,7 @@ export interface NativeDaemonMeta {
 }
 
 export function readNativeDaemonMeta(
-  home: string = os.homedir(),
+  home?: string,
   platform: NodeJS.Platform = process.platform
 ): NativeDaemonMeta | null {
   try {
@@ -102,7 +121,7 @@ export function readNativeDaemonMeta(
 }
 
 function versionedNativeDaemonPath(
-  home: string,
+  home: string | undefined,
   platform: NodeJS.Platform,
   tag: string,
   sha256: string
@@ -183,7 +202,7 @@ export function ensureExecutableMode(
  */
 export function syncStableDaemonEntry(
   targetPath: string,
-  home: string = os.homedir(),
+  home?: string,
   platform: NodeJS.Platform = process.platform
 ): string {
   const stablePath = managedNativeDaemonPath(home, platform);
@@ -310,7 +329,7 @@ export function resolveNativeDaemonBinary(
   }
   const plat = opts.platform ?? process.platform;
   const arch = opts.arch ?? process.arch;
-  const home = opts.home ?? os.homedir();
+  const home = opts.home;
   const exeName =
     plat === "win32" ? "paperforge-daemon.exe" : "paperforge-daemon";
   const assetName = nativeDaemonAssetName(plat, arch);
@@ -337,7 +356,7 @@ export function resolveNativeDaemonBinary(
     if (assetName) candidates.push(path.join(pluginBinDir, assetName));
     candidates.push(path.join(pluginBinDir, exeName));
   }
-  if (home) {
+  if (home !== "") {
     const binDir = path.dirname(managedNativeDaemonPath(home, plat));
     const meta = readNativeDaemonMeta(home, plat);
     if (
@@ -417,11 +436,17 @@ export function resolveProxyForUrl(
   const trimmed = rawProxy.trim();
   if (!trimmed) return null;
   try {
-    const normalized = /^[a-z]+:\/\//i.test(trimmed)
+    const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
       ? trimmed
       : `http://${trimmed}`;
     const proxyUrl = new URL(normalized);
-    if (proxyUrl.protocol !== "http:" && proxyUrl.protocol !== "https:") {
+    if (
+      proxyUrl.protocol !== "http:" &&
+      proxyUrl.protocol !== "https:" &&
+      proxyUrl.protocol !== "socks5:" &&
+      proxyUrl.protocol !== "socks5h:" &&
+      proxyUrl.protocol !== "socks:"
+    ) {
       return null;
     }
     return proxyUrl;
@@ -430,12 +455,218 @@ export function resolveProxyForUrl(
   }
 }
 
-function openProxyTunnel(
+function isSocks5ProxyProtocol(protocol: string): boolean {
+  return (
+    protocol === "socks5:" || protocol === "socks5h:" || protocol === "socks:"
+  );
+}
+
+function readExactBytes(
+  socket: net.Socket,
+  count: number,
+  pendingChunks: Buffer[],
+  timeoutMs: number
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const drain = (): Buffer | null => {
+      const total = pendingChunks.reduce((sum, b) => sum + b.length, 0);
+      if (total < count) return null;
+      const merged = Buffer.concat(pendingChunks);
+      pendingChunks.length = 0;
+      const head = merged.subarray(0, count);
+      const rest = merged.subarray(count);
+      if (rest.length > 0) pendingChunks.push(rest);
+      return head;
+    };
+
+    const immediate = drain();
+    if (immediate) {
+      resolve(immediate);
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("close", onClose);
+    };
+    const onData = (chunk: Buffer) => {
+      pendingChunks.push(chunk);
+      const ready = drain();
+      if (ready) {
+        cleanup();
+        resolve(ready);
+      }
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error("SOCKS5 proxy closed connection during handshake"));
+    };
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error("SOCKS5 proxy handshake timeout"));
+    }, timeoutMs);
+    socket.on("data", onData);
+    socket.once("error", onError);
+    socket.once("close", onClose);
+  });
+}
+
+async function openSocks5ProxyTunnel(
   proxyUrl: URL,
   targetHost: string,
   targetPort: number,
   timeoutMs: number
 ): Promise<tls.TLSSocket> {
+  const proxyPort = Number(proxyUrl.port) || 1080;
+  const socket = await new Promise<net.Socket>((resolve, reject) => {
+    const sock = net.connect({ host: proxyUrl.hostname, port: proxyPort });
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      sock.destroy(
+        new Error(`SOCKS5 proxy connect timeout to ${proxyUrl.hostname}`)
+      );
+      reject(
+        new Error(`SOCKS5 proxy connect timeout to ${proxyUrl.hostname}`)
+      );
+    }, timeoutMs);
+    sock.once("connect", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(sock);
+    });
+    sock.once("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  const pendingChunks: Buffer[] = [];
+  try {
+    const hasAuth = Boolean(proxyUrl.username || proxyUrl.password);
+    // RFC 1928 greeting: VER=5, NMETHODS, [NO_AUTH (0x00), optional USER/PASS (0x02)]
+    socket.write(
+      hasAuth
+        ? Buffer.from([0x05, 0x02, 0x00, 0x02])
+        : Buffer.from([0x05, 0x01, 0x00])
+    );
+    const greetingReply = await readExactBytes(
+      socket,
+      2,
+      pendingChunks,
+      timeoutMs
+    );
+    if (greetingReply[0] !== 0x05) {
+      throw new Error(`Invalid SOCKS5 reply version: ${greetingReply[0]}`);
+    }
+    const authMethod = greetingReply[1];
+    if (authMethod === 0xff) {
+      throw new Error("SOCKS5 proxy rejected all authentication methods");
+    }
+    if (authMethod === 0x02) {
+      // RFC 1929 username/password subnegotiation
+      const userBuf = Buffer.from(
+        decodeURIComponent(proxyUrl.username),
+        "utf8"
+      );
+      const passBuf = Buffer.from(
+        decodeURIComponent(proxyUrl.password),
+        "utf8"
+      );
+      if (userBuf.length > 255 || passBuf.length > 255) {
+        throw new Error("SOCKS5 credentials exceed 255-byte protocol limit");
+      }
+      socket.write(
+        Buffer.concat([
+          Buffer.from([0x01, userBuf.length]),
+          userBuf,
+          Buffer.from([passBuf.length]),
+          passBuf,
+        ])
+      );
+      const authReply = await readExactBytes(
+        socket,
+        2,
+        pendingChunks,
+        timeoutMs
+      );
+      if (authReply[0] !== 0x01 || authReply[1] !== 0x00) {
+        throw new Error(
+          `SOCKS5 authentication failed (status=${authReply[1]})`
+        );
+      }
+    } else if (authMethod !== 0x00) {
+      throw new Error(`Unsupported SOCKS5 auth method: ${authMethod}`);
+    }
+
+    // RFC 1928 CONNECT request with ATYP=0x03 (domain name resolved by proxy)
+    const hostBuf = Buffer.from(targetHost, "utf8");
+    if (hostBuf.length > 255) {
+      throw new Error("Target hostname exceeds SOCKS5 255-byte limit");
+    }
+    const portBuf = Buffer.alloc(2);
+    portBuf.writeUInt16BE(targetPort, 0);
+    socket.write(
+      Buffer.concat([
+        Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
+        hostBuf,
+        portBuf,
+      ])
+    );
+
+    const head = await readExactBytes(socket, 4, pendingChunks, timeoutMs);
+    if (head[0] !== 0x05 || head[1] !== 0x00) {
+      throw new Error(`SOCKS5 CONNECT failed (reply=${head[1]})`);
+    }
+    const atyp = head[3];
+    if (atyp === 0x01) {
+      await readExactBytes(socket, 6, pendingChunks, timeoutMs);
+    } else if (atyp === 0x04) {
+      await readExactBytes(socket, 18, pendingChunks, timeoutMs);
+    } else if (atyp === 0x03) {
+      const lenBuf = await readExactBytes(socket, 1, pendingChunks, timeoutMs);
+      await readExactBytes(socket, lenBuf[0] + 2, pendingChunks, timeoutMs);
+    } else {
+      throw new Error(`Unsupported SOCKS5 reply ATYP: ${atyp}`);
+    }
+
+    // Preserve any trailing bytes received in the same TCP segment before TLS wrap
+    if (pendingChunks.length > 0) {
+      socket.unshift(Buffer.concat(pendingChunks));
+      pendingChunks.length = 0;
+    }
+
+    const tlsSock = tls.connect({
+      socket,
+      servername: targetHost,
+    });
+    return tlsSock;
+  } catch (err) {
+    socket.destroy();
+    throw err;
+  }
+}
+
+export function openProxyTunnel(
+  proxyUrl: URL,
+  targetHost: string,
+  targetPort: number,
+  timeoutMs: number
+): Promise<tls.TLSSocket> {
+  if (isSocks5ProxyProtocol(proxyUrl.protocol)) {
+    return openSocks5ProxyTunnel(proxyUrl, targetHost, targetPort, timeoutMs);
+  }
   return new Promise((resolve, reject) => {
     const proxyPort =
       Number(proxyUrl.port) || (proxyUrl.protocol === "https:" ? 443 : 80);
@@ -653,7 +884,7 @@ function normalizeDaemonTag(v: string): string {
 }
 
 export function nativeDaemonVersionFile(
-  home: string = os.homedir(),
+  home?: string,
   platform: NodeJS.Platform = process.platform
 ): string {
   return path.join(
@@ -685,7 +916,7 @@ export async function ensureNativeDaemonDownloaded(
 ): Promise<string | null> {
   const plat = opts.platform ?? process.platform;
   const arch = opts.arch ?? process.arch;
-  const home = opts.home ?? os.homedir();
+  const home = opts.home;
   const legacyDest = managedNativeDaemonPath(home, plat);
   const binDir = path.dirname(legacyDest);
   const verFile = path.join(binDir, ".daemon-version");

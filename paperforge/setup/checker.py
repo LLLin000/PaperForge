@@ -29,10 +29,13 @@ class SetupChecker:
         if py_version < self.MIN_PYTHON:
             issues.append(f"Python {py_version[0]}.{py_version[1]} < {self.MIN_PYTHON[0]}.{self.MIN_PYTHON[1]}")
 
-        # Check pip availability via python -m pip. A cold interpreter can take
-        # far longer than ten seconds on Windows (Defender), so a timeout is
-        # reported as inconclusive instead of a missing pip.
+        # Check pip availability via python -m pip, plus seedless uv / installed
+        # runtime awareness. Seedless `uv venv` environments omit `pip` by
+        # design; when `uv` or an already-installed `paperforge` package is
+        # present, setup must not fail merely because `pip` is absent.
+        import importlib.util
         import subprocess
+
         pip_ok = False
         pip_timed_out = False
         try:
@@ -51,9 +54,35 @@ class SetupChecker:
             pip_timed_out = True
         except Exception:
             pip_ok = False
+
+        uv_path = shutil.which("uv") or shutil.which("uv.exe")
+        if not uv_path:
+            try:
+                from paperforge.runtime_pointer import pointer_dir
+                from paperforge.runtime_uv import discover_uv
+
+                uv_path = discover_uv(pointer_dir())
+            except Exception:
+                uv_path = None
+        uv_found = uv_path is not None
+
+        pyvenv_cfg = Path(sys.prefix) / "pyvenv.cfg"
+        is_uv_venv = False
+        try:
+            if pyvenv_cfg.is_file():
+                cfg_text = pyvenv_cfg.read_text(encoding="utf-8", errors="ignore")
+                is_uv_venv = any(line.strip().lower().startswith("uv =") for line in cfg_text.splitlines())
+        except OSError:
+            is_uv_venv = False
+
+        pf_importable = importlib.util.find_spec("paperforge") is not None
+
         details["pip_found"] = pip_ok
         details["pip_check_timed_out"] = pip_timed_out
-        if not pip_ok and not pip_timed_out:
+        details["uv_found"] = uv_found
+        details["seedless_uv_venv"] = is_uv_venv and not pip_ok
+        details["paperforge_importable"] = pf_importable
+        if not pip_ok and not pip_timed_out and not uv_found and not is_uv_venv and not pf_importable:
             issues.append("pip not found via python -m pip")
 
         # Check vault directory

@@ -262,30 +262,38 @@ def refine_memory_facet(
         _atomic_write_json(card_path, card_payload)
 
     if db_path is not None and db_path.exists():
-        with WriterLock(vault_root):
-            conn = get_connection(db_path)
-            try:
-                ensure_schema(conn)
-                paper_row = conn.execute(
-                    "SELECT 1 FROM papers WHERE zotero_key = ?",
-                    (paper_key,),
-                ).fetchone()
-                if paper_row is not None:
-                    conn.execute(
-                        """INSERT OR REPLACE INTO paper_memory_cards
-                           (zotero_key, facet, content, revision, updated_at)
-                           VALUES (?, ?, ?, ?, ?)""",
-                        (paper_key, slug, cleaned, revision, now),
-                    )
-                    conn.execute(
-                        """INSERT INTO paper_memory_history
-                           (zotero_key, facet, content, revision, created_at)
-                           VALUES (?, ?, ?, ?, ?)""",
-                        (paper_key, slug, cleaned, revision, now),
-                    )
-                    conn.commit()
-            finally:
-                conn.close()
+        from filelock import Timeout as FileLockTimeout
+
+        try:
+            with WriterLock(vault_root, timeout=2.0):
+                conn = get_connection(db_path)
+                try:
+                    ensure_schema(conn)
+                    paper_row = conn.execute(
+                        "SELECT 1 FROM papers WHERE zotero_key = ?",
+                        (paper_key,),
+                    ).fetchone()
+                    if paper_row is not None:
+                        conn.execute(
+                            """INSERT OR REPLACE INTO paper_memory_cards
+                               (zotero_key, facet, content, revision, updated_at)
+                               VALUES (?, ?, ?, ?, ?)""",
+                            (paper_key, slug, cleaned, revision, now),
+                        )
+                        conn.execute(
+                            """INSERT INTO paper_memory_history
+                               (zotero_key, facet, content, revision, created_at)
+                               VALUES (?, ?, ?, ?, ?)""",
+                            (paper_key, slug, cleaned, revision, now),
+                        )
+                        conn.commit()
+                finally:
+                    conn.close()
+        except FileLockTimeout as exc:
+            raise TimeoutError(
+                "Database is busy (WriterLock timed out after 2.0s); "
+                "sidecar memory-card.json was saved safely — wait for the active build to finish."
+            ) from exc
 
     with contextlib.suppress(Exception):
         bump_state_seq(vault_root, reason="memory_card.refine", changed_keys=[paper_key])

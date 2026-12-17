@@ -1,19 +1,19 @@
 """Deterministic shard selector for the Python suite (CI only).
 
 The full suite is throughput-bound: ~3.8k tests, and no single case dominates.
-Splitting it into two jobs halves the wall clock without a new dependency and
+Splitting it into four jobs cuts the wall clock without a new dependency and
 without the shared-state risk of parallel test execution inside one process.
 
 `tests/ci-shards.json` is the map. It is regenerated on demand:
 
-    python scripts/ci_shard.py --write
+    python scripts/ci_shard.py --write --of 4
 
-and `tests/test_ci_shard_map.py` fails when a test file is missing from it, so
-the map cannot silently rot.
+and `tests/test_ci_shard_map.py` fails when a test file is missing from it or
+when the map shard count drifts from `.github/workflows/ci.yml`.
 
 Usage in CI:
 
-    pytest $(python scripts/ci_shard.py --shard 0 --of 2) ...
+    pytest $(python scripts/ci_shard.py --shard 0 --of 4 --args-file shard-0.txt) ...
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAP_PATH = REPO_ROOT / "tests" / "ci-shards.json"
+DEFAULT_SHARDS = 4
 
 #: Directories another job owns; mirrors the full-suite job's --ignore list.
 EXCLUDED_PREFIXES = (
@@ -122,19 +123,40 @@ def write_map(shards: int) -> int:
 
 
 def select(shard: int, of: int, args_file: str | None = None) -> int:
+    if of < 1:
+        print(f"invalid --of {of}: shard count must be >= 1", file=sys.stderr)
+        return 2
+    if shard < 0 or shard >= of:
+        print(f"invalid --shard {shard} for --of {of}: expected 0..{of - 1}", file=sys.stderr)
+        return 2
     data = json.loads(MAP_PATH.read_text(encoding="utf-8"))
+    map_shards = int(data.get("shards", 0))
+    if map_shards != of:
+        print(
+            f"tests/ci-shards.json has shards={map_shards}, but --of {of} was requested; "
+            f"run `python scripts/ci_shard.py --write --of {of}`",
+            file=sys.stderr,
+        )
+        return 2
     mapping: dict[str, int] = data["files"]
     stale = sorted(set(suite_files()) - set(mapping))
     extra = sorted(set(mapping) - set(suite_files()))
     if stale or extra:
         print(
-            "tests/ci-shards.json is stale; run `python scripts/ci_shard.py --write`\n"
+            f"tests/ci-shards.json is stale; run `python scripts/ci_shard.py --write --of {of}`\n"
             f"  unassigned: {stale[:5]}{'…' if len(stale) > 5 else ''}\n"
             f"  vanished:   {extra[:5]}{'…' if len(extra) > 5 else ''}",
             file=sys.stderr,
         )
         return 2
     files = sorted(f for f, s in mapping.items() if s == shard)
+    if not files:
+        print(
+            f"shard {shard}/{of} resolved to 0 files; regenerate with "
+            f"`python scripts/ci_shard.py --write --of {of}`",
+            file=sys.stderr,
+        )
+        return 2
     missing = [f for f in files if not (REPO_ROOT / f).is_file()]
     if missing:
         print(
@@ -165,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     if args.write:
-        return write_map(args.of or 2)
+        return write_map(args.of or DEFAULT_SHARDS)
     if args.shard is None or args.of is None:
         parser.error("--shard and --of are required unless --write is passed")
     return select(args.shard, args.of, args.args_file)

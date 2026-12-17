@@ -1277,9 +1277,11 @@ describe("Issue #77: Back button focus restoration in real DOM", () => {
     tab._focusTargetId = "pf-installation-detail-heading";
     tab.display();
 
-    // Click the Back button
-    const backBtn =
-      containerEl.querySelector<HTMLButtonElement>("button.pf-back-btn");
+    // Click the single topbar Back button (duplicate .pf-back-btn removed)
+    expect(containerEl.querySelector("button.pf-back-btn")).toBeNull();
+    const backBtn = containerEl.querySelector<HTMLButtonElement>(
+      "button.pf-cc-topbar-home"
+    );
     expect(backBtn).toBeTruthy();
     backBtn!.click();
 
@@ -2143,7 +2145,7 @@ describe("Issue #356 recovery: openSetupJourney", () => {
         root.querySelector('[data-pf-testid="settings-theme-mode"]')
       ).toBeTruthy();
 
-      // VS Code Walkthrough-style dismissible exploration card renders when optional capabilities are unconfigured
+      // Duplicate Explore card is retired in favor of the clean optional module rows & Ready Hero Sync Zotero CTA
       (
         root.querySelector(
           '.pf-cc-topbar-tab[data-pf-tab="overview"]'
@@ -2151,15 +2153,10 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       )?.click();
       expect(
         root.querySelector('[data-pf-testid="cc-explore-checklist"]')
-      ).toBeTruthy();
-      (
-        root.querySelector(
-          '[data-pf-testid="cc-explore-dismiss"]'
-        ) as HTMLElement
-      )?.click();
-      expect(
-        root.querySelector('[data-pf-testid="cc-explore-checklist"]')
       ).toBeNull();
+      expect(
+        root.querySelector('[data-pf-testid="cc-hero-sync-zotero"]')
+      ).toBeTruthy();
     } finally {
       ptrSpy.mockRestore();
     }

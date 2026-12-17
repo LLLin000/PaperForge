@@ -52,11 +52,117 @@ export function resolveOcrDiagnosticAction(
   return "rerun_ocr";
 }
 
+function isZhDiag(): boolean {
+  return t("nav_close") === "关闭";
+}
+
+function formatOcrStatusLabel(status: string | undefined, isZh: boolean): string {
+  const s = String(status ?? "")
+    .trim()
+    .toLowerCase();
+  if (!s) return "";
+  switch (s) {
+    case "done":
+    case "completed":
+    case "ready":
+      return isZh ? "解析完成" : "Parsed";
+    case "running":
+    case "processing":
+      return isZh ? "解析中" : "Parsing";
+    case "pending":
+    case "queued":
+      return isZh ? "待解析" : "Pending";
+    case "failed":
+    case "error":
+      return isZh ? "解析失败" : "Failed";
+    case "no_pdf":
+    case "nopdf":
+      return isZh ? "无 PDF" : "No PDF";
+    default:
+      return s;
+  }
+}
+
+function formatOcrHealthLabel(health: string | undefined, isZh: boolean): string {
+  const h = String(health ?? "")
+    .trim()
+    .toLowerCase();
+  if (!h) return "";
+  switch (h) {
+    case "healthy":
+    case "ok":
+    case "ready":
+    case "current":
+      return isZh ? "状态健康" : "Healthy";
+    case "outdated":
+    case "stale":
+    case "upgrade":
+      return isZh ? "可本地免费升级" : "Local upgrade available";
+    case "incomplete":
+    case "repair":
+    case "degraded":
+      return isZh ? "需本地修复" : "Needs local repair";
+    case "conflict":
+    case "source_conflict":
+      return isZh ? "源文件待核对" : "Source conflict";
+    case "quarantined":
+      return isZh ? "已异常隔离" : "Quarantined";
+    case "missing":
+    case "pdf_missing":
+      return isZh ? "缺少 PDF 文件" : "PDF missing";
+    default:
+      return h;
+  }
+}
+
+function formatRecommendedActionSentence(
+  recommendedAction: string | undefined,
+  primaryAction: OcrDiagnosticPrimaryAction,
+  isZh: boolean
+): string {
+  const rec = String(recommendedAction ?? "")
+    .trim()
+    .toLowerCase();
+  if (rec === "upgrade" || primaryAction === "local_upgrade") {
+    return isZh
+      ? "检测到新版排版规则，可直接零费用在本地升级全文与图表结构。"
+      : "A newer layout version is available. Upgrade locally at zero OCR cost.";
+  }
+  if (
+    rec === "rebuild" ||
+    rec === "repair" ||
+    primaryAction === "local_repair"
+  ) {
+    return isZh
+      ? "部分本地产物缺失，可直接零费用本地修复，无需重新调用云端 OCR。"
+      : "Some derived local artifacts are missing. Repair locally without re-running cloud OCR.";
+  }
+  if (rec === "re_ocr" || rec === "rerun" || rec === "run") {
+    return isZh
+      ? "建议重新运行 PDF 解析以生成完整的正文与图表结构。"
+      : "Re-run PDF parsing to regenerate structured full text and figures.";
+  }
+  if (rec === "accept_existing") {
+    return isZh
+      ? "PDF 页数未变，可直接保留现有 OCR 结果（零费用）。"
+      : "Page count is unchanged — keep the existing OCR output at no cost.";
+  }
+  if (rec === "lock_pdf") {
+    return isZh
+      ? "该条目包含多个 PDF 附件，请指定主 PDF 后继续。"
+      : "Multiple PDF attachments found — select the primary PDF to continue.";
+  }
+  return isZh
+    ? "建议先检查 PDF 来源，然后按需本地修复或重新解析。"
+    : "Review the source PDF, then repair locally or re-run parsing as needed.";
+}
+
 export interface OcrPaperDiagnosticModalOptions {
   paperKey: string;
   getClient: () => PaperForgeClient;
   onLocalRebuild?: (paperKey: string) => Promise<void> | void;
   onRerunOcr: (paperKey: string) => Promise<void> | void;
+  onOpenPdf?: (paperKey: string) => void;
   onOpenNote?: (paperKey: string) => void;
   onOpenVersions?: (paperKey: string) => void;
 }
@@ -108,32 +214,59 @@ export class OcrPaperDiagnosticModal extends Modal {
       return;
     }
 
-    body.createDiv({
+    const isZh = isZhDiag();
+    const card = body.createDiv({ cls: "pf-ocr-diag-card" });
+    card.createDiv({
       cls: "pf-ocr-diag-title",
       text: String(row.title_full || row.title || row.key),
     });
 
-    const metaParts = [
-      row.key,
-      row.status ? `OCR: ${row.status}` : "",
-      row.health ? `Health: ${row.health}` : "",
-      row.model ? String(row.model) : "",
-    ].filter(Boolean);
+    const badges = card.createDiv({ cls: "pf-ocr-diag-badges" });
+    const statusText = formatOcrStatusLabel(row.status, isZh);
+    const healthText = formatOcrHealthLabel(row.health, isZh);
+    if (statusText) {
+      badges.createSpan({
+        cls: "pf-asset-upgrade-chip",
+        text: isZh ? `解析：${statusText}` : `Status: ${statusText}`,
+      });
+    }
+    if (healthText) {
+      badges.createSpan({
+        cls: "pf-asset-upgrade-chip",
+        text: isZh ? `健康度：${healthText}` : `Health: ${healthText}`,
+      });
+    }
+
+    const metaParts = [row.key, row.model ? String(row.model) : ""].filter(
+      Boolean
+    );
     if (metaParts.length > 0) {
-      body.createDiv({
+      card.createDiv({
         cls: "pf-ocr-diag-meta",
         text: metaParts.join(" · "),
       });
     }
 
     const statsParts = [
-      typeof row.pages === "number" ? `${row.pages} pages` : "",
-      typeof row.figures === "number" ? `${row.figures} figures` : "",
-      typeof row.tables === "number" ? `${row.tables} tables` : "",
+      typeof row.pages === "number"
+        ? isZh
+          ? `${row.pages} 页`
+          : `${row.pages} pages`
+        : "",
+      typeof row.figures === "number"
+        ? isZh
+          ? `${row.figures} 张图`
+          : `${row.figures} figures`
+        : "",
+      typeof row.tables === "number"
+        ? isZh
+          ? `${row.tables} 个表`
+          : `${row.tables} tables`
+        : "",
       row.finished_at ? String(row.finished_at) : "",
     ].filter(Boolean);
     if (statsParts.length > 0) {
-      body.createDiv({
+      card.createDiv({
         cls: "pf-ocr-diag-stats",
         text: statsParts.join(" · "),
       });
@@ -141,14 +274,18 @@ export class OcrPaperDiagnosticModal extends Modal {
 
     const action = resolveOcrDiagnosticAction(row);
     if (action === "healthy") {
-      body.createDiv({
-        cls: "pf-ocr-diag-healthy",
+      card.createDiv({
+        cls: "pf-ocr-diag-healthy pf-ocr-diag-rec",
         text: t("ocr_diag_healthy_hint"),
       });
     } else if (row.recommended_action && row.recommended_action !== "none") {
-      body.createDiv({
-        cls: "pf-ocr-diag-hint",
-        text: String(row.recommended_action),
+      card.createDiv({
+        cls: "pf-ocr-diag-hint pf-ocr-diag-rec",
+        text: formatRecommendedActionSentence(
+          row.recommended_action,
+          action,
+          isZh
+        ),
       });
     }
 
@@ -200,6 +337,17 @@ export class OcrPaperDiagnosticModal extends Modal {
       verBtn.addEventListener("click", () => {
         this.close();
         this._opts.onOpenVersions?.(this._opts.paperKey);
+      });
+    }
+
+    if (this._opts.onOpenPdf) {
+      const pdfBtn = actions.createEl("button", {
+        text: isZhDiag() ? "打开 PDF" : "Open PDF",
+        attr: { type: "button", "data-pf-testid": "ocr-diag-open-pdf" },
+      });
+      pdfBtn.addEventListener("click", () => {
+        this.close();
+        this._opts.onOpenPdf?.(this._opts.paperKey);
       });
     }
 

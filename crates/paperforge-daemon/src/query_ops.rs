@@ -2235,18 +2235,7 @@ fn is_symlink_or_reparse(p: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(p) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+    crate::platform::is_symlink_or_junction(p, &meta)
 }
 
 fn canonical_inside_root(target: &Path, root: &Path) -> Option<PathBuf> {
@@ -2313,7 +2302,7 @@ fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
             }
         }
     }
-    Err(last_err.expect("at least one rename attempt"))
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 fn remove_empty_dir_with_retry(p: &Path) -> bool {

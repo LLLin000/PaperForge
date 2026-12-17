@@ -8,8 +8,7 @@
 
 ## Pre-flight Checklist
 
-- [ ] SKILL.md Section 1a Pre-flight 全部通过
-- [ ] `$VAULT`、`$PYTHON` 已从 bootstrap 获取
+- [ ] `SKILL.md` §1b Pre-flight 全部通过（已调用 `paperforge_brief`，`capabilities.safe_read == true`）
 - [ ] intent 已确定为 `find_supporting_evidence`
 - [ ] `atoms/retrieval-routing.md` §5（Evidence Interpretation）已熟知
 
@@ -17,20 +16,21 @@
 
 ## 步骤
 
-### Step 1: 解析证据需求 + 调用 planner
+### Step 1: 解析证据需求与执行检索（MCP-First）
 
 提取：
 - **论点/问题**：需要支持的具体主张
 - **范围**：是否限定特定论文、domain、作者
 - **证据类型**：统计结果、方法引用、临床发现、机制解释
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  query-plan "<user_query>" \
-  --intent content --json
-```
-
-打开 `atoms/retrieval-routing.md`，按 **Planner Protocol**（§2）和 **Safe Executor**（§3）执行 `data.primary`。
+- **MCP 首选**：
+  - 全库正文证据检索：`paperforge_retrieve(query="<user_query>", domain=..., deep=true)`（需要翻页用 `offset`）
+  - 零结果回退（至多一次）：`paperforge_search(query="<user_query>", evidence=true)`
+- **CLI 回退（仅无 MCP 环境）**：
+  ```bash
+  paperforge --vault "$VAULT" query-plan "<user_query>" --intent content --json
+  ```
+  打开 `atoms/retrieval-routing.md`，按 **Planner Protocol**（§2）和 **Safe Executor**（§3）执行 `data.primary`。
 
 ### Step 2: 评估结果
 
@@ -45,12 +45,13 @@ $PYTHON -m paperforge --vault "$VAULT" \
 
 ### Step 3: Paper scope
 
-当 scope=paper 时（planner 返回 `paper_key` 且有值），先用 `paperforge_paper_board(paper_key=<KEY>)` 钉死单篇（KEY 非法/未知直接报错停止，不降级全库），再执行：
+当 scope=paper 时（已锁定单篇 `<KEY>`），先用 `paperforge_paper_board(paper_key=<KEY>)` 钉死单篇（KEY 非法/未知直接报错停止，不降级全库），再执行：
 
-```bash
-$PYTHON -m paperforge --vault "$VAULT" \
-  retrieve "<question>" --paper <KEY> --json
-```
+- **MCP 首选**：`paperforge_retrieve(query="<question>", paper="<KEY>")`
+- **CLI 回退**：
+  ```bash
+  paperforge --vault "$VAULT" retrieve "<question>" --paper <KEY> --json
+  ```
 
 - 只查该论文
 - `fallback=null`（paper scope 不执行 fallback）

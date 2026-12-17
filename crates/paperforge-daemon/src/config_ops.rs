@@ -431,6 +431,7 @@ pub enum ConfigIssue {
     FutureSchema(i64),
     SecretField(String),
     Invalid(String, String),
+    InvalidEnvironment(String, String),
 }
 
 impl ConfigIssue {
@@ -442,6 +443,7 @@ impl ConfigIssue {
             ConfigIssue::FutureSchema(_) => "config.future_schema",
             ConfigIssue::SecretField(_) => "config.secret_field",
             ConfigIssue::Invalid(_, _) => "config.invalid",
+            ConfigIssue::InvalidEnvironment(_, _) => "config.invalid_environment",
         }
     }
 
@@ -460,6 +462,10 @@ impl ConfigIssue {
             ConfigIssue::FutureSchema(sv) => (json!({"config_code": c, "schema_version": sv}), &[]),
             ConfigIssue::SecretField(k) => (json!({"config_code": c, "key": k}), &[]),
             ConfigIssue::Invalid(k, r) => (json!({"config_code": c, "key": k, "reason": r}), &[]),
+            ConfigIssue::InvalidEnvironment(var, r) => (
+                json!({"config_code": c, "variable": var, "reason": r}),
+                &[],
+            ),
         };
         pf_err(command, "VALIDATION_ERROR", c, details, suggestions)
     }
@@ -526,18 +532,21 @@ pub fn validate_scalar(spec: &FieldSpec, val: &Value) -> Result<Value, String> {
             _ => Err("must be true|false|1|0".into()),
         },
         "enum" => {
-            let s = val.as_str().ok_or_else(|| "expected string".to_string())?.trim();
+            let s = val.as_str().ok_or_else(|| "expected string".to_string())?;
+            if s.trim().is_empty() && !spec.allow_empty {
+                return Err("must not be empty".into());
+            }
             if !spec.choices.contains(&s) {
                 return Err(format!("must be one of {:?}", spec.choices));
             }
             Ok(Value::String(s.to_string()))
         }
         "path" => {
-            let s = val.as_str().ok_or_else(|| "expected path string".to_string())?.trim();
-            if s.is_empty() && !spec.allow_empty {
+            let s = val.as_str().ok_or_else(|| "expected path string".to_string())?;
+            if s.trim().is_empty() && !spec.allow_empty {
                 return Err("must not be empty".into());
             }
-            if spec.vault_relative && !s.is_empty() {
+            if spec.vault_relative && !s.trim().is_empty() {
                 let bytes = s.as_bytes();
                 let is_abs = s.starts_with(['/', '\\'])
                     || (bytes.len() >= 2 && bytes[1] == b':');
@@ -551,13 +560,13 @@ pub fn validate_scalar(spec: &FieldSpec, val: &Value) -> Result<Value, String> {
             Ok(Value::String(s.to_string()))
         }
         _ => {
-            let s = val.as_str().ok_or_else(|| "expected string".to_string())?.trim();
-            if s.is_empty() && !spec.allow_empty {
+            let s = val.as_str().ok_or_else(|| "expected string".to_string())?;
+            if s.trim().is_empty() && !spec.allow_empty {
                 return Err("must not be empty".into());
             }
-            if spec.key == "paddleocr_job_url" && !s.is_empty() {
+            if spec.key == "paddleocr_job_url" && !s.trim().is_empty() {
                 validate_http_url(s, spec.key)?;
-            } else if spec.key == "vector_db_api_base" && !s.is_empty() {
+            } else if spec.key == "vector_db_api_base" && !s.trim().is_empty() {
                 validate_vector_api_base(s, spec.key)?;
             } else if matches!(spec.key, "ocr_profile" | "embedding_profile") {
                 validate_profile_name(s, spec.key)?;
@@ -603,19 +612,23 @@ pub fn load_canonical_config(vault: &Path) -> Result<LoadedConfig, ConfigIssue> 
             legacy_hits.push(dk.to_string());
         }
     }
-    let sv = obj.get("schema_version").and_then(|v| v.as_i64());
+    // Align with Python `_schema_version_of`: accept integer 2 and string "2";
+    // reject booleans, missing, < 2, and non-"2" strings as MigrationRequired.
+    let sv = match obj.get("schema_version") {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) if s.trim() == "2" => Some(SCHEMA_VERSION),
+        _ => None,
+    };
     match sv {
-        None | Some(1) => {
+        None => {
+            legacy_hits.push("schema_version".into());
+            return Err(ConfigIssue::MigrationRequired(legacy_hits));
+        }
+        Some(v) if v < SCHEMA_VERSION => {
             legacy_hits.push("schema_version".into());
             return Err(ConfigIssue::MigrationRequired(legacy_hits));
         }
         Some(v) if v > SCHEMA_VERSION => return Err(ConfigIssue::FutureSchema(v)),
-        Some(v) if v != SCHEMA_VERSION => {
-            return Err(ConfigIssue::Invalid(
-                "schema_version".into(),
-                format!("unsupported schema_version {v}"),
-            ))
-        }
         Some(_) => {}
     }
     if !legacy_hits.is_empty() {
@@ -638,8 +651,11 @@ pub fn load_canonical_config(vault: &Path) -> Result<LoadedConfig, ConfigIssue> 
             continue;
         }
         if k == "ocr_main_pdfs" {
+            // Note: keys inside `ocr_main_pdfs` are paper citekeys/Zotero keys (e.g.
+            // `vaswani2017_tokenizer`, `kim2024_insulin_secretion`), NOT config field
+            // names — never apply `is_secret_like` to paper keys.
             if !v.as_object().is_some_and(|locks| locks.iter().all(|(key, path)| {
-                !key.trim().is_empty() && !is_secret_like(key)
+                !key.trim().is_empty()
                     && path.as_str().is_some_and(|p| !p.trim().is_empty())
             })) {
                 return Err(ConfigIssue::Invalid(k.clone(), "expected a map of paper keys to PDF locators".into()));
@@ -675,7 +691,10 @@ pub fn load_canonical_config(vault: &Path) -> Result<LoadedConfig, ConfigIssue> 
     })
 }
 
-pub fn resolve_field_payload(doc: &Map<String, Value>, spec: &FieldSpec) -> Value {
+pub fn resolve_field_payload_checked(
+    doc: &Map<String, Value>,
+    spec: &FieldSpec,
+) -> Result<Value, ConfigIssue> {
     let stored_opt = if spec.nested_vault_config {
         doc.get("vault_config")
             .and_then(|v| v.as_object())
@@ -685,16 +704,20 @@ pub fn resolve_field_payload(doc: &Map<String, Value>, spec: &FieldSpec) -> Valu
         doc.get(spec.key).filter(|v| !v.is_null())
     };
 
-    let stored_val = stored_opt
-        .and_then(|v| validate_scalar(spec, v).ok());
-    let is_set = stored_val.is_some();
+    let stored_val = stored_opt.and_then(|v| validate_scalar(spec, v).ok());
 
-    let env_val = spec.env_var.and_then(|ename| {
-        env::var(ename)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|s| validate_scalar(spec, &Value::String(s)).ok())
-    });
+    let env_val = if let Some(ename) = spec.env_var {
+        match env::var(ename) {
+            Ok(raw_env) => {
+                let parsed = validate_scalar(spec, &Value::String(raw_env))
+                    .map_err(|reason| ConfigIssue::InvalidEnvironment(ename.to_string(), reason))?;
+                Some(parsed)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
 
     let (effective, source) = if let Some(ev) = env_val {
         (ev, "environment")
@@ -703,8 +726,9 @@ pub fn resolve_field_payload(doc: &Map<String, Value>, spec: &FieldSpec) -> Valu
     } else {
         (spec_default_value(spec), "default")
     };
+    let is_set = source != "default";
 
-    json!({
+    Ok(json!({
         "key": spec.key,
         "value": effective,
         "stored_value": stored_val.unwrap_or(Value::Null),
@@ -717,12 +741,47 @@ pub fn resolve_field_payload(doc: &Map<String, Value>, spec: &FieldSpec) -> Valu
         "writable": spec.writable,
         "allow_empty": spec.allow_empty,
         "vault_relative": spec.vault_relative,
+    }))
+}
+
+pub fn resolve_field_payload(doc: &Map<String, Value>, spec: &FieldSpec) -> Value {
+    resolve_field_payload_checked(doc, spec).unwrap_or_else(|_| {
+        let stored_opt = if spec.nested_vault_config {
+            doc.get("vault_config")
+                .and_then(|v| v.as_object())
+                .and_then(|vc| vc.get(spec.key))
+                .filter(|v| !v.is_null())
+        } else {
+            doc.get(spec.key).filter(|v| !v.is_null())
+        };
+        let stored_val = stored_opt.and_then(|v| validate_scalar(spec, v).ok());
+        let (effective, source) = if let Some(ref sv) = stored_val {
+            (sv.clone(), "file")
+        } else {
+            (spec_default_value(spec), "default")
+        };
+        json!({
+            "key": spec.key,
+            "value": effective,
+            "stored_value": stored_val.unwrap_or(Value::Null),
+            "source": source,
+            "is_set": source != "default",
+            "type": spec.value_type,
+            "default": spec_default_value(spec),
+            "environment": spec.env_var,
+            "choices": spec.choices,
+            "writable": spec.writable,
+            "allow_empty": spec.allow_empty,
+            "vault_relative": spec.vault_relative,
+        })
     })
 }
 
 pub fn resolve_vault_paths(vault: &Path, doc: &Map<String, Value>) -> Map<String, Value> {
     let get_str = |key: &str| -> String {
-        let spec = FIELD_SPECS.iter().find(|s| s.key == key).unwrap();
+        let Some(spec) = FIELD_SPECS.iter().find(|s| s.key == key) else {
+            return String::new();
+        };
         resolve_field_payload(doc, spec)["value"]
             .as_str()
             .unwrap_or(spec.default_str)
@@ -834,10 +893,15 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
     match verb {
         "list" => match load_canonical_config(vault) {
             Ok(cfg) => {
-                let fields: Vec<Value> = FIELD_SPECS
-                    .iter()
-                    .map(|s| resolve_field_payload(&cfg.doc, s))
-                    .collect();
+                let mut fields: Vec<Value> = Vec::with_capacity(FIELD_SPECS.len());
+                for s in FIELD_SPECS {
+                    match resolve_field_payload_checked(&cfg.doc, s) {
+                        Ok(fp) => fields.push(fp),
+                        Err(issue) => {
+                            return Some((1, format!("{}\n", issue.to_pf_error("config.list")), String::new()));
+                        }
+                    }
+                }
                 let warnings = unknown_key_warnings(&cfg.unknown_keys);
                 let out = pf_ok_with_warnings(
                     "config.list",
@@ -870,6 +934,12 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                         );
                         return Some((2, format!("{out}\n"), String::new()));
                     };
+                    let field = match resolve_field_payload_checked(&cfg.doc, spec) {
+                        Ok(fp) => fp,
+                        Err(issue) => {
+                            return Some((1, format!("{}\n", issue.to_pf_error("config.get")), String::new()));
+                        }
+                    };
                     let warnings = unknown_key_warnings(&cfg.unknown_keys);
                     let out = pf_ok_with_warnings(
                         "config.get",
@@ -877,7 +947,7 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                             "schema_version": SCHEMA_VERSION,
                             "revision": cfg.revision,
                             "unknown_keys": cfg.unknown_keys,
-                            "field": resolve_field_payload(&cfg.doc, spec),
+                            "field": field,
                         }),
                         &warnings,
                     );
@@ -989,15 +1059,24 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                     return Some((1, format!("{out}\n"), String::new()));
                 }
             };
+            let cfg_file = vault.join(CONFIG_FILE);
+            let prior_bytes = fs::read(&cfg_file).ok();
             match load_canonical_config(vault) {
                 Ok(mut cfg) => {
                     let changed = if spec.nested_vault_config {
-                        let vc = cfg
+                        let Some(vc) = cfg
                             .doc
                             .entry("vault_config")
                             .or_insert_with(|| json!({}))
                             .as_object_mut()
-                            .unwrap();
+                        else {
+                            let out = ConfigIssue::Invalid(
+                                "vault_config".into(),
+                                "must be an object".into(),
+                            )
+                            .to_pf_error("config.set");
+                            return Some((1, format!("{out}\n"), String::new()));
+                        };
                         let same = vc.get(key) == Some(&parsed);
                         if !same {
                             vc.insert(key.to_string(), parsed);
@@ -1011,14 +1090,36 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                         !same
                     };
                     if changed {
-                        let mut bytes = serde_json::to_vec_pretty(&Value::Object(cfg.doc)).unwrap();
+                        let mut bytes = match serde_json::to_vec_pretty(&Value::Object(cfg.doc)) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let out = pf_err("config.set", "INTERNAL_ERROR", &e.to_string(), json!({}), &[]);
+                                return Some((1, format!("{out}\n"), String::new()));
+                            }
+                        };
                         bytes.push(b'\n');
-                        if let Err(e) = atomic_write_bytes(&vault.join(CONFIG_FILE), &bytes) {
+                        if let Err(e) = atomic_write_bytes(&cfg_file, &bytes) {
                             let out = pf_err("config.set", "IO_ERROR", &e.to_string(), json!({}), &[]);
                             return Some((1, format!("{out}\n"), String::new()));
                         }
                     }
-                    let reloaded = load_canonical_config(vault).unwrap();
+                    let reloaded = match load_canonical_config(vault) {
+                        Ok(r) => r,
+                        Err(issue) => {
+                            if changed {
+                                if let Some(prev) = prior_bytes {
+                                    let _ = atomic_write_bytes(&cfg_file, &prev);
+                                }
+                            }
+                            return Some((1, format!("{}\n", issue.to_pf_error("config.set")), String::new()));
+                        }
+                    };
+                    let field = match resolve_field_payload_checked(&reloaded.doc, spec) {
+                        Ok(fp) => fp,
+                        Err(issue) => {
+                            return Some((1, format!("{}\n", issue.to_pf_error("config.set")), String::new()));
+                        }
+                    };
                     let warnings = unknown_key_warnings(&reloaded.unknown_keys);
                     let out = pf_ok_with_warnings(
                         "config.set",
@@ -1027,7 +1128,7 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                             "revision": reloaded.revision,
                             "unknown_keys": reloaded.unknown_keys,
                             "changed": changed,
-                            "field": resolve_field_payload(&reloaded.doc, spec),
+                            "field": field,
                         }),
                         &warnings,
                     );
@@ -1062,6 +1163,8 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                     return Some((1, format!("{out}\n"), String::new()));
                 }
             };
+            let cfg_file = vault.join(CONFIG_FILE);
+            let prior_bytes = fs::read(&cfg_file).ok();
             match load_canonical_config(vault) {
                 Ok(mut cfg) => {
                     let changed = if spec.nested_vault_config {
@@ -1074,14 +1177,36 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                         cfg.doc.remove(key).is_some()
                     };
                     if changed {
-                        let mut bytes = serde_json::to_vec_pretty(&Value::Object(cfg.doc)).unwrap();
+                        let mut bytes = match serde_json::to_vec_pretty(&Value::Object(cfg.doc)) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                let out = pf_err("config.unset", "INTERNAL_ERROR", &e.to_string(), json!({}), &[]);
+                                return Some((1, format!("{out}\n"), String::new()));
+                            }
+                        };
                         bytes.push(b'\n');
-                        if let Err(e) = atomic_write_bytes(&vault.join(CONFIG_FILE), &bytes) {
+                        if let Err(e) = atomic_write_bytes(&cfg_file, &bytes) {
                             let out = pf_err("config.unset", "IO_ERROR", &e.to_string(), json!({}), &[]);
                             return Some((1, format!("{out}\n"), String::new()));
                         }
                     }
-                    let reloaded = load_canonical_config(vault).unwrap();
+                    let reloaded = match load_canonical_config(vault) {
+                        Ok(r) => r,
+                        Err(issue) => {
+                            if changed {
+                                if let Some(prev) = prior_bytes {
+                                    let _ = atomic_write_bytes(&cfg_file, &prev);
+                                }
+                            }
+                            return Some((1, format!("{}\n", issue.to_pf_error("config.unset")), String::new()));
+                        }
+                    };
+                    let field = match resolve_field_payload_checked(&reloaded.doc, spec) {
+                        Ok(fp) => fp,
+                        Err(issue) => {
+                            return Some((1, format!("{}\n", issue.to_pf_error("config.unset")), String::new()));
+                        }
+                    };
                     let warnings = unknown_key_warnings(&reloaded.unknown_keys);
                     let out = pf_ok_with_warnings(
                         "config.unset",
@@ -1090,7 +1215,7 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                             "revision": reloaded.revision,
                             "unknown_keys": reloaded.unknown_keys,
                             "changed": changed,
-                            "field": resolve_field_payload(&reloaded.doc, spec),
+                            "field": field,
                         }),
                         &warnings,
                     );
@@ -1145,13 +1270,24 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                     doc.insert(spec.key.into(), spec_default_value(spec));
                 }
             }
-            let mut bytes = serde_json::to_vec_pretty(&Value::Object(doc)).unwrap();
+            let mut bytes = match serde_json::to_vec_pretty(&Value::Object(doc)) {
+                Ok(b) => b,
+                Err(e) => {
+                    let out = pf_err("config.init", "INTERNAL_ERROR", &e.to_string(), json!({}), &[]);
+                    return Some((1, format!("{out}\n"), String::new()));
+                }
+            };
             bytes.push(b'\n');
             if let Err(e) = atomic_write_bytes(&cfg_file, &bytes) {
                 let out = pf_err("config.init", "IO_ERROR", &e.to_string(), json!({}), &[]);
                 return Some((1, format!("{out}\n"), String::new()));
             }
-            let reloaded = load_canonical_config(vault).unwrap();
+            let reloaded = match load_canonical_config(vault) {
+                Ok(r) => r,
+                Err(issue) => {
+                    return Some((1, format!("{}\n", issue.to_pf_error("config.init")), String::new()));
+                }
+            };
             let warnings = unknown_key_warnings(&reloaded.unknown_keys);
             let out = pf_ok_with_warnings(
                 "config.init",
@@ -1181,5 +1317,52 @@ mod tests {
         assert!(validate_scalar(vec_spec, &json!("https://api.openai.com/v1")).is_ok());
         assert!(validate_scalar(vec_spec, &json!("local://")).is_err());
         assert!(validate_scalar(ocr_spec, &json!("local://onnx/gte-multilingual-base")).is_err());
+    }
+
+    #[test]
+    fn ocr_main_pdfs_allows_citekeys_with_token_or_secret_and_schema_v2_string() {
+        let dir = env::temp_dir().join(format!("pf-cfg-v2-parity-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(CONFIG_FILE),
+            json!({
+                "schema_version": "2",
+                "ocr_main_pdfs": {
+                    "vaswani2017_tokenizer": "storage:ABCD1234/vaswani.pdf",
+                    "kim2024_insulin_secretion": "storage:EFGH5678/kim.pdf"
+                },
+                "vault_config": {
+                    "system_dir": ".paperforge"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let loaded = load_canonical_config(&dir).expect("schema_version \"2\" and token/secret citekeys must load");
+        assert!(loaded.doc.contains_key("ocr_main_pdfs"));
+
+        // Non-trimmed enum must be rejected (matches Python config.py)
+        let mode_spec = FIELD_SPECS.iter().find(|s| s.key == "agent_platform").unwrap();
+        assert!(validate_scalar(mode_spec, &json!("claude")).is_ok());
+        assert!(validate_scalar(mode_spec, &json!(" claude ")).is_err());
+
+        // Top-level secret keys are still rejected fail-closed
+        fs::write(
+            dir.join(CONFIG_FILE),
+            json!({
+                "schema_version": 2,
+                "my_api_token": "leaked"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            load_canonical_config(&dir),
+            Err(ConfigIssue::SecretField(_))
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
