@@ -7,9 +7,11 @@
 //! OCR / Embedding / Sync workers to Python on demand.
 
 mod activity_runtime;
+mod annotations_ops;
 mod board_ops;
 mod brief;
 mod config_ops;
+mod embed_bridge;
 mod fs_arena;
 mod mcp;
 mod native_engines;
@@ -875,6 +877,22 @@ fn dispatch_request(
         }
         "native.zotero.collections" => {
             let payload = native_engines::handle_native_zotero_collections(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.embed.status" => {
+            let payload = daemon.embed_bridge().handle_status(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.embed.search" => {
+            let payload = daemon.embed_bridge().handle_search(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.embed.index" => {
+            let payload = daemon.embed_bridge().handle_index(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.embed.relations" => {
+            let payload = daemon.embed_bridge().handle_relations(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         _ => {}

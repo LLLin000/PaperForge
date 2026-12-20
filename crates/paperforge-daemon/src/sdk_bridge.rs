@@ -109,6 +109,28 @@ fn resolve_managed_ocr_command_with(
     }
 }
 
+/// Resolve a standalone `paperforge-ocr-rs` binary (NOT Python fallback) in priority order:
+/// 1. `PAPERFORGE_OCR_BIN` env var (existing executable)
+/// 2. Sibling `paperforge-ocr-rs.exe` / `paperforge-ocr-rs` next to `current_exe()`.
+pub fn resolve_standalone_ocr_rs_bin() -> Option<std::path::PathBuf> {
+    let env_ocr_bin = std::env::var("PAPERFORGE_OCR_BIN").ok();
+    if let Some(raw) = env_ocr_bin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = Path::new(raw);
+        if is_existing_executable(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    let current_exe = std::env::current_exe().ok()?;
+    let exe_dir = current_exe.parent()?;
+    for name in sibling_rs_ocr_binary_names() {
+        let candidate = exe_dir.join(name);
+        if is_existing_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Resolve the managed `paperforge-ocr` command in priority order:
 /// 1. `PAPERFORGE_OCR_BIN` env var (existing executable)
 /// 2. Sibling `paperforge-ocr-rs.exe` / `paperforge-ocr-rs` next to `current_exe()`

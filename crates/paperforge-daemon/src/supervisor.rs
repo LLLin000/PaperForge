@@ -575,6 +575,7 @@ pub struct NativeControlDaemon {
     activity_runtime: Arc<crate::activity_runtime::ActivityRuntime>,
     vault_world: Arc<crate::vault_world::VaultWorldManager>,
     sdk_bridge: crate::sdk_bridge::SdkBridge,
+    embed_bridge: crate::embed_bridge::EmbedBridge,
 }
 
 impl NativeControlDaemon {
@@ -584,6 +585,7 @@ impl NativeControlDaemon {
             activity_runtime.clone(),
         ));
         let sdk_bridge = crate::sdk_bridge::SdkBridge::new_managed();
+        let embed_bridge = crate::embed_bridge::EmbedBridge::new_managed();
         Self {
             inner: Arc::new(Mutex::new(InnerState {
                 started_at: now_unix_secs(),
@@ -617,11 +619,16 @@ impl NativeControlDaemon {
             activity_runtime,
             vault_world,
             sdk_bridge,
+            embed_bridge,
         }
     }
 
     pub fn sdk_bridge(&self) -> &crate::sdk_bridge::SdkBridge {
         &self.sdk_bridge
+    }
+
+    pub fn embed_bridge(&self) -> &crate::embed_bridge::EmbedBridge {
+        &self.embed_bridge
     }
 
     pub fn storage_manager(&self) -> &crate::storage_ops::StorageManager {
@@ -1347,6 +1354,21 @@ impl NativeControlDaemon {
         if paper["plan_complete"] != true || (paper["lazy_structure_available"] != true && (lazy || paper["action"] != "rebuild")) {
             return json!({"accepted":false,"reason":"rebuild_unavailable","ocr_upgrade":paper});
         }
+        if let Some(ocr_rs_bin) = crate::sdk_bridge::resolve_standalone_ocr_rs_bin() {
+            let bundle_dir = resolve_engine_dir(vault).join("ocr").join(&clean_key);
+            if bundle_dir.join("raw").join("raw_document.json").is_file() {
+                let res = self.submit_native_ocr_rebuild_job(
+                    vault,
+                    &clean_key,
+                    ocr_rs_bin,
+                    bundle_dir,
+                );
+                if res["accepted"] == true {
+                    self.inner.lock_recover().lazy_structure_cooldowns.insert(cd_key, now);
+                }
+                return res;
+            }
+        }
         let result = self.submit_job(
             vault,
             "ocr.rebuild_structure",
@@ -1365,6 +1387,147 @@ impl NativeControlDaemon {
             self.inner.lock_recover().lazy_structure_cooldowns.insert(cd_key, now);
         }
         result
+    }
+
+    fn submit_native_ocr_rebuild_job(
+        &self,
+        vault: &Path,
+        clean_key: &str,
+        ocr_rs_bin: PathBuf,
+        bundle_dir: PathBuf,
+    ) -> Value {
+        let vkey = Self::norm_vault(vault);
+        let (job_id, trace_id, rec) = {
+            let mut g = self.inner.lock_recover();
+            for active in g.active_jobs.values() {
+                let aj = active.lock_recover();
+                if aj.vault == vkey
+                    && matches!(aj.status, JobStatus::Queued | JobStatus::Running)
+                    && pipeline_kinds_conflict("ocr.rebuild_structure", &aj.kind)
+                {
+                    return json!({
+                        "accepted": false,
+                        "reason": "CONFLICT",
+                        "active_job_id": aj.job_id,
+                    });
+                }
+            }
+            g.job_counter += 1;
+            g.trace_counter += 1;
+            let jid = format!("job_{}_{}", std::process::id(), g.job_counter);
+            let tid = format!("tr_{}_{}", std::process::id(), g.trace_counter);
+            let rec = Arc::new(Mutex::new(JobRecord {
+                job_id: jid.clone(),
+                trace_id: tid.clone(),
+                vault: vkey.clone(),
+                kind: "ocr.rebuild_structure".to_string(),
+                scope_key: format!("keys:{clean_key}"),
+                source: "native_ocr_rs".to_string(),
+                stream_id: None,
+                status: JobStatus::Queued,
+                current: 0,
+                total: 1,
+                phase: "rebuild".to_string(),
+                item_id: clean_key.to_string(),
+                priority_key: Some(clean_key.to_string()),
+                started_at: now_unix_secs(),
+                finished_at: None,
+                exit_code: None,
+                error: String::new(),
+                stderr_tail: String::new(),
+                pid: None,
+                child: None,
+                cancel_flag: Some(Arc::new(AtomicBool::new(false))),
+                runtime_child_pid: None,
+                plan_token_digest: None,
+            }));
+            g.active_jobs.insert(jid.clone(), rec.clone());
+            (jid, tid, rec)
+        };
+
+        let sup = self.clone();
+        let vault_owned = vault.to_path_buf();
+        let vkey_owned = vkey.clone();
+        let key_owned = clean_key.to_string();
+        let jid_owned = job_id.clone();
+        thread::spawn(move || {
+            {
+                let mut r = rec.lock_recover();
+                let _ = r.transition(JobStatus::Running);
+            }
+            let mut cmd = Command::new(&ocr_rs_bin);
+            cmd.arg("rebuild")
+                .arg(&bundle_dir)
+                .args(["--json", "--progress", "--cancel-stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_worker_command(&mut cmd);
+
+            let (exit_code, err_msg) = match cmd.spawn() {
+                Ok(child) => {
+                    attach_child_to_job(&child);
+                    {
+                        let mut r = rec.lock_recover();
+                        r.pid = Some(child.id());
+                    }
+                    let out = child.wait_with_output();
+                    match out {
+                        Ok(o) => {
+                            let rc = o.status.code().unwrap_or(1);
+                            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                            (rc, if rc == 0 { String::new() } else { stderr })
+                        }
+                        Err(e) => (1, format!("paperforge-ocr-rs wait failed: {e}")),
+                    }
+                }
+                Err(e) => (1, format!("Failed to spawn {}: {e}", ocr_rs_bin.display())),
+            };
+
+            let final_status = if exit_code == 0 {
+                JobStatus::Succeeded
+            } else {
+                JobStatus::Failed
+            };
+            let finished_json = {
+                let mut r = rec.lock_recover();
+                r.pid = None;
+                r.exit_code = Some(exit_code);
+                r.finished_at = Some(now_unix_secs());
+                if !err_msg.is_empty() {
+                    r.error = err_msg.clone();
+                    append_stderr_tail(&mut r.stderr_tail, &err_msg, 2048);
+                }
+                if exit_code == 0 {
+                    r.current = 1;
+                }
+                let _ = r.transition(final_status);
+                r.to_json()
+            };
+            if exit_code == 0 {
+                let _ = crate::mcp::bump_vault_state_seq(
+                    &vault_owned,
+                    "ocr.rebuild_structure",
+                    &[&key_owned],
+                );
+            }
+            {
+                let mut g = sup.inner.lock_recover();
+                g.active_jobs.remove(&jid_owned);
+                g.recent_jobs.push_back(finished_json.clone());
+                while g.recent_jobs.len() > MAX_RECENT_JOBS {
+                    g.recent_jobs.pop_front();
+                }
+            }
+            sup.emit_push("task.updated", Some(&vkey_owned), finished_json);
+        });
+
+        json!({
+            "accepted": true,
+            "job_id": job_id,
+            "trace_id": trace_id,
+            "engine": "paperforge-ocr-rs",
+        })
     }
 
     pub fn submit_job(
@@ -2260,6 +2423,7 @@ impl NativeControlDaemon {
     }
 
     pub fn cancel_all_jobs(&self, grace_ms: u64) {
+        self.embed_bridge.shutdown();
         self.vault_world.shutdown_all();
         self.shutdown_warm_worker();
         let (ids, delegated): (Vec<String>, Vec<u32>) = {

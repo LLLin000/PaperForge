@@ -1808,197 +1808,14 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
     (0, format!("{out}\n"), String::new())
 }
 
-fn parse_zotero_prefs_data_dir(prefs_path: &Path) -> Option<PathBuf> {
-    let raw = fs::read_to_string(prefs_path).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if !trimmed.contains("\"extensions.zotero.dataDir\"") {
-            continue;
-        }
-        if let Some(after_key) = trimmed.split("\"extensions.zotero.dataDir\"").nth(1) {
-            if let Some(first_q) = after_key.find('"') {
-                let rest = &after_key[first_q + 1..];
-                if let Some(end_q) = rest.rfind('"') {
-                    let val = rest[..end_q].replace("\\\\", "\\").replace("\\\"", "\"");
-                    let p = PathBuf::from(val.trim());
-                    if p.join("zotero.sqlite").is_file() {
-                        return Some(p);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn auto_detect_zotero_dir() -> Option<PathBuf> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map(PathBuf::from)
-        .ok();
-    let mut profile_roots: Vec<PathBuf> = Vec::new();
-    if cfg!(windows) {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            profile_roots.push(PathBuf::from(appdata).join("Zotero").join("Zotero"));
-        }
-    } else if cfg!(target_os = "macos") {
-        if let Some(ref h) = home {
-            profile_roots.push(h.join("Library").join("Application Support").join("Zotero"));
-        }
-    } else if let Some(ref h) = home {
-        profile_roots.push(h.join(".zotero").join("zotero"));
-        profile_roots.push(h.join(".var/app/org.zotero.Zotero/.zotero/zotero"));
-        profile_roots.push(h.join("snap/zotero-snap/common/.zotero/zotero"));
-    }
-
-    for root in profile_roots {
-        let ini = root.join("profiles.ini");
-        let Ok(txt) = fs::read_to_string(&ini) else { continue };
-        let mut is_rel = true;
-        let mut cur_path: Option<String> = None;
-        for line in txt.lines().chain(std::iter::once("[END]")) {
-            let t = line.trim();
-            if t.starts_with('[') {
-                if let Some(p) = cur_path.take() {
-                    let prof_dir = if is_rel { root.join(&p) } else { PathBuf::from(&p) };
-                    if let Some(hit) = parse_zotero_prefs_data_dir(&prof_dir.join("prefs.js")) {
-                        return Some(hit);
-                    }
-                }
-                is_rel = true;
-            } else if let Some(v) = t.strip_prefix("IsRelative=") {
-                is_rel = v.trim() != "0";
-            } else if let Some(v) = t.strip_prefix("Path=") {
-                cur_path = Some(v.trim().to_string());
-            }
-        }
-    }
-
-    if let Some(ref h) = home {
-        for cand in [
-            h.join("Zotero"),
-            h.join(".var/app/org.zotero.Zotero/Zotero"),
-            h.join("snap/zotero-snap/common/Zotero"),
-        ] {
-            if cand.join("zotero.sqlite").is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    None
-}
-
-fn try_snapshot_zotero_in_parent(
-    src_db: &Path,
-    zdir: &Path,
-    parent_dir: &Path,
-) -> Result<(PathBuf, PathBuf), String> {
-    let tmp_dir = parent_dir.join(format!(
-        "pf_zot_rust_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    if let Err(e) = fs::create_dir_all(&tmp_dir) {
-        return Err(format!("Failed to prepare temporary snapshot directory: {e}"));
-    }
-    let snap_db = tmp_dir.join("zotero.sqlite");
-    let mut snap_ok = false;
-    let mut last_err = String::new();
-
-    // Primary path: SQLite Online Backup API from read-only source connection
-    if let Some(src_conn) = open_readonly_db(src_db) {
-        match Connection::open(&snap_db) {
-            Ok(mut dst_conn) => {
-                match rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-                    .and_then(|b| b.run_to_completion(100, std::time::Duration::from_millis(10), None))
-                {
-                    Ok(()) => {
-                        snap_ok = true;
-                    }
-                    Err(e) => {
-                        last_err = format!("SQLite online backup failed: {e}");
-                    }
-                }
-            }
-            Err(e) => {
-                last_err = format!("Failed to open snapshot destination: {e}");
-            }
-        }
-    }
-
-    // Fallback path: double-checked file copy (e.g. if read-only open blocked on WAL without -shm)
-    if !snap_ok {
-        let stat_sig = |dir: &Path| -> Vec<(String, u64, u128)> {
-            ["", "-wal", "-shm"]
-                .iter()
-                .filter_map(|suf| {
-                    let p = dir.join(format!("zotero.sqlite{suf}"));
-                    let m = fs::metadata(&p).ok()?;
-                    let mt = m
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    Some(((*suf).to_string(), m.len(), mt))
-                })
-                .collect()
-        };
-        for _attempt in 0..3 {
-            let before = stat_sig(zdir);
-            let mut copy_ok = true;
-            for suf in ["", "-wal", "-shm"] {
-                let src = zdir.join(format!("zotero.sqlite{suf}"));
-                let dst = tmp_dir.join(format!("zotero.sqlite{suf}"));
-                if src.is_file() {
-                    if let Err(e) = fs::copy(&src, &dst) {
-                        last_err = format!("Failed to copy zotero.sqlite{suf}: {e}");
-                        copy_ok = false;
-                        break;
-                    }
-                } else {
-                    let _ = fs::remove_file(&dst);
-                }
-            }
-            let after = stat_sig(zdir);
-            if copy_ok && before == after {
-                if let Some(check_conn) = open_readonly_db(&snap_db) {
-                    let qc = check_conn
-                        .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
-                        .unwrap_or_default();
-                    if qc.eq_ignore_ascii_case("ok") {
-                        snap_ok = true;
-                        break;
-                    }
-                    last_err = format!("Snapshot integrity check failed: {qc}");
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-    }
-
-    if !snap_ok {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        let msg = if last_err.is_empty() {
-            "Unable to read a consistent snapshot of zotero.sqlite".to_string()
-        } else {
-            last_err
-        };
-        return Err(msg);
-    }
-    Ok((tmp_dir, snap_db))
-}
-
-/// Native Zero-Python `paperforge zotero detect [--path DIR] --json`.
+/// Native Zero-Python `paperforge zotero detect [--path DIR] --json`,
+/// unified onto `paperforge_zotero::{discover, sqlite}` (lock-free RAII snapshot, BBT/ADR-011 support).
 pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
     let explicit = path_arg
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| crate::config_ops::expand_tilde(s));
-    let detected = explicit.or_else(auto_detect_zotero_dir);
+        .map(crate::config_ops::expand_tilde);
+    let detected = explicit.or_else(paperforge_zotero::discover::auto_detect_zotero_data_dir);
     let Some(zdir) = detected else {
         let out = pf_ok(
             "zotero detect",
@@ -2011,8 +1828,7 @@ pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
         );
         return (0, format!("{out}\n"), String::new());
     };
-    let src_db = zdir.join("zotero.sqlite");
-    if !src_db.is_file() {
+    if !zdir.join("zotero.sqlite").is_file() {
         let out = pf_ok(
             "zotero detect",
             json!({
@@ -2025,220 +1841,71 @@ pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
         return (0, format!("{out}\n"), String::new());
     }
 
-    // Transactionally consistent read-only snapshot using SQLite Online Backup API
-    // (safe while Zotero desktop is open and writing to WAL; never writes to zotero.sqlite).
-    // If system temp lacks space or fails (e.g. full C: drive), retry once on zdir.parent().
-    let mut temp_parents = vec![std::env::temp_dir()];
-    if let Some(parent) = zdir.parent() {
-        if parent != zdir && parent.is_dir() && !temp_parents.iter().any(|p| p == parent) {
-            temp_parents.push(parent.to_path_buf());
-        }
-    }
-    let mut snap_res: Option<(PathBuf, PathBuf)> = None;
-    let mut last_err = String::new();
-    for parent in &temp_parents {
-        match try_snapshot_zotero_in_parent(&src_db, &zdir, parent) {
-            Ok(pair) => {
-                snap_res = Some(pair);
-                break;
+    match paperforge_zotero::sqlite::list_collections(&zdir, None) {
+        Ok(listing) => {
+            if !listing.found {
+                let out = pf_ok(
+                    "zotero detect",
+                    json!({
+                        "found": false,
+                        "zotero_dir": zdir.to_string_lossy(),
+                        "total_papers": 0,
+                        "collections": [],
+                    }),
+                );
+                return (0, format!("{out}\n"), String::new());
             }
-            Err(e) => {
-                last_err = e;
-            }
+            let mut items_vec: Vec<(String, Value)> = listing
+                .collections
+                .into_iter()
+                .map(|c| {
+                    let sort_key = c.path.to_ascii_lowercase();
+                    let val = json!({
+                        "key": c.key,
+                        "name": c.name,
+                        "parent_key": c.parent_key.map(Value::String).unwrap_or(Value::Null),
+                        "path": c.path,
+                        "direct_item_count": c.direct_item_count,
+                        "item_count": c.item_count,
+                        "top_level": c.top_level,
+                    });
+                    (sort_key, val)
+                })
+                .collect();
+            items_vec.sort_by(|a, b| a.0.cmp(&b.0));
+            let out_cols: Vec<Value> = items_vec.into_iter().map(|(_, v)| v).collect();
+            let out = pf_ok(
+                "zotero detect",
+                json!({
+                    "found": true,
+                    "zotero_dir": listing.zotero_dir.to_string_lossy(),
+                    "total_papers": listing.total_papers,
+                    "collections": out_cols,
+                }),
+            );
+            (0, format!("{out}\n"), String::new())
         }
-    }
-    let Some((tmp_dir, snap_db)) = snap_res else {
-        let out = pf_err(
-            "zotero detect",
-            "ZOTERO_DB_UNREADABLE",
-            &last_err,
-            json!({ "zotero_dir": zdir.to_string_lossy() }),
-            &["Close Zotero or retry once Zotero finishes syncing."],
-        );
-        return (1, format!("{out}\n"), String::new());
-    };
-
-    let Some(conn) = open_readonly_db(&snap_db) else {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        let out = pf_err(
-            "zotero detect",
-            "ZOTERO_DB_UNREADABLE",
-            "Failed to open copied zotero.sqlite snapshot",
-            json!({ "zotero_dir": zdir.to_string_lossy() }),
-            &[],
-        );
-        return (1, format!("{out}\n"), String::new());
-    };
-
-    let total_papers: i64 = match conn.query_row(
-        "SELECT COUNT(*) FROM items i JOIN itemTypes it ON i.itemTypeID = it.itemTypeID \
-         WHERE i.itemID NOT IN (SELECT itemID FROM deletedItems) \
-         AND it.typeName NOT IN ('attachment','note','annotation')",
-        [],
-        |r| r.get(0),
-    ) {
-        Ok(cnt) => cnt,
         Err(e) => {
-            drop(conn);
-            let _ = fs::remove_dir_all(&tmp_dir);
             let out = pf_err(
                 "zotero detect",
                 "ZOTERO_DB_UNREADABLE",
-                &format!("Failed to query Zotero items table: {e}"),
+                &e.to_string(),
                 json!({ "zotero_dir": zdir.to_string_lossy() }),
-                &[],
+                &["Close Zotero or retry once Zotero finishes syncing."],
             );
-            return (1, format!("{out}\n"), String::new());
+            (1, format!("{out}\n"), String::new())
         }
-    };
-
-    let out_cols: Vec<Value>;
-    {
-
-        struct ColMeta {
-            key: String,
-            name: String,
-            parent_id: Option<i64>,
-        }
-        let mut cols: HashMap<i64, ColMeta> = HashMap::new();
-        if let Ok(mut st) = conn.prepare(
-            "SELECT collectionID, key, collectionName, parentCollectionID FROM collections",
-        ) {
-            if let Ok(rows) = st.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                ))
-            }) {
-                for (cid, key, name, pid) in rows.flatten() {
-                    cols.insert(
-                        cid,
-                        ColMeta {
-                            key,
-                            name,
-                            parent_id: pid,
-                        },
-                    );
-                }
-            }
-        }
-
-        let mut direct: HashMap<i64, std::collections::HashSet<i64>> = HashMap::new();
-        if let Ok(mut st) = conn.prepare(
-            "SELECT ci.collectionID, ci.itemID FROM collectionItems ci \
-             JOIN items i ON ci.itemID = i.itemID \
-             JOIN itemTypes it ON i.itemTypeID = it.itemTypeID \
-             WHERE i.itemID NOT IN (SELECT itemID FROM deletedItems) \
-             AND it.typeName NOT IN ('attachment','note','annotation')",
-        ) {
-            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
-                for (cid, iid) in rows.flatten() {
-                    direct.entry(cid).or_default().insert(iid);
-                }
-            }
-        }
-
-        let mut children_map: HashMap<i64, Vec<i64>> = HashMap::new();
-        for (&cid, meta) in &cols {
-            if let Some(pid) = meta.parent_id {
-                children_map.entry(pid).or_default().push(cid);
-            }
-        }
-
-        fn build_path(
-            cid: i64,
-            cols: &HashMap<i64, ColMeta>,
-            depth: usize,
-        ) -> String {
-            if depth > 32 {
-                return String::new();
-            }
-            let Some(m) = cols.get(&cid) else { return String::new() };
-            if let Some(pid) = m.parent_id {
-                if cols.contains_key(&pid) {
-                    let pp = build_path(pid, cols, depth + 1);
-                    if !pp.is_empty() {
-                        return format!("{pp}/{}", m.name);
-                    }
-                }
-            }
-            m.name.clone()
-        }
-
-        fn subtree_count(
-            cid: i64,
-            direct: &HashMap<i64, std::collections::HashSet<i64>>,
-            children_map: &HashMap<i64, Vec<i64>>,
-            acc: &mut std::collections::HashSet<i64>,
-            visited: &mut std::collections::HashSet<i64>,
-        ) {
-            if !visited.insert(cid) {
-                return;
-            }
-            if let Some(s) = direct.get(&cid) {
-                acc.extend(s);
-            }
-            if let Some(kids) = children_map.get(&cid) {
-                for &k in kids {
-                    subtree_count(k, direct, children_map, acc, visited);
-                }
-            }
-        }
-
-        let mut items_vec: Vec<(String, Value)> = Vec::new();
-        for (&cid, meta) in &cols {
-            let path = build_path(cid, &cols, 0);
-            let direct_cnt = direct.get(&cid).map(|s| s.len()).unwrap_or(0);
-            let mut sub_set = std::collections::HashSet::new();
-            let mut visited = std::collections::HashSet::new();
-            subtree_count(cid, &direct, &children_map, &mut sub_set, &mut visited);
-            let parent_key = meta
-                .parent_id
-                .and_then(|pid| cols.get(&pid))
-                .map(|pm| Value::String(pm.key.clone()))
-                .unwrap_or(Value::Null);
-            let top_level = meta.parent_id.map(|pid| !cols.contains_key(&pid)).unwrap_or(true);
-            items_vec.push((
-                path.to_ascii_lowercase(),
-                json!({
-                    "key": meta.key,
-                    "name": meta.name,
-                    "parent_key": parent_key,
-                    "path": path,
-                    "direct_item_count": direct_cnt,
-                    "item_count": sub_set.len(),
-                    "top_level": top_level,
-                }),
-            ));
-        }
-        items_vec.sort_by(|a, b| a.0.cmp(&b.0));
-        out_cols = items_vec.into_iter().map(|(_, v)| v).collect();
     }
-    drop(conn);
-
-    let _ = fs::remove_dir_all(&tmp_dir);
-    let out = pf_ok(
-        "zotero detect",
-        json!({
-            "found": true,
-            "zotero_dir": zdir.to_string_lossy(),
-            "total_papers": total_papers,
-            "collections": out_cols,
-        }),
-    );
-    (0, format!("{out}\n"), String::new())
 }
 
-fn is_symlink_or_reparse(p: &Path) -> bool {
+pub(crate) fn is_symlink_or_reparse(p: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(p) else {
         return false;
     };
     crate::platform::is_symlink_or_junction(p, &meta)
 }
 
-fn canonical_inside_root(target: &Path, root: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical_inside_root(target: &Path, root: &Path) -> Option<PathBuf> {
     let canon_root = strip_verbatim_prefix(&fs::canonicalize(root).ok()?);
     let canon_target = strip_verbatim_prefix(&fs::canonicalize(target).ok()?);
     if canon_target.starts_with(&canon_root) {
@@ -2595,7 +2262,7 @@ pub fn finalize_heavy_cutover_native(vault: &Path, legacy_dir_arg: Option<&str>)
     }))
 }
 
-fn sha256_file_hex(path: &Path) -> String {
+pub(crate) fn sha256_file_hex(path: &Path) -> String {
     let Ok(mut f) = fs::File::open(path) else {
         return String::new();
     };
@@ -2627,7 +2294,7 @@ fn first_pdf_in_dir(dir: &Path) -> Option<PathBuf> {
     cands.into_iter().next()
 }
 
-fn resolve_pdf_for_key(
+pub(crate) fn resolve_pdf_for_key(
     vault_root: &Path,
     paths: &Map<String, Value>,
     paper_key: &str,
@@ -2848,8 +2515,9 @@ pub(crate) fn replay_active_annotations(ws_dir: &Path, current_sha: &str) -> Vec
     active
 }
 
-/// Native `< 5ms` handler for `annotations pdf-info <KEY> --json` and `annotations list <KEY> --json`.
-/// Returns `None` when resolution needs Python (e.g. `attachments:` Zotero prefs or unknown key fallback).
+/// Native `< 5ms` handler for `annotations pdf-info|list|add|update|delete|adopt|clear-agent|fulltext-preview <KEY> --json`.
+/// Returns `None` when resolution needs Python (e.g. `promote`, `agent-mark`, `agent-apply`,
+/// `attachments:` Zotero prefs, `add --kind area` with a live PDF, or unknown key fallback).
 pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     if argv.first().map(|s| s.as_str()) != Some("annotations") || !argv.iter().any(|a| a == "--json")
     {
@@ -2857,7 +2525,7 @@ pub fn try_handle_annotations_cli(vault: &Path, argv: &[String]) -> Option<(i32,
     }
     let verb = argv.get(1).map(|s| s.as_str())?;
     if !matches!(verb, "pdf-info" | "list") {
-        return None;
+        return crate::annotations_ops::try_handle_annotations_mutation_cli(vault, argv);
     }
     let paper_key = argv
         .iter()
