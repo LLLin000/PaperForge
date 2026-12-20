@@ -537,6 +537,7 @@ export class PaperForgePdfView extends ItemView {
   private _resizeObserver: ResizeObserver | null = null;
   private _stateRef: EventRef | null = null;
   private _loadVersion = 0;
+  private _groundingAttemptedAnnIds = new Set<string>();
   private _evidenceFocus: {
     page: number;
     rects: number[][];
@@ -675,6 +676,19 @@ export class PaperForgePdfView extends ItemView {
           landing.page,
           landing.annFound ? landing.annId : undefined
         );
+        const targetAnn = landing.annFound
+          ? this._annotations.find((a) => a.ann_id === landing.annId)
+          : undefined;
+        if (targetAnn && this._needsNativeGrounding(targetAnn)) {
+          void this._upgradeDeepLinkAnnotation(targetAnn, this._loadVersion);
+        } else if (focus?.label && this._state.paperKey) {
+          void this._upgradeDeepLinkLabel(
+            this._state.paperKey,
+            focus.label,
+            landing.page,
+            this._loadVersion
+          );
+        }
       }
     }
     this._state.focusRects = undefined;
@@ -1486,6 +1500,7 @@ export class PaperForgePdfView extends ItemView {
       }
       this._refreshOverlays();
       this._renderSidebarBody();
+      void this._upgradeUngroundedAnnotations(key, this._loadVersion);
     } catch {
       // Transient reload errors stay silent so the reading flow continues
     }
@@ -1659,6 +1674,7 @@ export class PaperForgePdfView extends ItemView {
     const root = this.contentEl;
     this._tracePdfDeepLink("load.start");
     this._clearEvidenceFocus();
+    this._groundingAttemptedAnnIds.clear();
     this._teardownDocument();
     root.empty();
     root.addClass("pf-pdf-view");
@@ -1748,6 +1764,7 @@ export class PaperForgePdfView extends ItemView {
       rects: this._state.focusRects,
       label: this._state.focusLabel,
     });
+    void this._upgradeUngroundedAnnotations(this._state.paperKey, version);
   }
 
   private _buildChrome(): void {
@@ -7141,6 +7158,228 @@ export class PaperForgePdfView extends ItemView {
       });
       tag.style.left = `${(firstBoxRect[0] * 100).toFixed(3)}%`;
       tag.style.top = `${Math.max(0, firstBoxRect[1] * 100 - 2.6).toFixed(3)}%`;
+    }
+  }
+
+  private _filterValidGroundRects(rects: unknown): number[][] {
+    if (!Array.isArray(rects)) return [];
+    const out: number[][] = [];
+    for (const raw of rects) {
+      if (!Array.isArray(raw) || raw.length < 4) continue;
+      const x0 = Number(raw[0]);
+      const y0 = Number(raw[1]);
+      const x1 = Number(raw[2]);
+      const y1 = Number(raw[3]);
+      if (
+        !Number.isFinite(x0) ||
+        !Number.isFinite(y0) ||
+        !Number.isFinite(x1) ||
+        !Number.isFinite(y1)
+      ) {
+        continue;
+      }
+      const cx0 = Math.max(0, Math.min(1, x0));
+      const cy0 = Math.max(0, Math.min(1, y0));
+      const cx1 = Math.max(0, Math.min(1, x1));
+      const cy1 = Math.max(0, Math.min(1, y1));
+      if (cx1 > cx0 && cy1 > cy0) {
+        out.push([cx0, cy0, cx1, cy1]);
+      }
+    }
+    return out;
+  }
+
+  private _inferGroundQueryKind(query: string): "quote" | "figure" | "table" {
+    const trimmed = query.trim();
+    if (/^(?:fig(?:ure)?\.?\s*\d+|figure_\d+)/i.test(trimmed)) return "figure";
+    if (/^(?:tab(?:le)?\.?\s*\d+|table_\d+)/i.test(trimmed)) return "table";
+    return "quote";
+  }
+
+  private _needsNativeGrounding(ann: PdfAnnotationDto): boolean {
+    if (
+      ann.kind === "ink" ||
+      ann.kind === "shape" ||
+      ann.kind === "area" ||
+      ann.kind === "textbox" ||
+      ann.kind === "note"
+    ) {
+      return false;
+    }
+    const hasQuery = Boolean(ann.exact_text?.trim() || ann.figure_id?.trim());
+    if (!hasQuery) return false;
+    const validRects = this._filterValidGroundRects(ann.rects);
+    return (
+      validRects.length === 0 ||
+      ann.grounding_tier === "margin_fallback" ||
+      ann.style?.verification_status === "margin_fallback"
+    );
+  }
+
+  private async _tryGroundAnnotation(
+    paperKey: string,
+    ann: PdfAnnotationDto,
+    loadVersion: number
+  ): Promise<boolean> {
+    if (this._groundingAttemptedAnnIds.has(ann.ann_id)) return false;
+    const client = this.plugin.getClient();
+    if (typeof client?.nativeGroundQuote !== "function") return false;
+    const figureId = ann.figure_id?.trim() || "";
+    const exactText = ann.exact_text?.trim() || "";
+    const query = figureId || exactText;
+    if (!query) return false;
+    const kind = figureId
+      ? this._inferGroundQueryKind(figureId) === "table"
+        ? "table"
+        : "figure"
+      : "quote";
+    this._groundingAttemptedAnnIds.add(ann.ann_id);
+    try {
+      const res = await client.nativeGroundQuote(paperKey, query, {
+        kind,
+        pageHint:
+          typeof ann.page === "number" && ann.page > 0 ? ann.page : undefined,
+      });
+      if (
+        loadVersion !== this._loadVersion ||
+        this._state.paperKey !== paperKey
+      ) {
+        return false;
+      }
+      if (!res?.result || res.result.status === "not_found") return false;
+      const validRects = this._filterValidGroundRects(res.result.rects);
+      if (validRects.length === 0) return false;
+      ann.rects = validRects;
+      if (
+        typeof res.result.page === "number" &&
+        Number.isFinite(res.result.page) &&
+        res.result.page > 0
+      ) {
+        ann.page = Math.trunc(res.result.page);
+      }
+      ann.grounding_tier = "pdf_verified_grounding";
+      ann.style = {
+        ...(ann.style ?? {}),
+        verification_status: "exact",
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async _upgradeUngroundedAnnotations(
+    paperKey: string,
+    loadVersion: number
+  ): Promise<void> {
+    if (!paperKey) return;
+    const client = this.plugin.getClient();
+    if (typeof client?.nativeGroundQuote !== "function") return;
+    const candidates = this._annotations.filter(
+      (a) =>
+        this._needsNativeGrounding(a) &&
+        !this._groundingAttemptedAnnIds.has(a.ann_id)
+    );
+    if (candidates.length === 0) return;
+    const affectedPages = new Set<number>();
+    let upgraded = 0;
+    for (const ann of candidates) {
+      if (
+        loadVersion !== this._loadVersion ||
+        this._state.paperKey !== paperKey
+      ) {
+        return;
+      }
+      const prevPage = ann.page;
+      const ok = await this._tryGroundAnnotation(paperKey, ann, loadVersion);
+      if (ok) {
+        upgraded += 1;
+        if (prevPage > 0) affectedPages.add(prevPage);
+        if (ann.page > 0) affectedPages.add(ann.page);
+      }
+    }
+    if (
+      upgraded === 0 ||
+      loadVersion !== this._loadVersion ||
+      this._state.paperKey !== paperKey
+    ) {
+      return;
+    }
+    if (affectedPages.size === 1) {
+      const [onlyPage] = affectedPages;
+      this._refreshOverlays(onlyPage);
+    } else {
+      this._refreshOverlays();
+    }
+    this._renderSidebarBody();
+  }
+
+  private async _upgradeDeepLinkAnnotation(
+    ann: PdfAnnotationDto,
+    loadVersion: number
+  ): Promise<void> {
+    const paperKey = this._state.paperKey;
+    if (!paperKey) return;
+    const prevPage = ann.page;
+    const upgraded = await this._tryGroundAnnotation(
+      paperKey,
+      ann,
+      loadVersion
+    );
+    if (
+      !upgraded ||
+      loadVersion !== this._loadVersion ||
+      this._state.paperKey !== paperKey
+    ) {
+      return;
+    }
+    if (prevPage > 0 && prevPage !== ann.page) {
+      this._refreshOverlays();
+    } else {
+      this._refreshOverlays(ann.page);
+    }
+    this._renderSidebarBody();
+    this.focusEvidenceAnchor(
+      ann.page,
+      ann.rects,
+      ann.figure_id?.trim() || undefined
+    );
+  }
+
+  private async _upgradeDeepLinkLabel(
+    paperKey: string,
+    label: string,
+    pageHint: number | undefined,
+    loadVersion: number
+  ): Promise<void> {
+    const client = this.plugin.getClient();
+    if (typeof client?.nativeGroundQuote !== "function") return;
+    const trimmed = label.trim();
+    if (!trimmed) return;
+    try {
+      const res = await client.nativeGroundQuote(paperKey, trimmed, {
+        kind: this._inferGroundQueryKind(trimmed),
+        pageHint:
+          typeof pageHint === "number" && pageHint > 0 ? pageHint : undefined,
+      });
+      if (
+        loadVersion !== this._loadVersion ||
+        this._state.paperKey !== paperKey
+      ) {
+        return;
+      }
+      if (!res?.result || res.result.status === "not_found") return;
+      const validRects = this._filterValidGroundRects(res.result.rects);
+      if (validRects.length === 0) return;
+      const targetPage =
+        typeof res.result.page === "number" &&
+        Number.isFinite(res.result.page) &&
+        res.result.page > 0
+          ? Math.trunc(res.result.page)
+          : (pageHint ?? 1);
+      this.focusEvidenceAnchor(targetPage, validRects, trimmed);
+    } catch {
+      // Preserve existing page scroll fallback cleanly
     }
   }
 
