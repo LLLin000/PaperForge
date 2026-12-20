@@ -254,6 +254,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -432,9 +438,12 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "paperforge-daemon"
-version = "2.0.39"
+version = "2.0.40"
 dependencies = [
  "flate2",
+ "paperforge-ground",
+ "paperforge-sdk",
+ "paperforge-zotero",
  "rusqlite",
  "serde",
  "serde_json",
@@ -443,6 +452,49 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "zip",
+]
+
+[[package]]
+name = "paperforge-ground"
+version = "0.2.1"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.1#065b53506367d4086c96326adbf6780d2da612ea"
+dependencies = [
+ "paperforge-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "paperforge-protocol"
+version = "0.2.1"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.1#065b53506367d4086c96326adbf6780d2da612ea"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "paperforge-sdk"
+version = "0.2.1"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.1#065b53506367d4086c96326adbf6780d2da612ea"
+dependencies = [
+ "hex",
+ "paperforge-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "paperforge-zotero"
+version = "0.2.1"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.1#065b53506367d4086c96326adbf6780d2da612ea"
+dependencies = [
+ "paperforge-protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -688,6 +740,26 @@ dependencies = [
  "filetime",
  "libc",
  "xattr",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

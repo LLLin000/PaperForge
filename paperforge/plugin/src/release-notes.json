@@ -1,6 +1,27 @@
 {
   "versions": [
     {
+      "version": "2.0.40",
+      "date": "2026-12-21",
+      "title": "Rust 守护进程全量切换 · 原生批注与精准溯源 · Darkline 启发 Oklab 暗色 PDF 阅读器 · 统一快捷键与错误条",
+      "breaking_or_migration": [],
+      "new_features": [
+        "原生 Rust 引擎切换（paperforge-sdk / paperforge-ground / paperforge-zotero v0.2.1）：新增无锁 Zotero 探测、跨 derived/ 与 structure/ 的精准引文/图表坐标溯源（兼容 SpaceBBox）、仅限 OCR 的 SdkBridge（支持独立 paperforge-ocr-rs 二进制与快速 ocr.rebuild_structure），以及常驻预热 paperforge-embed serve --stdio 桥接",
+        "原生 <10 ms PDF 批注 CRUD 与全文预览：annotations_ops.rs 将 PDF 批注读写与全文预览切至 Rust 守护进程，消除 Python 冷启动延迟",
+        "插件端原生 RPC 接线：paperforge-client.ts 接入 zoteroDetect、nativeGroundQuote 与 sdk.ocr.* 就绪探测；打开 PDF 时可将页边回退高亮与深链实时升级为已校验的原文矩形坐标；OCR 诊断弹窗新增引擎就绪徽章",
+        "Darkline 启发 PDF 阅读器升级：新增 0° 色相偏移 Oklab 暗色模式（12 步二分色度钳制、2048 项直映射缓存、4096 采样医学/彩图保护与柔和压暗），以及真实 offsetHeight 测量的无重叠页边卡片栏（rAF 重排 + 当前批注纵向钉住）",
+        "阅读器交互与排版打磨：统一声明式快捷键映射表（PDF_KEYMAP_ENTRIES，同时驱动按键分发与提示文案）、150 ms 加载保持防闪烁、可重试/关闭的持久内联错误条（role=alert，带重复 ×N 计数），以及页码/缩放/搜索计数的 tabular-nums 等宽数字"
+      ],
+      "fixes": [
+        "抽取共享宿主事务外壳 paperforge/integrations/_host_tx.py 与标准化 SDK 错误码，统一 pfocr 适配器事务生命周期",
+        "在 backend_audit.py 的 S12 跨语言表一致性门禁中将 Zotero 只读表 libraries 与 deletedcollections 加入白名单，消除 Rust 单元测试夹具误报"
+      ],
+      "recommended_actions": [
+        "重载插件并重启/更新守护进程后即可体验原生 Rust 批注、精准溯源与 Oklab 暗色 PDF 阅读器，无需迁移现有文献库数据",
+        "在深色模式下打开含影像/病理彩图的医学论文，验证正文对比度与彩图原色保护；可在 OCR 诊断弹窗中查看 sdk.ocr.* 引擎就绪徽章"
+      ]
+    },
+    {
       "version": "2.0.39",
       "date": "2026-12-18",
       "title": "后台更新与前端解耦 · Base 单行局部刷新 · Companion/PDF 事件降噪 · 发版流水线提速",

@@ -6,6 +6,27 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.40] - 2026-12-21
+
+### Native Rust Daemon & SDK v0.2.1 Cutover
+
+- **Unified Native Engines (`paperforge-sdk` / `paperforge-ground` / `paperforge-zotero` v0.2.1)**: Integrated lock-free Zotero detection (`zotero.detect`), exact quote/figure/table grounding across `derived/`, `structure/`, and root artifacts (`SpaceBBox` compatible), and an OCR-only `SdkBridge` that resolves standalone `paperforge-ocr-rs` (`PAPERFORGE_OCR_BIN` -> sibling binary -> Python fallback) plus fast `ocr.rebuild_structure`.
+- **Native Rust PDF Annotations, Fulltext Preview & Embed Bridge**: Cut PDF annotations CRUD and fulltext preview over to Rust in `paperforge-daemon` (`annotations_ops.rs`) for sub-10 ms responses without Python cold starts, and added a warm `paperforge-embed serve --stdio` bridge (`embed_bridge.rs`) with lifecycle supervision.
+- **Shared Host Transaction Shell**: Extracted the shared host transaction lifecycle and standardized SDK error codes into `paperforge/integrations/_host_tx.py` for cleaner, consistent `pfocr` adapter execution.
+- **Audit Gate Fix**: Whitelisted Zotero SQLite `libraries` and `deletedcollections` tables in `S12_polyglot_schema_parity` (`scripts/backend_audit.py`) so Rust Zotero fixture tests do not trigger false parity failures.
+
+### Obsidian Plugin Native RPC Wiring
+
+- **Native Rust Client Cutover**: Wired `zoteroDetect`, `nativeGroundQuote`, `sdk.ocr.*` capability/doctor/provider checks, and embed bridge status RPCs in `paperforge-client.ts`.
+- **Live Grounding Upgrade**: Added `nativeGroundQuote` upgrade paths in `PaperForgePdfView` to promote margin-fallback highlights and deep links to verified source rects against native OCR inventories.
+- **OCR Engine Readiness Badge**: Surfaced `sdk.ocr.*` readiness status directly in the OCR diagnostic modal with localized labels.
+
+### Darkline-Inspired PDF Reader Upgrades
+
+- **Color-Preserving Oklab Dark Mode (`pdf-dark-mode.ts`)**: Replaced blunt CSS inversion with 0°-hue-shift Oklab luminance remapping (12-step binary-search chroma clamping, 2048-entry direct-mapped cache), 4096-sample medical/photo/histology image protection with gentle dimming, calibrated dark-mode highlight bands, and CSS fallback when canvas readback is unavailable.
+- **Measured Margin Rail & Visual Polish**: Implemented real `offsetHeight`-measured, collision-free margin rail layout (`rAF` re-layout with active-note vertical pinning), a 150 ms loading hold before shimmer placeholders, and explicit `tabular-nums` on page, zoom, and search counters.
+- **Persistent Inline Error Pill & Unified Keymap (`pdf-keymap.ts`)**: Replaced auto-dismissing notices for recoverable PDF failures with a persistent inline `role="alert"` / `aria-live="assertive"` error pill (duplicate `×N` badge, retry/dismiss), and unified keyboard dispatch plus tooltip labels in a single declarative `PDF_KEYMAP_ENTRIES` table.
+
 ## [2.0.39] - 2026-12-18
 
 ### Background Update Isolation & Faster Release Pipeline

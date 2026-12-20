@@ -27,6 +27,12 @@ from paperforge_ocr.runtime.errors import BundleCorruptionError
 
 from paperforge.config import paperforge_paths
 from paperforge.core.io import read_json, write_json, write_json_atomic, write_text_atomic
+from paperforge.integrations._host_tx import (
+    FileSnapshot,
+    discard_temp_dir,
+    require_free_space,
+    unused_sibling,
+)
 from paperforge.pdf_resolver import resolve_source_pdf
 from paperforge.render_audit import audit_paper, write_audit_failure_report
 from paperforge.worker.ocr_artifacts import (
@@ -69,54 +75,12 @@ from paperforge.worker.ocr_versions import (
 logger = logging.getLogger(__name__)
 
 
-def _require_free_space(path: Path) -> None:
-    """Fail closed with ENOSPC before any write (StorageGuard contract)."""
-    from paperforge.core.io import require_free_space
-
-    require_free_space(path)
-
-
-class _FileSnapshot:
-    """Byte copies of a few live files, restored if a gated commit fails."""
-
-    def __init__(self, paths: Sequence[Path]) -> None:
-        self._entries: list[tuple[Path, Path | None]] = []
-        self._dir: Path | None = None
-        for i, p in enumerate(paths):
-            if p.is_file():
-                if self._dir is None:
-                    self._dir = Path(tempfile.mkdtemp(dir=p.parent, prefix=".pfocr-snap-"))
-                dest = self._dir / str(i)
-                shutil.copy2(p, dest)
-                self._entries.append((p, dest))
-            else:
-                self._entries.append((p, None))
-
-    def restore(self) -> None:
-        for p, dest in self._entries:
-            if dest is None:
-                p.unlink(missing_ok=True)
-            else:
-                p.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(dest, p)
-
-    def discard(self) -> None:
-        if self._dir is not None:
-            _discard_temp_dir(self._dir)
-            self._dir = None
-
-
-def _discard_temp_dir(path: Path) -> None:
-    """Best-effort cleanup for disposable temp staging/backup directories."""
-    with contextlib.suppress(OSError):
-        shutil.rmtree(path)
-
-
-def _unused_sibling(parent: Path, prefix: str) -> Path:
-    """A non-existent sibling path (stage/backup bundle) under *parent*."""
-    p = Path(tempfile.mkdtemp(dir=parent, prefix=prefix))
-    p.rmdir()
-    return p
+# Backward-compatible private aliases preserved for existing callers/tests
+# (e.g. monkeypatch.setattr(adapter, "_require_free_space", ...)).
+_require_free_space = require_free_space
+_FileSnapshot = FileSnapshot
+_discard_temp_dir = discard_temp_dir
+_unused_sibling = unused_sibling
 
 
 def _swap_bundle(stage_bundle: Path, ocr_root: Path) -> Path | None:
@@ -125,7 +89,7 @@ def _swap_bundle(stage_bundle: Path, ocr_root: Path) -> Path | None:
     live = ocr_root / ".pfocr-bundle"
     backup: Path | None = None
     if live.exists():
-        backup = _unused_sibling(ocr_root, ".pfocr-bundle-old-")
+        backup = unused_sibling(ocr_root, ".pfocr-bundle-old-")
         os.replace(live, backup)
     try:
         stage_bundle.parent.mkdir(parents=True, exist_ok=True)
@@ -172,7 +136,7 @@ class _ProjectionTxn(dict):
         self.discard()
 
     def discard(self) -> None:
-        _discard_temp_dir(self._backup_dir)
+        discard_temp_dir(self._backup_dir)
 
 
 def _clear_bundle_dir(bundle_dir: Path, expected_parent: Path) -> None:
@@ -695,14 +659,15 @@ def postprocess_with_pfocr(
     json_dir.mkdir(parents=True, exist_ok=True)
     images_dir.mkdir(parents=True, exist_ok=True)
     _require_free_space(ocr_root)
-    snapshot = _FileSnapshot(
-        [raw_result_path, artifacts.raw_meta, artifacts.source_metadata, artifacts.meta_json]
+    snapshot = FileSnapshot(
+        [raw_result_path, artifacts.raw_meta, artifacts.source_metadata, artifacts.meta_json],
+        prefix=".pfocr-snap-",
     )
     create_result_hash_pending(ocr_root)
     # Parse into a staged bundle first: a parse/projection failure must leave
     # the previous result.json, bundle cache, and derived version untouched.
     # The staged bundle replaces the live one only after acceptance+publish.
-    stage_bundle: Path | None = _unused_sibling(ocr_root, ".pfocr-bundle-stage-")
+    stage_bundle: Path | None = unused_sibling(ocr_root, ".pfocr-bundle-stage-")
     txn: _ProjectionTxn | None = None
     try:
         if not preserve_existing_raw:
@@ -749,7 +714,7 @@ def postprocess_with_pfocr(
                 options=options,
             )
         except BundleCorruptionError:
-            _discard_temp_dir(stage_bundle)
+            discard_temp_dir(stage_bundle)
             bundle_result = parse_document(
                 normalized_source,
                 bundle_dir=stage_bundle,
@@ -809,7 +774,7 @@ def postprocess_with_pfocr(
         old_bundle = _swap_bundle(stage_bundle, ocr_root)
         stage_bundle = None
         if old_bundle is not None:
-            _discard_temp_dir(old_bundle)
+            discard_temp_dir(old_bundle)
         txn.discard()
         txn = None
         clear_result_hash_pending(ocr_root)
@@ -820,7 +785,7 @@ def postprocess_with_pfocr(
         snapshot.restore()
         snapshot.discard()
         if stage_bundle is not None:
-            _discard_temp_dir(stage_bundle)
+            discard_temp_dir(stage_bundle)
         raise
 
     markdown_dir = ocr_root / "markdown"
@@ -888,12 +853,15 @@ def rebuild_derived_with_pfocr(vault: Path, key: str, *, structure_only: bool = 
         return {"key": key, "status": "skipped", "reason": "no_raw_blocks"}
 
     _require_free_space(paper_root)
-    snapshot = _FileSnapshot([artifacts.meta_json, artifacts.source_metadata])
+    snapshot = FileSnapshot(
+        [artifacts.meta_json, artifacts.source_metadata],
+        prefix=".pfocr-snap-",
+    )
     create_result_hash_pending(paper_root)
     # Derive/parse on a staged COPY of the bundle: a failed derive must not
     # pollute the existing usable bundle. The stage replaces the live bundle
     # only after acceptance+publish.
-    stage_bundle: Path | None = _unused_sibling(paper_root, ".pfocr-bundle-stage-")
+    stage_bundle: Path | None = unused_sibling(paper_root, ".pfocr-bundle-stage-")
     txn: _ProjectionTxn | None = None
 
     def _rollback_all() -> None:
@@ -904,7 +872,7 @@ def rebuild_derived_with_pfocr(vault: Path, key: str, *, structure_only: bool = 
         snapshot.restore()
         snapshot.discard()
         if stage_bundle is not None:
-            _discard_temp_dir(stage_bundle)
+            discard_temp_dir(stage_bundle)
             stage_bundle = None
 
     try:
@@ -963,7 +931,7 @@ def rebuild_derived_with_pfocr(vault: Path, key: str, *, structure_only: bool = 
                 # Only genuine bundle corruption justifies discarding the
                 # STAGED copy and reparsing. I/O errors (sharing violation,
                 # disk full) propagate so the caller can classify/retry.
-                _discard_temp_dir(stage_bundle)
+                discard_temp_dir(stage_bundle)
                 bundle_result = parse_document(
                     artifacts.blocks_raw,
                     bundle_dir=stage_bundle,
@@ -1066,7 +1034,7 @@ def rebuild_derived_with_pfocr(vault: Path, key: str, *, structure_only: bool = 
         old_bundle = _swap_bundle(stage_bundle, paper_root)
         stage_bundle = None
         if old_bundle is not None:
-            _discard_temp_dir(old_bundle)
+            discard_temp_dir(old_bundle)
         txn.discard()
         txn = None
         snapshot.discard()

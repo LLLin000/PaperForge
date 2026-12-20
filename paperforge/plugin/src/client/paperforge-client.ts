@@ -309,6 +309,88 @@ export interface ZoteroDetectDto {
   collections: ZoteroCollectionInfoDto[];
 }
 
+export interface NativeGroundQuoteOptions {
+  kind?: "quote" | "figure" | "table";
+  pageHint?: number;
+  sectionHint?: string;
+  strictVerify?: boolean;
+  ocrDir?: string;
+  vaultPath?: string;
+}
+
+export interface NativeGroundQuoteResultDto {
+  status: string;
+  stage?: string;
+  page?: number | null;
+  rects?: number[][];
+  figure_id?: string | null;
+  anchor_id?: string | null;
+  block_id?: string | null;
+  confidence?: number;
+  matched_text?: string | null;
+  [key: string]: unknown;
+}
+
+export interface NativeGroundQuoteDto {
+  ocr_dir: string;
+  indexed_blocks: number;
+  indexed_objects: number;
+  result: NativeGroundQuoteResultDto;
+}
+
+export interface NativeZoteroDiscoverDto {
+  found: boolean;
+  location_status:
+    | "inside_vault"
+    | "outside_with_junction"
+    | "outside_no_junction"
+    | "detected"
+    | "missing"
+    | string;
+  zotero_data_dir: string | null;
+  sqlite_path: string | null;
+  base_attachment_path: string | null;
+  junction_path: string | null;
+  target_dir: string | null;
+}
+
+export interface NativeZoteroCollectionsDto {
+  found: boolean;
+  snapshot_mode: string;
+  zotero_data_dir: string;
+  total_papers: number;
+  count: number;
+  collections: ZoteroCollectionInfoDto[];
+}
+
+export interface SdkOcrCapabilityDto {
+  registered_tools: string[];
+  capability: {
+    tool: string;
+    available: boolean;
+    tool_version?: string;
+    protocol_version?: string;
+    operations?: string[];
+    [key: string]: unknown;
+  } | null;
+}
+
+export interface SdkOcrRunResultDto {
+  status: string;
+  tool?: string;
+  operation?: string;
+  metadata?: Record<string, unknown>;
+  error?: { code?: string; message?: string } | null;
+  [key: string]: unknown;
+}
+
+export interface NativeEmbedStatusDto {
+  available: boolean;
+  program?: string;
+  running?: boolean;
+  [key: string]: unknown;
+}
+
 export interface BasePaperRowDto {
   zotero_key: string;
   citation_key?: string;
@@ -3844,7 +3926,8 @@ export class PaperForgeClient {
           if (paper) argv.push("--paper", paper);
           if (domain) argv.push("--domain", domain);
           if (!expand) argv.push("--no-expand");
-          if (evidenceType !== "all") argv.push("--evidence-type", evidenceType);
+          if (evidenceType !== "all")
+            argv.push("--evidence-type", evidenceType);
           argv.push("--json");
           const data = await this._executePfResult<unknown>(argv);
           return {
@@ -4907,8 +4990,329 @@ export class PaperForgeClient {
     return this.daemonSubmitRuntimeJob("update", version);
   }
 
-  /** Fast Zero-Python Zotero data directory + collections detector (`zotero detect --json`). */
+  /**
+   * In-process native Rust grounding (`native.ground.quote`) for a quote,
+   * figure, or table against a paper's structured OCR artifacts.
+   * Returns `null` cleanly when the daemon RPC is unavailable or errors.
+   */
+  async nativeGroundQuote(
+    paperKey: string,
+    query: string,
+    opts?: NativeGroundQuoteOptions
+  ): Promise<NativeGroundQuoteDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const trimmedKey = String(paperKey ?? "").trim();
+    const trimmedQuery = String(query ?? "").trim();
+    if (!trimmedQuery || (!trimmedKey && !opts?.ocrDir?.trim())) return null;
+
+    const payload: Record<string, unknown> = {
+      op: "native.ground.quote",
+    };
+    if (opts?.vaultPath?.trim()) {
+      payload.vault = opts.vaultPath.trim();
+    }
+    if (opts?.ocrDir?.trim()) {
+      payload.ocr_dir = opts.ocrDir.trim();
+    }
+    if (trimmedKey) {
+      payload.key = trimmedKey;
+      payload.paper_key = trimmedKey;
+    }
+    const kind = opts?.kind ?? "quote";
+    if (kind === "figure") {
+      payload.figure_id = trimmedQuery;
+    } else if (kind === "table") {
+      payload.table_id = trimmedQuery;
+    } else {
+      payload.quote = trimmedQuery;
+    }
+    if (
+      typeof opts?.pageHint === "number" &&
+      Number.isFinite(opts.pageHint) &&
+      opts.pageHint > 0
+    ) {
+      payload.page_hint = Math.trunc(opts.pageHint);
+    }
+    if (opts?.sectionHint?.trim()) {
+      payload.section_hint = opts.sectionHint.trim();
+    }
+    if (typeof opts?.strictVerify === "boolean") {
+      payload.strict_verify = opts.strictVerify;
+    }
+
+    try {
+      const raw = await this._transport.rpc(payload, 5000);
+      const parsed = JSON.parse(raw) as {
+        ok?: unknown;
+        data?: Partial<NativeGroundQuoteDto> | null;
+      };
+      if (
+        !parsed ||
+        parsed.ok !== true ||
+        !parsed.data ||
+        typeof parsed.data !== "object" ||
+        !parsed.data.result ||
+        typeof parsed.data.result !== "object"
+      ) {
+        return null;
+      }
+      return {
+        ocr_dir: String(parsed.data.ocr_dir ?? ""),
+        indexed_blocks: Number(parsed.data.indexed_blocks ?? 0),
+        indexed_objects: Number(parsed.data.indexed_objects ?? 0),
+        result: parsed.data.result as NativeGroundQuoteResultDto,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * In-process native Rust Zotero discovery (`native.zotero.discover`).
+   * Returns `null` cleanly when the daemon RPC is unavailable or errors.
+   */
+  async nativeZoteroDiscover(
+    customPath?: string
+  ): Promise<NativeZoteroDiscoverDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const payload: Record<string, unknown> = {
+      op: "native.zotero.discover",
+    };
+    const trimmed = customPath?.trim();
+    if (trimmed) {
+      payload.zotero_data_dir = trimmed;
+      payload.zotero_dir = trimmed;
+    }
+    try {
+      const raw = await this._transport.rpc(payload, 5000);
+      const parsed = JSON.parse(raw) as {
+        ok?: unknown;
+        data?: Partial<NativeZoteroDiscoverDto> | null;
+      };
+      if (
+        !parsed ||
+        parsed.ok !== true ||
+        !parsed.data ||
+        typeof parsed.data !== "object"
+      ) {
+        return null;
+      }
+      return {
+        found: parsed.data.found === true,
+        location_status: String(parsed.data.location_status ?? "missing"),
+        zotero_data_dir:
+          typeof parsed.data.zotero_data_dir === "string"
+            ? parsed.data.zotero_data_dir
+            : null,
+        sqlite_path:
+          typeof parsed.data.sqlite_path === "string"
+            ? parsed.data.sqlite_path
+            : null,
+        base_attachment_path:
+          typeof parsed.data.base_attachment_path === "string"
+            ? parsed.data.base_attachment_path
+            : null,
+        junction_path:
+          typeof parsed.data.junction_path === "string"
+            ? parsed.data.junction_path
+            : null,
+        target_dir:
+          typeof parsed.data.target_dir === "string"
+            ? parsed.data.target_dir
+            : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * In-process lock-free Rust Zotero collection hierarchy reader
+   * (`native.zotero.collections`). Returns `null` cleanly when unavailable or errors.
+   */
+  async nativeZoteroCollections(
+    zoteroDir?: string,
+    libraryIds?: number[]
+  ): Promise<NativeZoteroCollectionsDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const payload: Record<string, unknown> = {
+      op: "native.zotero.collections",
+    };
+    const trimmed = zoteroDir?.trim();
+    if (trimmed) {
+      payload.zotero_data_dir = trimmed;
+      payload.zotero_dir = trimmed;
+    }
+    if (Array.isArray(libraryIds) && libraryIds.length > 0) {
+      payload.library_ids = libraryIds;
+    }
+    try {
+      const raw = await this._transport.rpc(payload, 8000);
+      const parsed = JSON.parse(raw) as {
+        ok?: unknown;
+        data?: Partial<NativeZoteroCollectionsDto> | null;
+      };
+      if (
+        !parsed ||
+        parsed.ok !== true ||
+        !parsed.data ||
+        typeof parsed.data !== "object" ||
+        !Array.isArray(parsed.data.collections)
+      ) {
+        return null;
+      }
+      return {
+        found: parsed.data.found === true,
+        snapshot_mode: String(parsed.data.snapshot_mode ?? "lock_free_ro"),
+        zotero_data_dir: String(parsed.data.zotero_data_dir ?? ""),
+        total_papers: Number(parsed.data.total_papers ?? 0),
+        count: Number(parsed.data.count ?? parsed.data.collections.length),
+        collections: parsed.data.collections,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Read OCR-only SDK capability (`sdk.ocr.capability`).
+   * Returns `null` cleanly on older daemons or RPC errors.
+   */
+  async sdkOcrCapability(): Promise<SdkOcrCapabilityDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const raw = await this._transport.rpc({ op: "sdk.ocr.capability" }, 8000);
+      const parsed = JSON.parse(raw) as Partial<SdkOcrCapabilityDto> & {
+        ok?: unknown;
+      };
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        parsed.ok === false ||
+        !("capability" in parsed)
+      ) {
+        return null;
+      }
+      return {
+        registered_tools: Array.isArray(parsed.registered_tools)
+          ? parsed.registered_tools.map((x) => String(x))
+          : [],
+        capability:
+          parsed.capability && typeof parsed.capability === "object"
+            ? parsed.capability
+            : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Read OCR-only SDK providers (`sdk.ocr.providers`).
+   * Returns `null` cleanly on older daemons or RPC errors.
+   */
+  async sdkOcrProviders(): Promise<SdkOcrRunResultDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const raw = await this._transport.rpc({ op: "sdk.ocr.providers" }, 15000);
+      const parsed = JSON.parse(raw) as Partial<SdkOcrRunResultDto> & {
+        ok?: unknown;
+      };
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        parsed.ok === false ||
+        typeof parsed.status !== "string"
+      ) {
+        return null;
+      }
+      return parsed as SdkOcrRunResultDto;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Execute OCR-only SDK doctor (`sdk.ocr.doctor`).
+   * Returns `null` cleanly on older daemons or RPC errors.
+   */
+  async sdkOcrDoctor(): Promise<SdkOcrRunResultDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const raw = await this._transport.rpc({ op: "sdk.ocr.doctor" }, 15000);
+      const parsed = JSON.parse(raw) as Partial<SdkOcrRunResultDto> & {
+        ok?: unknown;
+      };
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        parsed.ok === false ||
+        typeof parsed.status !== "string"
+      ) {
+        return null;
+      }
+      return parsed as SdkOcrRunResultDto;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Read native embedding engine availability (`native.embed.status`).
+   * Returns `null` cleanly on older daemons or RPC errors.
+   */
+  async nativeEmbedStatus(): Promise<NativeEmbedStatusDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const raw = await this._transport.rpc(
+        { op: "native.embed.status" },
+        5000
+      );
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || parsed.ok === false) {
+        return null;
+      }
+      const candidate =
+        parsed.ok === true &&
+        parsed.data &&
+        typeof parsed.data === "object" &&
+        !Array.isArray(parsed.data)
+          ? (parsed.data as Record<string, unknown>)
+          : parsed;
+      if (typeof candidate.available !== "boolean") {
+        return null;
+      }
+      return {
+        ...candidate,
+        available: candidate.available,
+        program:
+          typeof candidate.program === "string" ? candidate.program : undefined,
+        running:
+          typeof candidate.running === "boolean"
+            ? candidate.running
+            : undefined,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Fast Zero-Python Zotero data directory + collections detector.
+   * Tries the in-process `native.zotero.collections` RPC first and falls back
+   * transparently to `["zotero", "detect", ...]` when unsupported or unavailable.
+   */
   async zoteroDetect(customPath?: string): Promise<ZoteroDetectDto> {
+    const native = await this.nativeZoteroCollections(customPath);
+    if (native && native.found && Array.isArray(native.collections)) {
+      return {
+        found: true,
+        zotero_dir: String(native.zotero_data_dir ?? ""),
+        total_papers: Number(native.total_papers ?? 0),
+        collections: native.collections,
+      };
+    }
+
     const argv = ["zotero", "detect"];
     if (customPath && customPath.trim()) {
       argv.push("--path", customPath.trim());

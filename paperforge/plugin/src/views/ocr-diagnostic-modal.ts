@@ -56,7 +56,10 @@ function isZhDiag(): boolean {
   return t("nav_close") === "关闭";
 }
 
-function formatOcrStatusLabel(status: string | undefined, isZh: boolean): string {
+function formatOcrStatusLabel(
+  status: string | undefined,
+  isZh: boolean
+): string {
   const s = String(status ?? "")
     .trim()
     .toLowerCase();
@@ -83,7 +86,10 @@ function formatOcrStatusLabel(status: string | undefined, isZh: boolean): string
   }
 }
 
-function formatOcrHealthLabel(health: string | undefined, isZh: boolean): string {
+function formatOcrHealthLabel(
+  health: string | undefined,
+  isZh: boolean
+): string {
   const h = String(health ?? "")
     .trim()
     .toLowerCase();
@@ -188,11 +194,15 @@ export class OcrPaperDiagnosticModal extends Modal {
   }
 
   private async _loadAndRender(body: HTMLElement): Promise<void> {
+    const client = this._opts.getClient();
+    const capabilityPromise =
+      typeof client.sdkOcrCapability === "function"
+        ? client.sdkOcrCapability().catch(() => null)
+        : Promise.resolve(null);
+
     let row: OcrPaperRow | null = null;
     try {
-      const rows = await this._opts
-        .getClient()
-        .queryOcrPapers([this._opts.paperKey]);
+      const rows = await client.queryOcrPapers([this._opts.paperKey]);
       row = rows.find((r) => r.key === this._opts.paperKey) ?? rows[0] ?? null;
     } catch (err: unknown) {
       body.empty();
@@ -203,6 +213,8 @@ export class OcrPaperDiagnosticModal extends Modal {
       this._renderActions(body, null);
       return;
     }
+
+    const sdkCap = await capabilityPromise;
 
     body.empty();
     if (!row) {
@@ -234,6 +246,16 @@ export class OcrPaperDiagnosticModal extends Modal {
       badges.createSpan({
         cls: "pf-asset-upgrade-chip",
         text: isZh ? `健康度：${healthText}` : `Health: ${healthText}`,
+      });
+    }
+    if (sdkCap?.capability?.available === true) {
+      const ver = String(sdkCap.capability.tool_version ?? "").trim();
+      badges.createSpan({
+        cls: "pf-asset-upgrade-chip",
+        attr: { "data-pf-testid": "ocr-diag-native-engine" },
+        text: ver
+          ? t("ocr_diag_native_engine_ready").replace("{version}", ver)
+          : t("ocr_diag_native_engine_ready_no_ver"),
       });
     }
 

@@ -7,15 +7,19 @@
 //! OCR / Embedding / Sync workers to Python on demand.
 
 mod activity_runtime;
+mod annotations_ops;
 mod board_ops;
 mod brief;
 mod config_ops;
+mod embed_bridge;
 mod fs_arena;
 mod mcp;
+mod native_engines;
 mod ocr_upgrade_eval;
 mod platform;
 mod query_ops;
 mod runtime_ops;
+mod sdk_bridge;
 mod storage_ops;
 mod supervisor;
 mod trash_engine;
@@ -102,6 +106,26 @@ fn json_err_resp(id: Value, message: &str, code: i32) -> Value {
         "stdout": "",
         "stderr": message,
     })
+}
+
+fn native_rpc_resp(id: Value, payload: Value) -> Value {
+    if payload.get("ok").and_then(Value::as_bool) == Some(true) {
+        json_ok_resp(id, payload)
+    } else {
+        let stderr = payload
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("native engine request failed")
+            .to_string();
+        json!({
+            "id": id,
+            "ok": false,
+            "exit_code": 1,
+            "stdout": payload.to_string(),
+            "stderr": stderr,
+        })
+    }
 }
 
 fn dispatch_request(
@@ -824,6 +848,52 @@ fn dispatch_request(
                 json_ok_resp(id, config_ops::pf_ok("embed-trigger-auto", json!({ "triggered": true }))),
                 false,
             );
+        }
+        "sdk.ocr.capability" => {
+            let cap = daemon.sdk_bridge().ocr_capability();
+            let payload = json!({
+                "registered_tools": daemon.sdk_bridge().registered_tools(),
+                "capability": cap,
+            });
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
+        }
+        "sdk.ocr.doctor" => {
+            let res = daemon.sdk_bridge().ocr_doctor();
+            let payload = serde_json::to_value(&res).unwrap_or(Value::Null);
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
+        }
+        "sdk.ocr.providers" => {
+            let res = daemon.sdk_bridge().ocr_providers();
+            let payload = serde_json::to_value(&res).unwrap_or(Value::Null);
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
+        }
+        "native.ground.quote" => {
+            let payload = native_engines::handle_native_ground_quote(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.zotero.discover" => {
+            let payload = native_engines::handle_native_zotero_discover(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.zotero.collections" => {
+            let payload = native_engines::handle_native_zotero_collections(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.embed.status" => {
+            let payload = daemon.embed_bridge().handle_status(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.embed.search" => {
+            let payload = daemon.embed_bridge().handle_search(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.embed.index" => {
+            let payload = daemon.embed_bridge().handle_index(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.embed.relations" => {
+            let payload = daemon.embed_bridge().handle_relations(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         _ => {}
     }
