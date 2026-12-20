@@ -42,9 +42,11 @@ fn is_safe_paper_key(key: &str) -> bool {
 }
 
 fn resolve_ocr_artifact(ocr_dir: &Path, filename: &str) -> Option<PathBuf> {
-    let nested = ocr_dir.join("structure").join(filename);
-    if nested.is_file() {
-        return Some(nested);
+    for rel in ["derived", "structure"] {
+        let candidate = ocr_dir.join(rel).join(filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
     }
     let flat = ocr_dir.join(filename);
     if flat.is_file() {
@@ -551,6 +553,159 @@ mod tests {
         }));
         assert_eq!(missing["ok"], false);
         assert_eq!(missing["error"]["code"], "ZOTERO_SQLITE_NOT_FOUND");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_ocr_artifact_searches_derived_then_structure_then_root() {
+        let dir = make_temp_dir("artifact-order");
+        let name = "blocks.structured.jsonl";
+
+        assert_eq!(resolve_ocr_artifact(&dir, name), None);
+
+        // Flat root fallback.
+        let root_file = dir.join(name);
+        fs::write(&root_file, "{}\n").expect("write root file");
+        assert_eq!(resolve_ocr_artifact(&dir, name), Some(root_file.clone()));
+
+        // structure/ beats root.
+        let structure_dir = dir.join("structure");
+        fs::create_dir_all(&structure_dir).expect("create structure dir");
+        let structure_file = structure_dir.join(name);
+        fs::write(&structure_file, "{}\n").expect("write structure file");
+        assert_eq!(
+            resolve_ocr_artifact(&dir, name),
+            Some(structure_file.clone())
+        );
+
+        // derived/ beats structure/ and root.
+        let derived_dir = dir.join("derived");
+        fs::create_dir_all(&derived_dir).expect("create derived dir");
+        let derived_file = derived_dir.join(name);
+        fs::write(&derived_file, "{}\n").expect("write derived file");
+        assert_eq!(resolve_ocr_artifact(&dir, name), Some(derived_file));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ground_quote_works_on_paperforge_ocr_rs_derived_fixture() {
+        let dir = make_temp_dir("ground-derived");
+        let derived = dir.join("derived");
+        fs::create_dir_all(&derived).expect("create derived dir");
+
+        let blocks = [json!({
+            "doc_id": "DOCRS1",
+            "block_id": "b1",
+            "page": 1,
+            "text": "The zero-Python native pipeline achieved 96.4% specificity on the test set.",
+            "bbox": { "x0": 0.1, "y0": 0.2, "x1": 0.9, "y1": 0.3, "space": "normalized" },
+            "role": "text",
+            "zone": "body",
+            "reading_order": 0,
+            "_object_owner_id": null,
+            "_object_owner_family": null,
+            "_object_association_reason": null,
+            "_object_consumed": false,
+            "heading_level": null,
+            "confidence": 0.99
+        })];
+        let body = blocks
+            .iter()
+            .map(|v| serde_json::to_string(v).expect("serialize block"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(derived.join("blocks.structured.jsonl"), format!("{body}\n"))
+            .expect("write derived blocks.structured.jsonl");
+
+        let fig_inv = json!({
+            "matched_figures": [
+                {
+                    "figure_id": "figure_001",
+                    "figure_number": 1,
+                    "page": 2,
+                    "legend_block_id": "b2",
+                    "asset_block_ids": ["b3"],
+                    "inner_text_block_ids": [],
+                    "text": "Fig. 1. Calibration curve for the native model.",
+                    "crop_bbox": { "x0": 0.1, "y0": 0.15, "x1": 0.9, "y1": 0.65, "space": "normalized" },
+                    "image_path": "objects/figure_001.png",
+                    "association_status": "matched",
+                    "confidence": 0.95
+                }
+            ]
+        });
+        fs::write(
+            derived.join("figure_inventory.json"),
+            serde_json::to_string_pretty(&fig_inv).expect("serialize fig_inv"),
+        )
+        .expect("write derived figure_inventory.json");
+
+        let tbl_inv = json!({
+            "tables": [
+                {
+                    "table_id": "table_001",
+                    "table_number": 1,
+                    "page": 3,
+                    "caption_block_id": "b4",
+                    "asset_block_ids": ["b5"],
+                    "caption_text": "Table 1. Baseline patient characteristics.",
+                    "crop_bbox": { "x0": 0.08, "y0": 0.12, "x1": 0.92, "y1": 0.48, "space": "normalized" },
+                    "assistive_text": "<table><tr><th>Metric</th><th>Value</th></tr></table>",
+                    "has_asset": true,
+                    "status": "matched",
+                    "confidence": 0.97
+                }
+            ]
+        });
+        fs::write(
+            derived.join("table_inventory.json"),
+            serde_json::to_string_pretty(&tbl_inv).expect("serialize tbl_inv"),
+        )
+        .expect("write derived table_inventory.json");
+
+        // Verbatim quote grounding from derived/blocks.structured.jsonl.
+        let quote_resp = handle_native_ground_quote(&json!({
+            "ocr_dir": dir.to_string_lossy(),
+            "quote": "The zero-Python native pipeline achieved 96.4% specificity on the test set.",
+            "page_hint": 1,
+            "strict_verify": true
+        }));
+        assert_eq!(quote_resp["ok"], true, "quote_resp={quote_resp}");
+        assert_eq!(quote_resp["data"]["indexed_blocks"], 1);
+        assert_eq!(quote_resp["data"]["result"]["status"], "exact");
+        assert_eq!(quote_resp["data"]["result"]["page"], 1);
+
+        // Assert indexed_objects includes both figure_001 and table_001 using
+        // paperforge-ground v0.2.1 SpaceBBox / crop_bbox / text / figure_number support.
+        let fig_resp = handle_native_ground_quote(&json!({
+            "ocr_dir": dir.to_string_lossy(),
+            "object_id": "Fig 1"
+        }));
+        assert_eq!(fig_resp["ok"], true, "fig_resp={fig_resp}");
+        assert_eq!(
+            fig_resp["data"]["indexed_objects"], 2,
+            "fig_resp={fig_resp}"
+        );
+        assert_eq!(
+            fig_resp["data"]["result"]["status"], "exact",
+            "fig_resp={fig_resp}"
+        );
+        assert_eq!(fig_resp["data"]["result"]["page"], 2);
+        assert_eq!(fig_resp["data"]["result"]["figure_id"], "figure_001");
+
+        let tbl_resp = handle_native_ground_quote(&json!({
+            "ocr_dir": dir.to_string_lossy(),
+            "table_id": "Table 1"
+        }));
+        assert_eq!(tbl_resp["ok"], true, "tbl_resp={tbl_resp}");
+        assert_eq!(
+            tbl_resp["data"]["result"]["status"], "exact",
+            "tbl_resp={tbl_resp}"
+        );
+        assert_eq!(tbl_resp["data"]["result"]["page"], 3);
+        assert_eq!(tbl_resp["data"]["result"]["figure_id"], "table_001");
 
         let _ = fs::remove_dir_all(&dir);
     }

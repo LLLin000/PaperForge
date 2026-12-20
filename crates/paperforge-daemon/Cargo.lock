@@ -456,8 +456,8 @@ dependencies = [
 
 [[package]]
 name = "paperforge-ground"
-version = "0.2.0"
-source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.0#aba1fbefdc86e49cc20d96360412c45178ad45be"
+version = "0.2.1"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.1#065b53506367d4086c96326adbf6780d2da612ea"
 dependencies = [
  "paperforge-protocol",
  "serde",
@@ -466,8 +466,8 @@ dependencies = [
 
 [[package]]
 name = "paperforge-protocol"
-version = "0.2.0"
-source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.0#aba1fbefdc86e49cc20d96360412c45178ad45be"
+version = "0.2.1"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.1#065b53506367d4086c96326adbf6780d2da612ea"
 dependencies = [
  "serde",
  "serde_json",
@@ -475,8 +475,8 @@ dependencies = [
 
 [[package]]
 name = "paperforge-sdk"
-version = "0.2.0"
-source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.0#aba1fbefdc86e49cc20d96360412c45178ad45be"
+version = "0.2.1"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.1#065b53506367d4086c96326adbf6780d2da612ea"
 dependencies = [
  "hex",
  "paperforge-protocol",
@@ -488,8 +488,8 @@ dependencies = [
 
 [[package]]
 name = "paperforge-zotero"
-version = "0.2.0"
-source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.0#aba1fbefdc86e49cc20d96360412c45178ad45be"
+version = "0.2.1"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.2.1#065b53506367d4086c96326adbf6780d2da612ea"
 dependencies = [
  "paperforge-protocol",
  "rusqlite",
