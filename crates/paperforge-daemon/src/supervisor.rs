@@ -574,6 +574,7 @@ pub struct NativeControlDaemon {
     storage_manager: crate::storage_ops::StorageManager,
     activity_runtime: Arc<crate::activity_runtime::ActivityRuntime>,
     vault_world: Arc<crate::vault_world::VaultWorldManager>,
+    sdk_bridge: crate::sdk_bridge::SdkBridge,
 }
 
 impl NativeControlDaemon {
@@ -582,6 +583,7 @@ impl NativeControlDaemon {
         let vault_world = Arc::new(crate::vault_world::VaultWorldManager::new(
             activity_runtime.clone(),
         ));
+        let sdk_bridge = crate::sdk_bridge::SdkBridge::new_managed();
         Self {
             inner: Arc::new(Mutex::new(InnerState {
                 started_at: now_unix_secs(),
@@ -614,7 +616,12 @@ impl NativeControlDaemon {
             storage_manager: crate::storage_ops::StorageManager::new(),
             activity_runtime,
             vault_world,
+            sdk_bridge,
         }
+    }
+
+    pub fn sdk_bridge(&self) -> &crate::sdk_bridge::SdkBridge {
+        &self.sdk_bridge
     }
 
     pub fn storage_manager(&self) -> &crate::storage_ops::StorageManager {
@@ -1257,6 +1264,10 @@ impl NativeControlDaemon {
                     g.recent_jobs.pop_front();
                 }
                 g.recent_jobs.push_back(final_snap.clone());
+            }
+
+            if final_status == JobStatus::Succeeded {
+                daemon_clone.sdk_bridge().refresh_ocr_command();
             }
 
             daemon_clone.emit_push("task.updated", v_opt, final_snap);

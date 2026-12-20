@@ -254,6 +254,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -435,6 +441,7 @@ name = "paperforge-daemon"
 version = "2.0.39"
 dependencies = [
  "flate2",
+ "paperforge-sdk",
  "rusqlite",
  "serde",
  "serde_json",
@@ -443,6 +450,18 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "zip",
+]
+
+[[package]]
+name = "paperforge-sdk"
+version = "0.1.4"
+source = "git+https://github.com/LLLin000/PaperForge-sdk?tag=v0.1.4#d8db0ce6374bfa5eb65c6cf0c6777ecc02060b3a"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -688,6 +707,26 @@ dependencies = [
  "filetime",
  "libc",
  "xattr",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

@@ -16,6 +16,7 @@ mod ocr_upgrade_eval;
 mod platform;
 mod query_ops;
 mod runtime_ops;
+mod sdk_bridge;
 mod storage_ops;
 mod supervisor;
 mod trash_engine;
@@ -824,6 +825,24 @@ fn dispatch_request(
                 json_ok_resp(id, config_ops::pf_ok("embed-trigger-auto", json!({ "triggered": true }))),
                 false,
             );
+        }
+        "sdk.ocr.capability" => {
+            let cap = daemon.sdk_bridge().ocr_capability();
+            let payload = json!({
+                "registered_tools": daemon.sdk_bridge().registered_tools(),
+                "capability": cap,
+            });
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
+        }
+        "sdk.ocr.doctor" => {
+            let res = daemon.sdk_bridge().ocr_doctor();
+            let payload = serde_json::to_value(&res).unwrap_or(Value::Null);
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
+        }
+        "sdk.ocr.providers" => {
+            let res = daemon.sdk_bridge().ocr_providers();
+            let payload = serde_json::to_value(&res).unwrap_or(Value::Null);
+            return DispatchOutcome::Immediate(json_ok_resp(id, payload), false);
         }
         _ => {}
     }
