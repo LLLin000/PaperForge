@@ -7816,6 +7816,7 @@ label.pf-kit-switch
   padding: 0 4px;
   text-align: center;
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   border-radius: var(--pf-radius-control, 6px);
   border: 1px solid var(--pf-border, var(--background-modifier-border));
   background: var(--pf-elevated, var(--background-primary));
@@ -7824,6 +7825,7 @@ label.pf-kit-switch
 .pf-pdf-page-total,
 .pf-pdf-zoom-label {
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
   color: var(--pf-text-muted, var(--text-muted));
   padding: 0 2px;
 }
@@ -7948,6 +7950,7 @@ label.pf-kit-switch
 }
 .pf-pdf-search-count {
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--pf-text-subtle, var(--text-faint));
 }
 .pf-pdf-markup-bar {
@@ -17603,8 +17606,16 @@ body.theme-dark.pf-theme-obsidian,
 }
 
 .pf-pdf-margin-card:hover,
-.pf-pdf-margin-card.is-flash {
+.pf-pdf-margin-card.is-flash,
+.pf-pdf-margin-card.is-active-pin {
   border-color: var(--pf-accent, var(--interactive-accent));
+}
+
+.pf-pdf-margin-card.is-active-pin {
+  z-index: 16;
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--pf-accent, #2563eb) 36%, transparent),
+    0 6px 18px rgba(0, 0, 0, 0.14);
 }
 
 .pf-pdf-margin-body {
@@ -21408,18 +21419,37 @@ button.pf-recovery-title-btn:hover {
   filter: sepia(0.24) contrast(0.97) brightness(0.98);
 }
 
-/* Dark (late-night reading: luminance-inverted canvas, natural un-inverted figures/crops) */
+/* Dark (late-night reading: Oklab pixel pass by default; CSS filter fallback when readback unavailable) */
 .pf-pdf-view.pf-pdf-theme-dark .pf-pdf-scroll {
   background: var(--pf-canvas);
 }
 
 .pf-pdf-view.pf-pdf-theme-dark .pf-pdf-page {
-  background: var(--pf-surface);
+  background: #1a1d21;
   box-shadow: 0 2px 14px color-mix(in srgb, var(--pf-canvas) 75%, transparent);
 }
 
-.pf-pdf-view.pf-pdf-theme-dark .pf-pdf-page .pf-pdf-canvas {
+/* CSS fallback when canvas pixel pass is unavailable (headless/mock or before transform finishes) */
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-pdf-page
+  .pf-pdf-canvas:not([data-pf-dark-mode="oklab"]):not(
+    [data-pf-dark-mode="preserved"]
+  ) {
   filter: invert(0.88) hue-rotate(180deg) contrast(0.95) brightness(0.98);
+}
+
+/* Oklab lightness-reflected canvas: hues are already preserved in pixel buffer */
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-pdf-page
+  .pf-pdf-canvas[data-pf-dark-mode="oklab"] {
+  filter: none;
+}
+
+/* Embedded photo / histology stain page preserved from inversion with mild eye-comfort dimming */
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-pdf-page
+  .pf-pdf-canvas[data-pf-dark-mode="preserved"] {
+  filter: brightness(0.9) contrast(0.98);
 }
 
 /* Smart counter-inversion: keep embedded figure crops, inline cards & lightboxes natural */
@@ -21430,15 +21460,192 @@ button.pf-recovery-title-btn:hover {
   filter: none;
 }
 
-/* Calibrated dark-canvas highlight blend mode (multiply disappears on dark canvas) */
+/* Calibrated dark-canvas highlight contrast (Oklab L~0.43 target vs L~0.82 light ink) */
 .pf-pdf-view.pf-pdf-theme-dark .pf-pdf-ann-box.pf-pdf-ann-kind--highlight {
   mix-blend-mode: screen;
-  opacity: 0.42;
+  opacity: 0.3;
+}
+
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-pdf-ann-box.pf-pdf-ann-kind--highlight.pf-pdf-ann--yellow {
+  background: rgba(196, 152, 24, 0.92);
+}
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-pdf-ann-box.pf-pdf-ann-kind--highlight.pf-pdf-ann--green {
+  background: rgba(34, 154, 92, 0.88);
+}
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-pdf-ann-box.pf-pdf-ann-kind--highlight.pf-pdf-ann--blue {
+  background: rgba(46, 122, 224, 0.92);
+}
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-pdf-ann-box.pf-pdf-ann-kind--highlight.pf-pdf-ann--pink {
+  background: rgba(212, 74, 134, 0.88);
+}
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-pdf-ann-box.pf-pdf-ann-kind--highlight.pf-pdf-ann--red {
+  background: rgba(216, 72, 68, 0.9);
+}
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-pdf-ann-box.pf-pdf-ann-kind--highlight.pf-pdf-ann--purple {
+  background: rgba(142, 92, 220, 0.9);
 }
 
 .pf-pdf-view.pf-pdf-theme-dark .pf-pdf-ann-box.pf-pdf-hl-agent {
   mix-blend-mode: screen;
-  opacity: 0.34;
+  opacity: 0.26;
+  outline-color: rgba(130, 180, 255, 0.72);
+}
+
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-pdf-ann-box.pf-pdf-ann-kind--highlight.is-ann-hover {
+  opacity: 0.42;
+}
+
+/* 150ms hold-before-placeholder: subtle shimmer only after slow render exceeds threshold */
+.pf-pdf-page.is-loading-hold::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--pf-text, #888) 6%, transparent) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: pf-pdf-hold-shimmer 1.2s ease-in-out infinite;
+}
+
+@keyframes pf-pdf-hold-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+/* Persistent, dismissible inline/bottom error pill (never auto-dismisses) */
+.pf-pdf-error-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 48;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(560px, calc(100% - 32px));
+  padding: 7px 10px 7px 12px;
+  border-radius: 999px;
+  border: 1px solid
+    color-mix(in srgb, var(--pf-danger, #c53030) 44%, transparent);
+  background: color-mix(
+    in srgb,
+    var(--pf-surface, var(--background-primary)) 94%,
+    var(--pf-danger, #c53030) 6%
+  );
+  color: var(--pf-text, var(--text-normal));
+  font-size: 12px;
+  line-height: 1.35;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+}
+
+.pf-pdf-error-pill.pf-is-hidden {
+  display: none;
+}
+
+.pf-pdf-error-pill-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--pf-danger, #c53030);
+  flex-shrink: 0;
+}
+
+.pf-pdf-error-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.pf-pdf-error-pill-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pf-danger, #c53030) 16%, transparent);
+  color: var(--pf-danger, #c53030);
+  flex-shrink: 0;
+}
+
+.pf-pdf-error-pill-count.pf-is-hidden,
+.pf-pdf-error-pill-retry.pf-is-hidden {
+  display: none;
+}
+
+.pf-pdf-error-pill-retry {
+  appearance: none;
+  border: 1px solid
+    color-mix(in srgb, var(--pf-danger, #c53030) 42%, transparent);
+  background: transparent;
+  color: var(--pf-danger, #c53030);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease;
+}
+
+.pf-pdf-error-pill-retry:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--pf-danger, #c53030) 12%, transparent);
+}
+
+.pf-pdf-error-pill-retry:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.pf-pdf-error-pill-dismiss {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.pf-pdf-error-pill-dismiss:hover {
+  background: var(--pf-hover, rgba(128, 128, 128, 0.14));
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-pdf-view.pf-pdf-theme-dark .pf-pdf-error-pill {
+  background: color-mix(in srgb, #23262b 92%, #ef4444 8%);
+  border-color: rgba(248, 113, 113, 0.45);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.48);
+}
+
+.pf-pdf-view.pf-pdf-theme-dark .pf-pdf-error-pill-icon,
+.pf-pdf-view.pf-pdf-theme-dark .pf-pdf-error-pill-retry,
+.pf-pdf-view.pf-pdf-theme-dark .pf-pdf-error-pill-count {
+  color: #f87171;
 }
 
 /* --------------------------------------------------------------------------
