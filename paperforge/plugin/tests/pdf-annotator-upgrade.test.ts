@@ -193,7 +193,9 @@ describe("PaperForgePdfView deep-link landing (page vs annotation)", () => {
     );
     expect(view._currentPage).toBe(3);
     expect(
-      notices.some((n) => String(n.msg).includes("ann_missing"))
+      view.contentEl
+        .querySelector('[data-pf-testid="pdf-error-pill"]')
+        ?.textContent?.includes("ann_missing")
     ).toBe(true);
   });
 });
@@ -1163,7 +1165,9 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       await vi.advanceTimersByTimeAsync(500);
       await pFail;
       expect(
-        notices.some((n) => String(n.msg).includes("重新解析结构失败"))
+        view.contentEl
+          .querySelector('[data-pf-testid="pdf-error-pill"]')
+          ?.textContent?.includes("重新解析结构失败")
       ).toBe(true);
     } finally {
       vi.useRealTimers();
