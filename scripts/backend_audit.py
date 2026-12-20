@@ -968,10 +968,12 @@ def gate_s12_polyglot_schema_parity() -> GateResult:
     zotero_or_internal = frozenset({
         "sqlite_master",
         "sqlite_sequence",
+        "libraries",
         "items",
         "itemtypes",
         "deleteditems",
         "collections",
+        "deletedcollections",
         "collectionitems",
         "itemdata",
         "itemdatavalues",
