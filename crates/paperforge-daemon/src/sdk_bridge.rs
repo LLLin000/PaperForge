@@ -1,7 +1,7 @@
 //! OCR-only bridge from `paperforge-daemon` to the standalone `paperforge-sdk`.
 //!
-//! Strictly enables only the `"ocr"` built-in tool; `trans` and `fetch` are
-//! never registered, probed, or exposed inside PaperForge.
+//! Strictly enables only the `"ocr"` built-in tool; `trans`, `fetch`, and
+//! `embed` are excluded and never registered, probed, or exposed inside PaperForge.
 //!
 //! Construction is guaranteed zero-subprocess: capability probing is deferred
 //! until an explicit `sdk.ocr.*` RPC (or caller method) runs and is cached
