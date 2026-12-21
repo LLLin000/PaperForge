@@ -6,6 +6,19 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.44] - 2026-12-21
+
+### Added
+
+- **Unified All-Rust Kernel & Operational CLI (`kernel_router.rs`, `ocr_artifact.rs`, `auth_ops.rs`, `probe_ops.rs`, `supervisor.rs`, `ops_misc.rs`, `storage_ops.rs`, `versions_ops.rs`, `ocr_conflicts_ops.rs`)**: Consolidated daemon command routing behind `kernel_router.rs` with `kernel.state` / `kernel.capabilities`, canonical OCR v2 artifact resolution, OS keyring credential management (`auth_ops.rs`), `config migrate`, native capability probing (`probe_ops.rs`), zero-pollution `embed_bridge` + `embed.db` synchronization, native zero-Python job supervision (`sync` / `ocr` / `embed` / `embed.model_install` / `setup`), and native operational commands (`storage compact`, `versions`, `ocr conflicts`, `reconcile` / `vault.reconcile`, `action`, `render audit`, `repair`).
+- **16 Native Rust MCP Tools & Dynamic PDFium Renderer (`mcp.rs`, `pdf_render_ops.rs`, `annotations_batch_ops.rs`, `deep_read_ops.rs`, `memory_log_ops.rs`, `related_ops.rs`, `lookup_status_ops.rs`)**: Cut all 16 MCP tools over to native Rust (eliminating Python fallbacks, including `paperforge_paper_context`) and added a dynamic `libloading` `libpdfium` renderer (`view-pdf` PNG fast-path/render and `area` JPEG crop) with zero compile-time PDFium link or C build deps.
+- **UI Reaction Registry & Companion Pin (`ui-reaction-registry.ts`, `companion-bins.ts`)**: Added centralized UI reaction registry and bumped the `paperforge-ocr-rs` companion pin to `v0.2.1` (with pure-Rust cloud OCR and offline `native_pdf`).
+
+### Fixed
+
+- **1.5.11 Legacy Upgrade & Error Clarity (`settings.ts`, `styles.css`, `node-transport.ts`, `paperforge-client.ts`)**: Fixed 1.5.11 legacy upgrade detection and migration flow, separated OCR key-save errors from connectivity-test errors, eliminated duplicate toast on Embedding provider toggle, connected `retrieve()` (`vault` + `pdf_anchor`) and zero-Python `job.stream` RPCs, and resolved WCAG AA contrast, spacing, and double-prefix issues verified by `@2x` Light/Dark visual QA.
+- **11-Scenario Zero-Python Real-Environment Matrix Fixes (`supervisor.rs`, `query_ops.rs`, `mcp.rs`, `board_ops.rs`, `native_engines.rs`, `sync_ops.rs`, `ops_misc.rs`)**: Resolved 6 production bugs caught in a Python-stripped release-binary matrix (11/11 PASS): Cloud OCR queue `items` / `[[wikilink]]` parsing and `paperforge-ocr-rs` flags/env wiring; `retrieve` CLI reading `data.metadata.hits`; native `paperforge_paper_context` and `with_anchors` plain-fulltext fallback; legacy 1.5.11 OCR plain-fulltext read fallback; SQLite online backup API fallback for Windows active WAL locks (`ERROR_LOCK_VIOLATION` os error 33) without copying `-shm`; and `render audit` positional keys and `status`->`state` normalization.
+
 ## [2.0.43] - 2026-12-21
 
 ### Fixed

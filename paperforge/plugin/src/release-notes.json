@@ -1,6 +1,25 @@
 {
   "versions": [
     {
+      "version": "2.0.44",
+      "date": "2026-12-21",
+      "title": "全量 Rust 内核切换 · 16 个原生 MCP 工具 · 动态 PDFium 渲染 · 1.5.11 升级与实机矩阵修复",
+      "breaking_or_migration": [],
+      "new_features": [
+        "统一原生 Rust 内核与运维命令（kernel_router.rs / ocr_artifact.rs / auth_ops.rs / probe_ops.rs / supervisor.rs / ops_misc.rs / storage_ops.rs / versions_ops.rs / ocr_conflicts_ops.rs）：新增 kernel.state / kernel.capabilities、OS 系统钥匙串凭据管理、config migrate、零污染 embed_bridge + embed.db 同步、零 Python 原生任务托管（sync / ocr / embed / embed.model_install / setup），以及 storage compact、versions、ocr conflicts、reconcile / vault.reconcile、action、render audit 与 repair 原生命令",
+        "16 个 MCP 工具全量原生 Rust 化与动态 PDFium 渲染器（mcp.rs / pdf_render_ops.rs / annotations_batch_ops.rs / deep_read_ops.rs / memory_log_ops.rs / related_ops.rs / lookup_status_ops.rs）：消除最后一条 Python 回退（含 paperforge_paper_context），并通过动态 libloading libpdfium 提供零编译期依赖的 view-pdf PNG 渲染与 area JPEG 裁剪",
+        "新增 UI 响应注册表（ui-reaction-registry.ts），并将伴生二进制 paperforge-ocr-rs 固定版本升级至 v0.2.1"
+      ],
+      "fixes": [
+        "1.5.11 旧版升级与错误清晰度（settings.ts / styles.css / node-transport.ts / paperforge-client.ts）：修复旧版配置升级流，拆分开密钥保存失败与连通性测试失败提示，消除切换嵌入服务商时的重复弹窗与双重前缀错误，接通 retrieve()（vault + pdf_anchor）与零 Python job.stream RPC，并完成浅/深色 @2x 视觉 QA（WCAG AA 对比度与间距修复）",
+        "11 场景零 Python 实机矩阵捕获并修复 6 个生产缺陷（全部 11/11 PASS）：修复 Cloud OCR 队列读取 formal-library.json items、剥离 [[wikilink]] 与 paperforge-ocr-rs 参数/环境变量透传；修复 retrieve CLI 读取 data.metadata.hits；实现原生 paperforge_paper_context 与无结构树纯全文回退；修复无 meta.json 迁移 OCR 的纯全文读取；为 Windows 活跃 WAL 写锁（ERROR_LOCK_VIOLATION os error 33）新增 SQLite 在线备份 API 无锁快照回退（不复制 -shm）；修复 render audit 位置参数与 status→state 归一化"
+      ],
+      "recommended_actions": [
+        "从 1.5.11 或旧版升级时，在设置页顶部横幅点击「一键升级配置」即可自动备份并迁移配置",
+        "重载插件并更新守护进程后，伴生组件会自动拉取校验 paperforge-ocr-rs v0.2.1（paperforge-embed 保持 v0.2.0）"
+      ]
+    },
+    {
       "version": "2.0.43",
       "date": "2026-12-21",
       "title": "修复原生 Rust 同步未发现无 meta.json 迁移 OCR 全文与 JSON 路径的问题",
