@@ -3100,7 +3100,13 @@ pub fn try_read_indexed_paper_native(
         &resolved.ocr_status,
         true,
     );
-    if !validity.usable {
+    // Allow plain fulltext reads (`!with_anchors`) for legacy 1.5.11 migrated OCR
+    // bundles that have `fulltext.md` (with or without `meta.json` / derived
+    // structure tree), while staying fail-closed on corrupt or pdf-replaced assets.
+    let allow_plain_fulltext_fallback = !with_anchors
+        && !matches!(validity.state, "corrupt" | "pdf_replaced")
+        && crate::ocr_artifact::resolve_fulltext_md(&resolved.ocr_dir).is_some();
+    if !validity.usable && !allow_plain_fulltext_fallback {
         return None;
     }
 
@@ -4239,6 +4245,59 @@ mod tests {
         assert_eq!(validity.state, "not_applicable");
         assert!(!validity.usable);
         assert!(deferred.is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn read_plain_fulltext_works_for_legacy_ocr_without_meta_or_structure_tree() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-legacy-read-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let engine = tmp.join(".paperforge");
+        let ocr_dir = engine.join("ocr").join("LEGKEY01");
+        fs::create_dir_all(ocr_dir.join("json")).unwrap();
+        fs::create_dir_all(engine.join("indexes")).unwrap();
+        fs::write(
+            tmp.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            ocr_dir.join("fulltext.md"),
+            "# Legacy Paper\n\nUNIQUE_LEGACY_SENTENCE_OK.\n",
+        )
+        .unwrap();
+        fs::write(
+            ocr_dir.join("json").join("result.json"),
+            r#"{"pages":[{"page":1,"blocks":[]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            engine.join("indexes").join("formal-library.json"),
+            serde_json::to_string(&json!([{
+                "zotero_key": "LEGKEY01",
+                "title": "Legacy Paper",
+                "ocr_status": "done",
+                "fulltext_path": ocr_dir.join("fulltext.md").to_string_lossy()
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res = try_read_indexed_paper_native(&tmp, "LEGKEY01", "", "", 4000, "fulltext", false);
+        let ok = res
+            .expect("should not fall through to python")
+            .expect("should succeed reading legacy fulltext");
+        assert_eq!(ok["source"], "ocr_fulltext");
+        assert!(ok["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("UNIQUE_LEGACY_SENTENCE_OK"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

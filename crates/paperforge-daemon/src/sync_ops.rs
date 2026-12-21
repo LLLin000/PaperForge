@@ -23,7 +23,7 @@ use paperforge_zotero::discover::{
     ZoteroLocationStatus,
 };
 use paperforge_zotero::paths::obsidian_wikilink_for_pdf;
-use paperforge_zotero::{collection_fields, sqlite, LibraryOptions, ScopeMode, ZoteroItem};
+use paperforge_zotero::{collection_fields, LibraryOptions, ScopeMode, ZoteroItem};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -735,7 +735,7 @@ pub fn try_handle_sync_cli(
         ..LibraryOptions::default()
     };
 
-    let library = match sqlite::read_library(&zotero_dir, &opts) {
+    let library = match crate::native_engines::read_library_lock_free(&zotero_dir, &opts) {
         Ok(lib) => lib,
         Err(e) => {
             if python_available {

@@ -2367,8 +2367,22 @@ impl NativeControlDaemon {
     pub fn resolve_ocr_api_key(provider: &str) -> Option<String> {
         let p_low = provider.trim().to_ascii_lowercase();
         let candidates: &[&str] = match p_low.as_str() {
-            "mineru" => &["MINERU_API_KEY", "PAPERFORGE_OCR_API_KEY", "PADDLEOCR_API_KEY"],
-            _ => &["PAPERFORGE_OCR_API_KEY", "PADDLEOCR_API_KEY", "MINERU_API_KEY"],
+            "mineru" => &[
+                "MINERU_API_KEY",
+                "MINERU_TOKEN",
+                "PAPERFORGE_OCR_API_KEY",
+                "PADDLEOCR_ACCESS_TOKEN",
+                "PADDLEOCR_API_TOKEN",
+                "PADDLEOCR_API_KEY",
+            ],
+            _ => &[
+                "PADDLEOCR_ACCESS_TOKEN",
+                "PADDLEOCR_API_TOKEN",
+                "PAPERFORGE_OCR_API_KEY",
+                "PADDLEOCR_API_KEY",
+                "MINERU_API_KEY",
+                "MINERU_TOKEN",
+            ],
         };
         for name in candidates {
             if let Ok(val) = env::var(name) {
@@ -4788,6 +4802,7 @@ fn classify_native_job_route(
 fn parse_argv_keys(argv: &[String]) -> Vec<String> {
     let mut keys = Vec::new();
     let mut i = 0;
+    let is_ocr_cmd = argv.first().map(|s| s.as_str()) == Some("ocr");
     while i < argv.len() {
         let arg = argv[i].as_str();
         let val_opt = if matches!(arg, "--key" | "--keys" | "--paper" | "--priority-key") {
@@ -4801,6 +4816,28 @@ fn parse_argv_keys(argv: &[String]) -> Vec<String> {
         };
         if let Some(raw) = val_opt {
             for part in raw.split(',') {
+                let clean = part.trim();
+                if !clean.is_empty() {
+                    keys.push(clean.to_string());
+                }
+            }
+        } else if is_ocr_cmd
+            && i > 0
+            && !arg.starts_with('-')
+            && !matches!(
+                arg,
+                "ocr"
+                    | "run"
+                    | "redo"
+                    | "status"
+                    | "list"
+                    | "diagnose"
+                    | "conflicts"
+                    | "resolve-conflict"
+                    | "test-connection"
+            )
+        {
+            for part in arg.split(',') {
                 let clean = part.trim();
                 if !clean.is_empty() {
                     keys.push(clean.to_string());
@@ -4843,6 +4880,14 @@ fn resolve_ocr_provider(vault: &Path) -> String {
     "paddleocr".to_string()
 }
 
+fn unwrap_pdf_wikilink(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(inner) = s.strip_prefix("[[").and_then(|v| v.strip_suffix("]]")) {
+        s = inner.split('|').next().unwrap_or(inner).trim();
+    }
+    s.to_string()
+}
+
 fn collect_ocr_queue_items(
     vault: &Path,
     requested_keys: &[String],
@@ -4866,7 +4911,11 @@ fn collect_ocr_queue_items(
                     })
                     .collect(),
                 Value::Object(map) => {
-                    if let Some(arr) = map.get("papers").and_then(Value::as_array) {
+                    if let Some(arr) = map
+                        .get("items")
+                        .or_else(|| map.get("papers"))
+                        .and_then(Value::as_array)
+                    {
                         arr.iter()
                             .filter_map(|e| {
                                 let k = e
@@ -4888,12 +4937,11 @@ fn collect_ocr_queue_items(
                 _ => Vec::new(),
             };
             for (k, e) in entries {
-                let pdf = e
+                let raw_pdf = e
                     .get("pdf_path")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                    .unwrap_or("");
+                let pdf = unwrap_pdf_wikilink(raw_pdf);
                 let st = e
                     .get("ocr_status")
                     .and_then(Value::as_str)
@@ -4974,6 +5022,22 @@ fn run_native_ocr_queue(
     let api_key = NativeControlDaemon::resolve_ocr_api_key(&provider);
     let ocr_root = resolve_engine_dir(vault).join("ocr");
 
+    let cfg_doc = crate::config_ops::load_canonical_config(vault).ok();
+    let cfg_str_opt = |k: &str| -> Option<String> {
+        cfg_doc
+            .as_ref()
+            .and_then(|c| c.doc.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let paddle_job_url = cfg_str_opt("paddleocr_job_url");
+    let paddle_model = cfg_str_opt("paddleocr_model");
+    let mineru_api_url = cfg_str_opt("mineru_api_url")
+        .or_else(|| env::var("MINERU_API_URL").ok().filter(|s| !s.trim().is_empty()));
+    let pdfium_lib = crate::pdf_render_ops::probe_pdfium_path();
+
     let mut succeeded: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
 
@@ -4996,16 +5060,33 @@ fn run_native_ocr_queue(
         let mut cmd = Command::new(&ocr_rs_bin);
         cmd.arg("parse")
             .arg(&pdf_path)
-            .args(["--provider", &provider, "--out"])
+            .args(["--provider", &provider, "--bundle"])
             .arg(&out_dir)
-            .args(["--json", "--progress", "--cancel-stdin"])
+            .args(["--doc-id", &key, "--pdf"])
+            .arg(&pdf_path);
+        if let Some(ref p_lib) = pdfium_lib {
+            cmd.arg("--pdfium-lib").arg(p_lib);
+        }
+        cmd.args(["--json", "--progress", "--cancel-stdin"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(ref k) = api_key {
             cmd.env("PAPERFORGE_OCR_API_KEY", k);
+            cmd.env("PADDLEOCR_ACCESS_TOKEN", k);
+            cmd.env("PADDLEOCR_API_TOKEN", k);
             cmd.env("PADDLEOCR_API_KEY", k);
             cmd.env("MINERU_API_KEY", k);
+            cmd.env("MINERU_TOKEN", k);
+        }
+        if let Some(ref u) = paddle_job_url {
+            cmd.env("PADDLEOCR_JOB_URL", u);
+        }
+        if let Some(ref m) = paddle_model {
+            cmd.env("PADDLEOCR_MODEL", m);
+        }
+        if let Some(ref u) = mineru_api_url {
+            cmd.env("MINERU_API_URL", u);
         }
         configure_worker_command(&mut cmd);
 
@@ -5034,6 +5115,22 @@ fn run_native_ocr_queue(
                 runtime_child_pid.store(0, Ordering::SeqCst);
                 match out_res {
                     Ok(o) if o.status.success() => {
+                        let exp_ft = out_dir.join("exports").join("fulltext.md");
+                        let root_ft = out_dir.join("fulltext.md");
+                        if !root_ft.is_file() && exp_ft.is_file() {
+                            let _ = fs::copy(&exp_ft, &root_ft);
+                        }
+                        let meta_path = out_dir.join("meta.json");
+                        if !meta_path.is_file() {
+                            let meta = json!({
+                                "zotero_key": key,
+                                "provider": provider,
+                                "ocr_status": "done",
+                            });
+                            if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+                                let _ = atomic_write_bytes(&meta_path, &bytes);
+                            }
+                        }
                         let _ = crate::index_ops::build_memory_db(
                             vault,
                             Some(std::slice::from_ref(&key)),
@@ -6536,6 +6633,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 1);
+    }
+
+    #[test]
+    fn parse_argv_keys_handles_positional_ocr_keys_and_ignores_subverbs() {
+        let argv = vec!["ocr".to_string(), "PADDLE01".to_string(), "--redo".to_string()];
+        assert_eq!(parse_argv_keys(&argv), vec!["PADDLE01".to_string()]);
+        let argv2 = vec!["ocr".to_string(), "run".to_string(), "KEY1,KEY2".to_string()];
+        assert_eq!(parse_argv_keys(&argv2), vec!["KEY1".to_string(), "KEY2".to_string()]);
+        let argv3 = vec!["ocr".to_string(), "test-connection".to_string()];
+        assert!(parse_argv_keys(&argv3).is_empty());
+    }
+
+    #[test]
+    fn collect_ocr_queue_items_reads_formal_library_items_and_unwraps_wikilinks() {
+        let vault = std::env::temp_dir().join(format!(
+            "pf-ocr-queue-items-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let idx = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            idx.join("formal-library.json"),
+            serde_json::to_string(&json!({
+                "schema_version": "2",
+                "items": [{
+                    "zotero_key": "PADDLE01",
+                    "pdf_path": "[[D:/tmp/PADDLE01.pdf]]",
+                    "ocr_status": "pending"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let queue = collect_ocr_queue_items(&vault, &["PADDLE01".to_string()], false);
+        assert_eq!(queue, vec![("PADDLE01".to_string(), "D:/tmp/PADDLE01.pdf".to_string())]);
+        let _ = fs::remove_dir_all(&vault);
     }
 
     #[test]

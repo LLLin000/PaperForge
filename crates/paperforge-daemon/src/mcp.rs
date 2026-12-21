@@ -3232,6 +3232,7 @@ fn execute_mcp_tool_with_meta(
         "paperforge_paper_context" => {
             let key = args
                 .get("key")
+                .or_else(|| args.get("paper_key"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or("");
@@ -3241,18 +3242,20 @@ fn execute_mcp_tool_with_meta(
             if let Err(e) = validate_no_nul(key, "key") {
                 return (Ok(tool_err(&e)), Some(vault), None);
             }
-            let mut argv = vec!["paper-context".to_string()];
-            if args
+            let include_structure = args
                 .get("structure")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-            {
-                argv.push("--structure".into());
+                .unwrap_or(true);
+            match build_paper_context_native(&vault, key, include_structure) {
+                Ok(data) => Ok(tool_ok(pf_ok("paper-context", data))),
+                Err(msg) => Ok(tool_ok(pf_err(
+                    "paper-context",
+                    "PATH_NOT_FOUND",
+                    &msg,
+                    json!({ "key": key }),
+                    &[],
+                ))),
             }
-            argv.push("--json".into());
-            argv.push("--".into());
-            argv.push(key.to_string());
-            Ok(call_python_tool(daemon, &vault, &argv, None))
         }
         "paperforge_read_paper" => {
             let key = args
@@ -3302,7 +3305,7 @@ fn execute_mcp_tool_with_meta(
                 }
             }
             let with_anchors = args.get("with_anchors").and_then(|v| v.as_bool()).unwrap_or(true);
-            if let Some(native_res) = try_read_indexed_paper_native(
+            let native_attempt = try_read_indexed_paper_native(
                 &vault,
                 key,
                 pages_opt.unwrap_or(""),
@@ -3310,7 +3313,25 @@ fn execute_mcp_tool_with_meta(
                 max_chars,
                 src_opt.unwrap_or("auto"),
                 with_anchors,
-            ) {
+            )
+            .or_else(|| {
+                if with_anchors {
+                    // Graceful zero-Python fallback: if structured anchors/tree are absent
+                    // (e.g., legacy 1.5.11 migrated OCR bundles), return plain fulltext.
+                    try_read_indexed_paper_native(
+                        &vault,
+                        key,
+                        pages_opt.unwrap_or(""),
+                        sec_opt.unwrap_or(""),
+                        max_chars,
+                        src_opt.unwrap_or("auto"),
+                        false,
+                    )
+                } else {
+                    None
+                }
+            });
+            if let Some(native_res) = native_attempt {
                 match native_res {
                     Ok(data) => Ok(tool_ok(pf_ok("read", data))),
                     Err(msg) => Ok(tool_ok(pf_err("read", "PATH_NOT_FOUND", &msg, json!({}), &[]))),
@@ -4851,6 +4872,205 @@ pub fn serve_mcp_with_io<R: BufRead, W: Write>(
         s.close();
     }
     daemon.cancel_all_jobs(1000);
+}
+
+/// Native zero-Python implementation of `paperforge_paper_context`,
+/// matching `paperforge/commands/paper_context.py` schema.
+fn build_paper_context_native(
+    vault: &Path,
+    key: &str,
+    include_structure: bool,
+) -> Result<Value, String> {
+    let engine = resolve_engine_dir(vault);
+    let db_path = engine.join("indexes").join("paperforge.db");
+    let Some(conn) = open_readonly_db(&db_path) else {
+        return Err(format!("paperforge.db not found for key: {key}"));
+    };
+    let needle = key.trim();
+    let needle_low = needle.to_ascii_lowercase();
+    let row_opt = conn
+        .query_row(
+            "SELECT zotero_key, citation_key, title, year, doi, journal,
+                    first_author, domain, collection_path, has_pdf,
+                    ocr_status, analyze, deep_reading_status, lifecycle,
+                    next_step, pdf_path, note_path, main_note_path, fulltext_path, paper_root
+             FROM papers
+             WHERE zotero_key = ?1 OR lower(zotero_key) = ?2
+                OR lower(citation_key) = ?2 OR lower(coalesce(doi, '')) = ?2
+             LIMIT 1",
+            rusqlite::params![needle, needle_low],
+            |r| {
+                let zkey: String = r.get(0)?;
+                Ok((
+                    zkey,
+                    json!({
+                        "zotero_key": r.get::<_, String>(0)?,
+                        "citation_key": r.get::<_, String>(1).unwrap_or_default(),
+                        "title": r.get::<_, String>(2).unwrap_or_default(),
+                        "year": r.get::<_, Option<String>>(3).unwrap_or(None),
+                        "doi": r.get::<_, Option<String>>(4).unwrap_or(None),
+                        "journal": r.get::<_, Option<String>>(5).unwrap_or(None),
+                        "first_author": r.get::<_, Option<String>>(6).unwrap_or(None),
+                        "domain": r.get::<_, Option<String>>(7).unwrap_or(None),
+                        "collection_path": r.get::<_, Option<String>>(8).unwrap_or(None),
+                        "has_pdf": r.get::<_, i64>(9).unwrap_or(0) != 0,
+                        "ocr_status": r.get::<_, Option<String>>(10).unwrap_or(None),
+                        "analyze": r.get::<_, Option<i64>>(11).unwrap_or(None).map(|v| v != 0),
+                        "deep_reading_status": r.get::<_, Option<String>>(12).unwrap_or(None),
+                        "lifecycle": r.get::<_, Option<String>>(13).unwrap_or(None),
+                        "next_step": r.get::<_, Option<String>>(14).unwrap_or(None),
+                        "pdf_path": r.get::<_, Option<String>>(15).unwrap_or(None),
+                        "note_path": r.get::<_, Option<String>>(16).unwrap_or(None),
+                        "main_note_path": r.get::<_, Option<String>>(17).unwrap_or(None),
+                        "fulltext_path": r.get::<_, Option<String>>(18).unwrap_or(None),
+                        "paper_root": r.get::<_, Option<String>>(19).unwrap_or(None),
+                    }),
+                ))
+            },
+        )
+        .ok();
+    let Some((resolved_key, mut paper)) = row_opt else {
+        return Err(format!("Paper not found: {key}"));
+    };
+
+    if let Some(pobj) = paper.as_object_mut() {
+        let body_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM body_units WHERE paper_id=?1 AND indexable=1",
+                rusqlite::params![&resolved_key],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let obj_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM object_units WHERE paper_id=?1 AND indexable=1",
+                rusqlite::params![&resolved_key],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        pobj.insert(
+            "fulltext".to_string(),
+            json!({
+                "available": body_count > 0 || pobj.get("fulltext_path").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                "body_unit_count": body_count,
+                "object_unit_count": obj_count,
+            }),
+        );
+    }
+
+    // Prior reading notes (from reading-log.jsonl if present)
+    let mut prior_notes: Vec<Value> = Vec::new();
+    let rl_path = engine.join("logs").join("reading-log.jsonl");
+    if let Ok(raw) = fs::read_to_string(&rl_path) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<Value>(trimmed) {
+                let pid = rec
+                    .get("paper_id")
+                    .or_else(|| rec.get("paper_key"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if pid == resolved_key {
+                    prior_notes.push(rec);
+                }
+            }
+        }
+    }
+
+    let mut result = json!({
+        "paper": paper,
+        "prior_notes": prior_notes,
+        "corrections": [],
+        "recheck_targets": [],
+        "native_rust": true,
+    });
+
+    if include_structure {
+        let ocr_dir = engine.join("ocr").join(&resolved_key);
+        if let Some(tree_path) = crate::ocr_artifact::resolve_structure_tree(&ocr_dir) {
+            if let Ok(raw) = fs::read_to_string(&tree_path) {
+                if let Ok(tree) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(raw_nodes) = tree.get("nodes").and_then(Value::as_array) {
+                        fn flatten_nodes(
+                            nodes: &[Value],
+                            parent_id: Option<&str>,
+                            path: &[String],
+                            depth: usize,
+                            out: &mut Vec<Value>,
+                        ) {
+                            for node in nodes {
+                                let nid = node.get("node_id").and_then(Value::as_str).unwrap_or("");
+                                let title = node.get("title").and_then(Value::as_str).unwrap_or("");
+                                let mut cur_path = path.to_vec();
+                                if !title.is_empty() {
+                                    cur_path.push(title.to_string());
+                                }
+                                let own_cnt = node
+                                    .get("own_block_ids")
+                                    .and_then(Value::as_array)
+                                    .map(Vec::len)
+                                    .unwrap_or(0);
+                                let sub_cnt = node
+                                    .get("subtree_block_ids")
+                                    .and_then(Value::as_array)
+                                    .map(Vec::len)
+                                    .unwrap_or(0);
+                                let children = node
+                                    .get("children")
+                                    .and_then(Value::as_array)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let page_span = node
+                                    .get("page_span")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!([]));
+                                out.push(json!({
+                                    "node_id": nid,
+                                    "parent_id": parent_id,
+                                    "title": title,
+                                    "path": cur_path,
+                                    "depth": depth,
+                                    "own_block_count": own_cnt,
+                                    "subtree_block_count": sub_cnt,
+                                    "child_count": children.len(),
+                                    "page_span": page_span,
+                                    "document_order": out.len() + 1,
+                                }));
+                                flatten_nodes(children, Some(nid), &cur_path, depth + 1, out);
+                            }
+                        }
+                        let mut compact = Vec::new();
+                        flatten_nodes(raw_nodes, None, &[], 1, &mut compact);
+                        let version = conn
+                            .query_row(
+                                "SELECT value FROM meta WHERE key=?1",
+                                rusqlite::params![format!("manifest:{resolved_key}")],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                            .and_then(|v| {
+                                v.get("ocr_result_hash")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            })
+                            .unwrap_or_default();
+                        if let Some(robj) = result.as_object_mut() {
+                            robj.insert(
+                                "structure".to_string(),
+                                json!({ "version": version, "nodes": compact }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 /// Serve Model Context Protocol (MCP) JSON-RPC 2.0 over stdio until EOF.

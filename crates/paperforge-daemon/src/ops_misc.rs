@@ -1129,12 +1129,19 @@ pub fn try_handle_action_cli(
 
 fn read_paper_render_consistency(ocr_root: &Path, key: &str) -> Option<Value> {
     let pdir = ocr_root.join(key);
-    for rel in ["render/render.consistency.json", "exports/consistency.json"] {
+    for rel in ["render/render.consistency.json", "exports/consistency.json", "quality/consistency.json"] {
         let p = pdir.join(rel);
         if p.is_file() {
             if let Ok(raw) = fs::read_to_string(&p) {
-                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                    if val.is_object() {
+                if let Ok(mut val) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(obj) = val.as_object_mut() {
+                        if obj.get("state").and_then(Value::as_str).is_none() {
+                            if let Some(st) = obj.get("status").and_then(Value::as_str).map(String::from) {
+                                obj.insert("state".to_string(), Value::String(st.to_ascii_uppercase()));
+                            }
+                        }
+                        obj.entry("paper_key".to_string())
+                            .or_insert_with(|| Value::String(key.to_string()));
                         return Some(val);
                     }
                 }
@@ -1174,6 +1181,14 @@ pub fn try_handle_render_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
                     }
                     s if s.starts_with("--keys=") => {
                         for tok in s.strip_prefix("--keys=")?.split(',') {
+                            let k = tok.trim();
+                            if !k.is_empty() {
+                                keys.push(k.to_string());
+                            }
+                        }
+                    }
+                    s if !s.starts_with('-') => {
+                        for tok in s.split(',') {
                             let k = tok.trim();
                             if !k.is_empty() {
                                 keys.push(k.to_string());
@@ -1751,6 +1766,16 @@ mod tests {
         assert_eq!(raw["state"], "FAILED");
         assert_eq!(raw["summary"]["failed"], 1);
         assert_eq!(raw["summary"]["issues"], 1);
+
+        // Positional key syntax: `render audit KEY00001 --json`
+        let (rc2, out2, _) = try_handle_render_cli(
+            &vault,
+            &["render".into(), "audit".into(), "KEY00001".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc2, 1, "out2={out2}");
+        let raw2: Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(raw2["state"], "FAILED");
 
         let _ = fs::remove_dir_all(&vault);
     }

@@ -1463,10 +1463,15 @@ pub fn try_handle_retrieve_cli(
     if resp.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let inner = resp.get("data").and_then(|d| d.get("data")).unwrap_or(&resp["data"]);
+    let inner = resp
+        .get("data")
+        .and_then(|d| d.get("data"))
+        .unwrap_or(&resp["data"]);
     let hits = inner
         .get("hits")
         .or_else(|| inner.get("matches"))
+        .or_else(|| inner.get("metadata").and_then(|m| m.get("hits")))
+        .or_else(|| inner.get("metadata").and_then(|m| m.get("matches")))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
