@@ -5170,7 +5170,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
       }
       Object.assign(this.plugin.settings, previous);
-      this._vectorError = `${t(restored ? "local_embed_switch_failed" : "local_embed_verify_settings")} ${formatHumanError(err)}`;
+      this._vectorError =
+        restored && isConfigMigrationRequiredError(err)
+          ? formatHumanError(err)
+          : `${t(restored ? "local_embed_switch_failed" : "local_embed_verify_settings")} ${formatHumanError(err)}`;
       if (!opts?.silentNotice) {
         new Notice(this._vectorError);
       }
@@ -5245,6 +5248,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._localEmbedStatusCache.get(this._vectorModelKey()) ?? null;
     let readFailed = false;
     let actionError = "";
+    let actionErrorDirect = false;
     let request = 0;
     const run = async (
       kind: "pause" | "resume" | "retry",
@@ -5267,10 +5271,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             throw new Error(result.reason || kind);
         }
         actionError = "";
+        actionErrorDirect = false;
         await refresh();
       } catch (err) {
         if (!isCurrentCard()) return;
         actionError = formatHumanError(err);
+        actionErrorDirect = false;
         paintStatus(lastStatus);
       } finally {
         button.disabled = false;
@@ -5384,7 +5390,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           attr: { "data-pf-testid": "local-embed-status-error", role: "alert" },
         });
         eb.createEl("span", {
-          text: t("local_embed_action_failed").replace("{err}", actionError),
+          text: actionErrorDirect
+            ? actionError
+            : t("local_embed_action_failed").replace("{err}", actionError),
         });
       }
       if (!toggle.checked) {
@@ -5767,6 +5775,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         actionError = ok
           ? ""
           : this._vectorError || t("local_embed_switch_failed");
+        actionErrorDirect = !ok;
         if (ok) lastStatus = null;
         paintStatus(lastStatus);
         if (toggle.checked) await refresh();
