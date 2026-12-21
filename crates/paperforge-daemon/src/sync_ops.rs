@@ -396,10 +396,28 @@ fn find_existing_workspace(lit_dir: &Path, domain: &str, key: &str) -> Option<Pa
 }
 
 fn normalize_rel(vault: &Path, path: &Path) -> String {
-    path.strip_prefix(vault)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    if let Ok(rel) = path.strip_prefix(vault) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    let clean = |p: &Path| {
+        let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = c.to_string_lossy().replace('\\', "/");
+        s.strip_prefix("//?/").map(ToOwned::to_owned).unwrap_or(s)
+    };
+    let v_s = clean(vault);
+    let p_s = clean(path);
+    let v_prefix = format!("{}/", v_s.trim_end_matches('/'));
+    if let Some(rest) = p_s.strip_prefix(&v_prefix) {
+        return rest.to_string();
+    }
+    if cfg!(windows)
+        && p_s
+            .get(..v_prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&v_prefix))
+    {
+        return p_s[v_prefix.len()..].to_string();
+    }
+    p_s
 }
 
 fn build_synced_entry(
