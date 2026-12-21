@@ -6,6 +6,12 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.42] - 2026-12-21
+
+### Fixed
+
+- **Native Rust Sync Post-Upgrade Settlement (`sync_ops.rs`, `index_ops.rs`)**: Fixed the production migration hang caught by `Publish` run `50760513637` where the native Rust `sync` fast-path wrote `formal-library.json` and Formal Notes without projecting synced papers into `paperforge.db` or clearing `.paperforge/vault-manifest.json`'s `post_upgrade_sync_pending` flag. Added `refresh_papers_in_db()` (`papers` / `paper_aliases` / `paper_assets` / `paper_fts` atomic upsert without modifying `ocr_catalog` or unrelated rows), fail-closed clearing of `post_upgrade_sync_pending` only on successful full sync (preserving `heal_pending` and all other manifest fields), and wildcard `["*"]` collection scope normalization to `ScopeMode::AllowAll`.
+
 ## [2.0.41] - 2026-12-21
 
 ### Zero-Python Core Workflows in Rust

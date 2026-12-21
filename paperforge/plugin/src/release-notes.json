@@ -1,6 +1,20 @@
 {
   "versions": [
     {
+      "version": "2.0.42",
+      "date": "2026-12-21",
+      "title": "修复原生 Rust 同步在迁移后未清除 post_upgrade_sync_pending 与未投影检索索引的问题",
+      "breaking_or_migration": [],
+      "new_features": [],
+      "fixes": [
+        "原生 Rust sync（sync_ops.rs）对齐 SyncService._finish_post_upgrade_sync()：完整同步写入 formal-library.json 后先通过 refresh_papers_in_db()（index_ops.rs）原子投影 papers/paper_aliases/paper_assets/paper_fts（不改动 ocr_catalog 及无关行），成功后再将 .paperforge/vault-manifest.json 的 post_upgrade_sync_pending 原子置为 false 并保留全部其余字段（失败则保持 true，fail-closed）",
+        "将 zotero_selected_collections 的通配符 [\"*\"] 规范化为 ScopeMode::AllowAll，避免全库同步被误判为局部集合筛选"
+      ],
+      "recommended_actions": [
+        "从 2.0.41 或更早版本执行升级迁移时，更新至 2.0.42 后首次同步即可自动写入检索索引并清除 post_upgrade_sync_pending"
+      ]
+    },
+    {
       "version": "2.0.41",
       "date": "2026-12-21",
       "title": "零 Python 原生 Rust 核心链路（同步/建库/体检）· 伴生二进制自动分发 · 预热检索切换",
