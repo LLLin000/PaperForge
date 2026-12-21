@@ -999,16 +999,15 @@ fn read_ocr_catalog_row(
     )
 }
 
-fn upsert_paper_and_children(
+fn upsert_paper_metadata(
     tx: &rusqlite::Transaction<'_>,
     vault: &Path,
     entry: &Value,
-    ocr_root: &Path,
     now_iso: &str,
-) -> rusqlite::Result<(usize, usize, usize, usize, usize)> {
+) -> rusqlite::Result<(String, String, usize, usize)> {
     let key = str_field(entry, "zotero_key");
     if key.is_empty() {
-        return Ok((0, 0, 0, 0, 0));
+        return Ok((String::new(), "pending".to_string(), 0, 0));
     }
     let authors_json = serde_json::to_string(entry.get("authors").unwrap_or(&json!([])))
         .unwrap_or_else(|_| "[]".to_string());
@@ -1054,15 +1053,11 @@ fn upsert_paper_and_children(
     let fulltext_path = str_field(entry, "fulltext_path");
     let deep_md_path = str_field(entry, "deep_reading_md_path");
 
-    // Preserve FK integrity when replacing an existing papers row by deleting
-    // only derived child rows (NOT Tier-0 reading_log/annotations/memory_cards).
     tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&key])?;
     tx.execute("DELETE FROM paper_aliases WHERE paper_id = ?1", [&key])?;
-    tx.execute("DELETE FROM body_units WHERE paper_id = ?1", [&key])?;
-    tx.execute("DELETE FROM object_units WHERE paper_id = ?1", [&key])?;
 
     tx.execute(
-        "INSERT OR REPLACE INTO papers (
+        "INSERT INTO papers (
             zotero_key, citation_key, title, year, doi, pmid,
             journal, first_author, authors_json, abstract, domain,
             collection_path, collections_json,
@@ -1075,7 +1070,41 @@ fn upsert_paper_and_children(
         ) VALUES (
             ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
             ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34
-        )",
+        )
+        ON CONFLICT(zotero_key) DO UPDATE SET
+            citation_key=excluded.citation_key,
+            title=excluded.title,
+            year=excluded.year,
+            doi=excluded.doi,
+            pmid=excluded.pmid,
+            journal=excluded.journal,
+            first_author=excluded.first_author,
+            authors_json=excluded.authors_json,
+            abstract=excluded.abstract,
+            domain=excluded.domain,
+            collection_path=excluded.collection_path,
+            collections_json=excluded.collections_json,
+            has_pdf=excluded.has_pdf,
+            do_ocr=excluded.do_ocr,
+            analyze=excluded.analyze,
+            ocr_status=excluded.ocr_status,
+            deep_reading_status=excluded.deep_reading_status,
+            ocr_job_id=excluded.ocr_job_id,
+            impact_factor=excluded.impact_factor,
+            lifecycle=excluded.lifecycle,
+            maturity_level=excluded.maturity_level,
+            maturity_name=excluded.maturity_name,
+            next_step=excluded.next_step,
+            pdf_path=excluded.pdf_path,
+            note_path=excluded.note_path,
+            main_note_path=excluded.main_note_path,
+            paper_root=excluded.paper_root,
+            fulltext_path=excluded.fulltext_path,
+            ocr_md_path=excluded.ocr_md_path,
+            ocr_json_path=excluded.ocr_json_path,
+            ai_path=excluded.ai_path,
+            deep_reading_md_path=excluded.deep_reading_md_path,
+            updated_at=excluded.updated_at",
         params![
             key,
             citation_key,
@@ -1166,6 +1195,29 @@ fn upsert_paper_and_children(
         )?;
         aliases_cnt += 1;
     }
+
+    Ok((key, ocr_status_eff, assets_cnt, aliases_cnt))
+}
+
+fn upsert_paper_and_children(
+    tx: &rusqlite::Transaction<'_>,
+    vault: &Path,
+    entry: &Value,
+    ocr_root: &Path,
+    now_iso: &str,
+) -> rusqlite::Result<(usize, usize, usize, usize, usize)> {
+    let key = str_field(entry, "zotero_key");
+    if key.is_empty() {
+        return Ok((0, 0, 0, 0, 0));
+    }
+
+    // Preserve FK integrity when replacing derived OCR child rows (NOT Tier-0
+    // reading_log/annotations/memory_cards).
+    tx.execute("DELETE FROM body_units WHERE paper_id = ?1", [&key])?;
+    tx.execute("DELETE FROM object_units WHERE paper_id = ?1", [&key])?;
+
+    let (key, ocr_status_eff, assets_cnt, aliases_cnt) =
+        upsert_paper_metadata(tx, vault, entry, now_iso)?;
 
     // OCR bundle units + ocr_catalog
     let ocr_dir = ocr_root.join(&key);
@@ -1265,6 +1317,52 @@ fn rebuild_fts_indexes(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
         [],
     )?;
     Ok(())
+}
+
+/// Project paper metadata into `paperforge.db` (`papers`, `paper_aliases`,
+/// `paper_assets`, `paper_fts`) in one atomic transaction without modifying
+/// `ocr_catalog`, `body_units`, `object_units`, vectors, or unrelated rows.
+/// Mirrors Python's `paperforge.memory.refresh.refresh_papers()`.
+pub fn refresh_papers_in_db(vault: &Path, items: &[Value]) -> Result<usize, String> {
+    let engine = resolve_engine_dir(vault);
+    let indexes_dir = engine.join("indexes");
+    fs::create_dir_all(&indexes_dir)
+        .map_err(|e| format!("Failed to create indexes directory: {e}"))?;
+    let db_path = indexes_dir.join("paperforge.db");
+    let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+    let _lock = acquire_advisory_lock(&lock_path, DB_WRITE_LOCK_TIMEOUT_MS)
+        .map_err(|e| format!("Failed to acquire memory DB write lock: {e}"))?;
+
+    let mut conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Failed to open paperforge.db: {e}"))?;
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+    )
+    .map_err(|e| format!("Failed to configure paperforge.db pragmas: {e}"))?;
+    ensure_schema(&conn).map_err(|e| format!("Failed to initialize paperforge.db schema: {e}"))?;
+
+    let now_iso = now_utc_iso();
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+    let mut updated = 0usize;
+    for entry in items {
+        if str_field(entry, "zotero_key").is_empty() {
+            continue;
+        }
+        upsert_paper_metadata(&tx, vault, entry, &now_iso)
+            .map_err(|e| format!("Failed to upsert paper metadata: {e}"))?;
+        updated += 1;
+    }
+    tx.commit()
+        .map_err(|e| format!("Failed to commit paperforge.db transaction: {e}"))?;
+    Ok(updated)
 }
 
 /// Execute native `memory build` on `vault`.
