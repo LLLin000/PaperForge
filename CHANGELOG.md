@@ -6,6 +6,20 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-22
+
+### Added
+
+- **Minimalist Darkline/Linear UI Redesign (`styles.css`, `settings-v21-layout.ts`, `settings.ts`, `i18n.ts`)**: Consolidated PaperForge styles into a unified Darkline/Linear hairline design system with zero `!important` declarations (`npm run lint:css`). Replaced legacy multi-box Settings with 6 flat segmented tabs (`overview` / `zotero` / `ocr_embed` / `reading_trans` / `fetch` / `kernel_storage`), a live `kernel.state` health strip, lazy-rendered Help disclosure, and strict save-vs-test error separation via `resolveUiReaction`.
+- **Precision Halo Floating Action Orb (`floating-orb.ts`, `main.ts`)**: Added a unified `38×38` frosted-glass Floating Action Orb with a `42×42` SVG progress halo ring (`tabular-nums` %, idle breathing dot, completion ripple), leftward Hover Peek pill, upward staggered Fan-Out menu (`search`, `fetch`, `queue`, and contextual `bilingual` inside PDF views), inline hybrid `nativeEmbedSearch` popover with anchor jumps, and a Chrome-backed Fetch Popover (`paperforge-fetch v0.1.3` with multi-line paste, `.bib`/`.ris` drag-drop, Zotero collection pre-selection, and honest `done` / `needs_login` / `failed` states).
+- **Base Frozen-px Column Resizing (`paperforge-base-view.ts`)**: Upgraded table column resizing to snapshot all `<col>` widths into frozen integer pixels on drag start so sibling columns never shift or squeeze, with an accent resize guide, live pixel pill, `pointercancel` rollback, and double-click column reset.
+- **Unified 4-Lens Companion Sidebar & 0 ms Live Bilingual Translation Layer (`dashboard.ts`, `pdf-annotator.ts`, `pdf-live-translation.ts`)**: Upgraded Companion Sidebar to a dual-mode layout — Single-Paper Mode (`Paper Pulse Strip` with mutually exclusive `大纲` / `记忆` / `图表` / `批注` lenses, leftward figure Zoom Peek, `3px` color-bar annotations with `All`/`Me`/`Agent` filter, and `side_by_side` auto-yield) and zero-duplication Library Mode (`Zotero 集合`, `待办雷达`, `最近阅读`). Added a 4-mode Live Bilingual PDF layer (`original` / `overlay` / `bilingual` / `side_by_side`) backed by `PaperForge-trans v0.2.0` (`trans-layout.json`) with normalized bbox positioning, protected figure/table/formula masks, instant `Alt` original-text reveal, bidirectional cross-highlighting, and viewport-first page caching.
+- **SDK-Aligned Canonical Config & Native Companion Bridges (`config_ops.rs`, `tool_bridges.rs`, `kernel_router.rs`, `paperforge-client.ts`)**: Expanded canonical config from 23 to 29 SDK-aligned fields (aligned with shared `PaperForge-sdk v0.3.0` `paperforge-formats`) including `ocr_provider`, `mineru_ocr_mode`, `trans_default_view`, `trans_target_lang`, `fetch_default_collection`, and `fetch_unpaywall_email`. Added native `tool_bridges.rs` RPCs (`native.trans.{status,layout}` & `native.fetch.{status,run}`) with sibling/PATH auto-detection, `kernel.state` capability exposure, and typed TypeScript client methods with clean `null` fallbacks for older daemons.
+
+### Fixed
+
+- **Companion Bridge Flag & Cache Alignment (`tool_bridges.rs`, `docs/handbook/02-config-auth-and-runtime.md`)**: Aligned `FetchBridge::handle_run` to pass `--jsonl` and parse the final JSONL result object for `paperforge-fetch v0.1.3`, added `translated_pages` detection so `native.trans.layout` hits the sub-millisecond cache fast-path (~0.46 ms median) against `paperforge-trans v0.2.0`, and synchronized the 29-field config handbook and compiled technical reference.
+
 ## [2.0.44] - 2026-12-21
 
 ### Added
