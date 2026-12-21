@@ -2995,10 +2995,7 @@ export default class PaperForgePlugin extends Plugin {
     ) {
       return;
     }
-    if (
-      !readRuntimePointer() &&
-      !Boolean(this._hasNativeDaemonReady?.(vaultPath))
-    )
+    if (!readRuntimePointer() && !this._hasNativeDaemonReady?.(vaultPath))
       return;
     void (async () => {
       const sig = await this._readZoteroFingerprint();
