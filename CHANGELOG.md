@@ -6,6 +6,26 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.41] - 2026-12-21
+
+### Zero-Python Core Workflows in Rust
+
+- **Native Zotero SQLite Sync (`sync_ops.rs`)**: Migrated `paperforge sync` to native Rust, reading Zotero SQLite directly to materialize Formal Notes and `formal-library.json` without a Python worker.
+- **Native Memory Indexing (`index_ops.rs`)**: Migrated `memory build` and `memory status` to Rust, compiling OCR `derived/` and `structure/` artifacts directly into `paperforge.db` (v7 schema + FTS5).
+- **Native Health & Diagnostics (`health_ops.rs`)**: Migrated `dashboard`, `runtime-health`, and `doctor` to Rust (`<5–70 ms`, `python_worker_available: false` safe).
+- **Daemon `retrieve` Routing (`query_ops.rs`)**: Routed CLI `retrieve` through the warm `embed_bridge` so hybrid search stays fast and Python-free when the companion binary is present.
+
+### Companion Rust Binary Auto-Distribution & Warm-Bridge Cutover
+
+- **Companion Binary Manager (`companion-bins.ts`)**: Added fail-closed, SHA-256-verified HTTPS download (zero `child_process`, temp-file + atomic rename, official GitHub `checksums.txt`) into `~/.paperforge/bin/` alongside `paperforge-daemon` for:
+  - `PaperForge-embed v0.2.0` (6-target `-musl` Linux builds).
+  - `PaperForge-ocr v0.2.0` (6-target `-gnu` Linux builds with new pure-Rust `mineru` & `paddleocr` cloud HTTP providers plus offline `native_pdf`/`preparsed`).
+- **`retrieve()` Warm-Bridge Cutover (`paperforge-client.ts`)**: Switched plugin `retrieve()` to RPC-first `native.embed.search` (sub-2 ms warm Model2Vec+FTS5 hybrid search) with transparent CLI fallback when the warm bridge is unavailable.
+
+### Ecosystem Releases
+
+- Published upstream releases: `PaperForge-sdk v0.2.1`, `PaperForge-embed v0.2.0`, `PaperForge-ocr v0.2.0`, `Paperforge-fetch v0.1.2`, and `PaperForge-trans v0.1.5`.
+
 ## [2.0.40] - 2026-12-21
 
 ### Native Rust Daemon & SDK v0.2.1 Cutover

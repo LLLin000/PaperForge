@@ -980,6 +980,7 @@ def gate_s12_polyglot_schema_parity() -> GateResult:
         "fields",
         "itemattachments",
         "itemcreators",
+        "creatortypes",
         "creators",
         "itemtags",
         "tags",

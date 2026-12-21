@@ -75,6 +75,10 @@ import {
   resolveNativeDaemonBinary,
 } from "./services/native-daemon";
 import {
+  MAX_COMPANION_BINARY_BYTES,
+  ensureAllCompanionBinaries,
+} from "./services/companion-bins";
+import {
   isEngineVersionCompatible,
   normalizeSemverForCompare,
 } from "./services/setup-decision-tree";
@@ -2682,6 +2686,35 @@ export default class PaperForgePlugin extends Plugin {
               downloadedBin && downloadedBin !== prevNativeBin
             );
             this._daemonUpdating = false;
+            // Non-blocking best-effort companion Rust binary sync (embed + ocr-rs)
+            // directly beside paperforge-daemon in ~/.paperforge/bin/.
+            if (
+              downloadedBin &&
+              !process.env.VITEST &&
+              process.env.NODE_ENV !== "test"
+            ) {
+              void ensureAllCompanionBinaries({
+                useRemoteTtl: true,
+                fetchBuffer:
+                  typeof requestUrl === "function"
+                    ? createObsidianRequestFetcher(
+                        requestUrl,
+                        MAX_COMPANION_BINARY_BYTES
+                      )
+                    : undefined,
+                logger: (level, message) => {
+                  if (level === "warn" || level === "error") {
+                    logBackgroundError(
+                      this,
+                      "companion-bins",
+                      new Error(message)
+                    );
+                  }
+                },
+              }).catch((err) =>
+                logBackgroundError(this, "companion-bins", err)
+              );
+            }
             if (needsDaemonSwap) {
               this._lastAutoSyncError = null;
               runStartupHydration();

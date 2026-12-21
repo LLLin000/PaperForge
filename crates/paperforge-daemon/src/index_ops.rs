@@ -1,0 +1,1903 @@
+//! Native Rust `memory build` and `memory status` indexer for `paperforge.db`.
+//!
+//! Ensures the exact `CURRENT_SCHEMA_VERSION = 7` SQLite schema, indexes, and
+//! FTS5 triggers used by Python (`paperforge/memory/schema.py`) and read by
+//! `query_ops.rs`, `board_ops.rs`, and `annotations_ops.rs`.
+//!
+//! Invariants:
+//! - Acquires the cross-process advisory lock `paperforge.db.write.lock`
+//! - Uses WAL mode and a single atomic transaction for publication
+//! - Preserves Tier-0 user tables (`reading_log`, `project_log`,
+//!   `paper_annotations`, `paper_memory_cards`, `paper_memory_history`) and
+//!   vector metadata (`vec_*_meta`, `lineage`, `build_state`) across rebuilds
+//! - Falls through (`return None`) on `--embed` or any unrecognized flag
+
+use crate::config_ops::{pf_err, pf_ok, PF_VERSION};
+use crate::mcp::{bump_vault_state_seq, format_unix_iso_utc};
+use crate::platform::acquire_advisory_lock;
+use crate::query_ops::{open_readonly_db, resolve_engine_dir, table_exists};
+use rusqlite::{params, Connection, OpenFlags};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+const DB_WRITE_LOCK_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_MAX_UNIT_TOKENS: usize = 384;
+
+const SCHEMA_DDL: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS papers (
+    zotero_key           TEXT PRIMARY KEY,
+    citation_key         TEXT NOT NULL DEFAULT '',
+    title                TEXT NOT NULL,
+    year                 TEXT,
+    doi                  TEXT,
+    pmid                 TEXT,
+    journal              TEXT,
+    first_author         TEXT,
+    authors_json         TEXT,
+    abstract             TEXT,
+    domain               TEXT,
+    collection_path      TEXT,
+    collections_json     TEXT,
+    has_pdf              INTEGER NOT NULL DEFAULT 0,
+    do_ocr               INTEGER,
+    analyze              INTEGER,
+    ocr_status           TEXT,
+    deep_reading_status  TEXT,
+    ocr_job_id           TEXT,
+    impact_factor        REAL,
+    lifecycle            TEXT,
+    maturity_level       INTEGER,
+    maturity_name        TEXT,
+    next_step            TEXT,
+    pdf_path             TEXT,
+    note_path            TEXT,
+    main_note_path       TEXT,
+    paper_root           TEXT,
+    fulltext_path        TEXT,
+    ocr_md_path          TEXT,
+    ocr_json_path        TEXT,
+    ai_path              TEXT,
+    deep_reading_md_path TEXT,
+    updated_at           TEXT
+);
+
+CREATE TABLE IF NOT EXISTS paper_assets (
+    paper_id       TEXT NOT NULL,
+    asset_type     TEXT NOT NULL,
+    path           TEXT NOT NULL,
+    exists_on_disk INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (paper_id, asset_type),
+    FOREIGN KEY (paper_id) REFERENCES papers(zotero_key)
+);
+
+CREATE TABLE IF NOT EXISTS paper_aliases (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    paper_id   TEXT NOT NULL,
+    alias      TEXT NOT NULL,
+    alias_norm TEXT NOT NULL,
+    alias_type TEXT NOT NULL,
+    FOREIGN KEY (paper_id) REFERENCES papers(zotero_key)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS paper_fts USING fts5(
+    zotero_key,
+    citation_key,
+    title,
+    first_author,
+    authors_json,
+    abstract,
+    journal,
+    domain,
+    collection_path,
+    collections_json,
+    content='papers',
+    content_rowid='rowid'
+);
+
+CREATE TABLE IF NOT EXISTS paper_events (
+    event_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    paper_id     TEXT NOT NULL,
+    event_type   TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    payload_json TEXT,
+    FOREIGN KEY (paper_id) REFERENCES papers(zotero_key)
+);
+
+CREATE TABLE IF NOT EXISTS reading_log (
+    id          TEXT PRIMARY KEY,
+    paper_id    TEXT NOT NULL,
+    project     TEXT DEFAULT '',
+    section     TEXT NOT NULL,
+    excerpt     TEXT NOT NULL,
+    context     TEXT DEFAULT '',
+    usage       TEXT NOT NULL,
+    note        TEXT DEFAULT '',
+    tags_json   TEXT DEFAULT '[]',
+    created_at  TEXT NOT NULL,
+    agent       TEXT DEFAULT '',
+    verified    INTEGER DEFAULT 0,
+    FOREIGN KEY (paper_id) REFERENCES papers(zotero_key)
+);
+
+CREATE TABLE IF NOT EXISTS project_log (
+    id                  TEXT PRIMARY KEY,
+    project             TEXT NOT NULL,
+    date                TEXT NOT NULL,
+    type                TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    decisions_json      TEXT DEFAULT '[]',
+    detours_json        TEXT DEFAULT '[]',
+    reusable_json       TEXT DEFAULT '[]',
+    todos_json          TEXT DEFAULT '[]',
+    related_papers_json TEXT DEFAULT '[]',
+    tags_json           TEXT DEFAULT '[]',
+    created_at          TEXT NOT NULL,
+    agent               TEXT DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS body_units (
+    unit_id            TEXT PRIMARY KEY,
+    paper_id           TEXT NOT NULL,
+    section_path       TEXT NOT NULL,
+    section_path_json  TEXT NOT NULL DEFAULT '[]',
+    section_level      INTEGER NOT NULL DEFAULT 0,
+    section_title      TEXT NOT NULL DEFAULT '',
+    node_id            TEXT NOT NULL DEFAULT '',
+    unit_text          TEXT NOT NULL,
+    unit_kind          TEXT NOT NULL DEFAULT 'body',
+    part_ordinal       INTEGER NOT NULL DEFAULT 0,
+    page_span_json     TEXT NOT NULL,
+    block_span_json    TEXT NOT NULL,
+    token_estimate     INTEGER NOT NULL,
+    indexable          INTEGER NOT NULL,
+    veto_reason        TEXT NOT NULL,
+    quality_hints_json TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS body_units_fts USING fts5(
+    unit_id,
+    paper_id,
+    section_path,
+    unit_text,
+    content='body_units',
+    content_rowid='rowid'
+);
+
+CREATE TABLE IF NOT EXISTS object_units (
+    unit_id            TEXT PRIMARY KEY,
+    paper_id           TEXT NOT NULL,
+    section_path       TEXT NOT NULL,
+    node_id            TEXT NOT NULL DEFAULT '',
+    section_path_json  TEXT NOT NULL DEFAULT '[]',
+    object_kind        TEXT NOT NULL,
+    object_label       TEXT NOT NULL,
+    caption_text       TEXT NOT NULL,
+    nearby_body_text   TEXT NOT NULL DEFAULT '',
+    page_span_json     TEXT NOT NULL,
+    block_span_json    TEXT NOT NULL,
+    token_estimate     INTEGER NOT NULL DEFAULT 0,
+    indexable          INTEGER NOT NULL DEFAULT 1,
+    veto_reason        TEXT NOT NULL DEFAULT '',
+    quality_hints_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS vec_fulltext_meta (
+    rowid       INTEGER PRIMARY KEY,
+    paper_id    TEXT NOT NULL,
+    chunk_index INTEGER,
+    text        TEXT,
+    source      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS vec_body_meta (
+    rowid                    INTEGER PRIMARY KEY,
+    paper_id                 TEXT NOT NULL,
+    chunk_index              INTEGER,
+    unit_id                  TEXT NOT NULL DEFAULT '',
+    text                     TEXT,
+    text_sha256              TEXT NOT NULL DEFAULT '',
+    body_units_hash          TEXT,
+    retrieval_policy_version TEXT
+);
+
+CREATE TABLE IF NOT EXISTS vec_objects_meta (
+    rowid                    INTEGER PRIMARY KEY,
+    paper_id                 TEXT NOT NULL,
+    chunk_index              INTEGER,
+    unit_id                  TEXT NOT NULL DEFAULT '',
+    text                     TEXT,
+    text_sha256              TEXT NOT NULL DEFAULT '',
+    object_units_hash        TEXT,
+    retrieval_policy_version TEXT
+);
+
+CREATE TABLE IF NOT EXISTS lineage (
+    paper_id           TEXT NOT NULL,
+    layer              TEXT NOT NULL,
+    identity           TEXT NOT NULL,
+    derived_from       TEXT,
+    embedding_identity TEXT,
+    updated_at         TEXT NOT NULL,
+    PRIMARY KEY (paper_id, layer)
+);
+
+CREATE TABLE IF NOT EXISTS build_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS paper_annotations (
+    ann_id         TEXT PRIMARY KEY,
+    paper_id       TEXT NOT NULL,
+    page           INTEGER NOT NULL,
+    kind           TEXT NOT NULL DEFAULT 'highlight',
+    color          TEXT NOT NULL DEFAULT 'yellow',
+    intent         TEXT NOT NULL DEFAULT 'general',
+    author         TEXT NOT NULL DEFAULT 'user',
+    lens           TEXT NOT NULL DEFAULT '',
+    grounding_tier TEXT NOT NULL DEFAULT 'manual',
+    exact_text     TEXT NOT NULL DEFAULT '',
+    comment        TEXT NOT NULL DEFAULT '',
+    section_path   TEXT NOT NULL DEFAULT '',
+    block_id       TEXT NOT NULL DEFAULT '',
+    figure_id      TEXT NOT NULL DEFAULT '',
+    rects_json     TEXT NOT NULL DEFAULT '[]',
+    crop_asset_rel TEXT NOT NULL DEFAULT '',
+    embed_wikilink TEXT NOT NULL DEFAULT '',
+    tags_json      TEXT NOT NULL DEFAULT '[]',
+    style_json     TEXT NOT NULL DEFAULT '{}',
+    pdf_sha256     TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    FOREIGN KEY (paper_id) REFERENCES papers(zotero_key)
+);
+
+CREATE TABLE IF NOT EXISTS paper_memory_cards (
+    zotero_key TEXT NOT NULL,
+    facet      TEXT NOT NULL,
+    content    TEXT NOT NULL DEFAULT '',
+    revision   INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (zotero_key, facet),
+    FOREIGN KEY (zotero_key) REFERENCES papers(zotero_key)
+);
+
+CREATE TABLE IF NOT EXISTS paper_memory_history (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    zotero_key TEXT NOT NULL,
+    facet      TEXT NOT NULL,
+    content    TEXT NOT NULL DEFAULT '',
+    revision   INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workspace_registry (
+    zotero_key        TEXT PRIMARY KEY,
+    domain            TEXT NOT NULL DEFAULT '',
+    workspace_relpath TEXT NOT NULL,
+    main_note_relpath TEXT NOT NULL DEFAULT '',
+    dir_mtime_ns      INTEGER NOT NULL DEFAULT 0,
+    identity_source   TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'active',
+    verified_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ocr_catalog (
+    zotero_key            TEXT PRIMARY KEY,
+    ocr_status            TEXT NOT NULL DEFAULT '',
+    tier0_truth_intact    INTEGER NOT NULL DEFAULT 0,
+    result_json_sha256    TEXT NOT NULL DEFAULT '',
+    has_blocks_raw        INTEGER NOT NULL DEFAULT 0,
+    has_blocks_structured INTEGER NOT NULL DEFAULT 0,
+    has_fulltext          INTEGER NOT NULL DEFAULT 0,
+    pipeline_version      TEXT NOT NULL DEFAULT '',
+    salvage_action        TEXT NOT NULL DEFAULT '',
+    derived_defects_json  TEXT NOT NULL DEFAULT '[]',
+    ocr_engine_version    TEXT NOT NULL DEFAULT '',
+    stage_versions_json   TEXT NOT NULL DEFAULT '{}',
+    signal_flags          INTEGER NOT NULL DEFAULT 0,
+    upgrade_error_class   TEXT NOT NULL DEFAULT '',
+    upgrade_error_code    TEXT NOT NULL DEFAULT '',
+    upgrade_error_msg     TEXT NOT NULL DEFAULT '',
+    upgrade_failed_sig    TEXT NOT NULL DEFAULT '',
+    plan_facts_json       TEXT NOT NULL DEFAULT '',
+    upgrade_retry_count   INTEGER NOT NULL DEFAULT 0,
+    updated_at            TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vault_kv (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS engine_jobs (
+    job_id       TEXT PRIMARY KEY,
+    job_type     TEXT NOT NULL,
+    target_key   TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'pending',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    last_error   TEXT NOT NULL DEFAULT '',
+    updated_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi);
+CREATE INDEX IF NOT EXISTS idx_papers_citation_key ON papers(citation_key);
+CREATE INDEX IF NOT EXISTS idx_papers_domain ON papers(domain);
+CREATE INDEX IF NOT EXISTS idx_papers_year ON papers(year);
+CREATE INDEX IF NOT EXISTS idx_papers_ocr_status ON papers(ocr_status);
+CREATE INDEX IF NOT EXISTS idx_papers_deep_status ON papers(deep_reading_status);
+CREATE INDEX IF NOT EXISTS idx_papers_lifecycle ON papers(lifecycle);
+CREATE INDEX IF NOT EXISTS idx_papers_next_step ON papers(next_step);
+CREATE INDEX IF NOT EXISTS idx_body_units_paper_indexable ON body_units(paper_id, indexable);
+CREATE INDEX IF NOT EXISTS idx_object_units_paper_indexable ON object_units(paper_id, indexable);
+CREATE INDEX IF NOT EXISTS idx_vec_body_meta_paper_unit ON vec_body_meta(paper_id, unit_id);
+CREATE INDEX IF NOT EXISTS idx_vec_objects_meta_paper_unit ON vec_objects_meta(paper_id, unit_id);
+CREATE INDEX IF NOT EXISTS idx_vec_fulltext_meta_paper ON vec_fulltext_meta(paper_id);
+CREATE INDEX IF NOT EXISTS idx_aliases_paper ON paper_aliases(paper_id);
+CREATE INDEX IF NOT EXISTS idx_events_paper ON paper_events(paper_id);
+CREATE INDEX IF NOT EXISTS idx_events_type ON paper_events(event_type);
+CREATE INDEX IF NOT EXISTS idx_events_time ON paper_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_paper_annotations_paper ON paper_annotations(paper_id, page);
+CREATE INDEX IF NOT EXISTS idx_paper_memory_history_key ON paper_memory_history(zotero_key, facet, id);
+CREATE INDEX IF NOT EXISTS idx_workspace_registry_domain ON workspace_registry(domain);
+CREATE INDEX IF NOT EXISTS idx_ocr_catalog_salvage ON ocr_catalog(salvage_action);
+CREATE INDEX IF NOT EXISTS idx_engine_jobs_status ON engine_jobs(job_type, status);
+"#;
+
+const PAPERS_AI_TRIGGER: &str = r#"CREATE TRIGGER IF NOT EXISTS papers_ai AFTER INSERT ON papers BEGIN
+    INSERT INTO paper_fts(rowid, zotero_key, citation_key, title, first_author, authors_json, abstract, journal, domain, collection_path, collections_json)
+    VALUES (new.rowid, new.zotero_key, new.citation_key, new.title, new.first_author, new.authors_json, new.abstract, new.journal, new.domain, new.collection_path, new.collections_json);
+END;"#;
+
+const PAPERS_AD_TRIGGER: &str = r#"CREATE TRIGGER IF NOT EXISTS papers_ad AFTER DELETE ON papers BEGIN
+    INSERT INTO paper_fts(paper_fts, rowid, zotero_key, citation_key, title, first_author, authors_json, abstract, journal, domain, collection_path, collections_json)
+    VALUES ('delete', old.rowid, old.zotero_key, old.citation_key, old.title, old.first_author, old.authors_json, old.abstract, old.journal, old.domain, old.collection_path, old.collections_json);
+END;"#;
+
+const PAPERS_AU_TRIGGER: &str = r#"CREATE TRIGGER IF NOT EXISTS papers_au AFTER UPDATE ON papers BEGIN
+    INSERT INTO paper_fts(paper_fts, rowid, zotero_key, citation_key, title, first_author, authors_json, abstract, journal, domain, collection_path, collections_json)
+    VALUES ('delete', old.rowid, old.zotero_key, old.citation_key, old.title, old.first_author, old.authors_json, old.abstract, old.journal, old.domain, old.collection_path, old.collections_json);
+    INSERT INTO paper_fts(rowid, zotero_key, citation_key, title, first_author, authors_json, abstract, journal, domain, collection_path, collections_json)
+    VALUES (new.rowid, new.zotero_key, new.citation_key, new.title, new.first_author, new.authors_json, new.abstract, new.journal, new.domain, new.collection_path, new.collections_json);
+END;"#;
+
+fn now_utc_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    format_unix_iso_utc(secs)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Deterministic canonical JSON string matching Python `json.dumps(v, sort_keys=True, ensure_ascii=False)`.
+fn write_canonical_py_json(val: &Value, out: &mut String) {
+    match val {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            if let Ok(enc) = serde_json::to_string(s) {
+                out.push_str(&enc);
+            } else {
+                out.push_str("\"\"");
+            }
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_canonical_py_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if let Ok(enc) = serde_json::to_string(k) {
+                    out.push_str(&enc);
+                } else {
+                    out.push_str("\"\"");
+                }
+                out.push_str(": ");
+                write_canonical_py_json(&map[*k], out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+pub fn compute_index_hash(items: &[Value]) -> String {
+    let mut sorted: Vec<&Value> = items.iter().collect();
+    sorted.sort_by(|a, b| {
+        let ka = a.get("zotero_key").and_then(Value::as_str).unwrap_or("");
+        let kb = b.get("zotero_key").and_then(Value::as_str).unwrap_or("");
+        ka.cmp(kb)
+    });
+    let mut buf = String::with_capacity(items.len().saturating_mul(256).max(64));
+    buf.push('[');
+    for (i, item) in sorted.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        write_canonical_py_json(item, &mut buf);
+    }
+    buf.push(']');
+    sha256_hex(buf.as_bytes())
+}
+
+pub fn read_formal_library_envelope(vault: &Path) -> Option<(Vec<Value>, String, PathBuf)> {
+    let engine = resolve_engine_dir(vault);
+    let idx_path = engine.join("indexes").join("formal-library.json");
+    if !idx_path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&idx_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    match val {
+        Value::Array(items) => Some((items, String::new(), idx_path)),
+        Value::Object(obj) => {
+            let items = obj
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let generated_at = obj
+                .get("generated_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Some((items, generated_at, idx_path))
+        }
+        _ => None,
+    }
+}
+
+pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA_DDL)?;
+    // Additive column upgrades for older v7 databases.
+    let existing_ocr_cols = table_columns(conn, "ocr_catalog");
+    for (col_name, col_def) in [
+        ("ocr_engine_version", "TEXT NOT NULL DEFAULT ''"),
+        ("stage_versions_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("signal_flags", "INTEGER NOT NULL DEFAULT 0"),
+        ("upgrade_error_class", "TEXT NOT NULL DEFAULT ''"),
+        ("upgrade_error_code", "TEXT NOT NULL DEFAULT ''"),
+        ("upgrade_error_msg", "TEXT NOT NULL DEFAULT ''"),
+        ("upgrade_failed_sig", "TEXT NOT NULL DEFAULT ''"),
+        ("plan_facts_json", "TEXT NOT NULL DEFAULT ''"),
+        ("upgrade_retry_count", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !existing_ocr_cols.iter().any(|c| c == col_name) {
+            let _ = conn.execute(
+                &format!("ALTER TABLE ocr_catalog ADD COLUMN {col_name} {col_def}"),
+                [],
+            );
+        }
+    }
+    let existing_ann_cols = table_columns(conn, "paper_annotations");
+    for (col_name, col_def) in [
+        ("author", "TEXT NOT NULL DEFAULT 'user'"),
+        ("lens", "TEXT NOT NULL DEFAULT ''"),
+        ("grounding_tier", "TEXT NOT NULL DEFAULT 'manual'"),
+        ("style_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ] {
+        if !existing_ann_cols.iter().any(|c| c == col_name) {
+            let _ = conn.execute(
+                &format!("ALTER TABLE paper_annotations ADD COLUMN {col_name} {col_def}"),
+                [],
+            );
+        }
+    }
+    conn.execute_batch(PAPERS_AI_TRIGGER)?;
+    conn.execute_batch(PAPERS_AD_TRIGGER)?;
+    conn.execute_batch(PAPERS_AU_TRIGGER)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+        [CURRENT_SCHEMA_VERSION.to_string()],
+    )?;
+    Ok(())
+}
+
+fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| r.get::<_, String>(1))
+        .ok()
+        .map(|it| it.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+fn get_schema_version(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'schema_version'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|s| s.parse::<i64>().ok())
+    .unwrap_or(0)
+}
+
+fn str_field(v: &Value, key: &str) -> String {
+    match v.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn compute_lifecycle(entry: &Value) -> &'static str {
+    let has_pdf = entry.get("has_pdf").and_then(Value::as_bool).unwrap_or(false);
+    let ocr_status = entry
+        .get("ocr_status")
+        .and_then(Value::as_str)
+        .unwrap_or("pending");
+    let deep_status = entry
+        .get("deep_reading_status")
+        .and_then(Value::as_str)
+        .unwrap_or("pending");
+    if !has_pdf {
+        "indexed"
+    } else if ocr_status == "done" {
+        if deep_status == "done" {
+            "deep_read_done"
+        } else {
+            "fulltext_ready"
+        }
+    } else {
+        "pdf_ready"
+    }
+}
+
+fn compute_maturity(entry: &Value) -> (i64, &'static str) {
+    let has_pdf = entry.get("has_pdf").and_then(Value::as_bool).unwrap_or(false);
+    let ocr_done = entry
+        .get("ocr_status")
+        .and_then(Value::as_str)
+        .unwrap_or("pending")
+        == "done";
+    let deep_done = compute_lifecycle(entry) == "deep_read_done";
+    if !has_pdf {
+        (1, "Indexed")
+    } else if !ocr_done {
+        (2, "PDF Ready")
+    } else if !deep_done {
+        (3, "Fulltext Ready")
+    } else {
+        (4, "Deep Read")
+    }
+}
+
+fn compute_next_step(entry: &Value) -> &'static str {
+    let has_pdf = entry.get("has_pdf").and_then(Value::as_bool).unwrap_or(false);
+    let ocr_status = entry
+        .get("ocr_status")
+        .and_then(Value::as_str)
+        .unwrap_or("pending");
+    let deep_status = entry
+        .get("deep_reading_status")
+        .and_then(Value::as_str)
+        .unwrap_or("pending");
+    if matches!(ocr_status, "failed" | "blocked" | "done_incomplete") {
+        return "ocr";
+    }
+    if !has_pdf {
+        return "sync";
+    }
+    if matches!(ocr_status, "pending" | "nopdf") {
+        return "ocr";
+    }
+    if ocr_status == "processing" {
+        return "ready";
+    }
+    if str_field(entry, "note_path").is_empty()
+        || str_field(entry, "main_note_path").is_empty()
+        || str_field(entry, "ai_path").is_empty()
+    {
+        return "sync";
+    }
+    if ocr_status == "done" && deep_status == "pending" {
+        return "/pf-deep";
+    }
+    "ready"
+}
+
+fn resolve_ocr_artifact(ocr_dir: &Path, filename: &str) -> Option<PathBuf> {
+    for rel in ["derived", "structure"] {
+        let candidate = ocr_dir.join(rel).join(filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let flat = ocr_dir.join(filename);
+    if flat.is_file() {
+        return Some(flat);
+    }
+    None
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4dbf}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{3040}'..='\u{30ff}'
+            | '\u{ac00}'..='\u{d7af}'
+    )
+}
+
+fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut cjk = 0usize;
+    let mut other = 0usize;
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    if cjk == 0 {
+        other / 4
+    } else {
+        ((cjk as f64) * 1.3 + (other as f64) / 4.0) as usize
+    }
+}
+
+struct BodyUnitRow {
+    unit_id: String,
+    paper_id: String,
+    section_path: String,
+    section_path_json: String,
+    section_level: i64,
+    section_title: String,
+    node_id: String,
+    unit_text: String,
+    part_ordinal: i64,
+    page_span_json: String,
+    block_span_json: String,
+    token_estimate: i64,
+    indexable: i64,
+}
+
+fn extract_body_units_from_blocks(paper_id: &str, blocks_path: &Path) -> Vec<BodyUnitRow> {
+    let Ok(raw) = fs::read_to_string(blocks_path) else {
+        return Vec::new();
+    };
+    let mut groups: BTreeMap<String, Vec<(String, i64, String)>> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut seen_sections: HashSet<String> = HashSet::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(b) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let role = b
+            .get("role")
+            .or_else(|| b.get("role_candidate"))
+            .and_then(Value::as_str)
+            .unwrap_or("text")
+            .to_ascii_lowercase();
+        if matches!(role.as_str(), "reference_item" | "reference_heading") {
+            continue;
+        }
+        let text = b.get("text").and_then(Value::as_str).unwrap_or("").trim();
+        if text.is_empty() {
+            continue;
+        }
+        let section_path = b
+            .get("section_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Body")
+            .to_string();
+        let page = b.get("page").and_then(Value::as_i64).unwrap_or(0);
+        let bid = match b.get("block_id") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        };
+        let bkey = if !bid.is_empty() && page > 0 {
+            format!("p{page}:{bid}")
+        } else {
+            bid
+        };
+        if seen_sections.insert(section_path.clone()) {
+            order.push(section_path.clone());
+        }
+        groups
+            .entry(section_path)
+            .or_default()
+            .push((bkey, page, text.to_string()));
+    }
+
+    let mut units = Vec::new();
+    for section_path in order {
+        let Some(entries) = groups.remove(&section_path) else {
+            continue;
+        };
+        let segs: Vec<&str> = section_path
+            .split(" > ")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let sec_level = segs.len().max(1) as i64;
+        let sec_title = segs.last().copied().unwrap_or(&section_path).to_string();
+        let sec_path_json =
+            serde_json::to_string(&segs).unwrap_or_else(|_| "[]".to_string());
+        let sec_hash = &sha256_hex(section_path.as_bytes())[..8];
+
+        let mut cur_texts: Vec<String> = Vec::new();
+        let mut cur_bids: Vec<String> = Vec::new();
+        let mut cur_pages: Vec<i64> = Vec::new();
+        let mut cur_toks = 0usize;
+        let mut part = 0i64;
+
+        let flush = |part: &mut i64,
+                     cur_texts: &mut Vec<String>,
+                     cur_bids: &mut Vec<String>,
+                     cur_pages: &mut Vec<i64>,
+                     cur_toks: &mut usize,
+                     units: &mut Vec<BodyUnitRow>| {
+            if cur_texts.is_empty() {
+                return;
+            }
+            let unit_text = cur_texts.join("\n\n");
+            let mut uniq_pages: Vec<i64> = cur_pages.iter().copied().filter(|&p| p > 0).collect();
+            uniq_pages.sort_unstable();
+            uniq_pages.dedup();
+            let toks = estimate_tokens(&unit_text).max(1) as i64;
+            units.push(BodyUnitRow {
+                unit_id: format!("{paper_id}:body:{sec_hash}:{part}"),
+                paper_id: paper_id.to_string(),
+                section_path: section_path.clone(),
+                section_path_json: sec_path_json.clone(),
+                section_level: sec_level,
+                section_title: sec_title.clone(),
+                node_id: format!("sec:{sec_hash}"),
+                unit_text,
+                part_ordinal: *part,
+                page_span_json: serde_json::to_string(&uniq_pages)
+                    .unwrap_or_else(|_| "[]".to_string()),
+                block_span_json: serde_json::to_string(cur_bids)
+                    .unwrap_or_else(|_| "[]".to_string()),
+                token_estimate: toks,
+                indexable: 1,
+            });
+            *part += 1;
+            cur_texts.clear();
+            cur_bids.clear();
+            cur_pages.clear();
+            *cur_toks = 0;
+        };
+
+        for (bkey, page, txt) in entries {
+            let btoks = estimate_tokens(&txt);
+            if cur_toks + btoks > DEFAULT_MAX_UNIT_TOKENS && !cur_texts.is_empty() {
+                flush(
+                    &mut part,
+                    &mut cur_texts,
+                    &mut cur_bids,
+                    &mut cur_pages,
+                    &mut cur_toks,
+                    &mut units,
+                );
+            }
+            if !bkey.is_empty() {
+                cur_bids.push(bkey);
+            }
+            if page > 0 {
+                cur_pages.push(page);
+            }
+            cur_toks += btoks;
+            cur_texts.push(txt);
+        }
+        flush(
+            &mut part,
+            &mut cur_texts,
+            &mut cur_bids,
+            &mut cur_pages,
+            &mut cur_toks,
+            &mut units,
+        );
+    }
+
+    units
+}
+
+struct ObjectUnitRow {
+    unit_id: String,
+    paper_id: String,
+    section_path: String,
+    object_kind: String,
+    object_label: String,
+    caption_text: String,
+    page_span_json: String,
+    token_estimate: i64,
+}
+
+fn extract_object_units(paper_id: &str, ocr_dir: &Path) -> Vec<ObjectUnitRow> {
+    let mut rows = Vec::new();
+    for (filename, kind, list_keys) in [
+        (
+            "figure_inventory.json",
+            "figure",
+            &["matched_figures", "figures", "items"][..],
+        ),
+        (
+            "table_inventory.json",
+            "table",
+            &["matched_tables", "tables", "items"][..],
+        ),
+    ] {
+        let Some(path) = resolve_ocr_artifact(ocr_dir, filename) else {
+            continue;
+        };
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let items: &[Value] = if let Some(arr) = val.as_array() {
+            arr.as_slice()
+        } else {
+            let mut found = &[][..];
+            for k in list_keys {
+                if let Some(arr) = val.get(*k).and_then(Value::as_array) {
+                    found = arr.as_slice();
+                    break;
+                }
+            }
+            found
+        };
+        for (idx, item) in items.iter().enumerate() {
+            let obj_id = item
+                .get("figure_id")
+                .or_else(|| item.get("table_id"))
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{kind}_{idx:03}"));
+            let label = item
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or(&obj_id)
+                .to_string();
+            let caption = item
+                .get("caption_text")
+                .or_else(|| item.get("caption"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if caption.is_empty() && label.is_empty() {
+                continue;
+            }
+            let page = item.get("page").and_then(Value::as_i64).unwrap_or(0);
+            let pages = if page > 0 { vec![page] } else { Vec::new() };
+            let toks = estimate_tokens(&caption) as i64;
+            rows.push(ObjectUnitRow {
+                unit_id: format!("{paper_id}:obj:{obj_id}"),
+                paper_id: paper_id.to_string(),
+                section_path: kind.to_string(),
+                object_kind: kind.to_string(),
+                object_label: label,
+                caption_text: caption,
+                page_span_json: serde_json::to_string(&pages).unwrap_or_else(|_| "[]".to_string()),
+                token_estimate: toks,
+            });
+        }
+    }
+    rows
+}
+
+fn read_ocr_catalog_row(
+    _paper_id: &str,
+    entry_ocr_status: &str,
+    ocr_dir: &Path,
+    now_iso: &str,
+) -> (String, i64, String, i64, i64, i64, String, String, String, String) {
+    let meta_path = ocr_dir.join("meta.json");
+    let meta = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let ocr_status = meta
+        .as_ref()
+        .and_then(|m| m.get("status").or_else(|| m.get("ocr_status")).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(entry_ocr_status)
+        .to_string();
+    let pipeline_version = meta
+        .as_ref()
+        .and_then(|m| m.get("pipeline_version").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let engine_version = meta
+        .as_ref()
+        .and_then(|m| {
+            m.get("ocr_engine_version")
+                .or_else(|| m.get("engine_version"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_string();
+    let result_json = resolve_ocr_artifact(ocr_dir, "result.json");
+    let result_sha = result_json
+        .as_ref()
+        .and_then(|p| fs::read(p).ok())
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_default();
+    let has_raw = i64::from(resolve_ocr_artifact(ocr_dir, "blocks.raw.jsonl").is_some());
+    let has_structured =
+        i64::from(resolve_ocr_artifact(ocr_dir, "blocks.structured.jsonl").is_some());
+    let has_fulltext = i64::from(resolve_ocr_artifact(ocr_dir, "fulltext.md").is_some());
+    let tier0_intact = i64::from(has_raw == 1 || result_json.is_some());
+    let salvage_action = if has_structured == 1 && has_fulltext == 1 {
+        "ok"
+    } else if has_raw == 1 {
+        "rebuild_derived"
+    } else if ocr_status == "done" {
+        "needs_review"
+    } else {
+        ""
+    }
+    .to_string();
+    (
+        ocr_status,
+        tier0_intact,
+        result_sha,
+        has_raw,
+        has_structured,
+        has_fulltext,
+        pipeline_version,
+        salvage_action,
+        engine_version,
+        now_iso.to_string(),
+    )
+}
+
+fn upsert_paper_and_children(
+    tx: &rusqlite::Transaction<'_>,
+    vault: &Path,
+    entry: &Value,
+    ocr_root: &Path,
+    now_iso: &str,
+) -> rusqlite::Result<(usize, usize, usize, usize, usize)> {
+    let key = str_field(entry, "zotero_key");
+    if key.is_empty() {
+        return Ok((0, 0, 0, 0, 0));
+    }
+    let authors_json = serde_json::to_string(entry.get("authors").unwrap_or(&json!([])))
+        .unwrap_or_else(|_| "[]".to_string());
+    let collections_json = serde_json::to_string(entry.get("collections").unwrap_or(&json!([])))
+        .unwrap_or_else(|_| "[]".to_string());
+    let has_pdf = i64::from(entry.get("has_pdf").and_then(Value::as_bool).unwrap_or(false));
+    let do_ocr = i64::from(entry.get("do_ocr").and_then(Value::as_bool).unwrap_or(false));
+    let analyze = i64::from(entry.get("analyze").and_then(Value::as_bool).unwrap_or(false));
+    let lifecycle = compute_lifecycle(entry);
+    let (maturity_level, maturity_name) = compute_maturity(entry);
+    let next_step = compute_next_step(entry);
+    let impact_factor: Option<f64> = match entry.get("impact_factor") {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    let ocr_status = str_field(entry, "ocr_status");
+    let ocr_status_eff = if ocr_status.is_empty() {
+        "pending".to_string()
+    } else {
+        ocr_status
+    };
+    let deep_status = str_field(entry, "deep_reading_status");
+    let deep_status_eff = if deep_status.is_empty() {
+        "pending".to_string()
+    } else {
+        deep_status
+    };
+    let title = str_field(entry, "title");
+    let citation_key = str_field(entry, "citation_key");
+    let doi = str_field(entry, "doi");
+    let pmid = str_field(entry, "pmid");
+    let first_author = str_field(entry, "first_author");
+    let note_path = str_field(entry, "note_path");
+    let main_note_path = {
+        let m = str_field(entry, "main_note_path");
+        if m.is_empty() {
+            note_path.clone()
+        } else {
+            m
+        }
+    };
+    let fulltext_path = str_field(entry, "fulltext_path");
+    let deep_md_path = str_field(entry, "deep_reading_md_path");
+
+    // Preserve FK integrity when replacing an existing papers row by deleting
+    // only derived child rows (NOT Tier-0 reading_log/annotations/memory_cards).
+    tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&key])?;
+    tx.execute("DELETE FROM paper_aliases WHERE paper_id = ?1", [&key])?;
+    tx.execute("DELETE FROM body_units WHERE paper_id = ?1", [&key])?;
+    tx.execute("DELETE FROM object_units WHERE paper_id = ?1", [&key])?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO papers (
+            zotero_key, citation_key, title, year, doi, pmid,
+            journal, first_author, authors_json, abstract, domain,
+            collection_path, collections_json,
+            has_pdf, do_ocr, analyze, ocr_status, deep_reading_status,
+            ocr_job_id, impact_factor,
+            lifecycle, maturity_level, maturity_name, next_step,
+            pdf_path, note_path, main_note_path, paper_root,
+            fulltext_path, ocr_md_path, ocr_json_path, ai_path,
+            deep_reading_md_path, updated_at
+        ) VALUES (
+            ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
+            ?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34
+        )",
+        params![
+            key,
+            citation_key,
+            title,
+            str_field(entry, "year"),
+            doi,
+            pmid,
+            str_field(entry, "journal"),
+            first_author,
+            authors_json,
+            str_field(entry, "abstract"),
+            str_field(entry, "domain"),
+            str_field(entry, "collection_path"),
+            collections_json,
+            has_pdf,
+            do_ocr,
+            analyze,
+            ocr_status_eff,
+            deep_status_eff,
+            str_field(entry, "ocr_job_id"),
+            impact_factor,
+            lifecycle,
+            maturity_level,
+            maturity_name,
+            next_step,
+            str_field(entry, "pdf_path"),
+            note_path,
+            main_note_path,
+            str_field(entry, "paper_root"),
+            fulltext_path,
+            str_field(entry, "ocr_md_path"),
+            str_field(entry, "ocr_json_path"),
+            str_field(entry, "ai_path"),
+            deep_md_path,
+            now_iso,
+        ],
+    )?;
+
+    // Assets
+    let mut assets_cnt = 0usize;
+    for (asset_type, field) in [
+        ("note", "note_path"),
+        ("main_note", "main_note_path"),
+        ("fulltext", "fulltext_path"),
+        ("deep_reading", "deep_reading_md_path"),
+    ] {
+        let rel = str_field(entry, field).replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
+        let abs = vault.join(&rel);
+        let exists = if abs.exists() {
+            if asset_type == "deep_reading" {
+                fs::read_to_string(&abs)
+                    .map(|s| i64::from(s.contains("## 🔍 精读")))
+                    .unwrap_or(0)
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO paper_assets (paper_id, asset_type, path, exists_on_disk)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![key, asset_type, rel, exists],
+        )?;
+        assets_cnt += 1;
+    }
+
+    // Aliases
+    let mut aliases_cnt = 0usize;
+    for (alias_type, raw_val) in [
+        ("zotero_key", key.as_str()),
+        ("citation_key", citation_key.as_str()),
+        ("doi", doi.as_str()),
+        ("pmid", pmid.as_str()),
+        ("title", title.as_str()),
+    ] {
+        let s = raw_val.trim();
+        if s.is_empty() {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO paper_aliases (paper_id, alias, alias_norm, alias_type)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![key, s, s.to_lowercase(), alias_type],
+        )?;
+        aliases_cnt += 1;
+    }
+
+    // OCR bundle units + ocr_catalog
+    let ocr_dir = ocr_root.join(&key);
+    let mut body_cnt = 0usize;
+    let mut obj_cnt = 0usize;
+    let mut catalog_cnt = 0usize;
+
+    if ocr_dir.is_dir() {
+        if let Some(blocks_path) = resolve_ocr_artifact(&ocr_dir, "blocks.structured.jsonl") {
+            let body_units = extract_body_units_from_blocks(&key, &blocks_path);
+            for u in &body_units {
+                tx.execute(
+                    "INSERT OR REPLACE INTO body_units (
+                        unit_id, paper_id, section_path, section_path_json,
+                        section_level, section_title, node_id, unit_text,
+                        unit_kind, part_ordinal, page_span_json, block_span_json,
+                        token_estimate, indexable, veto_reason, quality_hints_json
+                    ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'body',?9,?10,?11,?12,?13,'','[]')",
+                    params![
+                        u.unit_id,
+                        u.paper_id,
+                        u.section_path,
+                        u.section_path_json,
+                        u.section_level,
+                        u.section_title,
+                        u.node_id,
+                        u.unit_text,
+                        u.part_ordinal,
+                        u.page_span_json,
+                        u.block_span_json,
+                        u.token_estimate,
+                        u.indexable,
+                    ],
+                )?;
+            }
+            body_cnt = body_units.len();
+        }
+
+        let obj_units = extract_object_units(&key, &ocr_dir);
+        for o in &obj_units {
+            tx.execute(
+                "INSERT OR REPLACE INTO object_units (
+                    unit_id, paper_id, section_path, node_id, section_path_json,
+                    object_kind, object_label, caption_text, nearby_body_text,
+                    page_span_json, block_span_json, token_estimate, indexable,
+                    veto_reason, quality_hints_json
+                ) VALUES (?1,?2,?3,'','[]',?4,?5,?6,'',?7,'[]',?8,1,'','[]')",
+                params![
+                    o.unit_id,
+                    o.paper_id,
+                    o.section_path,
+                    o.object_kind,
+                    o.object_label,
+                    o.caption_text,
+                    o.page_span_json,
+                    o.token_estimate,
+                ],
+            )?;
+        }
+        obj_cnt = obj_units.len();
+
+        let (cat_status, tier0, res_sha, has_raw, has_struct, has_ft, pipe_ver, salvage, eng_ver, upd) =
+            read_ocr_catalog_row(&key, &ocr_status_eff, &ocr_dir, now_iso);
+        tx.execute(
+            "INSERT OR REPLACE INTO ocr_catalog (
+                zotero_key, ocr_status, tier0_truth_intact, result_json_sha256,
+                has_blocks_raw, has_blocks_structured, has_fulltext,
+                pipeline_version, salvage_action, derived_defects_json,
+                ocr_engine_version, stage_versions_json, signal_flags,
+                upgrade_error_class, upgrade_error_code, upgrade_error_msg,
+                upgrade_failed_sig, plan_facts_json, upgrade_retry_count, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'[]',?10,'{}',0,'','','','','',0,?11)",
+            params![
+                key,
+                cat_status,
+                tier0,
+                res_sha,
+                has_raw,
+                has_struct,
+                has_ft,
+                pipe_ver,
+                salvage,
+                eng_ver,
+                upd,
+            ],
+        )?;
+        catalog_cnt = 1;
+    }
+
+    Ok((assets_cnt, aliases_cnt, body_cnt, obj_cnt, catalog_cnt))
+}
+
+fn rebuild_fts_indexes(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute("INSERT INTO paper_fts(paper_fts) VALUES('rebuild')", [])?;
+    tx.execute(
+        "INSERT INTO body_units_fts(body_units_fts) VALUES('rebuild')",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Execute native `memory build` on `vault`.
+pub fn build_memory_db(vault: &Path, keys: Option<&[String]>) -> (i32, Value) {
+    let Some((items, generated_at, _idx_path)) = read_formal_library_envelope(vault) else {
+        return (
+            1,
+            pf_err(
+                "memory build",
+                "PATH_NOT_FOUND",
+                "Canonical index not found. Run paperforge sync --rebuild-index.",
+                json!({ "diagnostics": ["action.sync_rebuild_index_required"] }),
+                &["Run `paperforge sync --rebuild-index` first."],
+            ),
+        );
+    };
+
+    let target_items: Vec<Value> = if let Some(req_keys) = keys {
+        let canonical_keys: HashSet<String> = items
+            .iter()
+            .filter_map(|e| e.get("zotero_key").and_then(Value::as_str).map(ToOwned::to_owned))
+            .filter(|k| !k.is_empty())
+            .collect();
+        let mut unknown: Vec<String> = req_keys
+            .iter()
+            .filter(|k| !canonical_keys.contains(*k))
+            .cloned()
+            .collect();
+        unknown.sort();
+        unknown.dedup();
+        if !unknown.is_empty() {
+            return (
+                2,
+                pf_err(
+                    "memory build",
+                    "ACTION_SCOPE_INVALID",
+                    &format!("unknown paper keys: {unknown:?}"),
+                    json!({ "unknown_keys": unknown }),
+                    &[],
+                ),
+            );
+        }
+        let req_set: HashSet<&str> = req_keys.iter().map(String::as_str).collect();
+        items
+            .iter()
+            .filter(|e| {
+                e.get("zotero_key")
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| req_set.contains(k))
+            })
+            .cloned()
+            .collect()
+    } else {
+        items.clone()
+    };
+
+    let engine = resolve_engine_dir(vault);
+    let indexes_dir = engine.join("indexes");
+    if let Err(e) = fs::create_dir_all(&indexes_dir) {
+        return (
+            1,
+            pf_err(
+                "memory build",
+                "INTERNAL_ERROR",
+                &format!("Failed to create indexes directory: {e}"),
+                json!({}),
+                &[],
+            ),
+        );
+    }
+    let db_path = indexes_dir.join("paperforge.db");
+    let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+    let _lock = match acquire_advisory_lock(&lock_path, DB_WRITE_LOCK_TIMEOUT_MS) {
+        Ok(g) => g,
+        Err(e) => {
+            return (
+                1,
+                pf_err(
+                    "memory build",
+                    "DB_LOCK_TIMEOUT",
+                    &format!("Failed to acquire memory DB write lock: {e}"),
+                    json!({ "lock_path": lock_path.to_string_lossy() }),
+                    &[],
+                ),
+            );
+        }
+    };
+
+    let mut conn = match Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                1,
+                pf_err(
+                    "memory build",
+                    "INTERNAL_ERROR",
+                    &format!("Failed to open paperforge.db: {e}"),
+                    json!({ "db_path": db_path.to_string_lossy() }),
+                    &[],
+                ),
+            );
+        }
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
+    if let Err(e) = conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+    ) {
+        return (
+            1,
+            pf_err(
+                "memory build",
+                "INTERNAL_ERROR",
+                &format!("Failed to configure paperforge.db pragmas: {e}"),
+                json!({}),
+                &[],
+            ),
+        );
+    }
+    if let Err(e) = ensure_schema(&conn) {
+        return (
+            1,
+            pf_err(
+                "memory build",
+                "INTERNAL_ERROR",
+                &format!("Failed to initialize paperforge.db schema: {e}"),
+                json!({}),
+                &[],
+            ),
+        );
+    }
+
+    let ocr_root = engine.join("ocr");
+    let now_iso = now_utc_iso();
+    let canonical_hash = compute_index_hash(&items);
+
+    let tx = match conn.transaction() {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                1,
+                pf_err(
+                    "memory build",
+                    "INTERNAL_ERROR",
+                    &format!("Failed to begin transaction: {e}"),
+                    json!({}),
+                    &[],
+                ),
+            );
+        }
+    };
+
+    let mut assets_indexed = 0usize;
+    let mut aliases_indexed = 0usize;
+    let mut body_units_indexed = 0usize;
+    let mut object_units_built = 0usize;
+    let mut ocr_catalog_indexed = 0usize;
+    let mut successful_keys = Vec::new();
+    let mut deleted_keys = Vec::new();
+
+    if let Err(e) = (|| -> rusqlite::Result<()> {
+        // Temporarily pause FK checks while refreshing papers rows so existing
+        // Tier-0 rows referencing surviving zotero_keys are never cascaded/blocked.
+        tx.execute_batch("PRAGMA foreign_keys=OFF;")?;
+
+        if keys.is_none() {
+            let live_keys: HashSet<String> = items
+                .iter()
+                .filter_map(|e| e.get("zotero_key").and_then(Value::as_str).map(ToOwned::to_owned))
+                .filter(|k| !k.is_empty())
+                .collect();
+            let existing_keys: Vec<String> = {
+                let mut stmt = tx.prepare("SELECT zotero_key FROM papers")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for old_key in existing_keys {
+                if !live_keys.contains(&old_key) {
+                    tx.execute("DELETE FROM paper_assets WHERE paper_id = ?1", [&old_key])?;
+                    tx.execute("DELETE FROM paper_aliases WHERE paper_id = ?1", [&old_key])?;
+                    tx.execute("DELETE FROM body_units WHERE paper_id = ?1", [&old_key])?;
+                    tx.execute("DELETE FROM object_units WHERE paper_id = ?1", [&old_key])?;
+                    tx.execute("DELETE FROM ocr_catalog WHERE zotero_key = ?1", [&old_key])?;
+                    tx.execute("DELETE FROM papers WHERE zotero_key = ?1", [&old_key])?;
+                    deleted_keys.push(old_key);
+                }
+            }
+        }
+
+        for entry in &target_items {
+            let k = str_field(entry, "zotero_key");
+            if k.is_empty() {
+                continue;
+            }
+            let (a, al, b, o, c) =
+                upsert_paper_and_children(&tx, vault, entry, &ocr_root, &now_iso)?;
+            assets_indexed += a;
+            aliases_indexed += al;
+            body_units_indexed += b;
+            object_units_built += o;
+            ocr_catalog_indexed += c;
+            successful_keys.push(k);
+        }
+
+        rebuild_fts_indexes(&tx)?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?1)",
+            [CURRENT_SCHEMA_VERSION.to_string()],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('paperforge_version', ?1)",
+            [PF_VERSION],
+        )?;
+        if keys.is_none() {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_full_build_at', ?1)",
+                [&now_iso],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_hash', ?1)",
+                [&canonical_hash],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('canonical_index_generated_at', ?1)",
+                [&generated_at],
+            )?;
+        }
+        tx.execute_batch("PRAGMA foreign_keys=ON;")?;
+        Ok(())
+    })() {
+        return (
+            1,
+            pf_err(
+                "memory build",
+                "INTERNAL_ERROR",
+                &format!("Failed to populate paperforge.db: {e}"),
+                json!({ "db_path": db_path.to_string_lossy() }),
+                &[],
+            ),
+        );
+    }
+
+    let papers_total: i64 = tx
+        .query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0))
+        .unwrap_or(0);
+    if let Err(e) = tx.commit() {
+        return (
+            1,
+            pf_err(
+                "memory build",
+                "INTERNAL_ERROR",
+                &format!("Failed to commit paperforge.db transaction: {e}"),
+                json!({}),
+                &[],
+            ),
+        );
+    }
+
+    let key_refs: Vec<&str> = successful_keys.iter().map(String::as_str).collect();
+    bump_vault_state_seq(vault, "memory.build", &key_refs);
+
+    let data = json!({
+        "db_path": db_path.to_string_lossy(),
+        "papers_indexed": papers_total,
+        "assets_indexed": assets_indexed,
+        "aliases_indexed": aliases_indexed,
+        "body_units_indexed": body_units_indexed,
+        "body_units_built": body_units_indexed,
+        "object_units_built": object_units_built,
+        "ocr_catalog_indexed": ocr_catalog_indexed,
+        "schema_version": CURRENT_SCHEMA_VERSION.to_string(),
+        "hash_match": true,
+        "successful_keys": successful_keys,
+        "deleted": deleted_keys,
+        "failed": [],
+        "engine": "rust-native",
+    });
+    (0, pf_ok("memory build", data))
+}
+
+/// Execute native `memory status` on `vault`.
+pub fn get_memory_status(vault: &Path) -> (i32, Value) {
+    let engine = resolve_engine_dir(vault);
+    let db_path = engine.join("indexes").join("paperforge.db");
+    let db_exists = db_path.is_file();
+
+    let (paper_count_index, index_hash) = match read_formal_library_envelope(vault) {
+        Some((items, _, _)) => (items.len() as i64, compute_index_hash(&items)),
+        None => (0, String::new()),
+    };
+
+    if !db_exists {
+        return (
+            0,
+            pf_ok(
+                "memory status",
+                json!({
+                    "db_exists": false,
+                    "schema_ok": false,
+                    "fresh": false,
+                    "hash_match": false,
+                    "count_match": false,
+                    "paper_count_db": 0,
+                    "paper_count_index": paper_count_index,
+                    "needs_rebuild": true,
+                    "last_full_build": "",
+                    "schema_version": Value::Null,
+                    "fts_ok": false,
+                }),
+            ),
+        );
+    }
+
+    let Some(conn) = open_readonly_db(&db_path) else {
+        return (
+            0,
+            pf_ok(
+                "memory status",
+                json!({
+                    "db_exists": true,
+                    "schema_ok": false,
+                    "fresh": false,
+                    "hash_match": false,
+                    "count_match": false,
+                    "paper_count_db": 0,
+                    "paper_count_index": paper_count_index,
+                    "needs_rebuild": true,
+                    "locked": true,
+                    "last_full_build": "",
+                    "schema_version": Value::Null,
+                    "fts_ok": false,
+                }),
+            ),
+        );
+    };
+
+    let schema_ver = get_schema_version(&conn);
+    let schema_ok = schema_ver == CURRENT_SCHEMA_VERSION;
+    let paper_count_db: i64 = if table_exists(&conn, "papers") {
+        conn.query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let stored_hash: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'canonical_index_hash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    let last_full_build: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key IN ('last_full_build_at', 'last_full_build') \
+             ORDER BY CASE key WHEN 'last_full_build_at' THEN 0 ELSE 1 END LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    let fts_ok = conn
+        .query_row("SELECT zotero_key FROM paper_fts LIMIT 1", [], |_| Ok(()))
+        .is_ok()
+        || table_exists(&conn, "paper_fts");
+    let hash_match = !index_hash.is_empty() && stored_hash == index_hash;
+    let count_match = paper_count_db == paper_count_index;
+    let fresh = schema_ok && count_match && hash_match;
+
+    (
+        0,
+        pf_ok(
+            "memory status",
+            json!({
+                "db_exists": true,
+                "schema_ok": schema_ok,
+                "fresh": fresh,
+                "hash_match": hash_match,
+                "count_match": count_match,
+                "paper_count_db": paper_count_db,
+                "paper_count_index": paper_count_index,
+                "needs_rebuild": !fresh,
+                "last_full_build": last_full_build,
+                "schema_version": if schema_ver > 0 { json!(schema_ver) } else { Value::Null },
+                "fts_ok": fts_ok,
+            }),
+        ),
+    )
+}
+
+/// CLI fast-path for `paperforge memory build [--json] [--key K...]` and
+/// `paperforge memory status [--json]`.
+/// Returns `None` for `--embed`, `restore-backup`, or any unhandled flag so
+/// Python continues to handle those seamlessly.
+pub fn try_handle_memory_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
+    if argv.first().map(String::as_str) != Some("memory") {
+        return None;
+    }
+    let sub = argv.get(1).map(String::as_str)?;
+    match sub {
+        "build" => {
+            let mut json_out = false;
+            let mut keys: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < argv.len() {
+                let arg = argv[i].as_str();
+                match arg {
+                    "--json" => json_out = true,
+                    "--key" => {
+                        let k = argv.get(i + 1)?.trim();
+                        if !k.is_empty() {
+                            keys.push(k.to_string());
+                        }
+                        i += 1;
+                    }
+                    s if s.starts_with("--key=") => {
+                        let k = s.strip_prefix("--key=")?.trim();
+                        if !k.is_empty() {
+                            keys.push(k.to_string());
+                        }
+                    }
+                    // Exotic / embedding flags fall through to Python.
+                    _ => return None,
+                }
+                i += 1;
+            }
+            let keys_opt = if keys.is_empty() {
+                None
+            } else {
+                Some(keys.as_slice())
+            };
+            let (rc, payload) = build_memory_db(vault, keys_opt);
+            if json_out {
+                Some((rc, format!("{payload}\n"), String::new()))
+            } else if rc == 0 {
+                Some((
+                    0,
+                    format!("Memory built: {}\n", payload["data"]),
+                    String::new(),
+                ))
+            } else {
+                let msg = payload["error"]["message"]
+                    .as_str()
+                    .unwrap_or("memory build failed");
+                Some((rc, String::new(), format!("Error: {msg}\n")))
+            }
+        }
+        "status" => {
+            let mut json_out = false;
+            for arg in &argv[2..] {
+                if arg == "--json" {
+                    json_out = true;
+                } else {
+                    return None;
+                }
+            }
+            if !json_out {
+                return None;
+            }
+            let (rc, payload) = get_memory_status(vault);
+            Some((rc, format!("{payload}\n"), String::new()))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query_ops::try_handle_search_cli;
+
+    fn make_temp_vault(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pf-index-ops-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(dir.join(".paperforge").join("indexes")).unwrap();
+        fs::write(
+            dir.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn memory_build_indexes_library_and_ocr_bundles_then_search_finds_them() {
+        let vault = make_temp_vault("build-and-search");
+        let idx_path = vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("formal-library.json");
+        let envelope = json!({
+            "schema_version": "2",
+            "generated_at": "2026-12-21T00:00:00+00:00",
+            "paper_count": 1,
+            "items": [
+                {
+                    "zotero_key": "IDX001",
+                    "citation_key": "smith2026",
+                    "title": "Deep Radiomics for Glioblastoma Survival",
+                    "year": "2026",
+                    "doi": "10.1000/test.idx001",
+                    "journal": "Radiology AI",
+                    "first_author": "Alice Smith",
+                    "authors": ["Alice Smith", "Bob Jones"],
+                    "abstract": "Transformer radiomics predicts survival with AUC 0.91.",
+                    "domain": "Neuro",
+                    "collection_path": "Neuro/Glioma",
+                    "collections": ["Neuro/Glioma"],
+                    "has_pdf": true,
+                    "do_ocr": true,
+                    "analyze": false,
+                    "ocr_status": "done",
+                    "deep_reading_status": "pending",
+                    "note_path": "Resources/Literature/Neuro/IDX001 - Deep/IDX001 - Deep.md",
+                    "main_note_path": "Resources/Literature/Neuro/IDX001 - Deep/IDX001 - Deep.md",
+                    "ai_path": "Resources/Literature/Neuro/IDX001 - Deep/ai/"
+                }
+            ]
+        });
+        fs::write(&idx_path, serde_json::to_string_pretty(&envelope).unwrap()).unwrap();
+
+        // Seed OCR derived/ bundle (takes priority over structure/ and root)
+        let derived = vault
+            .join(".paperforge")
+            .join("ocr")
+            .join("IDX001")
+            .join("derived");
+        fs::create_dir_all(&derived).unwrap();
+        let blocks = [
+            json!({"block_id": "b1", "page": 1, "role": "text", "text": "Validation cohort achieved sensitivity 94.2%.", "section_path": "Results"}),
+            json!({"block_id": "b2", "page": 5, "role": "reference_item", "text": "Excluded citation line.", "section_path": "References"}),
+        ];
+        fs::write(
+            derived.join("blocks.structured.jsonl"),
+            blocks
+                .iter()
+                .map(|b| serde_json::to_string(b).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        fs::write(
+            derived.join("figure_inventory.json"),
+            serde_json::to_string(&json!({
+                "matched_figures": [
+                    {"figure_id": "figure_001", "label": "Fig 1", "page": 2, "caption_text": "Kaplan-Meier survival curve."}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(derived.join("fulltext.md"), "# Deep Radiomics\n").unwrap();
+
+        let (rc, out, err) = try_handle_memory_cli(
+            &vault,
+            &["memory".into(), "build".into(), "--json".into()],
+        )
+        .expect("memory build handled natively");
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let resp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["command"], "memory build");
+        assert_eq!(resp["data"]["papers_indexed"], 1);
+        assert_eq!(resp["data"]["body_units_indexed"], 1);
+        assert_eq!(resp["data"]["object_units_built"], 1);
+        assert_eq!(resp["data"]["ocr_catalog_indexed"], 1);
+
+        // Search immediately finds the indexed paper via FTS5.
+        let (src, sout, _) = try_handle_search_cli(
+            &vault,
+            &["search".into(), "Glioblastoma".into(), "--json".into()],
+            false,
+        )
+        .expect("search handled natively");
+        assert_eq!(src, 0);
+        let sresp: Value = serde_json::from_str(&sout).unwrap();
+        assert_eq!(sresp["ok"], true);
+        assert_eq!(sresp["data"]["count"], 1);
+        assert_eq!(sresp["data"]["matches"][0]["zotero_key"], "IDX001");
+        assert_eq!(sresp["data"]["matches"][0]["fulltext_available"], true);
+
+        // Status reports fresh and FTS ok.
+        let (strc, stout, _) = try_handle_memory_cli(
+            &vault,
+            &["memory".into(), "status".into(), "--json".into()],
+        )
+        .expect("memory status handled natively");
+        assert_eq!(strc, 0);
+        let stresp: Value = serde_json::from_str(&stout).unwrap();
+        assert_eq!(stresp["data"]["fresh"], true);
+        assert_eq!(stresp["data"]["schema_version"], 7);
+        assert_eq!(stresp["data"]["fts_ok"], true);
+
+        // Exotic --embed flag falls through cleanly to Python.
+        assert!(try_handle_memory_cli(
+            &vault,
+            &["memory".into(), "build".into(), "--embed".into(), "--json".into()],
+        )
+        .is_none());
+
+        // Scoped unknown key exits 2 with ACTION_SCOPE_INVALID.
+        let (urc, uout, _) = try_handle_memory_cli(
+            &vault,
+            &[
+                "memory".into(),
+                "build".into(),
+                "--key".into(),
+                "MISSING".into(),
+                "--json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(urc, 2);
+        let uresp: Value = serde_json::from_str(&uout).unwrap();
+        assert_eq!(uresp["error"]["code"], "ACTION_SCOPE_INVALID");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+}

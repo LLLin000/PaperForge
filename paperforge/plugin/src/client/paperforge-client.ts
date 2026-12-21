@@ -391,6 +391,223 @@ export interface NativeEmbedStatusDto {
   [key: string]: unknown;
 }
 
+export interface NativeEmbedSearchOptions {
+  db?: string;
+  mode?: "hybrid" | "vector" | "bm25" | string;
+  docId?: string;
+  kind?: string;
+  modelDir?: string;
+  model?: string;
+  provider?: string;
+  baseUrl?: string;
+  dim?: number;
+  limit?: number;
+  offset?: number;
+  maxPerDoc?: number;
+  rewrite?: boolean;
+  rerank?: boolean;
+  timeoutMs?: number;
+}
+
+export interface NativeEmbedHitDto {
+  doc_id: string;
+  unit_id: string;
+  kind: string;
+  section_path: string;
+  page?: number | null;
+  block_id?: string | null;
+  text: string;
+  score: number;
+  evidence_confidence?: number;
+  rrf_score?: number;
+  bm25_score?: number;
+  vec_score?: number;
+  bm25_rank?: number | null;
+  body_vec_rank?: number | null;
+  object_vec_rank?: number | null;
+  channels?: string[];
+  query_intent?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface NativeEmbedSearchResultDto {
+  query: string;
+  mode: string;
+  expanded_variants: string[];
+  hits: NativeEmbedHitDto[];
+  duration_ms?: number;
+  duration_us?: number;
+  mode_requested?: string;
+  mode_effective?: string;
+}
+
+export interface NativeEmbedIndexOptions {
+  db?: string;
+  units?: Array<Record<string, unknown>>;
+  input?: string;
+  modelDir?: string;
+  model?: string;
+  provider?: string;
+  baseUrl?: string;
+  dim?: number;
+  batchSize?: number;
+  timeoutMs?: number;
+}
+
+export interface NativeEmbedIndexResultDto {
+  docs_total?: number;
+  docs_updated?: number;
+  units_input?: number;
+  units_inserted?: number;
+  units_updated?: number;
+  units_skipped?: number;
+  units_removed?: number;
+  provider?: string;
+  model?: string;
+  dimension?: number;
+  duration_ms?: number;
+  duration_us?: number;
+  [key: string]: unknown;
+}
+
+export interface NativeEmbedRelationsOptions {
+  db?: string;
+  limit?: number;
+  timeoutMs?: number;
+}
+
+export interface NativeEmbedRelationHitDto {
+  doc_id: string;
+  score: number;
+  unit_count?: number;
+  [key: string]: unknown;
+}
+
+export interface NativeEmbedRelationsResultDto {
+  doc_id: string;
+  relations: NativeEmbedRelationHitDto[];
+  duration_ms?: number;
+  duration_us?: number;
+}
+
+function unwrapNativeEmbedEnvelope(raw: string): {
+  payload: Record<string, unknown>;
+  metrics: Record<string, unknown>;
+} | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const top = parsed as Record<string, unknown>;
+  if (top.ok === false || top.status === "failed") return null;
+
+  // Unwrap daemon envelope: { ok: true, data: <embed RunResult> }
+  const outer =
+    top.ok === true &&
+    top.data &&
+    typeof top.data === "object" &&
+    !Array.isArray(top.data)
+      ? (top.data as Record<string, unknown>)
+      : top;
+  if (outer.ok === false || outer.status === "failed") return null;
+
+  const metrics =
+    outer.metrics &&
+    typeof outer.metrics === "object" &&
+    !Array.isArray(outer.metrics)
+      ? (outer.metrics as Record<string, unknown>)
+      : {};
+
+  // Unwrap embed RunResult envelope: { status: "succeeded", data: {...}, metrics: {...} }
+  const payload =
+    outer.data && typeof outer.data === "object" && !Array.isArray(outer.data)
+      ? (outer.data as Record<string, unknown>)
+      : outer;
+
+  return { payload, metrics };
+}
+
+function normalizeEvidenceType(kind: unknown): EvidenceType {
+  const k = String(kind ?? "body").toLowerCase();
+  if (k === "figure" || k === "table" || k === "object") return k;
+  return "body";
+}
+
+function mapNativeEmbedHitToEvidence(
+  hit: NativeEmbedHitDto
+): EvidenceResultDto {
+  const meta =
+    hit.metadata &&
+    typeof hit.metadata === "object" &&
+    !Array.isArray(hit.metadata)
+      ? hit.metadata
+      : {};
+  const str = (v: unknown): string | undefined =>
+    typeof v === "string" && v.length > 0 ? v : undefined;
+  const page =
+    typeof hit.page === "number" && Number.isFinite(hit.page) ? hit.page : null;
+  const sectionPath =
+    typeof hit.section_path === "string" ? hit.section_path : "";
+  const structurePath = sectionPath
+    ? sectionPath
+        .split(/\s*(?:>|\/)\s*/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined;
+  const score =
+    typeof hit.score === "number" && Number.isFinite(hit.score) ? hit.score : 0;
+
+  return {
+    paper_id: hit.doc_id,
+    zotero_key: str(meta.zotero_key) ?? hit.doc_id,
+    unit_id: hit.unit_id,
+    evidence_type: normalizeEvidenceType(hit.kind),
+    title: str(meta.title),
+    first_author: str(meta.first_author),
+    year:
+      typeof meta.year === "string" || typeof meta.year === "number"
+        ? meta.year
+        : undefined,
+    journal: str(meta.journal),
+    domain: str(meta.domain),
+    text: hit.text,
+    caption_text: str(meta.caption_text),
+    object_label: str(meta.object_label),
+    section_title: sectionPath || undefined,
+    heading: sectionPath || undefined,
+    structure_path: structurePath,
+    page_span: page !== null ? [page] : undefined,
+    source_block_ids: hit.block_id ? [hit.block_id] : undefined,
+    score,
+    main_note_path: str(meta.main_note_path),
+    note_path: str(meta.note_path),
+    has_pdf: typeof meta.has_pdf === "boolean" ? meta.has_pdf : undefined,
+    retrieval_scores: {
+      final_score: score,
+      rrf_score: typeof hit.rrf_score === "number" ? hit.rrf_score : 0,
+      bm25_score: typeof hit.bm25_score === "number" ? hit.bm25_score : 0,
+      vec_score: typeof hit.vec_score === "number" ? hit.vec_score : 0,
+      body_vec_score: 0,
+      object_vec_score: 0,
+      channels: Array.isArray(hit.channels)
+        ? hit.channels.map((c) => String(c))
+        : [],
+      query_intent:
+        typeof hit.query_intent === "string" ? hit.query_intent : "",
+    },
+    ...(meta.status &&
+    typeof meta.status === "object" &&
+    !Array.isArray(meta.status)
+      ? { status: meta.status as EvidenceQualityStatusDto }
+      : {}),
+  };
+}
+
 export interface BasePaperRowDto {
   zotero_key: string;
   citation_key?: string;
@@ -3920,6 +4137,38 @@ export class PaperForgeClient {
         cacheKey,
         30000,
         async () => {
+          // Warm native Model2Vec+FTS5 fast path when Python-only filters are not requested.
+          if (
+            !deep &&
+            !paper &&
+            !domain &&
+            cleanQuery &&
+            typeof this._transport.rpc === "function"
+          ) {
+            const native = await this.nativeEmbedSearch(cleanQuery, {
+              limit,
+              offset: offset > 0 ? offset : undefined,
+              kind: evidenceType !== "all" ? evidenceType : undefined,
+              rewrite: expand,
+              mode: "hybrid",
+            });
+            if (native && native.hits.length > 0) {
+              const effMode = native.mode_effective ?? native.mode;
+              const isBm25Only = effMode === "bm25";
+              return {
+                matches: native.hits.map(mapNativeEmbedHitToEvidence),
+                meta: {
+                  runtimeVersion: "native-embed",
+                  crosslingualRetrieval: !isBm25Only,
+                  degraded: isBm25Only,
+                  ...(isBm25Only
+                    ? { degradedReason: "bm25_only_fallback" }
+                    : {}),
+                } satisfies RetrievalMetaDto,
+              };
+            }
+          }
+
           const argv = ["retrieve", cleanQuery, "--limit", String(limit)];
           if (offset > 0) argv.push("--offset", String(offset));
           if (deep) argv.push("--deep");
@@ -5291,6 +5540,215 @@ export class PaperForgeClient {
           typeof candidate.running === "boolean"
             ? candidate.running
             : undefined,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Run warm hybrid/vector/BM25 search via `native.embed.search` RPC.
+   * Returns `null` cleanly when unavailable, unsupported, or failing.
+   */
+  async nativeEmbedSearch(
+    query: string,
+    opts: NativeEmbedSearchOptions = {}
+  ): Promise<NativeEmbedSearchResultDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const cleanQuery = String(query ?? "").trim();
+    if (!cleanQuery) return null;
+    const payload: Record<string, unknown> = {
+      op: "native.embed.search",
+      query: cleanQuery,
+    };
+    if (opts.db) payload.db = opts.db;
+    if (opts.mode) payload.mode = opts.mode;
+    if (opts.docId) payload.doc_id = opts.docId;
+    if (opts.kind) payload.kind = opts.kind;
+    if (opts.modelDir) payload.model_dir = opts.modelDir;
+    if (opts.model) payload.model = opts.model;
+    if (opts.provider) payload.provider = opts.provider;
+    if (opts.baseUrl) payload.base_url = opts.baseUrl;
+    if (typeof opts.dim === "number") payload.dim = opts.dim;
+    if (typeof opts.limit === "number") payload.limit = opts.limit;
+    if (typeof opts.offset === "number") payload.offset = opts.offset;
+    if (typeof opts.maxPerDoc === "number")
+      payload.max_per_doc = opts.maxPerDoc;
+    if (typeof opts.rewrite === "boolean") payload.rewrite = opts.rewrite;
+    if (typeof opts.rerank === "boolean") payload.rerank = opts.rerank;
+    try {
+      const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 8000);
+      const unwrapped = unwrapNativeEmbedEnvelope(raw);
+      if (!unwrapped) {
+        return null;
+      }
+      const rawHits = unwrapped.payload.hits;
+      if (!Array.isArray(rawHits)) {
+        return null;
+      }
+      const { payload: data, metrics } = unwrapped;
+      const hits: NativeEmbedHitDto[] = rawHits
+        .filter((h): h is Record<string, unknown> =>
+          Boolean(h && typeof h === "object" && !Array.isArray(h))
+        )
+        .map((h) => ({
+          doc_id: String(h.doc_id ?? ""),
+          unit_id: String(h.unit_id ?? ""),
+          kind: String(h.kind ?? "body"),
+          section_path: String(h.section_path ?? ""),
+          page: typeof h.page === "number" ? h.page : null,
+          block_id: typeof h.block_id === "string" ? h.block_id : null,
+          text: String(h.text ?? ""),
+          score: typeof h.score === "number" ? h.score : 0,
+          ...(typeof h.evidence_confidence === "number"
+            ? { evidence_confidence: h.evidence_confidence }
+            : {}),
+          ...(typeof h.rrf_score === "number"
+            ? { rrf_score: h.rrf_score }
+            : {}),
+          ...(typeof h.bm25_score === "number"
+            ? { bm25_score: h.bm25_score }
+            : {}),
+          ...(typeof h.vec_score === "number"
+            ? { vec_score: h.vec_score }
+            : {}),
+          ...(typeof h.bm25_rank === "number"
+            ? { bm25_rank: h.bm25_rank }
+            : {}),
+          ...(typeof h.body_vec_rank === "number"
+            ? { body_vec_rank: h.body_vec_rank }
+            : {}),
+          ...(typeof h.object_vec_rank === "number"
+            ? { object_vec_rank: h.object_vec_rank }
+            : {}),
+          ...(Array.isArray(h.channels)
+            ? { channels: h.channels.map((c) => String(c)) }
+            : {}),
+          ...(typeof h.query_intent === "string"
+            ? { query_intent: h.query_intent }
+            : {}),
+          ...(h.metadata &&
+          typeof h.metadata === "object" &&
+          !Array.isArray(h.metadata)
+            ? { metadata: h.metadata as Record<string, unknown> }
+            : {}),
+        }));
+      return {
+        query: typeof data.query === "string" ? data.query : cleanQuery,
+        mode:
+          typeof data.mode === "string"
+            ? data.mode
+            : typeof metrics.mode_effective === "string"
+              ? metrics.mode_effective
+              : String(opts.mode ?? "hybrid"),
+        expanded_variants: Array.isArray(data.expanded_variants)
+          ? data.expanded_variants.map((v) => String(v))
+          : [],
+        hits,
+        ...(typeof metrics.duration_ms === "number"
+          ? { duration_ms: metrics.duration_ms }
+          : {}),
+        ...(typeof metrics.duration_us === "number"
+          ? { duration_us: metrics.duration_us }
+          : {}),
+        ...(typeof metrics.mode_requested === "string"
+          ? { mode_requested: metrics.mode_requested }
+          : {}),
+        ...(typeof metrics.mode_effective === "string"
+          ? { mode_effective: metrics.mode_effective }
+          : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Index units via warm `native.embed.index` RPC.
+   * Returns `null` cleanly when unavailable, unsupported, or failing.
+   */
+  async nativeEmbedIndex(
+    opts: NativeEmbedIndexOptions
+  ): Promise<NativeEmbedIndexResultDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const payload: Record<string, unknown> = { op: "native.embed.index" };
+    if (opts.db) payload.db = opts.db;
+    if (Array.isArray(opts.units)) payload.units = opts.units;
+    if (opts.input) payload.input = opts.input;
+    if (opts.modelDir) payload.model_dir = opts.modelDir;
+    if (opts.model) payload.model = opts.model;
+    if (opts.provider) payload.provider = opts.provider;
+    if (opts.baseUrl) payload.base_url = opts.baseUrl;
+    if (typeof opts.dim === "number") payload.dim = opts.dim;
+    if (typeof opts.batchSize === "number") payload.batch_size = opts.batchSize;
+    try {
+      const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 60000);
+      const unwrapped = unwrapNativeEmbedEnvelope(raw);
+      if (!unwrapped) return null;
+      const { payload: data, metrics } = unwrapped;
+      return {
+        ...data,
+        ...(typeof metrics.duration_ms === "number"
+          ? { duration_ms: metrics.duration_ms }
+          : {}),
+        ...(typeof metrics.duration_us === "number"
+          ? { duration_us: metrics.duration_us }
+          : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Query related documents via warm `native.embed.relations` RPC.
+   * Returns `null` cleanly when unavailable, unsupported, or failing.
+   */
+  async nativeEmbedRelations(
+    docId: string,
+    opts: NativeEmbedRelationsOptions = {}
+  ): Promise<NativeEmbedRelationsResultDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const cleanDocId = String(docId ?? "").trim();
+    if (!cleanDocId) return null;
+    const payload: Record<string, unknown> = {
+      op: "native.embed.relations",
+      doc_id: cleanDocId,
+    };
+    if (opts.db) payload.db = opts.db;
+    if (typeof opts.limit === "number") payload.limit = opts.limit;
+    try {
+      const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 8000);
+      const unwrapped = unwrapNativeEmbedEnvelope(raw);
+      if (!unwrapped) {
+        return null;
+      }
+      const rawRelations = unwrapped.payload.relations;
+      if (!Array.isArray(rawRelations)) {
+        return null;
+      }
+      const { payload: data, metrics } = unwrapped;
+      const relations: NativeEmbedRelationHitDto[] = rawRelations
+        .filter((r): r is Record<string, unknown> =>
+          Boolean(r && typeof r === "object" && !Array.isArray(r))
+        )
+        .map((r) => ({
+          ...r,
+          doc_id: String(r.doc_id ?? ""),
+          score: typeof r.score === "number" ? r.score : 0,
+          ...(typeof r.unit_count === "number"
+            ? { unit_count: r.unit_count }
+            : {}),
+        }));
+      return {
+        doc_id: typeof data.doc_id === "string" ? data.doc_id : cleanDocId,
+        relations,
+        ...(typeof metrics.duration_ms === "number"
+          ? { duration_ms: metrics.duration_ms }
+          : {}),
+        ...(typeof metrics.duration_us === "number"
+          ? { duration_us: metrics.duration_us }
+          : {}),
       };
     } catch {
       return null;

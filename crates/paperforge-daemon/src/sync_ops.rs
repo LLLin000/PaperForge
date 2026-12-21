@@ -1,0 +1,986 @@
+//! Native Rust `sync` fast-path for Zotero SQLite direct source mode.
+//!
+//! Uses `paperforge_zotero::discover` + `paperforge_zotero::sqlite` (lock-free
+//! RAII temp snapshot!) so a running Zotero instance is never locked or mutated.
+//!
+//! Safety invariants:
+//! - Writes `formal-library.json` atomically (`atomic_write_bytes`) under `.json.lock`
+//! - Preserves existing PaperForge-owned fields (`ocr_status`, `deep_reading_status`,
+//!   `do_ocr`, `analyze`, `ocr_job_id`, `ocr_md_path`, `ocr_json_path`, `ocr_time`,
+//!   `ocr_redo`, `fulltext_path`, `deep_reading_md_path`, `notes`, custom keys)
+//! - Creates missing Formal Note `.md` stubs matching Python's `frontmatter_note`
+//!   template, and NEVER overwrites an existing Formal Note (user edits preserved!)
+//! - Cleanly returns `None` (falls through to Python) on `--source-mode bbt`,
+//!   `--zotero-source-mode bbt`, configured `zotero_source_mode == "bbt"`,
+//!   `--prune`, `--prune-force`, or any unrecognized exotic flag.
+
+use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_vault_paths, PF_VERSION};
+use crate::mcp::{bump_vault_state_seq, format_unix_iso_utc};
+use crate::platform::{acquire_advisory_lock, atomic_write_bytes};
+use crate::query_ops::resolve_engine_dir;
+use paperforge_zotero::discover::{
+    auto_detect_zotero_data_dir, detect_zotero_location, read_zotero_base_attachment_path,
+    ZoteroLocationStatus,
+};
+use paperforge_zotero::paths::obsidian_wikilink_for_pdf;
+use paperforge_zotero::{collection_fields, sqlite, LibraryOptions, ScopeMode, ZoteroItem};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const INDEX_LOCK_TIMEOUT_MS: u64 = 10_000;
+
+const PRESERVED_FIELDS: &[&str] = &[
+    "ocr_status",
+    "ocr_job_id",
+    "ocr_md_path",
+    "ocr_json_path",
+    "ocr_time",
+    "ocr_redo",
+    "deep_reading_status",
+    "deep_reading_md_path",
+    "do_ocr",
+    "analyze",
+    "fulltext_path",
+    "notes",
+    "impact_factor",
+    "impact_factor_source",
+    "journal_partition",
+];
+
+fn now_utc_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    format_unix_iso_utc(secs)
+}
+
+fn slugify_filename(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+    let trimmed = cleaned.trim();
+    let truncated: String = trimmed.chars().take(120).collect();
+    let final_s = truncated.trim_end_matches(|c: char| c == ' ' || c == '.');
+    if final_s.is_empty() {
+        "untitled".to_string()
+    } else {
+        final_s.to_string()
+    }
+}
+
+fn yaml_quote(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn yaml_list(key: &str, items: &[String]) -> Vec<String> {
+    if items.is_empty() {
+        return vec![format!("{key}: []")];
+    }
+    let mut out = vec![format!("{key}:")];
+    for item in items {
+        out.push(format!("  - {}", yaml_quote(item)));
+    }
+    out
+}
+
+fn yaml_abstract_block(value: &str) -> Vec<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return vec!["abstract: |-".to_string(), "  ".to_string()];
+    }
+    let mut lines = vec!["abstract: |-".to_string()];
+    for line in trimmed.lines() {
+        lines.push(format!("  {line}"));
+    }
+    lines
+}
+
+fn render_formal_note_stub(entry: &Value) -> String {
+    let s = |k: &str| entry.get(k).and_then(Value::as_str).unwrap_or("");
+    let b = |k: &str| entry.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let str_vec = |k: &str| -> Vec<String> {
+        entry
+            .get(k)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let title = s("title");
+    let cite_key = s("citation_key");
+    let mut aliases = Vec::new();
+    if !title.is_empty() {
+        aliases.push(yaml_quote(title));
+    }
+    if !cite_key.is_empty() && cite_key != title {
+        aliases.push(yaml_quote(cite_key));
+    }
+    let collections = str_vec("collections");
+    let collection_tags = str_vec("collection_tags");
+    let authors = str_vec("authors");
+    let domain = s("domain");
+    let abstract_txt = s("abstract");
+    let year_val = match entry.get("year") {
+        Some(Value::String(y)) => y.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    let ocr_status = {
+        let v = s("ocr_status");
+        if v.is_empty() { "pending" } else { v }
+    };
+    let deep_status = {
+        let v = s("deep_reading_status");
+        if v.is_empty() { "pending" } else { v }
+    };
+    let raw_ft = s("fulltext_path");
+    let ft_link = if ocr_status == "done" && !raw_ft.is_empty() && !raw_ft.starts_with('.') {
+        format!("[[{raw_ft}]]")
+    } else {
+        String::new()
+    };
+
+    let mut lines = vec![
+        "---".to_string(),
+        format!("title: {}", yaml_quote(title)),
+        format!("aliases: [{}]", aliases.join(", ")),
+        format!("year: {year_val}"),
+        format!("journal: {}", yaml_quote(s("journal"))),
+        format!("first_author: {}", yaml_quote(s("first_author"))),
+        format!("zotero_key: {}", yaml_quote(s("zotero_key"))),
+        format!("citation_key: {}", yaml_quote(cite_key)),
+        format!("domain: {}", yaml_quote(domain)),
+        format!("doi: {}", yaml_quote(s("doi"))),
+        format!("pmid: {}", yaml_quote(s("pmid"))),
+    ];
+    lines.extend(yaml_list("collection_path", &collections));
+    lines.extend(yaml_list("collection_tags", &collection_tags));
+    lines.push(format!("impact_factor: {}", yaml_quote(s("impact_factor"))));
+    lines.extend(yaml_abstract_block(abstract_txt));
+    lines.extend([
+        format!("has_pdf: {}", if b("has_pdf") { "true" } else { "false" }),
+        format!("do_ocr: {}", if b("do_ocr") { "true" } else { "false" }),
+        format!("analyze: {}", if b("analyze") { "true" } else { "false" }),
+        format!("ocr_status: {}", yaml_quote(ocr_status)),
+        format!("deep_reading_status: {}", yaml_quote(deep_status)),
+        format!("pdf_path: {}", yaml_quote(s("pdf_path"))),
+        format!("fulltext_md_path: {}", yaml_quote(&ft_link)),
+        format!("ocr_redo: {}", if b("ocr_redo") { "true" } else { "false" }),
+        format!("ocr_time: {}", yaml_quote(s("ocr_time"))),
+        "tags:".to_string(),
+        "  - 文献阅读".to_string(),
+        format!("  - {domain}"),
+        "---".to_string(),
+        String::new(),
+        format!("# {title}"),
+        String::new(),
+        "## 📄 文献基本信息".to_string(),
+        String::new(),
+        format!("- Zotero Key: `{}`", s("zotero_key")),
+        format!("- Collection: {}", collections.join(", ")),
+        format!("- 作者：{}", authors.join(", ")),
+        String::new(),
+        "## 摘要".to_string(),
+        String::new(),
+        if abstract_txt.is_empty() {
+            "暂无摘要".to_string()
+        } else {
+            abstract_txt.to_string()
+        },
+        String::new(),
+    ]);
+    lines.join("\n")
+}
+
+fn parse_selected_collections(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+            return arr
+                .into_iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    trimmed
+        .split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn resolve_zotero_dir_for_vault(
+    vault: &Path,
+    configured_raw: Option<&str>,
+    explicitly_configured: bool,
+) -> Option<PathBuf> {
+    let cfg_path = configured_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let located = match detect_zotero_location(vault, cfg_path.as_deref()) {
+        ZoteroLocationStatus::InsideVault { zotero_dir }
+        | ZoteroLocationStatus::OutsideWithJunction {
+            target_dir: zotero_dir,
+            ..
+        }
+        | ZoteroLocationStatus::OutsideNoJunction { zotero_dir } => Some(zotero_dir),
+        ZoteroLocationStatus::Missing => None,
+    };
+    if let Some(p) = located.filter(|p| p.join("zotero.sqlite").is_file()) {
+        return Some(p);
+    }
+    if explicitly_configured {
+        // Fail closed when user explicitly configured zotero_data_dir: never
+        // silently sync a different host Zotero library.
+        return None;
+    }
+    auto_detect_zotero_data_dir().filter(|p| p.join("zotero.sqlite").is_file())
+}
+
+fn read_domain_map(engine: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let cfg_path = engine.join("config").join("domain-collections.json");
+    let Ok(raw) = fs::read_to_string(cfg_path) else {
+        return map;
+    };
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) else {
+        return map;
+    };
+    for (domain, val) in obj {
+        if let Some(arr) = val.as_array() {
+            for col in arr {
+                if let Some(name) = col.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    map.insert(name.to_ascii_lowercase(), domain.clone());
+                }
+            }
+        } else if let Some(cols) = val.get("collections").and_then(Value::as_array) {
+            for col in cols {
+                if let Some(name) = col.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    map.insert(name.to_ascii_lowercase(), domain.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn resolve_domain(item: &ZoteroItem, existing: Option<&Value>, domain_map: &HashMap<String, String>) -> String {
+    if let Some(prev) = existing
+        .and_then(|e| e.get("domain"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return prev.to_string();
+    }
+    for col in &item.collections {
+        let lower = col.to_ascii_lowercase();
+        if let Some(d) = domain_map.get(&lower) {
+            return d.clone();
+        }
+        if let Some(seg) = col.split('/').next().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(d) = domain_map.get(&seg.to_ascii_lowercase()) {
+                return d.clone();
+            }
+        }
+    }
+    item.collections
+        .first()
+        .and_then(|c| c.split('/').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("General")
+        .to_string()
+}
+
+fn find_existing_workspace(lit_dir: &Path, domain: &str, key: &str) -> Option<PathBuf> {
+    let domain_dir = lit_dir.join(domain);
+    let prefix = format!("{key} - ");
+    let rd = fs::read_dir(domain_dir).ok()?;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with(&prefix) || name == key {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn normalize_rel(vault: &Path, path: &Path) -> String {
+    path.strip_prefix(vault)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn build_synced_entry(
+    vault: &Path,
+    lit_dir: &Path,
+    ocr_root: &Path,
+    zotero_dir: &Path,
+    base_att_dir: Option<&Path>,
+    item: &ZoteroItem,
+    existing: Option<&Value>,
+    domain_map: &HashMap<String, String>,
+) -> (Value, PathBuf, PathBuf) {
+    let domain = resolve_domain(item, existing, domain_map);
+    let authors = item.authors();
+    let first_author = authors.first().cloned().unwrap_or_default();
+    let col_meta = collection_fields(&item.collections);
+    let has_pdf = item
+        .attachments
+        .iter()
+        .any(|a| a.content_type == "application/pdf" || a.path.to_ascii_lowercase().ends_with(".pdf"));
+    let pdf_path = item
+        .main_pdf
+        .as_deref()
+        .map(|p| obsidian_wikilink_for_pdf(p, vault, Some(zotero_dir), base_att_dir))
+        .unwrap_or_default();
+
+    let ws_dir = find_existing_workspace(lit_dir, &domain, &item.key).unwrap_or_else(|| {
+        let slug = slugify_filename(&item.title);
+        lit_dir.join(&domain).join(format!("{} - {slug}", item.key))
+    });
+    let ws_name = ws_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| item.key.clone());
+    let main_note_path = ws_dir.join(format!("{ws_name}.md"));
+    let paper_root_rel = format!("{}/", normalize_rel(vault, &ws_dir));
+    let main_note_rel = normalize_rel(vault, &main_note_path);
+    let ai_rel = format!("{}/", normalize_rel(vault, &ws_dir.join("ai")));
+
+    // Peek OCR meta.json if present for newly synced papers.
+    let meta_ocr_status = fs::read_to_string(ocr_root.join(&item.key).join("meta.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("status")
+                .or_else(|| v.get("ocr_status"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .filter(|s| !s.is_empty());
+
+    let mut obj = Map::new();
+    obj.insert("zotero_key".into(), json!(item.key));
+    obj.insert(
+        "citation_key".into(),
+        json!(item.cite_key.as_deref().unwrap_or("")),
+    );
+    obj.insert("domain".into(), json!(domain));
+    obj.insert("title".into(), json!(item.title));
+    obj.insert("authors".into(), json!(authors));
+    obj.insert("first_author".into(), json!(first_author));
+    obj.insert(
+        "abstract".into(),
+        json!(item.abstract_text.as_deref().unwrap_or("")),
+    );
+    obj.insert(
+        "journal".into(),
+        json!(item.publication_title.as_deref().unwrap_or("")),
+    );
+    obj.insert(
+        "year".into(),
+        json!(item.year.map(|y| y.to_string()).unwrap_or_default()),
+    );
+    obj.insert("doi".into(), json!(item.doi.as_deref().unwrap_or("")));
+    obj.insert("pmid".into(), json!(item.pmid.as_deref().unwrap_or("")));
+    obj.insert(
+        "collection_path".into(),
+        json!(col_meta.collections.join(" | ")),
+    );
+    obj.insert("collections".into(), json!(col_meta.collections));
+    obj.insert("collection_tags".into(), json!(col_meta.collection_tags));
+    obj.insert("collection_group".into(), json!(col_meta.collection_group));
+    obj.insert("has_pdf".into(), json!(has_pdf));
+    obj.insert(
+        "pdf_selection_conflict".into(),
+        json!(item.pdf_selection_conflict),
+    );
+    obj.insert("pdf_path".into(), json!(pdf_path));
+    obj.insert(
+        "ocr_status".into(),
+        json!(meta_ocr_status.as_deref().unwrap_or("pending")),
+    );
+    obj.insert("deep_reading_status".into(), json!("pending"));
+    obj.insert("do_ocr".into(), json!(false));
+    obj.insert("analyze".into(), json!(false));
+    obj.insert("ocr_job_id".into(), json!(""));
+    obj.insert("ocr_md_path".into(), json!(""));
+    obj.insert("ocr_json_path".into(), json!(""));
+    obj.insert("ocr_redo".into(), json!(false));
+    obj.insert("ocr_time".into(), json!(""));
+    obj.insert("impact_factor".into(), json!(""));
+    obj.insert("impact_factor_source".into(), json!(""));
+    obj.insert("journal_partition".into(), json!(""));
+    obj.insert("note_path".into(), json!(main_note_rel));
+    obj.insert("main_note_path".into(), json!(main_note_rel));
+    obj.insert("paper_root".into(), json!(paper_root_rel));
+    obj.insert("fulltext_path".into(), json!(""));
+    obj.insert("deep_reading_md_path".into(), json!(""));
+    obj.insert("deep_reading_path".into(), json!(""));
+    obj.insert("ai_path".into(), json!(ai_rel));
+
+    // Preserve PaperForge-owned and custom fields from the existing entry!
+    if let Some(Value::Object(prev)) = existing {
+        for field in PRESERVED_FIELDS {
+            if let Some(v) = prev.get(*field) {
+                if !v.is_null() {
+                    obj.insert((*field).to_string(), v.clone());
+                }
+            }
+        }
+        // Keep any custom/extension fields not produced by Zotero sync.
+        for (k, v) in prev {
+            if !obj.contains_key(k) {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    (Value::Object(obj), ws_dir, main_note_path)
+}
+
+#[derive(Default)]
+struct SyncFlags {
+    json_out: bool,
+    dry_run: bool,
+    all_collections: bool,
+    index_only: bool,
+    selection_only: bool,
+    explicit_sqlite: bool,
+}
+
+fn parse_sync_argv(argv: &[String]) -> Option<SyncFlags> {
+    if argv.first().map(String::as_str) != Some("sync") {
+        return None;
+    }
+    let mut flags = SyncFlags::default();
+    let mut i = 1;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        match arg {
+            "--json" => flags.json_out = true,
+            "--dry-run" => flags.dry_run = true,
+            "--all-collections" => flags.all_collections = true,
+            "--index" | "--rebuild-index" => flags.index_only = true,
+            "--selection" => flags.selection_only = true,
+            "--source-mode" | "--zotero-source-mode" => {
+                let mode = argv.get(i + 1)?.trim().to_ascii_lowercase();
+                if mode == "sqlite" {
+                    flags.explicit_sqlite = true;
+                } else {
+                    // BBT or unknown mode falls through to Python.
+                    return None;
+                }
+                i += 1;
+            }
+            s if s.starts_with("--source-mode=") || s.starts_with("--zotero-source-mode=") => {
+                let mode = s.split_once('=')?.1.trim().to_ascii_lowercase();
+                if mode == "sqlite" {
+                    flags.explicit_sqlite = true;
+                } else {
+                    return None;
+                }
+            }
+            // `--prune`, `--prune-force`, and any exotic flag fall through to Python.
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(flags)
+}
+
+/// CLI fast-path for `paperforge sync` in Zotero SQLite direct mode.
+/// Returns `None` for BBT mode, `--prune`, missing `zotero.sqlite` (when Python is
+/// available), or any unrecognized flag so Python keeps working unchanged.
+pub fn try_handle_sync_cli(
+    vault: &Path,
+    argv: &[String],
+    python_available: bool,
+) -> Option<(i32, String, String)> {
+    let flags = parse_sync_argv(argv)?;
+
+    if flags.dry_run {
+        if flags.json_out {
+            let out = pf_ok(
+                "sync",
+                json!({
+                    "dry_run": true,
+                    "selection": !flags.index_only,
+                    "index": !flags.selection_only,
+                    "source_mode": "sqlite",
+                    "engine": "rust-native",
+                }),
+            );
+            return Some((0, format!("{out}\n"), String::new()));
+        }
+        return Some((
+            0,
+            "[DRY-RUN] Would run native SQLite sync operations\n".to_string(),
+            String::new(),
+        ));
+    }
+
+    let cfg = match load_canonical_config(vault) {
+        Ok(c) => c,
+        Err(e) => {
+            if python_available {
+                return None;
+            }
+            let err = e.to_pf_error("sync");
+            return Some((1, format!("{err}\n"), String::new()));
+        }
+    };
+    let cfg_source_mode = cfg
+        .doc
+        .get("zotero_source_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("sqlite")
+        .trim()
+        .to_ascii_lowercase();
+    if cfg_source_mode == "bbt" && !flags.explicit_sqlite {
+        return None;
+    }
+
+    let engine = resolve_engine_dir(vault);
+    let paths = resolve_vault_paths(vault, &cfg.doc);
+    let lit_dir = paths
+        .get("literature")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| vault.join("Resources").join("Literature"));
+    let ocr_root = engine.join("ocr");
+    let explicit_zdir_raw = cfg
+        .doc
+        .get("zotero_data_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let configured_zdir = paths.get("zotero_dir").and_then(Value::as_str);
+
+    let Some(zotero_dir) =
+        resolve_zotero_dir_for_vault(vault, configured_zdir, explicit_zdir_raw.is_some())
+    else {
+        if python_available {
+            return None;
+        }
+        let err = pf_err(
+            "sync",
+            "ZOTERO_NOT_FOUND",
+            "Could not find zotero.sqlite for native SQLite sync.",
+            json!({ "configured_zotero_dir": configured_zdir }),
+            &["Configure `zotero_data_dir` via `paperforge config set zotero_data_dir <path>`."],
+        );
+        return Some((1, format!("{err}\n"), String::new()));
+    };
+
+    let selected_cols = if flags.all_collections {
+        Vec::new()
+    } else {
+        cfg.doc
+            .get("zotero_selected_collections")
+            .map(|v| match v {
+                Value::String(s) => parse_selected_collections(s),
+                Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default()
+    };
+
+    let opts = LibraryOptions {
+        scope: if selected_cols.is_empty() {
+            ScopeMode::AllowAll
+        } else {
+            ScopeMode::Selected(selected_cols.clone())
+        },
+        ..LibraryOptions::default()
+    };
+
+    let library = match sqlite::read_library(&zotero_dir, &opts) {
+        Ok(lib) => lib,
+        Err(e) => {
+            if python_available {
+                return None;
+            }
+            let err = pf_err(
+                "sync",
+                "ZOTERO_READ_FAILED",
+                &format!("Failed to read Zotero SQLite snapshot: {e}"),
+                json!({ "zotero_data_dir": zotero_dir.to_string_lossy() }),
+                &[],
+            );
+            return Some((1, format!("{err}\n"), String::new()));
+        }
+    };
+
+    let base_att_dir = read_zotero_base_attachment_path(Some(&zotero_dir));
+    let idx_dir = engine.join("indexes");
+    if let Err(e) = fs::create_dir_all(&idx_dir) {
+        let err = pf_err(
+            "sync",
+            "SYNC_FAILED",
+            &format!("Failed to create indexes directory: {e}"),
+            json!({}),
+            &[],
+        );
+        return Some((1, format!("{err}\n"), String::new()));
+    }
+    let idx_path = idx_dir.join("formal-library.json");
+    let lock_path = idx_dir.join("formal-library.json.lock");
+    let _guard = match acquire_advisory_lock(&lock_path, INDEX_LOCK_TIMEOUT_MS) {
+        Ok(g) => g,
+        Err(e) => {
+            let err = pf_err(
+                "sync",
+                "SYNC_FAILED",
+                &format!("Failed to lock formal-library.json: {e}"),
+                json!({}),
+                &[],
+            );
+            return Some((1, format!("{err}\n"), String::new()));
+        }
+    };
+
+    let existing_items: Vec<Value> = fs::read_to_string(&idx_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|val| match val {
+            Value::Array(arr) => arr,
+            Value::Object(obj) => obj
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+
+    let mut existing_map: HashMap<String, Value> = HashMap::new();
+    for item in existing_items {
+        if let Some(k) = item.get("zotero_key").and_then(Value::as_str) {
+            if !k.is_empty() {
+                existing_map.insert(k.to_string(), item);
+            }
+        }
+    }
+
+    let domain_map = read_domain_map(&engine);
+    let mut synced_items = Vec::with_capacity(library.items.len());
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+    let mut notes_created = 0usize;
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut changed_keys: Vec<String> = Vec::new();
+
+    for zitem in &library.items {
+        if zitem.key.is_empty() || !seen_keys.insert(zitem.key.clone()) {
+            skipped += 1;
+            continue;
+        }
+        let prev = existing_map.get(&zitem.key);
+        let (entry, ws_dir, main_note_path) = build_synced_entry(
+            vault,
+            &lit_dir,
+            &ocr_root,
+            &zotero_dir,
+            base_att_dir.as_deref(),
+            zitem,
+            prev,
+            &domain_map,
+        );
+        match prev {
+            None => {
+                added += 1;
+                changed_keys.push(zitem.key.clone());
+            }
+            Some(p) if p != &entry => {
+                updated += 1;
+                changed_keys.push(zitem.key.clone());
+            }
+            Some(_) => {
+                skipped += 1;
+            }
+        }
+
+        // Create workspace stub + Formal Note ONLY if missing (never overwrite user edits!).
+        if !flags.selection_only && !main_note_path.exists() {
+            if fs::create_dir_all(ws_dir.join("ai")).is_ok() {
+                let md = render_formal_note_stub(&entry);
+                if atomic_write_bytes(&main_note_path, md.as_bytes()).is_ok() {
+                    notes_created += 1;
+                }
+            }
+        }
+
+        synced_items.push(entry);
+    }
+
+    // Preserve any existing items not returned in this scoped sync? Keep only
+    // synced items on full allow_all; on scoped sync keep items already tracked
+    // outside this sync scope so partial selection never drops unrelated papers.
+    if !selected_cols.is_empty() {
+        for (k, v) in existing_map {
+            if !seen_keys.contains(&k) {
+                synced_items.push(v);
+            }
+        }
+    }
+
+    synced_items.sort_by(|a, b| {
+        let ka = a.get("zotero_key").and_then(Value::as_str).unwrap_or("");
+        let kb = b.get("zotero_key").and_then(Value::as_str).unwrap_or("");
+        ka.cmp(kb)
+    });
+
+    let total_papers = synced_items.len();
+    let envelope = json!({
+        "schema_version": "2",
+        "generated_at": now_utc_iso(),
+        "paper_count": total_papers,
+        "paperforge_version": PF_VERSION,
+        "export_hash": "",
+        "items": synced_items,
+    });
+    let payload_bytes = match serde_json::to_vec_pretty(&envelope) {
+        Ok(b) => b,
+        Err(e) => {
+            let err = pf_err(
+                "sync",
+                "SYNC_FAILED",
+                &format!("Failed to serialize formal-library.json: {e}"),
+                json!({}),
+                &[],
+            );
+            return Some((1, format!("{err}\n"), String::new()));
+        }
+    };
+    if let Err(e) = atomic_write_bytes(&idx_path, &payload_bytes) {
+        let err = pf_err(
+            "sync",
+            "SYNC_FAILED",
+            &format!("Failed to write formal-library.json: {e}"),
+            json!({ "index_path": idx_path.to_string_lossy() }),
+            &[],
+        );
+        return Some((1, format!("{err}\n"), String::new()));
+    }
+
+    let key_refs: Vec<&str> = changed_keys.iter().map(String::as_str).collect();
+    bump_vault_state_seq(vault, "sync.sqlite", &key_refs);
+
+    let data = json!({
+        "synced": added + updated,
+        "added": added,
+        "updated": updated,
+        "skipped": skipped,
+        "notes_created": notes_created,
+        "total_papers": total_papers,
+        "index_path": idx_path.to_string_lossy(),
+        "zotero_data_dir": zotero_dir.to_string_lossy(),
+        "source_mode": "sqlite",
+        "engine": "rust-native",
+    });
+    if flags.json_out {
+        let out = pf_ok("sync", data);
+        Some((0, format!("{out}\n"), String::new()))
+    } else {
+        Some((
+            0,
+            format!(
+                "Synced {total_papers} papers (added={added}, updated={updated}, skipped={skipped}, notes_created={notes_created})\n"
+            ),
+            String::new(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "pf-sync-ops-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_minimal_zotero(zdir: &Path) {
+        fs::create_dir_all(zdir.join("storage").join("ATT00001")).unwrap();
+        let pdf_path = zdir.join("storage").join("ATT00001").join("paper.pdf");
+        fs::write(&pdf_path, b"%PDF-1.4\n").unwrap();
+
+        let conn = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL);
+             CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT NOT NULL);
+             CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER NOT NULL, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+             CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+             CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT NOT NULL, parentCollectionID INTEGER, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+             CREATE TABLE deletedCollections (collectionID INTEGER PRIMARY KEY);
+             CREATE TABLE collectionItems (collectionID INTEGER NOT NULL, itemID INTEGER NOT NULL);
+             CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT NOT NULL);
+             CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE itemData (itemID INTEGER NOT NULL, fieldID INTEGER NOT NULL, valueID INTEGER NOT NULL);
+             CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT NOT NULL);
+             CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INTEGER DEFAULT 0);
+             CREATE TABLE itemCreators (itemID INTEGER NOT NULL, creatorID INTEGER NOT NULL, creatorTypeID INTEGER NOT NULL, orderIndex INTEGER NOT NULL);
+             CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, linkMode INTEGER, contentType TEXT, path TEXT);
+             CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             CREATE TABLE itemTags (itemID INTEGER NOT NULL, tagID INTEGER NOT NULL);
+
+             INSERT INTO libraries VALUES (1, 'user');
+             INSERT INTO itemTypes VALUES (1, 'journalArticle'), (2, 'attachment');
+             INSERT INTO collections VALUES (10, 'Radiology', NULL, 'COLRAD01', 1), (11, 'Cardiology', NULL, 'COLCARD1', 1);
+             INSERT INTO items VALUES (100, 1, 'ZOTKEY01', 1), (101, 2, 'ATT00001', 1), (200, 1, 'ZOTKEY02', 1);
+             INSERT INTO collectionItems VALUES (10, 100), (11, 200);
+
+             INSERT INTO fields VALUES (1, 'title'), (2, 'date'), (3, 'DOI'), (4, 'abstractNote'), (5, 'publicationTitle');
+             INSERT INTO itemDataValues VALUES
+               (1, 'Cardiac MRI Prognosis'),
+               (2, '2026-03-10'),
+               (3, '10.1000/cmri.2026'),
+               (4, 'Prospective multicenter cohort study.'),
+               (5, 'Radiology'),
+               (6, 'Filtered Out Cardiology Paper');
+             INSERT INTO itemData VALUES
+               (100, 1, 1), (100, 2, 2), (100, 3, 3), (100, 4, 4), (100, 5, 5),
+               (200, 1, 6);
+
+             INSERT INTO creatorTypes VALUES (1, 'author');
+             INSERT INTO creators VALUES (1, 'Jane', 'Doe', 0);
+             INSERT INTO itemCreators VALUES (100, 1, 1, 0);
+
+             INSERT INTO itemAttachments VALUES (101, 100, 0, 'application/pdf', 'storage:paper.pdf');
+            ",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sync_creates_index_and_note_then_preserves_user_edits_and_pf_fields() {
+        let root = make_temp_dir("roundtrip");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        seed_minimal_zotero(&zdir);
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "Radiology"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Initial sync creates formal-library.json + Formal Note stub (filtered to Radiology only).
+        let (rc, out, err) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let resp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["command"], "sync");
+        assert_eq!(resp["data"]["added"], 1);
+        assert_eq!(resp["data"]["notes_created"], 1);
+        assert_eq!(resp["data"]["total_papers"], 1);
+
+        let idx_path = vault
+            .join(".paperforge")
+            .join("indexes")
+            .join("formal-library.json");
+        let mut idx: Value =
+            serde_json::from_str(&fs::read_to_string(&idx_path).unwrap()).unwrap();
+        let entry = &mut idx["items"][0];
+        assert_eq!(entry["zotero_key"], "ZOTKEY01");
+        assert_eq!(entry["has_pdf"], true);
+        let note_rel = entry["main_note_path"].as_str().unwrap().to_string();
+        let note_abs = vault.join(&note_rel);
+        assert!(note_abs.is_file());
+
+        // Simulate user edit in Formal Note and PaperForge-owned fields in formal-library.json.
+        let edited_note = format!(
+            "{}\n## My User Notes\nNever overwrite this line!\n",
+            fs::read_to_string(&note_abs).unwrap()
+        );
+        fs::write(&note_abs, &edited_note).unwrap();
+        entry["ocr_status"] = json!("done");
+        entry["deep_reading_status"] = json!("done");
+        entry["notes"] = json!("important baseline");
+        fs::write(&idx_path, serde_json::to_string_pretty(&idx).unwrap()).unwrap();
+
+        // 2. Second sync MUST preserve both user note edits and PaperForge-owned fields.
+        let (rc2, out2, _) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc2, 0);
+        let resp2: Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(resp2["data"]["notes_created"], 0);
+        assert_eq!(resp2["data"]["added"], 0);
+        assert_eq!(fs::read_to_string(&note_abs).unwrap(), edited_note);
+
+        let idx2: Value = serde_json::from_str(&fs::read_to_string(&idx_path).unwrap()).unwrap();
+        assert_eq!(idx2["items"][0]["ocr_status"], "done");
+        assert_eq!(idx2["items"][0]["deep_reading_status"], "done");
+        assert_eq!(idx2["items"][0]["notes"], "important baseline");
+
+        // 3. BBT mode falls through cleanly to Python.
+        assert!(try_handle_sync_cli(
+            &vault,
+            &[
+                "sync".into(),
+                "--zotero-source-mode".into(),
+                "bbt".into(),
+                "--json".into(),
+            ],
+            true,
+        )
+        .is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
