@@ -7,23 +7,31 @@
 //! OCR / Embedding / Sync workers to Python on demand.
 
 mod activity_runtime;
+mod annotations_batch_ops;
 mod annotations_ops;
 mod auth_ops;
 mod board_ops;
 mod brief;
 mod config_ops;
+mod deep_read_ops;
 mod embed_bridge;
 mod fs_arena;
 mod health_ops;
 mod index_ops;
 mod kernel_router;
+mod lookup_status_ops;
 mod mcp;
+mod memory_log_ops;
 mod native_engines;
 mod ocr_artifact;
+mod ocr_conflicts_ops;
 mod ocr_upgrade_eval;
+mod ops_misc;
+mod pdf_render_ops;
 mod platform;
 mod probe_ops;
 mod query_ops;
+mod related_ops;
 mod runtime_ops;
 mod sdk_bridge;
 mod storage_ops;
@@ -31,6 +39,7 @@ mod supervisor;
 mod sync_ops;
 mod trash_engine;
 mod vault_world;
+mod versions_ops;
 
 use board_ops::{build_paper_board_native, pull_paper_artifacts_native};
 
@@ -618,24 +627,12 @@ fn dispatch_request(
                     false,
                 );
             }
-            let force = req.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut argv = vec![
-                "doctor".to_string(),
-                "--reconcile".to_string(),
-                "--json".to_string(),
-            ];
-            if force {
-                argv.push("--force".to_string());
-            }
+            let scope = req.get("scope").and_then(|v| v.as_str());
+            let apply = req.get("apply").and_then(|v| v.as_bool()).unwrap_or(true);
+            let _force = req.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let out = ops_misc::handle_reconcile_native(vp, scope, apply);
             daemon.invalidate_vault(Some(vp));
-            let trace_id = daemon.next_trace_id(caller_trace);
-            return DispatchOutcome::DelegatePython {
-                id,
-                trace_id,
-                vault_path,
-                argv,
-                stdin_text: None,
-            };
+            return DispatchOutcome::Immediate(json_ok_resp(id, out), false);
         }
         "upgrade.finalize_heavy_cutover" => {
             let Some(ref vp) = vault_path else {
@@ -3031,17 +3028,21 @@ mod tests {
         }
         daemon.release_exclusive_barrier(&tmp);
 
-        // 3. Valid vault delegates cleanly to `doctor --reconcile --json [--force]`
+        // 3. Valid vault runs native reconcile immediately (no Python delegation)
         match dispatch_request(
             &daemon,
             &json!({ "id": 12, "op": "vault.reconcile", "vault": tmp.to_string_lossy(), "force": true }),
             None,
         ) {
-            DispatchOutcome::DelegatePython { argv, vault_path, .. } => {
-                assert_eq!(vault_path.as_deref(), Some(tmp.as_path()));
-                assert_eq!(argv, vec!["doctor", "--reconcile", "--json", "--force"]);
+            DispatchOutcome::Immediate(resp, false) => {
+                assert_eq!(resp["ok"], true);
+                assert_eq!(resp["exit_code"], 0);
+                let payload: Value = serde_json::from_str(resp["stdout"].as_str().unwrap()).unwrap();
+                assert_eq!(payload["ok"], true);
+                assert_eq!(payload["command"], "reconcile");
+                assert_eq!(payload["data"]["applied"], true);
             }
-            _ => panic!("expected Python delegation for vault.reconcile"),
+            _ => panic!("expected native Immediate response for vault.reconcile"),
         }
 
         let _ = fs::remove_dir_all(&tmp);

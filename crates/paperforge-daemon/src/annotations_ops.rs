@@ -901,10 +901,10 @@ fn current_pdf_sha(ctx: &PaperContext, paper_key: &str) -> Result<String, ()> {
     })
 }
 
-/// Handle `annotations add|update|delete|adopt|clear-agent|fulltext-preview ... --json`.
-/// Returns `None` when the verb or case requires Python fallback (e.g. `promote`,
+/// Handle `annotations add|update|delete|adopt|clear-agent|promote|fulltext-preview ... --json`.
+/// Returns `None` when the verb or case requires Python fallback (e.g.
 /// `agent-mark`, `agent-apply`, `attachments:` Zotero locator, or `add --kind area`
-/// with a live PDF that needs PyMuPDF JPEG cropping).
+/// with a live PDF when dynamic PDFium is unavailable and Python IS available).
 pub fn try_handle_annotations_mutation_cli(
     vault: &Path,
     argv: &[String],
@@ -917,7 +917,26 @@ pub fn try_handle_annotations_mutation_cli(
         "delete" => handle_delete(vault, argv),
         "adopt" => handle_adopt(vault, argv),
         "clear-agent" => handle_clear_agent(vault, argv),
+        "promote" => handle_promote(vault, argv),
         _ => None,
+    }
+}
+
+fn handle_promote(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
+    let pos = parse_positional_args(argv, 2);
+    let paper_key = pos.first().map(|s| s.trim()).filter(|s| !s.is_empty())?;
+    let ann_id = pos.get(1).map(|s| s.trim()).filter(|s| !s.is_empty())?;
+    let usage = parse_flag_value(argv, 2, "--usage");
+    let project = parse_flag_value(argv, 2, "--project");
+    match crate::memory_log_ops::promote_annotation_native(
+        vault,
+        paper_key,
+        ann_id,
+        usage.as_deref(),
+        project.as_deref(),
+    ) {
+        Ok(data) => Some(ok_resp(data)),
+        Err(msg) => Some(err_resp(&msg)),
     }
 }
 
@@ -1021,13 +1040,9 @@ fn handle_add(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
         Ok(o) => o,
         Err(()) => return None,
     };
-    // Area annotations require PyMuPDF JPEG crop rendering when a PDF is present.
-    if kind == "area" && pdf_opt.is_some() {
-        return None;
-    }
 
     let pdf_sha = match pdf_opt {
-        Some((abs_p, _, _, _)) => sha256_file_hex(&abs_p),
+        Some((ref abs_p, _, _, _)) => sha256_file_hex(abs_p),
         None => String::new(),
     };
 
@@ -1036,6 +1051,47 @@ fn handle_add(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     let now = utcnow_iso_micros();
     let (block_id, section_path, figure_id) =
         bind_ocr_structure(&ctx.paths, paper_key, page, &norm_rects);
+
+    let mut crop_asset_rel = String::new();
+    let mut embed_wikilink = String::new();
+    if kind == "area" {
+        if let Some((ref abs_p, _, _, _)) = pdf_opt {
+            if let Some(first_arr) = norm_rects.first().and_then(Value::as_array) {
+                if first_arr.len() == 4 {
+                    let rect = [
+                        first_arr[0].as_f64().unwrap_or(0.0),
+                        first_arr[1].as_f64().unwrap_or(0.0),
+                        first_arr[2].as_f64().unwrap_or(0.0),
+                        first_arr[3].as_f64().unwrap_or(0.0),
+                    ];
+                    let assets_dir = ctx.ws_dir.join("assets");
+                    let img_name = format!("{paper_key}_{}.jpg", &ann_id[..ann_id.len().min(12)]);
+                    let img_path = assets_dir.join(&img_name);
+                    match crate::pdf_render_ops::crop_area_jpeg_native(
+                        abs_p,
+                        page as u32,
+                        rect,
+                        &img_path,
+                    ) {
+                        Ok(_) => {
+                            if let Ok(rel) = img_path.strip_prefix(&ctx.vault_root) {
+                                crop_asset_rel = rel.to_string_lossy().replace('\\', "/");
+                                embed_wikilink = format!("![[{img_name}]]");
+                            }
+                        }
+                        Err(_) => {
+                            if crate::pdf_render_ops::probe_pdfium_path().is_none()
+                                && crate::supervisor::NativeControlDaemon::resolve_python_exe()
+                                    .is_some()
+                            {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let record = json!({
         "ann_id": ann_id,
@@ -1055,8 +1111,8 @@ fn handle_add(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
         "section_path": section_path,
         "block_id": block_id,
         "figure_id": figure_id,
-        "crop_asset_rel": "",
-        "embed_wikilink": "",
+        "crop_asset_rel": crop_asset_rel,
+        "embed_wikilink": embed_wikilink,
         "pdf_sha256": pdf_sha,
         "created_at": now,
         "updated_at": now,
@@ -1608,21 +1664,18 @@ mod tests {
             .unwrap()
             .contains("Hello native preview!"));
 
-        // 7. `promote` MUST fall through to Python (`None`).
-        assert!(try_handle_annotations_cli(
+        // 7. `promote` is now handled natively by `memory_log_ops::promote_annotation_native`.
+        let (rc_prom, prom_resp) = run_cli(
             &vault,
-            &[
-                "annotations".into(),
-                "promote".into(),
-                "KEY1".into(),
-                ann_id,
-                "--json".into(),
-            ],
+            &["annotations", "promote", "KEY1", &ann_id, "--json"],
         )
-        .is_none());
+        .unwrap();
+        assert_eq!(rc_prom, 0, "prom_resp={prom_resp}");
+        assert_eq!(prom_resp["ok"], true);
 
-        // 8. `add --kind area` with a live PDF MUST fall through to Python for JPEG crop.
-        assert!(try_handle_annotations_cli(
+        // 8. `add --kind area` with a live PDF handles natively when PDFium is present,
+        // or falls through to Python only when PDFium is absent AND Python is available.
+        let area_res = try_handle_annotations_cli(
             &vault,
             &[
                 "annotations".into(),
@@ -1636,8 +1689,14 @@ mod tests {
                 "area".into(),
                 "--json".into(),
             ],
-        )
-        .is_none());
+        );
+        if crate::pdf_render_ops::probe_pdfium_path().is_none()
+            && crate::supervisor::NativeControlDaemon::resolve_python_exe().is_some()
+        {
+            assert!(area_res.is_none());
+        } else {
+            assert!(area_res.is_some());
+        }
 
         let _ = fs::remove_dir_all(&vault);
     }

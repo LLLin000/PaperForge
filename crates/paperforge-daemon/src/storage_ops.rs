@@ -6,8 +6,11 @@
 //! fail-closed path validation and `.paperforge/trash/<stamp>/<id>/manifest.json`
 //! parity with `paperforge/worker/trash.py`.
 
-use crate::config_ops::load_canonical_config;
-use crate::platform::{disk_space_stats, is_symlink_or_junction, now_unix_secs, watch_directory_changes, MutexRecoverExt};
+use crate::config_ops::{load_canonical_config, pf_err, pf_ok};
+use crate::platform::{
+    acquire_advisory_lock, disk_space_stats, is_symlink_or_junction, now_unix_secs,
+    watch_directory_changes, MutexRecoverExt,
+};
 use crate::supervisor::NativeControlDaemon;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -2345,25 +2348,26 @@ fn run_storage_op(
                 p.total_files = 1;
             }
             emit_op_progress(daemon, vkey, runtime);
-            let mut argv = vec![
-                "storage".to_string(),
-                "compact".to_string(),
-                "--apply".to_string(),
-                "--json".to_string(),
-            ];
-            if req.get("force").and_then(|v| v.as_bool()).unwrap_or(true) {
-                argv.push("--force".to_string());
-            }
-            let (rc, _out, err) = daemon.delegate_to_python(Some(vault), &argv, None);
+            let force = req.get("force").and_then(|v| v.as_bool()).unwrap_or(true);
+            let res = db_compact_native(vault, true, force);
+            let applied = res.get("applied").and_then(|v| v.as_bool()).unwrap_or(false);
+            let reason = res
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             {
                 let mut p = runtime.progress.lock_recover();
                 p.done_files = 1;
-                if rc == 0 {
+                if applied {
                     p.moved_count = 1;
+                } else if reason == "below_threshold" {
+                    // Not a failure; nothing needed compaction.
+                    p.moved_count = 0;
                 } else {
                     p.failed_count = 1;
-                    if !err.is_empty() {
-                        p.errors.push(err);
+                    if !reason.is_empty() {
+                        p.errors.push(reason);
                     }
                 }
             }
@@ -2403,6 +2407,1008 @@ fn run_storage_op(
     let barrier = daemon.has_exclusive_barrier(vault);
     let snap = state_arc.lock_recover().snapshot_json(barrier.as_deref());
     daemon.emit_push("storage.updated", Some(vkey), snap);
+}
+
+const MIN_RECLAIM_BYTES: i64 = 8 * 1024 * 1024;
+const MIN_RECLAIM_PCT: f64 = 3.0;
+const CORE_COMPACT_TABLES: &[&str] = &[
+    "papers",
+    "body_units",
+    "object_units",
+    "paper_annotations",
+    "paper_memory_cards",
+    "ocr_catalog",
+];
+
+fn all_table_counts(conn: &Connection) -> Result<BTreeMap<String, i64>, String> {
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name")
+        .map_err(|e| format!("failed to list tables: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))
+        .map_err(|e| format!("failed to query sqlite_master: {e}"))?;
+    let mut tables: Vec<(String, String)> = Vec::new();
+    for row in rows {
+        let (name, sql) = row.map_err(|e| format!("failed to read table row: {e}"))?;
+        if name.starts_with("sqlite_") {
+            continue;
+        }
+        tables.push((name, sql.unwrap_or_default()));
+    }
+    drop(stmt);
+
+    let mut counts = BTreeMap::new();
+    for (name, sql) in tables {
+        let escaped = name.replace('"', "\"\"");
+        let query = format!("SELECT COUNT(*) FROM \"{escaped}\"");
+        match conn.query_row(&query, [], |r| r.get::<_, i64>(0)) {
+            Ok(cnt) => {
+                counts.insert(name, cnt);
+            }
+            Err(e) => {
+                if sql.to_ascii_uppercase().contains("VIRTUAL TABLE") {
+                    continue;
+                }
+                return Err(format!("count failed for table {name}: {e}"));
+            }
+        }
+    }
+    Ok(counts)
+}
+
+fn integrity_check_ok(conn: &Connection) -> bool {
+    let Ok(mut stmt) = conn.prepare("PRAGMA integrity_check") else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+        return false;
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        match row {
+            Ok(v) => out.push(v),
+            Err(_) => return false,
+        }
+    }
+    out.len() == 1 && out[0].eq_ignore_ascii_case("ok")
+}
+
+fn unlink_compact_temps(tmp: &Path) {
+    let base = tmp.to_string_lossy();
+    for candidate in [
+        tmp.to_path_buf(),
+        PathBuf::from(format!("{base}-wal")),
+        PathBuf::from(format!("{base}-shm")),
+    ] {
+        if candidate.exists() {
+            let _ = fs::remove_file(&candidate);
+        }
+    }
+}
+
+fn restore_trash_manifest_entry(
+    vault: &Path,
+    trash_path: &Path,
+    original_path: &Path,
+    manifest_dir: &Path,
+) -> Result<(), String> {
+    if !trash_path.exists() {
+        return Err(format!("trash payload missing: {}", trash_path.display()));
+    }
+    if original_path.exists() {
+        return Err(format!(
+            "destination already exists: {}",
+            original_path.display()
+        ));
+    }
+    let canon_vault = fs::canonicalize(vault).unwrap_or_else(|_| vault.to_path_buf());
+    if let Some(parent) = original_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let cp = fs::canonicalize(parent).map_err(|e| e.to_string())?;
+        if !cp.starts_with(&canon_vault) {
+            return Err("destination escapes vault".into());
+        }
+    }
+    move_with_retry(trash_path, original_path).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(manifest_dir.join("manifest.json"));
+    let _ = fs::remove_dir(manifest_dir);
+    if let Some(stamp_dir) = manifest_dir.parent() {
+        let _ = fs::remove_dir(stamp_dir);
+    }
+    Ok(())
+}
+
+/// Safe pure-Rust SQLite compaction for `paperforge.db` (`VACUUM INTO` + integrity &
+/// row-count parity verification + recoverable trash swap + verified rollback).
+pub fn db_compact_native(vault: &Path, apply: bool, force: bool) -> Value {
+    let engine_root = resolve_engine_root(vault);
+    let db = engine_root.join("indexes").join("paperforge.db");
+    let before_stats = read_db_stats(&engine_root);
+    if !db.exists() {
+        return json!({
+            "applied": false,
+            "before": before_stats,
+            "reason": "database_missing",
+        });
+    }
+
+    let reclaim = before_stats
+        .get("reclaimable_bytes")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let pct = before_stats
+        .get("reclaimable_pct")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let worthwhile = reclaim >= MIN_RECLAIM_BYTES && pct >= MIN_RECLAIM_PCT;
+    if !apply {
+        return json!({
+            "applied": false,
+            "before": before_stats,
+            "worthwhile": worthwhile,
+            "reason": "dry_run",
+        });
+    }
+    if !worthwhile && !force {
+        return json!({
+            "applied": false,
+            "before": before_stats,
+            "worthwhile": worthwhile,
+            "reason": "below_threshold",
+        });
+    }
+
+    let lock_path = PathBuf::from(format!("{}.write.lock", db.to_string_lossy()));
+    let _lock = match acquire_advisory_lock(&lock_path, 30_000) {
+        Ok(g) => g,
+        Err(e) => {
+            return json!({
+                "applied": false,
+                "before": before_stats,
+                "worthwhile": worthwhile,
+                "reason": format!("lock_failed: {e}"),
+            });
+        }
+    };
+
+    let tmp = db.with_file_name("paperforge.db.compact-tmp");
+    unlink_compact_temps(&tmp);
+
+    let before_counts: BTreeMap<String, i64>;
+    {
+        let src = match Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                unlink_compact_temps(&tmp);
+                return json!({
+                    "applied": false,
+                    "before": before_stats,
+                    "worthwhile": worthwhile,
+                    "reason": format!("source_open_failed: {e}"),
+                });
+            }
+        };
+        let _ = src.busy_timeout(Duration::from_millis(5000));
+        if !integrity_check_ok(&src) {
+            unlink_compact_temps(&tmp);
+            return json!({
+                "applied": false,
+                "before": before_stats,
+                "worthwhile": worthwhile,
+                "reason": "source_integrity_failed",
+            });
+        }
+        let _ = src.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        before_counts = match all_table_counts(&src) {
+            Ok(c) => c,
+            Err(e) => {
+                unlink_compact_temps(&tmp);
+                return json!({
+                    "applied": false,
+                    "before": before_stats,
+                    "worthwhile": worthwhile,
+                    "reason": format!("count_failed: {e}"),
+                });
+            }
+        };
+        let safe_tmp = tmp.to_string_lossy().replace('\\', "/").replace('\'', "''");
+        if let Err(e) = src.execute_batch(&format!("VACUUM INTO '{safe_tmp}';")) {
+            unlink_compact_temps(&tmp);
+            return json!({
+                "applied": false,
+                "before": before_stats,
+                "worthwhile": worthwhile,
+                "reason": format!("vacuum_into_failed: {e}"),
+            });
+        }
+    }
+
+    let (ok, after_counts) = {
+        let dst = match Connection::open_with_flags(
+            &tmp,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                unlink_compact_temps(&tmp);
+                return json!({
+                    "applied": false,
+                    "before": before_stats,
+                    "worthwhile": worthwhile,
+                    "reason": format!("verification_open_failed: {e}"),
+                });
+            }
+        };
+        let _ = dst.busy_timeout(Duration::from_millis(5000));
+        let ok = integrity_check_ok(&dst);
+        let counts = all_table_counts(&dst).unwrap_or_default();
+        (ok, counts)
+    };
+
+    let core_parity_ok = CORE_COMPACT_TABLES
+        .iter()
+        .all(|t| before_counts.get(*t) == after_counts.get(*t));
+    if !ok || after_counts != before_counts || !core_parity_ok {
+        unlink_compact_temps(&tmp);
+        return json!({
+            "applied": false,
+            "before": before_stats,
+            "worthwhile": worthwhile,
+            "reason": "verification_failed",
+            "integrity_ok": ok,
+            "before_counts": before_counts,
+            "after_counts": after_counts,
+        });
+    }
+
+    let db_str = db.to_string_lossy().into_owned();
+    let parts = [
+        db.clone(),
+        PathBuf::from(format!("{db_str}-wal")),
+        PathBuf::from(format!("{db_str}-shm")),
+    ];
+    let mut moved: Vec<(String, PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let swap_res: Result<(), String> = (|| {
+        for part in &parts {
+            if !part.exists() {
+                continue;
+            }
+            let manifest = move_to_trash_native(part, &engine_root, "db_compaction", "")?;
+            let tid = manifest["trash_id"].as_str().unwrap_or("").to_string();
+            let tpath = PathBuf::from(manifest["trash_path"].as_str().unwrap_or(""));
+            let opath = PathBuf::from(manifest["original_path"].as_str().unwrap_or(""));
+            let mdir = tpath.parent().map(Path::to_path_buf).unwrap_or_default();
+            moved.push((tid, tpath, opath, mdir));
+        }
+        move_with_retry(&tmp, &db).map_err(|e| format!("rename compacted db failed: {e}"))?;
+        // Remove any lingering stale WAL/SHM sidecars beside the newly swapped DB.
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{db_str}{suffix}"));
+            if sidecar.exists() {
+                let _ = fs::remove_file(&sidecar);
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(swap_err) = swap_res {
+        let mut restored_ids = Vec::new();
+        let mut rollback_errors = Vec::new();
+        for (tid, tpath, opath, mdir) in moved.iter().rev() {
+            match restore_trash_manifest_entry(vault, tpath, opath, mdir) {
+                Ok(()) => restored_ids.push(tid.clone()),
+                Err(e) => rollback_errors.push(json!({
+                    "trash_id": tid,
+                    "path": opath.to_string_lossy(),
+                    "error": e,
+                })),
+            }
+        }
+        unlink_compact_temps(&tmp);
+        let db_live = db.exists();
+        let restored_integrity_ok = if db_live && rollback_errors.is_empty() {
+            Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map(|c| integrity_check_ok(&c))
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let rollback_ok = db_live && rollback_errors.is_empty() && restored_integrity_ok;
+        let unrestored: Vec<String> = moved
+            .iter()
+            .map(|(tid, ..)| tid.clone())
+            .filter(|tid| !restored_ids.contains(tid))
+            .collect();
+        return json!({
+            "applied": false,
+            "before": before_stats,
+            "worthwhile": worthwhile,
+            "rollback_ok": rollback_ok,
+            "rollback_integrity_ok": restored_integrity_ok,
+            "restored_trash_ids": restored_ids,
+            "unrestored_trash_ids": unrestored,
+            "rollback_errors": rollback_errors,
+            "reason": if rollback_ok {
+                format!("swap_failed_rolled_back: {swap_err}")
+            } else {
+                format!("swap_failed_rollback_incomplete: {swap_err}")
+            },
+        });
+    }
+
+    let trash_ids: Vec<String> = moved.into_iter().map(|(tid, ..)| tid).collect();
+    json!({
+        "applied": true,
+        "before": before_stats,
+        "after": read_db_stats(&engine_root),
+        "worthwhile": worthwhile,
+        "integrity_ok": true,
+        "counts": after_counts,
+        "original_in_trash": trash_ids,
+        "reason": "ok",
+    })
+}
+
+fn trash_record_to_json(t: &TrashRecord) -> Value {
+    json!({
+        "trash_id": t.trash_id,
+        "operation": t.operation,
+        "group": t.group,
+        "category": t.category,
+        "display_name": t.display_name,
+        "paper_key": t.paper_key,
+        "trashed_at": t.trashed_at,
+        "original_path": t.original_path,
+        "bytes": t.bytes,
+    })
+}
+
+fn purge_trash_ids_sync(
+    engine_root: &Path,
+    all_records: &[TrashRecord],
+    selected_ids: &HashSet<String>,
+) -> Value {
+    let canon_trash = fs::canonicalize(engine_root.join("trash")).ok();
+    let mut purged = Vec::new();
+    let mut errors = Vec::new();
+    let mut freed_bytes = 0u64;
+    for t in all_records {
+        if !selected_ids.contains(&t.trash_id) {
+            continue;
+        }
+        let res: Result<(), String> = (|| {
+            let Some(ref ctr) = canon_trash else {
+                return Err("trash root missing".into());
+            };
+            let cm = fs::canonicalize(&t.manifest_dir).map_err(|e| e.to_string())?;
+            if cm == *ctr || !cm.starts_with(ctr) {
+                return Err("refusing purge outside trash root".into());
+            }
+            fs::remove_dir_all(&cm).map_err(|e| e.to_string())?;
+            if let Some(stamp_dir) = t.manifest_dir.parent() {
+                let _ = fs::remove_dir(stamp_dir);
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                freed_bytes += t.bytes;
+                purged.push(t.trash_id.clone());
+            }
+            Err(e) => errors.push(json!({ "trash_id": t.trash_id, "error": e })),
+        }
+    }
+    json!({
+        "purged_count": purged.len(),
+        "purged_ids": purged,
+        "freed_bytes": freed_bytes,
+        "errors": errors,
+    })
+}
+
+fn storage_report_sync(engine_root: &Path, cached: bool) -> Value {
+    let (
+        tree,
+        comp_totals,
+        page_cache,
+        trash_items,
+        db_stats,
+        backups_cleanup,
+        papers_summary,
+        _paper_titles,
+        disk_avail,
+        disk_total,
+    ) = perform_full_scan(engine_root);
+    let mut st = VaultStorageState::new(
+        engine_root.parent().unwrap_or(engine_root).to_path_buf(),
+        engine_root.to_path_buf(),
+    );
+    st.tree = tree;
+    st.component_totals = comp_totals;
+    st.page_cache = page_cache;
+    st.trash_items = trash_items;
+    st.db_stats = db_stats;
+    st.backups_cleanup = backups_cleanup;
+    st.papers_summary = papers_summary;
+    st.disk_available = disk_avail;
+    st.disk_total = disk_total;
+    st.initialized = true;
+    st.last_updated_at = now_unix_secs();
+    let mut snap = st.snapshot_json(None);
+    if let Some(obj) = snap.as_object_mut() {
+        obj.insert("cached".into(), json!(cached));
+    }
+    snap
+}
+
+/// Native CLI fast-path for `paperforge storage <subcommand> --json` and
+/// `paperforge trash <list|restore|purge> --json`.
+///
+/// Covers:
+/// - `storage report [--refresh] [--json]`
+/// - `storage compact [--apply] [--force] [--json]`
+/// - `storage trash-purge [--yes|--confirm] [--all] [--group G] [--trash-id ID...] [--json]`
+/// - `storage trash-restore --trash-id <ID> [--json]`
+/// - `storage cache-quarantine [--apply] [--refresh] [--json]`
+/// - `storage backups-quarantine [--apply] [--json]`
+/// - `trash list [--json]`
+/// - `trash restore [--trash-id <ID> | <ID>] [--json]`
+/// - `trash purge [--yes|--confirm] [--all] [--group G] [--trash-id ID...] [--json]`
+pub fn try_handle_storage_cli(
+    daemon: &NativeControlDaemon,
+    vault: &Path,
+    argv: &[String],
+) -> Option<(i32, String, String)> {
+    let root_cmd = argv.first().map(String::as_str)?;
+    let sub = argv.get(1).map(String::as_str)?;
+    let engine_root = resolve_engine_root(vault);
+
+    let emit_res = |cmd: &str, ok: bool, data: Value, err_code: &str, err_msg: &str, json_out: bool| -> (i32, String, String) {
+        if ok {
+            let env = pf_ok(cmd, data.clone());
+            let stdout = if json_out {
+                format!("{env}\n")
+            } else {
+                format!("{}\n", serde_json::to_string_pretty(&data).unwrap_or_default())
+            };
+            (0, stdout, String::new())
+        } else {
+            let env = pf_err(cmd, err_code, err_msg, data, &[]);
+            let stdout = if json_out {
+                format!("{env}\n")
+            } else {
+                format!("{cmd}: {err_msg}\n")
+            };
+            (1, stdout, String::new())
+        }
+    };
+
+    if root_cmd == "trash" {
+        match sub {
+            "list" => {
+                let mut json_out = false;
+                for arg in &argv[2..] {
+                    match arg.as_str() {
+                        "--json" => json_out = true,
+                        _ => return None,
+                    }
+                }
+                let records = read_trash_records(&engine_root);
+                let total_bytes: u64 = records.iter().map(|t| t.bytes).sum();
+                let items: Vec<Value> = records.iter().map(trash_record_to_json).collect();
+                return Some(emit_res(
+                    "trash.list",
+                    true,
+                    json!({ "count": items.len(), "bytes": total_bytes, "items": items }),
+                    "",
+                    "",
+                    json_out,
+                ));
+            }
+            "restore" => {
+                let mut json_out = false;
+                let mut trash_id = String::new();
+                let mut i = 2;
+                while i < argv.len() {
+                    match argv[i].as_str() {
+                        "--json" => json_out = true,
+                        "--trash-id" => {
+                            trash_id = argv.get(i + 1)?.trim().to_string();
+                            i += 1;
+                        }
+                        s if s.starts_with("--trash-id=") => {
+                            trash_id = s.strip_prefix("--trash-id=")?.trim().to_string();
+                        }
+                        s if !s.starts_with('-') && trash_id.is_empty() => {
+                            trash_id = s.trim().to_string();
+                        }
+                        _ => return None,
+                    }
+                    i += 1;
+                }
+                if trash_id.is_empty() {
+                    return Some(emit_res(
+                        "trash.restore",
+                        false,
+                        Value::Null,
+                        "INVALID_REQUEST",
+                        "--trash-id is required",
+                        json_out,
+                    ));
+                }
+                let records = read_trash_records(&engine_root);
+                let Some(rec) = records.iter().find(|t| t.trash_id == trash_id) else {
+                    return Some(emit_res(
+                        "trash.restore",
+                        false,
+                        Value::Null,
+                        "INTERNAL_ERROR",
+                        &format!("trash record not found: {trash_id}"),
+                        json_out,
+                    ));
+                };
+                match restore_trash_manifest_entry(
+                    vault,
+                    Path::new(&rec.trash_path),
+                    Path::new(&rec.original_path),
+                    &rec.manifest_dir,
+                ) {
+                    Ok(()) => {
+                        daemon.emit_push(
+                            "storage.updated",
+                            Some(&NativeControlDaemon::norm_vault(vault)),
+                            json!({ "trash_id": trash_id, "restored_path": rec.original_path }),
+                        );
+                        return Some(emit_res(
+                            "trash.restore",
+                            true,
+                            json!({ "trash_id": trash_id, "restored_path": rec.original_path }),
+                            "",
+                            "",
+                            json_out,
+                        ));
+                    }
+                    Err(e) => {
+                        return Some(emit_res(
+                            "trash.restore",
+                            false,
+                            Value::Null,
+                            "INTERNAL_ERROR",
+                            &e,
+                            json_out,
+                        ));
+                    }
+                }
+            }
+            "purge" => {
+                let mut json_out = false;
+                let mut confirmed = false;
+                let mut purge_all = false;
+                let mut group = String::new();
+                let mut ids: Vec<String> = Vec::new();
+                let mut i = 2;
+                while i < argv.len() {
+                    match argv[i].as_str() {
+                        "--json" => json_out = true,
+                        "--yes" | "--confirm" => confirmed = true,
+                        "--all" => purge_all = true,
+                        "--group" => {
+                            group = argv.get(i + 1)?.trim().to_string();
+                            i += 1;
+                        }
+                        s if s.starts_with("--group=") => {
+                            group = s.strip_prefix("--group=")?.trim().to_string();
+                        }
+                        "--trash-id" => {
+                            let id = argv.get(i + 1)?.trim().to_string();
+                            if !id.is_empty() {
+                                ids.push(id);
+                            }
+                            i += 1;
+                        }
+                        s if s.starts_with("--trash-id=") => {
+                            let id = s.strip_prefix("--trash-id=")?.trim().to_string();
+                            if !id.is_empty() {
+                                ids.push(id);
+                            }
+                        }
+                        _ => return None,
+                    }
+                    i += 1;
+                }
+                if !confirmed {
+                    return Some(emit_res(
+                        "trash.purge",
+                        false,
+                        Value::Null,
+                        "INVALID_REQUEST",
+                        "Confirmation required — pass --yes to permanently purge selected trash records",
+                        json_out,
+                    ));
+                }
+                let all_records = read_trash_records(&engine_root);
+                let selected: HashSet<String> = if !ids.is_empty() {
+                    ids.into_iter().collect()
+                } else if !group.is_empty() {
+                    all_records
+                        .iter()
+                        .filter(|t| t.group == group)
+                        .map(|t| t.trash_id.clone())
+                        .collect()
+                } else if purge_all {
+                    all_records.iter().map(|t| t.trash_id.clone()).collect()
+                } else {
+                    HashSet::new()
+                };
+                let data = purge_trash_ids_sync(&engine_root, &all_records, &selected);
+                daemon.emit_push(
+                    "storage.updated",
+                    Some(&NativeControlDaemon::norm_vault(vault)),
+                    data.clone(),
+                );
+                return Some(emit_res("trash.purge", true, data, "", "", json_out));
+            }
+            _ => return None,
+        }
+    }
+
+    if root_cmd != "storage" {
+        return None;
+    }
+
+    match sub {
+        "report" => {
+            let mut json_out = false;
+            let mut _refresh = false;
+            for arg in &argv[2..] {
+                match arg.as_str() {
+                    "--json" => json_out = true,
+                    "--refresh" => _refresh = true,
+                    _ => return None,
+                }
+            }
+            let data = storage_report_sync(&engine_root, false);
+            Some(emit_res("storage.report", true, data, "", "", json_out))
+        }
+        "compact" => {
+            let mut json_out = false;
+            let mut apply = false;
+            let mut force = false;
+            for arg in &argv[2..] {
+                match arg.as_str() {
+                    "--json" => json_out = true,
+                    "--apply" => apply = true,
+                    "--force" => force = true,
+                    _ => return None,
+                }
+            }
+            let data = db_compact_native(vault, apply, force);
+            if apply {
+                daemon.emit_push(
+                    "storage.updated",
+                    Some(&NativeControlDaemon::norm_vault(vault)),
+                    data.clone(),
+                );
+            }
+            Some(emit_res("storage.compact", true, data, "", "", json_out))
+        }
+        "trash-purge" => {
+            let mut json_out = false;
+            let mut confirmed = false;
+            let mut purge_all = false;
+            let mut group = String::new();
+            let mut ids: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < argv.len() {
+                match argv[i].as_str() {
+                    "--json" => json_out = true,
+                    "--yes" | "--confirm" => confirmed = true,
+                    "--all" => purge_all = true,
+                    "--group" => {
+                        group = argv.get(i + 1)?.trim().to_string();
+                        i += 1;
+                    }
+                    s if s.starts_with("--group=") => {
+                        group = s.strip_prefix("--group=")?.trim().to_string();
+                    }
+                    "--trash-id" => {
+                        let id = argv.get(i + 1)?.trim().to_string();
+                        if !id.is_empty() {
+                            ids.push(id);
+                        }
+                        i += 1;
+                    }
+                    s if s.starts_with("--trash-id=") => {
+                        let id = s.strip_prefix("--trash-id=")?.trim().to_string();
+                        if !id.is_empty() {
+                            ids.push(id);
+                        }
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            if !confirmed {
+                return Some(emit_res(
+                    "storage.trash_purge",
+                    false,
+                    Value::Null,
+                    "INVALID_REQUEST",
+                    "Confirmation required — pass --yes to permanently purge selected trash records",
+                    json_out,
+                ));
+            }
+            let all_records = read_trash_records(&engine_root);
+            let selected: HashSet<String> = if !ids.is_empty() {
+                ids.into_iter().collect()
+            } else if !group.is_empty() {
+                all_records
+                    .iter()
+                    .filter(|t| t.group == group)
+                    .map(|t| t.trash_id.clone())
+                    .collect()
+            } else if purge_all {
+                all_records.iter().map(|t| t.trash_id.clone()).collect()
+            } else {
+                HashSet::new()
+            };
+            let data = purge_trash_ids_sync(&engine_root, &all_records, &selected);
+            daemon.emit_push(
+                "storage.updated",
+                Some(&NativeControlDaemon::norm_vault(vault)),
+                data.clone(),
+            );
+            Some(emit_res("storage.trash_purge", true, data, "", "", json_out))
+        }
+        "trash-restore" => {
+            let mut json_out = false;
+            let mut trash_id = String::new();
+            let mut i = 2;
+            while i < argv.len() {
+                match argv[i].as_str() {
+                    "--json" => json_out = true,
+                    "--trash-id" => {
+                        trash_id = argv.get(i + 1)?.trim().to_string();
+                        i += 1;
+                    }
+                    s if s.starts_with("--trash-id=") => {
+                        trash_id = s.strip_prefix("--trash-id=")?.trim().to_string();
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            if trash_id.is_empty() {
+                return Some(emit_res(
+                    "storage.trash_restore",
+                    false,
+                    Value::Null,
+                    "INVALID_REQUEST",
+                    "--trash-id is required",
+                    json_out,
+                ));
+            }
+            let records = read_trash_records(&engine_root);
+            let Some(rec) = records.iter().find(|t| t.trash_id == trash_id) else {
+                return Some(emit_res(
+                    "storage.trash_restore",
+                    false,
+                    Value::Null,
+                    "INTERNAL_ERROR",
+                    &format!("trash record not found: {trash_id}"),
+                    json_out,
+                ));
+            };
+            match restore_trash_manifest_entry(
+                vault,
+                Path::new(&rec.trash_path),
+                Path::new(&rec.original_path),
+                &rec.manifest_dir,
+            ) {
+                Ok(()) => {
+                    daemon.emit_push(
+                        "storage.updated",
+                        Some(&NativeControlDaemon::norm_vault(vault)),
+                        json!({ "trash_id": trash_id, "restored_path": rec.original_path }),
+                    );
+                    Some(emit_res(
+                        "storage.trash_restore",
+                        true,
+                        json!({ "trash_id": trash_id, "restored_path": rec.original_path }),
+                        "",
+                        "",
+                        json_out,
+                    ))
+                }
+                Err(e) => Some(emit_res(
+                    "storage.trash_restore",
+                    false,
+                    Value::Null,
+                    "INTERNAL_ERROR",
+                    &e,
+                    json_out,
+                )),
+            }
+        }
+        "cache-quarantine" => {
+            let mut json_out = false;
+            let mut apply = false;
+            let mut _refresh = false;
+            for arg in &argv[2..] {
+                match arg.as_str() {
+                    "--json" => json_out = true,
+                    "--apply" => apply = true,
+                    "--refresh" => _refresh = true,
+                    _ => return None,
+                }
+            }
+            let mut targets: Vec<(PathBuf, String, u64)> = Vec::new();
+            let mut total_bytes = 0u64;
+            if let Ok(rd) = fs::read_dir(engine_root.join("ocr")) {
+                for paper_ent in rd.flatten() {
+                    let key = paper_ent.file_name().to_string_lossy().into_owned();
+                    let pages_dir = paper_ent.path().join("pages");
+                    let Ok(prd) = fs::read_dir(&pages_dir) else {
+                        continue;
+                    };
+                    for fent in prd.flatten() {
+                        let name = fent.file_name().to_string_lossy().into_owned();
+                        if !name.to_ascii_lowercase().ends_with(".png") {
+                            continue;
+                        }
+                        let fep = fent.path();
+                        if let Ok(md) = fs::symlink_metadata(&fep) {
+                            if !is_reparse_or_symlink(&fep, &md) && md.is_file() {
+                                let sz = md.len();
+                                total_bytes += sz;
+                                targets.push((fep, key.clone(), sz));
+                            }
+                        }
+                    }
+                }
+            }
+            let candidate = if targets.is_empty() {
+                Value::Null
+            } else {
+                json!({
+                    "id": format!("page-cache-{}", targets.len()),
+                    "count": targets.len(),
+                    "bytes": total_bytes,
+                })
+            };
+            if !apply {
+                return Some(emit_res(
+                    "storage.cache_quarantine",
+                    true,
+                    json!({ "applied": false, "candidate": candidate }),
+                    "",
+                    "",
+                    json_out,
+                ));
+            }
+            let mut quarantined = 0u64;
+            let mut errors: Vec<String> = Vec::new();
+            for (path, key, _sz) in targets {
+                match move_to_trash_native(&path, &engine_root, "ocr_page_cache_quarantine", &key) {
+                    Ok(_) => quarantined += 1,
+                    Err(e) => {
+                        if errors.len() < 20 {
+                            errors.push(e);
+                        }
+                    }
+                }
+            }
+            let data = json!({
+                "applied": true,
+                "candidate": candidate,
+                "quarantined": quarantined,
+                "errors": errors,
+            });
+            daemon.emit_push(
+                "storage.updated",
+                Some(&NativeControlDaemon::norm_vault(vault)),
+                data.clone(),
+            );
+            Some(emit_res(
+                "storage.cache_quarantine",
+                true,
+                data,
+                "",
+                "",
+                json_out,
+            ))
+        }
+        "backups-quarantine" => {
+            let mut json_out = false;
+            let mut apply = false;
+            for arg in &argv[2..] {
+                match arg.as_str() {
+                    "--json" => json_out = true,
+                    "--apply" => apply = true,
+                    _ => return None,
+                }
+            }
+            let summary = read_backups_cleanup(&engine_root);
+            if !apply {
+                let mut data = summary.clone();
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("applied".into(), json!(false));
+                }
+                return Some(emit_res(
+                    "storage.backups_quarantine",
+                    true,
+                    data,
+                    "",
+                    "",
+                    json_out,
+                ));
+            }
+            if summary.get("eligible").and_then(|v| v.as_bool()) != Some(true) {
+                let reason = summary
+                    .get("blocked_reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Backup cleanup is blocked until migration is complete and healthy");
+                return Some(emit_res(
+                    "storage.backups_quarantine",
+                    false,
+                    summary.clone(),
+                    "CONFLICT",
+                    reason,
+                    json_out,
+                ));
+            }
+            let mut quarantined = 0u64;
+            let mut errors: Vec<String> = Vec::new();
+            let mut targets: Vec<PathBuf> = Vec::new();
+            if let Ok(rd) = fs::read_dir(engine_root.join("backups")) {
+                for ent in rd.flatten() {
+                    if ent.file_name().to_string_lossy() != "legacy-conflicts" {
+                        targets.push(ent.path());
+                    }
+                }
+            }
+            if let Ok(rd) = fs::read_dir(engine_root.join("indexes")) {
+                for ent in rd.flatten() {
+                    if ent.file_name().to_string_lossy().contains(".bak") {
+                        targets.push(ent.path());
+                    }
+                }
+            }
+            for path in targets {
+                match move_to_trash_native(&path, &engine_root, "backup_quarantine", "") {
+                    Ok(_) => quarantined += 1,
+                    Err(e) => {
+                        if errors.len() < 20 {
+                            errors.push(e);
+                        }
+                    }
+                }
+            }
+            let mut data = summary;
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("applied".into(), json!(true));
+                obj.insert("quarantined".into(), json!(quarantined));
+                obj.insert("errors".into(), json!(errors));
+            }
+            daemon.emit_push(
+                "storage.updated",
+                Some(&NativeControlDaemon::norm_vault(vault)),
+                data.clone(),
+            );
+            Some(emit_res(
+                "storage.backups_quarantine",
+                true,
+                data,
+                "",
+                "",
+                json_out,
+            ))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2565,6 +3571,78 @@ mod tests {
         }
         assert!(read_trash_records(&engine).is_empty());
         assert_eq!(mgr.op_cancel(&vault, "missing")["cancelled"], false);
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn db_compact_native_verifies_row_counts_and_integrity() {
+        let vault = make_temp_vault("compact_native");
+        let engine = vault.join(".paperforge");
+        let db_path = engine.join("indexes").join("paperforge.db");
+        let _ = fs::remove_file(&db_path);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, title TEXT);
+                 CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, text TEXT);
+                 CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, label TEXT);
+                 CREATE TABLE paper_annotations (id TEXT PRIMARY KEY, body TEXT);
+                 CREATE TABLE paper_memory_cards (zotero_key TEXT PRIMARY KEY, body TEXT);
+                 CREATE TABLE ocr_catalog (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+                 INSERT INTO papers VALUES ('K1', 'Paper One'), ('K2', 'Paper Two');
+                 INSERT INTO body_units VALUES ('B1', 'Hello');
+                 INSERT INTO object_units VALUES ('O1', 'Fig 1');
+                 INSERT INTO paper_annotations VALUES ('A1', 'Note');
+                 INSERT INTO paper_memory_cards VALUES ('K1', 'Card');
+                 INSERT INTO ocr_catalog VALUES ('K1', 'done');",
+            )
+            .unwrap();
+        }
+
+        let dry = db_compact_native(&vault, false, false);
+        assert_eq!(dry["applied"], false);
+        assert_eq!(dry["reason"], "dry_run");
+
+        let res = db_compact_native(&vault, true, true);
+        assert_eq!(res["applied"], true, "res={res}");
+        assert_eq!(res["reason"], "ok");
+        assert_eq!(res["integrity_ok"], true);
+        assert_eq!(res["counts"]["papers"], 2);
+        assert_eq!(res["counts"]["body_units"], 1);
+        assert_eq!(res["counts"]["object_units"], 1);
+        assert_eq!(res["counts"]["paper_annotations"], 1);
+        assert_eq!(res["counts"]["paper_memory_cards"], 1);
+        assert_eq!(res["counts"]["ocr_catalog"], 1);
+        assert!(!res["original_in_trash"].as_array().unwrap().is_empty());
+
+        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert!(integrity_check_ok(&conn));
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM papers", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+        drop(conn);
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let (rc, out, _) = try_handle_storage_cli(
+            &daemon,
+            &vault,
+            &["storage".into(), "report".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc, 0);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["command"], "storage.report");
+
+        let (rc_purge, out_purge, _) = try_handle_storage_cli(
+            &daemon,
+            &vault,
+            &["trash".into(), "list".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_purge, 0);
+        let trash_json: Value = serde_json::from_str(&out_purge).unwrap();
+        assert!(trash_json["data"]["count"].as_u64().unwrap() >= 1);
 
         let _ = fs::remove_dir_all(&vault);
     }

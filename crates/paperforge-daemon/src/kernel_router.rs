@@ -11,27 +11,39 @@
 //!   secret values are NEVER included.
 //! - Zero network calls inside `build_vault_runtime_state` (fast `<5ms` local snapshot).
 
+use crate::annotations_batch_ops::try_handle_annotations_agent_apply_cli;
 use crate::auth_ops::{credential_status_json, try_handle_auth_cli, VALID_KINDS};
 use crate::board_ops::{
     try_handle_memory_card_cli, try_handle_paper_board_cli, try_handle_read_cli,
 };
 use crate::brief::build_agent_brief;
 use crate::config_ops::{load_canonical_config, pf_err, try_handle_config_cli, ConfigIssue, PF_VERSION};
+use crate::deep_read_ops::try_handle_deep_finalize_cli;
 use crate::health_ops::try_handle_health_cli;
 use crate::index_ops::try_handle_memory_cli;
+use crate::lookup_status_ops::try_handle_lookup_status_cli;
 use crate::mcp::{
     handle_agent_onboarding, handle_mcp_check_with_options, handle_mcp_config, handle_mcp_install,
     handle_skill_sync_all,
 };
+use crate::memory_log_ops::{try_handle_log_cli, try_handle_memory_card_mutation_cli};
 use crate::native_engines::handle_native_zotero_discover;
+use crate::ocr_conflicts_ops::try_handle_ocr_conflicts_cli;
+use crate::ops_misc::{
+    try_handle_action_cli, try_handle_reconcile_cli, try_handle_render_cli, try_handle_repair_cli,
+};
+use crate::pdf_render_ops::try_handle_view_pdf_cli;
 use crate::probe_ops::try_handle_probe_cli;
 use crate::query_ops::{
     handle_zero_python_upgrade_plan, try_handle_annotations_cli, try_handle_retrieve_cli,
     try_handle_search_cli,
 };
+use crate::related_ops::try_handle_related_cli;
 use crate::sdk_bridge::resolve_standalone_ocr_rs_bin;
+use crate::storage_ops::try_handle_storage_cli;
 use crate::supervisor::NativeControlDaemon;
 use crate::sync_ops::try_handle_sync_cli;
+use crate::versions_ops::try_handle_versions_cli;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -117,13 +129,103 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         command: "annotations",
         tier: "native",
         requires_vault: true,
-        description: "PDF annotation CRUD and quote grounding.",
+        description: "PDF annotation CRUD, quote grounding, promote, and batch agent-apply.",
     },
     KernelRoute {
         command: "memory-card",
         tier: "native",
         requires_vault: true,
-        description: "Memory card read, write, and Base snapshot projection.",
+        description: "Memory card read, history, refine, clear, and Base snapshot projection.",
+    },
+    KernelRoute {
+        command: "reading-log",
+        tier: "native",
+        requires_vault: true,
+        description: "Native reading log read/write and project index rendering.",
+    },
+    KernelRoute {
+        command: "project-log",
+        tier: "native",
+        requires_vault: true,
+        description: "Native project log and methodology archive read/write.",
+    },
+    KernelRoute {
+        command: "related",
+        tier: "native",
+        requires_vault: true,
+        description: "Hybrid BM25 + semantic + citation related-papers graph.",
+    },
+    KernelRoute {
+        command: "paper-lookup",
+        tier: "native",
+        requires_vault: true,
+        description: "Native paper lookup across library index and workspaces.",
+    },
+    KernelRoute {
+        command: "paper-status",
+        tier: "native",
+        requires_vault: true,
+        description: "Native batch paper OCR/index/memory status query.",
+    },
+    KernelRoute {
+        command: "view-pdf",
+        tier: "native",
+        requires_vault: true,
+        description: "OCR crop fast-path and dynamic PDFium page/region PNG rendering.",
+    },
+    KernelRoute {
+        command: "deep-finalize",
+        tier: "native",
+        requires_vault: true,
+        description: "Native deep-read finalize and index/note synchronization.",
+    },
+    KernelRoute {
+        command: "storage",
+        tier: "native",
+        requires_vault: true,
+        description: "Native storage analytics, DB compaction, cache/backup quarantine.",
+    },
+    KernelRoute {
+        command: "trash",
+        tier: "native",
+        requires_vault: true,
+        description: "Native trash list, restore, and purge operations.",
+    },
+    KernelRoute {
+        command: "versions",
+        tier: "native",
+        requires_vault: true,
+        description: "Native OCR/artifact version inspection and management.",
+    },
+    KernelRoute {
+        command: "ocr.conflicts",
+        tier: "native",
+        requires_vault: true,
+        description: "Native OCR conflict listing and resolution.",
+    },
+    KernelRoute {
+        command: "reconcile",
+        tier: "native",
+        requires_vault: true,
+        description: "Epoch-2 derived-state reconciliation (`reconcile` and `doctor --reconcile`).",
+    },
+    KernelRoute {
+        command: "action",
+        tier: "native",
+        requires_vault: true,
+        description: "Native action registry listing, plan, and dispatch.",
+    },
+    KernelRoute {
+        command: "render",
+        tier: "native",
+        requires_vault: true,
+        description: "Native paper note rendering from OCR artifacts.",
+    },
+    KernelRoute {
+        command: "repair",
+        tier: "native",
+        requires_vault: true,
+        description: "Native vault/artifact integrity repair.",
     },
     KernelRoute {
         command: "read",
@@ -557,6 +659,11 @@ pub fn try_dispatch_native_cli(
         return Some(daemon.get_or_build_base_snapshot(vault));
     }
 
+    // Run `reconcile` and `doctor --reconcile` BEFORE `health_ops` so `doctor --reconcile`
+    // is handled by `ops_misc` instead of falling through.
+    if let Some(res) = try_handle_reconcile_cli(vault, argv) {
+        return Some(res);
+    }
     if let Some(res) = try_handle_health_cli(daemon, vault, argv, python_available) {
         return Some(res);
     }
@@ -572,10 +679,49 @@ pub fn try_dispatch_native_cli(
     if let Some(res) = try_handle_search_cli(vault, argv, python_available) {
         return Some(res);
     }
+    if let Some(res) = try_handle_annotations_agent_apply_cli(vault, argv, stdin_text) {
+        return Some(res);
+    }
     if let Some(res) = try_handle_annotations_cli(vault, argv) {
         return Some(res);
     }
+    if let Some(res) = try_handle_memory_card_mutation_cli(vault, argv, stdin_text) {
+        return Some(res);
+    }
     if let Some(res) = try_handle_memory_card_cli(vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_log_cli(vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_related_cli(daemon, vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_lookup_status_cli(vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_view_pdf_cli(vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_deep_finalize_cli(vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_storage_cli(daemon, vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_versions_cli(vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_ocr_conflicts_cli(vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_action_cli(daemon, vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_render_cli(vault, argv) {
+        return Some(res);
+    }
+    if let Some(res) = try_handle_repair_cli(vault, argv) {
         return Some(res);
     }
     if let Some(res) = try_handle_read_cli(vault, argv) {

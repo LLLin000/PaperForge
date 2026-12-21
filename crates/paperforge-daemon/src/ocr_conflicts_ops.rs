@@ -1,0 +1,990 @@
+//! Native Rust `ocr conflicts` & `ocr resolve-conflict` CLI handler.
+//!
+//! Mirrors `paperforge/services/ocr_conflicts.py` and `paperforge/commands/ocr.py`
+//! with zero Python cold-start:
+//! - Lists papers with `source_conflict` (selection conflict, fingerprint drift, page mismatch)
+//! - Resolves conflicts via `accept_existing`, `lock_pdf`, or `re_ocr`
+//! - Updates `formal-library.json`, `ocr/<key>/meta.json`, `papers.ocr_status`, and
+//!   calls `bump_vault_state_seq`.
+
+use crate::board_ops::resolve_pdf_path_for_paper;
+use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_vault_paths};
+use crate::index_ops::read_formal_library_envelope;
+use crate::mcp::{bump_vault_state_seq, format_unix_iso_utc};
+use crate::ocr_artifact::read_ocr_manifest;
+use crate::platform::{acquire_advisory_lock, atomic_write_bytes};
+use crate::query_ops::resolve_engine_dir;
+use rusqlite::{params, Connection, OpenFlags};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const INDEX_LOCK_TIMEOUT_MS: u64 = 10_000;
+
+fn now_utc_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    format_unix_iso_utc(secs)
+}
+
+fn ocr_root_for_vault(vault: &Path) -> PathBuf {
+    if let Ok(cfg) = load_canonical_config(vault) {
+        let paths = resolve_vault_paths(vault, &cfg.doc);
+        if let Some(ocr) = paths.get("ocr").and_then(Value::as_str) {
+            return PathBuf::from(ocr);
+        }
+    }
+    resolve_engine_dir(vault).join("ocr")
+}
+
+fn read_json_object(path: &Path) -> Map<String, Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn write_json_atomic(path: &Path, val: &Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(val).map_err(|e| e.to_string())?;
+    atomic_write_bytes(path, &bytes).map_err(|e| e.to_string())
+}
+
+fn read_main_pdf_locks(vault: &Path) -> HashMap<String, String> {
+    let cfg_path = vault.join("paperforge.json");
+    let root = read_json_object(&cfg_path);
+    let mut out = HashMap::new();
+    if let Some(Value::Object(locks)) = root.get("ocr_main_pdfs") {
+        for (k, v) in locks {
+            let ks = k.trim();
+            let vs = v.as_str().unwrap_or("").trim();
+            if !ks.is_empty() && !vs.is_empty() {
+                out.insert(ks.to_string(), vs.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn set_main_pdf_lock(vault: &Path, key: &str, locator: &str) -> Result<(), String> {
+    let cfg_path = vault.join("paperforge.json");
+    let lock_path = PathBuf::from(format!("{}.lock", cfg_path.to_string_lossy()));
+    let _guard = acquire_advisory_lock(&lock_path, INDEX_LOCK_TIMEOUT_MS)
+        .map_err(|e| format!("failed to lock paperforge.json: {e}"))?;
+    let mut root = read_json_object(&cfg_path);
+    let entry = root
+        .entry("ocr_main_pdfs".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert(key.to_string(), Value::String(locator.to_string()));
+    }
+    write_json_atomic(&cfg_path, &Value::Object(root))
+}
+
+fn sha256_file_fingerprint(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(7 + 64);
+    hex.push_str("sha256:");
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
+}
+
+fn display_pdf_name(locator: &str) -> String {
+    let raw = locator.trim();
+    let inner = raw
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+        .map(str::trim)
+        .unwrap_or(raw);
+    if inner.is_empty() {
+        return String::new();
+    }
+    Path::new(inner.replace('\\', "/").as_str())
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn stem_lower(name: &str) -> String {
+    Path::new(name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn as_pos_i64(val: Option<&Value>) -> i64 {
+    val.and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .filter(|&n| n > 0)
+        .unwrap_or(0)
+}
+
+/// Lightweight best-effort PDF page counter (scans for `/Type /Page` tokens excluding `/Pages`).
+fn pdf_pages_fast(path: &Path) -> i64 {
+    let Ok(bytes) = fs::read(path) else {
+        return 0;
+    };
+    let needle = b"/Type";
+    let mut count = 0i64;
+    let mut i = 0;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes[j..].starts_with(b"/Page") {
+                let after = j + 5;
+                let next_is_word = bytes
+                    .get(after)
+                    .map(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                    .unwrap_or(false);
+                if !next_is_word {
+                    count += 1;
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn catalog_conflict_keys(vault: &Path) -> (bool, Vec<String>) {
+    let db_path = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+    if !db_path.is_file() {
+        return (false, Vec::new());
+    }
+    let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return (false, Vec::new());
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(1500));
+    let has_row = conn
+        .query_row(
+            "SELECT 1 FROM ocr_catalog WHERE plan_facts_json != '' LIMIT 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .is_ok();
+    if !has_row {
+        return (false, Vec::new());
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT zotero_key, plan_facts_json FROM ocr_catalog WHERE plan_facts_json LIKE ?1",
+    ) else {
+        return (true, Vec::new());
+    };
+    let mut out = BTreeSet::new();
+    if let Ok(rows) = stmt.query_map(params!["%source_conflict%"], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) {
+        for row in rows.flatten() {
+            if let Ok(Value::Object(facts)) = serde_json::from_str::<Value>(&row.1) {
+                if facts.get("source_issue").and_then(Value::as_str) == Some("source_conflict") {
+                    let k = row.0.trim();
+                    if !k.is_empty() {
+                        out.insert(k.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (true, out.into_iter().collect())
+}
+
+fn detect_source_issue(
+    vault: &Path,
+    ocr_root: &Path,
+    key: &str,
+    entry: Option<&Value>,
+    lock: Option<&str>,
+) -> &'static str {
+    let lock_str = lock.unwrap_or("").trim();
+    if entry.is_none() && lock_str.is_empty() {
+        return "source_unknown";
+    }
+    if lock_str.is_empty() {
+        if let Some(e) = entry {
+            if e.get("pdf_selection_conflict").and_then(Value::as_bool) == Some(true) {
+                return "source_conflict";
+            }
+        }
+    }
+    let entry_loc = entry
+        .and_then(|e| {
+            e.get("pdf_path")
+                .or_else(|| e.get("pdf_relpath"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .trim();
+    let locator = if !lock_str.is_empty() {
+        lock_str
+    } else {
+        entry_loc
+    };
+    if locator.is_empty() {
+        if let Some(e) = entry {
+            if e.get("has_pdf").and_then(Value::as_bool) == Some(true) {
+                return "source_unknown";
+            }
+            if e.get("has_pdf").is_some() {
+                return "no_pdf";
+            }
+        }
+        return "source_unknown";
+    }
+
+    let Some(pdf_path) = resolve_pdf_path_for_paper(vault, locator, None, key) else {
+        return "pdf_missing";
+    };
+
+    if !lock_str.is_empty() && !entry_loc.is_empty() && entry_loc != lock_str {
+        if let Some(other) = resolve_pdf_path_for_paper(vault, entry_loc, None, key) {
+            if fs::canonicalize(&other).ok() != fs::canonicalize(&pdf_path).ok() {
+                return "source_conflict";
+            }
+        }
+    }
+
+    let paper_dir = ocr_root.join(key);
+    let meta = read_json_object(&paper_dir.join("meta.json"));
+    let manifest_meta = read_ocr_manifest(&paper_dir);
+    if meta.is_empty() && manifest_meta.is_none() {
+        return "";
+    }
+
+    let mut recorded_fps = BTreeSet::new();
+    if let Some(rv) = meta.get("raw_version").and_then(Value::as_object) {
+        if let Some(fp) = rv.get("pdf_fingerprint").and_then(Value::as_str) {
+            if fp.starts_with("sha256:") {
+                recorded_fps.insert(fp.to_string());
+            }
+        }
+    }
+    if let Some(fp) = meta.get("submission_pdf_fingerprint").and_then(Value::as_str) {
+        if fp.starts_with("sha256:") {
+            recorded_fps.insert(fp.to_string());
+        }
+    }
+    let raw_meta = read_json_object(&paper_dir.join("raw").join("raw_meta.json"));
+    if let Some(fp) = raw_meta.get("pdf_fingerprint").and_then(Value::as_str) {
+        if fp.starts_with("sha256:") {
+            recorded_fps.insert(fp.to_string());
+        }
+    }
+    if let Some(mm) = manifest_meta.as_ref() {
+        if mm.pdf_fingerprint.starts_with("sha256:") {
+            recorded_fps.insert(mm.pdf_fingerprint.clone());
+        }
+    }
+    if recorded_fps.len() > 1 {
+        return "source_conflict";
+    }
+    if !recorded_fps.is_empty() {
+        match sha256_file_fingerprint(&pdf_path) {
+            Ok(cur_fp) => {
+                if !recorded_fps.contains(&cur_fp) {
+                    return "source_conflict";
+                }
+            }
+            Err(_) => return "source_unknown",
+        }
+    }
+
+    let pdf_pages = pdf_pages_fast(&pdf_path);
+    if pdf_pages > 0 {
+        let rec_src_pages = as_pos_i64(meta.get("source_page_count"));
+        let bundle_meta =
+            read_json_object(&paper_dir.join(".pfocr-bundle").join("raw").join("raw_meta.json"));
+        let bundle_pages = as_pos_i64(bundle_meta.get("page_count"));
+        if rec_src_pages > 0 && bundle_pages > 0 && rec_src_pages != bundle_pages {
+            return "source_conflict";
+        }
+        if rec_src_pages > 0 && rec_src_pages != pdf_pages {
+            return "source_conflict";
+        }
+        if bundle_pages > 0 && bundle_pages != pdf_pages {
+            return "source_conflict";
+        }
+        let status = manifest_meta
+            .as_ref()
+            .map(|m| m.status.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if status == "done" || status == "done_degraded" {
+            let rec_pages = as_pos_i64(meta.get("page_count"));
+            let health = read_json_object(&paper_dir.join("health").join("ocr_health.json"));
+            let health_pages = as_pos_i64(health.get("page_count"));
+            if rec_pages > 0 && rec_pages != pdf_pages {
+                return "source_conflict";
+            }
+            if health_pages > 0 && health_pages != pdf_pages {
+                return "source_conflict";
+            }
+        }
+    }
+    ""
+}
+
+fn update_db_after_conflict_resolution(vault: &Path, key: &str, mark_pending: bool) {
+    let db_path = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+    if !db_path.is_file() {
+        return;
+    }
+    let lock_path = PathBuf::from(format!("{}.write.lock", db_path.to_string_lossy()));
+    let Ok(_guard) = acquire_advisory_lock(&lock_path, 5000) else {
+        return;
+    };
+    let Ok(conn) = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(3000));
+    if mark_pending {
+        let _ = conn.execute(
+            "UPDATE papers SET ocr_status = 'pending' WHERE zotero_key = ?1",
+            params![key],
+        );
+    }
+    let existing_facts: Option<String> = conn
+        .query_row(
+            "SELECT plan_facts_json FROM ocr_catalog WHERE zotero_key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(raw) = existing_facts {
+        if let Ok(Value::Object(mut facts)) = serde_json::from_str::<Value>(&raw) {
+            if facts.get("source_issue").and_then(Value::as_str) == Some("source_conflict") {
+                facts.insert("source_issue".into(), Value::String(String::new()));
+                if let Ok(updated) = serde_json::to_string(&Value::Object(facts)) {
+                    let _ = conn.execute(
+                        "UPDATE ocr_catalog SET plan_facts_json = ?1, updated_at = ?2 WHERE zotero_key = ?3",
+                        params![updated, now_utc_iso(), key],
+                    );
+                }
+            }
+        }
+    }
+    if mark_pending {
+        let _ = conn.execute(
+            "UPDATE ocr_catalog SET ocr_status = 'pending', updated_at = ?1 WHERE zotero_key = ?2",
+            params![now_utc_iso(), key],
+        );
+    }
+}
+
+pub fn list_ocr_conflicts(vault: &Path, keys: Option<&[String]>) -> Value {
+    let ocr_root = ocr_root_for_vault(vault);
+    let locks = read_main_pdf_locks(vault);
+    let items = read_formal_library_envelope(vault)
+        .map(|(its, _, _)| its)
+        .unwrap_or_default();
+    let mut by_key: HashMap<String, Value> = HashMap::new();
+    for item in items {
+        let k = item
+            .get("zotero_key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !k.is_empty() {
+            by_key.insert(k, item);
+        }
+    }
+
+    let (has_catalog, cached_keys) = catalog_conflict_keys(vault);
+    let cached_set: HashSet<String> = cached_keys.iter().cloned().collect();
+    let target_keys: Vec<String> = if let Some(filter) = keys {
+        filter
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| by_key.contains_key(k))
+            .collect()
+    } else if has_catalog {
+        let mut s: BTreeSet<String> = cached_keys
+            .into_iter()
+            .filter(|k| by_key.contains_key(k))
+            .collect();
+        for (k, e) in &by_key {
+            if e.get("pdf_selection_conflict").and_then(Value::as_bool) == Some(true) {
+                s.insert(k.clone());
+            }
+        }
+        s.into_iter().collect()
+    } else {
+        let mut s: Vec<String> = by_key.keys().cloned().collect();
+        s.sort();
+        s
+    };
+
+    let mut stale_reconciled: Vec<String> = Vec::new();
+    let mut conflicts: Vec<Value> = Vec::new();
+    for k in &target_keys {
+        let entry = by_key.get(k);
+        let lock = locks.get(k).map(String::as_str);
+        let issue = detect_source_issue(vault, &ocr_root, k, entry, lock);
+        if issue != "source_conflict" {
+            if cached_set.contains(k) {
+                stale_reconciled.push(k.clone());
+                let mark_pending = !ocr_root.join(k).join("meta.json").is_file();
+                update_db_after_conflict_resolution(vault, k, mark_pending);
+            }
+            continue;
+        }
+        let Some(e) = entry else {
+            continue;
+        };
+        let cur_loc = e
+            .get("pdf_path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let cur_resolved = resolve_pdf_path_for_paper(vault, cur_loc, None, k);
+        let cur_pages = cur_resolved.as_deref().map(pdf_pages_fast).unwrap_or(0);
+        let cur_name = cur_resolved
+            .as_ref()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| display_pdf_name(cur_loc));
+        let cur_pdf_path = cur_resolved
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| cur_loc.to_string());
+
+        let meta = read_json_object(&ocr_root.join(k).join("meta.json"));
+        let rec_loc = meta.get("source_pdf").and_then(Value::as_str).unwrap_or("");
+        let rec_name = display_pdf_name(rec_loc);
+        let rec_pages = as_pos_i64(meta.get("page_count"))
+            .max(as_pos_i64(meta.get("source_page_count")));
+
+        let (kind, rec_action) =
+            if e.get("pdf_selection_conflict").and_then(Value::as_bool) == Some(true) {
+                ("pdf_selection_conflict", "lock_pdf")
+            } else if !cur_name.is_empty()
+                && !rec_name.is_empty()
+                && stem_lower(&cur_name) == stem_lower(&rec_name)
+                && cur_pages > 0
+                && rec_pages > 0
+                && cur_pages == rec_pages
+            {
+                ("fingerprint_drift", "accept_existing")
+            } else {
+                ("content_mismatch", "re_ocr")
+            };
+
+        conflicts.push(json!({
+            "zotero_key": k,
+            "title": e.get("title").and_then(Value::as_str).unwrap_or(k),
+            "conflict_kind": kind,
+            "current_pdf_name": cur_name,
+            "current_pdf_path": cur_pdf_path,
+            "current_pages": cur_pages,
+            "recorded_pdf_name": rec_name,
+            "recorded_pages": rec_pages,
+            "note_path": e.get("main_note_path").or_else(|| e.get("note_path")).and_then(Value::as_str).unwrap_or(""),
+            "recommended_action": rec_action,
+            "candidates": [],
+        }));
+    }
+
+    if !stale_reconciled.is_empty() {
+        let refs: Vec<&str> = stale_reconciled.iter().map(String::as_str).collect();
+        let _ = bump_vault_state_seq(vault, "ocr.conflicts_reconcile", &refs);
+    }
+
+    json!({
+        "total": conflicts.len(),
+        "conflicts": conflicts,
+        "stale_reconciled": stale_reconciled,
+    })
+}
+
+fn update_formal_library_entry<F>(vault: &Path, key: &str, mutator: F) -> Result<(), String>
+where
+    F: FnOnce(&mut Map<String, Value>),
+{
+    let idx_path = resolve_engine_dir(vault)
+        .join("indexes")
+        .join("formal-library.json");
+    if !idx_path.is_file() {
+        return Ok(());
+    }
+    let lock_path = PathBuf::from(format!("{}.lock", idx_path.to_string_lossy()));
+    let _guard = acquire_advisory_lock(&lock_path, INDEX_LOCK_TIMEOUT_MS)
+        .map_err(|e| format!("failed to lock formal-library.json: {e}"))?;
+    let raw = fs::read_to_string(&idx_path).map_err(|e| e.to_string())?;
+    let mut doc: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let mut changed = false;
+    if let Some(items) = doc.get_mut("items").and_then(Value::as_array_mut) {
+        for item in items.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                if obj.get("zotero_key").and_then(Value::as_str).map(str::trim) == Some(key) {
+                    mutator(obj);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    if changed {
+        write_json_atomic(&idx_path, &doc)?;
+    }
+    Ok(())
+}
+
+pub fn resolve_ocr_conflict(
+    vault: &Path,
+    key: &str,
+    action: &str,
+    locator: &str,
+) -> Result<Value, String> {
+    let key = key.trim();
+    let action = action.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Err("Missing paper key".into());
+    }
+    if !matches!(action.as_str(), "accept_existing" | "lock_pdf" | "re_ocr") {
+        return Err(format!("Unsupported conflict resolution action: {action}"));
+    }
+    let engine_root = resolve_engine_dir(vault);
+    let ocr_root = ocr_root_for_vault(vault);
+    let paper_ocr_dir = ocr_root.join(key);
+
+    match action.as_str() {
+        "lock_pdf" => {
+            if locator.trim().is_empty() {
+                return Err("lock_pdf requires --locator".into());
+            }
+            let loc = locator.trim();
+            set_main_pdf_lock(vault, key, loc)?;
+            update_formal_library_entry(vault, key, |obj| {
+                obj.insert("pdf_path".into(), Value::String(loc.to_string()));
+                obj.insert("pdf_selection_conflict".into(), Value::Bool(false));
+            })?;
+            update_db_after_conflict_resolution(vault, key, false);
+            let _ = bump_vault_state_seq(vault, "ocr.resolve_conflict", &[key]);
+            let entry = read_formal_library_envelope(vault).and_then(|(items, _, _)| {
+                items
+                    .into_iter()
+                    .find(|e| e.get("zotero_key").and_then(Value::as_str).map(str::trim) == Some(key))
+            });
+            let remaining = detect_source_issue(vault, &ocr_root, key, entry.as_ref(), Some(loc));
+            Ok(json!({
+                "zotero_key": key,
+                "action": action,
+                "resolved": remaining.is_empty(),
+                "source_issue": remaining,
+            }))
+        }
+        "accept_existing" => {
+            let entry = read_formal_library_envelope(vault).and_then(|(items, _, _)| {
+                items
+                    .into_iter()
+                    .find(|e| e.get("zotero_key").and_then(Value::as_str).map(str::trim) == Some(key))
+            });
+            let cur_loc = entry
+                .as_ref()
+                .and_then(|e| e.get("pdf_path").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let pdf_path = resolve_pdf_path_for_paper(vault, &cur_loc, None, key)
+                .ok_or_else(|| format!("Cannot resolve current PDF for {key}"))?;
+            let cur_pages = pdf_pages_fast(&pdf_path);
+            let cur_fp = sha256_file_fingerprint(&pdf_path)?;
+            let now_ts = now_utc_iso();
+
+            let meta_path = paper_ocr_dir.join("meta.json");
+            let mut meta = read_json_object(&meta_path);
+            if !meta.is_empty() {
+                meta.insert("source_pdf".into(), Value::String(cur_loc.clone()));
+                if cur_pages > 0 {
+                    meta.insert("source_page_count".into(), json!(cur_pages));
+                    meta.insert("page_count".into(), json!(cur_pages));
+                }
+                meta.insert(
+                    "submission_pdf_fingerprint".into(),
+                    Value::String(cur_fp.clone()),
+                );
+                let rv = meta
+                    .entry("raw_version".to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if !rv.is_object() {
+                    *rv = Value::Object(Map::new());
+                }
+                if let Some(rv_obj) = rv.as_object_mut() {
+                    rv_obj.insert("pdf_fingerprint".into(), Value::String(cur_fp.clone()));
+                }
+                meta.insert("conflict_accepted_at".into(), Value::String(now_ts));
+                meta.insert("conflict_accepted_by".into(), Value::String("user".into()));
+                write_json_atomic(&meta_path, &Value::Object(meta))?;
+            }
+
+            for rel in [
+                paper_ocr_dir.join("raw").join("raw_meta.json"),
+                paper_ocr_dir
+                    .join(".pfocr-bundle")
+                    .join("raw")
+                    .join("raw_meta.json"),
+            ] {
+                let mut rm = read_json_object(&rel);
+                if !rm.is_empty() {
+                    rm.insert("pdf_fingerprint".into(), Value::String(cur_fp.clone()));
+                    if rm.contains_key("page_count") && cur_pages > 0 {
+                        rm.insert("page_count".into(), json!(cur_pages));
+                    }
+                    let _ = write_json_atomic(&rel, &Value::Object(rm));
+                }
+            }
+
+            let health_path = paper_ocr_dir.join("health").join("ocr_health.json");
+            let mut health = read_json_object(&health_path);
+            if !health.is_empty() && cur_pages > 0 {
+                health.insert("page_count".into(), json!(cur_pages));
+                let _ = write_json_atomic(&health_path, &Value::Object(health));
+            }
+
+            update_db_after_conflict_resolution(vault, key, false);
+            let _ = bump_vault_state_seq(vault, "ocr.resolve_conflict", &[key]);
+            let locks = read_main_pdf_locks(vault);
+            let remaining = detect_source_issue(
+                vault,
+                &ocr_root,
+                key,
+                entry.as_ref(),
+                locks.get(key).map(String::as_str),
+            );
+            Ok(json!({
+                "zotero_key": key,
+                "action": action,
+                "resolved": remaining.is_empty(),
+                "source_issue": remaining,
+            }))
+        }
+        "re_ocr" => {
+            if paper_ocr_dir.exists() {
+                let secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or(Duration::ZERO)
+                    .as_secs();
+                let trash_dir = engine_root
+                    .join("trash")
+                    .join(format!("conflict_reocr_{secs}_{key}"));
+                if let Some(parent) = trash_dir.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let dest = trash_dir.join(key);
+                fs::create_dir_all(&trash_dir).map_err(|e| e.to_string())?;
+                fs::rename(&paper_ocr_dir, &dest).map_err(|e| e.to_string())?;
+                let manifest = json!({
+                    "trash_id": format!("conflict_reocr_{secs}_{key}"),
+                    "operation": "ocr_conflict_reocr",
+                    "paper_key": key,
+                    "original_path": paper_ocr_dir.to_string_lossy(),
+                    "trash_path": dest.to_string_lossy(),
+                    "trashed_at": now_utc_iso(),
+                });
+                let _ = write_json_atomic(&trash_dir.join("manifest.json"), &manifest);
+            }
+            update_formal_library_entry(vault, key, |obj| {
+                obj.insert("ocr_status".into(), Value::String("pending".into()));
+            })?;
+            update_db_after_conflict_resolution(vault, key, true);
+            let _ = bump_vault_state_seq(vault, "ocr.resolve_conflict", &[key]);
+            let entry = read_formal_library_envelope(vault).and_then(|(items, _, _)| {
+                items
+                    .into_iter()
+                    .find(|e| e.get("zotero_key").and_then(Value::as_str).map(str::trim) == Some(key))
+            });
+            let locks = read_main_pdf_locks(vault);
+            let remaining = detect_source_issue(
+                vault,
+                &ocr_root,
+                key,
+                entry.as_ref(),
+                locks.get(key).map(String::as_str),
+            );
+            Ok(json!({
+                "zotero_key": key,
+                "action": action,
+                "resolved": remaining != "source_conflict",
+                "source_issue": remaining,
+            }))
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Native CLI fast-path for `paperforge ocr conflicts` and `paperforge ocr resolve-conflict`.
+pub fn try_handle_ocr_conflicts_cli(
+    vault: &Path,
+    argv: &[String],
+) -> Option<(i32, String, String)> {
+    if argv.first().map(String::as_str) != Some("ocr") {
+        return None;
+    }
+    let sub = argv.get(1).map(String::as_str)?;
+    match sub {
+        "conflicts" => {
+            let mut json_out = false;
+            let mut keys: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < argv.len() {
+                match argv[i].as_str() {
+                    "--json" => json_out = true,
+                    "--keys" | "--key" => {
+                        let next = argv.get(i + 1)?;
+                        for tok in next.split(',') {
+                            let k = tok.trim();
+                            if !k.is_empty() {
+                                keys.push(k.to_string());
+                            }
+                        }
+                        i += 1;
+                    }
+                    s if s.starts_with("--keys=") || s.starts_with("--key=") => {
+                        let val = s.split_once('=')?.1;
+                        for tok in val.split(',') {
+                            let k = tok.trim();
+                            if !k.is_empty() {
+                                keys.push(k.to_string());
+                            }
+                        }
+                    }
+                    s if !s.starts_with('-') => {
+                        for tok in s.split(',') {
+                            let k = tok.trim();
+                            if !k.is_empty() {
+                                keys.push(k.to_string());
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            let filter = if keys.is_empty() {
+                None
+            } else {
+                Some(keys.as_slice())
+            };
+            let data = list_ocr_conflicts(vault, filter);
+            let env = pf_ok("ocr conflicts", data.clone());
+            let total = data.get("total").and_then(Value::as_u64).unwrap_or(0);
+            let stdout = if json_out {
+                format!("{env}\n")
+            } else {
+                format!("{total} conflict(s)\n")
+            };
+            Some((0, stdout, String::new()))
+        }
+        "resolve-conflict" => {
+            let mut json_out = false;
+            let mut key = String::new();
+            let mut action = String::new();
+            let mut locator = String::new();
+            let mut i = 2;
+            while i < argv.len() {
+                match argv[i].as_str() {
+                    "--json" => json_out = true,
+                    "--action" => {
+                        action = argv.get(i + 1)?.trim().to_string();
+                        i += 1;
+                    }
+                    s if s.starts_with("--action=") => {
+                        action = s.strip_prefix("--action=")?.trim().to_string();
+                    }
+                    "--locator" => {
+                        locator = argv.get(i + 1)?.trim().to_string();
+                        i += 1;
+                    }
+                    s if s.starts_with("--locator=") => {
+                        locator = s.strip_prefix("--locator=")?.trim().to_string();
+                    }
+                    "--key" => {
+                        key = argv.get(i + 1)?.trim().to_string();
+                        i += 1;
+                    }
+                    s if s.starts_with("--key=") => {
+                        key = s.strip_prefix("--key=")?.trim().to_string();
+                    }
+                    s if !s.starts_with('-') && key.is_empty() => {
+                        key = s.trim().to_string();
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            match resolve_ocr_conflict(vault, &key, &action, &locator) {
+                Ok(data) => {
+                    let env = pf_ok("ocr resolve-conflict", data);
+                    let stdout = if json_out {
+                        format!("{env}\n")
+                    } else {
+                        format!("Resolved {key} ({action})\n")
+                    };
+                    Some((0, stdout, String::new()))
+                }
+                Err(e) => {
+                    let env = pf_err("ocr resolve-conflict", "VALIDATION_ERROR", &e, Value::Null, &[]);
+                    let stdout = if json_out {
+                        format!("{env}\n")
+                    } else {
+                        format!("Error: {e}\n")
+                    };
+                    Some((1, stdout, String::new()))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_temp_vault(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vault = std::env::temp_dir().join(format!("pf_conflicts_test_{name}_{nanos}"));
+        let _ = fs::remove_dir_all(&vault);
+        fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
+        fs::create_dir_all(vault.join(".paperforge").join("ocr").join("KEY00001")).unwrap();
+        fs::create_dir_all(vault.join("pdfs")).unwrap();
+        fs::write(vault.join("pdfs").join("paper.pdf"), b"%PDF-1.4\n1 0 obj << /Type /Page >> endobj\n").unwrap();
+        fs::write(
+            vault.join(".paperforge").join("indexes").join("formal-library.json"),
+            serde_json::to_string_pretty(&json!({
+                "items": [{
+                    "zotero_key": "KEY00001",
+                    "title": "Sample Paper",
+                    "pdf_path": "pdfs/paper.pdf",
+                    "ocr_status": "done",
+                    "pdf_selection_conflict": false
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            vault.join(".paperforge").join("ocr").join("KEY00001").join("meta.json"),
+            serde_json::to_string_pretty(&json!({
+                "ocr_status": "done",
+                "source_pdf": "pdfs/paper.pdf",
+                "page_count": 1,
+                "raw_version": {
+                    "pdf_fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let db_path = vault.join(".paperforge").join("indexes").join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT);
+             CREATE TABLE ocr_catalog (zotero_key TEXT PRIMARY KEY, ocr_status TEXT, plan_facts_json TEXT, updated_at TEXT);
+             INSERT INTO papers VALUES ('KEY00001', 'done');
+             INSERT INTO ocr_catalog VALUES ('KEY00001', 'done', '{\"source_issue\":\"source_conflict\"}', '');",
+        )
+        .unwrap();
+        vault
+    }
+
+    #[test]
+    fn lists_and_resolves_fingerprint_conflict_via_accept_existing() {
+        let vault = make_temp_vault("accept");
+        let (rc, out, _) = try_handle_ocr_conflicts_cli(
+            &vault,
+            &["ocr".into(), "conflicts".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc, 0);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["total"], 1);
+        assert_eq!(parsed["data"]["conflicts"][0]["conflict_kind"], "fingerprint_drift");
+        assert_eq!(parsed["data"]["conflicts"][0]["recommended_action"], "accept_existing");
+
+        let (rc2, out2, _) = try_handle_ocr_conflicts_cli(
+            &vault,
+            &[
+                "ocr".into(),
+                "resolve-conflict".into(),
+                "KEY00001".into(),
+                "--action".into(),
+                "accept_existing".into(),
+                "--json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rc2, 0, "out2={out2}");
+        let res2: Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(res2["data"]["resolved"], true);
+
+        let after = list_ocr_conflicts(&vault, None);
+        assert_eq!(after["total"], 0);
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn re_ocr_moves_dir_to_trash_and_marks_db_pending() {
+        let vault = make_temp_vault("reocr");
+        let (rc, out, _) = try_handle_ocr_conflicts_cli(
+            &vault,
+            &[
+                "ocr".into(),
+                "resolve-conflict".into(),
+                "KEY00001".into(),
+                "--action".into(),
+                "re_ocr".into(),
+                "--json".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rc, 0, "out={out}");
+        assert!(!vault.join(".paperforge").join("ocr").join("KEY00001").exists());
+        let db_path = vault.join(".paperforge").join("indexes").join("paperforge.db");
+        let conn = Connection::open(&db_path).unwrap();
+        let status: String = conn
+            .query_row(
+                "SELECT ocr_status FROM papers WHERE zotero_key = 'KEY00001'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        let _ = fs::remove_dir_all(&vault);
+    }
+}
