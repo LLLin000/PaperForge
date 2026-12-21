@@ -727,17 +727,6 @@ fn rect_iou_and_overlap(a: [f64; 4], b: [f64; 4]) -> (f64, f64) {
     (iou, frac_a)
 }
 
-fn resolve_ocr_file(ocr_dir: &Path, filename: &str) -> Option<PathBuf> {
-    for rel in ["derived", "structure"] {
-        let cand = ocr_dir.join(rel).join(filename);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    let flat = ocr_dir.join(filename);
-    flat.is_file().then_some(flat)
-}
-
 fn bind_ocr_structure(paths: &Map<String, Value>, paper_key: &str, page: i64, rects: &[Value]) -> (String, String, String) {
     let Some(first) = rects.first().and_then(Value::as_array) else {
         return (String::new(), String::new(), String::new());
@@ -760,12 +749,13 @@ fn bind_ocr_structure(paths: &Map<String, Value>, paper_key: &str, page: i64, re
     }
 
     let mut block_to_section: HashMap<String, String> = HashMap::new();
-    let tree_path = ocr_dir.join("index").join("structure-tree.json");
-    if let Ok(raw) = fs::read_to_string(&tree_path) {
-        if let Ok(tree) = serde_json::from_str::<Value>(&raw) {
-            if let Some(nodes) = tree.get("nodes").and_then(Value::as_array) {
-                for n in nodes {
-                    tree_block_to_section_path(n, &[], &mut block_to_section);
+    if let Some(tree_path) = crate::ocr_artifact::resolve_structure_tree(&ocr_dir) {
+        if let Ok(raw) = fs::read_to_string(&tree_path) {
+            if let Ok(tree) = serde_json::from_str::<Value>(&raw) {
+                if let Some(nodes) = tree.get("nodes").and_then(Value::as_array) {
+                    for n in nodes {
+                        tree_block_to_section_path(n, &[], &mut block_to_section);
+                    }
                 }
             }
         }
@@ -774,7 +764,7 @@ fn bind_ocr_structure(paths: &Map<String, Value>, paper_key: &str, page: i64, re
     let mut inferred_pw = 0.0_f64;
     let mut inferred_ph = 0.0_f64;
     let mut page_blocks: Vec<Value> = Vec::new();
-    if let Some(blocks_path) = resolve_ocr_file(&ocr_dir, "blocks.structured.jsonl") {
+    if let Some(blocks_path) = crate::ocr_artifact::resolve_structured_blocks(&ocr_dir) {
         if let Ok(raw) = fs::read_to_string(blocks_path) {
             for line in raw.lines() {
                 let t = line.trim();
@@ -839,7 +829,7 @@ fn bind_ocr_structure(paths: &Map<String, Value>, paper_key: &str, page: i64, re
     }
 
     let mut figure_id = String::new();
-    if let Some(fig_path) = resolve_ocr_file(&ocr_dir, "figure_inventory.json") {
+    if let Some(fig_path) = crate::ocr_artifact::resolve_figure_inventory(&ocr_dir) {
         if let Ok(raw) = fs::read_to_string(fig_path) {
             if let Ok(inv) = serde_json::from_str::<Value>(&raw) {
                 if let Some(figs) = inv.get("matched_figures").and_then(Value::as_array) {
@@ -938,10 +928,9 @@ fn handle_fulltext_preview(vault: &Path, argv: &[String]) -> Option<(i32, String
     let cfg = load_canonical_config(&vault_root).ok()?;
     let paths = resolve_vault_paths(&vault_root, &cfg.doc);
     let ocr_root = PathBuf::from(paths.get("ocr").and_then(Value::as_str)?);
-    let ft_path = ocr_root.join(paper_key).join("fulltext.md");
-    if !ft_path.is_file() {
+    let Some(ft_path) = crate::ocr_artifact::resolve_fulltext_md(&ocr_root.join(paper_key)) else {
         return Some(err_resp(&format!("OCR markdown not found for {paper_key}")));
-    }
+    };
     let raw = match fs::read_to_string(&ft_path) {
         Ok(s) => s,
         Err(e) => return Some(err_resp(&format!("Failed to read OCR markdown for {paper_key}: {e}"))),

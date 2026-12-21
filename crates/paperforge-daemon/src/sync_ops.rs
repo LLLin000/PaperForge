@@ -458,37 +458,18 @@ fn build_synced_entry(
     let main_note_rel = normalize_rel(vault, &main_note_path);
     let ai_rel = format!("{}/", normalize_rel(vault, &ws_dir.join("ai")));
 
-    // Discover OCR artifacts on disk (including legacy/moved bundles without meta.json).
+    // Discover OCR artifacts on disk (including v2 bundles and legacy/moved bundles without meta.json).
     let ocr_dir = ocr_root.join(&item.key);
-    let meta_ocr_status = fs::read_to_string(ocr_dir.join("meta.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| {
-            v.get("status")
-                .or_else(|| v.get("ocr_status"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        })
-        .filter(|s| !s.is_empty());
-    let disk_fulltext = {
-        let p = ocr_dir.join("fulltext.md");
-        if p.is_file() {
-            normalize_rel(vault, &p)
-        } else {
-            String::new()
-        }
-    };
-    let disk_ocr_json = {
-        let res = ocr_dir.join("json").join("result.json");
-        let blocks = ocr_dir.join("derived").join("blocks.structured.jsonl");
-        if res.is_file() {
-            normalize_rel(vault, &res)
-        } else if blocks.is_file() {
-            normalize_rel(vault, &blocks)
-        } else {
-            String::new()
-        }
-    };
+    let meta_ocr_status = crate::ocr_artifact::read_ocr_manifest(&ocr_dir)
+        .filter(|m| !m.corrupt && !m.status.is_empty())
+        .map(|m| m.status);
+    let disk_fulltext = crate::ocr_artifact::resolve_fulltext_md(&ocr_dir)
+        .map(|p| normalize_rel(vault, &p))
+        .unwrap_or_default();
+    let disk_ocr_json = crate::ocr_artifact::resolve_raw_truth(&ocr_dir)
+        .or_else(|| crate::ocr_artifact::resolve_structured_blocks(&ocr_dir))
+        .map(|p| normalize_rel(vault, &p))
+        .unwrap_or_default();
     let disk_ocr_status = meta_ocr_status.as_deref().unwrap_or(
         if !disk_fulltext.is_empty() || !disk_ocr_json.is_empty() {
             "done"

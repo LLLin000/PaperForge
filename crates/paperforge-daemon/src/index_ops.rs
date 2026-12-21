@@ -635,20 +635,6 @@ fn compute_next_step(entry: &Value) -> &'static str {
     "ready"
 }
 
-fn resolve_ocr_artifact(ocr_dir: &Path, filename: &str) -> Option<PathBuf> {
-    for rel in ["derived", "structure"] {
-        let candidate = ocr_dir.join(rel).join(filename);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    let flat = ocr_dir.join(filename);
-    if flat.is_file() {
-        return Some(flat);
-    }
-    None
-}
-
 fn is_cjk(ch: char) -> bool {
     matches!(
         ch,
@@ -858,19 +844,21 @@ struct ObjectUnitRow {
 
 fn extract_object_units(paper_id: &str, ocr_dir: &Path) -> Vec<ObjectUnitRow> {
     let mut rows = Vec::new();
-    for (filename, kind, list_keys) in [
+    let fig_path = crate::ocr_artifact::resolve_figure_inventory(ocr_dir);
+    let tbl_path = crate::ocr_artifact::resolve_table_inventory(ocr_dir);
+    for (path_opt, kind, list_keys) in [
         (
-            "figure_inventory.json",
+            fig_path,
             "figure",
             &["matched_figures", "figures", "items"][..],
         ),
         (
-            "table_inventory.json",
+            tbl_path,
             "table",
             &["matched_tables", "tables", "items"][..],
         ),
     ] {
-        let Some(path) = resolve_ocr_artifact(ocr_dir, filename) else {
+        let Some(path) = path_opt else {
             continue;
         };
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -940,41 +928,34 @@ fn read_ocr_catalog_row(
     ocr_dir: &Path,
     now_iso: &str,
 ) -> (String, i64, String, i64, i64, i64, String, String, String, String) {
-    let meta_path = ocr_dir.join("meta.json");
-    let meta = fs::read_to_string(&meta_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-    let ocr_status = meta
+    let manifest = crate::ocr_artifact::read_ocr_manifest(ocr_dir).filter(|m| !m.corrupt);
+    let ocr_status = manifest
         .as_ref()
-        .and_then(|m| m.get("status").or_else(|| m.get("ocr_status")).and_then(Value::as_str))
+        .map(|m| m.status.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or(entry_ocr_status)
         .to_string();
-    let pipeline_version = meta
+    let pipeline_version = manifest
         .as_ref()
-        .and_then(|m| m.get("pipeline_version").and_then(Value::as_str))
-        .unwrap_or("")
-        .to_string();
-    let engine_version = meta
+        .map(|m| m.pipeline_version.clone())
+        .unwrap_or_default();
+    let engine_version = manifest
         .as_ref()
-        .and_then(|m| {
-            m.get("ocr_engine_version")
-                .or_else(|| m.get("engine_version"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("")
-        .to_string();
-    let result_json = resolve_ocr_artifact(ocr_dir, "result.json");
-    let result_sha = result_json
+        .map(|m| m.engine_version.clone())
+        .unwrap_or_default();
+    let raw_truth = crate::ocr_artifact::resolve_raw_truth(ocr_dir);
+    let result_sha = raw_truth
         .as_ref()
         .and_then(|p| fs::read(p).ok())
         .map(|b| sha256_hex(&b))
         .unwrap_or_default();
-    let has_raw = i64::from(resolve_ocr_artifact(ocr_dir, "blocks.raw.jsonl").is_some());
+    let has_raw = i64::from(
+        crate::ocr_artifact::resolve_ocr_artifact(ocr_dir, "blocks.raw.jsonl").is_some(),
+    );
     let has_structured =
-        i64::from(resolve_ocr_artifact(ocr_dir, "blocks.structured.jsonl").is_some());
-    let has_fulltext = i64::from(resolve_ocr_artifact(ocr_dir, "fulltext.md").is_some());
-    let tier0_intact = i64::from(has_raw == 1 || result_json.is_some());
+        i64::from(crate::ocr_artifact::resolve_structured_blocks(ocr_dir).is_some());
+    let has_fulltext = i64::from(crate::ocr_artifact::resolve_fulltext_md(ocr_dir).is_some());
+    let tier0_intact = i64::from(has_raw == 1 || raw_truth.is_some());
     let salvage_action = if has_structured == 1 && has_fulltext == 1 {
         "ok"
     } else if has_raw == 1 {
@@ -1226,7 +1207,7 @@ fn upsert_paper_and_children(
     let mut catalog_cnt = 0usize;
 
     if ocr_dir.is_dir() {
-        if let Some(blocks_path) = resolve_ocr_artifact(&ocr_dir, "blocks.structured.jsonl") {
+        if let Some(blocks_path) = crate::ocr_artifact::resolve_structured_blocks(&ocr_dir) {
             let body_units = extract_body_units_from_blocks(&key, &blocks_path);
             for u in &body_units {
                 tx.execute(

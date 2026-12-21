@@ -517,9 +517,10 @@ fn read_db_and_papers(
         }
     }
 
-    // Embedding status coverage from `paper_embeddings` or `vec_items` if present
+    // Embedding status coverage from canonical `paperforge.db` vector metadata tables.
+    // Avoid probing non-schema tables (`embed.db` is checked via file metadata below).
     let mut embedded_keys: HashSet<String> = HashSet::new();
-    for tbl in ["paper_embeddings", "embeddings", "vec_items"] {
+    for tbl in ["vec_body_meta", "vec_objects_meta", "vec_fulltext_meta"] {
         let ecols = table_cols(&conn, tbl);
         let ek = if ecols.contains("paper_id") {
             Some("paper_id")
@@ -529,19 +530,30 @@ fn read_db_and_papers(
             None
         };
         if let Some(c) = ek {
-            let q = format!("SELECT DISTINCT {c} FROM {tbl}");
+            let filter = if ecols.contains("unit_id") {
+                " WHERE unit_id <> ''"
+            } else {
+                ""
+            };
+            let q = format!("SELECT DISTINCT {c} FROM {tbl}{filter}");
             if let Ok(mut st) = conn.prepare(&q) {
                 if let Ok(mut rows) = st.query([]) {
                     while let Ok(Some(r)) = rows.next() {
                         if let Ok(k) = r.get::<_, String>(0) {
-                            embedded_keys.insert(k);
+                            if !k.trim().is_empty() {
+                                embedded_keys.insert(k);
+                            }
                         }
                     }
                 }
             }
-            break;
         }
     }
+    let embed_db_path = engine_root.join("indexes").join("embed.db");
+    let _embed_db_present = embed_db_path
+        .metadata()
+        .map(|m| m.is_file() && m.len() > 4096)
+        .unwrap_or(false);
 
     let sel_ocr = if pcols.contains("ocr_status") { "ocr_status" } else { "''" };
     let sel_life = if pcols.contains("lifecycle") { "lifecycle" } else { "''" };

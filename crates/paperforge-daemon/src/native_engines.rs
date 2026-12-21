@@ -42,17 +42,7 @@ fn is_safe_paper_key(key: &str) -> bool {
 }
 
 fn resolve_ocr_artifact(ocr_dir: &Path, filename: &str) -> Option<PathBuf> {
-    for rel in ["derived", "structure"] {
-        let candidate = ocr_dir.join(rel).join(filename);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    let flat = ocr_dir.join(filename);
-    if flat.is_file() {
-        return Some(flat);
-    }
-    None
+    crate::ocr_artifact::resolve_ocr_artifact(ocr_dir, filename)
 }
 
 fn resolve_ocr_dir_from_params(params: &Value) -> Result<PathBuf, Value> {
@@ -109,9 +99,9 @@ pub fn handle_native_ground_quote(params: &Value) -> Value {
         );
     }
 
-    let blocks_path = resolve_ocr_artifact(&ocr_dir, "blocks.structured.jsonl");
-    let fig_inv_path = resolve_ocr_artifact(&ocr_dir, "figure_inventory.json");
-    let tbl_inv_path = resolve_ocr_artifact(&ocr_dir, "table_inventory.json");
+    let blocks_path = crate::ocr_artifact::resolve_structured_blocks(&ocr_dir);
+    let fig_inv_path = crate::ocr_artifact::resolve_figure_inventory(&ocr_dir);
+    let tbl_inv_path = crate::ocr_artifact::resolve_table_inventory(&ocr_dir);
 
     if blocks_path.is_none() && fig_inv_path.is_none() && tbl_inv_path.is_none() {
         return pf_err(

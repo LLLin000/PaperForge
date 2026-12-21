@@ -1430,25 +1430,16 @@ pub fn try_handle_retrieve_cli(
     if status["data"]["available"].as_bool() != Some(true) {
         return None;
     }
-    // Prefer dedicated embed.db if present, otherwise paperforge.db when it has indexed chunks.
-    let indexes = resolve_engine_dir(vault).join("indexes");
-    let embed_db = indexes.join("embed.db");
-    let pf_db = indexes.join("paperforge.db");
-    let db_path = if embed_db.is_file() {
-        embed_db
-    } else if pf_db.is_file() {
-        let conn = open_readonly_db(&pf_db)?;
-        let has_vecs = table_exists(&conn, "vec_body_meta")
-            && conn
-                .query_row("SELECT 1 FROM vec_body_meta LIMIT 1", [], |_| Ok(()))
-                .is_ok();
-        if !has_vecs {
-            return None;
-        }
-        pf_db
-    } else {
+    // Strictly use dedicated embed.db when present and non-empty.
+    // NEVER pass paperforge.db to paperforge-embed (prevents split-brain pollution).
+    let db_path = crate::embed_bridge::resolve_embed_db_path(vault);
+    if !db_path.is_file() {
         return None;
-    };
+    }
+    let db_len = fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+    if db_len == 0 {
+        return None;
+    }
 
     let mut req = json!({
         "db": db_path.to_string_lossy(),
@@ -1668,6 +1659,7 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
     let mut legacy_rel: Option<String> = None;
     let mut legacy_dirs_found: Vec<PathBuf> = Vec::new();
     let mut configured_sys_dir = String::new();
+    let mut config_migration_keys: Option<Vec<String>> = None;
     for (cand, label) in [
         (&legacy_sys, "System/PaperForge"),
         (&legacy_99, "99_System/PaperForge"),
@@ -1682,14 +1674,24 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
         }
     }
 
-    // Check paperforge.json provenance keys and custom system_dir
+    // Check paperforge.json provenance keys, custom system_dir, and 1.5.x v2 migration requirement.
     if cfg_path.is_file() {
+        if let Err(crate::config_ops::ConfigIssue::MigrationRequired(keys)) =
+            load_canonical_config(vault)
+        {
+            config_migration_keys = Some(keys);
+            if !tier1_evidence.iter().any(|s| s == "paperforge.json") {
+                tier1_evidence.push("paperforge.json".to_string());
+            }
+        }
         match fs::read_to_string(&cfg_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         {
             Some(Value::Object(obj)) => {
-                if PF_CONFIG_PROVENANCE_KEYS.iter().any(|k| obj.contains_key(*k)) {
+                if PF_CONFIG_PROVENANCE_KEYS.iter().any(|k| obj.contains_key(*k))
+                    && !tier1_evidence.iter().any(|s| s == "paperforge.json")
+                {
                     tier1_evidence.push("paperforge.json".to_string());
                 }
                 let sys_d = obj
@@ -1799,9 +1801,10 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
         && manifest_layout_version >= CURRENT_LAYOUT_VERSION
         && !has_legacy_dir
         && !manifest_heavy_pending
+        && config_migration_keys.is_none()
     {
         ("standard_current", false)
-    } else if !tier1_evidence.is_empty() || manifest_heavy_pending {
+    } else if !tier1_evidence.is_empty() || manifest_heavy_pending || config_migration_keys.is_some() {
         ("veteran_legacy", true)
     } else {
         tier2_evidence = bounded_tier2_rescue_probe(vault);
@@ -1819,6 +1822,17 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
     }
 
     let mut auto_items = Vec::new();
+    if let Some(ref legacy_keys) = config_migration_keys {
+        auto_items.push(json!({
+            "id": "config.migrate_v2",
+            "area": "config",
+            "title": "Migrate paperforge.json to canonical v2 schema",
+            "count": 1,
+            "fast_cutover": true,
+            "detail": "Moves legacy top-level path keys and aliases into vault_config.",
+            "legacy_keys": legacy_keys,
+        }));
+    }
     if let Some(ref lrel) = legacy_rel {
         auto_items.push(json!({
             "id": "storage.move_to_dot_paperforge",
@@ -3050,6 +3064,67 @@ mod table_columns_tests {
         fs::rename(&repl_path, &db_path).unwrap();
         assert!(db_path.is_file());
         fs::remove_file(&db_path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_handle_retrieve_cli_never_passes_paperforge_db_when_embed_db_missing() {
+        let dir = uniq_dir("retrieve-no-pollute");
+        let indexes = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        let pf_db = indexes.join("paperforge.db");
+        {
+            let conn = Connection::open(&pf_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE vec_body_meta (rowid INTEGER PRIMARY KEY, paper_id TEXT, chunk_index INTEGER, text TEXT);
+                 INSERT INTO vec_body_meta VALUES (1, 'P1', 0, 'chunk');",
+            )
+            .unwrap();
+        }
+        let before_bytes = fs::read(&pf_db).unwrap();
+        let daemon = crate::supervisor::NativeControlDaemon::new(None, None);
+        let argv = vec![
+            "retrieve".to_string(),
+            "auc".to_string(),
+            "--json".to_string(),
+        ];
+        // Even if paperforge.db has vec_body_meta, missing embed.db must return None and leave paperforge.db untouched.
+        assert!(try_handle_retrieve_cli(&daemon, &dir, &argv).is_none());
+        let after_bytes = fs::read(&pf_db).unwrap();
+        assert_eq!(before_bytes, after_bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_plan_emits_config_migrate_v2_for_15x_fixture() {
+        let dir = uniq_dir("upgrade-15x");
+        let dot_pf = dir.join(".paperforge");
+        fs::create_dir_all(&dot_pf).unwrap();
+        // 1.5.11 style legacy config (no schema_version, top-level system_dir & literature_dir)
+        fs::write(
+            dir.join("paperforge.json"),
+            r#"{"system_dir": "System", "literature_dir": "Resources/Literature", "ocr_profile": "default"}"#,
+        )
+        .unwrap();
+        // Even with a v2 vault-manifest, migration_required config must still emit config.migrate_v2.
+        fs::write(
+            dot_pf.join("vault-manifest.json"),
+            r#"{"layout_version": 2}"#,
+        )
+        .unwrap();
+
+        let (rc, stdout, stderr) = handle_zero_python_upgrade_plan(&dir);
+        assert_eq!(rc, 0, "stderr={stderr}");
+        let parsed: Value = serde_json::from_str(stdout.trim()).expect("valid json");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["provenance"]["needs_upgrade"], true);
+        let auto_items = parsed["data"]["category_a_auto"]
+            .as_array()
+            .expect("category_a_auto array");
+        assert!(
+            auto_items.iter().any(|item| item["id"] == "config.migrate_v2"),
+            "expected config.migrate_v2 in {auto_items:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -624,21 +624,37 @@ fn inspect_ocr_asset_core(
     parse_derived: bool,
     budgeted: Option<(&mut StatCacheSession, &mut PdfVerifyBudget)>,
 ) -> (OcrAssetValidity, Option<PathBuf>) {
-    // Axis 1: Read meta.json & check PDF fingerprint FIRST so PDF replacement
-    // always wins over missing/corrupt/stale derived artifacts.
-    let meta_path = ocr_dir.join("meta.json");
-    let mut meta_corrupt = false;
-    let mut page_count: i64 = 0;
-    let mut meta_derived_stale = false;
-    let mut meta_status = String::new();
-    let mut stored_fp = String::new();
+    // Axis 1: Read meta.json / bundle.manifest.json & check PDF fingerprint FIRST
+    // so PDF replacement always wins over missing/corrupt/stale derived artifacts.
+    let manifest_opt = crate::ocr_artifact::read_ocr_manifest(ocr_dir);
+    let meta_corrupt = manifest_opt.as_ref().map(|m| m.corrupt).unwrap_or(false);
+    let page_count: i64 = manifest_opt
+        .as_ref()
+        .filter(|m| !m.corrupt)
+        .map(|m| m.page_count)
+        .unwrap_or(0);
+    let meta_derived_stale = manifest_opt
+        .as_ref()
+        .filter(|m| !m.corrupt)
+        .map(|m| m.derived_stale)
+        .unwrap_or(false);
+    let meta_status = manifest_opt
+        .as_ref()
+        .filter(|m| !m.corrupt)
+        .map(|m| m.status.clone())
+        .unwrap_or_default();
+    let stored_fp = manifest_opt
+        .as_ref()
+        .filter(|m| !m.corrupt)
+        .map(|m| m.pdf_fingerprint.clone())
+        .unwrap_or_default();
     let (result_hash_pending, published_ocr_hash) = if parse_derived {
-        let pending = ocr_dir.join("index").join("result-hash.pending").is_file();
+        let pending = crate::ocr_artifact::is_result_hash_pending(ocr_dir);
         let published = if pending {
             String::new()
         } else {
-            fs::read_to_string(ocr_dir.join("index").join("result-hash.txt"))
-                .ok()
+            crate::ocr_artifact::resolve_result_hash(ocr_dir)
+                .and_then(|p| fs::read_to_string(p).ok())
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default()
         };
@@ -646,38 +662,6 @@ fn inspect_ocr_asset_core(
     } else {
         (false, String::new())
     };
-
-    match fs::read_to_string(&meta_path) {
-        Ok(raw) => {
-            if let Ok(Value::Object(meta_obj)) = serde_json::from_str::<Value>(&raw) {
-                page_count = meta_obj.get("page_count").and_then(|v| v.as_i64()).unwrap_or(0);
-                meta_derived_stale = meta_obj
-                    .get("derived_stale")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                meta_status = meta_obj
-                    .get("ocr_status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                if let Some(rv) = meta_obj.get("raw_version").and_then(|v| v.as_object()) {
-                    stored_fp = rv
-                        .get("pdf_fingerprint")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                }
-            } else {
-                meta_corrupt = true;
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {
-            meta_corrupt = true;
-        }
-    }
 
     let mut pdf_matched: Option<bool> = None;
     let mut pdf_verification_mode: &'static str = "not_applicable";
@@ -776,39 +760,29 @@ fn inspect_ocr_asset_core(
     }
 
     // Axis 2/3: Check derived artifacts (blocks.structured.jsonl, structure-tree.json, fulltext.md)
-    let sb_path = ocr_dir.join("structure").join("blocks.structured.jsonl");
-    let tree_path = ocr_dir.join("index").join("structure-tree.json");
-    let ft_path = ocr_dir.join("fulltext.md");
-    let render_ft_path = ocr_dir.join("render").join("fulltext.md");
-
-    let sb_meta = fs::metadata(&sb_path).ok();
+    let sb_path_opt = crate::ocr_artifact::resolve_structured_blocks(ocr_dir);
+    let tree_path_opt = crate::ocr_artifact::resolve_structure_tree(ocr_dir);
+    let sb_meta = sb_path_opt.as_ref().and_then(|p| fs::metadata(p).ok());
     let sb_exists = sb_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
-    let tree_meta = fs::metadata(&tree_path).ok();
+    let tree_meta = tree_path_opt.as_ref().and_then(|p| fs::metadata(p).ok());
     let tree_exists = tree_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
-    let has_ft = fs::metadata(&ft_path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
-        || fs::metadata(&render_ft_path)
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false);
+    let has_ft = crate::ocr_artifact::has_nonempty_fulltext(ocr_dir);
 
-    let sb_ok = if !sb_exists {
-        false
-    } else if parse_derived {
-        blocks_jsonl_valid_cached(&sb_path)
-    } else {
-        sb_meta.map(|m| m.len() > 0).unwrap_or(false)
+    let sb_ok = match sb_path_opt.as_ref() {
+        None => false,
+        Some(sb_path) if parse_derived => blocks_jsonl_valid_cached(sb_path),
+        Some(_) => sb_meta.map(|m| m.len() > 0).unwrap_or(false),
     };
     let sb_corrupt = sb_exists && !sb_ok;
 
-    let tree_ok = if !tree_exists {
-        false
-    } else if parse_derived {
-        fs::read_to_string(&tree_path)
+    let tree_ok = match tree_path_opt.as_ref() {
+        None => false,
+        Some(tree_path) if parse_derived => fs::read_to_string(tree_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .and_then(|v| v.as_object().and_then(|m| m.get("nodes")).and_then(|n| n.as_array()).map(|_| ()))
-            .is_some()
-    } else {
-        tree_meta.map(|m| m.len() > 0).unwrap_or(false)
+            .is_some(),
+        Some(_) => tree_meta.map(|m| m.len() > 0).unwrap_or(false),
     };
     let tree_corrupt = tree_exists && !tree_ok;
 
@@ -954,46 +928,30 @@ pub(crate) fn probe_ocr_asset_summary_readonly(
     pdf_with_meta: Option<(&Path, &fs::Metadata)>,
     preloaded: &PreloadedStatCache,
 ) -> OcrAssetSummaryProbe {
-    let meta_path = ocr_dir.join("meta.json");
-    let mut meta_corrupt = false;
-    let mut page_count: i64 = 0;
-    let mut meta_derived_stale = false;
-    let mut meta_status = String::new();
-    let mut stored_fp = String::new();
-
-    match fs::read_to_string(&meta_path) {
-        Ok(raw) => {
-            if let Ok(Value::Object(meta_obj)) = serde_json::from_str::<Value>(&raw) {
-                page_count = meta_obj.get("page_count").and_then(|v| v.as_i64()).unwrap_or(0);
-                meta_derived_stale = meta_obj
-                    .get("derived_stale")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                meta_status = meta_obj
-                    .get("ocr_status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase();
-                if let Some(rv) = meta_obj.get("raw_version").and_then(|v| v.as_object()) {
-                    stored_fp = rv
-                        .get("pdf_fingerprint")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                }
-            } else {
-                meta_corrupt = true;
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {
-            meta_corrupt = true;
-        }
-    }
+    let manifest_opt = crate::ocr_artifact::read_ocr_manifest(ocr_dir);
+    let meta_corrupt = manifest_opt.as_ref().map(|m| m.corrupt).unwrap_or(false);
+    let page_count: i64 = manifest_opt
+        .as_ref()
+        .filter(|m| !m.corrupt)
+        .map(|m| m.page_count)
+        .unwrap_or(0);
+    let mut meta_derived_stale = manifest_opt
+        .as_ref()
+        .filter(|m| !m.corrupt)
+        .map(|m| m.derived_stale)
+        .unwrap_or(false);
+    let meta_status = manifest_opt
+        .as_ref()
+        .filter(|m| !m.corrupt)
+        .map(|m| m.status.clone())
+        .unwrap_or_default();
+    let stored_fp = manifest_opt
+        .as_ref()
+        .filter(|m| !m.corrupt)
+        .map(|m| m.pdf_fingerprint.clone())
+        .unwrap_or_default();
     // A complete-looking set of files is not usable until its publisher commits.
-    meta_derived_stale |= ocr_dir.join("index").join("result-hash.pending").exists();
+    meta_derived_stale |= crate::ocr_artifact::is_result_hash_pending(ocr_dir);
 
     let pdf_probe = if stored_fp.starts_with("sha256:") {
         if let Some((pp, meta)) = pdf_with_meta {
@@ -1028,23 +986,17 @@ pub(crate) fn probe_ocr_asset_summary_readonly(
         PdfProbeState::NotApplicable
     };
 
-    let sb_path = ocr_dir.join("structure").join("blocks.structured.jsonl");
-    let tree_path = ocr_dir.join("index").join("structure-tree.json");
-    let ft_path = ocr_dir.join("fulltext.md");
-    let render_ft_path = ocr_dir.join("render").join("fulltext.md");
-
-    let sb_meta = fs::metadata(&sb_path).ok();
+    let sb_meta = crate::ocr_artifact::resolve_structured_blocks(ocr_dir)
+        .and_then(|p| fs::metadata(p).ok());
     let sb_exists = sb_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
     let sb_ok = sb_exists && sb_meta.map(|m| m.len() > 0).unwrap_or(false);
 
-    let tree_meta = fs::metadata(&tree_path).ok();
+    let tree_meta =
+        crate::ocr_artifact::resolve_structure_tree(ocr_dir).and_then(|p| fs::metadata(p).ok());
     let tree_exists = tree_meta.as_ref().map(|m| m.is_file()).unwrap_or(false);
     let tree_ok = tree_exists && tree_meta.map(|m| m.len() > 0).unwrap_or(false);
 
-    let has_ft = fs::metadata(&ft_path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
-        || fs::metadata(&render_ft_path)
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false);
+    let has_ft = crate::ocr_artifact::has_nonempty_fulltext(ocr_dir);
 
     OcrAssetSummaryProbe {
         meta_corrupt,
@@ -1782,7 +1734,9 @@ impl BlockBboxIndex {
     fn load(ocr_dir: &Path) -> Self {
         let mut page_dims: HashMap<i64, (f64, f64)> = HashMap::new();
         let mut blocks: HashMap<(i64, String), [f64; 4]> = HashMap::new();
-        let path = ocr_dir.join("structure").join("blocks.structured.jsonl");
+        let Some(path) = crate::ocr_artifact::resolve_structured_blocks(ocr_dir) else {
+            return Self { page_dims, blocks };
+        };
         let Ok(raw) = fs::read_to_string(&path) else {
             return Self { page_dims, blocks };
         };
@@ -1871,7 +1825,7 @@ fn load_compact_structure_tree(
     conn: Option<&Connection>,
     zotero_key: &str,
 ) -> Option<Value> {
-    let tree_path = ocr_dir.join("index").join("structure-tree.json");
+    let tree_path = crate::ocr_artifact::resolve_structure_tree(ocr_dir)?;
     let raw = fs::read_to_string(&tree_path).ok()?;
     let tree: Value = serde_json::from_str(&raw).ok()?;
     let raw_nodes = tree.get("nodes").and_then(|v| v.as_array())?;
@@ -2013,11 +1967,21 @@ fn inventory_object_id(entry: &Map<String, Value>, kind: &str) -> String {
 pub(crate) fn load_object_catalog(ocr_dir: &Path) -> Vec<Value> {
     let mut objects = Vec::new();
     let mut bbox_idx: Option<BlockBboxIndex> = None;
-    for (fname, list_key, kind) in [
-        ("figure_inventory.json", "matched_figures", "figure"),
-        ("table_inventory.json", "matched_tables", "table"),
+    for (inv_path_opt, list_key, kind) in [
+        (
+            crate::ocr_artifact::resolve_figure_inventory(ocr_dir),
+            "matched_figures",
+            "figure",
+        ),
+        (
+            crate::ocr_artifact::resolve_table_inventory(ocr_dir),
+            "matched_tables",
+            "table",
+        ),
     ] {
-        let inv_path = ocr_dir.join("structure").join(fname);
+        let Some(inv_path) = inv_path_opt else {
+            continue;
+        };
         let Ok(raw) = fs::read_to_string(&inv_path) else {
             continue;
         };
@@ -2429,7 +2393,9 @@ fn canonical_block_anchor_id(blk: &Value, page_no: i64) -> String {
 }
 
 fn count_blocks_pages(ocr_dir: &Path, meta_page_count: i64) -> (bool, i64) {
-    let sb_path = ocr_dir.join("structure").join("blocks.structured.jsonl");
+    let Some(sb_path) = crate::ocr_artifact::resolve_structured_blocks(ocr_dir) else {
+        return (false, 0);
+    };
     let has_blocks = fs::metadata(&sb_path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false);
@@ -2493,8 +2459,7 @@ pub fn build_paper_board_native(vault: &Path, key: &str) -> Result<Value, String
     };
     let fulltext_ready = validity.usable
         && (has_blocks_structured
-            || resolved.ocr_dir.join("fulltext.md").is_file()
-            || resolved.ocr_dir.join("render").join("fulltext.md").is_file());
+            || crate::ocr_artifact::resolve_fulltext_md(&resolved.ocr_dir).is_some());
 
     let effective_body_cnt = if retrieval_current {
         resolved.body_units_count
@@ -3140,13 +3105,7 @@ pub fn try_read_indexed_paper_native(
     }
 
     if !with_anchors {
-        let ft_path = resolved.ocr_dir.join("fulltext.md");
-        let render_ft_path = resolved.ocr_dir.join("render").join("fulltext.md");
-        let chosen_ft = if ft_path.is_file() {
-            ft_path
-        } else if render_ft_path.is_file() {
-            render_ft_path
-        } else {
+        let Some(chosen_ft) = crate::ocr_artifact::resolve_fulltext_md(&resolved.ocr_dir) else {
             return None;
         };
         let Ok(raw_ft_raw) = fs::read_to_string(&chosen_ft) else {
@@ -3207,10 +3166,9 @@ pub fn try_read_indexed_paper_native(
         })));
     }
 
-    let sb_path = resolved.ocr_dir.join("structure").join("blocks.structured.jsonl");
-    if !sb_path.is_file() {
+    let Some(sb_path) = crate::ocr_artifact::resolve_structured_blocks(&resolved.ocr_dir) else {
         return None;
-    }
+    };
     let Ok(raw) = fs::read_to_string(&sb_path) else {
         return None;
     };

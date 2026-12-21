@@ -8,6 +8,7 @@
 
 mod activity_runtime;
 mod annotations_ops;
+mod auth_ops;
 mod board_ops;
 mod brief;
 mod config_ops;
@@ -15,10 +16,13 @@ mod embed_bridge;
 mod fs_arena;
 mod health_ops;
 mod index_ops;
+mod kernel_router;
 mod mcp;
 mod native_engines;
+mod ocr_artifact;
 mod ocr_upgrade_eval;
 mod platform;
+mod probe_ops;
 mod query_ops;
 mod runtime_ops;
 mod sdk_bridge;
@@ -28,23 +32,17 @@ mod sync_ops;
 mod trash_engine;
 mod vault_world;
 
-use board_ops::{
-    build_paper_board_native, pull_paper_artifacts_native, try_handle_memory_card_cli,
-    try_handle_paper_board_cli, try_handle_read_cli,
-};
+use board_ops::{build_paper_board_native, pull_paper_artifacts_native};
 
 use brief::{build_agent_brief, discover_vault_from_cwd};
-use config_ops::{pf_err, try_handle_config_cli, PF_VERSION};
+use config_ops::{pf_err, pf_ok, PF_VERSION};
 use mcp::{
     handle_agent_onboarding, handle_agent_sessions, handle_mcp_check_with_options,
     handle_mcp_config, handle_mcp_install, handle_skill_sync_all, maybe_reexec_latest_binary,
     serve_mcp,
 };
 use platform::{lock_or_recover, panic_payload_message, CountingSemaphore};
-use query_ops::{
-    finalize_heavy_cutover_native, handle_zero_python_upgrade_plan, try_handle_annotations_cli,
-    try_handle_retrieve_cli, try_handle_search_cli,
-};
+use query_ops::finalize_heavy_cutover_native;
 use serde_json::{json, Value};
 use std::env;
 use std::io::{self, BufRead, Write};
@@ -898,6 +896,17 @@ fn dispatch_request(
             let payload = daemon.embed_bridge().handle_relations(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
+        "kernel.state" => {
+            let payload = pf_ok(
+                "kernel.state",
+                kernel_router::build_vault_runtime_state(daemon, vault_path.as_deref()),
+            );
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "kernel.capabilities" => {
+            let payload = pf_ok("kernel.capabilities", kernel_router::kernel_capabilities_json());
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
         _ => {}
     }
 
@@ -988,6 +997,17 @@ fn dispatch_request(
     }
 
     let python_available = NativeControlDaemon::resolve_python_exe().is_some();
+    let stdin_text = req.get("stdin").and_then(|v| v.as_str()).map(String::from);
+
+    // 1d. Native no-vault CLI fast-paths (`auth status|set|delete`)
+    if let Some((rc, out, err)) =
+        kernel_router::try_dispatch_no_vault_native_cli(&argv, stdin_text.as_deref())
+    {
+        return DispatchOutcome::Immediate(
+            json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+            false,
+        );
+    }
 
     // 2. Native `< 2ms` fast-paths when vault is supplied
     if let Some(ref vp) = vault_path {
@@ -1010,229 +1030,13 @@ fn dispatch_request(
                 false,
             );
         }
-        if let Some((rc, out, err)) = try_handle_config_cli(vp, &argv) {
-            if rc == 0 && argv.get(1).map(|s| s.as_str()) == Some("set") {
-                // `config set` positionals (flags filtered): key, value.
-                let positional: Vec<&str> = argv[1..]
-                    .iter()
-                    .filter(|a| !a.starts_with('-'))
-                    .map(|s| s.as_str())
-                    .collect();
-                // `config set <key> <value>`: positional[0] is the verb "set".
-                match positional.get(1).copied() {
-                    // Explicit enable clears the persisted pause; explicit
-                    // disable persists one. Unrelated keys never touch it.
-                    Some("local_embedding_enabled") => {
-                        let enabled = matches!(
-                            positional.get(2).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-                            Some("true") | Some("1")
-                        );
-                        let result = daemon.on_local_embedding_enabled_set(vp, enabled);
-                        if result["ok"] != true {
-                            let failure = pf_err(
-                                "config", "EMBED_PAUSE_STATE_FAILED",
-                                "The setting was written, but the local indexing pause state could not be updated.",
-                                result, &["Check vault permissions and retry."],
-                            );
-                            return DispatchOutcome::Immediate(
-                                json!({ "id": id, "exit_code": 1, "stdout": format!("{failure}\n"), "stderr": "" }),
-                                false,
-                            );
-                        }
-                    }
-                    Some("vector_db_provider_type") => {
-                        // Provider switch alone must not start work: the local
-                        // model target may not be chosen yet.
-                        daemon.reset_auto_embed_circuit(vp);
-                        if daemon.local_embedding_target_ready(vp) {
-                            daemon.maybe_trigger_auto_embed(vp);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if argv.first().map(|s| s.as_str()) == Some("agent-brief") {
-            let mut paper_arg: Option<&str> = None;
-            let mut idx = 1;
-            while idx < argv.len() {
-                if argv[idx] == "--paper" {
-                    paper_arg = argv.get(idx + 1).map(String::as_str);
-                    idx += 1;
-                } else if let Some(v) = argv[idx].strip_prefix("--paper=") {
-                    paper_arg = Some(v);
-                }
-                idx += 1;
-            }
-            let out = build_agent_brief(vp, paper_arg);
-            let rc = if out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                0
-            } else {
-                1
-            };
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": format!("{out}\n"), "stderr": "" }),
-                false,
-            );
-        }
-        if argv.first().map(|s| s.as_str()) == Some("skill-sync-all") {
-            let out = handle_skill_sync_all();
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": 0, "stdout": format!("{out}\n"), "stderr": "" }),
-                false,
-            );
-        }
-        if let Some(cmd @ ("mcp-config" | "mcp-install" | "mcp-check" | "agent-onboarding")) =
-            argv.first().map(|s| s.as_str())
-        {
-            let mut platform_arg = "claude";
-            let mut lang_arg = "zh";
-            let mut bin_arg: Option<PathBuf> = None;
-            let mut skill_arg: Option<PathBuf> = None;
-            let mut cfg_arg: Option<PathBuf> = None;
-            let mut probe_mcp = false;
-            let mut register = false;
-            let mut idx = 1;
-            while idx < argv.len() {
-                if argv[idx] == "--platform" {
-                    if let Some(v) = argv.get(idx + 1) {
-                        platform_arg = v.as_str();
-                        idx += 1;
-                    }
-                } else if let Some(v) = argv[idx].strip_prefix("--platform=") {
-                    platform_arg = v;
-                } else if argv[idx] == "--lang" {
-                    if let Some(v) = argv.get(idx + 1) {
-                        lang_arg = v.as_str();
-                        idx += 1;
-                    }
-                } else if let Some(v) = argv[idx].strip_prefix("--lang=") {
-                    lang_arg = v;
-                } else if argv[idx] == "--binary" {
-                    if let Some(v) = argv.get(idx + 1) {
-                        bin_arg = Some(PathBuf::from(v));
-                        idx += 1;
-                    }
-                } else if let Some(v) = argv[idx].strip_prefix("--binary=") {
-                    bin_arg = Some(PathBuf::from(v));
-                } else if argv[idx] == "--skill-dir" {
-                    if let Some(v) = argv.get(idx + 1) {
-                        skill_arg = Some(PathBuf::from(v));
-                        idx += 1;
-                    }
-                } else if let Some(v) = argv[idx].strip_prefix("--skill-dir=") {
-                    skill_arg = Some(PathBuf::from(v));
-                } else if argv[idx] == "--mcp-config" {
-                    if let Some(v) = argv.get(idx + 1) {
-                        cfg_arg = Some(PathBuf::from(v));
-                        idx += 1;
-                    }
-                } else if let Some(v) = argv[idx].strip_prefix("--mcp-config=") {
-                    cfg_arg = Some(PathBuf::from(v));
-                } else if argv[idx] == "--probe-mcp" {
-                    probe_mcp = true;
-                } else if argv[idx] == "--register" {
-                    register = true;
-                }
-                idx += 1;
-            }
-            let (rc, out) = match cmd {
-                "mcp-config" => (0, handle_mcp_config(vp, platform_arg, bin_arg.as_deref())),
-                "mcp-install" => handle_mcp_install(vp, platform_arg, bin_arg.as_deref()),
-                "mcp-check" => (
-                    0,
-                    handle_mcp_check_with_options(
-                        vp,
-                        platform_arg,
-                        skill_arg.as_deref(),
-                        cfg_arg.as_deref(),
-                        probe_mcp,
-                        register,
-                        None,
-                    ),
-                ),
-                "agent-onboarding" => (0, handle_agent_onboarding(vp, lang_arg, bin_arg.as_deref())),
-                _ => unreachable!(),
-            };
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": format!("{out}\n"), "stderr": "" }),
-                false,
-            );
-        }
-        if argv.first().map(|s| s.as_str()) == Some("memory-card")
-            && argv.get(1).map(|s| s.as_str()) == Some("base-snapshot")
-            && argv.iter().any(|a| a == "--json")
-        {
-            let (rc, out, err) = daemon.get_or_build_base_snapshot(vp);
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if let Some((rc, out, err)) = health_ops::try_handle_health_cli(daemon, vp, &argv, python_available) {
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if let Some((rc, out, err)) = index_ops::try_handle_memory_cli(vp, &argv) {
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if let Some((rc, out, err)) = sync_ops::try_handle_sync_cli(vp, &argv, python_available) {
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if let Some((rc, out, err)) = try_handle_retrieve_cli(daemon, vp, &argv) {
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if let Some((rc, out, err)) = try_handle_search_cli(vp, &argv, python_available) {
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if let Some((rc, out, err)) = try_handle_annotations_cli(vp, &argv) {
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if let Some((rc, out, err)) = try_handle_memory_card_cli(vp, &argv) {
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if let Some((rc, out, err)) = try_handle_read_cli(vp, &argv) {
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if let Some((rc, out, err)) = try_handle_paper_board_cli(vp, &argv) {
-            return DispatchOutcome::Immediate(
-                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
-                false,
-            );
-        }
-        if !python_available
-            && argv.first().map(|s| s.as_str()) == Some("upgrade")
-            && argv.iter().any(|a| a == "--plan")
-            && argv.iter().any(|a| a == "--json")
-        {
-            let (rc, out, err) = handle_zero_python_upgrade_plan(vp);
+        if let Some((rc, out, err)) = kernel_router::try_dispatch_native_cli(
+            daemon,
+            vp,
+            &argv,
+            stdin_text.as_deref(),
+            python_available,
+        ) {
             return DispatchOutcome::Immediate(
                 json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
                 false,
@@ -1242,7 +1046,6 @@ fn dispatch_request(
 
     // 3. Non-blocking on-demand delegation to Python worker runtime
     let trace_id = daemon.next_trace_id(caller_trace);
-    let stdin_text = req.get("stdin").and_then(|v| v.as_str()).map(String::from);
     DispatchOutcome::DelegatePython {
         id,
         trace_id,
