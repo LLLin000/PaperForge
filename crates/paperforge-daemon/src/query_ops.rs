@@ -1348,6 +1348,165 @@ pub fn try_handle_search_cli(
     Some((0, format!("{out}\n"), String::new()))
 }
 
+/// Optional native fast-path for `paperforge retrieve <query> --json` via the
+/// warm `paperforge-embed` bridge (`daemon.embed_bridge()`).
+/// Keeps `SdkBridge` strictly OCR-only and falls through cleanly (`return None`)
+/// when `paperforge-embed` is unavailable, no vector/embed DB exists, flags are
+/// unsupported, or the bridge returns an error so Python remains untouched.
+pub fn try_handle_retrieve_cli(
+    daemon: &crate::supervisor::NativeControlDaemon,
+    vault: &Path,
+    argv: &[String],
+) -> Option<(i32, String, String)> {
+    if argv.first().map(String::as_str) != Some("retrieve") {
+        return None;
+    }
+    let mut query: Option<String> = None;
+    let mut limit: i64 = 5;
+    let mut offset: i64 = 0;
+    let mut paper_key: Option<String> = None;
+    let mut domain: Option<String> = None;
+    let mut evidence_type: Option<String> = None;
+    let mut deep = false;
+    let mut json_out = false;
+    let mut i = 1;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        match arg {
+            "--json" => json_out = true,
+            "--deep" => deep = true,
+            "--limit" => {
+                i += 1;
+                limit = argv.get(i)?.parse().ok()?;
+            }
+            s if s.starts_with("--limit=") => {
+                limit = s.strip_prefix("--limit=")?.parse().ok()?;
+            }
+            "--offset" => {
+                i += 1;
+                offset = argv.get(i)?.parse::<i64>().ok()?.max(0);
+            }
+            s if s.starts_with("--offset=") => {
+                offset = s.strip_prefix("--offset=")?.parse::<i64>().ok()?.max(0);
+            }
+            "--paper" => {
+                i += 1;
+                paper_key = Some(argv.get(i)?.trim().to_string());
+            }
+            s if s.starts_with("--paper=") => {
+                paper_key = Some(s.strip_prefix("--paper=")?.trim().to_string());
+            }
+            "--domain" => {
+                i += 1;
+                domain = Some(argv.get(i)?.trim().to_string());
+            }
+            s if s.starts_with("--domain=") => {
+                domain = Some(s.strip_prefix("--domain=")?.trim().to_string());
+            }
+            "--evidence-type" => {
+                i += 1;
+                evidence_type = Some(argv.get(i)?.trim().to_ascii_lowercase());
+            }
+            s if s.starts_with("--evidence-type=") => {
+                evidence_type = Some(s.strip_prefix("--evidence-type=")?.trim().to_ascii_lowercase());
+            }
+            s if s.starts_with('-') => return None,
+            pos => {
+                if query.is_none() {
+                    query = Some(pos.to_string());
+                } else {
+                    return None;
+                }
+            }
+        }
+        i += 1;
+    }
+    let query = query.filter(|q| !q.trim().is_empty())?;
+    if !json_out {
+        return None;
+    }
+    // Check bridge availability without spawning any process.
+    let status = daemon.embed_bridge().status(None);
+    if status["data"]["available"].as_bool() != Some(true) {
+        return None;
+    }
+    // Prefer dedicated embed.db if present, otherwise paperforge.db when it has indexed chunks.
+    let indexes = resolve_engine_dir(vault).join("indexes");
+    let embed_db = indexes.join("embed.db");
+    let pf_db = indexes.join("paperforge.db");
+    let db_path = if embed_db.is_file() {
+        embed_db
+    } else if pf_db.is_file() {
+        let conn = open_readonly_db(&pf_db)?;
+        let has_vecs = table_exists(&conn, "vec_body_meta")
+            && conn
+                .query_row("SELECT 1 FROM vec_body_meta LIMIT 1", [], |_| Ok(()))
+                .is_ok();
+        if !has_vecs {
+            return None;
+        }
+        pf_db
+    } else {
+        return None;
+    };
+
+    let mut req = json!({
+        "db": db_path.to_string_lossy(),
+        "query": query,
+        "mode": "hybrid",
+        "limit": limit,
+        "offset": offset,
+        "rewrite": deep,
+    });
+    if let Some(ref pk) = paper_key {
+        if !pk.is_empty() {
+            req["doc_id"] = json!(pk);
+        }
+    }
+    if let Some(ref ev) = evidence_type {
+        if ev == "body" || ev == "object" {
+            req["kind"] = json!(ev);
+        }
+    }
+    let resp = daemon.embed_bridge().handle_search(&req);
+    if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let inner = resp.get("data").and_then(|d| d.get("data")).unwrap_or(&resp["data"]);
+    let hits = inner
+        .get("hits")
+        .or_else(|| inner.get("matches"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut data = json!({
+        "query": query,
+        "matches": hits,
+        "count": hits.len(),
+        "route_explanation": {
+            "primary_arm": if deep { "deep_search" } else { "vector_retrieve" },
+            "engine": "paperforge-embed",
+            "hybrid": true,
+            "query_rewrite": deep,
+        },
+    });
+    if deep {
+        data["deep"] = json!(true);
+    }
+    if let Some(ref pk) = paper_key {
+        if !pk.is_empty() {
+            data["scoped_paper"] = json!(pk);
+        }
+    }
+    if let Some(ref d) = domain {
+        if !d.is_empty() {
+            data["domain"] = json!(d);
+        }
+    }
+    let out = pf_ok("retrieve", data);
+    Some((0, format!("{out}\n"), String::new()))
+}
+
 fn bounded_tier2_rescue_probe(vault: &Path) -> Vec<String> {
     let mut tier2 = Vec::new();
     for base_dir in [vault.join("Bases"), vault.join("05_Bases")] {

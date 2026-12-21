@@ -13,6 +13,8 @@ mod brief;
 mod config_ops;
 mod embed_bridge;
 mod fs_arena;
+mod health_ops;
+mod index_ops;
 mod mcp;
 mod native_engines;
 mod ocr_upgrade_eval;
@@ -22,6 +24,7 @@ mod runtime_ops;
 mod sdk_bridge;
 mod storage_ops;
 mod supervisor;
+mod sync_ops;
 mod trash_engine;
 mod vault_world;
 
@@ -40,7 +43,7 @@ use mcp::{
 use platform::{lock_or_recover, panic_payload_message, CountingSemaphore};
 use query_ops::{
     finalize_heavy_cutover_native, handle_zero_python_upgrade_plan, try_handle_annotations_cli,
-    try_handle_search_cli,
+    try_handle_retrieve_cli, try_handle_search_cli,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -1165,6 +1168,30 @@ fn dispatch_request(
             && argv.iter().any(|a| a == "--json")
         {
             let (rc, out, err) = daemon.get_or_build_base_snapshot(vp);
+            return DispatchOutcome::Immediate(
+                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+                false,
+            );
+        }
+        if let Some((rc, out, err)) = health_ops::try_handle_health_cli(daemon, vp, &argv, python_available) {
+            return DispatchOutcome::Immediate(
+                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+                false,
+            );
+        }
+        if let Some((rc, out, err)) = index_ops::try_handle_memory_cli(vp, &argv) {
+            return DispatchOutcome::Immediate(
+                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+                false,
+            );
+        }
+        if let Some((rc, out, err)) = sync_ops::try_handle_sync_cli(vp, &argv, python_available) {
+            return DispatchOutcome::Immediate(
+                json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
+                false,
+            );
+        }
+        if let Some((rc, out, err)) = try_handle_retrieve_cli(daemon, vp, &argv) {
             return DispatchOutcome::Immediate(
                 json!({ "id": id, "exit_code": rc, "stdout": out, "stderr": err }),
                 false,
