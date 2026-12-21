@@ -826,8 +826,8 @@ export function renderV21ZoteroTab(
   const modeRow = createRow(srcSec, {
     label: isZh ? "读取模式" : "Source mode",
     desc: isZh
-      ? "推荐无锁 SQLite 只读直读；Better BibTeX 仅作兼容备用。"
-      : "Lock-free read-only SQLite is recommended; BBT is legacy fallback.",
+      ? "推荐无锁 SQLite 只读直读；JSON 导出仅作兼容备用。"
+      : "Lock-free read-only SQLite is recommended; JSON export is legacy fallback.",
     field: "zotero_source_mode",
   });
   const modeStatus = el(modeRow.ctrl, "span", { cls: "pf-set-inline-status" });
@@ -837,7 +837,7 @@ export function renderV21ZoteroTab(
     modeRow.ctrl,
     [
       { value: "sqlite", label: "SQLite" },
-      { value: "bbt", label: "BBT" },
+      { value: "bbt", label: isZh ? "JSON 导出" : "JSON Export" },
     ],
     curSourceMode,
     (next) => {
