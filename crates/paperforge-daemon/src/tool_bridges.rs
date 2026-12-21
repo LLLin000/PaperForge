@@ -164,6 +164,19 @@ fn summarize_stderr(stderr: &[u8], exit_code: i32) -> String {
         .unwrap_or_else(|| format!("exit code {exit_code}"))
 }
 
+fn parse_last_jsonl_object(stdout: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(stdout);
+    text.lines().rev().find_map(|line| {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .filter(Value::is_object)
+    })
+}
+
 fn parse_json_stdout(stdout: &[u8]) -> Option<Value> {
     let text = String::from_utf8_lossy(stdout);
     let trimmed = text.trim();
@@ -206,10 +219,12 @@ fn parse_requested_pages(params: &Value) -> Result<Option<Vec<u64>>, String> {
 
 fn extract_cached_pages(layout: &Value) -> BTreeSet<u64> {
     let mut covered = BTreeSet::new();
-    if let Some(arr) = layout.get("covered_pages").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(p) = item.as_u64().filter(|&n| n >= 1) {
-                covered.insert(p);
+    for field in ["covered_pages", "translated_pages"] {
+        if let Some(arr) = layout.get(field).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(p) = item.as_u64().filter(|&n| n >= 1) {
+                    covered.insert(p);
+                }
             }
         }
     }
@@ -558,7 +573,7 @@ impl FetchBridge {
         if let Some(ref col) = zotero_collection {
             cmd.arg("--zotero-collection").arg(col);
         }
-        cmd.arg("--json")
+        cmd.arg("--jsonl")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -595,7 +610,9 @@ impl FetchBridge {
             );
         }
 
-        let fetch_val = parse_json_stdout(&output.stdout).unwrap_or_else(|| json!({}));
+        let fetch_val = parse_last_jsonl_object(&output.stdout)
+            .or_else(|| parse_json_stdout(&output.stdout))
+            .unwrap_or_else(|| json!({}));
 
         let (synced, sync_val) = if auto_sync {
             if let Some(vp) = vault {
@@ -854,5 +871,40 @@ mod tests {
         let empty_layout = json!({ "pages": [] });
         assert!(!cache_covers_pages(&empty_layout, None));
         assert!(!cache_covers_pages(&empty_layout, Some(&[1])));
+
+        // Exact paperforge-trans v0.2.0 trans-layout.zh.json schema
+        let v020_layout = json!({
+            "schema_version": 1,
+            "doc_id": "DEMO1234",
+            "target_lang": "zh",
+            "page_count": 2,
+            "translated_pages": [1],
+            "blocks": [
+                { "block_id": "b1", "page": 1, "translated_text": "你好" }
+            ]
+        });
+        assert!(cache_covers_pages(&v020_layout, Some(&[1])));
+        assert!(!cache_covers_pages(&v020_layout, Some(&[1, 2])));
+        assert!(cache_covers_pages(&v020_layout, None));
+    }
+
+    #[test]
+    fn parse_last_jsonl_object_extracts_final_result_line() {
+        let sample = concat!(
+            "{\"event\":\"resolving\",\"query\":\"10.1000/xyz\"}\n",
+            "{\"event\":\"downloading\",\"bytes_done\":1024,\"bytes_total\":2048}\n",
+            "{\"status\":\"ok\",\"zotero_key\":\"ABCD1234\",\"zotero_collection\":\"CERV1234\"}\n",
+            "\n"
+        );
+        let parsed = parse_last_jsonl_object(sample.as_bytes()).expect("last JSONL object");
+        assert_eq!(parsed["status"], "ok");
+        assert_eq!(parsed["zotero_key"], "ABCD1234");
+        assert_eq!(parsed["zotero_collection"], "CERV1234");
+
+        let single = "{\"ok\":true}";
+        assert_eq!(parse_last_jsonl_object(single.as_bytes()).unwrap()["ok"], true);
+
+        let non_object = "[1,2,3]\nplain log line\n";
+        assert!(parse_last_jsonl_object(non_object.as_bytes()).is_none());
     }
 }
