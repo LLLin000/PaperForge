@@ -40,7 +40,29 @@ function ensureScanner() {
     );
     fs.writeFileSync(
       path.join(scannerDir, "package.json"),
-      JSON.stringify({ private: true, type: "module" }, null, 2) + "\n",
+      JSON.stringify(
+        {
+          private: true,
+          type: "module",
+          // Pin the @typescript-eslint monorepo packages to the exact version
+          // of typescript-eslint so CI never hits ETARGET during upstream
+          // partial publishes (e.g. scope-manager@8.77.0).
+          overrides: {
+            "@typescript-eslint/eslint-plugin": "8.50.0",
+            "@typescript-eslint/parser": "8.50.0",
+            "@typescript-eslint/project-service": "8.50.0",
+            "@typescript-eslint/scope-manager": "8.50.0",
+            "@typescript-eslint/tsconfig-utils": "8.50.0",
+            "@typescript-eslint/type-utils": "8.50.0",
+            "@typescript-eslint/types": "8.50.0",
+            "@typescript-eslint/typescript-estree": "8.50.0",
+            "@typescript-eslint/utils": "8.50.0",
+            "@typescript-eslint/visitor-keys": "8.50.0",
+          },
+        },
+        null,
+        2
+      ) + "\n",
       "utf8"
     );
     const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
