@@ -706,6 +706,7 @@ export default class PaperForgePlugin extends Plugin {
       });
       this._client = new PaperForgeClient({
         transport,
+        vaultPath,
         syncBlockReason: () =>
           this._settingTab?.hasUnappliedLibraryChanges
             ? t("library_apply_before_sync")
@@ -1503,7 +1504,8 @@ export default class PaperForgePlugin extends Plugin {
       !finishingHeavyCutover &&
       (!plan ||
         plan.fast_summary === true ||
-        (readRuntimePointer() !== null &&
+        ((readRuntimePointer() !== null ||
+          Boolean(this._hasNativeDaemonReady?.())) &&
           cachedWorkspaces === 0 &&
           cachedCleanupCount === 0))
     ) {
@@ -2492,10 +2494,13 @@ export default class PaperForgePlugin extends Plugin {
           }
         })
         .catch(() => undefined);
-      // Non-blocking config mirror hydration (only when Python runtime exists).
+      // Non-blocking config mirror hydration (Python runtime OR native Rust daemon).
       // PF-ARCH-007: _startStateSeqWatcher() MUST run AFTER _hydrateConfigMirrors()
       // so isConfigHydrated() and resolveVaultPaths() are populated first.
-      if (readRuntimePointer()) {
+      if (
+        readRuntimePointer() ||
+        Boolean(this._hasNativeDaemonReady?.(vaultBase))
+      ) {
         void this._hydrateConfigMirrors(vaultBase).then(() => {
           if (this._unloaded) return;
           this._startStateSeqWatcher(vaultBase);
@@ -2819,6 +2824,29 @@ export default class PaperForgePlugin extends Plugin {
 
   private _needsConfigMigration = false;
 
+  needsConfigMigration(): boolean {
+    return this._needsConfigMigration;
+  }
+
+  private _hasNativeDaemonReady(vaultBase?: string): boolean {
+    if (this._client?.hasDaemonRpc?.()) return true;
+    const vb =
+      vaultBase ||
+      (this.app?.vault?.adapter as unknown as { basePath?: string } | undefined)
+        ?.basePath;
+    if (resolveNativeDaemonBinary({ vaultPath: vb })) return true;
+    return false;
+  }
+
+  hydrateConfigMirrors(vaultPath?: string): Promise<void> {
+    const vb =
+      vaultPath ||
+      (this.app?.vault?.adapter as unknown as { basePath?: string } | undefined)
+        ?.basePath ||
+      "";
+    return this._hydrateConfigMirrors(vb);
+  }
+
   /** Thin plugin-assisted migration (#142 §12): dry-run -> confirm -> migrate
    * -> re-hydrate -> purge legacy domain values from data.json. */
   private _runLegacyConfigMigration(): void {
@@ -2967,7 +2995,11 @@ export default class PaperForgePlugin extends Plugin {
     ) {
       return;
     }
-    if (!readRuntimePointer()) return;
+    if (
+      !readRuntimePointer() &&
+      !Boolean(this._hasNativeDaemonReady?.(vaultPath))
+    )
+      return;
     void (async () => {
       const sig = await this._readZoteroFingerprint();
       if (
@@ -6725,11 +6757,27 @@ export default class PaperForgePlugin extends Plugin {
     const savedLibReady =
       savedCap?.library?.user_state === "ready" ||
       savedCap?.library?.capability_state === "ready";
+    const vaultBase = (
+      this.app?.vault?.adapter as unknown as { basePath?: string } | undefined
+    )?.basePath;
+    let hasLegacyConfigOnDisk = false;
+    if (vaultBase) {
+      try {
+        hasLegacyConfigOnDisk = fs.existsSync(
+          path.join(vaultBase, "paperforge.json")
+        );
+      } catch {
+        hasLegacyConfigOnDisk = false;
+      }
+    }
     const establishedInstall =
-      Boolean(effectiveSaved.last_seen_version) && savedLibReady;
+      (Boolean(effectiveSaved.last_seen_version) && savedLibReady) ||
+      (hasLegacyConfigOnDisk &&
+        !savedLibReady &&
+        !effectiveSaved.capabilityState);
     if (
       effectiveSaved._setup_complete === false &&
-      establishedInstall &&
+      (establishedInstall || hasLegacyConfigOnDisk) &&
       effectiveSaved._setup_journey_started !== true
     ) {
       this.settings._setup_complete = true;
@@ -6784,9 +6832,20 @@ export default class PaperForgePlugin extends Plugin {
       ) {
         void this.saveSettings().catch(() => undefined);
       }
+      this._needsConfigMigration = false;
       this._refreshSettingTabIfOpen();
-    } catch {
-      // Display mirrors keep defaults until Python is reachable
+    } catch (err) {
+      const msg = String(
+        (err as { message?: unknown })?.message ?? err ?? ""
+      ).toLowerCase();
+      if (
+        msg.includes("config.migration_required") ||
+        msg.includes("migration_required")
+      ) {
+        this._needsConfigMigration = true;
+        this._refreshSettingTabIfOpen();
+      }
+      // Display mirrors keep defaults until backend is reachable
     }
   }
 

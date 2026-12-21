@@ -85,6 +85,12 @@ export function formatHumanError(
     return t("err_human_upgrade_barrier");
   }
   if (
+    lower.includes("config.migration_required") ||
+    lower.includes("migration_required")
+  ) {
+    return t("err_human_config_migration_required");
+  }
+  if (
     lower.includes("401") ||
     lower.includes("unauthorized") ||
     lower.includes("invalid_api_key") ||

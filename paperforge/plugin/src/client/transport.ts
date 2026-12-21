@@ -119,6 +119,9 @@ export interface Transport {
   /** Optional diagnostic helper returning bounded tail of warm daemon stderr. */
   getDaemonStderrTail?(): string;
 
+  /** Optional helper returning the vault root path bound to this transport. */
+  getVaultPath?(): string;
+
   /**
    * Open the external runtime installer in a terminal window. Optional: only
    * hosts that can spawn a visible console (desktop) implement it.

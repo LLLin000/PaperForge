@@ -116,6 +116,8 @@ export interface SetupDecisionInput {
   pdfReadableCount?: number | null;
   /** Imported papers without a local PDF (base snapshot), when available. */
   pdfMissingCount?: number | null;
+  /** Explicit override when native Rust daemon + companion bins are ready without Python. */
+  nativeEngineReady?: boolean;
 }
 
 const STAGE_ORDER: Record<string, number> = {
@@ -320,7 +322,7 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
   }
 
   // 4. Engine not installed at all (brand-new user or legacy user before new runtime install)
-  if (!ptr) {
+  if (!ptr && input.nativeEngineReady !== true) {
     const body = needsVaultUpgrade
       ? `${t("dt_step1_body")} ${t("dt_legacy_after_engine_hint")}`
       : t("dt_step1_body");

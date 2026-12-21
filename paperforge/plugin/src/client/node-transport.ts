@@ -265,7 +265,10 @@ export function runLongTask(
   if (opts.closeStdin) child.stdin?.end();
 
   const parser = new NdjsonStreamParser();
-  const eventsRing = new RingBuffer<NdjsonEvent>(64, MAX_RETAINED_STREAM_EVENTS);
+  const eventsRing = new RingBuffer<NdjsonEvent>(
+    64,
+    MAX_RETAINED_STREAM_EVENTS
+  );
   let terminalEvent: NdjsonEvent | null = null;
   let hardKilled = false;
   let settled = false;
@@ -693,8 +696,7 @@ export class NodeProcessTransport implements Transport {
     return {
       failureCount: this._daemonFailureCount,
       backoffUntil: this._daemonBackoffUntil,
-      inBackoff:
-        this._daemonBackoffUntil > 0 && now < this._daemonBackoffUntil,
+      inBackoff: this._daemonBackoffUntil > 0 && now < this._daemonBackoffUntil,
       cooldownResetPending: this._daemonCooldownResetPending,
     };
   }
@@ -1039,7 +1041,12 @@ export class NodeProcessTransport implements Transport {
       proxyUrl?: string;
       preferCnMirror?: boolean;
     }
-  ): Promise<{ ok: boolean; python?: string; error?: string; logPath?: string }> {
+  ): Promise<{
+    ok: boolean;
+    python?: string;
+    error?: string;
+    logPath?: string;
+  }> {
     const logPath = this._installerLogPath();
     const extraEnv: Record<string, string> = {};
     if (options?.proxyUrl?.trim()) {
@@ -1108,10 +1115,7 @@ export class NodeProcessTransport implements Transport {
       }
       // Check if discoverBasePython was synchronously stubbed in a unit test
       const probeResult = this.discoverBasePython() as unknown;
-      if (
-        probeResult === null ||
-        typeof probeResult === "string"
-      ) {
+      if (probeResult === null || typeof probeResult === "string") {
         python = probeResult;
       } else {
         // Real async Promise: never block the UI thread; use uv/async dispatch cleanly.
@@ -1536,6 +1540,10 @@ export class NodeProcessTransport implements Transport {
 
   hasNativeDaemonRpc(): boolean {
     return Boolean(this._resolveNativeDaemon());
+  }
+
+  getVaultPath(): string {
+    return this._vaultPath;
   }
 
   async rpc(
@@ -2246,42 +2254,38 @@ export class NodeProcessTransport implements Transport {
           return { ok: false, exitCode: null, cancelled: true, events: [] };
         }
 
-        if (workerExe) {
-          try {
-            const outcome = await this._streamViaDaemon(
-              {
-                path: nativeBin,
-                args: [],
-                nativeBin,
-                pythonWorkerExe: workerExe,
-              },
-              argv,
-              options,
-              queue,
-              (cancelFn) => {
-                daemonStreamCancel = cancelFn;
-                if (stopped) {
-                  cancelFn();
-                }
+        try {
+          const outcome = await this._streamViaDaemon(
+            {
+              path: nativeBin,
+              args: [],
+              nativeBin,
+              pythonWorkerExe: workerExe,
+            },
+            argv,
+            options,
+            queue,
+            (cancelFn) => {
+              daemonStreamCancel = cancelFn;
+              if (stopped) {
+                cancelFn();
               }
-            );
-            queue.finish();
-            return outcome;
-          } catch (err: unknown) {
-            const unavailable =
-              err !== null &&
-              typeof err === "object" &&
-              "daemonUnavailable" in err &&
-              Boolean(
-                (err as { daemonUnavailable?: unknown }).daemonUnavailable
-              );
-            if (!unavailable) {
-              const e = err instanceof Error ? err : new Error(String(err));
-              queue.fail(e);
-              throw e;
             }
-            this._recordDaemonUnavailable();
+          );
+          queue.finish();
+          return outcome;
+        } catch (err: unknown) {
+          const unavailable =
+            err !== null &&
+            typeof err === "object" &&
+            "daemonUnavailable" in err &&
+            Boolean((err as { daemonUnavailable?: unknown }).daemonUnavailable);
+          if (!unavailable) {
+            const e = err instanceof Error ? err : new Error(String(err));
+            queue.fail(e);
+            throw e;
           }
+          this._recordDaemonUnavailable();
         }
       }
 

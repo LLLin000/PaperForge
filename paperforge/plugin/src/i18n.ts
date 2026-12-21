@@ -1265,6 +1265,16 @@ const LANG: Record<string, Record<string, string>> = {
       "Zotero database is busy or unreadable. Close Zotero briefly or retry in a moment.",
     err_human_upgrade_barrier:
       "A library layout upgrade is currently in progress. Please wait a few seconds and retry.",
+    err_human_config_migration_required:
+      "Legacy PaperForge 1.x configuration detected. Upgrade configuration before switching providers.",
+    err_secret_save_failed: "Failed to save API key: {reason}",
+    config_migration_banner_title: "Legacy configuration detected (1.x → 2.0)",
+    config_migration_banner_desc:
+      "Your existing PaperForge 1.x configuration needs a one-click upgrade before changing providers or saving new settings. Your notes and PDFs remain untouched.",
+    config_migration_banner_btn: "Upgrade config (1.x → 2.0)",
+    config_migration_banner_running: "Upgrading configuration…",
+    config_migration_banner_done: "Configuration upgraded to 2.0.",
+    config_migration_banner_failed: "Configuration upgrade failed: {reason}",
     err_human_auth_invalid:
       "API Key is invalid or expired. Please verify and re-paste it.",
     err_human_quota_exceeded:
@@ -3059,6 +3069,16 @@ const LANG: Record<string, Record<string, string>> = {
     err_human_zotero_locked:
       "Zotero 数据库正被占用或暂时不可读，请稍候片刻重试。",
     err_human_upgrade_barrier: "文献库目录结构正在升级中，请等待数秒后再试。",
+    err_human_config_migration_required:
+      "检测到旧版 PaperForge 配置（1.x），请先一键升级配置后再修改服务商。",
+    err_secret_save_failed: "保存密钥失败：{reason}",
+    config_migration_banner_title: "检测到旧版配置（1.x → 2.0）",
+    config_migration_banner_desc:
+      "您当前的 PaperForge 1.x 配置需要一键升级为 2.0 格式后，才能修改服务商或保存新设置。您的笔记与 PDF 不会受到任何影响。",
+    config_migration_banner_btn: "升级旧版配置 (1.x → 2.0)",
+    config_migration_banner_running: "正在升级配置…",
+    config_migration_banner_done: "配置已成功升级至 2.0。",
+    config_migration_banner_failed: "配置升级失败：{reason}",
     err_human_auth_invalid: "API Key 无效或已过期，请核对是否复制完整。",
     err_human_quota_exceeded:
       "免费额度已用完或触发限流，请检查账户余额或稍后再试。",
