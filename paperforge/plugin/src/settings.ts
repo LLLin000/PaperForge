@@ -458,6 +458,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _setupCompleteBeforeJourney: boolean | null = null;
   /** RC UX Seam P1: user chose "Later" — pure session flag; reset on hide(). */
   private _setupJourneyDismissedForSession = false;
+  /** True after an explicit user/action request opened the setup journey. */
+  private _setupJourneyExplicitlyOpened = false;
   /** Currently selected module in the detail view. */
   _selectedDetailModule: string = "";
   /** Focus target id after re-render. */
@@ -609,6 +611,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._setupFeedback = null;
     this._setupFailureDetail = null;
     this._setupJourneyDismissedForSession = true;
+    this._setupJourneyExplicitlyOpened = false;
     // Leaving a REINSTALL of an already-configured install must not leave the
     // vault marked unfinished — otherwise the wizard blocks every later
     // Settings open for a machine that is fully working.
@@ -841,6 +844,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // reset when Settings closes, so reopening resumes the Journey at the
     // exact stage the user left.
     const legacyVaultBypass =
+      !this._setupJourneyExplicitlyOpened &&
+      !this._setupReinstallRequested &&
       this._isLegacyVaultPresent() &&
       (this.plugin.settings._setup_journey_started !== true ||
         this._configMigrationRequired ||
@@ -1311,6 +1316,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     this._setupStage = stage;
     this._setupReinstallRequested = reinstall;
+    this._setupJourneyExplicitlyOpened = true;
     this._setupOperation = "idle";
     this._setupFeedback = null;
     this._setupFailureDetail = null;
@@ -12685,6 +12691,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         this._setupStage = 1;
         this.activeTab = "overview";
         this._setupJourneyDismissedForSession = true;
+        this._setupJourneyExplicitlyOpened = false;
         this.display();
       },
     });
@@ -14243,6 +14250,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._agentPresenceWsRef = null;
     }
     this._setupJourneyDismissedForSession = false;
+    this._setupJourneyExplicitlyOpened = false;
     this._attemptedProbes.delete("help");
     if (this._saveTimeout) {
       clearTimeout(this._saveTimeout);

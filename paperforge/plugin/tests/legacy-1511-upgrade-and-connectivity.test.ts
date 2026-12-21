@@ -296,6 +296,73 @@ describe("1.5.11 legacy upgrade, error separation, double-toast fix, retrieve va
     expect(hydrateConfigMirrors).toHaveBeenCalled();
   });
 
+  it("still renders the Setup Journey reinstall action when _startSetupJourney(1, true) is explicitly called on a vault with paperforge.json", async () => {
+    const vault = makeTempVault(true);
+    tempDirs.push(vault);
+    setLanguage({} as never, "en");
+
+    const client = {
+      configList: vi.fn(async () => ({ fields: [] })),
+    } as unknown as PaperForgeClient;
+
+    const plugin = {
+      app: { vault: { adapter: { basePath: vault } } },
+      manifest: { version: "2.0.0" },
+      settings: {
+        ...DEFAULT_SETTINGS,
+        _setup_complete: true,
+        _setup_journey_started: false,
+      },
+      saveSettings: vi.fn(async () => {}),
+      getClient: () => client,
+      needsConfigMigration: () => true,
+    };
+
+    const proto = HTMLElement.prototype as unknown as {
+      setAttr?: (name: string, value: string | null) => void;
+    };
+    const origSetAttr = proto.setAttr;
+    if (!origSetAttr) {
+      proto.setAttr = function (
+        this: HTMLElement,
+        name: string,
+        value: string | null
+      ) {
+        if (value === null) this.removeAttribute(name);
+        else this.setAttribute(name, value);
+      };
+    }
+    try {
+      const tab = new PaperForgeSettingTab(new App(), plugin as never);
+      const root = document.createElement("div");
+      tab.containerEl = root;
+      vi.spyOn(
+        tab as never,
+        "_refreshRuntimeStatus" as never
+      ).mockImplementation(() => undefined);
+      (
+        tab as unknown as {
+          _startSetupJourney: (stage?: number, reinstall?: boolean) => void;
+        }
+      )._startSetupJourney(1, true);
+      await new Promise((r) => setTimeout(r, 0));
+      tab.display();
+
+      const action = Array.from(
+        root.querySelectorAll(".pf-setup-journey button.pf-action-btn")
+      ).find(
+        (button) =>
+          !button.hasAttribute("disabled") &&
+          /reinstall|重新安装/i.test(button.textContent ?? "")
+      );
+      expect(action).toBeTruthy();
+    } finally {
+      if (!origSetAttr) {
+        delete proto.setAttr;
+      }
+    }
+  });
+
   it("_authSetSecret propagates structured error instead of swallowing false, and Express OCR save error omits OCR connection prefix", async () => {
     const vault = makeTempVault(false);
     tempDirs.push(vault);
