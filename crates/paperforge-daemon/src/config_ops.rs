@@ -861,6 +861,363 @@ pub fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     }
 }
 
+fn unix_timestamp_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn validate_secret_free_tree(obj: &Map<String, Value>) -> Result<(), ConfigIssue> {
+    for k in obj.keys() {
+        if k != "vault_config" && is_secret_like(k) {
+            return Err(ConfigIssue::SecretField(k.clone()));
+        }
+    }
+    if let Some(vc) = obj.get("vault_config").and_then(|v| v.as_object()) {
+        for k in vc.keys() {
+            if is_secret_like(k) {
+                return Err(ConfigIssue::SecretField(format!("vault_config.{k}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn value_as_display(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn migrate_transform(data: &Map<String, Value>) -> Result<(bool, Map<String, Value>, Vec<String>), ConfigIssue> {
+    validate_secret_free_tree(data)?;
+
+    let mut candidate = data.clone();
+    let mut migrated: Vec<String> = Vec::new();
+    let mut conflicts: Vec<String> = Vec::new();
+
+    if let Some(nested) = candidate.get("vault_config") {
+        if !nested.is_object() {
+            return Err(ConfigIssue::Invalid(
+                "vault_config".into(),
+                "must be an object".into(),
+            ));
+        }
+    }
+    if !candidate.contains_key("vault_config") {
+        candidate.insert("vault_config".into(), json!({}));
+    }
+
+    // Move legacy top-level vault path keys into `vault_config` (canonical wins on conflict).
+    for &key in LEGACY_TOP_PATH_KEYS {
+        let Some(legacy_val) = candidate.remove(key) else {
+            continue;
+        };
+        if legacy_val.is_null() {
+            continue;
+        }
+        let vc = candidate
+            .get_mut("vault_config")
+            .and_then(|v| v.as_object_mut())
+            .expect("vault_config ensured to be object");
+        match vc.get(key).filter(|v| !v.is_null()) {
+            Some(canonical_val) => {
+                let c_str = value_as_display(canonical_val);
+                let l_str = value_as_display(&legacy_val);
+                if c_str != l_str {
+                    conflicts.push(format!(
+                        "conflict.{key}: canonical '{c_str}' vs legacy '{l_str}' — canonical wins"
+                    ));
+                }
+            }
+            None => {
+                vc.insert(key.to_string(), legacy_val);
+                migrated.push(key.to_string());
+            }
+        }
+    }
+
+    // Legacy `obsidian_vault` path key -> move into `vault_config.obsidian_vault`.
+    if let Some(legacy_ov) = candidate.remove("obsidian_vault") {
+        if !legacy_ov.is_null() {
+            let vc = candidate
+                .get_mut("vault_config")
+                .and_then(|v| v.as_object_mut())
+                .expect("vault_config ensured to be object");
+            match vc.get("obsidian_vault").filter(|v| !v.is_null()) {
+                Some(canonical_ov) => {
+                    let c_str = value_as_display(canonical_ov);
+                    let l_str = value_as_display(&legacy_ov);
+                    if c_str != l_str {
+                        conflicts.push(format!(
+                            "conflict.obsidian_vault: canonical '{c_str}' vs legacy '{l_str}' — canonical wins"
+                        ));
+                    }
+                }
+                None => {
+                    vc.insert("obsidian_vault".to_string(), legacy_ov);
+                    migrated.push("obsidian_vault".to_string());
+                }
+            }
+        }
+    }
+
+    // Legacy `zotero_dir` -> canonical top-level `zotero_data_dir`.
+    if let Some(legacy_zd) = candidate.remove("zotero_dir") {
+        if !legacy_zd.is_null() {
+            let has_canonical = candidate
+                .get("zotero_data_dir")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_canonical {
+                let c_str = candidate
+                    .get("zotero_data_dir")
+                    .map(value_as_display)
+                    .unwrap_or_default();
+                let l_str = value_as_display(&legacy_zd);
+                if c_str != l_str {
+                    conflicts.push(format!(
+                        "conflict.zotero_dir: canonical '{c_str}' vs legacy '{l_str}' — canonical wins"
+                    ));
+                }
+            } else {
+                candidate.insert("zotero_data_dir".to_string(), legacy_zd);
+                migrated.push("zotero_dir".to_string());
+            }
+        }
+    }
+
+    // Legacy `agent_key` -> canonical `agent_platform` (matches Python `_migrate_transform`).
+    if let Some(agent_key) = candidate.remove("agent_key") {
+        if !agent_key.is_null() {
+            let ak_norm = agent_key
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| value_as_display(&agent_key));
+            if let Some(existing_ap) = candidate.get("agent_platform").cloned() {
+                let norm_ap = existing_ap
+                    .as_str()
+                    .map(|s| Value::String(s.trim().to_ascii_lowercase()))
+                    .unwrap_or_else(|| existing_ap.clone());
+                if norm_ap != existing_ap {
+                    candidate.insert("agent_platform".into(), norm_ap.clone());
+                    migrated.push("agent_platform.normalize".into());
+                }
+                let ap_norm_str = norm_ap
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| value_as_display(&norm_ap));
+                if ak_norm != ap_norm_str {
+                    candidate.insert("agent_platform".into(), Value::String(ak_norm));
+                    migrated.push("agent_platform.from_agent_key".into());
+                }
+            } else {
+                candidate.insert("agent_platform".into(), Value::String(ak_norm));
+                migrated.push("agent_key".into());
+            }
+        }
+    }
+
+    // Drop derived legacy fields (`paperforge_path`, `zotero_link`).
+    for &derived in &["paperforge_path", "zotero_link"] {
+        if candidate.remove(derived).is_some() {
+            migrated.push(derived.to_string());
+        }
+    }
+
+    // Canonicalize schema_version to integer 2.
+    let sv_is_canonical = candidate
+        .get("schema_version")
+        .and_then(|v| v.as_i64())
+        == Some(SCHEMA_VERSION);
+    if !sv_is_canonical {
+        candidate.insert("schema_version".into(), json!(SCHEMA_VERSION));
+        migrated.push("schema_version".into());
+    }
+
+    let changed = !migrated.is_empty() || candidate != *data;
+    Ok((changed, candidate, conflicts))
+}
+
+fn validate_candidate_doc(obj: &Map<String, Value>) -> Result<Vec<String>, ConfigIssue> {
+    validate_secret_free_tree(obj)?;
+    if let Some(vc_val) = obj.get("vault_config") {
+        if !vc_val.is_object() {
+            return Err(ConfigIssue::Invalid(
+                "vault_config".into(),
+                "must be an object".into(),
+            ));
+        }
+    }
+    let mut unknown = Vec::new();
+    for (k, v) in obj {
+        if k == "schema_version" || k == "vault_config" {
+            continue;
+        }
+        if k == "ocr_main_pdfs" {
+            if !v.as_object().is_some_and(|locks| {
+                locks.iter().all(|(key, path)| {
+                    !key.trim().is_empty() && path.as_str().is_some_and(|p| !p.trim().is_empty())
+                })
+            }) {
+                return Err(ConfigIssue::Invalid(
+                    k.clone(),
+                    "expected a map of paper keys to PDF locators".into(),
+                ));
+            }
+            continue;
+        }
+        if let Some(spec) = FIELD_SPECS
+            .iter()
+            .find(|s| !s.nested_vault_config && s.key == k)
+        {
+            if !v.is_null() {
+                validate_scalar(spec, v).map_err(|r| ConfigIssue::Invalid(k.clone(), r))?;
+            }
+        } else {
+            unknown.push(k.clone());
+        }
+    }
+    if let Some(vc) = obj.get("vault_config").and_then(|v| v.as_object()) {
+        for (k, v) in vc {
+            if let Some(spec) = FIELD_SPECS
+                .iter()
+                .find(|s| s.nested_vault_config && s.key == k)
+            {
+                if !v.is_null() {
+                    validate_scalar(spec, v)
+                        .map_err(|r| ConfigIssue::Invalid(format!("vault_config.{k}"), r))?;
+                }
+            } else {
+                unknown.push(format!("vault_config.{k}"));
+            }
+        }
+    }
+    unknown.sort();
+    Ok(unknown)
+}
+
+fn read_raw_config_obj(vault: &Path) -> Result<(Map<String, Value>, Vec<u8>), ConfigIssue> {
+    let cfg_path = vault.join(CONFIG_FILE);
+    if !cfg_path.exists() {
+        return Err(ConfigIssue::NotFound(cfg_path.to_string_lossy().into_owned()));
+    }
+    let raw = fs::read(&cfg_path)
+        .map_err(|_| ConfigIssue::Corrupt(cfg_path.to_string_lossy().into_owned()))?;
+    let parsed: Value = serde_json::from_slice(&raw)
+        .map_err(|_| ConfigIssue::Corrupt(cfg_path.to_string_lossy().into_owned()))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| ConfigIssue::Corrupt(cfg_path.to_string_lossy().into_owned()))?;
+    Ok((obj.clone(), raw))
+}
+
+fn check_not_future_schema(obj: &Map<String, Value>) -> Result<(), ConfigIssue> {
+    let sv = match obj.get("schema_version") {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    if let Some(v) = sv {
+        if v > SCHEMA_VERSION {
+            return Err(ConfigIssue::FutureSchema(v));
+        }
+    }
+    Ok(())
+}
+
+/// Migrate a legacy `paperforge.json` to canonical schema v2 natively.
+///
+/// Matches `paperforge/config.py:migrate_config`:
+/// - `dry_run = true` reads without a lock and performs zero disk writes.
+/// - `dry_run = false` acquires `paperforge.json.lock`, writes a timestamped
+///   backup (`paperforge.json.bak.<ts>`), atomically replaces `paperforge.json`,
+///   and verifies the written document via `load_canonical_config`.
+pub fn migrate_config_native(vault: &Path, dry_run: bool) -> Result<Value, ConfigIssue> {
+    if dry_run {
+        let (obj, _raw) = read_raw_config_obj(vault)?;
+        check_not_future_schema(&obj)?;
+        let (changed, candidate, conflicts) = migrate_transform(&obj)?;
+        let unknown_keys = validate_candidate_doc(&candidate)?;
+        let mut bytes = serde_json::to_vec_pretty(&Value::Object(candidate))
+            .map_err(|e| ConfigIssue::Invalid("paperforge.json".into(), e.to_string()))?;
+        bytes.push(b'\n');
+        let revision = format!("sha256:{}", sha256_hex(&bytes));
+        return Ok(json!({
+            "schema_version": SCHEMA_VERSION,
+            "revision": revision,
+            "unknown_keys": unknown_keys,
+            "changed": changed,
+            "dry_run": true,
+            "warnings": conflicts,
+        }));
+    }
+
+    let _lock = acquire_advisory_lock(&vault.join("paperforge.json.lock"), 5000).map_err(|e| {
+        ConfigIssue::Invalid("paperforge.json.lock".into(), e.to_string())
+    })?;
+    let cfg_file = vault.join(CONFIG_FILE);
+    let (obj, prior_bytes) = read_raw_config_obj(vault)?;
+    check_not_future_schema(&obj)?;
+    let (changed, candidate, conflicts) = migrate_transform(&obj)?;
+    let _unknown_keys = validate_candidate_doc(&candidate)?;
+
+    let mut backup_path_out: Option<String> = None;
+    if changed {
+        let ts = unix_timestamp_secs();
+        let mut backup_path = vault.join(format!("{CONFIG_FILE}.bak.{ts}"));
+        let mut suffix = 1u32;
+        while backup_path.exists() {
+            backup_path = vault.join(format!("{CONFIG_FILE}.bak.{ts}.{suffix}"));
+            suffix += 1;
+        }
+        atomic_write_bytes(&backup_path, &prior_bytes).map_err(|e| {
+            ConfigIssue::Invalid(
+                backup_path.to_string_lossy().into_owned(),
+                format!("backup write failed: {e}"),
+            )
+        })?;
+        backup_path_out = Some(backup_path.to_string_lossy().into_owned());
+
+        let mut bytes = serde_json::to_vec_pretty(&Value::Object(candidate))
+            .map_err(|e| ConfigIssue::Invalid("paperforge.json".into(), e.to_string()))?;
+        bytes.push(b'\n');
+        if let Err(e) = atomic_write_bytes(&cfg_file, &bytes) {
+            return Err(ConfigIssue::Invalid(
+                cfg_file.to_string_lossy().into_owned(),
+                format!("write failed: {e}"),
+            ));
+        }
+    }
+
+    let reloaded = match load_canonical_config(vault) {
+        Ok(r) => r,
+        Err(issue) => {
+            if changed {
+                let _ = atomic_write_bytes(&cfg_file, &prior_bytes);
+            }
+            return Err(issue);
+        }
+    };
+
+    let mut data = json!({
+        "schema_version": SCHEMA_VERSION,
+        "revision": reloaded.revision,
+        "unknown_keys": reloaded.unknown_keys,
+        "changed": changed,
+        "dry_run": false,
+        "warnings": conflicts,
+    });
+    if let Some(bp) = backup_path_out {
+        if let Some(m) = data.as_object_mut() {
+            m.insert("backup_path".into(), Value::String(bp));
+        }
+    }
+    Ok(data)
+}
+
 /// Handle `config <verb> ...` natively when `--json` is passed.
 /// Returns `Some((exit_code, stdout, stderr))` if handled natively, or `None` to delegate.
 pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
@@ -1301,7 +1658,29 @@ pub fn try_handle_config_cli(vault: &Path, argv: &[String]) -> Option<(i32, Stri
             );
             Some((0, format!("{out}\n"), String::new()))
         }
-        _ => None, // `config migrate` delegates to Python if available
+        "migrate" => {
+            let dry_run = argv[1..].iter().any(|a| a == "--dry-run");
+            match migrate_config_native(vault, dry_run) {
+                Ok(data) => {
+                    let warnings: Vec<String> = data
+                        .get("warnings")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let out = pf_ok_with_warnings("config.migrate", data, &warnings);
+                    Some((0, format!("{out}\n"), String::new()))
+                }
+                Err(issue) => {
+                    let out = issue.to_pf_error("config.migrate");
+                    Some((1, format!("{out}\n"), String::new()))
+                }
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1362,6 +1741,108 @@ mod tests {
             load_canonical_config(&dir),
             Err(ConfigIssue::SecretField(_))
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_migrate_dry_run_and_apply_on_legacy_1511_fixture() {
+        let dir = env::temp_dir().join(format!("pf-cfg-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_doc = json!({
+            "system_dir": ".paperforge",
+            "resources_dir": "Resources",
+            "literature_dir": "Literature",
+            "control_dir": "LiteratureControl",
+            "base_dir": "Bases",
+            "skill_dir": ".agents/skills",
+            "command_dir": ".opencode/command",
+            "zotero_dir": "C:/Zotero",
+            "obsidian_vault": "D:/Vault",
+            "agent_key": "claude",
+            "paperforge_path": "C:/old/path",
+            "zotero_link": "zotero://legacy"
+        });
+        let legacy_text = serde_json::to_string_pretty(&legacy_doc).unwrap();
+        fs::write(dir.join(CONFIG_FILE), &legacy_text).unwrap();
+
+        // Dry-run must report migration plan without mutating disk
+        let (rc_dry, out_dry, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "migrate".into(), "--dry-run".into(), "--json".into()],
+        )
+        .expect("migrate --dry-run must be handled natively");
+        assert_eq!(rc_dry, 0, "{out_dry}");
+        let dry_json: Value = serde_json::from_str(&out_dry).unwrap();
+        assert_eq!(dry_json["ok"], true);
+        assert_eq!(dry_json["command"], "config.migrate");
+        assert_eq!(dry_json["data"]["dry_run"], true);
+        assert_eq!(dry_json["data"]["changed"], true);
+        assert_eq!(dry_json["data"]["schema_version"], 2);
+        assert_eq!(fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(), legacy_text);
+        assert!(matches!(
+            load_canonical_config(&dir),
+            Err(ConfigIssue::MigrationRequired(_))
+        ));
+
+        // Real apply must write backup, canonicalize to v2, and pass load_canonical_config
+        let (rc_apply, out_apply, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "migrate".into(), "--json".into()],
+        )
+        .expect("migrate must be handled natively");
+        assert_eq!(rc_apply, 0, "{out_apply}");
+        let apply_json: Value = serde_json::from_str(&out_apply).unwrap();
+        assert_eq!(apply_json["ok"], true);
+        assert_eq!(apply_json["data"]["dry_run"], false);
+        assert_eq!(apply_json["data"]["changed"], true);
+        let backup_path = apply_json["data"]["backup_path"].as_str().expect("backup_path set");
+        assert!(Path::new(backup_path).is_file(), "backup file must exist");
+
+        let loaded = load_canonical_config(&dir).expect("migrated config must load cleanly");
+        assert_eq!(loaded.doc["schema_version"], 2);
+        assert_eq!(loaded.doc["vault_config"]["system_dir"], ".paperforge");
+        assert_eq!(loaded.doc["vault_config"]["resources_dir"], "Resources");
+        assert_eq!(loaded.doc["vault_config"]["obsidian_vault"], "D:/Vault");
+        assert_eq!(loaded.doc["zotero_data_dir"], "C:/Zotero");
+        assert_eq!(loaded.doc["agent_platform"], "claude");
+        assert!(!loaded.doc.contains_key("system_dir"));
+        assert!(!loaded.doc.contains_key("zotero_dir"));
+        assert!(!loaded.doc.contains_key("obsidian_vault"));
+        assert!(!loaded.doc.contains_key("agent_key"));
+        assert!(!loaded.doc.contains_key("paperforge_path"));
+        assert!(!loaded.doc.contains_key("zotero_link"));
+
+        // Second migrate must be idempotent (changed == false)
+        let (rc_noop, out_noop, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "migrate".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_noop, 0);
+        let noop_json: Value = serde_json::from_str(&out_noop).unwrap();
+        assert_eq!(noop_json["data"]["changed"], false);
+
+        // Secret-bearing legacy config must fail closed without leaving secrets in place
+        fs::write(
+            dir.join(CONFIG_FILE),
+            json!({
+                "system_dir": ".paperforge",
+                "paddleocr_api_token": "secret-123"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (rc_sec, out_sec, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "migrate".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_sec, 1);
+        let sec_json: Value = serde_json::from_str(&out_sec).unwrap();
+        assert_eq!(sec_json["ok"], false);
+        assert_eq!(sec_json["error"]["message"], "config.secret_field");
 
         let _ = fs::remove_dir_all(&dir);
     }

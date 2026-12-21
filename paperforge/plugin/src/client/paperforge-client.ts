@@ -55,6 +55,7 @@ import {
 
 export interface PaperForgeClientOptions {
   transport: Transport;
+  vaultPath?: string;
   syncBlockReason?: () => string | null;
   clock?: () => number;
 }
@@ -391,8 +392,60 @@ export interface NativeEmbedStatusDto {
   [key: string]: unknown;
 }
 
+export interface KernelStateDto {
+  vault: string | null;
+  config_state: {
+    status:
+      | "ok"
+      | "migration_required"
+      | "missing"
+      | "corrupt"
+      | "no_vault"
+      | string;
+    code?: string;
+    legacy_keys?: string[];
+    schema_version?: number;
+    path?: string;
+    suggested_action?: string;
+    [key: string]: unknown;
+  };
+  engine_capabilities: {
+    daemon: { available: boolean; version?: string; [key: string]: unknown };
+    ocr_rs: {
+      available: boolean;
+      path?: string | null;
+      [key: string]: unknown;
+    };
+    embed: {
+      available: boolean;
+      running?: boolean;
+      program?: string | null;
+      model_dir?: string | null;
+      [key: string]: unknown;
+    };
+    zotero: {
+      available: boolean;
+      location_status?: string;
+      zotero_data_dir?: string | null;
+      [key: string]: unknown;
+    };
+    ground: { available: boolean; [key: string]: unknown };
+    python_optional: {
+      available: boolean;
+      required?: boolean;
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
+  credentials: Record<string, Record<string, unknown>>;
+  active_jobs: unknown[];
+  recommended_action: string;
+  [key: string]: unknown;
+}
+
 export interface NativeEmbedSearchOptions {
   db?: string;
+  vault?: string;
   mode?: "hybrid" | "vector" | "bm25" | string;
   docId?: string;
   kind?: string;
@@ -582,6 +635,20 @@ function mapNativeEmbedHitToEvidence(
     heading: sectionPath || undefined,
     structure_path: structurePath,
     page_span: page !== null ? [page] : undefined,
+    pdf_anchor:
+      page !== null && page > 0
+        ? {
+            status: "page",
+            page,
+            rects: [],
+            grounding_tier: "L2_page",
+            anchor_id: hit.unit_id || hit.block_id || "",
+            confidence:
+              typeof hit.evidence_confidence === "number"
+                ? hit.evidence_confidence
+                : 0,
+          }
+        : undefined,
     source_block_ids: hit.block_id ? [hit.block_id] : undefined,
     score,
     main_note_path: str(meta.main_note_path),
@@ -2165,6 +2232,7 @@ const MAX_CACHE_ENTRIES = 256;
 
 export class PaperForgeClient {
   private readonly _transport: Transport;
+  private readonly _vaultPath: string;
   private readonly _clock: () => number;
 
   private _epoch = 0;
@@ -2180,6 +2248,7 @@ export class PaperForgeClient {
 
   constructor(options: PaperForgeClientOptions) {
     this._transport = options.transport;
+    this._vaultPath = options.vaultPath?.trim() || "";
     this._syncBlockReason = options.syncBlockReason;
     this._clock = options.clock ?? Date.now;
   }
@@ -5507,6 +5576,48 @@ export class PaperForgeClient {
   }
 
   /**
+   * Read unified kernel runtime state (`kernel.state`).
+   * Returns `null` cleanly on older daemons or RPC errors.
+   */
+  async kernelState(vault?: string): Promise<KernelStateDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const resolvedVault =
+        (typeof vault === "string" && vault.trim()) ||
+        (typeof this._vaultPath === "string" && this._vaultPath.trim()) ||
+        (typeof this._transport.getVaultPath === "function"
+          ? this._transport.getVaultPath().trim()
+          : "");
+      const req: Record<string, unknown> = { op: "kernel.state" };
+      if (resolvedVault) {
+        req.vault = resolvedVault;
+      }
+      const raw = await this._transport.rpc(req, 5000);
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || parsed.ok === false) {
+        return null;
+      }
+      const candidate =
+        parsed.ok === true &&
+        parsed.data &&
+        typeof parsed.data === "object" &&
+        !Array.isArray(parsed.data)
+          ? (parsed.data as Record<string, unknown>)
+          : parsed;
+      if (
+        !candidate.config_state ||
+        typeof candidate.config_state !== "object" ||
+        typeof candidate.recommended_action !== "string"
+      ) {
+        return null;
+      }
+      return candidate as KernelStateDto;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Read native embedding engine availability (`native.embed.status`).
    * Returns `null` cleanly on older daemons or RPC errors.
    */
@@ -5561,6 +5672,13 @@ export class PaperForgeClient {
       op: "native.embed.search",
       query: cleanQuery,
     };
+    const transportVault =
+      typeof this._transport.getVaultPath === "function"
+        ? String(this._transport.getVaultPath() ?? "").trim()
+        : "";
+    const resolvedVault =
+      opts.vault?.trim() || this._vaultPath || transportVault;
+    if (resolvedVault) payload.vault = resolvedVault;
     if (opts.db) payload.db = opts.db;
     if (opts.mode) payload.mode = opts.mode;
     if (opts.docId) payload.doc_id = opts.docId;

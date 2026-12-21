@@ -433,14 +433,10 @@ fn query_paper_brief(conn: &Connection, engine_dir: &Path, identifier: &str) -> 
         }
     }
 
-    let ft_path = engine_dir.join("ocr").join(&zkey).join("fulltext.md");
-    let blocks_path = engine_dir
-        .join("ocr")
-        .join(&zkey)
-        .join("structure")
-        .join("blocks.structured.jsonl");
-    let has_blocks_structured = blocks_path.is_file();
-    let fulltext_ready = ft_path.is_file() || has_blocks_structured;
+    let ocr_dir = engine_dir.join("ocr").join(&zkey);
+    let has_blocks_structured = crate::ocr_artifact::resolve_structured_blocks(&ocr_dir).is_some();
+    let fulltext_ready =
+        crate::ocr_artifact::resolve_fulltext_md(&ocr_dir).is_some() || has_blocks_structured;
 
     let mut body_units_count: i64 = 0;
     if table_exists(conn, "body_units") {

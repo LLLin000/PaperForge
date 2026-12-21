@@ -115,7 +115,7 @@ describe("companion-bins asset naming & install paths", () => {
     });
     expect(COMPANION_BINARY_SPECS["paperforge-ocr-rs"]).toMatchObject({
       repo: "LLLin000/PaperForge-ocr",
-      defaultTag: "v0.2.0",
+      defaultTag: "v0.2.1",
       assetPrefix: "paperforge-ocr-rs",
       stableFilenameBase: "paperforge-ocr-rs",
       linuxLibc: "gnu",

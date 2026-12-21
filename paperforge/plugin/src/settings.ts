@@ -111,6 +111,12 @@ export function formatProviderConnectionError(
       ? "无法连接服务接口，请检查网络或代理设置"
       : "Cannot reach provider endpoint. Check network or proxy settings.";
   }
+  if (
+    lower.includes("config.migration_required") ||
+    lower.includes("migration_required")
+  ) {
+    return t("err_human_config_migration_required");
+  }
   if (lower.includes("no_python") || lower.includes("python")) {
     return isZh
       ? "请先点击第 1 步「一键启用引擎」，完成后再测通"
@@ -128,6 +134,27 @@ export function formatProviderConnectionError(
         ? "向量模型探测失败"
         : "Embedding probe failed";
   return compact ? `${fallback}：${compact.slice(0, 72)}` : fallback;
+}
+
+class SecretSaveError extends Error {
+  readonly code?: string;
+  constructor(message: string, code?: string) {
+    super(message);
+    this.name = "SecretSaveError";
+    this.code = code;
+  }
+}
+
+function isConfigMigrationRequiredError(err: unknown): boolean {
+  const code = String((err as { code?: unknown })?.code ?? "").toLowerCase();
+  const msg = String(
+    (err as { message?: unknown })?.message ?? err ?? ""
+  ).toLowerCase();
+  return (
+    code.includes("migration_required") ||
+    msg.includes("config.migration_required") ||
+    msg.includes("migration_required")
+  );
 }
 import type {
   AgentPresenceSnapshotDto,
@@ -431,6 +458,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _setupCompleteBeforeJourney: boolean | null = null;
   /** RC UX Seam P1: user chose "Later" — pure session flag; reset on hide(). */
   private _setupJourneyDismissedForSession = false;
+  /** True after an explicit user/action request opened the setup journey. */
+  private _setupJourneyExplicitlyOpened = false;
   /** Currently selected module in the detail view. */
   _selectedDetailModule: string = "";
   /** Focus target id after re-render. */
@@ -480,6 +509,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _backgroundReadModelsTimer: ReturnType<typeof setTimeout> | null =
     null;
   private _ocrQuarantineOpen = false;
+  private _configMigrationRequired = false;
+  private _configMigrating = false;
+  private _autoConfigMigrateAttempted = false;
 
   /** #86: Five operational modules in display order with user-facing names. */
   private _getOverviewModules(): { id: string; label: string }[] {
@@ -579,6 +611,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._setupFeedback = null;
     this._setupFailureDetail = null;
     this._setupJourneyDismissedForSession = true;
+    this._setupJourneyExplicitlyOpened = false;
     // Leaving a REINSTALL of an already-configured install must not leave the
     // vault marked unfinished — otherwise the wizard blocks every later
     // Settings open for a machine that is fully working.
@@ -810,14 +843,23 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // reachable even while _setup_complete stays false — but the flag is
     // reset when Settings closes, so reopening resumes the Journey at the
     // exact stage the user left.
+    const legacyVaultBypass =
+      !this._setupJourneyExplicitlyOpened &&
+      !this._setupReinstallRequested &&
+      this._isLegacyVaultPresent() &&
+      (this.plugin.settings._setup_journey_started !== true ||
+        this._configMigrationRequired ||
+        this._pluginNeedsConfigMigration());
     if (
       this.plugin.settings._setup_complete === false &&
-      !this._setupJourneyDismissedForSession
+      !this._setupJourneyDismissedForSession &&
+      !legacyVaultBypass
     ) {
       this._renderSetupJourney(containerEl);
       this._displayInProgress = false;
       return;
     }
+    this._renderConfigMigrationBanner(containerEl);
     if (this.activeTab === "help" && !this._attemptedProbes.has("help")) {
       this._attemptedProbes.add("help");
       this._probeModule("help");
@@ -1117,6 +1159,124 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     return this._client!;
   }
 
+  private _pluginNeedsConfigMigration(): boolean {
+    const fn = (
+      this.plugin as unknown as { needsConfigMigration?: () => boolean }
+    )?.needsConfigMigration;
+    return typeof fn === "function" ? Boolean(fn.call(this.plugin)) : false;
+  }
+
+  private _isLegacyVaultPresent(): boolean {
+    if (this._isVeteranUpgradePending()) return true;
+    if (this._configMigrationRequired || this._pluginNeedsConfigMigration()) {
+      return true;
+    }
+    const vaultPath = this._getVaultBasePath();
+    if (!vaultPath) return false;
+    try {
+      return fs.existsSync(path.join(vaultPath, "paperforge.json"));
+    } catch {
+      return false;
+    }
+  }
+
+  private async _tryAutoMigrateConfigOnce(): Promise<boolean> {
+    if (this._autoConfigMigrateAttempted) return false;
+    const cli = this.getClient() as PaperForgeClient & {
+      configMigrate?: (dryRun?: boolean) => Promise<{ warnings?: string[] }>;
+    };
+    if (typeof cli?.configMigrate !== "function") return false;
+    this._autoConfigMigrateAttempted = true;
+    try {
+      const dry = await cli.configMigrate(true);
+      const hasWarnings =
+        Array.isArray(dry?.warnings) && dry.warnings.length > 0;
+      if (hasWarnings) return false;
+      await cli.configMigrate(false);
+      this._configMigrationRequired = false;
+      const hydrate = (
+        this.plugin as unknown as {
+          hydrateConfigMirrors?: () => Promise<void>;
+        }
+      )?.hydrateConfigMirrors;
+      if (typeof hydrate === "function") {
+        await hydrate.call(this.plugin).catch(() => undefined);
+      }
+      this._refreshPfConfig();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private _renderConfigMigrationBanner(containerEl: HTMLElement): void {
+    if (!this._configMigrationRequired && !this._pluginNeedsConfigMigration()) {
+      return;
+    }
+    const banner = containerEl.createDiv({
+      cls: "paperforge-migration-warning",
+      attr: { "data-pf-testid": "config-migration-banner" },
+    });
+    banner.createEl("strong", {
+      text: t("config_migration_banner_title"),
+    });
+    banner.createEl("p", {
+      text: t("config_migration_banner_desc"),
+    });
+    const row = banner.createDiv({ cls: "pf-btn-row" });
+    const btn = row.createEl("button", {
+      cls: "pf-btn pf-btn-primary",
+      text: this._configMigrating
+        ? t("config_migration_banner_running")
+        : t("config_migration_banner_btn"),
+      attr: {
+        type: "button",
+        "data-pf-testid": "config-migration-btn",
+      },
+    }) as HTMLButtonElement;
+    btn.disabled = this._configMigrating;
+    const status = row.createEl("span", {
+      cls: "pf-test-conn-status",
+      attr: { role: "status" },
+    });
+    btn.addEventListener("click", () => {
+      if (this._configMigrating) return;
+      this._configMigrating = true;
+      btn.disabled = true;
+      btn.textContent = t("config_migration_banner_running");
+      status.className = "pf-test-conn-status";
+      status.textContent = "";
+      void (async () => {
+        try {
+          await this.getClient().configMigrate(false);
+          this._configMigrationRequired = false;
+          this._autoConfigMigrateAttempted = false;
+          const hydrate = (
+            this.plugin as unknown as {
+              hydrateConfigMirrors?: () => Promise<void>;
+            }
+          )?.hydrateConfigMirrors;
+          if (typeof hydrate === "function") {
+            await hydrate.call(this.plugin).catch(() => undefined);
+          }
+          this._refreshPfConfig();
+          new Notice(t("config_migration_banner_done"));
+          this.display();
+        } catch (err) {
+          status.className = "pf-test-conn-status is-err";
+          status.textContent = t("config_migration_banner_failed").replace(
+            "{reason}",
+            formatHumanError(err)
+          );
+          btn.disabled = false;
+          btn.textContent = t("config_migration_banner_btn");
+        } finally {
+          this._configMigrating = false;
+        }
+      })();
+    });
+  }
+
   private _isVeteranUpgradePending(): boolean {
     const getter = (
       this.plugin as unknown as {
@@ -1156,6 +1316,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     this._setupStage = stage;
     this._setupReinstallRequested = reinstall;
+    this._setupJourneyExplicitlyOpened = true;
     this._setupOperation = "idle";
     this._setupFeedback = null;
     this._setupFailureDetail = null;
@@ -4657,6 +4818,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           ? "正在保存并测试…"
           : "Saving & testing…";
         void (async () => {
+          let phase: "save" | "test" = "save";
           try {
             if (val) {
               const saved = await this._storeSetupSecret(
@@ -4664,10 +4826,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
                 val
               );
               if (!saved) {
-                throw new Error(isZhOcr ? "保存失败" : "Failed to save key");
+                throw new SecretSaveError(
+                  isZhOcr ? "保存失败" : "Failed to save key"
+                );
               }
               keyInput.value = "";
             }
+            phase = "test";
             const cli = this.getClient();
             if (typeof cli?.ocrTestConnection === "function") {
               const res = await cli.ocrTestConnection();
@@ -4687,7 +4852,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             }
           } catch (err) {
             keyStatus.className = "pf-test-conn-status is-err";
-            keyStatus.textContent = formatHumanError(err);
+            keyStatus.textContent =
+              phase === "save" || err instanceof SecretSaveError
+                ? t("err_secret_save_failed").replace(
+                    "{reason}",
+                    formatHumanError(err)
+                  )
+                : formatProviderConnectionError(
+                    String((err as { message?: unknown })?.message ?? err),
+                    "ocr",
+                    isZhOcr
+                  );
           } finally {
             saveKeyBtn.disabled = keyInput.disabled = false;
           }
@@ -4908,7 +5083,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   /** Keep local indexing off until the entire target is in place. */
   private async _switchVector(
     preset: { id: string; baseUrl: string; model: string },
-    provider = "openai_sdk"
+    provider = "openai_sdk",
+    opts?: { silentNotice?: boolean; _retriedMigration?: boolean }
   ): Promise<boolean> {
     if (this._switchingVector) return false;
     this._switchingVector = true;
@@ -4978,6 +5154,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._localEmbedStatusCache.clear();
       return true;
     } catch (err) {
+      if (isConfigMigrationRequiredError(err)) {
+        this._configMigrationRequired = true;
+        if (!opts?._retriedMigration) {
+          const migrated = await this._tryAutoMigrateConfigOnce();
+          if (migrated) {
+            this._switchingVector = false;
+            return await this._switchVector(preset, provider, {
+              ...opts,
+              _retriedMigration: true,
+            });
+          }
+        }
+      }
       let restored = true;
       for (const [key, value] of Array.from(undo).reverse()) {
         try {
@@ -4987,8 +5176,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         }
       }
       Object.assign(this.plugin.settings, previous);
-      this._vectorError = `${t(restored ? "local_embed_switch_failed" : "local_embed_verify_settings")} ${formatHumanError(err)}`;
-      new Notice(this._vectorError);
+      this._vectorError =
+        restored && isConfigMigrationRequiredError(err)
+          ? formatHumanError(err)
+          : `${t(restored ? "local_embed_switch_failed" : "local_embed_verify_settings")} ${formatHumanError(err)}`;
+      if (!opts?.silentNotice) {
+        new Notice(this._vectorError);
+      }
       return false;
     } finally {
       this._switchingVector = false;
@@ -5060,6 +5254,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._localEmbedStatusCache.get(this._vectorModelKey()) ?? null;
     let readFailed = false;
     let actionError = "";
+    let actionErrorDirect = false;
     let request = 0;
     const run = async (
       kind: "pause" | "resume" | "retry",
@@ -5082,10 +5277,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             throw new Error(result.reason || kind);
         }
         actionError = "";
+        actionErrorDirect = false;
         await refresh();
       } catch (err) {
         if (!isCurrentCard()) return;
         actionError = formatHumanError(err);
+        actionErrorDirect = false;
         paintStatus(lastStatus);
       } finally {
         button.disabled = false;
@@ -5199,7 +5396,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           attr: { "data-pf-testid": "local-embed-status-error", role: "alert" },
         });
         eb.createEl("span", {
-          text: t("local_embed_action_failed").replace("{err}", actionError),
+          text: actionErrorDirect
+            ? actionError
+            : t("local_embed_action_failed").replace("{err}", actionError),
         });
       }
       if (!toggle.checked) {
@@ -5572,7 +5771,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         const ok = await this._switchVector(
           next
             ? EMBEDDING_PRESETS.find((p) => p.id === "local_onnx")!
-            : { id: "custom", baseUrl: "", model: "text-embedding-3-small" }
+            : { id: "custom", baseUrl: "", model: "text-embedding-3-small" },
+          "openai_sdk",
+          { silentNotice: true }
         );
         if (!isCurrentCard()) return;
         toggle.disabled = false;
@@ -5580,6 +5781,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         actionError = ok
           ? ""
           : this._vectorError || t("local_embed_switch_failed");
+        actionErrorDirect = !ok;
         if (ok) lastStatus = null;
         paintStatus(lastStatus);
         if (toggle.checked) await refresh();
@@ -10897,6 +11099,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _renderExpressSetup(wrapper: HTMLElement, isZh: boolean): void {
     this._refreshRuntimeStatus();
     this._maybeAutoDetectZotero();
+    this._renderConfigMigrationBanner(wrapper);
 
     const settings = this.plugin.settings;
     const pointer = readRuntimePointer();
@@ -11712,48 +11915,50 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             : isZh
               ? "保存中…"
               : "Saving…";
-          void (
-            val
-              ? this._storeSetupSecret("paddleocr-api-key", val)
-              : Promise.resolve(true)
-          )
-            .then((saved) => {
-              if (!saved) {
-                throw new Error(isZh ? "保存失败" : "Save failed");
+          void (async () => {
+            let phase: "save" | "test" = "save";
+            try {
+              if (val) {
+                const saved = await this._storeSetupSecret(
+                  "paddleocr-api-key",
+                  val
+                );
+                if (!saved) {
+                  throw new SecretSaveError(isZh ? "保存失败" : "Save failed");
+                }
+                ocrKeyIn.value = "";
               }
-              if (val) ocrKeyIn.value = "";
               if (!rtReady) {
                 ocrMsg.className = "pf-test-conn-status is-ok";
                 ocrMsg.textContent = t("credential_saved_untested");
                 return;
               }
-              return this.getClient()
-                .ocrTestConnection()
-                .then((res) => {
-                  ocrMsg.className = `pf-test-conn-status ${res?.passed ? "is-ok" : "is-err"}`;
-                  ocrMsg.textContent = res?.passed
-                    ? isZh
-                      ? "✓ 已连通"
-                      : "✓ Connected"
-                    : formatProviderConnectionError(
-                        res?.error || "",
-                        "ocr",
-                        isZh
-                      );
-                });
-            })
-            .catch((err) => {
+              phase = "test";
+              const res = await this.getClient().ocrTestConnection();
+              ocrMsg.className = `pf-test-conn-status ${res?.passed ? "is-ok" : "is-err"}`;
+              ocrMsg.textContent = res?.passed
+                ? isZh
+                  ? "✓ 已连通"
+                  : "✓ Connected"
+                : formatProviderConnectionError(res?.error || "", "ocr", isZh);
+            } catch (err) {
               ocrMsg.className = "pf-test-conn-status is-err";
-              ocrMsg.textContent = formatProviderConnectionError(
-                String(err?.message || err),
-                "ocr",
-                isZh
-              );
-            })
-            .finally(() => {
+              ocrMsg.textContent =
+                phase === "save" || err instanceof SecretSaveError
+                  ? t("err_secret_save_failed").replace(
+                      "{reason}",
+                      formatHumanError(err)
+                    )
+                  : formatProviderConnectionError(
+                      String((err as { message?: unknown })?.message ?? err),
+                      "ocr",
+                      isZh
+                    );
+            } finally {
               ocrBtn.disabled = ocrKeyIn.disabled = false;
               ocrMsg.removeAttribute("aria-busy");
-            });
+            }
+          })();
         });
       } else if (this._setupExpressAiTab === "embed") {
         this._renderLocalEmbeddingCard(pane, isZh);
@@ -12109,42 +12314,50 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : isZh
                 ? "保存中…"
                 : "Saving…";
-            void (
-              val
-                ? this._storeSetupSecret("vector-db-api-key", val)
-                : Promise.resolve(true)
-            )
-              .then((saved) => {
-                if (!saved) {
-                  throw new Error(isZh ? "保存失败" : "Save failed");
+            void (async () => {
+              let phase: "save" | "test" = "save";
+              try {
+                if (val) {
+                  const saved = await this._storeSetupSecret(
+                    "vector-db-api-key",
+                    val
+                  );
+                  if (!saved) {
+                    throw new SecretSaveError(
+                      isZh ? "保存失败" : "Save failed"
+                    );
+                  }
+                  memKeyIn.value = "";
                 }
-                if (val) memKeyIn.value = "";
                 if (!rtReady) {
                   memMsg.className = "pf-test-conn-status is-ok";
                   memMsg.textContent = t("credential_saved_untested");
                   return;
                 }
-                return this.getClient()
-                  .embedTestConnection()
-                  .then((res) => {
-                    memMsg.className = "pf-test-conn-status is-ok";
-                    memMsg.textContent = isZh
-                      ? `✓ 已连通 · ${res.model} (${res.latency_ms}ms)`
-                      : `✓ Connected · ${res.model} (${res.latency_ms}ms)`;
-                  });
-              })
-              .catch((err) => {
+                phase = "test";
+                const res = await this.getClient().embedTestConnection();
+                memMsg.className = "pf-test-conn-status is-ok";
+                memMsg.textContent = isZh
+                  ? `✓ 已连通 · ${res.model} (${res.latency_ms}ms)`
+                  : `✓ Connected · ${res.model} (${res.latency_ms}ms)`;
+              } catch (err) {
                 memMsg.className = "pf-test-conn-status is-err";
-                memMsg.textContent = formatProviderConnectionError(
-                  String(err?.message || err),
-                  "embed",
-                  isZh
-                );
-              })
-              .finally(() => {
+                memMsg.textContent =
+                  phase === "save" || err instanceof SecretSaveError
+                    ? t("err_secret_save_failed").replace(
+                        "{reason}",
+                        formatHumanError(err)
+                      )
+                    : formatProviderConnectionError(
+                        String((err as { message?: unknown })?.message ?? err),
+                        "embed",
+                        isZh
+                      );
+              } finally {
                 memBtn.disabled = memKeyIn.disabled = false;
                 memMsg.removeAttribute("aria-busy");
-              });
+              }
+            })();
           });
         }
       } else {
@@ -12180,27 +12393,25 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         esSaveBtn.addEventListener("click", () => {
           const val = esKeyIn.value.trim();
           if (!val) return;
-          if (!rtReady) {
-            esMsg.className = "pf-test-conn-status is-err";
-            esMsg.textContent = isZh
-              ? "请先点击下方按钮安装本地引擎，完成后再保存 EasyScholar 密钥。"
-              : "Install the local engine below first, then save your EasyScholar key.";
-            return;
-          }
           esSaveBtn.disabled = true;
-          void this.getClient()
-            .authSetSecret("easyscholar", val)
-            .then(() => {
+          esMsg.className = "pf-test-conn-status";
+          esMsg.textContent = isZh ? "保存中…" : "Saving…";
+          void this._authSetSecret("easyscholar", val)
+            .then((res) => {
+              if (!res.ok) {
+                esMsg.className = "pf-test-conn-status is-err";
+                esMsg.textContent = t("err_secret_save_failed").replace(
+                  "{reason}",
+                  res.error || t("settings_save_failed")
+                );
+                return;
+              }
               settings._easyscholar_configured = true;
               settings.journal_metrics_mode = "auto";
               esKeyIn.value = "";
               esMsg.className = "pf-test-conn-status is-ok";
               esMsg.textContent = t("credential_saved_untested");
               void this.plugin.saveSettings();
-            })
-            .catch(() => {
-              esMsg.className = "pf-test-conn-status is-err";
-              esMsg.textContent = t("settings_save_failed");
             })
             .finally(() => {
               esSaveBtn.disabled = false;
@@ -12480,6 +12691,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         this._setupStage = 1;
         this.activeTab = "overview";
         this._setupJourneyDismissedForSession = true;
+        this._setupJourneyExplicitlyOpened = false;
         this.display();
       },
     });
@@ -12980,20 +13192,22 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           esBtn.addEventListener("click", () => {
             const v = esKey.value.trim();
             if (!v) return;
-            void this.getClient()
-              .authSetSecret("easyscholar", v)
-              .then(() => {
-                settings._easyscholar_configured = true;
-                settings.journal_metrics_mode = "auto";
-                esKey.value = "";
-                esMsg.className = "pf-test-conn-status is-ok";
-                esMsg.textContent = t("credential_saved_untested");
-                void this.plugin.saveSettings();
-              })
-              .catch(() => {
+            void this._authSetSecret("easyscholar", v).then((res) => {
+              if (!res.ok) {
                 esMsg.className = "pf-test-conn-status is-err";
-                esMsg.textContent = t("settings_save_failed");
-              });
+                esMsg.textContent = t("err_secret_save_failed").replace(
+                  "{reason}",
+                  res.error || t("settings_save_failed")
+                );
+                return;
+              }
+              settings._easyscholar_configured = true;
+              settings.journal_metrics_mode = "auto";
+              esKey.value = "";
+              esMsg.className = "pf-test-conn-status is-ok";
+              esMsg.textContent = t("credential_saved_untested");
+              void this.plugin.saveSettings();
+            });
           });
         }
 
@@ -13309,7 +13523,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // #173/C1: durable secrets go to the credential authority via
     // `auth set embedding --stdin` — never SecretStorage, .env, or data.json.
     const saved = await this._authSetSecret("embedding", value);
-    if (!saved) return false;
+    if (!saved.ok) {
+      throw new SecretSaveError(
+        saved.error || t("settings_save_failed"),
+        saved.code
+      );
+    }
     this.plugin.settings._vector_db_configured = true;
     this.plugin.settings.vector_db_api_key = "";
     this.plugin.settings._migration_warnings = Array.isArray(
@@ -13331,7 +13550,12 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       return this._storeVectorDbCredential(value);
     if (!value) return false;
     const saved = await this._authSetSecret("ocr", value);
-    if (!saved) return false;
+    if (!saved.ok) {
+      throw new SecretSaveError(
+        saved.error || t("settings_save_failed"),
+        saved.code
+      );
+    }
     this.plugin.settings._paddleocr_configured = true;
     this.plugin.settings.paddleocr_api_key = "";
     await this.plugin.saveSettings();
@@ -13339,18 +13563,50 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   }
 
   /** #173/C1: `paperforge auth set <kind> --stdin` — the secret travels only
-   *  via child stdin, never argv, env, files, or settings. */
-  private _authSetSecret(
-    kind: "ocr" | "embedding",
-    value: string
-  ): Promise<boolean> {
-    if (!value) return Promise.resolve(false);
+   *  via child stdin, never argv, env, files, or settings. Returns a
+   *  structured result instead of swallowing the failure reason. */
+  private async _authSetSecret(
+    kind: "ocr" | "embedding" | "easyscholar",
+    value: string,
+    _retriedMigration = false
+  ): Promise<{ ok: boolean; error?: string; code?: string }> {
+    if (!value) {
+      return {
+        ok: false,
+        error: t("err_human_generic"),
+        code: "empty_secret",
+      };
+    }
     // #173/C1: the secret travels only via the child stdin — the client
     // passes it through ExecuteOptions.stdin; never argv, env, files, or
     // settings. The transport owns the sanitized env.
-    return this.getClient()
-      .authSetSecret(kind, value)
-      .catch(() => false);
+    try {
+      const ok = await this.getClient().authSetSecret(kind, value);
+      return ok
+        ? { ok: true }
+        : { ok: false, error: t("settings_save_failed"), code: "save_false" };
+    } catch (err) {
+      const rawCode = String((err as { code?: unknown })?.code ?? "").trim();
+      if (isConfigMigrationRequiredError(err)) {
+        this._configMigrationRequired = true;
+        if (!_retriedMigration) {
+          const migrated = await this._tryAutoMigrateConfigOnce();
+          if (migrated) {
+            return await this._authSetSecret(kind, value, true);
+          }
+        }
+        return {
+          ok: false,
+          error: formatHumanError(err),
+          code: rawCode || "config.migration_required",
+        };
+      }
+      return {
+        ok: false,
+        error: formatHumanError(err),
+        ...(rawCode ? { code: rawCode } : {}),
+      };
+    }
   }
 
   _renderSetupStageOptionals(containerEl: HTMLElement): void {
@@ -13994,6 +14250,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this._agentPresenceWsRef = null;
     }
     this._setupJourneyDismissedForSession = false;
+    this._setupJourneyExplicitlyOpened = false;
     this._attemptedProbes.delete("help");
     if (this._saveTimeout) {
       clearTimeout(this._saveTimeout);

@@ -16,7 +16,7 @@ use crate::board_ops::{
 use crate::brief::{build_agent_brief, discover_vault_from_cwd, query_library_filtered};
 use crate::config_ops::{load_canonical_config, pf_err, pf_ok, strip_verbatim_prefix, PF_VERSION};
 use crate::platform::{
-    acquire_advisory_lock, atomic_write_bytes, attach_child_to_job, configure_worker_command,
+    acquire_advisory_lock, atomic_write_bytes, attach_child_to_job,
     is_pid_alive, kill_process_tree, now_unix_secs, panic_payload_message,
 };
 use crate::query_ops::{open_readonly_db, resolve_engine_dir, try_handle_annotations_cli, try_handle_search_cli};
@@ -2668,12 +2668,8 @@ fn self_heal_vault_in_place(daemon: &NativeControlDaemon, vault: &Path) -> bool 
                 }
             })
             .unwrap_or(false);
-        if has_items
-            && active_exclusive_barrier(daemon, vault).is_none()
-            && NativeControlDaemon::resolve_python_exe().is_some()
-        {
-            let argv = vec!["memory".into(), "build".into(), "--json".into()];
-            let _ = daemon.delegate_to_python(Some(vault), &argv, None);
+        if has_items && active_exclusive_barrier(daemon, vault).is_none() {
+            let _ = crate::index_ops::build_memory_db(vault, None);
             daemon.invalidate_vault(Some(vault));
         }
     }
@@ -3019,175 +3015,6 @@ pub(crate) fn build_reading_log_payload(
     Ok(Value::Object(payload))
 }
 
-const DEEP_READ_PY_SHIM: &str = r#"
-import contextlib, importlib.util, json, sys
-from pathlib import Path
-import paperforge
-from paperforge import __version__ as PF_VERSION
-from paperforge.config import load_config, resolve_paths
-
-action, vault_s, key, force_s, figures_s, tables_s = sys.argv[1:7]
-vault = Path(vault_s)
-
-candidates = [
-    Path(paperforge.__file__).resolve().parent / "skills" / "paperforge" / "scripts" / "pf_deep.py",
-]
-with contextlib.suppress(Exception):
-    snap = load_config(vault)
-    p = resolve_paths(vault, snap).get("pf_deep_script")
-    if p:
-        candidates.append(Path(p))
-
-script_path = next((c for c in candidates if c.is_file()), None)
-if script_path is None:
-    print(json.dumps({
-        "ok": False, "command": "deep-read", "version": PF_VERSION, "data": None,
-        "error": {"code": "PATH_NOT_FOUND", "message": "pf_deep.py helper script not found"},
-    }, ensure_ascii=False))
-    sys.exit(1)
-
-spec = importlib.util.spec_from_file_location("pf_deep_mcp", str(script_path))
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-
-if action == "prepare":
-    res = mod.prepare_deep_reading(vault, key, force=(force_s == "1"))
-    ok = res.get("status") == "ok"
-    print(json.dumps({
-        "ok": ok, "command": "deep-read", "version": PF_VERSION, "data": res,
-        "error": None if ok else {"code": "VALIDATION_ERROR", "message": res.get("message", "prepare failed")},
-    }, ensure_ascii=False))
-    sys.exit(0 if ok else 1)
-
-if action == "validate":
-    from paperforge.commands.finalize import _find_note
-    from paperforge.worker._utils import pipeline_paths
-    found = _find_note(vault, key)
-    if found is None:
-        print(json.dumps({
-            "ok": False, "command": "deep-read", "version": PF_VERSION, "data": None,
-            "error": {"code": "PATH_NOT_FOUND", "message": f"formal note not found for {key}"},
-        }, ensure_ascii=False))
-        sys.exit(1)
-    note_path, note_text = found
-    ocr_dir = pipeline_paths(vault)["ocr"] / key
-    fulltext_md = ocr_dir / "fulltext.md"
-    if not fulltext_md.is_file():
-        print(json.dumps({
-            "ok": False, "command": "deep-read", "version": PF_VERSION, "data": None,
-            "error": {"code": "PATH_NOT_FOUND", "message": f"OCR fulltext not found: {fulltext_md}"},
-        }, ensure_ascii=False))
-        sys.exit(1)
-    fulltext = fulltext_md.read_text(encoding="utf-8")
-    figure_map = None
-    fmp = ocr_dir / "figure-map.json"
-    if fmp.is_file():
-        with contextlib.suppress(Exception):
-            figure_map = json.loads(fmp.read_text(encoding="utf-8"))
-    fig_cands = mod.extract_figures_from_fulltext(fulltext, figure_map)
-    tbl_cands = mod.extract_tables_from_fulltext(fulltext, figure_map)
-    mod._rewrite_entries_for_workspace(fig_cands, tbl_cands, key, note_path.parent)
-    sel_f = {x.strip() for x in figures_s.split(",") if x.strip()}
-    sel_t = {x.strip() for x in tables_s.split(",") if x.strip()}
-    figs = mod.select_entries_by_numbers(fig_cands, sel_f, attr="image_id") if sel_f else mod.build_figure_plan(fig_cands)
-    tbls = mod.select_entries_by_numbers(tbl_cands, sel_t) if sel_t else []
-    issues = mod.validate_deep_note(note_text, figs, tbls)
-    ok = len(issues) == 0
-    print(json.dumps({
-        "ok": ok, "command": "deep-read", "version": PF_VERSION,
-        "data": {
-            "zotero_key": key,
-            "valid": ok,
-            "issues": issues,
-            "note_path": str(note_path.relative_to(vault)).replace("\\", "/"),
-            "fulltext_path": str(fulltext_md.relative_to(vault)).replace("\\", "/"),
-        },
-        "error": None if ok else {"code": "VALIDATION_ERROR", "message": "; ".join(issues[:5])},
-    }, ensure_ascii=False))
-    sys.exit(0 if ok else 1)
-
-print(json.dumps({
-    "ok": False, "command": "deep-read", "version": PF_VERSION, "data": None,
-    "error": {"code": "VALIDATION_ERROR", "message": f"Unsupported action: {action}"},
-}, ensure_ascii=False))
-sys.exit(2)
-"#;
-
-fn run_deep_read_python_helper(
-    vault: &Path,
-    action: &str,
-    key: &str,
-    force: bool,
-    figures: &str,
-    tables: &str,
-) -> Value {
-    let Some(py_exe) = NativeControlDaemon::resolve_python_exe() else {
-        return tool_ok(pf_err(
-            "deep-read",
-            "NO_PYTHON",
-            "PaperForge Python runtime not ready. Run `paperforge runtime install` or setup in Obsidian.",
-            json!({ "native_daemon": true }),
-            &["Open PaperForge Settings -> Setup to install the Python worker environment via uv"],
-        ));
-    };
-    let mut cmd = Command::new(py_exe);
-    cmd.args([
-        "-c",
-        DEEP_READ_PY_SHIM,
-        action,
-        &vault.to_string_lossy(),
-        key,
-        if force { "1" } else { "0" },
-        figures,
-        tables,
-    ])
-    .env("PYTHONUTF8", "1")
-    .env("PYTHONIOENCODING", "utf-8")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    if vault.is_dir() {
-        cmd.current_dir(vault);
-    }
-    configure_worker_command(&mut cmd);
-
-    match cmd.spawn() {
-        Ok(child) => {
-            attach_child_to_job(&child);
-            match child.wait_with_output() {
-                Ok(out) => {
-                    let rc = out.status.code().unwrap_or(1);
-                    let stdout_s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let stderr_s = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    if let Ok(parsed) = serde_json::from_str::<Value>(&stdout_s) {
-                        let ok_flag = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(rc == 0);
-                        return json!({
-                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&parsed).unwrap_or(stdout_s) }],
-                            "isError": !ok_flag || rc != 0,
-                        });
-                    }
-                    if rc == 0 {
-                        json!({
-                            "content": [{ "type": "text", "text": if stdout_s.is_empty() { "{}".into() } else { stdout_s } }],
-                            "isError": false,
-                        })
-                    } else {
-                        tool_err(if !stderr_s.is_empty() {
-                            &stderr_s
-                        } else if !stdout_s.is_empty() {
-                            &stdout_s
-                        } else {
-                            "deep-read helper failed"
-                        })
-                    }
-                }
-                Err(e) => tool_err(&format!("Failed waiting for deep-read helper: {e}")),
-            }
-        }
-        Err(e) => tool_err(&format!("Failed to launch Python deep-read helper: {e}")),
-    }
-}
-
 fn call_python_tool(
     daemon: &NativeControlDaemon,
     vault: &Path,
@@ -3405,6 +3232,7 @@ fn execute_mcp_tool_with_meta(
         "paperforge_paper_context" => {
             let key = args
                 .get("key")
+                .or_else(|| args.get("paper_key"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .unwrap_or("");
@@ -3414,18 +3242,20 @@ fn execute_mcp_tool_with_meta(
             if let Err(e) = validate_no_nul(key, "key") {
                 return (Ok(tool_err(&e)), Some(vault), None);
             }
-            let mut argv = vec!["paper-context".to_string()];
-            if args
+            let include_structure = args
                 .get("structure")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-            {
-                argv.push("--structure".into());
+                .unwrap_or(true);
+            match build_paper_context_native(&vault, key, include_structure) {
+                Ok(data) => Ok(tool_ok(pf_ok("paper-context", data))),
+                Err(msg) => Ok(tool_ok(pf_err(
+                    "paper-context",
+                    "PATH_NOT_FOUND",
+                    &msg,
+                    json!({ "key": key }),
+                    &[],
+                ))),
             }
-            argv.push("--json".into());
-            argv.push("--".into());
-            argv.push(key.to_string());
-            Ok(call_python_tool(daemon, &vault, &argv, None))
         }
         "paperforge_read_paper" => {
             let key = args
@@ -3475,7 +3305,7 @@ fn execute_mcp_tool_with_meta(
                 }
             }
             let with_anchors = args.get("with_anchors").and_then(|v| v.as_bool()).unwrap_or(true);
-            if let Some(native_res) = try_read_indexed_paper_native(
+            let native_attempt = try_read_indexed_paper_native(
                 &vault,
                 key,
                 pages_opt.unwrap_or(""),
@@ -3483,7 +3313,25 @@ fn execute_mcp_tool_with_meta(
                 max_chars,
                 src_opt.unwrap_or("auto"),
                 with_anchors,
-            ) {
+            )
+            .or_else(|| {
+                if with_anchors {
+                    // Graceful zero-Python fallback: if structured anchors/tree are absent
+                    // (e.g., legacy 1.5.11 migrated OCR bundles), return plain fulltext.
+                    try_read_indexed_paper_native(
+                        &vault,
+                        key,
+                        pages_opt.unwrap_or(""),
+                        sec_opt.unwrap_or(""),
+                        max_chars,
+                        src_opt.unwrap_or("auto"),
+                        false,
+                    )
+                } else {
+                    None
+                }
+            });
+            if let Some(native_res) = native_attempt {
                 match native_res {
                     Ok(data) => Ok(tool_ok(pf_ok("read", data))),
                     Err(msg) => Ok(tool_ok(pf_err("read", "PATH_NOT_FOUND", &msg, json!({}), &[]))),
@@ -3527,79 +3375,126 @@ fn execute_mcp_tool_with_meta(
             if let Err(e) = validate_no_nul(key, "paper_key") {
                 return (Ok(tool_err(&e)), Some(vault), None);
             }
-            let mut argv = vec!["view-pdf".to_string(), "--json".to_string()];
-            if let Some(oid) = args
+            let oid_opt = args
                 .get("object_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+                .filter(|s| !s.is_empty());
+            if let Some(oid) = oid_opt {
                 if let Err(e) = validate_no_nul(oid, "object_id") {
                     return (Ok(tool_err(&e)), Some(vault), None);
                 }
-                argv.push("--object-id".into());
-                argv.push(oid.into());
             }
-            if let Some(p) = args.get("page").and_then(|v| v.as_i64()) {
-                argv.push("--page".into());
-                argv.push(p.max(1).to_string());
-            }
-            if let Some(bbox) = args.get("bbox").and_then(|v| v.as_array()) {
-                if bbox.len() == 4 {
-                    let coords: Vec<String> = bbox
-                        .iter()
-                        .filter_map(|x| x.as_f64().map(|f| f.clamp(0.0, 1.0).to_string()))
-                        .collect();
-                    if coords.len() == 4 {
-                        argv.push("--bbox".into());
-                        argv.push(coords.join(","));
-                    }
+            let page_opt = args.get("page").and_then(|v| v.as_i64()).map(|p| p.max(1) as u32);
+            let bbox_opt: Option<[f64; 4]> = args.get("bbox").and_then(|v| v.as_array()).and_then(|bbox| {
+                if bbox.len() != 4 {
+                    return None;
                 }
-            }
-            if let Some(dpi) = args.get("dpi").and_then(|v| v.as_i64()) {
-                argv.push("--dpi".into());
-                argv.push(dpi.clamp(72, 300).to_string());
-            }
-            argv.push("--".into());
-            argv.push(key.into());
-            let (rc, out, err) = daemon.delegate_to_python(Some(&vault), &argv, None);
-            if let Ok(parsed) = serde_json::from_str::<Value>(out.trim()) {
-                let ok_flag = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                if ok_flag && rc == 0 {
-                    if let Some(data) = parsed.get("data") {
-                        let b64 = data.get("base64_png").and_then(|v| v.as_str()).unwrap_or("");
-                        let mime = data
-                            .get("mime_type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("image/png");
-                        let meta = json!({
-                            "paper_key": data.get("paper_key"),
-                            "source": data.get("source"),
-                            "object_id": data.get("object_id"),
-                            "page": data.get("page"),
-                            "bbox": data.get("bbox"),
-                            "width": data.get("width"),
-                            "height": data.get("height"),
-                            "caption": data.get("caption"),
-                        });
-                        if !b64.is_empty() {
-                            return (
-                                Ok(json!({
-                                    "content": [
-                                        { "type": "image", "data": b64, "mimeType": mime },
-                                        { "type": "text", "text": serde_json::to_string_pretty(&meta).unwrap_or_default() }
-                                    ],
-                                    "isError": false
-                                })),
-                                Some(vault),
-                                None,
-                            );
+                let vals: Vec<f64> = bbox.iter().filter_map(|x| x.as_f64().map(|f| f.clamp(0.0, 1.0))).collect();
+                if vals.len() == 4 {
+                    Some([vals[0], vals[1], vals[2], vals[3]])
+                } else {
+                    None
+                }
+            });
+            let dpi = args.get("dpi").and_then(|v| v.as_i64()).map(|d| d.clamp(72, 300) as u32).unwrap_or(150);
+
+            match crate::pdf_render_ops::handle_view_pdf_native(&vault, key, oid_opt, page_opt, bbox_opt, dpi) {
+                Ok(data) => {
+                    let b64 = data.get("base64_png").and_then(|v| v.as_str()).unwrap_or("");
+                    let mime = data
+                        .get("mime_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("image/png");
+                    let meta = json!({
+                        "paper_key": data.get("paper_key"),
+                        "source": data.get("source"),
+                        "object_id": data.get("object_id"),
+                        "page": data.get("page"),
+                        "bbox": data.get("bbox"),
+                        "width": data.get("width"),
+                        "height": data.get("height"),
+                        "caption": data.get("caption"),
+                    });
+                    if !b64.is_empty() {
+                        return (
+                            Ok(json!({
+                                "content": [
+                                    { "type": "image", "data": b64, "mimeType": mime },
+                                    { "type": "text", "text": serde_json::to_string_pretty(&meta).unwrap_or_default() }
+                                ],
+                                "isError": false
+                            })),
+                            Some(vault),
+                            None,
+                        );
+                    }
+                    Ok(tool_err("Native PDF renderer returned empty image data."))
+                }
+                Err(native_err) => {
+                    if crate::pdf_render_ops::probe_pdfium_path().is_none()
+                        && NativeControlDaemon::resolve_python_exe().is_some()
+                    {
+                        let mut argv = vec!["view-pdf".to_string(), "--json".to_string()];
+                        if let Some(oid) = oid_opt {
+                            argv.push("--object-id".into());
+                            argv.push(oid.into());
                         }
+                        if let Some(p) = page_opt {
+                            argv.push("--page".into());
+                            argv.push(p.to_string());
+                        }
+                        if let Some(b) = bbox_opt {
+                            argv.push("--bbox".into());
+                            argv.push(format!("{},{},{},{}", b[0], b[1], b[2], b[3]));
+                        }
+                        argv.push("--dpi".into());
+                        argv.push(dpi.to_string());
+                        argv.push("--".into());
+                        argv.push(key.into());
+                        let (rc, out, err) = daemon.delegate_to_python(Some(&vault), &argv, None);
+                        if let Ok(parsed) = serde_json::from_str::<Value>(out.trim()) {
+                            let ok_flag = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if ok_flag && rc == 0 {
+                                if let Some(data) = parsed.get("data") {
+                                    let b64 = data.get("base64_png").and_then(|v| v.as_str()).unwrap_or("");
+                                    let mime = data
+                                        .get("mime_type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("image/png");
+                                    let meta = json!({
+                                        "paper_key": data.get("paper_key"),
+                                        "source": data.get("source"),
+                                        "object_id": data.get("object_id"),
+                                        "page": data.get("page"),
+                                        "bbox": data.get("bbox"),
+                                        "width": data.get("width"),
+                                        "height": data.get("height"),
+                                        "caption": data.get("caption"),
+                                    });
+                                    if !b64.is_empty() {
+                                        return (
+                                            Ok(json!({
+                                                "content": [
+                                                    { "type": "image", "data": b64, "mimeType": mime },
+                                                    { "type": "text", "text": serde_json::to_string_pretty(&meta).unwrap_or_default() }
+                                                ],
+                                                "isError": false
+                                            })),
+                                            Some(vault),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let detail = if !out.trim().is_empty() { out.trim() } else { err.trim() };
+                        Ok(tool_err(detail))
+                    } else {
+                        Ok(tool_err(&native_err))
                     }
                 }
             }
-            let detail = if !out.trim().is_empty() { out.trim() } else { err.trim() };
-            Ok(tool_err(detail))
         }
         "paperforge_retrieve" => {
             let query = args
@@ -3726,22 +3621,18 @@ fn execute_mcp_tool_with_meta(
                 .get("no_evidence")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let mut argv = vec![
-                "related".to_string(),
-                "--json".to_string(),
-                "--limit".to_string(),
-                limit.to_string(),
-                "--min-score".to_string(),
-                format!("{min_score:.4}"),
-                "--mode".to_string(),
-                mode.to_string(),
-            ];
-            if no_evidence {
-                argv.push("--no-evidence".to_string());
+            match crate::related_ops::compute_related_papers(
+                daemon,
+                &vault,
+                paper,
+                limit,
+                min_score,
+                mode,
+                no_evidence,
+            ) {
+                Ok(data) => Ok(tool_ok(pf_ok("related", data))),
+                Err(msg) => Ok(tool_ok(pf_err("related", "RELATED_ERROR", &msg, json!({ "paper": paper }), &[]))),
             }
-            argv.push("--".to_string());
-            argv.push(paper.to_string());
-            Ok(call_python_tool(daemon, &vault, &argv, None))
         }
         "paperforge_annotate_batch" => {
             let dry_run = args
@@ -3815,38 +3706,34 @@ fn execute_mcp_tool_with_meta(
                 .unwrap_or(15)
                 .clamp(1, 25);
 
-            let mut argv = vec![
-                "annotations".into(),
-                "agent-apply".into(),
-                "--input".into(),
-                "-".into(),
-                "--lens".into(),
-                lens.into(),
-                "--max-items".into(),
-                max_items.to_string(),
-                "--json".into(),
-            ];
-            if replace_lens {
-                argv.push("--replace-lens".into());
+            let opts = crate::annotations_batch_ops::BatchApplyOptions {
+                lens: lens.to_string(),
+                replace_lens,
+                dry_run,
+                strict,
+                max_items: max_items as usize,
+                ..Default::default()
+            };
+            match crate::annotations_batch_ops::apply_agent_annotations_batch_with_options(
+                &vault,
+                key,
+                items,
+                &opts,
+            ) {
+                Ok(data) => {
+                    if !dry_run {
+                        daemon.invalidate_vault(Some(&vault));
+                    }
+                    Ok(tool_ok(pf_ok("annotations", data)))
+                }
+                Err(msg) => Ok(tool_ok(pf_err(
+                    "annotations",
+                    "VALIDATION_ERROR",
+                    &msg,
+                    json!({ "paper_key": key }),
+                    &[],
+                ))),
             }
-            if dry_run {
-                argv.push("--dry-run".into());
-            }
-            if strict {
-                argv.push("--strict".into());
-            }
-            argv.push("--".into());
-            argv.push(key.into());
-            let stdin_payload = json!({
-                "items": items,
-                "lens": lens,
-                "replace_lens": replace_lens,
-                "dry_run": dry_run,
-                "strict": strict,
-                "max_items": max_items,
-            })
-            .to_string();
-            Ok(call_python_tool(daemon, &vault, &argv, Some(&stdin_payload)))
         }
         "paperforge_annotations" => {
             let key = args
@@ -3967,6 +3854,28 @@ fn execute_mcp_tool_with_meta(
                 }
                 _ => unreachable!(),
             };
+            if action != "list" {
+                if let Some((rc, out, err)) =
+                    crate::annotations_ops::try_handle_annotations_mutation_cli(&vault, &argv)
+                {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(out.trim()) {
+                        if rc == 0 {
+                            daemon.invalidate_vault(Some(&vault));
+                        }
+                        return (Ok(tool_ok(parsed)), Some(vault), reconciled_now);
+                    }
+                    if rc == 0 {
+                        daemon.invalidate_vault(Some(&vault));
+                        return (
+                            Ok(tool_ok(json!({ "ok": true, "raw": out.trim() }))),
+                            Some(vault),
+                            reconciled_now,
+                        );
+                    }
+                    let detail = if !out.trim().is_empty() { out.trim() } else { err.trim() };
+                    return (Ok(tool_err(detail)), Some(vault), reconciled_now);
+                }
+            }
             Ok(call_python_tool(daemon, &vault, &argv, None))
         }
         "paperforge_memory_refine" => {
@@ -3991,85 +3900,22 @@ fn execute_mcp_tool_with_meta(
             if let Err(e) = validate_no_nul(key, "paper_key") {
                 return (Ok(tool_err(&e)), Some(vault), reconciled_now);
             }
-            let (items, is_batch) = match parse_memory_refine_items(args) {
+            let (items, _is_batch) = match parse_memory_refine_items(args) {
                 Ok(parsed) => parsed,
                 Err(e) => return (Ok(tool_err(&e)), Some(vault), reconciled_now),
             };
-            let argv = vec![
-                "memory-card".into(),
-                "refine".into(),
-                "--input".into(),
-                "-".into(),
-                "--json".into(),
-                "--".into(),
-                key.into(),
-            ];
-            if !is_batch {
-                let (facet, content) = &items[0];
-                let stdin_payload = json!({
-                    "facet": facet,
-                    "content": content,
-                })
-                .to_string();
-                Ok(call_python_tool(daemon, &vault, &argv, Some(&stdin_payload)))
-            } else {
-                let mut updated_facets: Vec<String> = Vec::with_capacity(items.len());
-                let mut last_card = Value::Null;
-                for (facet, content) in &items {
-                    let stdin_payload = json!({
-                        "facet": facet,
-                        "content": content,
-                    })
-                    .to_string();
-                    let (rc, out, err) =
-                        daemon.delegate_to_python(Some(&vault), &argv, Some(&stdin_payload));
-                    let parsed = serde_json::from_str::<Value>(out.trim()).ok();
-                    let ok_flag = parsed
-                        .as_ref()
-                        .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
-                        .unwrap_or(rc == 0);
-                    if rc != 0 || !ok_flag {
-                        let msg = parsed
-                            .as_ref()
-                            .and_then(|v| v.get("error").and_then(|e| e.get("message")).and_then(|s| s.as_str()))
-                            .map(str::to_string)
-                            .unwrap_or_else(|| {
-                                if !err.trim().is_empty() {
-                                    err.trim().to_string()
-                                } else {
-                                    format!("memory-card refine failed for facet '{facet}' (rc={rc})")
-                                }
-                            });
-                        return (
-                            Ok(tool_ok(pf_err(
-                                "memory-card",
-                                "VALIDATION_ERROR",
-                                &msg,
-                                json!({
-                                    "paper_key": key,
-                                    "failed_facet": facet,
-                                    "updated_before_error": updated_facets,
-                                }),
-                                &[],
-                            ))),
-                            Some(vault),
-                            reconciled_now,
-                        );
-                    }
-                    updated_facets.push(facet.clone());
-                    if let Some(card) = parsed.and_then(|v| v.get("data").cloned()) {
-                        last_card = card;
-                    }
+            match crate::memory_log_ops::refine_memory_card_batch(&vault, key, &items) {
+                Ok(data) => {
+                    daemon.invalidate_vault(Some(&vault));
+                    Ok(tool_ok(pf_ok("memory-card", data)))
                 }
-                Ok(tool_ok(pf_ok(
+                Err(msg) => Ok(tool_ok(pf_err(
                     "memory-card",
-                    json!({
-                        "paper_key": key,
-                        "updated_facets": updated_facets,
-                        "count": updated_facets.len(),
-                        "card": last_card,
-                    }),
-                )))
+                    "VALIDATION_ERROR",
+                    &msg,
+                    json!({ "paper_key": key }),
+                    &[],
+                ))),
             }
         }
         "paperforge_log_write" => {
@@ -4110,20 +3956,23 @@ fn execute_mcp_tool_with_meta(
                         .and_then(|v| v.as_str())
                         .map(str::trim)
                         .unwrap_or("");
-                    let payload = match build_reading_log_payload(&vault, key, args, &tags) {
+                    let mut payload = match build_reading_log_payload(&vault, key, args, &tags) {
                         Ok(p) => p,
                         Err(e) => return (Ok(tool_err(&e)), Some(vault), reconciled_now),
                     };
-                    let argv = vec![
-                        "reading-log".into(),
-                        "--write".into(),
-                        key.into(),
-                        "--input".into(),
-                        "-".into(),
-                        "--json".into(),
-                    ];
-                    let stdin_str = payload.to_string();
-                    Ok(call_python_tool(daemon, &vault, &argv, Some(&stdin_str)))
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("paper_id".into(), json!(key));
+                    }
+                    match crate::memory_log_ops::append_reading_note_native(&vault, &payload) {
+                        Ok(data) => Ok(tool_ok(pf_ok("reading-log", data))),
+                        Err(msg) => Ok(tool_ok(pf_err(
+                            "reading-log",
+                            "WRITE_ERROR",
+                            &msg,
+                            json!({ "paper_key": key }),
+                            &[],
+                        ))),
+                    }
                 }
                 "project_log" => {
                     let project = args
@@ -4152,6 +4001,7 @@ fn execute_mcp_tool_with_meta(
                         return (Ok(tool_err(&e)), Some(vault), reconciled_now);
                     }
                     let mut entry = Map::new();
+                    entry.insert("project".into(), json!(project));
                     entry.insert("type".into(), json!("note"));
                     entry.insert("date".into(), json!(utc_date_today()));
                     entry.insert(
@@ -4176,17 +4026,16 @@ fn execute_mcp_tool_with_meta(
                     if !tags.is_empty() {
                         entry.insert("tags".into(), json!(tags));
                     }
-                    let argv = vec![
-                        "project-log".into(),
-                        "--write".into(),
-                        "--project".into(),
-                        project.into(),
-                        "--input".into(),
-                        "-".into(),
-                        "--json".into(),
-                    ];
-                    let stdin_str = Value::Object(entry).to_string();
-                    Ok(call_python_tool(daemon, &vault, &argv, Some(&stdin_str)))
+                    match crate::memory_log_ops::append_project_log_native(&vault, &Value::Object(entry)) {
+                        Ok(data) => Ok(tool_ok(pf_ok("project-log", data))),
+                        Err(msg) => Ok(tool_ok(pf_err(
+                            "project-log",
+                            "WRITE_ERROR",
+                            &msg,
+                            json!({ "project": project }),
+                            &[],
+                        ))),
+                    }
                 }
                 "methodology" => {
                     let title = args
@@ -4213,24 +4062,24 @@ fn execute_mcp_tool_with_meta(
                         payload.insert("use_when".into(), json!(sec));
                     }
                     if let Some(proj) = args.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Err(e) = validate_no_nul(proj, "project") {
+                            return (Ok(tool_err(&e)), Some(vault), reconciled_now);
+                        }
                         payload.insert("project".into(), json!(proj));
                     }
                     if !tags.is_empty() {
                         payload.insert("tags".into(), json!(tags));
                     }
-                    let mut argv = vec!["project-log".into(), "--write-methodology".into()];
-                    if let Some(proj) = args.get("project").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                        if let Err(e) = validate_no_nul(proj, "project") {
-                            return (Ok(tool_err(&e)), Some(vault), reconciled_now);
-                        }
-                        argv.push("--project".into());
-                        argv.push(proj.into());
+                    match crate::memory_log_ops::write_methodology_native(&vault, &Value::Object(payload)) {
+                        Ok(data) => Ok(tool_ok(pf_ok("project-log", data))),
+                        Err(msg) => Ok(tool_ok(pf_err(
+                            "project-log",
+                            "WRITE_ERROR",
+                            &msg,
+                            json!({ "title": title }),
+                            &[],
+                        ))),
                     }
-                    argv.push("--input".into());
-                    argv.push("-".into());
-                    argv.push("--json".into());
-                    let stdin_str = Value::Object(payload).to_string();
-                    Ok(call_python_tool(daemon, &vault, &argv, Some(&stdin_str)))
                 }
                 _ => unreachable!(),
             }
@@ -4608,26 +4457,19 @@ fn execute_mcp_tool_with_meta(
                 }
                 reconciled_now = Some(self_heal_vault_in_place(daemon, &vault));
             }
-            match action {
-                "finalize" => {
-                    let argv = vec!["deep-finalize".into(), "--json".into(), "--".into(), key.into()];
-                    Ok(call_python_tool(daemon, &vault, &argv, None))
+            match crate::deep_read_ops::handle_deep_read_native(&vault, action, key, args) {
+                Ok(data) => {
+                    if action == "finalize" {
+                        daemon.invalidate_vault(Some(&vault));
+                    }
+                    let cmd = if action == "finalize" {
+                        "deep-finalize"
+                    } else {
+                        "deep-read"
+                    };
+                    Ok(tool_ok(pf_ok(cmd, data)))
                 }
-                "prepare" | "validate" => {
-                    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let figures = args
-                        .get("figures")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or("");
-                    let tables = args
-                        .get("tables")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or("");
-                    Ok(run_deep_read_python_helper(&vault, action, key, force, figures, tables))
-                }
-                _ => unreachable!(),
+                Err(msg) => Ok(tool_err(&msg)),
             }
         }
         _ => Err((-32602, format!("Unknown tool: {name}"))),
@@ -5030,6 +4872,205 @@ pub fn serve_mcp_with_io<R: BufRead, W: Write>(
         s.close();
     }
     daemon.cancel_all_jobs(1000);
+}
+
+/// Native zero-Python implementation of `paperforge_paper_context`,
+/// matching `paperforge/commands/paper_context.py` schema.
+fn build_paper_context_native(
+    vault: &Path,
+    key: &str,
+    include_structure: bool,
+) -> Result<Value, String> {
+    let engine = resolve_engine_dir(vault);
+    let db_path = engine.join("indexes").join("paperforge.db");
+    let Some(conn) = open_readonly_db(&db_path) else {
+        return Err(format!("paperforge.db not found for key: {key}"));
+    };
+    let needle = key.trim();
+    let needle_low = needle.to_ascii_lowercase();
+    let row_opt = conn
+        .query_row(
+            "SELECT zotero_key, citation_key, title, year, doi, journal,
+                    first_author, domain, collection_path, has_pdf,
+                    ocr_status, analyze, deep_reading_status, lifecycle,
+                    next_step, pdf_path, note_path, main_note_path, fulltext_path, paper_root
+             FROM papers
+             WHERE zotero_key = ?1 OR lower(zotero_key) = ?2
+                OR lower(citation_key) = ?2 OR lower(coalesce(doi, '')) = ?2
+             LIMIT 1",
+            rusqlite::params![needle, needle_low],
+            |r| {
+                let zkey: String = r.get(0)?;
+                Ok((
+                    zkey,
+                    json!({
+                        "zotero_key": r.get::<_, String>(0)?,
+                        "citation_key": r.get::<_, String>(1).unwrap_or_default(),
+                        "title": r.get::<_, String>(2).unwrap_or_default(),
+                        "year": r.get::<_, Option<String>>(3).unwrap_or(None),
+                        "doi": r.get::<_, Option<String>>(4).unwrap_or(None),
+                        "journal": r.get::<_, Option<String>>(5).unwrap_or(None),
+                        "first_author": r.get::<_, Option<String>>(6).unwrap_or(None),
+                        "domain": r.get::<_, Option<String>>(7).unwrap_or(None),
+                        "collection_path": r.get::<_, Option<String>>(8).unwrap_or(None),
+                        "has_pdf": r.get::<_, i64>(9).unwrap_or(0) != 0,
+                        "ocr_status": r.get::<_, Option<String>>(10).unwrap_or(None),
+                        "analyze": r.get::<_, Option<i64>>(11).unwrap_or(None).map(|v| v != 0),
+                        "deep_reading_status": r.get::<_, Option<String>>(12).unwrap_or(None),
+                        "lifecycle": r.get::<_, Option<String>>(13).unwrap_or(None),
+                        "next_step": r.get::<_, Option<String>>(14).unwrap_or(None),
+                        "pdf_path": r.get::<_, Option<String>>(15).unwrap_or(None),
+                        "note_path": r.get::<_, Option<String>>(16).unwrap_or(None),
+                        "main_note_path": r.get::<_, Option<String>>(17).unwrap_or(None),
+                        "fulltext_path": r.get::<_, Option<String>>(18).unwrap_or(None),
+                        "paper_root": r.get::<_, Option<String>>(19).unwrap_or(None),
+                    }),
+                ))
+            },
+        )
+        .ok();
+    let Some((resolved_key, mut paper)) = row_opt else {
+        return Err(format!("Paper not found: {key}"));
+    };
+
+    if let Some(pobj) = paper.as_object_mut() {
+        let body_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM body_units WHERE paper_id=?1 AND indexable=1",
+                rusqlite::params![&resolved_key],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let obj_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM object_units WHERE paper_id=?1 AND indexable=1",
+                rusqlite::params![&resolved_key],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        pobj.insert(
+            "fulltext".to_string(),
+            json!({
+                "available": body_count > 0 || pobj.get("fulltext_path").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+                "body_unit_count": body_count,
+                "object_unit_count": obj_count,
+            }),
+        );
+    }
+
+    // Prior reading notes (from reading-log.jsonl if present)
+    let mut prior_notes: Vec<Value> = Vec::new();
+    let rl_path = engine.join("logs").join("reading-log.jsonl");
+    if let Ok(raw) = fs::read_to_string(&rl_path) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_str::<Value>(trimmed) {
+                let pid = rec
+                    .get("paper_id")
+                    .or_else(|| rec.get("paper_key"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if pid == resolved_key {
+                    prior_notes.push(rec);
+                }
+            }
+        }
+    }
+
+    let mut result = json!({
+        "paper": paper,
+        "prior_notes": prior_notes,
+        "corrections": [],
+        "recheck_targets": [],
+        "native_rust": true,
+    });
+
+    if include_structure {
+        let ocr_dir = engine.join("ocr").join(&resolved_key);
+        if let Some(tree_path) = crate::ocr_artifact::resolve_structure_tree(&ocr_dir) {
+            if let Ok(raw) = fs::read_to_string(&tree_path) {
+                if let Ok(tree) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(raw_nodes) = tree.get("nodes").and_then(Value::as_array) {
+                        fn flatten_nodes(
+                            nodes: &[Value],
+                            parent_id: Option<&str>,
+                            path: &[String],
+                            depth: usize,
+                            out: &mut Vec<Value>,
+                        ) {
+                            for node in nodes {
+                                let nid = node.get("node_id").and_then(Value::as_str).unwrap_or("");
+                                let title = node.get("title").and_then(Value::as_str).unwrap_or("");
+                                let mut cur_path = path.to_vec();
+                                if !title.is_empty() {
+                                    cur_path.push(title.to_string());
+                                }
+                                let own_cnt = node
+                                    .get("own_block_ids")
+                                    .and_then(Value::as_array)
+                                    .map(Vec::len)
+                                    .unwrap_or(0);
+                                let sub_cnt = node
+                                    .get("subtree_block_ids")
+                                    .and_then(Value::as_array)
+                                    .map(Vec::len)
+                                    .unwrap_or(0);
+                                let children = node
+                                    .get("children")
+                                    .and_then(Value::as_array)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let page_span = node
+                                    .get("page_span")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!([]));
+                                out.push(json!({
+                                    "node_id": nid,
+                                    "parent_id": parent_id,
+                                    "title": title,
+                                    "path": cur_path,
+                                    "depth": depth,
+                                    "own_block_count": own_cnt,
+                                    "subtree_block_count": sub_cnt,
+                                    "child_count": children.len(),
+                                    "page_span": page_span,
+                                    "document_order": out.len() + 1,
+                                }));
+                                flatten_nodes(children, Some(nid), &cur_path, depth + 1, out);
+                            }
+                        }
+                        let mut compact = Vec::new();
+                        flatten_nodes(raw_nodes, None, &[], 1, &mut compact);
+                        let version = conn
+                            .query_row(
+                                "SELECT value FROM meta WHERE key=?1",
+                                rusqlite::params![format!("manifest:{resolved_key}")],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                            .and_then(|v| {
+                                v.get("ocr_result_hash")
+                                    .and_then(Value::as_str)
+                                    .map(String::from)
+                            })
+                            .unwrap_or_default();
+                        if let Some(robj) = result.as_object_mut() {
+                            robj.insert(
+                                "structure".to_string(),
+                                json!({ "version": version, "nodes": compact }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 /// Serve Model Context Protocol (MCP) JSON-RPC 2.0 over stdio until EOF.

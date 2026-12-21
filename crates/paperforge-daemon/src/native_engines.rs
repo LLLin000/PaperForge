@@ -14,8 +14,105 @@ use paperforge_zotero::discover::{
     ZoteroLocationStatus,
 };
 use paperforge_zotero::sqlite;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+struct ZoteroBackupSnapshot {
+    dir: PathBuf,
+}
+
+impl Drop for ZoteroBackupSnapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Capture a lock-free Zotero SQLite snapshot via SQLite's online backup API.
+/// Never copies `-shm`, avoiding Windows `ERROR_LOCK_VIOLATION` (os error 33)
+/// when Zotero holds an active WAL write transaction.
+fn capture_zotero_backup_snapshot(zotero_dir: &Path) -> Result<ZoteroBackupSnapshot, String> {
+    let src_db = zotero_dir.join("zotero.sqlite");
+    if !src_db.is_file() {
+        return Err(format!("zotero.sqlite not found in {}", zotero_dir.display()));
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let snap_dir = std::env::temp_dir().join(format!(
+        "pf-zotero-backup-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&snap_dir).map_err(|e| format!("create snapshot dir: {e}"))?;
+    let dst_db = snap_dir.join("zotero.sqlite");
+
+    let src = Connection::open_with_flags(
+        &src_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        let _ = fs::remove_dir_all(&snap_dir);
+        format!("open source zotero.sqlite read-only: {e}")
+    })?;
+    let _ = src.busy_timeout(Duration::from_millis(2000));
+
+    let mut dst = Connection::open(&dst_db).map_err(|e| {
+        let _ = fs::remove_dir_all(&snap_dir);
+        format!("create backup snapshot sqlite: {e}")
+    })?;
+    {
+        let backup = rusqlite::backup::Backup::new(&src, &mut dst).map_err(|e| {
+            let _ = fs::remove_dir_all(&snap_dir);
+            format!("init sqlite backup: {e}")
+        })?;
+        backup
+            .run_to_completion(100, Duration::from_millis(10), None)
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&snap_dir);
+                format!("run sqlite backup: {e}")
+            })?;
+    }
+    drop(dst);
+    drop(src);
+    Ok(ZoteroBackupSnapshot { dir: snap_dir })
+}
+
+pub(crate) fn list_collections_lock_free(
+    dir: &Path,
+    library_ids: Option<&[i64]>,
+) -> Result<sqlite::CollectionListing, String> {
+    match sqlite::list_collections(dir, library_ids) {
+        Ok(listing) => Ok(listing),
+        Err(first_err) => {
+            if !dir.join("zotero.sqlite").is_file() {
+                return Err(first_err.to_string());
+            }
+            let snap = capture_zotero_backup_snapshot(dir)
+                .map_err(|backup_err| format!("{first_err}; backup fallback failed: {backup_err}"))?;
+            sqlite::list_collections(&snap.dir, library_ids).map_err(|e| e.to_string())
+        }
+    }
+}
+
+pub(crate) fn read_library_lock_free(
+    dir: &Path,
+    opts: &paperforge_zotero::LibraryOptions,
+) -> Result<paperforge_zotero::ZoteroLibrary, String> {
+    match sqlite::read_library(dir, opts) {
+        Ok(lib) => Ok(lib),
+        Err(first_err) => {
+            if !dir.join("zotero.sqlite").is_file() {
+                return Err(first_err.to_string());
+            }
+            let snap = capture_zotero_backup_snapshot(dir)
+                .map_err(|backup_err| format!("{first_err}; backup fallback failed: {backup_err}"))?;
+            sqlite::read_library(&snap.dir, opts).map_err(|e| e.to_string())
+        }
+    }
+}
 
 fn non_empty_str<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
@@ -42,17 +139,7 @@ fn is_safe_paper_key(key: &str) -> bool {
 }
 
 fn resolve_ocr_artifact(ocr_dir: &Path, filename: &str) -> Option<PathBuf> {
-    for rel in ["derived", "structure"] {
-        let candidate = ocr_dir.join(rel).join(filename);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    let flat = ocr_dir.join(filename);
-    if flat.is_file() {
-        return Some(flat);
-    }
-    None
+    crate::ocr_artifact::resolve_ocr_artifact(ocr_dir, filename)
 }
 
 fn resolve_ocr_dir_from_params(params: &Value) -> Result<PathBuf, Value> {
@@ -109,9 +196,9 @@ pub fn handle_native_ground_quote(params: &Value) -> Value {
         );
     }
 
-    let blocks_path = resolve_ocr_artifact(&ocr_dir, "blocks.structured.jsonl");
-    let fig_inv_path = resolve_ocr_artifact(&ocr_dir, "figure_inventory.json");
-    let tbl_inv_path = resolve_ocr_artifact(&ocr_dir, "table_inventory.json");
+    let blocks_path = crate::ocr_artifact::resolve_structured_blocks(&ocr_dir);
+    let fig_inv_path = crate::ocr_artifact::resolve_figure_inventory(&ocr_dir);
+    let tbl_inv_path = crate::ocr_artifact::resolve_table_inventory(&ocr_dir);
 
     if blocks_path.is_none() && fig_inv_path.is_none() && tbl_inv_path.is_none() {
         return pf_err(
@@ -294,7 +381,7 @@ pub fn handle_native_zotero_collections(params: &Value) -> Value {
         })
     });
 
-    match sqlite::list_collections(&dir, library_ids.as_deref()) {
+    match list_collections_lock_free(&dir, library_ids.as_deref()) {
         Ok(listing) => {
             if !listing.found {
                 return pf_err(
@@ -716,5 +803,46 @@ mod tests {
         assert_eq!(bridge.registered_tools(), vec!["ocr".to_string()]);
         let managed = SdkBridge::new_managed();
         assert_eq!(managed.registered_tools(), vec!["ocr".to_string()]);
+    }
+
+    #[test]
+    fn zotero_lock_free_snapshot_succeeds_under_active_wal_write_lock() {
+        let dir = make_temp_dir("wal-lock");
+        let db_path = dir.join("zotero.sqlite");
+        let writer = Connection::open(&db_path).expect("open writer");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT NOT NULL);
+                 CREATE TABLE itemTypes (itemTypeID INTEGER PRIMARY KEY, typeName TEXT NOT NULL);
+                 CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INTEGER NOT NULL, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+                 CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+                 CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT NOT NULL, parentCollectionID INTEGER, key TEXT NOT NULL, libraryID INTEGER NOT NULL);
+                 CREATE TABLE deletedCollections (collectionID INTEGER PRIMARY KEY);
+                 CREATE TABLE collectionItems (collectionID INTEGER NOT NULL, itemID INTEGER NOT NULL);
+                 CREATE TABLE fields (fieldID INTEGER PRIMARY KEY, fieldName TEXT NOT NULL);
+                 CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE itemData (itemID INTEGER NOT NULL, fieldID INTEGER NOT NULL, valueID INTEGER NOT NULL);
+                 CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT NOT NULL);
+                 CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INTEGER DEFAULT 0);
+                 CREATE TABLE itemCreators (itemID INTEGER NOT NULL, creatorID INTEGER NOT NULL, creatorTypeID INTEGER NOT NULL, orderIndex INTEGER NOT NULL);
+                 CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, linkMode INTEGER, contentType TEXT, path TEXT);
+                 CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT NOT NULL);
+                 CREATE TABLE itemTags (itemID INTEGER NOT NULL, tagID INTEGER NOT NULL);
+                 INSERT INTO libraries VALUES (1, 'user');
+                 INSERT INTO itemTypes VALUES (1, 'journalArticle');
+                 INSERT INTO collections VALUES (1, 'Oncology', NULL, 'COL00001', 1);
+                 INSERT INTO items VALUES (1, 1, 'KEYWAL01', 1);
+                 INSERT INTO collectionItems VALUES (1, 1);",
+            )
+            .expect("seed zotero db");
+        writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO tags VALUES (1, 'locked');").expect("lock wal");
+        let listing = list_collections_lock_free(&dir, None).expect("collections must read lock-free");
+        assert!(listing.found);
+        assert_eq!(listing.collections.len(), 1);
+        assert_eq!(listing.collections[0].name, "Oncology");
+        writer.execute_batch("ROLLBACK;").ok();
+        drop(writer);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

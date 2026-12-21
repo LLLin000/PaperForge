@@ -1,6 +1,6 @@
 [package]
 name = "paperforge-daemon"
-version = "2.0.43"
+version = "2.0.44"
 edition = "2021"
 description = "Cross-platform ultra-low-memory native control & SQLite FTS5 query sidecar for PaperForge"
 license = "CC-BY-NC-SA-4.0"
@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 flate2 = "1.0"
+jpeg-encoder = "0.6"
+libloading = "0.8"
 paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.2.1" }
 paperforge-ground = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.2.1" }
 paperforge-zotero = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.2.1" }

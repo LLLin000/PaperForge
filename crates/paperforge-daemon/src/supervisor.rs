@@ -1505,11 +1505,18 @@ impl NativeControlDaemon {
                 r.to_json()
             };
             if exit_code == 0 {
+                let _ = crate::index_ops::build_memory_db(
+                    &vault_owned,
+                    Some(std::slice::from_ref(&key_owned)),
+                );
+                sup.invalidate_vault(Some(&vault_owned));
                 let _ = crate::mcp::bump_vault_state_seq(
                     &vault_owned,
                     "ocr.rebuild_structure",
                     &[&key_owned],
                 );
+                sup.clear_auto_embed_throttle(&vault_owned);
+                sup.maybe_trigger_auto_embed(&vault_owned);
             }
             {
                 let mut g = sup.inner.lock_recover();
@@ -1540,14 +1547,6 @@ impl NativeControlDaemon {
         backfill_ocr: bool,
     ) -> Value {
         let vkey = Self::norm_vault(vault);
-        let Some(py_exe) = Self::resolve_python_exe() else {
-            return json!({
-                "accepted": false,
-                "reason": "NO_PYTHON",
-                "error": "PaperForge Python worker runtime not installed yet.",
-            });
-        };
-
         let resolved_argv = match custom_argv {
             Some(a) if !a.is_empty() => a,
             _ => match Self::default_argv_for_kind(kind, priority_key.as_deref(), backfill_ocr) {
@@ -1560,6 +1559,31 @@ impl NativeControlDaemon {
         }
         let (_, scope_key) = infer_kind_and_scope(&resolved_argv, Some(kind), priority_key.as_deref());
         let trace_id = self.next_trace_id(None);
+
+        let py_exe_opt = Self::resolve_python_exe();
+        if let Some(native_res) = self.try_submit_native_job(
+            vault,
+            kind,
+            &scope_key,
+            &resolved_argv,
+            "job.submit",
+            None,
+            &trace_id,
+            priority_key.clone(),
+            extract_plan_token_digest(&resolved_argv),
+            py_exe_opt.is_some(),
+            None,
+        ) {
+            return native_res;
+        }
+
+        let Some(py_exe) = py_exe_opt else {
+            return json!({
+                "accepted": false,
+                "reason": "NO_PYTHON",
+                "error": "PaperForge Python worker runtime not installed yet.",
+            });
+        };
 
         let (job_id, job_arc) = {
             let mut g = self.inner.lock_recover();
@@ -1927,14 +1951,6 @@ impl NativeControlDaemon {
     ) -> Value {
         let vkey = Self::norm_vault(vault);
         let trace_id = self.next_trace_id(caller_trace);
-        let Some(py_exe) = Self::resolve_python_exe() else {
-            return json!({
-                "accepted": false,
-                "reason": "NO_PYTHON",
-                "trace_id": trace_id,
-                "error": "PaperForge Python worker runtime not installed yet.",
-            });
-        };
         if argv.is_empty() {
             return json!({
                 "accepted": false,
@@ -1946,6 +1962,32 @@ impl NativeControlDaemon {
 
         let (kind, scope_key) = infer_kind_and_scope(&argv, None, None);
         let plan_token_digest = extract_plan_token_digest(&argv);
+
+        let py_exe_opt = Self::resolve_python_exe();
+        if let Some(native_res) = self.try_submit_native_job(
+            vault,
+            &kind,
+            &scope_key,
+            &argv,
+            "stream",
+            Some(stream_id.clone()),
+            &trace_id,
+            None,
+            plan_token_digest.clone(),
+            py_exe_opt.is_some(),
+            Some(on_frame.clone()),
+        ) {
+            return native_res;
+        }
+
+        let Some(py_exe) = py_exe_opt else {
+            return json!({
+                "accepted": false,
+                "reason": "NO_PYTHON",
+                "trace_id": trace_id,
+                "error": "PaperForge Python worker runtime not installed yet.",
+            });
+        };
 
         let (job_id, job_arc) = {
             let mut g = self.inner.lock_recover();
@@ -2320,6 +2362,478 @@ impl NativeControlDaemon {
         })
     }
 
+    /// Resolve OCR provider API key from process environment, falling back to
+    /// the canonical OS keyring entry via `auth_ops::read_secret("ocr", None)`.
+    pub fn resolve_ocr_api_key(provider: &str) -> Option<String> {
+        let p_low = provider.trim().to_ascii_lowercase();
+        let candidates: &[&str] = match p_low.as_str() {
+            "mineru" => &[
+                "MINERU_API_KEY",
+                "MINERU_TOKEN",
+                "PAPERFORGE_OCR_API_KEY",
+                "PADDLEOCR_ACCESS_TOKEN",
+                "PADDLEOCR_API_TOKEN",
+                "PADDLEOCR_API_KEY",
+            ],
+            _ => &[
+                "PADDLEOCR_ACCESS_TOKEN",
+                "PADDLEOCR_API_TOKEN",
+                "PAPERFORGE_OCR_API_KEY",
+                "PADDLEOCR_API_KEY",
+                "MINERU_API_KEY",
+                "MINERU_TOKEN",
+            ],
+        };
+        for name in candidates {
+            if let Ok(val) = env::var(name) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        crate::auth_ops::read_secret("ocr", None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_submit_native_job(
+        &self,
+        vault: &Path,
+        kind: &str,
+        scope_key: &str,
+        resolved_argv: &[String],
+        source: &str,
+        stream_id: Option<String>,
+        trace_id: &str,
+        priority_key: Option<String>,
+        plan_token_digest: Option<String>,
+        python_available: bool,
+        on_frame: Option<PushSink>,
+    ) -> Option<Value> {
+        let route = classify_native_job_route(
+            vault,
+            kind,
+            resolved_argv,
+            self.embed_bridge().status(None)["data"]["available"].as_bool() == Some(true),
+            crate::sdk_bridge::resolve_standalone_ocr_rs_bin().is_some(),
+            python_available,
+        )?;
+
+        let vkey = Self::norm_vault(vault);
+        let eff_kind = match route {
+            NativeJobRoute::Sync => "sync",
+            NativeJobRoute::Embed => "embed",
+            NativeJobRoute::Ocr => "ocr",
+            NativeJobRoute::EmbedModelInstall => "embed.model_install",
+            NativeJobRoute::Setup => "setup",
+        };
+        let native_source = if stream_id.is_some() {
+            "stream_native"
+        } else {
+            "native_rust"
+        };
+        let _ = source;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let runtime_child_pid = Arc::new(AtomicU32::new(0));
+
+        let (job_id, job_arc, snap) = {
+            let mut g = self.inner.lock_recover();
+            if let Some(ref tok_digest) = plan_token_digest {
+                if let Some(existing) = g.active_jobs.values().find_map(|arc| {
+                    let j = arc.lock().ok()?;
+                    if j.vault == vkey
+                        && !j.status.is_terminal()
+                        && j.plan_token_digest.as_deref() == Some(tok_digest.as_str())
+                    {
+                        Some(j.to_json())
+                    } else {
+                        None
+                    }
+                }) {
+                    let existing_id = existing["job_id"].as_str().unwrap_or_default().to_string();
+                    return Some(json!({
+                        "accepted": false,
+                        "deduplicated": true,
+                        "reason": "duplicate_plan_token_active",
+                        "job_id": existing_id,
+                        "trace_id": trace_id,
+                        "job": existing,
+                    }));
+                }
+            }
+            if let Some(barrier) = g.exclusive_barriers.get(&vkey) {
+                return Some(json!({
+                    "accepted": false,
+                    "reason": "vault_upgrade_barrier_active",
+                    "trace_id": trace_id,
+                    "barrier": barrier,
+                }));
+            }
+            let is_pipeline_group = matches!(
+                eff_kind,
+                "index" | "ocr" | "ocr.rebuild_structure" | "embed" | "memory" | "embed.model_install"
+            );
+            for active in g.active_jobs.values() {
+                let aj = active.lock_recover();
+                let same_bucket = stream_id.is_none()
+                    && aj.vault == vkey
+                    && aj.kind == eff_kind
+                    && aj.scope_key == scope_key
+                    && aj.status == JobStatus::Running;
+                if same_bucket {
+                    return Some(json!({
+                        "accepted": true,
+                        "coalesced": true,
+                        "job": aj.to_json(),
+                    }));
+                }
+                if (stream_id.is_some() || is_pipeline_group)
+                    && aj.vault == vkey
+                    && !aj.status.is_terminal()
+                    && pipeline_kinds_conflict(eff_kind, aj.kind.as_str())
+                {
+                    let active_kind = aj.kind.clone();
+                    return Some(json!({
+                        "accepted": false,
+                        "reason": "pipeline_job_conflict",
+                        "trace_id": trace_id,
+                        "error": format!("Another pipeline job ({active_kind}) is already active on this vault."),
+                        "active_job": aj.to_json(),
+                    }));
+                }
+            }
+            g.job_counter += 1;
+            let jid = format!("job_{}_{}", std::process::id(), g.job_counter);
+            let rec = JobRecord {
+                job_id: jid.clone(),
+                trace_id: trace_id.to_string(),
+                vault: vkey.clone(),
+                kind: eff_kind.to_string(),
+                scope_key: scope_key.to_string(),
+                source: native_source.to_string(),
+                stream_id: stream_id.clone(),
+                status: JobStatus::Queued,
+                current: 0,
+                total: 0,
+                phase: eff_kind.to_string(),
+                item_id: String::new(),
+                priority_key,
+                started_at: now_unix_secs(),
+                finished_at: None,
+                exit_code: None,
+                error: String::new(),
+                stderr_tail: String::new(),
+                pid: None,
+                child: None,
+                cancel_flag: Some(cancel_flag.clone()),
+                runtime_child_pid: Some(runtime_child_pid.clone()),
+                plan_token_digest,
+            };
+            let snap = rec.to_json();
+            let arc = Arc::new(Mutex::new(rec));
+            g.active_jobs.insert(jid.clone(), arc.clone());
+            (jid, arc, snap)
+        };
+
+        {
+            let mut j = job_arc.lock_recover();
+            let _ = j.transition(JobStatus::Running);
+        }
+        let running_snap = job_arc.lock_recover().to_json();
+        self.activity_runtime.upsert_external_activity(
+            &job_id,
+            eff_kind,
+            eff_kind,
+            &vkey,
+            crate::activity_runtime::ExecutorKind::RustNative,
+            crate::activity_runtime::scopes_for_pipeline_kind(eff_kind, scope_key),
+            true,
+        );
+        self.emit_push("task.updated", Some(&vkey), running_snap);
+        self.write_heartbeat(vault);
+
+        let sup = self.clone();
+        let vault_owned = vault.to_path_buf();
+        let vkey_owned = vkey.clone();
+        let argv_owned = resolved_argv.to_vec();
+        let jid_owned = job_id.clone();
+        let tid_owned = trace_id.to_string();
+        let sid_owned = stream_id.clone();
+        let job_out = job_arc.clone();
+        let kind_owned = eff_kind.to_string();
+
+        thread::spawn(move || {
+            let emit_ndjson = |payload: Value| {
+                if let (Some(ref sink), Some(ref sid)) = (&on_frame, &sid_owned) {
+                    if let Ok(line) = serde_json::to_string(&payload) {
+                        sink(json!({
+                            "event": "stream.chunk",
+                            "stream_id": sid,
+                            "job_id": jid_owned,
+                            "trace_id": tid_owned,
+                            "line": line,
+                        }));
+                    }
+                }
+            };
+            let update_progress = |cur: i64, tot: i64, phase: &str, item_id: &str| {
+                let snap_ev = {
+                    let mut j = job_out.lock_recover();
+                    j.current = cur;
+                    j.total = tot;
+                    j.phase = phase.to_string();
+                    j.item_id = item_id.to_string();
+                    j.to_json()
+                };
+                sup.activity_runtime.update_external_progress(
+                    &jid_owned,
+                    cur.max(0) as u64,
+                    tot.max(0) as u64,
+                    item_id,
+                );
+                sup.emit_push("task.updated", Some(&vkey_owned), snap_ev);
+                emit_ndjson(json!({
+                    "schema_version": 1,
+                    "event": "progress",
+                    "current": cur,
+                    "total": tot,
+                    "phase": phase,
+                    "item_id": item_id,
+                }));
+            };
+
+            let (rc, cancelled, err_msg) = match route {
+                NativeJobRoute::Sync => {
+                    update_progress(0, 1, "sync", "");
+                    let mut sync_argv = argv_owned.clone();
+                    if !sync_argv.iter().any(|a| a == "--json") {
+                        sync_argv.push("--json".to_string());
+                    }
+                    match crate::sync_ops::try_handle_sync_cli(&vault_owned, &sync_argv, python_available) {
+                        Some((code, stdout, stderr)) => {
+                            let parsed = serde_json::from_str::<Value>(stdout.trim())
+                                .unwrap_or_else(|_| json!({"ok": code == 0, "stdout": stdout.trim()}));
+                            if code == 0 {
+                                update_progress(1, 1, "sync", "");
+                                emit_ndjson(json!({
+                                    "schema_version": 1,
+                                    "event": "result",
+                                    "operation": "sync",
+                                    "result": parsed,
+                                }));
+                                let _ = crate::mcp::bump_vault_state_seq(&vault_owned, "sync", &[]);
+                                (0, false, String::new())
+                            } else {
+                                let msg = parsed
+                                    .get("error")
+                                    .and_then(|e| e.get("message"))
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .unwrap_or_else(|| {
+                                        if stderr.trim().is_empty() {
+                                            format!("native sync exited with code {code}")
+                                        } else {
+                                            stderr.trim().to_string()
+                                        }
+                                    });
+                                emit_ndjson(json!({
+                                    "schema_version": 1,
+                                    "event": "error",
+                                    "operation": "sync",
+                                    "result": parsed,
+                                }));
+                                (code, false, msg)
+                            }
+                        }
+                        None => {
+                            let msg = "Native SQLite sync unavailable for this configuration (BBT mode or missing zotero.sqlite).".to_string();
+                            emit_ndjson(json!({
+                                "schema_version": 1,
+                                "event": "error",
+                                "operation": "sync",
+                                "result": {"ok": false, "error": {"code": "SYNC_UNAVAILABLE", "message": msg}},
+                            }));
+                            (1, false, msg)
+                        }
+                    }
+                }
+                NativeJobRoute::Embed => {
+                    let keys_filter = parse_argv_keys(&argv_owned);
+                    let keys_slice = (!keys_filter.is_empty()).then_some(keys_filter.as_slice());
+                    match sup.embed_bridge().sync_vault_units_to_embed_db(
+                        &vault_owned,
+                        keys_slice,
+                        |cur, tot, item_id| {
+                            update_progress(cur as i64, tot as i64, "embed", item_id);
+                        },
+                    ) {
+                        Ok(res) => {
+                            emit_ndjson(json!({
+                                "schema_version": 1,
+                                "event": "result",
+                                "operation": "embed",
+                                "result": {"ok": true, "command": "embed", "data": res},
+                            }));
+                            let _ = crate::mcp::bump_vault_state_seq(&vault_owned, "embed", &[]);
+                            (0, false, String::new())
+                        }
+                        Err(e) => {
+                            emit_ndjson(json!({
+                                "schema_version": 1,
+                                "event": "error",
+                                "operation": "embed",
+                                "result": {"ok": false, "error": {"code": "EMBED_FAILED", "message": e}},
+                            }));
+                            (1, false, e)
+                        }
+                    }
+                }
+                NativeJobRoute::Ocr => {
+                    run_native_ocr_queue(
+                        &vault_owned,
+                        &argv_owned,
+                        &cancel_flag,
+                        &runtime_child_pid,
+                        &update_progress,
+                        &emit_ndjson,
+                    )
+                }
+                NativeJobRoute::EmbedModelInstall => {
+                    run_native_embed_model_install(
+                        &cancel_flag,
+                        &update_progress,
+                        &emit_ndjson,
+                    )
+                }
+                NativeJobRoute::Setup => {
+                    run_native_setup_cli(
+                        &vault_owned,
+                        &argv_owned,
+                        &update_progress,
+                        &emit_ndjson,
+                    )
+                }
+            };
+
+            let final_status = if cancelled {
+                JobStatus::Cancelled
+            } else if rc == 0 {
+                JobStatus::Succeeded
+            } else {
+                JobStatus::Failed
+            };
+
+            let final_snap = {
+                let mut j = job_out.lock_recover();
+                j.exit_code = Some(rc);
+                j.finished_at = Some(now_unix_secs());
+                if !err_msg.is_empty() {
+                    j.error = err_msg.clone();
+                    append_stderr_tail(&mut j.stderr_tail, &err_msg, 2048);
+                }
+                if !j.status.is_terminal() {
+                    let _ = j.transition(final_status);
+                }
+                j.to_json()
+            };
+
+            {
+                let mut g = sup.inner.lock_recover();
+                g.active_jobs.remove(&jid_owned);
+                if g.recent_jobs.len() >= MAX_RECENT_JOBS {
+                    g.recent_jobs.pop_front();
+                }
+                g.recent_jobs.push_back(final_snap.clone());
+            }
+
+            let act_status = match final_status {
+                JobStatus::Succeeded => crate::activity_runtime::ActivityStatus::Succeeded,
+                JobStatus::Cancelled => crate::activity_runtime::ActivityStatus::Cancelled,
+                _ => crate::activity_runtime::ActivityStatus::Failed,
+            };
+            let _ = sup.activity_runtime.finish_external_activity(
+                &jid_owned,
+                act_status,
+                if err_msg.is_empty() { None } else { Some(err_msg.as_str()) },
+            );
+
+            if let (Some(ref sink), Some(ref sid)) = (&on_frame, &sid_owned) {
+                sink(json!({
+                    "event": "stream.end",
+                    "stream_id": sid,
+                    "job_id": jid_owned,
+                    "trace_id": tid_owned,
+                    "exit_code": rc,
+                    "cancelled": final_status == JobStatus::Cancelled,
+                    "stderr": err_msg,
+                }));
+            }
+
+            if final_status == JobStatus::Succeeded
+                && matches!(
+                    kind_owned.as_str(),
+                    "embed" | "ocr" | "index" | "ocr.rebuild_structure" | "sync" | "setup"
+                )
+            {
+                sup.invalidate_vault(Some(&vault_owned));
+            }
+            sup.emit_push("task.updated", Some(&vkey_owned), final_snap);
+            let _ = sup.get_or_refresh_vault(&vault_owned);
+            sup.write_heartbeat(&vault_owned);
+
+            if final_status == JobStatus::Failed {
+                if matches!(kind_owned.as_str(), "embed" | "embed.model_install") {
+                    {
+                        let mut g = sup.inner.lock_recover();
+                        let cnt = g.auto_embed_failures.entry(vkey_owned.clone()).or_insert(0);
+                        *cnt = cnt.saturating_add(1);
+                    }
+                    sup.persist_auto_embed_error(&vault_owned, &kind_owned, &err_msg);
+                }
+            } else if final_status == JobStatus::Succeeded {
+                if matches!(kind_owned.as_str(), "embed" | "embed.model_install") {
+                    sup.inner
+                        .lock_recover()
+                        .auto_embed_failures
+                        .insert(vkey_owned.clone(), 0);
+                    sup.clear_auto_embed_error(&vault_owned);
+                }
+                if matches!(
+                    kind_owned.as_str(),
+                    "ocr" | "ocr.rebuild_structure" | "embed.model_install"
+                ) {
+                    sup.clear_auto_embed_throttle(&vault_owned);
+                }
+                if matches!(
+                    kind_owned.as_str(),
+                    "ocr" | "ocr.rebuild_structure" | "sync" | "embed.model_install"
+                ) {
+                    sup.maybe_trigger_auto_embed(&vault_owned);
+                }
+                if kind_owned == "embed" {
+                    sup.clear_interrupted_pause_on_success(&vault_owned);
+                }
+            } else if final_status == JobStatus::Cancelled && kind_owned == "embed" {
+                sup.mark_auto_embed_interrupted(&vault_owned);
+            }
+        });
+
+        let mut resp = json!({
+            "accepted": true,
+            "coalesced": false,
+            "job_id": job_id,
+            "trace_id": trace_id,
+            "engine": "rust-native",
+            "job": snap,
+        });
+        if let Some(sid) = stream_id {
+            resp["stream_id"] = Value::String(sid);
+        }
+        Some(resp)
+    }
+
     pub fn cancel_job(&self, job_or_stream_id: &str, grace_ms: u64, wait: bool) -> Value {
         let (resolved_id, job_arc) = {
             let g = self.inner.lock_recover();
@@ -2356,11 +2870,13 @@ impl NativeControlDaemon {
                     }
                 }
             }
+            let is_cooperative_native =
+                j.source == "runtime" || (j.cancel_flag.is_some() && j.child.is_none());
             (
                 j.vault.clone(),
                 j.to_json(),
                 ok,
-                j.source == "runtime",
+                is_cooperative_native,
                 rt_pid,
             )
         };
@@ -4219,6 +4735,726 @@ fn vault_path_opt(vkey: &str) -> Option<&Path> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeJobRoute {
+    Sync,
+    Embed,
+    Ocr,
+    EmbedModelInstall,
+    Setup,
+}
+
+fn classify_native_job_route(
+    vault: &Path,
+    kind: &str,
+    argv: &[String],
+    embed_available: bool,
+    ocr_rs_available: bool,
+    python_available: bool,
+) -> Option<NativeJobRoute> {
+    let first = argv.first().map(String::as_str).unwrap_or("");
+    let second = argv.get(1).map(String::as_str).unwrap_or("");
+
+    // (a) sync (SQLite direct mode without --prune)
+    if first == "sync" && !argv.iter().any(|a| a == "--prune") {
+        let explicit_sqlite = argv.iter().any(|a| a == "--sqlite");
+        let is_bbt = crate::config_ops::load_canonical_config(vault)
+            .ok()
+            .and_then(|c| {
+                c.doc
+                    .get("zotero_source_mode")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().eq_ignore_ascii_case("bbt"))
+            })
+            .unwrap_or(false);
+        if !is_bbt || explicit_sqlite {
+            return Some(NativeJobRoute::Sync);
+        }
+    }
+
+    // (b) embed (when standalone paperforge-embed binary is available)
+    if (kind == "embed" || (first == "embed" && matches!(second, "build" | "rebuild")))
+        && embed_available
+    {
+        return Some(NativeJobRoute::Embed);
+    }
+
+    // (c) ocr (when standalone paperforge-ocr-rs binary is available)
+    let is_ocr_argv = first == "ocr"
+        && (matches!(second, "run" | "redo") || second.is_empty() || second == "--stream");
+    if (kind == "ocr" || is_ocr_argv) && ocr_rs_available {
+        return Some(NativeJobRoute::Ocr);
+    }
+
+    // (e) embed.model_install (pure Rust ureq downloader)
+    if kind == "embed.model_install" || (first == "embed-model" && second == "install") {
+        return Some(NativeJobRoute::EmbedModelInstall);
+    }
+
+    // (f) setup (native fast-path when Python is absent)
+    if first == "setup" && !python_available {
+        return Some(NativeJobRoute::Setup);
+    }
+
+    None
+}
+
+fn parse_argv_keys(argv: &[String]) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut i = 0;
+    let is_ocr_cmd = argv.first().map(|s| s.as_str()) == Some("ocr");
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        let val_opt = if matches!(arg, "--key" | "--keys" | "--paper" | "--priority-key") {
+            i += 1;
+            argv.get(i).map(String::as_str)
+        } else {
+            arg.strip_prefix("--key=")
+                .or_else(|| arg.strip_prefix("--keys="))
+                .or_else(|| arg.strip_prefix("--paper="))
+                .or_else(|| arg.strip_prefix("--priority-key="))
+        };
+        if let Some(raw) = val_opt {
+            for part in raw.split(',') {
+                let clean = part.trim();
+                if !clean.is_empty() {
+                    keys.push(clean.to_string());
+                }
+            }
+        } else if is_ocr_cmd
+            && i > 0
+            && !arg.starts_with('-')
+            && !matches!(
+                arg,
+                "ocr"
+                    | "run"
+                    | "redo"
+                    | "status"
+                    | "list"
+                    | "diagnose"
+                    | "conflicts"
+                    | "resolve-conflict"
+                    | "test-connection"
+            )
+        {
+            for part in arg.split(',') {
+                let clean = part.trim();
+                if !clean.is_empty() {
+                    keys.push(clean.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn prefer_cn_mirrors_local() -> bool {
+    if env::var("PAPERFORGE_PREFER_CN_MIRROR")
+        .map(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    for key in ["LC_ALL", "LANG"] {
+        if let Ok(v) = env::var(key) {
+            if v.to_ascii_lowercase().starts_with("zh") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_ocr_provider(vault: &Path) -> String {
+    if let Ok(cfg) = crate::config_ops::load_canonical_config(vault) {
+        if let Some(p) = cfg.doc.get("ocr_provider").and_then(Value::as_str) {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "paddleocr".to_string()
+}
+
+fn unwrap_pdf_wikilink(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(inner) = s.strip_prefix("[[").and_then(|v| v.strip_suffix("]]")) {
+        s = inner.split('|').next().unwrap_or(inner).trim();
+    }
+    s.to_string()
+}
+
+fn collect_ocr_queue_items(
+    vault: &Path,
+    requested_keys: &[String],
+    redo: bool,
+) -> Vec<(String, String)> {
+    let mut items: Vec<(String, String, String)> = Vec::new();
+    let fl_path = resolve_engine_dir(vault)
+        .join("indexes")
+        .join("formal-library.json");
+    if let Ok(raw) = fs::read_to_string(&fl_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let entries: Vec<(String, &Value)> = match &val {
+                Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(|e| {
+                        let k = e
+                            .get("zotero_key")
+                            .or_else(|| e.get("key"))
+                            .and_then(Value::as_str)?;
+                        Some((k.to_string(), e))
+                    })
+                    .collect(),
+                Value::Object(map) => {
+                    if let Some(arr) = map
+                        .get("items")
+                        .or_else(|| map.get("papers"))
+                        .and_then(Value::as_array)
+                    {
+                        arr.iter()
+                            .filter_map(|e| {
+                                let k = e
+                                    .get("zotero_key")
+                                    .or_else(|| e.get("key"))
+                                    .and_then(Value::as_str)?;
+                                Some((k.to_string(), e))
+                            })
+                            .collect()
+                    } else if let Some(inner) = map.get("entries").and_then(Value::as_object) {
+                        inner.iter().map(|(k, v)| (k.clone(), v)).collect()
+                    } else {
+                        map.iter()
+                            .filter(|(_, v)| v.is_object())
+                            .map(|(k, v)| (k.clone(), v))
+                            .collect()
+                    }
+                }
+                _ => Vec::new(),
+            };
+            for (k, e) in entries {
+                let raw_pdf = e
+                    .get("pdf_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let pdf = unwrap_pdf_wikilink(raw_pdf);
+                let st = e
+                    .get("ocr_status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if !pdf.is_empty() {
+                    items.push((k, pdf, st));
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        let db_path = resolve_engine_dir(vault)
+            .join("indexes")
+            .join("paperforge.db");
+        if let Some(conn) = open_readonly_db(&db_path) {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT zotero_key, pdf_path, ocr_status FROM papers")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0).unwrap_or_default(),
+                        r.get::<_, Option<String>>(1).unwrap_or(None).unwrap_or_default(),
+                        r.get::<_, Option<String>>(2).unwrap_or(None).unwrap_or_default(),
+                    ))
+                }) {
+                    for (k, pdf, st) in rows.flatten() {
+                        if !pdf.trim().is_empty() {
+                            items.push((k, pdf.trim().to_string(), st.trim().to_ascii_lowercase()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !requested_keys.is_empty() {
+        let want: std::collections::HashSet<&str> =
+            requested_keys.iter().map(String::as_str).collect();
+        items
+            .into_iter()
+            .filter(|(k, _, _)| want.contains(k.as_str()))
+            .map(|(k, pdf, _)| (k, pdf))
+            .collect()
+    } else {
+        items
+            .into_iter()
+            .filter(|(_, _, st)| redo || !matches!(st.as_str(), "done" | "succeeded" | "completed"))
+            .map(|(k, pdf, _)| (k, pdf))
+            .collect()
+    }
+}
+
+fn run_native_ocr_queue(
+    vault: &Path,
+    argv: &[String],
+    cancel_flag: &AtomicBool,
+    runtime_child_pid: &AtomicU32,
+    update_progress: &dyn Fn(i64, i64, &str, &str),
+    emit_ndjson: &dyn Fn(Value),
+) -> (i32, bool, String) {
+    let Some(ocr_rs_bin) = crate::sdk_bridge::resolve_standalone_ocr_rs_bin() else {
+        let msg = "Standalone paperforge-ocr-rs binary not found.".to_string();
+        emit_ndjson(json!({
+            "schema_version": 1,
+            "event": "error",
+            "operation": "ocr",
+            "result": {"ok": false, "error": {"code": "OCR_RS_NOT_FOUND", "message": msg}},
+        }));
+        return (1, false, msg);
+    };
+
+    let redo = argv.iter().any(|a| a == "--redo" || a == "redo");
+    let requested_keys = parse_argv_keys(argv);
+    let queue = collect_ocr_queue_items(vault, &requested_keys, redo);
+    let total = queue.len() as i64;
+    let provider = resolve_ocr_provider(vault);
+    let api_key = NativeControlDaemon::resolve_ocr_api_key(&provider);
+    let ocr_root = resolve_engine_dir(vault).join("ocr");
+
+    let cfg_doc = crate::config_ops::load_canonical_config(vault).ok();
+    let cfg_str_opt = |k: &str| -> Option<String> {
+        cfg_doc
+            .as_ref()
+            .and_then(|c| c.doc.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let paddle_job_url = cfg_str_opt("paddleocr_job_url");
+    let paddle_model = cfg_str_opt("paddleocr_model");
+    let mineru_api_url = cfg_str_opt("mineru_api_url")
+        .or_else(|| env::var("MINERU_API_URL").ok().filter(|s| !s.trim().is_empty()));
+    let pdfium_lib = crate::pdf_render_ops::probe_pdfium_path();
+
+    let mut succeeded: Vec<String> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+
+    for (idx, (key, pdf_path)) in queue.into_iter().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            emit_ndjson(json!({
+                "schema_version": 1,
+                "event": "cancelled",
+                "operation": "ocr",
+                "current": idx as i64,
+                "total": total,
+                "item_id": key,
+            }));
+            return (130, true, String::new());
+        }
+        update_progress(idx as i64, total, "ocr", &key);
+        let out_dir = ocr_root.join(&key);
+        let _ = fs::create_dir_all(&out_dir);
+
+        let mut cmd = Command::new(&ocr_rs_bin);
+        cmd.arg("parse")
+            .arg(&pdf_path)
+            .args(["--provider", &provider, "--bundle"])
+            .arg(&out_dir)
+            .args(["--doc-id", &key, "--pdf"])
+            .arg(&pdf_path);
+        if let Some(ref p_lib) = pdfium_lib {
+            cmd.arg("--pdfium-lib").arg(p_lib);
+        }
+        cmd.args(["--json", "--progress", "--cancel-stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(ref k) = api_key {
+            cmd.env("PAPERFORGE_OCR_API_KEY", k);
+            cmd.env("PADDLEOCR_ACCESS_TOKEN", k);
+            cmd.env("PADDLEOCR_API_TOKEN", k);
+            cmd.env("PADDLEOCR_API_KEY", k);
+            cmd.env("MINERU_API_KEY", k);
+            cmd.env("MINERU_TOKEN", k);
+        }
+        if let Some(ref u) = paddle_job_url {
+            cmd.env("PADDLEOCR_JOB_URL", u);
+        }
+        if let Some(ref m) = paddle_model {
+            cmd.env("PADDLEOCR_MODEL", m);
+        }
+        if let Some(ref u) = mineru_api_url {
+            cmd.env("MINERU_API_URL", u);
+        }
+        configure_worker_command(&mut cmd);
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                attach_child_to_job(&child);
+                runtime_child_pid.store(child.id(), Ordering::SeqCst);
+                if let Some(stdout) = child.stdout.take() {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            if let Some(ref mut sin) = child.stdin {
+                                let _ = sin.write_all(b"PAPERFORGE_STOP\n");
+                                let _ = sin.flush();
+                            }
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.starts_with('{') {
+                            if let Ok(ev) = serde_json::from_str::<Value>(trimmed) {
+                                emit_ndjson(ev);
+                            }
+                        }
+                    }
+                }
+                let out_res = child.wait_with_output();
+                runtime_child_pid.store(0, Ordering::SeqCst);
+                match out_res {
+                    Ok(o) if o.status.success() => {
+                        let exp_ft = out_dir.join("exports").join("fulltext.md");
+                        let root_ft = out_dir.join("fulltext.md");
+                        if !root_ft.is_file() && exp_ft.is_file() {
+                            let _ = fs::copy(&exp_ft, &root_ft);
+                        }
+                        let meta_path = out_dir.join("meta.json");
+                        if !meta_path.is_file() {
+                            let meta = json!({
+                                "zotero_key": key,
+                                "provider": provider,
+                                "ocr_status": "done",
+                            });
+                            if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+                                let _ = atomic_write_bytes(&meta_path, &bytes);
+                            }
+                        }
+                        let _ = crate::index_ops::build_memory_db(
+                            vault,
+                            Some(std::slice::from_ref(&key)),
+                        );
+                        let _ = crate::mcp::bump_vault_state_seq(vault, "ocr", &[&key]);
+                        succeeded.push(key);
+                    }
+                    Ok(o) => {
+                        let code = o.status.code().unwrap_or(1);
+                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        failed.push(json!({"key": key, "exit_code": code, "error": err}));
+                    }
+                    Err(e) => {
+                        failed.push(json!({"key": key, "exit_code": 1, "error": e.to_string()}));
+                    }
+                }
+            }
+            Err(e) => {
+                failed.push(json!({"key": key, "exit_code": 1, "error": e.to_string()}));
+            }
+        }
+    }
+
+    update_progress(total, total, "ocr", "");
+    let ok = failed.is_empty();
+    let payload = json!({
+        "ok": ok,
+        "command": "ocr",
+        "data": {
+            "engine": "paperforge-ocr-rs",
+            "provider": provider,
+            "succeeded": succeeded,
+            "failed": failed,
+            "total": total,
+        }
+    });
+    emit_ndjson(json!({
+        "schema_version": 1,
+        "event": if ok { "result" } else { "error" },
+        "operation": "ocr",
+        "result": payload,
+    }));
+    if ok {
+        (0, false, String::new())
+    } else {
+        (1, false, format!("{} OCR item(s) failed", failed.len()))
+    }
+}
+
+fn run_native_embed_model_install(
+    cancel_flag: &AtomicBool,
+    update_progress: &dyn Fn(i64, i64, &str, &str),
+    emit_ndjson: &dyn Fn(Value),
+) -> (i32, bool, String) {
+    use std::io::Read;
+
+    const HF_REPO: &str = "minishlab/potion-multilingual-128M";
+    const FILES: &[&str] = &["model.safetensors", "tokenizer.json", "config.json"];
+
+    let dest_dir = NativeControlDaemon::local_model_dir_for("potion-multilingual-128M");
+    if let Err(e) = fs::create_dir_all(&dest_dir) {
+        let msg = format!("Failed to create model directory {}: {e}", dest_dir.display());
+        emit_ndjson(json!({
+            "schema_version": 1,
+            "event": "error",
+            "operation": "embed.model_install",
+            "result": {"ok": false, "error": {"code": "IO_ERROR", "message": msg}},
+        }));
+        return (1, false, msg);
+    }
+
+    let mut endpoints: Vec<String> = Vec::new();
+    if let Ok(env_ep) = env::var("HF_ENDPOINT") {
+        let trimmed = env_ep.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            endpoints.push(trimmed.to_string());
+        }
+    }
+    let defaults = if prefer_cn_mirrors_local() {
+        ["https://hf-mirror.com", "https://huggingface.co"]
+    } else {
+        ["https://huggingface.co", "https://hf-mirror.com"]
+    };
+    for d in defaults {
+        if !endpoints.iter().any(|e| e == d) {
+            endpoints.push(d.to_string());
+        }
+    }
+
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60));
+    if let Ok(proxy_raw) = env::var("PAPERFORGE_PROXY") {
+        let trimmed = proxy_raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(proxy) = ureq::Proxy::new(trimmed) {
+                builder = builder.proxy(proxy);
+            }
+        }
+    }
+    let agent = builder.build();
+    let total_files = FILES.len() as i64;
+    let mut downloaded_bytes: u64 = 0;
+
+    for (idx, fname) in FILES.iter().enumerate() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return (130, true, String::new());
+        }
+        let target = dest_dir.join(fname);
+        if target.is_file() && fs::metadata(&target).map(|m| m.len() > 0).unwrap_or(false) {
+            downloaded_bytes = downloaded_bytes
+                .saturating_add(fs::metadata(&target).map(|m| m.len()).unwrap_or(0));
+            update_progress((idx + 1) as i64, total_files, "download", fname);
+            continue;
+        }
+        update_progress(idx as i64, total_files, "download", fname);
+
+        let part_path = dest_dir.join(format!("{fname}.part.{}", std::process::id()));
+        let mut last_err = String::new();
+        let mut ok = false;
+
+        for ep in &endpoints {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = fs::remove_file(&part_path);
+                return (130, true, String::new());
+            }
+            let url = format!("{ep}/{HF_REPO}/resolve/main/{fname}");
+            let resp = match agent.get(&url).set("User-Agent", "PaperForge/2.0").call() {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("{url}: {e}");
+                    continue;
+                }
+            };
+            let total_len = resp
+                .header("Content-Length")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let mut reader = resp.into_reader();
+            let mut file = match fs::File::create(&part_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    last_err = format!("create {}: {e}", part_path.display());
+                    break;
+                }
+            };
+            let mut buf = [0u8; 65536];
+            let mut written: u64 = 0;
+            let mut last_emit = Instant::now();
+            let mut write_failed = false;
+            loop {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    return (130, true, String::new());
+                }
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Err(e) = file.write_all(&buf[..n]) {
+                            last_err = format!("write {}: {e}", part_path.display());
+                            write_failed = true;
+                            break;
+                        }
+                        written = written.saturating_add(n as u64);
+                        if last_emit.elapsed() >= Duration::from_millis(500) {
+                            last_emit = Instant::now();
+                            let pct = if total_len > 0 {
+                                format!("{fname} ({}%)", (written * 100 / total_len).min(100))
+                            } else {
+                                format!("{fname} ({written} B)")
+                            };
+                            update_progress(idx as i64, total_files, "download", &pct);
+                        }
+                    }
+                    Err(e) => {
+                        last_err = format!("read {url}: {e}");
+                        write_failed = true;
+                        break;
+                    }
+                }
+            }
+            if !write_failed && written > 0 {
+                let _ = file.flush();
+                drop(file);
+                if let Err(e) = fs::rename(&part_path, &target) {
+                    last_err = format!("rename {} -> {}: {e}", part_path.display(), target.display());
+                    let _ = fs::remove_file(&part_path);
+                    continue;
+                }
+                downloaded_bytes = downloaded_bytes.saturating_add(written);
+                ok = true;
+                break;
+            }
+            let _ = fs::remove_file(&part_path);
+        }
+
+        if !ok {
+            let msg = format!("Failed to download {fname}: {last_err}");
+            emit_ndjson(json!({
+                "schema_version": 1,
+                "event": "error",
+                "operation": "embed.model_install",
+                "result": {"ok": false, "error": {"code": "MODEL_DOWNLOAD_FAILED", "message": msg}},
+            }));
+            return (1, false, msg);
+        }
+        update_progress((idx + 1) as i64, total_files, "download", fname);
+    }
+
+    emit_ndjson(json!({
+        "schema_version": 1,
+        "event": "result",
+        "operation": "embed.model_install",
+        "result": {
+            "ok": true,
+            "command": "embed.model_install",
+            "data": {
+                "model_id": "potion-multilingual-128M",
+                "model_dir": dest_dir.to_string_lossy(),
+                "downloaded_bytes": downloaded_bytes,
+                "files": FILES,
+            }
+        },
+    }));
+    (0, false, String::new())
+}
+
+fn run_native_setup_cli(
+    vault: &Path,
+    argv: &[String],
+    update_progress: &dyn Fn(i64, i64, &str, &str),
+    emit_ndjson: &dyn Fn(Value),
+) -> (i32, bool, String) {
+    update_progress(0, 2, "config", "paperforge.json");
+    if !vault.join("paperforge.json").exists() {
+        let init_argv = vec!["config".to_string(), "init".to_string(), "--json".to_string()];
+        if let Some((rc, out, err)) = crate::config_ops::try_handle_config_cli(vault, &init_argv) {
+            if rc != 0 {
+                let msg = format!("config init failed: {err}{out}");
+                emit_ndjson(json!({
+                    "schema_version": 1,
+                    "event": "error",
+                    "operation": "setup",
+                    "result": {"ok": false, "error": {"code": "SETUP_CONFIG_INIT_FAILED", "message": msg}},
+                }));
+                return (rc, false, msg);
+            }
+        }
+    }
+
+    const FLAG_MAP: &[(&str, &str)] = &[
+        ("--system-dir", "system_dir"),
+        ("--zotero-data", "zotero_data_dir"),
+        ("--zotero-data-dir", "zotero_data_dir"),
+        ("--literature-dir", "literature_dir"),
+        ("--bases-dir", "bases_dir"),
+        ("--control-dir", "control_dir"),
+        ("--skill-dir", "skill_dir"),
+        ("--ocr-provider", "ocr_provider"),
+        ("--local-embedding", "local_embedding_enabled"),
+    ];
+    let mut i = 1usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let mut matched: Option<(&str, String)> = None;
+        for (flag, key) in FLAG_MAP {
+            if a == *flag {
+                if let Some(v) = argv.get(i + 1) {
+                    matched = Some((key, v.clone()));
+                    i += 1;
+                }
+                break;
+            } else if let Some(rest) = a.strip_prefix(&format!("{flag}=")) {
+                matched = Some((key, rest.to_string()));
+                break;
+            }
+        }
+        if let Some((key, val)) = matched {
+            let set_argv = vec![
+                "config".to_string(),
+                "set".to_string(),
+                key.to_string(),
+                val,
+                "--json".to_string(),
+            ];
+            let _ = crate::config_ops::try_handle_config_cli(vault, &set_argv);
+        }
+        i += 1;
+    }
+
+    update_progress(1, 2, "sync", "zotero");
+    let sync_argv = vec!["sync".to_string(), "--json".to_string()];
+    let sync_res = crate::sync_ops::try_handle_sync_cli(vault, &sync_argv, false);
+    let (sync_rc, sync_payload) = match sync_res {
+        Some((rc, out, _)) => {
+            let v = serde_json::from_str::<Value>(out.trim())
+                .unwrap_or_else(|_| json!({"ok": rc == 0, "raw": out.trim()}));
+            (rc, v)
+        }
+        None => (0, json!({"ok": true, "skipped": true})),
+    };
+    update_progress(2, 2, "done", "");
+    emit_ndjson(json!({
+        "schema_version": 1,
+        "event": if sync_rc == 0 { "result" } else { "error" },
+        "operation": "setup",
+        "result": {
+            "ok": sync_rc == 0,
+            "command": "setup",
+            "data": {
+                "engine": "rust-native",
+                "sync": sync_payload,
+            }
+        },
+    }));
+    if sync_rc == 0 {
+        let _ = crate::mcp::bump_vault_state_seq(vault, "setup", &[]);
+        (0, false, String::new())
+    } else {
+        (sync_rc, false, "setup sync step failed".to_string())
+    }
+}
+
 pub(crate) fn pipeline_kinds_conflict(incoming: &str, active: &str) -> bool {
     match incoming {
         // Full-vault index rebuild touches both OCR and vector tables -> exclusive over pipeline kinds.
@@ -5397,5 +6633,188 @@ mod tests {
         )
         .unwrap();
         assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 1);
+    }
+
+    #[test]
+    fn parse_argv_keys_handles_positional_ocr_keys_and_ignores_subverbs() {
+        let argv = vec!["ocr".to_string(), "PADDLE01".to_string(), "--redo".to_string()];
+        assert_eq!(parse_argv_keys(&argv), vec!["PADDLE01".to_string()]);
+        let argv2 = vec!["ocr".to_string(), "run".to_string(), "KEY1,KEY2".to_string()];
+        assert_eq!(parse_argv_keys(&argv2), vec!["KEY1".to_string(), "KEY2".to_string()]);
+        let argv3 = vec!["ocr".to_string(), "test-connection".to_string()];
+        assert!(parse_argv_keys(&argv3).is_empty());
+    }
+
+    #[test]
+    fn collect_ocr_queue_items_reads_formal_library_items_and_unwraps_wikilinks() {
+        let vault = std::env::temp_dir().join(format!(
+            "pf-ocr-queue-items-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let idx = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx).unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            idx.join("formal-library.json"),
+            serde_json::to_string(&json!({
+                "schema_version": "2",
+                "items": [{
+                    "zotero_key": "PADDLE01",
+                    "pdf_path": "[[D:/tmp/PADDLE01.pdf]]",
+                    "ocr_status": "pending"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let queue = collect_ocr_queue_items(&vault, &["PADDLE01".to_string()], false);
+        assert_eq!(queue, vec![("PADDLE01".to_string(), "D:/tmp/PADDLE01.pdf".to_string())]);
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn native_sync_job_succeeds_without_python() {
+        let base = env::temp_dir().join(format!(
+            "pf-native-sync-nopy-{}-{}",
+            std::process::id(),
+            now_unix_secs() as u64
+        ));
+        let fake_home = base.join("empty-home");
+        let vault = base.join("vault");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+
+        let prev_home = env::var_os("PAPERFORGE_HOME");
+        let prev_py = env::var_os("PAPERFORGE_PYTHON_EXE");
+        env::set_var("PAPERFORGE_HOME", &fake_home);
+        env::remove_var("PAPERFORGE_PYTHON_EXE");
+        assert!(NativeControlDaemon::resolve_python_exe().is_none());
+
+        let sup = NativeControlDaemon::new(None, None);
+        let res = sup.submit_job(
+            &vault,
+            "sync",
+            Some(vec!["sync".into(), "--dry-run".into(), "--json".into()]),
+            None,
+            false,
+        );
+        assert_eq!(res["accepted"], json!(true), "res={res}");
+        assert_eq!(res["engine"], json!("rust-native"), "res={res}");
+        let jid = res["job_id"].as_str().unwrap().to_string();
+
+        // Wait briefly for background thread settlement.
+        let mut settled = None;
+        for _ in 0..50 {
+            let g = sup.inner.lock_recover();
+            if !g.active_jobs.contains_key(&jid) {
+                settled = g
+                    .recent_jobs
+                    .iter()
+                    .find(|j| j["job_id"].as_str() == Some(jid.as_str()))
+                    .cloned();
+                break;
+            }
+            drop(g);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let job = settled.expect("native sync job should settle");
+        assert_eq!(job["status"], json!("succeeded"), "job={job}");
+        assert_eq!(job["exit_code"], json!(0));
+
+        // Stream job also emits stream.chunk + stream.end frames without Python.
+        let frames = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let frames_sink = frames.clone();
+        let sink: PushSink = Arc::new(move |ev| {
+            frames_sink.lock_recover().push(ev);
+        });
+        let sres = sup.submit_stream_job(
+            &vault,
+            vec!["sync".into(), "--dry-run".into(), "--json".into()],
+            "st_nopy_1".into(),
+            None,
+            true,
+            sink,
+        );
+        assert_eq!(sres["accepted"], json!(true), "sres={sres}");
+        let sjid = sres["job_id"].as_str().unwrap().to_string();
+        for _ in 0..50 {
+            let active = sup.inner.lock_recover().active_jobs.contains_key(&sjid);
+            if !active {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let collected = frames.lock_recover().clone();
+        assert!(
+            collected.iter().any(|f| f["event"] == "stream.chunk"),
+            "expected stream.chunk in {collected:?}"
+        );
+        assert!(
+            collected
+                .iter()
+                .any(|f| f["event"] == "stream.end" && f["exit_code"] == 0),
+            "expected stream.end ok in {collected:?}"
+        );
+
+        match prev_home {
+            Some(v) => env::set_var("PAPERFORGE_HOME", v),
+            None => env::remove_var("PAPERFORGE_HOME"),
+        }
+        match prev_py {
+            Some(v) => env::set_var("PAPERFORGE_PYTHON_EXE", v),
+            None => env::remove_var("PAPERFORGE_PYTHON_EXE"),
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classify_native_job_route_covers_all_zero_python_routes() {
+        let dir = env::temp_dir().join(format!("pf-route-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            classify_native_job_route(&dir, "sync", &["sync".into(), "--json".into()], false, false, false),
+            Some(NativeJobRoute::Sync)
+        );
+        // --prune stays on Python
+        assert_eq!(
+            classify_native_job_route(&dir, "sync", &["sync".into(), "--prune".into()], false, false, true),
+            None
+        );
+        assert_eq!(
+            classify_native_job_route(&dir, "embed", &["embed".into(), "build".into()], true, false, false),
+            Some(NativeJobRoute::Embed)
+        );
+        assert_eq!(
+            classify_native_job_route(&dir, "embed", &["embed".into(), "build".into()], false, false, true),
+            None
+        );
+        assert_eq!(
+            classify_native_job_route(&dir, "ocr", &["ocr".into(), "--stream".into()], false, true, false),
+            Some(NativeJobRoute::Ocr)
+        );
+        assert_eq!(
+            classify_native_job_route(&dir, "ocr", &["ocr".into(), "--stream".into()], false, false, true),
+            None
+        );
+        assert_eq!(
+            classify_native_job_route(&dir, "embed.model_install", &["embed-model".into(), "install".into()], false, false, false),
+            Some(NativeJobRoute::EmbedModelInstall)
+        );
+        assert_eq!(
+            classify_native_job_route(&dir, "setup", &["setup".into(), "--system-dir".into(), ".paperforge".into()], false, false, false),
+            Some(NativeJobRoute::Setup)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
