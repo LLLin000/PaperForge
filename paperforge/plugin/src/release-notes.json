@@ -1,6 +1,25 @@
 {
   "versions": [
     {
+      "version": "2.0.41",
+      "date": "2026-12-21",
+      "title": "零 Python 原生 Rust 核心链路（同步/建库/体检）· 伴生二进制自动分发 · 预热检索切换",
+      "breaking_or_migration": [],
+      "new_features": [
+        "零 Python 原生 Rust 核心工作流：sync（直读 Zotero SQLite 生成 Formal Notes 与 formal-library.json）、memory build / memory status（将 OCR derived/ 与 structure/ 编译写入 paperforge.db v7 + FTS5）、dashboard、runtime-health 与 doctor 全部迁入 Rust 守护进程（<5–70 ms，兼容 python_worker_available: false）",
+        "伴生 Rust 二进制自动分发（companion-bins.ts）：以 fail-closed SHA-256 校验（仅从官方 GitHub 拉取 checksums.txt，零 child_process，临时文件原子替换）自动安装至 ~/.paperforge/bin/ 与 paperforge-daemon 同级目录，覆盖 PaperForge-embed v0.2.0（6 目标 -musl Linux）与 PaperForge-ocr v0.2.0（6 目标 -gnu Linux，新增纯 Rust mineru 与 paddleocr 云端 HTTP 提供方及离线 native_pdf/preparsed）",
+        "retrieve() 预热桥切换：插件检索改为优先调用 native.embed.search（亚 2 ms 预热 Model2Vec + FTS5 混合检索），后台桥接不可用时透明回退 CLI",
+        "上游生态同步发版：PaperForge-sdk v0.2.1、PaperForge-embed v0.2.0、PaperForge-ocr v0.2.0、Paperforge-fetch v0.1.2 与 PaperForge-trans v0.1.5"
+      ],
+      "fixes": [
+        "守护进程 CLI retrieve 请求路由至常驻 embed_bridge，消除可用伴生二进制存在时的冷启动与 Python 依赖"
+      ],
+      "recommended_actions": [
+        "重载插件并重启/更新守护进程后即可自动拉取校验 paperforge-embed v0.2.0 与 paperforge-ocr-rs v0.2.0，无需手动配置 PATH 或迁移文献库",
+        "在无 Python 环境下可直接运行 sync、memory build、memory status、dashboard、runtime-health 与 doctor 验证零 Python 核心链路"
+      ]
+    },
+    {
       "version": "2.0.40",
       "date": "2026-12-21",
       "title": "Rust 守护进程全量切换 · 原生批注与精准溯源 · Darkline 启发 Oklab 暗色 PDF 阅读器 · 统一快捷键与错误条",
