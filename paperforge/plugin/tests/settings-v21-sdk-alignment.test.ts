@@ -1,0 +1,555 @@
+// @vitest-environment jsdom
+/**
+ * PaperForge 2.1.0 Settings UI & SDK Canonical Alignment Tests
+ *
+ * Verifies:
+ * - All 6 flat segmented tabs render cleanly without redundant .pf-cc-topbar-activity
+ * - 1-line kernel.state health strip displays live capabilities
+ * - Zotero tab binds strictly to canonical fields and hides EasyScholar key on local_only
+ * - OCR tab shows ONLY real fields, conditional paddleocr/mineru/native_pdf rows, hides API key on native_pdf, zero fake toggles
+ * - Embed tab hides remote base/model/key when onnx_local is active, shows them on openai_sdk/requests
+ * - Save-stage errors never emit test-connection prefixes (routed through resolveUiReaction)
+ * - Reading & Trans tab binds strictly to trans_default_view, trans_target_lang, trans keyring key
+ * - Fetch tab binds strictly to fetch_default_collection, fetch_unpaywall_email, Chrome readiness (NO Web Viewer!)
+ * - Kernel & Storage tab calls storageCompact(true) and mcpInstall
+ * - 1.5.11 legacy migration banner works cleanly on the v2.1.0 shell
+ * - v21-settings.css.fragment has ZERO !important
+ */
+import * as fs from "fs";
+import * as path from "path";
+import { App } from "obsidian";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_SETTINGS, createUnknownEnvelope } from "../src/constants";
+import { setLanguage } from "../src/i18n";
+import { PaperForgeSettingTab } from "../src/settings";
+import { V21_SETTINGS_TABS } from "../src/settings-v21-layout";
+
+function ensureDomHelpers(): void {
+  const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
+  if (!proto.empty) {
+    proto.empty = function (this: HTMLElement) {
+      this.innerHTML = "";
+    };
+  }
+  if (!proto.createDiv) {
+    proto.createDiv = function (
+      this: HTMLElement,
+      opts?: { cls?: string; text?: string; attr?: Record<string, string> }
+    ) {
+      const d = document.createElement("div");
+      if (opts?.cls) d.className = opts.cls;
+      if (opts?.text !== undefined) d.textContent = opts.text;
+      if (opts?.attr) {
+        for (const [k, v] of Object.entries(opts.attr)) d.setAttribute(k, v);
+      }
+      this.appendChild(d);
+      return d;
+    };
+  }
+  if (!proto.createEl) {
+    proto.createEl = function (
+      this: HTMLElement,
+      tag: string,
+      opts?: {
+        cls?: string;
+        text?: string;
+        type?: string;
+        href?: string;
+        attr?: Record<string, string>;
+      }
+    ) {
+      const el = document.createElement(tag);
+      if (opts?.cls) el.className = opts.cls;
+      if (opts?.text !== undefined) el.textContent = opts.text;
+      if (opts?.type && "type" in el) {
+        (el as HTMLButtonElement).type = opts.type;
+      }
+      if (opts?.href && "href" in el) {
+        (el as HTMLAnchorElement).href = opts.href;
+      }
+      if (opts?.attr) {
+        for (const [k, v] of Object.entries(opts.attr)) el.setAttribute(k, v);
+      }
+      this.appendChild(el);
+      return el;
+    };
+  }
+  if (!proto.createSpan) {
+    proto.createSpan = function (
+      this: HTMLElement,
+      opts?: { cls?: string; text?: string; attr?: Record<string, string> }
+    ) {
+      const el = document.createElement("span");
+      if (opts?.cls) el.className = opts.cls;
+      if (opts?.text !== undefined) el.textContent = opts.text;
+      if (opts?.attr) {
+        for (const [k, v] of Object.entries(opts.attr)) el.setAttribute(k, v);
+      }
+      this.appendChild(el);
+      return el;
+    };
+  }
+  if (!proto.setText) {
+    proto.setText = function (this: HTMLElement, text: string) {
+      this.textContent = text;
+    };
+  }
+  if (!proto.setAttr) {
+    proto.setAttr = function (this: HTMLElement, k: string, v: string) {
+      this.setAttribute(k, v);
+    };
+  }
+  const g = globalThis as Record<string, unknown>;
+  if (!g.createDiv) {
+    g.createDiv = (opts?: {
+      cls?: string;
+      text?: string;
+      attr?: Record<string, string>;
+    }) =>
+      (
+        document.body as unknown as {
+          createDiv: (o?: unknown) => HTMLElement;
+        }
+      ).createDiv(opts);
+  }
+  if (!g.createEl) {
+    g.createEl = (
+      tag: string,
+      opts?: {
+        cls?: string;
+        text?: string;
+        attr?: Record<string, string>;
+      }
+    ) =>
+      (
+        document.body as unknown as {
+          createEl: (t: string, o?: unknown) => HTMLElement;
+        }
+      ).createEl(tag, opts);
+  }
+}
+
+function makeHarness(overrides?: {
+  settings?: Record<string, unknown>;
+  client?: Record<string, unknown>;
+  needsConfigMigration?: () => boolean;
+}) {
+  const app = new App();
+  const configSet = vi.fn(async () => ({}));
+  const authSetSecret = vi.fn(async () => true);
+  const storageCompact = vi.fn(async () => ({
+    reclaimed_bytes: 2 * 1024 * 1024,
+  }));
+  const mcpInstall = vi.fn(async () => ({ installed: true }));
+  const nativeZoteroCollections = vi.fn(async () => ({
+    collections: [
+      { key: "CERV1234", name: "宫颈癌", paper_count: 42, top_level: true },
+      { key: "OVAR5678", name: "卵巢癌", paper_count: 28, top_level: true },
+    ],
+  }));
+  const nativeEmbedStatus = vi.fn(async () => ({
+    available: true,
+    latency_ms: 1.8,
+  }));
+  const embedStatus = vi.fn(async () => ({
+    vector_count: 186,
+  }));
+  const kernelState = vi.fn(async () => ({
+    config_state: { status: "ok" },
+    recommended_action: "none",
+    engine_capabilities: {
+      daemon: { available: true, version: "2.1.0" },
+      python_optional: { available: false, required: false },
+      ocr_rs: { available: true },
+      embed: { available: true, running: true },
+      trans: { available: true },
+      fetch: { available: true },
+    },
+  }));
+  const nativeTransStatus = vi.fn(async () => ({ available: true }));
+  const nativeFetchStatus = vi.fn(async () => ({
+    available: true,
+    chrome_session_ready: true,
+  }));
+
+  const client = {
+    configSet,
+    authSetSecret,
+    storageCompact,
+    mcpInstall,
+    nativeZoteroCollections,
+    nativeEmbedStatus,
+    embedStatus,
+    kernelState,
+    nativeTransStatus,
+    nativeFetchStatus,
+    probe: vi.fn(async () => createUnknownEnvelope("installation")),
+    isOperationActive: () => false,
+    ...(overrides?.client ?? {}),
+  };
+
+  const plugin = {
+    app,
+    manifest: { version: "2.1.0" },
+    settings: {
+      ...DEFAULT_SETTINGS,
+      language: "zh",
+      _setup_complete: true,
+      ...(overrides?.settings ?? {}),
+    },
+    saveSettings: vi.fn(async () => undefined),
+    getClient: () => client,
+    needsConfigMigration: overrides?.needsConfigMigration ?? (() => false),
+    getAgentPresence: () => ({
+      state: "connected",
+      has_connected_before: true,
+      active_sessions: [],
+    }),
+    getActiveBackgroundTasks: () => [],
+  };
+
+  const tab = new PaperForgeSettingTab(app, plugin as never);
+  const root = document.createElement("div");
+  document.body.appendChild(root);
+  tab.containerEl = root;
+  return { tab, root, plugin, client };
+}
+
+describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
+  beforeEach(() => {
+    ensureDomHelpers();
+    setLanguage({} as never, "zh");
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("renders exactly 6 flat top tabs, removes legacy activity button, and shows kernel.state strip", async () => {
+    const { tab, root } = makeHarness();
+    tab.display();
+
+    const tabs = Array.from(
+      root.querySelectorAll<HTMLElement>("[data-pf-v21-tab]")
+    );
+    expect(tabs).toHaveLength(6);
+    expect(tabs.map((el) => el.getAttribute("data-pf-v21-tab"))).toEqual(
+      V21_SETTINGS_TABS.map((t) => t.id)
+    );
+    expect(root.querySelector(".pf-cc-topbar-activity")).toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="v21-kernel-state-strip"]')
+    ).not.toBeNull();
+
+    await vi.waitFor(() => {
+      const text =
+        root.querySelector('[data-pf-testid="v21-kernel-state-strip"]')
+          ?.textContent ?? "";
+      expect(text).toContain("Rust 内核 2.1.0 就绪");
+      expect(text).toContain("零 Python");
+      expect(text).toContain("OCR");
+      expect(text).toContain("Embed");
+      expect(text).toContain("Trans");
+      expect(text).toContain("Fetch");
+    });
+  });
+
+  it("Zotero tab binds canonical fields and hides EasyScholar key when local_only is selected", async () => {
+    const { tab, root, client } = makeHarness({
+      settings: { journal_metrics_mode: "auto" },
+    });
+    tab.activeTab = "zotero";
+    tab.display();
+
+    expect(
+      root.querySelector('[data-pf-testid="v21-easyscholar-key-row"]')
+    ).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(client.nativeZoteroCollections).toHaveBeenCalled();
+      expect(root.textContent).toContain("宫颈癌");
+    });
+
+    const localOnlyBtn = Array.from(
+      root.querySelectorAll<HTMLButtonElement>(
+        '[data-pf-testid="v21-journal-metrics-mode"] button'
+      )
+    ).find((b) => b.textContent?.includes("仅本地"));
+    expect(localOnlyBtn).toBeTruthy();
+    localOnlyBtn!.click();
+
+    await vi.waitFor(() => {
+      expect(client.configSet).toHaveBeenCalledWith(
+        "journal_metrics_mode",
+        "local_only"
+      );
+      expect(
+        root.querySelector('[data-pf-testid="v21-easyscholar-key-row"]')
+      ).toBeNull();
+    });
+  });
+
+  it("OCR tab strictly aligns with real SDK fields, hides API key on native_pdf, and contains zero fake toggles", () => {
+    // 1. PaddleOCR
+    const p1 = makeHarness({ settings: { ocr_provider: "paddleocr" } });
+    p1.tab.activeTab = "ocr_embed";
+    p1.tab.display();
+    expect(
+      p1.root.querySelector('[data-pf-testid="v21-ocr-key-row"]')
+    ).not.toBeNull();
+    expect(
+      p1.root.querySelector('[data-pf-testid="v21-paddleocr-model-row"]')
+    ).not.toBeNull();
+    expect(
+      p1.root.querySelector('[data-pf-testid="v21-paddleocr-url-disclosure"]')
+    ).not.toBeNull();
+    expect(
+      p1.root.querySelector('[data-pf-testid="v21-mineru-mode-row"]')
+    ).toBeNull();
+    expect(p1.root.textContent).not.toContain("图表原位保真");
+
+    // 2. MinerU
+    const p2 = makeHarness({ settings: { ocr_provider: "mineru" } });
+    p2.tab.activeTab = "ocr_embed";
+    p2.tab.display();
+    expect(
+      p2.root.querySelector('[data-pf-testid="v21-ocr-key-row"]')
+    ).not.toBeNull();
+    expect(
+      p2.root.querySelector('[data-pf-testid="v21-mineru-mode-row"]')
+    ).not.toBeNull();
+    expect(
+      p2.root.querySelector('[data-pf-testid="v21-paddleocr-model-row"]')
+    ).toBeNull();
+
+    // 3. Offline PDFium (native_pdf) — hides API key completely!
+    const p3 = makeHarness({ settings: { ocr_provider: "native_pdf" } });
+    p3.tab.activeTab = "ocr_embed";
+    p3.tab.display();
+    expect(
+      p3.root.querySelector('[data-pf-testid="v21-ocr-key-row"]')
+    ).toBeNull();
+    expect(
+      p3.root.querySelector('[data-pf-testid="v21-native-pdf-status-row"]')
+    ).not.toBeNull();
+    expect(p3.root.textContent).toContain("PDFium");
+  });
+
+  it("Embed tab hides remote API base/model/key when onnx_local is active and shows them for openai_sdk", async () => {
+    const local = makeHarness({
+      settings: {
+        local_embedding_enabled: true,
+        vector_db_provider_type: "onnx_local",
+      },
+    });
+    local.tab.activeTab = "ocr_embed";
+    local.tab.display();
+
+    expect(
+      local.root.querySelector('[data-pf-testid="v21-embed-remote-base-row"]')
+    ).toBeNull();
+    expect(
+      local.root.querySelector('[data-pf-testid="v21-embed-remote-model-row"]')
+    ).toBeNull();
+    expect(
+      local.root.querySelector('[data-pf-testid="v21-embed-key-row"]')
+    ).toBeNull();
+
+    await vi.waitFor(() => {
+      expect(
+        local.root.querySelector('[data-pf-testid="v21-local-embed-status"]')
+          ?.textContent
+      ).toContain("1.8 ms");
+      expect(
+        local.root.querySelector('[data-pf-testid="v21-embed-index-count"]')
+          ?.textContent
+      ).toContain("186");
+    });
+
+    const remote = makeHarness({
+      settings: {
+        local_embedding_enabled: false,
+        vector_db_provider_type: "openai_sdk",
+      },
+    });
+    remote.tab.activeTab = "ocr_embed";
+    remote.tab.display();
+
+    expect(
+      remote.root.querySelector('[data-pf-testid="v21-embed-remote-base-row"]')
+    ).not.toBeNull();
+    expect(
+      remote.root.querySelector('[data-pf-testid="v21-embed-remote-model-row"]')
+    ).not.toBeNull();
+    expect(
+      remote.root.querySelector('[data-pf-testid="v21-embed-key-row"]')
+    ).not.toBeNull();
+    expect(
+      remote.root.querySelector(
+        '[data-pf-testid="v21-embed-preset-siliconflow"]'
+      )
+    ).not.toBeNull();
+    expect(
+      remote.root.querySelector('[data-pf-testid="v21-embed-preset-openai"]')
+    ).not.toBeNull();
+    expect(
+      remote.root.querySelector('[data-pf-testid="v21-embed-preset-ollama"]')
+    ).not.toBeNull();
+  });
+
+  it("routes OCR keyring save errors through resolveUiReaction without test-connection prefix", async () => {
+    const authSetSecret = vi.fn(async () => {
+      throw new Error("OCR 连通测试失败：keyring locked");
+    });
+    const { tab, root } = makeHarness({
+      settings: { ocr_provider: "paddleocr" },
+      client: { authSetSecret },
+    });
+    tab.activeTab = "ocr_embed";
+    tab.display();
+
+    const input = root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="v21-ocr-key-input"]'
+    )!;
+    const saveBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="v21-ocr-key-save"]'
+    )!;
+    input.value = "sk-test-secret";
+    saveBtn.click();
+
+    await vi.waitFor(() => {
+      const statusText =
+        root.querySelector('[data-pf-testid="v21-ocr-key-status"]')
+          ?.textContent ?? "";
+      expect(statusText.length).toBeGreaterThan(0);
+      expect(statusText).not.toContain("OCR 连通测试失败");
+    });
+  });
+
+  it("Reading & Trans tab binds trans_default_view, trans_target_lang, PDF prefs, and trans keyring key", async () => {
+    const { tab, root, client } = makeHarness({
+      settings: {
+        trans_default_view: "overlay",
+        trans_target_lang: "zh",
+      },
+    });
+    tab.activeTab = "reading_trans";
+    tab.display();
+
+    expect(
+      root.querySelector('[data-pf-testid="v21-pdf-dark-default"]')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="v21-highlight-swatch-yellow"]')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="v21-trans-default-view"]')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="v21-trans-target-lang-select"]')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="v21-trans-key-row"]')
+    ).not.toBeNull();
+
+    await vi.waitFor(() => {
+      expect(
+        root.querySelector('[data-pf-testid="v21-trans-companion-status"]')
+          ?.textContent
+      ).toContain("已就绪");
+    });
+
+    const langSelect = root.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="v21-trans-target-lang-select"]'
+    )!;
+    langSelect.value = "en";
+    langSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(client.configSet).toHaveBeenCalledWith("trans_target_lang", "en");
+    });
+  });
+
+  it("Fetch tab binds fetch_default_collection, fetch_unpaywall_email, Chrome readiness, and excludes Web Viewer", async () => {
+    const { tab, root, client } = makeHarness();
+    tab.activeTab = "fetch";
+    tab.display();
+
+    await vi.waitFor(() => {
+      expect(
+        root.querySelector('[data-pf-testid="v21-fetch-companion-status"]')
+          ?.textContent
+      ).toContain("Chrome");
+      const sel = root.querySelector<HTMLSelectElement>(
+        '[data-pf-testid="v21-fetch-default-collection-select"]'
+      );
+      expect(sel?.textContent).toContain("宫颈癌");
+    });
+
+    const email = root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="v21-fetch-unpaywall-email-input"]'
+    )!;
+    email.value = "lin@med.edu";
+    email.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => {
+      expect(client.configSet).toHaveBeenCalledWith(
+        "fetch_unpaywall_email",
+        "lin@med.edu"
+      );
+    });
+    expect(root.textContent).not.toContain("启用 Web Viewer");
+  });
+
+  it("Kernel & Storage tab exposes vault dirs, MCP install, and calls storageCompact(true)", async () => {
+    const { tab, root, client } = makeHarness();
+    tab.activeTab = "kernel_storage";
+    tab.display();
+
+    expect(
+      root.querySelector('[data-pf-testid="v21-dir-system_dir"]')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="v21-dir-resources_dir"]')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="v21-dir-literature_dir"]')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="v21-dir-base_dir"]')
+    ).not.toBeNull();
+
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="v21-mcp-install-btn"]'
+      )!
+      .click();
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="v21-storage-compact-btn"]'
+      )!
+      .click();
+
+    await vi.waitFor(() => {
+      expect(client.mcpInstall).toHaveBeenCalled();
+      expect(client.storageCompact).toHaveBeenCalledWith(true);
+    });
+  });
+
+  it("preserves 1.5.11 legacy migration banner inside the v2.1.0 6-tab shell", () => {
+    const { tab, root } = makeHarness({
+      needsConfigMigration: () => true,
+    });
+    tab.display();
+
+    expect(
+      root.querySelector('[data-pf-testid="config-migration-banner"]')
+    ).not.toBeNull();
+    expect(root.querySelectorAll("[data-pf-v21-tab]")).toHaveLength(6);
+  });
+
+  it("merged styles.css includes v2.1.0 settings rules and ZERO !important declarations", () => {
+    const cssPath = path.resolve(__dirname, "../styles.css");
+    const css = fs.readFileSync(cssPath, "utf-8");
+    expect(css).toContain(".pf-set-kernel-strip");
+    expect(css).toContain(".pf-set-row");
+    expect(css).not.toMatch(/!important/i);
+  });
+});

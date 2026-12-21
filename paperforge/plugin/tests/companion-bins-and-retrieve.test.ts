@@ -742,14 +742,14 @@ describe("PaperForgeClient native.embed.* RPCs and retrieve() warm-bridge cutove
     expect(rpc).not.toHaveBeenCalled();
   });
 
-  it("keeps SDK client surface OCR-only (no trans/fetch methods)", () => {
+  it("keeps SDK client surface OCR-only while exposing optional native companion bridges", () => {
     const client = new PaperForgeClient({
       transport: makeTransport(),
     }) as unknown as Record<string, unknown>;
     expect(typeof client.sdkOcrCapability).toBe("function");
     expect(client.sdkTransRun).toBeUndefined();
     expect(client.sdkFetchRun).toBeUndefined();
-    expect(client.nativeTransStatus).toBeUndefined();
-    expect(client.nativeFetchStatus).toBeUndefined();
+    expect(typeof client.nativeTransStatus).toBe("function");
+    expect(typeof client.nativeFetchStatus).toBe("function");
   });
 });

@@ -17,7 +17,7 @@ use crate::board_ops::{
     try_handle_memory_card_cli, try_handle_paper_board_cli, try_handle_read_cli,
 };
 use crate::brief::build_agent_brief;
-use crate::config_ops::{load_canonical_config, pf_err, try_handle_config_cli, ConfigIssue, PF_VERSION};
+use crate::config_ops::{load_canonical_config, pf_err, try_handle_config_cli, ConfigIssue, FIELD_SPECS, PF_VERSION};
 use crate::deep_read_ops::try_handle_deep_finalize_cli;
 use crate::health_ops::try_handle_health_cli;
 use crate::index_ops::try_handle_memory_cli;
@@ -43,6 +43,7 @@ use crate::sdk_bridge::resolve_standalone_ocr_rs_bin;
 use crate::storage_ops::try_handle_storage_cli;
 use crate::supervisor::NativeControlDaemon;
 use crate::sync_ops::try_handle_sync_cli;
+use crate::tool_bridges::{FetchBridge, TransBridge};
 use crate::versions_ops::try_handle_versions_cli;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -282,12 +283,64 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "Native Zotero data dir detection and collection hierarchy reader.",
     },
     KernelRoute {
+        command: "native.trans.status",
+        tier: "companion",
+        requires_vault: false,
+        description: "Zero-spawn availability probe for companion `paperforge-trans`.",
+    },
+    KernelRoute {
+        command: "native.trans.layout",
+        tier: "companion",
+        requires_vault: true,
+        description: "Cached-first live translation layout via `paperforge-trans` (`trans-layout.<lang>.json`).",
+    },
+    KernelRoute {
+        command: "native.fetch.status",
+        tier: "companion",
+        requires_vault: false,
+        description: "Zero-spawn availability & session probe for companion `paperforge-fetch`.",
+    },
+    KernelRoute {
+        command: "native.fetch.run",
+        tier: "companion",
+        requires_vault: true,
+        description: "Fetch paper via `paperforge-fetch` into Zotero with optional auto `sync`.",
+    },
+    KernelRoute {
         command: "python.worker",
         tier: "fallback",
         requires_vault: false,
         description: "Optional Python CLI delegation for commands not yet migrated to Rust.",
     },
 ];
+
+/// Declarative metadata for canonical SDK-aligned configuration fields.
+const SDK_CONFIG_KEYS: &[&str] = &[
+    "ocr_provider",
+    "mineru_ocr_mode",
+    "trans_default_view",
+    "trans_target_lang",
+    "fetch_default_collection",
+    "fetch_unpaywall_email",
+];
+
+fn sdk_config_schema_json() -> Value {
+    let fields: Vec<Value> = SDK_CONFIG_KEYS
+        .iter()
+        .filter_map(|key| FIELD_SPECS.iter().find(|s| s.key == *key))
+        .map(|s| {
+            json!({
+                "key": s.key,
+                "type": s.value_type,
+                "default": if let Some(b) = s.default_bool { json!(b) } else { json!(s.default_str) },
+                "environment": s.env_var,
+                "choices": s.choices,
+                "allow_empty": s.allow_empty,
+            })
+        })
+        .collect();
+    Value::Array(fields)
+}
 
 /// Returns the declarative capability manifest of all registered kernel routes.
 pub fn kernel_capabilities_json() -> Value {
@@ -318,6 +371,7 @@ pub fn kernel_capabilities_json() -> Value {
             "fallback": fallback_count,
         },
         "routes": routes,
+        "sdk_config_schema": sdk_config_schema_json(),
     })
 }
 
@@ -413,6 +467,16 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
         .get("available")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let trans_status_payload = TransBridge::status();
+    let trans_data = trans_status_payload
+        .get("data")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let fetch_status_payload = FetchBridge::status();
+    let fetch_data = fetch_status_payload
+        .get("data")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     let mut zotero_req = Map::new();
     if let Some(vp) = vault {
@@ -466,6 +530,15 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
                 "program": embed_data.get("program").cloned().unwrap_or(Value::Null),
                 "model_dir": embed_data.get("model_dir").cloned().unwrap_or(Value::Null),
             },
+            "trans": {
+                "available": trans_data.get("available").and_then(Value::as_bool).unwrap_or(false),
+                "program": trans_data.get("program").cloned().unwrap_or(Value::Null),
+            },
+            "fetch": {
+                "available": fetch_data.get("available").and_then(Value::as_bool).unwrap_or(false),
+                "program": fetch_data.get("program").cloned().unwrap_or(Value::Null),
+                "chrome_session_ready": fetch_data.get("chrome_session_ready").and_then(Value::as_bool).unwrap_or(false),
+            },
             "zotero": {
                 "available": zotero_available,
                 "location_status": zotero_data.get("location_status").cloned().unwrap_or(json!("missing")),
@@ -480,6 +553,7 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
             },
         },
         "credentials": Value::Object(credentials),
+        "sdk_config_schema": sdk_config_schema_json(),
         "active_jobs": active_jobs,
         "recommended_action": recommended_action,
     })
@@ -826,12 +900,22 @@ mod tests {
         assert_eq!(state["recommended_action"], "ready");
         assert_eq!(state["engine_capabilities"]["daemon"]["available"], true);
         assert_eq!(state["engine_capabilities"]["ground"]["available"], true);
+        assert!(state["engine_capabilities"]["trans"]["available"].is_boolean());
+        assert!(state["engine_capabilities"]["fetch"]["available"].is_boolean());
+        assert!(state["engine_capabilities"]["fetch"]["chrome_session_ready"].is_boolean());
+        assert_eq!(state["sdk_config_schema"].as_array().map(|a| a.len()), Some(6));
         assert!(state["active_jobs"].is_array());
 
         let caps = kernel_capabilities_json();
         assert!(caps["summary"]["native"].as_u64().unwrap_or(0) >= 15);
-        assert!(caps["routes"].as_array().unwrap().iter().any(|r| r["command"] == "auth"));
-        assert!(caps["routes"].as_array().unwrap().iter().any(|r| r["command"] == "probe"));
+        assert_eq!(caps["sdk_config_schema"].as_array().map(|a| a.len()), Some(6));
+        let routes = caps["routes"].as_array().unwrap();
+        assert!(routes.iter().any(|r| r["command"] == "auth"));
+        assert!(routes.iter().any(|r| r["command"] == "probe"));
+        assert!(routes.iter().any(|r| r["command"] == "native.trans.status"));
+        assert!(routes.iter().any(|r| r["command"] == "native.trans.layout"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.status"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.run"));
 
         let _ = fs::remove_dir_all(&vault);
     }

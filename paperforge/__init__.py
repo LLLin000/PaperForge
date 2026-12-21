@@ -1,3 +1,3 @@
 """paperforge — PaperForge package."""
 
-__version__ = "2.0.44"
+__version__ = "2.1.0"

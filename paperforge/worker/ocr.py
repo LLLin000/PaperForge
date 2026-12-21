@@ -479,7 +479,12 @@ def resolve_ocr_provider_name(
             from paperforge.config import load_vault_config
 
             vc = load_vault_config(vault)
-            raw = str(vc.get("ocr_provider", "") or "").strip().lower()
+            val = str(vc.get("ocr_provider", "") or "").strip().lower()
+            # The SDK schema default "paddleocr" is materialized into
+            # paperforge.json on init; preserve auto offline native_pdf
+            # fallback for born-digital PDFs when no API token is configured.
+            if val in ("native_pdf", "native", "pdfium", "local_native"):
+                raw = val
         except Exception:  # noqa: BLE001
             raw = ""
     if raw in ("native_pdf", "native", "pdfium", "local_native"):

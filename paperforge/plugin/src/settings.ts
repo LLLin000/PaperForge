@@ -158,10 +158,24 @@ function isConfigMigrationRequiredError(err: unknown): boolean {
 }
 import type {
   AgentPresenceSnapshotDto,
+  KernelStateDto,
   LocalEmbedStatusDto,
   VaultUpgradePlanDto,
   ZoteroDetectDto,
 } from "./client/paperforge-client";
+import {
+  mapLegacyTabToV21Tab,
+  renderKernelStateStrip,
+  renderV21FetchTab,
+  renderV21KernelStorageTab,
+  renderV21OcrEmbedTab,
+  renderV21OverviewTab,
+  renderV21ReadingTransTab,
+  renderV21TopBar,
+  renderV21ZoteroTab,
+  type V21SettingsHost,
+  type V21SettingsTabId,
+} from "./settings-v21-layout";
 import {
   exactDerivedOnlyKeys,
   exactNeedsReOcrKeys,
@@ -323,6 +337,11 @@ const CC_MODULE_SEARCH_ALIASES: Record<string, string> = {
 };
 const CC_NAV_DESTINATIONS: string[] = [
   "overview",
+  "zotero",
+  "ocr_embed",
+  "reading_trans",
+  "fetch",
+  "kernel_storage",
   "module-detail",
   "storage",
   "appearance",
@@ -512,6 +531,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _configMigrationRequired = false;
   private _configMigrating = false;
   private _autoConfigMigrateAttempted = false;
+  private _kernelStateCache: KernelStateDto | null = null;
 
   /** #86: Five operational modules in display order with user-facing names. */
   private _getOverviewModules(): { id: string; label: string }[] {
@@ -630,9 +650,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const root = this.containerEl;
     const tasks: ActiveBackgroundTask[] =
       this.plugin.getActiveBackgroundTasks?.() ?? [];
-    root
-      .querySelector(".pf-cc-topbar-activity .pf-sb-dot")
-      ?.classList.toggle("is-busy", tasks.length > 0);
     const card = root.querySelector<HTMLElement>(
       ".pf-asset-upgrade-card.is-running"
     );
@@ -892,109 +909,146 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       getPendingReleaseNotesVersion?: () => string | null;
       openReleaseNotesModal?: () => void;
     };
-    // --- Topbar ---
-    const topbar = containerEl.createDiv({ cls: "pf-cc-topbar" });
-
-    // Top: Home — present whenever the user is NOT on the Control Center
-    // (module detail, help), so there is always ONE click back to the top.
-    const onOverview =
-      this.activeTab === "overview" && !this._selectedDetailModule;
-    const brandLeft = topbar.createDiv({ cls: "pf-cc-topbar-left" });
-    if (!onOverview) {
-      const homeBtn = brandLeft.createEl("button", {
-        cls: "pf-cc-topbar-home",
-        text: "\u2190 " + (t("nav_home") || "Control center"),
-      });
-      homeBtn.setAttribute("aria-label", t("nav_home") || "Control center");
-      homeBtn.addEventListener("click", () => this._goHome());
-    }
-    brandLeft.createEl("span", {
-      cls: "pf-cc-topbar-brand",
-      text: "PaperForge",
-    });
-    brandLeft.createEl("span", {
-      cls: "pf-cc-topbar-version",
-      text: "v" + (this.plugin.manifest?.version ?? "?"),
-    });
-    const pendingRelVer = pfHost.getPendingReleaseNotesVersion?.();
-    if (pendingRelVer) {
-      const relPill = brandLeft.createEl("button", {
-        cls: "pf-cc-topbar-whatsnew",
-        type: "button",
-        text: t("topbar_whats_new"),
-        attr: { "data-pf-testid": "release-notes-banner-open" },
-      });
-      relPill.addEventListener("click", () => {
-        pfHost.openReleaseNotesModal?.();
-      });
-    }
-    const pfActivityHost = this.plugin as unknown as {
-      toggleActivityCenter?: (anchor?: HTMLElement) => void;
-      getActiveBackgroundTasks?: () => unknown[];
-    };
-    const actTasks = pfActivityHost.getActiveBackgroundTasks?.() ?? [];
-    const actBtn = brandLeft.createEl("button", {
-      cls: "pf-cc-topbar-activity",
-      type: "button",
-      attr: {
-        "data-pf-testid": "cc-open-activity",
-        title:
-          getActiveLang(this.app) === "zh"
-            ? "打开 PaperForge 后台活动中心"
-            : "Open PaperForge Background Activity Center",
-      },
-    });
-    actBtn.createEl("span", {
-      cls: `pf-sb-dot${actTasks.length > 0 ? " is-busy" : ""}`,
-    });
-    actBtn.createEl("span", {
-      text: getActiveLang(this.app) === "zh" ? "后台活动" : "Activity",
-    });
-    actBtn.addEventListener("click", () => {
-      pfActivityHost.toggleActivityCenter?.(actBtn);
-    });
-
-    // Center: 5 focused pages — Overview, Modules, Storage, Appearance, Help
-    const tabCenter = topbar.createDiv({
-      cls: "pf-cc-topbar-center",
-      attr: { role: "tablist" },
-    });
-    const tabs = [
-      { id: "overview", label: t("tab_overview") || "Overview" },
-      { id: "module-detail", label: t("tab_modules") || "Modules" },
-      { id: "storage", label: t("tab_storage") || "Storage" },
-      { id: "appearance", label: t("tab_appearance") || "Appearance" },
-      { id: "help", label: t("tab_help") || "Help" },
-    ];
-    const tabContents: Record<string, HTMLDivElement> = {};
-
-    tabs.forEach((tab) => {
-      const isSelected = tab.id === this.activeTab;
-      const btn = tabCenter.createEl("button", {
-        cls:
-          "pf-cc-topbar-tab" + (isSelected ? " pf-cc-topbar-tab--active" : ""),
-        text: tab.label,
-        attr: {
-          type: "button",
-          role: "tab",
-          "aria-selected": String(isSelected),
-          "data-pf-tab": tab.id,
-        },
-      });
-      btn.addEventListener("click", () => {
-        this._detailReturn = null;
-        this.activeTab = tab.id;
-        if (tab.id === "module-detail" && !this._selectedDetailModule) {
-          this._selectedDetailModule = CC_DEFAULT_DETAIL_MODULE;
+    const isZh = getActiveLang(this.app) === "zh";
+    const activeV21Tab = mapLegacyTabToV21Tab(
+      this.activeTab,
+      this._selectedDetailModule
+    );
+    const v21Host: V21SettingsHost = {
+      isZh,
+      version: this.plugin.manifest?.version ?? "2.1.0",
+      settings: this.plugin.settings,
+      getClient: () => {
+        try {
+          return this.getClient();
+        } catch {
+          return null;
         }
-        if (tab.id === "help") this._attemptedProbes.delete("help");
+      },
+      saveSettings: () => this.plugin.saveSettings(),
+      refresh: () => this.display(),
+      setActiveTab: (tabId: V21SettingsTabId) => {
+        this._detailReturn = null;
+        this.activeTab = tabId;
         this._persistNavMemory();
         this.display();
-      });
-    });
+      },
+      getCachedCollections: () => {
+        const cols = this._zoteroDetectData?.collections ?? [];
+        return cols.map((c) => ({
+          key: String(
+            (c as { key?: string; name?: string }).key ?? c.name ?? ""
+          ),
+          name: String(c.name ?? ""),
+          count:
+            (c as { paper_count?: number; count?: number }).paper_count ??
+            (c as { count?: number }).count,
+          top_level: (c as { top_level?: boolean }).top_level,
+        }));
+      },
+      rescanZotero: () => {
+        this._maybeAutoDetectZotero(true);
+      },
+      pickFolder: (anchor) => this._pickFolderPath(anchor),
+      applyLibraryAndSync: () => {
+        this._applyLibraryConfiguration({
+          autoCompleteOnSuccess: true,
+          stayInPlace: true,
+        });
+      },
+      runManualSync: () => this._runManualSync(),
+      authSetSecret: (kind, value) => this._authSetSecret(kind, value),
+      renderOverviewBody: (el) => this._renderOverviewTab(el),
+      renderAppearanceBody: (el) => this._renderAppearanceTab(el),
+      renderStorageBody: (el) => this._renderStorageTab(el),
+      renderHelpBody: (el) => this._renderHelpTab(el),
+      copyDiagnostic: () => {
+        this._buildAndCopyDiagnostic(this.containerEl);
+      },
+      rebuildVectorIndex: async () => {
+        try {
+          const cli = this.getClient();
+          if (cli && typeof cli.nativeEmbedIndex === "function") {
+            const res = await cli.nativeEmbedIndex({ force: true } as never);
+            if (res) {
+              return {
+                ok: true,
+                message: isZh ? "索引已重建" : "Index rebuilt",
+              };
+            }
+          }
+          if (typeof this.plugin.runMemoryBuild === "function") {
+            await this.plugin.runMemoryBuild();
+            return {
+              ok: true,
+              message: isZh ? "索引重建已启动" : "Index rebuild started",
+            };
+          }
+          return {
+            ok: false,
+            message: isZh ? "索引接口暂不可用" : "Index engine unavailable",
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            message: formatHumanError(err),
+          };
+        }
+      },
+      openUpgradeModal: () => {
+        this._openVeteranUpgradeModal();
+      },
+      hasPendingUpgrade: () => this._isVeteranUpgradePending(),
+      getAgentPlatformChoices: () => {
+        const raw = (
+          this.plugin as unknown as { agentPlatformChoices?: string[] }
+        )?.agentPlatformChoices;
+        return Array.isArray(raw) && raw.length > 0
+          ? raw
+          : Object.keys(AGENT_PLATFORM_LABELS);
+      },
+      getAgentPresenceLabel: () => {
+        const presence = this._getEffectiveAgentPresence();
+        const label = this._getAgentPresenceSentence(presence);
+        const tone =
+          presence.state === "connected" || presence.state === "ready"
+            ? "ok"
+            : presence.state === "configured_idle"
+              ? "idle"
+              : "warn";
+        return { label, tone };
+      },
+      getKernelState: () => this._kernelStateCache,
+      setKernelState: (next) => {
+        this._kernelStateCache = next;
+      },
+      formatConnectionError: (raw, kind) =>
+        formatProviderConnectionError(raw, kind, isZh),
+      isConfigMigrationRequired: () =>
+        this._configMigrationRequired || this._pluginNeedsConfigMigration(),
+    };
 
+    // --- v2.1.0 Topbar: 6 flat segmented tabs (no redundant activity button) ---
+    const topbar = renderV21TopBar(containerEl, v21Host, activeV21Tab);
+    const pendingRelVer = pfHost.getPendingReleaseNotesVersion?.();
+    if (pendingRelVer) {
+      const brandLeft = topbar.querySelector<HTMLElement>(".pf-set-brand");
+      if (brandLeft) {
+        const relPill = brandLeft.createEl("button", {
+          cls: "pf-cc-topbar-whatsnew",
+          type: "button",
+          text: t("topbar_whats_new"),
+          attr: { "data-pf-testid": "release-notes-banner-open" },
+        });
+        relPill.addEventListener("click", () => {
+          pfHost.openReleaseNotesModal?.();
+        });
+      }
+    }
     if (this.activeTab === "overview") {
-      const quickWrap = topbar.createDiv({ cls: "pf-cc-topbar-right" });
+      const quickWrap = topbar.createDiv({
+        cls: "pf-set-topbar-right pf-cc-topbar-right",
+      });
       const quickInput = quickWrap.createEl("input", {
         cls: "pf-cc-quick-filter",
         type: "search",
@@ -1011,26 +1065,34 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       });
     }
 
-    // --- Tab content containers ---
-    tabs.forEach((tab) => {
-      tabContents[tab.id] = containerEl.createDiv({
-        cls:
-          "paperforge-tab-content" +
-          (tab.id === this.activeTab ? " paperforge-tab-content--active" : ""),
-      });
+    // --- 1-line kernel.state Health Strip ---
+    renderKernelStateStrip(containerEl, v21Host);
+
+    // --- Active Tab Content Container ---
+    const contentEl = containerEl.createDiv({
+      cls: "paperforge-tab-content paperforge-tab-content--active",
     });
 
-    // --- Render active tab ---
     if (this.activeTab === "overview") {
-      this._renderOverviewTab(tabContents.overview);
+      renderV21OverviewTab(contentEl, v21Host);
+    } else if (this.activeTab === "zotero") {
+      renderV21ZoteroTab(contentEl, v21Host);
+    } else if (this.activeTab === "ocr_embed") {
+      renderV21OcrEmbedTab(contentEl, v21Host);
+    } else if (this.activeTab === "reading_trans") {
+      renderV21ReadingTransTab(contentEl, v21Host);
+    } else if (this.activeTab === "fetch") {
+      renderV21FetchTab(contentEl, v21Host);
+    } else if (this.activeTab === "kernel_storage") {
+      renderV21KernelStorageTab(contentEl, v21Host);
     } else if (this.activeTab === "module-detail") {
-      this._renderModuleDetailTab(tabContents["module-detail"]);
+      this._renderModuleDetailTab(contentEl);
     } else if (this.activeTab === "storage") {
-      this._renderStorageTab(tabContents.storage);
+      this._renderStorageTab(contentEl);
     } else if (this.activeTab === "appearance") {
-      this._renderAppearanceTab(tabContents.appearance);
+      this._renderAppearanceTab(contentEl);
     } else if (this.activeTab === "help") {
-      this._renderHelpTab(tabContents.help);
+      this._renderHelpTab(contentEl);
     }
 
     // Focus restoration after render (Issue #77)
@@ -13566,7 +13628,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
    *  via child stdin, never argv, env, files, or settings. Returns a
    *  structured result instead of swallowing the failure reason. */
   private async _authSetSecret(
-    kind: "ocr" | "embedding" | "easyscholar",
+    kind: "ocr" | "embedding" | "easyscholar" | "trans",
     value: string,
     _retriedMigration = false
   ): Promise<{ ok: boolean; error?: string; code?: string }> {
@@ -13581,7 +13643,10 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     // passes it through ExecuteOptions.stdin; never argv, env, files, or
     // settings. The transport owns the sanitized env.
     try {
-      const ok = await this.getClient().authSetSecret(kind, value);
+      const ok = await this.getClient().authSetSecret(
+        kind as "ocr" | "embedding" | "easyscholar",
+        value
+      );
       return ok
         ? { ok: true }
         : { ok: false, error: t("settings_save_failed"), code: "save_false" };

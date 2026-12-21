@@ -51,6 +51,9 @@ pub const PROVIDER_TYPES: &[&str] = &["openai_sdk", "requests", "onnx_local"];
 pub const ZOTERO_SOURCE_MODES: &[&str] = &["sqlite", "bbt"];
 pub const DOMAIN_MODES: &[&str] = &["per_collection", "unified"];
 pub const JOURNAL_METRICS_MODES: &[&str] = &["auto", "easyscholar", "local_only"];
+pub const OCR_PROVIDERS: &[&str] = &["paddleocr", "mineru", "native_pdf"];
+pub const MINERU_OCR_MODES: &[&str] = &["auto", "txt", "ocr"];
+pub const TRANS_DEFAULT_VIEWS: &[&str] = &["original", "overlay", "bilingual", "side_by_side"];
 
 pub const FIELD_SPECS: &[FieldSpec] = &[
     FieldSpec {
@@ -327,6 +330,78 @@ pub const FIELD_SPECS: &[FieldSpec] = &[
         choices: JOURNAL_METRICS_MODES,
         writable: true,
         allow_empty: false,
+        vault_relative: false,
+    },
+    FieldSpec {
+        key: "ocr_provider",
+        nested_vault_config: false,
+        value_type: "enum",
+        default_str: "paddleocr",
+        default_bool: None,
+        env_var: Some("PAPERFORGE_OCR_PROVIDER"),
+        choices: OCR_PROVIDERS,
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+    },
+    FieldSpec {
+        key: "mineru_ocr_mode",
+        nested_vault_config: false,
+        value_type: "enum",
+        default_str: "auto",
+        default_bool: None,
+        env_var: Some("MINERU_OCR_MODE"),
+        choices: MINERU_OCR_MODES,
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+    },
+    FieldSpec {
+        key: "trans_default_view",
+        nested_vault_config: false,
+        value_type: "enum",
+        default_str: "original",
+        default_bool: None,
+        env_var: Some("PAPERFORGE_TRANS_DEFAULT_VIEW"),
+        choices: TRANS_DEFAULT_VIEWS,
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+    },
+    FieldSpec {
+        key: "trans_target_lang",
+        nested_vault_config: false,
+        value_type: "string",
+        default_str: "zh",
+        default_bool: None,
+        env_var: Some("PAPERFORGE_TRANS_TARGET_LANG"),
+        choices: &[],
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+    },
+    FieldSpec {
+        key: "fetch_default_collection",
+        nested_vault_config: false,
+        value_type: "string",
+        default_str: "",
+        default_bool: None,
+        env_var: Some("PAPERFORGE_FETCH_DEFAULT_COLLECTION"),
+        choices: &[],
+        writable: true,
+        allow_empty: true,
+        vault_relative: false,
+    },
+    FieldSpec {
+        key: "fetch_unpaywall_email",
+        nested_vault_config: false,
+        value_type: "string",
+        default_str: "",
+        default_bool: None,
+        env_var: Some("UNPAYWALL_EMAIL"),
+        choices: &[],
+        writable: true,
+        allow_empty: true,
         vault_relative: false,
     },
 ];
@@ -1843,6 +1918,92 @@ mod tests {
         let sec_json: Value = serde_json::from_str(&out_sec).unwrap();
         assert_eq!(sec_json["ok"], false);
         assert_eq!(sec_json["error"]["message"], "config.secret_field");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sdk_aligned_canonical_fields_validate_and_roundtrip() {
+        let dir = env::temp_dir().join(format!("pf-cfg-sdk-fields-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let (rc_init, out_init, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "init".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc_init, 0, "{out_init}");
+
+        let expectations: &[(&str, &str, &str, &str)] = &[
+            ("ocr_provider", "enum", "paddleocr", "PAPERFORGE_OCR_PROVIDER"),
+            ("mineru_ocr_mode", "enum", "auto", "MINERU_OCR_MODE"),
+            ("trans_default_view", "enum", "original", "PAPERFORGE_TRANS_DEFAULT_VIEW"),
+            ("trans_target_lang", "string", "zh", "PAPERFORGE_TRANS_TARGET_LANG"),
+            ("fetch_default_collection", "string", "", "PAPERFORGE_FETCH_DEFAULT_COLLECTION"),
+            ("fetch_unpaywall_email", "string", "", "UNPAYWALL_EMAIL"),
+        ];
+        for (key, vtype, default_val, env_name) in expectations {
+            let spec = FIELD_SPECS
+                .iter()
+                .find(|s| s.key == *key)
+                .unwrap_or_else(|| panic!("missing FIELD_SPEC '{key}'"));
+            assert_eq!(spec.value_type, *vtype);
+            assert_eq!(spec.default_str, *default_val);
+            assert_eq!(spec.env_var, Some(*env_name));
+            assert!(!spec.nested_vault_config);
+        }
+
+        // Valid sets
+        for (key, val) in [
+            ("ocr_provider", "mineru"),
+            ("mineru_ocr_mode", "ocr"),
+            ("trans_default_view", "bilingual"),
+            ("trans_target_lang", "en"),
+            ("fetch_default_collection", "MyCollection"),
+            ("fetch_unpaywall_email", "researcher@example.edu"),
+        ] {
+            let (rc, out, _) = try_handle_config_cli(
+                &dir,
+                &["config".into(), "set".into(), key.into(), val.into(), "--json".into()],
+            )
+            .unwrap();
+            assert_eq!(rc, 0, "{key}={val} failed: {out}");
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["data"]["field"]["value"], val);
+        }
+
+        // Invalid enum values rejected
+        for (key, bad) in [
+            ("ocr_provider", "tesseract"),
+            ("mineru_ocr_mode", "hybrid"),
+            ("trans_default_view", "split_invalid"),
+        ] {
+            let (rc, _, _) = try_handle_config_cli(
+                &dir,
+                &["config".into(), "set".into(), key.into(), bad.into(), "--json".into()],
+            )
+            .unwrap();
+            assert_eq!(rc, 1, "{key}={bad} should fail");
+        }
+
+        // Empty allowed for fetch_default_collection and fetch_unpaywall_email
+        for key in ["fetch_default_collection", "fetch_unpaywall_email"] {
+            let (rc, out, _) = try_handle_config_cli(
+                &dir,
+                &["config".into(), "set".into(), key.into(), "".into(), "--json".into()],
+            )
+            .unwrap();
+            assert_eq!(rc, 0, "{key} should allow empty: {out}");
+        }
+
+        // Empty rejected for trans_target_lang
+        let (rc, _, _) = try_handle_config_cli(
+            &dir,
+            &["config".into(), "set".into(), "trans_target_lang".into(), "".into(), "--json".into()],
+        )
+        .unwrap();
+        assert_eq!(rc, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

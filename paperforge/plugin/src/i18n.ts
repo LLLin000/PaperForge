@@ -1919,6 +1919,13 @@ const LANG: Record<string, Record<string, string>> = {
     uikit_scrub_aria_hint:
       "{label}: drag horizontally to adjust (Shift for fine, Ctrl for fast), click to enter exact value",
     uikit_hold_confirmed: "Confirmed",
+    orb_status_ready: "Ready",
+    orb_tool_search: "Search",
+    orb_tool_fetch: "Fetch",
+    orb_tool_queue: "Queue",
+    orb_tool_bilingual: "Bilingual",
+    orb_fetch_title: "Fetch Paper",
+    orb_fetch_submit: "Fetch",
   },
   zh: {
     record_save: "保存研究记录",
@@ -3682,6 +3689,13 @@ const LANG: Record<string, Record<string, string>> = {
     uikit_scrub_aria_hint:
       "{label}: 拖拽横向微调数值（Shift 精细 / Ctrl 快速），点击精确输入",
     uikit_hold_confirmed: "已确认",
+    orb_status_ready: "就绪",
+    orb_tool_search: "检索",
+    orb_tool_fetch: "抓文献",
+    orb_tool_queue: "队列",
+    orb_tool_bilingual: "双语切换",
+    orb_fetch_title: "抓取文献",
+    orb_fetch_submit: "抓取",
   },
 };
 

@@ -9,6 +9,12 @@ import {
   WorkspaceLeaf,
   loadPdfJs,
 } from "obsidian";
+import {
+  LIVE_TRANS_MODES,
+  PdfLiveTranslationController,
+  type LiveTransMode,
+  type TransLayoutClient,
+} from "./pdf-live-translation";
 
 function escapeAnnIdForSelector(id: string): string {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
@@ -406,6 +412,16 @@ export class PaperForgePdfView extends ItemView {
   private _sidebarOpen = true;
   private _sidebarUserToggled = false;
   private _sidebarTab: SidebarTab = "annotations";
+  private _liveTrans = new PdfLiveTranslationController({
+    onModeChange: (mode, prevMode) => {
+      this._handleLiveTransModeChanged(mode, prevMode);
+    },
+  });
+  private _transModeBtns = new Map<LiveTransMode, HTMLButtonElement>();
+  private _sideBySidePaneEl: HTMLElement | null = null;
+  private _altRevealCleanup: (() => void) | null = null;
+  private _unifiedCompanionActive = false;
+  private _preSideBySideSidebarOpen: boolean | null = null;
   private _markupOpen = false;
   private _activeTool: MarkupTool = "select";
   private _shapeSubtype: ShapeSubtype = "arrow";
@@ -1386,6 +1402,11 @@ export class PaperForgePdfView extends ItemView {
       });
       this._wheelContentHandler = null;
     }
+    this._altRevealCleanup?.();
+    this._altRevealCleanup = null;
+    this._liveTrans.destroy();
+    this._transModeBtns.clear();
+    this._sideBySidePaneEl = null;
     if (this._clearAiConfirmTimer) {
       clearTimeout(this._clearAiConfirmTimer);
       this._clearAiConfirmTimer = null;
@@ -1753,6 +1774,17 @@ export class PaperForgePdfView extends ItemView {
     loading.remove();
     this._buildChrome();
     await this._mountPages();
+    this._liveTrans.setPaper(this._state.paperKey);
+    this._liveTrans.attachContainers(
+      this.contentEl,
+      this._pageEls,
+      this._sideBySidePaneEl
+    );
+    this._altRevealCleanup?.();
+    this._altRevealCleanup = this._liveTrans.attachAltKeyListeners(
+      this._domWin()
+    );
+    this._emitReaderStateToCompanion();
     void this._loadTocOutline();
     this._tracePdfDeepLink("mount.ready", {
       totalPages: this._doc?.numPages || ctx.page_count || 1,
@@ -1952,8 +1984,39 @@ export class PaperForgePdfView extends ItemView {
       }
     });
 
-    // Right: Reading Theme + Apple Preview Split Highlight + Markup + AI Layer + Note Split + Search
+    // Right: Live Bilingual 4-Mode Switch + Reading Theme + Apple Preview Split Highlight + Markup + AI Layer + Note Split + Search
     const rightGroup = toolbar.createDiv({ cls: "pf-pdf-toolbar-right" });
+
+    // 2.1.0: Slim 0 ms 4-mode Live Bilingual Segmented Toggle
+    const transToggle = rightGroup.createDiv({
+      cls: "pf-trans-mode-toggle",
+      attr: {
+        "data-pf-testid": "pdf-trans-mode-toggle",
+        role: "tablist",
+        "aria-label": lbl("双语阅读模式", "Bilingual reading mode"),
+      },
+    });
+    this._transModeBtns.clear();
+    const isZhToolbar = t("nav_close") === "关闭";
+    for (const m of LIVE_TRANS_MODES) {
+      const btn = transToggle.createEl("button", {
+        cls: `pf-trans-mode-btn${this._liveTrans.getMode() === m.id ? " is-active" : ""}`,
+        type: "button",
+        text: isZhToolbar ? m.labelZh : m.labelEn,
+        attr: {
+          "data-pf-testid": `pdf-trans-mode-${m.id}`,
+          "data-trans-mode": m.id,
+          role: "tab",
+          "aria-selected":
+            this._liveTrans.getMode() === m.id ? "true" : "false",
+          title: isZhToolbar ? m.labelZh : m.labelEn,
+        },
+      });
+      btn.addEventListener("click", () => {
+        this.setLiveTransMode(m.id);
+      });
+      this._transModeBtns.set(m.id, btn);
+    }
 
     // PDF Reading Theme Toggle (Paper / Sepia / Dark)
     this._themeToggleBtn = rightGroup.createEl("button", {
@@ -2199,6 +2262,10 @@ export class PaperForgePdfView extends ItemView {
     });
 
     this._scrollEl = body.createDiv({ cls: "pf-pdf-scroll" });
+    this._sideBySidePaneEl = body.createDiv({
+      cls: "pf-trans-side-by-side-pane pf-is-hidden",
+      attr: { "data-pf-testid": "pdf-trans-sbs-pane" },
+    });
     if (this._wheelContentHandler && this.contentEl) {
       this.contentEl.removeEventListener("wheel", this._wheelContentHandler, {
         capture: true,
@@ -2278,7 +2345,23 @@ export class PaperForgePdfView extends ItemView {
       }
     });
     const initialWidth = this.contentEl?.clientWidth || 0;
-    if (initialWidth > 0 && initialWidth <= 640 && !this._sidebarUserToggled) {
+    const companionLeaves =
+      (
+        this.app?.workspace as unknown as {
+          getLeavesOfType?: (t: string) => unknown[];
+        }
+      )?.getLeavesOfType?.("paperforge-status") ?? [];
+    this._unifiedCompanionActive =
+      Array.isArray(companionLeaves) && companionLeaves.length > 0;
+    this.contentEl?.toggleClass(
+      "is-unified-companion",
+      this._unifiedCompanionActive
+    );
+    if (
+      !this._sidebarUserToggled &&
+      (this._unifiedCompanionActive ||
+        (initialWidth > 0 && initialWidth <= 640))
+    ) {
       this._sidebarOpen = false;
     }
     this._syncChromeState();
@@ -2683,6 +2766,113 @@ export class PaperForgePdfView extends ItemView {
     const pct = Math.max(0, Math.min(100, (this._currentPage / total) * 100));
     this._progressFillEl.style.width = `${pct.toFixed(2)}%`;
     this._progressFillEl.setAttribute("aria-valuenow", String(Math.round(pct)));
+    this._emitReaderStateToCompanion();
+  }
+
+  public getLiveTransMode(): LiveTransMode {
+    return this._liveTrans.getMode();
+  }
+
+  public getLiveTransController(): PdfLiveTranslationController {
+    return this._liveTrans;
+  }
+
+  public setLiveTransMode(mode: LiveTransMode): void {
+    this._liveTrans.setPaper(this._state.paperKey);
+    this._liveTrans.attachContainers(
+      this.contentEl,
+      this._pageEls,
+      this._sideBySidePaneEl
+    );
+    this._liveTrans.setMode(mode);
+    this._syncTransModeButtons();
+    if (mode !== "original") {
+      void this._prefetchLiveTransPages();
+    }
+  }
+
+  private _syncTransModeButtons(): void {
+    const active = this._liveTrans.getMode();
+    for (const [id, btn] of this._transModeBtns) {
+      const isAct = id === active;
+      btn.classList.toggle("is-active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    }
+  }
+
+  private _handleLiveTransModeChanged(
+    mode: LiveTransMode,
+    prevMode: LiveTransMode
+  ): void {
+    this._syncTransModeButtons();
+    if (mode === "side_by_side" && prevMode !== "side_by_side") {
+      if (this._preSideBySideSidebarOpen === null) {
+        this._preSideBySideSidebarOpen = this._sidebarOpen;
+      }
+      if (this._sidebarOpen) {
+        this._sidebarOpen = false;
+        this._syncChromeState();
+      }
+    } else if (prevMode === "side_by_side" && mode !== "side_by_side") {
+      if (this._preSideBySideSidebarOpen !== null) {
+        this._sidebarOpen = this._preSideBySideSidebarOpen;
+        this._preSideBySideSidebarOpen = null;
+        this._syncChromeState();
+      }
+    }
+    this._emitReaderStateToCompanion();
+  }
+
+  private _prefetchLiveTransPages(): Promise<number[]> {
+    const total = Math.max(
+      1,
+      this._doc?.numPages || this._ctx?.page_count || 1
+    );
+    const client = this.plugin?.getClient?.() as TransLayoutClient | undefined;
+    return this._liveTrans.ensurePagesLoaded(
+      client,
+      [this._currentPage],
+      total
+    );
+  }
+
+  public getReaderBridgeState(): {
+    paperKey: string;
+    page: number;
+    totalPages: number;
+    progressPct: number;
+    transMode: LiveTransMode;
+    annotationCount: number;
+    figureCount: number;
+  } {
+    const total = Math.max(
+      1,
+      this._doc?.numPages || this._ctx?.page_count || 1
+    );
+    return {
+      paperKey: this._state.paperKey,
+      page: this._currentPage,
+      totalPages: total,
+      progressPct: Math.max(
+        0,
+        Math.min(100, (this._currentPage / total) * 100)
+      ),
+      transMode: this._liveTrans.getMode(),
+      annotationCount: this._annotations.length,
+      figureCount: this._boardObjects.length,
+    };
+  }
+
+  private _emitReaderStateToCompanion(): void {
+    const ws = this.app?.workspace as unknown as {
+      trigger?: (name: string, payload?: unknown) => void;
+    };
+    if (typeof ws?.trigger !== "function" || !this._state.paperKey) return;
+    try {
+      ws.trigger("paperforge:pdf-state", this.getReaderBridgeState());
+    } catch {
+      // Non-fatal: standalone or mock workspaces may omit event trigger
+    }
   }
 
   private _setTool(next: MarkupTool): void {
@@ -3413,6 +3603,9 @@ export class PaperForgePdfView extends ItemView {
       }
       this._updateReadingProgress();
       this._highlightActiveThumb();
+      if (this._liveTrans.getMode() !== "original") {
+        void this._prefetchLiveTransPages();
+      }
     }
     return primaryPage;
   }

@@ -1,6 +1,24 @@
 {
   "versions": [
     {
+      "version": "2.1.0",
+      "date": "2026-12-22",
+      "title": "极简 UI 重构 · SDK 设置 · 光环悬浮球 · 四透镜伴读与双语层",
+      "breaking_or_migration": [],
+      "new_features": [
+        "Darkline 极简 6 标签设置（0 !important）与实时状态条",
+        "Precision Halo 悬浮球：进度环、悬停胶囊、搜索与 Chrome 取文",
+        "Base 冻结像素列宽拖拽，避免相邻列抖动",
+        "四透镜伴读与四态 0 ms 实时双语阅读层（保护图表公式）",
+        "对齐 SDK v0.3.0 的 29 字段配置与 trans/fetch 原生桥接"
+      ],
+      "fixes": ["对齐 fetch --jsonl 参数，并修复 trans 缓存快路径（0.46 ms）"],
+      "recommended_actions": [
+        "重载插件并更新守护进程即可使用，无需迁移文献库",
+        "双语与取文需将 trans v0.2.0 / fetch v0.1.3 放入同级或 PATH"
+      ]
+    },
+    {
       "version": "2.0.44",
       "date": "2026-12-21",
       "title": "全量 Rust 内核切换 · 16 个原生 MCP 工具 · 动态 PDFium 渲染 · 1.5.11 升级与实机矩阵修复",

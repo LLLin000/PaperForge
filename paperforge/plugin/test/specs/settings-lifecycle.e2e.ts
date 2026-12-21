@@ -1695,7 +1695,7 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
       };
       const storageTab =
         plugin._settingTab.containerEl.querySelector<HTMLElement>(
-          '.pf-cc-topbar-tab[data-pf-tab="storage"]'
+          '.pf-cc-topbar-tab[data-pf-tab="kernel_storage"]'
         );
       storageTab?.click();
       return Boolean(
@@ -1939,8 +1939,8 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
     expect(reopenedBar).toBe(true);
   });
 
-  // ── S9: 4-tab Settings navigation, Appearance toggle & EN/ZH copy sweep ─
-  it("S9: traverses all 4 Settings tabs in EN and ZH with copy hygiene and Appearance toggle check", async function () {
+  // ── S9: 6-tab Settings navigation, Appearance toggle & EN/ZH copy sweep ─
+  it("S9: traverses all 6 Settings tabs in EN and ZH with copy hygiene and Appearance toggle check", async function () {
     await browser.reloadObsidian({ vault: FRESH_VAULT });
     await dismissModals();
     await browser.executeObsidian(async ({ app }) => {
@@ -1965,7 +1965,14 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
         saveSettings(): Promise<void>;
         _settingTab: { containerEl: HTMLElement; display(): void };
       };
-      const tabIds = ["overview", "module-detail", "appearance", "help"];
+      const tabIds = [
+        "overview",
+        "zotero",
+        "ocr_embed",
+        "reading_trans",
+        "fetch",
+        "kernel_storage",
+      ];
       const visited: string[] = [];
       const badCopies: string[] = [];
       let reduceMotionApplied = false;
@@ -1993,7 +2000,7 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
           ) {
             badCopies.push(`${lang}:${tabId}:placeholder`);
           }
-          if (tabId === "appearance" && lang === "en") {
+          if (tabId === "reading_trans" && lang === "en") {
             const motion = plugin._settingTab.containerEl.querySelector(
               '[data-pf-testid="settings-reduce-motion"]'
             ) as HTMLInputElement | null;
@@ -2015,7 +2022,7 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
       };
     });
 
-    expect(res.visited).toHaveLength(8);
+    expect(res.visited).toHaveLength(12);
     expect(res.badCopies).toEqual([]);
     expect(res.reduceMotionApplied).toBe(true);
     expect(res.errors).toEqual([]);

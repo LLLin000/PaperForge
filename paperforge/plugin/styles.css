@@ -22484,3 +22484,1958 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   transition-duration: 0.01ms;
   animation-duration: 0.01ms;
 }
+
+/* ==========================================================================
+   PaperForge 2.1.0 Minimalist UI
+   Merged from Phase B fragments (zero bang-important).
+   ========================================================================== */
+
+/* --- source: v21-orb-base.css.fragment --- */
+/* ==========================================================================
+   PaperForge 2.1.0 — Base Frozen-Px Column Resize + Precision Halo Orb
+   Temporary CSS fragment merged into paperforge/plugin/styles.css.
+   STRICT RULE: ZERO bang-important declarations anywhere in this file.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   1. Base Table Frozen-Pixel Column Resizing
+   -------------------------------------------------------------------------- */
+.pf-base-table-wrap {
+  position: relative;
+}
+
+.pf-base-table-wrap.is-col-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
+.pf-base-resize-guide {
+  position: absolute;
+  top: 0;
+  width: 2px;
+  background: var(--pf-accent, #7c5cff);
+  pointer-events: none;
+  z-index: 50;
+  box-shadow: 0 0 8px
+    color-mix(in srgb, var(--pf-accent, #7c5cff) 38%, transparent);
+}
+
+.pf-base-resize-pill {
+  position: absolute;
+  top: 4px;
+  transform: translateX(-50%);
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--pf-text, #14151a);
+  color: var(--pf-canvas, #ffffff);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 51;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+  font-variant-numeric: tabular-nums;
+}
+
+.theme-dark .pf-base-resize-pill {
+  background: var(--pf-accent, #9378ff);
+  color: #14151a;
+}
+
+/* --------------------------------------------------------------------------
+   2. Precision Halo Floating Action Orb (38px frosted orb + 42px SVG ring)
+   -------------------------------------------------------------------------- */
+.pf-orb-root {
+  position: fixed;
+  right: 20px;
+  bottom: 36px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  pointer-events: none;
+  font-family: var(--font-interface, "Inter", system-ui, sans-serif);
+}
+
+.pf-orb-anchor {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+}
+
+.pf-orb-halo-svg {
+  position: absolute;
+  inset: 0;
+  width: 42px;
+  height: 42px;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.pf-orb-halo-idle {
+  stroke: var(--pf-border-strong, rgba(0, 0, 0, 0.14));
+  stroke-width: 1;
+  opacity: 0.25;
+  animation: pf-orb-breathe 3.6s ease-in-out infinite;
+}
+
+.pf-orb-root.is-busy .pf-orb-halo-idle {
+  opacity: 0;
+  animation: none;
+}
+
+.pf-orb-halo-track {
+  stroke: var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+  stroke-width: 2;
+  opacity: 0;
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-orb-root.is-busy .pf-orb-halo-track {
+  opacity: 1;
+}
+
+.pf-orb-halo-arc {
+  stroke-width: 2;
+  opacity: 0;
+  transition:
+    stroke-dashoffset 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-orb-root.is-busy .pf-orb-halo-arc {
+  opacity: 1;
+}
+
+.pf-orb-root.is-indeterminate .pf-orb-halo-arc {
+  stroke-dasharray: 28 92;
+  animation: pf-orb-spin 1.15s linear infinite;
+  transform-origin: 21px 21px;
+}
+
+.pf-orb-halo-tip {
+  fill: var(--pf-accent, #7c5cff);
+  opacity: 0;
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  filter: drop-shadow(
+    0 0 4px color-mix(in srgb, var(--pf-accent, #7c5cff) 65%, transparent)
+  );
+}
+
+.pf-orb-halo-tip.is-visible {
+  opacity: 1;
+}
+
+.pf-orb-ripple {
+  stroke: var(--pf-success, #23784a);
+  stroke-width: 2;
+  opacity: 0;
+  transform-origin: 21px 21px;
+}
+
+.pf-orb-root.is-complete-ripple .pf-orb-ripple {
+  animation: pf-orb-emerald-ripple 600ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.pf-orb-btn {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 9999px;
+  border: 1px solid var(--pf-border-strong, rgba(0, 0, 0, 0.14));
+  background: color-mix(in srgb, var(--pf-surface, #f7f7f8) 82%, transparent);
+  backdrop-filter: blur(18px) saturate(1.4);
+  color: var(--pf-text, #14151a);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow:
+    0 6px 20px rgba(0, 0, 0, 0.1),
+    0 1px 3px rgba(0, 0, 0, 0.06);
+  transition:
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-no-glass .pf-orb-btn {
+  background: var(--pf-surface, #f7f7f8);
+  backdrop-filter: none;
+}
+
+.pf-orb-btn:hover {
+  border-color: var(--pf-accent, #7c5cff);
+  background: var(--pf-surface, #f7f7f8);
+}
+
+.pf-orb-btn:active {
+  transform: scale(0.95);
+}
+
+.pf-orb-btn:focus-visible {
+  outline: 2px solid var(--pf-accent, #7c5cff);
+  outline-offset: 2px;
+}
+
+.pf-orb-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    transform 220ms cubic-bezier(0.34, 1.36, 0.64, 1),
+    opacity 120ms ease;
+}
+
+.pf-orb-root.is-open .pf-orb-icon {
+  transform: rotate(90deg);
+}
+
+.pf-orb-pct {
+  position: absolute;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--pf-accent, #7c5cff);
+  opacity: 0;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-orb-pct.is-visible {
+  opacity: 1;
+}
+
+.pf-orb-root.is-busy:not(.is-open) .pf-orb-pct.is-visible ~ .pf-orb-icon,
+.pf-orb-root.is-busy:not(.is-open):has(.pf-orb-pct.is-visible) .pf-orb-icon {
+  opacity: 0;
+}
+
+.pf-orb-status-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--pf-canvas, #ffffff);
+  background: var(--pf-success, #23784a);
+}
+
+.pf-orb-status-dot[data-tone="active"],
+.pf-orb-peek-dot[data-tone="active"],
+.pf-orb-row-dot[data-tone="active"] {
+  background: var(--pf-accent, #7c5cff);
+}
+
+.pf-orb-status-dot[data-tone="warning"],
+.pf-orb-peek-dot[data-tone="warning"],
+.pf-orb-chrome-dot[data-tone="warning"],
+.pf-orb-row-dot[data-tone="warning"] {
+  background: var(--pf-warning, #9a6700);
+}
+
+.pf-orb-status-dot[data-tone="error"],
+.pf-orb-peek-dot[data-tone="error"],
+.pf-orb-row-dot[data-tone="error"] {
+  background: var(--pf-danger, #c4383b);
+}
+
+.pf-orb-status-dot[data-tone="ready"],
+.pf-orb-peek-dot[data-tone="ready"],
+.pf-orb-chrome-dot[data-tone="ready"],
+.pf-orb-row-dot[data-tone="ready"] {
+  background: var(--pf-success, #23784a);
+}
+
+/* --------------------------------------------------------------------------
+   3. Hover Peek Pill (glides LEFT of the orb)
+   -------------------------------------------------------------------------- */
+.pf-orb-hover-peek {
+  position: absolute;
+  right: 50px;
+  bottom: 5px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--pf-border-strong, rgba(0, 0, 0, 0.14));
+  background: color-mix(in srgb, var(--pf-surface, #f7f7f8) 90%, transparent);
+  backdrop-filter: blur(18px) saturate(1.4);
+  color: var(--pf-text, #14151a);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.09);
+  opacity: 0;
+  transform: translateX(8px);
+  pointer-events: none;
+  transition:
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-orb-hover-peek.is-peeking {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+.pf-orb-peek-dot,
+.pf-orb-chrome-dot,
+.pf-orb-row-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  background: var(--pf-text-subtle, #666d7d);
+}
+
+/* --------------------------------------------------------------------------
+   4. Click Fan-Out Menu (staggers UPWARD)
+   -------------------------------------------------------------------------- */
+.pf-orb-fanout {
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: flex-end;
+  gap: 8px;
+  margin-bottom: 10px;
+  pointer-events: none;
+}
+
+.pf-orb-root.is-open .pf-orb-fanout {
+  pointer-events: auto;
+}
+
+.pf-orb-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  opacity: 0;
+  transform: translateY(10px) scale(0.92);
+  pointer-events: none;
+  transition:
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 260ms cubic-bezier(0.34, 1.36, 0.64, 1);
+  transition-delay: calc(var(--pf-orb-stagger-idx, 0) * 28ms);
+}
+
+.pf-orb-root.is-open .pf-orb-tool-btn {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.pf-orb-tool-tip {
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+  background: var(--pf-surface, #f7f7f8);
+  color: var(--pf-text, #14151a);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08);
+}
+
+.pf-orb-tool-circle {
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  border: 1px solid var(--pf-border-strong, rgba(0, 0, 0, 0.14));
+  background: var(--pf-surface, #f7f7f8);
+  color: var(--pf-text, #14151a);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.09);
+  transition:
+    border-color 120ms ease,
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+.pf-orb-tool-btn:hover .pf-orb-tool-circle,
+.pf-orb-tool-btn.is-active .pf-orb-tool-circle {
+  border-color: var(--pf-accent, #7c5cff);
+  color: var(--pf-accent, #7c5cff);
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.1));
+}
+
+.pf-orb-tool-btn:focus-visible .pf-orb-tool-circle {
+  outline: 2px solid var(--pf-accent, #7c5cff);
+  outline-offset: 2px;
+}
+
+/* --------------------------------------------------------------------------
+   5. Popovers (Fetch / Queue / Search — glides LEFT of Orb, zero card nesting)
+   -------------------------------------------------------------------------- */
+.pf-orb-popover {
+  position: absolute;
+  right: 52px;
+  bottom: 0;
+  z-index: 90;
+  width: 360px;
+  max-width: calc(100vw - 84px);
+  max-height: min(520px, 70vh);
+  overflow-y: auto;
+  border-radius: 10px;
+  border: 1px solid var(--pf-border-strong, rgba(0, 0, 0, 0.14));
+  background: color-mix(in srgb, var(--pf-surface, #f7f7f8) 94%, transparent);
+  backdrop-filter: blur(18px) saturate(1.4);
+  color: var(--pf-text, #14151a);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+  pointer-events: auto;
+}
+
+.pf-no-glass .pf-orb-popover,
+.pf-no-glass .pf-orb-hover-peek {
+  background: var(--pf-surface, #f7f7f8);
+  backdrop-filter: none;
+}
+
+.pf-orb-drawer {
+  display: flex;
+  flex-direction: column;
+}
+
+.pf-orb-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+}
+
+.pf-orb-drawer-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--pf-text, #14151a);
+}
+
+.pf-orb-chrome-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--pf-text-muted, #525766);
+}
+
+.pf-orb-fetch-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+}
+
+.pf-orb-fetch-input-row.is-dragover {
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.1));
+}
+
+.pf-orb-fetch-input {
+  flex: 1;
+  min-height: 32px;
+  max-height: 84px;
+  resize: vertical;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+  background: var(--pf-canvas, #ffffff);
+  color: var(--pf-text, #14151a);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.pf-orb-fetch-input:focus {
+  outline: none;
+  border-color: var(--pf-accent, #7c5cff);
+}
+
+.pf-orb-fetch-submit {
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--pf-accent, #7c5cff);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pf-orb-fetch-submit:active {
+  transform: scale(0.97);
+}
+
+.pf-orb-fetch-col-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+}
+
+.pf-orb-fetch-col-label {
+  font-size: 12px;
+  color: var(--pf-text-muted, #525766);
+  white-space: nowrap;
+}
+
+.pf-orb-fetch-col-select {
+  max-width: 210px;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+  background: var(--pf-canvas, #ffffff);
+  color: var(--pf-text, #14151a);
+  font-size: 12px;
+}
+
+.pf-orb-fetch-queue {
+  display: flex;
+  flex-direction: column;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.pf-orb-fetch-row {
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pf-orb-fetch-row:last-child {
+  border-bottom: 0;
+}
+
+.pf-orb-fetch-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pf-orb-fetch-row-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--pf-text, #14151a);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-orb-fetch-row-source {
+  font-size: 11.5px;
+  color: var(--pf-text-subtle, #666d7d);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pf-orb-fetch-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--pf-text-muted, #525766);
+}
+
+.pf-orb-inline-link {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--pf-accent, #7c5cff);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pf-orb-inline-link:hover {
+  text-decoration: underline;
+}
+
+.pf-orb-search-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+}
+
+.pf-orb-search-icon {
+  color: var(--pf-text-subtle, #666d7d);
+  display: inline-flex;
+}
+
+.pf-orb-search-input {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--pf-text, #14151a);
+  font-size: 13px;
+  outline: none;
+}
+
+.pf-orb-search-meta {
+  font-size: 11.5px;
+  color: var(--pf-text-subtle, #666d7d);
+  white-space: nowrap;
+}
+
+.pf-orb-search-results {
+  display: flex;
+  flex-direction: column;
+  max-height: 340px;
+  overflow-y: auto;
+}
+
+.pf-orb-search-hit {
+  padding: 9px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pf-orb-search-hit:hover {
+  background: var(--pf-elevated, #efeff1);
+}
+
+.pf-orb-search-hit-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pf-orb-search-hit-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--pf-text, #14151a);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-orb-search-hit-page {
+  font-size: 11.5px;
+  color: var(--pf-text-subtle, #666d7d);
+  flex-shrink: 0;
+}
+
+.pf-orb-search-hit-snippet {
+  font-size: 12px;
+  color: var(--pf-text-muted, #525766);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-orb-empty {
+  padding: 18px 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--pf-text-subtle, #666d7d);
+}
+
+/* --------------------------------------------------------------------------
+   6. Animations, Reduced Motion & Narrow Viewports
+   -------------------------------------------------------------------------- */
+@keyframes pf-orb-breathe {
+  0%,
+  100% {
+    opacity: 0.18;
+  }
+  50% {
+    opacity: 0.36;
+  }
+}
+
+@keyframes pf-orb-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pf-orb-emerald-ripple {
+  0% {
+    opacity: 0.72;
+    transform: scale(1);
+    stroke-width: 2.2;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.48);
+    stroke-width: 0.6;
+  }
+}
+
+.pf-reduce-motion .pf-orb-halo-idle,
+.pf-reduce-motion .pf-orb-root.is-complete-ripple .pf-orb-ripple,
+.pf-reduce-motion .pf-orb-root.is-indeterminate .pf-orb-halo-arc {
+  animation: none;
+}
+
+.pf-reduce-motion .pf-orb-tool-btn,
+.pf-reduce-motion .pf-orb-hover-peek,
+.pf-reduce-motion .pf-orb-halo-arc,
+.pf-reduce-motion .pf-orb-icon {
+  transition-duration: 0ms;
+  transition-delay: 0ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-orb-halo-idle,
+  .pf-orb-root.is-complete-ripple .pf-orb-ripple,
+  .pf-orb-root.is-indeterminate .pf-orb-halo-arc {
+    animation: none;
+  }
+
+  .pf-orb-tool-btn,
+  .pf-orb-hover-peek,
+  .pf-orb-halo-arc,
+  .pf-orb-icon {
+    transition-duration: 0ms;
+    transition-delay: 0ms;
+  }
+}
+
+@media (max-width: 640px) {
+  .pf-orb-root {
+    right: 12px;
+    bottom: 24px;
+  }
+
+  .pf-orb-hover-peek {
+    display: none;
+  }
+
+  .pf-orb-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: 74px;
+    width: auto;
+    max-width: none;
+  }
+}
+
+/* --- source: v21-settings.css.fragment --- */
+/* PaperForge 2.1.0 — Minimalist Hairline Settings Fragment (Darkline / Linear)
+ * No forced overrides. Zero card-in-card nesting. Uses existing --pf-* tokens.
+ */
+
+.pf-settings-scope .pf-set-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  color: var(--pf-text, var(--text-normal));
+  font-family:
+    "Inter", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui,
+    sans-serif;
+}
+
+/* ── Top Header & 6 Flat Segmented Tabs ── */
+
+.pf-settings-scope .pf-set-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0 10px;
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.08)));
+  flex-wrap: nowrap;
+}
+
+.pf-settings-scope .pf-set-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.pf-settings-scope .pf-set-brand-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-settings-scope .pf-set-brand-ver {
+  font-size: 12px;
+  color: var(--pf-text-subtle, var(--text-muted));
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-settings-scope .pf-set-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 4px;
+}
+
+.pf-settings-scope .pf-set-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.pf-settings-scope .pf-set-tab {
+  position: relative;
+  appearance: none;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 7px 10px;
+  border-radius: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-settings-scope .pf-set-tab:hover {
+  color: var(--pf-text, var(--text-normal));
+  background: var(--pf-elevated, var(--background-modifier-hover));
+}
+
+.pf-settings-scope .pf-set-tab.pf-cc-topbar-tab--active,
+.pf-settings-scope .pf-set-tab[aria-selected="true"] {
+  color: var(--pf-text, var(--text-normal));
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.1));
+}
+
+.pf-settings-scope .pf-set-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--pf-accent, #7c5cff);
+}
+
+.pf-settings-scope .pf-set-topbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* ── 1-Line kernel.state Health Strip ── */
+
+.pf-settings-scope .pf-set-kernel-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.08)));
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-settings-scope .pf-set-kernel-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.pf-settings-scope .pf-set-kernel-sep {
+  color: var(--pf-border-strong, rgba(128, 128, 128, 0.35));
+  user-select: none;
+}
+
+.pf-settings-scope .pf-set-kernel-pill {
+  color: var(--pf-text, var(--text-normal));
+  font-weight: 500;
+}
+
+/* ── Micro Status Dots (Geometry-as-State) ── */
+
+.pf-settings-scope .pf-set-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  background: var(--pf-text-subtle, #666d7d);
+}
+
+.pf-settings-scope .pf-set-dot.is-ok {
+  background: var(--pf-success, #23784a);
+}
+
+.pf-settings-scope .pf-set-dot.is-warn {
+  background: var(--pf-warning, #9a6700);
+}
+
+.pf-settings-scope .pf-set-dot.is-err {
+  background: var(--pf-danger, #c4383b);
+}
+
+.pf-settings-scope .pf-set-dot.is-accent {
+  background: var(--pf-accent, #7c5cff);
+}
+
+.pf-settings-scope .pf-set-dot.is-idle {
+  background: var(--pf-border-strong, rgba(128, 128, 128, 0.45));
+}
+
+/* ── Flat Sections & Hairline-Divided Rows (Zero Nested Boxes) ── */
+
+.pf-settings-scope .pf-set-panel {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 0 28px;
+}
+
+.pf-settings-scope .pf-set-section {
+  display: flex;
+  flex-direction: column;
+  margin-top: 22px;
+}
+
+.pf-settings-scope .pf-set-section:first-child {
+  margin-top: 12px;
+}
+
+.pf-settings-scope .pf-set-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.08)));
+}
+
+.pf-settings-scope .pf-set-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--pf-text-subtle, var(--text-muted));
+}
+
+.pf-settings-scope .pf-set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 48px;
+  padding: 12px 0;
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.08)));
+}
+
+.pf-settings-scope .pf-set-row.is-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.pf-settings-scope .pf-set-row-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.pf-settings-scope .pf-set-row-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-settings-scope .pf-set-row-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-settings-scope .pf-set-row-ctrl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 0 0 auto;
+  max-width: 60%;
+  flex-wrap: wrap;
+}
+
+.pf-settings-scope .pf-set-row.is-stacked .pf-set-row-ctrl {
+  max-width: 100%;
+  justify-content: flex-start;
+}
+
+/* ── Inline Status Slot (aria-live, zero double-toast) ── */
+
+.pf-settings-scope .pf-set-inline-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-settings-scope .pf-set-inline-status.is-ok {
+  color: var(--pf-success, #23784a);
+}
+
+.pf-settings-scope .pf-set-inline-status.is-warn {
+  color: var(--pf-warning, #9a6700);
+}
+
+.pf-settings-scope .pf-set-inline-status.is-err {
+  color: var(--pf-danger, #c4383b);
+}
+
+/* ── Flat Segmented Control ── */
+
+.pf-settings-scope .pf-set-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  gap: 2px;
+}
+
+.pf-settings-scope .pf-set-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 6px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-settings-scope .pf-set-seg-btn:hover {
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-settings-scope .pf-set-seg-btn.is-active,
+.pf-settings-scope .pf-set-seg-btn[aria-pressed="true"] {
+  background: var(--pf-canvas, var(--background-primary));
+  color: var(--pf-text, var(--text-normal));
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+/* ── Inputs, Selects & Buttons ── */
+
+.pf-settings-scope .pf-set-input,
+.pf-settings-scope .pf-set-select {
+  height: 30px;
+  min-width: 190px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.12)));
+  background: var(--pf-surface, var(--background-secondary));
+  color: var(--pf-text, var(--text-normal));
+  font-size: 12.5px;
+  box-shadow: none;
+}
+
+.pf-settings-scope .pf-set-input.is-mono {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 12px;
+}
+
+.pf-settings-scope .pf-set-input.is-key {
+  min-width: 180px;
+  max-width: 240px;
+}
+
+.pf-settings-scope .pf-set-input:focus,
+.pf-settings-scope .pf-set-select:focus {
+  outline: none;
+  border-color: var(--pf-accent, #7c5cff);
+}
+
+.pf-settings-scope .pf-set-btn {
+  appearance: none;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.12)));
+  background: var(--pf-surface, var(--background-secondary));
+  color: var(--pf-text, var(--text-normal));
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: none;
+  transition:
+    background-color 100ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 100ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-settings-scope .pf-set-btn:hover:not(:disabled) {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  border-color: var(--pf-border-strong, rgba(128, 128, 128, 0.35));
+}
+
+.pf-settings-scope .pf-set-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.pf-settings-scope .pf-set-btn.is-primary {
+  background: var(--pf-accent, #7c5cff);
+  border-color: var(--pf-accent, #7c5cff);
+  color: var(--pf-accent-fg, #ffffff);
+}
+
+.pf-settings-scope .pf-set-btn.is-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.pf-settings-scope .pf-set-btn.is-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  padding: 0 6px;
+}
+
+.pf-settings-scope .pf-set-btn.is-ghost:hover:not(:disabled) {
+  color: var(--pf-text, var(--text-normal));
+  background: var(--pf-elevated, var(--background-modifier-hover));
+}
+
+/* ── Minimal Preset Chips & Swatches ── */
+
+.pf-settings-scope .pf-set-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pf-settings-scope .pf-set-chip {
+  appearance: none;
+  border: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.1)));
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 12px;
+  padding: 3px 8px;
+  border-radius: 9999px;
+  cursor: pointer;
+}
+
+.pf-settings-scope .pf-set-chip.is-active,
+.pf-settings-scope .pf-set-chip:hover {
+  color: var(--pf-text, var(--text-normal));
+  border-color: var(--pf-accent, #7c5cff);
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.1));
+}
+
+.pf-settings-scope .pf-set-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pf-settings-scope .pf-set-swatch {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  padding: 0;
+  cursor: pointer;
+  background: var(--pf-swatch-color, #f4d35e);
+  box-shadow: 0 0 0 1px var(--pf-border-subtle, rgba(0, 0, 0, 0.16));
+}
+
+.pf-settings-scope .pf-set-swatch.is-active {
+  border-color: var(--pf-canvas, #ffffff);
+  box-shadow: 0 0 0 2px var(--pf-accent, #7c5cff);
+}
+
+.pf-settings-scope .pf-set-swatch[data-color="yellow"] {
+  background: #f4d35e;
+}
+.pf-settings-scope .pf-set-swatch[data-color="green"] {
+  background: #6fd4a0;
+}
+.pf-settings-scope .pf-set-swatch[data-color="blue"] {
+  background: #68a4f7;
+}
+.pf-settings-scope .pf-set-swatch[data-color="pink"] {
+  background: #ef91b6;
+}
+.pf-settings-scope .pf-set-swatch[data-color="purple"] {
+  background: #a58bff;
+}
+
+/* ── Collapsible Hairline Disclosure ── */
+
+.pf-settings-scope .pf-set-disclosure {
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.08)));
+}
+
+.pf-settings-scope .pf-set-disclosure > summary {
+  list-style: none;
+  padding: 11px 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--pf-text-muted, var(--text-muted));
+  cursor: pointer;
+  user-select: none;
+}
+
+.pf-settings-scope .pf-set-disclosure > summary:hover {
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-settings-scope .pf-set-disclosure-body {
+  padding: 0 0 12px;
+}
+
+.pf-settings-scope .pf-set-disclosure-body .pf-set-row:last-child {
+  border-bottom: none;
+}
+
+/* ── Zotero Collection Checkbox List ── */
+
+.pf-settings-scope .pf-set-col-list {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-height: 220px;
+  overflow-y: auto;
+  border-top: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.08)));
+}
+
+.pf-settings-scope .pf-set-col-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 2px;
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.06)));
+  font-size: 12.5px;
+  color: var(--pf-text, var(--text-normal));
+  cursor: pointer;
+}
+
+.pf-settings-scope .pf-set-col-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pf-settings-scope .pf-set-col-count {
+  font-size: 12px;
+  color: var(--pf-text-subtle, var(--text-muted));
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Quiet Hairline Notice Row ── */
+
+.pf-settings-scope .pf-set-note {
+  padding: 9px 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--pf-text-muted, var(--text-muted));
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--pf-border, rgba(0, 0, 0, 0.08)));
+}
+
+/* ── Responsive Narrow Viewport (< 720px) ── */
+
+@media (max-width: 720px) {
+  .pf-settings-scope .pf-set-topbar {
+    flex-wrap: wrap;
+  }
+
+  .pf-settings-scope .pf-set-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .pf-settings-scope .pf-set-row-ctrl {
+    max-width: 100%;
+    justify-content: flex-start;
+  }
+
+  .pf-settings-scope .pf-set-input,
+  .pf-settings-scope .pf-set-select {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-settings-scope .pf-set-tab,
+  .pf-settings-scope .pf-set-seg-btn,
+  .pf-settings-scope .pf-set-btn {
+    transition: none;
+  }
+}
+
+/* --- source: v21-reader-sidebar.css.fragment --- */
+/* PaperForge 2.1.0 — Phase B Track 3 CSS fragment
+ * Unified Reader, Live Bilingual Layer & Minimalist Companion Sidebar
+ * Contract: zero bang-important overrides.
+ */
+
+/* ── Live Bilingual Mode Segmented Control in Slim PDF Toolbar ── */
+.pf-trans-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  border: 1px solid var(--pf-border-subtle, var(--background-modifier-border));
+}
+
+.pf-trans-mode-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-trans-mode-btn:hover {
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-trans-mode-btn.is-active {
+  background: var(--pf-canvas, var(--background-primary));
+  color: var(--pf-accent, var(--interactive-accent));
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+/* ── Live Overlay Layer (0 ms Alt Reveal + Preserve Figures/Equations) ── */
+.pf-trans-overlay-layer,
+.pf-trans-anchor-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.pf-trans-overlay-block {
+  position: absolute;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding: 2px 3px;
+  line-height: 1.32;
+  color: var(--pf-text, #14151a);
+  background: var(--pf-canvas, rgba(255, 255, 255, 0.96));
+  border-radius: 2px;
+  pointer-events: auto;
+  cursor: default;
+  transition:
+    opacity 80ms ease,
+    box-shadow 100ms ease;
+}
+
+.pf-trans-overlay-block:hover,
+.pf-trans-overlay-block.is-cross-active {
+  box-shadow: 0 0 0 1px var(--pf-accent, #7c5cff);
+  z-index: 8;
+}
+
+[data-alt-reveal="true"] .pf-trans-overlay-block,
+.is-alt-reveal .pf-trans-overlay-block {
+  opacity: 0.06;
+}
+
+/* ── Bilingual Inline Companion Cards ── */
+.pf-trans-bilingual-layer {
+  position: relative;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 12px 14px 16px;
+  margin-top: 8px;
+  border-top: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+  background: var(--pf-surface, var(--background-secondary));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pf-trans-bilingual-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-text-subtle, var(--text-faint));
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-trans-bilingual-card {
+  padding: 8px 10px;
+  border-left: 2px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+  background: var(--pf-canvas, var(--background-primary));
+  border-radius: 4px;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+.pf-trans-bilingual-card.is-cross-active,
+.pf-trans-bilingual-card:hover {
+  border-left-color: var(--pf-accent, #7c5cff);
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.08));
+}
+
+.pf-trans-bilingual-src {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--pf-text-muted, var(--text-muted));
+  margin-bottom: 4px;
+}
+
+.pf-trans-bilingual-dst {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--pf-text, var(--text-normal));
+}
+
+/* ── Side-by-Side Synced Translation Stream ── */
+.pf-trans-source-anchor {
+  position: absolute;
+  border-radius: 2px;
+  pointer-events: auto;
+  background: transparent;
+  transition:
+    background-color 100ms ease,
+    box-shadow 100ms ease;
+}
+
+.pf-trans-source-anchor.is-cross-active,
+.pf-trans-source-anchor:hover {
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.14));
+  box-shadow: 0 0 0 1px var(--pf-accent, #7c5cff);
+}
+
+.pf-trans-side-by-side-pane {
+  width: 46%;
+  min-width: 280px;
+  max-width: 560px;
+  height: 100%;
+  overflow-y: auto;
+  border-left: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+  background: var(--pf-surface, var(--background-secondary));
+  display: flex;
+  flex-direction: column;
+}
+
+.pf-trans-sbs-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 8px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-text-muted, var(--text-muted));
+  background: var(--pf-surface, var(--background-secondary));
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+}
+
+.pf-trans-sbs-stream {
+  padding: 12px 14px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.pf-trans-sbs-page-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-text-subtle, var(--text-faint));
+  padding-bottom: 4px;
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+  margin-bottom: 8px;
+}
+
+.pf-trans-sbs-block {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--pf-text, var(--text-normal));
+  padding: 6px 8px;
+  border-left: 2px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+  transition:
+    border-color 100ms ease,
+    background-color 100ms ease;
+}
+
+.pf-trans-sbs-block:hover,
+.pf-trans-sbs-block.is-cross-active {
+  border-left-color: var(--pf-accent, #7c5cff);
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.1));
+}
+
+.pf-trans-sbs-empty {
+  padding: 20px 10px;
+  font-size: 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+  text-align: center;
+}
+
+/* ── Unified Companion Sidebar: Paper Pulse Strip + Single-Focus Lenses ── */
+.pf-companion-pulse-strip {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  background: var(--pf-surface, var(--background-secondary));
+  padding-bottom: 8px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+}
+
+.pf-companion-pulse-track {
+  width: 100%;
+  height: 2px;
+  background: var(--pf-border-subtle, var(--background-modifier-border));
+  border-radius: 1px;
+  overflow: hidden;
+  margin-bottom: 8px;
+}
+
+.pf-companion-pulse-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--pf-accent, #7c5cff);
+  transition: width 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-companion-lens-chips {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.pf-companion-lens-chip {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.pf-companion-lens-chip:hover {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-companion-lens-chip.is-active {
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.12));
+  color: var(--pf-accent, #7c5cff);
+  font-weight: 600;
+}
+
+.pf-companion-lens-count {
+  font-size: 11px;
+  opacity: 0.78;
+}
+
+.pf-companion-lens-panel.pf-is-hidden {
+  display: none;
+}
+
+/* ── Auto-Yield Compact State during Side-by-Side Translation ── */
+.pf-companion-yield-bar {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border-radius: 6px;
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  font-size: 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.paperforge-paper-view.is-auto-yield .pf-companion-yield-bar {
+  display: flex;
+}
+
+.paperforge-paper-view.is-auto-yield .pf-companion-lens-body,
+.paperforge-paper-view.is-auto-yield .paperforge-status-strip {
+  display: none;
+}
+
+/* ── Figure Leftward Floating Zoom Peek ── */
+.pf-companion-fig-zoom-peek {
+  position: fixed;
+  z-index: 60;
+  width: 380px;
+  max-width: 44vw;
+  max-height: 70vh;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--pf-border-strong, var(--background-modifier-border));
+  background: var(--pf-surface, var(--background-secondary));
+  backdrop-filter: blur(18px) saturate(1.4);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.24);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pf-companion-fig-zoom-peek img {
+  width: 100%;
+  max-height: 52vh;
+  object-fit: contain;
+  border-radius: 6px;
+  background: var(--pf-canvas, var(--background-primary));
+}
+
+.pf-companion-fig-zoom-caption {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-companion-fig-zoom-hint {
+  font-size: 11px;
+  color: var(--pf-text-subtle, var(--text-faint));
+}
+
+/* ── Companion Annotations Lens: 3px Left Color Bar + Hover Micro-Actions ── */
+.pf-companion-ann-filter {
+  display: inline-flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.pf-companion-ann-item {
+  position: relative;
+  padding: 8px 8px 8px 10px;
+  border-left: 3px solid var(--pf-ann-bar-color, #eab308);
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+  cursor: pointer;
+  transition: background-color 100ms ease;
+}
+
+.pf-companion-ann-item:hover {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+}
+
+.pf-companion-ann-item[data-ann-color="yellow"] {
+  --pf-ann-bar-color: #eab308;
+}
+.pf-companion-ann-item[data-ann-color="green"] {
+  --pf-ann-bar-color: #22c55e;
+}
+.pf-companion-ann-item[data-ann-color="blue"] {
+  --pf-ann-bar-color: #3b82f6;
+}
+.pf-companion-ann-item[data-ann-color="pink"] {
+  --pf-ann-bar-color: #ec4899;
+}
+.pf-companion-ann-item[data-ann-color="red"] {
+  --pf-ann-bar-color: #ef4444;
+}
+.pf-companion-ann-item[data-ann-color="purple"] {
+  --pf-ann-bar-color: #8b5cf6;
+}
+
+.pf-companion-ann-quote {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--pf-text, var(--text-normal));
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.pf-companion-ann-note {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--pf-text-muted, var(--text-muted));
+  margin-top: 3px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.pf-companion-ann-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--pf-text-subtle, var(--text-faint));
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-companion-ann-actions {
+  display: inline-flex;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+
+.pf-companion-ann-item:hover .pf-companion-ann-actions,
+.pf-companion-ann-item:focus-within .pf-companion-ann-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.pf-companion-ann-action-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 11px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.pf-companion-ann-action-btn:hover {
+  background: var(--pf-canvas, var(--background-primary));
+  color: var(--pf-accent, #7c5cff);
+}
+
+/* ── Companion Outline Lens: Active-Page Highlight Dot ── */
+.pf-companion-outline-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  appearance: none;
+  border: 0;
+  border-left: 2px solid transparent;
+  background: transparent;
+  text-align: left;
+  padding: 5px 6px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--pf-text-muted, var(--text-muted));
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.pf-companion-outline-row:hover {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-companion-outline-row.is-active-page {
+  border-left-color: var(--pf-accent, #7c5cff);
+  color: var(--pf-text, var(--text-normal));
+  font-weight: 500;
+}
+
+.pf-companion-outline-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+  background: transparent;
+}
+
+.pf-companion-outline-row.is-active-page .pf-companion-outline-dot {
+  background: var(--pf-accent, #7c5cff);
+}
+
+.pf-companion-outline-page {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--pf-text-subtle, var(--text-faint));
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Library Mode Companion Sidebar (Zero Duplicate Paper Cards) ── */
+.pf-lib-section {
+  margin-top: 16px;
+}
+
+.pf-lib-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pf-text-subtle, var(--text-faint));
+  margin-bottom: 6px;
+}
+
+.pf-lib-tree-row,
+.pf-lib-radar-row,
+.pf-lib-recent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  appearance: none;
+  border: 0;
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+  background: transparent;
+  padding: 7px 6px;
+  font-size: 12.5px;
+  color: var(--pf-text, var(--text-normal));
+  text-align: left;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.pf-lib-tree-row:hover,
+.pf-lib-radar-row:hover,
+.pf-lib-recent-row:hover {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+}
+
+.pf-lib-tree-row.is-active {
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.12));
+  color: var(--pf-accent, #7c5cff);
+  font-weight: 500;
+}
+
+.pf-lib-row-count {
+  font-size: 12px;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-lib-radar-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  flex-shrink: 0;
+}
+
+.pf-lib-radar-dot.is-warning {
+  background: var(--pf-warning, #9a6700);
+}
+
+.pf-lib-radar-dot.is-danger {
+  background: var(--pf-danger, #c4383b);
+}
+
+.pf-lib-radar-dot.is-accent {
+  background: var(--pf-accent, #7c5cff);
+}
+
+.pf-lib-radar-dot.is-success {
+  background: var(--pf-success, #23784a);
+}
+
+.pf-lib-recent-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pf-lib-recent-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.pf-lib-micro-progress {
+  width: 100%;
+  height: 2px;
+  background: var(--pf-border-subtle, var(--background-modifier-border));
+  border-radius: 1px;
+  overflow: hidden;
+}
+
+.pf-lib-micro-progress-fill {
+  height: 100%;
+  background: var(--pf-accent, #7c5cff);
+}
+
+.pf-is-hidden {
+  display: none;
+}

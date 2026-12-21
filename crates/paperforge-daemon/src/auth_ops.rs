@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 pub const KEYRING_SERVICE: &str = "paperforge";
 pub const DEFAULT_PROFILE: &str = "default";
-pub const VALID_KINDS: &[&str] = &["ocr", "embedding", "easyscholar"];
+pub const VALID_KINDS: &[&str] = &["ocr", "embedding", "easyscholar", "trans"];
 pub const TEST_KEYRING_FILE_ENV: &str = "PAPERFORGE_TEST_KEYRING_FILE";
 
 #[derive(Debug, Clone)]

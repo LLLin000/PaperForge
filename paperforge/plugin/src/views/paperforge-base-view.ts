@@ -2508,40 +2508,233 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     return out;
   }
 
+  private _resetColumnWidth(
+    col: ColumnSpec,
+    allDataCols: ColumnSpec[],
+    dataColEls: HTMLElement[]
+  ): void {
+    const prev = this._readSavedColumnSizes();
+    const next: Record<string, number> = { ...prev };
+    delete next[String(col.id)];
+    delete next[col.key];
+    try {
+      this.config?.set?.("columnSize", next);
+    } catch {
+      // Optional in minimal mock configs
+    }
+    const defaults = computeColumnWidths(allDataCols);
+    let allExplicitPx = true;
+    let totalPx = 0;
+    const checkCol = this._colgroupEl?.querySelector<HTMLElement>(
+      ".pf-base-colgroup-check"
+    );
+    if (checkCol) {
+      const checkW = parseFloat(checkCol.style.width);
+      totalPx +=
+        Number.isFinite(checkW) && checkW > 0 ? Math.round(checkW) : 34;
+    }
+    dataColEls.forEach((el, i) => {
+      const c = allDataCols[i];
+      const savedW = next[String(c.id)] ?? next[c.key];
+      if (savedW) {
+        el.style.width = `${savedW}px`;
+        totalPx += savedW;
+      } else {
+        const defW = defaults[i];
+        el.style.width = defW;
+        if (defW.endsWith("px")) {
+          totalPx += Math.round(parseFloat(defW) || 0);
+        } else {
+          allExplicitPx = false;
+        }
+      }
+    });
+    if (this._tableEl) {
+      this._tableEl.style.width = allExplicitPx ? `${totalPx}px` : "";
+    }
+  }
+
   private _bindColumnResize(
     resizer: HTMLElement,
     th: HTMLElement,
     colEl: HTMLElement,
-    col: ColumnSpec
+    col: ColumnSpec,
+    allColEls?: HTMLElement[],
+    allThEls?: HTMLElement[],
+    allDataCols?: ColumnSpec[]
   ): void {
     resizer.addEventListener("click", (e) => e.stopPropagation());
+    resizer.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const dataCols = allDataCols ?? this._currentColumns;
+      const colEls =
+        allColEls ??
+        Array.from(
+          this._colgroupEl?.querySelectorAll<HTMLElement>("col") ?? []
+        );
+      const dataColEls = colEls.filter(
+        (el) => !el.classList.contains("pf-base-colgroup-check")
+      );
+      this._resetColumnWidth(col, dataCols, dataColEls);
+    });
     resizer.addEventListener("pointerdown", (startEv: PointerEvent) => {
       startEv.preventDefault();
       startEv.stopPropagation();
       const doc = resizer.ownerDocument || document;
+      const wrapEl = this._tableWrapEl;
+      const tableEl = this._tableEl;
+      const isZh = getActiveLang(this.app ?? this.plugin.app) === "zh";
       const startX = startEv.clientX;
-      const startW = Math.max(48, th.getBoundingClientRect().width || 120);
+
+      const resolvedColEls =
+        allColEls && allColEls.length > 0
+          ? allColEls
+          : Array.from(
+              this._colgroupEl?.querySelectorAll<HTMLElement>("col") ?? [colEl]
+            );
+      const resolvedThEls =
+        allThEls && allThEls.length > 0
+          ? allThEls
+          : Array.from(
+              this._theadEl?.querySelectorAll<HTMLElement>("thead th") ?? [th]
+            );
+      const resolvedDataCols = allDataCols ?? this._currentColumns;
+
+      // Save prior inline styles so pointercancel restores cleanly
+      const prevColWidths = resolvedColEls.map((el) => el.style.width);
+      const prevTableWidth = tableEl ? tableEl.style.width : "";
+
+      // Snapshot EVERY <col>'s actual rendered pixel width and freeze ALL simultaneously
+      const targetIdx = resolvedColEls.indexOf(colEl);
+      const frozenWidths: number[] = resolvedColEls.map((cEl, i) => {
+        const isCheck = cEl.classList.contains("pf-base-colgroup-check");
+        const headerEl = resolvedThEls[i];
+        const rectW = headerEl ? headerEl.getBoundingClientRect().width : 0;
+        const parsedStyleW =
+          cEl.style.width && cEl.style.width.endsWith("px")
+            ? parseFloat(cEl.style.width)
+            : 0;
+        const fallback = isCheck
+          ? 34
+          : Number.isFinite(parsedStyleW) && parsedStyleW >= 48
+            ? parsedStyleW
+            : 120;
+        const minW = isCheck ? 34 : 48;
+        const w = Math.max(minW, Math.round(rectW > 0 ? rectW : fallback));
+        cEl.style.width = `${w}px`;
+        return w;
+      });
+
+      const baseTableW = frozenWidths.reduce((sum, w) => sum + w, 0);
+      if (tableEl) {
+        tableEl.style.width = `${baseTableW}px`;
+      }
+
+      const startW =
+        targetIdx >= 0
+          ? frozenWidths[targetIdx]
+          : Math.max(48, Math.round(th.getBoundingClientRect().width || 120));
       let latestW = startW;
+
       resizer.classList.add("is-dragging");
+      wrapEl?.classList.add("is-col-resizing");
+
+      // Crisp 2px accent guide line + floating pixel pill positioned cleanly above header divider
+      let guideEl: HTMLElement | null = null;
+      let pillEl: HTMLElement | null = null;
+      const updateOverlayPosition = (widthPx: number) => {
+        if (!wrapEl) return;
+        const wrapRect = wrapEl.getBoundingClientRect();
+        const thRect = th.getBoundingClientRect();
+        const scrollLeft = wrapEl.scrollLeft || 0;
+        const guideLeft =
+          wrapRect.width > 0 || thRect.width > 0
+            ? Math.round(thRect.left - wrapRect.left + scrollLeft + widthPx)
+            : Math.round(widthPx);
+        const guideHeight = Math.max(
+          tableEl?.scrollHeight || 0,
+          wrapEl.clientHeight || 0,
+          48
+        );
+        if (guideEl) {
+          guideEl.style.left = `${guideLeft}px`;
+          guideEl.style.height = `${guideHeight}px`;
+        }
+        if (pillEl) {
+          const leftLockedLabel = (() => {
+            const raw = t("base_resize_left_locked");
+            if (raw && raw !== "base_resize_left_locked") return raw;
+            return isZh ? "锁定左侧列宽" : "Left locked";
+          })();
+          pillEl.textContent = `${widthPx}px · ${leftLockedLabel}`;
+          pillEl.style.left = `${Math.max(4, guideLeft)}px`;
+        }
+      };
+
+      if (wrapEl) {
+        guideEl = mkEl(wrapEl, "div", {
+          cls: "pf-base-resize-guide",
+          attr: {
+            "aria-hidden": "true",
+            "data-pf-testid": "base-resize-guide",
+          },
+        });
+        pillEl = mkEl(wrapEl, "div", {
+          cls: "pf-base-resize-pill pf-tnum",
+          attr: {
+            "aria-hidden": "true",
+            "data-pf-testid": "base-resize-pill",
+          },
+        });
+        updateOverlayPosition(latestW);
+      }
 
       const onMove = (moveEv: PointerEvent) => {
         latestW = Math.max(48, Math.round(startW + (moveEv.clientX - startX)));
+        const delta = latestW - startW;
         colEl.style.width = `${latestW}px`;
+        if (tableEl) {
+          tableEl.style.width = `${baseTableW + delta}px`;
+        }
+        updateOverlayPosition(latestW);
       };
       const cleanup = () => {
         doc.removeEventListener("pointermove", onMove);
         doc.removeEventListener("pointerup", onUp);
-        doc.removeEventListener("pointercancel", onUp);
+        doc.removeEventListener("pointercancel", onCancel);
         resizer.classList.remove("is-dragging");
+        wrapEl?.classList.remove("is-col-resizing");
+        guideEl?.remove();
+        pillEl?.remove();
+        guideEl = null;
+        pillEl = null;
         this._activeResizeCleanup = null;
+      };
+      const onCancel = () => {
+        resolvedColEls.forEach((cEl, i) => {
+          cEl.style.width = prevColWidths[i];
+        });
+        if (tableEl) {
+          tableEl.style.width = prevTableWidth;
+        }
+        cleanup();
       };
       const onUp = () => {
         cleanup();
         const prev = this._readSavedColumnSizes();
-        const next: Record<string, number> = {
-          ...prev,
-          [String(col.id)]: latestW,
-        };
+        const next: Record<string, number> = { ...prev };
+        // Persist frozen integer px widths for every column so layout stays locked
+        let dataIdx = 0;
+        resolvedColEls.forEach((cEl, i) => {
+          if (cEl.classList.contains("pf-base-colgroup-check")) return;
+          const dc = resolvedDataCols[dataIdx];
+          dataIdx += 1;
+          if (!dc) return;
+          const w = cEl === colEl ? latestW : frozenWidths[i];
+          next[String(dc.id)] = w;
+        });
+        next[String(col.id)] = latestW;
         try {
           this.config?.set?.("columnSize", next);
         } catch {
@@ -2552,7 +2745,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       this._activeResizeCleanup = cleanup;
       doc.addEventListener("pointermove", onMove);
       doc.addEventListener("pointerup", onUp);
-      doc.addEventListener("pointercancel", onUp);
+      doc.addEventListener("pointercancel", onCancel);
     });
   }
 
@@ -3111,11 +3304,18 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     if (this._colgroupEl && this._theadEl) {
       this._colgroupEl.textContent = "";
       this._theadEl.textContent = "";
+      const allColEls: HTMLElement[] = [];
+      const allThEls: HTMLElement[] = [];
+      let allExplicitPx = true;
+      let explicitPxSum = 0;
+
       if (showCheckboxes) {
         const checkCol = mkEl(this._colgroupEl, "col", {
           cls: "pf-base-colgroup-check",
         });
         checkCol.classList.add("pf-col-checkbox");
+        allColEls.push(checkCol);
+        explicitPxSum += 34;
       }
       const colEls: HTMLElement[] = [];
       columns.forEach((col, i) => {
@@ -3123,14 +3323,26 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           cls: `pf-base-colgroup-${col.key.replace(/[^a-z0-9_-]/gi, "-")}`,
         });
         const savedW = savedSizes[String(col.id)] ?? savedSizes[col.key];
-        colEl.style.width = savedW ? `${savedW}px` : colWidths[i];
+        const wStr = savedW ? `${savedW}px` : colWidths[i];
+        colEl.style.width = wStr;
+        if (wStr.endsWith("px")) {
+          explicitPxSum += Math.round(parseFloat(wStr) || 0);
+        } else {
+          allExplicitPx = false;
+        }
         colEls.push(colEl);
+        allColEls.push(colEl);
       });
+      if (this._tableEl) {
+        this._tableEl.style.width =
+          allExplicitPx && explicitPxSum > 0 ? `${explicitPxSum}px` : "";
+      }
 
       const headRow = mkEl(this._theadEl, "tr");
       this._selectAllCbEl = null;
       if (showCheckboxes) {
         const checkTh = mkEl(headRow, "th", { cls: "pf-base-col-check" });
+        allThEls.push(checkTh);
         const selectAllCb = mkEl(checkTh, "input", {
           attr: {
             type: "checkbox",
@@ -3156,7 +3368,8 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         });
       }
 
-      columns.forEach((col, idx) => {
+      const dataThEls: HTMLElement[] = [];
+      columns.forEach((col) => {
         const isSorted = activeSort?.key === col.key;
         const th = mkEl(headRow, "th", {
           cls: [
@@ -3187,11 +3400,25 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         th.addEventListener("click", () => {
           this._toggleColumnSort(col);
         });
+        dataThEls.push(th);
+        allThEls.push(th);
+      });
+
+      columns.forEach((col, idx) => {
+        const th = dataThEls[idx];
         const resizer = mkEl(th, "span", {
           cls: "pf-base-col-resizer",
           attr: { "aria-hidden": "true" },
         });
-        this._bindColumnResize(resizer, th, colEls[idx], col);
+        this._bindColumnResize(
+          resizer,
+          th,
+          colEls[idx],
+          col,
+          allColEls,
+          allThEls,
+          columns
+        );
       });
     }
 

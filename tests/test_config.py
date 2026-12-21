@@ -72,6 +72,9 @@ def test_field_specs_cover_documented_fields():
         "vector_db_provider_type", "vector_db_api_base", "vector_db_api_model",
         "vector_db_dimensions", "zotero_source_mode", "domain_mode",
         "zotero_selected_collections", "journal_metrics_mode",
+        "ocr_provider", "mineru_ocr_mode",
+        "trans_default_view", "trans_target_lang",
+        "fetch_default_collection", "fetch_unpaywall_email",
     }
     assert set(FIELD_BY_KEY) == expected
 

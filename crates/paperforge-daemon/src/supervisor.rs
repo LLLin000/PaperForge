@@ -4868,16 +4868,41 @@ fn prefer_cn_mirrors_local() -> bool {
     false
 }
 
-fn resolve_ocr_provider(vault: &Path) -> String {
-    if let Ok(cfg) = crate::config_ops::load_canonical_config(vault) {
-        if let Some(p) = cfg.doc.get("ocr_provider").and_then(Value::as_str) {
+fn resolve_canonical_ocr_field(vault: &Path, key: &str, default_val: &str) -> String {
+    let spec_opt = crate::config_ops::FIELD_SPECS.iter().find(|s| s.key == key);
+    if let (Ok(cfg), Some(spec)) = (crate::config_ops::load_canonical_config(vault), spec_opt) {
+        if let Some(p) = crate::config_ops::resolve_field_payload(&cfg.doc, spec)["value"].as_str() {
             let trimmed = p.trim();
             if !trimmed.is_empty() {
                 return trimmed.to_string();
             }
         }
     }
-    "paddleocr".to_string()
+    if let Some(env_name) = spec_opt.and_then(|s| s.env_var) {
+        if let Ok(v) = env::var(env_name) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                if let Some(spec) = spec_opt {
+                    if crate::config_ops::validate_scalar(spec, &Value::String(trimmed.to_string()))
+                        .is_ok()
+                    {
+                        return trimmed.to_string();
+                    }
+                } else {
+                    return trimmed.to_string();
+                }
+            }
+        }
+    }
+    default_val.to_string()
+}
+
+fn resolve_ocr_provider(vault: &Path) -> String {
+    resolve_canonical_ocr_field(vault, "ocr_provider", "paddleocr")
+}
+
+fn resolve_mineru_ocr_mode(vault: &Path) -> String {
+    resolve_canonical_ocr_field(vault, "mineru_ocr_mode", "auto")
 }
 
 fn unwrap_pdf_wikilink(raw: &str) -> String {
@@ -5019,6 +5044,7 @@ fn run_native_ocr_queue(
     let queue = collect_ocr_queue_items(vault, &requested_keys, redo);
     let total = queue.len() as i64;
     let provider = resolve_ocr_provider(vault);
+    let mineru_ocr_mode = resolve_mineru_ocr_mode(vault);
     let api_key = NativeControlDaemon::resolve_ocr_api_key(&provider);
     let ocr_root = resolve_engine_dir(vault).join("ocr");
 
@@ -5088,6 +5114,7 @@ fn run_native_ocr_queue(
         if let Some(ref u) = mineru_api_url {
             cmd.env("MINERU_API_URL", u);
         }
+        cmd.env("MINERU_OCR_MODE", &mineru_ocr_mode);
         configure_worker_command(&mut cmd);
 
         match cmd.spawn() {

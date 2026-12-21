@@ -71,7 +71,7 @@
 
 ## 3. 磁盘文件、数据库表与协议 JSON 字段字典
 
-### 3.1 `FIELD_SPECS` 全量配置字段字典（共 23 个字段）
+### 3.1 `FIELD_SPECS` 全量配置字段字典（共 29 个字段）
 
 下表逐项核对自 `paperforge/config.py` 的 `FIELD_SPECS` 元组（`writable` 默认值均为 `True`）：
 
@@ -100,6 +100,12 @@
 | `domain_mode`             | `("domain_mode",)`                   | `"enum"`     | `"per_collection"`                                     | `"PAPERFORGE_DOMAIN_MODE"`       | `("per_collection", "unified")` | `False`     | `False`          |
 | `zotero_selected_collections` | `("zotero_selected_collections",)` | `"string"` | `""`                                                   | `"PAPERFORGE_ZOTERO_COLLECTIONS"` | `()`                        | `True`        | `False`          |
 | `journal_metrics_mode`    | `("journal_metrics_mode",)`          | `"enum"`     | `"auto"`                                               | `"PAPERFORGE_JOURNAL_METRICS_MODE"` | `("auto", "easyscholar", "local_only")` | `False` | `False`     |
+| `ocr_provider`            | `("ocr_provider",)`                  | `"enum"`     | `"paddleocr"`                                          | `"PAPERFORGE_OCR_PROVIDER"`         | `("paddleocr", "mineru", "native_pdf")` | `False` | `False`     |
+| `mineru_ocr_mode`         | `("mineru_ocr_mode",)`               | `"enum"`     | `"auto"`                                               | `"MINERU_OCR_MODE"`                 | `("auto", "txt", "ocr")`                | `False` | `False`     |
+| `trans_default_view`      | `("trans_default_view",)`            | `"enum"`     | `"original"`                                           | `"PAPERFORGE_TRANS_DEFAULT_VIEW"`   | `("original", "overlay", "bilingual", "side_by_side")` | `False` | `False` |
+| `trans_target_lang`       | `("trans_target_lang",)`             | `"string"`   | `"zh"`                                                 | `"PAPERFORGE_TRANS_TARGET_LANG"`    | `()`                                    | `False` | `False`     |
+| `fetch_default_collection` | `("fetch_default_collection",)`     | `"string"`   | `""`                                                   | `"PAPERFORGE_FETCH_DEFAULT_COLLECTION"` | `()`                                | `True`  | `False`     |
+| `fetch_unpaywall_email`   | `("fetch_unpaywall_email",)`         | `"string"`   | `""`                                                   | `"UNPAYWALL_EMAIL"`                 | `()`                                    | `True`  | `False`     |
 
 > **注意**：`FIELD_SPECS` 中 `system_dir` 的结构体默认值为 `"System"`，但在通过 CLI 运行 `paperforge setup` 初始化全新 Vault（`paperforge.json` 与 `System/PaperForge` 均不存在且未显式传 `--system-dir`）时，`paperforge/cli.py` 会显式注入 `system_dir = ".paperforge"`。
 

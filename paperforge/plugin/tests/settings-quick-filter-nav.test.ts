@@ -425,15 +425,18 @@ describe("Navigation memory save/restore (audit #15)", () => {
     ).toEqual({ destination: "overview" });
   });
 
-  it("first click on the Modules tab lands on Foundation, not Library", () => {
+  it("first click on the OCR & Search tab lands on ocr_embed, and programmatic module-detail defaults to Foundation", () => {
     const { tab } = createHarness({ lang: "en" });
     tab._selectedDetailModule = "";
     tab.display();
     const btn = tab.containerEl.querySelector<HTMLButtonElement>(
-      '[data-pf-tab="module-detail"]'
+      '[data-pf-tab="ocr_embed"]'
     );
-    expect(btn, "modules tab").not.toBeNull();
+    expect(btn, "ocr_embed tab").not.toBeNull();
     btn!.click();
+    expect(tab.activeTab).toBe("ocr_embed");
+
+    tab._handleCardNavigation("installation");
     expect(tab.activeTab).toBe("module-detail");
     expect(tab._selectedDetailModule).toBe("installation");
   });

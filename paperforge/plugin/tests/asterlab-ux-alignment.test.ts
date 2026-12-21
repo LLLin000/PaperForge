@@ -204,27 +204,24 @@ describe("ADR-016: AsterLab UX Contract Alignment", () => {
     }
   });
 
-  it("renders zero-idle Global Activity Strip and jumps via DeepLink when active", async () => {
-    const openPaperPdf = vi.fn().mockResolvedValue(undefined);
-    const openOcrDiagnostic = vi.fn();
-    let tasks: Array<{
-      kind: "sync" | "ocr" | "embed" | "index";
-      label: string;
-      phase?: string;
-      current?: number;
-      total?: number;
-      key?: string;
-    }> = [];
-
+  it("retires the redundant permanent Global Activity Strip from Companion Sidebar in v2.1.0", async () => {
     const view = new PaperForgeStatusView({} as never);
     (view as unknown as { app: unknown }).app = {
       plugins: {
         plugins: {
           paperforge: {
             settings: { base_dir: "Bases" },
-            getActiveBackgroundTasks: () => tasks,
-            openPaperPdf,
-            openOcrDiagnostic,
+            getActiveBackgroundTasks: () => [
+              {
+                kind: "ocr",
+                label: "正在解析全文",
+                current: 2,
+                total: 5,
+                key: "KEY_PROC",
+              },
+            ],
+            openPaperPdf: vi.fn().mockResolvedValue(undefined),
+            openOcrDiagnostic: vi.fn(),
           },
         },
       },
@@ -240,50 +237,19 @@ describe("ADR-016: AsterLab UX Contract Alignment", () => {
     };
     view._buildPanel();
 
-    const strip = view.containerEl.querySelector(
-      '[data-pf-testid="global-activity-strip"]'
-    ) as HTMLElement;
-    expect(strip).not.toBeNull();
-    expect(strip.children.length).toBe(0);
-
-    tasks = [
-      {
-        kind: "ocr",
-        label: "正在解析全文",
-        current: 2,
-        total: 5,
-        key: "KEY_PROC",
-      },
-    ];
+    // v2.1.0 consolidates background activity into the Precision Halo Floating Action Orb.
+    expect(
+      view.containerEl.querySelector('[data-pf-testid="global-activity-strip"]')
+    ).toBeNull();
+    expect(
+      view.containerEl.querySelector(
+        '[data-pf-testid="companion-open-activity"]'
+      )
+    ).toBeNull();
     const renderActivity = Reflect.get(view, "_renderGlobalActivityStrip");
-    if (typeof renderActivity !== "function")
-      throw new Error("Activity renderer not available");
-    renderActivity.call(view);
-
-    expect(strip.children.length).toBe(1);
-    expect(strip.textContent).toContain("正在解析全文");
-    expect(strip.textContent).toContain("2/5");
-
-    const jumpBtn = strip.querySelector(
-      '[data-pf-testid="activity-jump-ocr"]'
-    ) as HTMLButtonElement;
-    jumpBtn.click();
-    expect(openOcrDiagnostic).toHaveBeenCalledWith("KEY_PROC");
-
-    tasks = [
-      {
-        kind: "index",
-        label: "Indexing",
-        phase: "Building embeddings",
-        current: 3,
-        total: 7,
-      },
-    ];
-    renderActivity.call(view);
-    expect(strip.children.length).toBe(1);
-    expect(strip.textContent).toContain("Building embeddings");
-    expect(strip.textContent).toContain("3/7");
-    expect(strip.textContent).not.toContain("Indexing");
+    if (typeof renderActivity === "function") {
+      expect(() => renderActivity.call(view)).not.toThrow();
+    }
   });
 
   it("updates the open sidebar from native rows, not progress or partial key hints", () => {

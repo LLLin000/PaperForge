@@ -543,6 +543,110 @@ export interface NativeEmbedRelationsResultDto {
   duration_us?: number;
 }
 
+export interface NativeTransStatusDto {
+  available: boolean;
+  program?: string | null;
+  [key: string]: unknown;
+}
+
+export interface NativeTransLayoutOptions {
+  pages?: number[];
+  targetLang?: string;
+  force?: boolean;
+  vault?: string;
+  timeoutMs?: number;
+}
+
+export interface NativeTransLayoutBlockDto {
+  block_id?: string;
+  id?: string;
+  page: number;
+  stream?: string;
+  role?: string;
+  bbox?: number[];
+  source_rects?: number[][];
+  target_rects?: number[][];
+  source_text?: string;
+  target_text?: string;
+  preserve_original_mask?: boolean;
+  fitted_font_size_pt?: number;
+  line_count_est?: number;
+  overflow_policy?: string;
+  status?: string;
+  [key: string]: unknown;
+}
+
+export interface NativeTransLayoutPayloadDto {
+  schema_version?: number | string;
+  doc_id?: string;
+  paper_key?: string;
+  target_lang?: string;
+  model?: string | Record<string, unknown>;
+  page_count?: number;
+  translated_pages?: number[];
+  blocks?: NativeTransLayoutBlockDto[];
+  complete?: boolean;
+  [key: string]: unknown;
+}
+
+export interface NativeTransLayoutDto {
+  cached: boolean;
+  paper_key: string;
+  target_lang: string;
+  cache_path?: string;
+  layout: NativeTransLayoutPayloadDto;
+  [key: string]: unknown;
+}
+
+export interface NativeFetchStatusDto {
+  available: boolean;
+  program?: string | null;
+  chrome_session_ready?: boolean;
+  [key: string]: unknown;
+}
+
+export interface NativeFetchRunOptions {
+  zoteroCollection?: string;
+  autoSync?: boolean;
+  vault?: string;
+  timeoutMs?: number;
+}
+
+export interface NativeFetchRunDto {
+  query: string;
+  zotero_collection?: string | null;
+  auto_sync: boolean;
+  synced: boolean;
+  fetch: Record<string, unknown>;
+  sync?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+function unwrapNativeRpcObject(raw: string): Record<string, unknown> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const top = parsed as Record<string, unknown>;
+  if (top.ok === false || top.status === "failed") return null;
+  if (
+    top.ok === true &&
+    top.data &&
+    typeof top.data === "object" &&
+    !Array.isArray(top.data)
+  ) {
+    const data = top.data as Record<string, unknown>;
+    if (data.ok === false || data.status === "failed") return null;
+    return data;
+  }
+  return top;
+}
+
 function unwrapNativeEmbedEnvelope(raw: string): {
   payload: Record<string, unknown>;
   metrics: Record<string, unknown>;
@@ -5867,6 +5971,193 @@ export class PaperForgeClient {
         ...(typeof metrics.duration_us === "number"
           ? { duration_us: metrics.duration_us }
           : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Zero-spawn probe for companion `paperforge-trans` availability (`native.trans.status`).
+   * Returns `null` cleanly on older daemons or RPC errors.
+   */
+  async nativeTransStatus(): Promise<NativeTransStatusDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const raw = await this._transport.rpc(
+        { op: "native.trans.status" },
+        5000
+      );
+      const data = unwrapNativeRpcObject(raw);
+      if (!data || typeof data.available !== "boolean") return null;
+      return {
+        ...data,
+        available: data.available,
+        program:
+          typeof data.program === "string" || data.program === null
+            ? data.program
+            : undefined,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Fetch or compute live bilingual layout IR via `native.trans.layout`.
+   * Returns `null` cleanly when unavailable, unsupported, or failing.
+   */
+  async nativeTransLayout(
+    paperKey: string,
+    opts: NativeTransLayoutOptions = {}
+  ): Promise<NativeTransLayoutDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const cleanKey = String(paperKey ?? "").trim();
+    if (!cleanKey) return null;
+    const transportVault =
+      typeof this._transport.getVaultPath === "function"
+        ? String(this._transport.getVaultPath() ?? "").trim()
+        : "";
+    const resolvedVault =
+      opts.vault?.trim() || this._vaultPath || transportVault;
+    const payload: Record<string, unknown> = {
+      op: "native.trans.layout",
+      paper_key: cleanKey,
+    };
+    if (resolvedVault) payload.vault = resolvedVault;
+    if (Array.isArray(opts.pages) && opts.pages.length > 0) {
+      payload.pages = opts.pages
+        .map((p) => Number(p))
+        .filter((p) => Number.isInteger(p) && p > 0);
+    }
+    if (opts.targetLang && opts.targetLang.trim()) {
+      payload.target_lang = opts.targetLang.trim();
+    }
+    if (typeof opts.force === "boolean") {
+      payload.force = opts.force;
+    }
+    try {
+      const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 120000);
+      const data = unwrapNativeRpcObject(raw);
+      if (!data) return null;
+      const layoutRaw =
+        data.layout &&
+        typeof data.layout === "object" &&
+        !Array.isArray(data.layout)
+          ? (data.layout as NativeTransLayoutPayloadDto)
+          : null;
+      if (!layoutRaw) return null;
+      return {
+        ...data,
+        cached: data.cached === true,
+        paper_key:
+          typeof data.paper_key === "string" && data.paper_key
+            ? data.paper_key
+            : cleanKey,
+        target_lang:
+          typeof data.target_lang === "string" && data.target_lang
+            ? data.target_lang
+            : opts.targetLang?.trim() || "zh",
+        cache_path:
+          typeof data.cache_path === "string" ? data.cache_path : undefined,
+        layout: layoutRaw,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Zero-spawn probe for companion `paperforge-fetch` & Chrome session readiness
+   * (`native.fetch.status`). Returns `null` cleanly on older daemons or RPC errors.
+   */
+  async nativeFetchStatus(): Promise<NativeFetchStatusDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const raw = await this._transport.rpc(
+        { op: "native.fetch.status" },
+        5000
+      );
+      const data = unwrapNativeRpcObject(raw);
+      if (!data || typeof data.available !== "boolean") return null;
+      return {
+        ...data,
+        available: data.available,
+        program:
+          typeof data.program === "string" || data.program === null
+            ? data.program
+            : undefined,
+        chrome_session_ready:
+          typeof data.chrome_session_ready === "boolean"
+            ? data.chrome_session_ready
+            : undefined,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Dispatch Chrome-backed literature acquisition via `native.fetch.run`
+   * (writes back to Zotero and optionally triggers single-paper incremental sync).
+   * Returns `null` cleanly when unavailable, unsupported, or failing.
+   */
+  async nativeFetchRun(
+    query: string,
+    opts: NativeFetchRunOptions = {}
+  ): Promise<NativeFetchRunDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const cleanQuery = String(query ?? "").trim();
+    if (!cleanQuery) return null;
+    const transportVault =
+      typeof this._transport.getVaultPath === "function"
+        ? String(this._transport.getVaultPath() ?? "").trim()
+        : "";
+    const resolvedVault =
+      opts.vault?.trim() || this._vaultPath || transportVault;
+    const payload: Record<string, unknown> = {
+      op: "native.fetch.run",
+      query: cleanQuery,
+    };
+    if (resolvedVault) payload.vault = resolvedVault;
+    if (opts.zoteroCollection && opts.zoteroCollection.trim()) {
+      payload.zotero_collection = opts.zoteroCollection.trim();
+    }
+    if (typeof opts.autoSync === "boolean") {
+      payload.auto_sync = opts.autoSync;
+    }
+    try {
+      const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 180000);
+      const data = unwrapNativeRpcObject(raw);
+      if (!data) return null;
+      const fetchObj =
+        data.fetch &&
+        typeof data.fetch === "object" &&
+        !Array.isArray(data.fetch)
+          ? (data.fetch as Record<string, unknown>)
+          : {};
+      const syncObj =
+        data.sync && typeof data.sync === "object" && !Array.isArray(data.sync)
+          ? (data.sync as Record<string, unknown>)
+          : undefined;
+      return {
+        ...data,
+        query:
+          typeof data.query === "string" && data.query
+            ? data.query
+            : cleanQuery,
+        zotero_collection:
+          typeof data.zotero_collection === "string" ||
+          data.zotero_collection === null
+            ? data.zotero_collection
+            : (opts.zoteroCollection?.trim() ?? null),
+        auto_sync:
+          typeof data.auto_sync === "boolean"
+            ? data.auto_sync
+            : (opts.autoSync ?? true),
+        synced: data.synced === true,
+        fetch: fetchObj,
+        ...(syncObj ? { sync: syncObj } : {}),
       };
     } catch {
       return null;

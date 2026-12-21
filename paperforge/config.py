@@ -77,6 +77,9 @@ _VALID_PROVIDER_TYPES = ("openai_sdk", "requests", "onnx_local")
 _VALID_ZOTERO_SOURCE_MODES = ("sqlite", "bbt")
 _VALID_DOMAIN_MODES = ("per_collection", "unified")
 _VALID_JOURNAL_METRICS_MODES = ("auto", "easyscholar", "local_only")
+_VALID_OCR_PROVIDERS = ("paddleocr", "mineru", "native_pdf")
+_VALID_MINERU_OCR_MODES = ("auto", "txt", "ocr")
+_VALID_TRANS_DEFAULT_VIEWS = ("original", "overlay", "bilingual", "side_by_side")
 
 LEGACY_PATH_KEYS = (
     "system_dir", "resources_dir", "literature_dir", "control_dir",
@@ -152,6 +155,18 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
               env="PAPERFORGE_ZOTERO_COLLECTIONS", allow_empty=True),
     FieldSpec("journal_metrics_mode", ("journal_metrics_mode",), "enum", "auto",
               env="PAPERFORGE_JOURNAL_METRICS_MODE", choices=_VALID_JOURNAL_METRICS_MODES),
+    FieldSpec("ocr_provider", ("ocr_provider",), "enum", "paddleocr",
+              env="PAPERFORGE_OCR_PROVIDER", choices=_VALID_OCR_PROVIDERS),
+    FieldSpec("mineru_ocr_mode", ("mineru_ocr_mode",), "enum", "auto",
+              env="MINERU_OCR_MODE", choices=_VALID_MINERU_OCR_MODES),
+    FieldSpec("trans_default_view", ("trans_default_view",), "enum", "original",
+              env="PAPERFORGE_TRANS_DEFAULT_VIEW", choices=_VALID_TRANS_DEFAULT_VIEWS),
+    FieldSpec("trans_target_lang", ("trans_target_lang",), "string", "zh",
+              env="PAPERFORGE_TRANS_TARGET_LANG"),
+    FieldSpec("fetch_default_collection", ("fetch_default_collection",), "string", "",
+              env="PAPERFORGE_FETCH_DEFAULT_COLLECTION", allow_empty=True),
+    FieldSpec("fetch_unpaywall_email", ("fetch_unpaywall_email",), "string", "",
+              env="UNPAYWALL_EMAIL", allow_empty=True),
 )
 
 FIELD_BY_KEY: dict[str, FieldSpec] = {spec.key: spec for spec in FIELD_SPECS}
