@@ -66,7 +66,7 @@ export const COMPANION_BINARY_SPECS: Readonly<
   "paperforge-ocr-rs": {
     name: "paperforge-ocr-rs",
     repo: "LLLin000/PaperForge-ocr",
-    defaultTag: "v0.2.0",
+    defaultTag: "v0.2.1",
     assetPrefix: "paperforge-ocr-rs",
     stableFilenameBase: "paperforge-ocr-rs",
     metaFilename: ".ocr-rs-meta.json",
