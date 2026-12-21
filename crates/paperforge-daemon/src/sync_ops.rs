@@ -203,6 +203,14 @@ fn render_formal_note_stub(entry: &Value) -> String {
     lines.join("\n")
 }
 
+fn normalize_selected_collections(cols: Vec<String>) -> Vec<String> {
+    if cols.iter().any(|s| s == "*") {
+        Vec::new()
+    } else {
+        cols
+    }
+}
+
 fn parse_selected_collections(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -210,19 +218,79 @@ fn parse_selected_collections(raw: &str) -> Vec<String> {
     }
     if trimmed.starts_with('[') {
         if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
-            return arr
-                .into_iter()
-                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                .filter(|s| !s.is_empty())
-                .collect();
+            return normalize_selected_collections(
+                arr.into_iter()
+                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            );
         }
     }
-    trimmed
-        .split([',', ';', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+    normalize_selected_collections(
+        trimmed
+            .split([',', ';', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect(),
+    )
+}
+
+/// Mirror Python's `SyncService._finish_post_upgrade_sync()`:
+/// when `vault-manifest.json` has `post_upgrade_sync_pending == true`, project
+/// the synced formal-library items into `paperforge.db` (without clobbering
+/// `ocr_catalog` or unrelated rows) and ONLY THEN atomically clear
+/// `post_upgrade_sync_pending` to `false`, preserving all other manifest keys.
+/// Fail closed: if DB projection fails, `post_upgrade_sync_pending` stays `true`.
+fn finish_post_upgrade_sync(
+    vault: &Path,
+    engine: &Path,
+    synced_items: &[Value],
+) -> Result<bool, String> {
+    let dot_pf_manifest = vault.join(".paperforge").join("vault-manifest.json");
+    let manifest_path = if dot_pf_manifest.is_file() {
+        dot_pf_manifest
+    } else {
+        engine.join("vault-manifest.json")
+    };
+    if !manifest_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("Failed to read vault-manifest.json: {e}"))?;
+    let mut doc: Map<String, Value> = match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(m)) => m,
+        Ok(_) => return Err("vault-manifest.json is not a JSON object".to_string()),
+        Err(e) => return Err(format!("Failed to parse vault-manifest.json: {e}")),
+    };
+    if doc.get("post_upgrade_sync_pending").and_then(Value::as_bool) != Some(true) {
+        return Ok(false);
+    }
+
+    let expected = synced_items
+        .iter()
+        .filter(|e| {
+            e.get("zotero_key")
+                .and_then(Value::as_str)
+                .is_some_and(|k| !k.is_empty())
+        })
+        .count();
+    if expected > 0 {
+        let projected = crate::index_ops::refresh_papers_in_db(vault, synced_items)?;
+        if projected != expected {
+            return Err(format!(
+                "First sync could not publish all papers to the search index ({projected}/{expected})."
+            ));
+        }
+    }
+
+    doc.insert("post_upgrade_sync_pending".into(), json!(false));
+    doc.insert("updated_at".into(), json!(now_utc_iso()));
+    let out = serde_json::to_vec_pretty(&Value::Object(doc))
+        .map_err(|e| format!("Failed to serialize vault-manifest.json: {e}"))?;
+    atomic_write_bytes(&manifest_path, &out)
+        .map_err(|e| format!("Failed to write vault-manifest.json: {e}"))?;
+    Ok(true)
 }
 
 fn resolve_zotero_dir_for_vault(
@@ -605,11 +673,12 @@ pub fn try_handle_sync_cli(
             .get("zotero_selected_collections")
             .map(|v| match v {
                 Value::String(s) => parse_selected_collections(s),
-                Value::Array(arr) => arr
-                    .iter()
-                    .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                    .filter(|s| !s.is_empty())
-                    .collect(),
+                Value::Array(arr) => normalize_selected_collections(
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                ),
                 _ => Vec::new(),
             })
             .unwrap_or_default()
@@ -768,7 +837,7 @@ pub fn try_handle_sync_cli(
         "paper_count": total_papers,
         "paperforge_version": PF_VERSION,
         "export_hash": "",
-        "items": synced_items,
+        "items": &synced_items,
     });
     let payload_bytes = match serde_json::to_vec_pretty(&envelope) {
         Ok(b) => b,
@@ -792,6 +861,19 @@ pub fn try_handle_sync_cli(
             &[],
         );
         return Some((1, format!("{err}\n"), String::new()));
+    }
+
+    if !flags.selection_only && !flags.index_only {
+        if let Err(e) = finish_post_upgrade_sync(vault, &engine, &synced_items) {
+            let err = pf_err(
+                "sync",
+                "SYNC_FAILED",
+                &e,
+                json!({ "phase": "post_upgrade_sync" }),
+                &[],
+            );
+            return Some((1, format!("{err}\n"), String::new()));
+        }
     }
 
     let key_refs: Vec<&str> = changed_keys.iter().map(String::as_str).collect();
@@ -980,6 +1062,221 @@ mod tests {
             true,
         )
         .is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_selected_collections_normalizes_wildcard_to_allow_all() {
+        assert!(parse_selected_collections("[\"*\"]").is_empty());
+        assert!(parse_selected_collections("[\" * \"]").is_empty());
+        assert!(parse_selected_collections("*").is_empty());
+        assert!(parse_selected_collections("Radiology, *").is_empty());
+        assert_eq!(parse_selected_collections("Radiology"), vec!["Radiology"]);
+        assert_eq!(
+            parse_selected_collections("[\"COL1\",\"COL2\"]"),
+            vec!["COL1", "COL2"]
+        );
+    }
+
+    #[test]
+    fn sync_post_upgrade_pending_projects_db_preserves_catalog_and_clears_flag() {
+        let root = make_temp_dir("post-upgrade-sync");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        let indexes_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(&indexes_dir).unwrap();
+        seed_minimal_zotero(&zdir);
+
+        // Give ZOTKEY01 searchable title matching windows_migration_runner.py semantics.
+        {
+            let zconn = Connection::open(zdir.join("zotero.sqlite")).unwrap();
+            zconn
+                .execute(
+                    "UPDATE itemDataValues SET value = 'Cartilage Hydrogel Scaffolds' WHERE valueID = 1",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // Pre-seed paperforge.db with ocr_catalog rows populated by heal (including a non-Zotero key).
+        let db_path = indexes_dir.join("paperforge.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            crate::index_ops::ensure_schema(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO ocr_catalog (zotero_key, ocr_status, tier0_truth_intact, salvage_action, stage_versions_json, updated_at)
+                 VALUES ('ZOTKEY01', 'done', 1, 'ok', '{\"layout\":\"v2\"}', '2026-01-01T00:00:00Z'),
+                        ('MIG0002', 'done', 1, 'ok', '{}', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "[\"*\"]"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let manifest_path = vault.join(".paperforge").join("vault-manifest.json");
+        let initial_manifest = json!({
+            "schema_version": 1,
+            "layout_version": 2,
+            "paperforge_version": "2.0.41",
+            "engine_ssot": "sqlite",
+            "default_system_dir": ".paperforge",
+            "heal_pending": false,
+            "post_upgrade_sync_pending": true,
+            "heavy_cutover_pending": false,
+            "migration_history": [{
+                "timestamp": "20260101T000000Z",
+                "mode": "fast_cutover",
+                "status": "partial_success"
+            }]
+        });
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&initial_manifest).unwrap(),
+        )
+        .unwrap();
+
+        // --selection and --index must NOT clear post_upgrade_sync_pending.
+        for extra in ["--selection", "--index"] {
+            let (rc_partial, out_partial, err_partial) = try_handle_sync_cli(
+                &vault,
+                &["sync".into(), extra.into(), "--json".into()],
+                false,
+            )
+            .unwrap();
+            assert_eq!(rc_partial, 0, "stderr={err_partial} stdout={out_partial}");
+            let m_still: Value =
+                serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+            assert_eq!(m_still["post_upgrade_sync_pending"], true);
+        }
+
+        // Full sync with ["*"] syncs ALL items (both ZOTKEY01 and ZOTKEY02),
+        // projects into paperforge.db, preserves ocr_catalog, and clears flag.
+        let (rc, out, err) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc, 0, "stderr={err} stdout={out}");
+        let resp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["data"]["total_papers"], 2);
+
+        let updated_manifest_raw = fs::read_to_string(&manifest_path).unwrap();
+        let updated_manifest: Value = serde_json::from_str(&updated_manifest_raw).unwrap();
+        assert_eq!(updated_manifest["post_upgrade_sync_pending"], false);
+        assert_eq!(updated_manifest["heal_pending"], false);
+        assert_eq!(updated_manifest["heavy_cutover_pending"], false);
+        assert_eq!(updated_manifest["schema_version"], 1);
+        assert_eq!(updated_manifest["layout_version"], 2);
+        assert_eq!(
+            updated_manifest["migration_history"],
+            initial_manifest["migration_history"]
+        );
+
+        // Verify ocr_catalog rows were preserved untouched.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let cat_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM ocr_catalog", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cat_count, 2);
+            let zot_stage: String = conn
+                .query_row(
+                    "SELECT stage_versions_json FROM ocr_catalog WHERE zotero_key = 'ZOTKEY01'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(zot_stage, "{\"layout\":\"v2\"}");
+        }
+
+        // Verify search immediately finds the newly synced paper via paper_fts.
+        let (s_rc, s_out, s_err) = crate::query_ops::try_handle_search_cli(
+            &vault,
+            &["search".into(), "Cartilage Hydrogel".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(s_rc, 0, "stderr={s_err} stdout={s_out}");
+        assert!(
+            s_out.contains("ZOTKEY01"),
+            "search output missing ZOTKEY01: {s_out}"
+        );
+
+        // Subsequent sync with post_upgrade_sync_pending == false must NOT rewrite vault-manifest.json.
+        let (rc2, out2, err2) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc2, 0, "stderr={err2} stdout={out2}");
+        assert_eq!(
+            fs::read_to_string(&manifest_path).unwrap(),
+            updated_manifest_raw
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_post_upgrade_pending_fails_closed_when_db_projection_fails() {
+        let root = make_temp_dir("post-upgrade-fail-closed");
+        let vault = root.join("vault");
+        let zdir = root.join("zotero");
+        let indexes_dir = vault.join(".paperforge").join("indexes");
+        fs::create_dir_all(indexes_dir.join("paperforge.db")).unwrap(); // directory blocks SQLite open
+        seed_minimal_zotero(&zdir);
+
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 2,
+                "vault_config": {
+                    "system_dir": ".paperforge",
+                    "resources_dir": "Resources",
+                    "literature_dir": "Literature"
+                },
+                "zotero_source_mode": "sqlite",
+                "zotero_data_dir": zdir.to_string_lossy(),
+                "zotero_selected_collections": "[\"*\"]"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let manifest_path = vault.join(".paperforge").join("vault-manifest.json");
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&json!({
+                "schema_version": 1,
+                "layout_version": 2,
+                "heal_pending": false,
+                "post_upgrade_sync_pending": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (rc, out, _err) =
+            try_handle_sync_cli(&vault, &["sync".into(), "--json".into()], false).unwrap();
+        assert_eq!(rc, 1, "expected failure stdout={out}");
+        let resp: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(resp["ok"], false);
+
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert_eq!(after["post_upgrade_sync_pending"], true);
 
         let _ = fs::remove_dir_all(&root);
     }
