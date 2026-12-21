@@ -318,6 +318,25 @@ export class PaperForgeStatusView extends ItemView {
       embedWikilink?: string;
     }>
   >();
+  _activeCompanionLens: "outline" | "memory" | "figures" | "annotations" =
+    "memory";
+  _companionProgressPct = 0;
+  _companionActivePage = 1;
+  _companionTransMode: "original" | "overlay" | "bilingual" | "side_by_side" =
+    "original";
+  _companionYieldOverridden = false;
+  _companionAnnFilter: "all" | "user" | "agent" = "all";
+  _activeLibraryCollectionKey = "";
+  private _figureZoomPeekEl: HTMLElement | null = null;
+  private _companionPaperViewEl: HTMLElement | null = null;
+  private _companionPulseFillEl: HTMLElement | null = null;
+  private _companionLensCountEls = new Map<string, HTMLElement>();
+  private _companionLensPanels = new Map<string, HTMLElement>();
+  private _companionLensChips = new Map<string, HTMLButtonElement>();
+  private _companionOutlineCache = new Map<
+    string,
+    Array<{ title: string; level: number; page: number; bbox?: number[] }>
+  >();
 
   constructor(leaf: WorkspaceLeaf) {
     super(leaf);
@@ -399,10 +418,14 @@ export class PaperForgeStatusView extends ItemView {
         } else if (sub.event === "paperforge:state-changed") {
           if (typeof ws?.offref === "function") ws.offref(sub.ref);
           else ws?.off?.("paperforge:state-changed", sub.ref);
+        } else if (sub.event === "paperforge:pdf-state") {
+          if (typeof ws?.offref === "function") ws.offref(sub.ref);
+          else ws?.off?.("paperforge:pdf-state", sub.ref);
         }
       }
       this._modeSubscribers = [];
     }
+    this._hideFigureZoomPeek();
     if (this._leafChangeTimer) {
       clearTimeout(this._leafChangeTimer);
       this._leafChangeTimer = null;
@@ -556,26 +579,7 @@ export class PaperForgeStatusView extends ItemView {
         await this._detectAndSwitch();
       })();
     });
-    const actBtn = createPfIconBtn(navActions, {
-      icon: "activity",
-      label:
-        t("nav_close") === "关闭"
-          ? "后台活动中心"
-          : "Background Activity Center",
-      size: 14,
-      cls: "clickable-icon nav-action-button paperforge-nav-action",
-      testid: "companion-open-activity",
-    });
-    actBtn.addEventListener("click", () => {
-      const pf = (
-        this.app as unknown as {
-          plugins?: { plugins?: Record<string, unknown> };
-        }
-      )?.plugins?.plugins?.["paperforge"] as
-        | { toggleActivityCenter?: (anchor?: HTMLElement) => void }
-        | undefined;
-      pf?.toggleActivityCenter?.(actBtn);
-    });
+    // 2.1.0: Background activity consolidated into the singleton Floating Action Orb.
     const settingsBtn = createPfIconBtn(navActions, {
       icon: "sliders",
       label: "PaperForge Settings",
@@ -599,10 +603,8 @@ export class PaperForgeStatusView extends ItemView {
       cls: "paperforge-message",
       attr: { "aria-live": "polite" },
     });
-    this._activityStripEl = root.createEl("div", {
-      cls: "pf-global-activity-strip",
-      attr: { "data-pf-testid": "global-activity-strip" },
-    });
+    // 2.1.0: Removed permanent .pf-global-activity-strip (replaced by Floating Action Orb).
+    this._activityStripEl = null;
     this._activityStripSig = "";
     this._upgradeBannerSig = "";
     this._librarySnapshotHost = null;
@@ -1536,15 +1538,293 @@ export class PaperForgeStatusView extends ItemView {
     this._contentEl.scrollTop = savedOffset;
   }
 
-  /* ── Global Mode Render: System Homepage ── */
+  /* ── Global Mode Render: Minimalist Library Companion (Zero Duplicate Paper Cards) ── */
   _renderGlobalMode() {
     if (!this._contentEl) return;
+    this._hideFigureZoomPeek();
     const view = this._contentEl.createEl("div", {
       cls: "paperforge-global-view",
     });
+    this._renderLibraryCompanion(view);
     const library = view.createEl("div", { cls: "pf-library-snapshot-host" });
     this._renderLibrarySnapshot(library);
     this._renderGlobalControls(view);
+  }
+
+  private _renderLibraryCompanion(view: HTMLElement): void {
+    const isZh = getActiveLang(this.app) === "zh";
+    const items = this._baseSnapshot
+      ? Object.values(this._baseSnapshot.rows)
+      : this._getCachedIndex();
+
+    // 1. Zotero Collections Tree (lock-free native.zotero.collections with domain fallback)
+    const treeSec = view.createEl("div", {
+      cls: "pf-lib-section",
+      attr: { "data-pf-testid": "library-zotero-tree" },
+    });
+    treeSec.createEl("div", {
+      cls: "pf-lib-section-title",
+      text: isZh ? "Zotero 集合" : "Zotero Collections",
+    });
+    const treeList = treeSec.createEl("div", { cls: "pf-lib-tree-list" });
+    const renderTreeRows = (
+      rows: Array<{ key: string; name: string; count: number }>
+    ) => {
+      treeList.empty();
+      const total = items.length;
+      const allBtn = treeList.createEl("button", {
+        cls: `pf-lib-tree-row${this._activeLibraryCollectionKey === "" ? " is-active" : ""}`,
+        attr: { type: "button", "data-collection-key": "" },
+      });
+      allBtn.createEl("span", { text: isZh ? "全部文献" : "All Papers" });
+      allBtn.createEl("span", {
+        cls: "pf-lib-row-count pf-tnum",
+        text: String(total),
+      });
+      allBtn.addEventListener("click", () => this._filterLibraryCollection(""));
+
+      for (const row of rows) {
+        const btn = treeList.createEl("button", {
+          cls: `pf-lib-tree-row${this._activeLibraryCollectionKey === row.key ? " is-active" : ""}`,
+          attr: {
+            type: "button",
+            "data-collection-key": row.key,
+            "data-pf-testid": `library-collection-${row.key}`,
+          },
+        });
+        btn.createEl("span", { text: row.name });
+        btn.createEl("span", {
+          cls: "pf-lib-row-count pf-tnum",
+          text: String(row.count),
+        });
+        btn.addEventListener("click", () =>
+          this._filterLibraryCollection(row.key, row.name)
+        );
+      }
+    };
+
+    const domainCounts = new Map<string, number>();
+    for (const it of items) {
+      const dom = String((it as Record<string, unknown>)?.domain ?? "").trim();
+      if (!dom) continue;
+      domainCounts.set(dom, (domainCounts.get(dom) ?? 0) + 1);
+    }
+    const fallbackRows = Array.from(domainCounts.entries())
+      .map(([name, count]) => ({ key: name, name, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 12);
+    renderTreeRows(fallbackRows);
+
+    const client = this._getClient() as {
+      nativeZoteroCollections?: () => Promise<{
+        collections?: Array<{
+          key?: string;
+          name?: string;
+          item_count?: number;
+          count?: number;
+        }>;
+      } | null>;
+    } | null;
+    if (typeof client?.nativeZoteroCollections === "function") {
+      void client
+        .nativeZoteroCollections()
+        .then((res) => {
+          if (!treeList.isConnected || !Array.isArray(res?.collections)) return;
+          const mapped = res.collections
+            .filter((c) => c && (c.key || c.name))
+            .map((c) => ({
+              key: String(c.key || c.name || ""),
+              name: String(c.name || c.key || ""),
+              count: Number(c.item_count ?? c.count ?? 0),
+            }));
+          if (mapped.length > 0) renderTreeRows(mapped);
+        })
+        .catch(() => {
+          // Graceful fallback to domain rows already rendered
+        });
+    }
+
+    // 2. Actionable Todo Radar (only render non-zero rows; quiet green when all clear)
+    const missingPdf = items.filter(
+      (it: Record<string, any>) => !it?.has_pdf
+    ).length;
+    const pendingOcr = items.filter(
+      (it: Record<string, any>) => it?.has_pdf && it?.ocr_status !== "done"
+    ).length;
+    const sourceConflict = items.filter((it: Record<string, any>) => {
+      const st = String(it?.ocr_status ?? "");
+      return st === "conflict" || st === "blocked" || st === "done_incomplete";
+    }).length;
+
+    const radarSec = view.createEl("div", {
+      cls: "pf-lib-section",
+      attr: { "data-pf-testid": "library-todo-radar" },
+    });
+    radarSec.createEl("div", {
+      cls: "pf-lib-section-title",
+      text: isZh ? "待办雷达" : "Todo Radar",
+    });
+    const radarRows: Array<{
+      id: string;
+      tone: string;
+      label: string;
+      count: number;
+      action: string;
+      onClick: () => void;
+    }> = [];
+    if (missingPdf > 0) {
+      radarRows.push({
+        id: "missing-pdf",
+        tone: "is-warning",
+        label: isZh ? "缺 PDF" : "Missing PDF",
+        count: missingPdf,
+        action: isZh ? "批量抓取 →" : "Fetch →",
+        onClick: () => {
+          const ws = this.app?.workspace as unknown as {
+            trigger?: (name: string, payload?: unknown) => void;
+          };
+          ws?.trigger?.("paperforge:open-orb-tool", { tool: "fetch" });
+        },
+      });
+    }
+    if (pendingOcr > 0) {
+      radarRows.push({
+        id: "pending-ocr",
+        tone: "is-accent",
+        label: isZh ? "待 OCR" : "Pending OCR",
+        count: pendingOcr,
+        action: isZh ? "运行 →" : "Run →",
+        onClick: () => {
+          const pf = (
+            this.app as unknown as {
+              plugins?: { plugins?: Record<string, Record<string, unknown>> };
+            }
+          )?.plugins?.plugins?.["paperforge"] as
+            | { requestOcrRun?: (scope?: unknown) => void }
+            | undefined;
+          pf?.requestOcrRun?.({ kind: "pending" });
+        },
+      });
+    }
+    if (sourceConflict > 0) {
+      radarRows.push({
+        id: "source-conflict",
+        tone: "is-danger",
+        label: isZh ? "来源冲突" : "Source Conflict",
+        count: sourceConflict,
+        action: isZh ? "处理 →" : "Resolve →",
+        onClick: () => {
+          const ws = this.app?.workspace as unknown as {
+            trigger?: (name: string, payload?: unknown) => void;
+          };
+          ws?.trigger?.("paperforge:open-orb-tool", { tool: "queue" });
+        },
+      });
+    }
+    if (radarRows.length === 0) {
+      const okRow = radarSec.createEl("div", {
+        cls: "pf-lib-radar-row",
+        attr: { "data-pf-testid": "library-radar-all-clear" },
+      });
+      const left = okRow.createEl("span", { cls: "pf-inline-flex-gap" });
+      left.createEl("span", { cls: "pf-lib-radar-dot is-success" });
+      left.createEl("span", { text: isZh ? "全部就绪" : "All clear" });
+    } else {
+      for (const r of radarRows) {
+        const btn = radarSec.createEl("button", {
+          cls: "pf-lib-radar-row",
+          attr: {
+            type: "button",
+            "data-pf-testid": `library-radar-${r.id}`,
+          },
+        });
+        const left = btn.createEl("span", { cls: "pf-inline-flex-gap" });
+        left.createEl("span", { cls: `pf-lib-radar-dot ${r.tone}` });
+        left.createEl("span", { text: `${r.label} · ${r.count}` });
+        btn.createEl("span", {
+          cls: "pf-lib-row-count",
+          text: r.action,
+        });
+        btn.addEventListener("click", r.onClick);
+      }
+    }
+
+    // 3. Recent Reading (max 5 compact micro-progress rows — NO paper card wall)
+    const recentItems = items
+      .filter((it: Record<string, any>) => it && (it.zotero_key || it.title))
+      .slice(0, 5);
+    if (recentItems.length > 0) {
+      const recentSec = view.createEl("div", {
+        cls: "pf-lib-section",
+        attr: { "data-pf-testid": "library-recent-reading" },
+      });
+      recentSec.createEl("div", {
+        cls: "pf-lib-section-title",
+        text: isZh ? "最近阅读" : "Recent Reading",
+      });
+      for (const it of recentItems) {
+        const itemKey = String(it.zotero_key || "");
+        const rec = it as Record<string, unknown>;
+        const rawPct = Number(rec.reading_progress ?? rec.progress_pct ?? NaN);
+        const pct = Number.isFinite(rawPct)
+          ? Math.max(0, Math.min(100, Math.round(rawPct)))
+          : it.deep_reading_status === "done"
+            ? 100
+            : it.ocr_status === "done"
+              ? 40
+              : 10;
+        const btn = recentSec.createEl("button", {
+          cls: "pf-lib-recent-row",
+          attr: {
+            type: "button",
+            "data-pf-testid": "library-recent-item",
+            "data-paper-key": itemKey,
+          },
+        });
+        const main = btn.createEl("div", { cls: "pf-lib-recent-main" });
+        main.createEl("span", {
+          cls: "pf-lib-recent-title",
+          text: String(it.title || itemKey || "Untitled"),
+        });
+        const track = main.createEl("div", { cls: "pf-lib-micro-progress" });
+        const fill = track.createEl("div", {
+          cls: "pf-lib-micro-progress-fill",
+        });
+        fill.style.width = `${pct}%`;
+        btn.createEl("span", {
+          cls: "pf-lib-row-count pf-tnum",
+          text: `${pct}%`,
+        });
+        btn.addEventListener("click", () => {
+          const pf = (
+            this.app as unknown as {
+              plugins?: { plugins?: Record<string, Record<string, unknown>> };
+            }
+          )?.plugins?.plugins?.["paperforge"] as
+            | { openPaperPdf?: (k: string) => Promise<void> }
+            | undefined;
+          if (itemKey && typeof pf?.openPaperPdf === "function") {
+            void pf.openPaperPdf(itemKey);
+          }
+        });
+      }
+    }
+  }
+
+  private _filterLibraryCollection(key: string, name?: string): void {
+    this._activeLibraryCollectionKey = key;
+    const ws = this.app?.workspace as unknown as {
+      trigger?: (ev: string, payload?: unknown) => void;
+    };
+    ws?.trigger?.("paperforge:filter-collection", { key, name: name || key });
+    const rows =
+      this._contentEl?.querySelectorAll<HTMLElement>(".pf-lib-tree-row");
+    rows?.forEach((el) => {
+      el.classList.toggle(
+        "is-active",
+        (el.getAttribute("data-collection-key") ?? "") === key
+      );
+    });
   }
 
   private _renderLibrarySnapshot(view: HTMLElement): void {
@@ -2019,6 +2299,14 @@ export class PaperForgeStatusView extends ItemView {
     const view = this._contentEl.createEl("div", {
       cls: "paperforge-paper-view",
     });
+    this._hideFigureZoomPeek();
+    this._companionPaperViewEl = view;
+    if (
+      this._companionTransMode === "side_by_side" &&
+      !this._companionYieldOverridden
+    ) {
+      view.classList.add("is-auto-yield");
+    }
     const header = view.createEl("div", { cls: "paperforge-paper-header" });
     const titleEl = header.createEl("div", {
       cls: "paperforge-paper-title pf-copy",
@@ -2408,28 +2696,181 @@ export class PaperForgeStatusView extends ItemView {
           });
       }
     }
-    this._renderLivingMemoryCard(view, key);
-    if (key) {
-      this._renderPaperFiguresSection(view, key);
+    this._renderPaperPulseAndLenses(view, key, entry);
+  }
+
+  private _setCompanionLens(
+    lens: "outline" | "memory" | "figures" | "annotations"
+  ): void {
+    this._activeCompanionLens = lens;
+    this._hideFigureZoomPeek();
+    for (const [id, chip] of this._companionLensChips) {
+      const active = id === lens;
+      chip.classList.toggle("is-active", active);
+      chip.setAttribute("aria-selected", active ? "true" : "false");
     }
+    for (const [id, panel] of this._companionLensPanels) {
+      panel.classList.toggle("pf-is-hidden", id !== lens);
+    }
+  }
+
+  private _updateCompanionLensCount(lens: string, count: number): void {
+    const el = this._companionLensCountEls.get(lens);
+    if (!el) return;
+    el.textContent = count > 0 ? String(count) : "";
+  }
+
+  private _renderPaperPulseAndLenses(
+    view: HTMLElement,
+    key: string,
+    entry: Record<string, any>
+  ): void {
+    const isZh = getActiveLang(this.app) === "zh";
+    this._companionLensChips.clear();
+    this._companionLensPanels.clear();
+    this._companionLensCountEls.clear();
+
+    // Auto-yield compact strip (visible when side_by_side translation is active)
+    const yieldBar = view.createEl("div", {
+      cls: "pf-companion-yield-bar",
+      attr: { "data-pf-testid": "companion-yield-bar" },
+    });
+    yieldBar.createEl("span", {
+      text: isZh
+        ? "并排翻译中 · 已自动精简侧栏"
+        : "Side-by-side active · sidebar yielded",
+    });
+    const restoreBtn = yieldBar.createEl("button", {
+      cls: "pf-companion-ann-action-btn",
+      attr: { type: "button", "data-pf-testid": "companion-yield-restore" },
+      text: isZh ? "展开" : "Expand",
+    });
+    restoreBtn.addEventListener("click", () => {
+      this._companionYieldOverridden = true;
+      view.classList.remove("is-auto-yield");
+    });
+
+    // Paper Pulse Strip: 2px reading progress hairline + 4 single-focus Lens chips
+    const pulse = view.createEl("div", {
+      cls: "pf-companion-pulse-strip",
+      attr: { "data-pf-testid": "companion-paper-pulse" },
+    });
+    const track = pulse.createEl("div", { cls: "pf-companion-pulse-track" });
+    this._companionPulseFillEl = track.createEl("div", {
+      cls: "pf-companion-pulse-fill",
+      attr: { "data-pf-testid": "companion-pulse-progress" },
+    });
+    const initialPct = Math.max(
+      0,
+      Math.min(
+        100,
+        this._companionProgressPct || Number(entry.reading_progress ?? 0) || 0
+      )
+    );
+    this._companionPulseFillEl.style.width = `${initialPct.toFixed(1)}%`;
+
+    const chipRow = pulse.createEl("div", {
+      cls: "pf-companion-lens-chips",
+      attr: { role: "tablist" },
+    });
+    const lensDefs: Array<{
+      id: "outline" | "memory" | "figures" | "annotations";
+      label: string;
+    }> = [
+      { id: "outline", label: isZh ? "大纲" : "Outline" },
+      { id: "memory", label: isZh ? "记忆" : "Memory" },
+      { id: "figures", label: isZh ? "图表" : "Figures" },
+      { id: "annotations", label: isZh ? "批注" : "Notes" },
+    ];
+    for (const def of lensDefs) {
+      const chip = chipRow.createEl("button", {
+        cls: `pf-companion-lens-chip${this._activeCompanionLens === def.id ? " is-active" : ""}`,
+        attr: {
+          type: "button",
+          role: "tab",
+          "data-pf-testid": `companion-lens-${def.id}`,
+          "aria-selected":
+            this._activeCompanionLens === def.id ? "true" : "false",
+        },
+      });
+      chip.createEl("span", { text: def.label });
+      const countEl = chip.createEl("span", {
+        cls: "pf-companion-lens-count pf-tnum",
+        text: "",
+      });
+      this._companionLensCountEls.set(def.id, countEl);
+      this._companionLensChips.set(def.id, chip);
+      chip.addEventListener("click", () => this._setCompanionLens(def.id));
+    }
+
+    const lensBody = view.createEl("div", {
+      cls: "pf-companion-lens-body",
+      attr: { "data-pf-testid": "companion-lens-body" },
+    });
+
+    const outlinePanel = lensBody.createEl("div", {
+      cls: `pf-companion-lens-panel${this._activeCompanionLens !== "outline" ? " pf-is-hidden" : ""}`,
+      attr: {
+        "data-pf-testid": "companion-panel-outline",
+        "data-lens": "outline",
+      },
+    });
+    const memoryPanel = lensBody.createEl("div", {
+      cls: `pf-companion-lens-panel${this._activeCompanionLens !== "memory" ? " pf-is-hidden" : ""}`,
+      attr: {
+        "data-pf-testid": "companion-panel-memory",
+        "data-lens": "memory",
+      },
+    });
+    const figuresPanel = lensBody.createEl("div", {
+      cls: `pf-companion-lens-panel${this._activeCompanionLens !== "figures" ? " pf-is-hidden" : ""}`,
+      attr: {
+        "data-pf-testid": "companion-panel-figures",
+        "data-lens": "figures",
+      },
+    });
+    const annotationsPanel = lensBody.createEl("div", {
+      cls: `pf-companion-lens-panel${this._activeCompanionLens !== "annotations" ? " pf-is-hidden" : ""}`,
+      attr: {
+        "data-pf-testid": "companion-panel-annotations",
+        "data-lens": "annotations",
+      },
+    });
+
+    this._companionLensPanels.set("outline", outlinePanel);
+    this._companionLensPanels.set("memory", memoryPanel);
+    this._companionLensPanels.set("figures", figuresPanel);
+    this._companionLensPanels.set("annotations", annotationsPanel);
+
+    // Memory Lens (6-facet Living Memory Card + DeepLinks + Next Step)
+    this._renderLivingMemoryCard(memoryPanel, key);
     if (
       entry.next_step === "ready" &&
       (entry.deep_reading_status === "done" ||
         entry.deep_reading_status === "complete")
     ) {
-      const complete = view.createEl("div", { cls: "paperforge-complete-row" });
+      const complete = memoryPanel.createEl("div", {
+        cls: "paperforge-complete-row",
+      });
       const checkEl = complete.createEl("span", { cls: "pf-complete-icon" });
       setPfIcon(checkEl, "check", 14);
-      complete.createEl("span", {
-        text: t("dash_ready_to_use"),
-      });
+      complete.createEl("span", { text: t("dash_ready_to_use") });
     } else if (entry.next_step) {
-      this._renderNextStepCard(view, entry, key);
+      this._renderNextStepCard(memoryPanel, entry, key);
     }
-    this._renderRecentDiscussionCard(view, entry);
-    this._renderPaperTechnicalDetails(view, entry);
-    // Low-frequency Version History entry placed cleanly below main reading workflow
-    const verFooter = view.createEl("div", {
+    this._renderRecentDiscussionCard(memoryPanel, entry);
+    this._renderPaperTechnicalDetails(memoryPanel, entry);
+    this._renderRelatedPapersSection(memoryPanel, key);
+
+    // Figures Lens (collapsed behind 图表 Lens with leftward hover Zoom Peek)
+    if (key) {
+      this._renderPaperFiguresSection(figuresPanel, key);
+      this._renderCompanionOutlineLens(outlinePanel, key);
+      this._renderCompanionAnnotationsLens(annotationsPanel, key);
+    }
+
+    // Low-frequency Version History entry stays cleanly inside Memory lens
+    const verFooter = memoryPanel.createEl("div", {
       cls: "paperforge-technical-footer",
     });
     const verBtn = verFooter.createEl("button", {
@@ -2488,7 +2929,348 @@ export class PaperForgeStatusView extends ItemView {
         }
       })();
     });
-    this._renderRelatedPapersSection(view, key);
+  }
+
+  private _renderCompanionOutlineLens(panel: HTMLElement, key: string): void {
+    const isZh = getActiveLang(this.app) === "zh";
+    const renderItems = (
+      items: Array<{
+        title: string;
+        level: number;
+        page: number;
+        bbox?: number[];
+      }>
+    ) => {
+      if (!panel.isConnected) return;
+      panel.empty();
+      this._updateCompanionLensCount("outline", items.length);
+      if (items.length === 0) {
+        panel.createEl("div", {
+          cls: "paperforge-content-placeholder",
+          text: isZh ? "暂无结构大纲" : "No outline detected",
+        });
+        return;
+      }
+      const pfPlugin = (
+        this.app as unknown as {
+          plugins?: {
+            plugins?: Record<
+              string,
+              {
+                openPaperPdf?: (
+                  k: string,
+                  opts?: { page?: number; focusRects?: number[][] }
+                ) => Promise<void>;
+              }
+            >;
+          };
+        }
+      )?.plugins?.plugins?.["paperforge"];
+      for (const item of items) {
+        const isActive = item.page === this._companionActivePage;
+        const row = panel.createEl("button", {
+          cls: `pf-companion-outline-row${isActive ? " is-active-page" : ""}`,
+          attr: {
+            type: "button",
+            "data-pf-testid": "companion-outline-row",
+            "data-page": String(item.page),
+          },
+        });
+        row.style.paddingLeft = `${6 + Math.max(0, Math.min(3, item.level - 1)) * 12}px`;
+        row.createEl("span", { cls: "pf-companion-outline-dot" });
+        row.createEl("span", { text: item.title });
+        row.createEl("span", {
+          cls: "pf-companion-outline-page",
+          text: `P${item.page}`,
+        });
+        row.addEventListener("click", () => {
+          void pfPlugin?.openPaperPdf?.(key, {
+            page: item.page,
+            focusRects: item.bbox ? [item.bbox] : undefined,
+          });
+        });
+      }
+    };
+
+    const cached = this._companionOutlineCache.get(key);
+    if (cached) {
+      renderItems(cached);
+      return;
+    }
+
+    const client = this._getClient() as {
+      paperBoard?: (k: string) => Promise<{
+        tier2_structure?: {
+          headings?: Array<{
+            title?: string;
+            text?: string;
+            level?: number;
+            page?: number;
+            bbox_norm?: number[];
+          }>;
+        };
+      } | null>;
+    } | null;
+    if (!client || typeof client.paperBoard !== "function") {
+      renderItems([]);
+      return;
+    }
+    void client
+      .paperBoard(key)
+      .then((board) => {
+        const raw = board?.tier2_structure?.headings;
+        const parsed = Array.isArray(raw)
+          ? raw
+              .filter((h) => h && (h.title || h.text))
+              .map((h) => ({
+                title: String(h.title || h.text || ""),
+                level: Math.max(1, Number(h.level ?? 1) || 1),
+                page: Math.max(1, Math.trunc(Number(h.page ?? 1) || 1)),
+                bbox:
+                  Array.isArray(h.bbox_norm) && h.bbox_norm.length >= 4
+                    ? h.bbox_norm.slice(0, 4).map(Number)
+                    : undefined,
+              }))
+          : [];
+        this._setBoundedCache(this._companionOutlineCache, key, parsed, 40);
+        renderItems(parsed);
+      })
+      .catch(() => renderItems([]));
+  }
+
+  private _renderCompanionAnnotationsLens(
+    panel: HTMLElement,
+    key: string
+  ): void {
+    const isZh = getActiveLang(this.app) === "zh";
+    const client = this._getClient() as {
+      listAnnotations?: (k: string) => Promise<
+        Array<{
+          ann_id?: string;
+          id?: string;
+          page?: number;
+          color?: string;
+          author?: string;
+          quote?: string;
+          exact_text?: string;
+          comment?: string;
+          rects?: number[][];
+        }>
+      >;
+      promoteAnnotation?: (
+        k: string,
+        annId: string,
+        opts?: Record<string, unknown>
+      ) => Promise<unknown>;
+      deleteAnnotation?: (k: string, annId: string) => Promise<unknown>;
+    } | null;
+
+    const renderList = (
+      anns: Array<{
+        ann_id?: string;
+        id?: string;
+        page?: number;
+        color?: string;
+        author?: string;
+        quote?: string;
+        exact_text?: string;
+        comment?: string;
+        rects?: number[][];
+      }>
+    ) => {
+      if (!panel.isConnected) return;
+      panel.empty();
+      this._updateCompanionLensCount("annotations", anns.length);
+
+      const filterBar = panel.createEl("div", {
+        cls: "pf-companion-ann-filter",
+      });
+      const filters: Array<{ id: "all" | "user" | "agent"; label: string }> = [
+        { id: "all", label: isZh ? "全部" : "All" },
+        { id: "user", label: isZh ? "我" : "Me" },
+        { id: "agent", label: "Agent" },
+      ];
+      for (const f of filters) {
+        const b = filterBar.createEl("button", {
+          cls: `pf-companion-lens-chip${this._companionAnnFilter === f.id ? " is-active" : ""}`,
+          attr: {
+            type: "button",
+            "data-pf-testid": `companion-ann-filter-${f.id}`,
+          },
+          text: f.label,
+        });
+        b.addEventListener("click", () => {
+          this._companionAnnFilter = f.id;
+          renderList(anns);
+        });
+      }
+
+      const visible = anns.filter((a) => {
+        if (this._companionAnnFilter === "all") return true;
+        const author = String(a.author || "user").toLowerCase();
+        return this._companionAnnFilter === "agent"
+          ? author === "agent"
+          : author !== "agent";
+      });
+
+      if (visible.length === 0) {
+        panel.createEl("div", {
+          cls: "paperforge-content-placeholder",
+          text: isZh ? "暂无批注" : "No annotations yet",
+        });
+        return;
+      }
+
+      const pfPlugin = (
+        this.app as unknown as {
+          plugins?: {
+            plugins?: Record<
+              string,
+              {
+                openPaperPdf?: (
+                  k: string,
+                  opts?: { page?: number; annId?: string }
+                ) => Promise<void>;
+              }
+            >;
+          };
+        }
+      )?.plugins?.plugins?.["paperforge"];
+
+      for (const ann of visible) {
+        const annId = String(ann.ann_id || ann.id || "");
+        const color = String(ann.color || "yellow").toLowerCase();
+        const page = Math.max(1, Number(ann.page ?? 1) || 1);
+        const quote = String(ann.exact_text || ann.quote || "").trim();
+        const note = String(ann.comment || "").trim();
+
+        const item = panel.createEl("div", {
+          cls: "pf-companion-ann-item",
+          attr: {
+            "data-pf-testid": "companion-ann-item",
+            "data-ann-color": color,
+            "data-ann-id": annId,
+          },
+        });
+        if (quote) {
+          item.createEl("div", { cls: "pf-companion-ann-quote", text: quote });
+        }
+        if (note) {
+          item.createEl("div", { cls: "pf-companion-ann-note", text: note });
+        }
+        const meta = item.createEl("div", { cls: "pf-companion-ann-meta" });
+        meta.createEl("span", {
+          text: `P${page}${String(ann.author).toLowerCase() === "agent" ? " · Agent" : ""}`,
+        });
+
+        const actions = meta.createEl("div", {
+          cls: "pf-companion-ann-actions",
+          attr: { "data-pf-testid": "companion-ann-actions" },
+        });
+        const jumpBtn = actions.createEl("button", {
+          cls: "pf-companion-ann-action-btn",
+          attr: { type: "button", "data-pf-testid": "companion-ann-jump" },
+          text: isZh ? "跳转" : "Jump",
+        });
+        jumpBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          void pfPlugin?.openPaperPdf?.(key, { page, annId });
+        });
+        if (typeof client?.promoteAnnotation === "function" && annId) {
+          const promBtn = actions.createEl("button", {
+            cls: "pf-companion-ann-action-btn",
+            attr: {
+              type: "button",
+              "data-pf-testid": "companion-ann-promote",
+            },
+            text: isZh ? "升格" : "Promote",
+          });
+          promBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            void client.promoteAnnotation?.(key, annId, {});
+          });
+        }
+        if (typeof client?.deleteAnnotation === "function" && annId) {
+          const delBtn = actions.createEl("button", {
+            cls: "pf-companion-ann-action-btn",
+            attr: { type: "button", "data-pf-testid": "companion-ann-delete" },
+            text: isZh ? "删除" : "Delete",
+          });
+          delBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            void client.deleteAnnotation?.(key, annId).then(() => {
+              const next = anns.filter(
+                (x) => String(x.ann_id || x.id || "") !== annId
+              );
+              renderList(next);
+            });
+          });
+        }
+
+        item.addEventListener("click", () => {
+          void pfPlugin?.openPaperPdf?.(key, { page, annId });
+        });
+      }
+    };
+
+    if (!client || typeof client.listAnnotations !== "function") {
+      renderList([]);
+      return;
+    }
+    void client
+      .listAnnotations(key)
+      .then((list) => renderList(Array.isArray(list) ? list : []))
+      .catch(() => renderList([]));
+  }
+
+  private _showFigureZoomPeek(
+    anchorEl: HTMLElement,
+    opts: { imgSrc: string; caption: string; page: number; isTable: boolean }
+  ): void {
+    this._hideFigureZoomPeek();
+    const doc = anchorEl.ownerDocument || document;
+    const isZh = getActiveLang(this.app) === "zh";
+    const peek = doc.createElement("div");
+    peek.className = "pf-companion-fig-zoom-peek";
+    peek.setAttribute("data-pf-testid", "companion-figure-zoom-peek");
+    peek.setAttribute("data-peek-side", "left");
+
+    if (opts.imgSrc) {
+      const img = doc.createElement("img");
+      img.src = opts.imgSrc;
+      img.alt = opts.caption;
+      peek.appendChild(img);
+    }
+    const cap = doc.createElement("div");
+    cap.className = "pf-companion-fig-zoom-caption";
+    cap.textContent = opts.caption;
+    peek.appendChild(cap);
+
+    const hint = doc.createElement("div");
+    hint.className = "pf-companion-fig-zoom-hint pf-tnum";
+    hint.textContent = isZh
+      ? `${opts.isTable ? "表" : "图"} · P${opts.page} · 点击跳转原位`
+      : `${opts.isTable ? "Table" : "Fig"} · P${opts.page} · Click to jump`;
+    peek.appendChild(hint);
+
+    const rect = anchorEl.getBoundingClientRect();
+    const sidebarRect = this.containerEl?.getBoundingClientRect?.() ?? rect;
+    const vw = doc.defaultView?.innerWidth || 1280;
+    const vh = doc.defaultView?.innerHeight || 800;
+    const rightPx = Math.max(12, vw - sidebarRect.left + 10);
+    const topPx = Math.max(12, Math.min(vh - 260, rect.top));
+    peek.style.right = `${Math.round(rightPx)}px`;
+    peek.style.top = `${Math.round(topPx)}px`;
+
+    doc.body.appendChild(peek);
+    this._figureZoomPeekEl = peek;
+  }
+
+  private _hideFigureZoomPeek(): void {
+    if (this._figureZoomPeekEl) {
+      this._figureZoomPeekEl.remove();
+      this._figureZoomPeekEl = null;
+    }
   }
 
   private _renderRelatedPapersSection(
@@ -3338,9 +4120,11 @@ export class PaperForgeStatusView extends ItemView {
       if (!section.isConnected) return;
       section.empty();
       if (objs.length === 0) {
+        this._updateCompanionLensCount("figures", 0);
         section.classList.add("pf-is-hidden");
         return;
       }
+      this._updateCompanionLensCount("figures", objs.length);
       section.classList.remove("pf-is-hidden");
       const head = section.createEl("div", {
         cls: "pf-companion-figures-head",
@@ -3466,7 +4250,19 @@ export class PaperForgeStatusView extends ItemView {
           text: label,
           attr: { title: label },
         });
+        card.addEventListener("mouseenter", () => {
+          this._showFigureZoomPeek(card, {
+            imgSrc,
+            caption: label,
+            page: obj.page,
+            isTable,
+          });
+        });
+        card.addEventListener("mouseleave", () => {
+          this._hideFigureZoomPeek();
+        });
         card.addEventListener("click", () => {
+          this._hideFigureZoomPeek();
           void pfPlugin?.openPaperPdf?.(key, {
             page: obj.page,
             focusRects: obj.bbox ? [obj.bbox] : undefined,
@@ -7609,6 +8405,67 @@ export class PaperForgeStatusView extends ItemView {
       this._modeSubscribers.push({
         event: "paperforge:state-changed",
         ref: stateRef,
+      });
+    }
+    const pdfStateRef = (
+      this.app.workspace as unknown as {
+        on?: (ev: string, cb: (payload?: unknown) => void) => unknown;
+      }
+    )?.on?.("paperforge:pdf-state", (payload?: unknown) => {
+      if (!this.containerEl?.isConnected) return;
+      const st = payload as
+        | {
+            paperKey?: string;
+            page?: number;
+            progressPct?: number;
+            transMode?: "original" | "overlay" | "bilingual" | "side_by_side";
+            annotationCount?: number;
+            figureCount?: number;
+          }
+        | undefined;
+      if (!st || (st.paperKey && st.paperKey !== this._currentPaperKey)) return;
+      if (
+        typeof st.progressPct === "number" &&
+        Number.isFinite(st.progressPct)
+      ) {
+        this._companionProgressPct = Math.max(0, Math.min(100, st.progressPct));
+        if (this._companionPulseFillEl) {
+          this._companionPulseFillEl.style.width = `${this._companionProgressPct.toFixed(1)}%`;
+        }
+      }
+      if (typeof st.page === "number" && st.page >= 1) {
+        this._companionActivePage = st.page;
+        this._contentEl
+          ?.querySelectorAll<HTMLElement>(".pf-companion-outline-row")
+          .forEach((row) => {
+            row.classList.toggle(
+              "is-active-page",
+              Number(row.getAttribute("data-page")) === st.page
+            );
+          });
+      }
+      if (typeof st.annotationCount === "number") {
+        this._updateCompanionLensCount("annotations", st.annotationCount);
+      }
+      if (typeof st.figureCount === "number") {
+        this._updateCompanionLensCount("figures", st.figureCount);
+      }
+      if (st.transMode) {
+        const prev = this._companionTransMode;
+        this._companionTransMode = st.transMode;
+        if (st.transMode === "side_by_side" && prev !== "side_by_side") {
+          this._companionYieldOverridden = false;
+          this._companionPaperViewEl?.classList.add("is-auto-yield");
+        } else if (st.transMode !== "side_by_side" && prev === "side_by_side") {
+          this._companionYieldOverridden = false;
+          this._companionPaperViewEl?.classList.remove("is-auto-yield");
+        }
+      }
+    });
+    if (pdfStateRef) {
+      this._modeSubscribers.push({
+        event: "paperforge:pdf-state",
+        ref: pdfStateRef,
       });
     }
     // No filename watcher: formal-library.json is Python's file — mutations

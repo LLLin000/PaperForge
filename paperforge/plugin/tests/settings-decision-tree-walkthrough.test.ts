@@ -740,9 +740,9 @@ for (const lang of ["zh", "en"] as const) {
         lang === "zh" ? "有 PDF 可读" : "readable PDF"
       );
       expect(buttons).toHaveLength(2);
-      expect(
-        buttons[1].getAttribute("data-pf-testid")
-      ).toBe("cc-hero-sync-zotero");
+      expect(buttons[1].getAttribute("data-pf-testid")).toBe(
+        "cc-hero-sync-zotero"
+      );
       expect(() => buttons[0].click()).not.toThrow();
       expect(plugin.openLiteratureBase).toHaveBeenCalledOnce();
     });
@@ -1047,12 +1047,13 @@ describe("Settings tab navigation (real display)", () => {
       expect(container.textContent?.length ?? 0).toBeGreaterThan(0);
       expect(container.textContent ?? "").not.toMatch(RAW_KEY);
 
-      // Click every topbar tab button for real.
+      // Click every v2.1.0 topbar tab button for real.
       for (const tabId of [
-        "module-detail",
-        "storage",
-        "appearance",
-        "help",
+        "zotero",
+        "ocr_embed",
+        "reading_trans",
+        "fetch",
+        "kernel_storage",
         "overview",
       ]) {
         const btn = container.querySelector<HTMLButtonElement>(

@@ -1048,11 +1048,14 @@ describe("help.restore recovery through the Help tab", () => {
     try {
       tab.display();
       expect(client.probe).not.toHaveBeenCalledWith("help", expect.anything());
-      const helpTab = Array.from(
-        tab.containerEl.querySelectorAll("button")
-      ).find((button) => button.textContent?.trim() === t("tab_help"));
-      expect(helpTab).toBeDefined();
-      helpTab?.click();
+      // v2.1.0 consolidates Help under Overview's lazy disclosure while keeping the programmatic help route.
+      expect(
+        tab.containerEl.querySelector(
+          '[data-pf-testid="v21-overview-help-disclosure"]'
+        )
+      ).not.toBeNull();
+      tab.activeTab = "help";
+      tab.display();
 
       await vi.waitFor(() => {
         expect(client.probe).toHaveBeenCalledWith(
@@ -1277,10 +1280,10 @@ describe("Issue #77: Back button focus restoration in real DOM", () => {
     tab._focusTargetId = "pf-installation-detail-heading";
     tab.display();
 
-    // Click the single topbar Back button (duplicate .pf-back-btn removed)
+    // Click the single topbar Overview button (duplicate .pf-back-btn removed)
     expect(containerEl.querySelector("button.pf-back-btn")).toBeNull();
     const backBtn = containerEl.querySelector<HTMLButtonElement>(
-      "button.pf-cc-topbar-home"
+      'button.pf-cc-topbar-tab[data-pf-tab="overview"]'
     );
     expect(backBtn).toBeTruthy();
     backBtn!.click();
@@ -2114,10 +2117,10 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       const navRows = root.querySelectorAll<HTMLElement>(".pf-cc-nav-row");
       expect(navRows).toHaveLength(5);
       expect(root.querySelector(".pf-cc-inline-drawer")).toBeNull();
-      // 5 clean topbar tabs: Overview, Modules, Storage, Appearance, Help
+      // 6 clean v2.1.0 topbar tabs: Overview, Zotero, OCR & Search, Reading & Trans, Fetch, Kernel & Storage
       const topbarTabs =
         root.querySelectorAll<HTMLElement>(".pf-cc-topbar-tab");
-      expect(topbarTabs).toHaveLength(5);
+      expect(topbarTabs).toHaveLength(6);
 
       // Clicking OCR navigates cleanly to dedicated Module Detail page (ocr)
       const ocrRow = root.querySelector<HTMLElement>(
@@ -2127,20 +2130,20 @@ describe("Issue #356 recovery: openSetupJourney", () => {
       expect(tab.activeTab).toBe("module-detail");
       expect(tab._selectedDetailModule).toBe("ocr");
 
-      // Clicking Storage navigates cleanly to dedicated Storage tab
+      // Clicking Kernel & Storage navigates cleanly to the merged Storage tab
       const storageTab = root.querySelector<HTMLElement>(
-        '.pf-cc-topbar-tab[data-pf-tab="storage"]'
+        '.pf-cc-topbar-tab[data-pf-tab="kernel_storage"]'
       );
       storageTab?.click();
-      expect(tab.activeTab).toBe("storage");
+      expect(tab.activeTab).toBe("kernel_storage");
       expect(root.querySelector(".pf-storage-tab")).toBeTruthy();
 
-      // Dedicated Appearance tab hosts theme/glass/motion controls away from Overview
+      // Reading & Trans tab hosts theme/glass/motion controls inside disclosure
       const appearanceTab = root.querySelector<HTMLElement>(
-        '.pf-cc-topbar-tab[data-pf-tab="appearance"]'
+        '.pf-cc-topbar-tab[data-pf-tab="reading_trans"]'
       );
       appearanceTab?.click();
-      expect(tab.activeTab).toBe("appearance");
+      expect(tab.activeTab).toBe("reading_trans");
       expect(
         root.querySelector('[data-pf-testid="settings-theme-mode"]')
       ).toBeTruthy();

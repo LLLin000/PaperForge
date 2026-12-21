@@ -1695,7 +1695,7 @@ describe("PaperForge real-host Settings, Migration & Operational Matrix (H2)", f
       };
       const storageTab =
         plugin._settingTab.containerEl.querySelector<HTMLElement>(
-          '.pf-cc-topbar-tab[data-pf-tab="storage"]'
+          '.pf-cc-topbar-tab[data-pf-tab="kernel_storage"]'
         );
       storageTab?.click();
       return Boolean(
