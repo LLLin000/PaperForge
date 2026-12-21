@@ -37,6 +37,7 @@ mod sdk_bridge;
 mod storage_ops;
 mod supervisor;
 mod sync_ops;
+mod tool_bridges;
 mod trash_engine;
 mod vault_world;
 mod versions_ops;
@@ -891,6 +892,22 @@ fn dispatch_request(
         }
         "native.embed.relations" => {
             let payload = daemon.embed_bridge().handle_relations(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.trans.status" => {
+            let payload = tool_bridges::TransBridge::status();
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.trans.layout" => {
+            let payload = tool_bridges::TransBridge::handle_layout(vault_path.as_deref(), req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.fetch.status" => {
+            let payload = tool_bridges::FetchBridge::status();
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.fetch.run" => {
+            let payload = tool_bridges::FetchBridge::handle_run(vault_path.as_deref(), req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "kernel.state" => {
