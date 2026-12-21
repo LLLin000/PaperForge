@@ -1,0 +1,755 @@
+import * as crypto from "crypto";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { PaperForgeClient } from "../src/client/paperforge-client";
+import type { Transport } from "../src/client/transport";
+import { managedNativeDaemonPath } from "../src/services/native-daemon";
+import {
+  COMPANION_BINARY_SPECS,
+  companionBinDir,
+  companionBinaryAssetName,
+  companionBinaryMetaFile,
+  ensureAllCompanionBinaries,
+  ensureCompanionBinary,
+  locateCompanionBinary,
+  managedCompanionBinaryPath,
+  readCompanionBinaryMeta,
+} from "../src/services/companion-bins";
+
+function sha256Hex(buf: Buffer | string): string {
+  return crypto.createHash("sha256").update(buf).digest("hex").toLowerCase();
+}
+
+function makeTempHome(label: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `pf-companion-${label}-`));
+}
+
+function makeTransport(overrides: Partial<Transport> = {}): Transport {
+  return {
+    execute: vi.fn(async () => JSON.stringify({ ok: true, data: {} })),
+    stream: vi.fn(() => {
+      throw new Error("stream not expected");
+    }),
+    ...overrides,
+  };
+}
+
+describe("companion-bins asset naming & install paths", () => {
+  const cases: Array<{
+    platform: NodeJS.Platform;
+    arch: string;
+    embedTriple: string;
+    ocrTriple: string;
+    ext: string;
+  }> = [
+    {
+      platform: "win32",
+      arch: "x64",
+      embedTriple: "x86_64-pc-windows-msvc",
+      ocrTriple: "x86_64-pc-windows-msvc",
+      ext: ".exe",
+    },
+    {
+      platform: "win32",
+      arch: "arm64",
+      embedTriple: "aarch64-pc-windows-msvc",
+      ocrTriple: "aarch64-pc-windows-msvc",
+      ext: ".exe",
+    },
+    {
+      platform: "darwin",
+      arch: "arm64",
+      embedTriple: "aarch64-apple-darwin",
+      ocrTriple: "aarch64-apple-darwin",
+      ext: "",
+    },
+    {
+      platform: "darwin",
+      arch: "x64",
+      embedTriple: "x86_64-apple-darwin",
+      ocrTriple: "x86_64-apple-darwin",
+      ext: "",
+    },
+    {
+      platform: "linux",
+      arch: "x64",
+      embedTriple: "x86_64-unknown-linux-musl",
+      ocrTriple: "x86_64-unknown-linux-gnu",
+      ext: "",
+    },
+    {
+      platform: "linux",
+      arch: "arm64",
+      embedTriple: "aarch64-unknown-linux-musl",
+      ocrTriple: "aarch64-unknown-linux-gnu",
+      ext: "",
+    },
+  ];
+
+  it("maps win32/darwin/linux x64/arm64 to matching asset triples (-musl for embed, -gnu for ocr-rs on Linux)", () => {
+    for (const c of cases) {
+      expect(
+        companionBinaryAssetName("paperforge-embed", c.platform, c.arch)
+      ).toBe(`paperforge-embed-${c.embedTriple}${c.ext}`);
+      expect(
+        companionBinaryAssetName("paperforge-ocr-rs", c.platform, c.arch)
+      ).toBe(`paperforge-ocr-rs-${c.ocrTriple}${c.ext}`);
+    }
+    expect(
+      companionBinaryAssetName("paperforge-embed", "freebsd", "x64")
+    ).toBeNull();
+    expect(
+      companionBinaryAssetName("paperforge-ocr-rs", "linux", "ia32")
+    ).toBeNull();
+  });
+
+  it("pins exact repos, tags, linuxLibc, and sibling install dir matching paperforge-daemon", () => {
+    expect(COMPANION_BINARY_SPECS["paperforge-embed"]).toMatchObject({
+      repo: "LLLin000/PaperForge-embed",
+      defaultTag: "v0.2.0",
+      assetPrefix: "paperforge-embed",
+      stableFilenameBase: "paperforge-embed",
+      linuxLibc: "musl",
+    });
+    expect(COMPANION_BINARY_SPECS["paperforge-ocr-rs"]).toMatchObject({
+      repo: "LLLin000/PaperForge-ocr",
+      defaultTag: "v0.2.0",
+      assetPrefix: "paperforge-ocr-rs",
+      stableFilenameBase: "paperforge-ocr-rs",
+      linuxLibc: "gnu",
+    });
+
+    const home = "/tmp/fake-home";
+    for (const platform of ["win32", "darwin", "linux"] as NodeJS.Platform[]) {
+      const daemonDir = path.dirname(managedNativeDaemonPath(home, platform));
+      expect(companionBinDir(home, platform)).toBe(daemonDir);
+      const ext = platform === "win32" ? ".exe" : "";
+      expect(
+        managedCompanionBinaryPath("paperforge-embed", home, platform)
+      ).toBe(path.join(daemonDir, `paperforge-embed${ext}`));
+      expect(
+        managedCompanionBinaryPath("paperforge-ocr-rs", home, platform)
+      ).toBe(path.join(daemonDir, `paperforge-ocr-rs${ext}`));
+    }
+  });
+});
+
+describe("companion-bins locate & download lifecycle", () => {
+  let tmpHome: string;
+  const origDisable = process.env.PAPERFORGE_DISABLE_COMPANION_DOWNLOAD;
+
+  beforeEach(() => {
+    tmpHome = makeTempHome("lifecycle");
+    delete process.env.PAPERFORGE_DISABLE_COMPANION_DOWNLOAD;
+  });
+
+  afterEach(() => {
+    if (origDisable === undefined) {
+      delete process.env.PAPERFORGE_DISABLE_COMPANION_DOWNLOAD;
+    } else {
+      process.env.PAPERFORGE_DISABLE_COMPANION_DOWNLOAD = origDisable;
+    }
+    try {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  });
+
+  it("locateCompanionBinary honors explicit path, env override, and managed sibling path", () => {
+    const plat: NodeJS.Platform = "linux";
+    const explicit = path.join(tmpHome, "custom-embed");
+    const envBin = path.join(tmpHome, "env-embed");
+    const managed = managedCompanionBinaryPath(
+      "paperforge-embed",
+      tmpHome,
+      plat
+    );
+    fs.mkdirSync(path.dirname(managed), { recursive: true });
+    fs.writeFileSync(managed, Buffer.from("managed-bin"));
+    expect(
+      locateCompanionBinary("paperforge-embed", {
+        home: tmpHome,
+        platform: plat,
+      })
+    ).toBe(managed);
+
+    // Empty file is ignored
+    fs.writeFileSync(managed, Buffer.alloc(0));
+    expect(
+      locateCompanionBinary("paperforge-embed", {
+        home: tmpHome,
+        platform: plat,
+      })
+    ).toBeNull();
+
+    // Env override beats managed path
+    fs.writeFileSync(managed, Buffer.from("managed-bin"));
+    fs.writeFileSync(envBin, Buffer.from("env-bin"));
+    expect(
+      locateCompanionBinary("paperforge-embed", {
+        home: tmpHome,
+        platform: plat,
+        env: { PAPERFORGE_EMBED_BIN: envBin },
+      })
+    ).toBe(envBin);
+
+    // Explicit path beats env override
+    fs.writeFileSync(explicit, Buffer.from("explicit-bin"));
+    expect(
+      locateCompanionBinary("paperforge-embed", {
+        home: tmpHome,
+        platform: plat,
+        explicitPath: explicit,
+        env: { PAPERFORGE_EMBED_BIN: envBin },
+      })
+    ).toBe(explicit);
+  });
+
+  it("downloads, verifies SHA-256 from official github.com, installs atomically, and short-circuits when up to date", async () => {
+    const plat: NodeJS.Platform = "linux";
+    const arch = "x64";
+    const assetName = companionBinaryAssetName("paperforge-embed", plat, arch)!;
+    const payload = Buffer.from("#!/bin/sh\necho paperforge-embed 0.2.0\n");
+    const sha = sha256Hex(payload);
+    const checksumsText = `${sha}  ${assetName}\n`;
+    const checksumUrl =
+      "https://github.com/LLLin000/PaperForge-embed/releases/download/v0.2.0/checksums.txt";
+    const fetchedUrls: string[] = [];
+
+    const fetchBuffer = vi.fn(async (url: string) => {
+      fetchedUrls.push(url);
+      if (url === checksumUrl) return Buffer.from(checksumsText, "utf-8");
+      if (url.endsWith(`/${assetName}`)) return payload;
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const installed = await ensureCompanionBinary("paperforge-embed", {
+      home: tmpHome,
+      platform: plat,
+      arch,
+      fetchBuffer,
+    });
+    const expectedDest = managedCompanionBinaryPath(
+      "paperforge-embed",
+      tmpHome,
+      plat
+    );
+    expect(installed).toBe(expectedDest);
+    expect(fs.readFileSync(expectedDest)).toEqual(payload);
+    expect(fetchedUrls[0]).toBe(checksumUrl);
+    expect(fetchedUrls.some((u) => u.endsWith(`/${assetName}`))).toBe(true);
+
+    const meta = readCompanionBinaryMeta("paperforge-embed", tmpHome, plat);
+    expect(meta).toMatchObject({
+      tag: "v0.2.0",
+      sha256: sha,
+      binaryPath: expectedDest,
+    });
+    expect(
+      fs.existsSync(companionBinaryMetaFile("paperforge-embed", tmpHome, plat))
+    ).toBe(true);
+
+    // No stray .tmp files left behind
+    const binEntries = fs.readdirSync(companionBinDir(tmpHome, plat));
+    expect(binEntries.some((f) => f.endsWith(".tmp"))).toBe(false);
+
+    // Up-to-date short-circuit WITH useRemoteTtl: zero network calls!
+    fetchedUrls.length = 0;
+    const cached = await ensureCompanionBinary("paperforge-embed", {
+      home: tmpHome,
+      platform: plat,
+      arch,
+      useRemoteTtl: true,
+      fetchBuffer,
+    });
+    expect(cached).toBe(expectedDest);
+    expect(fetchedUrls).toHaveLength(0);
+
+    // Up-to-date short-circuit WITHOUT useRemoteTtl: verifies checksums.txt only, skips binary download!
+    fetchedUrls.length = 0;
+    const verified = await ensureCompanionBinary("paperforge-embed", {
+      home: tmpHome,
+      platform: plat,
+      arch,
+      fetchBuffer,
+    });
+    expect(verified).toBe(expectedDest);
+    expect(fetchedUrls).toEqual([checksumUrl]);
+  });
+
+  it("fails closed on SHA-256 mismatch and leaves existing valid binary intact", async () => {
+    const plat: NodeJS.Platform = "win32";
+    const arch = "x64";
+    const assetName = companionBinaryAssetName(
+      "paperforge-ocr-rs",
+      plat,
+      arch
+    )!;
+    const goodBytes = Buffer.from("good-binary-bytes");
+    const badBytes = Buffer.from("tampered-binary-bytes");
+    const logs: string[] = [];
+
+    // 1. Fresh install with mismatched SHA-256 writes nothing to disk
+    const res1 = await ensureCompanionBinary("paperforge-ocr-rs", {
+      home: tmpHome,
+      platform: plat,
+      arch,
+      fetchBuffer: vi.fn(async (url: string) => {
+        if (url.endsWith("/checksums.txt")) {
+          return Buffer.from(`${sha256Hex(goodBytes)}  ${assetName}\n`);
+        }
+        return badBytes;
+      }),
+      logger: (_lvl, msg) => logs.push(msg),
+    });
+    expect(res1).toBeNull();
+    const dest = managedCompanionBinaryPath("paperforge-ocr-rs", tmpHome, plat);
+    expect(fs.existsSync(dest)).toBe(false);
+    expect(logs.some((m) => m.includes("SHA-256 mismatch"))).toBe(true);
+
+    // 2. Existing valid binary is preserved when remote upgrade fails checksum
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, goodBytes);
+    fs.writeFileSync(
+      companionBinaryMetaFile("paperforge-ocr-rs", tmpHome, plat),
+      JSON.stringify({
+        tag: "v0.1.9",
+        sha256: sha256Hex(goodBytes),
+        binaryPath: dest,
+        checkedAt: 0,
+      })
+    );
+    const res2 = await ensureCompanionBinary("paperforge-ocr-rs", {
+      home: tmpHome,
+      platform: plat,
+      arch,
+      tag: "v0.2.0",
+      fetchBuffer: vi.fn(async (url: string) => {
+        if (url.endsWith("/checksums.txt")) {
+          return Buffer.from(
+            `${sha256Hex(Buffer.from("new-good"))}  ${assetName}\n`
+          );
+        }
+        return badBytes;
+      }),
+      logger: () => {},
+    });
+    expect(res2).toBe(dest);
+    expect(fs.readFileSync(dest)).toEqual(goodBytes);
+  });
+
+  it("fails closed when checksums.txt is unreachable or missing asset entry (never downloads binary)", async () => {
+    const plat: NodeJS.Platform = "darwin";
+    const arch = "arm64";
+    const binarySpy = vi.fn(async () => Buffer.from("should-not-download"));
+    const fetchBuffer = vi.fn(async (url: string) => {
+      if (url.endsWith("/checksums.txt")) {
+        throw new Error("network down");
+      }
+      return binarySpy();
+    });
+    const res = await ensureCompanionBinary("paperforge-embed", {
+      home: tmpHome,
+      platform: plat,
+      arch,
+      fetchBuffer,
+      logger: () => {},
+    });
+    expect(res).toBeNull();
+    expect(binarySpy).not.toHaveBeenCalled();
+
+    const resMissing = await ensureCompanionBinary("paperforge-embed", {
+      home: tmpHome,
+      platform: plat,
+      arch,
+      fetchBuffer: vi.fn(async (url: string) => {
+        if (url.endsWith("/checksums.txt")) {
+          return Buffer.from(`${sha256Hex("x")}  other-asset\n`);
+        }
+        return binarySpy();
+      }),
+      logger: () => {},
+    });
+    expect(resMissing).toBeNull();
+    expect(binarySpy).not.toHaveBeenCalled();
+  });
+
+  it("ensureAllCompanionBinaries isolates failures so one failing binary does not block the other", async () => {
+    const plat: NodeJS.Platform = "linux";
+    const arch = "x64";
+    const embedAsset = companionBinaryAssetName(
+      "paperforge-embed",
+      plat,
+      arch
+    )!;
+    const embedBytes = Buffer.from("valid-embed");
+    const results = await ensureAllCompanionBinaries({
+      home: tmpHome,
+      platform: plat,
+      arch,
+      fetchBuffer: vi.fn(async (url: string) => {
+        if (url.includes("PaperForge-ocr")) {
+          throw new Error("ocr release unavailable");
+        }
+        if (url.endsWith("/checksums.txt")) {
+          return Buffer.from(`${sha256Hex(embedBytes)}  ${embedAsset}\n`);
+        }
+        return embedBytes;
+      }),
+      logger: () => {},
+    });
+
+    expect(results["paperforge-embed"]).toBe(
+      managedCompanionBinaryPath("paperforge-embed", tmpHome, plat)
+    );
+    expect(results["paperforge-ocr-rs"]).toBeNull();
+  });
+
+  it("respects PAPERFORGE_DISABLE_COMPANION_DOWNLOAD=1", async () => {
+    process.env.PAPERFORGE_DISABLE_COMPANION_DOWNLOAD = "1";
+    const fetchBuffer = vi.fn(async () => {
+      throw new Error("should not call fetchBuffer");
+    });
+    const res = await ensureCompanionBinary("paperforge-embed", {
+      home: tmpHome,
+      fetchBuffer,
+    });
+    expect(res).toBeNull();
+    expect(fetchBuffer).not.toHaveBeenCalled();
+  });
+});
+
+describe("PaperForgeClient native.embed.* RPCs and retrieve() warm-bridge cutover", () => {
+  it("parses nativeEmbedSearch, nativeEmbedIndex, and nativeEmbedRelations from daemon double envelope", async () => {
+    const rpc = vi.fn(async (payload: Record<string, unknown>) => {
+      switch (payload.op) {
+        case "native.embed.search":
+          return JSON.stringify({
+            ok: true,
+            command: "native.embed.search",
+            data: {
+              status: "succeeded",
+              metrics: {
+                duration_ms: 1,
+                duration_us: 842,
+                mode_requested: "hybrid",
+                mode_effective: "hybrid",
+              },
+              data: {
+                query: "auc sensitivity",
+                mode: "hybrid",
+                expanded_variants: ["auc sensitivity", "roc"],
+                hits: [
+                  {
+                    doc_id: "DOC1",
+                    unit_id: "U1",
+                    kind: "body",
+                    section_path: "Results > Validation",
+                    page: 4,
+                    block_id: "b12",
+                    text: "External AUC was 0.91.",
+                    score: 0.88,
+                    rrf_score: 0.031,
+                    bm25_score: 0.72,
+                    vec_score: 0.81,
+                    channels: ["bm25", "body_vec"],
+                    query_intent: "metric",
+                    metadata: { title: "Study One", year: 2025 },
+                  },
+                ],
+              },
+            },
+          });
+        case "native.embed.index":
+          return JSON.stringify({
+            ok: true,
+            command: "native.embed.index",
+            data: {
+              status: "succeeded",
+              metrics: { duration_ms: 12, duration_us: 12300 },
+              data: {
+                docs_total: 5,
+                docs_updated: 1,
+                units_input: 10,
+                units_inserted: 10,
+                provider: "model2vec",
+                dimension: 256,
+              },
+            },
+          });
+        case "native.embed.relations":
+          return JSON.stringify({
+            ok: true,
+            command: "native.embed.relations",
+            data: {
+              status: "succeeded",
+              metrics: { duration_ms: 2, duration_us: 1950 },
+              data: {
+                doc_id: "DOC1",
+                relations: [{ doc_id: "DOC2", score: 0.79, unit_count: 14 }],
+              },
+            },
+          });
+        default:
+          return JSON.stringify({ ok: false });
+      }
+    });
+
+    const client = new PaperForgeClient({ transport: makeTransport({ rpc }) });
+
+    const s = await client.nativeEmbedSearch("auc sensitivity", {
+      db: "/v/embed.db",
+      limit: 5,
+      offset: 2,
+      kind: "body",
+      rewrite: true,
+      mode: "hybrid",
+    });
+    expect(rpc).toHaveBeenCalledWith(
+      expect.objectContaining({
+        op: "native.embed.search",
+        query: "auc sensitivity",
+        db: "/v/embed.db",
+        limit: 5,
+        offset: 2,
+        kind: "body",
+        rewrite: true,
+        mode: "hybrid",
+      }),
+      8000
+    );
+    expect(s?.duration_us).toBe(842);
+    expect(s?.hits).toHaveLength(1);
+    expect(s?.hits[0]).toMatchObject({
+      doc_id: "DOC1",
+      unit_id: "U1",
+      page: 4,
+      score: 0.88,
+    });
+
+    const idx = await client.nativeEmbedIndex({
+      db: "/v/embed.db",
+      input: "/v/units.jsonl",
+      provider: "model2vec",
+      batchSize: 32,
+    });
+    expect(idx).toMatchObject({
+      docs_total: 5,
+      units_inserted: 10,
+      duration_us: 12300,
+    });
+
+    const rel = await client.nativeEmbedRelations("DOC1", {
+      db: "/v/embed.db",
+      limit: 3,
+    });
+    expect(rel).toEqual({
+      doc_id: "DOC1",
+      relations: [{ doc_id: "DOC2", score: 0.79, unit_count: 14 }],
+      duration_ms: 2,
+      duration_us: 1950,
+    });
+  });
+
+  it("returns null cleanly on missing rpc, failed status, or malformed JSON", async () => {
+    const noRpc = new PaperForgeClient({ transport: makeTransport() });
+    expect(await noRpc.nativeEmbedSearch("q")).toBeNull();
+    expect(await noRpc.nativeEmbedIndex({ db: "x.db" })).toBeNull();
+    expect(await noRpc.nativeEmbedRelations("DOC1")).toBeNull();
+
+    const failClient = new PaperForgeClient({
+      transport: makeTransport({
+        rpc: vi.fn(async () =>
+          JSON.stringify({
+            ok: true,
+            data: { status: "failed", error: { code: "EMBED_ERROR" } },
+          })
+        ),
+      }),
+    });
+    expect(await failClient.nativeEmbedSearch("q")).toBeNull();
+    expect(await failClient.nativeEmbedIndex({ db: "x.db" })).toBeNull();
+    expect(await failClient.nativeEmbedRelations("DOC1")).toBeNull();
+
+    const badJsonClient = new PaperForgeClient({
+      transport: makeTransport({
+        rpc: vi.fn(async () => "{not-json"),
+      }),
+    });
+    expect(await badJsonClient.nativeEmbedSearch("q")).toBeNull();
+    expect(await badJsonClient.nativeEmbedIndex({ db: "x.db" })).toBeNull();
+    expect(await badJsonClient.nativeEmbedRelations("DOC1")).toBeNull();
+  });
+
+  it("retrieve() uses native.embed.search first and maps EvidenceResultDto[] + RetrievalMetaDto", async () => {
+    const execute = vi.fn(async () =>
+      JSON.stringify({ ok: true, data: { matches: [] } })
+    );
+    const rpc = vi.fn(async () =>
+      JSON.stringify({
+        ok: true,
+        data: {
+          status: "succeeded",
+          metrics: { mode_effective: "hybrid", duration_us: 610 },
+          data: {
+            query: "radiomics auc",
+            mode: "hybrid",
+            hits: [
+              {
+                doc_id: "P100",
+                unit_id: "U42",
+                kind: "figure",
+                section_path: "Results > Figure 2",
+                page: 6,
+                block_id: "blk_9",
+                text: "ROC curve comparison across cohorts.",
+                score: 0.93,
+                rrf_score: 0.04,
+                bm25_score: 0.8,
+                vec_score: 0.9,
+                channels: ["bm25", "object_vec"],
+                query_intent: "figure",
+                metadata: {
+                  title: "Radiomics Benchmark",
+                  first_author: "Lin",
+                  year: 2025,
+                  journal: "Radiology",
+                  caption_text: "Fig 2. ROC",
+                  has_pdf: true,
+                },
+              },
+            ],
+          },
+        },
+      })
+    );
+    const client = new PaperForgeClient({
+      transport: makeTransport({ execute, rpc }),
+    });
+
+    const matches = await client.retrieve("radiomics auc", {
+      limit: 5,
+      evidenceType: "object",
+    });
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(execute).not.toHaveBeenCalled();
+    expect(matches).toHaveLength(1);
+    expect(matches[0]).toMatchObject({
+      paper_id: "P100",
+      zotero_key: "P100",
+      unit_id: "U42",
+      evidence_type: "figure",
+      title: "Radiomics Benchmark",
+      first_author: "Lin",
+      year: 2025,
+      journal: "Radiology",
+      caption_text: "Fig 2. ROC",
+      section_title: "Results > Figure 2",
+      structure_path: ["Results", "Figure 2"],
+      page_span: [6],
+      source_block_ids: ["blk_9"],
+      score: 0.93,
+      has_pdf: true,
+      retrieval_scores: {
+        final_score: 0.93,
+        rrf_score: 0.04,
+        bm25_score: 0.8,
+        vec_score: 0.9,
+        channels: ["bm25", "object_vec"],
+        query_intent: "figure",
+      },
+    });
+    expect(client.getLastRetrievalMeta()).toEqual({
+      runtimeVersion: "native-embed",
+      crosslingualRetrieval: true,
+      degraded: false,
+    });
+  });
+
+  it("retrieve() marks bm25-only native fallback as degraded in RetrievalMetaDto", async () => {
+    const client = new PaperForgeClient({
+      transport: makeTransport({
+        rpc: vi.fn(async () =>
+          JSON.stringify({
+            status: "succeeded",
+            metrics: { mode_effective: "bm25" },
+            data: {
+              query: "nomogram",
+              mode: "bm25",
+              hits: [
+                {
+                  doc_id: "P2",
+                  unit_id: "U1",
+                  kind: "body",
+                  section_path: "Methods",
+                  text: "Nomogram constructed.",
+                  score: 0.5,
+                },
+              ],
+            },
+          })
+        ),
+      }),
+    });
+    const matches = await client.retrieve("nomogram", 4);
+    expect(matches).toHaveLength(1);
+    expect(client.getLastRetrievalMeta()).toEqual({
+      runtimeVersion: "native-embed",
+      crosslingualRetrieval: false,
+      degraded: true,
+      degradedReason: "bm25_only_fallback",
+    });
+  });
+
+  it("retrieve() falls back transparently to CLI when native returns empty, errors, or Python-only filters are set", async () => {
+    const execute = vi.fn(async () =>
+      JSON.stringify({
+        ok: true,
+        data: { matches: [{ paper_id: "CLI1", text: "from cli" }] },
+      })
+    );
+    const rpc = vi.fn(async () =>
+      JSON.stringify({
+        ok: true,
+        data: { status: "succeeded", data: { hits: [] } },
+      })
+    );
+    const client = new PaperForgeClient({
+      transport: makeTransport({ execute, rpc }),
+    });
+
+    // Empty native hits -> CLI fallback
+    const r1 = await client.retrieve("empty native", { limit: 5 });
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(r1).toEqual([{ paper_id: "CLI1", text: "from cli" }]);
+
+    // Erroring native RPC -> CLI fallback
+    rpc.mockRejectedValueOnce(new Error("EMBED_NOT_AVAILABLE"));
+    const r2 = await client.retrieve("err native", { limit: 5 });
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(r2).toEqual([{ paper_id: "CLI1", text: "from cli" }]);
+
+    // paper / domain / deep bypass native RPC directly
+    rpc.mockClear();
+    await client.retrieve("scoped", { paper: "P123" });
+    await client.retrieve("domained", { domain: "radiology" });
+    await client.retrieve("deep q", { deep: true });
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it("keeps SDK client surface OCR-only (no trans/fetch methods)", () => {
+    const client = new PaperForgeClient({
+      transport: makeTransport(),
+    }) as unknown as Record<string, unknown>;
+    expect(typeof client.sdkOcrCapability).toBe("function");
+    expect(client.sdkTransRun).toBeUndefined();
+    expect(client.sdkFetchRun).toBeUndefined();
+    expect(client.nativeTransStatus).toBeUndefined();
+    expect(client.nativeFetchStatus).toBeUndefined();
+  });
+});

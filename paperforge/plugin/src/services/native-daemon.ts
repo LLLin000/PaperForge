@@ -143,7 +143,9 @@ function sha256File(filePath: string): string | null {
 }
 
 /** Non-blocking streaming SHA-256 hash — keeps Electron UI main thread 100% responsive. */
-async function sha256FileAsync(filePath: string): Promise<string | null> {
+export async function sha256FileAsync(
+  filePath: string
+): Promise<string | null> {
   return new Promise((resolve) => {
     try {
       const hash = crypto.createHash("sha256");
@@ -245,8 +247,8 @@ export function syncStableDaemonEntry(
   return stablePath;
 }
 
-const MAX_CHECKSUMS_BYTES = 256 * 1024;
-const MAX_DAEMON_BINARY_BYTES = 32 * 1024 * 1024;
+export const MAX_CHECKSUMS_BYTES = 256 * 1024;
+export const MAX_DAEMON_BINARY_BYTES = 32 * 1024 * 1024;
 
 function realpathSafe(p: string): string {
   const resolved = path.resolve(p);
@@ -295,11 +297,13 @@ export function isManagedDaemonBinaryPath(
   return base.startsWith("paperforge-daemon");
 }
 
-function isValidSha256Hex(sha: string | undefined | null): sha is string {
+export function isValidSha256Hex(
+  sha: string | undefined | null
+): sha is string {
   return typeof sha === "string" && /^[a-f0-9]{64}$/i.test(sha.trim());
 }
 
-function unlinkQuiet(filePath: string | null | undefined): void {
+export function unlinkQuiet(filePath: string | null | undefined): void {
   if (!filePath) return;
   try {
     if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
@@ -534,9 +538,7 @@ async function openSocks5ProxyTunnel(
       sock.destroy(
         new Error(`SOCKS5 proxy connect timeout to ${proxyUrl.hostname}`)
       );
-      reject(
-        new Error(`SOCKS5 proxy connect timeout to ${proxyUrl.hostname}`)
-      );
+      reject(new Error(`SOCKS5 proxy connect timeout to ${proxyUrl.hostname}`));
     }, timeoutMs);
     sock.once("connect", () => {
       if (settled) return;
@@ -843,7 +845,7 @@ export async function httpsGetBuffer(
   });
 }
 
-function preferCnGithubMirrors(): boolean {
+export function preferCnGithubMirrors(): boolean {
   try {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
     if (
@@ -860,7 +862,7 @@ function preferCnGithubMirrors(): boolean {
   return false;
 }
 
-function parseChecksumForAsset(
+export function parseChecksumForAsset(
   checksumsText: string,
   assetName: string
 ): string | null {
