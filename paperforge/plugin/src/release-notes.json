@@ -1,6 +1,19 @@
 {
   "versions": [
     {
+      "version": "2.0.43",
+      "date": "2026-12-21",
+      "title": "修复原生 Rust 同步未发现无 meta.json 迁移 OCR 全文与 JSON 路径的问题",
+      "breaking_or_migration": [],
+      "new_features": [],
+      "fixes": [
+        "原生 Rust sync（sync_ops.rs::build_synced_entry）在缺少 meta.json 时也会探测 .paperforge/ocr/<KEY>/fulltext.md 与 json/result.json（或 derived/blocks.structured.jsonl），写入 fulltext_path / ocr_md_path / ocr_json_path / ocr_status=\"done\"，且不被旧条目的空路径或 pending 状态覆盖"
+      ],
+      "recommended_actions": [
+        "升级迁移后执行首次同步即可通过 read --source fulltext 直接读取已迁移 OCR 全文"
+      ]
+    },
+    {
       "version": "2.0.42",
       "date": "2026-12-21",
       "title": "修复原生 Rust 同步在迁移后未清除 post_upgrade_sync_pending 与未投影检索索引的问题",
