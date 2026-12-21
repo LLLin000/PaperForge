@@ -396,10 +396,28 @@ fn find_existing_workspace(lit_dir: &Path, domain: &str, key: &str) -> Option<Pa
 }
 
 fn normalize_rel(vault: &Path, path: &Path) -> String {
-    path.strip_prefix(vault)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    if let Ok(rel) = path.strip_prefix(vault) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    let clean = |p: &Path| {
+        let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = c.to_string_lossy().replace('\\', "/");
+        s.strip_prefix("//?/").map(ToOwned::to_owned).unwrap_or(s)
+    };
+    let v_s = clean(vault);
+    let p_s = clean(path);
+    let v_prefix = format!("{}/", v_s.trim_end_matches('/'));
+    if let Some(rest) = p_s.strip_prefix(&v_prefix) {
+        return rest.to_string();
+    }
+    if cfg!(windows)
+        && p_s
+            .get(..v_prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&v_prefix))
+    {
+        return p_s[v_prefix.len()..].to_string();
+    }
+    p_s
 }
 
 fn build_synced_entry(
@@ -440,8 +458,9 @@ fn build_synced_entry(
     let main_note_rel = normalize_rel(vault, &main_note_path);
     let ai_rel = format!("{}/", normalize_rel(vault, &ws_dir.join("ai")));
 
-    // Peek OCR meta.json if present for newly synced papers.
-    let meta_ocr_status = fs::read_to_string(ocr_root.join(&item.key).join("meta.json"))
+    // Discover OCR artifacts on disk (including legacy/moved bundles without meta.json).
+    let ocr_dir = ocr_root.join(&item.key);
+    let meta_ocr_status = fs::read_to_string(ocr_dir.join("meta.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| {
@@ -451,6 +470,32 @@ fn build_synced_entry(
                 .map(ToOwned::to_owned)
         })
         .filter(|s| !s.is_empty());
+    let disk_fulltext = {
+        let p = ocr_dir.join("fulltext.md");
+        if p.is_file() {
+            normalize_rel(vault, &p)
+        } else {
+            String::new()
+        }
+    };
+    let disk_ocr_json = {
+        let res = ocr_dir.join("json").join("result.json");
+        let blocks = ocr_dir.join("derived").join("blocks.structured.jsonl");
+        if res.is_file() {
+            normalize_rel(vault, &res)
+        } else if blocks.is_file() {
+            normalize_rel(vault, &blocks)
+        } else {
+            String::new()
+        }
+    };
+    let disk_ocr_status = meta_ocr_status.as_deref().unwrap_or(
+        if !disk_fulltext.is_empty() || !disk_ocr_json.is_empty() {
+            "done"
+        } else {
+            "pending"
+        },
+    );
 
     let mut obj = Map::new();
     obj.insert("zotero_key".into(), json!(item.key));
@@ -489,16 +534,13 @@ fn build_synced_entry(
         json!(item.pdf_selection_conflict),
     );
     obj.insert("pdf_path".into(), json!(pdf_path));
-    obj.insert(
-        "ocr_status".into(),
-        json!(meta_ocr_status.as_deref().unwrap_or("pending")),
-    );
+    obj.insert("ocr_status".into(), json!(disk_ocr_status));
     obj.insert("deep_reading_status".into(), json!("pending"));
     obj.insert("do_ocr".into(), json!(false));
     obj.insert("analyze".into(), json!(false));
     obj.insert("ocr_job_id".into(), json!(""));
-    obj.insert("ocr_md_path".into(), json!(""));
-    obj.insert("ocr_json_path".into(), json!(""));
+    obj.insert("ocr_md_path".into(), json!(disk_fulltext));
+    obj.insert("ocr_json_path".into(), json!(disk_ocr_json));
     obj.insert("ocr_redo".into(), json!(false));
     obj.insert("ocr_time".into(), json!(""));
     obj.insert("impact_factor".into(), json!(""));
@@ -507,7 +549,7 @@ fn build_synced_entry(
     obj.insert("note_path".into(), json!(main_note_rel));
     obj.insert("main_note_path".into(), json!(main_note_rel));
     obj.insert("paper_root".into(), json!(paper_root_rel));
-    obj.insert("fulltext_path".into(), json!(""));
+    obj.insert("fulltext_path".into(), json!(disk_fulltext));
     obj.insert("deep_reading_md_path".into(), json!(""));
     obj.insert("deep_reading_path".into(), json!(""));
     obj.insert("ai_path".into(), json!(ai_rel));
@@ -516,9 +558,28 @@ fn build_synced_entry(
     if let Some(Value::Object(prev)) = existing {
         for field in PRESERVED_FIELDS {
             if let Some(v) = prev.get(*field) {
-                if !v.is_null() {
-                    obj.insert((*field).to_string(), v.clone());
+                if v.is_null() {
+                    continue;
                 }
+                if matches!(*field, "fulltext_path" | "ocr_md_path" | "ocr_json_path") {
+                    let prev_empty = v.as_str().map(str::trim).unwrap_or("").is_empty();
+                    let discovered_non_empty = obj
+                        .get(*field)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    if prev_empty && discovered_non_empty {
+                        continue;
+                    }
+                }
+                if *field == "ocr_status" {
+                    let prev_s = v.as_str().map(str::trim).unwrap_or("");
+                    let cur_s = obj.get("ocr_status").and_then(Value::as_str).unwrap_or("");
+                    if cur_s == "done" && (prev_s.is_empty() || prev_s == "pending") {
+                        continue;
+                    }
+                }
+                obj.insert((*field).to_string(), v.clone());
             }
         }
         // Keep any custom/extension fields not produced by Zotero sync.
@@ -1086,6 +1147,18 @@ mod tests {
         let zdir = root.join("zotero");
         let indexes_dir = vault.join(".paperforge").join("indexes");
         fs::create_dir_all(&indexes_dir).unwrap();
+        let ocr_zot_dir = vault.join(".paperforge").join("ocr").join("ZOTKEY01");
+        fs::create_dir_all(ocr_zot_dir.join("json")).unwrap();
+        fs::write(
+            ocr_zot_dir.join("fulltext.md"),
+            "Preserved migration fixture text.\n",
+        )
+        .unwrap();
+        fs::write(
+            ocr_zot_dir.join("json").join("result.json"),
+            r#"{"pages":[]}"#,
+        )
+        .unwrap();
         seed_minimal_zotero(&zdir);
 
         // Give ZOTKEY01 searchable title matching windows_migration_runner.py semantics.
@@ -1187,9 +1260,44 @@ mod tests {
             initial_manifest["migration_history"]
         );
 
-        // Verify ocr_catalog rows were preserved untouched.
+        // Verify moved OCR fulltext/json paths (no meta.json) were discovered in both formal-library.json and paperforge.db.
+        let idx: Value = serde_json::from_str(
+            &fs::read_to_string(indexes_dir.join("formal-library.json")).unwrap(),
+        )
+        .unwrap();
+        let zot_item = idx["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["zotero_key"] == "ZOTKEY01")
+            .unwrap();
+        assert_eq!(zot_item["ocr_status"], "done");
+        assert_eq!(
+            zot_item["fulltext_path"],
+            ".paperforge/ocr/ZOTKEY01/fulltext.md"
+        );
+        assert_eq!(
+            zot_item["ocr_md_path"],
+            ".paperforge/ocr/ZOTKEY01/fulltext.md"
+        );
+        assert_eq!(
+            zot_item["ocr_json_path"],
+            ".paperforge/ocr/ZOTKEY01/json/result.json"
+        );
+
+        // Verify ocr_catalog rows were preserved untouched and papers row carries discovered paths.
         {
             let conn = Connection::open(&db_path).unwrap();
+            let (p_status, p_ft, p_json): (String, String, String) = conn
+                .query_row(
+                    "SELECT ocr_status, fulltext_path, ocr_json_path FROM papers WHERE zotero_key = 'ZOTKEY01'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(p_status, "done");
+            assert_eq!(p_ft, ".paperforge/ocr/ZOTKEY01/fulltext.md");
+            assert_eq!(p_json, ".paperforge/ocr/ZOTKEY01/json/result.json");
             let cat_count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM ocr_catalog", [], |r| r.get(0))
                 .unwrap();

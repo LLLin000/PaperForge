@@ -6,6 +6,12 @@ All notable changes to PaperForge.
 
 ## [Unreleased]
 
+## [2.0.43] - 2026-12-21
+
+### Fixed
+
+- **Native Rust Sync OCR Path Discovery (`sync_ops.rs`)**: Discovered moved/legacy `.paperforge/ocr/<KEY>/fulltext.md` and `json/result.json` (or `derived/blocks.structured.jsonl`) bundles even when `meta.json` is absent, populating `fulltext_path`, `ocr_md_path`, `ocr_json_path`, and `ocr_status: "done"` into `formal-library.json` and `paperforge.db` so `paperforge read --source fulltext` succeeds immediately after cutover (fixing `legacy-fulltext-readable` in `Publish` run `50768599618`).
+
 ## [2.0.42] - 2026-12-21
 
 ### Fixed
