@@ -5242,22 +5242,14 @@ export default class PaperForgePlugin extends Plugin {
               : undefined
           );
         },
-        onToggleBilingual: () => {
+        getTranslationBridge: () => {
           const ws = this.app?.workspace as
             | { getActiveViewOfType?: (t: unknown) => PaperForgePdfView | null }
             | undefined;
-          const pdfView = ws?.getActiveViewOfType?.(PaperForgePdfView as any);
-          if (!pdfView) return;
-          const current = pdfView.getLiveTransMode?.() ?? "original";
-          const configured = readStr("trans_default_view");
-          const fallbackMode =
-            configured === "overlay" ||
-            configured === "bilingual" ||
-            configured === "side_by_side"
-              ? configured
-              : "bilingual";
-          pdfView.setLiveTransMode?.(
-            current === "original" ? fallbackMode : "original"
+          return (
+            ws
+              ?.getActiveViewOfType?.(PaperForgePdfView as any)
+              ?.getTranslationSnapshot?.() ?? null
           );
         },
         onSyncNow: () => {
@@ -5326,6 +5318,10 @@ export default class PaperForgePlugin extends Plugin {
         this._syncFloatingOrb();
       });
       if (ref) this.registerEvent(ref);
+      const transRef = ws.on("paperforge:trans-state-changed", () => {
+        this._syncFloatingOrb();
+      });
+      if (transRef) this.registerEvent(transRef);
       const leafRef = ws.on("active-leaf-change", () => {
         this._syncFloatingOrb();
       });

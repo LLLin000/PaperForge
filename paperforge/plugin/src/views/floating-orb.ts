@@ -24,6 +24,11 @@ import {
   type ActivityTaskEntry,
 } from "./activity-popover";
 import { setPfIcon, type PfIconName } from "./icons";
+import {
+  LIVE_TRANS_MODES,
+  type LiveTransMode,
+  type TransPaperStatusState,
+} from "./pdf-live-translation";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -33,7 +38,25 @@ export const ORB_RING_RADIUS = 19;
 export const ORB_RING_CIRCUMFERENCE = 2 * Math.PI * ORB_RING_RADIUS;
 export const DEFAULT_FALLBACK_COLLECTION = "PaperForge Inbox";
 
-export type OrbPopoverId = "fetch" | "queue" | "search";
+export type OrbPopoverId = "fetch" | "queue" | "search" | "translate";
+
+export interface OrbTranslationSnapshot {
+  mode: LiveTransMode;
+  status: TransPaperStatusState;
+  pageCount?: number;
+  cacheBytes?: number;
+  progressPct?: number;
+  stage?: string;
+  error?: string;
+  hasApiKey: boolean;
+  hasTransBin: boolean;
+  targetLang: string;
+  setMode: (mode: LiveTransMode) => void | Promise<void>;
+  startTranslate: (opts?: { force?: boolean }) => void | Promise<void>;
+  cancelTranslate: () => void | Promise<void>;
+  setTargetLang: (lang: string) => void | Promise<void>;
+  openSettings: () => void;
+}
 export type OrbStatusTone =
   | "ready"
   | "active"
@@ -93,7 +116,7 @@ export interface FloatingOrbOptions {
       pdfAnchor?: Record<string, unknown>;
     }
   ) => void;
-  onToggleBilingual?: () => void;
+  getTranslationBridge?: () => OrbTranslationSnapshot | null;
   onOpenChrome?: () => void;
   onSyncNow?: () => void;
   onPauseAll?: () => void;
@@ -309,11 +332,8 @@ export class PaperForgeFloatingOrb {
   private _rootEl: HTMLElement;
   private _orbBtnEl: HTMLButtonElement;
   private _svgEl: SVGSVGElement;
-  private _idleHaloEl: SVGCircleElement;
-  private _trackEl: SVGCircleElement;
   private _arcEl: SVGCircleElement;
   private _tipEl: SVGCircleElement;
-  private _rippleEl: SVGCircleElement;
   private _statusDotEl: HTMLElement;
   private _iconSlotEl: HTMLElement;
   private _pctLabelEl: HTMLElement;
@@ -323,7 +343,7 @@ export class PaperForgeFloatingOrb {
   private _fanoutEl: HTMLElement;
   private _fanoutSignature = "";
   private _fanoutButtons: Array<{
-    id: "search" | "fetch" | "queue" | "bilingual";
+    id: "search" | "fetch" | "queue" | "translate";
     btn: HTMLButtonElement;
   }> = [];
   private _popoverEl: HTMLElement;
@@ -358,9 +378,41 @@ export class PaperForgeFloatingOrb {
   private _searchInputEl: HTMLInputElement | null = null;
   private _searchMetaEl: HTMLElement | null = null;
   private _searchResultsEl: HTMLElement | null = null;
+  private _transHighlightAction = false;
 
   private _onDocKeyDown: (ev: KeyboardEvent) => void;
   private _onDocPointerDown: (ev: Event) => void;
+
+  private _el<K extends keyof HTMLElementTagNameMap>(
+    parent: HTMLElement | null,
+    tag: K,
+    cls?: string,
+    text?: string,
+    tid?: string
+  ): HTMLElementTagNameMap[K] {
+    const el = this._doc.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined) el.textContent = text;
+    if (tid) el.setAttribute("data-pf-testid", tid);
+    parent?.appendChild(el);
+    return el;
+  }
+
+  private _sv<K extends keyof SVGElementTagNameMap>(
+    tag: K,
+    attrs: Record<string, string | number>,
+    parent?: Element
+  ): SVGElementTagNameMap[K] {
+    const el = this._doc.createElementNS(
+      SVG_NS,
+      tag
+    ) as SVGElementTagNameMap[K];
+    for (const [k, v] of Object.entries(attrs)) {
+      el.setAttribute(k, String(v));
+    }
+    parent?.appendChild(el);
+    return el;
+  }
 
   constructor(opts: FloatingOrbOptions) {
     this._opts = opts;
@@ -369,134 +421,148 @@ export class PaperForgeFloatingOrb {
     this._gradIdLight = `pf-orb-grad-light-${orbInstanceSeq}`;
     this._gradIdDark = `pf-orb-grad-dark-${orbInstanceSeq}`;
 
-    // Root container
-    this._rootEl = this._doc.createElement("div");
-    this._rootEl.className = "pf-orb-root";
-    this._rootEl.setAttribute("data-pf-testid", "floating-orb-root");
+    this._rootEl = this._el(
+      opts.container,
+      "div",
+      "pf-orb-root",
+      undefined,
+      "floating-orb-root"
+    );
 
     // Hover peek pill (glides LEFT of the orb)
-    this._hoverPeekEl = this._doc.createElement("div");
-    this._hoverPeekEl.className = "pf-orb-hover-peek";
-    this._hoverPeekEl.setAttribute("data-pf-testid", "floating-orb-hover-peek");
+    this._hoverPeekEl = this._el(
+      this._rootEl,
+      "div",
+      "pf-orb-hover-peek",
+      undefined,
+      "floating-orb-hover-peek"
+    );
     this._hoverPeekEl.setAttribute("aria-hidden", "true");
-    this._hoverPeekDotEl = this._doc.createElement("span");
-    this._hoverPeekDotEl.className = "pf-orb-peek-dot";
-    this._hoverPeekTextEl = this._doc.createElement("span");
-    this._hoverPeekTextEl.className = "pf-orb-peek-text pf-tnum";
-    this._hoverPeekEl.appendChild(this._hoverPeekDotEl);
-    this._hoverPeekEl.appendChild(this._hoverPeekTextEl);
-    this._rootEl.appendChild(this._hoverPeekEl);
+    this._hoverPeekDotEl = this._el(
+      this._hoverPeekEl,
+      "span",
+      "pf-orb-peek-dot"
+    );
+    this._hoverPeekTextEl = this._el(
+      this._hoverPeekEl,
+      "span",
+      "pf-orb-peek-text pf-tnum"
+    );
 
     // Popover container (glides LEFT of the orb, mutually exclusive)
-    this._popoverEl = this._doc.createElement("div");
-    this._popoverEl.className = "pf-orb-popover";
-    this._popoverEl.setAttribute("data-pf-testid", "floating-orb-popover");
+    this._popoverEl = this._el(
+      this._rootEl,
+      "div",
+      "pf-orb-popover",
+      undefined,
+      "floating-orb-popover"
+    );
     this._popoverEl.hidden = true;
-    this._rootEl.appendChild(this._popoverEl);
 
     // Upward staggered Fan-Out menu
-    this._fanoutEl = this._doc.createElement("div");
-    this._fanoutEl.className = "pf-orb-fanout";
+    this._fanoutEl = this._el(
+      this._rootEl,
+      "div",
+      "pf-orb-fanout",
+      undefined,
+      "floating-orb-fanout"
+    );
     this._fanoutEl.setAttribute("role", "menu");
-    this._fanoutEl.setAttribute("data-pf-testid", "floating-orb-fanout");
     this._fanoutEl.setAttribute("aria-hidden", "true");
-    this._rootEl.appendChild(this._fanoutEl);
 
     // Anchor wrapper for 42×42 SVG ring + 38×38 frosted orb button
-    const anchor = this._doc.createElement("div");
-    anchor.className = "pf-orb-anchor";
-    this._rootEl.appendChild(anchor);
+    const anchor = this._el(this._rootEl, "div", "pf-orb-anchor");
 
     // SVG Precision Halo Ring (42×42)
-    this._svgEl = this._doc.createElementNS(SVG_NS, "svg") as SVGSVGElement;
-    this._svgEl.setAttribute("class", "pf-orb-halo-svg");
-    this._svgEl.setAttribute("viewBox", `0 0 ${ORB_SVG_SIZE} ${ORB_SVG_SIZE}`);
-    this._svgEl.setAttribute("width", String(ORB_SVG_SIZE));
-    this._svgEl.setAttribute("height", String(ORB_SVG_SIZE));
-    this._svgEl.setAttribute("aria-hidden", "true");
-    this._svgEl.setAttribute("data-pf-testid", "floating-orb-halo");
+    this._svgEl = this._sv(
+      "svg",
+      {
+        class: "pf-orb-halo-svg",
+        viewBox: `0 0 ${ORB_SVG_SIZE} ${ORB_SVG_SIZE}`,
+        width: ORB_SVG_SIZE,
+        height: ORB_SVG_SIZE,
+        "aria-hidden": "true",
+        "data-pf-testid": "floating-orb-halo",
+      },
+      anchor
+    );
 
-    const defs = this._doc.createElementNS(SVG_NS, "defs");
+    const defs = this._sv("defs", {}, this._svgEl);
     defs.appendChild(
       this._createGradient(this._gradIdLight, "#7c5cff", "#a78bfa")
     );
     defs.appendChild(
       this._createGradient(this._gradIdDark, "#9378ff", "#c4b5fd")
     );
-    this._svgEl.appendChild(defs);
 
-    // Completion ripple ring (600ms emerald pulse)
-    this._rippleEl = this._createCircle("pf-orb-ripple", ORB_RING_RADIUS);
-    this._rippleEl.setAttribute("fill", "none");
-    this._svgEl.appendChild(this._rippleEl);
-
-    // Idle ultra-subtle breathing halo
-    this._idleHaloEl = this._createCircle("pf-orb-halo-idle", ORB_RING_RADIUS);
-    this._idleHaloEl.setAttribute("fill", "none");
-    this._svgEl.appendChild(this._idleHaloEl);
-
-    // Track ring
-    this._trackEl = this._createCircle("pf-orb-halo-track", ORB_RING_RADIUS);
-    this._trackEl.setAttribute("fill", "none");
-    this._svgEl.appendChild(this._trackEl);
-
-    // Dual-tone rounded gradient progress arc
-    this._arcEl = this._createCircle("pf-orb-halo-arc", ORB_RING_RADIUS);
-    this._arcEl.setAttribute("fill", "none");
-    this._arcEl.setAttribute("stroke-linecap", "round");
-    this._arcEl.setAttribute("stroke", `url(#${this._gradIdLight})`);
-    this._arcEl.setAttribute(
-      "transform",
-      `rotate(-90 ${ORB_RING_CENTER} ${ORB_RING_CENTER})`
+    const ringBase = {
+      cx: ORB_RING_CENTER,
+      cy: ORB_RING_CENTER,
+      r: ORB_RING_RADIUS,
+      fill: "none",
+    };
+    this._sv("circle", { class: "pf-orb-ripple", ...ringBase }, this._svgEl);
+    this._sv("circle", { class: "pf-orb-halo-idle", ...ringBase }, this._svgEl);
+    this._sv(
+      "circle",
+      { class: "pf-orb-halo-track", ...ringBase },
+      this._svgEl
     );
-    this._arcEl.setAttribute(
-      "stroke-dasharray",
-      String(ORB_RING_CIRCUMFERENCE)
+    this._arcEl = this._sv(
+      "circle",
+      {
+        class: "pf-orb-halo-arc",
+        ...ringBase,
+        "stroke-linecap": "round",
+        stroke: `url(#${this._gradIdLight})`,
+        transform: `rotate(-90 ${ORB_RING_CENTER} ${ORB_RING_CENTER})`,
+        "stroke-dasharray": ORB_RING_CIRCUMFERENCE,
+        "stroke-dashoffset": ORB_RING_CIRCUMFERENCE,
+        "data-pf-testid": "floating-orb-halo-arc",
+      },
+      this._svgEl
     );
-    this._arcEl.setAttribute(
-      "stroke-dashoffset",
-      String(ORB_RING_CIRCUMFERENCE)
+    this._tipEl = this._sv(
+      "circle",
+      {
+        class: "pf-orb-halo-tip",
+        r: "2.2",
+        cx: ORB_RING_CENTER,
+        cy: ORB_RING_CENTER - ORB_RING_RADIUS,
+        "data-pf-testid": "floating-orb-halo-tip",
+      },
+      this._svgEl
     );
-    this._arcEl.setAttribute("data-pf-testid", "floating-orb-halo-arc");
-    this._svgEl.appendChild(this._arcEl);
-
-    // Glowing tip dot positioned along arc angle
-    this._tipEl = this._doc.createElementNS(
-      SVG_NS,
-      "circle"
-    ) as SVGCircleElement;
-    this._tipEl.setAttribute("class", "pf-orb-halo-tip");
-    this._tipEl.setAttribute("r", "2.2");
-    this._tipEl.setAttribute("cx", String(ORB_RING_CENTER));
-    this._tipEl.setAttribute("cy", String(ORB_RING_CENTER - ORB_RING_RADIUS));
-    this._tipEl.setAttribute("data-pf-testid", "floating-orb-halo-tip");
-    this._svgEl.appendChild(this._tipEl);
-
-    anchor.appendChild(this._svgEl);
 
     // 38×38 Frosted glass button
-    this._orbBtnEl = this._doc.createElement("button");
+    this._orbBtnEl = this._el(
+      anchor,
+      "button",
+      "pf-orb-btn",
+      undefined,
+      "floating-orb-btn"
+    );
     this._orbBtnEl.type = "button";
-    this._orbBtnEl.className = "pf-orb-btn";
     this._orbBtnEl.setAttribute("role", "button");
     this._orbBtnEl.setAttribute("aria-expanded", "false");
-    this._orbBtnEl.setAttribute("data-pf-testid", "floating-orb-btn");
 
-    this._iconSlotEl = this._doc.createElement("span");
-    this._iconSlotEl.className = "pf-orb-icon";
+    this._iconSlotEl = this._el(this._orbBtnEl, "span", "pf-orb-icon");
     setPfIcon(this._iconSlotEl, "sparkles", 15);
-    this._orbBtnEl.appendChild(this._iconSlotEl);
-
-    this._pctLabelEl = this._doc.createElement("span");
-    this._pctLabelEl.className = "pf-orb-pct pf-tnum";
-    this._pctLabelEl.setAttribute("data-pf-testid", "floating-orb-pct");
-    this._orbBtnEl.appendChild(this._pctLabelEl);
-
-    this._statusDotEl = this._doc.createElement("span");
-    this._statusDotEl.className = "pf-orb-status-dot";
-    this._statusDotEl.setAttribute("data-pf-testid", "floating-orb-status-dot");
+    this._pctLabelEl = this._el(
+      this._orbBtnEl,
+      "span",
+      "pf-orb-pct pf-tnum",
+      undefined,
+      "floating-orb-pct"
+    );
+    this._statusDotEl = this._el(
+      this._orbBtnEl,
+      "span",
+      "pf-orb-status-dot",
+      undefined,
+      "floating-orb-status-dot"
+    );
     this._statusDotEl.setAttribute("aria-hidden", "true");
-    this._orbBtnEl.appendChild(this._statusDotEl);
 
     anchor.appendChild(this._orbBtnEl);
 
@@ -598,33 +664,16 @@ export class PaperForgeFloatingOrb {
     c1: string,
     c2: string
   ): SVGLinearGradientElement {
-    const grad = this._doc.createElementNS(
-      SVG_NS,
-      "linearGradient"
-    ) as SVGLinearGradientElement;
-    grad.setAttribute("id", id);
-    grad.setAttribute("x1", "0%");
-    grad.setAttribute("y1", "0%");
-    grad.setAttribute("x2", "100%");
-    grad.setAttribute("y2", "100%");
-    const stop1 = this._doc.createElementNS(SVG_NS, "stop");
-    stop1.setAttribute("offset", "0%");
-    stop1.setAttribute("stop-color", c1);
-    const stop2 = this._doc.createElementNS(SVG_NS, "stop");
-    stop2.setAttribute("offset", "100%");
-    stop2.setAttribute("stop-color", c2);
-    grad.appendChild(stop1);
-    grad.appendChild(stop2);
+    const grad = this._sv("linearGradient", {
+      id,
+      x1: "0%",
+      y1: "0%",
+      x2: "100%",
+      y2: "100%",
+    });
+    this._sv("stop", { offset: "0%", "stop-color": c1 }, grad);
+    this._sv("stop", { offset: "100%", "stop-color": c2 }, grad);
     return grad;
-  }
-
-  private _createCircle(cls: string, r: number): SVGCircleElement {
-    const c = this._doc.createElementNS(SVG_NS, "circle") as SVGCircleElement;
-    c.setAttribute("class", cls);
-    c.setAttribute("cx", String(ORB_RING_CENTER));
-    c.setAttribute("cy", String(ORB_RING_CENTER));
-    c.setAttribute("r", String(r));
-    return c;
   }
 
   private _effectiveTasks(): ActivityTaskEntry[] {
@@ -837,6 +886,8 @@ export class PaperForgeFloatingOrb {
 
     if (this._activePopover === "queue") {
       this._renderQueuePopover();
+    } else if (this._activePopover === "translate") {
+      this._renderTranslatePopover();
     }
   }
 
@@ -878,7 +929,12 @@ export class PaperForgeFloatingOrb {
     this._fanoutEl.setAttribute("aria-hidden", "false");
     this._popoverEl.hidden = false;
     this._popoverEl.setAttribute("data-popover", id);
+    this._popoverEl.classList.toggle(
+      "pf-orb-trans-popover",
+      id === "translate"
+    );
     this._rootEl.classList.add("has-popover");
+    if (id === "translate") this._transHighlightAction = false;
     this._syncPeekVisibility();
     this.update();
 
@@ -891,14 +947,18 @@ export class PaperForgeFloatingOrb {
     } else if (id === "search") {
       this._renderSearchPopover();
       this._searchInputEl?.focus();
+    } else if (id === "translate") {
+      this._renderTranslatePopover();
     }
   }
 
   closePopover(): void {
     if (this._destroyed) return;
     this._activePopover = null;
+    this._transHighlightAction = false;
     this._popoverEl.hidden = true;
     this._popoverEl.removeAttribute("data-popover");
+    this._popoverEl.classList.remove("pf-orb-trans-popover");
     this._popoverEl.textContent = "";
     this._rootEl.classList.remove("has-popover");
     this._fetchInputEl = null;
@@ -914,18 +974,27 @@ export class PaperForgeFloatingOrb {
 
   private _syncFanoutState(): void {
     const maxIdx = String(Math.max(0, this._fanoutButtons.length - 1));
+    const trans = this._opts.getTranslationBridge?.() ?? null;
     this._fanoutEl.style.setProperty("--pf-orb-stagger-max", maxIdx);
     for (const entry of this._fanoutButtons) {
       entry.btn.style.setProperty("--pf-orb-stagger-max", maxIdx);
       entry.btn.classList.toggle("is-active", this._activePopover === entry.id);
+      if (entry.id === "translate") {
+        const st = trans?.status;
+        entry.btn.classList.toggle("has-ready-dot", st === "done");
+        entry.btn.classList.toggle(
+          "is-translating",
+          st === "queued" || st === "translating"
+        );
+      }
     }
   }
 
   private _rebuildFanout(): void {
     const zh = this._isZh();
-    const showBilingual = this._effectiveIsPdfView();
+    const showTranslate = this._effectiveIsPdfView();
     const tools: Array<{
-      id: "search" | "fetch" | "queue" | "bilingual";
+      id: "search" | "fetch" | "queue" | "translate";
       icon: PfIconName;
       label: string;
       hint?: string;
@@ -960,20 +1029,16 @@ export class PaperForgeFloatingOrb {
       },
     ];
 
-    if (showBilingual) {
+    if (showTranslate) {
       tools.push({
-        id: "bilingual",
-        icon: "columns-2",
-        label: tr("orb_tool_bilingual", zh ? "双语切换" : "Bilingual"),
-        onClick: () => {
-          this.closePopover();
-          this.closeMenu();
-          this._opts.onToggleBilingual?.();
-        },
+        id: "translate",
+        icon: "layers",
+        label: tr("orb_tool_translate", zh ? "翻译" : "Translate"),
+        onClick: () => this.openPopover("translate"),
       });
     }
 
-    const signature = `${zh ? "zh" : "en"}|${showBilingual ? "1" : "0"}|${tools
+    const signature = `${zh ? "zh" : "en"}|${showTranslate ? "1" : "0"}|${tools
       .map((tool) => `${tool.id}:${tool.label}:${tool.hint ?? ""}`)
       .join("|")}`;
 
@@ -993,34 +1058,30 @@ export class PaperForgeFloatingOrb {
     this._fanoutEl.style.setProperty("--pf-orb-stagger-max", maxIdx);
 
     tools.forEach((tool, idx) => {
-      const btn = this._doc.createElement("button");
+      const btn = this._el(
+        this._fanoutEl,
+        "button",
+        `pf-orb-tool-btn${this._activePopover === tool.id ? " is-active" : ""}`,
+        undefined,
+        `floating-orb-tool-${tool.id}`
+      );
       btn.type = "button";
-      btn.className = "pf-orb-tool-btn";
       btn.setAttribute("role", "menuitem");
-      btn.setAttribute("data-pf-testid", `floating-orb-tool-${tool.id}`);
       btn.setAttribute("aria-label", tool.label);
       btn.style.setProperty("--pf-orb-stagger-idx", String(idx));
       btn.style.setProperty("--pf-orb-stagger-max", maxIdx);
-      if (this._activePopover === tool.id) {
-        btn.classList.add("is-active");
-      }
-
-      const tip = this._doc.createElement("span");
-      tip.className = "pf-orb-tool-tip";
-      tip.textContent = tool.hint ? `${tool.label} ${tool.hint}` : tool.label;
-      btn.appendChild(tip);
-
-      const circle = this._doc.createElement("span");
-      circle.className = "pf-orb-tool-circle";
+      this._el(
+        btn,
+        "span",
+        "pf-orb-tool-tip",
+        tool.hint ? `${tool.label} ${tool.hint}` : tool.label
+      );
+      const circle = this._el(btn, "span", "pf-orb-tool-circle");
       setPfIcon(circle, tool.icon, 14);
-      btn.appendChild(circle);
-
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
         tool.onClick();
       });
-
-      this._fanoutEl.appendChild(btn);
       this._fanoutButtons.push({ id: tool.id, btn });
     });
   }
@@ -1086,24 +1147,20 @@ export class PaperForgeFloatingOrb {
     const zh = this._isZh();
     if (this._fetchChromeMetaEl) {
       this._fetchChromeMetaEl.textContent = "";
-      const dot = this._doc.createElement("span");
-      dot.className = "pf-orb-chrome-dot";
-      const label = this._doc.createElement("span");
-      if (this._fetchAvailable === false) {
-        dot.setAttribute("data-tone", "warning");
-        label.textContent = zh ? "抓取组件未安装" : "Fetch not installed";
-      } else if (this._chromeSessionReady) {
-        dot.setAttribute("data-tone", "ready");
-        label.textContent = zh ? "Chrome 会话就绪" : "Chrome ready";
-      } else if (this._chromeSessionReady === false) {
-        dot.setAttribute("data-tone", "warning");
-        label.textContent = zh ? "Chrome 需登录" : "Chrome sign-in";
-      } else {
-        dot.setAttribute("data-tone", "idle");
-        label.textContent = zh ? "检测 Chrome…" : "Checking Chrome…";
-      }
-      this._fetchChromeMetaEl.appendChild(dot);
-      this._fetchChromeMetaEl.appendChild(label);
+      const [tone, lz, le] =
+        this._fetchAvailable === false
+          ? ["warning", "抓取组件未安装", "Fetch not installed"]
+          : this._chromeSessionReady
+            ? ["ready", "Chrome 会话就绪", "Chrome ready"]
+            : this._chromeSessionReady === false
+              ? ["warning", "Chrome 需登录", "Chrome sign-in"]
+              : ["idle", "检测 Chrome…", "Checking Chrome…"];
+      this._el(
+        this._fetchChromeMetaEl,
+        "span",
+        "pf-orb-chrome-dot"
+      ).setAttribute("data-tone", tone);
+      this._el(this._fetchChromeMetaEl, "span", "", zh ? lz : le);
     }
 
     const sel = this._fetchCollectionSelectEl;
@@ -1115,10 +1172,7 @@ export class PaperForgeFloatingOrb {
       const addOpt = (val: string, text: string) => {
         if (!val || names.has(val)) return;
         names.add(val);
-        const opt = this._doc.createElement("option");
-        opt.value = val;
-        opt.textContent = text;
-        sel.appendChild(opt);
+        this._el(sel, "option", "", text).value = val;
       };
 
       // Pre-selected target comes first if not present in Zotero snapshot yet
@@ -1152,32 +1206,34 @@ export class PaperForgeFloatingOrb {
       "floating-orb-fetch-popover"
     );
 
-    const card = this._doc.createElement("div");
-    card.className = "pf-orb-drawer pf-orb-fetch-drawer";
-    this._popoverEl.appendChild(card);
-
-    // Header
-    const header = this._doc.createElement("div");
-    header.className = "pf-orb-drawer-header";
-    const title = this._doc.createElement("span");
-    title.className = "pf-orb-drawer-title";
-    title.textContent = tr("orb_fetch_title", zh ? "抓文献" : "Fetch Papers");
-    header.appendChild(title);
-
-    this._fetchChromeMetaEl = this._doc.createElement("span");
-    this._fetchChromeMetaEl.className = "pf-orb-chrome-status";
-    this._fetchChromeMetaEl.setAttribute(
-      "data-pf-testid",
+    const card = this._el(
+      this._popoverEl,
+      "div",
+      "pf-orb-drawer pf-orb-fetch-drawer"
+    );
+    const header = this._el(card, "div", "pf-orb-drawer-header");
+    this._el(
+      header,
+      "span",
+      "pf-orb-drawer-title",
+      tr("orb_fetch_title", zh ? "抓文献" : "Fetch Papers")
+    );
+    this._fetchChromeMetaEl = this._el(
+      header,
+      "span",
+      "pf-orb-chrome-status",
+      undefined,
       "floating-orb-chrome-status"
     );
-    header.appendChild(this._fetchChromeMetaEl);
-    card.appendChild(header);
 
-    // Smart single input (supports multi-line batch paste + .bib/.ris file drop)
-    const inputWrap = this._doc.createElement("div");
-    inputWrap.className = "pf-orb-fetch-input-row";
-    const input = this._doc.createElement("textarea");
-    input.className = "pf-orb-fetch-input";
+    const inputWrap = this._el(card, "div", "pf-orb-fetch-input-row");
+    const input = this._el(
+      inputWrap,
+      "textarea",
+      "pf-orb-fetch-input",
+      undefined,
+      "floating-orb-fetch-input"
+    );
     input.rows = 1;
     input.placeholder = tr(
       "orb_fetch_placeholder",
@@ -1185,19 +1241,20 @@ export class PaperForgeFloatingOrb {
         ? "粘贴 DOI、PMID、标题、链接或拖入 .bib…"
         : "Paste DOI, PMID, title, URL, or drop .bib…"
     );
-    input.setAttribute("data-pf-testid", "floating-orb-fetch-input");
     this._fetchInputEl = input;
 
-    const submitBtn = this._doc.createElement("button");
+    const submitBtn = this._el(
+      inputWrap,
+      "button",
+      "pf-orb-fetch-submit",
+      tr("orb_fetch_submit", zh ? "抓取" : "Fetch"),
+      "floating-orb-fetch-submit"
+    );
     submitBtn.type = "button";
-    submitBtn.className = "pf-orb-fetch-submit";
-    submitBtn.textContent = tr("orb_fetch_submit", zh ? "抓取" : "Fetch");
-    submitBtn.setAttribute("data-pf-testid", "floating-orb-fetch-submit");
 
     const triggerSubmit = () => {
-      const raw = input.value;
-      const entries = parseFetchInputEntries(raw);
-      if (entries.length === 0) return;
+      const entries = parseFetchInputEntries(input.value);
+      if (!entries.length) return;
       input.value = "";
       void this._dispatchFetchEntries(entries);
     };
@@ -1209,62 +1266,55 @@ export class PaperForgeFloatingOrb {
         triggerSubmit();
       }
     });
-
-    // Drag-and-drop .bib / .ris / .txt files
     inputWrap.addEventListener("dragover", (ev) => {
       ev.preventDefault();
       inputWrap.classList.add("is-dragover");
     });
-    inputWrap.addEventListener("dragleave", () => {
-      inputWrap.classList.remove("is-dragover");
-    });
+    inputWrap.addEventListener("dragleave", () =>
+      inputWrap.classList.remove("is-dragover")
+    );
     inputWrap.addEventListener("drop", (ev) => {
       ev.preventDefault();
       inputWrap.classList.remove("is-dragover");
-      const files = ev.dataTransfer?.files;
-      if (!files || files.length === 0) return;
-      const file = files[0];
-      if (typeof file.text === "function") {
+      const file = ev.dataTransfer?.files?.[0];
+      if (file && typeof file.text === "function") {
         void file.text().then((content) => {
           const entries = parseFetchInputEntries(content);
-          if (entries.length > 0) {
-            void this._dispatchFetchEntries(entries);
-          }
+          if (entries.length) void this._dispatchFetchEntries(entries);
         });
       }
     });
 
-    inputWrap.appendChild(input);
-    inputWrap.appendChild(submitBtn);
-    card.appendChild(inputWrap);
-
-    // 1-line Zotero target collection selector
-    const colRow = this._doc.createElement("div");
-    colRow.className = "pf-orb-fetch-col-row";
-    const colLabel = this._doc.createElement("label");
-    colLabel.className = "pf-orb-fetch-col-label";
-    colLabel.textContent = tr(
-      "orb_fetch_collection_label",
-      zh ? "写回 Zotero 集合" : "Save to Zotero"
+    const colRow = this._el(card, "div", "pf-orb-fetch-col-row");
+    this._el(
+      colRow,
+      "label",
+      "pf-orb-fetch-col-label",
+      tr(
+        "orb_fetch_collection_label",
+        zh ? "写回 Zotero 集合" : "Save to Zotero"
+      )
     );
-    const colSelect = this._doc.createElement("select");
-    colSelect.className = "pf-orb-fetch-col-select";
-    colSelect.setAttribute("data-pf-testid", "floating-orb-fetch-collection");
+    const colSelect = this._el(
+      colRow,
+      "select",
+      "pf-orb-fetch-col-select",
+      undefined,
+      "floating-orb-fetch-collection"
+    );
     colSelect.addEventListener("change", () => {
       this._fetchSelectedCollection = colSelect.value;
       this._opts.onSaveDefaultCollection?.(colSelect.value);
     });
     this._fetchCollectionSelectEl = colSelect;
-    colRow.appendChild(colLabel);
-    colRow.appendChild(colSelect);
-    card.appendChild(colRow);
 
-    // Queue list (hairline-divided compact rows)
-    const queueEl = this._doc.createElement("div");
-    queueEl.className = "pf-orb-fetch-queue";
-    queueEl.setAttribute("data-pf-testid", "floating-orb-fetch-queue");
-    this._fetchQueueEl = queueEl;
-    card.appendChild(queueEl);
+    this._fetchQueueEl = this._el(
+      card,
+      "div",
+      "pf-orb-fetch-queue",
+      undefined,
+      "floating-orb-fetch-queue"
+    );
 
     if (!this._fetchSelectedCollection) {
       this._fetchSelectedCollection = this._resolveDefaultCollection();
@@ -1279,85 +1329,58 @@ export class PaperForgeFloatingOrb {
     const zh = this._isZh();
     queueEl.textContent = "";
 
-    if (this._fetchQueue.length === 0) {
-      const empty = this._doc.createElement("div");
-      empty.className = "pf-orb-empty";
-      empty.textContent = zh
-        ? "输入 DOI / PMID / 标题即可通过 Chrome 抓取并写回 Zotero"
-        : "Enter DOI, PMID, or title to fetch via Chrome into Zotero";
-      queueEl.appendChild(empty);
+    if (!this._fetchQueue.length) {
+      this._el(
+        queueEl,
+        "div",
+        "pf-orb-empty",
+        zh
+          ? "输入 DOI / PMID / 标题即可通过 Chrome 抓取并写回 Zotero"
+          : "Enter DOI, PMID, or title to fetch via Chrome into Zotero"
+      );
       return;
     }
 
+    const stageLabels: Record<
+      OrbFetchQueueItem["stage"],
+      [string, string, string]
+    > = {
+      searching: ["active", "检索中", "Searching"],
+      downloading: ["active", "下载中", "Downloading"],
+      done: ["ready", "已写回 Zotero · 已入库", "Saved to Zotero · Indexed"],
+      needs_login: ["warning", "需登录", "Sign in required"],
+      failed: ["error", "抓取失败", "Failed"],
+    };
+
     for (const item of this._fetchQueue) {
-      const row = this._doc.createElement("div");
-      row.className = "pf-orb-fetch-row";
+      const [tone, lz, le] = stageLabels[item.stage];
+      const row = this._el(queueEl, "div", "pf-orb-fetch-row");
       row.setAttribute("data-stage", item.stage);
 
-      const line1 = this._doc.createElement("div");
-      line1.className = "pf-orb-fetch-row-top";
-      const titleEl = this._doc.createElement("span");
-      titleEl.className = "pf-orb-fetch-row-title";
-      titleEl.textContent = item.title;
-      titleEl.title = item.query;
-      const srcEl = this._doc.createElement("span");
-      srcEl.className = "pf-orb-fetch-row-source";
-      srcEl.textContent = item.source;
-      line1.appendChild(titleEl);
-      line1.appendChild(srcEl);
-      row.appendChild(line1);
+      const line1 = this._el(row, "div", "pf-orb-fetch-row-top");
+      this._el(line1, "span", "pf-orb-fetch-row-title", item.title).title =
+        item.query;
+      this._el(line1, "span", "pf-orb-fetch-row-source", item.source);
 
-      const line2 = this._doc.createElement("div");
-      line2.className = "pf-orb-fetch-row-meta";
-      const dot = this._doc.createElement("span");
-      dot.className = "pf-orb-row-dot";
-      dot.setAttribute(
-        "data-tone",
-        item.stage === "done"
-          ? "ready"
-          : item.stage === "needs_login"
-            ? "warning"
-            : item.stage === "failed"
-              ? "error"
-              : "active"
+      const line2 = this._el(row, "div", "pf-orb-fetch-row-meta");
+      this._el(line2, "span", "pf-orb-row-dot").setAttribute("data-tone", tone);
+      this._el(
+        line2,
+        "span",
+        "pf-orb-fetch-row-stage pf-tnum",
+        item.statusText || (zh ? lz : le)
       );
-      const statusSpan = this._doc.createElement("span");
-      statusSpan.className = "pf-orb-fetch-row-stage pf-tnum";
-      statusSpan.textContent =
-        item.statusText ||
-        (item.stage === "searching"
-          ? zh
-            ? "检索中"
-            : "Searching"
-          : item.stage === "downloading"
-            ? zh
-              ? "下载中"
-              : "Downloading"
-            : item.stage === "done"
-              ? zh
-                ? "已写回 Zotero · 已入库"
-                : "Saved to Zotero · Indexed"
-              : item.stage === "needs_login"
-                ? zh
-                  ? "需登录"
-                  : "Sign in required"
-                : zh
-                  ? "抓取失败"
-                  : "Failed");
-      line2.appendChild(dot);
-      line2.appendChild(statusSpan);
 
       if (item.stage === "needs_login" && this._opts.onOpenChrome) {
-        const chromeBtn = this._doc.createElement("button");
+        const chromeBtn = this._el(
+          line2,
+          "button",
+          "pf-orb-inline-link",
+          zh ? "打开 Chrome" : "Open Chrome"
+        );
         chromeBtn.type = "button";
-        chromeBtn.className = "pf-orb-inline-link";
-        chromeBtn.textContent = zh ? "打开 Chrome" : "Open Chrome";
         chromeBtn.addEventListener("click", () => this._opts.onOpenChrome?.());
-        line2.appendChild(chromeBtn);
       }
-
-      row.appendChild(line2);
-      queueEl.appendChild(row);
     }
   }
 
@@ -1460,52 +1483,48 @@ export class PaperForgeFloatingOrb {
       "data-pf-testid",
       "floating-orb-search-popover"
     );
-
-    const card = this._doc.createElement("div");
-    card.className = "pf-orb-drawer pf-orb-search-drawer";
-    this._popoverEl.appendChild(card);
-
-    const inputRow = this._doc.createElement("div");
-    inputRow.className = "pf-orb-search-input-row";
-    const iconEl = this._doc.createElement("span");
-    iconEl.className = "pf-orb-search-icon";
-    setPfIcon(iconEl, "search", 14);
-    const input = this._doc.createElement("input");
+    const card = this._el(
+      this._popoverEl,
+      "div",
+      "pf-orb-drawer pf-orb-search-drawer"
+    );
+    const inputRow = this._el(card, "div", "pf-orb-search-input-row");
+    setPfIcon(this._el(inputRow, "span", "pf-orb-search-icon"), "search", 14);
+    const input = this._el(
+      inputRow,
+      "input",
+      "pf-orb-search-input",
+      undefined,
+      "floating-orb-search-input"
+    );
     input.type = "search";
-    input.className = "pf-orb-search-input";
     input.placeholder = tr(
       "orb_search_placeholder",
       zh ? "检索全文、图表或结论…" : "Search papers, figures, or quotes…"
     );
-    input.setAttribute("data-pf-testid", "floating-orb-search-input");
     this._searchInputEl = input;
-
-    const meta = this._doc.createElement("span");
-    meta.className = "pf-orb-search-meta pf-tnum";
-    this._searchMetaEl = meta;
-
-    inputRow.appendChild(iconEl);
-    inputRow.appendChild(input);
-    inputRow.appendChild(meta);
-    card.appendChild(inputRow);
-
-    const results = this._doc.createElement("div");
-    results.className = "pf-orb-search-results";
-    results.setAttribute("data-pf-testid", "floating-orb-search-results");
+    this._searchMetaEl = this._el(
+      inputRow,
+      "span",
+      "pf-orb-search-meta pf-tnum"
+    );
+    const results = this._el(
+      card,
+      "div",
+      "pf-orb-search-results",
+      undefined,
+      "floating-orb-search-results"
+    );
     this._searchResultsEl = results;
-    card.appendChild(results);
-
     input.addEventListener("input", () => {
       if (this._searchTimer) clearTimeout(this._searchTimer);
       const q = input.value.trim();
       if (!q) {
         results.textContent = "";
-        meta.textContent = "";
+        this._searchMetaEl!.textContent = "";
         return;
       }
-      this._searchTimer = setTimeout(() => {
-        void this._runInlineSearch(q);
-      }, 60);
+      this._searchTimer = setTimeout(() => void this._runInlineSearch(q), 60);
     });
   }
 
@@ -1540,41 +1559,36 @@ export class PaperForgeFloatingOrb {
 
     resultsEl.textContent = "";
     const hits: NativeEmbedHitDto[] = res?.hits ?? [];
-    if (hits.length === 0) {
-      const empty = this._doc.createElement("div");
-      empty.className = "pf-orb-empty";
-      empty.textContent = zh ? "无匹配结果" : "No matches";
-      resultsEl.appendChild(empty);
+    if (!hits.length) {
+      this._el(
+        resultsEl,
+        "div",
+        "pf-orb-empty",
+        zh ? "无匹配结果" : "No matches"
+      );
       return;
     }
 
     for (const hit of hits) {
-      const btn = this._doc.createElement("button");
+      const btn = this._el(resultsEl, "button", "pf-orb-search-hit");
       btn.type = "button";
-      btn.className = "pf-orb-search-hit";
       const metaObj = hit.metadata ?? {};
-      const titleText =
+      const top = this._el(btn, "div", "pf-orb-search-hit-top");
+      this._el(
+        top,
+        "span",
+        "pf-orb-search-hit-title",
         typeof metaObj.title === "string" && metaObj.title.trim()
           ? metaObj.title.trim()
-          : hit.doc_id;
-      const top = this._doc.createElement("div");
-      top.className = "pf-orb-search-hit-top";
-      const tEl = this._doc.createElement("span");
-      tEl.className = "pf-orb-search-hit-title";
-      tEl.textContent = titleText;
-      const pEl = this._doc.createElement("span");
-      pEl.className = "pf-orb-search-hit-page pf-tnum";
-      pEl.textContent =
-        typeof hit.page === "number" && hit.page > 0 ? `p.${hit.page}` : "";
-      top.appendChild(tEl);
-      top.appendChild(pEl);
-
-      const snip = this._doc.createElement("div");
-      snip.className = "pf-orb-search-hit-snippet";
-      snip.textContent = hit.text.slice(0, 110);
-
-      btn.appendChild(top);
-      btn.appendChild(snip);
+          : hit.doc_id
+      );
+      this._el(
+        top,
+        "span",
+        "pf-orb-search-hit-page pf-tnum",
+        typeof hit.page === "number" && hit.page > 0 ? `p.${hit.page}` : ""
+      );
+      this._el(btn, "div", "pf-orb-search-hit-snippet", hit.text.slice(0, 110));
       btn.addEventListener("click", () => {
         const pdfAnchor =
           typeof hit.page === "number" && hit.page > 0
@@ -1592,8 +1606,239 @@ export class PaperForgeFloatingOrb {
         this.closePopover();
         this.closeMenu();
       });
-      resultsEl.appendChild(btn);
     }
+  }
+
+  private _renderTranslatePopover(): void {
+    const zh = this._isZh();
+    const tBtn = (
+      p: HTMLElement,
+      cls: string,
+      tid: string,
+      cb: () => void,
+      txt?: string
+    ) => {
+      const b = this._el(p, "button", cls, txt, tid);
+      b.type = "button";
+      b.addEventListener("click", cb);
+      return b;
+    };
+    this._popoverEl.textContent = "";
+    this._popoverEl.setAttribute(
+      "data-pf-testid",
+      "floating-orb-translate-popover"
+    );
+    const card = this._el(
+      this._popoverEl,
+      "div",
+      "pf-orb-drawer pf-orb-trans-drawer"
+    );
+    const snap = this._opts.getTranslationBridge?.() ?? null;
+    if (!snap) {
+      this._el(
+        card,
+        "div",
+        "pf-orb-empty",
+        zh ? "打开 PDF 后可使用翻译" : "Open a PDF to translate"
+      );
+      return;
+    }
+
+    const pct = Math.max(0, Math.min(100, Math.round(snap.progressPct ?? 0)));
+    const st = snap.status;
+    const cb = snap.cacheBytes;
+    const sz =
+      !cb || cb <= 0
+        ? ""
+        : cb < 1024
+          ? `${cb} B`
+          : cb < 1048576
+            ? `${(cb / 1024).toFixed(1)} KB`
+            : `${(cb / 1048576).toFixed(1)} MB`;
+    const badgeMap = {
+      done: `${zh ? "已译" : "Ready"}${sz ? ` · ${sz}` : ""}`,
+      queued: `${zh ? "翻译中" : "Translating"} ${pct}%`,
+      translating: `${zh ? "翻译中" : "Translating"} ${pct}%`,
+      stale: zh ? "译文过期" : "Stale",
+      failed: zh ? "翻译失败" : "Failed",
+      none: `${zh ? "未翻译" : "Untranslated"}${snap.pageCount ? ` · ${snap.pageCount}${zh ? " 页" : "p"}` : ""}`,
+    };
+
+    const header = this._el(card, "div", "pf-orb-trans-header");
+    const titleWrap = this._el(header, "div", "pf-orb-trans-title-wrap");
+    this._el(
+      titleWrap,
+      "span",
+      "pf-orb-drawer-title",
+      zh ? "论文翻译" : "Translation"
+    );
+    this._el(
+      titleWrap,
+      "span",
+      "pf-orb-trans-badge pf-tnum",
+      badgeMap[st],
+      "orb-trans-status-badge"
+    ).setAttribute("data-status", st);
+
+    const seg = this._el(
+      header,
+      "div",
+      "pf-orb-trans-seg",
+      undefined,
+      "orb-trans-mode-toggle"
+    );
+    seg.setAttribute("role", "tablist");
+    for (const m of LIVE_TRANS_MODES) {
+      const tip = zh ? m.tooltipZh : m.tooltipEn;
+      const isAct = snap.mode === m.id;
+      const btn = tBtn(
+        seg,
+        `pf-orb-trans-mode-btn${isAct ? " is-active" : ""}`,
+        `orb-trans-mode-${m.id}`,
+        () => {
+          if (m.id === "original" || st === "done") {
+            this._transHighlightAction = false;
+            void snap.setMode(m.id);
+          } else {
+            this._transHighlightAction = true;
+            this._renderTranslatePopover();
+          }
+        }
+      );
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(isAct));
+      btn.setAttribute("aria-label", tip);
+      btn.title = tip;
+      setPfIcon(btn, m.icon, 14);
+    }
+
+    const strip = this._el(
+      card,
+      "div",
+      `pf-orb-trans-strip${this._transHighlightAction && st !== "done" ? " is-highlighted" : ""}`,
+      undefined,
+      "orb-trans-action-strip"
+    );
+
+    if (st === "queued" || st === "translating") {
+      const prog = this._el(strip, "div", "pf-orb-trans-prog-wrap");
+      const meta = this._el(prog, "div", "pf-orb-trans-prog-meta");
+      this._el(
+        meta,
+        "span",
+        "pf-orb-trans-note",
+        snap.stage || (zh ? "正在排版翻译…" : "Translating PDF…")
+      );
+      this._el(meta, "span", "pf-orb-trans-pct pf-tnum", `${pct}%`);
+      this._el(
+        this._el(prog, "div", "pf-orb-trans-progress-track"),
+        "div",
+        "pf-orb-trans-progress-fill"
+      ).style.width = `${pct}%`;
+      tBtn(
+        strip,
+        "pf-orb-trans-action-btn is-ghost",
+        "orb-trans-cancel-btn",
+        () => void snap.cancelTranslate(),
+        zh ? "取消" : "Cancel"
+      );
+      return;
+    }
+
+    if (st === "done") {
+      const utils = this._el(strip, "div", "pf-orb-trans-utils");
+      this._el(
+        utils,
+        "span",
+        "pf-orb-trans-hint",
+        zh ? "Alt 预览原文" : "Hold Alt to peek"
+      );
+      const sel = this._el(
+        utils,
+        "select",
+        "pf-orb-trans-lang-select",
+        undefined,
+        "orb-trans-lang-select"
+      );
+      for (const [v, l] of [
+        ["zh", "中文 zh"],
+        ["en", "English en"],
+        ["ja", "日本語 ja"],
+      ] as const) {
+        this._el(sel, "option", "", l).value = v;
+      }
+      sel.value = snap.targetLang || "zh";
+      sel.addEventListener("change", () => void snap.setTargetLang(sel.value));
+      tBtn(
+        utils,
+        "pf-orb-trans-action-btn is-ghost",
+        "orb-trans-retranslate-btn",
+        () => void snap.startTranslate({ force: true }),
+        zh ? "重译" : "Redo"
+      );
+      const gear = tBtn(
+        utils,
+        "pf-orb-trans-icon-btn",
+        "orb-trans-settings-btn",
+        () => snap.openSettings()
+      );
+      gear.title = zh ? "翻译设置" : "Translation settings";
+      gear.setAttribute("aria-label", gear.title);
+      setPfIcon(gear, "settings", 13);
+      return;
+    }
+
+    const needsSetup = !snap.hasTransBin || !snap.hasApiKey;
+    const note = !snap.hasTransBin
+      ? zh
+        ? "未检测到 PaperForge-trans 组件"
+        : "PaperForge-trans not found"
+      : !snap.hasApiKey
+        ? zh
+          ? "尚未配置翻译密钥"
+          : "API key not configured"
+        : st === "stale"
+          ? zh
+            ? "原 PDF 已更新"
+            : "Source PDF updated"
+          : st === "failed"
+            ? snap.error || (zh ? "上次翻译失败" : "Translation failed")
+            : zh
+              ? "仅存约 40 KB 缓存，不生成重复 PDF"
+              : "~40 KB cache, no duplicate PDF";
+    this._el(
+      strip,
+      "span",
+      `pf-orb-trans-note${st === "failed" && !needsSetup ? " is-error" : ""}`,
+      note
+    );
+    const force = st === "stale";
+    tBtn(
+      strip,
+      "pf-orb-trans-action-btn is-primary",
+      needsSetup ? "orb-trans-settings-btn" : "orb-trans-start-btn",
+      needsSetup
+        ? () => snap.openSettings()
+        : () => {
+            this._transHighlightAction = false;
+            void snap.startTranslate({ force });
+          },
+      needsSetup
+        ? zh
+          ? "去设置"
+          : "Settings"
+        : force
+          ? zh
+            ? "重新翻译"
+            : "Re-translate"
+          : st === "failed"
+            ? zh
+              ? "重试"
+              : "Retry"
+            : zh
+              ? "开始翻译"
+              : "Translate"
+    );
   }
 
   destroy(): void {

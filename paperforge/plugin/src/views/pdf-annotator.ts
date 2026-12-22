@@ -10,7 +10,6 @@ import {
   loadPdfJs,
 } from "obsidian";
 import {
-  LIVE_TRANS_MODES,
   PdfLiveTranslationController,
   loadTransPdfDocument,
   normalizeLiveTransMode,
@@ -429,7 +428,6 @@ export class PaperForgePdfView extends ItemView {
     },
   });
   private _pdfJsLib: Awaited<ReturnType<typeof loadPdfJs>> | null = null;
-  private _transModeBtns = new Map<LiveTransMode, HTMLButtonElement>();
   private _sideBySidePaneEl: HTMLElement | null = null;
   private _altRevealCleanup: (() => void) | null = null;
   private _unifiedCompanionActive = false;
@@ -1364,12 +1362,13 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _recomputeFitWidthScale(): number {
+    const isSbs = this._liveTrans.getMode() === "side_by_side";
     const isNarrow = this.contentEl?.classList.contains("is-narrow") ?? false;
-    const pad = isNarrow ? 16 : 48;
-    const w = Math.max(
-      220,
-      (this._scrollEl?.clientWidth || this.contentEl?.clientWidth || 720) - pad
-    );
+    const pad = isSbs ? 32 : isNarrow ? 16 : 48;
+    const sbsW = isSbs ? this._sideBySidePaneEl?.clientWidth || 0 : 0;
+    const srcW =
+      this._scrollEl?.clientWidth || this.contentEl?.clientWidth || 720;
+    const w = Math.max(220, (sbsW > 0 ? Math.min(srcW, sbsW) : srcW) - pad);
     const baseW =
       this._firstPageBaseWidth > 100 ? this._firstPageBaseWidth : 595;
     return Math.max(0.35, Math.min(2.4, Math.round((w / baseW) * 100) / 100));
@@ -1469,8 +1468,8 @@ export class PaperForgePdfView extends ItemView {
       pf: null,
     };
     this._liveTrans.destroy();
-    this._transModeBtns.clear();
     this._sideBySidePaneEl = null;
+    this._emitTransState();
     if (this._clearAiConfirmTimer) {
       clearTimeout(this._clearAiConfirmTimer);
       this._clearAiConfirmTimer = null;
@@ -2079,55 +2078,8 @@ export class PaperForgePdfView extends ItemView {
       }
     });
 
-    // Right: Live Bilingual 4-Mode Switch + Reading Theme + Apple Preview Split Highlight + Markup + AI Layer + Note Split + Search
+    // Right: Reading Theme + Apple Preview Split Highlight + Markup + AI Layer + Note Split + Search
     const rightGroup = toolbar.createDiv({ cls: "pf-pdf-toolbar-right" });
-
-    // 2.1.0+: Clean 3-mode Publication-Grade Translated PDF Switch (原文 | 译文 | 并排)
-    const transToggle = rightGroup.createDiv({
-      cls: "pf-trans-mode-toggle",
-      attr: {
-        "data-pf-testid": "pdf-trans-mode-toggle",
-        role: "tablist",
-        "aria-label": lbl("译文阅读模式", "Translation reading mode"),
-      },
-    });
-    this._transModeBtns.clear();
-    const isZhToolbar = t("nav_close") === "关闭";
-    for (const m of LIVE_TRANS_MODES) {
-      const tooltip = isZhToolbar ? m.tooltipZh : m.tooltipEn;
-      const btn = transToggle.createEl("button", {
-        cls: `pf-trans-mode-btn${this._liveTrans.getMode() === m.id ? " is-active" : ""}`,
-        type: "button",
-        attr: {
-          "data-pf-testid": `pdf-trans-mode-${m.id}`,
-          "data-mode": m.id,
-          "data-trans-mode": m.id,
-          role: "tab",
-          "aria-selected":
-            this._liveTrans.getMode() === m.id ? "true" : "false",
-          "aria-label": tooltip,
-          title: tooltip,
-        },
-      });
-      setPfIcon(btn, m.icon, 14);
-      btn.addEventListener("click", () => {
-        void this.setLiveTransMode(m.id);
-      });
-      if (m.id === "translated") {
-        btn.addEventListener("contextmenu", (ev) => {
-          if (this._tx.st?.status !== "done") return;
-          ev.preventDefault();
-          ev.stopPropagation();
-          this._tx.re = true;
-          this._tx.p =
-            this._liveTrans.getMode() === "side_by_side"
-              ? "side_by_side"
-              : "translated";
-          this._txBar();
-        });
-      }
-      this._transModeBtns.set(m.id, btn);
-    }
 
     // PDF Reading Theme Toggle (Paper / Sepia / Dark)
     this._themeToggleBtn = rightGroup.createEl("button", {
@@ -2910,6 +2862,112 @@ export class PaperForgePdfView extends ItemView {
     return typeof raw === "string" && raw.trim() ? raw.trim() : "zh";
   }
 
+  public getTranslationSnapshot() {
+    const st = this._tx.st;
+    return {
+      mode: this._liveTrans.getMode(),
+      status: st?.status ?? ("none" as const),
+      pageCount: st?.page_count ?? this._doc?.numPages ?? this._ctx?.page_count,
+      cacheBytes: st?.cache_bytes,
+      progressPct: st?.progress_pct,
+      stage: st?.stage,
+      error: st?.error,
+      hasApiKey: st?.has_api_key ?? true,
+      hasTransBin: st?.has_trans_bin ?? true,
+      targetLang: this._resolveTransTargetLang(),
+      setMode: (mode: LiveTransMode) => this.setLiveTransMode(mode),
+      startTranslate: (opts?: { force?: boolean }) =>
+        this.startTranslation(opts),
+      cancelTranslate: () => this.cancelTranslation(),
+      setTargetLang: (lang: string) => this.setTranslationTargetLang(lang),
+      openSettings: () => openTransSettings(this.app, this.plugin),
+    };
+  }
+
+  public async startTranslation(opts?: { force?: boolean }): Promise<void> {
+    const tx = this._tx;
+    const c = this.plugin?.getClient?.() as TransPdfClient | undefined;
+    const key = this._state.paperKey;
+    if (!key || !c?.nativeTransStart) return;
+    const lang = this._resolveTransTargetLang();
+    const force = Boolean(opts?.force);
+    if (force) this._liveTrans.invalidatePaperCache(key, lang);
+    tx.re = false;
+    const r = await c.nativeTransStart({
+      paperKey: key,
+      pdfPath: this._ctx?.pdf_abs_path || undefined,
+      targetLang: lang,
+      force,
+    });
+    const b: TransPaperStatusLike = tx.st ?? {
+      status: "none",
+      paper_key: key,
+      target_lang: lang,
+      has_trans_bin: true,
+      has_api_key: true,
+    };
+    tx.st = r
+      ? {
+          ...b,
+          status: r.status,
+          job_id: r.job_id,
+          progress_pct: 0,
+          error: undefined,
+        }
+      : { ...b, status: "failed", error: "无法启动翻译任务" };
+    this._emitTransState();
+    if (tx.p) this._txBar();
+    if (r) this._txPoll();
+  }
+
+  public async cancelTranslation(): Promise<void> {
+    const tx = this._tx;
+    const c = this.plugin?.getClient?.() as TransPdfClient | undefined;
+    this._stopTxPoll();
+    if (tx.st?.job_id) await c?.daemonCancelJob?.(tx.st.job_id);
+    this._txHide();
+    this._emitTransState();
+    await this._txCheck();
+  }
+
+  public async setTranslationTargetLang(lang: string): Promise<void> {
+    const next = (lang || "zh").trim() || "zh";
+    const p = this.plugin as unknown as {
+      settings?: { trans_target_lang?: string };
+      saveSettings?: () => Promise<void>;
+    };
+    if (p?.settings) p.settings.trans_target_lang = next;
+    void p?.saveSettings?.();
+    this._stopTxPoll();
+    this._tx.st = null;
+    this._tx.p = null;
+    this._tx.re = false;
+    this._liveTrans.setPaper(
+      this._state.paperKey,
+      next,
+      this._ctx?.pdf_abs_path || undefined
+    );
+    if (this._liveTrans.getMode() !== "original") {
+      this._liveTrans.setMode("original");
+    }
+    this._emitTransState();
+    await this._txCheck(true);
+  }
+
+  private _emitTransState(): void {
+    const ws = this.app?.workspace as unknown as {
+      trigger?: (name: string, payload?: unknown) => void;
+    };
+    if (typeof ws?.trigger !== "function") return;
+    try {
+      ws.trigger("paperforge:trans-state-changed", {
+        paperKey: this._state.paperKey,
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
   public async setLiveTransMode(mode: LiveTransMode | string): Promise<void> {
     const next = normalizeLiveTransMode(mode);
     const lang = this._resolveTransTargetLang();
@@ -2928,13 +2986,13 @@ export class PaperForgePdfView extends ItemView {
     if (next === "original") {
       this._txHide();
       this._liveTrans.setMode("original");
-      this._syncTransModeButtons();
+      this._emitTransState();
       return;
     }
     if (this._liveTrans.hasCachedDoc(this._state.paperKey, lang)) {
       this._txHide();
       this._liveTrans.setMode(next);
-      this._syncTransModeButtons();
+      this._emitTransState();
       void this._loadLiveTransPdf();
       return;
     }
@@ -2947,33 +3005,16 @@ export class PaperForgePdfView extends ItemView {
     if (!st || st.status === "done") {
       if (st) this._txHide();
       this._liveTrans.setMode(next);
-      this._syncTransModeButtons();
+      this._emitTransState();
       void this._loadLiveTransPdf();
       return;
     }
     tx.re = false;
     tx.p = next;
     this._liveTrans.setMode("original");
-    this._syncTransModeButtons();
+    this._emitTransState();
     this._txBar();
     if (st.status === "queued" || st.status === "translating") this._txPoll();
-  }
-
-  private _syncTransModeButtons(): void {
-    const active = this._liveTrans.getMode();
-    const s = this._tx.st?.status;
-    for (const [id, btn] of this._transModeBtns) {
-      const isAct = id === active;
-      btn.classList.toggle("is-active", isAct);
-      btn.setAttribute("aria-selected", String(isAct));
-      if (id === "translated") {
-        btn.classList.toggle("has-ready-dot", s === "done");
-        btn.classList.toggle(
-          "is-translating",
-          s === "queued" || s === "translating"
-        );
-      }
-    }
   }
 
   private async _txCheck(
@@ -2992,7 +3033,6 @@ export class PaperForgePdfView extends ItemView {
     if (key !== this._state.paperKey || !st) return null;
     const tx = this._tx;
     tx.st = st;
-    this._syncTransModeButtons();
     if (st.status === "queued" || st.status === "translating") {
       this._txPoll();
       if (tx.p) this._txBar();
@@ -3003,7 +3043,6 @@ export class PaperForgePdfView extends ItemView {
           const dest = tx.p;
           this._txHide();
           this._liveTrans.setMode(dest);
-          this._syncTransModeButtons();
           void this._loadLiveTransPdf();
         } else if (autoOpen && this._liveTrans.getMode() !== "original") {
           void this._loadLiveTransPdf();
@@ -3011,11 +3050,11 @@ export class PaperForgePdfView extends ItemView {
       } else {
         if (autoOpen && this._liveTrans.getMode() !== "original") {
           this._liveTrans.setMode("original");
-          this._syncTransModeButtons();
         }
         if (tx.p && st.status === "failed") this._txBar();
       }
     }
+    this._emitTransState();
     return st;
   }
 
@@ -3057,44 +3096,8 @@ export class PaperForgePdfView extends ItemView {
       async (k) => {
         if (k === "dismiss") return this._txHide();
         if (k === "settings") return openTransSettings(this.app, this.plugin);
-        const c = this.plugin?.getClient?.() as TransPdfClient | undefined;
-        if (k === "cancel") {
-          this._stopTxPoll();
-          if (tx.st?.job_id) await c?.daemonCancelJob?.(tx.st.job_id);
-          this._txHide();
-          return void this._txCheck();
-        }
-        const key = this._state.paperKey;
-        if (!key || !c?.nativeTransStart) return;
-        const lang = this._resolveTransTargetLang(),
-          force = k === "force";
-        if (force) this._liveTrans.invalidatePaperCache(key, lang);
-        tx.re = false;
-        const r = await c.nativeTransStart({
-          paperKey: key,
-          pdfPath: this._ctx?.pdf_abs_path || undefined,
-          targetLang: lang,
-          force,
-        });
-        const b: TransPaperStatusLike = tx.st ?? {
-          status: "none",
-          paper_key: key,
-          target_lang: lang,
-          has_trans_bin: true,
-          has_api_key: true,
-        };
-        tx.st = r
-          ? {
-              ...b,
-              status: r.status,
-              job_id: r.job_id,
-              progress_pct: 0,
-              error: undefined,
-            }
-          : { ...b, status: "failed", error: "无法启动翻译任务" };
-        this._syncTransModeButtons();
-        this._txBar();
-        if (r) this._txPoll();
+        if (k === "cancel") return this.cancelTranslation();
+        await this.startTranslation({ force: k === "force" });
       }
     );
   }
@@ -3104,7 +3107,7 @@ export class PaperForgePdfView extends ItemView {
     prevMode: LiveTransMode
   ): void {
     const tx = this._tx;
-    this._syncTransModeButtons();
+    this._emitTransState();
     if (mode === "side_by_side" && prevMode !== "side_by_side") {
       if (this._preSideBySideSidebarOpen === null) {
         this._preSideBySideSidebarOpen = this._sidebarOpen;

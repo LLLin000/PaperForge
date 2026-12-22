@@ -516,14 +516,27 @@ export class PdfLiveTranslationController {
     void this._sbP(entry.doc, [cur]);
   }
 
-  private _sbFit(page?: TransPdfPageLike): number {
-    const paneW = this._sbS?.clientWidth || this._sbH?.clientWidth || 0;
-    if (paneW <= 0) return this._scale;
-    const availW = Math.max(200, paneW - 32);
+  private _sbFit(page?: TransPdfPageLike, pageNumber?: number): number {
     const baseW = page
       ? Math.max(1, page.getViewport({ scale: 1 }).width)
       : 595;
-    return Math.min(this._scale, availW / baseW);
+    const paneW = this._sbS?.clientWidth || this._sbH?.clientWidth || 0;
+    const rightInner = paneW > 0 ? Math.max(200, paneW - 32) : 0;
+    const lc =
+      (pageNumber
+        ? this._srcS?.querySelector<HTMLElement>(
+            `.pf-pdf-page[data-page-number="${pageNumber}"] .pf-pdf-canvas`
+          )
+        : null) ??
+      this._srcS?.querySelector<HTMLElement>(".pf-pdf-canvas") ??
+      this._srcS?.querySelector<HTMLElement>(".pf-pdf-page");
+    const leftW = lc ? parseFloat(lc.style.width) || lc.clientWidth || 0 : 0;
+    if (leftW > 0 && rightInner > 0) {
+      return Math.min(leftW, rightInner) / baseW;
+    }
+    if (leftW > 0) return leftW / baseW;
+    if (rightInner > 0) return Math.min(this._scale, rightInner / baseW);
+    return this._scale;
   }
 
   getActivePdfPath(): string | null {
@@ -805,6 +818,10 @@ export class PdfLiveTranslationController {
   private _syncR(): void {
     if (!this._rootEl) return;
     this._rootEl.setAttribute("data-trans-mode", this._mode);
+    this._rootEl.classList.toggle(
+      "is-trans-side-by-side",
+      this._mode === "side_by_side"
+    );
     if (this._alt && this._mode === "translated") {
       this._rootEl.setAttribute("data-alt-reveal", "true");
       this._rootEl.classList.add("is-alt-reveal");
@@ -998,9 +1015,9 @@ export class PdfLiveTranslationController {
       host.contains(this._sbS) &&
       this._sbS.getAttribute("data-doc-key") === expectedKey
     ) {
-      const fitScale = this._sbFit();
-      for (const [, wrap] of this._sbW) {
-        if (this._sbH?.clientWidth) {
+      for (const [p, wrap] of this._sbW) {
+        const fitScale = this._sbFit(undefined, p);
+        if (this._sbH?.clientWidth || this._srcS) {
           wrap.style.width = `${Math.round(595 * fitScale)}px`;
           wrap.style.height = `${Math.round(842 * fitScale)}px`;
         }
@@ -1028,7 +1045,7 @@ export class PdfLiveTranslationController {
     scroller.setAttribute("data-pf-testid", "pdf-trans-sbs-scroll");
     scroller.setAttribute("data-doc-key", expectedKey);
 
-    const fallbackScale = this._sbFit();
+    const fallbackScale = this._sbFit(undefined, 1);
     const fallbackW = Math.round(595 * fallbackScale);
     const fallbackH = Math.round(842 * fallbackScale);
     for (let p = 1; p <= pdfDoc.numPages; p++) {
@@ -1073,7 +1090,7 @@ export class PdfLiveTranslationController {
       return;
     }
     if (epoch !== this._ep || this._mode !== "side_by_side") return;
-    const sbsScale = this._sbFit(page);
+    const sbsScale = this._sbFit(page, pageNumber);
     const sig = `${this._cacheKey()}@${this._scaleKey(sbsScale)}`;
     if (existing && this._sb.get(pageNumber) === sig) return;
     this._sbT.get(pageNumber)?.cancel?.();

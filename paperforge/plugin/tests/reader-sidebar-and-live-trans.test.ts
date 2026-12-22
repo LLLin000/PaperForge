@@ -1053,12 +1053,16 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
     expect(nativeTransPdf).not.toHaveBeenCalled();
   });
 
-  it("PdfLiveTranslationController clamps side_by_side canvas to fit half-width split pane and invalidates cache on re-translate", async () => {
+  it("PdfLiveTranslationController matches left rendered canvas width in side_by_side (clamped by rightInnerWidth) and invalidates cache on re-translate", async () => {
     const { root, sourceScroll, pageEls, sbs } = makePageHost([1]);
     Object.defineProperty(sbs, "clientWidth", {
       value: 480,
       configurable: true,
     });
+    const srcCanvas = pageEls
+      .get(1)!
+      .querySelector<HTMLElement>(".pf-pdf-canvas")!;
+    srcCanvas.style.width = "420px";
     const ctrl = new PdfLiveTranslationController();
     ctrl.setPaper("FIT1", "zh");
     ctrl.attachContainers(root, pageEls, sbs, sourceScroll);
@@ -1069,7 +1073,15 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
     await ctrl.ensureLoadedAndRender(async () => null, [1], 1.25);
 
     const wrap = sbs.querySelector<HTMLElement>(".pf-trans-sbs-page-wrap")!;
-    expect(parseInt(wrap.style.width, 10)).toBeLessThanOrEqual(480 - 32);
+    // Matches left rendered canvas width (420px < 448px right inner width)
+    expect(parseInt(wrap.style.width, 10)).toBe(420);
+
+    // When left canvas exceeds right inner width, clamp to rightInnerWidth (480 - 32 = 448)
+    srcCanvas.style.width = "600px";
+    ctrl.refreshSbsFit();
+    await vi.waitFor(() => {
+      expect(parseInt(wrap.style.width, 10)).toBeLessThanOrEqual(480 - 32);
+    });
 
     ctrl.invalidatePaperCache("FIT1", "zh");
     expect(ctrl.hasCachedDoc("FIT1", "zh")).toBe(false);
@@ -1077,7 +1089,7 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
     ctrl.destroy();
   });
 
-  it("PaperForgePdfView enforces non-blocking confirm flow, emerald dot, cancel, stale re-translate, and auto-flip on done", async () => {
+  it("PaperForgePdfView enforces non-blocking confirm flow, emits trans-state-changed, cancel, stale re-translate, lang switch, and auto-flip on done", async () => {
     vi.useFakeTimers();
     const view = new PaperForgePdfView({} as any);
     const root = document.createElement("div");
@@ -1127,16 +1139,15 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
       }),
     };
 
-    const transBtn = document.createElement("button");
-    const origBtn = document.createElement("button");
-    const sbsBtn = document.createElement("button");
     const bar = document.createElement("div");
     bar.className = "pf-trans-confirm-bar pf-is-hidden";
-    root.append(transBtn, origBtn, sbsBtn, bar);
+    root.append(bar);
+    const wsTrigger = vi.fn();
 
     (view as any).app = {
       setting: { open, openTabById },
       vault: { adapter: {} },
+      workspace: { trigger: wsTrigger },
     };
     (view as any).plugin = {
       getClient: () => client,
@@ -1146,11 +1157,6 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
     };
     (view as any)._state = { paperKey: "PK1" };
     (view as any)._ctx = { pdf_abs_path: "C:/paper.pdf", page_count: 5 };
-    (view as any)._transModeBtns = new Map([
-      ["original", origBtn],
-      ["translated", transBtn],
-      ["side_by_side", sbsBtn],
-    ]);
     (view as any)._tx.bar = bar;
     (view as any)._pdfJsLib = {
       getDocument: vi.fn(() => ({
@@ -1186,7 +1192,10 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
         expect.objectContaining({ paperKey: "PK1", force: false })
       );
       expect(bar.textContent).toContain("0%");
-      expect(transBtn.classList.contains("is-translating")).toBe(true);
+      expect(view.getTranslationSnapshot().status).toBe("translating");
+      expect(wsTrigger).toHaveBeenCalledWith("paperforge:trans-state-changed", {
+        paperKey: "PK1",
+      });
     });
     await vi.advanceTimersByTimeAsync(1100);
     await vi.waitFor(() => {
@@ -1226,9 +1235,15 @@ describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation
     await vi.waitFor(() => {
       expect(client.nativeTransRender).toHaveBeenCalledTimes(1);
       expect(view.getLiveTransMode()).toBe("side_by_side");
-      expect(transBtn.classList.contains("has-ready-dot")).toBe(true);
+      expect(view.getTranslationSnapshot().status).toBe("done");
       expect(bar.classList.contains("pf-is-hidden")).toBe(true);
     });
+
+    // 4b. Switching target language persists setting & re-checks status
+    await view.setTranslationTargetLang("en");
+    expect(settings.trans_target_lang).toBe("en");
+    expect(saveSettings).toHaveBeenCalled();
+    expect(view.getLiveTransMode()).toBe("original");
 
     // 5. openTransSettings jumps straight to reading_trans tab
     openTransSettings((view as any).app, (view as any).plugin);

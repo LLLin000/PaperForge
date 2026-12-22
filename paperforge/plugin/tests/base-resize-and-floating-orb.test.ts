@@ -390,14 +390,30 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     orb.destroy();
   });
 
-  it("fans out 3 buttons upward (4 with bilingual on PDF view) and dismisses on Escape / outside click", () => {
+  it("fans out 3 buttons upward (4 with translate drawer on PDF view) and dismisses on Escape / outside click", () => {
     let isPdf = false;
-    const onToggleBilingual = vi.fn();
+    const snapState: any = {
+      mode: "original",
+      status: "none",
+      pageCount: 5,
+      cacheBytes: 16179,
+      progressPct: 42,
+      stage: "第 2/5 页",
+      error: "HTTP 429",
+      hasApiKey: true,
+      hasTransBin: true,
+      targetLang: "zh",
+      setMode: vi.fn(),
+      startTranslate: vi.fn(),
+      cancelTranslate: vi.fn(),
+      setTargetLang: vi.fn(),
+      openSettings: vi.fn(),
+    };
     const orb = new PaperForgeFloatingOrb({
       container: mount,
       isZh: true,
       isPdfViewActive: () => isPdf,
-      onToggleBilingual,
+      getTranslationBridge: () => (isPdf ? snapState : null),
     });
     const root = orb.getElement();
     const btn = root.querySelector<HTMLButtonElement>(
@@ -409,23 +425,118 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     expect(root.classList.contains("is-open")).toBe(true);
     expect(root.querySelectorAll('[role="menuitem"]').length).toBe(3);
     expect(
-      root.querySelector('[data-pf-testid="floating-orb-tool-bilingual"]')
+      root.querySelector('[data-pf-testid="floating-orb-tool-translate"]')
     ).toBeNull();
 
-    // Contextual bilingual tool appears when active view is PDF
+    // Contextual translate tool appears when active view is PDF
     isPdf = true;
     orb.update();
     expect(root.querySelectorAll('[role="menuitem"]').length).toBe(4);
+    const transTool = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="floating-orb-tool-translate"]'
+    )!;
+    expect(transTool.classList.contains("has-ready-dot")).toBe(false);
+    transTool.click();
+    expect(orb.getActivePopover()).toBe("translate");
+    expect(
+      root.querySelector('[data-pf-testid="floating-orb-translate-popover"]')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="orb-trans-status-badge"]')
+        ?.textContent
+    ).toContain("未翻译 · 5 页");
+
+    // Clicking translated when status="none" MUST NOT call setMode or startTranslate; highlights strip
     root
       .querySelector<HTMLButtonElement>(
-        '[data-pf-testid="floating-orb-tool-bilingual"]'
+        '[data-pf-testid="orb-trans-mode-translated"]'
       )!
       .click();
-    expect(onToggleBilingual).toHaveBeenCalledTimes(1);
-    expect(orb.isOpen()).toBe(false);
+    expect(snapState.setMode).not.toHaveBeenCalled();
+    expect(snapState.startTranslate).not.toHaveBeenCalled();
+    expect(
+      root
+        .querySelector('[data-pf-testid="orb-trans-action-strip"]')
+        ?.classList.contains("is-highlighted")
+    ).toBe(true);
 
-    // Re-open and dismiss with Escape
-    btn.click();
+    // Explicit [开始翻译] triggers startTranslate({ force: false })
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-start-btn"]'
+      )!
+      .click();
+    expect(snapState.startTranslate).toHaveBeenCalledWith({ force: false });
+
+    // Translating state pulses dot & renders slim progress bar + cancel
+    snapState.status = "translating";
+    orb.update();
+    expect(transTool.classList.contains("is-translating")).toBe(true);
+    expect(
+      root.querySelector('[data-pf-testid="orb-trans-status-badge"]')
+        ?.textContent
+    ).toContain("42%");
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-cancel-btn"]'
+      )!
+      .click();
+    expect(snapState.cancelTranslate).toHaveBeenCalledTimes(1);
+
+    // Missing API key prompts Settings
+    snapState.status = "none";
+    snapState.hasApiKey = false;
+    orb.update();
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-settings-btn"]'
+      )!
+      .click();
+    expect(snapState.openSettings).toHaveBeenCalledTimes(1);
+
+    // Stale prompts force re-translate
+    snapState.hasApiKey = true;
+    snapState.status = "stale";
+    orb.update();
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-start-btn"]'
+      )!
+      .click();
+    expect(snapState.startTranslate).toHaveBeenLastCalledWith({ force: true });
+
+    // Done state: emerald dot, instant mode flip, lang select, re-translate, settings
+    snapState.status = "done";
+    orb.update();
+    expect(transTool.classList.contains("has-ready-dot")).toBe(true);
+    expect(
+      root.querySelector('[data-pf-testid="orb-trans-status-badge"]')
+        ?.textContent
+    ).toContain("15.8 KB");
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-mode-side_by_side"]'
+      )!
+      .click();
+    expect(snapState.setMode).toHaveBeenCalledWith("side_by_side");
+    const langSel = root.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="orb-trans-lang-select"]'
+    )!;
+    langSel.value = "ja";
+    langSel.dispatchEvent(new dom.window.Event("change"));
+    expect(snapState.setTargetLang).toHaveBeenCalledWith("ja");
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-retranslate-btn"]'
+      )!
+      .click();
+    expect(snapState.startTranslate).toHaveBeenLastCalledWith({ force: true });
+
+    // Dismiss popover then menu with Escape
+    dom.window.document.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+    );
+    expect(orb.getActivePopover()).toBeNull();
     expect(orb.isOpen()).toBe(true);
     dom.window.document.dispatchEvent(
       new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
@@ -753,6 +864,9 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
       ".pf-orb-root button.pf-orb-fetch-submit",
       ".pf-orb-root button.pf-orb-inline-link",
       ".pf-orb-root button.pf-orb-search-hit",
+      ".pf-orb-root button.pf-orb-trans-mode-btn",
+      ".pf-orb-root button.pf-orb-trans-action-btn",
+      ".pf-orb-root button.pf-orb-trans-icon-btn",
       ".pf-settings-scope button.pf-set-seg-btn",
       ".pf-settings-scope button.pf-set-btn",
       ".pf-settings-scope button.pf-set-chip",
