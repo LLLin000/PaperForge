@@ -532,6 +532,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   private _configMigrating = false;
   private _autoConfigMigrateAttempted = false;
   private _kernelStateCache: KernelStateDto | null = null;
+  private _expressKernelProbed = false;
 
   /** #86: Five operational modules in display order with user-facing names. */
   private _getOverviewModules(): { id: string; label: string }[] {
@@ -788,6 +789,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   display() {
     this._isOpen = true;
     this._displayInProgress = true;
+    try {
+      this._displayInner();
+    } finally {
+      this._displayInProgress = false;
+    }
+  }
+
+  private _displayInner() {
     const wsPresence = (
       this.app as unknown as {
         workspace?: {
@@ -795,40 +804,48 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         };
       }
     )?.workspace;
-    if (!this._agentPresenceWsRef && typeof wsPresence?.on === "function") {
-      this._agentPresenceWsRef = wsPresence.on(
-        "paperforge:agent-presence-changed",
-        (payload?: unknown) => {
-          const next = (
-            payload as { presence?: AgentPresenceSnapshotDto } | undefined
-          )?.presence;
-          if (next && typeof next === "object") {
-            this._agentPresenceCache = normalizeAgentPresenceSnapshot(
-              next,
-              this._getVaultBasePath() || undefined
-            );
-          } else if (typeof this.plugin.getAgentPresence === "function") {
-            const cached = this.plugin.getAgentPresence();
-            if (cached) {
-              this._agentPresenceCache = cached;
+    try {
+      if (!this._agentPresenceWsRef && typeof wsPresence?.on === "function") {
+        this._agentPresenceWsRef = wsPresence.on(
+          "paperforge:agent-presence-changed",
+          (payload?: unknown) => {
+            const next = (
+              payload as { presence?: AgentPresenceSnapshotDto } | undefined
+            )?.presence;
+            if (next && typeof next === "object") {
+              this._agentPresenceCache = normalizeAgentPresenceSnapshot(
+                next,
+                this._getVaultBasePath() || undefined
+              );
+            } else if (typeof this.plugin.getAgentPresence === "function") {
+              const cached = this.plugin.getAgentPresence();
+              if (cached) {
+                this._agentPresenceCache = cached;
+              }
             }
+            if (
+              this.activeTab === "overview" ||
+              (this.activeTab === "module-detail" &&
+                this._selectedDetailModule === "agent")
+            )
+              this.refreshIfOpen();
           }
-          if (
-            this.activeTab === "overview" ||
-            (this.activeTab === "module-detail" &&
-              this._selectedDetailModule === "agent")
-          )
-            this.refreshIfOpen();
-        }
-      );
+        );
+      }
+      this._refreshAgentPresenceOnce();
+    } catch {
+      // Cold-relaunch guard: presence listener must never block Settings render.
     }
-    this._refreshAgentPresenceOnce();
-    if (
-      !this._ocrUpgradesCheckedThisOpen &&
-      typeof this.plugin?.checkAndMaybeAutoUpgradeOcr === "function"
-    ) {
-      this._ocrUpgradesCheckedThisOpen = true;
-      void this.plugin.checkAndMaybeAutoUpgradeOcr({ autoStart: true });
+    try {
+      if (
+        !this._ocrUpgradesCheckedThisOpen &&
+        typeof this.plugin?.checkAndMaybeAutoUpgradeOcr === "function"
+      ) {
+        this._ocrUpgradesCheckedThisOpen = true;
+        void this.plugin.checkAndMaybeAutoUpgradeOcr({ autoStart: true });
+      }
+    } catch {
+      // Cold-relaunch guard: background OCR check must never block render.
     }
     if (this.plugin?.settings?.language) {
       setLanguage(this.app, this.plugin.settings.language);
@@ -846,12 +863,36 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._lastRenderedTab = this.activeTab;
     containerEl.empty();
     containerEl.classList?.add("pf-settings-shell", "pf-settings-scope");
-    this._refreshPfConfig();
-    if (this._initialDisplay) {
-      this._restoreNavMemory();
-      this._initialDisplay = false;
+    if (!this.plugin?.settings) {
+      const isZhBoot = getActiveLang(this.app) === "zh";
+      const bootBar = containerEl.createDiv({
+        cls: "pf-set-topbar pf-cc-topbar",
+        attr: { "data-pf-testid": "v21-settings-topbar" },
+      });
+      const brand = bootBar.createDiv({
+        cls: "pf-set-brand pf-cc-topbar-left",
+      });
+      brand.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
+      brand.createSpan({
+        cls: "pf-set-brand-ver",
+        text: `v${this.plugin?.manifest?.version ?? "2.1.1"}`,
+      });
+      containerEl.createEl("p", {
+        cls: "pf-set-note",
+        text: isZhBoot ? "正在初始化设置…" : "Initializing settings…",
+      });
+      return;
     }
-    this._initCapabilityState();
+    try {
+      this._refreshPfConfig();
+      if (this._initialDisplay) {
+        this._restoreNavMemory();
+        this._initialDisplay = false;
+      }
+      this._initCapabilityState();
+    } catch {
+      // Cold-relaunch guard: stale storage/config must not abort Settings mount.
+    }
 
     // #87: Show Setup Journey on first open (never reverse once complete)
     // #87: Only show Setup Journey for first-time users (explicitly false).
@@ -873,7 +914,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       !legacyVaultBypass
     ) {
       this._renderSetupJourney(containerEl);
-      this._displayInProgress = false;
       return;
     }
     this._renderConfigMigrationBanner(containerEl);
@@ -916,7 +956,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     const v21Host: V21SettingsHost = {
       isZh,
-      version: this.plugin.manifest?.version ?? "2.1.0",
+      version: this.plugin.manifest?.version ?? "2.1.1",
       settings: this.plugin.settings,
       getClient: () => {
         try {
@@ -925,7 +965,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           return null;
         }
       },
-      saveSettings: () => this.plugin.saveSettings(),
+      saveSettings: async () => {
+        await this.plugin.saveSettings();
+        const ws = this.app?.workspace as unknown as {
+          trigger?: (name: string, payload?: unknown) => void;
+        };
+        try {
+          ws?.trigger?.("paperforge:config-changed", { source: "settings" });
+        } catch {
+          // Non-fatal
+        }
+      },
       refresh: () => this.display(),
       setActiveTab: (tabId: V21SettingsTabId) => {
         this._detailReturn = null;
@@ -964,6 +1014,79 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       renderHelpBody: (el) => this._renderHelpTab(el),
       copyDiagnostic: () => {
         this._buildAndCopyDiagnostic(this.containerEl);
+      },
+      optimizeObsidianIgnore: async (patterns: readonly string[]) => {
+        try {
+          const v = this.app?.vault as unknown as {
+            configDir?: string;
+            adapter?: {
+              read?: (p: string) => Promise<string>;
+              write?: (p: string, d: string) => Promise<void>;
+              exists?: (p: string) => Promise<boolean>;
+              getBasePath?: () => string;
+            };
+          };
+          const rel = `${v?.configDir || ".obsidian"}/app.json`;
+          let raw = "{}";
+          if (typeof v?.adapter?.read === "function") {
+            const exists =
+              typeof v.adapter.exists === "function"
+                ? await v.adapter.exists(rel).catch(() => false)
+                : true;
+            if (exists) raw = await v.adapter.read(rel).catch(() => "{}");
+          } else {
+            const base = v?.adapter?.getBasePath?.();
+            if (!base) {
+              return {
+                ok: false,
+                added: 0,
+                total: 0,
+                error: "vault path unavailable",
+              };
+            }
+            const full = path.join(base, rel);
+            if (fs.existsSync(full)) raw = fs.readFileSync(full, "utf8");
+          }
+          const json =
+            raw.trim() && JSON.parse(raw) && typeof JSON.parse(raw) === "object"
+              ? (JSON.parse(raw) as Record<string, unknown>)
+              : {};
+          const cur = Array.isArray(json.userIgnoreFilters)
+            ? json.userIgnoreFilters.filter(
+                (x): x is string => typeof x === "string"
+              )
+            : [];
+          const set = new Set(cur);
+          let added = 0;
+          for (const pat of patterns) {
+            if (!set.has(pat)) {
+              cur.push(pat);
+              set.add(pat);
+              added += 1;
+            }
+          }
+          json.userIgnoreFilters = cur;
+          const out = JSON.stringify(json, null, 2);
+          if (typeof v?.adapter?.write === "function") {
+            await v.adapter.write(rel, out);
+          } else {
+            const full = path.join(v!.adapter!.getBasePath!(), rel);
+            fs.mkdirSync(path.dirname(full), { recursive: true });
+            fs.writeFileSync(full, out, "utf8");
+          }
+          return {
+            ok: true,
+            added,
+            total: patterns.filter((p) => set.has(p)).length,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            added: 0,
+            total: 0,
+            error: formatHumanError(err),
+          };
+        }
       },
       rebuildVectorIndex: async () => {
         try {
@@ -1020,7 +1143,23 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       },
       getKernelState: () => this._kernelStateCache,
       setKernelState: (next) => {
+        const prevReady =
+          this._kernelStateCache?.engine_capabilities?.daemon?.available ===
+          true;
         this._kernelStateCache = next;
+        if (
+          next?.engine_capabilities?.daemon?.available === true &&
+          !this._resolveRuntimeCommand()
+        ) {
+          const changed = this._syncEnvelopesFromKernelState(next);
+          if (
+            (changed || !prevReady) &&
+            this.activeTab === "overview" &&
+            this._isOpen
+          ) {
+            this.refreshIfOpen();
+          }
+        }
       },
       formatConnectionError: (raw, kind) =>
         formatProviderConnectionError(raw, kind, isZh),
@@ -1073,26 +1212,37 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       cls: "paperforge-tab-content paperforge-tab-content--active",
     });
 
-    if (this.activeTab === "overview") {
-      renderV21OverviewTab(contentEl, v21Host);
-    } else if (this.activeTab === "zotero") {
-      renderV21ZoteroTab(contentEl, v21Host);
-    } else if (this.activeTab === "ocr_embed") {
-      renderV21OcrEmbedTab(contentEl, v21Host);
-    } else if (this.activeTab === "reading_trans") {
-      renderV21ReadingTransTab(contentEl, v21Host);
-    } else if (this.activeTab === "fetch") {
-      renderV21FetchTab(contentEl, v21Host);
-    } else if (this.activeTab === "kernel_storage") {
-      renderV21KernelStorageTab(contentEl, v21Host);
-    } else if (this.activeTab === "module-detail") {
-      this._renderModuleDetailTab(contentEl);
-    } else if (this.activeTab === "storage") {
-      this._renderStorageTab(contentEl);
-    } else if (this.activeTab === "appearance") {
-      this._renderAppearanceTab(contentEl);
-    } else if (this.activeTab === "help") {
-      this._renderHelpTab(contentEl);
+    try {
+      if (this.activeTab === "overview") {
+        renderV21OverviewTab(contentEl, v21Host);
+      } else if (this.activeTab === "zotero") {
+        renderV21ZoteroTab(contentEl, v21Host);
+      } else if (this.activeTab === "ocr_embed") {
+        renderV21OcrEmbedTab(contentEl, v21Host);
+      } else if (this.activeTab === "reading_trans") {
+        renderV21ReadingTransTab(contentEl, v21Host);
+      } else if (this.activeTab === "fetch") {
+        renderV21FetchTab(contentEl, v21Host);
+      } else if (this.activeTab === "kernel_storage") {
+        renderV21KernelStorageTab(contentEl, v21Host);
+      } else if (this.activeTab === "module-detail") {
+        this._renderModuleDetailTab(contentEl);
+      } else if (this.activeTab === "storage") {
+        this._renderStorageTab(contentEl);
+      } else if (this.activeTab === "appearance") {
+        this._renderAppearanceTab(contentEl);
+      } else if (this.activeTab === "help") {
+        this._renderHelpTab(contentEl);
+      } else {
+        renderV21OverviewTab(contentEl, v21Host);
+      }
+    } catch (err) {
+      contentEl.createEl("p", {
+        cls: "pf-set-note",
+        text: isZh
+          ? `渲染失败：${formatHumanError(err)}`
+          : `Render failed: ${formatHumanError(err)}`,
+      });
     }
 
     // Focus restoration after render (Issue #77)
@@ -1122,7 +1272,6 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         containerEl.parentElement.scrollTop = prevScrollTop;
       }
     }
-    this._displayInProgress = false;
   }
 
   /** #15: a row matches when its visible text, its module id, or that
@@ -8841,6 +8990,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const resolved = this._resolveRuntimeCommand();
     if (!resolved) {
       this._probing.delete(mod);
+      if (this._isNativeEngineReady() && this._kernelStateCache) {
+        this._syncEnvelopesFromKernelState(this._kernelStateCache);
+        this.refreshIfOpen();
+        return;
+      }
       if (mod === "installation") {
         this._updateCapabilityEnvelope(mod, this._setupRequiredEnvelope());
       } else if (mod === "help") {
@@ -8953,6 +9107,152 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       updated_at: new Date().toISOString(),
       ttl_seconds: 60,
     };
+  }
+
+  private _isNativeEngineReady(): boolean {
+    if (
+      this._kernelStateCache?.engine_capabilities?.daemon?.available === true
+    ) {
+      return true;
+    }
+    try {
+      const cli = this.getClient?.() as
+        | { hasDaemonRpc?: () => boolean }
+        | null
+        | undefined;
+      return Boolean(cli?.hasDaemonRpc?.());
+    } catch {
+      return false;
+    }
+  }
+
+  /** Synthesize honest Overview envelopes from live Rust `kernel.state` in zero-Python mode. */
+  private _syncEnvelopesFromKernelState(state: KernelStateDto): boolean {
+    const caps = state?.engine_capabilities;
+    if (!caps?.daemon?.available) return false;
+    const isZh = getActiveLang(this.app) === "zh";
+    const ver = caps.daemon.version || this.plugin.manifest?.version || "2.1.1";
+    const now = new Date().toISOString();
+    const zoteroDir = (this.plugin.settings.zotero_data_dir || "").trim();
+    const snapRows = (
+      this.plugin as unknown as {
+        _baseSnapshotCache?: { rows?: Record<string, unknown> } | null;
+      }
+    )._baseSnapshotCache?.rows;
+    const snapCount = snapRows ? Object.keys(snapRows).length : null;
+    const makeEnv = (
+      mod: CapabilityModule,
+      ready: boolean,
+      code: string,
+      text: string,
+      kind: "required" | "optional",
+      details?: Record<string, unknown>
+    ): ProbeEnvelope => ({
+      schema_version: 2,
+      module: mod,
+      capability_state: ready
+        ? "ready"
+        : mod === "library"
+          ? "missing_input"
+          : "unknown",
+      activity_state: "idle",
+      activity_label: null,
+      activity_progress: null,
+      severity: ready ? "ok" : "warning",
+      reason: { code, text },
+      action: { primary: probeAction(mod) },
+      notices: [],
+      user_state: ready ? "ready" : "setup_required",
+      capability_kind: kind,
+      maintenance_eligible: false,
+      user_visible_failure: false,
+      user_impact: null,
+      updated_at: now,
+      ttl_seconds: 60,
+      ...(details ? { details } : {}),
+    });
+
+    const libReady =
+      Boolean(caps.zotero?.available) ||
+      (Boolean(zoteroDir) && snapCount !== null && snapCount > 0);
+    const ocrReady =
+      Boolean(caps.ocr_rs?.available) ||
+      this.plugin.settings.ocr_provider === "native_pdf";
+    const memReady = Boolean(caps.embed?.available);
+
+    const next: Partial<Record<CapabilityModule, ProbeEnvelope>> = {
+      installation: makeEnv(
+        "installation",
+        true,
+        "installation.native_rust_ready",
+        isZh
+          ? `Rust 内核 v${ver} 就绪（零 Python）`
+          : `Rust core v${ver} ready (zero Python)`,
+        "required"
+      ),
+      library: makeEnv(
+        "library",
+        libReady,
+        libReady ? "library.ready" : "library.zotero_missing",
+        libReady
+          ? snapCount !== null && snapCount > 0
+            ? isZh
+              ? `已连接 · ${snapCount} 篇文献`
+              : `Connected · ${snapCount} papers`
+            : isZh
+              ? "Zotero 数据目录已就绪"
+              : "Zotero directory ready"
+          : isZh
+            ? "请选择 Zotero 数据目录"
+            : "Select Zotero data directory",
+        "required",
+        snapCount !== null ? { paper_count: snapCount } : undefined
+      ),
+      ocr: makeEnv(
+        "ocr",
+        ocrReady,
+        ocrReady ? "ocr.native_ready" : "ocr.not_configured",
+        ocrReady
+          ? isZh
+            ? "本地解析引擎就绪"
+            : "Native OCR ready"
+          : isZh
+            ? "未启用本地解析"
+            : "OCR not configured",
+        "optional"
+      ),
+      memory: makeEnv(
+        "memory",
+        memReady,
+        memReady ? "memory.native_ready" : "memory.not_configured",
+        memReady
+          ? isZh
+            ? "本地语义检索引擎就绪"
+            : "Native embed ready"
+          : isZh
+            ? "未启用语义检索"
+            : "Embeddings not configured",
+        "optional"
+      ),
+    };
+
+    this._capabilityState = this._capabilityState ?? {};
+    let changed = false;
+    for (const [k, env] of Object.entries(next)) {
+      const mod = k as CapabilityModule;
+      const prev = this._capabilityState[mod];
+      if (!env) continue;
+      if (
+        prev?.user_state !== env.user_state ||
+        prev?.reason?.code !== env.reason.code ||
+        prev?.reason?.text !== env.reason.text
+      ) {
+        this._capabilityState[mod] = env;
+        changed = true;
+      }
+    }
+    if (changed) this._persistCapabilityState();
+    return changed;
   }
 
   /** One installation envelope for "no usable runtime" — the plugin only
@@ -9255,12 +9555,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // ── Single Deterministic Decision-Tree Hero Card ──
     const runtimePtr = readRuntimePointer();
+    const nativeReady = this._isNativeEngineReady();
+    if (!runtimePtr && nativeReady && this._kernelStateCache) {
+      this._syncEnvelopesFromKernelState(this._kernelStateCache);
+    }
+    const liveEnvelopes: Record<string, ProbeEnvelope> =
+      this._capabilityState ?? envelopes;
     let foundationEnv =
-      envelopes["installation"] ?? createUnknownEnvelope("installation");
-    if (!runtimePtr && foundationEnv.user_state === "ready") {
+      liveEnvelopes["installation"] ?? createUnknownEnvelope("installation");
+    if (!runtimePtr && !nativeReady && foundationEnv.user_state === "ready") {
       foundationEnv = this._setupRequiredEnvelope();
     }
-    const libraryEnv = envelopes["library"] ?? createUnknownEnvelope("library");
+    const libraryEnv =
+      liveEnvelopes["library"] ?? createUnknownEnvelope("library");
     if (
       !this._zoteroDetectData &&
       !this._zoteroDetectBusy &&
@@ -9304,6 +9611,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const paperCountRaw = (
       libraryEnv.details as Record<string, unknown> | undefined
     )?.["paper_count"];
+    const snapRowsForCount = (
+      this.plugin as unknown as {
+        _baseSnapshotCache?: { rows?: Record<string, unknown> } | null;
+      }
+    )._baseSnapshotCache?.rows;
+    const effectivePaperCount =
+      typeof paperCountRaw === "number"
+        ? paperCountRaw
+        : snapRowsForCount
+          ? Object.keys(snapRowsForCount).length
+          : null;
     const runtimeActive =
       Boolean(pfState.isRuntimeUpdating?.()) || Boolean(this._runtimePollTimer);
     const syncActive = Boolean(
@@ -9362,7 +9680,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         : null,
       zoteroScopeRequired,
       lastAutoSyncError: pfState.getLastAutoSyncError?.()?.message ?? null,
-      paperCount: typeof paperCountRaw === "number" ? paperCountRaw : null,
+      paperCount: effectivePaperCount,
       librarySyncing: syncActive,
       engineUpdateDetail,
       syncDetail: syncSummary?.phaseText || null,
@@ -9385,6 +9703,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       healDetail: healSummary?.phaseText || null,
       healPending,
       heavyCutoverPending,
+      nativeEngineReady: nativeReady,
     });
 
     if (manifestStateForDecision?.legacy_conflicts_preserved) {
@@ -9667,6 +9986,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const versionTag =
       runtimePtr?.paperforgeVersion ||
+      this._kernelStateCache?.engine_capabilities?.daemon?.version ||
       this._runtimeStatusVersion ||
       this.plugin.manifest?.version ||
       "";
@@ -9677,9 +9997,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       t("cc_module_foundation") || (isZh ? "计算引擎" : "Compute Engine"),
       foundationEnv,
       versionTag
-        ? isZh
-          ? `本地服务 v${versionTag}`
-          : `Local engine v${versionTag}`
+        ? nativeReady && !runtimePtr
+          ? isZh
+            ? `Rust 内核 v${versionTag}（零 Python）`
+            : `Rust core v${versionTag} (zero Python)`
+          : isZh
+            ? `本地服务 v${versionTag}`
+            : `Local engine v${versionTag}`
         : undefined
     );
     this._renderOverviewNavRow(
@@ -9690,8 +10014,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this.plugin.settings.zotero_data_dir || undefined
     );
 
-    const ocrEnv = envelopes["ocr"] ?? createUnknownEnvelope("ocr");
-    const memEnv = envelopes["memory"] ?? createUnknownEnvelope("memory");
+    const ocrEnv = liveEnvelopes["ocr"] ?? createUnknownEnvelope("ocr");
+    const memEnv = liveEnvelopes["memory"] ?? createUnknownEnvelope("memory");
     const ocrUnconfigured =
       !this.plugin.settings._paddleocr_configured &&
       (ocrEnv.user_state === "setup_required" ||
@@ -10575,6 +10899,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._probing.clear();
     const resolved = this._resolveRuntimeCommand();
     if (!resolved) {
+      if (this._isNativeEngineReady() && this._kernelStateCache) {
+        this._syncEnvelopesFromKernelState(this._kernelStateCache);
+        this.refreshIfOpen();
+        return;
+      }
       this._capabilityState ??= {};
       for (const mod of CAPABILITY_MODULES) {
         if (mod !== "installation") {
@@ -11162,10 +11491,30 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._refreshRuntimeStatus();
     this._maybeAutoDetectZotero();
     this._renderConfigMigrationBanner(wrapper);
+    if (!this._kernelStateCache && !this._expressKernelProbed) {
+      this._expressKernelProbed = true;
+      const kCli = this._tryGetClient();
+      if (kCli && typeof kCli.kernelState === "function") {
+        void kCli
+          .kernelState()
+          .then((next) => {
+            if (!next) return;
+            this._kernelStateCache = next;
+            if (next.engine_capabilities?.daemon?.available === true) {
+              this.refreshIfOpen();
+            }
+          })
+          .catch(() => undefined);
+      }
+    }
 
     const settings = this.plugin.settings;
     const pointer = readRuntimePointer();
     const runtime = this._runtimeStatus;
+    const nativeKernelReady =
+      this._kernelStateCache?.engine_capabilities?.daemon?.available === true &&
+      this._kernelStateCache?.engine_capabilities?.python_optional?.required !==
+        true;
     const ptrReady = Boolean(
       pointer &&
       fs.existsSync(pointer.pythonPath) &&
@@ -11177,7 +11526,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       )
     );
     const rtReady =
-      runtime?.runtime_ready === true || (runtime === null && ptrReady);
+      nativeKernelReady ||
+      runtime?.runtime_ready === true ||
+      (runtime === null && ptrReady);
     const action: RuntimeInstallerAction = !pointer
       ? "install"
       : runtime?.version_matches_expected === false
@@ -11232,23 +11583,27 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     };
 
     const head = wrapper.createDiv({ cls: "pf-express-header" });
-    const headCopy = head.createDiv();
+    const headCopy = head.createDiv({ cls: "pf-express-header-copy" });
+    const brandRow = headCopy.createDiv({ cls: "pf-express-brand-row" });
+    brandRow.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
+    brandRow.createSpan({
+      cls: "pf-set-brand-ver",
+      text: `v${this.plugin?.manifest?.version ?? "2.1.1"}`,
+    });
     headCopy.createDiv({
       cls: "pf-express-title",
-      text: isZh
-        ? "欢迎使用 PaperForge · 把 Zotero 文献搬进 Obsidian"
-        : "PaperForge Quick Start · Zotero inside Obsidian",
+      text: isZh ? "快速连接 Zotero 文献库" : "Connect Your Zotero Library",
       attr: { role: "heading", "aria-level": "2" },
     });
     headCopy.createEl("p", {
       cls: "pf-setup-desc",
       text: isZh
-        ? "只读访问你的 Zotero，绝不修改原库；安装引擎并连接后即可浏览文献总表并直接批注 PDF。"
-        : "Read-only on your Zotero DB — never modified. Once the engine is installed and Zotero is connected, browse the library table and annotate PDFs directly.",
+        ? "只读访问原库，绝不修改 Zotero；选择集合后即可浏览文献总表并批注 PDF。"
+        : "Read-only on Zotero — never modified. Pick collections to browse the table and annotate PDFs.",
     });
     const switchStep = head.createEl("button", {
       cls: "pf-btn pf-btn-ghost",
-      text: isZh ? "分步详情模式" : "Step-by-step view",
+      text: isZh ? "分步详情" : "Step-by-step",
       attr: { type: "button", "data-pf-testid": "express-to-step-btn" },
     });
     switchStep.addEventListener("click", () => {
@@ -11434,6 +11789,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           : isZh
             ? `安装引擎并导入${scopeNoun}`
             : `Install Engine & Import${scopeNoun}`;
+      }
+      if (nativeKernelReady) {
+        return isZh
+          ? `立即导入${sc.selectedKeys.length > 0 ? `已选 ${sc.selectedKeys.length} 个集合` : scopeNoun}`
+          : `Import${sc.selectedKeys.length > 0 ? ` ${sc.selectedKeys.length} Collections` : scopeNoun}`;
       }
       return isZh
         ? `立即导入${scopeNoun}并开始使用`
@@ -11651,6 +12011,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
             : "Note: Clicking the button below first installs the PaperForge compute engine (~20s, zero terminal needed), then automatically imports your library.",
         });
       }
+    } else if (nativeKernelReady && !isImporting) {
+      const strip = c1.createDiv({
+        cls: "pf-express-rust-ready",
+        attr: { "data-pf-testid": "express-rust-ready" },
+      });
+      strip.createSpan({ cls: "pf-set-dot is-ok" });
+      strip.createSpan({
+        text: isZh
+          ? "Rust 本地内核已就绪（零 Python），点击右下角立即导入文献"
+          : "Rust core ready (Zero Python) — click below to import your library",
+      });
     } else if (isImporting) {
       const syncLabel =
         liveSync?.phaseText ||
@@ -13647,6 +14018,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         kind as "ocr" | "embedding" | "easyscholar",
         value
       );
+      if (ok) {
+        const ws = this.app?.workspace as unknown as {
+          trigger?: (name: string, payload?: unknown) => void;
+        };
+        try {
+          ws?.trigger?.("paperforge:config-changed", {
+            source: "secret",
+            kind,
+          });
+        } catch {
+          // Non-fatal
+        }
+      }
       return ok
         ? { ok: true }
         : { ok: false, error: t("settings_save_failed"), code: "save_false" };
@@ -14316,6 +14700,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     this._setupJourneyDismissedForSession = false;
     this._setupJourneyExplicitlyOpened = false;
+    this._expressKernelProbed = false;
     this._attemptedProbes.delete("help");
     if (this._saveTimeout) {
       clearTimeout(this._saveTimeout);

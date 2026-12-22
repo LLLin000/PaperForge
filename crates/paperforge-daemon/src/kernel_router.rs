@@ -283,6 +283,48 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "Native Zotero data dir detection and collection hierarchy reader.",
     },
     KernelRoute {
+        command: "native.ground.quote",
+        tier: "native",
+        requires_vault: true,
+        description: "In-process native PDF quote/evidence coordinate grounding RPC.",
+    },
+    KernelRoute {
+        command: "native.zotero.discover",
+        tier: "native",
+        requires_vault: false,
+        description: "In-process native Zotero data directory detection RPC.",
+    },
+    KernelRoute {
+        command: "native.zotero.collections",
+        tier: "native",
+        requires_vault: false,
+        description: "In-process native Zotero collection hierarchy reader RPC.",
+    },
+    KernelRoute {
+        command: "native.embed.status",
+        tier: "companion",
+        requires_vault: false,
+        description: "Warm companion `paperforge-embed` availability & status probe.",
+    },
+    KernelRoute {
+        command: "native.embed.search",
+        tier: "companion",
+        requires_vault: true,
+        description: "Warm hybrid/vector/BM25 search via companion `paperforge-embed`.",
+    },
+    KernelRoute {
+        command: "native.embed.index",
+        tier: "companion",
+        requires_vault: true,
+        description: "Incremental embedding unit indexing via companion `paperforge-embed`.",
+    },
+    KernelRoute {
+        command: "native.embed.relations",
+        tier: "companion",
+        requires_vault: true,
+        description: "Semantic related-papers query via companion `paperforge-embed`.",
+    },
+    KernelRoute {
         command: "native.trans.status",
         tier: "companion",
         requires_vault: false,
@@ -295,6 +337,30 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "Cached-first live translation layout via `paperforge-trans` (`trans-layout.<lang>.json`).",
     },
     KernelRoute {
+        command: "native.trans.pdf",
+        tier: "companion",
+        requires_vault: true,
+        description: "Cached-first publication-grade translated PDF via `paperforge-trans translate` (`translated.<lang>.pdf`).",
+    },
+    KernelRoute {
+        command: "native.trans.paper_status",
+        tier: "companion",
+        requires_vault: true,
+        description: "Zero-spawn per-paper translation status (active job + canonical `trans-cache.<lang>.json` SHA-256 check).",
+    },
+    KernelRoute {
+        command: "native.trans.start",
+        tier: "companion",
+        requires_vault: true,
+        description: "Submit supervised background `translate` job writing compact `trans-cache.<lang>.json` (no duplicate PDF).",
+    },
+    KernelRoute {
+        command: "native.trans.render",
+        tier: "companion",
+        requires_vault: true,
+        description: "Pure in-memory PDF render from `trans-cache.<lang>.json` via `paperforge-trans render --stdout` (zero disk writes).",
+    },
+    KernelRoute {
         command: "native.fetch.status",
         tier: "companion",
         requires_vault: false,
@@ -305,6 +371,42 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         tier: "companion",
         requires_vault: true,
         description: "Fetch paper via `paperforge-fetch` into Zotero with optional auto `sync`.",
+    },
+    KernelRoute {
+        command: "native.fetch.schools",
+        tier: "companion",
+        requires_vault: false,
+        description: "Cached university WebVPN/CARSI/EZproxy preset list from `paperforge-fetch schools --json`.",
+    },
+    KernelRoute {
+        command: "native.fetch.diagnostics",
+        tier: "companion",
+        requires_vault: false,
+        description: "Unified network mode, school, Chrome session, and configured-key diagnostics for `paperforge-fetch`.",
+    },
+    KernelRoute {
+        command: "native.fetch.configure",
+        tier: "companion",
+        requires_vault: false,
+        description: "Persist institutional & fetch preferences cleanly to `<data_dir>/config.env` without echoing secrets.",
+    },
+    KernelRoute {
+        command: "native.fetch.login",
+        tier: "companion",
+        requires_vault: false,
+        description: "Launch detached interactive Chrome login for university WebVPN or publisher session cookies.",
+    },
+    KernelRoute {
+        command: "native.provider.models",
+        tier: "native",
+        requires_vault: false,
+        description: "Live model discovery via OpenAI-compatible `/models` or Ollama `/api/tags`.",
+    },
+    KernelRoute {
+        command: "native.provider.test",
+        tier: "native",
+        requires_vault: false,
+        description: "Lightweight connectivity & auth check for `trans`, `embed`, `ocr`, or `easyscholar`.",
     },
     KernelRoute {
         command: "python.worker",
@@ -320,6 +422,10 @@ const SDK_CONFIG_KEYS: &[&str] = &[
     "mineru_ocr_mode",
     "trans_default_view",
     "trans_target_lang",
+    "trans_provider",
+    "trans_base_url",
+    "trans_model",
+    "trans_font_preset",
     "fetch_default_collection",
     "fetch_unpaywall_email",
 ];
@@ -903,19 +1009,29 @@ mod tests {
         assert!(state["engine_capabilities"]["trans"]["available"].is_boolean());
         assert!(state["engine_capabilities"]["fetch"]["available"].is_boolean());
         assert!(state["engine_capabilities"]["fetch"]["chrome_session_ready"].is_boolean());
-        assert_eq!(state["sdk_config_schema"].as_array().map(|a| a.len()), Some(6));
+        assert_eq!(state["sdk_config_schema"].as_array().map(|a| a.len()), Some(10));
         assert!(state["active_jobs"].is_array());
 
         let caps = kernel_capabilities_json();
         assert!(caps["summary"]["native"].as_u64().unwrap_or(0) >= 15);
-        assert_eq!(caps["sdk_config_schema"].as_array().map(|a| a.len()), Some(6));
+        assert_eq!(caps["sdk_config_schema"].as_array().map(|a| a.len()), Some(10));
         let routes = caps["routes"].as_array().unwrap();
         assert!(routes.iter().any(|r| r["command"] == "auth"));
         assert!(routes.iter().any(|r| r["command"] == "probe"));
         assert!(routes.iter().any(|r| r["command"] == "native.trans.status"));
         assert!(routes.iter().any(|r| r["command"] == "native.trans.layout"));
+        assert!(routes.iter().any(|r| r["command"] == "native.trans.pdf"));
+        assert!(routes.iter().any(|r| r["command"] == "native.trans.paper_status"));
+        assert!(routes.iter().any(|r| r["command"] == "native.trans.start"));
+        assert!(routes.iter().any(|r| r["command"] == "native.trans.render"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.status"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.run"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.schools"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.diagnostics"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.configure"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.login"));
+        assert!(routes.iter().any(|r| r["command"] == "native.provider.models"));
+        assert!(routes.iter().any(|r| r["command"] == "native.provider.test"));
 
         let _ = fs::remove_dir_all(&vault);
     }

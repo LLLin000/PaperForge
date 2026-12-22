@@ -467,6 +467,13 @@ fn query_paper_brief(conn: &Connection, engine_dir: &Path, identifier: &str) -> 
             )
             .unwrap_or(0);
     }
+    if valid_vector_count == 0 {
+        let (eb, eo) = crate::board_ops::load_embed_db_unit_counts_for_paper(
+            &engine_dir.join("indexes").join("embed.db"),
+            &zkey,
+        );
+        valid_vector_count = eb + eo;
+    }
     let index_status = crate::board_ops::derive_index_status(
         has_pdf,
         &ocr_status,

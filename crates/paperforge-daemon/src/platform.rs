@@ -36,6 +36,16 @@ pub fn into_inner_or_recover<T>(mutex: Mutex<T>) -> T {
     mutex.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Process-wide test mutex for tests that mutate process environment variables (`PATH`, etc.)
+/// or spawn subprocesses that depend on `PATH` resolution during parallel `cargo test`.
+#[cfg(test)]
+pub(crate) static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn env_test_lock() -> MutexGuard<'static, ()> {
+    lock_or_recover(&PROCESS_ENV_LOCK)
+}
+
 /// Extension trait for poison-safe `Mutex` locking with zero syntactic overhead.
 pub trait MutexRecoverExt<T> {
     fn lock_recover(&self) -> MutexGuard<'_, T>;

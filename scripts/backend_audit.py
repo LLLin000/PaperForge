@@ -984,6 +984,8 @@ def gate_s12_polyglot_schema_parity() -> GateResult:
         "creators",
         "itemtags",
         "tags",
+        # Standalone companion DB (`embed.db`, owned by `paperforge-embed`, not `paperforge.db`)
+        "units",
     })
     rust_sql_tables: set[str] = set()
     sql_tbl_rx = re.compile(

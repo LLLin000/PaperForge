@@ -260,6 +260,170 @@ function resolveRowForEntry(
   return null;
 }
 
+const SIDECAR_NOTE_BASENAMES = new Set([
+  "annotations",
+  "reading-log",
+  "reading_log",
+  "ocr",
+  "manifest",
+  "memory",
+  "index",
+]);
+
+function getEntryExt(entry: obsidian.BasesEntry): string {
+  const f = entry.file as unknown as {
+    extension?: string;
+    path?: string;
+    name?: string;
+  };
+  if (typeof f?.extension === "string" && f.extension.trim()) {
+    return f.extension.trim().toLowerCase();
+  }
+  const ref = String(f?.path || f?.name || "");
+  const dot = ref.lastIndexOf(".");
+  if (dot <= ref.lastIndexOf("/")) return "";
+  return ref
+    .slice(dot + 1)
+    .trim()
+    .toLowerCase();
+}
+
+function isAllowedBaseEntry(
+  entry: obsidian.BasesEntry,
+  matchedFromSnapshot: boolean
+): boolean {
+  const ext = getEntryExt(entry);
+  if (ext && ext !== "md") return false;
+  if (matchedFromSnapshot) return true;
+  if (ext !== "md") return false;
+  const readKey = (prop: string): string => {
+    try {
+      return readValueString(entry.getValue?.(prop as obsidian.BasesPropertyId))
+        .replace(/^["']|["']$/g, "")
+        .trim();
+    } catch {
+      return "";
+    }
+  };
+  const hasPaperKey = Boolean(
+    readKey("note.zotero_key") ||
+    readKey("note.paperforge_key") ||
+    readKey("note.citekey")
+  );
+  if (hasPaperKey) return true;
+  const baseName = String(entry.file?.basename || "")
+    .trim()
+    .toLowerCase();
+  if (SIDECAR_NOTE_BASENAMES.has(baseName)) return false;
+  return false;
+}
+
+/**
+ * Pure YAML patcher: updates `columnSize:` inside the matching view entry
+ * under `views:` of a `.base` file while preserving comments, filters, and
+ * all other views. Returns the original text unchanged if already equal.
+ */
+export function patchBaseColumnSizeYaml(
+  yamlText: string,
+  viewName: string,
+  columnSizes: Record<string, number>
+): string {
+  const eol = yamlText.includes("\r\n") ? "\r\n" : "\n";
+  const lines = yamlText.split(/\r?\n/);
+  const viewsIdx = lines.findIndex((l) => /^views\s*:/.test(l));
+  if (viewsIdx < 0) return yamlText;
+
+  // Locate view entries (`  - ...`) under `views:`
+  const entries: Array<{ start: number; end: number; name: string }> = [];
+  let curStart = -1;
+  let itemIndent = -1;
+  for (let i = viewsIdx + 1; i < lines.length; i++) {
+    const ln = lines[i];
+    if (!ln.trim() || ln.trim().startsWith("#")) continue;
+    const indent = ln.search(/\S/);
+    if (indent === 0) {
+      if (curStart >= 0) entries.push({ start: curStart, end: i, name: "" });
+      curStart = -1;
+      break;
+    }
+    if (/^\s*-\s+/.test(ln) && (itemIndent < 0 || indent <= itemIndent)) {
+      if (curStart >= 0) entries.push({ start: curStart, end: i, name: "" });
+      curStart = i;
+      itemIndent = indent;
+    }
+  }
+  if (curStart >= 0)
+    entries.push({ start: curStart, end: lines.length, name: "" });
+  if (entries.length === 0) return yamlText;
+
+  const targetName = viewName.trim().replace(/^["']|["']$/g, "");
+  for (const ent of entries) {
+    for (let i = ent.start; i < ent.end; i++) {
+      const m = lines[i].match(/^\s*(?:-\s+)?name\s*:\s*(.+?)\s*$/);
+      if (m) {
+        ent.name = m[1].replace(/^["']|["']$/g, "").trim();
+        break;
+      }
+    }
+  }
+  const target =
+    (targetName ? entries.find((e) => e.name === targetName) : undefined) ??
+    entries[0];
+
+  const propIndent = " ".repeat((itemIndent >= 0 ? itemIndent : 2) + 2);
+  const childIndent = propIndent + "  ";
+  const sortedEntries = Object.entries(columnSizes)
+    .filter(([, v]) => Number.isFinite(v) && v >= 40)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => [k, Math.round(v)] as const);
+  const blockLines =
+    sortedEntries.length > 0
+      ? [
+          `${propIndent}columnSize:`,
+          ...sortedEntries.map(([k, v]) => `${childIndent}${k}: ${v}`),
+        ]
+      : [];
+
+  let colStart = -1;
+  let colEnd = -1;
+  for (let i = target.start; i < target.end; i++) {
+    if (lines[i].match(new RegExp(`^${propIndent}columnSize\\s*:`))) {
+      colStart = i;
+      colEnd = i + 1;
+      while (colEnd < target.end) {
+        const nextLn = lines[colEnd];
+        if (!nextLn.trim()) {
+          colEnd++;
+          continue;
+        }
+        const nInd = nextLn.search(/\S/);
+        if (nInd <= propIndent.length) break;
+        colEnd++;
+      }
+      break;
+    }
+  }
+
+  if (colStart >= 0) {
+    const existing = lines
+      .slice(colStart, colEnd)
+      .filter((l) => l.trim().length > 0);
+    if (
+      existing.length === blockLines.length &&
+      existing.every((l, idx) => l === blockLines[idx])
+    ) {
+      return yamlText;
+    }
+    lines.splice(colStart, colEnd - colStart, ...blockLines);
+  } else {
+    if (blockLines.length === 0) return yamlText;
+    let insertAt = target.end;
+    while (insertAt > target.start && !lines[insertAt - 1].trim()) insertAt--;
+    lines.splice(insertAt, 0, ...blockLines);
+  }
+  return lines.join(eol);
+}
+
 function stubRowForEntry(
   entry: obsidian.BasesEntry,
   snapshot: BaseTableSnapshotDto | null
@@ -900,9 +1064,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       for (const grp of grouped) {
         const items: RenderItem[] = [];
         for (const entry of grp.entries ?? []) {
-          const matched =
-            resolveRowForEntry(entry, rowsByKey, pathIndex) ??
-            stubRowForEntry(entry, snapshot);
+          const resolved = resolveRowForEntry(entry, rowsByKey, pathIndex);
+          if (!isAllowedBaseEntry(entry, resolved !== null)) continue;
+          const matched = resolved ?? stubRowForEntry(entry, snapshot);
           if (matched && !seen.has(matched.zotero_key)) {
             seen.add(matched.zotero_key);
             items.push({ row: matched, entry });
@@ -924,9 +1088,9 @@ export class PaperForgeBasesView extends RuntimeBasesView {
       const items: RenderItem[] = [];
       const seen = new Set<string>();
       for (const entry of entries) {
-        const matched =
-          resolveRowForEntry(entry, rowsByKey, pathIndex) ??
-          stubRowForEntry(entry, snapshot);
+        const resolved = resolveRowForEntry(entry, rowsByKey, pathIndex);
+        if (!isAllowedBaseEntry(entry, resolved !== null)) continue;
+        const matched = resolved ?? stubRowForEntry(entry, snapshot);
         if (matched && !seen.has(matched.zotero_key)) {
           seen.add(matched.zotero_key);
           items.push({ row: matched, entry });
@@ -2508,6 +2672,53 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     return out;
   }
 
+  private _resolveActiveBaseFile(): obsidian.TFile | null {
+    const self = this as unknown as {
+      file?: { path?: string };
+      controller?: { file?: { path?: string } };
+    };
+    const pathCandidates = [
+      self.file?.path,
+      self.controller?.file?.path,
+      this.app?.workspace?.getActiveFile?.()?.path,
+    ].filter(
+      (p): p is string => typeof p === "string" && p.trim().endsWith(".base")
+    );
+    const vault = this.app?.vault as unknown as {
+      getAbstractFileByPath?: (p: string) => unknown;
+    };
+    for (const p of pathCandidates) {
+      const f = vault?.getAbstractFileByPath?.(p.trim());
+      if (f) return f as obsidian.TFile;
+    }
+    return null;
+  }
+
+  private _persistColumnSizes(next: Record<string, number>): void {
+    try {
+      this.config?.set?.("columnSize", next);
+    } catch {
+      // Optional in minimal mock configs
+    }
+    const vault = this.app?.vault as unknown as {
+      process?: (
+        file: obsidian.TFile,
+        fn: (data: string) => string
+      ) => Promise<string>;
+    };
+    if (typeof vault?.process !== "function") return;
+    const baseFile = this._resolveActiveBaseFile();
+    if (!baseFile) return;
+    const viewName = String(this.config?.name || "").trim();
+    void vault
+      .process(baseFile, (data: string) =>
+        patchBaseColumnSizeYaml(data, viewName, next)
+      )
+      .catch(() => {
+        // Non-fatal: in-memory BasesViewConfig remains updated
+      });
+  }
+
   private _resetColumnWidth(
     col: ColumnSpec,
     allDataCols: ColumnSpec[],
@@ -2517,11 +2728,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const next: Record<string, number> = { ...prev };
     delete next[String(col.id)];
     delete next[col.key];
-    try {
-      this.config?.set?.("columnSize", next);
-    } catch {
-      // Optional in minimal mock configs
-    }
+    this._persistColumnSizes(next);
     const defaults = computeColumnWidths(allDataCols);
     let allExplicitPx = true;
     let totalPx = 0;
@@ -2735,11 +2942,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           next[String(dc.id)] = w;
         });
         next[String(col.id)] = latestW;
-        try {
-          this.config?.set?.("columnSize", next);
-        } catch {
-          // Optional in minimal mock configs
-        }
+        this._persistColumnSizes(next);
       };
       this._activeResizeCleanup?.();
       this._activeResizeCleanup = cleanup;

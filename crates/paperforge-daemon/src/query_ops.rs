@@ -116,14 +116,15 @@ fn file_mtime_len(p: &Path) -> (u64, u64) {
 }
 
 /// WAL-aware metadata fingerprint used to invalidate the daemon's in-memory `base-snapshot` cache.
-pub fn base_snapshot_fingerprint(vault: &Path) -> (i64, u64, u64, u64, u64, u64, u64) {
+pub fn base_snapshot_fingerprint(vault: &Path) -> (i64, u64, u64, u64, u64, u64, u64, u64, u64) {
     let engine = resolve_engine_dir(vault);
     let (seq, _) = read_state_seq(vault);
     let idx = engine.join("indexes");
     let (db_mtime, db_len) = file_mtime_len(&idx.join("paperforge.db"));
     let (wal_mtime, wal_len) = file_mtime_len(&idx.join("paperforge.db-wal"));
     let (json_mtime, json_len) = file_mtime_len(&idx.join("formal-library.json"));
-    (seq, db_mtime, db_len, wal_mtime, wal_len, json_mtime, json_len)
+    let (emb_mtime, emb_len) = file_mtime_len(&idx.join("embed.db"));
+    (seq, db_mtime, db_len, wal_mtime, wal_len, json_mtime, json_len, emb_mtime, emb_len)
 }
 
 /// Native `< 2ms` implementation of `paperforge memory-card base-snapshot --json`.
@@ -531,6 +532,30 @@ pub fn handle_base_snapshot_with_bg(
         substrate_compatible = sub_ok;
     }
 
+    // Merge standalone `embed.db` unit counts for papers without legacy `paperforge.db` vectors.
+    let (embed_body_map, embed_obj_map) =
+        crate::board_ops::load_embed_db_unit_counts(&engine.join("indexes").join("embed.db"));
+    let legacy_vec_meta_keys: std::collections::HashSet<String> = vec_meta_counts
+        .iter()
+        .filter(|(_, &cnt)| cnt > 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut embed_db_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (pid, cnt) in embed_body_map {
+        if cnt > 0 && !legacy_vec_meta_keys.contains(&pid) {
+            embed_db_keys.insert(pid.clone());
+            *valid_body_units.entry(pid.clone()).or_insert(0) += cnt;
+            *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+        }
+    }
+    for (pid, cnt) in embed_obj_map {
+        if cnt > 0 && !legacy_vec_meta_keys.contains(&pid) {
+            embed_db_keys.insert(pid.clone());
+            *valid_obj_units.entry(pid.clone()).or_insert(0) += cnt;
+            *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+        }
+    }
+
     // Authoritative whenever paperforge.db exists with a valid papers /
     // workspace_registry schema — including a legitimately emptied (0-row) table.
     let sqlite_authoritative = sqlite_schema_present;
@@ -904,23 +929,28 @@ pub fn handle_base_snapshot_with_bg(
         } else {
             "unverified"
         };
-        let val_b = if substrate_compatible && !lin_stale {
+        let paper_sub_ok = substrate_compatible || embed_db_keys.contains(&key);
+        let val_b = if paper_sub_ok && !lin_stale {
             valid_body_units.get(&key).copied().unwrap_or(0)
         } else {
             0
         };
-        let val_o = if substrate_compatible && !lin_stale {
+        let val_o = if paper_sub_ok && !lin_stale {
             valid_obj_units.get(&key).copied().unwrap_or(0)
         } else {
             0
         };
         let mut vec_cnt = val_b + val_o;
+        let used_embed = embed_db_keys.contains(&key);
         // Caption-only papers (no body units, but object units) are body-ready by vacuity.
-        let mut body_sem_ready = substrate_compatible
+        let mut body_sem_ready = paper_sub_ok
             && !lin_stale
-            && ((body_cnt > 0 && val_b >= body_cnt) || (body_cnt == 0 && obj_cnt > 0));
-        let mut obj_sem_ready = substrate_compatible && !lin_stale && (obj_cnt == 0 || val_o >= obj_cnt);
-        let mut sem_ready = body_sem_ready && obj_sem_ready;
+            && ((body_cnt > 0 && val_b >= body_cnt)
+                || (body_cnt == 0 && obj_cnt > 0)
+                || (used_embed && val_b > 0 && body_cnt == 0));
+        let mut obj_sem_ready = paper_sub_ok && !lin_stale && (obj_cnt == 0 || val_o >= obj_cnt);
+        let mut sem_ready =
+            (body_sem_ready && obj_sem_ready) || (used_embed && vec_cnt > 0 && val_b >= body_cnt);
 
         let mut has_blocks =
             body_cnt > 0 || ocr_status == "done" || ocr_cat_ok.get(&key).copied() == Some(true);
@@ -1742,6 +1772,10 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
     if plugin_data_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&plugin_data_path) {
             if let Ok(Value::Object(pdata)) = serde_json::from_str::<Value>(&raw) {
+                let setup_explicitly_incomplete = pdata
+                    .get("_setup_complete")
+                    .and_then(Value::as_bool)
+                    == Some(false);
                 let has_signal = [
                     "_setup_complete",
                     "last_seen_version",
@@ -1749,13 +1783,18 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                     "zotero_data_dir",
                 ]
                 .iter()
-                .any(|k| match pdata.get(*k) {
-                    Some(Value::Bool(b)) => *b,
-                    Some(Value::String(s)) => !s.is_empty(),
-                    Some(Value::Array(a)) => !a.is_empty(),
-                    Some(Value::Object(o)) => !o.is_empty(),
-                    Some(Value::Number(_)) => true,
-                    _ => false,
+                .any(|k| {
+                    if *k == "zotero_data_dir" && setup_explicitly_incomplete {
+                        return false;
+                    }
+                    match pdata.get(*k) {
+                        Some(Value::Bool(b)) => *b,
+                        Some(Value::String(s)) => !s.is_empty(),
+                        Some(Value::Array(a)) => !a.is_empty(),
+                        Some(Value::Object(o)) => !o.is_empty(),
+                        Some(Value::Number(_)) => true,
+                        _ => false,
+                    }
                 });
                 if has_signal {
                     tier1_evidence.push("plugin_data.json".to_string());

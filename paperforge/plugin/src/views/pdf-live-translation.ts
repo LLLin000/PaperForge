@@ -1,138 +1,192 @@
 /**
- * PaperForge 2.1.0 — 0 ms Live Bilingual Rendering Layer
+ * PaperForge — Publication-Grade Dual-PDF Translation Layer
  *
- * Consumes `trans-layout.json` IR from `native.trans.layout` and projects
- * four instant, zero-reload reading modes over the PDF canvas:
- *   - "original": hides all translation layers (0 ms)
- *   - "overlay": positioned `.pf-trans-overlay-block` per bbox, skipping
- *     `preserve_original_mask === true` blocks (figures, equations, tables),
- *     with instant `Alt` key / hover original-text reveal
- *   - "bilingual": non-overlapping inline companion cards paired per block
- *   - "side_by_side": synced right-hand translated stream pane paired by
- *     `block_id` with bidirectional click/hover cross-highlighting
+ * Replaces HTML-div translation overlays with real `PaperForge-trans`
+ * (`translated.<lang>.pdf`) rendering via the exact same PDF.js runtime used
+ * by `PaperForgePdfView`:
+ *   - "original": hides all translated canvases (0 ms)
+ *   - "translated": stacks `.pf-trans-pdf-canvas` right above each source page
+ *     canvas (and below text/highlight/grounding layers). Holding `Alt` sets
+ *     `data-alt-reveal="true"` to peek the original English page underneath.
+ *   - "side_by_side": renders the real translated PDF pages inside
+ *     `.pf-trans-sbs-scroll` alongside the source PDF with bidirectional
+ *     scroll-ratio synchronization.
  *
- * Viewport-first lazy fetch requests only visible pages (+/- 1 prefetch) and
- * caches blocks in memory so mode switches and revisits execute in 0 ms.
+ * Legacy mode values ("overlay", "bilingual") normalize cleanly to "translated"
+ * so persisted settings and external triggers keep working seamlessly.
  */
 
-export type LiveTransMode =
-  | "original"
-  | "overlay"
-  | "bilingual"
-  | "side_by_side";
+import * as fs from "fs";
 
-export interface TransLayoutBlock {
-  block_id: string;
-  page: number;
-  reading_order: number;
-  role: string;
-  source_bbox: [number, number, number, number];
-  source_text: string;
-  translated_text: string;
-  fitted_font_size_pt: number;
-  line_count_est?: number;
-  overflow_policy?: string;
-  preserve_original_mask: boolean;
-  status?: string;
-  source_hash?: string;
-}
-
-export interface TransLayoutDocument {
-  schema_version?: number;
-  doc_id?: string;
-  target_lang?: string;
-  model?: string;
-  page_count?: number;
-  translated_pages?: number[];
-  blocks: TransLayoutBlock[];
-}
-
-export interface TransLayoutClient {
-  nativeTransLayout?: (
-    paperKey: string,
-    opts?: { pages?: number[]; targetLang?: string; force?: boolean }
-  ) => Promise<TransLayoutDocument | null>;
-}
+export type LiveTransMode = "original" | "translated" | "side_by_side";
 
 export const LIVE_TRANS_MODES: ReadonlyArray<{
   id: LiveTransMode;
+  icon: "file-text" | "layers" | "columns-2";
   labelZh: string;
   labelEn: string;
+  tooltipZh: string;
+  tooltipEn: string;
 }> = [
-  { id: "original", labelZh: "原文", labelEn: "Orig" },
-  { id: "overlay", labelZh: "覆盖", labelEn: "Overlay" },
-  { id: "bilingual", labelZh: "双语", labelEn: "Bi" },
-  { id: "side_by_side", labelZh: "并排", labelEn: "Split" },
+  {
+    id: "original",
+    icon: "file-text",
+    labelZh: "原文",
+    labelEn: "Original",
+    tooltipZh: "原文 (Original)",
+    tooltipEn: "Original PDF",
+  },
+  {
+    id: "translated",
+    icon: "layers",
+    labelZh: "译文",
+    labelEn: "Translated",
+    tooltipZh: "原位译文 · 按住 Alt 预览原文",
+    tooltipEn: "Translated · Hold Alt to peek original",
+  },
+  {
+    id: "side_by_side",
+    icon: "columns-2",
+    labelZh: "并排",
+    labelEn: "Side-by-Side",
+    tooltipZh: "对照并排 (Side-by-Side)",
+    tooltipEn: "Side-by-Side (Original | Translated)",
+  },
 ];
 
-export const PRESERVED_TRANS_ROLES = new Set<string>([
-  "figure",
-  "figure_asset",
-  "figure_inner_text",
-  "table",
-  "table_asset",
-  "formula",
-  "equation",
-  "display_equation",
-  "math_block",
-  "math",
-  "page_header",
-  "page_footer",
-  "page_number",
-  "watermark",
-]);
-
-/**
- * Returns true when a block MUST NOT be covered by a translated overlay
- * (e.g., MRI/ROC figures, equations, tables, headers/footers).
- */
-export function shouldPreserveOriginalBlock(block: TransLayoutBlock): boolean {
-  if (block.preserve_original_mask === true) return true;
-  const role = String(block.role ?? "")
+export function normalizeLiveTransMode(raw: unknown): LiveTransMode {
+  const s = String(raw ?? "")
     .trim()
     .toLowerCase();
-  return PRESERVED_TRANS_ROLES.has(role);
-}
-
-/**
- * Computes sorted unique pages covering `visiblePages` plus +/-1 prefetch,
- * clamped to `[1, max(1, totalPages)]`.
- */
-export function computePrefetchPages(
-  visiblePages: number[],
-  totalPages: number
-): number[] {
-  const maxPage = Math.max(1, Math.floor(totalPages) || 1);
-  const out = new Set<number>();
-  for (const raw of visiblePages) {
-    if (!Number.isFinite(raw)) continue;
-    const base = Math.max(1, Math.min(maxPage, Math.round(raw)));
-    out.add(base);
-    if (base > 1) out.add(base - 1);
-    if (base < maxPage) out.add(base + 1);
+  if (s === "side_by_side") return "side_by_side";
+  if (s === "translated" || s === "overlay" || s === "bilingual") {
+    return "translated";
   }
-  return Array.from(out).sort((a, b) => a - b);
+  return "original";
 }
 
-function clamp01(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.max(0, Math.min(1, value));
+export interface TransPdfViewportLike {
+  width: number;
+  height: number;
 }
 
-function normalizeBbox(
-  bbox: readonly number[] | undefined
-): [number, number, number, number] {
-  if (!Array.isArray(bbox) || bbox.length < 4) return [0, 0, 0, 0];
-  const x0 = clamp01(Number(bbox[0]));
-  const y0 = clamp01(Number(bbox[1]));
-  const x1 = clamp01(Number(bbox[2]));
-  const y1 = clamp01(Number(bbox[3]));
-  return [
-    Math.min(x0, x1),
-    Math.min(y0, y1),
-    Math.max(x0, x1),
-    Math.max(y0, y1),
-  ];
+export interface TransPdfRenderTaskLike {
+  promise: Promise<unknown>;
+  cancel?: () => void;
+}
+
+export interface TransPdfPageLike {
+  getViewport: (opts: { scale: number }) => TransPdfViewportLike;
+  render: (opts: {
+    canvasContext: CanvasRenderingContext2D;
+    viewport: TransPdfViewportLike;
+  }) => TransPdfRenderTaskLike;
+}
+
+export interface TransPdfDocumentLike {
+  numPages: number;
+  getPage: (pageNumber: number) => Promise<TransPdfPageLike>;
+  destroy?: () => Promise<void> | void;
+}
+
+export interface TransPdfResultLike {
+  cached?: boolean;
+  paper_key?: string;
+  target_lang?: string;
+  pdf_path?: string;
+  size_bytes?: number;
+}
+
+export type TransPaperStatusState =
+  | "none"
+  | "queued"
+  | "translating"
+  | "done"
+  | "failed"
+  | "stale";
+
+export interface TransPaperStatusLike {
+  status: TransPaperStatusState;
+  paper_key: string;
+  target_lang: string;
+  cache_path?: string;
+  cache_bytes?: number;
+  has_trans_bin: boolean;
+  has_api_key: boolean;
+  page_count?: number;
+  job_id?: string;
+  progress_pct?: number;
+  stage?: string;
+  error?: string;
+}
+
+export interface TransPdfClient {
+  nativeTransPaperStatus?: (opts: {
+    paperKey: string;
+    pdfPath?: string;
+    targetLang?: string;
+  }) => Promise<TransPaperStatusLike | null>;
+  nativeTransStart?: (opts: {
+    paperKey: string;
+    pdfPath?: string;
+    targetLang?: string;
+    sourceLang?: string;
+    force?: boolean;
+  }) => Promise<{
+    job_id: string;
+    status: "queued" | "translating";
+    paper_key: string;
+    target_lang: string;
+  } | null>;
+  nativeTransRender?: (opts: {
+    paperKey: string;
+    pdfPath?: string;
+    targetLang?: string;
+    sourceLang?: string;
+  }) => Promise<{
+    paper_key: string;
+    target_lang: string;
+    pdf_bytes: Uint8Array;
+    bytes: number;
+    cache_bytes?: number;
+    elapsed_ms?: number;
+    source?: string;
+  } | null>;
+  daemonCancelJob?: (
+    jobId: string
+  ) => Promise<{ ok: boolean; status?: string; reason?: string }>;
+  nativeTransPdf?: (opts: {
+    paperKey: string;
+    pdfPath?: string;
+    targetLang?: string;
+    force?: boolean;
+  }) => Promise<TransPdfResultLike | null>;
+}
+
+export type TransPdfLoader = (opts: {
+  paperKey: string;
+  pdfPath?: string;
+  targetLang: string;
+}) => Promise<{ pdfPath: string; doc: TransPdfDocumentLike } | null>;
+
+export interface PdfLiveTranslationOptions {
+  initialMode?: LiveTransMode | string;
+  targetLang?: string;
+  isZh?: boolean;
+  maxCanvasPixels?: number;
+  onModeChange?: (mode: LiveTransMode, prevMode: LiveTransMode) => void;
+  onCanvasRendered?: (canvas: HTMLCanvasElement, pageNumber: number) => void;
+  onStatusChange?: (status: {
+    state: "idle" | "loading" | "ready" | "error";
+    message?: string;
+  }) => void;
+}
+
+const DEFAULT_MAX_CANVAS_PIXELS = 4_096 * 4_096;
+
+interface CachedTransDocEntry {
+  pdfPath: string;
+  doc: TransPdfDocumentLike;
 }
 
 function createEl(
@@ -147,40 +201,266 @@ function createEl(
   return el;
 }
 
-export interface PdfLiveTranslationOptions {
-  initialMode?: LiveTransMode;
-  targetLang?: string;
-  onModeChange?: (mode: LiveTransMode, prevMode: LiveTransMode) => void;
-  onActiveBlockChange?: (blockId: string | null) => void;
+function getDevicePixelRatio(el: HTMLElement): number {
+  const win = el.ownerDocument?.defaultView;
+  const raw = Number(win?.devicePixelRatio ?? 1);
+  return Number.isFinite(raw) && raw > 0 ? Math.min(raw, 2) : 1;
+}
+
+function computeCanvasBacking(
+  viewport: TransPdfViewportLike,
+  rawDpr: number,
+  maxPixels: number
+): { dpr: number; pxW: number; pxH: number } {
+  const baseW = Math.max(1, viewport.width || 1);
+  const baseH = Math.max(1, viewport.height || 1);
+  const budgetDpr = Math.sqrt(maxPixels / (baseW * baseH));
+  const dpr = Math.max(0.5, Math.min(rawDpr, budgetDpr));
+  const pxW = Math.max(1, Math.min(Math.floor(baseW * dpr), maxPixels));
+  const pxH = Math.max(
+    1,
+    Math.min(Math.floor(baseH * dpr), Math.floor(maxPixels / pxW))
+  );
+  return { dpr, pxW, pxH };
+}
+
+export function openTransSettings(app: unknown, plugin: unknown): void {
+  const s = (
+    app as {
+      setting?: { open?: () => void; openTabById?: (i: string) => void };
+    }
+  )?.setting;
+  const p = plugin as {
+    _settingTab?: { activeTab?: string };
+    settings?: { _navMemory?: { destination: string } };
+    saveSettings?: () => Promise<void>;
+  };
+  s?.openTabById?.("paperforge");
+  if (p?._settingTab) p._settingTab.activeTab = "reading_trans";
+  if (p?.settings) p.settings._navMemory = { destination: "reading_trans" };
+  void p?.saveSettings?.();
+  s?.open?.();
+}
+
+export interface TransBarAction {
+  label: string;
+  testid: string;
+  kind: "start" | "force" | "settings" | "cancel" | "dismiss";
+  primary?: boolean;
+}
+
+export function buildTransConfirmModel(
+  st: TransPaperStatusLike,
+  opts: { isZh?: boolean; retranslate?: boolean; pageCount?: number } = {}
+): { msg: string; isError?: boolean; actions: TransBarAction[] } {
+  const z = opts.isZh !== false;
+  const a = (
+    k: TransBarAction["kind"],
+    zh: string,
+    en: string,
+    p?: boolean
+  ): TransBarAction => ({
+    kind: k,
+    label: z ? zh : en,
+    testid: `pdf-trans-confirm-${k === "force" ? "start" : k}`,
+    primary: p,
+  });
+  const s = a("dismiss", "暂不翻译", "Not now");
+  const t = a("settings", "去设置", "Settings", true);
+  if (opts.retranslate && st.status === "done")
+    return {
+      msg: z ? "重新翻译本篇译文？" : "Re-translate?",
+      actions: [
+        a("force", "重新翻译", "Re-translate", true),
+        a("dismiss", "取消", "Cancel"),
+      ],
+    };
+  if (st.status === "queued" || st.status === "translating")
+    return {
+      msg: `${z ? "正在排版翻译中…" : "Translating…"} ${Math.max(0, Math.min(100, Math.round(st.progress_pct ?? 0)))}%`,
+      actions: [a("cancel", "取消", "Cancel")],
+    };
+  if (!st.has_trans_bin)
+    return {
+      msg: z
+        ? "未检测到 PaperForge-trans 伴生组件"
+        : "PaperForge-trans missing",
+      actions: [t, s],
+    };
+  if (!st.has_api_key)
+    return {
+      msg: z ? "尚未配置翻译服务密钥" : "API key missing",
+      actions: [t, s],
+    };
+  if (st.status === "stale")
+    return {
+      msg: z ? "原 PDF 已更新，译文缓存已过期" : "Cache stale",
+      actions: [a("force", "重新翻译", "Re-translate", true), s],
+    };
+  if (st.status === "failed")
+    return {
+      msg: `${z ? "上次翻译失败：" : "Failed: "}${st.error || (z ? "未知错误" : "Unknown")}`,
+      isError: true,
+      actions: [a("start", "重试翻译", "Retry", true), s],
+    };
+  const p = st.page_count ?? opts.pageCount;
+  return {
+    msg: z
+      ? `本文尚未生成中文译文${p ? `（${p} 页）` : ""} · 仅存约 40 KB 缓存，不生成重复 PDF`
+      : `Not translated${p ? ` (${p}p)` : ""} · ~40 KB cache`,
+    actions: [a("start", "开始翻译", "Translate", true), s],
+  };
+}
+
+export function renderTransConfirmBar(
+  bar: HTMLElement | null,
+  st: TransPaperStatusLike | null,
+  opts: { isZh?: boolean; retranslate?: boolean; pageCount?: number },
+  onAction: (kind: TransBarAction["kind"]) => void
+): void {
+  if (!bar) return;
+  bar.textContent = "";
+  if (!st) {
+    bar.classList.add("pf-is-hidden");
+    bar.classList.remove("is-error");
+    return;
+  }
+  const m = buildTransConfirmModel(st, opts);
+  bar.classList.remove("pf-is-hidden");
+  bar.classList.toggle("is-error", Boolean(m.isError));
+  bar.appendChild(
+    createEl(bar.ownerDocument, "span", "pf-trans-confirm-msg", m.msg)
+  );
+  const acts = createEl(bar.ownerDocument, "div", "pf-trans-confirm-actions");
+  for (const a of m.actions) {
+    const b = createEl(
+      bar.ownerDocument,
+      "button",
+      `pf-trans-confirm-btn ${a.primary ? "is-primary" : "is-ghost"}`,
+      a.label
+    ) as HTMLButtonElement;
+    b.type = "button";
+    b.setAttribute("data-pf-testid", a.testid);
+    b.addEventListener("click", () => onAction(a.kind));
+    acts.appendChild(b);
+  }
+  bar.appendChild(acts);
+}
+
+/**
+ * Pure in-RAM Scheme A PDF loader (falls back to legacy `nativeTransPdf` only
+ * when `hasPaperStatus` is false — i.e., an older daemon without Scheme A).
+ */
+export async function loadTransPdfDocument(opts: {
+  client?: TransPdfClient;
+  paperKey: string;
+  pdfPath?: string;
+  targetLang: string;
+  hasPaperStatus: boolean;
+  getPdfJs: () => Promise<{
+    getDocument: (src: { data: Uint8Array }) => { promise: Promise<unknown> };
+  } | null>;
+  adapter?: { readBinary?: (p: string) => Promise<ArrayBuffer> };
+}): Promise<{ pdfPath: string; doc: TransPdfDocumentLike } | null> {
+  const lib = await opts.getPdfJs();
+  if (!lib) return null;
+  const c = opts.client;
+  if (c?.nativeTransRender) {
+    const r = await c.nativeTransRender({
+      paperKey: opts.paperKey,
+      pdfPath: opts.pdfPath,
+      targetLang: opts.targetLang,
+    });
+    if (r?.pdf_bytes?.byteLength) {
+      return {
+        pdfPath: `ram://${opts.paperKey}/${opts.targetLang}`,
+        doc: (await lib.getDocument({ data: r.pdf_bytes })
+          .promise) as TransPdfDocumentLike,
+      };
+    }
+    if (opts.hasPaperStatus) return null;
+  }
+  if (!c?.nativeTransPdf) return null;
+  const res = await c.nativeTransPdf({
+    paperKey: opts.paperKey,
+    pdfPath: opts.pdfPath,
+    targetLang: opts.targetLang,
+  });
+  const p = res?.pdf_path?.trim();
+  const bytes = p ? await readLocalPdfBytes(p, opts.adapter) : null;
+  if (!p || !bytes?.byteLength) return null;
+  return {
+    pdfPath: p,
+    doc: (await lib.getDocument({ data: bytes })
+      .promise) as TransPdfDocumentLike,
+  };
+}
+
+export async function readLocalPdfBytes(
+  filePath: string,
+  adapter?: { readBinary?: (p: string) => Promise<ArrayBuffer> }
+): Promise<Uint8Array | null> {
+  try {
+    const buf = await fs.promises.readFile(filePath);
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  } catch {
+    if (typeof adapter?.readBinary === "function") {
+      try {
+        const ab = await adapter.readBinary(filePath);
+        return new Uint8Array(ab);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
 }
 
 export class PdfLiveTranslationController {
   private _mode: LiveTransMode;
-  private _paperKey = "";
-  private _targetLang: string;
-  private _pageBlocks = new Map<number, TransLayoutBlock[]>();
-  private _fetchedPages = new Set<number>();
-  private _inFlight = new Map<string, Promise<TransLayoutDocument | null>>();
-  private _altRevealed = false;
-  private _activeBlockId: string | null = null;
+  private _key = "";
+  private _src = "";
+  private _lang: string;
+  private _isZh: boolean;
+  private _maxPx: number;
+  private _alt = false;
+  private _scale = 1.25;
+
   private _rootEl: HTMLElement | null = null;
   private _pageEls: Map<number, HTMLElement> = new Map();
-  private _sbsHostEl: HTMLElement | null = null;
-  private _projectedMode: LiveTransMode | null = null;
-  private _cacheVersion = 0;
-  private _projectedVersion = -1;
-  private _onModeChange?: (
-    mode: LiveTransMode,
-    prevMode: LiveTransMode
-  ) => void;
-  private _onActiveBlockChange?: (blockId: string | null) => void;
-  private _lastRequestCount = 0;
+  private _srcS: HTMLElement | null = null;
+  private _sbH: HTMLElement | null = null;
+  private _sbS: HTMLElement | null = null;
+  private _sbW = new Map<number, HTMLElement>();
+  private _pillEl: HTMLElement | null = null;
+
+  private _dc = new Map<string, CachedTransDocEntry>();
+  private _df = new Map<string, Promise<CachedTransDocEntry | null>>();
+  private _ov = new Map<number, string>();
+  private _sb = new Map<number, string>();
+  private _ovT = new Map<number, TransPdfRenderTaskLike>();
+  private _sbT = new Map<number, TransPdfRenderTaskLike>();
+  private _ep = 0;
+
+  private _sH: (() => void) | null = null;
+  private _bH: (() => void) | null = null;
+  private _sync = false;
+
+  private _onM?: (mode: LiveTransMode, prevMode: LiveTransMode) => void;
+  private _onR?: (canvas: HTMLCanvasElement, pageNumber: number) => void;
+  private _onS?: (status: {
+    state: "idle" | "loading" | "ready" | "error";
+    message?: string;
+  }) => void;
 
   constructor(opts: PdfLiveTranslationOptions = {}) {
-    this._mode = opts.initialMode ?? "original";
-    this._targetLang = opts.targetLang ?? "zh";
-    this._onModeChange = opts.onModeChange;
-    this._onActiveBlockChange = opts.onActiveBlockChange;
+    this._mode = normalizeLiveTransMode(opts.initialMode ?? "original");
+    this._lang = (opts.targetLang ?? "zh").trim() || "zh";
+    this._isZh = opts.isZh ?? true;
+    this._maxPx = opts.maxCanvasPixels ?? DEFAULT_MAX_CANVAS_PIXELS;
+    this._onM = opts.onModeChange;
+    this._onR = opts.onCanvasRendered;
+    this._onS = opts.onStatusChange;
   }
 
   getMode(): LiveTransMode {
@@ -188,93 +468,210 @@ export class PdfLiveTranslationController {
   }
 
   getPaperKey(): string {
-    return this._paperKey;
+    return this._key;
   }
 
   getTargetLang(): string {
-    return this._targetLang;
+    return this._lang;
   }
 
   isAltRevealed(): boolean {
-    return this._altRevealed;
+    return this._alt;
   }
 
-  getActiveBlockId(): string | null {
-    return this._activeBlockId;
+  getCachedDocKeys(): string[] {
+    return Array.from(this._dc.keys());
   }
 
-  getRequestCount(): number {
-    return this._lastRequestCount;
+  hasCachedDoc(paperKey = this._key, lang = this._lang): boolean {
+    return this._dc.has(this._cacheKey(paperKey, lang));
   }
 
-  getCachedPages(): number[] {
-    return Array.from(this._pageBlocks.keys()).sort((a, b) => a - b);
+  invalidatePaperCache(paperKey = this._key, lang = this._lang): void {
+    const key = this._cacheKey(paperKey, lang);
+    const entry = this._dc.get(key);
+    if (entry) {
+      try {
+        void entry.doc.destroy?.();
+      } catch {
+        // Ignore teardown failures
+      }
+      this._dc.delete(key);
+    }
+    this._df.delete(key);
+    if (key === this._cacheKey()) {
+      this._ep += 1;
+      this._cAll();
+      this._cOv();
+      this._cSb();
+    }
   }
 
-  getBlocksForPage(page: number): TransLayoutBlock[] {
-    return this._pageBlocks.get(page) ?? [];
+  refreshSbsFit(): void {
+    if (this._mode !== "side_by_side") return;
+    const entry = this._dc.get(this._cacheKey());
+    if (!entry) return;
+    this._sbB(entry.doc);
+    const cur = this._sbS ? this._est(this._sbS, entry.doc.numPages) : 1;
+    void this._sbP(entry.doc, [cur]);
+  }
+
+  private _sbFit(page?: TransPdfPageLike, pageNumber?: number): number {
+    const baseW = page
+      ? Math.max(1, page.getViewport({ scale: 1 }).width)
+      : 595;
+    const paneW = this._sbS?.clientWidth || this._sbH?.clientWidth || 0;
+    const rightInner = paneW > 0 ? Math.max(200, paneW - 32) : 0;
+    const lc =
+      (pageNumber
+        ? this._srcS?.querySelector<HTMLElement>(
+            `.pf-pdf-page[data-page-number="${pageNumber}"] .pf-pdf-canvas`
+          )
+        : null) ??
+      this._srcS?.querySelector<HTMLElement>(".pf-pdf-canvas") ??
+      this._srcS?.querySelector<HTMLElement>(".pf-pdf-page");
+    const leftW = lc ? parseFloat(lc.style.width) || lc.clientWidth || 0 : 0;
+    if (leftW > 0 && rightInner > 0) {
+      return Math.min(leftW, rightInner) / baseW;
+    }
+    if (leftW > 0) return leftW / baseW;
+    if (rightInner > 0) return Math.min(this._scale, rightInner / baseW);
+    return this._scale;
+  }
+
+  getActivePdfPath(): string | null {
+    const entry = this._dc.get(this._cacheKey());
+    return entry?.pdfPath ?? null;
+  }
+
+  private _cacheKey(paperKey = this._key, lang = this._lang): string {
+    return `${paperKey}:${lang}`;
+  }
+
+  private _scaleKey(scale = this._scale): string {
+    return `${Math.round(scale * 1000)}`;
+  }
+
+  setPaper(
+    paperKey: string,
+    targetLang?: string,
+    sourcePdfPath?: string
+  ): void {
+    const nextKey = (paperKey || "").trim();
+    const nextLang = (targetLang || this._lang || "zh").trim() || "zh";
+    const nextSrc = (sourcePdfPath || this._src || "").trim();
+    const changed = nextKey !== this._key || nextLang !== this._lang;
+    this._src = nextSrc;
+    if (!changed) return;
+    this._key = nextKey;
+    this._lang = nextLang;
+    this._alt = false;
+    this._ep += 1;
+    this._cAll();
+    this._cOv();
+    this._cSb();
+    this._noPill();
+    this._syncR();
+  }
+
+  setScale(scale: number): void {
+    if (!Number.isFinite(scale) || scale <= 0) return;
+    if (Math.abs(scale - this._scale) < 0.001) return;
+    this._scale = scale;
+    if (this._mode === "original") return;
+    const entry = this._dc.get(this._cacheKey());
+    if (!entry) return;
+    if (this._mode === "translated") {
+      this._ovP(entry.doc, [1]);
+    } else if (this._mode === "side_by_side") {
+      this._sbB(entry.doc);
+      this._sbP(entry.doc, [1]);
+    }
   }
 
   attachContainers(
     rootEl: HTMLElement | null,
     pageEls: Map<number, HTMLElement>,
-    sbsHostEl: HTMLElement | null
+    sbsHostEl: HTMLElement | null,
+    sourceScrollEl?: HTMLElement | null
   ): void {
+    if (this._srcS !== (sourceScrollEl ?? null)) {
+      this._sOff();
+      this._srcS = sourceScrollEl ?? null;
+    }
     this._rootEl = rootEl;
     this._pageEls = pageEls;
-    this._sbsHostEl = sbsHostEl;
-    this._syncRootAttrs();
-  }
-
-  setPaper(paperKey: string, targetLang?: string): void {
-    const nextLang = (targetLang || this._targetLang || "zh").trim() || "zh";
-    const nextKey = (paperKey || "").trim();
-    if (nextKey === this._paperKey && nextLang === this._targetLang) return;
-    this._paperKey = nextKey;
-    this._targetLang = nextLang;
-    this._pageBlocks.clear();
-    this._fetchedPages.clear();
-    this._inFlight.clear();
-    this._activeBlockId = null;
-    this._altRevealed = false;
-    this._cacheVersion += 1;
-    this._projectedVersion = -1;
-    this._projectedMode = null;
-    this._syncRootAttrs();
-    this.projectAll(true);
+    this._sbH = sbsHostEl;
+    if (this._sbH) {
+      this._sbH.classList.toggle("pf-is-hidden", this._mode !== "side_by_side");
+    }
+    this._syncR();
+    this._syncV();
+    if (this._mode === "side_by_side" && this._srcS) {
+      this._sOn();
+    }
   }
 
   /**
-   * 0 ms synchronous mode switch over in-memory cached blocks.
-   * Never reloads PDFium or clears rendered PDF canvases.
+   * Instant synchronous mode switch. When the translated PDF document is
+   * already cached in memory and canvases are already rendered at the current
+   * scale, flipping `original` <-> `translated` is a pure visibility toggle (<2 ms).
    */
-  setMode(mode: LiveTransMode, opts: { notify?: boolean } = {}): void {
+  setMode(mode: LiveTransMode | string, opts: { notify?: boolean } = {}): void {
+    const next = normalizeLiveTransMode(mode);
     const prev = this._mode;
-    this._mode = mode;
-    if (mode !== "overlay" && this._altRevealed) {
-      this._altRevealed = false;
+    this._mode = next;
+    if (next !== "translated" && this._alt) {
+      this._alt = false;
     }
-    this._syncRootAttrs();
-    this.projectAll(true);
-    if (opts.notify !== false && prev !== mode) {
-      this._onModeChange?.(mode, prev);
+    this._syncR();
+    this._syncV();
+
+    if (this._sbH) {
+      if (next === "side_by_side") {
+        this._sbH.classList.remove("pf-is-hidden");
+        const entry = this._dc.get(this._cacheKey());
+        if (entry) {
+          this._sbB(entry.doc);
+          this._sbP(entry.doc, [1]);
+        }
+        this._sOn();
+      } else {
+        this._sbH.classList.add("pf-is-hidden");
+        this._sOff();
+      }
+    }
+
+    if (next === "original") {
+      this._noPill();
+    } else if (next === "translated") {
+      const entry = this._dc.get(this._cacheKey());
+      if (entry) {
+        this._ovP(entry.doc, [1]);
+      }
+    }
+
+    if (opts.notify !== false && prev !== next) {
+      this._onM?.(next, prev);
     }
   }
 
   /**
-   * Instant 0 ms toggle revealing original PDF text beneath overlay blocks.
+   * Hold `Alt` to peek original English PDF directly beneath the translated
+   * PDF canvas (opacity fades smoothly to 0).
    */
   setAltReveal(revealed: boolean): void {
     const next = Boolean(revealed);
-    if (this._altRevealed === next) return;
-    this._altRevealed = next;
-    this._syncRootAttrs();
+    if (this._alt === next) return;
+    this._alt = next;
+    this._syncR();
+    this._syncV();
   }
 
   attachAltKeyListeners(target: Window | HTMLElement): () => void {
     const onKeyDown = (ev: Event) => {
       const ke = ev as KeyboardEvent;
-      if (ke.key === "Alt" && this._mode === "overlay") {
+      if (ke.key === "Alt" && this._mode === "translated") {
         this.setAltReveal(true);
       }
     };
@@ -285,7 +682,7 @@ export class PdfLiveTranslationController {
       }
     };
     const onBlur = () => {
-      if (this._altRevealed) this.setAltReveal(false);
+      if (this._alt) this.setAltReveal(false);
     };
     target.addEventListener("keydown", onKeyDown);
     target.addEventListener("keyup", onKeyUp);
@@ -298,151 +695,134 @@ export class PdfLiveTranslationController {
   }
 
   /**
-   * Merges a `trans-layout.json` document into the in-memory page cache.
+   * Ensure the real `PaperForge-trans` PDF document is loaded and cached for
+   * the current `(paperKey, targetLang)`, then render visible pages for the
+   * active mode (`translated` or `side_by_side`).
    */
-  ingestLayout(doc: TransLayoutDocument, requestedPages?: number[]): void {
-    const grouped = new Map<number, TransLayoutBlock[]>();
-    for (const block of doc.blocks ?? []) {
-      const p = Number(block.page);
-      if (!Number.isFinite(p) || p < 1) continue;
-      let list = grouped.get(p);
-      if (!list) {
-        list = [];
-        grouped.set(p, list);
+  async ensureLoadedAndRender(
+    loader: TransPdfLoader,
+    visiblePages: number[],
+    scale?: number
+  ): Promise<boolean> {
+    if (!this._key || this._mode === "original") return false;
+    if (typeof scale === "number" && Number.isFinite(scale) && scale > 0) {
+      this._scale = scale;
+    }
+    const key = this._cacheKey();
+    const epoch = this._ep;
+    let entry = this._dc.get(key) ?? null;
+
+    if (!entry) {
+      let pending = this._df.get(key);
+      if (!pending) {
+        this._pill(
+          this._isZh
+            ? "正在生成 / 加载出版级译文 PDF…"
+            : "Loading translated PDF…",
+          "loading"
+        );
+        this._onS?.({ state: "loading" });
+        const paperKey = this._key;
+        const pdfPath = this._src || undefined;
+        const targetLang = this._lang;
+        pending = loader({ paperKey, pdfPath, targetLang })
+          .then((res) => {
+            if (!res || !res.doc) return null;
+            const cached: CachedTransDocEntry = {
+              pdfPath: res.pdfPath,
+              doc: res.doc,
+            };
+            this._dc.set(key, cached);
+            return cached;
+          })
+          .catch(() => null)
+          .finally(() => {
+            this._df.delete(key);
+          });
+        this._df.set(key, pending);
       }
-      list.push(block);
-    }
-    for (const [p, list] of grouped) {
-      list.sort((a, b) => (a.reading_order ?? 0) - (b.reading_order ?? 0));
-      this._pageBlocks.set(p, list);
-      this._fetchedPages.add(p);
-    }
-    if (Array.isArray(doc.translated_pages)) {
-      for (const p of doc.translated_pages) {
-        if (Number.isFinite(p) && p >= 1) this._fetchedPages.add(p);
+      entry = await pending;
+      if (epoch !== this._ep || this._cacheKey() !== key) {
+        return false;
       }
-    }
-    if (Array.isArray(requestedPages)) {
-      for (const p of requestedPages) {
-        if (Number.isFinite(p) && p >= 1) this._fetchedPages.add(p);
+      if (!entry) {
+        const msg = this._isZh
+          ? "暂未生成译文 PDF（请检查 paperforge-trans 与翻译 API 配置）"
+          : "Translated PDF unavailable (check paperforge-trans config)";
+        this._pill(msg, "error");
+        this._onS?.({ state: "error", message: msg });
+        return false;
       }
+      this._noPill();
+      this._onS?.({ state: "ready" });
+    } else {
+      this._noPill();
     }
-    this._cacheVersion += 1;
+
+    if (this._mode === "translated") {
+      this._syncV();
+      await this._ovP(entry.doc, visiblePages);
+    } else if (this._mode === "side_by_side") {
+      this._sbB(entry.doc);
+      await this._sbP(entry.doc, visiblePages);
+      this._sOn();
+    }
+    return true;
   }
 
   /**
-   * Viewport-first lazy fetch: requests ONLY visible pages +/- 1 prefetch
-   * that are not already cached in memory.
+   * Called by `PaperForgePdfView` whenever a source PDF page finishes rendering
+   * (or after zoom/theme changes) so its stacked translated canvas stays synced.
    */
-  async ensurePagesLoaded(
-    client: TransLayoutClient | null | undefined,
-    visiblePages: number[],
-    totalPages: number
-  ): Promise<number[]> {
-    if (!this._paperKey || !client?.nativeTransLayout) return [];
-    const targetPages = computePrefetchPages(visiblePages, totalPages);
-    const needed = targetPages.filter(
-      (p) => !this._fetchedPages.has(p) && !this._pageBlocks.has(p)
-    );
-    if (needed.length === 0) return [];
-
-    const reqKey = `${this._paperKey}:${this._targetLang}:${needed.join(",")}`;
-    const existing = this._inFlight.get(reqKey);
-    if (existing) {
-      await existing;
-      return needed;
+  syncPageRender(pageNumber: number, scale: number): void {
+    if (this._mode === "original") return;
+    if (Number.isFinite(scale) && scale > 0) {
+      this._scale = scale;
     }
-
-    const paperKey = this._paperKey;
-    const lang = this._targetLang;
-    this._lastRequestCount += 1;
-
-    const promise = client
-      .nativeTransLayout(paperKey, { pages: needed, targetLang: lang })
-      .then((res) => {
-        if (this._paperKey !== paperKey || this._targetLang !== lang)
-          return null;
-        if (res && Array.isArray(res.blocks)) {
-          this.ingestLayout(res, needed);
-          if (this._mode !== "original") {
-            this.projectAll(true);
-          }
-        }
-        return res;
-      })
-      .catch(() => null)
-      .finally(() => {
-        this._inFlight.delete(reqKey);
-      });
-
-    this._inFlight.set(reqKey, promise);
-    await promise;
-    return needed;
-  }
-
-  setActiveBlock(blockId: string | null): void {
-    const next = blockId ? String(blockId) : null;
-    if (this._activeBlockId === next) return;
-    this._activeBlockId = next;
-    const scopes: Array<HTMLElement | null> = [this._rootEl, this._sbsHostEl];
-    for (const scope of scopes) {
-      if (!scope) continue;
-      scope
-        .querySelectorAll<HTMLElement>("[data-block-id].is-cross-active")
-        .forEach((el) => el.classList.remove("is-cross-active"));
-      if (next) {
-        scope.querySelectorAll<HTMLElement>("[data-block-id]").forEach((el) => {
-          if (el.getAttribute("data-block-id") === next) {
-            el.classList.add("is-cross-active");
-          }
-        });
-      }
-    }
-    this._onActiveBlockChange?.(next);
-  }
-
-  projectAll(force = false): void {
-    if (
-      !force &&
-      this._projectedMode === this._mode &&
-      this._projectedVersion === this._cacheVersion
-    ) {
-      return;
-    }
-    this._projectedMode = this._mode;
-    this._projectedVersion = this._cacheVersion;
-
-    const mode = this._mode;
-    this._syncRootAttrs();
-
-    // Clear or update overlay & bilingual layers inside every page wrapper
-    for (const [page, pageEl] of this._pageEls) {
-      this._clearPageLayers(pageEl);
-      if (mode === "overlay") {
-        this._renderOverlayForPage(page, pageEl);
-      } else if (mode === "bilingual") {
-        this._renderBilingualForPage(page, pageEl);
-      } else if (mode === "side_by_side") {
-        this._renderSourceAnchorsForPage(page, pageEl);
-      }
-    }
-
-    // Side-by-side right-hand synced stream pane
-    if (this._sbsHostEl) {
-      if (mode === "side_by_side") {
-        this._sbsHostEl.classList.remove("pf-is-hidden");
-        this._renderSideBySidePane(this._sbsHostEl);
-      } else {
-        this._sbsHostEl.classList.add("pf-is-hidden");
-        this._sbsHostEl.innerHTML = "";
-      }
+    const entry = this._dc.get(this._cacheKey());
+    if (!entry) return;
+    if (this._mode === "translated") {
+      void this._ov1(entry.doc, pageNumber);
+    } else if (this._mode === "side_by_side") {
+      void this._sb1(entry.doc, pageNumber);
     }
   }
 
-  private _syncRootAttrs(): void {
+  invalidateRenderedCanvases(visiblePages: number[]): void {
+    this._ov.clear();
+    this._sb.clear();
+    if (this._mode === "original") return;
+    const entry = this._dc.get(this._cacheKey());
+    if (!entry) return;
+    if (this._mode === "translated") {
+      void this._ovP(entry.doc, visiblePages);
+    } else if (this._mode === "side_by_side") {
+      void this._sbP(entry.doc, visiblePages);
+    }
+  }
+
+  /**
+   * Injects a pre-loaded translated PDF document directly into cache (useful
+   * for tests and instant reuse across mode flips).
+   */
+  registerDocument(
+    paperKey: string,
+    targetLang: string,
+    pdfPath: string,
+    doc: TransPdfDocumentLike
+  ): void {
+    const key = this._cacheKey(paperKey, targetLang);
+    this._dc.set(key, { pdfPath, doc });
+  }
+
+  private _syncR(): void {
     if (!this._rootEl) return;
     this._rootEl.setAttribute("data-trans-mode", this._mode);
-    if (this._altRevealed && this._mode === "overlay") {
+    this._rootEl.classList.toggle(
+      "is-trans-side-by-side",
+      this._mode === "side_by_side"
+    );
+    if (this._alt && this._mode === "translated") {
       this._rootEl.setAttribute("data-alt-reveal", "true");
       this._rootEl.classList.add("is-alt-reveal");
     } else {
@@ -451,252 +831,408 @@ export class PdfLiveTranslationController {
     }
   }
 
-  private _clearPageLayers(pageEl: HTMLElement): void {
-    pageEl
-      .querySelectorAll(
-        ".pf-trans-overlay-layer, .pf-trans-bilingual-layer, .pf-trans-anchor-layer"
-      )
-      .forEach((el) => el.remove());
-  }
-
-  private _bindCrossHighlight(el: HTMLElement, blockId: string): void {
-    el.setAttribute("data-block-id", blockId);
-    el.addEventListener("mouseenter", () => {
-      this.setActiveBlock(blockId);
-    });
-    el.addEventListener("mouseleave", () => {
-      if (this._activeBlockId === blockId) {
-        this.setActiveBlock(null);
-      }
-    });
-    el.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      this.setActiveBlock(blockId);
-      const targetScope =
-        el.closest(".pf-trans-side-by-side-pane") !== null
-          ? this._rootEl
-          : this._sbsHostEl;
-      if (!targetScope) return;
-      const peer = Array.from(
-        targetScope.querySelectorAll<HTMLElement>("[data-block-id]")
-      ).find(
-        (node) => node !== el && node.getAttribute("data-block-id") === blockId
+  private _syncV(): void {
+    const show = this._mode === "translated";
+    for (const pageEl of this._pageEls.values()) {
+      const canvas = pageEl.querySelector<HTMLCanvasElement>(
+        ".pf-trans-pdf-canvas"
       );
-      if (peer && typeof peer.scrollIntoView === "function") {
-        peer.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-    });
-  }
-
-  private _renderOverlayForPage(page: number, pageEl: HTMLElement): void {
-    const blocks = this._pageBlocks.get(page);
-    if (!blocks || blocks.length === 0) return;
-
-    const host =
-      pageEl.querySelector<HTMLElement>(".pf-pdf-overlay-layer") ?? pageEl;
-    const doc = pageEl.ownerDocument;
-    const layer = createEl(doc, "div", "pf-trans-overlay-layer");
-    layer.setAttribute("data-pf-testid", `trans-overlay-page-${page}`);
-    layer.setAttribute("data-page", String(page));
-
-    for (const block of blocks) {
-      // Never cover MRI/ROC figures, equations, tables, headers/footers!
-      if (shouldPreserveOriginalBlock(block)) continue;
-      const text = String(block.translated_text ?? "").trim();
-      if (!text) continue;
-
-      const [x0, y0, x1, y1] = normalizeBbox(block.source_bbox);
-      const widthPct = Math.max(0, (x1 - x0) * 100);
-      const heightPct = Math.max(0, (y1 - y0) * 100);
-      if (widthPct <= 0 || heightPct <= 0) continue;
-
-      const el = createEl(doc, "div", "pf-trans-overlay-block", text);
-      el.setAttribute("data-pf-testid", "trans-overlay-block");
-      el.setAttribute("data-role", String(block.role || "body_paragraph"));
-      el.setAttribute(
-        "title",
-        block.source_text
-          ? `按住 Alt 查看原文\n${block.source_text.slice(0, 180)}`
-          : "按住 Alt 查看原文"
-      );
-      el.style.left = `${(x0 * 100).toFixed(2)}%`;
-      el.style.top = `${(y0 * 100).toFixed(2)}%`;
-      el.style.width = `${widthPct.toFixed(2)}%`;
-      el.style.height = `${heightPct.toFixed(2)}%`;
-      const pt = Number(block.fitted_font_size_pt);
-      if (Number.isFinite(pt) && pt > 0) {
-        el.style.fontSize = `${Math.max(6.5, Math.min(24, pt)).toFixed(2)}pt`;
-      }
-      if (this._activeBlockId === block.block_id) {
-        el.classList.add("is-cross-active");
-      }
-      this._bindCrossHighlight(el, block.block_id);
-      layer.appendChild(el);
-    }
-
-    if (layer.childElementCount > 0) {
-      host.appendChild(layer);
+      if (!canvas) continue;
+      canvas.classList.toggle("is-active", show);
+      canvas.classList.toggle("pf-is-hidden", !show);
     }
   }
 
-  private _renderBilingualForPage(page: number, pageEl: HTMLElement): void {
-    const blocks = this._pageBlocks.get(page);
-    if (!blocks || blocks.length === 0) return;
-
-    const doc = pageEl.ownerDocument;
-    const layer = createEl(doc, "div", "pf-trans-bilingual-layer");
-    layer.setAttribute("data-pf-testid", `trans-bilingual-page-${page}`);
-    layer.setAttribute("data-page", String(page));
-
-    const header = createEl(
-      doc,
-      "div",
-      "pf-trans-bilingual-head",
-      `P${page} · 双语伴读`
-    );
-    layer.appendChild(header);
-
-    for (const block of blocks) {
-      if (shouldPreserveOriginalBlock(block)) continue;
-      const zh = String(block.translated_text ?? "").trim();
-      const src = String(block.source_text ?? "").trim();
-      if (!zh && !src) continue;
-
-      const card = createEl(doc, "div", "pf-trans-bilingual-card");
-      card.setAttribute("data-pf-testid", "trans-bilingual-card");
-      if (src) {
-        card.appendChild(createEl(doc, "div", "pf-trans-bilingual-src", src));
-      }
-      if (zh) {
-        card.appendChild(createEl(doc, "div", "pf-trans-bilingual-dst", zh));
-      }
-      if (this._activeBlockId === block.block_id) {
-        card.classList.add("is-cross-active");
-      }
-      this._bindCrossHighlight(card, block.block_id);
-      layer.appendChild(card);
-    }
-
-    if (layer.childElementCount > 1) {
-      pageEl.appendChild(layer);
-    }
-  }
-
-  private _renderSourceAnchorsForPage(page: number, pageEl: HTMLElement): void {
-    const blocks = this._pageBlocks.get(page);
-    if (!blocks || blocks.length === 0) return;
-
-    const host =
-      pageEl.querySelector<HTMLElement>(".pf-pdf-overlay-layer") ?? pageEl;
-    const doc = pageEl.ownerDocument;
-    const layer = createEl(doc, "div", "pf-trans-anchor-layer");
-
-    for (const block of blocks) {
-      if (shouldPreserveOriginalBlock(block)) continue;
-      const [x0, y0, x1, y1] = normalizeBbox(block.source_bbox);
-      const widthPct = Math.max(0, (x1 - x0) * 100);
-      const heightPct = Math.max(0, (y1 - y0) * 100);
-      if (widthPct <= 0 || heightPct <= 0) continue;
-
-      const anchor = createEl(doc, "div", "pf-trans-source-anchor");
-      anchor.style.left = `${(x0 * 100).toFixed(2)}%`;
-      anchor.style.top = `${(y0 * 100).toFixed(2)}%`;
-      anchor.style.width = `${widthPct.toFixed(2)}%`;
-      anchor.style.height = `${heightPct.toFixed(2)}%`;
-      if (this._activeBlockId === block.block_id) {
-        anchor.classList.add("is-cross-active");
-      }
-      this._bindCrossHighlight(anchor, block.block_id);
-      layer.appendChild(anchor);
-    }
-
-    if (layer.childElementCount > 0) {
-      host.appendChild(layer);
-    }
-  }
-
-  private _renderSideBySidePane(host: HTMLElement): void {
+  private _pill(text: string, state: "loading" | "error"): void {
+    const host = this._rootEl;
+    if (!host) return;
     const doc = host.ownerDocument;
-    host.innerHTML = "";
-    const pages = this.getCachedPages();
+    if (!this._pillEl || !host.contains(this._pillEl)) {
+      const pill = createEl(doc, "div", "pf-trans-status-pill");
+      pill.setAttribute("data-pf-testid", "pdf-trans-status-pill");
+      host.appendChild(pill);
+      this._pillEl = pill;
+    }
+    this._pillEl.textContent = text;
+    this._pillEl.setAttribute("data-state", state);
+    this._pillEl.classList.toggle("is-error", state === "error");
+    this._pillEl.classList.toggle("is-ready", false);
+    this._pillEl.classList.remove("pf-is-hidden");
+  }
 
-    const header = createEl(doc, "div", "pf-trans-sbs-header");
-    header.appendChild(
-      createEl(
-        doc,
-        "span",
-        "pf-trans-sbs-title",
-        `译文并排 (${this._targetLang})`
+  private _noPill(): void {
+    if (this._pillEl) {
+      this._pillEl.classList.add("pf-is-hidden");
+    }
+  }
+
+  private _exp(visiblePages: number[], totalPages: number): number[] {
+    const out = new Set<number>();
+    const maxP = Math.max(1, totalPages || 1);
+    for (const raw of visiblePages) {
+      if (!Number.isFinite(raw)) continue;
+      const p = Math.max(1, Math.min(maxP, Math.round(raw)));
+      out.add(p);
+      if (p > 1) out.add(p - 1);
+      if (p < maxP) out.add(p + 1);
+    }
+    if (out.size === 0) out.add(1);
+    return Array.from(out).sort((a, b) => a - b);
+  }
+
+  private async _ovP(
+    doc: TransPdfDocumentLike,
+    visiblePages: number[]
+  ): Promise<void> {
+    const targets = this._exp(visiblePages, doc.numPages);
+    for (const p of targets) {
+      await this._ov1(doc, p);
+    }
+  }
+
+  private async _rc(
+    page: TransPdfPageLike,
+    pageNumber: number,
+    scale: number,
+    hostEl: HTMLElement,
+    cls: string,
+    testid: string,
+    cssW: string,
+    cssH: string,
+    tasks: Map<number, TransPdfRenderTaskLike>,
+    epoch: number,
+    mode: LiveTransMode
+  ): Promise<HTMLCanvasElement | null> {
+    const viewport = page.getViewport({ scale });
+    const canvas = hostEl.ownerDocument.createElement("canvas");
+    canvas.className = cls;
+    canvas.setAttribute("data-pf-testid", testid);
+    canvas.setAttribute("data-page-number", String(pageNumber));
+    canvas.style.width = cssW;
+    canvas.style.height = cssH;
+    const { dpr, pxW, pxH } = computeCanvasBacking(
+      viewport,
+      getDevicePixelRatio(hostEl),
+      this._maxPx
+    );
+    canvas.width = pxW;
+    canvas.height = pxH;
+    const ctx = canvas.getContext("2d");
+    if (ctx) {
+      ctx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
+      const task = page.render({ canvasContext: ctx, viewport });
+      tasks.set(pageNumber, task);
+      try {
+        await task.promise;
+      } catch {
+        canvas.width = canvas.height = 0;
+        return null;
+      } finally {
+        if (tasks.get(pageNumber) === task) tasks.delete(pageNumber);
+      }
+    }
+    if (epoch !== this._ep || this._mode !== mode) {
+      canvas.width = canvas.height = 0;
+      return null;
+    }
+    this._onR?.(canvas, pageNumber);
+    return canvas;
+  }
+
+  private async _ov1(
+    pdfDoc: TransPdfDocumentLike,
+    pageNumber: number
+  ): Promise<void> {
+    if (
+      this._mode !== "translated" ||
+      pageNumber < 1 ||
+      pageNumber > pdfDoc.numPages
+    )
+      return;
+    const pageEl = this._pageEls.get(pageNumber);
+    if (!pageEl) return;
+    const sig = `${this._cacheKey()}@${this._scaleKey()}`;
+    const existing = pageEl.querySelector<HTMLCanvasElement>(
+      ".pf-trans-pdf-canvas"
+    );
+    if (existing && this._ov.get(pageNumber) === sig) {
+      existing.classList.add("is-active");
+      existing.classList.remove("pf-is-hidden");
+      return;
+    }
+    this._ovT.get(pageNumber)?.cancel?.();
+    this._ovT.delete(pageNumber);
+    const epoch = this._ep;
+    let page: TransPdfPageLike;
+    try {
+      page = await pdfDoc.getPage(pageNumber);
+    } catch {
+      return;
+    }
+    if (epoch !== this._ep || this._mode !== "translated") return;
+    const src = pageEl.querySelector<HTMLCanvasElement>(".pf-pdf-canvas");
+    const vp = page.getViewport({ scale: this._scale });
+    const cssW =
+      src?.style.width && parseFloat(src.style.width) > 0
+        ? src.style.width
+        : `${Math.round(vp.width)}px`;
+    const cssH =
+      src?.style.height && parseFloat(src.style.height) > 0
+        ? src.style.height
+        : `${Math.round(vp.height)}px`;
+    const canvas = await this._rc(
+      page,
+      pageNumber,
+      this._scale,
+      pageEl,
+      "pf-trans-pdf-canvas is-active",
+      "pdf-trans-canvas",
+      cssW,
+      cssH,
+      this._ovT,
+      epoch,
+      "translated"
+    );
+    if (!canvas) return;
+    const anchor =
+      pageEl.querySelector(".pf-pdf-text-layer") ??
+      pageEl.querySelector(".pf-pdf-overlay-layer");
+    if (anchor) pageEl.insertBefore(canvas, anchor);
+    else pageEl.appendChild(canvas);
+    if (existing && existing !== canvas) {
+      existing.width = existing.height = 0;
+      existing.remove();
+    }
+    this._ov.set(pageNumber, sig);
+  }
+
+  private _sbB(pdfDoc: TransPdfDocumentLike): void {
+    const host = this._sbH;
+    if (!host) return;
+    const expectedKey = `${this._cacheKey()}:${pdfDoc.numPages}`;
+    if (
+      this._sbS &&
+      host.contains(this._sbS) &&
+      this._sbS.getAttribute("data-doc-key") === expectedKey
+    ) {
+      for (const [p, wrap] of this._sbW) {
+        const fitScale = this._sbFit(undefined, p);
+        if (this._sbH?.clientWidth || this._srcS) {
+          wrap.style.width = `${Math.round(595 * fitScale)}px`;
+          wrap.style.height = `${Math.round(842 * fitScale)}px`;
+        }
+      }
+      return;
+    }
+
+    this._bOff();
+    host.innerHTML = "";
+    this._sbW.clear();
+    this._sb.clear();
+
+    const doc = host.ownerDocument;
+    const scroller = createEl(doc, "div", "pf-trans-sbs-scroll");
+    scroller.setAttribute("data-pf-testid", "pdf-trans-sbs-scroll");
+    scroller.setAttribute("data-doc-key", expectedKey);
+
+    const fallbackScale = this._sbFit(undefined, 1);
+    const fallbackW = Math.round(595 * fallbackScale);
+    const fallbackH = Math.round(842 * fallbackScale);
+    for (let p = 1; p <= pdfDoc.numPages; p++) {
+      const wrap = createEl(doc, "div", "pf-trans-sbs-page-wrap");
+      wrap.setAttribute("data-page-number", String(p));
+      wrap.style.width = `${fallbackW}px`;
+      wrap.style.height = `${fallbackH}px`;
+      scroller.appendChild(wrap);
+      this._sbW.set(p, wrap);
+    }
+
+    host.appendChild(scroller);
+    this._sbS = scroller;
+    this._bOn(pdfDoc);
+  }
+
+  private async _sbP(
+    pdfDoc: TransPdfDocumentLike,
+    visiblePages: number[]
+  ): Promise<void> {
+    const targets = this._exp(visiblePages, pdfDoc.numPages);
+    for (const p of targets) {
+      await this._sb1(pdfDoc, p);
+    }
+  }
+
+  private async _sb1(
+    pdfDoc: TransPdfDocumentLike,
+    pageNumber: number
+  ): Promise<void> {
+    if (this._mode !== "side_by_side") return;
+    const wrap = this._sbW.get(pageNumber);
+    if (!wrap) return;
+    const existing = wrap.querySelector<HTMLCanvasElement>(
+      ".pf-trans-sbs-canvas"
+    );
+    const epoch = this._ep;
+    let page: TransPdfPageLike;
+    try {
+      page = await pdfDoc.getPage(pageNumber);
+    } catch {
+      return;
+    }
+    if (epoch !== this._ep || this._mode !== "side_by_side") return;
+    const sbsScale = this._sbFit(page, pageNumber);
+    const sig = `${this._cacheKey()}@${this._scaleKey(sbsScale)}`;
+    if (existing && this._sb.get(pageNumber) === sig) return;
+    this._sbT.get(pageNumber)?.cancel?.();
+    this._sbT.delete(pageNumber);
+    const vp = page.getViewport({ scale: sbsScale });
+    const cssW = `${Math.round(vp.width)}px`,
+      cssH = `${Math.round(vp.height)}px`;
+    wrap.style.width = cssW;
+    wrap.style.height = cssH;
+    const canvas = await this._rc(
+      page,
+      pageNumber,
+      sbsScale,
+      wrap,
+      "pf-trans-sbs-canvas",
+      "pdf-trans-sbs-canvas",
+      cssW,
+      cssH,
+      this._sbT,
+      epoch,
+      "side_by_side"
+    );
+    if (!canvas) return;
+    wrap.appendChild(canvas);
+    if (existing && existing !== canvas) {
+      existing.width = existing.height = 0;
+      existing.remove();
+    }
+    this._sb.set(pageNumber, sig);
+  }
+
+  private _sRat(from: HTMLElement, to: HTMLElement): void {
+    const fm = Math.max(0, from.scrollHeight - from.clientHeight);
+    const tm = Math.max(0, to.scrollHeight - to.clientHeight);
+    if (!fm || !tm) return;
+    this._sync = true;
+    try {
+      to.scrollTop = Math.round(
+        Math.max(0, Math.min(1, from.scrollTop / fm)) * tm
+      );
+    } finally {
+      this._sync = false;
+    }
+  }
+
+  private _sOn(): void {
+    this._sOff();
+    const src = this._srcS;
+    if (!src) return;
+    this._sH = () => {
+      if (this._sync || this._mode !== "side_by_side" || !this._sbS) return;
+      this._sRat(src, this._sbS);
+      const entry = this._dc.get(this._cacheKey());
+      if (entry)
+        void this._sbP(entry.doc, [this._est(this._sbS, entry.doc.numPages)]);
+    };
+    src.addEventListener("scroll", this._sH, { passive: true });
+  }
+
+  private _sOff(): void {
+    if (this._srcS && this._sH)
+      this._srcS.removeEventListener("scroll", this._sH);
+    this._sH = null;
+  }
+
+  private _bOn(pdfDoc: TransPdfDocumentLike): void {
+    this._bOff();
+    const dst = this._sbS;
+    if (!dst) return;
+    this._bH = () => {
+      if (this._sync || this._mode !== "side_by_side") return;
+      if (this._srcS) this._sRat(dst, this._srcS);
+      void this._sbP(pdfDoc, [this._est(dst, pdfDoc.numPages)]);
+    };
+    dst.addEventListener("scroll", this._bH, { passive: true });
+  }
+
+  private _bOff(): void {
+    if (this._sbS && this._bH)
+      this._sbS.removeEventListener("scroll", this._bH);
+    this._bH = null;
+  }
+
+  private _est(scroller: HTMLElement, totalPages: number): number {
+    const max = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    if (!max || totalPages <= 1) return 1;
+    return Math.max(
+      1,
+      Math.min(
+        totalPages,
+        Math.round(
+          Math.max(0, Math.min(1, scroller.scrollTop / max)) * (totalPages - 1)
+        ) + 1
       )
     );
-    host.appendChild(header);
+  }
 
-    const stream = createEl(doc, "div", "pf-trans-sbs-stream");
-    let count = 0;
+  private _cAll(): void {
+    for (const m of [this._ovT, this._sbT]) {
+      for (const task of m.values()) task?.cancel?.();
+      m.clear();
+    }
+  }
 
-    for (const page of pages) {
-      const blocks = this._pageBlocks.get(page) ?? [];
-      const translatable = blocks.filter(
-        (b) =>
-          !shouldPreserveOriginalBlock(b) &&
-          String(b.translated_text ?? "").trim()
-      );
-      if (translatable.length === 0) continue;
-
-      const section = createEl(doc, "section", "pf-trans-sbs-page");
-      section.setAttribute("data-page", String(page));
-      section.appendChild(
-        createEl(doc, "div", "pf-trans-sbs-page-label pf-tnum", `P${page}`)
-      );
-
-      for (const block of translatable) {
-        const item = createEl(
-          doc,
-          "div",
-          "pf-trans-sbs-block",
-          String(block.translated_text).trim()
-        );
-        item.setAttribute("data-pf-testid", "trans-sbs-block");
-        item.setAttribute("data-role", String(block.role || "body_paragraph"));
-        if (this._activeBlockId === block.block_id) {
-          item.classList.add("is-cross-active");
+  private _cOv(): void {
+    for (const p of this._pageEls.values()) {
+      p.querySelectorAll<HTMLCanvasElement>(".pf-trans-pdf-canvas").forEach(
+        (c) => {
+          c.width = c.height = 0;
+          c.remove();
         }
-        this._bindCrossHighlight(item, block.block_id);
-        section.appendChild(item);
-        count += 1;
-      }
-
-      stream.appendChild(section);
-    }
-
-    if (count === 0) {
-      stream.appendChild(
-        createEl(
-          doc,
-          "div",
-          "pf-trans-sbs-empty",
-          "暂无译文缓存，滚动或点击刷新以按页生成"
-        )
       );
     }
-    host.appendChild(stream);
+    this._ov.clear();
+  }
+
+  private _cSb(): void {
+    this._bOff();
+    if (this._sbH) {
+      this._sbH.querySelectorAll<HTMLCanvasElement>("canvas").forEach((c) => {
+        c.width = c.height = 0;
+      });
+      this._sbH.innerHTML = "";
+    }
+    this._sbS = null;
+    this._sbW.clear();
+    this._sb.clear();
   }
 
   destroy(): void {
-    for (const [, pageEl] of this._pageEls) {
-      this._clearPageLayers(pageEl);
+    this._ep += 1;
+    this._cAll();
+    this._sOff();
+    this._cOv();
+    this._cSb();
+    if (this._pillEl) {
+      this._pillEl.remove();
+      this._pillEl = null;
     }
-    if (this._sbsHostEl) {
-      this._sbsHostEl.innerHTML = "";
-      this._sbsHostEl.classList.add("pf-is-hidden");
+    for (const entry of this._dc.values()) {
+      try {
+        void entry.doc.destroy?.();
+      } catch {
+        // Ignore teardown failures
+      }
     }
-    if (this._rootEl) {
-      this._rootEl.removeAttribute("data-trans-mode");
-      this._rootEl.removeAttribute("data-alt-reveal");
-      this._rootEl.classList.remove("is-alt-reveal");
-    }
-    this._pageBlocks.clear();
-    this._fetchedPages.clear();
-    this._inFlight.clear();
+    this._dc.clear();
+    this._df.clear();
+    this._rootEl = null;
+    this._srcS = null;
+    this._sbH = null;
+    this._pageEls = new Map();
+    this._alt = false;
   }
 }

@@ -54,6 +54,21 @@ pub const JOURNAL_METRICS_MODES: &[&str] = &["auto", "easyscholar", "local_only"
 pub const OCR_PROVIDERS: &[&str] = &["paddleocr", "mineru", "native_pdf"];
 pub const MINERU_OCR_MODES: &[&str] = &["auto", "txt", "ocr"];
 pub const TRANS_DEFAULT_VIEWS: &[&str] = &["original", "overlay", "bilingual", "side_by_side"];
+pub const TRANS_PROVIDERS: &[&str] = &[
+    "deepseek",
+    "siliconflow",
+    "dashscope",
+    "zhipu",
+    "openai",
+    "openrouter",
+    "custom",
+];
+pub const TRANS_FONT_PRESETS: &[&str] = &[
+    "medium_serif",
+    "editorial_serif",
+    "classic_song",
+    "modern_sans",
+];
 
 pub const FIELD_SPECS: &[FieldSpec] = &[
     FieldSpec {
@@ -381,6 +396,54 @@ pub const FIELD_SPECS: &[FieldSpec] = &[
         vault_relative: false,
     },
     FieldSpec {
+        key: "trans_provider",
+        nested_vault_config: false,
+        value_type: "enum",
+        default_str: "deepseek",
+        default_bool: None,
+        env_var: Some("PAPERFORGE_TRANS_PROVIDER"),
+        choices: TRANS_PROVIDERS,
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+    },
+    FieldSpec {
+        key: "trans_base_url",
+        nested_vault_config: false,
+        value_type: "string",
+        default_str: "https://api.deepseek.com/v1",
+        default_bool: None,
+        env_var: Some("PAPERFORGE_TRANS_BASE_URL"),
+        choices: &[],
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+    },
+    FieldSpec {
+        key: "trans_model",
+        nested_vault_config: false,
+        value_type: "string",
+        default_str: "deepseek-chat",
+        default_bool: None,
+        env_var: Some("PAPERFORGE_TRANS_MODEL"),
+        choices: &[],
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+    },
+    FieldSpec {
+        key: "trans_font_preset",
+        nested_vault_config: false,
+        value_type: "enum",
+        default_str: "medium_serif",
+        default_bool: None,
+        env_var: Some("PAPERFORGE_TRANS_FONT_PRESET"),
+        choices: TRANS_FONT_PRESETS,
+        writable: true,
+        allow_empty: false,
+        vault_relative: false,
+    },
+    FieldSpec {
         key: "fetch_default_collection",
         nested_vault_config: false,
         value_type: "string",
@@ -639,7 +702,7 @@ pub fn validate_scalar(spec: &FieldSpec, val: &Value) -> Result<Value, String> {
             if s.trim().is_empty() && !spec.allow_empty {
                 return Err("must not be empty".into());
             }
-            if spec.key == "paddleocr_job_url" && !s.trim().is_empty() {
+            if matches!(spec.key, "paddleocr_job_url" | "trans_base_url") && !s.trim().is_empty() {
                 validate_http_url(s, spec.key)?;
             } else if spec.key == "vector_db_api_base" && !s.trim().is_empty() {
                 validate_vector_api_base(s, spec.key)?;
@@ -1940,6 +2003,10 @@ mod tests {
             ("mineru_ocr_mode", "enum", "auto", "MINERU_OCR_MODE"),
             ("trans_default_view", "enum", "original", "PAPERFORGE_TRANS_DEFAULT_VIEW"),
             ("trans_target_lang", "string", "zh", "PAPERFORGE_TRANS_TARGET_LANG"),
+            ("trans_provider", "enum", "deepseek", "PAPERFORGE_TRANS_PROVIDER"),
+            ("trans_base_url", "string", "https://api.deepseek.com/v1", "PAPERFORGE_TRANS_BASE_URL"),
+            ("trans_model", "string", "deepseek-chat", "PAPERFORGE_TRANS_MODEL"),
+            ("trans_font_preset", "enum", "medium_serif", "PAPERFORGE_TRANS_FONT_PRESET"),
             ("fetch_default_collection", "string", "", "PAPERFORGE_FETCH_DEFAULT_COLLECTION"),
             ("fetch_unpaywall_email", "string", "", "UNPAYWALL_EMAIL"),
         ];
@@ -1960,6 +2027,10 @@ mod tests {
             ("mineru_ocr_mode", "ocr"),
             ("trans_default_view", "bilingual"),
             ("trans_target_lang", "en"),
+            ("trans_provider", "siliconflow"),
+            ("trans_base_url", "https://api.siliconflow.cn/v1"),
+            ("trans_model", "Qwen/Qwen2.5-72B-Instruct"),
+            ("trans_font_preset", "editorial_serif"),
             ("fetch_default_collection", "MyCollection"),
             ("fetch_unpaywall_email", "researcher@example.edu"),
         ] {
@@ -1978,6 +2049,9 @@ mod tests {
             ("ocr_provider", "tesseract"),
             ("mineru_ocr_mode", "hybrid"),
             ("trans_default_view", "split_invalid"),
+            ("trans_provider", "unknown_llm"),
+            ("trans_font_preset", "comic_sans"),
+            ("trans_base_url", "ftp://not-http.example/v1"),
         ] {
             let (rc, _, _) = try_handle_config_cli(
                 &dir,

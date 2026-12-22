@@ -20,6 +20,7 @@ vi.mock("obsidian", () => ({
 
 import {
   PaperForgeBasesView,
+  patchBaseColumnSizeYaml,
   type PaperForgeBasesHost,
 } from "../src/views/paperforge-base-view";
 import {
@@ -389,14 +390,32 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     orb.destroy();
   });
 
-  it("fans out 3 buttons upward (4 with bilingual on PDF view) and dismisses on Escape / outside click", () => {
+  it("fans out 3 buttons upward (4 with translate drawer on PDF view) and dismisses on Escape / outside click", () => {
     let isPdf = false;
-    const onToggleBilingual = vi.fn();
+    const snapState: any = {
+      mode: "original",
+      status: "none",
+      pageCount: 5,
+      cacheBytes: 16179,
+      progressPct: 42,
+      stage: "第 2/5 页",
+      error: "HTTP 429",
+      hasApiKey: true,
+      hasTransBin: true,
+      targetLang: "zh",
+      fontPreset: "medium_serif",
+      setMode: vi.fn(),
+      startTranslate: vi.fn(),
+      cancelTranslate: vi.fn(),
+      setTargetLang: vi.fn(),
+      setFontPreset: vi.fn(),
+      openSettings: vi.fn(),
+    };
     const orb = new PaperForgeFloatingOrb({
       container: mount,
       isZh: true,
       isPdfViewActive: () => isPdf,
-      onToggleBilingual,
+      getTranslationBridge: () => (isPdf ? snapState : null),
     });
     const root = orb.getElement();
     const btn = root.querySelector<HTMLButtonElement>(
@@ -408,23 +427,131 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     expect(root.classList.contains("is-open")).toBe(true);
     expect(root.querySelectorAll('[role="menuitem"]').length).toBe(3);
     expect(
-      root.querySelector('[data-pf-testid="floating-orb-tool-bilingual"]')
+      root.querySelector('[data-pf-testid="floating-orb-tool-translate"]')
     ).toBeNull();
 
-    // Contextual bilingual tool appears when active view is PDF
+    // Contextual translate tool appears when active view is PDF
     isPdf = true;
     orb.update();
     expect(root.querySelectorAll('[role="menuitem"]').length).toBe(4);
+    const transTool = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="floating-orb-tool-translate"]'
+    )!;
+    expect(transTool.classList.contains("has-ready-dot")).toBe(false);
+    transTool.click();
+    expect(orb.getActivePopover()).toBe("translate");
+    expect(
+      root.querySelector('[data-pf-testid="floating-orb-translate-popover"]')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('[data-pf-testid="orb-trans-status-badge"]')
+        ?.textContent
+    ).toContain("未翻译 · 5 页");
+
+    // Clicking translated when status="none" MUST NOT call setMode or startTranslate; highlights strip
     root
       .querySelector<HTMLButtonElement>(
-        '[data-pf-testid="floating-orb-tool-bilingual"]'
+        '[data-pf-testid="orb-trans-mode-translated"]'
       )!
       .click();
-    expect(onToggleBilingual).toHaveBeenCalledTimes(1);
-    expect(orb.isOpen()).toBe(false);
+    expect(snapState.setMode).not.toHaveBeenCalled();
+    expect(snapState.startTranslate).not.toHaveBeenCalled();
+    expect(
+      root
+        .querySelector('[data-pf-testid="orb-trans-action-strip"]')
+        ?.classList.contains("is-highlighted")
+    ).toBe(true);
 
-    // Re-open and dismiss with Escape
-    btn.click();
+    // Explicit [开始翻译] triggers startTranslate({ force: false })
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-start-btn"]'
+      )!
+      .click();
+    expect(snapState.startTranslate).toHaveBeenCalledWith({ force: false });
+
+    // Translating state pulses dot & renders slim progress bar + cancel
+    snapState.status = "translating";
+    orb.update();
+    expect(transTool.classList.contains("is-translating")).toBe(true);
+    expect(
+      root.querySelector('[data-pf-testid="orb-trans-status-badge"]')
+        ?.textContent
+    ).toContain("42%");
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-cancel-btn"]'
+      )!
+      .click();
+    expect(snapState.cancelTranslate).toHaveBeenCalledTimes(1);
+
+    // Missing API key prompts Settings
+    snapState.status = "none";
+    snapState.hasApiKey = false;
+    orb.update();
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-settings-btn"]'
+      )!
+      .click();
+    expect(snapState.openSettings).toHaveBeenCalledTimes(1);
+
+    // Stale prompts force re-translate
+    snapState.hasApiKey = true;
+    snapState.status = "stale";
+    orb.update();
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-start-btn"]'
+      )!
+      .click();
+    expect(snapState.startTranslate).toHaveBeenLastCalledWith({ force: true });
+
+    // Done state: emerald dot, instant mode flip, lang select, re-translate, settings
+    snapState.status = "done";
+    orb.update();
+    expect(transTool.classList.contains("has-ready-dot")).toBe(true);
+    expect(
+      root.querySelector('[data-pf-testid="orb-trans-status-badge"]')
+        ?.textContent
+    ).toContain("15.8 KB");
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-mode-side_by_side"]'
+      )!
+      .click();
+    expect(snapState.setMode).toHaveBeenCalledWith("side_by_side");
+    const langSel = root.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="orb-trans-lang-select"]'
+    )!;
+    langSel.value = "ja";
+    langSel.dispatchEvent(new dom.window.Event("change"));
+    expect(snapState.setTargetLang).toHaveBeenCalledWith("ja");
+    const fontSel = root.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="orb-trans-font-select"]'
+    )!;
+    expect(fontSel).not.toBeNull();
+    expect(Array.from(fontSel.options).map((o) => o.textContent)).toEqual([
+      "中宋",
+      "思源",
+      "宋体",
+      "等线",
+    ]);
+    fontSel.value = "modern_sans";
+    fontSel.dispatchEvent(new dom.window.Event("change"));
+    expect(snapState.setFontPreset).toHaveBeenCalledWith("modern_sans");
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-retranslate-btn"]'
+      )!
+      .click();
+    expect(snapState.startTranslate).toHaveBeenLastCalledWith({ force: true });
+
+    // Dismiss popover then menu with Escape
+    dom.window.document.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+    );
+    expect(orb.getActivePopover()).toBeNull();
     expect(orb.isOpen()).toBe(true);
     dom.window.document.dispatchEvent(
       new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
@@ -562,7 +689,7 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     orb.destroy();
   });
 
-  it("opens inline nativeEmbedSearch popover and jumps to pdf_anchor on hit click", async () => {
+  it("morphs orb into search bar, runs nativeEmbedSearch, and jumps with pdf_anchor on hit click", async () => {
     vi.useRealTimers();
     const nativeEmbedSearch = vi.fn().mockResolvedValue({
       query: "radgraph",
@@ -579,7 +706,12 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
           block_id: "b-19",
           text: "RadGraph F1 improved significantly on the external test set.",
           score: 0.91,
-          metadata: { title: "Clinical LLM Audit" },
+          metadata: {
+            title: "Clinical LLM Audit",
+            first_author: "Lin",
+            year: "2025",
+            journal: "Radiology",
+          },
         },
       ],
     });
@@ -600,10 +732,13 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
       )!
       .click();
 
+    expect(orb.isMorphSearchOpen()).toBe(true);
+    expect(orb.getElement().classList.contains("is-morph-search")).toBe(true);
+
     const input = orb
       .getElement()
       .querySelector<HTMLInputElement>(
-        '[data-pf-testid="floating-orb-search-input"]'
+        '[data-pf-testid="floating-orb-morph-input"]'
       )!;
     input.value = "radgraph";
     input.dispatchEvent(new dom.window.Event("input"));
@@ -614,21 +749,388 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
         limit: 8,
       });
       expect(
-        orb.getElement().querySelector(".pf-orb-search-hit")
+        orb.getElement().querySelector(".pf-orb-morph-hit")
       ).not.toBeNull();
     });
 
     expect(
-      orb.getElement().querySelector(".pf-orb-search-meta")?.textContent
+      orb.getElement().querySelector(".pf-orb-morph-latency")?.textContent
     ).toBe("1.4 ms");
+    expect(
+      orb.getElement().querySelector(".pf-orb-morph-meta")?.textContent
+    ).toContain("Lin · 2025 · Radiology");
     orb
       .getElement()
-      .querySelector<HTMLButtonElement>(".pf-orb-search-hit")!
+      .querySelector<HTMLButtonElement>(".pf-orb-morph-hit")!
       .click();
     expect(onOpenPaper).toHaveBeenCalledWith("ABCD1234", {
+      target: "note",
       page: 4,
       unitId: "u-9",
       pdfAnchor: { page: 4, anchor_id: "u-9", block_id: "b-19" },
+    });
+
+    orb.destroy();
+  });
+
+  it("supports toggleMorphSearch, extensible engines pill, and full keyboard navigation (Arrow/Enter/Ctrl+Enter/Alt+Enter/Shift+Enter/Escape)", async () => {
+    vi.useRealTimers();
+    const onOpenPaper = vi.fn();
+    const onCopyCitation = vi.fn().mockResolvedValue(true);
+    const pubmedSearch = vi.fn().mockResolvedValue([
+      {
+        key: "PM1",
+        title: "PubMed Result",
+        firstAuthor: "Chen",
+        year: "2026",
+        badge: "PubMed",
+      },
+    ]);
+
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getSearchItems: () => [
+        {
+          key: "K1",
+          title: "Alpha Paper",
+          firstAuthor: "Lin",
+          year: "2025",
+          journal: "Radiology",
+          citekey: "lin2025alpha",
+        },
+        {
+          key: "K2",
+          title: "Beta Paper",
+          firstAuthor: "Wang",
+          year: "2024",
+          journal: "Nature Med",
+          citekey: "wang2024beta",
+        },
+      ],
+      searchEngines: [
+        { id: "library", label: "库内", labelEn: "Library" },
+        {
+          id: "pubmed",
+          label: "PubMed",
+          labelEn: "PubMed",
+          search: pubmedSearch,
+        },
+      ],
+      onOpenPaper,
+      onCopyCitation,
+    });
+
+    // Toggle open
+    orb.toggleMorphSearch();
+    expect(orb.isMorphSearchOpen()).toBe(true);
+    const root = orb.getElement();
+    const input = root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="floating-orb-morph-input"]'
+    )!;
+    const engBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="floating-orb-morph-engine"]'
+    )!;
+    expect(engBtn.textContent).toBe("库内");
+    expect(root.querySelectorAll(".pf-orb-morph-hit").length).toBe(2);
+
+    // ArrowDown -> select second item -> Shift+Enter copies citation without closing
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "ArrowDown",
+        bubbles: true,
+      })
+    );
+    expect(
+      root
+        .querySelectorAll(".pf-orb-morph-hit")[1]
+        .classList.contains("is-selected")
+    ).toBe(true);
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "Enter",
+        shiftKey: true,
+        bubbles: true,
+      })
+    );
+    await vi.waitFor(() => {
+      expect(onCopyCitation).toHaveBeenCalledWith(
+        expect.objectContaining({ key: "K2" })
+      );
+    });
+    expect(orb.isMorphSearchOpen()).toBe(true);
+
+    // Ctrl+Enter -> open PDF & retract
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "Enter",
+        ctrlKey: true,
+        bubbles: true,
+      })
+    );
+    expect(onOpenPaper).toHaveBeenLastCalledWith(
+      "K2",
+      expect.objectContaining({ target: "pdf" })
+    );
+    expect(orb.isMorphSearchOpen()).toBe(false);
+
+    // Re-open -> Alt+Enter -> open Split & retract
+    orb.openMorphSearch();
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "Enter",
+        altKey: true,
+        bubbles: true,
+      })
+    );
+    expect(onOpenPaper).toHaveBeenLastCalledWith(
+      "K1",
+      expect.objectContaining({ target: "split" })
+    );
+
+    // Switch engine pill -> PubMed custom search
+    orb.openMorphSearch();
+    engBtn.click();
+    expect(engBtn.textContent).toBe("PubMed");
+    await vi.waitFor(() => {
+      expect(pubmedSearch).toHaveBeenCalledWith("");
+      expect(
+        root.querySelector('[data-pf-testid="floating-orb-morph-hit-PM1"]')
+      ).not.toBeNull();
+    });
+
+    // Escape retracts smoothly
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+    );
+    expect(orb.isMorphSearchOpen()).toBe(false);
+    expect(root.classList.contains("is-morph-closing")).toBe(true);
+
+    orb.destroy();
+  });
+
+  it("QA O1/O2: forwards zotero_data_dir, retries after empty cold load, and switches fetch -> search popover cleanly", async () => {
+    vi.useRealTimers();
+    const nativeFetchStatus = vi.fn().mockResolvedValue({
+      available: true,
+      chrome_session_ready: false,
+    });
+    const nativeZoteroCollections = vi
+      .fn()
+      .mockResolvedValueOnce({
+        found: false,
+        snapshot_mode: "lock_free_ro",
+        zotero_data_dir: "",
+        total_papers: 0,
+        count: 0,
+        collections: [],
+      })
+      .mockResolvedValueOnce({
+        found: true,
+        snapshot_mode: "lock_free_ro",
+        zotero_data_dir: "D:/custom-zotero",
+        total_papers: 12,
+        count: 2,
+        collections: [
+          {
+            key: "C1",
+            name: "MRI 组学",
+            path: "MRI 组学",
+            direct_item_count: 5,
+            item_count: 5,
+            top_level: true,
+          },
+          {
+            key: "C2",
+            name: "宫颈癌",
+            path: "宫颈癌",
+            direct_item_count: 7,
+            item_count: 7,
+            top_level: true,
+          },
+        ],
+      });
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getZoteroDataDir: () => "D:/custom-zotero",
+      getClient: () =>
+        ({
+          nativeFetchStatus,
+          nativeZoteroCollections,
+          nativeEmbedSearch: vi.fn().mockResolvedValue({
+            query: "mri",
+            mode: "hybrid",
+            expanded_variants: [],
+            hits: [],
+          }),
+        }) as unknown as PaperForgeClient,
+    });
+
+    // First open gets empty collections -> must NOT latch _fetchMetaLoaded
+    orb.openPopover("fetch");
+    await vi.waitFor(() => {
+      expect(nativeZoteroCollections).toHaveBeenCalledTimes(1);
+      expect(nativeZoteroCollections).toHaveBeenCalledWith("D:/custom-zotero");
+      expect(
+        orb
+          .getElement()
+          .querySelector('[data-pf-testid="floating-orb-chrome-status"]')
+          ?.textContent
+      ).toContain("Chrome 需登录");
+    });
+    expect(orb.getElement().classList.contains("has-popover")).toBe(true);
+
+    // Switch directly from fetch popover to morph search bar via fan-out button
+    orb
+      .getElement()
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-tool-search"]'
+      )!
+      .click();
+    expect(orb.isMorphSearchOpen()).toBe(true);
+    expect(orb.getActivePopover()).toBeNull();
+    expect(
+      orb
+        .getElement()
+        .querySelector('[data-pf-testid="floating-orb-morph-bar"]')
+    ).not.toBeNull();
+
+    // Re-open fetch -> retries and loads live Zotero collections
+    orb.openPopover("fetch");
+    await vi.waitFor(() => {
+      expect(nativeZoteroCollections).toHaveBeenCalledTimes(2);
+      const sel = orb
+        .getElement()
+        .querySelector<HTMLSelectElement>(
+          '[data-pf-testid="floating-orb-fetch-collection"]'
+        )!;
+      expect(sel.textContent).toContain("MRI 组学");
+      expect(sel.textContent).toContain("宫颈癌");
+    });
+
+    orb.closePopover();
+    expect(orb.getElement().classList.contains("has-popover")).toBe(false);
+    orb.destroy();
+  });
+
+  it("CSS contract: custom PaperForge button selectors beat Obsidian button:not(.clickable-icon) (0,1,1) and reset box-shadow", () => {
+    const fs = require("fs");
+    const path = require("path");
+    const css: string = fs.readFileSync(
+      path.resolve(__dirname, "../styles.css"),
+      "utf-8"
+    );
+    expect(css).not.toMatch(/!important/i);
+    for (const sel of [
+      ".pf-orb-root button.pf-orb-btn",
+      ".pf-orb-root button.pf-orb-tool-btn",
+      ".pf-orb-root button.pf-orb-fetch-submit",
+      ".pf-orb-root button.pf-orb-inline-link",
+      ".pf-orb-root button.pf-orb-search-hit",
+      ".pf-orb-root button.pf-orb-trans-mode-btn",
+      ".pf-orb-root button.pf-orb-trans-action-btn",
+      ".pf-orb-root button.pf-orb-trans-icon-btn",
+      ".pf-settings-scope button.pf-set-seg-btn",
+      ".pf-settings-scope button.pf-set-btn",
+      ".pf-settings-scope button.pf-set-chip",
+      ".pf-trans-mode-toggle button.pf-trans-mode-btn",
+      ".pf-companion-lens-chips button.pf-companion-lens-chip",
+      ".pf-companion-ann-actions button.pf-companion-ann-action-btn",
+      ".pf-companion-lens-panel button.pf-companion-outline-row",
+      ".pf-base-view-root button.pf-base-filter-pill",
+      ".pf-base-view-root button.pf-base-load-more-btn",
+      ".pf-base-table button.pf-base-inline-edit-btn",
+    ]) {
+      expect(css).toContain(sel);
+    }
+    const toolBtnMatch = css.match(
+      /\.pf-orb-root button\.pf-orb-tool-btn\s*\{([^}]*)\}/
+    );
+    expect(toolBtnMatch).not.toBeNull();
+    expect(toolBtnMatch![1]).toContain("box-shadow: none");
+    expect(toolBtnMatch![1]).toContain("background-color: transparent");
+    expect(toolBtnMatch![1]).toContain("height: auto");
+    expect(toolBtnMatch![1]).toContain("border-radius: 0");
+    // Silky liquid motion contracts
+    expect(css).toContain("@keyframes pf-orb-popover-in");
+    expect(css).toContain("@keyframes pf-orb-morph-in");
+    expect(css).toContain("@keyframes pf-orb-morph-out");
+    expect(css).toContain(".pf-orb-root button.pf-orb-morph-engine");
+    expect(css).toContain(".pf-orb-root button.pf-orb-morph-close");
+    expect(css).toContain(".pf-orb-root button.pf-orb-morph-hit");
+    expect(css).toContain(".pf-orb-root:not(.is-open) button.pf-orb-tool-btn");
+    expect(css).toContain("var(--pf-orb-stagger-max");
+    expect(css).toContain(".pf-orb-root.is-open .pf-orb-tool-tip");
+    expect(css).toContain(".pf-orb-tool-btn:hover .pf-orb-tool-circle");
+    expect(css).toContain(".pf-orb-tool-btn:active .pf-orb-tool-circle");
+  });
+
+  it("preserves exact fan-out button DOM node identity across openMenu/closeMenu/openPopover/closePopover", () => {
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getClient: () =>
+        ({
+          nativeFetchStatus: vi.fn().mockResolvedValue({
+            available: true,
+            chrome_session_ready: true,
+          }),
+          nativeZoteroCollections: vi.fn().mockResolvedValue({
+            found: true,
+            snapshot_mode: "lock_free_ro",
+            zotero_data_dir: "",
+            total_papers: 0,
+            count: 0,
+            collections: [],
+          }),
+        }) as unknown as PaperForgeClient,
+    });
+    const root = orb.getElement();
+    const initialButtons = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+    );
+    expect(initialButtons.length).toBe(3);
+    expect(
+      initialButtons[0].style.getPropertyValue("--pf-orb-stagger-max")
+    ).toBe("2");
+
+    orb.openMenu();
+    const openButtons = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+    );
+    expect(openButtons.length).toBe(3);
+    openButtons.forEach((btn, i) => {
+      expect(btn).toBe(initialButtons[i]);
+    });
+
+    orb.openPopover("fetch");
+    const fetchButtons = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+    );
+    fetchButtons.forEach((btn, i) => {
+      expect(btn).toBe(initialButtons[i]);
+    });
+    expect(
+      root
+        .querySelector('[data-pf-testid="floating-orb-tool-fetch"]')!
+        .classList.contains("is-active")
+    ).toBe(true);
+
+    orb.closePopover();
+    expect(
+      root
+        .querySelector('[data-pf-testid="floating-orb-tool-fetch"]')!
+        .classList.contains("is-active")
+    ).toBe(false);
+
+    orb.closeMenu();
+    const closedButtons = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+    );
+    expect(closedButtons.length).toBe(3);
+    closedButtons.forEach((btn, i) => {
+      expect(btn).toBe(initialButtons[i]);
     });
 
     orb.destroy();
@@ -776,5 +1278,469 @@ describe("PaperForgeClient — native.trans.* & native.fetch.* companion RPCs", 
     await expect(
       badJson.client.nativeFetchRun("10.1000/test")
     ).resolves.toBeNull();
+  });
+});
+
+describe("R3 regression: Base raw file filtering & columnSize YAML persistence", () => {
+  it("excludes raw .pdf, .jsonl, and unkeyed sidecar notes while keeping real papers", () => {
+    const container = dom.window.document.createElement("div");
+    const snapshot: BaseTableSnapshotDto = {
+      seq: 1,
+      updated_at: "2026-12-22T00:00:00Z",
+      rows: {
+        K1: {
+          zotero_key: "K1",
+          title: "AlphaFold",
+          first_author: "Jumper",
+          year: "2021",
+          journal: "Nature",
+          impact_factor: "60",
+          domain: "AI",
+          has_pdf: true,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "done",
+          deep_reading_status: "pending",
+          main_note_path: "Lit/AI/K1/AlphaFold.md",
+          user_ann_count: 0,
+          agent_ann_count: 0,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+      },
+    };
+    const host: PaperForgeBasesHost = {
+      app: {
+        workspace: {
+          on: () => ({}),
+          offref: vi.fn(),
+          openLinkText: vi.fn().mockResolvedValue(undefined),
+        },
+      } as any,
+      getClient: () => ({}) as any,
+      getBaseSnapshotCache: () => snapshot,
+      refreshBaseSnapshot: vi.fn().mockResolvedValue(snapshot),
+      isOcrRunningForKey: () => false,
+      openPaperPdf: vi.fn().mockResolvedValue(undefined),
+      requestOcrRun: vi.fn().mockResolvedValue(undefined),
+      triggerManualSync: vi.fn(),
+      openOcrDiagnostic: vi.fn(),
+    };
+    const view = new PaperForgeBasesView({} as any, container, host);
+    (view as any).config = {
+      get: () => undefined,
+      set: vi.fn(),
+      getOrder: () => ["note.title", "note.year"],
+      getDisplayName: (id: string) => id,
+    };
+    (view as any).data = {
+      data: [
+        {
+          file: {
+            path: "Lit/AI/K1/AlphaFold.md",
+            basename: "AlphaFold",
+            extension: "md",
+          },
+          getValue: (p: string) =>
+            p === "note.zotero_key"
+              ? { data: "K1", toString: () => "K1" }
+              : null,
+        },
+        {
+          file: {
+            path: "Lit/AI/K1/af2_full.pdf",
+            basename: "af2_full",
+            extension: "pdf",
+          },
+          getValue: () => null,
+        },
+        {
+          file: {
+            path: "Lit/AI/K1/annotations.md",
+            basename: "annotations",
+            extension: "md",
+          },
+          getValue: () => null,
+        },
+        {
+          file: {
+            path: "Lit/AI/K1/annotations.jsonl",
+            basename: "annotations",
+            extension: "jsonl",
+          },
+          getValue: () => null,
+        },
+      ],
+    };
+    view.onload();
+    view.onDataUpdated();
+
+    const rows = container.querySelectorAll("tbody tr.pf-base-row");
+    expect(rows).toHaveLength(1);
+    expect(container.textContent).toContain("AlphaFold");
+    expect(container.textContent).not.toContain("af2_full");
+    expect(container.textContent).not.toContain("annotations.jsonl");
+    view.onunload();
+  });
+
+  it("patches columnSize YAML in the matching view idempotently while preserving filters", () => {
+    const src = [
+      "filters:",
+      "  and:",
+      '    - file.inFolder("Literature")',
+      '    - file.ext == "md"',
+      "views:",
+      "  - type: paperforge-table",
+      '    name: "文献库"',
+      "    order:",
+      "      - note.title",
+      "      - note.year",
+      "  - type: table",
+      '    name: "其他视图"',
+    ].join("\n");
+    const updated = patchBaseColumnSizeYaml(src, "文献库", {
+      "note.year": 178,
+      "note.title": 300,
+    });
+    expect(updated).toContain('    - file.ext == "md"');
+    expect(updated).toContain("    columnSize:");
+    expect(updated).toContain("      note.title: 300");
+    expect(updated).toContain("      note.year: 178");
+    expect(updated).toContain('    name: "其他视图"');
+    // Idempotent second call returns identical string
+    expect(
+      patchBaseColumnSizeYaml(updated, "文献库", {
+        "note.title": 300,
+        "note.year": 178,
+      })
+    ).toBe(updated);
+    // Clearing columnSize removes the block cleanly
+    const cleared = patchBaseColumnSizeYaml(updated, "文献库", {});
+    expect(cleared).not.toContain("columnSize:");
+  });
+});
+
+describe("Context-Aware Adaptive Floating Toolbox & Round-5 QA polishes", () => {
+  let mount: HTMLElement;
+
+  beforeEach(() => {
+    setLanguage({} as any, "zh");
+    mount = dom.window.document.createElement("div");
+    dom.window.document.body.appendChild(mount);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    mount.remove();
+  });
+
+  it("renders strictly <= 5 tools per context mode with fixed universal base [search, queue]", () => {
+    let mode: "library" | "pdf" | "paper_note" | "writing" = "library";
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getContextMode: () => mode,
+    });
+    const getToolIds = () =>
+      Array.from(
+        orb
+          .getElement()
+          .querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+      ).map((b) =>
+        (b.getAttribute("data-pf-testid") || "").replace(
+          "floating-orb-tool-",
+          ""
+        )
+      );
+
+    expect(getToolIds()).toEqual(["search", "queue", "fetch", "library_ops"]);
+    expect(getToolIds().length).toBeLessThanOrEqual(5);
+
+    mode = "pdf";
+    orb.update();
+    expect(getToolIds()).toEqual([
+      "search",
+      "queue",
+      "translate",
+      "reader_appearance",
+      "paper_ai",
+    ]);
+    expect(getToolIds().length).toBe(5);
+
+    // Open PDF-only drawer, then switch to paper_note -> stale drawer closes cleanly
+    orb.openPopover("reader_appearance");
+    expect(orb.getActivePopover()).toBe("reader_appearance");
+    mode = "paper_note";
+    orb.update();
+    expect(orb.getActivePopover()).toBeNull();
+    expect(getToolIds()).toEqual(["search", "queue", "open_pdf", "paper_ai"]);
+    expect(getToolIds().length).toBe(4);
+
+    mode = "writing";
+    orb.update();
+    expect(getToolIds()).toEqual(["search", "queue", "fetch", "insert_cite"]);
+    expect(getToolIds().length).toBe(4);
+
+    orb.destroy();
+  });
+
+  it("wires library_ops, reader_appearance, paper_ai, and insert_cite drawers cleanly", async () => {
+    vi.useFakeTimers();
+    let mode: "library" | "pdf" | "paper_note" | "writing" = "library";
+    let theme: "paper" | "sepia" | "dark" = "paper";
+    const bridge = {
+      syncZotero: vi.fn(),
+      backfillEmbeddings: vi.fn(),
+      openHealthCheck: vi.fn(),
+      openLiteratureBase: vi.fn(),
+      openSettings: vi.fn(),
+      getReaderAppearance: () => ({
+        theme,
+        scale: 1.2,
+        setTheme: vi.fn((t: "paper" | "sepia" | "dark") => {
+          theme = t;
+        }),
+        setFitWidth: vi.fn(),
+        resetZoom: vi.fn(),
+        openCompanionNote: vi.fn(),
+      }),
+      getActivePaper: () => ({
+        key: "K2026",
+        title: "Precision Radiology Benchmark",
+        citekey: "lin2026precision",
+        notePath: "Lit/AI/K2026.md",
+      }),
+      copyText: vi.fn().mockResolvedValue(true),
+      openCompanionNote: vi.fn(),
+      openPaperPdf: vi.fn(),
+      runPaperIndexOrOcr: vi.fn(),
+      searchCitations: vi.fn().mockResolvedValue([
+        {
+          key: "K2026",
+          title: "Precision Radiology Benchmark",
+          firstAuthor: "Lin",
+          year: "2026",
+          citekey: "lin2026precision",
+          notePath: "Lit/AI/K2026.md",
+        },
+      ]),
+      insertCitation: vi.fn().mockResolvedValue(true),
+    };
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getContextMode: () => mode,
+      getToolboxBridge: () => bridge,
+    });
+    const root = orb.getElement();
+
+    // Library Ops
+    orb.openPopover("library_ops");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-lib-sync"]')!
+      .click();
+    expect(bridge.syncZotero).toHaveBeenCalledTimes(1);
+    orb.openPopover("library_ops");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-lib-backfill"]')!
+      .click();
+    expect(bridge.backfillEmbeddings).toHaveBeenCalledTimes(1);
+    orb.openPopover("library_ops");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-lib-health"]')!
+      .click();
+    expect(bridge.openHealthCheck).toHaveBeenCalledTimes(1);
+    orb.openPopover("library_ops");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-lib-open-base"]')!
+      .click();
+    expect(bridge.openLiteratureBase).toHaveBeenCalledTimes(1);
+    orb.openPopover("library_ops");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-lib-settings"]')!
+      .click();
+    expect(bridge.openSettings).toHaveBeenCalledTimes(1);
+
+    // PDF Reader Appearance
+    mode = "pdf";
+    orb.update();
+    orb.openPopover("reader_appearance");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-theme-sepia"]')!
+      .click();
+    expect(theme).toBe("sepia");
+    expect(
+      root
+        .querySelector('[data-pf-testid="orb-theme-sepia"]')
+        ?.classList.contains("is-active")
+    ).toBe(true);
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-reader-fit-width"]'
+      )!
+      .click();
+    expect(orb.getActivePopover()).toBeNull();
+
+    // PDF Paper AI capsule: copy MCP prompt & citekey with brief feedback + hover detail tip
+    orb.openPopover("paper_ai");
+    expect(
+      root
+        .querySelector(".pf-orb-popover")
+        ?.classList.contains("pf-orb-capsule-popover")
+    ).toBe(true);
+    const mcpBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="orb-paper-copy-mcp"]'
+    )!;
+    expect(mcpBtn.getAttribute("data-tip")).toContain(
+      "Precision Radiology Benchmark"
+    );
+    mcpBtn.click();
+    await Promise.resolve();
+    expect(bridge.copyText).toHaveBeenCalledWith(
+      expect.stringContaining("paperforge_deep_read")
+    );
+    expect(mcpBtn.textContent).toContain("已复制");
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-paper-copy-cite"]'
+      )!
+      .click();
+    await Promise.resolve();
+    expect(bridge.copyText).toHaveBeenLastCalledWith("[@lin2026precision]");
+
+    // Smooth reverse retract animation on closePopover()
+    orb.closePopover();
+    const popEl = root.querySelector<HTMLElement>(".pf-orb-popover")!;
+    expect(orb.getActivePopover()).toBeNull();
+    expect(popEl.classList.contains("is-closing")).toBe(true);
+    vi.advanceTimersByTime(200);
+    expect(popEl.hidden).toBe(true);
+    expect(popEl.classList.contains("is-closing")).toBe(false);
+
+    // Paper Note mode: 1-click open_pdf
+    mode = "paper_note";
+    orb.update();
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-tool-open_pdf"]'
+      )!
+      .click();
+    expect(bridge.openPaperPdf).toHaveBeenCalledTimes(1);
+
+    // Writing mode: citation inserter
+    mode = "writing";
+    orb.update();
+    orb.openPopover("insert_cite");
+    await Promise.resolve();
+    await Promise.resolve();
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-cite-fmt-wikilink"]'
+      )!
+      .click();
+    const hit = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="orb-cite-item-K2026"]'
+    )!;
+    expect(hit).not.toBeNull();
+    hit.click();
+    await Promise.resolve();
+    expect(bridge.insertCitation).toHaveBeenCalledWith(
+      expect.objectContaining({ key: "K2026" }),
+      "wikilink"
+    );
+
+    orb.destroy();
+  });
+
+  it("remembers side_by_side target mode when clicking [开始翻译] on an untranslated paper", () => {
+    const snap: any = {
+      mode: "original",
+      status: "none",
+      pageCount: 5,
+      hasApiKey: true,
+      hasTransBin: true,
+      targetLang: "zh",
+      setMode: vi.fn(),
+      setPendingTargetMode: vi.fn(),
+      startTranslate: vi.fn(),
+      cancelTranslate: vi.fn(),
+      setTargetLang: vi.fn(),
+      openSettings: vi.fn(),
+    };
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getContextMode: () => "pdf",
+      getTranslationBridge: () => snap,
+    });
+    orb.openPopover("translate");
+    orb
+      .getElement()
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-mode-side_by_side"]'
+      )!
+      .click();
+    expect(snap.setPendingTargetMode).toHaveBeenCalledWith("side_by_side");
+    orb
+      .getElement()
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-start-btn"]'
+      )!
+      .click();
+    expect(snap.startTranslate).toHaveBeenCalledWith({
+      force: false,
+      targetMode: "side_by_side",
+    });
+    orb.destroy();
+  });
+
+  it("CSS polish contract: removes loud green orb statuses, hides tooltip peek, and scopes toolbox buttons", () => {
+    const fs = require("fs");
+    const path = require("path");
+    const css: string = fs.readFileSync(
+      path.resolve(__dirname, "../styles.css"),
+      "utf-8"
+    );
+    const doneBadge = css.match(
+      /\.pf-orb-trans-badge\[data-status="done"\]\s*\{([^}]*)\}/
+    );
+    expect(doneBadge).not.toBeNull();
+    expect(doneBadge![1]).not.toContain("--pf-success");
+    expect(doneBadge![1]).toContain("--pf-elevated");
+
+    const readyDot = css.match(
+      /\.pf-orb-root button\.pf-orb-tool-btn\.has-ready-dot \.pf-orb-tool-circle::after\s*\{([^}]*)\}/
+    );
+    expect(readyDot).not.toBeNull();
+    expect(readyDot![1]).not.toContain("--pf-success");
+
+    const tipHidden = css.match(
+      /\.pf-orb-root\.has-popover \.pf-orb-tool-tip\s*\{([^}]*)\}/
+    );
+    expect(tipHidden).not.toBeNull();
+    expect(tipHidden![1]).toContain("display: none");
+
+    const orbReadyDot = css.match(
+      /\.pf-orb-status-dot\[data-tone="ready"\][\s\S]*?\{([^}]*)\}/
+    );
+    expect(orbReadyDot).not.toBeNull();
+    expect(orbReadyDot![1]).toContain("opacity: 0");
+
+    expect(css).not.toContain(".pf-trans-sbs-header");
+    expect(css).toContain("@keyframes pf-orb-capsule-in");
+    expect(css).toContain(".pf-orb-popover.pf-orb-capsule-popover.is-closing");
+    expect(css).toContain(".pf-orb-capsule [data-tip]::after");
+    for (const sel of [
+      ".pf-orb-root button.pf-orb-cap-btn",
+      ".pf-orb-root button.pf-orb-cap-swatch-btn",
+      ".pf-orb-root button.pf-orb-toolbox-row",
+      ".pf-orb-root button.pf-orb-theme-btn",
+      ".pf-orb-root button.pf-orb-cite-fmt-btn",
+    ]) {
+      expect(css).toContain(sel);
+    }
+    const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(cssNoComments).not.toMatch(/!important/i);
   });
 });

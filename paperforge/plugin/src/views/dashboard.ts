@@ -506,6 +506,15 @@ export class PaperForgeStatusView extends ItemView {
     const root = this.containerEl;
     root.empty();
     root.addClass("paperforge-status-panel");
+    try {
+      (
+        this.app?.workspace as unknown as {
+          trigger?: (ev: string, payload?: unknown) => void;
+        }
+      )?.trigger?.("paperforge:companion-opened", { mode: "open" });
+    } catch {
+      // Non-fatal in minimal mock workspaces
+    }
     const header = root.createEl("div", {
       cls: "paperforge-header nav-header",
     });
@@ -1844,15 +1853,18 @@ export class PaperForgeStatusView extends ItemView {
       if (item.has_pdf) pdfReady++;
       if (item.ocr_status === "done") ocrDone++;
       if (item.deep_reading_status === "done") deepReadDone++;
+      const hasValidVectors = (item.valid_vector_count ?? 0) > 0;
       const st =
-        item.index_status ||
-        (item.ocr_status === "done"
-          ? (item.valid_vector_count ?? 0) > 0
-            ? "indexed"
-            : "indexed_text_only"
-          : item.has_pdf
-            ? "pdf_only"
-            : "no_pdf");
+        item.index_status &&
+        !(item.index_status === "indexed_text_only" && hasValidVectors)
+          ? item.index_status
+          : item.ocr_status === "done" || hasValidVectors
+            ? hasValidVectors
+              ? "indexed"
+              : "indexed_text_only"
+            : item.has_pdf
+              ? "pdf_only"
+              : "no_pdf";
       if (st === "indexed") indexedCount++;
       else if (st === "indexed_text_only") ocrOnlyCount++;
       else if (st === "indexing" && item.has_pdf) indexingCount++;
@@ -2301,6 +2313,18 @@ export class PaperForgeStatusView extends ItemView {
     });
     this._hideFigureZoomPeek();
     this._companionPaperViewEl = view;
+    try {
+      (
+        this.app?.workspace as unknown as {
+          trigger?: (ev: string, payload?: unknown) => void;
+        }
+      )?.trigger?.("paperforge:companion-opened", {
+        mode: "paper",
+        paperKey: key,
+      });
+    } catch {
+      // Non-fatal in minimal mock workspaces
+    }
     if (
       this._companionTransMode === "side_by_side" &&
       !this._companionYieldOverridden
@@ -2416,19 +2440,24 @@ export class PaperForgeStatusView extends ItemView {
     const stripRight = strip.createEl("div", {
       cls: "paperforge-status-strip-right",
     });
+    const hasValidVectors = (entry.valid_vector_count ?? 0) > 0;
     const derivedStatus: string =
-      entry.index_status ||
-      (["failed", "blocked", "done_incomplete"].includes(entry.ocr_status || "")
-        ? "needs_repair"
-        : ["queued", "processing"].includes(entry.ocr_status || "")
-          ? "indexing"
-          : entry.ocr_status === "done"
-            ? (entry.valid_vector_count ?? 0) > 0
-              ? "indexed"
-              : "indexed_text_only"
-            : entry.has_pdf
-              ? "pdf_only"
-              : "no_pdf");
+      entry.index_status &&
+      !(entry.index_status === "indexed_text_only" && hasValidVectors)
+        ? entry.index_status
+        : ["failed", "blocked", "done_incomplete"].includes(
+              entry.ocr_status || ""
+            )
+          ? "needs_repair"
+          : ["queued", "processing"].includes(entry.ocr_status || "")
+            ? "indexing"
+            : entry.ocr_status === "done" || hasValidVectors
+              ? hasValidVectors
+                ? "indexed"
+                : "indexed_text_only"
+              : entry.has_pdf
+                ? "pdf_only"
+                : "no_pdf";
     const statusBadgeMeta: Record<string, { cls: string; text: string }> = {
       indexed: {
         cls: "is-done",

@@ -6,15 +6,18 @@
 
 use crate::auth_ops;
 use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_field_payload, FIELD_SPECS};
-use crate::platform::configure_worker_command;
+use crate::platform::{atomic_write_bytes, configure_worker_command};
 use crate::query_ops::resolve_engine_dir;
+use crate::supervisor::{NativeControlDaemon, TranslateJobParams};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 fn is_existing_executable(path: &Path) -> bool {
     if !path.is_file() {
@@ -283,6 +286,271 @@ pub fn trans_layout_cache_path(vault: &Path, paper_key: &str, target_lang: &str)
     (ocr_dir, cache_path)
 }
 
+/// Returns `(ocr_dir, canonical_cache_path, candidate_paths_in_priority_order)`
+/// for `paperforge-trans translate` publication-grade translated PDFs.
+pub fn trans_pdf_cache_paths(
+    vault: &Path,
+    paper_key: &str,
+    target_lang: &str,
+) -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let engine_dir = resolve_engine_dir(vault);
+    let ocr_dir = engine_dir.join("ocr").join(paper_key);
+    let file_name = format!("translated.{target_lang}.pdf");
+    let ocr_derived = ocr_dir.join("derived").join(&file_name);
+    let ocr_legacy = ocr_dir.join(&file_name);
+    let ocr_subdir = ocr_dir
+        .join("derived")
+        .join(format!("trans_{target_lang}"))
+        .join("translated.pdf");
+    let fallback_path = engine_dir.join("trans").join(paper_key).join(&file_name);
+
+    let canonical = if ocr_dir.is_dir() {
+        ocr_derived.clone()
+    } else {
+        fallback_path.clone()
+    };
+
+    let mut candidates = Vec::new();
+    for p in [canonical.clone(), ocr_derived, ocr_legacy, ocr_subdir, fallback_path] {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    (ocr_dir, canonical, candidates)
+}
+
+/// Resolve translation API key from environment (`PAPERFORGE_TRANS_API_KEY`,
+/// `OPENAI_API_KEY`) or OS keyring (`auth_ops::read_secret("trans", None)`).
+pub fn resolve_trans_api_key() -> Option<String> {
+    for name in ["PAPERFORGE_TRANS_API_KEY", "OPENAI_API_KEY"] {
+        if let Ok(raw) = env::var(name) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    auth_ops::read_secret("trans", None)
+}
+
+/// Returns `(ocr_dir, canonical_cache_path, candidate_paths_in_priority_order)`
+/// for Scheme A compact canonical `trans-cache.<target_lang>.json` caches.
+pub fn trans_cache_json_paths(
+    vault: &Path,
+    paper_key: &str,
+    target_lang: &str,
+) -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let engine_dir = resolve_engine_dir(vault);
+    let ocr_dir = engine_dir.join("ocr").join(paper_key);
+    let file_name = format!("trans-cache.{target_lang}.json");
+    let ocr_derived = ocr_dir.join("derived").join(&file_name);
+    let fallback_path = engine_dir.join("trans").join(paper_key).join(&file_name);
+
+    let canonical = if ocr_dir.is_dir() {
+        ocr_derived.clone()
+    } else {
+        fallback_path.clone()
+    };
+
+    let mut candidates = Vec::new();
+    for p in [canonical.clone(), ocr_derived, fallback_path] {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    (ocr_dir, canonical, candidates)
+}
+
+fn find_cached_trans_json(candidates: &[PathBuf]) -> Option<(PathBuf, u64, f64)> {
+    for path in candidates {
+        if path.is_file() {
+            if let Ok(meta) = fs::metadata(path) {
+                if meta.len() > 20 {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    return Some((path.clone(), meta.len(), mtime));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_ocr_page_count(ocr_dir: &Path) -> Option<i64> {
+    let manifest = crate::ocr_artifact::read_ocr_manifest(ocr_dir)?;
+    (!manifest.corrupt && manifest.page_count > 0).then_some(manifest.page_count)
+}
+
+fn find_cached_translated_pdf(candidates: &[PathBuf]) -> Option<(PathBuf, u64)> {
+    for path in candidates {
+        if path.is_file() {
+            if let Ok(meta) = fs::metadata(path) {
+                if meta.len() > 100 {
+                    return Some((path.clone(), meta.len()));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_source_pdf_for_trans(
+    vault: &Path,
+    paper_key: &str,
+    explicit_pdf: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(raw) = explicit_pdf.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(raw);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    crate::board_ops::resolve_paper_native(vault, paper_key)
+        .ok()
+        .and_then(|r| r.pdf_path)
+        .filter(|p| p.is_file())
+}
+
+fn locate_translated_output_pdf(work_dir: &Path, target_lang: &str) -> Option<PathBuf> {
+    let direct = work_dir.join("translated.pdf");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let lang_suffix = format!(".{target_lang}.pdf").to_ascii_lowercase();
+    let entries = fs::read_dir(work_dir).ok()?;
+    let mut best_fallback: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !name.ends_with(".pdf") {
+            continue;
+        }
+        if name.contains("translated") || name.ends_with(&lang_suffix) {
+            return Some(path);
+        }
+        if best_fallback.is_none() {
+            best_fallback = Some(path);
+        }
+    }
+    best_fallback
+}
+
+fn move_or_copy_pdf(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(fs::metadata(dst)?.len());
+    }
+    let copied = fs::copy(src, dst)?;
+    let _ = fs::remove_file(src);
+    Ok(copied)
+}
+
+/// Returns `true` when `preset` is one of the 4 canonical `paperforge-trans`
+/// typography presets (`medium_serif|editorial_serif|classic_song|modern_sans`).
+pub(crate) fn is_valid_trans_font_preset(preset: &str) -> bool {
+    matches!(
+        preset.trim(),
+        "medium_serif" | "editorial_serif" | "classic_song" | "modern_sans"
+    )
+}
+
+/// Map canonical `trans_provider` (`deepseek|siliconflow|dashscope|zhipu|openai|openrouter|custom|ollama|mock`)
+/// to `paperforge-trans --provider` CLI enum (`openai|ollama|mock`).
+pub(crate) fn map_trans_cli_provider(provider: &str, base_url: Option<&str>) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "mock" => "mock",
+        "ollama" => "ollama",
+        _ => {
+            if base_url.is_some_and(is_ollama_like_url) {
+                "ollama"
+            } else {
+                "openai"
+            }
+        }
+    }
+}
+
+fn is_ollama_like_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains(":11434")
+}
+
+fn ollama_origin(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let authority = rest.split('/').next().unwrap_or("");
+    format!("{scheme}://{authority}")
+}
+
+fn normalize_provider_base_url(raw: &str) -> String {
+    let mut base = raw.trim().trim_end_matches('/').to_string();
+    for suffix in ["/chat/completions", "/embeddings", "/models", "/api/tags"] {
+        if base.to_ascii_lowercase().ends_with(suffix) {
+            base.truncate(base.len() - suffix.len());
+            base = base.trim_end_matches('/').to_string();
+        }
+    }
+    base
+}
+
+fn validate_http_url_basic(raw: &str) -> bool {
+    let s = raw.trim();
+    if !(s.starts_with("http://") || s.starts_with("https://")) {
+        return false;
+    }
+    let after = s.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let authority = after.split('/').next().unwrap_or("");
+    !authority.is_empty() && !authority.contains('@') && !s.contains('\r') && !s.contains('\n')
+}
+
+fn validate_proxy_url_basic(raw: &str) -> bool {
+    let s = raw.trim();
+    if !(s.starts_with("http://")
+        || s.starts_with("https://")
+        || s.starts_with("socks5://")
+        || s.starts_with("socks5h://"))
+    {
+        return false;
+    }
+    let after = s.split_once("://").map(|(_, r)| r).unwrap_or("");
+    let authority = after.split('/').next().unwrap_or("");
+    !authority.is_empty() && !s.contains('\r') && !s.contains('\n')
+}
+
+fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    let mut out = text.to_string();
+    if let Some(s) = secret.map(str::trim).filter(|k| k.len() >= 4) {
+        if out.contains(s) {
+            out = out.replace(s, "***");
+        }
+    }
+    out.chars().take(240).collect()
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Companion bridge for `paperforge-trans` live layout overlays.
 pub struct TransBridge;
 
@@ -470,10 +738,884 @@ impl TransBridge {
             }),
         )
     }
+
+    /// Handle `native.trans.pdf`:
+    /// `{ vault, paper_key, pdf_path?: "...", target_lang?: "zh", source_lang?: "en",
+    ///    force?: false, provider?: "...", base_url?: "...", model?: "..." }`.
+    pub fn handle_pdf(vault: Option<&Path>, params: &Value) -> Value {
+        let started = Instant::now();
+        let Some(vp) = vault else {
+            return pf_err(
+                "native.trans.pdf",
+                "VALIDATION_ERROR",
+                "native.trans.pdf requires 'vault'",
+                json!({}),
+                &[],
+            );
+        };
+        let paper_key = params
+            .get("paper_key")
+            .or_else(|| params.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_safe_segment(paper_key, 160) {
+            return pf_err(
+                "native.trans.pdf",
+                "VALIDATION_ERROR",
+                "invalid or missing 'paper_key'",
+                json!({ "paper_key": paper_key }),
+                &[],
+            );
+        }
+        let default_lang = resolve_canonical_string(Some(vp), "trans_target_lang", "zh");
+        let target_lang = params
+            .get("target_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_lang);
+        if !is_safe_lang(target_lang) {
+            return pf_err(
+                "native.trans.pdf",
+                "VALIDATION_ERROR",
+                "invalid 'target_lang'",
+                json!({ "target_lang": target_lang }),
+                &[],
+            );
+        }
+        let source_lang = params
+            .get("source_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en");
+        if !is_safe_lang(source_lang) {
+            return pf_err(
+                "native.trans.pdf",
+                "VALIDATION_ERROR",
+                "invalid 'source_lang'",
+                json!({ "source_lang": source_lang }),
+                &[],
+            );
+        }
+        let force = params
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let (ocr_dir, canonical_path, candidates) =
+            trans_pdf_cache_paths(vp, paper_key, target_lang);
+
+        // <1ms cache fast-path: return existing translated PDF directly without spawning.
+        if !force {
+            if let Some((hit_path, size_bytes)) = find_cached_translated_pdf(&candidates) {
+                return pf_ok(
+                    "native.trans.pdf",
+                    json!({
+                        "cached": true,
+                        "paper_key": paper_key,
+                        "target_lang": target_lang,
+                        "pdf_path": hit_path.to_string_lossy().into_owned(),
+                        "size_bytes": size_bytes,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }),
+                );
+            }
+        }
+
+        let Some(bin) = resolve_trans_binary() else {
+            return pf_err(
+                "native.trans.pdf",
+                "TRANS_UNAVAILABLE",
+                "paperforge-trans binary not found",
+                json!({
+                    "available": false,
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                    "pdf_path": canonical_path.to_string_lossy().into_owned(),
+                }),
+                &["Install paperforge-trans or set PAPERFORGE_TRANS_BIN."],
+            );
+        };
+
+        let explicit_pdf = params.get("pdf_path").and_then(Value::as_str);
+        let Some(source_pdf) = resolve_source_pdf_for_trans(vp, paper_key, explicit_pdf) else {
+            return pf_err(
+                "native.trans.pdf",
+                "PDF_NOT_FOUND",
+                "source PDF could not be resolved for paper",
+                json!({
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Ensure the paper has a local PDF file or pass 'pdf_path'."],
+            );
+        };
+
+        let work_dir = canonical_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".work_trans_{target_lang}_{}", std::process::id()));
+        if work_dir.exists() {
+            let _ = fs::remove_dir_all(&work_dir);
+        }
+        if let Err(e) = fs::create_dir_all(&work_dir) {
+            return pf_err(
+                "native.trans.pdf",
+                "TRANS_IO_FAILED",
+                &format!("failed to create translation work dir: {e}"),
+                json!({ "work_dir": work_dir.to_string_lossy().into_owned() }),
+                &[],
+            );
+        }
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("translate").arg(&source_pdf);
+        if crate::ocr_artifact::resolve_structured_blocks(&ocr_dir).is_some() {
+            cmd.arg("-b").arg(&ocr_dir);
+        }
+        cmd.arg("-o")
+            .arg(&work_dir)
+            .arg("--from")
+            .arg(source_lang)
+            .arg("--to")
+            .arg(target_lang)
+            .arg("--no-preview");
+
+        let cfg_provider = resolve_canonical_string(Some(vp), "trans_provider", "deepseek");
+        let cfg_base_url =
+            resolve_canonical_string(Some(vp), "trans_base_url", "https://api.deepseek.com/v1");
+        let cfg_model = resolve_canonical_string(Some(vp), "trans_model", "deepseek-chat");
+        let cfg_font_preset =
+            resolve_canonical_string(Some(vp), "trans_font_preset", "medium_serif");
+
+        let effective_provider = params
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg_provider);
+        let effective_base_url = params
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg_base_url);
+        let effective_model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg_model);
+        let effective_font_preset = params
+            .get("font_preset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_trans_font_preset(s))
+            .unwrap_or(if is_valid_trans_font_preset(&cfg_font_preset) {
+                &cfg_font_preset
+            } else {
+                "medium_serif"
+            });
+
+        cmd.arg("--provider")
+            .arg(map_trans_cli_provider(effective_provider, Some(effective_base_url)));
+        if !effective_base_url.is_empty() {
+            cmd.arg("--base-url").arg(effective_base_url);
+        }
+        if !effective_model.is_empty() {
+            cmd.arg("--model").arg(effective_model);
+        }
+        cmd.arg("--font-preset").arg(effective_font_preset);
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // Pass API keys exclusively via env (never argv).
+        if let Some(api_key) = auth_ops::read_secret("trans", None) {
+            cmd.env("PAPERFORGE_TRANS_API_KEY", &api_key);
+            cmd.env("OPENAI_API_KEY", api_key);
+        }
+        cmd.env("PAPERFORGE_TRANS_NO_PROMPT", "1");
+        configure_worker_command(&mut cmd);
+
+        let output = match cmd.output() {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&work_dir);
+                return pf_err(
+                    "native.trans.pdf",
+                    "TRANS_SPAWN_FAILED",
+                    &format!("failed to invoke paperforge-trans: {e}"),
+                    json!({ "program": bin.to_string_lossy().into_owned() }),
+                    &[],
+                );
+            }
+        };
+
+        if !output.status.success() {
+            let _ = fs::remove_dir_all(&work_dir);
+            let rc = output.status.code().unwrap_or(1);
+            let reason = summarize_stderr(&output.stderr, rc);
+            return pf_err(
+                "native.trans.pdf",
+                "TRANS_PDF_FAILED",
+                &reason,
+                json!({
+                    "exit_code": rc,
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &[],
+            );
+        }
+
+        let Some(produced) = locate_translated_output_pdf(&work_dir, target_lang) else {
+            let _ = fs::remove_dir_all(&work_dir);
+            return pf_err(
+                "native.trans.pdf",
+                "TRANS_OUTPUT_MISSING",
+                "paperforge-trans exited 0 but no translated PDF was found in work directory",
+                json!({
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &[],
+            );
+        };
+
+        let size_bytes = match move_or_copy_pdf(&produced, &canonical_path) {
+            Ok(n) if n > 100 => n,
+            Ok(n) => {
+                let _ = fs::remove_file(&canonical_path);
+                let _ = fs::remove_dir_all(&work_dir);
+                return pf_err(
+                    "native.trans.pdf",
+                    "TRANS_OUTPUT_INVALID",
+                    &format!("translated PDF output is too small ({n} bytes)"),
+                    json!({
+                        "paper_key": paper_key,
+                        "target_lang": target_lang,
+                        "size_bytes": n,
+                    }),
+                    &[],
+                );
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&work_dir);
+                return pf_err(
+                    "native.trans.pdf",
+                    "TRANS_IO_FAILED",
+                    &format!("failed to persist translated PDF: {e}"),
+                    json!({
+                        "paper_key": paper_key,
+                        "target_lang": target_lang,
+                        "pdf_path": canonical_path.to_string_lossy().into_owned(),
+                    }),
+                    &[],
+                );
+            }
+        };
+        let _ = fs::remove_dir_all(&work_dir);
+
+        pf_ok(
+            "native.trans.pdf",
+            json!({
+                "cached": false,
+                "paper_key": paper_key,
+                "target_lang": target_lang,
+                "pdf_path": canonical_path.to_string_lossy().into_owned(),
+                "size_bytes": size_bytes,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }),
+        )
+    }
+
+    /// Zero-spawn `<1ms` per-paper translation status probe for `native.trans.paper_status`.
+    /// Inputs: `{ vault, paper_key, pdf_path?: "...", target_lang?: "zh" }`.
+    pub fn handle_paper_status(
+        daemon: &NativeControlDaemon,
+        vault: Option<&Path>,
+        params: &Value,
+    ) -> Value {
+        let Some(vp) = vault else {
+            return pf_err(
+                "native.trans.paper_status",
+                "VALIDATION_ERROR",
+                "native.trans.paper_status requires 'vault'",
+                json!({}),
+                &[],
+            );
+        };
+        let paper_key = params
+            .get("paper_key")
+            .or_else(|| params.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_safe_segment(paper_key, 160) {
+            return pf_err(
+                "native.trans.paper_status",
+                "VALIDATION_ERROR",
+                "invalid or missing 'paper_key'",
+                json!({ "paper_key": paper_key }),
+                &[],
+            );
+        }
+        let default_lang = resolve_canonical_string(Some(vp), "trans_target_lang", "zh");
+        let target_lang = params
+            .get("target_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_lang);
+        if !is_safe_lang(target_lang) {
+            return pf_err(
+                "native.trans.paper_status",
+                "VALIDATION_ERROR",
+                "invalid 'target_lang'",
+                json!({ "target_lang": target_lang }),
+                &[],
+            );
+        }
+
+        let (ocr_dir, canonical_cache, cache_candidates) =
+            trans_cache_json_paths(vp, paper_key, target_lang);
+        let has_trans_bin = resolve_trans_binary().is_some();
+        let has_api_key = resolve_trans_api_key().is_some();
+        let page_count = read_ocr_page_count(&ocr_dir);
+        let disk_cache = find_cached_trans_json(&cache_candidates);
+        let job_opt = daemon.find_translate_job(vp, paper_key, target_lang);
+
+        let mut status = "none";
+        let mut cache_path = canonical_cache.clone();
+        let mut cache_bytes: u64 = 0;
+        let mut job_id: Value = Value::Null;
+        let mut progress_pct: Value = Value::Null;
+        let mut stage: Value = Value::Null;
+        let mut error: Value = Value::Null;
+
+        let mut cache_mtime = 0.0f64;
+        if let Some((ref hit_path, bytes, mtime)) = disk_cache {
+            cache_path = hit_path.clone();
+            cache_bytes = bytes;
+            cache_mtime = mtime;
+        }
+
+        let active_job_status = job_opt
+            .as_ref()
+            .and_then(|j| j.get("status").and_then(Value::as_str));
+
+        if matches!(active_job_status, Some("queued" | "running" | "cancelling")) {
+            let job = job_opt.as_ref().unwrap();
+            status = if active_job_status == Some("queued") {
+                "queued"
+            } else {
+                "translating"
+            };
+            job_id = job.get("job_id").cloned().unwrap_or(Value::Null);
+            progress_pct = job.get("current").cloned().unwrap_or(json!(0));
+            stage = job.get("phase").cloned().unwrap_or(Value::Null);
+        } else if active_job_status == Some("failed") && {
+            let finished = job_opt
+                .as_ref()
+                .and_then(|j| j.get("finished_at").and_then(Value::as_f64))
+                .unwrap_or(0.0);
+            disk_cache.is_none() || finished > cache_mtime
+        } {
+            let job = job_opt.as_ref().unwrap();
+            status = "failed";
+            job_id = job.get("job_id").cloned().unwrap_or(Value::Null);
+            stage = job.get("phase").cloned().unwrap_or(Value::Null);
+            error = job.get("error").cloned().unwrap_or(Value::Null);
+        } else if let Some((ref hit_path, _, _)) = disk_cache {
+            status = "done";
+            let cached_sha = fs::read(hit_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|v| {
+                    v.get("source_pdf_sha256")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty());
+            if let Some(expected_sha) = cached_sha {
+                let explicit_pdf = params.get("pdf_path").and_then(Value::as_str);
+                if let Some(source_pdf) = resolve_source_pdf_for_trans(vp, paper_key, explicit_pdf)
+                {
+                    if let Some(actual_sha) = crate::board_ops::stream_sha256_hex(&source_pdf) {
+                        if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+                            status = "stale";
+                        }
+                    }
+                }
+            }
+        }
+
+        pf_ok(
+            "native.trans.paper_status",
+            json!({
+                "status": status,
+                "paper_key": paper_key,
+                "target_lang": target_lang,
+                "cache_path": cache_path.to_string_lossy().into_owned(),
+                "cache_bytes": cache_bytes,
+                "has_trans_bin": has_trans_bin,
+                "has_api_key": has_api_key,
+                "page_count": page_count,
+                "job_id": job_id,
+                "progress_pct": progress_pct,
+                "stage": stage,
+                "error": error,
+            }),
+        )
+    }
+
+    /// Submit a supervised background `"translate"` job via `supervisor.rs`.
+    /// Inputs: `{ vault, paper_key, pdf_path?: "...", target_lang?: "zh",
+    ///            source_lang?: "en", force?: false, provider?: "...", base_url?: "...", model?: "..." }`.
+    pub fn handle_start(
+        daemon: &NativeControlDaemon,
+        vault: Option<&Path>,
+        params: &Value,
+    ) -> Value {
+        let Some(vp) = vault else {
+            return pf_err(
+                "native.trans.start",
+                "VALIDATION_ERROR",
+                "native.trans.start requires 'vault'",
+                json!({}),
+                &[],
+            );
+        };
+        let paper_key = params
+            .get("paper_key")
+            .or_else(|| params.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_safe_segment(paper_key, 160) {
+            return pf_err(
+                "native.trans.start",
+                "VALIDATION_ERROR",
+                "invalid or missing 'paper_key'",
+                json!({ "paper_key": paper_key }),
+                &[],
+            );
+        }
+        let default_lang = resolve_canonical_string(Some(vp), "trans_target_lang", "zh");
+        let target_lang = params
+            .get("target_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_lang);
+        if !is_safe_lang(target_lang) {
+            return pf_err(
+                "native.trans.start",
+                "VALIDATION_ERROR",
+                "invalid 'target_lang'",
+                json!({ "target_lang": target_lang }),
+                &[],
+            );
+        }
+        let source_lang = params
+            .get("source_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en");
+        if !is_safe_lang(source_lang) {
+            return pf_err(
+                "native.trans.start",
+                "VALIDATION_ERROR",
+                "invalid 'source_lang'",
+                json!({ "source_lang": source_lang }),
+                &[],
+            );
+        }
+        let force = params
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let Some(bin) = resolve_trans_binary() else {
+            return pf_err(
+                "native.trans.start",
+                "TRANS_UNAVAILABLE",
+                "paperforge-trans binary not found",
+                json!({
+                    "available": false,
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Install paperforge-trans or set PAPERFORGE_TRANS_BIN."],
+            );
+        };
+
+        let explicit_pdf = params.get("pdf_path").and_then(Value::as_str);
+        let Some(source_pdf) = resolve_source_pdf_for_trans(vp, paper_key, explicit_pdf) else {
+            return pf_err(
+                "native.trans.start",
+                "PDF_NOT_FOUND",
+                "source PDF could not be resolved for paper",
+                json!({
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Ensure the paper has a local PDF file or pass 'pdf_path'."],
+            );
+        };
+
+        let (ocr_dir, canonical_cache, _) = trans_cache_json_paths(vp, paper_key, target_lang);
+        let cfg_provider = resolve_canonical_string(Some(vp), "trans_provider", "deepseek");
+        let cfg_base_url =
+            resolve_canonical_string(Some(vp), "trans_base_url", "https://api.deepseek.com/v1");
+        let cfg_model = resolve_canonical_string(Some(vp), "trans_model", "deepseek-chat");
+        let cfg_font_preset =
+            resolve_canonical_string(Some(vp), "trans_font_preset", "medium_serif");
+
+        let provider = params
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| (!cfg_provider.is_empty()).then_some(cfg_provider));
+        let base_url = params
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| (!cfg_base_url.is_empty()).then_some(cfg_base_url));
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| (!cfg_model.is_empty()).then_some(cfg_model));
+        let font_preset = params
+            .get("font_preset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_trans_font_preset(s))
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                is_valid_trans_font_preset(&cfg_font_preset)
+                    .then_some(cfg_font_preset)
+                    .or_else(|| Some("medium_serif".to_string()))
+            });
+
+        let submit = daemon.submit_translate_job(TranslateJobParams {
+            vault: vp.to_path_buf(),
+            paper_key: paper_key.to_string(),
+            target_lang: target_lang.to_string(),
+            source_lang: source_lang.to_string(),
+            source_pdf,
+            ocr_dir: ocr_dir.is_dir().then_some(ocr_dir),
+            cache_path: canonical_cache,
+            bin_path: bin,
+            force,
+            provider,
+            base_url,
+            model,
+            font_preset,
+        });
+
+        if submit.get("accepted").and_then(Value::as_bool) != Some(true) {
+            let reason = submit
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("TRANS_START_REJECTED")
+                .to_string();
+            let msg = submit
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("failed to submit translate job")
+                .to_string();
+            return pf_err("native.trans.start", &reason, &msg, submit, &[]);
+        }
+
+        let job_id = submit
+            .get("job_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let coalesced = submit
+            .get("coalesced")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let status = match submit.get("status").and_then(Value::as_str) {
+            Some("translating" | "running" | "cancelling") => "translating",
+            _ => "queued",
+        };
+        pf_ok(
+            "native.trans.start",
+            json!({
+                "job_id": job_id,
+                "status": status,
+                "coalesced": coalesced,
+                "paper_key": paper_key,
+                "target_lang": target_lang,
+            }),
+        )
+    }
+
+    /// Pure in-RAM translated PDF render (`native.trans.render`).
+    /// Never calls an LLM API and writes zero files to disk.
+    /// Inputs: `{ vault, paper_key, pdf_path?: "...", target_lang?: "zh", source_lang?: "en" }`.
+    pub fn handle_render(vault: Option<&Path>, params: &Value) -> Value {
+        let started = Instant::now();
+        let Some(vp) = vault else {
+            return pf_err(
+                "native.trans.render",
+                "VALIDATION_ERROR",
+                "native.trans.render requires 'vault'",
+                json!({}),
+                &[],
+            );
+        };
+        let paper_key = params
+            .get("paper_key")
+            .or_else(|| params.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_safe_segment(paper_key, 160) {
+            return pf_err(
+                "native.trans.render",
+                "VALIDATION_ERROR",
+                "invalid or missing 'paper_key'",
+                json!({ "paper_key": paper_key }),
+                &[],
+            );
+        }
+        let default_lang = resolve_canonical_string(Some(vp), "trans_target_lang", "zh");
+        let target_lang = params
+            .get("target_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_lang);
+        if !is_safe_lang(target_lang) {
+            return pf_err(
+                "native.trans.render",
+                "VALIDATION_ERROR",
+                "invalid 'target_lang'",
+                json!({ "target_lang": target_lang }),
+                &[],
+            );
+        }
+        let source_lang = params
+            .get("source_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en");
+        if !is_safe_lang(source_lang) {
+            return pf_err(
+                "native.trans.render",
+                "VALIDATION_ERROR",
+                "invalid 'source_lang'",
+                json!({ "source_lang": source_lang }),
+                &[],
+            );
+        }
+
+        let (ocr_dir, _, cache_candidates) = trans_cache_json_paths(vp, paper_key, target_lang);
+        let Some((cache_path, cache_bytes, _)) = find_cached_trans_json(&cache_candidates) else {
+            // Backward-compat: serve an already-existing legacy translated.<lang>.pdf in memory.
+            let (_, _, pdf_candidates) = trans_pdf_cache_paths(vp, paper_key, target_lang);
+            if let Some((legacy_pdf, _)) = find_cached_translated_pdf(&pdf_candidates) {
+                if let Ok(pdf_bytes) = fs::read(&legacy_pdf) {
+                    if pdf_bytes.starts_with(b"%PDF-") {
+                        let pdf_len = pdf_bytes.len();
+                        let b64 = crate::pdf_render_ops::encode_base64(&pdf_bytes);
+                        return pf_ok(
+                            "native.trans.render",
+                            json!({
+                                "paper_key": paper_key,
+                                "target_lang": target_lang,
+                                "pdf_base64": b64,
+                                "bytes": pdf_len,
+                                "cache_bytes": 0,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                                "source": "legacy_pdf_cache",
+                            }),
+                        );
+                    }
+                }
+            }
+            return pf_err(
+                "native.trans.render",
+                "trans.not_translated",
+                "No translation cache found for this paper",
+                json!({
+                    "status": "none",
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Call native.trans.start to translate this paper first."],
+            );
+        };
+
+        let Some(bin) = resolve_trans_binary() else {
+            return pf_err(
+                "native.trans.render",
+                "TRANS_UNAVAILABLE",
+                "paperforge-trans binary not found",
+                json!({
+                    "available": false,
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Install paperforge-trans or set PAPERFORGE_TRANS_BIN."],
+            );
+        };
+
+        let explicit_pdf = params.get("pdf_path").and_then(Value::as_str);
+        let Some(source_pdf) = resolve_source_pdf_for_trans(vp, paper_key, explicit_pdf) else {
+            return pf_err(
+                "native.trans.render",
+                "PDF_NOT_FOUND",
+                "source PDF could not be resolved for paper",
+                json!({
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Ensure the paper has a local PDF file or pass 'pdf_path'."],
+            );
+        };
+
+        if !ocr_dir.is_dir() {
+            return pf_err(
+                "native.trans.render",
+                "OCR_BUNDLE_MISSING",
+                "OCR bundle directory is missing for in-memory render",
+                json!({
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                    "ocr_dir": ocr_dir.to_string_lossy().into_owned(),
+                }),
+                &["Run OCR for this paper before rendering the translated PDF."],
+            );
+        }
+
+        let cfg_font_preset =
+            resolve_canonical_string(Some(vp), "trans_font_preset", "medium_serif");
+        let effective_font_preset = params
+            .get("font_preset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_trans_font_preset(s))
+            .unwrap_or(if is_valid_trans_font_preset(&cfg_font_preset) {
+                &cfg_font_preset
+            } else {
+                "medium_serif"
+            });
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("render")
+            .arg(&source_pdf)
+            .arg("-b")
+            .arg(&ocr_dir)
+            .arg("--cache")
+            .arg(&cache_path)
+            .arg("--from")
+            .arg(source_lang)
+            .arg("--to")
+            .arg(target_lang)
+            .arg("--font-preset")
+            .arg(effective_font_preset);
+        if let Some(provider) = params
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--provider")
+                .arg(map_trans_cli_provider(provider, params.get("base_url").and_then(Value::as_str)));
+        }
+        if let Some(model) = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.arg("--model").arg(model);
+        }
+        cmd.arg("--stdout")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_worker_command(&mut cmd);
+
+        let output = match cmd.output() {
+            Ok(out) => out,
+            Err(e) => {
+                return pf_err(
+                    "native.trans.render",
+                    "TRANS_SPAWN_FAILED",
+                    &format!("failed to invoke paperforge-trans render: {e}"),
+                    json!({ "program": bin.to_string_lossy().into_owned() }),
+                    &[],
+                );
+            }
+        };
+
+        if !output.status.success() {
+            let rc = output.status.code().unwrap_or(1);
+            let reason = summarize_stderr(&output.stderr, rc);
+            return pf_err(
+                "native.trans.render",
+                "TRANS_RENDER_FAILED",
+                &reason,
+                json!({
+                    "exit_code": rc,
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &[],
+            );
+        }
+
+        if !output.stdout.starts_with(b"%PDF-") {
+            return pf_err(
+                "native.trans.render",
+                "TRANS_RENDER_INVALID",
+                "paperforge-trans render did not emit valid PDF bytes on stdout",
+                json!({
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                    "bytes": output.stdout.len(),
+                }),
+                &[],
+            );
+        }
+
+        let pdf_len = output.stdout.len();
+        let b64 = crate::pdf_render_ops::encode_base64(&output.stdout);
+        pf_ok(
+            "native.trans.render",
+            json!({
+                "paper_key": paper_key,
+                "target_lang": target_lang,
+                "pdf_base64": b64,
+                "bytes": pdf_len,
+                "cache_bytes": cache_bytes,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "source": "in_memory_render",
+            }),
+        )
+    }
 }
 
-fn detect_chrome_session_ready() -> bool {
-    let data_dir = env::var("PAPERFORGE_FETCH_DATA_DIR")
+fn resolve_fetch_data_dir() -> Option<PathBuf> {
+    env::var("PAPERFORGE_FETCH_DATA_DIR")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -485,8 +1627,96 @@ fn detect_chrome_session_ready() -> bool {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .map(|h| PathBuf::from(h).join(".paperforge-fetch"))
-        });
-    let Some(dir) = data_dir else {
+        })
+}
+
+fn fetch_config_env_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("config.env")
+}
+
+fn read_config_env_map(path: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Ok(content) = fs::read_to_string(path) else {
+        return map;
+    };
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let raw_val = v.trim();
+            let val = if raw_val.len() >= 2
+                && ((raw_val.starts_with('"') && raw_val.ends_with('"'))
+                    || (raw_val.starts_with('\'') && raw_val.ends_with('\'')))
+            {
+                &raw_val[1..raw_val.len() - 1]
+            } else {
+                raw_val
+            };
+            map.insert(key.to_string(), val.to_string());
+        }
+    }
+    map
+}
+
+fn write_config_env_updates(
+    path: &Path,
+    updates: &[(String, Option<String>)],
+) -> std::io::Result<()> {
+    let mut map = read_config_env_map(path);
+    for (k, v_opt) in updates {
+        match v_opt {
+            Some(v) if !v.is_empty() => {
+                map.insert(k.clone(), v.clone());
+            }
+            _ => {
+                map.remove(k);
+            }
+        }
+    }
+    let mut out =
+        String::from("# PaperForge-fetch non-secret preferences (never stores passwords)\n");
+    for (k, v) in map {
+        out.push_str(&format!("{k}={v}\n"));
+    }
+    atomic_write_bytes(path, out.as_bytes())
+}
+
+fn is_env_key_configured(cfg_map: &BTreeMap<String, String>, names: &[&str]) -> bool {
+    names.iter().any(|name| {
+        cfg_map
+            .get(*name)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || env::var(name)
+                .ok()
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+    })
+}
+
+fn get_env_map_or_proc(cfg_map: &BTreeMap<String, String>, names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Some(v) = cfg_map.get(*name).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(v.to_string());
+        }
+        if let Ok(v) = env::var(name) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn detect_chrome_session_ready() -> bool {
+    let Some(dir) = resolve_fetch_data_dir() else {
         return false;
     };
     if !dir.is_dir() {
@@ -495,13 +1725,111 @@ fn detect_chrome_session_ready() -> bool {
     for name in [
         "session_vault.dpapi",
         "session_vault.json",
+        "session-vault.json",
         "sessions.json",
     ] {
         if dir.join(name).is_file() {
             return true;
         }
     }
-    dir.join("browser_profile").is_dir()
+    dir.join("browser_profile").is_dir() || dir.join("browser-profile").is_dir()
+}
+
+/// Process-lifetime cache of raw `paperforge-fetch schools --json` presets.
+static SCHOOLS_CACHE: Mutex<Option<Vec<Value>>> = Mutex::new(None);
+
+fn project_school_entry(raw: &Value) -> Value {
+    json!({
+        "id": raw.get("id").cloned().unwrap_or(Value::Null),
+        "name": raw.get("name").cloned().unwrap_or(Value::Null),
+        "chinese_name": raw.get("chinese_name").cloned().unwrap_or(Value::Null),
+        "kind": raw.get("kind").cloned().unwrap_or(Value::Null),
+        "webvpn_base": raw.get("webvpn_base").cloned().unwrap_or(Value::Null),
+        "aliases": raw.get("aliases").cloned().unwrap_or_else(|| json!([])),
+    })
+}
+
+fn load_raw_school_presets(refresh: bool) -> Result<(Vec<Value>, bool), Value> {
+    if !refresh {
+        let guard = SCHOOLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref cached) = *guard {
+            return Ok((cached.clone(), true));
+        }
+    }
+    let Some(bin) = resolve_fetch_binary() else {
+        return Err(pf_err(
+            "native.fetch.schools",
+            "FETCH_UNAVAILABLE",
+            "paperforge-fetch binary not found",
+            json!({ "available": false }),
+            &["Install paperforge-fetch or set PAPERFORGE_FETCH_BIN."],
+        ));
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.arg("schools")
+        .arg("--json")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_worker_command(&mut cmd);
+
+    let output = cmd.output().map_err(|e| {
+        pf_err(
+            "native.fetch.schools",
+            "FETCH_SPAWN_FAILED",
+            &format!("failed to invoke paperforge-fetch schools: {e}"),
+            json!({ "program": bin.to_string_lossy().into_owned() }),
+            &[],
+        )
+    })?;
+    if !output.status.success() {
+        let rc = output.status.code().unwrap_or(1);
+        return Err(pf_err(
+            "native.fetch.schools",
+            "FETCH_SCHOOLS_FAILED",
+            &summarize_stderr(&output.stderr, rc),
+            json!({ "exit_code": rc }),
+            &[],
+        ));
+    }
+    let parsed = parse_json_stdout(&output.stdout).unwrap_or_else(|| json!([]));
+    let list = parsed
+        .as_array()
+        .cloned()
+        .or_else(|| {
+            parsed
+                .get("schools")
+                .and_then(Value::as_array)
+                .cloned()
+        })
+        .unwrap_or_default();
+    {
+        let mut guard = SCHOOLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(list.clone());
+    }
+    Ok((list, false))
+}
+
+fn spawn_detached_fetch_login(bin: &Path, args: &[String]) -> std::io::Result<u32> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn()?;
+    Ok(child.id())
 }
 
 /// Companion bridge for `paperforge-fetch` Chrome-backed acquisition -> Zotero -> auto sync.
@@ -650,15 +1978,1088 @@ impl FetchBridge {
             }),
         )
     }
+
+    /// Handle `native.fetch.schools`:
+    /// Cached university WebVPN/CARSI/EZproxy presets from `paperforge-fetch schools --json`.
+    pub fn handle_schools(params: &Value) -> Value {
+        let refresh = params
+            .get("refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let query_filter = params
+            .get("query")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let (raw_list, cached) = match load_raw_school_presets(refresh) {
+            Ok(pair) => pair,
+            Err(err_val) => return err_val,
+        };
+        let schools: Vec<Value> = raw_list
+            .iter()
+            .filter(|entry| {
+                let Some(ref q) = query_filter else {
+                    return true;
+                };
+                let hay_match = ["id", "name", "chinese_name", "kind", "webvpn_base"]
+                    .iter()
+                    .any(|f| {
+                        entry
+                            .get(*f)
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_ascii_lowercase().contains(q))
+                            .unwrap_or(false)
+                    });
+                if hay_match {
+                    return true;
+                }
+                entry
+                    .get("aliases")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter().any(|a| {
+                            a.as_str()
+                                .map(|s| s.to_ascii_lowercase().contains(q))
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+            .map(project_school_entry)
+            .collect();
+        let total = schools.len();
+        pf_ok(
+            "native.fetch.schools",
+            json!({
+                "schools": schools,
+                "total": total,
+                "cached": cached,
+            }),
+        )
+    }
+
+    /// Handle `native.fetch.diagnostics`:
+    /// Unified institutional/network/Chrome/session/configured-key snapshot.
+    pub fn handle_diagnostics() -> Value {
+        let data_dir = resolve_fetch_data_dir();
+        let cfg_map = data_dir
+            .as_deref()
+            .map(|d| read_config_env_map(&fetch_config_env_path(d)))
+            .unwrap_or_default();
+
+        let bin = resolve_fetch_binary();
+        let available = bin.is_some();
+
+        let mut doctor_val: Option<Value> = None;
+        let mut sessions_val: Option<Value> = None;
+
+        if let Some(ref exe) = bin {
+            let mut dcmd = Command::new(exe);
+            dcmd.args(["doctor", "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_worker_command(&mut dcmd);
+            if let Ok(out) = dcmd.output() {
+                doctor_val = parse_json_stdout(&out.stdout);
+            }
+
+            let mut scmd = Command::new(exe);
+            scmd.args(["sessions", "--local", "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_worker_command(&mut scmd);
+            if let Ok(out) = scmd.output() {
+                sessions_val = parse_json_stdout(&out.stdout);
+            }
+        }
+
+        let doc = doctor_val.as_ref().unwrap_or(&Value::Null);
+        let ses = sessions_val.as_ref().unwrap_or(&Value::Null);
+
+        let school_id = doc
+            .get("school_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| get_env_map_or_proc(&cfg_map, &["PAPERFORGE_FETCH_SCHOOL_ID"]));
+        let school_name = doc
+            .get("school_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| get_env_map_or_proc(&cfg_map, &["PAPERFORGE_FETCH_SCHOOL_NAME"]));
+
+        let raw_inst_mode = doc
+            .get("institution_mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                get_env_map_or_proc(&cfg_map, &["PAPERFORGE_FETCH_INSTITUTION_MODE"])
+                    .map(|s| s.to_ascii_lowercase())
+            })
+            .unwrap_or_else(|| "auto".to_string());
+        let institution_mode = match raw_inst_mode.as_str() {
+            "direct" | "webvpn" | "auto" => raw_inst_mode,
+            _ => "auto".to_string(),
+        };
+
+        let institution_enabled = doc
+            .get("institution_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                get_env_map_or_proc(&cfg_map, &["PAPERFORGE_FETCH_INSTITUTION_ENABLED"])
+                    .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                    .unwrap_or(false)
+            });
+
+        let webvpn_base = doc
+            .get("webvpn_base")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| get_env_map_or_proc(&cfg_map, &["PAPERFORGE_FETCH_WEBVPN_BASE"]));
+
+        let webvpn_valid = doc
+            .get("webvpn_probe")
+            .and_then(|p| p.get("session_valid"))
+            .and_then(Value::as_bool)
+            .or_else(|| ses.get("webvpn_valid").and_then(Value::as_bool))
+            .unwrap_or(false);
+
+        let campus_direct_ok = ses.get("campus_direct_ok").and_then(Value::as_bool);
+
+        let chrome_ready = doc
+            .get("chrome_session_ready")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(detect_chrome_session_ready);
+        let chrome_path = doc
+            .get("browser_executable")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let session_count = doc
+            .get("chrome_session_count")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                ses.get("entries")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len() as u64)
+            })
+            .unwrap_or(0) as usize;
+
+        let proxy_url = get_env_map_or_proc(&cfg_map, &["PAPERFORGE_FETCH_NETWORK_PROXY"]);
+        let unpaywall_email = get_env_map_or_proc(
+            &cfg_map,
+            &[
+                "UNPAYWALL_EMAIL",
+                "PAPERFORGE_FETCH_EMAIL",
+                "PAPERFORGE_FETCH_CONTACT",
+            ],
+        );
+
+        let configured_keys = json!({
+            "openalex": doc.get("openalex_key_configured").and_then(Value::as_bool)
+                .unwrap_or_else(|| is_env_key_configured(&cfg_map, &["OPENALEX_API_KEY"])),
+            "elsevier": doc.get("elsevier_key_configured").and_then(Value::as_bool)
+                .unwrap_or_else(|| is_env_key_configured(&cfg_map, &["ELSEVIER_API_KEY", "ELSEVIER_TDM_KEY"])),
+            "wiley": doc.get("wiley_token_configured").and_then(Value::as_bool)
+                .unwrap_or_else(|| is_env_key_configured(&cfg_map, &["WILEY_TDM_TOKEN"])),
+            "springer": doc.get("springer_key_configured").and_then(Value::as_bool)
+                .unwrap_or_else(|| is_env_key_configured(&cfg_map, &["SPRINGER_API_KEY"])),
+        });
+
+        let effective_mode = doc
+            .get("institution_effective_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let network_mode = if proxy_url.is_some() {
+            "proxy"
+        } else if webvpn_valid || (institution_enabled && effective_mode == "webvpn") {
+            "webvpn"
+        } else if campus_direct_ok == Some(true)
+            || (institution_enabled && effective_mode == "direct")
+        {
+            "campus_direct"
+        } else if institution_enabled && webvpn_base.is_some() {
+            "webvpn"
+        } else {
+            "oa_only"
+        };
+
+        let details = json!({
+            "version": doc.get("version").cloned().unwrap_or(Value::Null),
+            "program": bin.map(|p| p.to_string_lossy().into_owned()),
+            "data_dir": data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "browser_available": doc.get("browser_available").cloned().unwrap_or(Value::Null),
+            "browser_feature_built": doc.get("browser_feature_built").cloned().unwrap_or(Value::Null),
+            "institution_enabled": institution_enabled,
+            "institution_effective_mode": if effective_mode.is_empty() { Value::Null } else { json!(effective_mode) },
+            "webvpn_kind": doc.get("webvpn_kind").cloned().unwrap_or(Value::Null),
+            "webvpn_state": ses.get("webvpn_state").cloned().unwrap_or(Value::Null),
+            "webvpn_ticket_present": doc.get("webvpn_ticket_present").cloned().unwrap_or(Value::Null),
+            "campus_direct_ok": campus_direct_ok,
+            "zotero": doc.get("zotero").cloned().unwrap_or(Value::Null),
+        });
+
+        pf_ok(
+            "native.fetch.diagnostics",
+            json!({
+                "available": available,
+                "network_mode": network_mode,
+                "school_id": school_id,
+                "school_name": school_name,
+                "institution_mode": institution_mode,
+                "webvpn_base": webvpn_base,
+                "webvpn_valid": webvpn_valid,
+                "chrome_ready": chrome_ready,
+                "chrome_path": chrome_path,
+                "session_count": session_count,
+                "proxy_url": proxy_url,
+                "unpaywall_email": unpaywall_email,
+                "configured_keys": configured_keys,
+                "details": details,
+            }),
+        )
+    }
+
+    /// Handle `native.fetch.configure`:
+    /// Persist institutional & fetch preferences atomically to `<data_dir>/config.env`
+    /// without ever echoing API keys/tokens in plaintext.
+    pub fn handle_configure(params: &Value) -> Value {
+        let Some(data_dir) = resolve_fetch_data_dir() else {
+            return pf_err(
+                "native.fetch.configure",
+                "FETCH_DATA_DIR_UNRESOLVED",
+                "could not resolve paperforge-fetch data directory",
+                json!({}),
+                &["Set PAPERFORGE_FETCH_DATA_DIR or HOME/USERPROFILE."],
+            );
+        };
+        let env_path = fetch_config_env_path(&data_dir);
+        let mut updates: Vec<(String, Option<String>)> = Vec::new();
+        let mut updated_keys: Vec<String> = Vec::new();
+
+        let check_no_ctl = |field: &str, val: &str| -> Result<(), Value> {
+            if val.contains('\r') || val.contains('\n') || val.contains('\0') {
+                return Err(pf_err(
+                    "native.fetch.configure",
+                    "VALIDATION_ERROR",
+                    &format!("field '{field}' must not contain newlines or control characters"),
+                    json!({ "field": field }),
+                    &[],
+                ));
+            }
+            Ok(())
+        };
+
+        let explicit_school_id = params
+            .get("school_id")
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let explicit_webvpn_base = params
+            .get("webvpn_base")
+            .and_then(Value::as_str)
+            .map(str::trim);
+
+        if let Some(mode_raw) = params.get("institution_mode").and_then(Value::as_str) {
+            let mode = mode_raw.trim().to_ascii_lowercase();
+            if !matches!(mode.as_str(), "auto" | "direct" | "webvpn") {
+                return pf_err(
+                    "native.fetch.configure",
+                    "VALIDATION_ERROR",
+                    "institution_mode must be one of auto|direct|webvpn",
+                    json!({ "field": "institution_mode" }),
+                    &[],
+                );
+            }
+            updates.push(("PAPERFORGE_FETCH_INSTITUTION_MODE".into(), Some(mode)));
+            updated_keys.push("institution_mode".into());
+        }
+
+        if let Some(webvpn_base) = explicit_webvpn_base {
+            if let Err(e) = check_no_ctl("webvpn_base", webvpn_base) {
+                return e;
+            }
+            if !webvpn_base.is_empty() && !validate_http_url_basic(webvpn_base) {
+                return pf_err(
+                    "native.fetch.configure",
+                    "VALIDATION_ERROR",
+                    "webvpn_base must be a valid http(s) URL",
+                    json!({ "field": "webvpn_base" }),
+                    &[],
+                );
+            }
+            let cleaned = webvpn_base.trim_end_matches('/').to_string();
+            updates.push((
+                "PAPERFORGE_FETCH_WEBVPN_BASE".into(),
+                (!cleaned.is_empty()).then_some(cleaned),
+            ));
+            updated_keys.push("webvpn_base".into());
+        }
+
+        if let Some(proxy) = params.get("network_proxy").and_then(Value::as_str).map(str::trim) {
+            if let Err(e) = check_no_ctl("network_proxy", proxy) {
+                return e;
+            }
+            if !proxy.is_empty() && !validate_proxy_url_basic(proxy) {
+                return pf_err(
+                    "native.fetch.configure",
+                    "VALIDATION_ERROR",
+                    "network_proxy must start with http://, https://, socks5://, or socks5h://",
+                    json!({ "field": "network_proxy" }),
+                    &[],
+                );
+            }
+            updates.push((
+                "PAPERFORGE_FETCH_NETWORK_PROXY".into(),
+                (!proxy.is_empty()).then_some(proxy.to_string()),
+            ));
+            updated_keys.push("network_proxy".into());
+        }
+
+        if let Some(sid) = explicit_school_id {
+            if let Err(e) = check_no_ctl("school_id", sid) {
+                return e;
+            }
+            updates.push((
+                "PAPERFORGE_FETCH_SCHOOL_ID".into(),
+                (!sid.is_empty()).then_some(sid.to_string()),
+            ));
+            updated_keys.push("school_id".into());
+            // Auto-enrich gateway fields from cached school presets when webvpn_base wasn't overridden.
+            if !sid.is_empty() && explicit_webvpn_base.is_none() {
+                if let Ok((presets, _)) = load_raw_school_presets(false) {
+                    if let Some(preset) = presets.iter().find(|p| {
+                        p.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| id.eq_ignore_ascii_case(sid))
+                    }) {
+                        let mappings = [
+                            ("name", "PAPERFORGE_FETCH_SCHOOL_NAME"),
+                            ("webvpn_base", "PAPERFORGE_FETCH_WEBVPN_BASE"),
+                            ("kind", "PAPERFORGE_FETCH_WEBVPN_KIND"),
+                            ("template", "PAPERFORGE_FETCH_WEBVPN_TEMPLATE"),
+                            ("carsi_idp", "PAPERFORGE_FETCH_CARSI_IDP"),
+                            ("url_style", "PAPERFORGE_FETCH_WEBVPN_URL_STYLE"),
+                            ("rewrite_key", "PAPERFORGE_FETCH_WEBVPN_REWRITE_KEY"),
+                            ("rewrite_iv", "PAPERFORGE_FETCH_WEBVPN_REWRITE_IV"),
+                            ("login_url", "PAPERFORGE_FETCH_WEBVPN_LOGIN_URL"),
+                        ];
+                        for (src_key, env_key) in mappings {
+                            if let Some(v) = preset
+                                .get(src_key)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                updates.push((env_key.to_string(), Some(v.to_string())));
+                            }
+                        }
+                        updates.push(("PAPERFORGE_FETCH_INSTITUTION_ENABLED".into(), Some("1".into())));
+                    }
+                }
+            }
+        }
+
+        let plain_fields: &[(&str, &str)] = &[
+            ("school_name", "PAPERFORGE_FETCH_SCHOOL_NAME"),
+            ("webvpn_kind", "PAPERFORGE_FETCH_WEBVPN_KIND"),
+            ("unpaywall_email", "UNPAYWALL_EMAIL"),
+            ("openalex_api_key", "OPENALEX_API_KEY"),
+            ("elsevier_api_key", "ELSEVIER_API_KEY"),
+            ("wiley_tdm_token", "WILEY_TDM_TOKEN"),
+            ("springer_api_key", "SPRINGER_API_KEY"),
+        ];
+        for (param_key, env_key) in plain_fields {
+            if let Some(raw_val) = params.get(*param_key).and_then(Value::as_str) {
+                let trimmed = raw_val.trim();
+                if let Err(e) = check_no_ctl(param_key, trimmed) {
+                    return e;
+                }
+                updates.push((
+                    (*env_key).to_string(),
+                    (!trimmed.is_empty()).then_some(trimmed.to_string()),
+                ));
+                updated_keys.push((*param_key).to_string());
+            }
+        }
+
+        if let Some(enabled) = params.get("institution_enabled").and_then(Value::as_bool) {
+            updates.push((
+                "PAPERFORGE_FETCH_INSTITUTION_ENABLED".into(),
+                Some(if enabled { "1" } else { "0" }.into()),
+            ));
+            updated_keys.push("institution_enabled".into());
+        } else if explicit_school_id.is_some_and(|s| !s.is_empty())
+            || explicit_webvpn_base.is_some_and(|s| !s.is_empty())
+        {
+            updates.push(("PAPERFORGE_FETCH_INSTITUTION_ENABLED".into(), Some("1".into())));
+        }
+
+        if let Err(e) = write_config_env_updates(&env_path, &updates) {
+            return pf_err(
+                "native.fetch.configure",
+                "FETCH_CONFIG_WRITE_FAILED",
+                &format!("failed to write fetch config.env: {e}"),
+                json!({ "config_path": env_path.to_string_lossy().into_owned() }),
+                &[],
+            );
+        }
+
+        let cfg_map = read_config_env_map(&env_path);
+        pf_ok(
+            "native.fetch.configure",
+            json!({
+                "updated_keys": updated_keys,
+                "config_path": env_path.to_string_lossy().into_owned(),
+                "configured_keys": {
+                    "openalex": is_env_key_configured(&cfg_map, &["OPENALEX_API_KEY"]),
+                    "elsevier": is_env_key_configured(&cfg_map, &["ELSEVIER_API_KEY", "ELSEVIER_TDM_KEY"]),
+                    "wiley": is_env_key_configured(&cfg_map, &["WILEY_TDM_TOKEN"]),
+                    "springer": is_env_key_configured(&cfg_map, &["SPRINGER_API_KEY"]),
+                },
+            }),
+        )
+    }
+
+    /// Handle `native.fetch.login`:
+    /// Spawn detached `paperforge-fetch webvpn-login` (or `publisher-login <url>`).
+    pub fn handle_login(params: &Value) -> Value {
+        let kind = params
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "webvpn".to_string());
+        if !matches!(kind.as_str(), "webvpn" | "publisher") {
+            return pf_err(
+                "native.fetch.login",
+                "VALIDATION_ERROR",
+                "kind must be 'webvpn' or 'publisher'",
+                json!({ "kind": kind }),
+                &[],
+            );
+        }
+        let mut args = Vec::new();
+        if kind == "publisher" {
+            let url = params
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !validate_http_url_basic(url) {
+                return pf_err(
+                    "native.fetch.login",
+                    "VALIDATION_ERROR",
+                    "publisher login requires a valid http(s) 'url'",
+                    json!({ "kind": kind }),
+                    &[],
+                );
+            }
+            args.push("publisher-login".to_string());
+            args.push(url.to_string());
+            if let Some(pub_label) = params
+                .get("publisher")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
+            {
+                args.push("--publisher".to_string());
+                args.push(pub_label.to_string());
+            }
+        } else {
+            args.push("webvpn-login".to_string());
+        }
+
+        let Some(bin) = resolve_fetch_binary() else {
+            return pf_err(
+                "native.fetch.login",
+                "FETCH_UNAVAILABLE",
+                "paperforge-fetch binary not found",
+                json!({ "available": false, "kind": kind }),
+                &["Install paperforge-fetch or set PAPERFORGE_FETCH_BIN."],
+            );
+        };
+
+        match spawn_detached_fetch_login(&bin, &args) {
+            Ok(pid) => pf_ok(
+                "native.fetch.login",
+                json!({
+                    "launched": true,
+                    "kind": kind,
+                    "pid": pid,
+                }),
+            ),
+            Err(e) => pf_err(
+                "native.fetch.login",
+                "FETCH_LOGIN_SPAWN_FAILED",
+                &format!("failed to launch {kind} login: {e}"),
+                json!({ "kind": kind }),
+                &[],
+            ),
+        }
+    }
+}
+
+const EMBED_INCLUDE_KEYWORDS: &[&str] = &[
+    "embed",
+    "bge",
+    "m3e",
+    "text-embedding",
+    "qwen3-embedding",
+    "nomic",
+];
+
+const TRANS_EXCLUDE_KEYWORDS: &[&str] = &[
+    "embed",
+    "bge-",
+    "m3e",
+    "text-embedding",
+    "qwen3-embedding",
+    "nomic-embed",
+    "whisper",
+    "tts-",
+    "dall-e",
+    "rerank",
+    "bge-reranker",
+    "kokoro",
+    "gpt-image",
+    "flux",
+    "stable-diffusion",
+];
+
+fn parse_model_ids_from_payload(payload: &Value) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    if let Some(arr) = payload.get("data").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                set.insert(id.to_string());
+            }
+        }
+    } else if let Some(arr) = payload.get("models").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                set.insert(id.to_string());
+            }
+        }
+    } else if let Some(arr) = payload.as_array() {
+        for item in arr {
+            let id_opt = item.as_str().or_else(|| {
+                item.get("id")
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+            });
+            if let Some(id) = id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                set.insert(id.to_string());
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn filter_models_for_service(all_models: Vec<String>, service: &str) -> Vec<String> {
+    if service == "embed" {
+        let matched: Vec<String> = all_models
+            .iter()
+            .filter(|m| {
+                let lower = m.to_ascii_lowercase();
+                EMBED_INCLUDE_KEYWORDS.iter().any(|kw| lower.contains(kw))
+            })
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            matched
+        } else {
+            all_models
+        }
+    } else {
+        let filtered: Vec<String> = all_models
+            .into_iter()
+            .filter(|m| {
+                let lower = m.to_ascii_lowercase();
+                !TRANS_EXCLUDE_KEYWORDS.iter().any(|kw| lower.contains(kw))
+            })
+            .collect();
+        filtered
+    }
+}
+
+fn fetch_models_http(
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<String>, (Option<u16>, String)> {
+    let base = normalize_provider_base_url(base_url);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(8))
+        .build();
+
+    let call_url = |url: &str| -> Result<Vec<String>, (Option<u16>, String)> {
+        let mut req = agent.get(url).set("Accept", "application/json");
+        if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.set("Authorization", &format!("Bearer {key}"));
+        }
+        match req.call() {
+            Ok(resp) => {
+                let text = resp
+                    .into_string()
+                    .map_err(|e| (None, redact_secret(&format!("failed to read response: {e}"), api_key)))?;
+                let payload: Value = serde_json::from_str(&text)
+                    .map_err(|e| (None, redact_secret(&format!("invalid JSON response: {e}"), api_key)))?;
+                Ok(parse_model_ids_from_payload(&payload))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let body = resp.into_string().unwrap_or_default();
+                let msg = if code == 401 || code == 403 {
+                    format!("Authentication failed (HTTP {code})")
+                } else {
+                    let snippet = redact_secret(&body, api_key);
+                    if snippet.trim().is_empty() {
+                        format!("HTTP {code}")
+                    } else {
+                        format!("HTTP {code}: {snippet}")
+                    }
+                };
+                Err((Some(code), msg))
+            }
+            Err(ureq::Error::Transport(t)) => {
+                Err((None, redact_secret(&format!("connection failed: {t}"), api_key)))
+            }
+        }
+    };
+
+    let models_url = format!("{base}/models");
+    match call_url(&models_url) {
+        Ok(list) => Ok(list),
+        Err(first_err) => {
+            if is_ollama_like_url(&base) {
+                let tags_url = format!("{}/api/tags", ollama_origin(&base));
+                call_url(&tags_url).or(Err(first_err))
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+/// Unified provider bridge for live model discovery and connectivity testing.
+pub struct ProviderBridge;
+
+impl ProviderBridge {
+    /// Handle `native.provider.models`:
+    /// `{ base_url, service ("trans"|"embed"), api_key? }`.
+    pub fn handle_models(params: &Value) -> Value {
+        let started = Instant::now();
+        let service = params
+            .get("service")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "trans".to_string());
+        if !matches!(service.as_str(), "trans" | "embed") {
+            return pf_err(
+                "native.provider.models",
+                "VALIDATION_ERROR",
+                "service must be 'trans' or 'embed'",
+                json!({ "service": service }),
+                &[],
+            );
+        }
+        let base_url = params
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !validate_http_url_basic(base_url) {
+            return pf_err(
+                "native.provider.models",
+                "VALIDATION_ERROR",
+                "base_url must be a valid http(s) URL",
+                json!({ "service": service }),
+                &[],
+            );
+        }
+        let keyring_kind = if service == "embed" {
+            "embedding"
+        } else {
+            "trans"
+        };
+        let api_key = params
+            .get("api_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| auth_ops::read_secret(keyring_kind, None));
+
+        match fetch_models_http(base_url, api_key.as_deref()) {
+            Ok(all_models) => {
+                let models = filter_models_for_service(all_models, &service);
+                let total = models.len();
+                pf_ok(
+                    "native.provider.models",
+                    json!({
+                        "models": models,
+                        "total": total,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }),
+                )
+            }
+            Err((status, message)) => pf_err(
+                "native.provider.models",
+                "PROVIDER_UNREACHABLE",
+                &message,
+                json!({
+                    "service": service,
+                    "status": status,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                }),
+                &[],
+            ),
+        }
+    }
+
+    /// Handle `native.provider.test`:
+    /// `{ service ("trans"|"embed"|"ocr"|"easyscholar"), provider?, base_url?, model?, api_key? }`.
+    pub fn handle_test(vault: Option<&Path>, params: &Value) -> Value {
+        let service = params
+            .get("service")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(service.as_str(), "trans" | "embed" | "ocr" | "easyscholar") {
+            return pf_err(
+                "native.provider.test",
+                "VALIDATION_ERROR",
+                "service must be one of trans|embed|ocr|easyscholar",
+                json!({ "service": service }),
+                &[],
+            );
+        }
+
+        let started = Instant::now();
+        let override_key = params
+            .get("api_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        match service.as_str() {
+            "trans" | "embed" => {
+                let default_base = if service == "embed" {
+                    let configured = resolve_canonical_string(vault, "vector_db_api_base", "");
+                    if configured.is_empty() {
+                        "https://api.openai.com/v1".to_string()
+                    } else {
+                        configured
+                    }
+                } else {
+                    resolve_canonical_string(
+                        vault,
+                        "trans_base_url",
+                        "https://api.deepseek.com/v1",
+                    )
+                };
+                let base_url = params
+                    .get("base_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&default_base);
+                let provider = params
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if service == "embed"
+                    && (provider.eq_ignore_ascii_case("onnx_local")
+                        || base_url.starts_with("local://"))
+                {
+                    return pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": true,
+                            "latency_ms": started.elapsed().as_millis() as u64,
+                            "message": "Local embedding mode configured",
+                        }),
+                    );
+                }
+                if !validate_http_url_basic(base_url) {
+                    return pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": false,
+                            "latency_ms": 0,
+                            "message": "Invalid base URL (expected http:// or https://)",
+                        }),
+                    );
+                }
+                let keyring_kind = if service == "embed" {
+                    "embedding"
+                } else {
+                    "trans"
+                };
+                let api_key = override_key.or_else(|| auth_ops::read_secret(keyring_kind, None));
+                let req_model = params
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                match fetch_models_http(base_url, api_key.as_deref()) {
+                    Ok(models) => {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        let count = models.len();
+                        let message = match req_model {
+                            Some(m) if models.iter().any(|x| x == m) => {
+                                format!("Connected ({count} models; '{m}' available)")
+                            }
+                            Some(m) if count > 0 => {
+                                format!("Connected ({count} models; '{m}' not listed)")
+                            }
+                            _ => format!("Connected ({count} models)"),
+                        };
+                        pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": true,
+                                "latency_ms": latency_ms,
+                                "message": message,
+                                "model_count": count,
+                            }),
+                        )
+                    }
+                    Err((_status, msg)) => pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": false,
+                            "latency_ms": started.elapsed().as_millis() as u64,
+                            "message": msg,
+                        }),
+                    ),
+                }
+            }
+            "easyscholar" => {
+                let api_key = override_key.or_else(|| auth_ops::read_secret("easyscholar", None));
+                let Some(key) = api_key else {
+                    return pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": false,
+                            "latency_ms": 0,
+                            "message": "EasyScholar API key not configured",
+                        }),
+                    );
+                };
+                let url = format!(
+                    "https://www.easyscholar.cn/open/getPublicationRank?secretKey={}&publicationName=Nature",
+                    url_encode_query(&key)
+                );
+                let agent = ureq::AgentBuilder::new()
+                    .timeout(Duration::from_secs(8))
+                    .build();
+                match agent.get(&url).set("Accept", "application/json").call() {
+                    Ok(resp) => {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        let text = resp.into_string().unwrap_or_default();
+                        let parsed = serde_json::from_str::<Value>(&text).ok();
+                        let api_code = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("code"))
+                            .and_then(Value::as_i64);
+                        if api_code == Some(200) || api_code.is_none() {
+                            pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": true,
+                                    "latency_ms": latency_ms,
+                                    "message": "EasyScholar API connected",
+                                }),
+                            )
+                        } else {
+                            let api_msg = parsed
+                                .as_ref()
+                                .and_then(|v| v.get("msg").and_then(Value::as_str))
+                                .unwrap_or("API rejected key");
+                            pf_ok(
+                                "native.provider.test",
+                                json!({
+                                    "reachable": false,
+                                    "latency_ms": latency_ms,
+                                    "message": redact_secret(
+                                        &format!("EasyScholar error (code {:?}): {api_msg}", api_code),
+                                        Some(&key),
+                                    ),
+                                }),
+                            )
+                        }
+                    }
+                    Err(ureq::Error::Status(code, _)) => pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": false,
+                            "latency_ms": started.elapsed().as_millis() as u64,
+                            "message": format!("EasyScholar returned HTTP {code}"),
+                        }),
+                    ),
+                    Err(ureq::Error::Transport(t)) => pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": false,
+                            "latency_ms": started.elapsed().as_millis() as u64,
+                            "message": redact_secret(&format!("Connection failed: {t}"), Some(&key)),
+                        }),
+                    ),
+                }
+            }
+            "ocr" => {
+                let cfg_provider = resolve_canonical_string(vault, "ocr_provider", "paddleocr");
+                let provider = params
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(cfg_provider);
+                if provider == "native_pdf" {
+                    return pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": true,
+                            "latency_ms": 0,
+                            "message": "Native PDF extraction requires no remote endpoint",
+                        }),
+                    );
+                }
+                let default_url = resolve_canonical_string(
+                    vault,
+                    "paddleocr_job_url",
+                    "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs",
+                );
+                let endpoint = params
+                    .get("base_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&default_url);
+                if !validate_http_url_basic(endpoint) {
+                    return pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": false,
+                            "latency_ms": 0,
+                            "message": "Invalid OCR endpoint URL (expected http:// or https://)",
+                        }),
+                    );
+                }
+                let ocr_profile = resolve_canonical_string(vault, "ocr_profile", "default");
+                let api_key =
+                    override_key.or_else(|| auth_ops::read_secret("ocr", Some(&ocr_profile)));
+                let Some(token) = api_key else {
+                    return pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": false,
+                            "latency_ms": 0,
+                            "message": "OCR API token not configured",
+                        }),
+                    );
+                };
+                let ocr_model = params
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        resolve_canonical_string(vault, "paddleocr_model", "PaddleOCR-VL-1.6")
+                    });
+                let agent = ureq::AgentBuilder::new()
+                    .timeout(Duration::from_secs(8))
+                    .build();
+                let body = json!({ "model": ocr_model }).to_string();
+                let resp = agent
+                    .post(endpoint)
+                    .set("Authorization", &format!("Bearer {token}"))
+                    .set("Content-Type", "application/json")
+                    .send_string(&body);
+                let latency_ms = started.elapsed().as_millis() as u64;
+                match resp {
+                    Ok(r) => {
+                        let status = r.status();
+                        pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": status < 400,
+                                "latency_ms": latency_ms,
+                                "message": format!("OCR endpoint reachable (HTTP {status})"),
+                            }),
+                        )
+                    }
+                    Err(ureq::Error::Status(code, _)) => match code {
+                        400 => pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": true,
+                                "latency_ms": latency_ms,
+                                "message": "OCR endpoint reachable and token accepted (HTTP 400 on empty probe)",
+                            }),
+                        ),
+                        401 | 403 => pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": false,
+                                "latency_ms": latency_ms,
+                                "message": format!("Authentication failed (HTTP {code})"),
+                            }),
+                        ),
+                        _ => pf_ok(
+                            "native.provider.test",
+                            json!({
+                                "reachable": false,
+                                "latency_ms": latency_ms,
+                                "message": format!("OCR endpoint returned HTTP {code}"),
+                            }),
+                        ),
+                    },
+                    Err(ureq::Error::Transport(t)) => pf_ok(
+                        "native.provider.test",
+                        json!({
+                            "reachable": false,
+                            "latency_ms": latency_ms,
+                            "message": redact_secret(&format!("Connection failed: {t}"), Some(&token)),
+                        }),
+                    ),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -749,7 +3150,7 @@ mod tests {
 
     #[test]
     fn absent_binaries_return_graceful_unavailable_status() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::platform::env_test_lock();
         let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
         let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
         let old_path = env::var_os("PATH");
@@ -785,7 +3186,7 @@ mod tests {
 
     #[test]
     fn trans_layout_cache_fast_path_returns_without_spawning() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::platform::env_test_lock();
         let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
         let old_path = env::var_os("PATH");
         env::remove_var("PAPERFORGE_TRANS_BIN");
@@ -906,5 +3307,596 @@ mod tests {
 
         let non_object = "[1,2,3]\nplain log line\n";
         assert!(parse_last_jsonl_object(non_object.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn trans_pdf_cache_fast_path_and_missing_binary_error() {
+        let _g = crate::platform::env_test_lock();
+        let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
+        let old_path = env::var_os("PATH");
+        env::remove_var("PAPERFORGE_TRANS_BIN");
+        env::set_var("PATH", "");
+
+        let vault = make_temp_dir("trans_pdf_cache");
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "trans_target_lang": "zh"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (ocr_dir, canonical, _candidates) = trans_pdf_cache_paths(&vault, "PDFKEY01", "zh");
+        fs::create_dir_all(&ocr_dir).unwrap();
+        // Recompute canonical after ocr_dir exists -> <ocr_dir>/derived/translated.zh.pdf
+        let (_ocr2, canonical_ocr, _cand2) = trans_pdf_cache_paths(&vault, "PDFKEY01", "zh");
+        assert_eq!(canonical_ocr, ocr_dir.join("derived").join("translated.zh.pdf"));
+        assert!(canonical.ends_with("translated.zh.pdf"));
+
+        // Missing cache + missing binary -> graceful TRANS_UNAVAILABLE
+        let miss = TransBridge::handle_pdf(Some(&vault), &json!({ "paper_key": "PDFKEY01" }));
+        assert_eq!(miss["ok"], false);
+        assert_eq!(miss["error"]["code"], "TRANS_UNAVAILABLE");
+
+        // Tiny corrupt file (<= 100 bytes) is treated as a cache miss
+        fs::create_dir_all(canonical_ocr.parent().unwrap()).unwrap();
+        fs::write(&canonical_ocr, b"%PDF-tiny").unwrap();
+        let tiny = TransBridge::handle_pdf(Some(&vault), &json!({ "paper_key": "PDFKEY01" }));
+        assert_eq!(tiny["ok"], false);
+        assert_eq!(tiny["error"]["code"], "TRANS_UNAVAILABLE");
+
+        // Valid cached PDF (> 100 bytes) hits <1ms fast-path even with binary absent
+        let fake_pdf = format!("%PDF-1.4\n{}", "x".repeat(200));
+        fs::write(&canonical_ocr, fake_pdf.as_bytes()).unwrap();
+        let hit = TransBridge::handle_pdf(Some(&vault), &json!({ "paper_key": "PDFKEY01" }));
+        assert_eq!(hit["ok"], true, "{hit}");
+        assert_eq!(hit["data"]["cached"], true);
+        assert_eq!(hit["data"]["paper_key"], "PDFKEY01");
+        assert_eq!(hit["data"]["target_lang"], "zh");
+        assert_eq!(hit["data"]["size_bytes"], fake_pdf.len() as u64);
+        assert!(hit["data"]["elapsed_ms"].as_u64().unwrap_or(9999) < 1000);
+        assert_eq!(
+            PathBuf::from(hit["data"]["pdf_path"].as_str().unwrap()),
+            canonical_ocr
+        );
+
+        // Alternate legacy path <ocr_dir>/translated.zh.pdf also hits cache
+        let _ = fs::remove_file(&canonical_ocr);
+        let legacy_path = ocr_dir.join("translated.zh.pdf");
+        fs::write(&legacy_path, fake_pdf.as_bytes()).unwrap();
+        let legacy_hit =
+            TransBridge::handle_pdf(Some(&vault), &json!({ "paper_key": "PDFKEY01" }));
+        assert_eq!(legacy_hit["ok"], true, "{legacy_hit}");
+        assert_eq!(legacy_hit["data"]["cached"], true);
+        assert_eq!(
+            PathBuf::from(legacy_hit["data"]["pdf_path"].as_str().unwrap()),
+            legacy_path
+        );
+
+        // Force bypasses cache -> graceful TRANS_UNAVAILABLE when binary absent
+        let forced = TransBridge::handle_pdf(
+            Some(&vault),
+            &json!({ "paper_key": "PDFKEY01", "force": true }),
+        );
+        assert_eq!(forced["ok"], false);
+        assert_eq!(forced["error"]["code"], "TRANS_UNAVAILABLE");
+
+        // Rejects path traversal
+        let bad = TransBridge::handle_pdf(Some(&vault), &json!({ "paper_key": "../escape" }));
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["error"]["code"], "VALIDATION_ERROR");
+
+        if let Some(v) = old_trans {
+            env::set_var("PAPERFORGE_TRANS_BIN", v);
+        }
+        if let Some(v) = old_path {
+            env::set_var("PATH", v);
+        }
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn trans_paper_status_none_done_and_stale() {
+        let _g = crate::platform::env_test_lock();
+        let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
+        let old_path = env::var_os("PATH");
+        env::remove_var("PAPERFORGE_TRANS_BIN");
+        env::set_var("PATH", "");
+
+        let vault = make_temp_dir("trans_paper_status");
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "trans_target_lang": "zh"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let src_pdf = vault.join("paper.pdf");
+        fs::write(&src_pdf, b"%PDF-1.4\nhello scheme A").unwrap();
+        let actual_sha = crate::board_ops::stream_sha256_hex(&src_pdf).unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+
+        // 1. No cache -> status == "none"
+        let s_none = TransBridge::handle_paper_status(
+            &daemon,
+            Some(&vault),
+            &json!({ "paper_key": "STAT01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(s_none["ok"], true, "{s_none}");
+        assert_eq!(s_none["data"]["status"], "none");
+        assert_eq!(s_none["data"]["cache_bytes"], 0);
+        assert_eq!(s_none["data"]["has_trans_bin"], false);
+        assert!(s_none["data"]["has_api_key"].is_boolean());
+
+        // 2. Matching SHA-256 cache -> status == "done"
+        let (ocr_dir, _, _) = trans_cache_json_paths(&vault, "STAT01", "zh");
+        fs::create_dir_all(ocr_dir.join("derived")).unwrap();
+        let cache_path = ocr_dir.join("derived").join("trans-cache.zh.json");
+        let cache_ok = json!({
+            "schema_version": 1,
+            "source_pdf_sha256": actual_sha,
+            "target_lang": "zh",
+            "model": "mock",
+            "entries": { "h1": "译文" }
+        });
+        fs::write(&cache_path, serde_json::to_vec(&cache_ok).unwrap()).unwrap();
+
+        let s_done = TransBridge::handle_paper_status(
+            &daemon,
+            Some(&vault),
+            &json!({ "paper_key": "STAT01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(s_done["ok"], true, "{s_done}");
+        assert_eq!(s_done["data"]["status"], "done");
+        assert!(s_done["data"]["cache_bytes"].as_u64().unwrap_or(0) > 20);
+        assert_eq!(
+            PathBuf::from(s_done["data"]["cache_path"].as_str().unwrap()),
+            cache_path
+        );
+
+        // 3. Mismatched SHA-256 cache -> status == "stale"
+        let cache_stale = json!({
+            "schema_version": 1,
+            "source_pdf_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "target_lang": "zh",
+            "model": "mock",
+            "entries": { "h1": "旧译文" }
+        });
+        fs::write(&cache_path, serde_json::to_vec(&cache_stale).unwrap()).unwrap();
+
+        let s_stale = TransBridge::handle_paper_status(
+            &daemon,
+            Some(&vault),
+            &json!({ "paper_key": "STAT01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(s_stale["ok"], true, "{s_stale}");
+        assert_eq!(s_stale["data"]["status"], "stale");
+
+        if let Some(v) = old_trans {
+            env::set_var("PAPERFORGE_TRANS_BIN", v);
+        }
+        if let Some(v) = old_path {
+            env::set_var("PATH", v);
+        }
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn trans_render_not_translated_and_in_memory_zero_disk_writes() {
+        let _g = crate::platform::env_test_lock();
+        let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
+        let old_path = env::var_os("PATH");
+        env::remove_var("PAPERFORGE_TRANS_BIN");
+        env::set_var("PATH", "");
+
+        let vault = make_temp_dir("trans_render");
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "trans_target_lang": "zh"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let src_pdf = vault.join("paper.pdf");
+        fs::write(&src_pdf, b"%PDF-1.4\nsource").unwrap();
+
+        // 1. Uncached -> clean trans.not_translated error with status: "none"
+        let missing = TransBridge::handle_render(
+            Some(&vault),
+            &json!({ "paper_key": "REND01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["error"]["code"], "trans.not_translated");
+        assert_eq!(missing["error"]["details"]["status"], "none");
+
+        // 2. Cached + fake companion binary emitting %PDF- bytes on stdout -> zero disk writes
+        let (ocr_dir, _, _) = trans_cache_json_paths(&vault, "REND01", "zh");
+        let derived_dir = ocr_dir.join("derived");
+        fs::create_dir_all(&derived_dir).unwrap();
+        let cache_path = derived_dir.join("trans-cache.zh.json");
+        fs::write(
+            &cache_path,
+            br#"{"schema_version":1,"source_pdf_sha256":"","target_lang":"zh","entries":{"a":"b"}}"#,
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        {
+            let fake_bin = vault.join("fake_trans_render.cmd");
+            fs::write(&fake_bin, "@echo off\r\necho %%PDF-1.4-INRAM\r\nexit /b 0\r\n").unwrap();
+            env::set_var("PAPERFORGE_TRANS_BIN", &fake_bin);
+
+            let ok = TransBridge::handle_render(
+                Some(&vault),
+                &json!({ "paper_key": "REND01", "pdf_path": src_pdf.to_string_lossy() }),
+            );
+            assert_eq!(ok["ok"], true, "{ok}");
+            assert_eq!(ok["data"]["source"], "in_memory_render");
+            assert_eq!(ok["data"]["paper_key"], "REND01");
+            assert_eq!(ok["data"]["target_lang"], "zh");
+            let b64 = ok["data"]["pdf_base64"].as_str().unwrap();
+            assert!(b64.starts_with("JVBERi0")); // base64("%PDF-")
+            assert!(ok["data"]["bytes"].as_u64().unwrap_or(0) >= 10);
+            assert!(ok["data"]["cache_bytes"].as_u64().unwrap_or(0) > 20);
+
+            // Ensure ZERO translated PDF or extra files were written inside derived_dir
+            let entries: Vec<String> = fs::read_dir(&derived_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["trans-cache.zh.json".to_string()]);
+        }
+
+        if let Some(v) = old_trans {
+            env::set_var("PAPERFORGE_TRANS_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_TRANS_BIN");
+        }
+        if let Some(v) = old_path {
+            env::set_var("PATH", v);
+        }
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn trans_provider_mapping_and_font_preset_validation() {
+        assert_eq!(map_trans_cli_provider("deepseek", Some("https://api.deepseek.com/v1")), "openai");
+        assert_eq!(map_trans_cli_provider("siliconflow", Some("https://api.siliconflow.cn/v1")), "openai");
+        assert_eq!(map_trans_cli_provider("dashscope", None), "openai");
+        assert_eq!(map_trans_cli_provider("zhipu", None), "openai");
+        assert_eq!(map_trans_cli_provider("openrouter", None), "openai");
+        assert_eq!(map_trans_cli_provider("custom", Some("http://localhost:11434/v1")), "ollama");
+        assert_eq!(map_trans_cli_provider("ollama", None), "ollama");
+        assert_eq!(map_trans_cli_provider("mock", None), "mock");
+
+        for valid in ["medium_serif", "editorial_serif", "classic_song", "modern_sans"] {
+            assert!(is_valid_trans_font_preset(valid), "expected valid: {valid}");
+        }
+        assert!(!is_valid_trans_font_preset("comic_sans"));
+        assert!(!is_valid_trans_font_preset(""));
+    }
+
+    #[test]
+    fn provider_models_and_test_with_mock_http_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().unwrap();
+        let secret = "sk-test-super-secret-999";
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let has_auth = req_str
+                    .to_ascii_lowercase()
+                    .contains(&format!("authorization: bearer {secret}").to_ascii_lowercase());
+
+                let (status, body) = if first_line.starts_with("GET /v1/models ") {
+                    if !has_auth {
+                        (
+                            "401 Unauthorized",
+                            r#"{"error":{"message":"bad key sk-test-super-secret-999"}}"#,
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"data":[
+                                {"id":"deepseek-chat"},
+                                {"id":"gpt-4o-mini"},
+                                {"id":"text-embedding-3-small"},
+                                {"id":"BAAI/bge-m3"},
+                                {"id":"whisper-1"},
+                                {"id":"tts-1"},
+                                {"id":"dall-e-3"},
+                                {"id":"qwen3-embedding-8b"}
+                            ]}"#,
+                        )
+                    }
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let base_url = format!("http://{addr}/v1");
+
+        // 1. trans models excludes embed/bge/whisper/tts/dall-e
+        let trans_res = ProviderBridge::handle_models(&json!({
+            "base_url": base_url,
+            "service": "trans",
+            "api_key": secret,
+        }));
+        assert_eq!(trans_res["ok"], true, "{trans_res}");
+        let tmodels: Vec<&str> = trans_res["data"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(tmodels, vec!["deepseek-chat", "gpt-4o-mini"]);
+        assert_eq!(trans_res["data"]["total"], 2);
+        assert!(!trans_res.to_string().contains(secret));
+
+        // 2. embed models prioritizes/filters embedding models
+        let embed_res = ProviderBridge::handle_models(&json!({
+            "base_url": base_url,
+            "service": "embed",
+            "api_key": secret,
+        }));
+        assert_eq!(embed_res["ok"], true, "{embed_res}");
+        let emodels: Vec<&str> = embed_res["data"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            emodels,
+            vec!["BAAI/bge-m3", "qwen3-embedding-8b", "text-embedding-3-small"]
+        );
+
+        // 3. provider.test reachable == true with model_count
+        let test_ok = ProviderBridge::handle_test(
+            None,
+            &json!({
+                "service": "trans",
+                "base_url": base_url,
+                "model": "deepseek-chat",
+                "api_key": secret,
+            }),
+        );
+        assert_eq!(test_ok["ok"], true, "{test_ok}");
+        assert_eq!(test_ok["data"]["reachable"], true);
+        assert_eq!(test_ok["data"]["model_count"], 8);
+        assert!(test_ok["data"]["message"].as_str().unwrap().contains("deepseek-chat"));
+        assert!(!test_ok.to_string().contains(secret));
+
+        // 4. provider.test auth fail never leaks secret
+        let test_401 = ProviderBridge::handle_test(
+            None,
+            &json!({
+                "service": "trans",
+                "base_url": base_url,
+                "api_key": "wrong-key",
+            }),
+        );
+        assert_eq!(test_401["ok"], true, "{test_401}");
+        assert_eq!(test_401["data"]["reachable"], false);
+        assert!(test_401["data"]["message"].as_str().unwrap().contains("401"));
+        assert!(!test_401.to_string().contains(secret));
+
+        // 5. EasyScholar missing key + OCR native_pdf
+        let es_missing = ProviderBridge::handle_test(None, &json!({ "service": "easyscholar" }));
+        assert_eq!(es_missing["ok"], true);
+        assert_eq!(es_missing["data"]["reachable"], false);
+
+        let ocr_native = ProviderBridge::handle_test(
+            None,
+            &json!({ "service": "ocr", "provider": "native_pdf" }),
+        );
+        assert_eq!(ocr_native["ok"], true);
+        assert_eq!(ocr_native["data"]["reachable"], true);
+
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn fetch_schools_configure_and_diagnostics_roundtrip() {
+        let _g = crate::platform::env_test_lock();
+        let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
+        let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
+        let old_path = env::var_os("PATH");
+
+        let root = make_temp_dir("fetch_cfg_diag");
+        let data_dir = root.join("fetch-data");
+        env::set_var("PAPERFORGE_FETCH_DATA_DIR", &data_dir);
+        env::remove_var("PAPERFORGE_FETCH_BIN");
+        env::set_var("PATH", "");
+
+        // Clear cache so this test loads fresh
+        {
+            let mut c = SCHOOLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            *c = None;
+        }
+
+        // Absent binary -> graceful diagnostics
+        let diag_absent = FetchBridge::handle_diagnostics();
+        assert_eq!(diag_absent["ok"], true);
+        assert_eq!(diag_absent["data"]["available"], false);
+        assert_eq!(diag_absent["data"]["network_mode"], "oa_only");
+
+        // Configure writes config.env cleanly without echoing secrets
+        let cfg_res = FetchBridge::handle_configure(&json!({
+            "school_id": "zju",
+            "school_name": "Zhejiang University",
+            "institution_mode": "webvpn",
+            "webvpn_base": "https://webvpn.zju.edu.cn/",
+            "webvpn_kind": "wrd",
+            "network_proxy": "http://127.0.0.1:7890",
+            "unpaywall_email": "me@example.edu",
+            "elsevier_api_key": "els-secret-token-xyz",
+        }));
+        assert_eq!(cfg_res["ok"], true, "{cfg_res}");
+        assert!(!cfg_res.to_string().contains("els-secret-token-xyz"));
+        assert_eq!(cfg_res["data"]["configured_keys"]["elsevier"], true);
+        assert_eq!(cfg_res["data"]["configured_keys"]["openalex"], false);
+
+        // Diagnostics reflects persisted config.env without leaking API key
+        let diag_after = FetchBridge::handle_diagnostics();
+        assert_eq!(diag_after["ok"], true, "{diag_after}");
+        assert_eq!(diag_after["data"]["network_mode"], "proxy");
+        assert_eq!(diag_after["data"]["school_id"], "zju");
+        assert_eq!(diag_after["data"]["institution_mode"], "webvpn");
+        assert_eq!(diag_after["data"]["webvpn_base"], "https://webvpn.zju.edu.cn");
+        assert_eq!(diag_after["data"]["proxy_url"], "http://127.0.0.1:7890");
+        assert_eq!(diag_after["data"]["unpaywall_email"], "me@example.edu");
+        assert_eq!(diag_after["data"]["configured_keys"]["elsevier"], true);
+        assert!(!diag_after.to_string().contains("els-secret-token-xyz"));
+
+        // Invalid institution_mode rejected
+        let bad_mode = FetchBridge::handle_configure(&json!({ "institution_mode": "magic" }));
+        assert_eq!(bad_mode["ok"], false);
+        assert_eq!(bad_mode["error"]["code"], "VALIDATION_ERROR");
+
+        // Login validation rejects bad kind and missing publisher URL
+        let bad_login = FetchBridge::handle_login(&json!({ "kind": "unknown" }));
+        assert_eq!(bad_login["ok"], false);
+        let bad_pub = FetchBridge::handle_login(&json!({ "kind": "publisher" }));
+        assert_eq!(bad_pub["ok"], false);
+
+        #[cfg(windows)]
+        {
+            let fake_fetch = root.join("fake_fetch.cmd");
+            let script = "@echo off\r\n\
+                if \"%1\"==\"schools\" (\r\n\
+                  echo [{\"id\":\"zju\",\"name\":\"Zhejiang University\",\"chinese_name\":\"浙江大学\",\"kind\":\"wrd\",\"webvpn_base\":\"https://webvpn.zju.edu.cn\",\"aliases\":[\"zju\",\"浙大\"]}]\r\n\
+                  exit /b 0\r\n\
+                )\r\n\
+                exit /b 0\r\n";
+            fs::write(&fake_fetch, script).unwrap();
+            env::set_var("PAPERFORGE_FETCH_BIN", &fake_fetch);
+
+            let s1 = FetchBridge::handle_schools(&json!({ "refresh": true }));
+            assert_eq!(s1["ok"], true, "{s1}");
+            assert_eq!(s1["data"]["cached"], false);
+            assert_eq!(s1["data"]["schools"][0]["id"], "zju");
+            assert_eq!(s1["data"]["schools"][0]["kind"], "wrd");
+
+            // Second call hits in-memory cache
+            let s2 = FetchBridge::handle_schools(&json!({}));
+            assert_eq!(s2["ok"], true, "{s2}");
+            assert_eq!(s2["data"]["cached"], true);
+            assert_eq!(s2["data"]["schools"].as_array().unwrap().len(), 1);
+        }
+
+        // Clear cache so we don't pollute other tests
+        {
+            let mut c = SCHOOLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            *c = None;
+        }
+        if let Some(v) = old_fetch {
+            env::set_var("PAPERFORGE_FETCH_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_BIN");
+        }
+        if let Some(v) = old_data {
+            env::set_var("PAPERFORGE_FETCH_DATA_DIR", v);
+        } else {
+            env::remove_var("PAPERFORGE_FETCH_DATA_DIR");
+        }
+        if let Some(v) = old_path {
+            env::set_var("PATH", v);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trans_render_forwards_font_preset_flag() {
+        let _g = crate::platform::env_test_lock();
+        let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
+        let old_path = env::var_os("PATH");
+
+        let vault = make_temp_dir("trans_render_preset");
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "trans_target_lang": "zh",
+                "trans_font_preset": "editorial_serif"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let src_pdf = vault.join("paper.pdf");
+        fs::write(&src_pdf, b"%PDF-1.4\nsource").unwrap();
+
+        let (ocr_dir, _, _) = trans_cache_json_paths(&vault, "PRESET01", "zh");
+        let derived_dir = ocr_dir.join("derived");
+        fs::create_dir_all(&derived_dir).unwrap();
+        fs::write(
+            derived_dir.join("trans-cache.zh.json"),
+            br#"{"schema_version":1,"source_pdf_sha256":"","target_lang":"zh","entries":{"a":"b"}}"#,
+        )
+        .unwrap();
+
+        let args_log = vault.join("args.txt");
+        let fake_bin = vault.join("fake_trans_args.cmd");
+        fs::write(
+            &fake_bin,
+            format!(
+                "@echo off\r\n> \"{}\" echo %*\r\necho %%PDF-1.4-PRESET\r\nexit /b 0\r\n",
+                args_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        env::set_var("PAPERFORGE_TRANS_BIN", &fake_bin);
+        env::set_var("PATH", "");
+
+        let ok = TransBridge::handle_render(
+            Some(&vault),
+            &json!({ "paper_key": "PRESET01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(ok["ok"], true, "{ok}");
+        let captured = fs::read_to_string(&args_log).unwrap();
+        assert!(
+            captured.contains("--font-preset editorial_serif"),
+            "expected --font-preset editorial_serif in: {captured}"
+        );
+
+        if let Some(v) = old_trans {
+            env::set_var("PAPERFORGE_TRANS_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_TRANS_BIN");
+        }
+        if let Some(v) = old_path {
+            env::set_var("PATH", v);
+        }
+        let _ = fs::remove_dir_all(&vault);
     }
 }

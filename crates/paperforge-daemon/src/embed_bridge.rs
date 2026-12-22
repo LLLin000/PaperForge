@@ -1037,6 +1037,7 @@ mod tests {
 
     #[test]
     fn warm_stdio_roundtrip_reuses_pid_and_respawns_after_crash() {
+        let _env_guard = crate::platform::env_test_lock();
         let Some(py) = find_python() else {
             eprintln!("skipping warm stdio mock test: python not found");
             return;
@@ -1216,6 +1217,7 @@ for line in sys.stdin:
 
     #[test]
     fn sync_vault_units_streams_bounded_batches_to_embed_db() {
+        let _env_guard = crate::platform::env_test_lock();
         let Some(py) = find_python() else {
             eprintln!("skipping sync_vault_units test: python not found");
             return;

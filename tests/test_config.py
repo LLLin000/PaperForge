@@ -74,6 +74,7 @@ def test_field_specs_cover_documented_fields():
         "zotero_selected_collections", "journal_metrics_mode",
         "ocr_provider", "mineru_ocr_mode",
         "trans_default_view", "trans_target_lang",
+        "trans_provider", "trans_base_url", "trans_model", "trans_font_preset",
         "fetch_default_collection", "fetch_unpaywall_email",
     }
     assert set(FIELD_BY_KEY) == expected

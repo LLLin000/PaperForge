@@ -10,6 +10,7 @@ import {
   Modal,
   Setting,
   App,
+  MarkdownView,
   TFile,
   WorkspaceLeaf,
   requestUrl,
@@ -96,8 +97,18 @@ import {
 import { orchestrateFromSync } from "./services/next-actions-bridge";
 import { PaperForgeStatusView } from "./views/dashboard";
 import { PaperForgeBasesView } from "./views/paperforge-base-view";
-import { PaperForgeFloatingOrb } from "./views/floating-orb";
-import { PaperForgeQuickSwitcherModal } from "./views/quick-switcher";
+import {
+  PaperForgeFloatingOrb,
+  type OrbCitationItem,
+  type OrbContextMode,
+  type OrbToolboxBridge,
+} from "./views/floating-orb";
+import {
+  PaperForgeQuickSwitcherModal,
+  formatCitationToken,
+  formatPaperCitation,
+  scorePaperQuickMatch,
+} from "./views/quick-switcher";
 import { openVaultFileSafely } from "./views/paper-interactions";
 import { PaperForgeCitationSuggest } from "./views/citation-suggest";
 import { PaperForgeGalleryView } from "./views/ui-gallery";
@@ -2818,7 +2829,10 @@ export default class PaperForgePlugin extends Plugin {
       onLayoutReady?: (cb: () => void) => void;
     };
     if (typeof ws?.onLayoutReady === "function") {
-      ws.onLayoutReady(scheduleDeferredStartup);
+      ws.onLayoutReady(() => {
+        this._mountFloatingOrb();
+        scheduleDeferredStartup();
+      });
     } else {
       scheduleDeferredStartup();
     }
@@ -5170,10 +5184,225 @@ export default class PaperForgePlugin extends Plugin {
     }
   }
 
+  private _getOrbContextMode(): OrbContextMode {
+    try {
+      const ws = this.app?.workspace as
+        | {
+            getActiveViewOfType?: (t: unknown) => unknown;
+            getActiveFile?: () => { path?: string; extension?: string } | null;
+            activeLeaf?: {
+              view?: {
+                getViewType?: () => string;
+                file?: { path?: string; extension?: string } | null;
+              };
+            };
+            getMostRecentLeaf?: () => {
+              view?: {
+                getViewType?: () => string;
+                file?: { path?: string; extension?: string } | null;
+              };
+            } | null;
+          }
+        | undefined;
+      if (ws?.getActiveViewOfType?.(PaperForgePdfView as any)) {
+        return "pdf";
+      }
+      const activeLeaf = ws?.activeLeaf ?? ws?.getMostRecentLeaf?.() ?? null;
+      const viewType = String(
+        activeLeaf?.view?.getViewType?.() ?? ""
+      ).toLowerCase();
+      const activeFile =
+        ws?.getActiveFile?.() ?? activeLeaf?.view?.file ?? null;
+      const ext = String(activeFile?.extension ?? "").toLowerCase();
+      const filePath = String(activeFile?.path ?? "");
+      if (
+        viewType === VIEW_TYPE_PF_BASE_TABLE.toLowerCase() ||
+        viewType === "bases" ||
+        ext === "base" ||
+        filePath.toLowerCase().endsWith(".base")
+      ) {
+        return "library";
+      }
+      if (filePath && this._resolvePaperByPath(filePath)) {
+        return "paper_note";
+      }
+      if (filePath && ext === "md") {
+        const af = this.app.vault.getAbstractFileByPath?.(
+          filePath
+        ) as TFile | null;
+        const fm = af
+          ? (this.app.metadataCache?.getFileCache?.(af)?.frontmatter as
+              | Record<string, unknown>
+              | undefined)
+          : undefined;
+        const fmKey = String(
+          fm?.zotero_key ?? fm?.paperforge_key ?? fm?.pf_key ?? ""
+        ).trim();
+        if (fmKey) return "paper_note";
+      }
+    } catch {
+      // Safe fallback
+    }
+    return "writing";
+  }
+
+  private _buildOrbToolboxBridge(): OrbToolboxBridge {
+    const getPdfView = (): PaperForgePdfView | null => {
+      const ws = this.app?.workspace as
+        | { getActiveViewOfType?: (t: unknown) => PaperForgePdfView | null }
+        | undefined;
+      return ws?.getActiveViewOfType?.(PaperForgePdfView as any) ?? null;
+    };
+    const copyText = async (text: string): Promise<boolean> => {
+      try {
+        if (
+          typeof navigator !== "undefined" &&
+          typeof navigator.clipboard?.writeText === "function"
+        ) {
+          await navigator.clipboard.writeText(text);
+          new Notice(
+            t("nav_close") === "关闭"
+              ? "已复制到剪贴板"
+              : "Copied to clipboard",
+            2200
+          );
+          return true;
+        }
+      } catch {
+        // Fallback below
+      }
+      return false;
+    };
+    return {
+      syncZotero: () => this.triggerManualSync(),
+      backfillEmbeddings: () => this.resumeEmbedBuild(),
+      openLiteratureBase: () => this.openLiteratureBase(),
+      openHealthCheck: () => this.openOcrDiagnostic(),
+      openSettings: () => this.openSettingsControlCenter(),
+      getReaderAppearance: () => {
+        const pv = getPdfView();
+        if (!pv) return null;
+        return {
+          theme: pv.getReadingTheme(),
+          fitWidth: pv.getFitWidth(),
+          scale: pv.getScale(),
+          setTheme: (theme) => pv.setReadingTheme(theme),
+          setFitWidth: () => pv.setFitWidth(true),
+          resetZoom: () => pv.resetZoom(),
+          openCompanionNote: () => pv.openCompanionNote(),
+        };
+      },
+      getActivePaper: () => {
+        const pv = getPdfView();
+        const rows = this._baseSnapshotCache?.rows ?? {};
+        if (pv) {
+          const info = pv.getPaperInfo();
+          const row = info.key ? rows[info.key] : undefined;
+          return {
+            key: info.key,
+            title: info.title || row?.title,
+            citekey: row?.citation_key || undefined,
+            notePath: info.notePath || row?.main_note_path || undefined,
+            pdfAvailable: true,
+          };
+        }
+        const ctx = this._resolveActivePaperKey();
+        if (!ctx?.key) return null;
+        const row = rows[ctx.key];
+        return {
+          key: ctx.key,
+          title: row?.title,
+          citekey: row?.citation_key || undefined,
+          notePath: ctx.notePath || row?.main_note_path || undefined,
+          pdfAvailable: Boolean(row?.has_pdf),
+        };
+      },
+      copyText,
+      openCompanionNote: (paper) => {
+        const pv = getPdfView();
+        if (pv) {
+          void pv.openCompanionNote();
+          return;
+        }
+        void openVaultFileSafely(this.app, {
+          filePath: paper.notePath,
+          zoteroKey: paper.key,
+          mod: "split",
+        });
+      },
+      openPaperPdf: (paper) =>
+        this.openPaperSplitReading(paper.key, paper.notePath),
+      runPaperIndexOrOcr: (paper) => {
+        if (!paper.key) return;
+        const row = this._baseSnapshotCache?.rows?.[paper.key];
+        if (row?.ocr_status === "done") {
+          void this.requestIndexRun({ kind: "papers", keys: [paper.key] });
+        } else {
+          void this.requestOcrRun({ kind: "papers", keys: [paper.key] });
+        }
+      },
+      searchCitations: async (query: string): Promise<OrbCitationItem[]> => {
+        if (!this._baseSnapshotCache?.rows) {
+          await this.refreshBaseSnapshot().catch(() => null);
+        }
+        const rows = Object.values(this._baseSnapshotCache?.rows ?? {});
+        const scored = rows
+          .map((row) => ({
+            row,
+            score: scorePaperQuickMatch(row, query),
+          }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 8);
+        return scored.map(({ row }) => ({
+          key: row.zotero_key,
+          title: row.title || row.zotero_key,
+          firstAuthor: row.first_author || undefined,
+          year: row.year || undefined,
+          citekey: row.citation_key || undefined,
+          notePath: row.main_note_path || undefined,
+        }));
+      },
+      insertCitation: async (
+        item: OrbCitationItem,
+        format: "wikilink" | "citekey"
+      ): Promise<boolean> => {
+        const row = this._baseSnapshotCache?.rows?.[item.key] ?? {
+          zotero_key: item.key,
+          title: item.title,
+          citation_key: item.citekey,
+          main_note_path: item.notePath,
+        };
+        const text =
+          format === "wikilink"
+            ? formatPaperCitation(row as any)
+            : formatCitationToken(row as any);
+        try {
+          const mdView = this.app.workspace.getActiveViewOfType?.(
+            MarkdownView
+          ) as MarkdownView | null;
+          if (
+            mdView?.editor &&
+            typeof mdView.editor.replaceSelection === "function"
+          ) {
+            mdView.editor.replaceSelection(text);
+            return true;
+          }
+        } catch {
+          // Fall back to clipboard
+        }
+        return copyText(text);
+      },
+    };
+  }
+
   private _syncFloatingOrb(
     tasks?: ActiveBackgroundTask[],
     alerts?: Array<{ level: string }>
   ): void {
+    if (!this._floatingOrb || !this._floatingOrb.getElement()?.isConnected) {
+      this._mountFloatingOrb();
+    }
     if (!this._floatingOrb) return;
     const activeTasks =
       tasks ?? (this._daemonJobs ? this.getActiveBackgroundTasks() : []);
@@ -5185,117 +5414,149 @@ export default class PaperForgePlugin extends Plugin {
     const paperCount = this._baseSnapshotCache?.rows
       ? Object.keys(this._baseSnapshotCache.rows).length
       : null;
+    const contextMode = this._getOrbContextMode();
     this._floatingOrb.update({
       tasks: activeTasks,
       paperCount,
       hasAttention: notices.some((n) => n.level === "warning"),
       hasError: notices.some((n) => n.level === "error"),
-      isPdfViewActive: this._isPdfViewActive(),
+      isPdfViewActive: contextMode === "pdf",
+      contextMode,
     });
   }
 
   private _mountFloatingOrb(): void {
-    if (this._floatingOrb) return;
     if (typeof document === "undefined" || !document.body) return;
-    const container =
-      document.body.querySelector<HTMLElement>(".workspace") ?? document.body;
+    if (this._floatingOrb) {
+      if (this._floatingOrb.getElement()?.isConnected) return;
+      this._floatingOrb.destroy();
+      this._floatingOrb = null;
+    }
+    const container = document.body;
     const readStr = (key: string): string => {
       const raw = (this.settings as unknown as Record<string, unknown>)?.[key];
       return typeof raw === "string" ? raw.trim() : "";
     };
-    this._floatingOrb = new PaperForgeFloatingOrb({
-      container,
-      isZh: () => t("nav_close") === "关闭",
-      getClient: () => this.getClient(),
-      getPaperCount: () =>
-        this._baseSnapshotCache?.rows
-          ? Object.keys(this._baseSnapshotCache.rows).length
-          : null,
-      getTasks: () => (this._daemonJobs ? this.getActiveBackgroundTasks() : []),
-      hasAttention: () =>
-        (this._recentDaemonNotices ?? []).some((n) => n.level === "warning"),
-      hasError: () =>
-        (this._recentDaemonNotices ?? []).some((n) => n.level === "error"),
-      isPdfViewActive: () => this._isPdfViewActive(),
-      getDefaultCollection: () => readStr("fetch_default_collection"),
-      onOpenSearch: () => {
-        new PaperForgeQuickSwitcherModal(this.app, this, "open").open();
-      },
-      onOpenPaper: (docId, opts) => {
-        void this.openPaperSplitReading(
-          docId,
-          undefined,
-          typeof opts?.page === "number" && opts.page > 0
-            ? { page: opts.page }
-            : undefined
-        );
-      },
-      onToggleBilingual: () => {
-        const ws = this.app?.workspace as
-          | { getActiveViewOfType?: (t: unknown) => PaperForgePdfView | null }
-          | undefined;
-        const pdfView = ws?.getActiveViewOfType?.(PaperForgePdfView as any);
-        if (!pdfView) return;
-        const current = pdfView.getLiveTransMode?.() ?? "original";
-        const configured = readStr("trans_default_view");
-        const fallbackMode =
-          configured === "overlay" ||
-          configured === "bilingual" ||
-          configured === "side_by_side"
-            ? configured
-            : "bilingual";
-        pdfView.setLiveTransMode?.(
-          current === "original" ? fallbackMode : "original"
-        );
-      },
-      onSyncNow: () => {
-        this.triggerManualSync();
-      },
-      onPauseAll: () => {
-        void this.pauseAllBackgroundTasks();
-      },
-      onPauseOcr: (jid) => {
-        this._cancelOcrBackgroundTask({
-          kind: "ocr",
-          label: t("activity_ocr") || "Parsing fulltext",
-          jobId: jid || undefined,
-        }).catch((e) => {
-          console.warn("PaperForge OCR cancel failed:", e);
-          new Notice(t("activity_pause_failed"));
-        });
-      },
-      onResumeEmbed: () => {
-        void this.resumeEmbedBuild();
-      },
-      onRepairOcr: () => {
-        void this.triggerLocalOcrRepair();
-      },
-      onOpenCompanion: () => {
-        void PaperForgeStatusView.open(this as any);
-      },
-      onOpenHub: () => {
-        void this.openLiteratureBase();
-      },
-      onOpenSettings: (moduleId) => {
-        if (moduleId) {
-          this.openModuleSettings(moduleId);
-        } else {
-          this.openSettingsControlCenter();
-        }
-      },
-      onFetchComplete: () => {
-        void this.refreshBaseSnapshot().catch(() => undefined);
-      },
-      onSaveDefaultCollection: (col) => {
-        (this.settings as unknown as Record<string, unknown>)[
-          "fetch_default_collection"
-        ] = col;
-        void this.saveSettings().catch(() => undefined);
-        void this.getClient()
-          ?.configSet?.("fetch_default_collection", col)
-          .catch(() => undefined);
-      },
-    });
+    try {
+      this._floatingOrb = new PaperForgeFloatingOrb({
+        container,
+        isZh: () => t("nav_close") === "关闭",
+        getClient: () => this.getClient(),
+        getPaperCount: () =>
+          this._baseSnapshotCache?.rows
+            ? Object.keys(this._baseSnapshotCache.rows).length
+            : null,
+        getTasks: () =>
+          this._daemonJobs ? this.getActiveBackgroundTasks() : [],
+        hasAttention: () =>
+          (this._recentDaemonNotices ?? []).some((n) => n.level === "warning"),
+        hasError: () =>
+          (this._recentDaemonNotices ?? []).some((n) => n.level === "error"),
+        isPdfViewActive: () => this._isPdfViewActive(),
+        getContextMode: () => this._getOrbContextMode(),
+        getToolboxBridge: () => this._buildOrbToolboxBridge(),
+        getDefaultCollection: () => readStr("fetch_default_collection"),
+        getZoteroDataDir: () => readStr("zotero_data_dir"),
+        getSearchItems: () =>
+          Object.values(this._baseSnapshotCache?.rows ?? {})
+            .slice(0, 200)
+            .map((row) => ({
+              key: row.zotero_key,
+              title: row.title || row.zotero_key,
+              firstAuthor: row.first_author || undefined,
+              year: row.year || undefined,
+              journal: row.journal || undefined,
+              citekey: row.citation_key || undefined,
+              notePath: row.main_note_path || undefined,
+              hasPdf: Boolean(row.has_pdf),
+              badge: row.year || undefined,
+            })),
+        onOpenPaper: (docId, opts) => {
+          const row = this._baseSnapshotCache?.rows?.[docId];
+          const pageOpts =
+            typeof opts?.page === "number" && opts.page > 0
+              ? { page: opts.page }
+              : undefined;
+          const target = opts?.target ?? (pageOpts ? "split" : "note");
+          if (target === "pdf") {
+            void this.openPaperPdf(docId, pageOpts);
+          } else if (target === "split") {
+            void this.openPaperSplitReading(
+              docId,
+              row?.main_note_path || undefined,
+              pageOpts
+            );
+          } else {
+            void openVaultFileSafely(this.app, {
+              filePath: row?.main_note_path || null,
+              zoteroKey: docId,
+              mod: false,
+            });
+          }
+        },
+        getTranslationBridge: () => {
+          const ws = this.app?.workspace as
+            | { getActiveViewOfType?: (t: unknown) => PaperForgePdfView | null }
+            | undefined;
+          return (
+            ws
+              ?.getActiveViewOfType?.(PaperForgePdfView as any)
+              ?.getTranslationSnapshot?.() ?? null
+          );
+        },
+        onSyncNow: () => {
+          this.triggerManualSync();
+        },
+        onPauseAll: () => {
+          void this.pauseAllBackgroundTasks();
+        },
+        onPauseOcr: (jid) => {
+          this._cancelOcrBackgroundTask({
+            kind: "ocr",
+            label: t("activity_ocr") || "Parsing fulltext",
+            jobId: jid || undefined,
+          }).catch((e) => {
+            console.warn("PaperForge OCR cancel failed:", e);
+            new Notice(t("activity_pause_failed"));
+          });
+        },
+        onResumeEmbed: () => {
+          void this.resumeEmbedBuild();
+        },
+        onRepairOcr: () => {
+          void this.triggerLocalOcrRepair();
+        },
+        onOpenCompanion: () => {
+          void PaperForgeStatusView.open(this as any);
+        },
+        onOpenHub: () => {
+          void this.openLiteratureBase();
+        },
+        onOpenSettings: (moduleId) => {
+          if (moduleId) {
+            this.openModuleSettings(moduleId);
+          } else {
+            this.openSettingsControlCenter();
+          }
+        },
+        onFetchComplete: () => {
+          void this.refreshBaseSnapshot().catch(() => undefined);
+        },
+        onSaveDefaultCollection: (col) => {
+          (this.settings as unknown as Record<string, unknown>)[
+            "fetch_default_collection"
+          ] = col;
+          void this.saveSettings().catch(() => undefined);
+          void this.getClient()
+            ?.configSet?.("fetch_default_collection", col)
+            .catch(() => undefined);
+        },
+      });
+    } catch (err) {
+      this._floatingOrb = null;
+      logBackgroundError(this, "orb.mount", err);
+      return;
+    }
     const ws = this.app?.workspace as
       | {
           on?: (
@@ -5309,10 +5570,18 @@ export default class PaperForgePlugin extends Plugin {
         this._syncFloatingOrb();
       });
       if (ref) this.registerEvent(ref);
+      const transRef = ws.on("paperforge:trans-state-changed", () => {
+        this._syncFloatingOrb();
+      });
+      if (transRef) this.registerEvent(transRef);
       const leafRef = ws.on("active-leaf-change", () => {
         this._syncFloatingOrb();
       });
       if (leafRef) this.registerEvent(leafRef);
+      const layoutRef = ws.on("layout-change", () => {
+        this._syncFloatingOrb();
+      });
+      if (layoutRef) this.registerEvent(layoutRef);
     }
     this._syncFloatingOrb();
   }
@@ -6384,6 +6653,23 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   private _registerExtendedCommands(): void {
+    this.addCommand({
+      id: "paperforge-orb-search",
+      name:
+        t("nav_close") === "关闭"
+          ? "PaperForge: 悬浮球快速检索"
+          : "PaperForge: Orb Quick Search",
+      hotkeys: [{ modifiers: ["Alt"], key: "k" }],
+      callback: () => {
+        if (
+          !this._floatingOrb ||
+          !this._floatingOrb.getElement()?.isConnected
+        ) {
+          this._mountFloatingOrb();
+        }
+        this._floatingOrb?.toggleMorphSearch();
+      },
+    });
     this.addCommand({
       id: "paperforge-command-palette",
       name: t("cmd_command_palette") || "PaperForge: Unified Command Palette",

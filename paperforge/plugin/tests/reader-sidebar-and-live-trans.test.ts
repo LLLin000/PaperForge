@@ -81,12 +81,18 @@ vi.mock("obsidian", () => {
 });
 
 import {
+  LIVE_TRANS_MODES,
   PdfLiveTranslationController,
-  computePrefetchPages,
-  shouldPreserveOriginalBlock,
-  type TransLayoutBlock,
-  type TransLayoutDocument,
+  buildTransConfirmModel,
+  loadTransPdfDocument,
+  normalizeLiveTransMode,
+  openTransSettings,
+  renderTransConfirmBar,
+  type TransPdfDocumentLike,
+  type TransPdfLoader,
 } from "../src/views/pdf-live-translation";
+import { PaperForgeClient } from "../src/client/paperforge-client";
+import { PaperForgePdfView } from "../src/views/pdf-annotator";
 import { PaperForgeStatusView } from "../src/views/dashboard";
 
 function polyfillObsidianDom() {
@@ -149,216 +155,206 @@ function polyfillObsidianDom() {
   }
 }
 
-function makeSampleLayout(): TransLayoutDocument {
-  const blocks: TransLayoutBlock[] = [
-    {
-      block_id: "p1_b1",
-      page: 1,
-      reading_order: 1,
-      role: "body_paragraph",
-      source_bbox: [0.08, 0.12, 0.48, 0.25],
-      source_text: "Deep learning improved AUROC to 0.91.",
-      translated_text: "深度学习将 AUROC 提升至 0.91。",
-      fitted_font_size_pt: 9.5,
-      preserve_original_mask: false,
-    },
-    {
-      block_id: "p1_fig1",
-      page: 1,
-      reading_order: 2,
-      role: "figure",
-      source_bbox: [0.08, 0.3, 0.48, 0.6],
-      source_text: "ROC curve MRI comparison",
-      translated_text: "不应该覆盖的图片",
-      fitted_font_size_pt: 9,
-      preserve_original_mask: true,
-    },
-    {
-      block_id: "p1_eq1",
-      page: 1,
-      reading_order: 3,
-      role: "equation",
-      source_bbox: [0.52, 0.2, 0.9, 0.28],
-      source_text: "E = mc^2",
-      translated_text: "公式不应被覆盖",
-      fitted_font_size_pt: 9,
-      preserve_original_mask: false, // role guard still protects it!
-    },
-    {
-      block_id: "p1_tbl1",
-      page: 1,
-      reading_order: 4,
-      role: "table",
-      source_bbox: [0.52, 0.35, 0.92, 0.55],
-      source_text: "Table 1 Baseline characteristics",
-      translated_text: "表格不应被覆盖",
-      fitted_font_size_pt: 8.5,
-      preserve_original_mask: true,
-    },
-    {
-      block_id: "p2_b1",
-      page: 2,
-      reading_order: 1,
-      role: "body_paragraph",
-      source_bbox: [0.08, 0.14, 0.88, 0.26],
-      source_text: "External validation confirmed robustness.",
-      translated_text: "外部验证证实了模型的稳健性。",
-      fitted_font_size_pt: 10,
-      preserve_original_mask: false,
-    },
-  ];
+function makeMockTransDoc(numPages = 3): TransPdfDocumentLike {
   return {
-    schema_version: 1,
-    doc_id: "TESTKEY1",
-    target_lang: "zh",
-    page_count: 5,
-    translated_pages: [1, 2],
-    blocks,
+    numPages,
+    getPage: vi.fn(async (pageNumber: number) => ({
+      getViewport: ({ scale }: { scale: number }) => ({
+        width: Math.round(595 * scale),
+        height: Math.round(842 * scale),
+      }),
+      render: vi.fn(() => ({
+        promise: Promise.resolve(),
+        cancel: vi.fn(),
+      })),
+    })),
+    destroy: vi.fn(async () => {}),
   };
 }
 
 function makePageHost(pageNums: number[]) {
   const root = document.createElement("div");
+  const sourceScroll = document.createElement("div");
+  sourceScroll.className = "pf-pdf-scroll";
+  Object.defineProperty(sourceScroll, "scrollHeight", {
+    value: 2000,
+    configurable: true,
+  });
+  Object.defineProperty(sourceScroll, "clientHeight", {
+    value: 1000,
+    configurable: true,
+  });
   const pageEls = new Map<number, HTMLElement>();
   for (const p of pageNums) {
     const pageEl = document.createElement("div");
     pageEl.className = "pf-pdf-page";
     pageEl.setAttribute("data-page-number", String(p));
+    const srcCanvas = document.createElement("canvas");
+    srcCanvas.className = "pf-pdf-canvas";
+    srcCanvas.style.width = "744px";
+    srcCanvas.style.height = "1053px";
+    pageEl.appendChild(srcCanvas);
+    const textLayer = document.createElement("div");
+    textLayer.className = "pf-pdf-text-layer";
+    pageEl.appendChild(textLayer);
     const overlay = document.createElement("div");
     overlay.className = "pf-pdf-overlay-layer";
     pageEl.appendChild(overlay);
-    root.appendChild(pageEl);
+    sourceScroll.appendChild(pageEl);
     pageEls.set(p, pageEl);
   }
+  root.appendChild(sourceScroll);
   const sbs = document.createElement("div");
   sbs.className = "pf-trans-side-by-side-pane pf-is-hidden";
   root.appendChild(sbs);
   document.body.appendChild(root);
-  return { root, pageEls, sbs };
+  return { root, sourceScroll, pageEls, sbs };
 }
 
-describe("pdf-live-translation (0 ms 4-mode layer)", () => {
+describe("pdf-live-translation (real PaperForge-trans Dual-PDF 3-mode engine)", () => {
   beforeEach(() => {
     document.body.innerHTML = "";
   });
 
-  it("computes clamped viewport-first prefetch pages (+/-1)", () => {
-    expect(computePrefetchPages([1], 5)).toEqual([1, 2]);
-    expect(computePrefetchPages([3], 5)).toEqual([2, 3, 4]);
-    expect(computePrefetchPages([5], 5)).toEqual([4, 5]);
-    expect(computePrefetchPages([2, 3], 3)).toEqual([1, 2, 3]);
+  it("exposes strictly 3 modes (原文 | 译文 | 并排) and normalizes legacy overlay/bilingual", () => {
+    expect(LIVE_TRANS_MODES.map((m) => m.id)).toEqual([
+      "original",
+      "translated",
+      "side_by_side",
+    ]);
+    expect(LIVE_TRANS_MODES.map((m) => m.icon)).toEqual([
+      "file-text",
+      "layers",
+      "columns-2",
+    ]);
+    expect(LIVE_TRANS_MODES[1].tooltipZh).toContain("Alt");
+    expect(LIVE_TRANS_MODES[1].tooltipEn).toContain("Alt");
+    expect(LIVE_TRANS_MODES.map((m) => m.labelZh)).toEqual([
+      "原文",
+      "译文",
+      "并排",
+    ]);
+    expect(normalizeLiveTransMode("original")).toBe("original");
+    expect(normalizeLiveTransMode("translated")).toBe("translated");
+    expect(normalizeLiveTransMode("overlay")).toBe("translated");
+    expect(normalizeLiveTransMode("bilingual")).toBe("translated");
+    expect(normalizeLiveTransMode("side_by_side")).toBe("side_by_side");
+    expect(normalizeLiveTransMode("unknown")).toBe("original");
   });
 
-  it("switches instantly across original / overlay / bilingual / side_by_side with 0 duplicate fetches", async () => {
-    const { root, pageEls, sbs } = makePageHost([1, 2]);
+  it("caches translated PDF document across original / translated / side_by_side flips with zero duplicate loads", async () => {
+    const { root, sourceScroll, pageEls, sbs } = makePageHost([1, 2]);
     const modeChanges: Array<[string, string]> = [];
+    const onCanvasRendered = vi.fn();
     const ctrl = new PdfLiveTranslationController({
       onModeChange: (next, prev) => modeChanges.push([prev, next]),
+      onCanvasRendered,
     });
-    ctrl.setPaper("TESTKEY1", "zh");
-    ctrl.attachContainers(root, pageEls, sbs);
+    ctrl.setPaper("TESTKEY1", "zh", "C:/paper.pdf");
+    ctrl.attachContainers(root, pageEls, sbs, sourceScroll);
 
-    const sample = makeSampleLayout();
-    const nativeTransLayout = vi.fn(async () => sample);
+    const mockDoc = makeMockTransDoc(3);
+    const loader = vi.fn<TransPdfLoader>(async () => ({
+      pdfPath: "C:/vault/.paperforge/ocr/TESTKEY1/derived/translated.zh.pdf",
+      doc: mockDoc,
+    }));
 
-    // Viewport-first fetch for page 1 requests [1, 2]
-    const fetched = await ctrl.ensurePagesLoaded({ nativeTransLayout }, [1], 5);
-    expect(fetched).toEqual([1, 2]);
-    expect(nativeTransLayout).toHaveBeenCalledTimes(1);
-    expect(nativeTransLayout).toHaveBeenCalledWith("TESTKEY1", {
-      pages: [1, 2],
-      targetLang: "zh",
-    });
-
-    // Revisiting page 1 or switching to page 2 uses cache (only fetches uncached page 3)
-    const fetchedAgain = await ctrl.ensurePagesLoaded(
-      { nativeTransLayout },
-      [1],
-      5
-    );
-    expect(fetchedAgain).toEqual([]);
-    expect(nativeTransLayout).toHaveBeenCalledTimes(1);
-
-    // Mode 1: original
-    expect(root.getAttribute("data-trans-mode")).toBe("original");
-    expect(root.querySelectorAll(".pf-trans-overlay-block")).toHaveLength(0);
-
-    // Mode 2: overlay — positions with exact % bbox & fitted_font_size_pt, skips figures/equations/tables!
-    ctrl.setMode("overlay");
-    expect(root.getAttribute("data-trans-mode")).toBe("overlay");
-    const overlayBlocks = Array.from(
-      root.querySelectorAll<HTMLElement>(".pf-trans-overlay-block")
-    );
-    expect(overlayBlocks).toHaveLength(2); // ONLY p1_b1 and p2_b1!
-    expect(overlayBlocks[0].textContent).toBe("深度学习将 AUROC 提升至 0.91。");
-    expect(overlayBlocks[0].style.left).toBe("8%");
-    expect(overlayBlocks[0].style.top).toBe("12%");
-    expect(overlayBlocks[0].style.width).toBe("40%");
-    expect(overlayBlocks[0].style.height).toBe("13%");
-    expect(overlayBlocks[0].style.fontSize).toBe("9.5pt");
-    expect(
-      overlayBlocks.some((el) => el.getAttribute("data-block-id") === "p1_fig1")
-    ).toBe(false);
-    expect(
-      overlayBlocks.some((el) => el.getAttribute("data-block-id") === "p1_eq1")
-    ).toBe(false);
-    expect(
-      overlayBlocks.some((el) => el.getAttribute("data-block-id") === "p1_tbl1")
-    ).toBe(false);
-
-    // Mode 3: bilingual — inline cards without overlapping overlay layer
+    // Switch to translated mode (also verify legacy "bilingual" normalizes cleanly)
     ctrl.setMode("bilingual");
-    expect(root.querySelectorAll(".pf-trans-overlay-block")).toHaveLength(0);
-    const biCards = root.querySelectorAll(".pf-trans-bilingual-card");
-    expect(biCards).toHaveLength(2);
-    expect(biCards[0].textContent).toContain("Deep learning improved AUROC");
-    expect(biCards[0].textContent).toContain("深度学习将 AUROC 提升至 0.91。");
+    expect(ctrl.getMode()).toBe("translated");
+    const ok = await ctrl.ensureLoadedAndRender(loader, [1], 1.25);
+    expect(ok).toBe(true);
+    expect(loader).toHaveBeenCalledTimes(1);
+    expect(ctrl.getActivePdfPath()).toContain("translated.zh.pdf");
+
+    // Stacked translated PDF canvases placed ABOVE .pf-pdf-canvas and BELOW .pf-pdf-text-layer
+    const transCanvas = pageEls
+      .get(1)!
+      .querySelector<HTMLCanvasElement>(".pf-trans-pdf-canvas");
+    expect(transCanvas).not.toBeNull();
+    expect(transCanvas!.getAttribute("data-pf-testid")).toBe(
+      "pdf-trans-canvas"
+    );
+    expect(transCanvas!.classList.contains("is-active")).toBe(true);
+    expect(transCanvas!.classList.contains("pf-is-hidden")).toBe(false);
+    expect(transCanvas!.nextElementSibling?.className).toBe(
+      "pf-pdf-text-layer"
+    );
+    expect(onCanvasRendered).toHaveBeenCalled();
+
+    // Flip to original -> canvas hidden cleanly with 0 loader calls
+    ctrl.setMode("original");
+    expect(transCanvas!.classList.contains("is-active")).toBe(false);
+    expect(transCanvas!.classList.contains("pf-is-hidden")).toBe(true);
     expect(sbs.classList.contains("pf-is-hidden")).toBe(true);
 
-    // Mode 4: side_by_side — synced pane with bidirectional cross-highlighting
+    // Flip back to translated -> instant reuse, still 1 loader call
+    ctrl.setMode("translated");
+    expect(transCanvas!.classList.contains("is-active")).toBe(true);
+    expect(transCanvas!.classList.contains("pf-is-hidden")).toBe(false);
+    await ctrl.ensureLoadedAndRender(loader, [1], 1.25);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    // Flip to side_by_side -> real translated PDF canvases inside .pf-trans-sbs-scroll
     ctrl.setMode("side_by_side");
     expect(sbs.classList.contains("pf-is-hidden")).toBe(false);
-    const sbsBlock = sbs.querySelector<HTMLElement>(
-      '.pf-trans-sbs-block[data-block-id="p1_b1"]'
+    await ctrl.ensureLoadedAndRender(loader, [1], 1.25);
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    const sbsScroll = sbs.querySelector<HTMLElement>(
+      '[data-pf-testid="pdf-trans-sbs-scroll"]'
     );
-    const srcAnchor = root.querySelector<HTMLElement>(
-      '.pf-trans-source-anchor[data-block-id="p1_b1"]'
+    expect(sbsScroll).not.toBeNull();
+    // No redundant 32px header bar pushing right Chinese Page 1 out of alignment
+    expect(sbs.querySelector(".pf-trans-sbs-header")).toBeNull();
+    const sbsCanvases = sbs.querySelectorAll<HTMLCanvasElement>(
+      '[data-pf-testid="pdf-trans-sbs-canvas"]'
     );
-    expect(sbsBlock).not.toBeNull();
-    expect(srcAnchor).not.toBeNull();
+    expect(sbsCanvases.length).toBeGreaterThanOrEqual(1);
 
-    // Hovering translated block cross-highlights original bbox anchor
-    sbsBlock!.dispatchEvent(new Event("mouseenter"));
-    expect(sbsBlock!.classList.contains("is-cross-active")).toBe(true);
-    expect(srcAnchor!.classList.contains("is-cross-active")).toBe(true);
+    // Bidirectional scroll-ratio sync
+    Object.defineProperty(sbsScroll!, "scrollHeight", {
+      value: 3000,
+      configurable: true,
+    });
+    Object.defineProperty(sbsScroll!, "clientHeight", {
+      value: 1000,
+      configurable: true,
+    });
+    sourceScroll.scrollTop = 500; // 50% of (2000 - 1000)
+    sourceScroll.dispatchEvent(new Event("scroll"));
+    expect(sbsScroll!.scrollTop).toBe(1000); // 50% of (3000 - 1000)
 
-    sbsBlock!.dispatchEvent(new Event("mouseleave"));
-    expect(sbsBlock!.classList.contains("is-cross-active")).toBe(false);
-    expect(srcAnchor!.classList.contains("is-cross-active")).toBe(false);
+    sbsScroll!.scrollTop = 1500; // 75%
+    sbsScroll!.dispatchEvent(new Event("scroll"));
+    expect(sourceScroll.scrollTop).toBe(750); // 75%
 
-    // Switching back to original clears all layers cleanly with ZERO extra RPCs
     ctrl.setMode("original");
-    expect(sbs.classList.contains("pf-is-hidden")).toBe(true);
-    expect(root.querySelectorAll(".pf-trans-source-anchor")).toHaveLength(0);
-    expect(nativeTransLayout).toHaveBeenCalledTimes(1);
-
     expect(modeChanges).toEqual([
-      ["original", "overlay"],
-      ["overlay", "bilingual"],
-      ["bilingual", "side_by_side"],
+      ["original", "translated"],
+      ["translated", "original"],
+      ["original", "translated"],
+      ["translated", "side_by_side"],
       ["side_by_side", "original"],
     ]);
 
     ctrl.destroy();
+    expect(mockDoc.destroy).toHaveBeenCalledTimes(1);
   });
 
-  it("toggles original-text reveal cleanly on Alt keydown/keyup/blur", () => {
-    const { root, pageEls, sbs } = makePageHost([1]);
+  it("toggles original PDF peek cleanly on Alt keydown/keyup/blur", async () => {
+    const { root, sourceScroll, pageEls, sbs } = makePageHost([1]);
     const ctrl = new PdfLiveTranslationController();
-    ctrl.setPaper("K1");
-    ctrl.attachContainers(root, pageEls, sbs);
-    ctrl.ingestLayout(makeSampleLayout());
-    ctrl.setMode("overlay");
+    ctrl.setPaper("K1", "zh");
+    ctrl.attachContainers(root, pageEls, sbs, sourceScroll);
+    ctrl.registerDocument("K1", "zh", "C:/t.pdf", makeMockTransDoc(1));
+    ctrl.setMode("translated");
+    await ctrl.ensureLoadedAndRender(async () => null, [1], 1.25);
+
+    const canvas = pageEls
+      .get(1)!
+      .querySelector<HTMLCanvasElement>(".pf-trans-pdf-canvas")!;
+    expect(canvas.classList.contains("is-active")).toBe(true);
 
     const detach = ctrl.attachAltKeyListeners(window);
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Alt" }));
@@ -369,8 +365,9 @@ describe("pdf-live-translation (0 ms 4-mode layer)", () => {
     window.dispatchEvent(new KeyboardEvent("keyup", { key: "Alt" }));
     expect(ctrl.isAltRevealed()).toBe(false);
     expect(root.getAttribute("data-alt-reveal")).toBeNull();
+    expect(root.classList.contains("is-alt-reveal")).toBe(false);
 
-    // Blur also clears reveal so users never get stuck
+    // Blur also clears reveal
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Alt" }));
     expect(ctrl.isAltRevealed()).toBe(true);
     window.dispatchEvent(new Event("blur"));
@@ -380,32 +377,31 @@ describe("pdf-live-translation (0 ms 4-mode layer)", () => {
     ctrl.destroy();
   });
 
-  it("protects all figure, table, formula, and header/footer roles", () => {
-    for (const role of [
-      "figure",
-      "figure_inner_text",
-      "table",
-      "formula",
-      "equation",
-      "page_header",
-      "page_footer",
-      "page_number",
-      "watermark",
-    ]) {
-      expect(
-        shouldPreserveOriginalBlock({
-          block_id: "x",
-          page: 1,
-          reading_order: 1,
-          role,
-          source_bbox: [0, 0, 1, 1],
-          source_text: "x",
-          translated_text: "y",
-          fitted_font_size_pt: 9,
-          preserve_original_mask: false,
-        })
-      ).toBe(true);
-    }
+  it("shows graceful status pill when translated PDF is unavailable", async () => {
+    const { root, sourceScroll, pageEls, sbs } = makePageHost([1]);
+    const statusEvents: string[] = [];
+    const ctrl = new PdfLiveTranslationController({
+      onStatusChange: (s) => statusEvents.push(s.state),
+    });
+    ctrl.setPaper("MISS1", "zh");
+    ctrl.attachContainers(root, pageEls, sbs, sourceScroll);
+    ctrl.setMode("translated");
+
+    const ok = await ctrl.ensureLoadedAndRender(async () => null, [1], 1.25);
+    expect(ok).toBe(false);
+    expect(statusEvents).toEqual(["loading", "error"]);
+    const pill = root.querySelector<HTMLElement>(
+      '[data-pf-testid="pdf-trans-status-pill"]'
+    );
+    expect(pill).not.toBeNull();
+    expect(pill!.getAttribute("data-state")).toBe("error");
+    expect(pill!.classList.contains("is-error")).toBe(true);
+    expect(pill!.classList.contains("pf-is-hidden")).toBe(false);
+
+    // Switching back to original hides the status pill
+    ctrl.setMode("original");
+    expect(pill!.classList.contains("pf-is-hidden")).toBe(true);
+    ctrl.destroy();
   });
 });
 
@@ -811,7 +807,520 @@ describe("merged styles.css v2.1.0 hygiene", () => {
       "utf-8"
     );
     expect(css).toContain(".pf-trans-mode-toggle");
+    expect(css).toContain(".pf-trans-confirm-bar");
+    expect(css).toContain(".has-ready-dot");
+    expect(css).toContain(".is-translating");
     expect(css).toContain(".pf-companion-pulse-strip");
-    expect(css).not.toMatch(/!important/i);
+    const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(cssNoComments).not.toMatch(/!important/i);
+  });
+});
+
+describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation UX", () => {
+  beforeEach(() => {
+    polyfillObsidianDom();
+    document.body.innerHTML = "";
+    vi.useRealTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    document.body.innerHTML = "";
+  });
+
+  it("PaperForgeClient decodes native.trans.render pdf_base64 directly into Uint8Array and wires paper_status + start", async () => {
+    const rawPdf = new Uint8Array([
+      0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37,
+    ]);
+    const b64 = Buffer.from(rawPdf).toString("base64");
+    const rpc = vi.fn(async (req: Record<string, unknown>) => {
+      if (req.op === "native.trans.paper_status") {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            status: "done",
+            paper_key: "K1",
+            target_lang: "zh",
+            cache_bytes: 40960,
+            has_trans_bin: true,
+            has_api_key: true,
+            page_count: 5,
+          },
+        });
+      }
+      if (req.op === "native.trans.start") {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            job_id: "job_42",
+            status: "queued",
+            paper_key: "K1",
+            target_lang: "zh",
+          },
+        });
+      }
+      if (req.op === "native.trans.render") {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            paper_key: "K1",
+            target_lang: "zh",
+            pdf_base64: b64,
+            bytes: rawPdf.byteLength,
+            cache_bytes: 40960,
+            elapsed_ms: 245,
+            source: "in_memory_render",
+          },
+        });
+      }
+      return JSON.stringify({ ok: false });
+    });
+
+    const client = new PaperForgeClient({
+      transport: {
+        execute: vi.fn(),
+        stream: vi.fn(),
+        rpc,
+        getVaultPath: () => "C:/vault",
+      } as any,
+      vaultPath: "C:/vault",
+    });
+
+    const st = await client.nativeTransPaperStatus({
+      paperKey: "K1",
+      targetLang: "zh",
+    });
+    expect(st).toMatchObject({
+      status: "done",
+      paper_key: "K1",
+      target_lang: "zh",
+      cache_bytes: 40960,
+      has_trans_bin: true,
+      has_api_key: true,
+      page_count: 5,
+    });
+
+    const started = await client.nativeTransStart({
+      paperKey: "K1",
+      targetLang: "zh",
+      force: true,
+    });
+    expect(started).toEqual({
+      job_id: "job_42",
+      status: "queued",
+      paper_key: "K1",
+      target_lang: "zh",
+    });
+    expect(rpc).toHaveBeenCalledWith(
+      expect.objectContaining({
+        op: "native.trans.start",
+        paper_key: "K1",
+        force: true,
+      }),
+      15000
+    );
+
+    const rendered = await client.nativeTransRender({
+      paperKey: "K1",
+      targetLang: "zh",
+    });
+    expect(rendered).not.toBeNull();
+    expect(rendered!.pdf_bytes).toBeInstanceOf(Uint8Array);
+    expect(Array.from(rendered!.pdf_bytes)).toEqual(Array.from(rawPdf));
+    expect(rendered!.bytes).toBe(rawPdf.byteLength);
+    expect(rendered!.source).toBe("in_memory_render");
+  });
+
+  it("buildTransConfirmModel + renderTransConfirmBar emit exact states and actions", () => {
+    const base = {
+      paper_key: "K1",
+      target_lang: "zh",
+      has_trans_bin: true,
+      has_api_key: true,
+    };
+
+    const missingBin = buildTransConfirmModel({
+      ...base,
+      status: "none",
+      has_trans_bin: false,
+    });
+    expect(missingBin.msg).toContain("PaperForge-trans");
+    expect(missingBin.actions.map((a) => a.label)).toEqual([
+      "去设置",
+      "暂不翻译",
+    ]);
+
+    const missingKey = buildTransConfirmModel({
+      ...base,
+      status: "none",
+      has_api_key: false,
+    });
+    expect(missingKey.msg).toContain("密钥");
+    expect(missingKey.actions.map((a) => a.label)).toEqual([
+      "去设置",
+      "暂不翻译",
+    ]);
+
+    const stale = buildTransConfirmModel({ ...base, status: "stale" });
+    expect(stale.msg).toContain("过期");
+    expect(stale.actions.map((a) => a.kind)).toEqual(["force", "dismiss"]);
+
+    const failed = buildTransConfirmModel({
+      ...base,
+      status: "failed",
+      error: "HTTP 429",
+    });
+    expect(failed.isError).toBe(true);
+    expect(failed.msg).toContain("HTTP 429");
+    expect(failed.actions.map((a) => a.label)).toEqual([
+      "重试翻译",
+      "暂不翻译",
+    ]);
+
+    const none = buildTransConfirmModel({
+      ...base,
+      status: "none",
+      page_count: 5,
+    });
+    expect(none.msg).toContain("5 页");
+    expect(none.msg).toContain("40 KB");
+    expect(none.actions.map((a) => a.label)).toEqual(["开始翻译", "暂不翻译"]);
+
+    const active = buildTransConfirmModel({
+      ...base,
+      status: "translating",
+      progress_pct: 42,
+    });
+    expect(active.msg).toContain("42%");
+    expect(active.actions.map((a) => a.kind)).toEqual(["cancel"]);
+
+    const re = buildTransConfirmModel(
+      { ...base, status: "done" },
+      { retranslate: true }
+    );
+    expect(re.msg).toContain("重新翻译");
+    expect(re.actions.map((a) => a.kind)).toEqual(["force", "dismiss"]);
+
+    const bar = document.createElement("div");
+    const onAct = vi.fn();
+    renderTransConfirmBar(
+      bar,
+      { ...base, status: "none", page_count: 3 },
+      { isZh: true },
+      onAct
+    );
+    expect(bar.classList.contains("pf-is-hidden")).toBe(false);
+    bar
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="pdf-trans-confirm-start"]'
+      )!
+      .click();
+    expect(onAct).toHaveBeenCalledWith("start");
+    renderTransConfirmBar(bar, null, {}, onAct);
+    expect(bar.classList.contains("pf-is-hidden")).toBe(true);
+  });
+
+  it("loadTransPdfDocument uses pure in-RAM render and skips legacy fallback on Scheme A daemons", async () => {
+    const fakeDoc = makeMockTransDoc(2);
+    const getDocument = vi.fn(() => ({ promise: Promise.resolve(fakeDoc) }));
+    const nativeTransPdf = vi.fn(async () => ({ pdf_path: "C:/disk.pdf" }));
+    const nativeTransRender = vi.fn(async () => ({
+      paper_key: "K1",
+      target_lang: "zh",
+      pdf_bytes: new Uint8Array([37, 80, 68, 70]),
+      bytes: 4,
+    }));
+
+    const res = await loadTransPdfDocument({
+      client: { nativeTransRender, nativeTransPdf },
+      paperKey: "K1",
+      targetLang: "zh",
+      hasPaperStatus: true,
+      getPdfJs: async () => ({ getDocument }),
+    });
+    expect(res?.pdfPath).toBe("ram://K1/zh");
+    expect(getDocument).toHaveBeenCalledWith({ data: expect.any(Uint8Array) });
+    expect(nativeTransPdf).not.toHaveBeenCalled();
+
+    // Scheme A daemon returning null on render must NOT fall back to disk-writing nativeTransPdf
+    nativeTransRender.mockResolvedValueOnce(null as any);
+    const missed = await loadTransPdfDocument({
+      client: { nativeTransRender, nativeTransPdf },
+      paperKey: "K1",
+      targetLang: "zh",
+      hasPaperStatus: true,
+      getPdfJs: async () => ({ getDocument }),
+    });
+    expect(missed).toBeNull();
+    expect(nativeTransPdf).not.toHaveBeenCalled();
+  });
+
+  it("PdfLiveTranslationController matches left rendered canvas width in side_by_side (clamped by rightInnerWidth) and invalidates cache on re-translate", async () => {
+    const { root, sourceScroll, pageEls, sbs } = makePageHost([1]);
+    Object.defineProperty(sbs, "clientWidth", {
+      value: 480,
+      configurable: true,
+    });
+    const srcCanvas = pageEls
+      .get(1)!
+      .querySelector<HTMLElement>(".pf-pdf-canvas")!;
+    srcCanvas.style.width = "420px";
+    const ctrl = new PdfLiveTranslationController();
+    ctrl.setPaper("FIT1", "zh");
+    ctrl.attachContainers(root, pageEls, sbs, sourceScroll);
+    const doc = makeMockTransDoc(1);
+    ctrl.registerDocument("FIT1", "zh", "ram://FIT1/zh", doc);
+    expect(ctrl.hasCachedDoc("FIT1", "zh")).toBe(true);
+    ctrl.setMode("side_by_side");
+    await ctrl.ensureLoadedAndRender(async () => null, [1], 1.25);
+
+    const wrap = sbs.querySelector<HTMLElement>(".pf-trans-sbs-page-wrap")!;
+    // Matches left rendered canvas width (420px < 448px right inner width)
+    expect(parseInt(wrap.style.width, 10)).toBe(420);
+
+    // When left canvas exceeds right inner width, clamp to rightInnerWidth (480 - 32 = 448)
+    srcCanvas.style.width = "600px";
+    ctrl.refreshSbsFit();
+    await vi.waitFor(() => {
+      expect(parseInt(wrap.style.width, 10)).toBeLessThanOrEqual(480 - 32);
+    });
+
+    ctrl.invalidatePaperCache("FIT1", "zh");
+    expect(ctrl.hasCachedDoc("FIT1", "zh")).toBe(false);
+    expect(doc.destroy).toHaveBeenCalledTimes(1);
+    ctrl.destroy();
+  });
+
+  it("PaperForgePdfView enforces non-blocking confirm flow, emits trans-state-changed, cancel, stale re-translate, lang switch, and auto-flip on done", async () => {
+    vi.useFakeTimers();
+    const view = new PaperForgePdfView({} as any);
+    const root = document.createElement("div");
+    (view as any).contentEl = root;
+    document.body.appendChild(root);
+
+    const openTabById = vi.fn();
+    const open = vi.fn();
+    const saveSettings = vi.fn(async () => {});
+    const settingTab = { activeTab: "overview" };
+    const settings = {
+      trans_target_lang: "zh",
+      _navMemory: { destination: "overview" },
+    };
+
+    const clientState = { status: "none" as string, progress: 0 };
+    const client = {
+      nativeTransPaperStatus: vi.fn(async () => ({
+        status: clientState.status,
+        paper_key: "PK1",
+        target_lang: "zh",
+        has_trans_bin: true,
+        has_api_key: true,
+        page_count: 5,
+        job_id: clientState.status === "translating" ? "job_99" : undefined,
+        progress_pct: clientState.progress,
+      })),
+      nativeTransStart: vi.fn(async () => {
+        clientState.status = "translating";
+        clientState.progress = 30;
+        return {
+          job_id: "job_99",
+          status: "translating",
+          paper_key: "PK1",
+          target_lang: "zh",
+        };
+      }),
+      nativeTransRender: vi.fn(async () => ({
+        paper_key: "PK1",
+        target_lang: "zh",
+        pdf_bytes: new Uint8Array([37, 80, 68, 70]),
+        bytes: 4,
+      })),
+      daemonCancelJob: vi.fn(async () => {
+        clientState.status = "none";
+        return { ok: true };
+      }),
+    };
+
+    const bar = document.createElement("div");
+    bar.className = "pf-trans-confirm-bar pf-is-hidden";
+    root.append(bar);
+    const wsTrigger = vi.fn();
+
+    (view as any).app = {
+      setting: { open, openTabById },
+      vault: { adapter: {} },
+      workspace: { trigger: wsTrigger },
+    };
+    (view as any).plugin = {
+      getClient: () => client,
+      _settingTab: settingTab,
+      settings,
+      saveSettings,
+    };
+    (view as any)._state = { paperKey: "PK1" };
+    (view as any)._ctx = { pdf_abs_path: "C:/paper.pdf", page_count: 5 };
+    (view as any)._tx.bar = bar;
+    (view as any)._pdfJsLib = {
+      getDocument: vi.fn(() => ({
+        promise: Promise.resolve(makeMockTransDoc(2)),
+      })),
+    };
+
+    // 1. Clicking translated when status="none" MUST NOT auto-trigger translation
+    await view.setLiveTransMode("translated");
+    expect(view.getLiveTransMode()).toBe("original");
+    expect(client.nativeTransStart).not.toHaveBeenCalled();
+    expect(bar.classList.contains("pf-is-hidden")).toBe(false);
+    expect(bar.textContent).toMatch(/5 页|5p/);
+
+    // 2. Clicking [暂不翻译] dismisses cleanly with zero API calls
+    bar
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="pdf-trans-confirm-dismiss"]'
+      )!
+      .click();
+    expect(bar.classList.contains("pf-is-hidden")).toBe(true);
+    expect(client.nativeTransStart).not.toHaveBeenCalled();
+
+    // 3. Re-open bar, click [开始翻译] -> transitions to translating + [取消]
+    await view.setLiveTransMode("side_by_side");
+    bar
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="pdf-trans-confirm-start"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(client.nativeTransStart).toHaveBeenCalledWith(
+        expect.objectContaining({ paperKey: "PK1", force: false })
+      );
+      expect(bar.textContent).toContain("0%");
+      expect(view.getTranslationSnapshot().status).toBe("translating");
+      expect(wsTrigger).toHaveBeenCalledWith("paperforge:trans-state-changed", {
+        paperKey: "PK1",
+      });
+    });
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.waitFor(() => {
+      expect(bar.textContent).toContain("30%");
+    });
+
+    // 3b. Clicking [取消] calls daemonCancelJob and resets cleanly
+    bar
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="pdf-trans-confirm-cancel"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(client.daemonCancelJob).toHaveBeenCalledWith("job_99");
+      expect(bar.classList.contains("pf-is-hidden")).toBe(true);
+    });
+
+    // 3c. Stale status prompts re-translate with force: true
+    clientState.status = "stale";
+    await (view as any)._txCheck();
+    await view.setLiveTransMode("side_by_side");
+    expect(bar.classList.contains("pf-is-hidden")).toBe(false);
+    bar
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="pdf-trans-confirm-start"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(client.nativeTransStart).toHaveBeenLastCalledWith(
+        expect.objectContaining({ paperKey: "PK1", force: true })
+      );
+    });
+
+    // 4. Job finishes -> poll detects done, auto-calls nativeTransRender & flips into side_by_side + emerald dot
+    clientState.status = "done";
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.waitFor(() => {
+      expect(client.nativeTransRender).toHaveBeenCalledTimes(1);
+      expect(view.getLiveTransMode()).toBe("side_by_side");
+      expect(view.getTranslationSnapshot().status).toBe("done");
+      expect(bar.classList.contains("pf-is-hidden")).toBe(true);
+    });
+
+    // 4b. Switching target language persists setting & re-checks status
+    await view.setTranslationTargetLang("en");
+    expect(settings.trans_target_lang).toBe("en");
+    expect(saveSettings).toHaveBeenCalled();
+    expect(view.getLiveTransMode()).toBe("original");
+
+    // 5. openTransSettings jumps straight to reading_trans tab
+    openTransSettings((view as any).app, (view as any).plugin);
+    expect(openTabById).toHaveBeenCalledWith("paperforge");
+    expect(settingTab.activeTab).toBe("reading_trans");
+    expect(open).toHaveBeenCalledTimes(1);
+
+    await view.onClose();
+  });
+});
+
+describe("R5 regression: stale frontmatter index_status overridden when embed.db has valid vectors", () => {
+  beforeEach(() => {
+    polyfillObsidianDom();
+    document.body.innerHTML = "";
+  });
+
+  it("renders indexed badge and hides 待补全语义向量 row when valid_vector_count > 0", async () => {
+    const view = new PaperForgeStatusView({} as any);
+    (view as any).containerEl = document.createElement("div");
+    document.body.appendChild((view as any).containerEl);
+    (view as any).app = {
+      vault: {
+        adapter: {
+          basePath: "C:/vault",
+          getResourcePath: (p: string) => `app://vault/${p}`,
+        },
+        getFiles: () => [],
+        on: () => ({}),
+        off: () => {},
+      },
+      workspace: {
+        on: () => ({}),
+        off: () => {},
+        offref: () => {},
+        trigger: () => {},
+        getActiveFile: () => null,
+        activeLeaf: null,
+      },
+      plugins: {
+        plugins: {
+          paperforge: {
+            getClient: () => ({
+              paperBoard: async () => ({}),
+              listAnnotations: async () => [],
+              memoryCard: async () => ({ facets: {} }),
+            }),
+            settings: { language: "zh" },
+          },
+        },
+      },
+    };
+    (view as any)._buildPanel();
+    (view as any)._currentPaperKey = "VECKEY1";
+    (view as any)._currentPaperEntry = {
+      title: "Already Vectorized Paper",
+      has_pdf: true,
+      ocr_status: "done",
+      index_status: "indexed_text_only", // stale frontmatter!
+      valid_vector_count: 42, // embed.db already has valid vectors!
+    };
+    (view as any)._renderPaperMode();
+
+    const badge = (view as any).containerEl.querySelector(
+      '[data-pf-testid="paper-index-status-badge"]'
+    ) as HTMLElement | null;
+    expect(badge).not.toBeNull();
+    expect(badge!.classList.contains("is-done")).toBe(true);
+    expect(badge!.textContent).toMatch(/已索引|Indexed/i);
+    expect(
+      (view as any).containerEl.querySelector(
+        '[data-pf-testid="sidebar-vectors-pending-row"]'
+      )
+    ).toBeNull();
+
+    await view.onClose();
   });
 });

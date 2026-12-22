@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS, createUnknownEnvelope } from "../src/constants";
 import { setLanguage } from "../src/i18n";
 import { PaperForgeSettingTab } from "../src/settings";
+import * as managedRuntime from "../src/services/managed-runtime";
 import { V21_SETTINGS_TABS } from "../src/settings-v21-layout";
 
 function ensureDomHelpers(): void {
@@ -171,6 +172,53 @@ function makeHarness(overrides?: {
     available: true,
     chrome_session_ready: true,
   }));
+  const nativeProviderModels = vi.fn(async () => ({
+    models: ["deepseek-chat", "deepseek-reasoner"],
+    total: 2,
+    elapsed_ms: 145,
+  }));
+  const nativeProviderTest = vi.fn(async () => ({
+    reachable: true,
+    latency_ms: 210,
+    message: "ok",
+    model_count: 2,
+  }));
+  const nativeFetchSchools = vi.fn(async () => ({
+    schools: [
+      {
+        id: "zju",
+        name: "Zhejiang University",
+        chinese_name: "浙江大学",
+        kind: "wrdvpn",
+        webvpn_base: "https://webvpn.zju.edu.cn",
+      },
+    ],
+  }));
+  const nativeFetchDiagnostics = vi.fn(async () => ({
+    available: true,
+    network_mode: "webvpn",
+    school_id: "zju",
+    school_name: "浙江大学",
+    institution_mode: "webvpn",
+    webvpn_base: "https://webvpn.zju.edu.cn",
+    webvpn_valid: true,
+    chrome_ready: true,
+    chrome_path: "C:/Chrome/chrome.exe",
+    session_count: 2,
+    proxy_url: "http://127.0.0.1:7890",
+    unpaywall_email: "lin@zju.edu.cn",
+    configured_keys: {
+      openalex: true,
+      elsevier: false,
+      wiley: false,
+      springer: false,
+    },
+  }));
+  const nativeFetchConfigure = vi.fn(async () => ({ ok: true }));
+  const nativeFetchLogin = vi.fn(async () => ({
+    launched: true,
+    kind: "webvpn",
+  }));
 
   const client = {
     configSet,
@@ -183,6 +231,12 @@ function makeHarness(overrides?: {
     kernelState,
     nativeTransStatus,
     nativeFetchStatus,
+    nativeProviderModels,
+    nativeProviderTest,
+    nativeFetchSchools,
+    nativeFetchDiagnostics,
+    nativeFetchConfigure,
+    nativeFetchLogin,
     probe: vi.fn(async () => createUnknownEnvelope("installation")),
     isOperationActive: () => false,
     ...(overrides?.client ?? {}),
@@ -288,14 +342,21 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     });
   });
 
-  it("OCR tab strictly aligns with real SDK fields, hides API key on native_pdf, and contains zero fake toggles", () => {
+  it("OCR tab shows ONLY PaddleOCR | MinerU (no 离线 PDFium) with unified key link and test", async () => {
     // 1. PaddleOCR
     const p1 = makeHarness({ settings: { ocr_provider: "paddleocr" } });
     p1.tab.activeTab = "ocr_embed";
     p1.tab.display();
+    const ocrBtns = Array.from(
+      p1.root.querySelectorAll('[data-pf-testid="v21-ocr-provider-seg"] button')
+    );
+    expect(ocrBtns.map((b) => b.textContent)).toEqual(["PaddleOCR", "MinerU"]);
+    expect(p1.root.textContent).not.toContain("离线 PDFium");
     expect(
-      p1.root.querySelector('[data-pf-testid="v21-ocr-key-row"]')
-    ).not.toBeNull();
+      p1.root
+        .querySelector('[data-pf-testid="v21-ocr-key-link"]')
+        ?.getAttribute("href")
+    ).toContain("aistudio.baidu.com");
     expect(
       p1.root.querySelector('[data-pf-testid="v21-paddleocr-model-row"]')
     ).not.toBeNull();
@@ -307,13 +368,29 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     ).toBeNull();
     expect(p1.root.textContent).not.toContain("图表原位保真");
 
+    // Test button calls native.provider.test and displays real latency
+    p1.root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="v21-ocr-key-test"]')!
+      .click();
+    await vi.waitFor(() => {
+      expect(p1.client.nativeProviderTest).toHaveBeenCalledWith(
+        expect.objectContaining({ service: "ocr", provider: "paddleocr" })
+      );
+      expect(
+        p1.root.querySelector('[data-pf-testid="v21-ocr-key-status"]')
+          ?.textContent
+      ).toContain("210 ms");
+    });
+
     // 2. MinerU
     const p2 = makeHarness({ settings: { ocr_provider: "mineru" } });
     p2.tab.activeTab = "ocr_embed";
     p2.tab.display();
     expect(
-      p2.root.querySelector('[data-pf-testid="v21-ocr-key-row"]')
-    ).not.toBeNull();
+      p2.root
+        .querySelector('[data-pf-testid="v21-ocr-key-link"]')
+        ?.getAttribute("href")
+    ).toContain("mineru.net");
     expect(
       p2.root.querySelector('[data-pf-testid="v21-mineru-mode-row"]')
     ).not.toBeNull();
@@ -321,20 +398,17 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       p2.root.querySelector('[data-pf-testid="v21-paddleocr-model-row"]')
     ).toBeNull();
 
-    // 3. Offline PDFium (native_pdf) — hides API key completely!
+    // 3. Legacy stored native_pdf silently falls back without rendering PDFium option
     const p3 = makeHarness({ settings: { ocr_provider: "native_pdf" } });
     p3.tab.activeTab = "ocr_embed";
     p3.tab.display();
     expect(
-      p3.root.querySelector('[data-pf-testid="v21-ocr-key-row"]')
+      p3.root.querySelector('[data-pf-testid="v21-ocr-provider-native_pdf"]')
     ).toBeNull();
-    expect(
-      p3.root.querySelector('[data-pf-testid="v21-native-pdf-status-row"]')
-    ).not.toBeNull();
-    expect(p3.root.textContent).toContain("PDFium");
+    expect(p3.root.textContent).not.toContain("PDFium");
   });
 
-  it("Embed tab hides remote API base/model/key when onnx_local is active and shows them for openai_sdk", async () => {
+  it("Embed tab merges Custom / Ollama, hides remote rows on onnx_local, and fetches live models", async () => {
     const local = makeHarness({
       settings: {
         local_embedding_enabled: true,
@@ -353,6 +427,11 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     expect(
       local.root.querySelector('[data-pf-testid="v21-embed-key-row"]')
     ).toBeNull();
+    expect(
+      local.root.querySelector('[data-pf-testid="v21-embed-preset-custom"]')
+        ?.textContent
+    ).toBe("自定义 / Ollama");
+    expect(local.root.textContent).not.toContain("本地 Ollama");
 
     await vi.waitFor(() => {
       expect(
@@ -369,14 +448,12 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       settings: {
         local_embedding_enabled: false,
         vector_db_provider_type: "openai_sdk",
+        vector_db_api_base: "https://api.siliconflow.cn/v1",
       },
     });
     remote.tab.activeTab = "ocr_embed";
     remote.tab.display();
 
-    expect(
-      remote.root.querySelector('[data-pf-testid="v21-embed-remote-base-row"]')
-    ).not.toBeNull();
     expect(
       remote.root.querySelector('[data-pf-testid="v21-embed-remote-model-row"]')
     ).not.toBeNull();
@@ -384,16 +461,42 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       remote.root.querySelector('[data-pf-testid="v21-embed-key-row"]')
     ).not.toBeNull();
     expect(
+      remote.root
+        .querySelector('[data-pf-testid="v21-embed-key-link"]')
+        ?.getAttribute("href")
+    ).toContain("siliconflow.cn");
+    expect(
       remote.root.querySelector(
         '[data-pf-testid="v21-embed-preset-siliconflow"]'
       )
     ).not.toBeNull();
     expect(
+      remote.root.querySelector('[data-pf-testid="v21-embed-preset-dashscope"]')
+    ).not.toBeNull();
+    expect(
+      remote.root.querySelector('[data-pf-testid="v21-embed-preset-zhipu"]')
+    ).not.toBeNull();
+    expect(
       remote.root.querySelector('[data-pf-testid="v21-embed-preset-openai"]')
     ).not.toBeNull();
     expect(
-      remote.root.querySelector('[data-pf-testid="v21-embed-preset-ollama"]')
+      remote.root.querySelector('[data-pf-testid="v21-embed-preset-custom"]')
     ).not.toBeNull();
+
+    remote.root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="v21-embed-fetch-models"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(remote.client.nativeProviderModels).toHaveBeenCalledWith(
+        expect.objectContaining({ service: "embed" })
+      );
+      const sel = remote.root.querySelector<HTMLSelectElement>(
+        '[data-pf-testid="v21-embed-model-select"]'
+      )!;
+      expect(sel.hidden).toBe(false);
+    });
   });
 
   it("routes OCR keyring save errors through resolveUiReaction without test-connection prefix", async () => {
@@ -425,7 +528,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     });
   });
 
-  it("Reading & Trans tab binds trans_default_view, trans_target_lang, PDF prefs, and trans keyring key", async () => {
+  it("Reading & Trans tab binds 3-mode trans_default_view, normalizes legacy values, and binds trans prefs", async () => {
     const { tab, root, client } = makeHarness({
       settings: {
         trans_default_view: "overlay",
@@ -441,15 +544,44 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     expect(
       root.querySelector('[data-pf-testid="v21-highlight-swatch-yellow"]')
     ).not.toBeNull();
-    expect(
-      root.querySelector('[data-pf-testid="v21-trans-default-view"]')
-    ).not.toBeNull();
+    const viewSeg = root.querySelector(
+      '[data-pf-testid="v21-trans-default-view"]'
+    )!;
+    const viewBtns = Array.from(viewSeg.querySelectorAll("button"));
+    expect(viewBtns.map((b) => b.textContent)).toEqual([
+      "原文",
+      "原位译文",
+      "对照并排",
+    ]);
+    expect(viewBtns[1].getAttribute("aria-pressed")).toBe("true");
+    expect(root.textContent).not.toContain("沉浸双语");
+    expect(root.textContent).toContain("PaperForge-trans 原位排版");
     expect(
       root.querySelector('[data-pf-testid="v21-trans-target-lang-select"]')
     ).not.toBeNull();
     expect(
       root.querySelector('[data-pf-testid="v21-trans-key-row"]')
     ).not.toBeNull();
+
+    // Legacy "bilingual" also normalizes cleanly to "translated"
+    const leg = makeHarness({ settings: { trans_default_view: "bilingual" } });
+    leg.tab.activeTab = "reading_trans";
+    leg.tab.display();
+    const legBtns = Array.from(
+      leg.root.querySelectorAll(
+        '[data-pf-testid="v21-trans-default-view"] button'
+      )
+    );
+    expect(legBtns[1].getAttribute("aria-pressed")).toBe("true");
+
+    // Clicking "对照并排" persists "side_by_side"
+    viewBtns[2].click();
+    await vi.waitFor(() => {
+      expect(client.configSet).toHaveBeenCalledWith(
+        "trans_default_view",
+        "side_by_side"
+      );
+    });
 
     await vi.waitFor(() => {
       expect(
@@ -466,22 +598,71 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     await vi.waitFor(() => {
       expect(client.configSet).toHaveBeenCalledWith("trans_target_lang", "en");
     });
+
+    // Unified provider presets + merged 自定义 / Ollama + 4-option font preset
+    expect(
+      root.querySelector('[data-pf-testid="v21-trans-provider-custom"]')
+        ?.textContent
+    ).toBe("自定义 / Ollama");
+    expect(
+      root
+        .querySelector('[data-pf-testid="v21-trans-key-link"]')
+        ?.getAttribute("href")
+    ).toContain("deepseek.com");
+    const fontBtns = Array.from(
+      root.querySelectorAll<HTMLButtonElement>(
+        '[data-pf-testid="v21-trans-font-preset-seg"] button'
+      )
+    );
+    expect(fontBtns.map((b) => b.textContent)).toEqual([
+      "书刊中宋",
+      "思源宋体",
+      "传统宋体",
+      "现代等线",
+    ]);
+    fontBtns[3].click();
+    await vi.waitFor(() => {
+      expect(client.configSet).toHaveBeenCalledWith(
+        "trans_font_preset",
+        "modern_sans"
+      );
+    });
   });
 
-  it("Fetch tab binds fetch_default_collection, fetch_unpaywall_email, Chrome readiness, and excludes Web Viewer", async () => {
+  it("Fetch tab stays ultra-minimal with collapsed disclosure, schools, diagnostics, login, and publisher keys", async () => {
     const { tab, root, client } = makeHarness();
     tab.activeTab = "fetch";
     tab.display();
+
+    // Collapsed by default so first glance stays super clean
+    const disc = root.querySelector<HTMLDetailsElement>(
+      '[data-pf-testid="v21-fetch-advanced-disclosure"]'
+    )!;
+    expect(disc).not.toBeNull();
+    expect(disc.open).toBe(false);
 
     await vi.waitFor(() => {
       expect(
         root.querySelector('[data-pf-testid="v21-fetch-companion-status"]')
           ?.textContent
-      ).toContain("Chrome");
+      ).toContain("WebVPN");
+      expect(
+        root.querySelector('[data-pf-testid="v21-fetch-school-select"]')
+          ?.textContent
+      ).toContain("浙江大学");
       const sel = root.querySelector<HTMLSelectElement>(
         '[data-pf-testid="v21-fetch-default-collection-select"]'
       );
       expect(sel?.textContent).toContain("宫颈癌");
+    });
+
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="v21-fetch-chrome-login-btn"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(client.nativeFetchLogin).toHaveBeenCalledWith("webvpn");
     });
 
     const email = root.querySelector<HTMLInputElement>(
@@ -494,12 +675,33 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
         "fetch_unpaywall_email",
         "lin@med.edu"
       );
+      expect(client.nativeFetchConfigure).toHaveBeenCalledWith({
+        unpaywall_email: "lin@med.edu",
+      });
     });
     expect(root.textContent).not.toContain("启用 Web Viewer");
+    expect(
+      root.querySelector('[data-pf-testid="v21-fetch-key-openalex-link"]')
+    ).not.toBeNull();
   });
 
-  it("Kernel & Storage tab exposes vault dirs, MCP install, and calls storageCompact(true)", async () => {
-    const { tab, root, client } = makeHarness();
+  it("Kernel & Storage tab exposes Obsidian startup boost, vault dirs, MCP install, and calls storageCompact(true)", async () => {
+    const appFiles = new Map<string, string>();
+    const { tab, root, client, plugin } = makeHarness();
+    (plugin.app as unknown as { vault: unknown }).vault = {
+      configDir: ".obsidian",
+      adapter: {
+        exists: vi.fn(async (p: string) => appFiles.has(p)),
+        read: vi.fn(async (p: string) => appFiles.get(p) ?? "{}"),
+        write: vi.fn(async (p: string, d: string) => {
+          appFiles.set(p, d);
+        }),
+      },
+    };
+    appFiles.set(
+      ".obsidian/app.json",
+      JSON.stringify({ userIgnoreFilters: ["Archive/"] })
+    );
     tab.activeTab = "kernel_storage";
     tab.display();
 
@@ -515,6 +717,21 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     expect(
       root.querySelector('[data-pf-testid="v21-dir-base_dir"]')
     ).not.toBeNull();
+
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="v21-obsidian-ignore-btn"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      const saved = JSON.parse(appFiles.get(".obsidian/app.json") || "{}");
+      expect(saved.userIgnoreFilters).toContain("Archive/");
+      expect(saved.userIgnoreFilters).toContain("Resources/.*/fulltext\\.md$");
+      expect(
+        root.querySelector('[data-pf-testid="v21-obsidian-ignore-status"]')
+          ?.textContent
+      ).toContain("已优化 · 跳过 4 类机器文件");
+    });
 
     root
       .querySelector<HTMLButtonElement>(
@@ -550,6 +767,222 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     const css = fs.readFileSync(cssPath, "utf-8");
     expect(css).toContain(".pf-set-kernel-strip");
     expect(css).toContain(".pf-set-row");
+    expect(css).toContain(".pf-orb-root.has-popover .pf-orb-tool-tip");
+    expect(css).toContain("right: 54px;");
     expect(css).not.toMatch(/!important/i);
+  });
+
+  it("QA S1/S2/S4/S5/S6: key head stays above desc, base URL stacks above presets, Zotero path is stacked, Agent hint sits in copy", () => {
+    // S1 + S2 (OCR & remote Embed)
+    const ocr = makeHarness({
+      settings: {
+        ocr_provider: "paddleocr",
+        local_embedding_enabled: false,
+        vector_db_provider_type: "openai_sdk",
+      },
+    });
+    ocr.tab.activeTab = "ocr_embed";
+    ocr.tab.display();
+    for (const prefix of ["v21-ocr-key-row", "v21-embed-key-row"]) {
+      const copy = ocr.root.querySelector(
+        `[data-pf-testid="${prefix}"] .pf-set-row-copy`
+      )!;
+      expect(
+        copy.firstElementChild?.classList.contains("pf-set-key-head")
+      ).toBe(true);
+      expect(
+        copy.querySelector(".pf-set-key-head .pf-set-row-label")
+      ).not.toBeNull();
+    }
+    const modelRow = ocr.root.querySelector(
+      '[data-pf-testid="v21-embed-remote-model-row"]'
+    )!;
+    expect(modelRow.classList.contains("is-wide-input-row")).toBe(true);
+    const modelCtrl = modelRow.querySelector(".pf-set-row-ctrl")!;
+    expect(
+      modelCtrl.firstElementChild?.classList.contains("pf-set-input-wrap")
+    ).toBe(true);
+
+    // S1 (Zotero EasyScholar) + S5 (Zotero data dir stacked full-width)
+    const zot = makeHarness({ settings: { journal_metrics_mode: "auto" } });
+    zot.tab.activeTab = "zotero";
+    zot.tab.display();
+    const easyCopy = zot.root.querySelector(
+      '[data-pf-testid="v21-easyscholar-key-row"] .pf-set-row-copy'
+    )!;
+    expect(
+      easyCopy.firstElementChild?.classList.contains("pf-set-key-head")
+    ).toBe(true);
+    const dirRow = zot.root.querySelector('[data-pf-field="zotero_data_dir"]')!;
+    expect(dirRow.classList.contains("is-stacked")).toBe(true);
+    expect(dirRow.classList.contains("is-path-row")).toBe(true);
+
+    // S1 (Reading & Trans key)
+    const tr = makeHarness();
+    tr.tab.activeTab = "reading_trans";
+    tr.tab.display();
+    const trCopy = tr.root.querySelector(
+      '[data-pf-testid="v21-trans-key-row"] .pf-set-row-copy'
+    )!;
+    expect(
+      trCopy.firstElementChild?.classList.contains("pf-set-key-head")
+    ).toBe(true);
+
+    // S4 (Agent platform hint lives in left copy, not right ctrl)
+    const ks = makeHarness();
+    ks.tab.activeTab = "kernel_storage";
+    ks.tab.display();
+    const agRow = ks.root.querySelector('[data-pf-field="agent_platform"]')!;
+    expect(
+      agRow.querySelector(".pf-set-row-copy .pf-set-inline-status.is-copy-note")
+    ).not.toBeNull();
+    expect(
+      agRow.querySelector(".pf-set-row-ctrl .pf-set-inline-status")
+    ).toBeNull();
+  });
+
+  it("R4 cold relaunch: display() renders topbar even when presence throws, settings are pending, or activeTab is unknown", () => {
+    const h1 = makeHarness();
+    (h1.plugin as { refreshAgentPresence?: () => void }).refreshAgentPresence =
+      () => {
+        throw new Error("cold boot race");
+      };
+    h1.tab.activeTab = "legacy-unknown-tab";
+    h1.tab.display();
+    expect(
+      h1.root.querySelector('[data-pf-testid="v21-settings-topbar"]')
+    ).not.toBeNull();
+    expect(
+      h1.root.querySelector('[data-pf-testid="v21-panel-overview"]')
+    ).not.toBeNull();
+    expect(
+      (h1.tab as unknown as { _displayInProgress: boolean })._displayInProgress
+    ).toBe(false);
+
+    const h2 = makeHarness();
+    (h2.plugin as { settings: unknown }).settings = undefined;
+    h2.tab.display();
+    expect(
+      h2.root.querySelector('[data-pf-testid="v21-settings-topbar"]')
+    ).not.toBeNull();
+  });
+
+  it("Express Setup shows Rust-native zero-Python copy when native kernel is ready", async () => {
+    const ptrSpy = vi
+      .spyOn(managedRuntime, "readRuntimePointer")
+      .mockReturnValue(null);
+    try {
+      const { tab, root } = makeHarness({
+        settings: {
+          _setup_complete: false,
+          zotero_data_dir: "D:/zotero",
+          zotero_selected_collections: ["CERV1234"],
+        },
+        client: {
+          zoteroDetect: vi.fn(async () => ({
+            found: true,
+            zotero_dir: "D:/zotero",
+            total_papers: 42,
+            collections: [
+              {
+                key: "CERV1234",
+                name: "宫颈癌",
+                item_count: 42,
+                top_level: true,
+              },
+            ],
+          })),
+        },
+      });
+      (tab as unknown as { _kernelStateCache: unknown })._kernelStateCache = {
+        engine_capabilities: {
+          daemon: { available: true, version: "2.1.0" },
+          python_optional: { available: false, required: false },
+        },
+      };
+      (tab as unknown as { _zoteroDetectRan: boolean })._zoteroDetectRan = true;
+      (tab as unknown as { _zoteroDetectData: unknown })._zoteroDetectData = {
+        found: true,
+        zotero_dir: "D:/zotero",
+        total_papers: 42,
+        collections: [
+          { key: "CERV1234", name: "宫颈癌", item_count: 42, top_level: true },
+        ],
+      };
+      tab.display();
+      const text = root.textContent ?? "";
+      expect(text).toContain("Rust 本地内核已就绪（零 Python）");
+      expect(text).toContain("立即导入已选 1 个集合");
+      expect(text).not.toContain("无需手动装 Python");
+      expect(text).not.toContain("安装引擎并导入");
+    } finally {
+      ptrSpy.mockRestore();
+    }
+  });
+
+  it("Express Setup & dual-PDF translation CSS use scoped selectors and 0 !important", () => {
+    const cssPath = path.resolve(__dirname, "../styles.css");
+    const css = fs.readFileSync(cssPath, "utf-8");
+    for (const sel of [
+      ".pf-setup-journey button.pf-express-ai-head-btn",
+      ".pf-setup-journey button.pf-express-ai-tab",
+      ".pf-setup-journey button.pf-express-preset-chip",
+      ".pf-setup-journey button.pf-secret-eye-btn",
+      ".pf-trans-pdf-canvas",
+      ".pf-trans-sbs-pane",
+      ".pf-trans-sbs-scroll",
+      ".pf-trans-sbs-page-wrap",
+      ".pf-trans-sbs-canvas",
+      ".pf-trans-status-pill",
+    ]) {
+      expect(css).toContain(sel);
+    }
+    expect(css).not.toMatch(/!important/i);
+  });
+
+  it("QA S3: zero-Python Rust mode Overview reflects live kernel.state without engine_not_installed or detection_failed", async () => {
+    const ptrSpy = vi
+      .spyOn(managedRuntime, "readRuntimePointer")
+      .mockReturnValue(null);
+    const cmdSpy = vi
+      .spyOn(managedRuntime, "resolveRuntimeCommand")
+      .mockReturnValue(null);
+    try {
+      const { tab, root } = makeHarness({
+        settings: { zotero_data_dir: "D:/zotero" },
+        client: {
+          hasDaemonRpc: () => true,
+          kernelState: vi.fn(async () => ({
+            config_state: { status: "ok" },
+            recommended_action: "none",
+            engine_capabilities: {
+              daemon: { available: true, version: "2.0.44" },
+              python_optional: { available: false, required: false },
+              zotero: { available: true },
+              ocr_rs: { available: true },
+              embed: { available: true, running: true },
+              trans: { available: true },
+              fetch: { available: true },
+            },
+          })),
+        },
+      });
+      tab.activeTab = "overview";
+      tab.display();
+
+      await vi.waitFor(() => {
+        const hero = root.querySelector<HTMLElement>("[data-pf-decision]");
+        expect(hero).not.toBeNull();
+        expect(hero?.getAttribute("data-pf-decision")).not.toBe(
+          "engine_not_installed"
+        );
+        expect(root.textContent).toContain("Rust 内核 v2.0.44");
+        expect(root.textContent).not.toContain("检测响应无效");
+        expect(root.textContent).not.toContain("本地计算引擎尚未安装");
+      });
+    } finally {
+      ptrSpy.mockRestore();
+      cmdSpy.mockRestore();
+    }
   });
 });
