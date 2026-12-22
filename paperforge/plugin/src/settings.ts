@@ -965,7 +965,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
           return null;
         }
       },
-      saveSettings: () => this.plugin.saveSettings(),
+      saveSettings: async () => {
+        await this.plugin.saveSettings();
+        const ws = this.app?.workspace as unknown as {
+          trigger?: (name: string, payload?: unknown) => void;
+        };
+        try {
+          ws?.trigger?.("paperforge:config-changed", { source: "settings" });
+        } catch {
+          // Non-fatal
+        }
+      },
       refresh: () => this.display(),
       setActiveTab: (tabId: V21SettingsTabId) => {
         this._detailReturn = null;
@@ -14008,6 +14018,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         kind as "ocr" | "embedding" | "easyscholar",
         value
       );
+      if (ok) {
+        const ws = this.app?.workspace as unknown as {
+          trigger?: (name: string, payload?: unknown) => void;
+        };
+        try {
+          ws?.trigger?.("paperforge:config-changed", {
+            source: "secret",
+            kind,
+          });
+        } catch {
+          // Non-fatal
+        }
+      }
       return ok
         ? { ok: true }
         : { ok: false, error: t("settings_save_failed"), code: "save_false" };

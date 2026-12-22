@@ -650,6 +650,7 @@ export interface NativeTransPaperStatusDto {
 export interface NativeTransStartDto {
   job_id: string;
   status: "queued" | "translating";
+  coalesced?: boolean;
   paper_key: string;
   target_lang: string;
 }
@@ -6268,6 +6269,9 @@ export class PaperForgeClient {
     return {
       job_id,
       status: r.data.status === "translating" ? "translating" : "queued",
+      ...(typeof r.data.coalesced === "boolean"
+        ? { coalesced: r.data.coalesced }
+        : {}),
       paper_key: (r.data.paper_key as string) || r.key,
       target_lang: (r.data.target_lang as string) || r.lang,
     };

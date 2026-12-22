@@ -283,6 +283,48 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "Native Zotero data dir detection and collection hierarchy reader.",
     },
     KernelRoute {
+        command: "native.ground.quote",
+        tier: "native",
+        requires_vault: true,
+        description: "In-process native PDF quote/evidence coordinate grounding RPC.",
+    },
+    KernelRoute {
+        command: "native.zotero.discover",
+        tier: "native",
+        requires_vault: false,
+        description: "In-process native Zotero data directory detection RPC.",
+    },
+    KernelRoute {
+        command: "native.zotero.collections",
+        tier: "native",
+        requires_vault: false,
+        description: "In-process native Zotero collection hierarchy reader RPC.",
+    },
+    KernelRoute {
+        command: "native.embed.status",
+        tier: "companion",
+        requires_vault: false,
+        description: "Warm companion `paperforge-embed` availability & status probe.",
+    },
+    KernelRoute {
+        command: "native.embed.search",
+        tier: "companion",
+        requires_vault: true,
+        description: "Warm hybrid/vector/BM25 search via companion `paperforge-embed`.",
+    },
+    KernelRoute {
+        command: "native.embed.index",
+        tier: "companion",
+        requires_vault: true,
+        description: "Incremental embedding unit indexing via companion `paperforge-embed`.",
+    },
+    KernelRoute {
+        command: "native.embed.relations",
+        tier: "companion",
+        requires_vault: true,
+        description: "Semantic related-papers query via companion `paperforge-embed`.",
+    },
+    KernelRoute {
         command: "native.trans.status",
         tier: "companion",
         requires_vault: false,

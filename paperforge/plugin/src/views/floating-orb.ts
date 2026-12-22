@@ -154,6 +154,7 @@ export interface OrbTranslationSnapshot {
   cancelTranslate: () => void | Promise<void>;
   setTargetLang: (lang: string) => void | Promise<void>;
   setFontPreset?: (preset: string) => void | Promise<void>;
+  refreshStatus?: () => void | Promise<void>;
   openSettings: () => void;
 }
 export type OrbStatusTone =
@@ -1232,6 +1233,10 @@ export class PaperForgeFloatingOrb {
       this._renderQueuePopover();
     } else if (id === "translate") {
       this._renderTranslatePopover();
+      const snap = this._opts.getTranslationBridge?.() ?? null;
+      if (snap && (!snap.hasApiKey || snap.status === "none")) {
+        void snap.refreshStatus?.();
+      }
     } else if (id === "library_ops") {
       this._renderLibraryOpsPopover();
     } else if (id === "reader_appearance") {

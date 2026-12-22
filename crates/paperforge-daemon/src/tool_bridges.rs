@@ -1345,6 +1345,10 @@ impl TransBridge {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let coalesced = submit
+            .get("coalesced")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let status = match submit.get("status").and_then(Value::as_str) {
             Some("translating" | "running" | "cancelling") => "translating",
             _ => "queued",
@@ -1354,6 +1358,7 @@ impl TransBridge {
             json!({
                 "job_id": job_id,
                 "status": status,
+                "coalesced": coalesced,
                 "paper_key": paper_key,
                 "target_lang": target_lang,
             }),
@@ -3054,10 +3059,7 @@ impl ProviderBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -3148,7 +3150,7 @@ mod tests {
 
     #[test]
     fn absent_binaries_return_graceful_unavailable_status() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::platform::env_test_lock();
         let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
         let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
         let old_path = env::var_os("PATH");
@@ -3184,7 +3186,7 @@ mod tests {
 
     #[test]
     fn trans_layout_cache_fast_path_returns_without_spawning() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::platform::env_test_lock();
         let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
         let old_path = env::var_os("PATH");
         env::remove_var("PAPERFORGE_TRANS_BIN");
@@ -3309,7 +3311,7 @@ mod tests {
 
     #[test]
     fn trans_pdf_cache_fast_path_and_missing_binary_error() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::platform::env_test_lock();
         let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
         let old_path = env::var_os("PATH");
         env::remove_var("PAPERFORGE_TRANS_BIN");
@@ -3398,7 +3400,7 @@ mod tests {
 
     #[test]
     fn trans_paper_status_none_done_and_stale() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::platform::env_test_lock();
         let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
         let old_path = env::var_os("PATH");
         env::remove_var("PAPERFORGE_TRANS_BIN");
@@ -3488,7 +3490,7 @@ mod tests {
 
     #[test]
     fn trans_render_not_translated_and_in_memory_zero_disk_writes() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::platform::env_test_lock();
         let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
         let old_path = env::var_os("PATH");
         env::remove_var("PAPERFORGE_TRANS_BIN");
@@ -3724,7 +3726,7 @@ mod tests {
 
     #[test]
     fn fetch_schools_configure_and_diagnostics_roundtrip() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::platform::env_test_lock();
         let old_fetch = env::var_os("PAPERFORGE_FETCH_BIN");
         let old_data = env::var_os("PAPERFORGE_FETCH_DATA_DIR");
         let old_path = env::var_os("PATH");
@@ -3835,7 +3837,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn trans_render_forwards_font_preset_flag() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::platform::env_test_lock();
         let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
         let old_path = env::var_os("PATH");
 

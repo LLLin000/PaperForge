@@ -582,6 +582,7 @@ export class PaperForgePdfView extends ItemView {
   private _resizeObserver: ResizeObserver | null = null;
   private _stateRef: EventRef | null = null;
   private _companionOpenedRef: EventRef | null = null;
+  private _configChangedRef: EventRef | null = null;
   private _loadVersion = 0;
   private _groundingAttemptedAnnIds = new Set<string>();
   private _evidenceFocus: {
@@ -1571,6 +1572,13 @@ export class PaperForgePdfView extends ItemView {
       ws?.offref?.(this._companionOpenedRef);
       this._companionOpenedRef = null;
     }
+    if (this._configChangedRef) {
+      const ws = this.app?.workspace as unknown as {
+        offref?: (ref: EventRef) => void;
+      };
+      ws?.offref?.(this._configChangedRef);
+      this._configChangedRef = null;
+    }
     this._teardownDocument();
     this.contentEl.empty();
   }
@@ -1621,6 +1629,12 @@ export class PaperForgePdfView extends ItemView {
             this._syncChromeState();
             this._revokeThumbUrls();
           }
+        });
+      }
+      if (!this._configChangedRef) {
+        this._configChangedRef = ws.on("paperforge:config-changed", () => {
+          if (!this._state.paperKey || !this._doc) return;
+          void this._txCheck(true);
         });
       }
     }
@@ -2942,6 +2956,9 @@ export class PaperForgePdfView extends ItemView {
       cancelTranslate: () => this.cancelTranslation(),
       setTargetLang: (lang: string) => this.setTranslationTargetLang(lang),
       setFontPreset: (preset: string) => this.setTranslationFontPreset(preset),
+      refreshStatus: () => {
+        void this._txCheck(true);
+      },
       openSettings: () => openTransSettings(this.app, this.plugin),
     };
   }
