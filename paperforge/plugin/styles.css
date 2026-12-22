@@ -24366,6 +24366,12 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 /* ── First-Run / Express Setup v2.1 Linear/macOS 4-Tier Visual Overhaul ── */
 
+.vertical-tab-content.pf-settings-scope.pf-settings-scope.pf-settings-scope:has(
+    .pf-setup-journey
+  ) {
+  padding-bottom: 0;
+}
+
 .pf-setup-journey {
   --pf-set-group-bg: rgba(20, 21, 26, 0.024);
   --pf-set-group-border: rgba(20, 21, 26, 0.095);
@@ -24375,7 +24381,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   display: flex;
   flex-direction: column;
   gap: 0;
-  padding-bottom: 16px;
+  padding-bottom: 0;
   color: var(--pf-text, var(--text-normal));
   font-family:
     "Inter", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui,
@@ -24928,25 +24934,20 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   flex-wrap: wrap;
   padding: 12px 16px;
   margin: 16px 0 0;
-  border-radius: 10px;
+  border-radius: 10px 10px 0 0;
   border: 1px solid var(--pf-set-group-border);
-  background: color-mix(
-    in srgb,
-    var(--pf-canvas, var(--background-primary, #ffffff)) 96%,
-    transparent
-  );
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.04);
+  border-bottom-color: transparent;
+  background: var(--pf-canvas, var(--background-primary, #ffffff));
+  box-shadow:
+    0 -8px 20px rgba(0, 0, 0, 0.04),
+    0 24px 0 0 var(--pf-canvas, var(--background-primary, #ffffff));
 }
 
 .theme-dark .pf-setup-journey .pf-express-footer {
-  background: color-mix(
-    in srgb,
-    var(--pf-canvas, var(--background-primary, #16181d)) 96%,
-    transparent
-  );
-  box-shadow: 0 -6px 22px rgba(0, 0, 0, 0.28);
+  background: var(--pf-canvas, var(--background-primary, #16181d));
+  box-shadow:
+    0 -8px 22px rgba(0, 0, 0, 0.28),
+    0 24px 0 0 var(--pf-canvas, var(--background-primary, #16181d));
 }
 
 .pf-setup-journey .pf-express-footer-summary {
@@ -24979,6 +24980,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-trans-mode-toggle button.pf-trans-mode-btn {
+  position: relative;
   appearance: none;
   display: inline-flex;
   align-items: center;
@@ -24999,6 +25001,125 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
     color 140ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 100ms ease,
     box-shadow 140ms ease;
+}
+
+.pf-trans-mode-toggle button.pf-trans-mode-btn.has-ready-dot::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  bottom: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--pf-success, #23784a);
+  pointer-events: none;
+}
+
+.pf-trans-mode-toggle button.pf-trans-mode-btn.is-translating::after {
+  content: "";
+  position: absolute;
+  right: 4px;
+  bottom: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--pf-accent, var(--interactive-accent, #7c5cff));
+  animation: pf-trans-dot-pulse 1.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes pf-trans-dot-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+.pf-trans-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--pf-text, var(--text-normal));
+  background: var(--pf-surface, var(--background-secondary));
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+}
+
+.pf-trans-confirm-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-trans-confirm-bar.is-error .pf-trans-confirm-msg {
+  color: var(--pf-danger, #c4383b);
+}
+
+.pf-trans-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pf-trans-confirm-bar button.pf-trans-confirm-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  min-height: 0;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border-subtle, var(--background-modifier-border));
+  background: var(--pf-canvas, var(--background-primary));
+  background-color: var(--pf-canvas, var(--background-primary));
+  box-shadow: none;
+  color: var(--pf-text, var(--text-normal));
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pf-trans-confirm-bar button.pf-trans-confirm-btn:hover,
+.pf-trans-confirm-bar button.pf-trans-confirm-btn:focus-visible {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  background-color: var(--pf-elevated, var(--background-modifier-hover));
+}
+
+.pf-trans-confirm-bar button.pf-trans-confirm-btn.is-primary {
+  border-color: var(--pf-accent, var(--interactive-accent, #7c5cff));
+  background: var(--pf-accent, var(--interactive-accent, #7c5cff));
+  background-color: var(--pf-accent, var(--interactive-accent, #7c5cff));
+  color: #ffffff;
+}
+
+.pf-trans-confirm-bar button.pf-trans-confirm-btn.is-ghost {
+  border-color: transparent;
+  background: transparent;
+  background-color: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-trans-confirm-bar button.pf-trans-confirm-btn.is-ghost:hover {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  background-color: var(--pf-elevated, var(--background-modifier-hover));
+  color: var(--pf-text, var(--text-normal));
 }
 
 .pf-trans-mode-toggle button.pf-trans-mode-btn svg {
@@ -25138,16 +25259,16 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-trans-side-by-side-pane {
-  width: 46%;
+  flex: 1 1 50%;
   min-width: 280px;
-  max-width: 560px;
   height: 100%;
-  overflow-y: auto;
+  overflow: hidden;
   border-left: 1px solid
     var(--pf-border-subtle, var(--background-modifier-border));
   background: var(--pf-surface, var(--background-secondary));
   display: flex;
   flex-direction: column;
+  box-sizing: border-box;
 }
 
 .pf-trans-sbs-header {
@@ -25236,8 +25357,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 .pf-trans-sbs-scroll {
   flex: 1 1 auto;
+  box-sizing: border-box;
   overflow: auto;
-  padding: 16px;
+  padding: 12px 16px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -25248,6 +25370,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-trans-sbs-page-wrap {
   position: relative;
   flex-shrink: 0;
+  box-sizing: border-box;
+  max-width: 100%;
+  height: auto;
   background: #ffffff;
   border-radius: 2px;
   overflow: hidden;
@@ -25256,8 +25381,8 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 .pf-trans-sbs-canvas {
   display: block;
-  width: 100%;
-  height: 100%;
+  max-width: 100%;
+  height: auto;
 }
 
 .pf-trans-status-pill {

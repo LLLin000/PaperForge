@@ -301,6 +301,24 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "Cached-first publication-grade translated PDF via `paperforge-trans translate` (`translated.<lang>.pdf`).",
     },
     KernelRoute {
+        command: "native.trans.paper_status",
+        tier: "companion",
+        requires_vault: true,
+        description: "Zero-spawn per-paper translation status (active job + canonical `trans-cache.<lang>.json` SHA-256 check).",
+    },
+    KernelRoute {
+        command: "native.trans.start",
+        tier: "companion",
+        requires_vault: true,
+        description: "Submit supervised background `translate` job writing compact `trans-cache.<lang>.json` (no duplicate PDF).",
+    },
+    KernelRoute {
+        command: "native.trans.render",
+        tier: "companion",
+        requires_vault: true,
+        description: "Pure in-memory PDF render from `trans-cache.<lang>.json` via `paperforge-trans render --stdout` (zero disk writes).",
+    },
+    KernelRoute {
         command: "native.fetch.status",
         tier: "companion",
         requires_vault: false,
@@ -921,6 +939,9 @@ mod tests {
         assert!(routes.iter().any(|r| r["command"] == "native.trans.status"));
         assert!(routes.iter().any(|r| r["command"] == "native.trans.layout"));
         assert!(routes.iter().any(|r| r["command"] == "native.trans.pdf"));
+        assert!(routes.iter().any(|r| r["command"] == "native.trans.paper_status"));
+        assert!(routes.iter().any(|r| r["command"] == "native.trans.start"));
+        assert!(routes.iter().any(|r| r["command"] == "native.trans.render"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.status"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.run"));
 

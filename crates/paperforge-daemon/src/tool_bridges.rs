@@ -8,6 +8,7 @@ use crate::auth_ops;
 use crate::config_ops::{load_canonical_config, pf_err, pf_ok, resolve_field_payload, FIELD_SPECS};
 use crate::platform::configure_worker_command;
 use crate::query_ops::resolve_engine_dir;
+use crate::supervisor::{NativeControlDaemon, TranslateJobParams};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::env;
@@ -15,7 +16,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 fn is_existing_executable(path: &Path) -> bool {
     if !path.is_file() {
@@ -315,6 +316,72 @@ pub fn trans_pdf_cache_paths(
         }
     }
     (ocr_dir, canonical, candidates)
+}
+
+/// Resolve translation API key from environment (`PAPERFORGE_TRANS_API_KEY`,
+/// `OPENAI_API_KEY`) or OS keyring (`auth_ops::read_secret("trans", None)`).
+pub fn resolve_trans_api_key() -> Option<String> {
+    for name in ["PAPERFORGE_TRANS_API_KEY", "OPENAI_API_KEY"] {
+        if let Ok(raw) = env::var(name) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    auth_ops::read_secret("trans", None)
+}
+
+/// Returns `(ocr_dir, canonical_cache_path, candidate_paths_in_priority_order)`
+/// for Scheme A compact canonical `trans-cache.<target_lang>.json` caches.
+pub fn trans_cache_json_paths(
+    vault: &Path,
+    paper_key: &str,
+    target_lang: &str,
+) -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let engine_dir = resolve_engine_dir(vault);
+    let ocr_dir = engine_dir.join("ocr").join(paper_key);
+    let file_name = format!("trans-cache.{target_lang}.json");
+    let ocr_derived = ocr_dir.join("derived").join(&file_name);
+    let fallback_path = engine_dir.join("trans").join(paper_key).join(&file_name);
+
+    let canonical = if ocr_dir.is_dir() {
+        ocr_derived.clone()
+    } else {
+        fallback_path.clone()
+    };
+
+    let mut candidates = Vec::new();
+    for p in [canonical.clone(), ocr_derived, fallback_path] {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    }
+    (ocr_dir, canonical, candidates)
+}
+
+fn find_cached_trans_json(candidates: &[PathBuf]) -> Option<(PathBuf, u64, f64)> {
+    for path in candidates {
+        if path.is_file() {
+            if let Ok(meta) = fs::metadata(path) {
+                if meta.len() > 20 {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    return Some((path.clone(), meta.len(), mtime));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_ocr_page_count(ocr_dir: &Path) -> Option<i64> {
+    let manifest = crate::ocr_artifact::read_ocr_manifest(ocr_dir)?;
+    (!manifest.corrupt && manifest.page_count > 0).then_some(manifest.page_count)
 }
 
 fn find_cached_translated_pdf(candidates: &[PathBuf]) -> Option<(PathBuf, u64)> {
@@ -711,7 +778,7 @@ impl TransBridge {
 
         let mut cmd = Command::new(&bin);
         cmd.arg("translate").arg(&source_pdf);
-        if ocr_dir.join("blocks.structured.jsonl").is_file() {
+        if crate::ocr_artifact::resolve_structured_blocks(&ocr_dir).is_some() {
             cmd.arg("-b").arg(&ocr_dir);
         }
         cmd.arg("-o")
@@ -847,6 +914,527 @@ impl TransBridge {
                 "pdf_path": canonical_path.to_string_lossy().into_owned(),
                 "size_bytes": size_bytes,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
+            }),
+        )
+    }
+
+    /// Zero-spawn `<1ms` per-paper translation status probe for `native.trans.paper_status`.
+    /// Inputs: `{ vault, paper_key, pdf_path?: "...", target_lang?: "zh" }`.
+    pub fn handle_paper_status(
+        daemon: &NativeControlDaemon,
+        vault: Option<&Path>,
+        params: &Value,
+    ) -> Value {
+        let Some(vp) = vault else {
+            return pf_err(
+                "native.trans.paper_status",
+                "VALIDATION_ERROR",
+                "native.trans.paper_status requires 'vault'",
+                json!({}),
+                &[],
+            );
+        };
+        let paper_key = params
+            .get("paper_key")
+            .or_else(|| params.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_safe_segment(paper_key, 160) {
+            return pf_err(
+                "native.trans.paper_status",
+                "VALIDATION_ERROR",
+                "invalid or missing 'paper_key'",
+                json!({ "paper_key": paper_key }),
+                &[],
+            );
+        }
+        let default_lang = resolve_canonical_string(Some(vp), "trans_target_lang", "zh");
+        let target_lang = params
+            .get("target_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_lang);
+        if !is_safe_lang(target_lang) {
+            return pf_err(
+                "native.trans.paper_status",
+                "VALIDATION_ERROR",
+                "invalid 'target_lang'",
+                json!({ "target_lang": target_lang }),
+                &[],
+            );
+        }
+
+        let (ocr_dir, canonical_cache, cache_candidates) =
+            trans_cache_json_paths(vp, paper_key, target_lang);
+        let has_trans_bin = resolve_trans_binary().is_some();
+        let has_api_key = resolve_trans_api_key().is_some();
+        let page_count = read_ocr_page_count(&ocr_dir);
+        let disk_cache = find_cached_trans_json(&cache_candidates);
+        let job_opt = daemon.find_translate_job(vp, paper_key, target_lang);
+
+        let mut status = "none";
+        let mut cache_path = canonical_cache.clone();
+        let mut cache_bytes: u64 = 0;
+        let mut job_id: Value = Value::Null;
+        let mut progress_pct: Value = Value::Null;
+        let mut stage: Value = Value::Null;
+        let mut error: Value = Value::Null;
+
+        let mut cache_mtime = 0.0f64;
+        if let Some((ref hit_path, bytes, mtime)) = disk_cache {
+            cache_path = hit_path.clone();
+            cache_bytes = bytes;
+            cache_mtime = mtime;
+        }
+
+        let active_job_status = job_opt
+            .as_ref()
+            .and_then(|j| j.get("status").and_then(Value::as_str));
+
+        if matches!(active_job_status, Some("queued" | "running" | "cancelling")) {
+            let job = job_opt.as_ref().unwrap();
+            status = if active_job_status == Some("queued") {
+                "queued"
+            } else {
+                "translating"
+            };
+            job_id = job.get("job_id").cloned().unwrap_or(Value::Null);
+            progress_pct = job.get("current").cloned().unwrap_or(json!(0));
+            stage = job.get("phase").cloned().unwrap_or(Value::Null);
+        } else if active_job_status == Some("failed") && {
+            let finished = job_opt
+                .as_ref()
+                .and_then(|j| j.get("finished_at").and_then(Value::as_f64))
+                .unwrap_or(0.0);
+            disk_cache.is_none() || finished > cache_mtime
+        } {
+            let job = job_opt.as_ref().unwrap();
+            status = "failed";
+            job_id = job.get("job_id").cloned().unwrap_or(Value::Null);
+            stage = job.get("phase").cloned().unwrap_or(Value::Null);
+            error = job.get("error").cloned().unwrap_or(Value::Null);
+        } else if let Some((ref hit_path, _, _)) = disk_cache {
+            status = "done";
+            let cached_sha = fs::read(hit_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|v| {
+                    v.get("source_pdf_sha256")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty());
+            if let Some(expected_sha) = cached_sha {
+                let explicit_pdf = params.get("pdf_path").and_then(Value::as_str);
+                if let Some(source_pdf) = resolve_source_pdf_for_trans(vp, paper_key, explicit_pdf)
+                {
+                    if let Some(actual_sha) = crate::board_ops::stream_sha256_hex(&source_pdf) {
+                        if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+                            status = "stale";
+                        }
+                    }
+                }
+            }
+        }
+
+        pf_ok(
+            "native.trans.paper_status",
+            json!({
+                "status": status,
+                "paper_key": paper_key,
+                "target_lang": target_lang,
+                "cache_path": cache_path.to_string_lossy().into_owned(),
+                "cache_bytes": cache_bytes,
+                "has_trans_bin": has_trans_bin,
+                "has_api_key": has_api_key,
+                "page_count": page_count,
+                "job_id": job_id,
+                "progress_pct": progress_pct,
+                "stage": stage,
+                "error": error,
+            }),
+        )
+    }
+
+    /// Submit a supervised background `"translate"` job via `supervisor.rs`.
+    /// Inputs: `{ vault, paper_key, pdf_path?: "...", target_lang?: "zh",
+    ///            source_lang?: "en", force?: false, provider?: "...", base_url?: "...", model?: "..." }`.
+    pub fn handle_start(
+        daemon: &NativeControlDaemon,
+        vault: Option<&Path>,
+        params: &Value,
+    ) -> Value {
+        let Some(vp) = vault else {
+            return pf_err(
+                "native.trans.start",
+                "VALIDATION_ERROR",
+                "native.trans.start requires 'vault'",
+                json!({}),
+                &[],
+            );
+        };
+        let paper_key = params
+            .get("paper_key")
+            .or_else(|| params.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_safe_segment(paper_key, 160) {
+            return pf_err(
+                "native.trans.start",
+                "VALIDATION_ERROR",
+                "invalid or missing 'paper_key'",
+                json!({ "paper_key": paper_key }),
+                &[],
+            );
+        }
+        let default_lang = resolve_canonical_string(Some(vp), "trans_target_lang", "zh");
+        let target_lang = params
+            .get("target_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_lang);
+        if !is_safe_lang(target_lang) {
+            return pf_err(
+                "native.trans.start",
+                "VALIDATION_ERROR",
+                "invalid 'target_lang'",
+                json!({ "target_lang": target_lang }),
+                &[],
+            );
+        }
+        let source_lang = params
+            .get("source_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en");
+        if !is_safe_lang(source_lang) {
+            return pf_err(
+                "native.trans.start",
+                "VALIDATION_ERROR",
+                "invalid 'source_lang'",
+                json!({ "source_lang": source_lang }),
+                &[],
+            );
+        }
+        let force = params
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let Some(bin) = resolve_trans_binary() else {
+            return pf_err(
+                "native.trans.start",
+                "TRANS_UNAVAILABLE",
+                "paperforge-trans binary not found",
+                json!({
+                    "available": false,
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Install paperforge-trans or set PAPERFORGE_TRANS_BIN."],
+            );
+        };
+
+        let explicit_pdf = params.get("pdf_path").and_then(Value::as_str);
+        let Some(source_pdf) = resolve_source_pdf_for_trans(vp, paper_key, explicit_pdf) else {
+            return pf_err(
+                "native.trans.start",
+                "PDF_NOT_FOUND",
+                "source PDF could not be resolved for paper",
+                json!({
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Ensure the paper has a local PDF file or pass 'pdf_path'."],
+            );
+        };
+
+        let (ocr_dir, canonical_cache, _) = trans_cache_json_paths(vp, paper_key, target_lang);
+        let provider = params
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| matches!(*s, "openai" | "ollama" | "mock"))
+            .map(ToOwned::to_owned);
+        let base_url = params
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let model = params
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let submit = daemon.submit_translate_job(TranslateJobParams {
+            vault: vp.to_path_buf(),
+            paper_key: paper_key.to_string(),
+            target_lang: target_lang.to_string(),
+            source_lang: source_lang.to_string(),
+            source_pdf,
+            ocr_dir: ocr_dir.is_dir().then_some(ocr_dir),
+            cache_path: canonical_cache,
+            bin_path: bin,
+            force,
+            provider,
+            base_url,
+            model,
+        });
+
+        if submit.get("accepted").and_then(Value::as_bool) != Some(true) {
+            let reason = submit
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("TRANS_START_REJECTED")
+                .to_string();
+            let msg = submit
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("failed to submit translate job")
+                .to_string();
+            return pf_err("native.trans.start", &reason, &msg, submit, &[]);
+        }
+
+        let job_id = submit
+            .get("job_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let status = match submit.get("status").and_then(Value::as_str) {
+            Some("translating" | "running" | "cancelling") => "translating",
+            _ => "queued",
+        };
+        pf_ok(
+            "native.trans.start",
+            json!({
+                "job_id": job_id,
+                "status": status,
+                "paper_key": paper_key,
+                "target_lang": target_lang,
+            }),
+        )
+    }
+
+    /// Pure in-RAM translated PDF render (`native.trans.render`).
+    /// Never calls an LLM API and writes zero files to disk.
+    /// Inputs: `{ vault, paper_key, pdf_path?: "...", target_lang?: "zh", source_lang?: "en" }`.
+    pub fn handle_render(vault: Option<&Path>, params: &Value) -> Value {
+        let started = Instant::now();
+        let Some(vp) = vault else {
+            return pf_err(
+                "native.trans.render",
+                "VALIDATION_ERROR",
+                "native.trans.render requires 'vault'",
+                json!({}),
+                &[],
+            );
+        };
+        let paper_key = params
+            .get("paper_key")
+            .or_else(|| params.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !is_safe_segment(paper_key, 160) {
+            return pf_err(
+                "native.trans.render",
+                "VALIDATION_ERROR",
+                "invalid or missing 'paper_key'",
+                json!({ "paper_key": paper_key }),
+                &[],
+            );
+        }
+        let default_lang = resolve_canonical_string(Some(vp), "trans_target_lang", "zh");
+        let target_lang = params
+            .get("target_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_lang);
+        if !is_safe_lang(target_lang) {
+            return pf_err(
+                "native.trans.render",
+                "VALIDATION_ERROR",
+                "invalid 'target_lang'",
+                json!({ "target_lang": target_lang }),
+                &[],
+            );
+        }
+        let source_lang = params
+            .get("source_lang")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("en");
+        if !is_safe_lang(source_lang) {
+            return pf_err(
+                "native.trans.render",
+                "VALIDATION_ERROR",
+                "invalid 'source_lang'",
+                json!({ "source_lang": source_lang }),
+                &[],
+            );
+        }
+
+        let (ocr_dir, _, cache_candidates) = trans_cache_json_paths(vp, paper_key, target_lang);
+        let Some((cache_path, cache_bytes, _)) = find_cached_trans_json(&cache_candidates) else {
+            // Backward-compat: serve an already-existing legacy translated.<lang>.pdf in memory.
+            let (_, _, pdf_candidates) = trans_pdf_cache_paths(vp, paper_key, target_lang);
+            if let Some((legacy_pdf, _)) = find_cached_translated_pdf(&pdf_candidates) {
+                if let Ok(pdf_bytes) = fs::read(&legacy_pdf) {
+                    if pdf_bytes.starts_with(b"%PDF-") {
+                        let pdf_len = pdf_bytes.len();
+                        let b64 = crate::pdf_render_ops::encode_base64(&pdf_bytes);
+                        return pf_ok(
+                            "native.trans.render",
+                            json!({
+                                "paper_key": paper_key,
+                                "target_lang": target_lang,
+                                "pdf_base64": b64,
+                                "bytes": pdf_len,
+                                "cache_bytes": 0,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                                "source": "legacy_pdf_cache",
+                            }),
+                        );
+                    }
+                }
+            }
+            return pf_err(
+                "native.trans.render",
+                "trans.not_translated",
+                "No translation cache found for this paper",
+                json!({
+                    "status": "none",
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Call native.trans.start to translate this paper first."],
+            );
+        };
+
+        let Some(bin) = resolve_trans_binary() else {
+            return pf_err(
+                "native.trans.render",
+                "TRANS_UNAVAILABLE",
+                "paperforge-trans binary not found",
+                json!({
+                    "available": false,
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Install paperforge-trans or set PAPERFORGE_TRANS_BIN."],
+            );
+        };
+
+        let explicit_pdf = params.get("pdf_path").and_then(Value::as_str);
+        let Some(source_pdf) = resolve_source_pdf_for_trans(vp, paper_key, explicit_pdf) else {
+            return pf_err(
+                "native.trans.render",
+                "PDF_NOT_FOUND",
+                "source PDF could not be resolved for paper",
+                json!({
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &["Ensure the paper has a local PDF file or pass 'pdf_path'."],
+            );
+        };
+
+        if !ocr_dir.is_dir() {
+            return pf_err(
+                "native.trans.render",
+                "OCR_BUNDLE_MISSING",
+                "OCR bundle directory is missing for in-memory render",
+                json!({
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                    "ocr_dir": ocr_dir.to_string_lossy().into_owned(),
+                }),
+                &["Run OCR for this paper before rendering the translated PDF."],
+            );
+        }
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("render")
+            .arg(&source_pdf)
+            .arg("-b")
+            .arg(&ocr_dir)
+            .arg("--cache")
+            .arg(&cache_path)
+            .arg("--from")
+            .arg(source_lang)
+            .arg("--to")
+            .arg(target_lang)
+            .arg("--stdout")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_worker_command(&mut cmd);
+
+        let output = match cmd.output() {
+            Ok(out) => out,
+            Err(e) => {
+                return pf_err(
+                    "native.trans.render",
+                    "TRANS_SPAWN_FAILED",
+                    &format!("failed to invoke paperforge-trans render: {e}"),
+                    json!({ "program": bin.to_string_lossy().into_owned() }),
+                    &[],
+                );
+            }
+        };
+
+        if !output.status.success() {
+            let rc = output.status.code().unwrap_or(1);
+            let reason = summarize_stderr(&output.stderr, rc);
+            return pf_err(
+                "native.trans.render",
+                "TRANS_RENDER_FAILED",
+                &reason,
+                json!({
+                    "exit_code": rc,
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                }),
+                &[],
+            );
+        }
+
+        if !output.stdout.starts_with(b"%PDF-") {
+            return pf_err(
+                "native.trans.render",
+                "TRANS_RENDER_INVALID",
+                "paperforge-trans render did not emit valid PDF bytes on stdout",
+                json!({
+                    "paper_key": paper_key,
+                    "target_lang": target_lang,
+                    "bytes": output.stdout.len(),
+                }),
+                &[],
+            );
+        }
+
+        let pdf_len = output.stdout.len();
+        let b64 = crate::pdf_render_ops::encode_base64(&output.stdout);
+        pf_ok(
+            "native.trans.render",
+            json!({
+                "paper_key": paper_key,
+                "target_lang": target_lang,
+                "pdf_base64": b64,
+                "bytes": pdf_len,
+                "cache_bytes": cache_bytes,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "source": "in_memory_render",
             }),
         )
     }
@@ -1370,6 +1958,177 @@ mod tests {
 
         if let Some(v) = old_trans {
             env::set_var("PAPERFORGE_TRANS_BIN", v);
+        }
+        if let Some(v) = old_path {
+            env::set_var("PATH", v);
+        }
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn trans_paper_status_none_done_and_stale() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
+        let old_path = env::var_os("PATH");
+        env::remove_var("PAPERFORGE_TRANS_BIN");
+        env::set_var("PATH", "");
+
+        let vault = make_temp_dir("trans_paper_status");
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "trans_target_lang": "zh"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let src_pdf = vault.join("paper.pdf");
+        fs::write(&src_pdf, b"%PDF-1.4\nhello scheme A").unwrap();
+        let actual_sha = crate::board_ops::stream_sha256_hex(&src_pdf).unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+
+        // 1. No cache -> status == "none"
+        let s_none = TransBridge::handle_paper_status(
+            &daemon,
+            Some(&vault),
+            &json!({ "paper_key": "STAT01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(s_none["ok"], true, "{s_none}");
+        assert_eq!(s_none["data"]["status"], "none");
+        assert_eq!(s_none["data"]["cache_bytes"], 0);
+        assert_eq!(s_none["data"]["has_trans_bin"], false);
+        assert!(s_none["data"]["has_api_key"].is_boolean());
+
+        // 2. Matching SHA-256 cache -> status == "done"
+        let (ocr_dir, _, _) = trans_cache_json_paths(&vault, "STAT01", "zh");
+        fs::create_dir_all(ocr_dir.join("derived")).unwrap();
+        let cache_path = ocr_dir.join("derived").join("trans-cache.zh.json");
+        let cache_ok = json!({
+            "schema_version": 1,
+            "source_pdf_sha256": actual_sha,
+            "target_lang": "zh",
+            "model": "mock",
+            "entries": { "h1": "译文" }
+        });
+        fs::write(&cache_path, serde_json::to_vec(&cache_ok).unwrap()).unwrap();
+
+        let s_done = TransBridge::handle_paper_status(
+            &daemon,
+            Some(&vault),
+            &json!({ "paper_key": "STAT01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(s_done["ok"], true, "{s_done}");
+        assert_eq!(s_done["data"]["status"], "done");
+        assert!(s_done["data"]["cache_bytes"].as_u64().unwrap_or(0) > 20);
+        assert_eq!(
+            PathBuf::from(s_done["data"]["cache_path"].as_str().unwrap()),
+            cache_path
+        );
+
+        // 3. Mismatched SHA-256 cache -> status == "stale"
+        let cache_stale = json!({
+            "schema_version": 1,
+            "source_pdf_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "target_lang": "zh",
+            "model": "mock",
+            "entries": { "h1": "旧译文" }
+        });
+        fs::write(&cache_path, serde_json::to_vec(&cache_stale).unwrap()).unwrap();
+
+        let s_stale = TransBridge::handle_paper_status(
+            &daemon,
+            Some(&vault),
+            &json!({ "paper_key": "STAT01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(s_stale["ok"], true, "{s_stale}");
+        assert_eq!(s_stale["data"]["status"], "stale");
+
+        if let Some(v) = old_trans {
+            env::set_var("PAPERFORGE_TRANS_BIN", v);
+        }
+        if let Some(v) = old_path {
+            env::set_var("PATH", v);
+        }
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn trans_render_not_translated_and_in_memory_zero_disk_writes() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_trans = env::var_os("PAPERFORGE_TRANS_BIN");
+        let old_path = env::var_os("PATH");
+        env::remove_var("PAPERFORGE_TRANS_BIN");
+        env::set_var("PATH", "");
+
+        let vault = make_temp_dir("trans_render");
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "trans_target_lang": "zh"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let src_pdf = vault.join("paper.pdf");
+        fs::write(&src_pdf, b"%PDF-1.4\nsource").unwrap();
+
+        // 1. Uncached -> clean trans.not_translated error with status: "none"
+        let missing = TransBridge::handle_render(
+            Some(&vault),
+            &json!({ "paper_key": "REND01", "pdf_path": src_pdf.to_string_lossy() }),
+        );
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["error"]["code"], "trans.not_translated");
+        assert_eq!(missing["error"]["details"]["status"], "none");
+
+        // 2. Cached + fake companion binary emitting %PDF- bytes on stdout -> zero disk writes
+        let (ocr_dir, _, _) = trans_cache_json_paths(&vault, "REND01", "zh");
+        let derived_dir = ocr_dir.join("derived");
+        fs::create_dir_all(&derived_dir).unwrap();
+        let cache_path = derived_dir.join("trans-cache.zh.json");
+        fs::write(
+            &cache_path,
+            br#"{"schema_version":1,"source_pdf_sha256":"","target_lang":"zh","entries":{"a":"b"}}"#,
+        )
+        .unwrap();
+
+        #[cfg(windows)]
+        {
+            let fake_bin = vault.join("fake_trans_render.cmd");
+            fs::write(&fake_bin, "@echo off\r\necho %%PDF-1.4-INRAM\r\nexit /b 0\r\n").unwrap();
+            env::set_var("PAPERFORGE_TRANS_BIN", &fake_bin);
+
+            let ok = TransBridge::handle_render(
+                Some(&vault),
+                &json!({ "paper_key": "REND01", "pdf_path": src_pdf.to_string_lossy() }),
+            );
+            assert_eq!(ok["ok"], true, "{ok}");
+            assert_eq!(ok["data"]["source"], "in_memory_render");
+            assert_eq!(ok["data"]["paper_key"], "REND01");
+            assert_eq!(ok["data"]["target_lang"], "zh");
+            let b64 = ok["data"]["pdf_base64"].as_str().unwrap();
+            assert!(b64.starts_with("JVBERi0")); // base64("%PDF-")
+            assert!(ok["data"]["bytes"].as_u64().unwrap_or(0) >= 10);
+            assert!(ok["data"]["cache_bytes"].as_u64().unwrap_or(0) > 20);
+
+            // Ensure ZERO translated PDF or extra files were written inside derived_dir
+            let entries: Vec<String> = fs::read_dir(&derived_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["trans-cache.zh.json".to_string()]);
+        }
+
+        if let Some(v) = old_trans {
+            env::set_var("PAPERFORGE_TRANS_BIN", v);
+        } else {
+            env::remove_var("PAPERFORGE_TRANS_BIN");
         }
         if let Some(v) = old_path {
             env::set_var("PATH", v);

@@ -1772,6 +1772,10 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
     if plugin_data_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&plugin_data_path) {
             if let Ok(Value::Object(pdata)) = serde_json::from_str::<Value>(&raw) {
+                let setup_explicitly_incomplete = pdata
+                    .get("_setup_complete")
+                    .and_then(Value::as_bool)
+                    == Some(false);
                 let has_signal = [
                     "_setup_complete",
                     "last_seen_version",
@@ -1779,13 +1783,18 @@ pub fn handle_zero_python_upgrade_plan(vault: &Path) -> (i32, String, String) {
                     "zotero_data_dir",
                 ]
                 .iter()
-                .any(|k| match pdata.get(*k) {
-                    Some(Value::Bool(b)) => *b,
-                    Some(Value::String(s)) => !s.is_empty(),
-                    Some(Value::Array(a)) => !a.is_empty(),
-                    Some(Value::Object(o)) => !o.is_empty(),
-                    Some(Value::Number(_)) => true,
-                    _ => false,
+                .any(|k| {
+                    if *k == "zotero_data_dir" && setup_explicitly_incomplete {
+                        return false;
+                    }
+                    match pdata.get(*k) {
+                        Some(Value::Bool(b)) => *b,
+                        Some(Value::String(s)) => !s.is_empty(),
+                        Some(Value::Array(a)) => !a.is_empty(),
+                        Some(Value::Object(o)) => !o.is_empty(),
+                        Some(Value::Number(_)) => true,
+                        _ => false,
+                    }
                 });
                 if has_signal {
                     tier1_evidence.push("plugin_data.json".to_string());

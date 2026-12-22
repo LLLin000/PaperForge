@@ -83,10 +83,16 @@ vi.mock("obsidian", () => {
 import {
   LIVE_TRANS_MODES,
   PdfLiveTranslationController,
+  buildTransConfirmModel,
+  loadTransPdfDocument,
   normalizeLiveTransMode,
+  openTransSettings,
+  renderTransConfirmBar,
   type TransPdfDocumentLike,
   type TransPdfLoader,
 } from "../src/views/pdf-live-translation";
+import { PaperForgeClient } from "../src/client/paperforge-client";
+import { PaperForgePdfView } from "../src/views/pdf-annotator";
 import { PaperForgeStatusView } from "../src/views/dashboard";
 
 function polyfillObsidianDom() {
@@ -799,9 +805,438 @@ describe("merged styles.css v2.1.0 hygiene", () => {
       "utf-8"
     );
     expect(css).toContain(".pf-trans-mode-toggle");
+    expect(css).toContain(".pf-trans-confirm-bar");
+    expect(css).toContain(".has-ready-dot");
+    expect(css).toContain(".is-translating");
     expect(css).toContain(".pf-companion-pulse-strip");
     const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
     expect(cssNoComments).not.toMatch(/!important/i);
+  });
+});
+
+describe("Scheme A: Zero-duplicate-PDF in-RAM render & non-blocking confirmation UX", () => {
+  beforeEach(() => {
+    polyfillObsidianDom();
+    document.body.innerHTML = "";
+    vi.useRealTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    document.body.innerHTML = "";
+  });
+
+  it("PaperForgeClient decodes native.trans.render pdf_base64 directly into Uint8Array and wires paper_status + start", async () => {
+    const rawPdf = new Uint8Array([
+      0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37,
+    ]);
+    const b64 = Buffer.from(rawPdf).toString("base64");
+    const rpc = vi.fn(async (req: Record<string, unknown>) => {
+      if (req.op === "native.trans.paper_status") {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            status: "done",
+            paper_key: "K1",
+            target_lang: "zh",
+            cache_bytes: 40960,
+            has_trans_bin: true,
+            has_api_key: true,
+            page_count: 5,
+          },
+        });
+      }
+      if (req.op === "native.trans.start") {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            job_id: "job_42",
+            status: "queued",
+            paper_key: "K1",
+            target_lang: "zh",
+          },
+        });
+      }
+      if (req.op === "native.trans.render") {
+        return JSON.stringify({
+          ok: true,
+          data: {
+            paper_key: "K1",
+            target_lang: "zh",
+            pdf_base64: b64,
+            bytes: rawPdf.byteLength,
+            cache_bytes: 40960,
+            elapsed_ms: 245,
+            source: "in_memory_render",
+          },
+        });
+      }
+      return JSON.stringify({ ok: false });
+    });
+
+    const client = new PaperForgeClient({
+      transport: {
+        execute: vi.fn(),
+        stream: vi.fn(),
+        rpc,
+        getVaultPath: () => "C:/vault",
+      } as any,
+      vaultPath: "C:/vault",
+    });
+
+    const st = await client.nativeTransPaperStatus({
+      paperKey: "K1",
+      targetLang: "zh",
+    });
+    expect(st).toMatchObject({
+      status: "done",
+      paper_key: "K1",
+      target_lang: "zh",
+      cache_bytes: 40960,
+      has_trans_bin: true,
+      has_api_key: true,
+      page_count: 5,
+    });
+
+    const started = await client.nativeTransStart({
+      paperKey: "K1",
+      targetLang: "zh",
+      force: true,
+    });
+    expect(started).toEqual({
+      job_id: "job_42",
+      status: "queued",
+      paper_key: "K1",
+      target_lang: "zh",
+    });
+    expect(rpc).toHaveBeenCalledWith(
+      expect.objectContaining({
+        op: "native.trans.start",
+        paper_key: "K1",
+        force: true,
+      }),
+      15000
+    );
+
+    const rendered = await client.nativeTransRender({
+      paperKey: "K1",
+      targetLang: "zh",
+    });
+    expect(rendered).not.toBeNull();
+    expect(rendered!.pdf_bytes).toBeInstanceOf(Uint8Array);
+    expect(Array.from(rendered!.pdf_bytes)).toEqual(Array.from(rawPdf));
+    expect(rendered!.bytes).toBe(rawPdf.byteLength);
+    expect(rendered!.source).toBe("in_memory_render");
+  });
+
+  it("buildTransConfirmModel + renderTransConfirmBar emit exact states and actions", () => {
+    const base = {
+      paper_key: "K1",
+      target_lang: "zh",
+      has_trans_bin: true,
+      has_api_key: true,
+    };
+
+    const missingBin = buildTransConfirmModel({
+      ...base,
+      status: "none",
+      has_trans_bin: false,
+    });
+    expect(missingBin.msg).toContain("PaperForge-trans");
+    expect(missingBin.actions.map((a) => a.label)).toEqual([
+      "去设置",
+      "暂不翻译",
+    ]);
+
+    const missingKey = buildTransConfirmModel({
+      ...base,
+      status: "none",
+      has_api_key: false,
+    });
+    expect(missingKey.msg).toContain("密钥");
+    expect(missingKey.actions.map((a) => a.label)).toEqual([
+      "去设置",
+      "暂不翻译",
+    ]);
+
+    const stale = buildTransConfirmModel({ ...base, status: "stale" });
+    expect(stale.msg).toContain("过期");
+    expect(stale.actions.map((a) => a.kind)).toEqual(["force", "dismiss"]);
+
+    const failed = buildTransConfirmModel({
+      ...base,
+      status: "failed",
+      error: "HTTP 429",
+    });
+    expect(failed.isError).toBe(true);
+    expect(failed.msg).toContain("HTTP 429");
+    expect(failed.actions.map((a) => a.label)).toEqual([
+      "重试翻译",
+      "暂不翻译",
+    ]);
+
+    const none = buildTransConfirmModel({
+      ...base,
+      status: "none",
+      page_count: 5,
+    });
+    expect(none.msg).toContain("5 页");
+    expect(none.msg).toContain("40 KB");
+    expect(none.actions.map((a) => a.label)).toEqual(["开始翻译", "暂不翻译"]);
+
+    const active = buildTransConfirmModel({
+      ...base,
+      status: "translating",
+      progress_pct: 42,
+    });
+    expect(active.msg).toContain("42%");
+    expect(active.actions.map((a) => a.kind)).toEqual(["cancel"]);
+
+    const re = buildTransConfirmModel(
+      { ...base, status: "done" },
+      { retranslate: true }
+    );
+    expect(re.msg).toContain("重新翻译");
+    expect(re.actions.map((a) => a.kind)).toEqual(["force", "dismiss"]);
+
+    const bar = document.createElement("div");
+    const onAct = vi.fn();
+    renderTransConfirmBar(
+      bar,
+      { ...base, status: "none", page_count: 3 },
+      { isZh: true },
+      onAct
+    );
+    expect(bar.classList.contains("pf-is-hidden")).toBe(false);
+    bar
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="pdf-trans-confirm-start"]'
+      )!
+      .click();
+    expect(onAct).toHaveBeenCalledWith("start");
+    renderTransConfirmBar(bar, null, {}, onAct);
+    expect(bar.classList.contains("pf-is-hidden")).toBe(true);
+  });
+
+  it("loadTransPdfDocument uses pure in-RAM render and skips legacy fallback on Scheme A daemons", async () => {
+    const fakeDoc = makeMockTransDoc(2);
+    const getDocument = vi.fn(() => ({ promise: Promise.resolve(fakeDoc) }));
+    const nativeTransPdf = vi.fn(async () => ({ pdf_path: "C:/disk.pdf" }));
+    const nativeTransRender = vi.fn(async () => ({
+      paper_key: "K1",
+      target_lang: "zh",
+      pdf_bytes: new Uint8Array([37, 80, 68, 70]),
+      bytes: 4,
+    }));
+
+    const res = await loadTransPdfDocument({
+      client: { nativeTransRender, nativeTransPdf },
+      paperKey: "K1",
+      targetLang: "zh",
+      hasPaperStatus: true,
+      getPdfJs: async () => ({ getDocument }),
+    });
+    expect(res?.pdfPath).toBe("ram://K1/zh");
+    expect(getDocument).toHaveBeenCalledWith({ data: expect.any(Uint8Array) });
+    expect(nativeTransPdf).not.toHaveBeenCalled();
+
+    // Scheme A daemon returning null on render must NOT fall back to disk-writing nativeTransPdf
+    nativeTransRender.mockResolvedValueOnce(null as any);
+    const missed = await loadTransPdfDocument({
+      client: { nativeTransRender, nativeTransPdf },
+      paperKey: "K1",
+      targetLang: "zh",
+      hasPaperStatus: true,
+      getPdfJs: async () => ({ getDocument }),
+    });
+    expect(missed).toBeNull();
+    expect(nativeTransPdf).not.toHaveBeenCalled();
+  });
+
+  it("PdfLiveTranslationController clamps side_by_side canvas to fit half-width split pane and invalidates cache on re-translate", async () => {
+    const { root, sourceScroll, pageEls, sbs } = makePageHost([1]);
+    Object.defineProperty(sbs, "clientWidth", {
+      value: 480,
+      configurable: true,
+    });
+    const ctrl = new PdfLiveTranslationController();
+    ctrl.setPaper("FIT1", "zh");
+    ctrl.attachContainers(root, pageEls, sbs, sourceScroll);
+    const doc = makeMockTransDoc(1);
+    ctrl.registerDocument("FIT1", "zh", "ram://FIT1/zh", doc);
+    expect(ctrl.hasCachedDoc("FIT1", "zh")).toBe(true);
+    ctrl.setMode("side_by_side");
+    await ctrl.ensureLoadedAndRender(async () => null, [1], 1.25);
+
+    const wrap = sbs.querySelector<HTMLElement>(".pf-trans-sbs-page-wrap")!;
+    expect(parseInt(wrap.style.width, 10)).toBeLessThanOrEqual(480 - 32);
+
+    ctrl.invalidatePaperCache("FIT1", "zh");
+    expect(ctrl.hasCachedDoc("FIT1", "zh")).toBe(false);
+    expect(doc.destroy).toHaveBeenCalledTimes(1);
+    ctrl.destroy();
+  });
+
+  it("PaperForgePdfView enforces non-blocking confirm flow, emerald dot, cancel, stale re-translate, and auto-flip on done", async () => {
+    vi.useFakeTimers();
+    const view = new PaperForgePdfView({} as any);
+    const root = document.createElement("div");
+    (view as any).contentEl = root;
+    document.body.appendChild(root);
+
+    const openTabById = vi.fn();
+    const open = vi.fn();
+    const saveSettings = vi.fn(async () => {});
+    const settingTab = { activeTab: "overview" };
+    const settings = {
+      trans_target_lang: "zh",
+      _navMemory: { destination: "overview" },
+    };
+
+    const clientState = { status: "none" as string, progress: 0 };
+    const client = {
+      nativeTransPaperStatus: vi.fn(async () => ({
+        status: clientState.status,
+        paper_key: "PK1",
+        target_lang: "zh",
+        has_trans_bin: true,
+        has_api_key: true,
+        page_count: 5,
+        job_id: clientState.status === "translating" ? "job_99" : undefined,
+        progress_pct: clientState.progress,
+      })),
+      nativeTransStart: vi.fn(async () => {
+        clientState.status = "translating";
+        clientState.progress = 30;
+        return {
+          job_id: "job_99",
+          status: "translating",
+          paper_key: "PK1",
+          target_lang: "zh",
+        };
+      }),
+      nativeTransRender: vi.fn(async () => ({
+        paper_key: "PK1",
+        target_lang: "zh",
+        pdf_bytes: new Uint8Array([37, 80, 68, 70]),
+        bytes: 4,
+      })),
+      daemonCancelJob: vi.fn(async () => {
+        clientState.status = "none";
+        return { ok: true };
+      }),
+    };
+
+    const transBtn = document.createElement("button");
+    const origBtn = document.createElement("button");
+    const sbsBtn = document.createElement("button");
+    const bar = document.createElement("div");
+    bar.className = "pf-trans-confirm-bar pf-is-hidden";
+    root.append(transBtn, origBtn, sbsBtn, bar);
+
+    (view as any).app = {
+      setting: { open, openTabById },
+      vault: { adapter: {} },
+    };
+    (view as any).plugin = {
+      getClient: () => client,
+      _settingTab: settingTab,
+      settings,
+      saveSettings,
+    };
+    (view as any)._state = { paperKey: "PK1" };
+    (view as any)._ctx = { pdf_abs_path: "C:/paper.pdf", page_count: 5 };
+    (view as any)._transModeBtns = new Map([
+      ["original", origBtn],
+      ["translated", transBtn],
+      ["side_by_side", sbsBtn],
+    ]);
+    (view as any)._tx.bar = bar;
+    (view as any)._pdfJsLib = {
+      getDocument: vi.fn(() => ({
+        promise: Promise.resolve(makeMockTransDoc(2)),
+      })),
+    };
+
+    // 1. Clicking translated when status="none" MUST NOT auto-trigger translation
+    await view.setLiveTransMode("translated");
+    expect(view.getLiveTransMode()).toBe("original");
+    expect(client.nativeTransStart).not.toHaveBeenCalled();
+    expect(bar.classList.contains("pf-is-hidden")).toBe(false);
+    expect(bar.textContent).toMatch(/5 页|5p/);
+
+    // 2. Clicking [暂不翻译] dismisses cleanly with zero API calls
+    bar
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="pdf-trans-confirm-dismiss"]'
+      )!
+      .click();
+    expect(bar.classList.contains("pf-is-hidden")).toBe(true);
+    expect(client.nativeTransStart).not.toHaveBeenCalled();
+
+    // 3. Re-open bar, click [开始翻译] -> transitions to translating + [取消]
+    await view.setLiveTransMode("side_by_side");
+    bar
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="pdf-trans-confirm-start"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(client.nativeTransStart).toHaveBeenCalledWith(
+        expect.objectContaining({ paperKey: "PK1", force: false })
+      );
+      expect(bar.textContent).toContain("0%");
+      expect(transBtn.classList.contains("is-translating")).toBe(true);
+    });
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.waitFor(() => {
+      expect(bar.textContent).toContain("30%");
+    });
+
+    // 3b. Clicking [取消] calls daemonCancelJob and resets cleanly
+    bar
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="pdf-trans-confirm-cancel"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(client.daemonCancelJob).toHaveBeenCalledWith("job_99");
+      expect(bar.classList.contains("pf-is-hidden")).toBe(true);
+    });
+
+    // 3c. Stale status prompts re-translate with force: true
+    clientState.status = "stale";
+    await (view as any)._txCheck();
+    await view.setLiveTransMode("side_by_side");
+    expect(bar.classList.contains("pf-is-hidden")).toBe(false);
+    bar
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="pdf-trans-confirm-start"]'
+      )!
+      .click();
+    await vi.waitFor(() => {
+      expect(client.nativeTransStart).toHaveBeenLastCalledWith(
+        expect.objectContaining({ paperKey: "PK1", force: true })
+      );
+    });
+
+    // 4. Job finishes -> poll detects done, auto-calls nativeTransRender & flips into side_by_side + emerald dot
+    clientState.status = "done";
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.waitFor(() => {
+      expect(client.nativeTransRender).toHaveBeenCalledTimes(1);
+      expect(view.getLiveTransMode()).toBe("side_by_side");
+      expect(transBtn.classList.contains("has-ready-dot")).toBe(true);
+      expect(bar.classList.contains("pf-is-hidden")).toBe(true);
+    });
+
+    // 5. openTransSettings jumps straight to reading_trans tab
+    openTransSettings((view as any).app, (view as any).plugin);
+    expect(openTabById).toHaveBeenCalledWith("paperforge");
+    expect(settingTab.activeTab).toBe("reading_trans");
+    expect(open).toHaveBeenCalledTimes(1);
+
+    await view.onClose();
   });
 });
 

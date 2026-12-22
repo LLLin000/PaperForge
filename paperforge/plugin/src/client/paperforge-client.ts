@@ -598,17 +598,20 @@ export interface NativeTransLayoutDto {
   [key: string]: unknown;
 }
 
-export interface NativeTransPdfOptions {
+export interface NativeTransBaseOptions {
   paperKey: string;
   pdfPath?: string;
   targetLang?: string;
   sourceLang?: string;
+  vault?: string;
+  timeoutMs?: number;
+}
+
+export interface NativeTransPdfOptions extends NativeTransBaseOptions {
   force?: boolean;
   provider?: string;
   baseUrl?: string;
   model?: string;
-  vault?: string;
-  timeoutMs?: number;
 }
 
 export interface NativeTransPdfDto {
@@ -619,6 +622,46 @@ export interface NativeTransPdfDto {
   size_bytes: number;
   elapsed_ms?: number;
   [key: string]: unknown;
+}
+
+export type NativeTransPaperStatusState =
+  | "none"
+  | "queued"
+  | "translating"
+  | "done"
+  | "failed"
+  | "stale";
+
+export interface NativeTransPaperStatusDto {
+  status: NativeTransPaperStatusState;
+  paper_key: string;
+  target_lang: string;
+  cache_path?: string;
+  cache_bytes?: number;
+  has_trans_bin: boolean;
+  has_api_key: boolean;
+  page_count?: number;
+  job_id?: string;
+  progress_pct?: number;
+  stage?: string;
+  error?: string;
+}
+
+export interface NativeTransStartDto {
+  job_id: string;
+  status: "queued" | "translating";
+  paper_key: string;
+  target_lang: string;
+}
+
+export interface NativeTransRenderDto {
+  paper_key: string;
+  target_lang: string;
+  pdf_bytes: Uint8Array;
+  bytes: number;
+  cache_bytes?: number;
+  elapsed_ms?: number;
+  source?: string;
 }
 
 export interface NativeFetchStatusDto {
@@ -6090,81 +6133,142 @@ export class PaperForgeClient {
     }
   }
 
-  /**
-   * Resolve or generate a publication-grade translated PDF via `native.trans.pdf`
-   * (backed by `paperforge-trans translate`). Returns cached PDFs in <1ms.
-   */
-  async nativeTransPdf(
-    opts: NativeTransPdfOptions
-  ): Promise<NativeTransPdfDto | null> {
+  private async _transRpc(
+    op: string,
+    opts: NativeTransBaseOptions,
+    timeoutMs: number,
+    extra?: Record<string, unknown>
+  ): Promise<{
+    key: string;
+    lang: string;
+    data: Record<string, unknown>;
+  } | null> {
     if (typeof this._transport.rpc !== "function") return null;
-    const cleanKey = String(opts?.paperKey ?? "").trim();
-    if (!cleanKey) return null;
-    const transportVault =
-      typeof this._transport.getVaultPath === "function"
-        ? String(this._transport.getVaultPath() ?? "").trim()
-        : "";
-    const resolvedVault =
-      opts.vault?.trim() || this._vaultPath || transportVault;
-    const payload: Record<string, unknown> = {
-      op: "native.trans.pdf",
-      paper_key: cleanKey,
-    };
-    if (resolvedVault) payload.vault = resolvedVault;
-    if (opts.pdfPath && opts.pdfPath.trim()) {
-      payload.pdf_path = opts.pdfPath.trim();
-    }
-    if (opts.targetLang && opts.targetLang.trim()) {
-      payload.target_lang = opts.targetLang.trim();
-    }
-    if (opts.sourceLang && opts.sourceLang.trim()) {
-      payload.source_lang = opts.sourceLang.trim();
-    }
-    if (typeof opts.force === "boolean") {
-      payload.force = opts.force;
-    }
-    if (opts.provider && opts.provider.trim()) {
-      payload.provider = opts.provider.trim();
-    }
-    if (opts.baseUrl && opts.baseUrl.trim()) {
-      payload.base_url = opts.baseUrl.trim();
-    }
-    if (opts.model && opts.model.trim()) {
-      payload.model = opts.model.trim();
-    }
+    const key = String(opts?.paperKey ?? "").trim();
+    if (!key) return null;
+    const lang = opts.targetLang?.trim() || "zh";
+    const vault =
+      opts.vault?.trim() ||
+      this._vaultPath ||
+      String(this._transport.getVaultPath?.() ?? "").trim();
+    const payload: Record<string, unknown> = { op, paper_key: key, ...extra };
+    if (vault) payload.vault = vault;
+    if (opts.pdfPath?.trim()) payload.pdf_path = opts.pdfPath.trim();
+    if (opts.targetLang?.trim()) payload.target_lang = lang;
+    if (opts.sourceLang?.trim()) payload.source_lang = opts.sourceLang.trim();
     try {
-      const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 600000);
-      const data = unwrapNativeRpcObject(raw);
-      if (!data) return null;
-      const pdfPath =
-        typeof data.pdf_path === "string" ? data.pdf_path.trim() : "";
-      if (!pdfPath) return null;
-      return {
-        ...data,
-        cached: data.cached === true,
-        paper_key:
-          typeof data.paper_key === "string" && data.paper_key
-            ? data.paper_key
-            : cleanKey,
-        target_lang:
-          typeof data.target_lang === "string" && data.target_lang
-            ? data.target_lang
-            : opts.targetLang?.trim() || "zh",
-        pdf_path: pdfPath,
-        size_bytes:
-          typeof data.size_bytes === "number" &&
-          Number.isFinite(data.size_bytes)
-            ? data.size_bytes
-            : 0,
-        elapsed_ms:
-          typeof data.elapsed_ms === "number" &&
-          Number.isFinite(data.elapsed_ms)
-            ? data.elapsed_ms
-            : undefined,
-      };
+      const data = unwrapNativeRpcObject(
+        await this._transport.rpc(payload, opts.timeoutMs ?? timeoutMs)
+      );
+      return data ? { key, lang, data } : null;
     } catch {
       return null;
     }
+  }
+
+  /** Zero-spawn <1ms translation status probe (`native.trans.paper_status`). */
+  async nativeTransPaperStatus(
+    opts: NativeTransBaseOptions
+  ): Promise<NativeTransPaperStatusDto | null> {
+    const r = await this._transRpc("native.trans.paper_status", opts, 5000);
+    const s = r?.data.status as string;
+    if (
+      !r ||
+      !["none", "queued", "translating", "done", "failed", "stale"].includes(s)
+    ) {
+      return null;
+    }
+    const d = r.data;
+    return {
+      status: s as NativeTransPaperStatusState,
+      paper_key: (d.paper_key as string) || r.key,
+      target_lang: (d.target_lang as string) || r.lang,
+      cache_path: d.cache_path as string | undefined,
+      cache_bytes: d.cache_bytes as number | undefined,
+      has_trans_bin: d.has_trans_bin === true,
+      has_api_key: d.has_api_key === true,
+      page_count: d.page_count as number | undefined,
+      job_id: d.job_id as string | undefined,
+      progress_pct: d.progress_pct as number | undefined,
+      stage: d.stage as string | undefined,
+      error: d.error as string | undefined,
+    };
+  }
+
+  /** Enqueue a `translate` job on `supervisor.rs` (`native.trans.start`). */
+  async nativeTransStart(
+    opts: NativeTransBaseOptions & { force?: boolean }
+  ): Promise<NativeTransStartDto | null> {
+    const r = await this._transRpc(
+      "native.trans.start",
+      opts,
+      15000,
+      typeof opts.force === "boolean" ? { force: opts.force } : undefined
+    );
+    const job_id = r?.data.job_id;
+    if (!r || typeof job_id !== "string" || !job_id) return null;
+    return {
+      job_id,
+      status: r.data.status === "translating" ? "translating" : "queued",
+      paper_key: (r.data.paper_key as string) || r.key,
+      target_lang: (r.data.target_lang as string) || r.lang,
+    };
+  }
+
+  /** Pure in-RAM PDF composition via `native.trans.render` (zero disk PDF). */
+  async nativeTransRender(
+    opts: NativeTransBaseOptions
+  ): Promise<NativeTransRenderDto | null> {
+    const r = await this._transRpc("native.trans.render", opts, 120000);
+    const clean =
+      typeof r?.data.pdf_base64 === "string"
+        ? r.data.pdf_base64.replace(/\s+/g, "")
+        : "";
+    if (!r || !clean) return null;
+    let pdf_bytes: Uint8Array | null = null;
+    if (typeof Buffer !== "undefined" && Buffer.from) {
+      const b = Buffer.from(clean, "base64");
+      pdf_bytes = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    } else if (typeof atob === "function") {
+      const bin = atob(clean);
+      pdf_bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    }
+    if (!pdf_bytes?.byteLength) return null;
+    const d = r.data;
+    return {
+      paper_key: (d.paper_key as string) || r.key,
+      target_lang: (d.target_lang as string) || r.lang,
+      pdf_bytes,
+      bytes: typeof d.bytes === "number" ? d.bytes : pdf_bytes.byteLength,
+      cache_bytes: d.cache_bytes as number | undefined,
+      elapsed_ms: d.elapsed_ms as number | undefined,
+      source: d.source as string | undefined,
+    };
+  }
+
+  /** Resolve or generate a translated PDF via legacy `native.trans.pdf`. */
+  async nativeTransPdf(
+    opts: NativeTransPdfOptions
+  ): Promise<NativeTransPdfDto | null> {
+    const extra: Record<string, unknown> = {};
+    if (typeof opts.force === "boolean") extra.force = opts.force;
+    if (opts.provider?.trim()) extra.provider = opts.provider.trim();
+    if (opts.baseUrl?.trim()) extra.base_url = opts.baseUrl.trim();
+    if (opts.model?.trim()) extra.model = opts.model.trim();
+    const r = await this._transRpc("native.trans.pdf", opts, 600000, extra);
+    const pdfPath =
+      typeof r?.data.pdf_path === "string" ? r.data.pdf_path.trim() : "";
+    if (!r || !pdfPath) return null;
+    const d = r.data;
+    return {
+      ...d,
+      cached: d.cached === true,
+      paper_key: (d.paper_key as string) || r.key,
+      target_lang: (d.target_lang as string) || r.lang,
+      pdf_path: pdfPath,
+      size_bytes: typeof d.size_bytes === "number" ? d.size_bytes : 0,
+      elapsed_ms: typeof d.elapsed_ms === "number" ? d.elapsed_ms : undefined,
+    };
   }
 
   /**

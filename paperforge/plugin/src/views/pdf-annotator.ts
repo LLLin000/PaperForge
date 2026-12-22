@@ -12,11 +12,13 @@ import {
 import {
   LIVE_TRANS_MODES,
   PdfLiveTranslationController,
+  loadTransPdfDocument,
   normalizeLiveTransMode,
-  readLocalPdfBytes,
+  openTransSettings,
+  renderTransConfirmBar,
   type LiveTransMode,
+  type TransPaperStatusLike,
   type TransPdfClient,
-  type TransPdfDocumentLike,
 } from "./pdf-live-translation";
 
 function escapeAnnIdForSelector(id: string): string {
@@ -432,6 +434,25 @@ export class PaperForgePdfView extends ItemView {
   private _altRevealCleanup: (() => void) | null = null;
   private _unifiedCompanionActive = false;
   private _preSideBySideSidebarOpen: boolean | null = null;
+  private _tx: {
+    st: TransPaperStatusLike | null;
+    p: LiveTransMode | null;
+    re: boolean;
+    bar: HTMLElement | null;
+    t: ReturnType<typeof setTimeout> | null;
+    ep: number;
+    ps: number | null;
+    pf: boolean | null;
+  } = {
+    st: null,
+    p: null,
+    re: false,
+    bar: null,
+    t: null,
+    ep: 0,
+    ps: null,
+    pf: null,
+  };
   private _markupOpen = false;
   private _activeTool: MarkupTool = "select";
   private _shapeSubtype: ShapeSubtype = "arrow";
@@ -1380,6 +1401,9 @@ export class PaperForgePdfView extends ItemView {
         } else {
           this._lastViewportWidth = w;
         }
+        if (this._liveTrans.getMode() === "side_by_side") {
+          this._liveTrans.refreshSbsFit();
+        }
       }
     };
     updateNarrow();
@@ -1433,6 +1457,17 @@ export class PaperForgePdfView extends ItemView {
     }
     this._altRevealCleanup?.();
     this._altRevealCleanup = null;
+    this._stopTxPoll();
+    this._tx = {
+      st: null,
+      p: null,
+      re: false,
+      bar: null,
+      t: null,
+      ep: this._tx.ep,
+      ps: null,
+      pf: null,
+    };
     this._liveTrans.destroy();
     this._transModeBtns.clear();
     this._sideBySidePaneEl = null;
@@ -1833,9 +1868,13 @@ export class PaperForgePdfView extends ItemView {
       this._sideBySidePaneEl,
       this._scrollEl
     );
-    if (this._liveTrans.getMode() !== "original") {
-      void this._loadLiveTransPdf();
-    }
+    this._tx.st = null;
+    this._tx.p = null;
+    this._tx.re = false;
+    this._stopTxPoll();
+    renderTransConfirmBar(this._tx.bar, null, {}, () => {});
+    // Zero-cost <1ms status check on paper open (never auto-triggers translation)
+    void this._txCheck(true);
     this._altRevealCleanup?.();
     this._altRevealCleanup = this._liveTrans.attachAltKeyListeners(
       this._domWin()
@@ -2072,8 +2111,21 @@ export class PaperForgePdfView extends ItemView {
       });
       setPfIcon(btn, m.icon, 14);
       btn.addEventListener("click", () => {
-        this.setLiveTransMode(m.id);
+        void this.setLiveTransMode(m.id);
       });
+      if (m.id === "translated") {
+        btn.addEventListener("contextmenu", (ev) => {
+          if (this._tx.st?.status !== "done") return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          this._tx.re = true;
+          this._tx.p =
+            this._liveTrans.getMode() === "side_by_side"
+              ? "side_by_side"
+              : "translated";
+          this._txBar();
+        });
+      }
       this._transModeBtns.set(m.id, btn);
     }
 
@@ -2260,6 +2312,21 @@ export class PaperForgePdfView extends ItemView {
       },
     });
     this._updateReadingProgress();
+
+    // Non-blocking Scheme A translation confirmation / live progress bar
+    this._tx.bar = root.createDiv({
+      cls: "pf-trans-confirm-bar pf-is-hidden",
+      attr: { "data-pf-testid": "pdf-trans-confirm-bar" },
+    });
+    root.addEventListener("keydown", (ev) => {
+      if (
+        ev.key === "Escape" &&
+        this._tx.bar &&
+        !this._tx.bar.classList.contains("pf-is-hidden")
+      ) {
+        this._txHide();
+      }
+    });
 
     // Tier 2: Collapsible 36px Apple Preview Markup Bar
     this._markupBarEl = root.createDiv({ cls: "pf-pdf-markup-bar" });
@@ -2843,11 +2910,13 @@ export class PaperForgePdfView extends ItemView {
     return typeof raw === "string" && raw.trim() ? raw.trim() : "zh";
   }
 
-  public setLiveTransMode(mode: LiveTransMode | string): void {
-    const normalized = normalizeLiveTransMode(mode);
+  public async setLiveTransMode(mode: LiveTransMode | string): Promise<void> {
+    const next = normalizeLiveTransMode(mode);
+    const lang = this._resolveTransTargetLang();
+    const tx = this._tx;
     this._liveTrans.setPaper(
       this._state.paperKey,
-      this._resolveTransTargetLang(),
+      lang,
       this._ctx?.pdf_abs_path || undefined
     );
     this._liveTrans.attachContainers(
@@ -2856,84 +2925,246 @@ export class PaperForgePdfView extends ItemView {
       this._sideBySidePaneEl,
       this._scrollEl
     );
-    this._liveTrans.setMode(normalized);
-    this._syncTransModeButtons();
-    if (normalized !== "original") {
-      void this._loadLiveTransPdf();
+    if (next === "original") {
+      this._txHide();
+      this._liveTrans.setMode("original");
+      this._syncTransModeButtons();
+      return;
     }
+    if (this._liveTrans.hasCachedDoc(this._state.paperKey, lang)) {
+      this._txHide();
+      this._liveTrans.setMode(next);
+      this._syncTransModeButtons();
+      void this._loadLiveTransPdf();
+      return;
+    }
+    const client = this.plugin?.getClient?.() as TransPdfClient | undefined;
+    const st =
+      tx.st ??
+      (typeof client?.nativeTransPaperStatus === "function"
+        ? await this._txCheck()
+        : null);
+    if (!st || st.status === "done") {
+      if (st) this._txHide();
+      this._liveTrans.setMode(next);
+      this._syncTransModeButtons();
+      void this._loadLiveTransPdf();
+      return;
+    }
+    tx.re = false;
+    tx.p = next;
+    this._liveTrans.setMode("original");
+    this._syncTransModeButtons();
+    this._txBar();
+    if (st.status === "queued" || st.status === "translating") this._txPoll();
   }
 
   private _syncTransModeButtons(): void {
     const active = this._liveTrans.getMode();
+    const s = this._tx.st?.status;
     for (const [id, btn] of this._transModeBtns) {
       const isAct = id === active;
       btn.classList.toggle("is-active", isAct);
-      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+      btn.setAttribute("aria-selected", String(isAct));
+      if (id === "translated") {
+        btn.classList.toggle("has-ready-dot", s === "done");
+        btn.classList.toggle(
+          "is-translating",
+          s === "queued" || s === "translating"
+        );
+      }
     }
+  }
+
+  private async _txCheck(
+    autoOpen = false
+  ): Promise<TransPaperStatusLike | null> {
+    const key = this._state.paperKey;
+    const client = this.plugin?.getClient?.() as TransPdfClient | undefined;
+    if (!key || typeof client?.nativeTransPaperStatus !== "function") {
+      return null;
+    }
+    const st = await client.nativeTransPaperStatus({
+      paperKey: key,
+      pdfPath: this._ctx?.pdf_abs_path || undefined,
+      targetLang: this._resolveTransTargetLang(),
+    });
+    if (key !== this._state.paperKey || !st) return null;
+    const tx = this._tx;
+    tx.st = st;
+    this._syncTransModeButtons();
+    if (st.status === "queued" || st.status === "translating") {
+      this._txPoll();
+      if (tx.p) this._txBar();
+    } else {
+      this._stopTxPoll();
+      if (st.status === "done") {
+        if (tx.p && !tx.re) {
+          const dest = tx.p;
+          this._txHide();
+          this._liveTrans.setMode(dest);
+          this._syncTransModeButtons();
+          void this._loadLiveTransPdf();
+        } else if (autoOpen && this._liveTrans.getMode() !== "original") {
+          void this._loadLiveTransPdf();
+        }
+      } else {
+        if (autoOpen && this._liveTrans.getMode() !== "original") {
+          this._liveTrans.setMode("original");
+          this._syncTransModeButtons();
+        }
+        if (tx.p && st.status === "failed") this._txBar();
+      }
+    }
+    return st;
+  }
+
+  private _txPoll(): void {
+    const tx = this._tx;
+    if (tx.t) return;
+    const ep = tx.ep;
+    tx.t = setTimeout(() => {
+      tx.t = null;
+      if (ep === tx.ep) void this._txCheck();
+    }, 1000);
+  }
+
+  private _stopTxPoll(): void {
+    const tx = this._tx;
+    tx.ep += 1;
+    if (tx.t) {
+      clearTimeout(tx.t);
+      tx.t = null;
+    }
+  }
+
+  private _txHide(): void {
+    this._tx.p = null;
+    this._tx.re = false;
+    renderTransConfirmBar(this._tx.bar, null, {}, () => {});
+  }
+
+  private _txBar(): void {
+    const tx = this._tx;
+    renderTransConfirmBar(
+      tx.bar,
+      tx.st,
+      {
+        isZh: t("nav_close") === "关闭",
+        retranslate: tx.re,
+        pageCount: this._doc?.numPages ?? this._ctx?.page_count,
+      },
+      async (k) => {
+        if (k === "dismiss") return this._txHide();
+        if (k === "settings") return openTransSettings(this.app, this.plugin);
+        const c = this.plugin?.getClient?.() as TransPdfClient | undefined;
+        if (k === "cancel") {
+          this._stopTxPoll();
+          if (tx.st?.job_id) await c?.daemonCancelJob?.(tx.st.job_id);
+          this._txHide();
+          return void this._txCheck();
+        }
+        const key = this._state.paperKey;
+        if (!key || !c?.nativeTransStart) return;
+        const lang = this._resolveTransTargetLang(),
+          force = k === "force";
+        if (force) this._liveTrans.invalidatePaperCache(key, lang);
+        tx.re = false;
+        const r = await c.nativeTransStart({
+          paperKey: key,
+          pdfPath: this._ctx?.pdf_abs_path || undefined,
+          targetLang: lang,
+          force,
+        });
+        const b: TransPaperStatusLike = tx.st ?? {
+          status: "none",
+          paper_key: key,
+          target_lang: lang,
+          has_trans_bin: true,
+          has_api_key: true,
+        };
+        tx.st = r
+          ? {
+              ...b,
+              status: r.status,
+              job_id: r.job_id,
+              progress_pct: 0,
+              error: undefined,
+            }
+          : { ...b, status: "failed", error: "无法启动翻译任务" };
+        this._syncTransModeButtons();
+        this._txBar();
+        if (r) this._txPoll();
+      }
+    );
   }
 
   private _handleLiveTransModeChanged(
     mode: LiveTransMode,
     prevMode: LiveTransMode
   ): void {
+    const tx = this._tx;
     this._syncTransModeButtons();
     if (mode === "side_by_side" && prevMode !== "side_by_side") {
       if (this._preSideBySideSidebarOpen === null) {
         this._preSideBySideSidebarOpen = this._sidebarOpen;
       }
+      if (tx.ps === null) {
+        tx.ps = this._scale;
+        tx.pf = this._fitWidth;
+      }
       if (this._sidebarOpen) {
         this._sidebarOpen = false;
         this._syncChromeState();
       }
+      const fit = () => {
+        if (this._liveTrans.getMode() !== "side_by_side") return;
+        const h = this._recomputeFitWidthScale();
+        if (h > 0.25 && h < this._scale - 0.02) {
+          this._fitWidth = true;
+          this._setScaleAnchored(h, undefined, undefined, false);
+        }
+        this._liveTrans.refreshSbsFit();
+      };
+      const raf = this._domWin().requestAnimationFrame;
+      if (typeof raf === "function") raf(fit);
+      else fit();
     } else if (prevMode === "side_by_side" && mode !== "side_by_side") {
       if (this._preSideBySideSidebarOpen !== null) {
         this._sidebarOpen = this._preSideBySideSidebarOpen;
         this._preSideBySideSidebarOpen = null;
         this._syncChromeState();
       }
+      if (tx.ps !== null) {
+        const s = tx.ps;
+        const f = tx.pf ?? false;
+        tx.ps = null;
+        tx.pf = null;
+        this._fitWidth = f;
+        this._setScaleAnchored(s, undefined, undefined, false);
+      }
     }
     this._emitReaderStateToCompanion();
   }
 
   private async _loadLiveTransPdf(): Promise<boolean> {
-    if (!this._state.paperKey || this._liveTrans.getMode() === "original") {
+    if (!this._state.paperKey || this._liveTrans.getMode() === "original")
       return false;
-    }
-    const client = this.plugin?.getClient?.() as TransPdfClient | undefined;
     return this._liveTrans.ensureLoadedAndRender(
-      async ({ paperKey, pdfPath, targetLang }) => {
-        if (!client?.nativeTransPdf) return null;
-        const res = await client.nativeTransPdf({
+      ({ paperKey, pdfPath, targetLang }) =>
+        loadTransPdfDocument({
+          client: this.plugin?.getClient?.() as TransPdfClient | undefined,
           paperKey,
           pdfPath,
           targetLang,
-        });
-        const resolvedPath = res?.pdf_path?.trim();
-        if (!resolvedPath) return null;
-
-        let pdfjsLib = this._pdfJsLib;
-        if (!pdfjsLib) {
-          try {
-            pdfjsLib = await loadPdfJs();
-            this._pdfJsLib = pdfjsLib;
-          } catch {
-            return null;
-          }
-        }
-        if (!pdfjsLib) return null;
-
-        const bytes = await readLocalPdfBytes(
-          resolvedPath,
-          this.app?.vault?.adapter as unknown as {
+          hasPaperStatus: this._tx.st !== null,
+          getPdfJs: async () =>
+            this._pdfJsLib ??
+            (this._pdfJsLib = await loadPdfJs().catch(() => null)),
+          adapter: this.app?.vault?.adapter as unknown as {
             readBinary?: (p: string) => Promise<ArrayBuffer>;
-          }
-        );
-        if (!bytes || bytes.byteLength === 0) return null;
-
-        const doc = (await pdfjsLib.getDocument({ data: bytes })
-          .promise) as unknown as TransPdfDocumentLike;
-        return { pdfPath: resolvedPath, doc };
-      },
+          },
+        }),
       [this._currentPage],
       this._scale
     );

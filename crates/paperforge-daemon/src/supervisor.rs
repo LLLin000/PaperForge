@@ -1537,6 +1537,435 @@ impl NativeControlDaemon {
         })
     }
 
+    /// Look up the active (preferred) or most recent finished `"translate"` job
+    /// for `(vault, paper_key, target_lang)`.
+    pub fn find_translate_job(
+        &self,
+        vault: &Path,
+        paper_key: &str,
+        target_lang: &str,
+    ) -> Option<Value> {
+        let vkey = Self::norm_vault(vault);
+        let scope_key = format!("trans:{paper_key}:{target_lang}");
+        let g = self.inner.lock_recover();
+        for arc in g.active_jobs.values() {
+            let j = arc.lock_recover();
+            if j.vault == vkey && j.kind == "translate" && j.scope_key == scope_key {
+                return Some(j.to_json());
+            }
+        }
+        g.recent_jobs
+            .iter()
+            .rev()
+            .find(|r| {
+                r.get("vault").and_then(Value::as_str) == Some(vkey.as_str())
+                    && r.get("kind").and_then(Value::as_str) == Some("translate")
+                    && r.get("scope_key").and_then(Value::as_str) == Some(scope_key.as_str())
+            })
+            .cloned()
+    }
+
+    /// Submit a supervised background `"translate"` job driving
+    /// `paperforge-trans translate --layout-only --cache-out <cache_path> --events --cancel-stdin`.
+    /// Temp working directory is unconditionally removed via a drop guard so
+    /// zero duplicate `translated.pdf` files ever remain on disk.
+    pub fn submit_translate_job(&self, params: TranslateJobParams) -> Value {
+        let vkey = Self::norm_vault(&params.vault);
+        let scope_key = format!("trans:{}:{}", params.paper_key, params.target_lang);
+        let trace_id = self.next_trace_id(None);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let runtime_child_pid = Arc::new(AtomicU32::new(0));
+
+        let (job_id, job_arc, initial_snap) = {
+            let mut g = self.inner.lock_recover();
+            if let Some(barrier) = g.exclusive_barriers.get(&vkey) {
+                return json!({
+                    "accepted": false,
+                    "reason": "vault_upgrade_barrier_active",
+                    "error": format!("Vault exclusive upgrade barrier is active ({barrier})."),
+                    "barrier": barrier,
+                });
+            }
+            for active in g.active_jobs.values() {
+                let aj = active.lock_recover();
+                if aj.vault == vkey
+                    && aj.kind == "translate"
+                    && aj.scope_key == scope_key
+                    && !aj.status.is_terminal()
+                {
+                    let snap = aj.to_json();
+                    let status_str = if aj.status == JobStatus::Queued {
+                        "queued"
+                    } else {
+                        "translating"
+                    };
+                    return json!({
+                        "accepted": true,
+                        "coalesced": true,
+                        "job_id": aj.job_id,
+                        "status": status_str,
+                        "trace_id": aj.trace_id,
+                        "job": snap,
+                    });
+                }
+            }
+            g.job_counter += 1;
+            let jid = format!("job_{}_{}", std::process::id(), g.job_counter);
+            let rec = Arc::new(Mutex::new(JobRecord {
+                job_id: jid.clone(),
+                trace_id: trace_id.clone(),
+                vault: vkey.clone(),
+                kind: "translate".to_string(),
+                scope_key: scope_key.clone(),
+                source: "native_trans".to_string(),
+                stream_id: None,
+                status: JobStatus::Queued,
+                current: 0,
+                total: 100,
+                phase: "queued".to_string(),
+                item_id: params.paper_key.clone(),
+                priority_key: Some(params.paper_key.clone()),
+                started_at: now_unix_secs(),
+                finished_at: None,
+                exit_code: None,
+                error: String::new(),
+                stderr_tail: String::new(),
+                pid: None,
+                child: None,
+                cancel_flag: Some(cancel_flag.clone()),
+                runtime_child_pid: Some(runtime_child_pid.clone()),
+                plan_token_digest: None,
+            }));
+            let snap = rec.lock_recover().to_json();
+            g.active_jobs.insert(jid.clone(), rec.clone());
+            (jid, rec, snap)
+        };
+
+        self.activity_runtime.upsert_external_activity(
+            &job_id,
+            "translate",
+            "translate",
+            &vkey,
+            crate::activity_runtime::ExecutorKind::RustNative,
+            vec![crate::activity_runtime::ResourceScope::Paper(scope_key.clone())],
+            true,
+        );
+        self.emit_push("task.updated", Some(&vkey), initial_snap.clone());
+
+        let sup = self.clone();
+        let vkey_owned = vkey.clone();
+        let jid_owned = job_id.clone();
+        let job_out = job_arc.clone();
+        let cf = cancel_flag.clone();
+        let rpid = runtime_child_pid.clone();
+
+        thread::spawn(move || {
+            struct TempWorkDirGuard(PathBuf);
+            impl Drop for TempWorkDirGuard {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+
+            let cache_parent = params
+                .cache_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(env::temp_dir);
+            let _ = fs::create_dir_all(&cache_parent);
+
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let work_dir = env::temp_dir().join(format!(
+                "pf_trans_work_{}_{}_{}_{nanos}",
+                std::process::id(),
+                params.paper_key,
+                params.target_lang
+            ));
+            let _work_guard = TempWorkDirGuard(work_dir.clone());
+            let _ = fs::remove_dir_all(&work_dir);
+
+            let (rc, cancelled, err_msg) = if let Err(e) = fs::create_dir_all(&work_dir) {
+                (1, false, format!("failed to create translation work dir: {e}"))
+            } else if cf.load(Ordering::SeqCst) {
+                (130, true, "cancelled".to_string())
+            } else {
+                let running_snap = {
+                    let mut j = job_out.lock_recover();
+                    if !j.status.is_terminal() && j.status == JobStatus::Queued {
+                        let _ = j.transition(JobStatus::Running);
+                        j.phase = "starting".to_string();
+                    }
+                    j.to_json()
+                };
+                sup.emit_push("task.updated", Some(&vkey_owned), running_snap);
+
+                let mut cmd = Command::new(&params.bin_path);
+                cmd.arg("translate").arg(&params.source_pdf);
+                if let Some(ref ocr_dir) = params.ocr_dir {
+                    if crate::ocr_artifact::resolve_structured_blocks(ocr_dir).is_some() {
+                        cmd.arg("-b").arg(ocr_dir);
+                    }
+                }
+                cmd.arg("-o")
+                    .arg(&work_dir)
+                    .arg("--layout-only")
+                    .arg("--cache-out")
+                    .arg(&params.cache_path);
+                if !params.force
+                    && params.cache_path.is_file()
+                    && fs::metadata(&params.cache_path)
+                        .map(|m| m.len() > 20)
+                        .unwrap_or(false)
+                {
+                    cmd.arg("--cache-in").arg(&params.cache_path);
+                }
+                cmd.arg("--from")
+                    .arg(&params.source_lang)
+                    .arg("--to")
+                    .arg(&params.target_lang);
+                if let Some(ref provider) = params.provider {
+                    if matches!(provider.as_str(), "openai" | "ollama" | "mock") {
+                        cmd.arg("--provider").arg(provider);
+                    }
+                }
+                if let Some(ref base_url) = params.base_url {
+                    if !base_url.trim().is_empty() {
+                        cmd.arg("--base-url").arg(base_url.trim());
+                    }
+                }
+                if let Some(ref model) = params.model {
+                    if !model.trim().is_empty() {
+                        cmd.arg("--model").arg(model.trim());
+                    }
+                }
+                cmd.arg("--events")
+                    .arg("--cancel-stdin")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+
+                // Pass API keys strictly via environment (NEVER argv).
+                if let Some(api_key) = crate::tool_bridges::resolve_trans_api_key() {
+                    cmd.env("PAPERFORGE_TRANS_API_KEY", &api_key);
+                    cmd.env("OPENAI_API_KEY", api_key);
+                }
+                cmd.env("PAPERFORGE_TRANS_NO_PROMPT", "1");
+                configure_worker_command(&mut cmd);
+
+                match cmd.spawn() {
+                    Ok(mut child) => {
+                        attach_child_to_job(&child);
+                        let pid = child.id();
+                        rpid.store(pid, Ordering::SeqCst);
+                        {
+                            let mut j = job_out.lock_recover();
+                            j.pid = Some(pid);
+                        }
+                        let mut child_stdin = child.stdin.take();
+                        let stdout_pipe = child.stdout.take();
+                        let stderr_pipe = child.stderr.take();
+
+                        let stderr_handle = stderr_pipe.map(|pipe| {
+                            let job_err = job_out.clone();
+                            thread::spawn(move || {
+                                let reader = BufReader::new(pipe);
+                                for line in reader.lines().map_while(Result::ok) {
+                                    let mut j = job_err.lock_recover();
+                                    append_stderr_tail(&mut j.stderr_tail, &line, 8000);
+                                }
+                            })
+                        });
+
+                        let saw_cancelled_ev = Arc::new(AtomicBool::new(false));
+                        let stdout_handle = stdout_pipe.map(|pipe| {
+                            let job_ev = job_out.clone();
+                            let sup_ev = sup.clone();
+                            let vk_ev = vkey_owned.clone();
+                            let jid_ev = jid_owned.clone();
+                            let cancel_ev = saw_cancelled_ev.clone();
+                            thread::spawn(move || {
+                                let reader = BufReader::new(pipe);
+                                let mut last_emit: Option<Instant> = None;
+                                let mut last_stage = String::new();
+                                for line in reader.lines().map_while(Result::ok) {
+                                    let Some((pct, stage)) = parse_trans_progress_event(&line) else {
+                                        continue;
+                                    };
+                                    if stage == "cancelled" {
+                                        cancel_ev.store(true, Ordering::SeqCst);
+                                    }
+                                    let should_emit = stage != last_stage
+                                        || last_emit
+                                            .map_or(true, |t| t.elapsed() >= Duration::from_millis(120));
+                                    let snap_opt = {
+                                        let mut j = job_ev.lock_recover();
+                                        if !j.status.is_terminal() {
+                                            if pct > j.current {
+                                                j.current = pct;
+                                            }
+                                            j.total = 100;
+                                            j.phase = stage.clone();
+                                            should_emit.then(|| j.to_json())
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(snap_ev) = snap_opt {
+                                        last_stage = stage.clone();
+                                        last_emit = Some(Instant::now());
+                                        sup_ev.activity_runtime.update_external_progress(
+                                            &jid_ev,
+                                            pct.max(0) as u64,
+                                            100,
+                                            &stage,
+                                        );
+                                        sup_ev.emit_push("task.updated", Some(&vk_ev), snap_ev);
+                                    }
+                                }
+                            })
+                        });
+
+                        let mut sent_cancel = false;
+                        let mut kill_deadline: Option<Instant> = None;
+                        let exit_status = loop {
+                            match child.try_wait() {
+                                Ok(Some(status)) => break Some(status),
+                                Ok(None) => {
+                                    if cf.load(Ordering::SeqCst) && !sent_cancel {
+                                        if let Some(mut sin) = child_stdin.take() {
+                                            let _ = sin.write_all(b"cancel\n");
+                                            let _ = sin.flush();
+                                        }
+                                        sent_cancel = true;
+                                        kill_deadline = Some(Instant::now() + Duration::from_secs(3));
+                                    }
+                                    if let Some(deadline) = kill_deadline {
+                                        if Instant::now() >= deadline {
+                                            kill_process_tree(&mut child);
+                                            break child.wait().ok();
+                                        }
+                                    }
+                                    thread::sleep(Duration::from_millis(50));
+                                }
+                                Err(_) => break None,
+                            }
+                        };
+                        drop(child_stdin);
+                        if let Some(h) = stdout_handle {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle {
+                            let _ = h.join();
+                        }
+                        rpid.store(0, Ordering::SeqCst);
+
+                        let rc = exit_status.and_then(|s| s.code()).unwrap_or(1);
+                        let is_cancelling = job_out.lock_recover().status == JobStatus::Cancelling;
+                        let is_cancelled = rc == 130
+                            || saw_cancelled_ev.load(Ordering::SeqCst)
+                            || cf.load(Ordering::SeqCst)
+                            || is_cancelling;
+                        if is_cancelled {
+                            (130, true, "cancelled".to_string())
+                        } else if rc == 0 {
+                            let cache_ok = params.cache_path.is_file()
+                                && fs::metadata(&params.cache_path)
+                                    .map(|m| m.len() > 20)
+                                    .unwrap_or(false);
+                            if cache_ok {
+                                (0, false, String::new())
+                            } else {
+                                (
+                                    1,
+                                    false,
+                                    "paperforge-trans exited 0 but canonical cache file was missing or empty"
+                                        .to_string(),
+                                )
+                            }
+                        } else {
+                            let tail = job_out.lock_recover().stderr_tail.clone();
+                            (rc, false, summarize_stderr_line(&tail, rc))
+                        }
+                    }
+                    Err(e) => (
+                        1,
+                        false,
+                        format!("failed to spawn paperforge-trans: {e}"),
+                    ),
+                }
+            };
+
+            let final_status = if cancelled {
+                JobStatus::Cancelled
+            } else if rc == 0 {
+                JobStatus::Succeeded
+            } else {
+                JobStatus::Failed
+            };
+
+            let final_snap = {
+                let mut j = job_out.lock_recover();
+                j.pid = None;
+                j.exit_code = Some(rc);
+                j.finished_at = Some(now_unix_secs());
+                if final_status == JobStatus::Succeeded {
+                    j.current = 100;
+                    j.total = 100;
+                    j.phase = "done".to_string();
+                } else if final_status == JobStatus::Cancelled {
+                    j.phase = "cancelled".to_string();
+                }
+                if !err_msg.is_empty() && final_status != JobStatus::Succeeded {
+                    j.error = err_msg.clone();
+                }
+                if !j.status.is_terminal() {
+                    let _ = j.transition(final_status);
+                }
+                j.to_json()
+            };
+
+            // Drop temp work dir explicitly before broadcasting completion.
+            drop(_work_guard);
+
+            {
+                let mut g = sup.inner.lock_recover();
+                g.active_jobs.remove(&jid_owned);
+                if g.recent_jobs.len() >= MAX_RECENT_JOBS {
+                    g.recent_jobs.pop_front();
+                }
+                g.recent_jobs.push_back(final_snap.clone());
+            }
+
+            let act_status = match final_status {
+                JobStatus::Succeeded => crate::activity_runtime::ActivityStatus::Succeeded,
+                JobStatus::Cancelled => crate::activity_runtime::ActivityStatus::Cancelled,
+                _ => crate::activity_runtime::ActivityStatus::Failed,
+            };
+            let _ = sup.activity_runtime.finish_external_activity(
+                &jid_owned,
+                act_status,
+                if err_msg.is_empty() || final_status == JobStatus::Succeeded {
+                    None
+                } else {
+                    Some(err_msg.as_str())
+                },
+            );
+            sup.emit_push("task.updated", Some(&vkey_owned), final_snap);
+        });
+
+        json!({
+            "accepted": true,
+            "coalesced": false,
+            "job_id": job_id,
+            "status": "queued",
+            "trace_id": trace_id,
+            "job": initial_snap,
+        })
+    }
+
     pub fn submit_job(
         &self,
 
@@ -2852,7 +3281,7 @@ impl NativeControlDaemon {
             }
         };
 
-        let (vault_str, snap, transitioned, is_runtime_job, rt_child_pid) = {
+        let (vault_str, snap, transitioned, is_runtime_job, is_native_trans, rt_child_pid) = {
             let mut j = job_arc.lock_recover();
             let ok = j.transition(JobStatus::Cancelling).is_ok();
             let mut rt_pid = 0u32;
@@ -2870,13 +3299,15 @@ impl NativeControlDaemon {
                     }
                 }
             }
+            let is_native_trans = j.source == "native_trans";
             let is_cooperative_native =
-                j.source == "runtime" || (j.cancel_flag.is_some() && j.child.is_none());
+                j.source == "runtime" || is_native_trans || (j.cancel_flag.is_some() && j.child.is_none());
             (
                 j.vault.clone(),
                 j.to_json(),
                 ok,
                 is_cooperative_native,
+                is_native_trans,
                 rt_pid,
             )
         };
@@ -2888,7 +3319,7 @@ impl NativeControlDaemon {
                 "status": snap["status"],
             });
         }
-        if is_runtime_job && rt_child_pid != 0 {
+        if is_runtime_job && !is_native_trans && rt_child_pid != 0 {
             kill_pid_tree(rt_child_pid);
         }
         self.emit_push("task.updated", Some(&vault_str), snap);
@@ -2899,10 +3330,12 @@ impl NativeControlDaemon {
                 let done = {
                     let mut j = job_arc.lock_recover();
                     if is_runtime_job {
-                        if let Some(ref rpid) = j.runtime_child_pid {
-                            let p = rpid.load(Ordering::SeqCst);
-                            if p != 0 {
-                                kill_pid_tree(p);
+                        if !is_native_trans {
+                            if let Some(ref rpid) = j.runtime_child_pid {
+                                let p = rpid.load(Ordering::SeqCst);
+                                if p != 0 {
+                                    kill_pid_tree(p);
+                                }
                             }
                         }
                         j.status.is_terminal()
@@ -2920,6 +3353,14 @@ impl NativeControlDaemon {
             }
             let mut j = job_arc.lock_recover();
             if is_runtime_job {
+                if is_native_trans {
+                    if let Some(ref rpid) = j.runtime_child_pid {
+                        let p = rpid.load(Ordering::SeqCst);
+                        if p != 0 {
+                            kill_pid_tree(p);
+                        }
+                    }
+                }
                 if !j.status.is_terminal() {
                     let _ = j.transition(JobStatus::Cancelled);
                     j.finished_at = Some(now_unix_secs());
@@ -5482,6 +5923,60 @@ fn run_native_setup_cli(
     }
 }
 
+/// Parameters for submitting a supervised background `"translate"` job.
+#[derive(Clone, Debug)]
+pub struct TranslateJobParams {
+    pub vault: PathBuf,
+    pub paper_key: String,
+    pub target_lang: String,
+    pub source_lang: String,
+    pub source_pdf: PathBuf,
+    pub ocr_dir: Option<PathBuf>,
+    pub cache_path: PathBuf,
+    pub bin_path: PathBuf,
+    pub force: bool,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Map one stdout JSONL event line from `paperforge-trans translate --events`
+/// onto `(progress_pct 0..=100, stage)`.
+pub fn parse_trans_progress_event(line: &str) -> Option<(i64, String)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let ev = val.get("event").and_then(Value::as_str)?;
+    match ev {
+        "ocr_done" => Some((15, "ocr_done".to_string())),
+        "layout_done" => Some((25, "layout_done".to_string())),
+        "translate_start" => Some((30, "translate_start".to_string())),
+        "translate_progress" => {
+            let ratio = match (
+                val.get("units_done").and_then(Value::as_f64),
+                val.get("units_total").and_then(Value::as_f64),
+            ) {
+                (Some(done), Some(total)) if total > 0.0 => (done / total).clamp(0.0, 1.0),
+                _ => match (
+                    val.get("done").and_then(Value::as_f64),
+                    val.get("tasks").and_then(Value::as_f64),
+                ) {
+                    (Some(done), Some(total)) if total > 0.0 => (done / total).clamp(0.0, 1.0),
+                    _ => 0.0,
+                },
+            };
+            let pct = (30.0 + ratio * 62.0).round() as i64;
+            Some((pct.clamp(30, 92), "translate_progress".to_string()))
+        }
+        "translate_done" | "translated" => Some((94, "translated".to_string())),
+        "typeset_done" => Some((98, "typeset_done".to_string())),
+        "cancelled" => Some((0, "cancelled".to_string())),
+        _ => None,
+    }
+}
+
 pub(crate) fn pipeline_kinds_conflict(incoming: &str, active: &str) -> bool {
     match incoming {
         // Full-vault index rebuild touches both OCR and vector tables -> exclusive over pipeline kinds.
@@ -6842,6 +7337,172 @@ mod tests {
             classify_native_job_route(&dir, "setup", &["setup".into(), "--system-dir".into(), ".paperforge".into()], false, false, false),
             Some(NativeJobRoute::Setup)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_trans_progress_event_maps_stages_and_ratios() {
+        assert_eq!(
+            parse_trans_progress_event(r#"{"event":"ocr_done","pages":5}"#),
+            Some((15, "ocr_done".to_string()))
+        );
+        assert_eq!(
+            parse_trans_progress_event(r#"{"event":"layout_done","frames":12}"#),
+            Some((25, "layout_done".to_string()))
+        );
+        assert_eq!(
+            parse_trans_progress_event(r#"{"event":"translate_start"}"#),
+            Some((30, "translate_start".to_string()))
+        );
+        assert_eq!(
+            parse_trans_progress_event(
+                r#"{"event":"translate_progress","done":1,"tasks":2,"units_done":5,"units_total":10}"#
+            ),
+            Some((61, "translate_progress".to_string()))
+        );
+        assert_eq!(
+            parse_trans_progress_event(r#"{"event":"translated"}"#),
+            Some((94, "translated".to_string()))
+        );
+        assert_eq!(
+            parse_trans_progress_event(r#"{"event":"translate_done"}"#),
+            Some((94, "translated".to_string()))
+        );
+        assert_eq!(
+            parse_trans_progress_event(r#"{"event":"typeset_done"}"#),
+            Some((98, "typeset_done".to_string()))
+        );
+        assert_eq!(
+            parse_trans_progress_event(r#"{"event":"cancelled"}"#),
+            Some((0, "cancelled".to_string()))
+        );
+        assert_eq!(parse_trans_progress_event("not json"), None);
+    }
+
+    #[test]
+    fn translate_job_lifecycle_missing_binary_settles_failed_and_find_returns_it() {
+        let dir = env::temp_dir().join(format!(
+            "pf-trans-job-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src_pdf = dir.join("source.pdf");
+        fs::write(&src_pdf, b"%PDF-1.4\n%test").unwrap();
+        let cache_path = dir.join(".paperforge").join("trans").join("K1").join("trans-cache.zh.json");
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let res = daemon.submit_translate_job(TranslateJobParams {
+            vault: dir.clone(),
+            paper_key: "K1".to_string(),
+            target_lang: "zh".to_string(),
+            source_lang: "en".to_string(),
+            source_pdf: src_pdf,
+            ocr_dir: None,
+            cache_path,
+            bin_path: dir.join("missing-paperforge-trans-binary"),
+            force: false,
+            provider: None,
+            base_url: None,
+            model: None,
+        });
+        assert_eq!(res["accepted"], true);
+        assert_eq!(res["status"], "queued");
+        let jid = res["job_id"].as_str().unwrap().to_string();
+
+        // Wait for settlement in recent_jobs
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let settled = loop {
+            if let Some(j) = daemon.find_translate_job(&dir, "K1", "zh") {
+                if j["status"] == "failed" {
+                    break Some(j);
+                }
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        .expect("translate job should settle failed");
+
+        assert_eq!(settled["job_id"], jid);
+        assert_eq!(settled["kind"], "translate");
+        assert!(settled["error"].as_str().unwrap_or("").contains("spawn"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn translate_job_lifecycle_success_progress_and_dedup() {
+        let dir = env::temp_dir().join(format!(
+            "pf-trans-ok-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src_pdf = dir.join("source.pdf");
+        fs::write(&src_pdf, b"%PDF-1.4\n%test").unwrap();
+        let cache_path = dir.join(".paperforge").join("trans").join("K2").join("trans-cache.zh.json");
+        let fake_bin = dir.join("fake_trans.cmd");
+        let script = format!(
+            "@echo off\r\n\
+             echo {{\"event\":\"ocr_done\"}}\r\n\
+             echo {{\"event\":\"layout_done\"}}\r\n\
+             echo {{\"event\":\"translate_start\"}}\r\n\
+             echo {{\"event\":\"translate_progress\",\"units_done\":5,\"units_total\":10}}\r\n\
+             echo {{\"event\":\"translated\"}}\r\n\
+             echo {{\"event\":\"typeset_done\"}}\r\n\
+             > \"{}\" echo {{\"schema_version\":1,\"source_pdf_sha256\":\"\",\"target_lang\":\"zh\",\"entries\":{{\"k\":\"v\"}}}}\r\n\
+             exit /b 0\r\n",
+            cache_path.to_string_lossy()
+        );
+        fs::write(&fake_bin, script).unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let res = daemon.submit_translate_job(TranslateJobParams {
+            vault: dir.clone(),
+            paper_key: "K2".to_string(),
+            target_lang: "zh".to_string(),
+            source_lang: "en".to_string(),
+            source_pdf: src_pdf,
+            ocr_dir: None,
+            cache_path: cache_path.clone(),
+            bin_path: fake_bin,
+            force: false,
+            provider: Some("mock".to_string()),
+            base_url: None,
+            model: None,
+        });
+        assert_eq!(res["accepted"], true);
+        let jid = res["job_id"].as_str().unwrap().to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let settled = loop {
+            if let Some(j) = daemon.find_translate_job(&dir, "K2", "zh") {
+                if j["status"] == "succeeded" || j["status"] == "failed" {
+                    break Some(j);
+                }
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        .expect("translate job should settle");
+
+        assert_eq!(settled["job_id"], jid);
+        assert_eq!(settled["status"], "succeeded", "{settled}");
+        assert_eq!(settled["current"], 100);
+        assert_eq!(settled["phase"], "done");
+        assert!(cache_path.is_file());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

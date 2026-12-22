@@ -906,6 +906,20 @@ fn dispatch_request(
             let payload = tool_bridges::TransBridge::handle_pdf(vault_path.as_deref(), req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
+        "native.trans.paper_status" => {
+            let payload =
+                tool_bridges::TransBridge::handle_paper_status(daemon, vault_path.as_deref(), req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.trans.start" => {
+            let payload =
+                tool_bridges::TransBridge::handle_start(daemon, vault_path.as_deref(), req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.trans.render" => {
+            let payload = tool_bridges::TransBridge::handle_render(vault_path.as_deref(), req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
         "native.fetch.status" => {
             let payload = tool_bridges::FetchBridge::status();
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
