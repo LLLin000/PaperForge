@@ -1,6 +1,27 @@
 {
   "versions": [
     {
+      "version": "2.1.1",
+      "date": "2026-12-22",
+      "title": "4 层极简设置 · 34px 悬浮工具箱 · 零重复 PDF 翻译 · 深度 QA 加固 / 4-Tier Settings · 34px Toolbox · Zero-Dup Translation · Deep QA",
+      "breaking_or_migration": [],
+      "new_features": [
+        "设置页升级为 4 层信息层级与统一 API 供应商卡片（支持密钥链、拉取模型与连通测试） / 4-tier Settings hierarchy with unified API provider cards (keyring, model discovery, and live connectivity test)",
+        "34px 上下文悬浮工具箱与 Alt+K 悬浮球变形检索，支持跨模态直达 / 34px context-aware floating toolbox and Alt+K Orb-Morphing Search",
+        "方案 A 零重复 PDF 翻译与 4 套跨平台中文字体预设（默认华文中宋） / Scheme A zero-duplicate-PDF translation with 4 font presets (default medium_serif / 华文中宋)",
+        "可视化文献抓取高校/WebVPN 配置与 Obsidian 开库索引加速 / Visualized Fetch institutional/WebVPN config and Obsidian startup index accelerator"
+      ],
+      "fixes": [
+        "修复悬浮球层叠遮挡弹窗问题（z-index: 25 低于 Obsidian 弹窗层 50） / Lowered floating orb z-index to 25 (below Obsidian modal layer 50)",
+        "从设置页保存 API Key 返回后自动刷新翻译胶囊状态，无需重开 PDF / Refresh translation capsule status immediately on orb open and after saving config/secrets",
+        "补齐 kernel_router 7 个 native.* 路由清单、暴露 native.trans.start coalesced 字段并新增 TS↔Rust RPC 契约一致性测试 / Registered 7 missing native.* routes in KERNEL_ROUTES, returned coalesced bool from native.trans.start, and added permanent RPC contract parity CI test",
+        "共享 PROCESS_ENV_LOCK 消除 Rust 并行 cargo test PATH 竞态抖动 / Shared PROCESS_ENV_LOCK eliminates parallel cargo test PATH race flakes"
+      ],
+      "recommended_actions": [
+        "重载插件即可使用，无需迁移文献库 / Reload the plugin to apply; no vault migration required"
+      ]
+    },
+    {
       "version": "2.1.0",
       "date": "2026-12-22",
       "title": "极简 UI · 悬浮球变形检索 · 统一供应商设置 · 双语阅读",

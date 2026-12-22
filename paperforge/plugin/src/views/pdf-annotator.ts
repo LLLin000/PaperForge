@@ -3209,11 +3209,20 @@ export class PaperForgePdfView extends ItemView {
         retranslate: tx.re,
         pageCount: this._doc?.numPages ?? this._ctx?.page_count,
       },
-      async (k) => {
-        if (k === "dismiss") return this._txHide();
-        if (k === "settings") return openTransSettings(this.app, this.plugin);
-        if (k === "cancel") return this.cancelTranslation();
-        await this.startTranslation({ force: k === "force" });
+      (k) => {
+        if (k === "dismiss") {
+          this._txHide();
+          return;
+        }
+        if (k === "settings") {
+          openTransSettings(this.app, this.plugin);
+          return;
+        }
+        if (k === "cancel") {
+          void this.cancelTranslation();
+          return;
+        }
+        void this.startTranslation({ force: k === "force" });
       }
     );
   }
