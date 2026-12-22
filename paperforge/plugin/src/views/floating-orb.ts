@@ -2322,7 +2322,6 @@ export class PaperForgeFloatingOrb {
     );
     btn.type = "button";
     btn.setAttribute("data-tip", opts.tip);
-    btn.setAttribute("aria-label", opts.tip);
     if (opts.icon) {
       setPfIcon(this._el(btn, "span", "pf-orb-cap-ic"), opts.icon, 13);
     }

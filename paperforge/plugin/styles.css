@@ -23692,7 +23692,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   box-shadow: none;
 }
 
-.pf-orb-morph-input {
+.pf-orb-root input.pf-orb-morph-input {
   flex: 1 1 auto;
   min-width: 0;
   height: 28px;
@@ -23700,15 +23700,20 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   border: 0;
   border-radius: 0;
   background: transparent;
+  background-color: transparent;
   box-shadow: none;
   color: var(--pf-text, #14151a);
   font-size: 13px;
   outline: none;
 }
 
-.pf-orb-morph-input:focus {
+.pf-orb-root input.pf-orb-morph-input:hover,
+.pf-orb-root input.pf-orb-morph-input:focus {
   border: 0;
+  background: transparent;
+  background-color: transparent;
   box-shadow: none;
+  outline: none;
 }
 
 .pf-orb-morph-latency {
@@ -23743,6 +23748,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-orb-root button.pf-orb-morph-hit {
+  box-sizing: border-box;
   height: auto;
   min-height: 0;
   padding: 8px 12px;
@@ -23755,8 +23761,25 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   cursor: pointer;
   display: flex;
   flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  overflow: hidden;
   gap: 2px;
   width: 100%;
+}
+
+.pf-orb-root button.pf-orb-morph-hit .pf-orb-search-hit-row {
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.pf-orb-root button.pf-orb-morph-hit .pf-orb-search-hit-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pf-orb-root button.pf-orb-morph-hit.is-selected,
