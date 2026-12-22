@@ -500,12 +500,25 @@ describe("PaperForgeStatusView v2.1 Unified Companion Sidebar", () => {
               image_path: "assets/fig1.png",
             },
           ],
-        },
-        tier2_structure: {
-          headings: [
-            { title: "1. Introduction", level: 1, page: 1 },
-            { title: "2. Methods", level: 1, page: 3 },
-          ],
+          structure_tree: {
+            version: "1",
+            nodes: [
+              {
+                title: "1. Introduction",
+                level: 2,
+                depth: 1,
+                page_span: [1, 2],
+                bbox_norm: [0.08, 0.2, 0.55, 0.23],
+              },
+              {
+                title: "2. Methods",
+                level: 2,
+                depth: 1,
+                page_span: [3, 5],
+                bbox_norm: [0.08, 0.14, 0.42, 0.17],
+              },
+            ],
+          },
         },
       })),
       listAnnotations: vi.fn(async () => [

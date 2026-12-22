@@ -855,5 +855,18 @@ describe("PaperForge permanent cross-layer release invariants", () => {
         /\.pf-settings-scope\s+\.pf-upgrade-maint-section\s+p\.setting-item-description[^{]*\{[^}]*margin:\s*0;/
       );
     });
+
+    it("dashboard.ts Companion Outline reads canonical tier1_inventory.structure_tree.nodes (never fictional tier2_structure)", () => {
+      const dashPath = path.join(
+        __dirname,
+        "..",
+        "src",
+        "views",
+        "dashboard.ts"
+      );
+      const src = fs.readFileSync(dashPath, "utf-8");
+      expect(src).not.toContain("tier2_structure");
+      expect(src).toContain("tier1_inventory?.structure_tree?.nodes");
+    });
   });
 });
