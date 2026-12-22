@@ -208,14 +208,14 @@ impl VaultWorldState {
         let mut searchable_cnt = 0usize;
         for (st, cnt) in counts {
             match st {
-                "ready" => {
+                "searchable" | "ready" => {
                     ocr_done_cnt += cnt;
                     searchable_cnt += cnt;
                 }
-                "no_body_units" => {
+                "ocr_done_no_text_units" | "no_body_units" => {
                     ocr_done_cnt += cnt;
                 }
-                "ocr_missing" => {
+                "never_ocr" | "ocr_missing" => {
                     ocr_pending_cnt += cnt;
                 }
                 "pdf_missing" => {
@@ -550,10 +550,19 @@ fn read_db_and_papers(
         }
     }
     let embed_db_path = engine_root.join("indexes").join("embed.db");
-    let _embed_db_present = embed_db_path
-        .metadata()
-        .map(|m| m.is_file() && m.len() > 4096)
-        .unwrap_or(false);
+    let (embed_body_counts, embed_obj_counts) =
+        crate::board_ops::load_embed_db_unit_counts(&embed_db_path);
+    for (k, &cnt) in &embed_body_counts {
+        if cnt > 0 {
+            embedded_keys.insert(k.clone());
+        }
+    }
+    for (k, &cnt) in &embed_obj_counts {
+        if cnt > 0 {
+            embedded_keys.insert(k.clone());
+        }
+    }
+    let ocr_catalog_text_keys = crate::storage_ops::load_ocr_catalog_text_keys(&conn);
 
     let sel_ocr = if pcols.contains("ocr_status") { "ocr_status" } else { "''" };
     let sel_life = if pcols.contains("lifecycle") { "lifecycle" } else { "''" };
@@ -600,7 +609,11 @@ fn read_db_and_papers(
                     .unwrap_or_else(|| db_ocr.trim())
                     .to_ascii_lowercase();
                 let lc_lower = db_life.trim().to_ascii_lowercase();
-                let units = unit_counts.get(&key).copied().unwrap_or(0);
+                let body_units = unit_counts.get(&key).copied().unwrap_or(0);
+                let embed_units = embed_body_counts.get(&key).copied().unwrap_or(0)
+                    + embed_obj_counts.get(&key).copied().unwrap_or(0);
+                let units = body_units.max(embed_units);
+                let has_catalog_text = ocr_catalog_text_keys.contains(&key);
 
                 // Live PDF existence check for non-OCR papers when pdf_path is set
                 let pdf_exists = if has_pdf == 0 || lc_lower == "no_pdf" || eff_ocr == "nopdf" {
@@ -625,7 +638,10 @@ fn read_db_and_papers(
                     "done" | "done_degraded" | "done_incomplete"
                 );
                 let ocr_state = if is_terminal {
-                    if units > 0 {
+                    if units > 0
+                        || has_catalog_text
+                        || crate::storage_ops::has_disk_ocr_text(&ocr_root.join(&key))
+                    {
                         "searchable"
                     } else {
                         "ocr_done_no_text_units"
@@ -640,7 +656,7 @@ fn read_db_and_papers(
                     "never_ocr"
                 };
 
-                let embed_status = if units <= 0 {
+                let embed_status = if units <= 0 && !has_catalog_text {
                     "not_ready"
                 } else if embedded_keys.contains(&key) {
                     "indexed"
@@ -1660,6 +1676,39 @@ mod tests {
         assert_eq!(papers.get("K100").unwrap().text_units, 1);
         assert_eq!(papers.get("K200").unwrap().ocr_state, "ocr_done_no_text_units");
         assert_eq!(titles.get("K100").unwrap(), "Sample Rotator Cuff Study");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embed_db_units_mark_ocr_done_paper_searchable_in_vault_world() {
+        let dir = std::env::temp_dir().join(format!("pf-vw-embed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let idx_dir = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&idx_dir).unwrap();
+        {
+            let conn = Connection::open(idx_dir.join("paperforge.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT, lifecycle TEXT, has_pdf INTEGER, pdf_path TEXT, title TEXT);
+                 CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, text TEXT);
+                 INSERT INTO papers VALUES ('K900', 'done', 'fulltext_ready', 1, '', 'Embed Only VW Study');",
+            )
+            .unwrap();
+        }
+        {
+            let econn = Connection::open(idx_dir.join("embed.db")).unwrap();
+            econn
+                .execute_batch(
+                    "CREATE TABLE units (unit_id TEXT PRIMARY KEY, doc_id TEXT, kind TEXT, dim INTEGER, vector BLOB);
+                     INSERT INTO units VALUES ('u1', 'K900', 'body', 4, X'0102030405060708090A0B0C0D0E0F10');",
+                )
+                .unwrap();
+        }
+        let arena = FsArena::scan_full(&dir.join(".paperforge"));
+        let (_db, papers, _titles) = read_db_and_papers(&dir, &dir.join(".paperforge"), None, &arena);
+        let rec = papers.get("K900").unwrap();
+        assert_eq!(rec.ocr_state, "searchable");
+        assert_eq!(rec.embed_status, "indexed");
+        assert_eq!(rec.text_units, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

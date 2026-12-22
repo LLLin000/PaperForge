@@ -2,7 +2,7 @@
 //! warm checkpoint persistence, and self-write echo suppression.
 
 use serde::{Deserialize, Serialize};
-use crate::platform::{into_inner_or_recover, is_symlink_or_junction, lock_or_recover};
+use crate::platform::{is_symlink_or_junction, lock_or_recover, read_dir_fast};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -365,38 +365,38 @@ fn scan_dir_recursive_raw(
     parent_idx: u32,
     out: &mut Vec<RawNode>,
 ) {
-    let Ok(rd) = fs::read_dir(abs_dir) else {
+    let Ok(entries) = read_dir_fast(abs_dir) else {
         return;
     };
-    for ent in rd.flatten() {
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if is_os_junk_name(&name) {
+    for ent in entries {
+        if ent.is_reparse_point || is_os_junk_name(&ent.name) {
             continue;
         }
-        let ep = ent.path();
-        let Ok(md) = fs::symlink_metadata(&ep) else {
-            continue;
+        let child_path = if ent.is_dir || (rel_parts.len() == 3 && rel_parts[0] == "ocr" && rel_parts[2] == "pages") {
+            Some(abs_dir.join(&ent.name))
+        } else {
+            None
         };
-        if is_reparse_or_symlink(&ep, &md) {
-            continue;
-        }
-        rel_parts.push(name.clone());
+        rel_parts.push(ent.name.clone());
         let rel_path = rel_parts.join("/");
         let refs: Vec<&str> = rel_parts.iter().map(String::as_str).collect();
         let (component, protected_conflict, paper_key) = classify_parts(&refs);
         let safety = component.safety();
-        let mtime = md.modified().map(sys_time_to_unix).unwrap_or(0.0);
-        let is_dir = md.is_dir();
+        let mtime = ent.modified_epoch_secs;
+        let is_dir = ent.is_dir;
 
         let mut page_cache_kind = PageCacheKind::None;
         let bytes = if is_dir {
             0
         } else {
-            let sz = md.len();
+            let sz = ent.bytes;
             if component == ComponentId::OcrPages && rel_parts.len() == 4 {
-                if name.to_ascii_lowercase().ends_with(".png") {
+                if ent.name.to_ascii_lowercase().ends_with(".png") {
                     let mut sig = [0u8; 8];
-                    let valid = File::open(ent.path())
+                    let valid = child_path
+                        .as_deref()
+                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "missing path"))
+                        .and_then(File::open)
                         .and_then(|mut f| f.read_exact(&mut sig))
                         .map(|_| &sig == PNG_SIG)
                         .unwrap_or(false);
@@ -416,7 +416,7 @@ fn scan_dir_recursive_raw(
         out.push(RawNode {
             local_idx: my_idx,
             local_parent: parent_idx,
-            name,
+            name: ent.name,
             rel_path,
             is_dir,
             bytes,
@@ -429,7 +429,9 @@ fn scan_dir_recursive_raw(
         });
 
         if is_dir {
-            scan_dir_recursive_raw(&ent.path(), rel_parts, my_idx, out);
+            if let Some(ref cp) = child_path {
+                scan_dir_recursive_raw(cp, rel_parts, my_idx, out);
+            }
         }
         rel_parts.pop();
     }
@@ -530,57 +532,44 @@ impl FsArena {
             .map(sys_time_to_unix)
             .unwrap_or(0.0);
 
-        let Ok(rd) = fs::read_dir(engine_root) else {
+        let Ok(entries) = read_dir_fast(engine_root) else {
             return arena;
         };
 
         let mut dir_tasks: Vec<Vec<String>> = Vec::new();
-        for ent in rd.flatten() {
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if is_os_junk_name(&name) {
+        for ent in entries {
+            if ent.is_reparse_point || is_os_junk_name(&ent.name) {
                 continue;
             }
-            let ep = ent.path();
-            let Ok(md) = fs::symlink_metadata(&ep) else {
-                continue;
-            };
-            if is_reparse_or_symlink(&ep, &md) {
-                continue;
-            }
-            if md.is_dir() {
-                if name == "ocr" {
+            if ent.is_dir {
+                if ent.name == "ocr" {
                     let ocr_id = arena.insert_node(
                         0,
-                        name.clone(),
+                        ent.name.clone(),
                         "ocr".to_string(),
                         true,
                         0,
-                        md.modified().map(sys_time_to_unix).unwrap_or(0.0),
+                        ent.modified_epoch_secs,
                         ComponentId::OcrDerived,
                         PageCacheKind::None,
                         String::new(),
                         false,
                     );
-                    if let Ok(ocr_rd) = fs::read_dir(&ep) {
-                        for oent in ocr_rd.flatten() {
-                            let oname = oent.file_name().to_string_lossy().into_owned();
-                            let oep = oent.path();
-                            let Ok(omd) = fs::symlink_metadata(&oep) else {
-                                continue;
-                            };
-                            if is_reparse_or_symlink(&oep, &omd) {
+                    if let Ok(ocr_entries) = read_dir_fast(&engine_root.join("ocr")) {
+                        for oent in ocr_entries {
+                            if oent.is_reparse_point || is_os_junk_name(&oent.name) {
                                 continue;
                             }
-                            if omd.is_dir() {
-                                dir_tasks.push(vec!["ocr".to_string(), oname]);
+                            if oent.is_dir {
+                                dir_tasks.push(vec!["ocr".to_string(), oent.name]);
                             } else {
                                 arena.insert_node(
                                     ocr_id,
-                                    oname.clone(),
-                                    format!("ocr/{oname}"),
+                                    oent.name.clone(),
+                                    format!("ocr/{}", oent.name),
                                     false,
-                                    omd.len(),
-                                    omd.modified().map(sys_time_to_unix).unwrap_or(0.0),
+                                    oent.bytes,
+                                    oent.modified_epoch_secs,
                                     ComponentId::OcrDerived,
                                     PageCacheKind::None,
                                     String::new(),
@@ -590,18 +579,18 @@ impl FsArena {
                         }
                     }
                 } else {
-                    dir_tasks.push(vec![name]);
+                    dir_tasks.push(vec![ent.name]);
                 }
             } else {
-                let refs = [name.as_str()];
+                let refs = [ent.name.as_str()];
                 let (comp, prot, _) = classify_parts(&refs);
                 arena.insert_node(
                     0,
-                    name.clone(),
-                    name,
+                    ent.name.clone(),
+                    ent.name,
                     false,
-                    md.len(),
-                    md.modified().map(sys_time_to_unix).unwrap_or(0.0),
+                    ent.bytes,
+                    ent.modified_epoch_secs,
                     comp,
                     PageCacheKind::None,
                     String::new(),
@@ -610,22 +599,32 @@ impl FsArena {
             }
         }
 
-        let worker_count = dir_tasks.len().clamp(1, 4);
-        let queue = Mutex::new(dir_tasks);
-        let results: Mutex<Vec<RawSubtree>> = Mutex::new(Vec::new());
-        thread::scope(|s| {
-            for _ in 0..worker_count {
-                s.spawn(|| loop {
-                    let next = { lock_or_recover(&queue).pop() };
-                    let Some(parts) = next else { break };
-                    if let Some(sub) = scan_subtree_raw(engine_root, parts) {
-                        lock_or_recover(&results).push(sub);
-                    }
-                });
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4);
+        let worker_count = dir_tasks.len().clamp(1, max_workers);
+        let chunk_size = dir_tasks.len().div_ceil(worker_count).max(1);
+        let subtrees: Vec<RawSubtree> = thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in dir_tasks.chunks(chunk_size) {
+                let chunk_vec = chunk.to_vec();
+                handles.push(s.spawn(move || {
+                    chunk_vec
+                        .into_iter()
+                        .filter_map(|parts| scan_subtree_raw(engine_root, parts))
+                        .collect::<Vec<_>>()
+                }));
             }
+            let mut all = Vec::new();
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    all.extend(part);
+                }
+            }
+            all
         });
 
-        for sub in into_inner_or_recover(results) {
+        for sub in subtrees {
             arena.attach_raw_subtree(sub);
         }
         arena.recompute_aggregates();

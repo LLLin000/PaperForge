@@ -177,6 +177,185 @@ pub fn is_symlink_or_junction(path: &Path, md: &fs::Metadata) -> bool {
     false
 }
 
+/// Metadata-rich directory entry yielded by [`read_dir_fast`] in a single OS batch syscall
+/// (`FindFirstFileExW` with `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH` on Windows — zero
+/// extra per-file `stat()` / `GetFileAttributesExW` kernel transitions).
+#[derive(Clone, Debug)]
+pub struct FastDirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    /// `true` ONLY for symlinks or NTFS directory junctions/mount points.
+    /// Cloud placeholder reparse points (OneDrive Files On-Demand) return `false`.
+    pub is_reparse_point: bool,
+    pub bytes: u64,
+    pub modified_epoch_secs: f64,
+}
+
+#[cfg(windows)]
+fn win_filetime_to_unix_secs(ft: &win_ffi::FileTime) -> f64 {
+    const TICKS_PER_SEC: u64 = 10_000_000;
+    const EPOCH_DIFF_TICKS: u64 = 116_444_736_000 * TICKS_PER_SEC;
+    let ticks = ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64);
+    if ticks <= EPOCH_DIFF_TICKS {
+        return 0.0;
+    }
+    (ticks - EPOCH_DIFF_TICKS) as f64 / TICKS_PER_SEC as f64
+}
+
+#[cfg(windows)]
+fn win_find_pattern(dir: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let raw = dir.to_string_lossy().replace('/', "\\");
+    let trimmed = if raw.len() > 3 && !raw.ends_with(":\\") {
+        raw.trim_end_matches('\\').to_string()
+    } else {
+        raw
+    };
+    let with_prefix = if trimmed.starts_with("\\\\?\\") || trimmed.starts_with("\\\\.\\") {
+        trimmed
+    } else if trimmed.len() >= 240 {
+        if let Some(rest) = trimmed.strip_prefix("\\\\") {
+            format!("\\\\?\\UNC\\{rest}")
+        } else if trimmed.as_bytes().get(1) == Some(&b':') {
+            format!("\\\\?\\{trimmed}")
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    let pattern = if with_prefix.ends_with('\\') {
+        format!("{with_prefix}*")
+    } else {
+        format!("{with_prefix}\\*")
+    };
+    std::ffi::OsStr::new(&pattern)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Enumerate direct children of `dir` with inline size, mtime, directory flag, and
+/// symlink/junction detection. Zero per-file `fs::metadata()` calls on Windows NTFS.
+#[cfg(windows)]
+pub fn read_dir_fast(dir: &Path) -> io::Result<Vec<FastDirEntry>> {
+    struct FindHandle(*mut std::ffi::c_void);
+    impl Drop for FindHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != win_ffi::INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = win_ffi::FindClose(self.0);
+                }
+            }
+        }
+    }
+
+    let pattern = win_find_pattern(dir);
+    let mut data: win_ffi::Win32FindDataW = unsafe { std::mem::zeroed() };
+    let handle = unsafe {
+        win_ffi::FindFirstFileExW(
+            pattern.as_ptr(),
+            win_ffi::FIND_EX_INFO_BASIC,
+            &mut data,
+            win_ffi::FIND_EX_SEARCH_NAME_MATCH,
+            std::ptr::null_mut(),
+            win_ffi::FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    if handle.is_null() || handle == win_ffi::INVALID_HANDLE_VALUE {
+        let code = unsafe { win_ffi::GetLastError() };
+        if code == win_ffi::ERROR_FILE_NOT_FOUND || code == win_ffi::ERROR_NO_MORE_FILES {
+            return Ok(Vec::new());
+        }
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    let _guard = FindHandle(handle);
+
+    let mut out = Vec::new();
+    loop {
+        let nul = data
+            .c_file_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.c_file_name.len());
+        let name_slice = &data.c_file_name[..nul];
+        // Skip "." and ".." without heap allocation.
+        let is_dot = name_slice == [b'.' as u16] || name_slice == [b'.' as u16, b'.' as u16];
+        if !is_dot && !name_slice.is_empty() {
+            let attrs = data.dw_file_attributes;
+            let is_dir = (attrs & win_ffi::FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let is_reparse_point = (attrs & win_ffi::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                && is_symlink_or_mount_reparse_tag(data.dw_reserved0);
+            let bytes = if is_dir {
+                0
+            } else {
+                ((data.n_file_size_high as u64) << 32) | (data.n_file_size_low as u64)
+            };
+            let modified_epoch_secs = win_filetime_to_unix_secs(&data.ft_last_write_time);
+            out.push(FastDirEntry {
+                name: String::from_utf16_lossy(name_slice),
+                is_dir,
+                is_reparse_point,
+                bytes,
+                modified_epoch_secs,
+            });
+        }
+        let ok = unsafe { win_ffi::FindNextFileW(handle, &mut data) };
+        if ok == 0 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Enumerate direct children of `dir` on non-Windows platforms via `fs::read_dir` +
+/// `DirEntry::metadata` (non-following on POSIX via `d_type`/symlink check).
+#[cfg(not(windows))]
+pub fn read_dir_fast(dir: &Path) -> io::Result<Vec<FastDirEntry>> {
+    let mut out = Vec::new();
+    for ent in fs::read_dir(dir)? {
+        let Ok(ent) = ent else {
+            continue;
+        };
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            out.push(FastDirEntry {
+                name,
+                is_dir: false,
+                is_reparse_point: true,
+                bytes: 0,
+                modified_epoch_secs: 0.0,
+            });
+            continue;
+        }
+        let Ok(md) = ent.metadata() else {
+            continue;
+        };
+        let is_dir = md.is_dir();
+        let bytes = if is_dir { 0 } else { md.len() };
+        let modified_epoch_secs = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        out.push(FastDirEntry {
+            name,
+            is_dir,
+            is_reparse_point: false,
+            bytes,
+            modified_epoch_secs,
+        });
+    }
+    Ok(out)
+}
+
 pub fn now_unix_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -233,7 +412,13 @@ mod win_ffi {
     pub const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0000_0008;
     pub const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0000_0010;
     pub const WAIT_OBJECT_0: u32 = 0;
+    pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
     pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    pub const ERROR_FILE_NOT_FOUND: u32 = 2;
+    pub const ERROR_NO_MORE_FILES: u32 = 18;
+    pub const FIND_EX_INFO_BASIC: u32 = 1;
+    pub const FIND_EX_SEARCH_NAME_MATCH: u32 = 0;
+    pub const FIND_FIRST_EX_LARGE_FETCH: u32 = 2;
 
     #[repr(C)]
     pub struct FileTime {
@@ -381,6 +566,18 @@ mod win_ffi {
             lp_file_name: *const u16,
             lp_find_file_data: *mut Win32FindDataW,
         ) -> *mut c_void;
+        pub fn FindFirstFileExW(
+            lp_file_name: *const u16,
+            f_info_level_id: u32,
+            lp_find_file_data: *mut Win32FindDataW,
+            f_search_op: u32,
+            lp_search_filter: *mut c_void,
+            dw_additional_flags: u32,
+        ) -> *mut c_void;
+        pub fn FindNextFileW(
+            h_find_file: *mut c_void,
+            lp_find_file_data: *mut Win32FindDataW,
+        ) -> i32;
         pub fn FindClose(h_find_file: *mut c_void) -> i32;
     }
 }

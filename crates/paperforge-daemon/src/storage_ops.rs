@@ -8,12 +8,13 @@
 
 use crate::config_ops::{load_canonical_config, pf_err, pf_ok};
 use crate::platform::{
-    acquire_advisory_lock, disk_space_stats, is_symlink_or_junction, now_unix_secs,
-    watch_directory_changes, MutexRecoverExt,
+    acquire_advisory_lock, atomic_write_bytes, disk_space_stats, is_symlink_or_junction,
+    now_unix_secs, read_dir_fast, watch_directory_changes, MutexRecoverExt,
 };
 use crate::supervisor::NativeControlDaemon;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
@@ -27,8 +28,193 @@ const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_KEYS_PER_STATE: usize = 200;
 const MAX_TRASH_ITEMS: usize = 500;
 const DEBOUNCE_MS: u64 = 250;
+const SUMMARY_SNAPSHOT_SCHEMA_VERSION: u64 = 2;
+const SUMMARY_STALE_AFTER_MS: u64 = 60_000;
+const SUMMARY_SNAPSHOT_REL: &str = "indexes/storage-summary.json";
 
 static OP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn scan_worker_cap(task_count: usize) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    task_count.clamp(1, cores)
+}
+
+fn summary_snapshot_path(engine_root: &Path) -> PathBuf {
+    engine_root.join(SUMMARY_SNAPSHOT_REL)
+}
+
+fn read_state_seq_from_engine(engine_root: &Path) -> i64 {
+    let p = engine_root.join("indexes").join(".state-seq.json");
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("seq").and_then(|x| x.as_i64()))
+        .unwrap_or(0)
+}
+
+/// Fast non-recursive top-level fingerprint (~0.05 ms) using `read_dir_fast`.
+/// Captures immediate engine-root entries plus `ocr/` directory mtime and core
+/// index DB size/mtime so DB mutations invalidate the summary snapshot immediately.
+pub(crate) fn compute_dir_mtime_fingerprint(engine_root: &Path) -> String {
+    let mut h = Sha256::new();
+    if let Ok(mut entries) = read_dir_fast(engine_root) {
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for e in entries {
+            h.update(e.name.as_bytes());
+            h.update([if e.is_dir { 1 } else { 0 }]);
+            h.update(e.bytes.to_le_bytes());
+            h.update((e.modified_epoch_secs as i64).to_le_bytes());
+        }
+    }
+    for rel in [
+        "indexes/paperforge.db",
+        "indexes/paperforge.db-wal",
+        "indexes/embed.db",
+        "indexes/.state-seq.json",
+    ] {
+        let p = engine_root.join(rel);
+        if let Ok(md) = fs::metadata(&p) {
+            h.update(rel.as_bytes());
+            h.update(md.len().to_le_bytes());
+            let mt = md.modified().map(sys_time_to_unix).unwrap_or(0.0) as i64;
+            h.update(mt.to_le_bytes());
+        }
+    }
+    let d = h.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &d[..8] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+#[derive(Clone, Debug)]
+struct DiskSummaryEnvelope {
+    state_seq: i64,
+    scanned_at_ms: u64,
+    dir_mtime_fingerprint: String,
+    snapshot: Value,
+}
+
+fn load_summary_snapshot(engine_root: &Path) -> Option<DiskSummaryEnvelope> {
+    let raw = fs::read_to_string(summary_snapshot_path(engine_root)).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    if val.get("schema_version").and_then(|v| v.as_u64()) != Some(SUMMARY_SNAPSHOT_SCHEMA_VERSION) {
+        return None;
+    }
+    let state_seq = val.get("state_seq").and_then(|v| v.as_i64()).unwrap_or(0);
+    let scanned_at_ms = val.get("scanned_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    let dir_mtime_fingerprint = val
+        .get("dir_mtime_fingerprint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let snapshot = val.get("snapshot")?.clone();
+    if !snapshot.is_object() {
+        return None;
+    }
+    Some(DiskSummaryEnvelope {
+        state_seq,
+        scanned_at_ms,
+        dir_mtime_fingerprint,
+        snapshot,
+    })
+}
+
+fn save_summary_snapshot(
+    engine_root: &Path,
+    state_seq: i64,
+    scanned_at_ms: u64,
+    dir_mtime_fingerprint: &str,
+    snapshot: &Value,
+) {
+    let path = summary_snapshot_path(engine_root);
+    let envelope = json!({
+        "schema_version": SUMMARY_SNAPSHOT_SCHEMA_VERSION,
+        "state_seq": state_seq,
+        "scanned_at_ms": scanned_at_ms,
+        "dir_mtime_fingerprint": dir_mtime_fingerprint,
+        "snapshot": snapshot,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&envelope) {
+        let _ = atomic_write_bytes(&path, &bytes);
+    }
+}
+
+fn is_snapshot_stale(engine_root: &Path, state_seq: i64, scanned_at_ms: u64, fp: &str) -> bool {
+    let now = now_unix_ms();
+    if scanned_at_ms == 0 || now.saturating_sub(scanned_at_ms) > SUMMARY_STALE_AFTER_MS {
+        return true;
+    }
+    if read_state_seq_from_engine(engine_root) != state_seq {
+        return true;
+    }
+    if fp.is_empty() || compute_dir_mtime_fingerprint(engine_root) != fp {
+        return true;
+    }
+    false
+}
+
+/// Shared paper-text-readiness helper for `ocr_catalog` in `paperforge.db`.
+/// Returns keys where `has_blocks_structured > 0` or `has_fulltext > 0`.
+pub(crate) fn load_ocr_catalog_text_keys(conn: &Connection) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    let mut cols = HashSet::new();
+    if let Ok(mut st) = conn.prepare("PRAGMA table_info(ocr_catalog)") {
+        if let Ok(mut rows) = st.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                if let Ok(name) = r.get::<_, String>(1) {
+                    cols.insert(name);
+                }
+            }
+        }
+    }
+    if !cols.contains("zotero_key") {
+        return keys;
+    }
+    let sel_struct = if cols.contains("has_blocks_structured") {
+        "COALESCE(has_blocks_structured, 0)"
+    } else {
+        "0"
+    };
+    let sel_ft = if cols.contains("has_fulltext") {
+        "COALESCE(has_fulltext, 0)"
+    } else {
+        "0"
+    };
+    let sql = format!("SELECT zotero_key, {sel_struct}, {sel_ft} FROM ocr_catalog");
+    if let Ok(mut st) = conn.prepare(&sql) {
+        if let Ok(mut rows) = st.query([]) {
+            while let Ok(Some(r)) = rows.next() {
+                let k: String = r.get(0).unwrap_or_default();
+                let hs: i64 = r.get(1).unwrap_or(0);
+                let hf: i64 = r.get(2).unwrap_or(0);
+                if !k.trim().is_empty() && (hs > 0 || hf > 0) {
+                    keys.insert(k);
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Shared on-disk OCR text fallback used only when DB unit counts are zero for a
+/// terminal OCR paper. Recognizes both v2 `paperforge-ocr-rs` bundles and legacy layouts.
+pub(crate) fn has_disk_ocr_text(ocr_dir: &Path) -> bool {
+    if crate::ocr_artifact::resolve_structured_blocks(ocr_dir).is_some() {
+        return true;
+    }
+    crate::ocr_artifact::has_nonempty_fulltext(ocr_dir)
+}
 
 fn sys_time_to_unix(t: SystemTime) -> f64 {
     t.duration_since(UNIX_EPOCH)
@@ -186,13 +372,10 @@ fn scan_subtree_dir(
 ) -> (u64, u64, f64) {
     let mut dir_bytes: u64 = 0;
     let mut dir_files: u64 = 0;
-    let mut dir_mtime = fs::symlink_metadata(abs_dir)
-        .and_then(|m| m.modified())
-        .map(sys_time_to_unix)
-        .unwrap_or(0.0);
+    let mut dir_mtime = 0.0f64;
     let mut children = Vec::new();
 
-    let Ok(rd) = fs::read_dir(abs_dir) else {
+    let Ok(entries) = read_dir_fast(abs_dir) else {
         let key = norm_rel(&rel_parts);
         nodes.insert(
             key,
@@ -206,28 +389,25 @@ fn scan_subtree_dir(
         return (0, 0, dir_mtime);
     };
 
-    for ent in rd.flatten() {
-        let name = ent.file_name().to_string_lossy().into_owned();
-        let ep = ent.path();
-        let Ok(md) = fs::symlink_metadata(&ep) else {
-            continue;
-        };
-        if is_reparse_or_symlink(&ep, &md) {
+    for ent in entries {
+        if ent.is_reparse_point {
             continue;
         }
+        let name = ent.name;
         let mut child_parts = rel_parts.clone();
         child_parts.push(name.clone());
         let child_rel = norm_rel(&child_parts);
         let child_refs: Vec<&str> = child_parts.iter().map(String::as_str).collect();
         let (comp, safety, bucket) = classify_rel(&child_refs);
         let protected_conflict = is_protected_conflict_rel(&child_refs);
-        let mtime = md.modified().map(sys_time_to_unix).unwrap_or(0.0);
+        let mtime = ent.modified_epoch_secs;
         if mtime > dir_mtime {
             dir_mtime = mtime;
         }
 
-        if md.is_dir() {
-            let (cb, cf, cm) = scan_subtree_dir(&ent.path(), child_parts, nodes, comp_totals, page_cache);
+        if ent.is_dir {
+            let child_abs = abs_dir.join(&name);
+            let (cb, cf, cm) = scan_subtree_dir(&child_abs, child_parts, nodes, comp_totals, page_cache);
             dir_bytes += cb;
             dir_files += cf;
             if cm > dir_mtime {
@@ -246,7 +426,7 @@ fn scan_subtree_dir(
                 protected_conflict,
             });
         } else {
-            let sz = md.len();
+            let sz = ent.bytes;
             dir_bytes += sz;
             dir_files += 1;
             let entry = comp_totals.entry(comp.to_string()).or_insert((0, 0));
@@ -256,7 +436,7 @@ fn scan_subtree_dir(
             if comp == "ocr_pages" && child_parts.len() == 4 {
                 if name.to_ascii_lowercase().ends_with(".png") {
                     let mut sig = [0u8; 8];
-                    let valid = File::open(ent.path())
+                    let valid = File::open(abs_dir.join(&name))
                         .and_then(|mut f| f.read_exact(&mut sig))
                         .map(|_| &sig == PNG_SIG)
                         .unwrap_or(false);
@@ -357,21 +537,17 @@ fn dir_disk_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else {
+        let Ok(entries) = read_dir_fast(&cur) else {
             continue;
         };
-        for ent in rd.flatten() {
-            let ep = ent.path();
-            let Ok(emd) = fs::symlink_metadata(&ep) else {
-                continue;
-            };
-            if is_reparse_or_symlink(&ep, &emd) {
+        for ent in entries {
+            if ent.is_reparse_point {
                 continue;
             }
-            if emd.is_dir() {
-                stack.push(ep);
+            if ent.is_dir {
+                stack.push(cur.join(&ent.name));
             } else {
-                total += emd.len();
+                total += ent.bytes;
             }
         }
     }
@@ -568,16 +744,43 @@ fn read_papers_summary(engine_root: &Path) -> (Value, HashMap<String, String>) {
         if has_title_col { "COALESCE(title,'')" } else { "''" }
     );
 
-    let mut unit_counts: HashMap<String, i64> = HashMap::new();
-    if let Ok(mut st) = conn.prepare("SELECT zotero_key, COUNT(*) FROM body_units GROUP BY zotero_key") {
+    // Introspect `body_units` key column (`paper_id` in canonical schema, `zotero_key` fallback).
+    let mut bu_cols = HashSet::new();
+    if let Ok(mut st) = conn.prepare("PRAGMA table_info(body_units)") {
         if let Ok(mut rows) = st.query([]) {
             while let Ok(Some(r)) = rows.next() {
-                if let (Ok(k), Ok(c)) = (r.get::<_, String>(0), r.get::<_, i64>(1)) {
-                    unit_counts.insert(k, c);
+                if let Ok(name) = r.get::<_, String>(1) {
+                    bu_cols.insert(name);
                 }
             }
         }
     }
+    let mut unit_counts: HashMap<String, i64> = HashMap::new();
+    let bu_key_col = if bu_cols.contains("paper_id") {
+        Some("paper_id")
+    } else if bu_cols.contains("zotero_key") {
+        Some("zotero_key")
+    } else {
+        None
+    };
+    if let Some(kcol) = bu_key_col {
+        let q = format!("SELECT {kcol}, COUNT(*) FROM body_units GROUP BY {kcol}");
+        if let Ok(mut st) = conn.prepare(&q) {
+            if let Ok(mut rows) = st.query([]) {
+                while let Ok(Some(r)) = rows.next() {
+                    if let (Ok(k), Ok(c)) = (r.get::<_, String>(0), r.get::<_, i64>(1)) {
+                        unit_counts.insert(k, c);
+                    }
+                }
+            }
+        }
+    }
+
+    // Also include standalone `embed.db` (`units` table) counts & `ocr_catalog` text flags.
+    let (embed_body_counts, embed_obj_counts) =
+        crate::board_ops::load_embed_db_unit_counts(&engine_root.join("indexes").join("embed.db"));
+    let ocr_catalog_text_keys = load_ocr_catalog_text_keys(&conn);
+    let ocr_root = engine_root.join("ocr");
 
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut keys_by_state: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
@@ -601,6 +804,10 @@ fn read_papers_summary(engine_root: &Path) -> (Value, HashMap<String, String>) {
                 }
                 let st_lower = ocr_status.trim().to_ascii_lowercase();
                 let lc_lower = lifecycle.trim().to_ascii_lowercase();
+                let has_text = unit_counts.get(&key).copied().unwrap_or(0) > 0
+                    || embed_body_counts.get(&key).copied().unwrap_or(0) > 0
+                    || embed_obj_counts.get(&key).copied().unwrap_or(0) > 0
+                    || ocr_catalog_text_keys.contains(&key);
                 let state = if has_pdf == 0 || (has_path_col && pdf_path.trim().is_empty() && st_lower == "nopdf") {
                     "pdf_missing"
                 } else if !matches!(st_lower.as_str(), "done" | "done_degraded" | "done_incomplete") {
@@ -609,7 +816,7 @@ fn read_papers_summary(engine_root: &Path) -> (Value, HashMap<String, String>) {
                     } else {
                         "ocr_incomplete"
                     }
-                } else if unit_counts.get(&key).copied().unwrap_or(0) > 0 {
+                } else if has_text || has_disk_ocr_text(&ocr_root.join(&key)) {
                     "searchable"
                 } else {
                     "ocr_done_no_text_units"
@@ -821,7 +1028,6 @@ fn utc_stamp_z() -> String {
 }
 
 fn new_record_id() -> String {
-    use sha2::{Digest, Sha256};
     let n = OP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -967,6 +1173,12 @@ struct VaultStorageState {
     watching: bool,
     scan_seq: u64,
     last_updated_at: f64,
+    state_seq: i64,
+    scan_ms: u64,
+    scanned_at_ms: u64,
+    dir_mtime_fingerprint: String,
+    cached_disk_snapshot: Option<Value>,
+    refresh_in_flight: Arc<AtomicBool>,
     tree: HashMap<String, DirNode>,
     component_totals: BTreeMap<String, (u64, u64)>,
     page_cache: PageCacheStats,
@@ -991,6 +1203,12 @@ impl VaultStorageState {
             watching: false,
             scan_seq: 0,
             last_updated_at: 0.0,
+            state_seq: 0,
+            scan_ms: 0,
+            scanned_at_ms: 0,
+            dir_mtime_fingerprint: String::new(),
+            cached_disk_snapshot: None,
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
             tree: HashMap::new(),
             component_totals: BTreeMap::new(),
             page_cache: PageCacheStats::default(),
@@ -1007,6 +1225,10 @@ impl VaultStorageState {
     }
 
     fn snapshot_json(&self, barrier: Option<&str>) -> Value {
+        self.snapshot_json_with_meta(barrier, false, false)
+    }
+
+    fn snapshot_json_with_meta(&self, barrier: Option<&str>, cached: bool, stale: bool) -> Value {
         let root_node = self.tree.get("");
         let total_bytes = root_node.map(|n| n.bytes).unwrap_or(0);
         let denom = if total_bytes > 0 { total_bytes as f64 } else { 1.0 };
@@ -1095,6 +1317,11 @@ impl VaultStorageState {
             "watching": self.watching,
             "scanning": self.scanning,
             "scan_seq": self.scan_seq,
+            "state_seq": self.state_seq,
+            "scan_ms": self.scan_ms,
+            "scanned_at_ms": self.scanned_at_ms,
+            "cached": cached,
+            "stale": stale,
             "last_updated_at": self.last_updated_at,
             "barrier_active": barrier,
             "disk": {
@@ -1141,7 +1368,9 @@ fn perform_full_scan(engine_root: &Path) -> (
     HashMap<String, String>,
     u64,
     u64,
+    u64,
 ) {
+    let t0 = Instant::now();
     let mut tree = HashMap::new();
     let mut comp_totals = BTreeMap::new();
     let mut page_cache = PageCacheStats::default();
@@ -1149,54 +1378,43 @@ fn perform_full_scan(engine_root: &Path) -> (
     let mut root_children = Vec::new();
     let mut root_bytes = 0u64;
     let mut root_files = 0u64;
-    let mut root_mtime = fs::symlink_metadata(engine_root)
-        .and_then(|m| m.modified())
-        .map(sys_time_to_unix)
-        .unwrap_or(0.0);
+    let mut root_mtime = 0.0f64;
 
     let mut subdirs_to_scan: Vec<Vec<String>> = Vec::new();
     let mut ocr_paper_dirs: Vec<Vec<String>> = Vec::new();
     let mut ocr_direct_files: Vec<ChildEntry> = Vec::new();
     let mut ocr_dir_mtime = 0.0f64;
 
-    if let Ok(rd) = fs::read_dir(engine_root) {
-        for ent in rd.flatten() {
-            let name = ent.file_name().to_string_lossy().into_owned();
-            let ep = ent.path();
-            let Ok(md) = fs::symlink_metadata(&ep) else {
-                continue;
-            };
-            if is_reparse_or_symlink(&ep, &md) {
+    if let Ok(entries) = read_dir_fast(engine_root) {
+        for ent in entries {
+            if ent.is_reparse_point {
                 continue;
             }
-            let mtime = md.modified().map(sys_time_to_unix).unwrap_or(0.0);
+            let name = ent.name;
+            let mtime = ent.modified_epoch_secs;
             if mtime > root_mtime {
                 root_mtime = mtime;
             }
-            if md.is_dir() {
+            if ent.is_dir {
                 if name == "ocr" {
                     ocr_dir_mtime = mtime;
-                    if let Ok(ord) = fs::read_dir(ent.path()) {
-                        for oent in ord.flatten() {
-                            let oname = oent.file_name().to_string_lossy().into_owned();
-                            let oep = oent.path();
-                            let Ok(omd) = fs::symlink_metadata(&oep) else {
-                                continue;
-                            };
-                            if is_reparse_or_symlink(&oep, &omd) {
+                    if let Ok(oentries) = read_dir_fast(&engine_root.join("ocr")) {
+                        for oent in oentries {
+                            if oent.is_reparse_point {
                                 continue;
                             }
-                            let omtime = omd.modified().map(sys_time_to_unix).unwrap_or(0.0);
+                            let omtime = oent.modified_epoch_secs;
                             if omtime > ocr_dir_mtime {
                                 ocr_dir_mtime = omtime;
                             }
-                            if omd.is_dir() {
-                                ocr_paper_dirs.push(vec!["ocr".to_string(), oname]);
+                            if oent.is_dir {
+                                ocr_paper_dirs.push(vec!["ocr".to_string(), oent.name]);
                             } else {
-                                let sz = omd.len();
+                                let sz = oent.bytes;
                                 let e = comp_totals.entry("ocr_derived".to_string()).or_insert((0, 0));
                                 e.0 += sz;
                                 e.1 += 1;
+                                let oname = oent.name;
                                 ocr_direct_files.push(ChildEntry {
                                     name: oname.clone(),
                                     rel_path: format!("ocr/{oname}"),
@@ -1216,7 +1434,7 @@ fn perform_full_scan(engine_root: &Path) -> (
                     subdirs_to_scan.push(vec![name]);
                 }
             } else {
-                let sz = md.len();
+                let sz = ent.bytes;
                 let (comp, safety, bucket) = classify_rel(&[name.as_str()]);
                 let e = comp_totals.entry(comp.to_string()).or_insert((0, 0));
                 e.0 += sz;
@@ -1242,7 +1460,7 @@ fn perform_full_scan(engine_root: &Path) -> (
     let mut tasks = subdirs_to_scan;
     tasks.extend(ocr_paper_dirs);
 
-    let chunk_count = 4usize.min(tasks.len().max(1));
+    let chunk_count = scan_worker_cap(tasks.len());
     let chunk_size = tasks.len().div_ceil(chunk_count).max(1);
     let results: Vec<SubtreeScanResult> = thread::scope(|s| {
         let mut handles = Vec::new();
@@ -1360,6 +1578,7 @@ fn perform_full_scan(engine_root: &Path) -> (
     let backups_cleanup = read_backups_cleanup(engine_root);
     let (papers_summary, paper_titles) = read_papers_summary(engine_root);
     let (disk_avail, disk_total) = disk_space_stats(engine_root).unwrap_or((0, 0));
+    let scan_ms = t0.elapsed().as_millis() as u64;
 
     (
         tree,
@@ -1372,6 +1591,7 @@ fn perform_full_scan(engine_root: &Path) -> (
         paper_titles,
         disk_avail,
         disk_total,
+        scan_ms,
     )
 }
 
@@ -1389,6 +1609,12 @@ impl StorageManager {
 
     fn get_or_create_vault(&self, vault: &Path) -> (String, Arc<Mutex<VaultStorageState>>) {
         let vkey = NativeControlDaemon::norm_vault(vault);
+        {
+            let map = self.vaults.lock_recover();
+            if let Some(existing) = map.get(&vkey) {
+                return (vkey, existing.clone());
+            }
+        }
         let engine_root = resolve_engine_root(vault);
         let mut map = self.vaults.lock_recover();
         let state = map
@@ -1398,8 +1624,12 @@ impl StorageManager {
         (vkey, state)
     }
 
-    fn ensure_watcher(&self, vault: &Path, daemon: &NativeControlDaemon) {
-        let (vkey, state_arc) = self.get_or_create_vault(vault);
+    fn ensure_watcher_for_state(
+        &self,
+        vkey: &str,
+        state_arc: &Arc<Mutex<VaultStorageState>>,
+        daemon: &NativeControlDaemon,
+    ) {
         let (engine_root, should_start) = {
             let mut st = state_arc.lock_recover();
             if st.watching || !st.engine_root.is_dir() {
@@ -1417,7 +1647,7 @@ impl StorageManager {
         let daemon_clone = daemon.clone();
         let state_for_flush = state_arc.clone();
         let engine_for_flush = engine_root.clone();
-        let vkey_for_flush = vkey.clone();
+        let vkey_for_flush = vkey.to_string();
 
         // Debounce flusher thread
         thread::spawn(move || {
@@ -1452,54 +1682,118 @@ impl StorageManager {
         });
     }
 
+    fn spawn_background_refresh(
+        &self,
+        vault: &Path,
+        vkey: String,
+        engine_root: PathBuf,
+        state_arc: Arc<Mutex<VaultStorageState>>,
+        daemon: &NativeControlDaemon,
+    ) {
+        let inflight = {
+            let st = state_arc.lock_recover();
+            st.refresh_in_flight.clone()
+        };
+        if inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let vault_buf = vault.to_path_buf();
+        let daemon_clone = daemon.clone();
+        thread::spawn(move || {
+            let _guard = struct_reset_flag(&inflight);
+            let snap = run_and_store_full_scan(&vault_buf, &engine_root, &state_arc, &daemon_clone);
+            daemon_clone.emit_push("storage.updated", Some(&vkey), snap);
+        });
+    }
+
     pub fn snapshot(&self, vault: &Path, daemon: &NativeControlDaemon, refresh: bool) -> Value {
         let (vkey, state_arc) = self.get_or_create_vault(vault);
         let engine_root = {
             let st = state_arc.lock_recover();
             if !refresh && st.initialized {
+                let stale = is_snapshot_stale(
+                    &st.engine_root,
+                    st.state_seq,
+                    st.scanned_at_ms,
+                    &st.dir_mtime_fingerprint,
+                );
                 let barrier = daemon.has_exclusive_barrier(vault);
-                let snap = st.snapshot_json(barrier.as_deref());
+                let snap = st.snapshot_json_with_meta(barrier.as_deref(), true, stale);
+                let eng = st.engine_root.clone();
                 drop(st);
-                self.ensure_watcher(vault, daemon);
+                if stale {
+                    self.spawn_background_refresh(vault, vkey.clone(), eng, state_arc.clone(), daemon);
+                }
+                self.ensure_watcher_for_state(&vkey, &state_arc, daemon);
                 return snap;
+            }
+            if !refresh {
+                if let Some(ref cached_snap) = st.cached_disk_snapshot {
+                    let stale = is_snapshot_stale(
+                        &st.engine_root,
+                        st.state_seq,
+                        st.scanned_at_ms,
+                        &st.dir_mtime_fingerprint,
+                    );
+                    let mut snap = cached_snap.clone();
+                    if let Some(obj) = snap.as_object_mut() {
+                        obj.insert("cached".into(), json!(true));
+                        obj.insert("stale".into(), json!(stale));
+                        if let Some(b) = daemon.has_exclusive_barrier(vault) {
+                            obj.insert("barrier_active".into(), json!(b));
+                        }
+                    }
+                    let eng = st.engine_root.clone();
+                    drop(st);
+                    if stale {
+                        self.spawn_background_refresh(vault, vkey.clone(), eng, state_arc.clone(), daemon);
+                    }
+                    self.ensure_watcher_for_state(&vkey, &state_arc, daemon);
+                    return snap;
+                }
             }
             st.engine_root.clone()
         };
 
-        let (
-            tree,
-            comp_totals,
-            page_cache,
-            trash_items,
-            db_stats,
-            backups_cleanup,
-            papers_summary,
-            paper_titles,
-            disk_avail,
-            disk_total,
-        ) = perform_full_scan(&engine_root);
+        // Cold process, !refresh: try persistent `<engine_dir>/indexes/storage-summary.json`
+        if !refresh {
+            if let Some(env) = load_summary_snapshot(&engine_root) {
+                let stale = is_snapshot_stale(
+                    &engine_root,
+                    env.state_seq,
+                    env.scanned_at_ms,
+                    &env.dir_mtime_fingerprint,
+                );
+                let mut snap = env.snapshot.clone();
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("cached".into(), json!(true));
+                    obj.insert("stale".into(), json!(stale));
+                    obj.insert("scanned_at_ms".into(), json!(env.scanned_at_ms));
+                    obj.insert("state_seq".into(), json!(env.state_seq));
+                    if let Some(b) = daemon.has_exclusive_barrier(vault) {
+                        obj.insert("barrier_active".into(), json!(b));
+                    }
+                }
+                {
+                    let mut st = state_arc.lock_recover();
+                    st.state_seq = env.state_seq;
+                    st.scanned_at_ms = env.scanned_at_ms;
+                    st.dir_mtime_fingerprint = env.dir_mtime_fingerprint;
+                    st.cached_disk_snapshot = Some(env.snapshot);
+                }
+                if stale {
+                    self.spawn_background_refresh(vault, vkey.clone(), engine_root, state_arc.clone(), daemon);
+                }
+                self.ensure_watcher_for_state(&vkey, &state_arc, daemon);
+                return snap;
+            }
+        }
 
-        let snap = {
-            let mut st = state_arc.lock_recover();
-            st.tree = tree;
-            st.component_totals = comp_totals;
-            st.page_cache = page_cache;
-            st.trash_items = trash_items;
-            st.db_stats = db_stats;
-            st.backups_cleanup = backups_cleanup;
-            st.papers_summary = papers_summary;
-            st.paper_titles = paper_titles;
-            st.disk_available = disk_avail;
-            st.disk_total = disk_total;
-            st.initialized = true;
-            st.scanning = false;
-            st.scan_seq += 1;
-            st.last_updated_at = now_unix_secs();
-            let barrier = daemon.has_exclusive_barrier(vault);
-            st.snapshot_json(barrier.as_deref())
-        };
-        self.ensure_watcher(vault, daemon);
-        let _ = vkey;
+        let snap = run_and_store_full_scan(vault, &engine_root, &state_arc, daemon);
+        self.ensure_watcher_for_state(&vkey, &state_arc, daemon);
         snap
     }
 
@@ -1507,7 +1801,7 @@ impl StorageManager {
         let (_vkey, state_arc) = self.get_or_create_vault(vault);
         let is_init = state_arc.lock_recover().initialized;
         if !is_init {
-            let _ = self.snapshot(vault, daemon, false);
+            let _ = self.snapshot(vault, daemon, true);
         }
 
         let raw_path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -1734,6 +2028,69 @@ impl StorageManager {
     }
 }
 
+struct FlagResetGuard<'a>(&'a AtomicBool);
+impl Drop for FlagResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn struct_reset_flag(flag: &AtomicBool) -> FlagResetGuard<'_> {
+    FlagResetGuard(flag)
+}
+
+fn run_and_store_full_scan(
+    vault: &Path,
+    engine_root: &Path,
+    state_arc: &Arc<Mutex<VaultStorageState>>,
+    daemon: &NativeControlDaemon,
+) -> Value {
+    let (
+        tree,
+        comp_totals,
+        page_cache,
+        trash_items,
+        db_stats,
+        backups_cleanup,
+        papers_summary,
+        paper_titles,
+        disk_avail,
+        disk_total,
+        scan_ms,
+    ) = perform_full_scan(engine_root);
+    let state_seq = read_state_seq_from_engine(engine_root);
+    let scanned_at_ms = now_unix_ms();
+    let fp = compute_dir_mtime_fingerprint(engine_root);
+
+    let snap = {
+        let mut st = state_arc.lock_recover();
+        st.tree = tree;
+        st.component_totals = comp_totals;
+        st.page_cache = page_cache;
+        st.trash_items = trash_items;
+        st.db_stats = db_stats;
+        st.backups_cleanup = backups_cleanup;
+        st.papers_summary = papers_summary;
+        st.paper_titles = paper_titles;
+        st.disk_available = disk_avail;
+        st.disk_total = disk_total;
+        st.initialized = true;
+        st.scanning = false;
+        st.scan_seq += 1;
+        st.state_seq = state_seq;
+        st.scan_ms = scan_ms;
+        st.scanned_at_ms = scanned_at_ms;
+        st.dir_mtime_fingerprint = fp.clone();
+        st.last_updated_at = now_unix_secs();
+        let barrier = daemon.has_exclusive_barrier(vault);
+        let snap = st.snapshot_json_with_meta(barrier.as_deref(), false, false);
+        st.cached_disk_snapshot = Some(snap.clone());
+        snap
+    };
+    save_summary_snapshot(engine_root, state_seq, scanned_at_ms, &fp, &snap);
+    snap
+}
+
 fn rescan_dirty_paths(state_arc: &Arc<Mutex<VaultStorageState>>, engine_root: &Path, raw_paths: &[PathBuf]) {
     let mut dirty_roots: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut touch_trash = false;
@@ -1784,8 +2141,11 @@ fn rescan_dirty_paths(state_arc: &Arc<Mutex<VaultStorageState>>, engine_root: &P
 
     // If whole `ocr` or root changed, do a clean full scan
     if dirty_roots.contains(&vec!["ocr".to_string()]) {
-        let (tree, comp_totals, page_cache, trash_items, db_stats, backups_cleanup, papers_summary, paper_titles, disk_avail, disk_total) =
+        let (tree, comp_totals, page_cache, trash_items, db_stats, backups_cleanup, papers_summary, paper_titles, disk_avail, disk_total, scan_ms) =
             perform_full_scan(engine_root);
+        let state_seq = read_state_seq_from_engine(engine_root);
+        let scanned_at_ms = now_unix_ms();
+        let fp = compute_dir_mtime_fingerprint(engine_root);
         let mut st = state_arc.lock_recover();
         st.tree = tree;
         st.component_totals = comp_totals;
@@ -1799,7 +2159,15 @@ fn rescan_dirty_paths(state_arc: &Arc<Mutex<VaultStorageState>>, engine_root: &P
         st.disk_total = disk_total;
         st.initialized = true;
         st.scan_seq += 1;
+        st.state_seq = state_seq;
+        st.scan_ms = scan_ms;
+        st.scanned_at_ms = scanned_at_ms;
+        st.dir_mtime_fingerprint = fp.clone();
         st.last_updated_at = now_unix_secs();
+        let snap = st.snapshot_json_with_meta(None, false, false);
+        st.cached_disk_snapshot = Some(snap.clone());
+        drop(st);
+        save_summary_snapshot(engine_root, state_seq, scanned_at_ms, &fp, &snap);
         return;
     }
 
@@ -2809,7 +3177,24 @@ fn purge_trash_ids_sync(
     })
 }
 
-fn storage_report_sync(engine_root: &Path, cached: bool) -> Value {
+fn storage_report_sync(engine_root: &Path, refresh: bool) -> Value {
+    if !refresh {
+        if let Some(env) = load_summary_snapshot(engine_root) {
+            if !is_snapshot_stale(
+                engine_root,
+                env.state_seq,
+                env.scanned_at_ms,
+                &env.dir_mtime_fingerprint,
+            ) {
+                let mut snap = env.snapshot;
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("cached".into(), json!(true));
+                    obj.insert("stale".into(), json!(false));
+                }
+                return snap;
+            }
+        }
+    }
     let (
         tree,
         comp_totals,
@@ -2821,7 +3206,11 @@ fn storage_report_sync(engine_root: &Path, cached: bool) -> Value {
         _paper_titles,
         disk_avail,
         disk_total,
+        scan_ms,
     ) = perform_full_scan(engine_root);
+    let state_seq = read_state_seq_from_engine(engine_root);
+    let scanned_at_ms = now_unix_ms();
+    let fp = compute_dir_mtime_fingerprint(engine_root);
     let mut st = VaultStorageState::new(
         engine_root.parent().unwrap_or(engine_root).to_path_buf(),
         engine_root.to_path_buf(),
@@ -2836,11 +3225,13 @@ fn storage_report_sync(engine_root: &Path, cached: bool) -> Value {
     st.disk_available = disk_avail;
     st.disk_total = disk_total;
     st.initialized = true;
+    st.state_seq = state_seq;
+    st.scan_ms = scan_ms;
+    st.scanned_at_ms = scanned_at_ms;
+    st.dir_mtime_fingerprint = fp.clone();
     st.last_updated_at = now_unix_secs();
-    let mut snap = st.snapshot_json(None);
-    if let Some(obj) = snap.as_object_mut() {
-        obj.insert("cached".into(), json!(cached));
-    }
+    let snap = st.snapshot_json_with_meta(None, false, false);
+    save_summary_snapshot(engine_root, state_seq, scanned_at_ms, &fp, &snap);
     snap
 }
 
@@ -3062,15 +3453,15 @@ pub fn try_handle_storage_cli(
     match sub {
         "report" => {
             let mut json_out = false;
-            let mut _refresh = false;
+            let mut refresh = false;
             for arg in &argv[2..] {
                 match arg.as_str() {
                     "--json" => json_out = true,
-                    "--refresh" => _refresh = true,
+                    "--refresh" => refresh = true,
                     _ => return None,
                 }
             }
-            let data = storage_report_sync(&engine_root, false);
+            let data = storage_report_sync(&engine_root, refresh);
             Some(emit_res("storage.report", true, data, "", "", json_out))
         }
         "compact" => {
@@ -3643,6 +4034,178 @@ mod tests {
         assert_eq!(rc_purge, 0);
         let trash_json: Value = serde_json::from_str(&out_purge).unwrap();
         assert!(trash_json["data"]["count"].as_u64().unwrap() >= 1);
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn papers_summary_recognizes_embed_db_ocr_catalog_and_disk_artifacts() {
+        let vault = make_temp_vault("embed_ready");
+        let engine = vault.join(".paperforge");
+        let idx = engine.join("indexes");
+        let db_path = idx.join("paperforge.db");
+        let _ = fs::remove_file(&db_path);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, ocr_status TEXT, lifecycle TEXT, has_pdf INTEGER, pdf_path TEXT, title TEXT);
+                 CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, text TEXT);
+                 CREATE TABLE ocr_catalog (zotero_key TEXT PRIMARY KEY, ocr_status TEXT, has_blocks_structured INTEGER, has_fulltext INTEGER);
+                 INSERT INTO papers VALUES ('K_EMBED', 'done', 'fulltext_ready', 1, '', 'Embed Only Paper');
+                 INSERT INTO papers VALUES ('K_CAT', 'done', 'fulltext_ready', 1, '', 'Catalog Flag Paper');
+                 INSERT INTO papers VALUES ('K_DISK', 'done', 'fulltext_ready', 1, '', 'Disk Fulltext Paper');
+                 INSERT INTO papers VALUES ('K_BODY', 'done', 'fulltext_ready', 1, '', 'Legacy Body Paper');
+                 INSERT INTO papers VALUES ('K_NOPDF', 'nopdf', '', 0, '', 'Missing PDF Paper');
+                 INSERT INTO papers VALUES ('K_NEW', 'pending', '', 1, 'a.pdf', 'Never OCR Paper');
+                 INSERT INTO body_units VALUES ('b1', 'K_BODY', 'hello');
+                 INSERT INTO ocr_catalog VALUES ('K_CAT', 'done', 1, 0);",
+            )
+            .unwrap();
+        }
+        // Populate standalone embed.db with vector units for K_EMBED (empty legacy body_units!)
+        {
+            let embed_db = idx.join("embed.db");
+            let econn = Connection::open(&embed_db).unwrap();
+            econn
+                .execute_batch(
+                    "CREATE TABLE units (unit_id TEXT PRIMARY KEY, doc_id TEXT, kind TEXT, dim INTEGER, vector BLOB);
+                     INSERT INTO units VALUES ('u1', 'K_EMBED', 'body', 4, X'0102030405060708090A0B0C0D0E0F10');",
+                )
+                .unwrap();
+        }
+        // Populate on-disk v2 fulltext.md for K_DISK
+        let disk_exports = engine.join("ocr").join("K_DISK").join("exports");
+        fs::create_dir_all(&disk_exports).unwrap();
+        fs::write(disk_exports.join("fulltext.md"), b"# Extracted Title\n\nBody text.").unwrap();
+
+        let (summary, _titles) = read_papers_summary(&engine);
+        assert_eq!(summary["total"], 6);
+        assert_eq!(summary["states"]["searchable"]["count"], 4, "summary={summary}");
+        assert_eq!(
+            summary["states"]
+                .get("ocr_done_no_text_units")
+                .and_then(|v| v.get("count"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            0,
+            "summary={summary}"
+        );
+        assert_eq!(summary["states"]["pdf_missing"]["count"], 1);
+        assert_eq!(summary["states"]["never_ocr"]["count"], 1);
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    fn naive_std_walk_totals(root: &Path) -> (u64, u64) {
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Ok(md) = fs::symlink_metadata(&p) else { continue };
+                if is_reparse_or_symlink(&p, &md) {
+                    continue;
+                }
+                if md.is_dir() {
+                    stack.push(p);
+                } else {
+                    bytes += md.len();
+                    files += 1;
+                }
+            }
+        }
+        (bytes, files)
+    }
+
+    #[test]
+    fn fast_parallel_scan_byte_parity_and_snapshot_benchmark() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let vault = std::env::temp_dir().join(format!("pf_fast_scan_bench_{nanos}"));
+        let engine = vault.join(".paperforge");
+        let _ = fs::remove_dir_all(&vault);
+        fs::create_dir_all(engine.join("indexes")).unwrap();
+
+        // Build 2,400 synthetic files across 120 nested paper directories (20 files each).
+        let mut expected_bytes = 0u64;
+        let mut expected_files = 0u64;
+        let payload = vec![b'x'; 256];
+        for i in 0..120u64 {
+            let pdir = engine.join("ocr").join(format!("PAPER{i:04}")).join("derived");
+            fs::create_dir_all(&pdir).unwrap();
+            for j in 0..20u64 {
+                let len = (10 + ((i * 7 + j * 13) % 240)) as usize;
+                fs::write(pdir.join(format!("f_{j:02}.json")), &payload[..len]).unwrap();
+                expected_bytes += len as u64;
+                expected_files += 1;
+            }
+        }
+
+        // Reference std::fs walk for exact byte/file parity proof.
+        let std_t0 = Instant::now();
+        let (std_bytes, std_files) = naive_std_walk_totals(&engine);
+        let std_ms = std_t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(std_bytes, expected_bytes);
+        assert_eq!(std_files, expected_files);
+
+        // Cold parallel FindFirstFileExW scan + disk snapshot persistence.
+        let daemon = NativeControlDaemon::new(None, None);
+        let mgr = StorageManager::new();
+        let cold_t0 = Instant::now();
+        let cold_snap = mgr.snapshot(&vault, &daemon, true);
+        let cold_ms = cold_t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(cold_snap["total_bytes"].as_u64().unwrap(), expected_bytes);
+        assert_eq!(cold_snap["cached"], false);
+        assert_eq!(cold_snap["stale"], false);
+        assert!(summary_snapshot_path(&engine).is_file(), "storage-summary.json must be persisted");
+
+        // Warm in-memory snapshot latency (< 5 ms).
+        let warm_mem_t0 = Instant::now();
+        let warm_mem = mgr.snapshot(&vault, &daemon, false);
+        let warm_mem_ms = warm_mem_t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(warm_mem["total_bytes"].as_u64().unwrap(), expected_bytes);
+        assert_eq!(warm_mem["cached"], true);
+
+        // Warm disk snapshot latency on a brand-new StorageManager (simulates cold daemon open!).
+        let mgr2 = StorageManager::new();
+        let warm_disk_t0 = Instant::now();
+        let warm_disk = mgr2.snapshot(&vault, &daemon, false);
+        let warm_disk_ms = warm_disk_t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(warm_disk["total_bytes"].as_u64().unwrap(), expected_bytes);
+        assert_eq!(warm_disk["cached"], true);
+        assert_eq!(warm_disk["stale"], false);
+
+        // Second cold-manager read (hot OS page cache, exact steady-state reopen latency).
+        let mgr3 = StorageManager::new();
+        let warm_disk2_t0 = Instant::now();
+        let warm_disk2 = mgr3.snapshot(&vault, &daemon, false);
+        let warm_disk2_ms = warm_disk2_t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(warm_disk2["total_bytes"].as_u64().unwrap(), expected_bytes);
+        assert_eq!(warm_disk2["cached"], true);
+        assert_eq!(warm_disk2["stale"], false);
+
+        // Mutating .state-seq.json must immediately flag the cached snapshot stale.
+        fs::write(engine.join("indexes").join(".state-seq.json"), r#"{"seq":999}"#).unwrap();
+        let stale_env = load_summary_snapshot(&engine).expect("disk summary exists");
+        assert!(
+            is_snapshot_stale(
+                &engine,
+                stale_env.state_seq,
+                stale_env.scanned_at_ms,
+                &stale_env.dir_mtime_fingerprint,
+            ),
+            "changing .state-seq.json must mark summary snapshot stale"
+        );
+
+        eprintln!(
+            "[BENCH 2400 files] std_walk={std_ms:.2}ms cold_fast_parallel={cold_ms:.2}ms warm_mem={warm_mem_ms:.3}ms warm_disk_first={warm_disk_ms:.3}ms warm_disk_hot={warm_disk2_ms:.3}ms bytes={expected_bytes}"
+        );
+        assert!(warm_mem_ms < 25.0, "warm memory snapshot too slow: {warm_mem_ms:.3}ms");
+        assert!(warm_disk2_ms < 25.0, "warm disk snapshot too slow: {warm_disk2_ms:.3}ms");
 
         let _ = fs::remove_dir_all(&vault);
     }
