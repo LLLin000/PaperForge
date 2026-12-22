@@ -211,6 +211,7 @@ export interface FloatingOrbOptions {
   getZoteroDataDir?: () => string;
   getClient?: () => PaperForgeClient | null | undefined;
   onOpenSearch?: () => void;
+  onMorphSearchActiveChange?: (active: boolean) => void;
   getSearchItems?: () => OrbSearchItem[];
   searchEngines?: OrbSearchEngine[];
   onCopyCitation?: (item: OrbSearchItem) => Promise<boolean> | boolean;
@@ -498,6 +499,7 @@ export class PaperForgeFloatingOrb {
   private _morphSelectedIdx = 0;
   private _morphReqSeq = 0;
   private _onMorphCaptureKeyDown: ((ev: KeyboardEvent) => void) | null = null;
+  private _handledMorphKeyEvents = new WeakSet<Event>();
   private _transHighlightAction = false;
   private _transPendingMode: LiveTransMode | null = null;
   private _citeFormat: "citekey" | "wikilink" = "citekey";
@@ -1868,42 +1870,62 @@ export class PaperForgeFloatingOrb {
     });
   }
 
+  /**
+   * Handle Morph Search keyboard shortcuts from either Obsidian's keymap Scope
+   * (highest priority, pre-empts global `Ctrl+Enter` / `Alt+Enter` hotkeys) or
+   * the document capture-phase fallback. Returns true when the event was claimed.
+   */
+  handleMorphKey(ev: KeyboardEvent): boolean {
+    if (this._handledMorphKeyEvents.has(ev)) return true;
+    if (!this._isMorphSearch || this._destroyed) return false;
+    if (ev.isComposing || ev.keyCode === 229) return false;
+    const target = ev.target as Node | null;
+    const inMorph =
+      this._doc.activeElement === this._morphInputEl ||
+      (target !== null && Boolean(this._morphWrapEl?.contains(target)));
+    if (!inMorph) return false;
+
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      if (!this._morphItems.length) return false;
+      this._handledMorphKeyEvents.add(ev);
+      ev.preventDefault();
+      ev.stopImmediatePropagation?.();
+      const dir = ev.key === "ArrowDown" ? 1 : -1;
+      this._morphSelectedIdx =
+        (this._morphSelectedIdx + dir + this._morphItems.length) %
+        this._morphItems.length;
+      this._syncMorphSelection();
+      return true;
+    }
+    if (ev.key === "Enter") {
+      if (!this._morphItems.length) return false;
+      this._handledMorphKeyEvents.add(ev);
+      ev.preventDefault();
+      ev.stopImmediatePropagation?.();
+      const item =
+        this._morphItems[this._morphSelectedIdx] ?? this._morphItems[0];
+      this._activateMorphItem(item, ev);
+      return true;
+    }
+    if (ev.key === "Escape") {
+      this._handledMorphKeyEvents.add(ev);
+      ev.preventDefault();
+      ev.stopImmediatePropagation?.();
+      this.closeMorphSearch();
+      this._orbBtnEl.focus();
+      return true;
+    }
+    return false;
+  }
+
   private _attachMorphCaptureKeyDown(): void {
     if (this._onMorphCaptureKeyDown) return;
     const handler = (ev: KeyboardEvent) => {
-      if (!this._isMorphSearch || this._destroyed) return;
-      if (ev.isComposing || ev.keyCode === 229) return;
-      const target = ev.target as Node | null;
-      const inMorph =
-        this._doc.activeElement === this._morphInputEl ||
-        (target !== null && Boolean(this._morphWrapEl?.contains(target)));
-      if (!inMorph) return;
-
-      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-        if (!this._morphItems.length) return;
-        ev.preventDefault();
-        ev.stopImmediatePropagation();
-        const dir = ev.key === "ArrowDown" ? 1 : -1;
-        this._morphSelectedIdx =
-          (this._morphSelectedIdx + dir + this._morphItems.length) %
-          this._morphItems.length;
-        this._syncMorphSelection();
-      } else if (ev.key === "Enter") {
-        if (!this._morphItems.length) return;
-        ev.preventDefault();
-        ev.stopImmediatePropagation();
-        const item =
-          this._morphItems[this._morphSelectedIdx] ?? this._morphItems[0];
-        this._activateMorphItem(item, ev);
-      } else if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopImmediatePropagation();
-        this.closeMorphSearch();
-        this._orbBtnEl.focus();
-      }
+      this.handleMorphKey(ev);
     };
     this._onMorphCaptureKeyDown = handler;
     this._doc.addEventListener("keydown", handler, { capture: true });
+    this._opts.onMorphSearchActiveChange?.(true);
   }
 
   private _detachMorphCaptureKeyDown(): void {
@@ -1912,6 +1934,7 @@ export class PaperForgeFloatingOrb {
       capture: true,
     });
     this._onMorphCaptureKeyDown = null;
+    this._opts.onMorphSearchActiveChange?.(false);
   }
 
   private _getSearchEngines(): OrbSearchEngine[] {

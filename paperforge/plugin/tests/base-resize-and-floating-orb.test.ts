@@ -1834,6 +1834,59 @@ describe("Context-Aware Adaptive Floating Toolbox & Round-5 QA polishes", () => 
     orb.destroy();
   });
 
+  it("notifies Scope host on morph search open/close and deduplicates handleMorphKey across Scope + capture listener", () => {
+    const onMorphSearchActiveChange = vi.fn();
+    const onOpenPaper = vi.fn();
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getSearchItems: () => [{ key: "K1", title: "Scope Paper", year: "2026" }],
+      onOpenPaper,
+      onMorphSearchActiveChange,
+    });
+
+    orb.openMorphSearch();
+    expect(onMorphSearchActiveChange).toHaveBeenCalledWith(true);
+
+    const input = orb
+      .getElement()
+      .querySelector<HTMLInputElement>(
+        '[data-pf-testid="floating-orb-morph-input"]'
+      )!;
+    input.focus();
+
+    // IME composition event must be ignored by handleMorphKey
+    const imeEv = new dom.window.KeyboardEvent("keydown", {
+      key: "Enter",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(imeEv, "isComposing", { value: true });
+    Object.defineProperty(imeEv, "target", { value: input });
+    expect(orb.handleMorphKey(imeEv)).toBe(false);
+    expect(onOpenPaper).not.toHaveBeenCalled();
+
+    // Real Ctrl+Enter handled via Scope must claim once & never double-fire when re-entered
+    const ctrlEv = new dom.window.KeyboardEvent("keydown", {
+      key: "Enter",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(ctrlEv, "target", { value: input });
+    expect(orb.handleMorphKey(ctrlEv)).toBe(true);
+    expect(orb.handleMorphKey(ctrlEv)).toBe(true);
+    expect(onOpenPaper).toHaveBeenCalledTimes(1);
+    expect(onOpenPaper).toHaveBeenCalledWith(
+      "K1",
+      expect.objectContaining({ target: "pdf" })
+    );
+    expect(onMorphSearchActiveChange).toHaveBeenLastCalledWith(false);
+
+    orb.destroy();
+  });
+
   it("CSS polish contract: removes loud green orb statuses, hides tooltip peek, and scopes toolbox buttons", () => {
     const fs = require("fs");
     const path = require("path");
