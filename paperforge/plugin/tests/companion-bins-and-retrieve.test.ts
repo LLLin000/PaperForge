@@ -2,21 +2,97 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import * as zlib from "zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PaperForgeClient } from "../src/client/paperforge-client";
 import type { Transport } from "../src/client/transport";
 import { managedNativeDaemonPath } from "../src/services/native-daemon";
 import {
   COMPANION_BINARY_SPECS,
+  MAX_COMPANION_ARCHIVE_BYTES,
   companionBinDir,
   companionBinaryAssetName,
   companionBinaryMetaFile,
   ensureAllCompanionBinaries,
   ensureCompanionBinary,
+  ensureCompanionBinaryById,
   locateCompanionBinary,
   managedCompanionBinaryPath,
   readCompanionBinaryMeta,
 } from "../src/services/companion-bins";
+
+function buildTestZip(
+  entries: Array<{ name: string; data: Buffer; compress?: boolean }>
+): Buffer {
+  const localParts: Buffer[] = [];
+  const cdParts: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf-8");
+    const method = entry.compress ? 8 : 0;
+    const compData = entry.compress
+      ? zlib.deflateRawSync(entry.data)
+      : entry.data;
+    const lh = Buffer.alloc(30 + nameBuf.length);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(method, 8);
+    lh.writeUInt32LE(compData.length, 18);
+    lh.writeUInt32LE(entry.data.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(lh, 30);
+    localParts.push(lh, compData);
+
+    const cd = Buffer.alloc(46 + nameBuf.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(compData.length, 20);
+    cd.writeUInt32LE(entry.data.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    nameBuf.copy(cd, 46);
+    cdParts.push(cd);
+
+    offset += lh.length + compData.length;
+  }
+  const cdBuf = Buffer.concat(cdParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localParts, cdBuf, eocd]);
+}
+
+function buildTestTarGz(
+  entries: Array<{ name: string; data: Buffer }>
+): Buffer {
+  const blocks: Buffer[] = [];
+  for (const entry of entries) {
+    const hdr = Buffer.alloc(512);
+    hdr.write(entry.name, 0, Math.min(100, entry.name.length), "utf-8");
+    hdr.write("0000755\0", 100, 8, "ascii");
+    hdr.write(
+      entry.data.length.toString(8).padStart(11, "0") + "\0",
+      124,
+      12,
+      "ascii"
+    );
+    hdr.write("0", 156, 1, "ascii");
+    hdr.write("ustar\0", 257, 6, "ascii");
+    blocks.push(hdr);
+    if (entry.data.length > 0) {
+      blocks.push(entry.data);
+      const pad = (512 - (entry.data.length % 512)) % 512;
+      if (pad > 0) blocks.push(Buffer.alloc(pad));
+    }
+  }
+  blocks.push(Buffer.alloc(1024));
+  return zlib.gzipSync(Buffer.concat(blocks));
+}
 
 function sha256Hex(buf: Buffer | string): string {
   return crypto.createHash("sha256").update(buf).digest("hex").toLowerCase();
@@ -105,7 +181,7 @@ describe("companion-bins asset naming & install paths", () => {
     ).toBeNull();
   });
 
-  it("pins exact repos, tags, linuxLibc, and sibling install dir matching paperforge-daemon", () => {
+  it("pins exact repos, tags, archive specs, and sibling install dir matching paperforge-daemon", () => {
     expect(COMPANION_BINARY_SPECS["paperforge-embed"]).toMatchObject({
       repo: "LLLin000/PaperForge-embed",
       defaultTag: "v0.2.0",
@@ -120,6 +196,49 @@ describe("companion-bins asset naming & install paths", () => {
       stableFilenameBase: "paperforge-ocr-rs",
       linuxLibc: "gnu",
     });
+    expect(COMPANION_BINARY_SPECS["paperforge-fetch"]).toMatchObject({
+      repo: "LLLin000/paperforge-fetch",
+      defaultTag: "v0.1.4",
+      checksumFilename: "checksums.txt",
+      stableFilenameBase: "paperforge-fetch",
+    });
+    expect(COMPANION_BINARY_SPECS["paperforge-trans"]).toMatchObject({
+      repo: "LLLin000/PaperForge-trans",
+      defaultTag: "v0.2.1",
+      checksumFilename: "SHA256SUMS.txt",
+      maxBinaryBytes: MAX_COMPANION_ARCHIVE_BYTES,
+      bundleSubdirs: ["fonts"],
+      stableFilenameBase: "paperforge-trans",
+    });
+
+    expect(companionBinaryAssetName("paperforge-fetch", "win32", "x64")).toBe(
+      "paperforge-fetch-windows-x64.zip"
+    );
+    expect(
+      companionBinaryAssetName("paperforge-fetch", "darwin", "arm64")
+    ).toBe("paperforge-fetch-macos-arm64.tar.gz");
+    expect(companionBinaryAssetName("paperforge-fetch", "darwin", "x64")).toBe(
+      "paperforge-fetch-macos-x64.tar.gz"
+    );
+    expect(companionBinaryAssetName("paperforge-fetch", "linux", "x64")).toBe(
+      "paperforge-fetch-linux-x64.tar.gz"
+    );
+    expect(
+      companionBinaryAssetName("paperforge-fetch", "win32", "arm64")
+    ).toBeNull();
+
+    expect(companionBinaryAssetName("paperforge-trans", "win32", "x64")).toBe(
+      "PaperForge-trans-v0.2.1-windows-x86_64.zip"
+    );
+    expect(
+      companionBinaryAssetName("paperforge-trans", "darwin", "arm64")
+    ).toBe("PaperForge-trans-v0.2.1-macos-aarch64.zip");
+    expect(companionBinaryAssetName("paperforge-trans", "darwin", "x64")).toBe(
+      "PaperForge-trans-v0.2.1-macos-x86_64.zip"
+    );
+    expect(companionBinaryAssetName("paperforge-trans", "linux", "x64")).toBe(
+      "PaperForge-trans-v0.2.1-linux-x86_64.zip"
+    );
 
     const home = "/tmp/fake-home";
     for (const platform of ["win32", "darwin", "linux"] as NodeJS.Platform[]) {
@@ -132,6 +251,12 @@ describe("companion-bins asset naming & install paths", () => {
       expect(
         managedCompanionBinaryPath("paperforge-ocr-rs", home, platform)
       ).toBe(path.join(daemonDir, `paperforge-ocr-rs${ext}`));
+      expect(
+        managedCompanionBinaryPath("paperforge-fetch", home, platform)
+      ).toBe(path.join(daemonDir, `paperforge-fetch${ext}`));
+      expect(
+        managedCompanionBinaryPath("paperforge-trans", home, platform)
+      ).toBe(path.join(daemonDir, `paperforge-trans${ext}`));
     }
   });
 });
@@ -377,7 +502,7 @@ describe("companion-bins locate & download lifecycle", () => {
     expect(binarySpy).not.toHaveBeenCalled();
   });
 
-  it("ensureAllCompanionBinaries isolates failures so one failing binary does not block the other", async () => {
+  it("ensureAllCompanionBinaries isolates failures across all 4 companions", async () => {
     const plat: NodeJS.Platform = "linux";
     const arch = "x64";
     const embedAsset = companionBinaryAssetName(
@@ -391,8 +516,12 @@ describe("companion-bins locate & download lifecycle", () => {
       platform: plat,
       arch,
       fetchBuffer: vi.fn(async (url: string) => {
-        if (url.includes("PaperForge-ocr")) {
-          throw new Error("ocr release unavailable");
+        if (
+          url.includes("PaperForge-ocr") ||
+          url.includes("paperforge-fetch") ||
+          url.includes("PaperForge-trans")
+        ) {
+          throw new Error("release unavailable");
         }
         if (url.endsWith("/checksums.txt")) {
           return Buffer.from(`${sha256Hex(embedBytes)}  ${embedAsset}\n`);
@@ -406,6 +535,92 @@ describe("companion-bins locate & download lifecycle", () => {
       managedCompanionBinaryPath("paperforge-embed", tmpHome, plat)
     );
     expect(results["paperforge-ocr-rs"]).toBeNull();
+    expect(results["paperforge-fetch"]).toBeNull();
+    expect(results["paperforge-trans"]).toBeNull();
+  });
+
+  it("extracts paperforge-trans zip (exe + bundled fonts, blocks path traversal) via ensureCompanionBinaryById", async () => {
+    const plat: NodeJS.Platform = "win32";
+    const arch = "x64";
+    const assetName = companionBinaryAssetName("paperforge-trans", plat, arch)!;
+    const exeBytes = Buffer.from("fake-trans-pe-binary");
+    const fontBytes = Buffer.from("fake-noto-serif-ttf");
+    const zipBuf = buildTestZip([
+      {
+        name: "PaperForge-trans-v0.2.1-windows-x86_64/paperforge-trans.exe",
+        data: exeBytes,
+        compress: true,
+      },
+      {
+        name: "PaperForge-trans-v0.2.1-windows-x86_64/fonts/NotoSerifSC.ttf",
+        data: fontBytes,
+        compress: true,
+      },
+      {
+        name: "../../escaped.txt",
+        data: Buffer.from("evil"),
+        compress: false,
+      },
+    ]);
+    const zipSha = sha256Hex(zipBuf);
+    const installed = await ensureCompanionBinaryById("trans", {
+      home: tmpHome,
+      platform: plat,
+      arch,
+      fetchBuffer: vi.fn(async (url: string) => {
+        if (url.endsWith("/SHA256SUMS.txt")) {
+          return Buffer.from(`${zipSha}  ${assetName}\n`);
+        }
+        return zipBuf;
+      }),
+      logger: () => {},
+    });
+    const expectedDest = managedCompanionBinaryPath(
+      "paperforge-trans",
+      tmpHome,
+      plat
+    );
+    expect(installed).toBe(expectedDest);
+    expect(fs.readFileSync(expectedDest)).toEqual(exeBytes);
+    expect(
+      fs.readFileSync(
+        path.join(companionBinDir(tmpHome, plat), "fonts", "NotoSerifSC.ttf")
+      )
+    ).toEqual(fontBytes);
+    expect(fs.existsSync(path.join(tmpHome, "escaped.txt"))).toBe(false);
+    expect(
+      readCompanionBinaryMeta("paperforge-trans", tmpHome, plat)?.archiveSha256
+    ).toBe(zipSha);
+  });
+
+  it("extracts paperforge-fetch tar.gz via ensureCompanionBinaryById with SHA-256 verification", async () => {
+    const plat: NodeJS.Platform = "darwin";
+    const arch = "arm64";
+    const assetName = companionBinaryAssetName("paperforge-fetch", plat, arch)!;
+    const exeBytes = Buffer.from("fake-fetch-macho-binary");
+    const tgzBuf = buildTestTarGz([
+      { name: "paperforge-fetch-macos-arm64/paperforge-fetch", data: exeBytes },
+    ]);
+    const tgzSha = sha256Hex(tgzBuf);
+    const installed = await ensureCompanionBinaryById("fetch", {
+      home: tmpHome,
+      platform: plat,
+      arch,
+      fetchBuffer: vi.fn(async (url: string) => {
+        if (url.endsWith("/checksums.txt")) {
+          return Buffer.from(`${tgzSha}  ${assetName}\n`);
+        }
+        return tgzBuf;
+      }),
+      logger: () => {},
+    });
+    const expectedDest = managedCompanionBinaryPath(
+      "paperforge-fetch",
+      tmpHome,
+      plat
+    );
+    expect(installed).toBe(expectedDest);
+    expect(fs.readFileSync(expectedDest)).toEqual(exeBytes);
   });
 
   it("respects PAPERFORGE_DISABLE_COMPANION_DOWNLOAD=1", async () => {

@@ -8,14 +8,20 @@
  * save-stage strictly separated from test-stage).
  */
 
-import type {
-  KernelStateDto,
-  NativeFetchDiagnosticsDto,
-  NativeFetchSchoolDto,
-  PaperForgeClient,
+import {
+  formatAgentClientName,
+  isSyntheticAgentClient,
+  type AgentPresenceSnapshotDto,
+  type KernelStateDto,
+  type NativeFetchDiagnosticsDto,
+  type NativeFetchSchoolDto,
+  type PaperForgeClient,
 } from "./client/paperforge-client";
 import type { PaperForgeSettings } from "./constants";
+import { ensureCompanionBinaryById } from "./services/companion-bins";
 import { resolveUiReaction } from "./services/ui-reaction-registry";
+
+const CUSTOM_MODEL_OPTION_VALUE = "__custom__";
 
 export type V21SettingsTabId =
   | "overview"
@@ -194,7 +200,16 @@ export const FONT_PRESETS = [
   { id: "modern_sans", labelZh: "现代等线", labelEn: "DengXian" },
 ] as const;
 
-const PUBLISHER_KEY_FIELDS = [
+interface PublisherKeyFieldDef {
+  readonly field: string;
+  readonly flag: "openalex" | "elsevier" | "wiley" | "springer";
+  readonly label: string;
+  readonly url: string;
+  readonly tooltipZh?: string;
+  readonly tooltipEn?: string;
+}
+
+const PUBLISHER_KEY_FIELDS: readonly PublisherKeyFieldDef[] = [
   {
     field: "openalex_api_key",
     flag: "openalex",
@@ -218,8 +233,11 @@ const PUBLISHER_KEY_FIELDS = [
     flag: "springer",
     label: "Springer",
     url: "https://dev.springernature.com/",
+    tooltipZh: "支持免费 Open Access API 与 Full Text API（自动双端点兼容）",
+    tooltipEn:
+      "Supports free Open Access API and Full Text API (automatic dual-endpoint fallback)",
   },
-] as const;
+];
 
 const KEY_URLS = {
   paddleocr: "https://aistudio.baidu.com/account/accessToken",
@@ -306,6 +324,12 @@ export interface V21SettingsHost {
   getAgentPlatformChoices: () => string[];
   /** Optional agent presence label. */
   getAgentPresenceLabel: () => { label: string; tone: "ok" | "warn" | "idle" };
+  /** Optional structured agent presence snapshot. */
+  getAgentPresenceSnapshot?: () => AgentPresenceSnapshotDto;
+  /** Optional on-demand companion binary installer (`embed | ocr | fetch | trans`). */
+  installCompanionBinary?: (
+    id: "embed" | "ocr" | "fetch" | "trans"
+  ) => Promise<string | null>;
   /** Trigger rebuild vector index. */
   rebuildVectorIndex?: () => Promise<{ ok: boolean; message: string }>;
   /** Append PaperForge OCR machine-file ignore filters into `.obsidian/app.json`. */
@@ -580,7 +604,8 @@ function appendKeyLink(
   parent: HTMLElement,
   url: string,
   isZh: boolean,
-  testId?: string
+  testId?: string,
+  tooltip?: string
 ): void {
   if (!url) return;
   el(parent, "a", {
@@ -591,6 +616,7 @@ function appendKeyLink(
       target: "_blank",
       rel: "noopener noreferrer",
       ...(testId ? { "data-pf-testid": testId } : {}),
+      ...(tooltip ? { title: tooltip } : {}),
     },
   });
 }
@@ -885,7 +911,7 @@ export function renderUnifiedProviderCard(
   }) as HTMLInputElement;
   mInput.value = curModel();
   const mSelect = el(mWrap, "select", {
-    cls: "pf-set-select pf-set-model-select",
+    cls: "pf-set-select pf-set-model-select pf-is-hidden",
     attr: {
       "aria-label": isZh ? "选择模型" : "Pick model",
       "data-pf-testid": `${opts.testIdPrefix}-model-select`,
@@ -904,6 +930,19 @@ export function renderUnifiedProviderCard(
     cls: "pf-set-inline-status",
     attr: { "data-pf-testid": `${opts.testIdPrefix}-models-status` },
   });
+  const showModelSelect = () => {
+    mInput.classList.add("pf-is-hidden");
+    mInput.hidden = true;
+    mSelect.classList.remove("pf-is-hidden");
+    mSelect.hidden = false;
+  };
+  const showModelInput = (focus = false) => {
+    mSelect.classList.add("pf-is-hidden");
+    mSelect.hidden = true;
+    mInput.classList.remove("pf-is-hidden");
+    mInput.hidden = false;
+    if (focus) mInput.focus();
+  };
   const saveModel = (val: string) => {
     const prev = curModel();
     const next = val.trim() || opts.preset.model;
@@ -914,6 +953,10 @@ export function renderUnifiedProviderCard(
   };
   mInput.addEventListener("change", () => saveModel(mInput.value));
   mSelect.addEventListener("change", () => {
+    if (mSelect.value === CUSTOM_MODEL_OPTION_VALUE) {
+      showModelInput(true);
+      return;
+    }
     if (mSelect.value) saveModel(mSelect.value);
   });
   fetchBtn.addEventListener("click", () => {
@@ -937,12 +980,25 @@ export function renderUnifiedProviderCard(
           return;
         }
         mSelect.textContent = "";
+        const currentVal = mInput.value.trim();
+        let matched = false;
         for (const modelId of res.models) {
           const opt = el(mSelect, "option", { text: modelId });
           opt.value = modelId;
-          if (modelId === mInput.value) opt.selected = true;
+          if (modelId === currentVal) {
+            opt.selected = true;
+            matched = true;
+          }
         }
-        mSelect.hidden = false;
+        const customOpt = el(mSelect, "option", {
+          text: isZh ? "自定义输入…" : "Custom model…",
+        });
+        customOpt.value = CUSTOM_MODEL_OPTION_VALUE;
+        if (!matched) {
+          mSelect.value = res.models[0];
+          saveModel(res.models[0]);
+        }
+        showModelSelect();
         setInlineStatus(
           mStatus,
           "ok",
@@ -2043,18 +2099,71 @@ export function renderV21ReadingTransTab(
     cls: "pf-set-inline-status",
     attr: { "data-pf-testid": "v21-trans-companion-status" },
   });
-  setInlineStatus(trStatusSlot, "idle", isZh ? "检测中…" : "Checking…");
-  void safeRpcJson<CompanionStatusSnapshot>(
-    host.getClient(),
-    "native.trans.status"
-  ).then((st) => {
-    if (!trStatusSlot.isConnected) return;
-    if (st?.available) {
-      setInlineStatus(trStatusSlot, "ok", isZh ? "已就绪" : "Available");
-    } else {
-      setInlineStatus(trStatusSlot, "idle", isZh ? "未安装" : "Not installed");
-    }
+  const trInstallBtn = el(trStatusRow.ctrl, "button", {
+    cls: "pf-set-btn pf-is-hidden",
+    text: isZh ? "一键安装" : "Install",
+    attr: { type: "button", "data-pf-testid": "v21-trans-install-btn" },
+  }) as HTMLButtonElement;
+  trInstallBtn.hidden = true;
+  const setTrInstallVisible = (show: boolean) => {
+    trInstallBtn.classList.toggle("pf-is-hidden", !show);
+    trInstallBtn.hidden = !show;
+  };
+  const checkTrStatus = () => {
+    setInlineStatus(trStatusSlot, "idle", isZh ? "检测中…" : "Checking…");
+    void safeRpcJson<CompanionStatusSnapshot>(
+      host.getClient(),
+      "native.trans.status"
+    ).then((st) => {
+      if (!trStatusSlot.isConnected) return;
+      if (st?.available) {
+        setInlineStatus(trStatusSlot, "ok", isZh ? "已就绪" : "Available");
+        setTrInstallVisible(false);
+      } else {
+        setInlineStatus(
+          trStatusSlot,
+          "idle",
+          isZh ? "未安装" : "Not installed"
+        );
+        setTrInstallVisible(true);
+      }
+    });
+  };
+  trInstallBtn.addEventListener("click", () => {
+    const installer =
+      host.installCompanionBinary ??
+      ((id: "embed" | "ocr" | "fetch" | "trans") =>
+        ensureCompanionBinaryById(id, { forceCheck: true }));
+    trInstallBtn.disabled = true;
+    setInlineStatus(trStatusSlot, "idle", isZh ? "安装中…" : "Installing…");
+    void installer("trans")
+      .then((installedPath) => {
+        if (!trStatusSlot.isConnected) return;
+        if (installedPath) {
+          setTrInstallVisible(false);
+          setInlineStatus(trStatusSlot, "ok", isZh ? "已就绪" : "Available");
+          checkTrStatus();
+        } else {
+          setInlineStatus(
+            trStatusSlot,
+            "err",
+            isZh ? "安装失败" : "Install failed"
+          );
+        }
+      })
+      .catch(() => {
+        if (!trStatusSlot.isConnected) return;
+        setInlineStatus(
+          trStatusSlot,
+          "err",
+          isZh ? "安装失败" : "Install failed"
+        );
+      })
+      .finally(() => {
+        trInstallBtn.disabled = false;
+      });
   });
+  checkTrStatus();
 
   // trans_default_view (normalize legacy overlay/bilingual -> translated)
   const viewRaw = readStringSetting(s, "trans_default_view", "original");
@@ -2285,6 +2394,16 @@ export function renderV21FetchTab(
       title: isZh ? "点击检测查看完整诊断" : "Click Check for full diagnostics",
     },
   });
+  const fetchInstallBtn = el(netRow.ctrl, "button", {
+    cls: "pf-set-btn pf-is-hidden",
+    text: isZh ? "一键安装" : "Install",
+    attr: { type: "button", "data-pf-testid": "v21-fetch-install-btn" },
+  }) as HTMLButtonElement;
+  fetchInstallBtn.hidden = true;
+  const setFetchInstallVisible = (show: boolean) => {
+    fetchInstallBtn.classList.toggle("pf-is-hidden", !show);
+    fetchInstallBtn.hidden = !show;
+  };
   const probeBtn = el(netRow.ctrl, "button", {
     cls: "pf-set-btn is-ghost",
     text: isZh ? "检测" : "Check",
@@ -2297,6 +2416,7 @@ export function renderV21FetchTab(
   ) => {
     if (!netPill.isConnected) return;
     if (d) {
+      setFetchInstallVisible(!d.available);
       const modeMap: Record<string, [string, string, "ok" | "warn" | "idle"]> =
         {
           campus_direct: ["校园网直连", "Campus direct", "ok"],
@@ -2358,6 +2478,7 @@ export function renderV21FetchTab(
       }
       return;
     }
+    setFetchInstallVisible(!fallback?.available);
     if (!fallback?.available) {
       setInlineStatus(netPill, "idle", isZh ? "未安装" : "Not installed");
     } else if (fallback.chrome_session_ready) {
@@ -2593,10 +2714,20 @@ export function renderV21FetchTab(
   for (const pk of PUBLISHER_KEY_FIELDS) {
     const kRow = createRow(advBody, { label: pk.label });
     kRow.row.classList.add("is-key-row");
+    const kTooltip = isZh ? pk.tooltipZh : pk.tooltipEn;
     const kLabelWrap = el(kRow.copy, "span", { cls: "pf-set-key-label-wrap" });
-    const lbl = kRow.copy.querySelector(".pf-set-row-label");
-    if (lbl) kLabelWrap.appendChild(lbl);
-    appendKeyLink(kLabelWrap, pk.url, isZh, `v21-fetch-key-${pk.flag}-link`);
+    const lbl = kRow.copy.querySelector<HTMLElement>(".pf-set-row-label");
+    if (lbl) {
+      if (kTooltip) lbl.title = kTooltip;
+      kLabelWrap.appendChild(lbl);
+    }
+    appendKeyLink(
+      kLabelWrap,
+      pk.url,
+      isZh,
+      `v21-fetch-key-${pk.flag}-link`,
+      kTooltip
+    );
     const kInput = el(kRow.ctrl, "input", {
       cls: "pf-set-input is-mono",
       attr: {
@@ -2638,17 +2769,47 @@ export function renderV21FetchTab(
     });
   }
 
+  const loadSchools = () => {
+    if (cli && typeof cli.nativeFetchSchools === "function") {
+      void cli
+        .nativeFetchSchools()
+        .then((r) => {
+          if (schoolSelect.isConnected && r?.schools?.length)
+            fillSchools(r.schools);
+        })
+        .catch(() => undefined);
+    }
+  };
+  fetchInstallBtn.addEventListener("click", () => {
+    const installer =
+      host.installCompanionBinary ??
+      ((id: "embed" | "ocr" | "fetch" | "trans") =>
+        ensureCompanionBinaryById(id, { forceCheck: true }));
+    fetchInstallBtn.disabled = true;
+    setInlineStatus(netPill, "idle", isZh ? "安装中…" : "Installing…");
+    void installer("fetch")
+      .then((installedPath) => {
+        if (!netPill.isConnected) return;
+        if (installedPath) {
+          setFetchInstallVisible(false);
+          runDiag();
+          loadSchools();
+        } else {
+          setInlineStatus(netPill, "err", isZh ? "安装失败" : "Install failed");
+        }
+      })
+      .catch(() => {
+        if (!netPill.isConnected) return;
+        setInlineStatus(netPill, "err", isZh ? "安装失败" : "Install failed");
+      })
+      .finally(() => {
+        fetchInstallBtn.disabled = false;
+      });
+  });
+
   // Hydrate live diagnostics, schools & Zotero collections asynchronously
   runDiag();
-  if (cli && typeof cli.nativeFetchSchools === "function") {
-    void cli
-      .nativeFetchSchools()
-      .then((r) => {
-        if (schoolSelect.isConnected && r?.schools?.length)
-          fillSchools(r.schools);
-      })
-      .catch(() => undefined);
-  }
+  loadSchools();
   if (cli && typeof cli.nativeZoteroCollections === "function") {
     void cli
       .nativeZoteroCollections(s.zotero_data_dir || undefined)
@@ -2712,53 +2873,77 @@ export function renderV21KernelStorageTab(
     });
   }
 
-  // ── Agent / MCP ──
+  // ── Agent / MCP (single consolidated row) ──
   const agSec = createSection(
     panel,
     isZh ? "AI Agent 与 MCP" : "AI Agent & MCP",
     "v21-agent-section"
   );
-  const agRow = createRow(agSec, {
-    label: isZh ? "默认 Agent 平台" : "Agent platform",
-    desc: isZh ? "MCP 与 Skills 目标工具" : "Target client for MCP & Skills",
-    field: "agent_platform",
-  });
-  const agSelect = el(agRow.ctrl, "select", {
-    cls: "pf-set-select",
-    attr: { "data-pf-testid": "v21-agent-platform-select" },
-  }) as HTMLSelectElement;
-  const choices = host.getAgentPlatformChoices();
-  for (const id of choices) {
-    const opt = el(agSelect, "option", { text: AGENT_LABELS[id] || id });
-    opt.value = id;
-    opt.selected = (s.agent_platform || "opencode") === id;
-  }
-  const agStatus = el(agRow.copy, "span", {
-    cls: "pf-set-inline-status is-copy-note",
-  });
-  const presence = host.getAgentPresenceLabel();
-  setInlineStatus(agStatus, presence.tone, presence.label);
-  agSelect.addEventListener("change", () => {
-    const prev = s.agent_platform || "opencode";
-    void persistConfigField(
-      host,
-      "agent_platform",
-      agSelect.value,
-      agStatus,
-      () => {
-        agSelect.value = prev;
+  const snapshot = host.getAgentPresenceSnapshot?.();
+  const detectedClients: string[] = [];
+  const seenClientLabels = new Set<string>();
+  const pushClientName = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const trimmed = raw.trim();
+    if (!trimmed || isSyntheticAgentClient(trimmed)) return;
+    const label =
+      AGENT_LABELS[trimmed.toLowerCase()] || formatAgentClientName(trimmed);
+    if (!seenClientLabels.has(label)) {
+      seenClientLabels.add(label);
+      detectedClients.push(label);
+    }
+  };
+  const targetPlatforms: string[] = [];
+  const seenPlatforms = new Set<string>();
+  const pushPlatformId = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const id = raw.trim().toLowerCase();
+    if (!id || isSyntheticAgentClient(id) || seenPlatforms.has(id)) return;
+    seenPlatforms.add(id);
+    targetPlatforms.push(id);
+  };
+  if (snapshot) {
+    if (Array.isArray(snapshot.active_sessions)) {
+      for (const sess of snapshot.active_sessions) {
+        pushClientName(sess?.client_name);
+        pushPlatformId(sess?.client_name);
       }
-    );
-  });
-
+    }
+    if (Array.isArray(snapshot.configured_platforms)) {
+      for (const p of snapshot.configured_platforms) {
+        pushClientName(p);
+        pushPlatformId(p);
+      }
+    }
+    if (Array.isArray(snapshot.historical_clients)) {
+      for (const h of snapshot.historical_clients) {
+        pushClientName(h);
+      }
+    }
+    if (typeof snapshot.last_client_name === "string") {
+      pushClientName(snapshot.last_client_name);
+    }
+  }
+  const detectedDesc =
+    detectedClients.length > 0
+      ? isZh
+        ? `已接入 ${detectedClients.join(" · ")}`
+        : `Connected: ${detectedClients.join(" · ")}`
+      : isZh
+        ? "未检测到 AI 助手"
+        : "No AI assistant detected";
   const mcpRow = createRow(agSec, {
-    label: isZh ? "MCP 服务注册" : "MCP server registration",
-    desc: isZh ? "写入或更新当前平台 MCP 配置" : "Write or refresh MCP config",
+    label: isZh ? "MCP 与 AI 助手接入" : "MCP & AI assistants",
+    desc: detectedDesc,
+    testId: "v21-agent-mcp-row",
   });
-  const mcpStatus = el(mcpRow.ctrl, "span", { cls: "pf-set-inline-status" });
+  const mcpStatus = el(mcpRow.ctrl, "span", {
+    cls: "pf-set-inline-status",
+    attr: { "data-pf-testid": "v21-agent-mcp-status" },
+  });
   const mcpBtn = el(mcpRow.ctrl, "button", {
     cls: "pf-set-btn",
-    text: isZh ? "安装 / 检查 MCP" : "Install / Check MCP",
+    text: isZh ? "一键配置 MCP" : "Configure MCP",
     attr: { type: "button", "data-pf-testid": "v21-mcp-install-btn" },
   }) as HTMLButtonElement;
   mcpBtn.addEventListener("click", () => {
@@ -2767,23 +2952,38 @@ export function renderV21KernelStorageTab(
       setInlineStatus(mcpStatus, "warn", isZh ? "接口暂不可用" : "Unavailable");
       return;
     }
+    const installTargets =
+      targetPlatforms.length > 0
+        ? targetPlatforms
+        : [s.agent_platform || "opencode"];
     mcpBtn.disabled = true;
     setInlineStatus(mcpStatus, "idle", isZh ? "配置中…" : "Installing…");
-    void cli
-      .mcpInstall(agSelect.value || "opencode")
-      .then(() => {
-        setInlineStatus(
-          mcpStatus,
-          "ok",
-          isZh ? "MCP 已就绪" : "MCP configured"
+    void Promise.allSettled(installTargets.map((p) => cli.mcpInstall(p)))
+      .then((results) => {
+        const succeeded = installTargets.filter(
+          (_, idx) => results[idx].status === "fulfilled"
         );
-      })
-      .catch((err) => {
-        applyReactionToSlot(mcpStatus, {
-          stage: "general",
-          hasInlineSlot: true,
-          rawMessage: err,
-        });
+        if (succeeded.length > 0) {
+          const labels = succeeded.map(
+            (id) => AGENT_LABELS[id] || formatAgentClientName(id)
+          );
+          setInlineStatus(
+            mcpStatus,
+            "ok",
+            isZh
+              ? `已配置 ${labels.join(" · ")}`
+              : `Configured ${labels.join(" · ")}`
+          );
+        } else {
+          const firstErr = results.find((r) => r.status === "rejected") as
+            | PromiseRejectedResult
+            | undefined;
+          applyReactionToSlot(mcpStatus, {
+            stage: "general",
+            hasInlineSlot: true,
+            rawMessage: firstErr?.reason ?? "MCP install failed",
+          });
+        }
       })
       .finally(() => {
         mcpBtn.disabled = false;

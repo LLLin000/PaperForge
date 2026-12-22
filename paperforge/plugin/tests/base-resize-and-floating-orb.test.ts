@@ -909,6 +909,145 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     orb.destroy();
   });
 
+  it("v2.1.2: capture-phase keydown stops Ctrl+Enter bubbling, guards IME composition, and wires @ deep evidence search", async () => {
+    vi.useRealTimers();
+    const onOpenPaper = vi.fn();
+    const nativeEmbedSearch = vi.fn().mockResolvedValue({
+      status: "succeeded",
+      duration_ms: 4.2,
+      hits: [
+        {
+          doc_id: "ROTATOR1",
+          unit_id: "u-9",
+          block_id: "b-4",
+          page: 7,
+          score: 0.94,
+          text: "Full-thickness rotator cuff tear showed significantly higher fatty infiltration on MRI.",
+          metadata: {
+            title: "Rotator Cuff MRI Findings",
+            first_author: "Zhang",
+            year: "2026",
+            journal: "Radiology",
+          },
+        },
+      ],
+    });
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getClient: () =>
+        ({
+          nativeEmbedSearch,
+        }) as unknown as import("../src/client/paperforge-client").PaperForgeClient,
+      getSearchItems: () => [
+        {
+          key: "TITLE_ONLY",
+          title: "Unrelated Local Paper",
+          firstAuthor: "Li",
+          year: "2025",
+        },
+      ],
+      onOpenPaper,
+    });
+
+    orb.openMorphSearch();
+    const root = orb.getElement();
+    const input = root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="floating-orb-morph-input"]'
+    )!;
+    const engBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="floating-orb-morph-engine"]'
+    )!;
+
+    // Hint copy check
+    expect(input.placeholder).toContain("空格多词搜索");
+    expect(input.placeholder).toContain("@");
+    expect(root.querySelector(".pf-orb-morph-footer")?.textContent).toContain(
+      "@ 深度检索"
+    );
+
+    // IME composing / keyCode 229 guard must NOT activate or close
+    const imeEvent = new dom.window.KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(imeEvent, "isComposing", { value: true });
+    input.focus();
+    input.dispatchEvent(imeEvent);
+    expect(onOpenPaper).not.toHaveBeenCalled();
+    expect(orb.isMorphSearchOpen()).toBe(true);
+
+    const ime229 = new dom.window.KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    Object.defineProperty(ime229, "keyCode", { value: 229 });
+    input.dispatchEvent(ime229);
+    expect(orb.isMorphSearchOpen()).toBe(true);
+
+    // `@` prefix toggles deep evidence search & renders .pf-orb-morph-snippet + page badge
+    input.value = "@rotator cuff MRI";
+    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(engBtn.textContent).toBe("@ 深度");
+      expect(engBtn.classList.contains("is-deep")).toBe(true);
+      expect(nativeEmbedSearch).toHaveBeenCalledWith("rotator cuff MRI", {
+        mode: "hybrid",
+        limit: 10,
+      });
+      const snippet = root.querySelector(".pf-orb-morph-snippet");
+      expect(snippet?.textContent).toContain(
+        "Full-thickness rotator cuff tear"
+      );
+      expect(root.querySelector(".pf-orb-morph-badge")?.textContent).toBe(
+        "p.7"
+      );
+    });
+
+    // Bubble-phase global listener (simulating Obsidian toggle-checklist hotkey) must NEVER fire
+    const bubbleSpy = vi.fn();
+    dom.window.document.addEventListener("keydown", bubbleSpy);
+    try {
+      const ctrlEnter = new dom.window.KeyboardEvent("keydown", {
+        key: "Enter",
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      input.dispatchEvent(ctrlEnter);
+      expect(ctrlEnter.defaultPrevented).toBe(true);
+      expect(bubbleSpy).not.toHaveBeenCalled();
+      expect(onOpenPaper).toHaveBeenCalledWith(
+        "ROTATOR1",
+        expect.objectContaining({ target: "pdf", page: 7 })
+      );
+    } finally {
+      dom.window.document.removeEventListener("keydown", bubbleSpy);
+    }
+
+    // Re-open in deep mode: plain Enter on a paged hit also jumps directly to PDF page!
+    orb.openMorphSearch("@rotator cuff MRI");
+    await vi.waitFor(() => {
+      expect(root.querySelector(".pf-orb-morph-snippet")).not.toBeNull();
+    });
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "Enter",
+        bubbles: true,
+        cancelable: true,
+      })
+    );
+    expect(onOpenPaper).toHaveBeenLastCalledWith(
+      "ROTATOR1",
+      expect.objectContaining({ target: "pdf", page: 7 })
+    );
+
+    orb.destroy();
+  });
+
   it("QA O1/O2: forwards zotero_data_dir, retries after empty cold load, and switches fetch -> search popover cleanly", async () => {
     vi.useRealTimers();
     const nativeFetchStatus = vi.fn().mockResolvedValue({

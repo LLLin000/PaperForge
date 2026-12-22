@@ -70,15 +70,13 @@ import {
   type PointerInfo,
 } from "./services/managed-runtime";
 import {
+  MAX_CHECKSUMS_BYTES,
   createObsidianRequestFetcher,
   ensureNativeDaemonDownloaded,
   readNativeDaemonMeta,
   resolveNativeDaemonBinary,
 } from "./services/native-daemon";
-import {
-  MAX_COMPANION_BINARY_BYTES,
-  ensureAllCompanionBinaries,
-} from "./services/companion-bins";
+import { ensureAllCompanionBinaries } from "./services/companion-bins";
 import {
   isEngineVersionCompatible,
   normalizeSemverForCompare,
@@ -2704,8 +2702,9 @@ export default class PaperForgePlugin extends Plugin {
               downloadedBin && downloadedBin !== prevNativeBin
             );
             this._daemonUpdating = false;
-            // Non-blocking best-effort companion Rust binary sync (embed + ocr-rs)
-            // directly beside paperforge-daemon in ~/.paperforge/bin/.
+            // Non-blocking best-effort companion Rust binary sync
+            // (embed + ocr-rs + fetch + trans) directly beside paperforge-daemon
+            // in ~/.paperforge/bin/.
             if (
               downloadedBin &&
               !process.env.VITEST &&
@@ -2713,11 +2712,11 @@ export default class PaperForgePlugin extends Plugin {
             ) {
               void ensureAllCompanionBinaries({
                 useRemoteTtl: true,
-                fetchBuffer:
+                fetchChecksumBuffer:
                   typeof requestUrl === "function"
                     ? createObsidianRequestFetcher(
                         requestUrl,
-                        MAX_COMPANION_BINARY_BYTES
+                        MAX_CHECKSUMS_BYTES
                       )
                     : undefined,
                 logger: (level, message) => {
