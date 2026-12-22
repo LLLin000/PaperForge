@@ -1020,7 +1020,23 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       },
       getKernelState: () => this._kernelStateCache,
       setKernelState: (next) => {
+        const prevReady =
+          this._kernelStateCache?.engine_capabilities?.daemon?.available ===
+          true;
         this._kernelStateCache = next;
+        if (
+          next?.engine_capabilities?.daemon?.available === true &&
+          !this._resolveRuntimeCommand()
+        ) {
+          const changed = this._syncEnvelopesFromKernelState(next);
+          if (
+            (changed || !prevReady) &&
+            this.activeTab === "overview" &&
+            this._isOpen
+          ) {
+            this.refreshIfOpen();
+          }
+        }
       },
       formatConnectionError: (raw, kind) =>
         formatProviderConnectionError(raw, kind, isZh),
@@ -8841,6 +8857,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const resolved = this._resolveRuntimeCommand();
     if (!resolved) {
       this._probing.delete(mod);
+      if (this._isNativeEngineReady() && this._kernelStateCache) {
+        this._syncEnvelopesFromKernelState(this._kernelStateCache);
+        this.refreshIfOpen();
+        return;
+      }
       if (mod === "installation") {
         this._updateCapabilityEnvelope(mod, this._setupRequiredEnvelope());
       } else if (mod === "help") {
@@ -8953,6 +8974,152 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       updated_at: new Date().toISOString(),
       ttl_seconds: 60,
     };
+  }
+
+  private _isNativeEngineReady(): boolean {
+    if (
+      this._kernelStateCache?.engine_capabilities?.daemon?.available === true
+    ) {
+      return true;
+    }
+    try {
+      const cli = this.getClient?.() as
+        | { hasDaemonRpc?: () => boolean }
+        | null
+        | undefined;
+      return Boolean(cli?.hasDaemonRpc?.());
+    } catch {
+      return false;
+    }
+  }
+
+  /** Synthesize honest Overview envelopes from live Rust `kernel.state` in zero-Python mode. */
+  private _syncEnvelopesFromKernelState(state: KernelStateDto): boolean {
+    const caps = state?.engine_capabilities;
+    if (!caps?.daemon?.available) return false;
+    const isZh = getActiveLang(this.app) === "zh";
+    const ver = caps.daemon.version || this.plugin.manifest?.version || "2.1.0";
+    const now = new Date().toISOString();
+    const zoteroDir = (this.plugin.settings.zotero_data_dir || "").trim();
+    const snapRows = (
+      this.plugin as unknown as {
+        _baseSnapshotCache?: { rows?: Record<string, unknown> } | null;
+      }
+    )._baseSnapshotCache?.rows;
+    const snapCount = snapRows ? Object.keys(snapRows).length : null;
+    const makeEnv = (
+      mod: CapabilityModule,
+      ready: boolean,
+      code: string,
+      text: string,
+      kind: "required" | "optional",
+      details?: Record<string, unknown>
+    ): ProbeEnvelope => ({
+      schema_version: 2,
+      module: mod,
+      capability_state: ready
+        ? "ready"
+        : mod === "library"
+          ? "missing_input"
+          : "unknown",
+      activity_state: "idle",
+      activity_label: null,
+      activity_progress: null,
+      severity: ready ? "ok" : "warning",
+      reason: { code, text },
+      action: { primary: probeAction(mod) },
+      notices: [],
+      user_state: ready ? "ready" : "setup_required",
+      capability_kind: kind,
+      maintenance_eligible: false,
+      user_visible_failure: false,
+      user_impact: null,
+      updated_at: now,
+      ttl_seconds: 60,
+      ...(details ? { details } : {}),
+    });
+
+    const libReady =
+      Boolean(caps.zotero?.available) ||
+      (Boolean(zoteroDir) && snapCount !== null && snapCount > 0);
+    const ocrReady =
+      Boolean(caps.ocr_rs?.available) ||
+      this.plugin.settings.ocr_provider === "native_pdf";
+    const memReady = Boolean(caps.embed?.available);
+
+    const next: Partial<Record<CapabilityModule, ProbeEnvelope>> = {
+      installation: makeEnv(
+        "installation",
+        true,
+        "installation.native_rust_ready",
+        isZh
+          ? `Rust 内核 v${ver} 就绪（零 Python）`
+          : `Rust core v${ver} ready (zero Python)`,
+        "required"
+      ),
+      library: makeEnv(
+        "library",
+        libReady,
+        libReady ? "library.ready" : "library.zotero_missing",
+        libReady
+          ? snapCount !== null && snapCount > 0
+            ? isZh
+              ? `已连接 · ${snapCount} 篇文献`
+              : `Connected · ${snapCount} papers`
+            : isZh
+              ? "Zotero 数据目录已就绪"
+              : "Zotero directory ready"
+          : isZh
+            ? "请选择 Zotero 数据目录"
+            : "Select Zotero data directory",
+        "required",
+        snapCount !== null ? { paper_count: snapCount } : undefined
+      ),
+      ocr: makeEnv(
+        "ocr",
+        ocrReady,
+        ocrReady ? "ocr.native_ready" : "ocr.not_configured",
+        ocrReady
+          ? isZh
+            ? "本地解析引擎就绪"
+            : "Native OCR ready"
+          : isZh
+            ? "未启用本地解析"
+            : "OCR not configured",
+        "optional"
+      ),
+      memory: makeEnv(
+        "memory",
+        memReady,
+        memReady ? "memory.native_ready" : "memory.not_configured",
+        memReady
+          ? isZh
+            ? "本地语义检索引擎就绪"
+            : "Native embed ready"
+          : isZh
+            ? "未启用语义检索"
+            : "Embeddings not configured",
+        "optional"
+      ),
+    };
+
+    this._capabilityState = this._capabilityState ?? {};
+    let changed = false;
+    for (const [k, env] of Object.entries(next)) {
+      const mod = k as CapabilityModule;
+      const prev = this._capabilityState[mod];
+      if (!env) continue;
+      if (
+        prev?.user_state !== env.user_state ||
+        prev?.reason?.code !== env.reason.code ||
+        prev?.reason?.text !== env.reason.text
+      ) {
+        this._capabilityState[mod] = env;
+        changed = true;
+      }
+    }
+    if (changed) this._persistCapabilityState();
+    return changed;
   }
 
   /** One installation envelope for "no usable runtime" — the plugin only
@@ -9255,12 +9422,19 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     // ── Single Deterministic Decision-Tree Hero Card ──
     const runtimePtr = readRuntimePointer();
+    const nativeReady = this._isNativeEngineReady();
+    if (!runtimePtr && nativeReady && this._kernelStateCache) {
+      this._syncEnvelopesFromKernelState(this._kernelStateCache);
+    }
+    const liveEnvelopes: Record<string, ProbeEnvelope> =
+      this._capabilityState ?? envelopes;
     let foundationEnv =
-      envelopes["installation"] ?? createUnknownEnvelope("installation");
-    if (!runtimePtr && foundationEnv.user_state === "ready") {
+      liveEnvelopes["installation"] ?? createUnknownEnvelope("installation");
+    if (!runtimePtr && !nativeReady && foundationEnv.user_state === "ready") {
       foundationEnv = this._setupRequiredEnvelope();
     }
-    const libraryEnv = envelopes["library"] ?? createUnknownEnvelope("library");
+    const libraryEnv =
+      liveEnvelopes["library"] ?? createUnknownEnvelope("library");
     if (
       !this._zoteroDetectData &&
       !this._zoteroDetectBusy &&
@@ -9304,6 +9478,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const paperCountRaw = (
       libraryEnv.details as Record<string, unknown> | undefined
     )?.["paper_count"];
+    const snapRowsForCount = (
+      this.plugin as unknown as {
+        _baseSnapshotCache?: { rows?: Record<string, unknown> } | null;
+      }
+    )._baseSnapshotCache?.rows;
+    const effectivePaperCount =
+      typeof paperCountRaw === "number"
+        ? paperCountRaw
+        : snapRowsForCount
+          ? Object.keys(snapRowsForCount).length
+          : null;
     const runtimeActive =
       Boolean(pfState.isRuntimeUpdating?.()) || Boolean(this._runtimePollTimer);
     const syncActive = Boolean(
@@ -9362,7 +9547,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         : null,
       zoteroScopeRequired,
       lastAutoSyncError: pfState.getLastAutoSyncError?.()?.message ?? null,
-      paperCount: typeof paperCountRaw === "number" ? paperCountRaw : null,
+      paperCount: effectivePaperCount,
       librarySyncing: syncActive,
       engineUpdateDetail,
       syncDetail: syncSummary?.phaseText || null,
@@ -9385,6 +9570,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       healDetail: healSummary?.phaseText || null,
       healPending,
       heavyCutoverPending,
+      nativeEngineReady: nativeReady,
     });
 
     if (manifestStateForDecision?.legacy_conflicts_preserved) {
@@ -9667,6 +9853,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
 
     const versionTag =
       runtimePtr?.paperforgeVersion ||
+      this._kernelStateCache?.engine_capabilities?.daemon?.version ||
       this._runtimeStatusVersion ||
       this.plugin.manifest?.version ||
       "";
@@ -9677,9 +9864,13 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       t("cc_module_foundation") || (isZh ? "计算引擎" : "Compute Engine"),
       foundationEnv,
       versionTag
-        ? isZh
-          ? `本地服务 v${versionTag}`
-          : `Local engine v${versionTag}`
+        ? nativeReady && !runtimePtr
+          ? isZh
+            ? `Rust 内核 v${versionTag}（零 Python）`
+            : `Rust core v${versionTag} (zero Python)`
+          : isZh
+            ? `本地服务 v${versionTag}`
+            : `Local engine v${versionTag}`
         : undefined
     );
     this._renderOverviewNavRow(
@@ -9690,8 +9881,8 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       this.plugin.settings.zotero_data_dir || undefined
     );
 
-    const ocrEnv = envelopes["ocr"] ?? createUnknownEnvelope("ocr");
-    const memEnv = envelopes["memory"] ?? createUnknownEnvelope("memory");
+    const ocrEnv = liveEnvelopes["ocr"] ?? createUnknownEnvelope("ocr");
+    const memEnv = liveEnvelopes["memory"] ?? createUnknownEnvelope("memory");
     const ocrUnconfigured =
       !this.plugin.settings._paddleocr_configured &&
       (ocrEnv.user_state === "setup_required" ||
@@ -10575,6 +10766,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     this._probing.clear();
     const resolved = this._resolveRuntimeCommand();
     if (!resolved) {
+      if (this._isNativeEngineReady() && this._kernelStateCache) {
+        this._syncEnvelopesFromKernelState(this._kernelStateCache);
+        this.refreshIfOpen();
+        return;
+      }
       this._capabilityState ??= {};
       for (const mod of CAPABILITY_MODULES) {
         if (mod !== "installation") {

@@ -84,6 +84,7 @@ import {
   PdfLiveTranslationController,
   computePrefetchPages,
   shouldPreserveOriginalBlock,
+  unwrapTransLayoutDocument,
   type TransLayoutBlock,
   type TransLayoutDocument,
 } from "../src/views/pdf-live-translation";
@@ -813,5 +814,91 @@ describe("merged styles.css v2.1.0 hygiene", () => {
     expect(css).toContain(".pf-trans-mode-toggle");
     expect(css).toContain(".pf-companion-pulse-strip");
     expect(css).not.toMatch(/!important/i);
+  });
+});
+
+describe("R2 regression: unwrapTransLayoutDocument & NativeTransLayoutDto wrapper", () => {
+  it("unwraps { cached, layout: { blocks } } wrapper returned by PaperForgeClient.nativeTransLayout", async () => {
+    const { root, pageEls, sbs } = makePageHost([1, 2]);
+    const ctrl = new PdfLiveTranslationController();
+    ctrl.setPaper("AF2KEY", "zh");
+    ctrl.setPageSizes(new Map([[1, { width: 600, height: 800 }]]));
+    ctrl.attachContainers(root, pageEls, sbs);
+
+    const wrapped = {
+      cached: true,
+      paper_key: "AF2KEY",
+      target_lang: "zh",
+      layout: {
+        schema_version: 1,
+        doc_id: "AF2KEY",
+        target_lang: "zh",
+        page_count: 2,
+        translated_pages: [1, 2],
+        blocks: [
+          {
+            block_id: "b_norm",
+            page: 1,
+            reading_order: 1,
+            role: "body_paragraph",
+            source_bbox: [0.1, 0.2, 0.5, 0.3],
+            source_text: "Normalized block",
+            translated_text: "归一化译文块",
+            fitted_font_size_pt: 9,
+            preserve_original_mask: false,
+          },
+          {
+            block_id: "b_pts",
+            page: 1,
+            reading_order: 2,
+            role: "body_paragraph",
+            source_bbox: [60, 320, 300, 400], // PDF points on 600x800 page -> [0.1, 0.4, 0.5, 0.5]
+            source_text: "Points block",
+            translated_text: "绝对坐标译文块",
+            fitted_font_size_pt: 9,
+            preserve_original_mask: false,
+          },
+        ],
+      },
+    };
+
+    const nativeTransLayout = vi.fn(async () => wrapped as any);
+    await ctrl.ensurePagesLoaded({ nativeTransLayout }, [1], 2);
+    ctrl.setMode("overlay");
+
+    const blocks = Array.from(
+      root.querySelectorAll<HTMLElement>(".pf-trans-overlay-block")
+    );
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].textContent).toBe("归一化译文块");
+    expect(blocks[1].textContent).toBe("绝对坐标译文块");
+    expect(blocks[1].style.left).toBe("10%");
+    expect(blocks[1].style.top).toBe("40%");
+    expect(blocks[1].style.width).toBe("40%");
+    expect(blocks[1].style.height).toBe("10%");
+
+    // Direct RPC envelope `{ data: { layout: { pages: { "1": { blocks } } } } }` also unwraps
+    const rpcUnwrapped = unwrapTransLayoutDocument({
+      data: {
+        layout: {
+          pages: {
+            "2": {
+              blocks: [
+                {
+                  block_id: "p2_x",
+                  bbox: [0.1, 0.1, 0.4, 0.2],
+                  target_text: "嵌套分页译文",
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+    expect(rpcUnwrapped?.blocks).toHaveLength(1);
+    expect(rpcUnwrapped?.blocks[0].page).toBe(2);
+    expect(rpcUnwrapped?.blocks[0].translated_text).toBe("嵌套分页译文");
+
+    ctrl.destroy();
   });
 });

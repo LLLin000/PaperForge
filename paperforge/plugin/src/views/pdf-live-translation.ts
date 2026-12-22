@@ -51,7 +51,9 @@ export interface TransLayoutClient {
   nativeTransLayout?: (
     paperKey: string,
     opts?: { pages?: number[]; targetLang?: string; force?: boolean }
-  ) => Promise<TransLayoutDocument | null>;
+  ) => Promise<
+    TransLayoutDocument | { layout?: TransLayoutDocument | null } | null
+  >;
 }
 
 export const LIVE_TRANS_MODES: ReadonlyArray<{
@@ -120,19 +122,194 @@ function clamp01(value: number): number {
 }
 
 function normalizeBbox(
-  bbox: readonly number[] | undefined
+  bbox: readonly number[] | undefined,
+  pageSize?: { width: number; height: number } | null
 ): [number, number, number, number] {
   if (!Array.isArray(bbox) || bbox.length < 4) return [0, 0, 0, 0];
-  const x0 = clamp01(Number(bbox[0]));
-  const y0 = clamp01(Number(bbox[1]));
-  const x1 = clamp01(Number(bbox[2]));
-  const y1 = clamp01(Number(bbox[3]));
+  let rx0 = Number(bbox[0]);
+  let ry0 = Number(bbox[1]);
+  let rx1 = Number(bbox[2]);
+  let ry1 = Number(bbox[3]);
+  if (
+    !Number.isFinite(rx0) ||
+    !Number.isFinite(ry0) ||
+    !Number.isFinite(rx1) ||
+    !Number.isFinite(ry1)
+  ) {
+    return [0, 0, 0, 0];
+  }
+  const maxCoord = Math.max(
+    Math.abs(rx0),
+    Math.abs(ry0),
+    Math.abs(rx1),
+    Math.abs(ry1)
+  );
+  if (maxCoord > 1.05) {
+    const pw =
+      pageSize && Number.isFinite(pageSize.width) && pageSize.width > 0
+        ? pageSize.width
+        : 595;
+    const ph =
+      pageSize && Number.isFinite(pageSize.height) && pageSize.height > 0
+        ? pageSize.height
+        : 842;
+    rx0 /= pw;
+    ry0 /= ph;
+    rx1 /= pw;
+    ry1 /= ph;
+  }
+  const x0 = clamp01(rx0);
+  const y0 = clamp01(ry0);
+  const x1 = clamp01(rx1);
+  const y1 = clamp01(ry1);
   return [
     Math.min(x0, x1),
     Math.min(y0, y1),
     Math.max(x0, x1),
     Math.max(y0, y1),
   ];
+}
+
+function normalizeBlockRecord(
+  raw: Record<string, unknown>,
+  fallbackPage: number
+): TransLayoutBlock | null {
+  const pageRaw = Number(raw.page ?? raw.page_number ?? fallbackPage);
+  const page =
+    Number.isFinite(pageRaw) && pageRaw >= 1
+      ? Math.floor(pageRaw)
+      : fallbackPage;
+  if (!Number.isFinite(page) || page < 1) return null;
+  const rawBbox = Array.isArray(raw.source_bbox)
+    ? raw.source_bbox
+    : Array.isArray(raw.bbox)
+      ? raw.bbox
+      : [];
+  const bbox: [number, number, number, number] = [
+    Number(rawBbox[0] ?? 0),
+    Number(rawBbox[1] ?? 0),
+    Number(rawBbox[2] ?? 0),
+    Number(rawBbox[3] ?? 0),
+  ];
+  const srcText = String(raw.source_text ?? raw.src_text ?? "");
+  const dstText = String(
+    raw.translated_text ?? raw.target_text ?? raw.text ?? ""
+  );
+  const blockId = String(
+    raw.block_id ?? raw.id ?? `p${page}_b${raw.reading_order ?? 0}`
+  );
+  const role = String(raw.role ?? "body_paragraph");
+  const fontSize = Number(raw.fitted_font_size_pt ?? raw.font_size_pt ?? 9);
+  const readingOrder = Number(raw.reading_order ?? 0);
+  return {
+    block_id: blockId,
+    page,
+    reading_order: Number.isFinite(readingOrder) ? readingOrder : 0,
+    role,
+    source_bbox: bbox,
+    source_text: srcText,
+    translated_text: dstText,
+    fitted_font_size_pt:
+      Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 9,
+    line_count_est:
+      typeof raw.line_count_est === "number" ? raw.line_count_est : undefined,
+    overflow_policy:
+      typeof raw.overflow_policy === "string" ? raw.overflow_policy : undefined,
+    preserve_original_mask: raw.preserve_original_mask === true,
+    status: typeof raw.status === "string" ? raw.status : undefined,
+    source_hash:
+      typeof raw.source_hash === "string" ? raw.source_hash : undefined,
+  };
+}
+
+/**
+ * Unwraps `native.trans.layout` responses regardless of whether the caller
+ * received a direct `TransLayoutDocument`, a `NativeTransLayoutDto` wrapper
+ * (`{ cached, layout: { blocks } }`), or a raw RPC envelope (`{ data: { layout } }`).
+ */
+export function unwrapTransLayoutDocument(
+  raw: unknown
+): TransLayoutDocument | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  let obj = raw as Record<string, unknown>;
+  if (
+    !Array.isArray(obj.blocks) &&
+    obj.data &&
+    typeof obj.data === "object" &&
+    !Array.isArray(obj.data)
+  ) {
+    obj = obj.data as Record<string, unknown>;
+  }
+  if (
+    !Array.isArray(obj.blocks) &&
+    obj.layout &&
+    typeof obj.layout === "object" &&
+    !Array.isArray(obj.layout)
+  ) {
+    obj = obj.layout as Record<string, unknown>;
+  }
+  const blocks: TransLayoutBlock[] = [];
+  if (Array.isArray(obj.blocks)) {
+    for (const item of obj.blocks) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const norm = normalizeBlockRecord(item as Record<string, unknown>, 1);
+      if (norm) blocks.push(norm);
+    }
+  } else if (Array.isArray(obj.pages)) {
+    obj.pages.forEach((pg, idx) => {
+      if (!pg || typeof pg !== "object" || Array.isArray(pg)) return;
+      const pgObj = pg as Record<string, unknown>;
+      const pgNum = Number(pgObj.page ?? pgObj.page_number ?? idx + 1);
+      if (!Array.isArray(pgObj.blocks)) return;
+      for (const item of pgObj.blocks) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const norm = normalizeBlockRecord(
+          item as Record<string, unknown>,
+          pgNum
+        );
+        if (norm) blocks.push(norm);
+      }
+    });
+  } else if (
+    obj.pages &&
+    typeof obj.pages === "object" &&
+    !Array.isArray(obj.pages)
+  ) {
+    for (const [k, pg] of Object.entries(
+      obj.pages as Record<string, unknown>
+    )) {
+      if (!pg || typeof pg !== "object" || Array.isArray(pg)) continue;
+      const pgNum = Number(k);
+      const pgObj = pg as Record<string, unknown>;
+      if (!Array.isArray(pgObj.blocks)) continue;
+      for (const item of pgObj.blocks) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const norm = normalizeBlockRecord(
+          item as Record<string, unknown>,
+          pgNum
+        );
+        if (norm) blocks.push(norm);
+      }
+    }
+  } else {
+    return null;
+  }
+  const translatedPages = Array.isArray(obj.translated_pages)
+    ? obj.translated_pages
+        .map((p) => Number(p))
+        .filter((p) => Number.isFinite(p) && p >= 1)
+    : undefined;
+  return {
+    schema_version:
+      typeof obj.schema_version === "number" ? obj.schema_version : undefined,
+    doc_id: typeof obj.doc_id === "string" ? obj.doc_id : undefined,
+    target_lang:
+      typeof obj.target_lang === "string" ? obj.target_lang : undefined,
+    model: typeof obj.model === "string" ? obj.model : undefined,
+    page_count: typeof obj.page_count === "number" ? obj.page_count : undefined,
+    translated_pages: translatedPages,
+    blocks,
+  };
 }
 
 function createEl(
@@ -165,6 +342,8 @@ export class PdfLiveTranslationController {
   private _activeBlockId: string | null = null;
   private _rootEl: HTMLElement | null = null;
   private _pageEls: Map<number, HTMLElement> = new Map();
+  private _pageSizes: Map<number, { width: number; height: number }> =
+    new Map();
   private _sbsHostEl: HTMLElement | null = null;
   private _projectedMode: LiveTransMode | null = null;
   private _cacheVersion = 0;
@@ -224,6 +403,12 @@ export class PdfLiveTranslationController {
     this._pageEls = pageEls;
     this._sbsHostEl = sbsHostEl;
     this._syncRootAttrs();
+  }
+
+  setPageSizes(
+    sizes: Map<number, { width: number; height: number }> | null | undefined
+  ): void {
+    this._pageSizes = sizes ?? new Map();
   }
 
   setPaper(paperKey: string, targetLang?: string): void {
@@ -362,13 +547,14 @@ export class PdfLiveTranslationController {
       .then((res) => {
         if (this._paperKey !== paperKey || this._targetLang !== lang)
           return null;
-        if (res && Array.isArray(res.blocks)) {
-          this.ingestLayout(res, needed);
+        const doc = unwrapTransLayoutDocument(res);
+        if (doc && Array.isArray(doc.blocks)) {
+          this.ingestLayout(doc, needed);
           if (this._mode !== "original") {
             this.projectAll(true);
           }
         }
-        return res;
+        return doc;
       })
       .catch(() => null)
       .finally(() => {
@@ -505,7 +691,10 @@ export class PdfLiveTranslationController {
       const text = String(block.translated_text ?? "").trim();
       if (!text) continue;
 
-      const [x0, y0, x1, y1] = normalizeBbox(block.source_bbox);
+      const [x0, y0, x1, y1] = normalizeBbox(
+        block.source_bbox,
+        this._pageSizes.get(page)
+      );
       const widthPct = Math.max(0, (x1 - x0) * 100);
       const heightPct = Math.max(0, (y1 - y0) * 100);
       if (widthPct <= 0 || heightPct <= 0) continue;
@@ -593,7 +782,10 @@ export class PdfLiveTranslationController {
 
     for (const block of blocks) {
       if (shouldPreserveOriginalBlock(block)) continue;
-      const [x0, y0, x1, y1] = normalizeBbox(block.source_bbox);
+      const [x0, y0, x1, y1] = normalizeBbox(
+        block.source_bbox,
+        this._pageSizes.get(page)
+      );
       const widthPct = Math.max(0, (x1 - x0) * 100);
       const heightPct = Math.max(0, (y1 - y0) * 100);
       if (widthPct <= 0 || heightPct <= 0) continue;

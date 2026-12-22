@@ -70,7 +70,7 @@ function createSafeComponent(): obsidian.Component {
     },
   } as unknown as obsidian.Component;
 }
-import { VIEW_TYPE_PAPERFORGE_PDF } from "../constants";
+import { VIEW_TYPE_PAPERFORGE, VIEW_TYPE_PAPERFORGE_PDF } from "../constants";
 import { t } from "../i18n";
 import { formatHumanError } from "../services/feedback";
 import type {
@@ -409,7 +409,7 @@ export class PaperForgePdfView extends ItemView {
   private _pageBaseSizes = new Map<number, { width: number; height: number }>();
   private _lastViewportWidth = 0;
   private _currentPage = 1;
-  private _sidebarOpen = true;
+  private _sidebarOpen = false;
   private _sidebarUserToggled = false;
   private _sidebarTab: SidebarTab = "annotations";
   private _liveTrans = new PdfLiveTranslationController({
@@ -552,6 +552,7 @@ export class PaperForgePdfView extends ItemView {
   private _toolBtns = new Map<string, HTMLButtonElement>();
   private _resizeObserver: ResizeObserver | null = null;
   private _stateRef: EventRef | null = null;
+  private _companionOpenedRef: EventRef | null = null;
   private _loadVersion = 0;
   private _groundingAttemptedAnnIds = new Set<string>();
   private _evidenceFocus: {
@@ -1453,6 +1454,13 @@ export class PaperForgePdfView extends ItemView {
       ws?.offref?.(this._stateRef);
       this._stateRef = null;
     }
+    if (this._companionOpenedRef) {
+      const ws = this.app?.workspace as unknown as {
+        offref?: (ref: EventRef) => void;
+      };
+      ws?.offref?.(this._companionOpenedRef);
+      this._companionOpenedRef = null;
+    }
     this._teardownDocument();
     this.contentEl.empty();
   }
@@ -1494,6 +1502,17 @@ export class PaperForgePdfView extends ItemView {
           this._scheduleReloadAnnotations();
         }
       );
+      if (!this._companionOpenedRef) {
+        this._companionOpenedRef = ws.on("paperforge:companion-opened", () => {
+          this._unifiedCompanionActive = true;
+          this.contentEl?.toggleClass("is-unified-companion", true);
+          if (!this._sidebarUserToggled && this._sidebarOpen) {
+            this._sidebarOpen = false;
+            this._syncChromeState();
+            this._revokeThumbUrls();
+          }
+        });
+      }
     }
   }
 
@@ -1775,11 +1794,16 @@ export class PaperForgePdfView extends ItemView {
     this._buildChrome();
     await this._mountPages();
     this._liveTrans.setPaper(this._state.paperKey);
+    this._liveTrans.setPageSizes(this._pageBaseSizes);
     this._liveTrans.attachContainers(
       this.contentEl,
       this._pageEls,
       this._sideBySidePaneEl
     );
+    if (this._liveTrans.getMode() !== "original") {
+      this._liveTrans.projectAll(true);
+      void this._prefetchLiveTransPages();
+    }
     this._altRevealCleanup?.();
     this._altRevealCleanup = this._liveTrans.attachAltKeyListeners(
       this._domWin()
@@ -2350,7 +2374,7 @@ export class PaperForgePdfView extends ItemView {
         this.app?.workspace as unknown as {
           getLeavesOfType?: (t: string) => unknown[];
         }
-      )?.getLeavesOfType?.("paperforge-status") ?? [];
+      )?.getLeavesOfType?.(VIEW_TYPE_PAPERFORGE) ?? [];
     this._unifiedCompanionActive =
       Array.isArray(companionLeaves) && companionLeaves.length > 0;
     this.contentEl?.toggleClass(
@@ -2779,6 +2803,7 @@ export class PaperForgePdfView extends ItemView {
 
   public setLiveTransMode(mode: LiveTransMode): void {
     this._liveTrans.setPaper(this._state.paperKey);
+    this._liveTrans.setPageSizes(this._pageBaseSizes);
     this._liveTrans.attachContainers(
       this.contentEl,
       this._pageEls,

@@ -13156,7 +13156,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   border: 1px solid var(--pf-border);
 }
 
-.pf-base-view-root .pf-base-filter-pill {
+.pf-base-view-root button.pf-base-filter-pill {
   height: calc(var(--pf-control-h, 28px) - 6px);
   min-height: calc(var(--pf-control-h, 28px) - 6px);
   padding: 0 var(--pf-sp-2, 8px);
@@ -13170,11 +13170,14 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   cursor: pointer;
 }
 
-.pf-base-view-root .pf-base-filter-pill:hover {
+.pf-base-view-root button.pf-base-filter-pill:hover,
+.pf-base-view-root button.pf-base-filter-pill:focus-visible {
   color: var(--pf-text);
+  background: transparent;
+  box-shadow: none;
 }
 
-.pf-base-view-root .pf-base-filter-pill.is-active {
+.pf-base-view-root button.pf-base-filter-pill.is-active {
   background: var(--pf-surface);
   color: var(--pf-text);
   font-weight: 600;
@@ -13565,22 +13568,25 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   background: var(--pf-surface);
 }
 
-.pf-base-load-more-btn {
+.pf-base-view-root button.pf-base-load-more-btn {
   background: transparent;
   border: 1px solid var(--pf-border);
   box-shadow: none;
   border-radius: 999px;
   padding: 4px 14px;
   height: 26px;
+  min-height: 0;
   font-size: 12px;
   color: var(--pf-text-muted);
   cursor: pointer;
 }
 
-.pf-base-load-more-btn:hover {
+.pf-base-view-root button.pf-base-load-more-btn:hover,
+.pf-base-view-root button.pf-base-load-more-btn:focus-visible {
   color: var(--pf-text);
   border-color: var(--pf-border-strong);
   background: var(--pf-elevated);
+  box-shadow: none;
 }
 
 /* Status bar & Control Center quick filter */
@@ -17181,20 +17187,29 @@ body.theme-dark.pf-theme-obsidian,
   max-width: calc(100% - 22px);
 }
 
-.pf-base-inline-edit-btn {
+.pf-base-table button.pf-base-inline-edit-btn {
   position: absolute;
   right: 4px;
   top: 50%;
   transform: translateY(-50%);
+  height: auto;
+  min-height: 0;
   opacity: 0;
   pointer-events: none;
   border: none;
+  box-shadow: none;
   background: var(--pf-surface-raised, var(--background-primary));
   color: var(--pf-text-faint);
   font-size: 11px;
   padding: 0 4px;
   border-radius: 4px;
   cursor: pointer;
+}
+
+.pf-base-table button.pf-base-inline-edit-btn:hover,
+.pf-base-table button.pf-base-inline-edit-btn:focus-visible {
+  background: var(--pf-surface-raised, var(--background-primary));
+  box-shadow: none;
 }
 
 .pf-base-cell-editable:hover .pf-base-inline-edit-btn,
@@ -22642,11 +22657,13 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   animation: pf-orb-emerald-ripple 600ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-.pf-orb-btn {
+.pf-orb-root button.pf-orb-btn {
   position: relative;
   width: 38px;
   height: 38px;
+  min-height: 0;
   padding: 0;
+  margin: 0;
   border-radius: 9999px;
   border: 1px solid var(--pf-border-strong, rgba(0, 0, 0, 0.14));
   background: color-mix(in srgb, var(--pf-surface, #f7f7f8) 82%, transparent);
@@ -22665,21 +22682,24 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
     border-color 120ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.pf-no-glass .pf-orb-btn {
+.pf-no-glass .pf-orb-root button.pf-orb-btn {
   background: var(--pf-surface, #f7f7f8);
   backdrop-filter: none;
 }
 
-.pf-orb-btn:hover {
+.pf-orb-root button.pf-orb-btn:hover {
   border-color: var(--pf-accent, #7c5cff);
   background: var(--pf-surface, #f7f7f8);
+  box-shadow:
+    0 6px 20px rgba(0, 0, 0, 0.12),
+    0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
-.pf-orb-btn:active {
+.pf-orb-root button.pf-orb-btn:active {
   transform: scale(0.95);
 }
 
-.pf-orb-btn:focus-visible {
+.pf-orb-root button.pf-orb-btn:focus-visible {
   outline: 2px solid var(--pf-accent, #7c5cff);
   outline-offset: 2px;
 }
@@ -22776,7 +22796,8 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   gap: 7px;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.09);
   opacity: 0;
-  transform: translateX(8px);
+  transform: translateX(10px) scale(0.96);
+  transform-origin: center right;
   pointer-events: none;
   transition:
     opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -22785,7 +22806,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 .pf-orb-hover-peek.is-peeking {
   opacity: 1;
-  transform: translateX(0);
+  transform: translateX(0) scale(1);
 }
 
 .pf-orb-peek-dot,
@@ -22814,30 +22835,66 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   pointer-events: auto;
 }
 
-.pf-orb-tool-btn {
+.pf-orb-root button.pf-orb-tool-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  height: auto;
+  min-height: 0;
   padding: 0;
+  margin: 0;
   border: 0;
+  border-radius: 0;
   background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  appearance: none;
   cursor: pointer;
   opacity: 0;
-  transform: translateY(10px) scale(0.92);
+  transform: translateY(calc((var(--pf-orb-stagger-idx, 0) + 1) * 14px))
+    scale(0.74);
+  transform-origin: center right;
   pointer-events: none;
+  will-change: transform, opacity;
   transition:
-    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 260ms cubic-bezier(0.34, 1.36, 0.64, 1);
-  transition-delay: calc(var(--pf-orb-stagger-idx, 0) * 28ms);
+    transform 180ms cubic-bezier(0.4, 0, 0.2, 1),
+    opacity 140ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 
-.pf-orb-root.is-open .pf-orb-tool-btn {
+.pf-orb-root:not(.is-open) button.pf-orb-tool-btn {
+  transition-delay: calc(
+    (var(--pf-orb-stagger-max, 2) - var(--pf-orb-stagger-idx, 0)) * 22ms
+  );
+}
+
+.pf-orb-root button.pf-orb-tool-btn:hover,
+.pf-orb-root button.pf-orb-tool-btn:active,
+.pf-orb-root button.pf-orb-tool-btn:focus,
+.pf-orb-root button.pf-orb-tool-btn:focus-visible {
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  border: 0;
+  outline: none;
+}
+
+.pf-orb-root.is-open button.pf-orb-tool-btn {
   opacity: 1;
   transform: translateY(0) scale(1);
   pointer-events: auto;
+  transition:
+    transform 300ms cubic-bezier(0.22, 1.28, 0.36, 1),
+    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-delay: calc(var(--pf-orb-stagger-idx, 0) * 38ms);
 }
 
 .pf-orb-tool-tip {
+  position: absolute;
+  right: calc(100% + 8px);
+  top: 50%;
+  transform: translate(6px, -50%);
+  opacity: 0;
   padding: 3px 8px;
   border-radius: 6px;
   border: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
@@ -22846,7 +22903,32 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
+  pointer-events: none;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08);
+  transition:
+    opacity 140ms cubic-bezier(0.4, 0, 0.2, 1),
+    transform 160ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.pf-orb-root.is-open .pf-orb-tool-tip {
+  opacity: 1;
+  transform: translate(0, -50%);
+  transition:
+    opacity 200ms ease,
+    transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-delay: calc(var(--pf-orb-stagger-idx, 0) * 38ms + 45ms);
+}
+
+.pf-orb-root.has-popover .pf-orb-tool-tip {
+  opacity: 0;
+  transform: translate(6px, -50%);
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity 140ms ease,
+    transform 140ms cubic-bezier(0.4, 0, 0.2, 1),
+    visibility 0ms linear 140ms;
+  transition-delay: 0ms;
 }
 
 .pf-orb-tool-circle {
@@ -22861,9 +22943,11 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   justify-content: center;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.09);
   transition:
-    border-color 120ms ease,
-    color 120ms ease,
-    background-color 120ms ease;
+    transform 200ms cubic-bezier(0.22, 1.28, 0.36, 1),
+    border-color 140ms ease,
+    color 140ms ease,
+    background-color 140ms ease,
+    box-shadow 180ms ease;
 }
 
 .pf-orb-tool-btn:hover .pf-orb-tool-circle,
@@ -22871,6 +22955,15 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   border-color: var(--pf-accent, #7c5cff);
   color: var(--pf-accent, #7c5cff);
   background: var(--pf-accent-soft, rgba(124, 92, 255, 0.1));
+}
+
+.pf-orb-tool-btn:hover .pf-orb-tool-circle {
+  transform: scale(1.07);
+}
+
+.pf-orb-tool-btn:active .pf-orb-tool-circle {
+  transform: scale(0.94);
+  transition-duration: 90ms;
 }
 
 .pf-orb-tool-btn:focus-visible .pf-orb-tool-circle {
@@ -22883,7 +22976,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
    -------------------------------------------------------------------------- */
 .pf-orb-popover {
   position: absolute;
-  right: 52px;
+  right: 54px;
   bottom: 0;
   z-index: 90;
   width: 360px;
@@ -22897,6 +22990,8 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text, #14151a);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
   pointer-events: auto;
+  transform-origin: bottom right;
+  animation: pf-orb-popover-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .pf-no-glass .pf-orb-popover,
@@ -22964,8 +23059,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   border-color: var(--pf-accent, #7c5cff);
 }
 
-.pf-orb-fetch-submit {
+.pf-orb-root button.pf-orb-fetch-submit {
   height: 32px;
+  min-height: 0;
   padding: 0 12px;
   border: 0;
   border-radius: 6px;
@@ -22973,11 +23069,18 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: #ffffff;
   font-size: 12.5px;
   font-weight: 500;
+  box-shadow: none;
   cursor: pointer;
   white-space: nowrap;
 }
 
-.pf-orb-fetch-submit:active {
+.pf-orb-root button.pf-orb-fetch-submit:hover {
+  background: var(--pf-accent, #7c5cff);
+  filter: brightness(1.06);
+  box-shadow: none;
+}
+
+.pf-orb-root button.pf-orb-fetch-submit:active {
   transform: scale(0.97);
 }
 
@@ -23057,18 +23160,25 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text-muted, #525766);
 }
 
-.pf-orb-inline-link {
+.pf-orb-root button.pf-orb-inline-link {
   margin-left: auto;
+  height: auto;
+  min-height: 0;
   padding: 0;
   border: 0;
+  border-radius: 0;
   background: transparent;
+  box-shadow: none;
   color: var(--pf-accent, #7c5cff);
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
 
-.pf-orb-inline-link:hover {
+.pf-orb-root button.pf-orb-inline-link:hover,
+.pf-orb-root button.pf-orb-inline-link:focus-visible {
+  background: transparent;
+  box-shadow: none;
   text-decoration: underline;
 }
 
@@ -23107,11 +23217,15 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   overflow-y: auto;
 }
 
-.pf-orb-search-hit {
+.pf-orb-root button.pf-orb-search-hit {
+  height: auto;
+  min-height: 0;
   padding: 9px 14px;
   border: 0;
   border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+  border-radius: 0;
   background: transparent;
+  box-shadow: none;
   text-align: left;
   cursor: pointer;
   display: flex;
@@ -23119,8 +23233,10 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   gap: 2px;
 }
 
-.pf-orb-search-hit:hover {
+.pf-orb-root button.pf-orb-search-hit:hover,
+.pf-orb-root button.pf-orb-search-hit:focus-visible {
   background: var(--pf-elevated, #efeff1);
+  box-shadow: none;
 }
 
 .pf-orb-search-hit-top {
@@ -23192,13 +23308,31 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   }
 }
 
+@keyframes pf-orb-popover-in {
+  from {
+    opacity: 0;
+    transform: translateX(12px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
 .pf-reduce-motion .pf-orb-halo-idle,
 .pf-reduce-motion .pf-orb-root.is-complete-ripple .pf-orb-ripple,
-.pf-reduce-motion .pf-orb-root.is-indeterminate .pf-orb-halo-arc {
+.pf-reduce-motion .pf-orb-root.is-indeterminate .pf-orb-halo-arc,
+.pf-reduce-motion .pf-orb-popover {
   animation: none;
 }
 
-.pf-reduce-motion .pf-orb-tool-btn,
+.pf-reduce-motion .pf-orb-root button.pf-orb-tool-btn,
+.pf-reduce-motion .pf-orb-root.is-open button.pf-orb-tool-btn,
+.pf-reduce-motion .pf-orb-root:not(.is-open) button.pf-orb-tool-btn,
+.pf-reduce-motion .pf-orb-tool-tip,
+.pf-reduce-motion .pf-orb-root.is-open .pf-orb-tool-tip,
+.pf-reduce-motion .pf-orb-root.has-popover .pf-orb-tool-tip,
+.pf-reduce-motion .pf-orb-tool-circle,
 .pf-reduce-motion .pf-orb-hover-peek,
 .pf-reduce-motion .pf-orb-halo-arc,
 .pf-reduce-motion .pf-orb-icon {
@@ -23209,11 +23343,18 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 @media (prefers-reduced-motion: reduce) {
   .pf-orb-halo-idle,
   .pf-orb-root.is-complete-ripple .pf-orb-ripple,
-  .pf-orb-root.is-indeterminate .pf-orb-halo-arc {
+  .pf-orb-root.is-indeterminate .pf-orb-halo-arc,
+  .pf-orb-popover {
     animation: none;
   }
 
-  .pf-orb-tool-btn,
+  .pf-orb-root button.pf-orb-tool-btn,
+  .pf-orb-root.is-open button.pf-orb-tool-btn,
+  .pf-orb-root:not(.is-open) button.pf-orb-tool-btn,
+  .pf-orb-tool-tip,
+  .pf-orb-root.is-open .pf-orb-tool-tip,
+  .pf-orb-root.has-popover .pf-orb-tool-tip,
+  .pf-orb-tool-circle,
   .pf-orb-hover-peek,
   .pf-orb-halo-arc,
   .pf-orb-icon {
@@ -23608,8 +23749,39 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   justify-content: flex-start;
 }
 
-.pf-settings-scope .pf-set-row.is-key-row .pf-set-row-ctrl {
+.pf-settings-scope .pf-set-row.is-key-row .pf-set-row-ctrl,
+.pf-settings-scope .pf-set-row.is-path-row .pf-set-row-ctrl {
   flex-wrap: nowrap;
+}
+
+.pf-settings-scope .pf-set-row.is-path-row .pf-set-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pf-settings-scope .pf-set-row.is-wide-input-row .pf-set-row-ctrl {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.pf-settings-scope .pf-set-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.pf-settings-scope .pf-set-input-wrap .pf-set-input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.pf-settings-scope .pf-set-inline-status.is-copy-note {
+  white-space: normal;
+  align-items: flex-start;
+  margin-top: 2px;
 }
 
 /* ── Inline Status Slot (aria-live, zero double-toast) ── */
@@ -23651,9 +23823,10 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   box-sizing: border-box;
 }
 
-.pf-settings-scope .pf-set-seg-btn {
+.pf-settings-scope button.pf-set-seg-btn {
   appearance: none;
   height: 24px;
+  min-height: 0;
   border: none;
   background: transparent;
   box-shadow: none;
@@ -23670,12 +23843,15 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
     color 120ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.pf-settings-scope .pf-set-seg-btn:hover {
+.pf-settings-scope button.pf-set-seg-btn:hover,
+.pf-settings-scope button.pf-set-seg-btn:focus-visible {
   color: var(--pf-text, var(--text-normal));
+  background: transparent;
+  box-shadow: none;
 }
 
-.pf-settings-scope .pf-set-seg-btn.is-active,
-.pf-settings-scope .pf-set-seg-btn[aria-pressed="true"] {
+.pf-settings-scope button.pf-set-seg-btn.is-active,
+.pf-settings-scope button.pf-set-seg-btn[aria-pressed="true"] {
   background: var(--pf-set-ctrl-bg);
   color: var(--pf-text, var(--text-normal));
   font-weight: 600;
@@ -23717,9 +23893,10 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   border-color: var(--pf-accent, #5b4bd6);
 }
 
-.pf-settings-scope .pf-set-btn {
+.pf-settings-scope button.pf-set-btn {
   appearance: none;
   height: 30px;
+  min-height: 0;
   padding: 0 12px;
   border-radius: 6px;
   border: 1px solid var(--pf-set-group-border);
@@ -23735,36 +23912,46 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
     border-color 100ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.pf-settings-scope .pf-set-btn:hover:not(:disabled) {
+.pf-settings-scope button.pf-set-btn:hover:not(:disabled),
+.pf-settings-scope button.pf-set-btn:focus-visible:not(:disabled) {
   background: var(--pf-elevated, var(--background-modifier-hover));
   border-color: var(--pf-border-strong, rgba(128, 128, 128, 0.35));
+  box-shadow: none;
 }
 
-.pf-settings-scope .pf-set-btn:disabled {
+.pf-settings-scope button.pf-set-btn:disabled {
   opacity: 0.55;
   cursor: default;
 }
 
-.pf-settings-scope .pf-set-btn.is-primary {
+.pf-settings-scope button.pf-set-btn.is-primary {
   background: var(--pf-accent, #5b4bd6);
   border-color: var(--pf-accent, #5b4bd6);
   color: var(--pf-accent-fg, #ffffff);
+  box-shadow: none;
 }
 
-.pf-settings-scope .pf-set-btn.is-primary:hover:not(:disabled) {
+.pf-settings-scope button.pf-set-btn.is-primary:hover:not(:disabled) {
   filter: brightness(1.06);
+  background: var(--pf-accent, #5b4bd6);
+  box-shadow: none;
 }
 
-.pf-settings-scope .pf-set-btn.is-ghost {
-  border-color: transparent;
+.pf-settings-scope button.pf-set-btn.is-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-color: var(--pf-set-divider);
   background: transparent;
+  box-shadow: none;
   color: var(--pf-text-muted, var(--text-muted));
-  padding: 0 8px;
+  padding: 0 10px;
 }
 
-.pf-settings-scope .pf-set-btn.is-ghost:hover:not(:disabled) {
+.pf-settings-scope button.pf-set-btn.is-ghost:hover:not(:disabled) {
   color: var(--pf-text, var(--text-normal));
   background: var(--pf-set-strip-bg);
+  box-shadow: none;
 }
 
 /* ── Minimal Preset Chips & Swatches ── */
@@ -23776,11 +23963,13 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   flex-wrap: wrap;
 }
 
-.pf-settings-scope .pf-set-chip {
+.pf-settings-scope button.pf-set-chip {
   appearance: none;
   height: 24px;
+  min-height: 0;
   border: 1px solid var(--pf-set-group-border);
   background: var(--pf-set-ctrl-bg);
+  box-shadow: none;
   color: var(--pf-text-muted, var(--text-muted));
   font-size: 12px;
   padding: 0 10px;
@@ -23788,11 +23977,13 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   cursor: pointer;
 }
 
-.pf-settings-scope .pf-set-chip.is-active,
-.pf-settings-scope .pf-set-chip:hover {
+.pf-settings-scope button.pf-set-chip.is-active,
+.pf-settings-scope button.pf-set-chip:hover,
+.pf-settings-scope button.pf-set-chip:focus-visible {
   color: var(--pf-text, var(--text-normal));
   border-color: var(--pf-accent, #5b4bd6);
   background: var(--pf-accent-soft, rgba(91, 75, 214, 0.1));
+  box-shadow: none;
 }
 
 .pf-settings-scope .pf-set-swatches {
@@ -23875,7 +24066,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-settings-scope .pf-set-disclosure-body {
-  padding: 0 0 6px;
+  padding: 0 0 10px;
 }
 
 .pf-settings-scope .pf-set-disclosure-body > .pf-set-row {
@@ -24190,10 +24381,13 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   border: 1px solid var(--pf-border-subtle, var(--background-modifier-border));
 }
 
-.pf-trans-mode-btn {
+.pf-trans-mode-toggle button.pf-trans-mode-btn {
   appearance: none;
+  height: auto;
+  min-height: 0;
   border: 0;
   background: transparent;
+  box-shadow: none;
   color: var(--pf-text-muted, var(--text-muted));
   font-size: 12px;
   font-weight: 500;
@@ -24207,11 +24401,14 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
     color 120ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.pf-trans-mode-btn:hover {
+.pf-trans-mode-toggle button.pf-trans-mode-btn:hover,
+.pf-trans-mode-toggle button.pf-trans-mode-btn:focus-visible {
   color: var(--pf-text, var(--text-normal));
+  background: transparent;
+  box-shadow: none;
 }
 
-.pf-trans-mode-btn.is-active {
+.pf-trans-mode-toggle button.pf-trans-mode-btn.is-active {
   background: var(--pf-canvas, var(--background-primary));
   color: var(--pf-accent, var(--interactive-accent));
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
@@ -24229,12 +24426,15 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-trans-overlay-block {
   position: absolute;
   box-sizing: border-box;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   padding: 2px 3px;
   line-height: 1.32;
-  color: var(--pf-text, #14151a);
-  background: var(--pf-canvas, rgba(255, 255, 255, 0.96));
+  color: var(--pf-text, var(--text-normal, #14151a));
+  background: var(--pf-canvas, var(--background-primary, #ffffff));
   border-radius: 2px;
+  box-shadow: 0 0 0 1px var(--pf-border-subtle, transparent);
   pointer-events: auto;
   cursor: default;
   transition:
@@ -24425,10 +24625,13 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   gap: 4px;
 }
 
-.pf-companion-lens-chip {
+.pf-companion-lens-chips button.pf-companion-lens-chip {
   appearance: none;
+  height: auto;
+  min-height: 0;
   border: 0;
   background: transparent;
+  box-shadow: none;
   color: var(--pf-text-muted, var(--text-muted));
   font-size: 12px;
   font-weight: 500;
@@ -24446,15 +24649,18 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
     color 120ms ease;
 }
 
-.pf-companion-lens-chip:hover {
+.pf-companion-lens-chips button.pf-companion-lens-chip:hover,
+.pf-companion-lens-chips button.pf-companion-lens-chip:focus-visible {
   background: var(--pf-elevated, var(--background-modifier-hover));
   color: var(--pf-text, var(--text-normal));
+  box-shadow: none;
 }
 
-.pf-companion-lens-chip.is-active {
+.pf-companion-lens-chips button.pf-companion-lens-chip.is-active {
   background: var(--pf-accent-soft, rgba(124, 92, 255, 0.12));
   color: var(--pf-accent, #7c5cff);
   font-weight: 600;
+  box-shadow: none;
 }
 
 .pf-companion-lens-count {
@@ -24612,10 +24818,13 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   pointer-events: auto;
 }
 
-.pf-companion-ann-action-btn {
+.pf-companion-ann-actions button.pf-companion-ann-action-btn {
   appearance: none;
+  height: auto;
+  min-height: 0;
   border: 0;
   background: transparent;
+  box-shadow: none;
   color: var(--pf-text-muted, var(--text-muted));
   font-size: 11px;
   padding: 2px 5px;
@@ -24623,21 +24832,26 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   cursor: pointer;
 }
 
-.pf-companion-ann-action-btn:hover {
+.pf-companion-ann-actions button.pf-companion-ann-action-btn:hover,
+.pf-companion-ann-actions button.pf-companion-ann-action-btn:focus-visible {
   background: var(--pf-canvas, var(--background-primary));
   color: var(--pf-accent, #7c5cff);
+  box-shadow: none;
 }
 
 /* ── Companion Outline Lens: Active-Page Highlight Dot ── */
-.pf-companion-outline-row {
+.pf-companion-lens-panel button.pf-companion-outline-row {
   display: flex;
   align-items: center;
   gap: 6px;
   width: 100%;
+  height: auto;
+  min-height: 0;
   appearance: none;
   border: 0;
   border-left: 2px solid transparent;
   background: transparent;
+  box-shadow: none;
   text-align: left;
   padding: 5px 6px;
   font-size: 12.5px;
@@ -24647,15 +24861,18 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   border-radius: 4px;
 }
 
-.pf-companion-outline-row:hover {
+.pf-companion-lens-panel button.pf-companion-outline-row:hover,
+.pf-companion-lens-panel button.pf-companion-outline-row:focus-visible {
   background: var(--pf-elevated, var(--background-modifier-hover));
   color: var(--pf-text, var(--text-normal));
+  box-shadow: none;
 }
 
-.pf-companion-outline-row.is-active-page {
+.pf-companion-lens-panel button.pf-companion-outline-row.is-active-page {
   border-left-color: var(--pf-accent, #7c5cff);
   color: var(--pf-text, var(--text-normal));
   font-weight: 500;
+  box-shadow: none;
 }
 
 .pf-companion-outline-dot {

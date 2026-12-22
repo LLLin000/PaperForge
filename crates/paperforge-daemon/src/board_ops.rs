@@ -1178,6 +1178,89 @@ pub(crate) fn finalize_ocr_asset_summary_probe(
     )
 }
 
+/// Read-only unit counts from the standalone `paperforge-embed` SQLite DB
+/// (`<engine_dir>/indexes/embed.db`, table `units`).
+/// Returns `(body_counts_by_doc_id, object_counts_by_doc_id)`.
+pub(crate) fn load_embed_db_unit_counts(
+    embed_db_path: &Path,
+) -> (HashMap<String, i64>, HashMap<String, i64>) {
+    let mut body = HashMap::new();
+    let mut obj = HashMap::new();
+    if !embed_db_path.is_file() {
+        return (body, obj);
+    }
+    let Some(conn) = open_readonly_db(embed_db_path) else {
+        return (body, obj);
+    };
+    if !table_exists(&conn, "units") {
+        return (body, obj);
+    }
+    let sql = "SELECT doc_id, lower(COALESCE(kind, 'body')), COUNT(DISTINCT unit_id) \
+               FROM units \
+               WHERE unit_id <> '' AND doc_id <> '' AND vector IS NOT NULL AND dim > 0 \
+               GROUP BY doc_id, lower(COALESCE(kind, 'body'))";
+    if let Ok(mut st) = conn.prepare(sql) {
+        if let Ok(rows) = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, i64>(2).unwrap_or(0),
+            ))
+        }) {
+            for (doc_id, kind, cnt) in rows.flatten() {
+                if cnt <= 0 {
+                    continue;
+                }
+                if kind == "object" {
+                    *obj.entry(doc_id).or_insert(0) += cnt;
+                } else {
+                    *body.entry(doc_id).or_insert(0) += cnt;
+                }
+            }
+        }
+    }
+    (body, obj)
+}
+
+/// Read-only per-paper `(body_units, object_units)` counts from `embed.db`.
+pub(crate) fn load_embed_db_unit_counts_for_paper(
+    embed_db_path: &Path,
+    paper_key: &str,
+) -> (i64, i64) {
+    if paper_key.trim().is_empty() || !embed_db_path.is_file() {
+        return (0, 0);
+    }
+    let Some(conn) = open_readonly_db(embed_db_path) else {
+        return (0, 0);
+    };
+    if !table_exists(&conn, "units") {
+        return (0, 0);
+    }
+    let mut body = 0i64;
+    let mut obj = 0i64;
+    let sql = "SELECT lower(COALESCE(kind, 'body')), COUNT(DISTINCT unit_id) \
+               FROM units \
+               WHERE doc_id = ?1 AND unit_id <> '' AND vector IS NOT NULL AND dim > 0 \
+               GROUP BY lower(COALESCE(kind, 'body'))";
+    if let Ok(mut st) = conn.prepare(sql) {
+        if let Ok(rows) = st.query_map([paper_key], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, i64>(1).unwrap_or(0),
+            ))
+        }) {
+            for (kind, cnt) in rows.flatten() {
+                if kind == "object" {
+                    obj += cnt;
+                } else {
+                    body += cnt;
+                }
+            }
+        }
+    }
+    (body, obj)
+}
+
 pub(crate) fn check_substrate_compatible(conn: &Connection, vault_doc: &Map<String, Value>) -> (bool, String) {
     let mut stored_model = String::new();
     let mut stored_endpoint = String::new();
@@ -1539,22 +1622,38 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                 "unverified"
             };
 
+            let legacy_vec_meta_count = vector_metadata_count;
+            let (embed_body_cnt, embed_obj_cnt) = load_embed_db_unit_counts_for_paper(
+                &engine_dir.join("indexes").join("embed.db"),
+                &zotero_key,
+            );
+            let used_embed_db =
+                legacy_vec_meta_count == 0 && (embed_body_cnt > 0 || embed_obj_cnt > 0);
+            if used_embed_db {
+                vector_metadata_count += embed_body_cnt + embed_obj_cnt;
+                valid_body_cnt = embed_body_cnt;
+                valid_obj_cnt = embed_obj_cnt;
+            }
             let (sub_ok, fallback_vec_id) = check_substrate_compatible(&conn, &loaded.doc);
+            let effective_sub_ok = sub_ok || used_embed_db;
             vector_identity = if !lin_emb.is_empty() { lin_emb } else { fallback_vec_id };
             index_generation = if !ret_identity.is_empty() {
                 ret_identity
             } else {
                 manifest_ocr_hash.clone()
             };
-            if sub_ok && !lineage_stale {
+            if effective_sub_ok && !lineage_stale {
                 valid_body_units = valid_body_cnt;
                 valid_object_units = valid_obj_cnt;
                 valid_vector_count = valid_body_units + valid_object_units;
                 // Caption-only papers (no body units, but object units) are body-ready by vacuity.
                 body_semantic_ready = (body_units_count > 0 && valid_body_units >= body_units_count)
-                    || (body_units_count == 0 && object_units_count > 0);
-                object_semantic_ready = object_units_count == 0 || valid_object_units >= object_units_count;
-                semantic_ready = body_semantic_ready && object_semantic_ready;
+                    || (body_units_count == 0 && object_units_count > 0)
+                    || (used_embed_db && valid_body_units > 0 && body_units_count == 0);
+                object_semantic_ready =
+                    object_units_count == 0 || valid_object_units >= object_units_count;
+                semantic_ready =
+                    (body_semantic_ready && object_semantic_ready) || (used_embed_db && valid_vector_count > 0 && valid_body_units >= body_units_count);
             }
         }
     }
@@ -4297,6 +4396,50 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("UNIQUE_LEGACY_SENTENCE_OK"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_embed_db_unit_counts_reads_standalone_units_table() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-embed-counts-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let db = tmp.join("embed.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE units (
+                rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+                unit_id TEXT NOT NULL UNIQUE,
+                doc_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                text TEXT NOT NULL DEFAULT '',
+                fts_text TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT '',
+                vector BLOB,
+                dim INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO units (unit_id, doc_id, kind, vector, dim) VALUES
+                ('K1:b1', 'K1', 'body', X'01020304', 4),
+                ('K1:b2', 'K1', 'body', X'01020304', 4),
+                ('K1:o1', 'K1', 'object', X'01020304', 4),
+                ('K1:empty', 'K1', 'body', NULL, 0),
+                ('K2:b1', 'K2', 'body', X'01020304', 4);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let (body, obj) = load_embed_db_unit_counts(&db);
+        assert_eq!(body.get("K1").copied(), Some(2));
+        assert_eq!(obj.get("K1").copied(), Some(1));
+        assert_eq!(body.get("K2").copied(), Some(1));
+        assert_eq!(load_embed_db_unit_counts_for_paper(&db, "K1"), (2, 1));
+        assert_eq!(load_embed_db_unit_counts_for_paper(&db, "MISSING"), (0, 0));
 
         let _ = fs::remove_dir_all(&tmp);
     }

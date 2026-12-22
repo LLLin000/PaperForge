@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS, createUnknownEnvelope } from "../src/constants";
 import { setLanguage } from "../src/i18n";
 import { PaperForgeSettingTab } from "../src/settings";
+import * as managedRuntime from "../src/services/managed-runtime";
 import { V21_SETTINGS_TABS } from "../src/settings-v21-layout";
 
 function ensureDomHelpers(): void {
@@ -550,6 +551,127 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     const css = fs.readFileSync(cssPath, "utf-8");
     expect(css).toContain(".pf-set-kernel-strip");
     expect(css).toContain(".pf-set-row");
+    expect(css).toContain(".pf-orb-root.has-popover .pf-orb-tool-tip");
+    expect(css).toContain("right: 54px;");
     expect(css).not.toMatch(/!important/i);
+  });
+
+  it("QA S1/S2/S4/S5/S6: key head stays above desc, base URL stacks above presets, Zotero path is stacked, Agent hint sits in copy", () => {
+    // S1 + S2 (OCR & remote Embed)
+    const ocr = makeHarness({
+      settings: {
+        ocr_provider: "paddleocr",
+        local_embedding_enabled: false,
+        vector_db_provider_type: "openai_sdk",
+      },
+    });
+    ocr.tab.activeTab = "ocr_embed";
+    ocr.tab.display();
+    for (const prefix of ["v21-ocr-key-row", "v21-embed-key-row"]) {
+      const copy = ocr.root.querySelector(
+        `[data-pf-testid="${prefix}"] .pf-set-row-copy`
+      )!;
+      expect(
+        copy.firstElementChild?.classList.contains("pf-set-key-head")
+      ).toBe(true);
+      expect(copy.children[1]?.classList.contains("pf-set-row-desc")).toBe(
+        true
+      );
+      expect(
+        copy.querySelector(".pf-set-key-head .pf-set-row-label")
+      ).not.toBeNull();
+    }
+    const baseRow = ocr.root.querySelector(
+      '[data-pf-testid="v21-embed-remote-base-row"]'
+    )!;
+    expect(baseRow.classList.contains("is-wide-input-row")).toBe(true);
+    const baseCtrl = baseRow.querySelector(".pf-set-row-ctrl")!;
+    expect(
+      baseCtrl.firstElementChild?.classList.contains("pf-set-input-wrap")
+    ).toBe(true);
+    expect(baseCtrl.children[1]?.classList.contains("pf-set-chips")).toBe(true);
+
+    // S1 (Zotero EasyScholar) + S5 (Zotero data dir stacked full-width)
+    const zot = makeHarness({ settings: { journal_metrics_mode: "auto" } });
+    zot.tab.activeTab = "zotero";
+    zot.tab.display();
+    const easyCopy = zot.root.querySelector(
+      '[data-pf-testid="v21-easyscholar-key-row"] .pf-set-row-copy'
+    )!;
+    expect(
+      easyCopy.firstElementChild?.classList.contains("pf-set-key-head")
+    ).toBe(true);
+    const dirRow = zot.root.querySelector('[data-pf-field="zotero_data_dir"]')!;
+    expect(dirRow.classList.contains("is-stacked")).toBe(true);
+    expect(dirRow.classList.contains("is-path-row")).toBe(true);
+
+    // S1 (Reading & Trans key)
+    const tr = makeHarness();
+    tr.tab.activeTab = "reading_trans";
+    tr.tab.display();
+    const trCopy = tr.root.querySelector(
+      '[data-pf-testid="v21-trans-key-row"] .pf-set-row-copy'
+    )!;
+    expect(
+      trCopy.firstElementChild?.classList.contains("pf-set-key-head")
+    ).toBe(true);
+
+    // S4 (Agent platform hint lives in left copy, not right ctrl)
+    const ks = makeHarness();
+    ks.tab.activeTab = "kernel_storage";
+    ks.tab.display();
+    const agRow = ks.root.querySelector('[data-pf-field="agent_platform"]')!;
+    expect(
+      agRow.querySelector(".pf-set-row-copy .pf-set-inline-status.is-copy-note")
+    ).not.toBeNull();
+    expect(
+      agRow.querySelector(".pf-set-row-ctrl .pf-set-inline-status")
+    ).toBeNull();
+  });
+
+  it("QA S3: zero-Python Rust mode Overview reflects live kernel.state without engine_not_installed or detection_failed", async () => {
+    const ptrSpy = vi
+      .spyOn(managedRuntime, "readRuntimePointer")
+      .mockReturnValue(null);
+    const cmdSpy = vi
+      .spyOn(managedRuntime, "resolveRuntimeCommand")
+      .mockReturnValue(null);
+    try {
+      const { tab, root } = makeHarness({
+        settings: { zotero_data_dir: "D:/zotero" },
+        client: {
+          hasDaemonRpc: () => true,
+          kernelState: vi.fn(async () => ({
+            config_state: { status: "ok" },
+            recommended_action: "none",
+            engine_capabilities: {
+              daemon: { available: true, version: "2.0.44" },
+              python_optional: { available: false, required: false },
+              zotero: { available: true },
+              ocr_rs: { available: true },
+              embed: { available: true, running: true },
+              trans: { available: true },
+              fetch: { available: true },
+            },
+          })),
+        },
+      });
+      tab.activeTab = "overview";
+      tab.display();
+
+      await vi.waitFor(() => {
+        const hero = root.querySelector<HTMLElement>("[data-pf-decision]");
+        expect(hero).not.toBeNull();
+        expect(hero?.getAttribute("data-pf-decision")).not.toBe(
+          "engine_not_installed"
+        );
+        expect(root.textContent).toContain("Rust 内核 v2.0.44");
+        expect(root.textContent).not.toContain("检测响应无效");
+        expect(root.textContent).not.toContain("本地计算引擎尚未安装");
+      });
+    } finally {
+      ptrSpy.mockRestore();
+      cmdSpy.mockRestore();
+    }
   });
 });

@@ -494,7 +494,7 @@ pub type PushSink = Arc<dyn Fn(Value) + Send + Sync>;
 #[derive(Clone)]
 struct CachedBaseSnapshot {
     vault_key: String,
-    fingerprint: (i64, u64, u64, u64, u64, u64, u64),
+    fingerprint: (i64, u64, u64, u64, u64, u64, u64, u64, u64),
     verify_epoch: u64,
     payload: (i32, String, String),
     last_access: Instant,

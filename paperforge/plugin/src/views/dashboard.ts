@@ -506,6 +506,15 @@ export class PaperForgeStatusView extends ItemView {
     const root = this.containerEl;
     root.empty();
     root.addClass("paperforge-status-panel");
+    try {
+      (
+        this.app?.workspace as unknown as {
+          trigger?: (ev: string, payload?: unknown) => void;
+        }
+      )?.trigger?.("paperforge:companion-opened", { mode: "open" });
+    } catch {
+      // Non-fatal in minimal mock workspaces
+    }
     const header = root.createEl("div", {
       cls: "paperforge-header nav-header",
     });
@@ -2301,6 +2310,18 @@ export class PaperForgeStatusView extends ItemView {
     });
     this._hideFigureZoomPeek();
     this._companionPaperViewEl = view;
+    try {
+      (
+        this.app?.workspace as unknown as {
+          trigger?: (ev: string, payload?: unknown) => void;
+        }
+      )?.trigger?.("paperforge:companion-opened", {
+        mode: "paper",
+        paperKey: key,
+      });
+    } catch {
+      // Non-fatal in minimal mock workspaces
+    }
     if (
       this._companionTransMode === "side_by_side" &&
       !this._companionYieldOverridden

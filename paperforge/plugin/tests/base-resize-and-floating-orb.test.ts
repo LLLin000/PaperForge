@@ -20,6 +20,7 @@ vi.mock("obsidian", () => ({
 
 import {
   PaperForgeBasesView,
+  patchBaseColumnSizeYaml,
   type PaperForgeBasesHost,
 } from "../src/views/paperforge-base-view";
 import {
@@ -633,6 +634,224 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
 
     orb.destroy();
   });
+
+  it("QA O1/O2: forwards zotero_data_dir, retries after empty cold load, and switches fetch -> search popover cleanly", async () => {
+    vi.useRealTimers();
+    const nativeFetchStatus = vi.fn().mockResolvedValue({
+      available: true,
+      chrome_session_ready: false,
+    });
+    const nativeZoteroCollections = vi
+      .fn()
+      .mockResolvedValueOnce({
+        found: false,
+        snapshot_mode: "lock_free_ro",
+        zotero_data_dir: "",
+        total_papers: 0,
+        count: 0,
+        collections: [],
+      })
+      .mockResolvedValueOnce({
+        found: true,
+        snapshot_mode: "lock_free_ro",
+        zotero_data_dir: "D:/custom-zotero",
+        total_papers: 12,
+        count: 2,
+        collections: [
+          {
+            key: "C1",
+            name: "MRI 组学",
+            path: "MRI 组学",
+            direct_item_count: 5,
+            item_count: 5,
+            top_level: true,
+          },
+          {
+            key: "C2",
+            name: "宫颈癌",
+            path: "宫颈癌",
+            direct_item_count: 7,
+            item_count: 7,
+            top_level: true,
+          },
+        ],
+      });
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getZoteroDataDir: () => "D:/custom-zotero",
+      getClient: () =>
+        ({
+          nativeFetchStatus,
+          nativeZoteroCollections,
+          nativeEmbedSearch: vi.fn().mockResolvedValue({
+            query: "mri",
+            mode: "hybrid",
+            expanded_variants: [],
+            hits: [],
+          }),
+        }) as unknown as PaperForgeClient,
+    });
+
+    // First open gets empty collections -> must NOT latch _fetchMetaLoaded
+    orb.openPopover("fetch");
+    await vi.waitFor(() => {
+      expect(nativeZoteroCollections).toHaveBeenCalledTimes(1);
+      expect(nativeZoteroCollections).toHaveBeenCalledWith("D:/custom-zotero");
+      expect(
+        orb
+          .getElement()
+          .querySelector('[data-pf-testid="floating-orb-chrome-status"]')
+          ?.textContent
+      ).toContain("Chrome 需登录");
+    });
+    expect(orb.getElement().classList.contains("has-popover")).toBe(true);
+
+    // Switch directly from fetch popover to search popover via fan-out button
+    orb
+      .getElement()
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-tool-search"]'
+      )!
+      .click();
+    expect(orb.getActivePopover()).toBe("search");
+    expect(
+      orb
+        .getElement()
+        .querySelector('[data-pf-testid="floating-orb-search-popover"]')
+    ).not.toBeNull();
+
+    // Re-open fetch -> retries and loads live Zotero collections
+    orb.openPopover("fetch");
+    await vi.waitFor(() => {
+      expect(nativeZoteroCollections).toHaveBeenCalledTimes(2);
+      const sel = orb
+        .getElement()
+        .querySelector<HTMLSelectElement>(
+          '[data-pf-testid="floating-orb-fetch-collection"]'
+        )!;
+      expect(sel.textContent).toContain("MRI 组学");
+      expect(sel.textContent).toContain("宫颈癌");
+    });
+
+    orb.closePopover();
+    expect(orb.getElement().classList.contains("has-popover")).toBe(false);
+    orb.destroy();
+  });
+
+  it("CSS contract: custom PaperForge button selectors beat Obsidian button:not(.clickable-icon) (0,1,1) and reset box-shadow", () => {
+    const fs = require("fs");
+    const path = require("path");
+    const css: string = fs.readFileSync(
+      path.resolve(__dirname, "../styles.css"),
+      "utf-8"
+    );
+    expect(css).not.toMatch(/!important/i);
+    for (const sel of [
+      ".pf-orb-root button.pf-orb-btn",
+      ".pf-orb-root button.pf-orb-tool-btn",
+      ".pf-orb-root button.pf-orb-fetch-submit",
+      ".pf-orb-root button.pf-orb-inline-link",
+      ".pf-orb-root button.pf-orb-search-hit",
+      ".pf-settings-scope button.pf-set-seg-btn",
+      ".pf-settings-scope button.pf-set-btn",
+      ".pf-settings-scope button.pf-set-chip",
+      ".pf-trans-mode-toggle button.pf-trans-mode-btn",
+      ".pf-companion-lens-chips button.pf-companion-lens-chip",
+      ".pf-companion-ann-actions button.pf-companion-ann-action-btn",
+      ".pf-companion-lens-panel button.pf-companion-outline-row",
+      ".pf-base-view-root button.pf-base-filter-pill",
+      ".pf-base-view-root button.pf-base-load-more-btn",
+      ".pf-base-table button.pf-base-inline-edit-btn",
+    ]) {
+      expect(css).toContain(sel);
+    }
+    const toolBtnMatch = css.match(
+      /\.pf-orb-root button\.pf-orb-tool-btn\s*\{([^}]*)\}/
+    );
+    expect(toolBtnMatch).not.toBeNull();
+    expect(toolBtnMatch![1]).toContain("box-shadow: none");
+    expect(toolBtnMatch![1]).toContain("background-color: transparent");
+    expect(toolBtnMatch![1]).toContain("height: auto");
+    expect(toolBtnMatch![1]).toContain("border-radius: 0");
+    // Silky liquid motion contracts
+    expect(css).toContain("@keyframes pf-orb-popover-in");
+    expect(css).toContain(".pf-orb-root:not(.is-open) button.pf-orb-tool-btn");
+    expect(css).toContain("var(--pf-orb-stagger-max");
+    expect(css).toContain(".pf-orb-root.is-open .pf-orb-tool-tip");
+    expect(css).toContain(".pf-orb-tool-btn:hover .pf-orb-tool-circle");
+    expect(css).toContain(".pf-orb-tool-btn:active .pf-orb-tool-circle");
+  });
+
+  it("preserves exact fan-out button DOM node identity across openMenu/closeMenu/openPopover/closePopover", () => {
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getClient: () =>
+        ({
+          nativeFetchStatus: vi.fn().mockResolvedValue({
+            available: true,
+            chrome_session_ready: true,
+          }),
+          nativeZoteroCollections: vi.fn().mockResolvedValue({
+            found: true,
+            snapshot_mode: "lock_free_ro",
+            zotero_data_dir: "",
+            total_papers: 0,
+            count: 0,
+            collections: [],
+          }),
+        }) as unknown as PaperForgeClient,
+    });
+    const root = orb.getElement();
+    const initialButtons = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+    );
+    expect(initialButtons.length).toBe(3);
+    expect(
+      initialButtons[0].style.getPropertyValue("--pf-orb-stagger-max")
+    ).toBe("2");
+
+    orb.openMenu();
+    const openButtons = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+    );
+    expect(openButtons.length).toBe(3);
+    openButtons.forEach((btn, i) => {
+      expect(btn).toBe(initialButtons[i]);
+    });
+
+    orb.openPopover("fetch");
+    const fetchButtons = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+    );
+    fetchButtons.forEach((btn, i) => {
+      expect(btn).toBe(initialButtons[i]);
+    });
+    expect(
+      root
+        .querySelector('[data-pf-testid="floating-orb-tool-fetch"]')!
+        .classList.contains("is-active")
+    ).toBe(true);
+
+    orb.closePopover();
+    expect(
+      root
+        .querySelector('[data-pf-testid="floating-orb-tool-fetch"]')!
+        .classList.contains("is-active")
+    ).toBe(false);
+
+    orb.closeMenu();
+    const closedButtons = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+    );
+    expect(closedButtons.length).toBe(3);
+    closedButtons.forEach((btn, i) => {
+      expect(btn).toBe(initialButtons[i]);
+    });
+
+    orb.destroy();
+  });
 });
 
 describe("PaperForgeClient — native.trans.* & native.fetch.* companion RPCs", () => {
@@ -776,5 +995,145 @@ describe("PaperForgeClient — native.trans.* & native.fetch.* companion RPCs", 
     await expect(
       badJson.client.nativeFetchRun("10.1000/test")
     ).resolves.toBeNull();
+  });
+});
+
+describe("R3 regression: Base raw file filtering & columnSize YAML persistence", () => {
+  it("excludes raw .pdf, .jsonl, and unkeyed sidecar notes while keeping real papers", () => {
+    const container = dom.window.document.createElement("div");
+    const snapshot: BaseTableSnapshotDto = {
+      seq: 1,
+      updated_at: "2026-12-22T00:00:00Z",
+      rows: {
+        K1: {
+          zotero_key: "K1",
+          title: "AlphaFold",
+          first_author: "Jumper",
+          year: "2021",
+          journal: "Nature",
+          impact_factor: "60",
+          domain: "AI",
+          has_pdf: true,
+          do_ocr: false,
+          analyze: false,
+          ocr_status: "done",
+          deep_reading_status: "pending",
+          main_note_path: "Lit/AI/K1/AlphaFold.md",
+          user_ann_count: 0,
+          agent_ann_count: 0,
+          memory_facet_count: 0,
+          memory_updated_at: "",
+          needs_diagnostic: false,
+        },
+      },
+    };
+    const host: PaperForgeBasesHost = {
+      app: {
+        workspace: {
+          on: () => ({}),
+          offref: vi.fn(),
+          openLinkText: vi.fn().mockResolvedValue(undefined),
+        },
+      } as any,
+      getClient: () => ({}) as any,
+      getBaseSnapshotCache: () => snapshot,
+      refreshBaseSnapshot: vi.fn().mockResolvedValue(snapshot),
+      isOcrRunningForKey: () => false,
+      openPaperPdf: vi.fn().mockResolvedValue(undefined),
+      requestOcrRun: vi.fn().mockResolvedValue(undefined),
+      triggerManualSync: vi.fn(),
+      openOcrDiagnostic: vi.fn(),
+    };
+    const view = new PaperForgeBasesView({} as any, container, host);
+    (view as any).config = {
+      get: () => undefined,
+      set: vi.fn(),
+      getOrder: () => ["note.title", "note.year"],
+      getDisplayName: (id: string) => id,
+    };
+    (view as any).data = {
+      data: [
+        {
+          file: {
+            path: "Lit/AI/K1/AlphaFold.md",
+            basename: "AlphaFold",
+            extension: "md",
+          },
+          getValue: (p: string) =>
+            p === "note.zotero_key"
+              ? { data: "K1", toString: () => "K1" }
+              : null,
+        },
+        {
+          file: {
+            path: "Lit/AI/K1/af2_full.pdf",
+            basename: "af2_full",
+            extension: "pdf",
+          },
+          getValue: () => null,
+        },
+        {
+          file: {
+            path: "Lit/AI/K1/annotations.md",
+            basename: "annotations",
+            extension: "md",
+          },
+          getValue: () => null,
+        },
+        {
+          file: {
+            path: "Lit/AI/K1/annotations.jsonl",
+            basename: "annotations",
+            extension: "jsonl",
+          },
+          getValue: () => null,
+        },
+      ],
+    };
+    view.onload();
+    view.onDataUpdated();
+
+    const rows = container.querySelectorAll("tbody tr.pf-base-row");
+    expect(rows).toHaveLength(1);
+    expect(container.textContent).toContain("AlphaFold");
+    expect(container.textContent).not.toContain("af2_full");
+    expect(container.textContent).not.toContain("annotations.jsonl");
+    view.onunload();
+  });
+
+  it("patches columnSize YAML in the matching view idempotently while preserving filters", () => {
+    const src = [
+      "filters:",
+      "  and:",
+      '    - file.inFolder("Literature")',
+      '    - file.ext == "md"',
+      "views:",
+      "  - type: paperforge-table",
+      '    name: "文献库"',
+      "    order:",
+      "      - note.title",
+      "      - note.year",
+      "  - type: table",
+      '    name: "其他视图"',
+    ].join("\n");
+    const updated = patchBaseColumnSizeYaml(src, "文献库", {
+      "note.year": 178,
+      "note.title": 300,
+    });
+    expect(updated).toContain('    - file.ext == "md"');
+    expect(updated).toContain("    columnSize:");
+    expect(updated).toContain("      note.title: 300");
+    expect(updated).toContain("      note.year: 178");
+    expect(updated).toContain('    name: "其他视图"');
+    // Idempotent second call returns identical string
+    expect(
+      patchBaseColumnSizeYaml(updated, "文献库", {
+        "note.title": 300,
+        "note.year": 178,
+      })
+    ).toBe(updated);
+    // Clearing columnSize removes the block cleanly
+    const cleared = patchBaseColumnSizeYaml(updated, "文献库", {});
+    expect(cleared).not.toContain("columnSize:");
   });
 });

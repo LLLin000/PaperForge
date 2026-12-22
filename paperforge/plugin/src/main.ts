@@ -2818,7 +2818,10 @@ export default class PaperForgePlugin extends Plugin {
       onLayoutReady?: (cb: () => void) => void;
     };
     if (typeof ws?.onLayoutReady === "function") {
-      ws.onLayoutReady(scheduleDeferredStartup);
+      ws.onLayoutReady(() => {
+        this._mountFloatingOrb();
+        scheduleDeferredStartup();
+      });
     } else {
       scheduleDeferredStartup();
     }
@@ -5174,6 +5177,9 @@ export default class PaperForgePlugin extends Plugin {
     tasks?: ActiveBackgroundTask[],
     alerts?: Array<{ level: string }>
   ): void {
+    if (!this._floatingOrb || !this._floatingOrb.getElement()?.isConnected) {
+      this._mountFloatingOrb();
+    }
     if (!this._floatingOrb) return;
     const activeTasks =
       tasks ?? (this._daemonJobs ? this.getActiveBackgroundTasks() : []);
@@ -5195,107 +5201,118 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   private _mountFloatingOrb(): void {
-    if (this._floatingOrb) return;
     if (typeof document === "undefined" || !document.body) return;
-    const container =
-      document.body.querySelector<HTMLElement>(".workspace") ?? document.body;
+    if (this._floatingOrb) {
+      if (this._floatingOrb.getElement()?.isConnected) return;
+      this._floatingOrb.destroy();
+      this._floatingOrb = null;
+    }
+    const container = document.body;
     const readStr = (key: string): string => {
       const raw = (this.settings as unknown as Record<string, unknown>)?.[key];
       return typeof raw === "string" ? raw.trim() : "";
     };
-    this._floatingOrb = new PaperForgeFloatingOrb({
-      container,
-      isZh: () => t("nav_close") === "关闭",
-      getClient: () => this.getClient(),
-      getPaperCount: () =>
-        this._baseSnapshotCache?.rows
-          ? Object.keys(this._baseSnapshotCache.rows).length
-          : null,
-      getTasks: () => (this._daemonJobs ? this.getActiveBackgroundTasks() : []),
-      hasAttention: () =>
-        (this._recentDaemonNotices ?? []).some((n) => n.level === "warning"),
-      hasError: () =>
-        (this._recentDaemonNotices ?? []).some((n) => n.level === "error"),
-      isPdfViewActive: () => this._isPdfViewActive(),
-      getDefaultCollection: () => readStr("fetch_default_collection"),
-      onOpenSearch: () => {
-        new PaperForgeQuickSwitcherModal(this.app, this, "open").open();
-      },
-      onOpenPaper: (docId, opts) => {
-        void this.openPaperSplitReading(
-          docId,
-          undefined,
-          typeof opts?.page === "number" && opts.page > 0
-            ? { page: opts.page }
-            : undefined
-        );
-      },
-      onToggleBilingual: () => {
-        const ws = this.app?.workspace as
-          | { getActiveViewOfType?: (t: unknown) => PaperForgePdfView | null }
-          | undefined;
-        const pdfView = ws?.getActiveViewOfType?.(PaperForgePdfView as any);
-        if (!pdfView) return;
-        const current = pdfView.getLiveTransMode?.() ?? "original";
-        const configured = readStr("trans_default_view");
-        const fallbackMode =
-          configured === "overlay" ||
-          configured === "bilingual" ||
-          configured === "side_by_side"
-            ? configured
-            : "bilingual";
-        pdfView.setLiveTransMode?.(
-          current === "original" ? fallbackMode : "original"
-        );
-      },
-      onSyncNow: () => {
-        this.triggerManualSync();
-      },
-      onPauseAll: () => {
-        void this.pauseAllBackgroundTasks();
-      },
-      onPauseOcr: (jid) => {
-        this._cancelOcrBackgroundTask({
-          kind: "ocr",
-          label: t("activity_ocr") || "Parsing fulltext",
-          jobId: jid || undefined,
-        }).catch((e) => {
-          console.warn("PaperForge OCR cancel failed:", e);
-          new Notice(t("activity_pause_failed"));
-        });
-      },
-      onResumeEmbed: () => {
-        void this.resumeEmbedBuild();
-      },
-      onRepairOcr: () => {
-        void this.triggerLocalOcrRepair();
-      },
-      onOpenCompanion: () => {
-        void PaperForgeStatusView.open(this as any);
-      },
-      onOpenHub: () => {
-        void this.openLiteratureBase();
-      },
-      onOpenSettings: (moduleId) => {
-        if (moduleId) {
-          this.openModuleSettings(moduleId);
-        } else {
-          this.openSettingsControlCenter();
-        }
-      },
-      onFetchComplete: () => {
-        void this.refreshBaseSnapshot().catch(() => undefined);
-      },
-      onSaveDefaultCollection: (col) => {
-        (this.settings as unknown as Record<string, unknown>)[
-          "fetch_default_collection"
-        ] = col;
-        void this.saveSettings().catch(() => undefined);
-        void this.getClient()
-          ?.configSet?.("fetch_default_collection", col)
-          .catch(() => undefined);
-      },
-    });
+    try {
+      this._floatingOrb = new PaperForgeFloatingOrb({
+        container,
+        isZh: () => t("nav_close") === "关闭",
+        getClient: () => this.getClient(),
+        getPaperCount: () =>
+          this._baseSnapshotCache?.rows
+            ? Object.keys(this._baseSnapshotCache.rows).length
+            : null,
+        getTasks: () =>
+          this._daemonJobs ? this.getActiveBackgroundTasks() : [],
+        hasAttention: () =>
+          (this._recentDaemonNotices ?? []).some((n) => n.level === "warning"),
+        hasError: () =>
+          (this._recentDaemonNotices ?? []).some((n) => n.level === "error"),
+        isPdfViewActive: () => this._isPdfViewActive(),
+        getDefaultCollection: () => readStr("fetch_default_collection"),
+        getZoteroDataDir: () => readStr("zotero_data_dir"),
+        onOpenSearch: () => {
+          new PaperForgeQuickSwitcherModal(this.app, this, "open").open();
+        },
+        onOpenPaper: (docId, opts) => {
+          void this.openPaperSplitReading(
+            docId,
+            undefined,
+            typeof opts?.page === "number" && opts.page > 0
+              ? { page: opts.page }
+              : undefined
+          );
+        },
+        onToggleBilingual: () => {
+          const ws = this.app?.workspace as
+            | { getActiveViewOfType?: (t: unknown) => PaperForgePdfView | null }
+            | undefined;
+          const pdfView = ws?.getActiveViewOfType?.(PaperForgePdfView as any);
+          if (!pdfView) return;
+          const current = pdfView.getLiveTransMode?.() ?? "original";
+          const configured = readStr("trans_default_view");
+          const fallbackMode =
+            configured === "overlay" ||
+            configured === "bilingual" ||
+            configured === "side_by_side"
+              ? configured
+              : "bilingual";
+          pdfView.setLiveTransMode?.(
+            current === "original" ? fallbackMode : "original"
+          );
+        },
+        onSyncNow: () => {
+          this.triggerManualSync();
+        },
+        onPauseAll: () => {
+          void this.pauseAllBackgroundTasks();
+        },
+        onPauseOcr: (jid) => {
+          this._cancelOcrBackgroundTask({
+            kind: "ocr",
+            label: t("activity_ocr") || "Parsing fulltext",
+            jobId: jid || undefined,
+          }).catch((e) => {
+            console.warn("PaperForge OCR cancel failed:", e);
+            new Notice(t("activity_pause_failed"));
+          });
+        },
+        onResumeEmbed: () => {
+          void this.resumeEmbedBuild();
+        },
+        onRepairOcr: () => {
+          void this.triggerLocalOcrRepair();
+        },
+        onOpenCompanion: () => {
+          void PaperForgeStatusView.open(this as any);
+        },
+        onOpenHub: () => {
+          void this.openLiteratureBase();
+        },
+        onOpenSettings: (moduleId) => {
+          if (moduleId) {
+            this.openModuleSettings(moduleId);
+          } else {
+            this.openSettingsControlCenter();
+          }
+        },
+        onFetchComplete: () => {
+          void this.refreshBaseSnapshot().catch(() => undefined);
+        },
+        onSaveDefaultCollection: (col) => {
+          (this.settings as unknown as Record<string, unknown>)[
+            "fetch_default_collection"
+          ] = col;
+          void this.saveSettings().catch(() => undefined);
+          void this.getClient()
+            ?.configSet?.("fetch_default_collection", col)
+            .catch(() => undefined);
+        },
+      });
+    } catch (err) {
+      this._floatingOrb = null;
+      logBackgroundError(this, "orb.mount", err);
+      return;
+    }
     const ws = this.app?.workspace as
       | {
           on?: (

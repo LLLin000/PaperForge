@@ -876,7 +876,11 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       expect(Array.from(view._renderedPages)).toEqual([8]);
       expect(view.contentEl.querySelectorAll(".pf-pdf-canvas")).toHaveLength(1);
 
-      // 6. Switching to Thumbs tab triggers async toBlob + createObjectURL, revoked on teardown
+      // 6. Opening sidebar & switching to Thumbs tab triggers async toBlob + createObjectURL, revoked on teardown
+      const toggleSidebarBtn = view.contentEl.querySelector(
+        '[data-pf-testid="pdf-toggle-sidebar"]'
+      ) as HTMLButtonElement;
+      toggleSidebarBtn.click();
       const thumbsBtn = view.contentEl.querySelector(
         '[data-pf-testid="pdf-tab-thumbs"]'
       ) as HTMLButtonElement;

@@ -82,6 +82,7 @@ export interface FloatingOrbOptions {
   isPdfViewActive?: () => boolean;
   getActiveDomainCollection?: () => string;
   getDefaultCollection?: () => string;
+  getZoteroDataDir?: () => string;
   getClient?: () => PaperForgeClient | null | undefined;
   onOpenSearch?: () => void;
   onOpenPaper?: (
@@ -320,6 +321,11 @@ export class PaperForgeFloatingOrb {
   private _hoverPeekDotEl: HTMLElement;
   private _hoverPeekTextEl: HTMLElement;
   private _fanoutEl: HTMLElement;
+  private _fanoutSignature = "";
+  private _fanoutButtons: Array<{
+    id: "search" | "fetch" | "queue" | "bilingual";
+    btn: HTMLButtonElement;
+  }> = [];
   private _popoverEl: HTMLElement;
   private _gradIdLight: string;
   private _gradIdDark: string;
@@ -341,6 +347,7 @@ export class PaperForgeFloatingOrb {
   private _chromeSessionReady: boolean | null = null;
   private _fetchAvailable: boolean | null = null;
   private _fetchMetaLoaded = false;
+  private _fetchMetaInFlight = false;
   private _fetchInputEl: HTMLTextAreaElement | null = null;
   private _fetchCollectionSelectEl: HTMLSelectElement | null = null;
   private _fetchQueueEl: HTMLElement | null = null;
@@ -868,6 +875,7 @@ export class PaperForgeFloatingOrb {
     this._isOpen = true;
     this._isPeeking = false;
     this._activePopover = id;
+    this._fanoutEl.setAttribute("aria-hidden", "false");
     this._popoverEl.hidden = false;
     this._popoverEl.setAttribute("data-popover", id);
     this._rootEl.classList.add("has-popover");
@@ -900,7 +908,17 @@ export class PaperForgeFloatingOrb {
     this._searchInputEl = null;
     this._searchMetaEl = null;
     this._searchResultsEl = null;
+    this._syncFanoutState();
     this._syncPeekVisibility();
+  }
+
+  private _syncFanoutState(): void {
+    const maxIdx = String(Math.max(0, this._fanoutButtons.length - 1));
+    this._fanoutEl.style.setProperty("--pf-orb-stagger-max", maxIdx);
+    for (const entry of this._fanoutButtons) {
+      entry.btn.style.setProperty("--pf-orb-stagger-max", maxIdx);
+      entry.btn.classList.toggle("is-active", this._activePopover === entry.id);
+    }
   }
 
   private _rebuildFanout(): void {
@@ -955,7 +973,25 @@ export class PaperForgeFloatingOrb {
       });
     }
 
+    const signature = `${zh ? "zh" : "en"}|${showBilingual ? "1" : "0"}|${tools
+      .map((tool) => `${tool.id}:${tool.label}:${tool.hint ?? ""}`)
+      .join("|")}`;
+
+    if (
+      signature === this._fanoutSignature &&
+      this._fanoutButtons.length === tools.length &&
+      this._fanoutEl.childElementCount === tools.length
+    ) {
+      this._syncFanoutState();
+      return;
+    }
+
+    this._fanoutSignature = signature;
+    this._fanoutButtons = [];
     this._fanoutEl.textContent = "";
+    const maxIdx = String(Math.max(0, tools.length - 1));
+    this._fanoutEl.style.setProperty("--pf-orb-stagger-max", maxIdx);
+
     tools.forEach((tool, idx) => {
       const btn = this._doc.createElement("button");
       btn.type = "button";
@@ -964,6 +1000,7 @@ export class PaperForgeFloatingOrb {
       btn.setAttribute("data-pf-testid", `floating-orb-tool-${tool.id}`);
       btn.setAttribute("aria-label", tool.label);
       btn.style.setProperty("--pf-orb-stagger-idx", String(idx));
+      btn.style.setProperty("--pf-orb-stagger-max", maxIdx);
       if (this._activePopover === tool.id) {
         btn.classList.add("is-active");
       }
@@ -984,6 +1021,7 @@ export class PaperForgeFloatingOrb {
       });
 
       this._fanoutEl.appendChild(btn);
+      this._fanoutButtons.push({ id: tool.id, btn });
     });
   }
 
@@ -992,7 +1030,7 @@ export class PaperForgeFloatingOrb {
       this._syncFetchMetaDom();
       return;
     }
-    this._fetchMetaLoaded = true;
+    if (this._fetchMetaInFlight) return;
     const client = this._opts.getClient?.();
     if (!client) {
       this._fetchAvailable = false;
@@ -1001,31 +1039,47 @@ export class PaperForgeFloatingOrb {
       return;
     }
 
-    const [status, cols] = await Promise.all([
-      typeof client.nativeFetchStatus === "function"
-        ? client.nativeFetchStatus()
-        : Promise.resolve(null),
-      typeof client.nativeZoteroCollections === "function"
-        ? client.nativeZoteroCollections()
-        : Promise.resolve(null),
-    ]);
-    if (this._destroyed) return;
+    this._fetchMetaInFlight = true;
+    try {
+      const zoteroDir = this._opts.getZoteroDataDir?.()?.trim() || undefined;
+      const [status, cols] = await Promise.all([
+        typeof client.nativeFetchStatus === "function"
+          ? client.nativeFetchStatus()
+          : Promise.resolve(null),
+        typeof client.nativeZoteroCollections === "function"
+          ? client.nativeZoteroCollections(zoteroDir)
+          : Promise.resolve(null),
+      ]);
+      if (this._destroyed) return;
 
-    if (status) {
-      this._fetchAvailable = status.available;
-      this._chromeSessionReady = status.chrome_session_ready === true;
-    } else {
-      this._fetchAvailable = false;
-      this._chromeSessionReady = false;
-    }
+      if (status) {
+        this._fetchAvailable = status.available;
+        this._chromeSessionReady = status.chrome_session_ready === true;
+      } else {
+        this._fetchAvailable = false;
+        this._chromeSessionReady = false;
+      }
 
-    if (cols && Array.isArray(cols.collections)) {
-      this._fetchCollections = cols.collections;
+      if (cols && Array.isArray(cols.collections)) {
+        this._fetchCollections = cols.collections;
+      }
+      if (!this._fetchSelectedCollection) {
+        this._fetchSelectedCollection = this._resolveDefaultCollection();
+      }
+      // Only latch permanently once status & non-empty collections actually loaded,
+      // so cold-start races retry cleanly on the next popover open.
+      if (
+        status &&
+        cols &&
+        Array.isArray(cols.collections) &&
+        cols.collections.length > 0
+      ) {
+        this._fetchMetaLoaded = true;
+      }
+      this._syncFetchMetaDom();
+    } finally {
+      this._fetchMetaInFlight = false;
     }
-    if (!this._fetchSelectedCollection) {
-      this._fetchSelectedCollection = this._resolveDefaultCollection();
-    }
-    this._syncFetchMetaDom();
   }
 
   private _syncFetchMetaDom(): void {
@@ -1070,7 +1124,14 @@ export class PaperForgeFloatingOrb {
       // Pre-selected target comes first if not present in Zotero snapshot yet
       for (const c of this._fetchCollections) {
         const display = c.path || c.name;
-        addOpt(display, `${display} (${c.item_count})`);
+        const cnt =
+          c.item_count ??
+          (c as { paper_count?: number; count?: number }).paper_count ??
+          (c as { count?: number }).count;
+        addOpt(
+          display,
+          typeof cnt === "number" ? `${display} (${cnt})` : display
+        );
       }
       if (!names.has(desired)) {
         addOpt(desired, desired);

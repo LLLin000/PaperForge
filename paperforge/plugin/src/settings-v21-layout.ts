@@ -231,10 +231,13 @@ function setInlineStatus(
   tone: "idle" | "ok" | "warn" | "err",
   text: string
 ): void {
+  const copyCls = slot.classList.contains("is-copy-note")
+    ? " is-copy-note"
+    : "";
   slot.className =
     tone === "idle"
-      ? "pf-set-inline-status"
-      : `pf-set-inline-status is-${tone}`;
+      ? `pf-set-inline-status${copyCls}`
+      : `pf-set-inline-status is-${tone}${copyCls}`;
   slot.textContent = "";
   if (!text) return;
   if (tone !== "idle") {
@@ -444,7 +447,9 @@ function renderKeyringSecretRow(
     testId: `${opts.testIdPrefix}-row`,
   });
   row.classList.add("is-key-row");
-  const headLine = el(copy, "div", { cls: "pf-set-key-head" });
+  const headLine = copy.ownerDocument.createElement("div");
+  headLine.className = "pf-set-key-head";
+  copy.insertBefore(headLine, copy.firstChild);
   const labelNode = copy.querySelector(".pf-set-row-label");
   if (labelNode) headLine.appendChild(labelNode);
   const configured = Boolean(
@@ -778,14 +783,22 @@ export function renderV21ZoteroTab(
     isZh ? "数据源与目录" : "Source & Data Directory"
   );
 
-  // zotero_data_dir
+  // zotero_data_dir (stacked full-width path row so long Windows paths stay readable)
   const dirRow = createRow(srcSec, {
     label: isZh ? "Zotero 数据目录" : "Zotero data directory",
     desc: isZh
       ? "含 zotero.sqlite 与 storage/ 的目录"
       : "Folder with zotero.sqlite & storage/",
+    stacked: true,
     field: "zotero_data_dir",
   });
+  dirRow.row.classList.add("is-path-row");
+  const dirHead = dirRow.copy.ownerDocument.createElement("div");
+  dirHead.className = "pf-set-key-head";
+  dirRow.copy.insertBefore(dirHead, dirRow.copy.firstChild);
+  const dirLabel = dirRow.copy.querySelector(".pf-set-row-label");
+  if (dirLabel) dirHead.appendChild(dirLabel);
+  const dirStatus = el(dirHead, "span", { cls: "pf-set-inline-status" });
   const dirInput = el(dirRow.ctrl, "input", {
     cls: "pf-set-input is-mono",
     attr: {
@@ -795,7 +808,6 @@ export function renderV21ZoteroTab(
     },
   }) as HTMLInputElement;
   dirInput.value = s.zotero_data_dir || "";
-  const dirStatus = el(dirRow.ctrl, "span", { cls: "pf-set-inline-status" });
   const commitDir = (next: string) => {
     const prev = s.zotero_data_dir || "";
     const trimmed = next.trim();
@@ -1427,8 +1439,11 @@ export function renderV21OcrEmbedTab(
       field: "vector_db_api_base",
       testId: "v21-embed-remote-base-row",
     });
-    const presetChips = el(baseRow.ctrl, "div", { cls: "pf-set-chips" });
-    const baseInput = el(baseRow.ctrl, "input", {
+    baseRow.row.classList.add("is-wide-input-row");
+    const baseInputWrap = el(baseRow.ctrl, "div", {
+      cls: "pf-set-input-wrap",
+    });
+    const baseInput = el(baseInputWrap, "input", {
       cls: "pf-set-input is-mono",
       attr: {
         type: "text",
@@ -1437,9 +1452,10 @@ export function renderV21OcrEmbedTab(
       },
     }) as HTMLInputElement;
     baseInput.value = s.vector_db_api_base || "";
-    const baseStatus = el(baseRow.ctrl, "span", {
+    const baseStatus = el(baseInputWrap, "span", {
       cls: "pf-set-inline-status",
     });
+    const presetChips = el(baseRow.ctrl, "div", { cls: "pf-set-chips" });
     baseInput.addEventListener("change", () => {
       const cleaned = baseInput.value
         .trim()
@@ -2154,7 +2170,9 @@ export function renderV21KernelStorageTab(
     opt.value = id;
     opt.selected = (s.agent_platform || "opencode") === id;
   }
-  const agStatus = el(agRow.ctrl, "span", { cls: "pf-set-inline-status" });
+  const agStatus = el(agRow.copy, "span", {
+    cls: "pf-set-inline-status is-copy-note",
+  });
   const presence = host.getAgentPresenceLabel();
   setInlineStatus(agStatus, presence.tone, presence.label);
   agSelect.addEventListener("change", () => {
