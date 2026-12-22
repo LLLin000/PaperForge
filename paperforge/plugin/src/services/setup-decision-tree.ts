@@ -278,7 +278,7 @@ export function resolveSetupDecision(input: SetupDecisionInput): SetupDecision {
     };
   }
 
-  const ptr = input.runtimePointer;
+  const ptr = input.nativeEngineReady === true ? null : input.runtimePointer;
   const versionCompatible = ptr
     ? isEngineVersionCompatible(
         ptr.paperforgeVersion,

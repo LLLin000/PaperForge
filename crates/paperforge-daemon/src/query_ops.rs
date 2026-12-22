@@ -532,27 +532,28 @@ pub fn handle_base_snapshot_with_bg(
         substrate_compatible = sub_ok;
     }
 
-    // Merge standalone `embed.db` unit counts for papers without legacy `paperforge.db` vectors.
-    let (embed_body_map, embed_obj_map) =
-        crate::board_ops::load_embed_db_unit_counts(&engine.join("indexes").join("embed.db"));
-    let legacy_vec_meta_keys: std::collections::HashSet<String> = vec_meta_counts
-        .iter()
-        .filter(|(_, &cnt)| cnt > 0)
-        .map(|(k, _)| k.clone())
-        .collect();
+    // Prefer standalone `embed.db` (`EmbedDbSnapshot`) as SSOT; fall back to legacy
+    // `paperforge.db::vec_*_meta` only when `embed.db` is absent or empty.
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage_from_path(
+        &engine.join("indexes").join("embed.db"),
+    );
     let mut embed_db_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (pid, cnt) in embed_body_map {
-        if cnt > 0 && !legacy_vec_meta_keys.contains(&pid) {
-            embed_db_keys.insert(pid.clone());
-            *valid_body_units.entry(pid.clone()).or_insert(0) += cnt;
-            *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+    if embed_snap.has_vectors() {
+        embed_db_keys = embed_snap.doc_ids;
+        vec_meta_counts.clear();
+        valid_body_units.clear();
+        valid_obj_units.clear();
+        for (pid, cnt) in embed_snap.body_counts_by_doc {
+            if cnt > 0 {
+                *valid_body_units.entry(pid.clone()).or_insert(0) += cnt;
+                *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+            }
         }
-    }
-    for (pid, cnt) in embed_obj_map {
-        if cnt > 0 && !legacy_vec_meta_keys.contains(&pid) {
-            embed_db_keys.insert(pid.clone());
-            *valid_obj_units.entry(pid.clone()).or_insert(0) += cnt;
-            *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+        for (pid, cnt) in embed_snap.object_counts_by_doc {
+            if cnt > 0 {
+                *valid_obj_units.entry(pid.clone()).or_insert(0) += cnt;
+                *vec_meta_counts.entry(pid).or_insert(0) += cnt;
+            }
         }
     }
 
@@ -996,8 +997,8 @@ pub fn handle_base_snapshot_with_bg(
         let pdf_file_missing = has_pdf && !pdf_exists && !has_blocks;
         let effective_vec_for_status = if sem_ready { vec_cnt } else { 0 };
         let sem_verified = sem_ready && lineage_state == "current";
-        let sem_compat_mode = if invalidated_by_assets || !substrate_compatible || lin_stale {
-            if vec_meta_cnt > 0 || !substrate_compatible || lin_stale {
+        let sem_compat_mode = if invalidated_by_assets || !paper_sub_ok || lin_stale {
+            if vec_meta_cnt > 0 || !paper_sub_ok || lin_stale {
                 "stale"
             } else {
                 "missing"

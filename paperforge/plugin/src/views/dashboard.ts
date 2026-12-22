@@ -3027,40 +3027,83 @@ export class PaperForgeStatusView extends ItemView {
       return;
     }
 
-    const client = this._getClient() as {
-      paperBoard?: (k: string) => Promise<{
-        tier2_structure?: {
-          headings?: Array<{
-            title?: string;
-            text?: string;
-            level?: number;
-            page?: number;
-            bbox_norm?: number[];
-          }>;
-        };
-      } | null>;
-    } | null;
+    const client = this._getClient();
     if (!client || typeof client.paperBoard !== "function") {
       renderItems([]);
       return;
     }
+    type RawOutlineNode = {
+      title?: string;
+      text?: string;
+      depth?: number;
+      level?: number;
+      page?: number;
+      page_span?: number[];
+      bbox_norm?: number[];
+      children?: RawOutlineNode[];
+    };
+    const parseOutlineNodes = (
+      nodes: RawOutlineNode[] | undefined,
+      fallbackDepth = 1
+    ): Array<{
+      title: string;
+      level: number;
+      page: number;
+      bbox?: number[];
+    }> => {
+      if (!Array.isArray(nodes)) return [];
+      const out: Array<{
+        title: string;
+        level: number;
+        page: number;
+        bbox?: number[];
+      }> = [];
+      const walk = (list: RawOutlineNode[], depthHint: number) => {
+        for (const n of list) {
+          if (!n) continue;
+          const title = String(n.title || n.text || "").trim();
+          const rawDepth = Number(n.depth);
+          const rawLevel = Number(n.level);
+          const level =
+            Number.isFinite(rawDepth) && rawDepth >= 1
+              ? Math.trunc(rawDepth)
+              : Number.isFinite(rawLevel) && rawLevel >= 1
+                ? Math.max(1, Math.trunc(rawLevel) - 1)
+                : depthHint;
+          const spanPage =
+            Array.isArray(n.page_span) && n.page_span.length > 0
+              ? Number(n.page_span[0])
+              : NaN;
+          const rawPage = Number.isFinite(spanPage)
+            ? spanPage
+            : Number(n.page ?? 1);
+          const page =
+            Number.isFinite(rawPage) && rawPage >= 1 ? Math.trunc(rawPage) : 1;
+          const bbox =
+            Array.isArray(n.bbox_norm) &&
+            n.bbox_norm.length >= 4 &&
+            n.bbox_norm.slice(0, 4).every((v) => Number.isFinite(Number(v)))
+              ? n.bbox_norm.slice(0, 4).map(Number)
+              : undefined;
+          if (title) {
+            out.push({ title, level, page, bbox });
+          }
+          if (Array.isArray(n.children) && n.children.length > 0) {
+            walk(n.children, level + 1);
+          }
+        }
+      };
+      walk(nodes, fallbackDepth);
+      return out;
+    };
     void client
       .paperBoard(key)
       .then((board) => {
-        const raw = board?.tier2_structure?.headings;
-        const parsed = Array.isArray(raw)
-          ? raw
-              .filter((h) => h && (h.title || h.text))
-              .map((h) => ({
-                title: String(h.title || h.text || ""),
-                level: Math.max(1, Number(h.level ?? 1) || 1),
-                page: Math.max(1, Math.trunc(Number(h.page ?? 1) || 1)),
-                bbox:
-                  Array.isArray(h.bbox_norm) && h.bbox_norm.length >= 4
-                    ? h.bbox_norm.slice(0, 4).map(Number)
-                    : undefined,
-              }))
-          : [];
+        // Canonical Rust daemon PaperBoardDto path: tier1_inventory.structure_tree.nodes
+        const rawNodes = board?.tier1_inventory?.structure_tree?.nodes as
+          | RawOutlineNode[]
+          | undefined;
+        const parsed = parseOutlineNodes(rawNodes);
         this._setBoundedCache(this._companionOutlineCache, key, parsed, 40);
         renderItems(parsed);
       })

@@ -1163,4 +1163,211 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       /\.pf-settings-scope \.pf-set-model-select\s*\{[^}]*flex:\s*1\s+1\s+auto;/
     );
   });
+
+  it("v2.1.3 fix 1: custom / Ollama keyless save succeeds with calm green status on both trans and embed cards", async () => {
+    const transHarness = makeHarness({
+      settings: {
+        trans_provider: "custom",
+        trans_base_url: "http://127.0.0.1:11434/v1",
+        trans_model: "qwen2.5",
+        _trans_configured: true,
+      },
+    });
+    const authSetSpy = vi.spyOn(
+      transHarness.tab as unknown as {
+        _authSetSecret?: (...args: unknown[]) => Promise<unknown>;
+      },
+      "_authSetSecret" in transHarness.tab ? "_authSetSecret" : "display"
+    );
+    transHarness.tab.activeTab = "reading_trans";
+    transHarness.tab.display();
+    authSetSpy.mockRestore();
+
+    const transSave = transHarness.root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="v21-trans-key-save"]'
+    )!;
+    const transStatus = transHarness.root.querySelector<HTMLElement>(
+      '[data-pf-testid="v21-trans-key-status"]'
+    )!;
+    expect(transSave).not.toBeNull();
+    transSave.click();
+    await vi.waitFor(() => {
+      expect(transStatus.textContent).toContain("免密钥模式 · 已保存");
+      expect(transStatus.textContent).not.toContain("请输入 API Key");
+      expect(transHarness.plugin.settings._trans_configured).toBe(false);
+    });
+
+    const embedHarness = makeHarness({
+      settings: {
+        local_embedding_enabled: false,
+        vector_db_provider_type: "openai_sdk",
+        vector_db_api_base: "http://127.0.0.1:11434/v1",
+        vector_db_api_model: "nomic-embed-text",
+        _vector_db_configured: false,
+      },
+    });
+    embedHarness.tab.activeTab = "ocr_embed";
+    embedHarness.tab.display();
+
+    const embedStatus = embedHarness.root.querySelector<HTMLElement>(
+      '[data-pf-testid="v21-embed-key-status"]'
+    )!;
+    expect(embedStatus.textContent).toContain("免密钥可直接测试或使用");
+
+    const embedSave = embedHarness.root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="v21-embed-key-save"]'
+    )!;
+    embedSave.click();
+    await vi.waitFor(() => {
+      expect(embedStatus.textContent).toContain("免密钥模式 · 已保存");
+      expect(embedStatus.textContent).not.toContain("请输入 API Key");
+    });
+  });
+
+  it("v2.1.3 fix 2: native Rust daemon version takes priority over stale Python runtime.json (2.0.38)", async () => {
+    const ptrSpy = vi
+      .spyOn(managedRuntime, "readRuntimePointer")
+      .mockReturnValue({
+        pythonPath: "/legacy/python",
+        environmentRoot: "/legacy/env",
+        paperforgeVersion: "2.0.38",
+      });
+    try {
+      const { tab, root } = makeHarness({
+        client: {
+          hasDaemonRpc: vi.fn(() => true),
+          kernelState: vi.fn(async () => ({
+            engine_capabilities: {
+              daemon: { available: true, version: "2.1.2" },
+              python_optional: { required: false },
+              zotero: { available: true },
+              ocr_rs: { available: true },
+              embed: { available: true, running: true },
+              trans: { available: true },
+              fetch: { available: true },
+            },
+          })),
+        },
+      });
+      tab.activeTab = "overview";
+      tab.display();
+
+      await vi.waitFor(() => {
+        expect(root.textContent).toContain("Rust 内核 v2.1.2（零 Python）");
+        expect(root.textContent).not.toContain("本地服务 v2.0.38");
+        expect(root.textContent).not.toContain(
+          "计算引擎待同步（当前 v2.0.38）"
+        );
+      });
+    } finally {
+      ptrSpy.mockRestore();
+    }
+  });
+
+  it("v2.1.3 fix 4: 2-row topbar keeps quick filter visible across all 6 tabs and filters non-overview tabs", () => {
+    const { tab, root } = makeHarness();
+    for (const tabId of [
+      "overview",
+      "zotero",
+      "ocr_embed",
+      "reading_trans",
+      "fetch",
+      "kernel_storage",
+    ] as const) {
+      tab.activeTab = tabId;
+      tab.display();
+      const topbar = root.querySelector(
+        '[data-pf-testid="v21-settings-topbar"]'
+      );
+      expect(topbar).not.toBeNull();
+      const row1 = topbar!.querySelector(".pf-set-topbar-row1");
+      const tabsRow = topbar!.querySelector(".pf-set-tabs");
+      const filterInput = row1?.querySelector<HTMLInputElement>(
+        '[data-pf-testid="cc-quick-filter"]'
+      );
+      expect(row1).not.toBeNull();
+      expect(tabsRow).not.toBeNull();
+      expect(filterInput).not.toBeNull();
+    }
+
+    // Filter on a non-overview tab (reading_trans)
+    tab.activeTab = "reading_trans";
+    tab.display();
+    const filterInput = root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="cc-quick-filter"]'
+    )!;
+    filterInput.value = "排版字体";
+    filterInput.dispatchEvent(new Event("input", { bubbles: true }));
+    const rows = Array.from(root.querySelectorAll<HTMLElement>(".pf-set-row"));
+    expect(rows.length).toBeGreaterThan(0);
+    const visible = rows.filter(
+      (r) => !r.classList.contains("pf-filter-hidden")
+    );
+    const hidden = rows.filter((r) => r.classList.contains("pf-filter-hidden"));
+    expect(visible.length).toBeGreaterThan(0);
+    expect(hidden.length).toBeGreaterThan(0);
+
+    // Clear restores all rows
+    filterInput.value = "";
+    filterInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(rows.every((r) => !r.classList.contains("pf-filter-hidden"))).toBe(
+      true
+    );
+  });
+
+  it("v2.1.3 fix 5: Fetch school dropdown deduplicates multi-protocol university entries cleanly", async () => {
+    const { tab, root } = makeHarness({
+      client: {
+        nativeFetchSchools: vi.fn(async () => ({
+          schools: [
+            {
+              id: "zju-carsi",
+              name: "Zhejiang University",
+              chinese_name: "浙江大学",
+              kind: "carsi",
+            },
+            {
+              id: "zju-wrd",
+              name: "Zhejiang University",
+              chinese_name: "浙江大学",
+              kind: "wrdvpn",
+            },
+            {
+              id: "ustc-wrd",
+              name: "USTC",
+              chinese_name: "中国科学技术大学",
+              kind: "wrd",
+            },
+          ],
+        })),
+      },
+    });
+    tab.activeTab = "fetch";
+    tab.display();
+
+    await vi.waitFor(() => {
+      const sel = root.querySelector<HTMLSelectElement>(
+        '[data-pf-testid="v21-fetch-school-select"]'
+      )!;
+      const labels = Array.from(sel.options).map((o) => o.textContent);
+      expect(labels).toEqual(["自定义", "浙江大学", "中国科学技术大学"]);
+      expect(sel.options[1].value).toBe("zju-wrd");
+    });
+  });
+
+  it("v2.1.3 fix 6: styles.css removes blank heading/description gap in pf-upgrade-maint-section without !important", () => {
+    const css = fs.readFileSync(
+      path.join(__dirname, "..", "styles.css"),
+      "utf-8"
+    );
+    expect(css).toMatch(
+      /\.pf-settings-scope\s+\.pf-upgrade-maint-section\s+h3\.pf-upgrade-maint-heading[^{]*\{[^}]*margin:\s*0;/
+    );
+    expect(css).toMatch(
+      /\.pf-settings-scope\s+\.pf-upgrade-maint-section\s+p\.setting-item-description[^{]*\{[^}]*margin:\s*0;/
+    );
+    expect(css).toMatch(/\.pf-settings-scope\s+\.pf-set-topbar-row1\s*\{/);
+    const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(cssNoComments).not.toMatch(/!important/i);
+  });
 });

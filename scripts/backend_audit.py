@@ -986,6 +986,7 @@ def gate_s12_polyglot_schema_parity() -> GateResult:
         "tags",
         # Standalone companion DB (`embed.db`, owned by `paperforge-embed`, not `paperforge.db`)
         "units",
+        "index_meta",
     })
     rust_sql_tables: set[str] = set()
     sql_tbl_rx = re.compile(
@@ -1218,6 +1219,65 @@ def gate_s15_unsafe_shutil_move(files: list[Path]) -> GateResult:
         pillar="P4",
         status="FAIL" if findings else "PASS",
         summary=f"{len(findings)} unsafe shutil.move() site(s) found",
+        findings=findings,
+    )
+
+
+def gate_s16_single_vector_ssot() -> GateResult:
+    """S16 (P9): Enforce standalone `embed.db` SSOT for all daemon vector metadata readers."""
+    rust_dir = REPO_ROOT / "crates" / "paperforge-daemon" / "src"
+    findings: list[AuditFinding] = []
+    if not rust_dir.is_dir():
+        return GateResult(
+            gate_id="S16_single_vector_ssot",
+            title="Single Vector SSOT (embed.db)",
+            pillar="P9",
+            status="PASS",
+            summary="Rust daemon directory absent; skipped",
+        )
+
+    exempt_files = frozenset({"embed_bridge.rs", "index_ops.rs"})
+    ssot_tokens = (
+        "EmbedDbSnapshot",
+        "read_embed_db_coverage",
+        "read_embed_db_coverage_from_path",
+        "read_embed_db_unit_counts_for_paper",
+        "load_embed_db_unit_counts",
+        "load_embed_db_unit_counts_for_paper",
+    )
+    legacy_rx = re.compile(r"\b(?:vec_body_meta|vec_objects_meta)\b")
+    checked = 0
+    for fp in sorted(rust_dir.glob("*.rs")):
+        if fp.name in exempt_files:
+            continue
+        raw = fp.read_text(encoding="utf-8", errors="ignore")
+        # Strip trailing #[cfg(test)] mod tests block so unit-test fixtures aren't flagged.
+        prod = re.split(r"\n#\[cfg\(test\)\]\s*\nmod\s+tests\b", raw, maxsplit=1)[0]
+        if not legacy_rx.search(prod):
+            continue
+        checked += 1
+        if not any(tok in prod for tok in ssot_tokens):
+            findings.append(
+                AuditFinding(
+                    gate="S16",
+                    pillar="P9",
+                    severity="P0",
+                    file=f"crates/paperforge-daemon/src/{fp.name}",
+                    line=1,
+                    symbol="vec_body_meta/vec_objects_meta",
+                    message=(
+                        f"{fp.name} reads legacy vec_body_meta/vec_objects_meta without "
+                        "consulting EmbedDbSnapshot / read_embed_db_coverage SSOT"
+                    ),
+                )
+            )
+
+    return GateResult(
+        gate_id="S16_single_vector_ssot",
+        title="Single Vector SSOT (embed.db)",
+        pillar="P9",
+        status="FAIL" if findings else "PASS",
+        summary=f"{checked - len(findings)}/{checked} legacy vector reader module(s) wired to embed.db SSOT",
         findings=findings,
     )
 
@@ -1536,6 +1596,7 @@ def main(argv: list[str] | None = None) -> int:
         gate_s13_external_api_and_zotero_safety(py_files),
         gate_s14_unbounded_storage_and_retention(),
         gate_s15_unsafe_shutil_move(py_files),
+        gate_s16_single_vector_ssot(),
     ]
 
     if args.vault is not None:

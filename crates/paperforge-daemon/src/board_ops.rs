@@ -1180,85 +1180,22 @@ pub(crate) fn finalize_ocr_asset_summary_probe(
 
 /// Read-only unit counts from the standalone `paperforge-embed` SQLite DB
 /// (`<engine_dir>/indexes/embed.db`, table `units`).
+/// Delegates to [`crate::embed_bridge::read_embed_db_coverage_from_path`] (SSOT).
 /// Returns `(body_counts_by_doc_id, object_counts_by_doc_id)`.
 pub(crate) fn load_embed_db_unit_counts(
     embed_db_path: &Path,
 ) -> (HashMap<String, i64>, HashMap<String, i64>) {
-    let mut body = HashMap::new();
-    let mut obj = HashMap::new();
-    if !embed_db_path.is_file() {
-        return (body, obj);
-    }
-    let Some(conn) = open_readonly_db(embed_db_path) else {
-        return (body, obj);
-    };
-    if !table_exists(&conn, "units") {
-        return (body, obj);
-    }
-    let sql = "SELECT doc_id, lower(COALESCE(kind, 'body')), COUNT(DISTINCT unit_id) \
-               FROM units \
-               WHERE unit_id <> '' AND doc_id <> '' AND vector IS NOT NULL AND dim > 0 \
-               GROUP BY doc_id, lower(COALESCE(kind, 'body'))";
-    if let Ok(mut st) = conn.prepare(sql) {
-        if let Ok(rows) = st.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1).unwrap_or_default(),
-                r.get::<_, i64>(2).unwrap_or(0),
-            ))
-        }) {
-            for (doc_id, kind, cnt) in rows.flatten() {
-                if cnt <= 0 {
-                    continue;
-                }
-                if kind == "object" {
-                    *obj.entry(doc_id).or_insert(0) += cnt;
-                } else {
-                    *body.entry(doc_id).or_insert(0) += cnt;
-                }
-            }
-        }
-    }
-    (body, obj)
+    let snap = crate::embed_bridge::read_embed_db_coverage_from_path(embed_db_path);
+    (snap.body_counts_by_doc, snap.object_counts_by_doc)
 }
 
 /// Read-only per-paper `(body_units, object_units)` counts from `embed.db`.
+/// Delegates to [`crate::embed_bridge::read_embed_db_unit_counts_for_paper`] (SSOT).
 pub(crate) fn load_embed_db_unit_counts_for_paper(
     embed_db_path: &Path,
     paper_key: &str,
 ) -> (i64, i64) {
-    if paper_key.trim().is_empty() || !embed_db_path.is_file() {
-        return (0, 0);
-    }
-    let Some(conn) = open_readonly_db(embed_db_path) else {
-        return (0, 0);
-    };
-    if !table_exists(&conn, "units") {
-        return (0, 0);
-    }
-    let mut body = 0i64;
-    let mut obj = 0i64;
-    let sql = "SELECT lower(COALESCE(kind, 'body')), COUNT(DISTINCT unit_id) \
-               FROM units \
-               WHERE doc_id = ?1 AND unit_id <> '' AND vector IS NOT NULL AND dim > 0 \
-               GROUP BY lower(COALESCE(kind, 'body'))";
-    if let Ok(mut st) = conn.prepare(sql) {
-        if let Ok(rows) = st.query_map([paper_key], |r| {
-            Ok((
-                r.get::<_, String>(0).unwrap_or_default(),
-                r.get::<_, i64>(1).unwrap_or(0),
-            ))
-        }) {
-            for (kind, cnt) in rows.flatten() {
-                if kind == "object" {
-                    obj += cnt;
-                } else {
-                    body += cnt;
-                }
-            }
-        }
-    }
-    (body, obj)
+    crate::embed_bridge::read_embed_db_unit_counts_for_paper(embed_db_path, paper_key)
 }
 
 pub(crate) fn check_substrate_compatible(conn: &Connection, vault_doc: &Map<String, Value>) -> (bool, String) {
@@ -1622,15 +1559,13 @@ pub(crate) fn resolve_paper_native(vault: &Path, raw_key: &str) -> Result<Resolv
                 "unverified"
             };
 
-            let legacy_vec_meta_count = vector_metadata_count;
             let (embed_body_cnt, embed_obj_cnt) = load_embed_db_unit_counts_for_paper(
                 &engine_dir.join("indexes").join("embed.db"),
                 &zotero_key,
             );
-            let used_embed_db =
-                legacy_vec_meta_count == 0 && (embed_body_cnt > 0 || embed_obj_cnt > 0);
+            let used_embed_db = embed_body_cnt > 0 || embed_obj_cnt > 0;
             if used_embed_db {
-                vector_metadata_count += embed_body_cnt + embed_obj_cnt;
+                vector_metadata_count = embed_body_cnt + embed_obj_cnt;
                 valid_body_cnt = embed_body_cnt;
                 valid_obj_cnt = embed_obj_cnt;
             }
@@ -3788,40 +3723,49 @@ pub fn try_retrieve_bm25_native(
         return None;
     }
 
-    let (sub_ok, _) = check_substrate_compatible(&conn, &loaded.doc);
-    let mut valid_vecs: i64 = 0;
-    if sub_ok {
-        if table_exists(&conn, "vec_body_meta")
-            && table_exists(&conn, "vec_body_rowids")
-            && table_exists(&conn, "body_units")
-        {
-            valid_vecs += conn
-                .query_row(
-                    "SELECT COUNT(DISTINCT m.unit_id) \
-                     FROM vec_body_meta m \
-                     JOIN vec_body_rowids vr ON vr.rowid = m.rowid \
-                     JOIN body_units b ON b.unit_id = m.unit_id AND b.paper_id = m.paper_id AND b.indexable = 1 \
-                     WHERE m.unit_id <> ''",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0);
-        }
-        if table_exists(&conn, "vec_objects_meta")
-            && table_exists(&conn, "vec_objects_rowids")
-            && table_exists(&conn, "object_units")
-        {
-            valid_vecs += conn
-                .query_row(
-                    "SELECT COUNT(DISTINCT m.unit_id) \
-                     FROM vec_objects_meta m \
-                     JOIN vec_objects_rowids vr ON vr.rowid = m.rowid \
-                     JOIN object_units o ON o.unit_id = m.unit_id AND o.paper_id = m.paper_id AND o.indexable = 1 \
-                     WHERE m.unit_id <> ''",
-                    [],
-                    |r| r.get::<_, i64>(0),
-                )
-                .unwrap_or(0);
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage_from_path(
+        &engine_dir.join("indexes").join("embed.db"),
+    );
+    let mut valid_vecs: i64 = if embed_snap.has_vectors() {
+        embed_snap.total_units
+    } else {
+        0
+    };
+    if valid_vecs == 0 {
+        let (sub_ok, _) = check_substrate_compatible(&conn, &loaded.doc);
+        if sub_ok {
+            if table_exists(&conn, "vec_body_meta")
+                && table_exists(&conn, "vec_body_rowids")
+                && table_exists(&conn, "body_units")
+            {
+                valid_vecs += conn
+                    .query_row(
+                        "SELECT COUNT(DISTINCT m.unit_id) \
+                         FROM vec_body_meta m \
+                         JOIN vec_body_rowids vr ON vr.rowid = m.rowid \
+                         JOIN body_units b ON b.unit_id = m.unit_id AND b.paper_id = m.paper_id AND b.indexable = 1 \
+                         WHERE m.unit_id <> ''",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0);
+            }
+            if table_exists(&conn, "vec_objects_meta")
+                && table_exists(&conn, "vec_objects_rowids")
+                && table_exists(&conn, "object_units")
+            {
+                valid_vecs += conn
+                    .query_row(
+                        "SELECT COUNT(DISTINCT m.unit_id) \
+                         FROM vec_objects_meta m \
+                         JOIN vec_objects_rowids vr ON vr.rowid = m.rowid \
+                         JOIN object_units o ON o.unit_id = m.unit_id AND o.paper_id = m.paper_id AND o.indexable = 1 \
+                         WHERE m.unit_id <> ''",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0);
+            }
         }
     }
     if !force_bm25 && valid_vecs > 0 {

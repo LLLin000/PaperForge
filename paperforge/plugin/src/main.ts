@@ -1053,7 +1053,8 @@ export default class PaperForgePlugin extends Plugin {
       return this._upgradePlanCache;
     }
     try {
-      const ptr = readRuntimePointer();
+      const nativeReady = Boolean(this._hasNativeDaemonReady?.());
+      const ptr = nativeReady ? null : readRuntimePointer();
       const minVer = resolveMinEngineVersion(this.manifest);
       if (
         ptr?.paperforgeVersion &&
@@ -2768,7 +2769,10 @@ export default class PaperForgePlugin extends Plugin {
               this._notifySettingTabDaemonSwapFinished();
               return;
             }
-            const ptr = readRuntimePointer();
+            const nativeReady = Boolean(
+              this._hasNativeDaemonReady?.(vaultBase)
+            );
+            const ptr = nativeReady ? null : readRuntimePointer();
             if (
               ptr &&
               pluginVersion &&

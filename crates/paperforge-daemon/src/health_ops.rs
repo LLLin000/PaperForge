@@ -497,20 +497,35 @@ pub fn build_runtime_health(
         obj["enabled"] = json!(true);
         obj
     } else {
-        let vec_rows = open_readonly_db(&db_path)
-            .filter(|c| table_exists(c, "vec_body_meta"))
-            .and_then(|c| {
-                c.query_row("SELECT COUNT(*) FROM vec_body_meta", [], |r| {
-                    r.get::<_, i64>(0)
+        let embed_snap = crate::embed_bridge::read_embed_db_coverage(vault);
+        let (vec_rows, summary_msg) = if embed_snap.has_vectors() {
+            (
+                embed_snap.total_units,
+                format!(
+                    "Vector DB ready ({} units, {} body, {} object, {} papers)",
+                    embed_snap.total_units,
+                    embed_snap.body_units,
+                    embed_snap.object_units,
+                    embed_snap.paper_count()
+                ),
+            )
+        } else {
+            let legacy = open_readonly_db(&db_path)
+                .filter(|c| table_exists(c, "vec_body_meta"))
+                .and_then(|c| {
+                    c.query_row("SELECT COUNT(*) FROM vec_body_meta", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .ok()
                 })
-                .ok()
-            })
-            .unwrap_or(0);
+                .unwrap_or(0);
+            (legacy, format!("Vector DB ready ({legacy} body rows)"))
+        };
         let mut obj = if vec_rows > 0 || embed_available {
             layer(
                 "ok",
                 vec![if vec_rows > 0 {
-                    format!("Vector DB ready ({vec_rows} body rows)")
+                    summary_msg
                 } else {
                     "paperforge-embed available".to_string()
                 }],

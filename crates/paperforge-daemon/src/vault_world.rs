@@ -517,49 +517,42 @@ fn read_db_and_papers(
         }
     }
 
-    // Embedding status coverage from canonical `paperforge.db` vector metadata tables.
-    // Avoid probing non-schema tables (`embed.db` is checked via file metadata below).
+    // Embedding status coverage: standalone `embed.db` SSOT with legacy
+    // `paperforge.db::vec_*_meta` fallback ONLY when `embed.db` is absent/empty.
+    let embed_db_path = engine_root.join("indexes").join("embed.db");
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage_from_path(&embed_db_path);
     let mut embedded_keys: HashSet<String> = HashSet::new();
-    for tbl in ["vec_body_meta", "vec_objects_meta", "vec_fulltext_meta"] {
-        let ecols = table_cols(&conn, tbl);
-        let ek = if ecols.contains("paper_id") {
-            Some("paper_id")
-        } else if ecols.contains("zotero_key") {
-            Some("zotero_key")
-        } else {
-            None
-        };
-        if let Some(c) = ek {
-            let filter = if ecols.contains("unit_id") {
-                " WHERE unit_id <> ''"
+    if embed_snap.has_vectors() {
+        embedded_keys = embed_snap.doc_ids.clone();
+    } else {
+        for tbl in ["vec_body_meta", "vec_objects_meta", "vec_fulltext_meta"] {
+            let ecols = table_cols(&conn, tbl);
+            let ek = if ecols.contains("paper_id") {
+                Some("paper_id")
+            } else if ecols.contains("zotero_key") {
+                Some("zotero_key")
             } else {
-                ""
+                None
             };
-            let q = format!("SELECT DISTINCT {c} FROM {tbl}{filter}");
-            if let Ok(mut st) = conn.prepare(&q) {
-                if let Ok(mut rows) = st.query([]) {
-                    while let Ok(Some(r)) = rows.next() {
-                        if let Ok(k) = r.get::<_, String>(0) {
-                            if !k.trim().is_empty() {
-                                embedded_keys.insert(k);
+            if let Some(c) = ek {
+                let filter = if ecols.contains("unit_id") {
+                    " WHERE unit_id <> ''"
+                } else {
+                    ""
+                };
+                let q = format!("SELECT DISTINCT {c} FROM {tbl}{filter}");
+                if let Ok(mut st) = conn.prepare(&q) {
+                    if let Ok(mut rows) = st.query([]) {
+                        while let Ok(Some(r)) = rows.next() {
+                            if let Ok(k) = r.get::<_, String>(0) {
+                                if !k.trim().is_empty() {
+                                    embedded_keys.insert(k);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-    }
-    let embed_db_path = engine_root.join("indexes").join("embed.db");
-    let (embed_body_counts, embed_obj_counts) =
-        crate::board_ops::load_embed_db_unit_counts(&embed_db_path);
-    for (k, &cnt) in &embed_body_counts {
-        if cnt > 0 {
-            embedded_keys.insert(k.clone());
-        }
-    }
-    for (k, &cnt) in &embed_obj_counts {
-        if cnt > 0 {
-            embedded_keys.insert(k.clone());
         }
     }
     let ocr_catalog_text_keys = crate::storage_ops::load_ocr_catalog_text_keys(&conn);
@@ -610,8 +603,7 @@ fn read_db_and_papers(
                     .to_ascii_lowercase();
                 let lc_lower = db_life.trim().to_ascii_lowercase();
                 let body_units = unit_counts.get(&key).copied().unwrap_or(0);
-                let embed_units = embed_body_counts.get(&key).copied().unwrap_or(0)
-                    + embed_obj_counts.get(&key).copied().unwrap_or(0);
+                let embed_units = embed_snap.paper_unit_count(&key);
                 let units = body_units.max(embed_units);
                 let has_catalog_text = ocr_catalog_text_keys.contains(&key);
 

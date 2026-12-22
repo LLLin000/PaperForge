@@ -306,7 +306,21 @@ fn read_vector_status(vault: &Path, conn_opt: Option<&Connection>) -> (bool, boo
         return (false, false, json!({ "status": "disabled", "chunks": 0 }));
     }
 
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage(vault);
     let Some(conn) = conn_opt else {
+        if embed_snap.has_vectors() {
+            return (
+                true,
+                true,
+                json!({
+                    "status": "completed",
+                    "current": embed_snap.total_units,
+                    "total": embed_snap.total_units,
+                    "message": "",
+                    "chunks": embed_snap.total_units,
+                }),
+            );
+        }
         let enabled = explicit_setting == Some(true);
         return (
             enabled,
@@ -350,17 +364,24 @@ fn read_vector_status(vault: &Path, conn_opt: Option<&Connection>) -> (bool, boo
         }
     }
 
-    let body_chunks: i64 = if table_exists(conn, "vec_body_meta") {
-        conn.query_row("SELECT COUNT(*) FROM vec_body_meta", [], |r| r.get(0))
-            .unwrap_or(0)
+    let (body_chunks, obj_chunks, vec_tables_ok) = if embed_snap.has_vectors() {
+        (embed_snap.body_units, embed_snap.object_units, true)
     } else {
-        0
-    };
-    let obj_chunks: i64 = if table_exists(conn, "vec_objects_meta") {
-        conn.query_row("SELECT COUNT(*) FROM vec_objects_meta", [], |r| r.get(0))
-            .unwrap_or(0)
-    } else {
-        0
+        let bc: i64 = if table_exists(conn, "vec_body_meta") {
+            conn.query_row("SELECT COUNT(*) FROM vec_body_meta", [], |r| r.get(0))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let oc: i64 = if table_exists(conn, "vec_objects_meta") {
+            conn.query_row("SELECT COUNT(*) FROM vec_objects_meta", [], |r| r.get(0))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let ok = (bc == 0 || table_exists(conn, "vec_body"))
+            && (oc == 0 || table_exists(conn, "vec_objects"));
+        (bc, oc, ok)
     };
     let chunks = body_chunks + obj_chunks;
 
@@ -369,8 +390,6 @@ fn read_vector_status(vault: &Path, conn_opt: Option<&Connection>) -> (bool, boo
         return (false, false, json!({ "status": "disabled", "chunks": 0 }));
     }
 
-    let vec_tables_ok = (body_chunks == 0 || table_exists(conn, "vec_body"))
-        && (obj_chunks == 0 || table_exists(conn, "vec_objects"));
     let ready = (build_status == "completed" || chunks > 0)
         && vec_tables_ok
         && !identity_changed
@@ -448,32 +467,34 @@ fn query_paper_brief(conn: &Connection, engine_dir: &Path, identifier: &str) -> 
             )
             .unwrap_or(0);
     }
-    let mut valid_vector_count: i64 = 0;
-    if table_exists(conn, "vec_body_meta") {
-        valid_vector_count += conn
-            .query_row(
-                "SELECT COUNT(*) FROM vec_body_meta WHERE paper_id = ?1 AND unit_id <> ''",
-                [&zkey],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0);
-    }
-    if table_exists(conn, "vec_objects_meta") {
-        valid_vector_count += conn
-            .query_row(
-                "SELECT COUNT(*) FROM vec_objects_meta WHERE paper_id = ?1 AND unit_id <> ''",
-                [&zkey],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0);
-    }
-    if valid_vector_count == 0 {
-        let (eb, eo) = crate::board_ops::load_embed_db_unit_counts_for_paper(
-            &engine_dir.join("indexes").join("embed.db"),
-            &zkey,
-        );
-        valid_vector_count = eb + eo;
-    }
+    let (eb, eo) = crate::embed_bridge::read_embed_db_unit_counts_for_paper(
+        &engine_dir.join("indexes").join("embed.db"),
+        &zkey,
+    );
+    let valid_vector_count: i64 = if eb + eo > 0 {
+        eb + eo
+    } else {
+        let mut legacy = 0i64;
+        if table_exists(conn, "vec_body_meta") {
+            legacy += conn
+                .query_row(
+                    "SELECT COUNT(*) FROM vec_body_meta WHERE paper_id = ?1 AND unit_id <> ''",
+                    [&zkey],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0);
+        }
+        if table_exists(conn, "vec_objects_meta") {
+            legacy += conn
+                .query_row(
+                    "SELECT COUNT(*) FROM vec_objects_meta WHERE paper_id = ?1 AND unit_id <> ''",
+                    [&zkey],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0);
+        }
+        legacy
+    };
     let index_status = crate::board_ops::derive_index_status(
         has_pdf,
         &ocr_status,
@@ -689,13 +710,18 @@ pub fn build_agent_brief(vault: &Path, paper_key: Option<&str>) -> Value {
                     }
                 }
             }
+            let embed_snap = crate::embed_bridge::read_embed_db_coverage(&clean_vault);
             let mut vec_set: HashSet<String> = HashSet::new();
-            for vtbl in ["vec_body_meta", "vec_objects_meta"] {
-                if table_exists(conn, vtbl) {
-                    let vsql = format!("SELECT DISTINCT paper_id FROM {vtbl} WHERE unit_id <> ''");
-                    if let Ok(mut st) = conn.prepare(&vsql) {
-                        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
-                            vec_set.extend(rows.flatten());
+            if embed_snap.has_vectors() {
+                vec_set = embed_snap.doc_ids;
+            } else {
+                for vtbl in ["vec_body_meta", "vec_objects_meta"] {
+                    if table_exists(conn, vtbl) {
+                        let vsql = format!("SELECT DISTINCT paper_id FROM {vtbl} WHERE unit_id <> ''");
+                        if let Ok(mut st) = conn.prepare(&vsql) {
+                            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                                vec_set.extend(rows.flatten());
+                            }
                         }
                     }
                 }
@@ -1249,6 +1275,11 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
     let db_conn = open_readonly_db(&eng.join("indexes").join("paperforge.db"));
     let mut bu_set: HashSet<String> = HashSet::new();
     let mut vec_set: HashSet<String> = HashSet::new();
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage(vault);
+    let has_embed_vecs = embed_snap.has_vectors();
+    if has_embed_vecs {
+        vec_set = embed_snap.doc_ids;
+    }
     if let Some(ref conn) = db_conn {
         if table_exists(conn, "body_units") {
             if let Ok(mut st) =
@@ -1259,12 +1290,14 @@ pub fn query_library_filtered(vault: &Path, args: &Value) -> Value {
                 }
             }
         }
-        for vtbl in ["vec_body_meta", "vec_objects_meta"] {
-            if table_exists(conn, vtbl) {
-                let vsql = format!("SELECT DISTINCT paper_id FROM {vtbl} WHERE unit_id <> ''");
-                if let Ok(mut st) = conn.prepare(&vsql) {
-                    if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
-                        vec_set.extend(rows.flatten());
+        if !has_embed_vecs {
+            for vtbl in ["vec_body_meta", "vec_objects_meta"] {
+                if table_exists(conn, vtbl) {
+                    let vsql = format!("SELECT DISTINCT paper_id FROM {vtbl} WHERE unit_id <> ''");
+                    if let Ok(mut st) = conn.prepare(&vsql) {
+                        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                            vec_set.extend(rows.flatten());
+                        }
                     }
                 }
             }
