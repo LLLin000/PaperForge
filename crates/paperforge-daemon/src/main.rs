@@ -928,6 +928,30 @@ fn dispatch_request(
             let payload = tool_bridges::FetchBridge::handle_run(vault_path.as_deref(), req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
+        "native.fetch.schools" => {
+            let payload = tool_bridges::FetchBridge::handle_schools(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.fetch.diagnostics" => {
+            let payload = tool_bridges::FetchBridge::handle_diagnostics();
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.fetch.configure" => {
+            let payload = tool_bridges::FetchBridge::handle_configure(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.fetch.login" => {
+            let payload = tool_bridges::FetchBridge::handle_login(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.provider.models" => {
+            let payload = tool_bridges::ProviderBridge::handle_models(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.provider.test" => {
+            let payload = tool_bridges::ProviderBridge::handle_test(vault_path.as_deref(), req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
         "kernel.state" => {
             let payload = pf_ok(
                 "kernel.state",

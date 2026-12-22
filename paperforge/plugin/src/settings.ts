@@ -1005,6 +1005,79 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       copyDiagnostic: () => {
         this._buildAndCopyDiagnostic(this.containerEl);
       },
+      optimizeObsidianIgnore: async (patterns: readonly string[]) => {
+        try {
+          const v = this.app?.vault as unknown as {
+            configDir?: string;
+            adapter?: {
+              read?: (p: string) => Promise<string>;
+              write?: (p: string, d: string) => Promise<void>;
+              exists?: (p: string) => Promise<boolean>;
+              getBasePath?: () => string;
+            };
+          };
+          const rel = `${v?.configDir || ".obsidian"}/app.json`;
+          let raw = "{}";
+          if (typeof v?.adapter?.read === "function") {
+            const exists =
+              typeof v.adapter.exists === "function"
+                ? await v.adapter.exists(rel).catch(() => false)
+                : true;
+            if (exists) raw = await v.adapter.read(rel).catch(() => "{}");
+          } else {
+            const base = v?.adapter?.getBasePath?.();
+            if (!base) {
+              return {
+                ok: false,
+                added: 0,
+                total: 0,
+                error: "vault path unavailable",
+              };
+            }
+            const full = path.join(base, rel);
+            if (fs.existsSync(full)) raw = fs.readFileSync(full, "utf8");
+          }
+          const json =
+            raw.trim() && JSON.parse(raw) && typeof JSON.parse(raw) === "object"
+              ? (JSON.parse(raw) as Record<string, unknown>)
+              : {};
+          const cur = Array.isArray(json.userIgnoreFilters)
+            ? json.userIgnoreFilters.filter(
+                (x): x is string => typeof x === "string"
+              )
+            : [];
+          const set = new Set(cur);
+          let added = 0;
+          for (const pat of patterns) {
+            if (!set.has(pat)) {
+              cur.push(pat);
+              set.add(pat);
+              added += 1;
+            }
+          }
+          json.userIgnoreFilters = cur;
+          const out = JSON.stringify(json, null, 2);
+          if (typeof v?.adapter?.write === "function") {
+            await v.adapter.write(rel, out);
+          } else {
+            const full = path.join(v!.adapter!.getBasePath!(), rel);
+            fs.mkdirSync(path.dirname(full), { recursive: true });
+            fs.writeFileSync(full, out, "utf8");
+          }
+          return {
+            ok: true,
+            added,
+            total: patterns.filter((p) => set.has(p)).length,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            added: 0,
+            total: 0,
+            error: formatHumanError(err),
+          };
+        }
+      },
       rebuildVectorIndex: async () => {
         try {
           const cli = this.getClient();

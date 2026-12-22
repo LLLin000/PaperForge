@@ -331,6 +331,42 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "Fetch paper via `paperforge-fetch` into Zotero with optional auto `sync`.",
     },
     KernelRoute {
+        command: "native.fetch.schools",
+        tier: "companion",
+        requires_vault: false,
+        description: "Cached university WebVPN/CARSI/EZproxy preset list from `paperforge-fetch schools --json`.",
+    },
+    KernelRoute {
+        command: "native.fetch.diagnostics",
+        tier: "companion",
+        requires_vault: false,
+        description: "Unified network mode, school, Chrome session, and configured-key diagnostics for `paperforge-fetch`.",
+    },
+    KernelRoute {
+        command: "native.fetch.configure",
+        tier: "companion",
+        requires_vault: false,
+        description: "Persist institutional & fetch preferences cleanly to `<data_dir>/config.env` without echoing secrets.",
+    },
+    KernelRoute {
+        command: "native.fetch.login",
+        tier: "companion",
+        requires_vault: false,
+        description: "Launch detached interactive Chrome login for university WebVPN or publisher session cookies.",
+    },
+    KernelRoute {
+        command: "native.provider.models",
+        tier: "native",
+        requires_vault: false,
+        description: "Live model discovery via OpenAI-compatible `/models` or Ollama `/api/tags`.",
+    },
+    KernelRoute {
+        command: "native.provider.test",
+        tier: "native",
+        requires_vault: false,
+        description: "Lightweight connectivity & auth check for `trans`, `embed`, `ocr`, or `easyscholar`.",
+    },
+    KernelRoute {
         command: "python.worker",
         tier: "fallback",
         requires_vault: false,
@@ -344,6 +380,10 @@ const SDK_CONFIG_KEYS: &[&str] = &[
     "mineru_ocr_mode",
     "trans_default_view",
     "trans_target_lang",
+    "trans_provider",
+    "trans_base_url",
+    "trans_model",
+    "trans_font_preset",
     "fetch_default_collection",
     "fetch_unpaywall_email",
 ];
@@ -927,12 +967,12 @@ mod tests {
         assert!(state["engine_capabilities"]["trans"]["available"].is_boolean());
         assert!(state["engine_capabilities"]["fetch"]["available"].is_boolean());
         assert!(state["engine_capabilities"]["fetch"]["chrome_session_ready"].is_boolean());
-        assert_eq!(state["sdk_config_schema"].as_array().map(|a| a.len()), Some(6));
+        assert_eq!(state["sdk_config_schema"].as_array().map(|a| a.len()), Some(10));
         assert!(state["active_jobs"].is_array());
 
         let caps = kernel_capabilities_json();
         assert!(caps["summary"]["native"].as_u64().unwrap_or(0) >= 15);
-        assert_eq!(caps["sdk_config_schema"].as_array().map(|a| a.len()), Some(6));
+        assert_eq!(caps["sdk_config_schema"].as_array().map(|a| a.len()), Some(10));
         let routes = caps["routes"].as_array().unwrap();
         assert!(routes.iter().any(|r| r["command"] == "auth"));
         assert!(routes.iter().any(|r| r["command"] == "probe"));
@@ -944,6 +984,12 @@ mod tests {
         assert!(routes.iter().any(|r| r["command"] == "native.trans.render"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.status"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.run"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.schools"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.diagnostics"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.configure"));
+        assert!(routes.iter().any(|r| r["command"] == "native.fetch.login"));
+        assert!(routes.iter().any(|r| r["command"] == "native.provider.models"));
+        assert!(routes.iter().any(|r| r["command"] == "native.provider.test"));
 
         let _ = fs::remove_dir_all(&vault);
     }

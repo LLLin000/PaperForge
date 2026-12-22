@@ -1727,8 +1727,13 @@ impl NativeControlDaemon {
                     .arg("--to")
                     .arg(&params.target_lang);
                 if let Some(ref provider) = params.provider {
-                    if matches!(provider.as_str(), "openai" | "ollama" | "mock") {
-                        cmd.arg("--provider").arg(provider);
+                    let trimmed = provider.trim();
+                    if !trimmed.is_empty() {
+                        let mapped = crate::tool_bridges::map_trans_cli_provider(
+                            trimmed,
+                            params.base_url.as_deref(),
+                        );
+                        cmd.arg("--provider").arg(mapped);
                     }
                 }
                 if let Some(ref base_url) = params.base_url {
@@ -1739,6 +1744,12 @@ impl NativeControlDaemon {
                 if let Some(ref model) = params.model {
                     if !model.trim().is_empty() {
                         cmd.arg("--model").arg(model.trim());
+                    }
+                }
+                if let Some(ref preset) = params.font_preset {
+                    let trimmed = preset.trim();
+                    if crate::tool_bridges::is_valid_trans_font_preset(trimmed) {
+                        cmd.arg("--font-preset").arg(trimmed);
                     }
                 }
                 cmd.arg("--events")
@@ -5938,6 +5949,7 @@ pub struct TranslateJobParams {
     pub provider: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
+    pub font_preset: Option<String>,
 }
 
 /// Map one stdout JSONL event line from `paperforge-trans translate --events`
@@ -7408,6 +7420,7 @@ mod tests {
             provider: None,
             base_url: None,
             model: None,
+            font_preset: None,
         });
         assert_eq!(res["accepted"], true);
         assert_eq!(res["status"], "queued");
@@ -7479,6 +7492,7 @@ mod tests {
             provider: Some("mock".to_string()),
             base_url: None,
             model: None,
+            font_preset: Some("medium_serif".to_string()),
         });
         assert_eq!(res["accepted"], true);
         let jid = res["job_id"].as_str().unwrap().to_string();

@@ -403,10 +403,12 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
       hasApiKey: true,
       hasTransBin: true,
       targetLang: "zh",
+      fontPreset: "medium_serif",
       setMode: vi.fn(),
       startTranslate: vi.fn(),
       cancelTranslate: vi.fn(),
       setTargetLang: vi.fn(),
+      setFontPreset: vi.fn(),
       openSettings: vi.fn(),
     };
     const orb = new PaperForgeFloatingOrb({
@@ -525,6 +527,19 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     langSel.value = "ja";
     langSel.dispatchEvent(new dom.window.Event("change"));
     expect(snapState.setTargetLang).toHaveBeenCalledWith("ja");
+    const fontSel = root.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="orb-trans-font-select"]'
+    )!;
+    expect(fontSel).not.toBeNull();
+    expect(Array.from(fontSel.options).map((o) => o.textContent)).toEqual([
+      "中宋",
+      "思源",
+      "宋体",
+      "等线",
+    ]);
+    fontSel.value = "modern_sans";
+    fontSel.dispatchEvent(new dom.window.Event("change"));
+    expect(snapState.setFontPreset).toHaveBeenCalledWith("modern_sans");
     root
       .querySelector<HTMLButtonElement>(
         '[data-pf-testid="orb-trans-retranslate-btn"]'
@@ -674,7 +689,7 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     orb.destroy();
   });
 
-  it("opens inline nativeEmbedSearch popover and jumps to pdf_anchor on hit click", async () => {
+  it("morphs orb into search bar, runs nativeEmbedSearch, and jumps with pdf_anchor on hit click", async () => {
     vi.useRealTimers();
     const nativeEmbedSearch = vi.fn().mockResolvedValue({
       query: "radgraph",
@@ -691,7 +706,12 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
           block_id: "b-19",
           text: "RadGraph F1 improved significantly on the external test set.",
           score: 0.91,
-          metadata: { title: "Clinical LLM Audit" },
+          metadata: {
+            title: "Clinical LLM Audit",
+            first_author: "Lin",
+            year: "2025",
+            journal: "Radiology",
+          },
         },
       ],
     });
@@ -712,10 +732,13 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
       )!
       .click();
 
+    expect(orb.isMorphSearchOpen()).toBe(true);
+    expect(orb.getElement().classList.contains("is-morph-search")).toBe(true);
+
     const input = orb
       .getElement()
       .querySelector<HTMLInputElement>(
-        '[data-pf-testid="floating-orb-search-input"]'
+        '[data-pf-testid="floating-orb-morph-input"]'
       )!;
     input.value = "radgraph";
     input.dispatchEvent(new dom.window.Event("input"));
@@ -726,22 +749,162 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
         limit: 8,
       });
       expect(
-        orb.getElement().querySelector(".pf-orb-search-hit")
+        orb.getElement().querySelector(".pf-orb-morph-hit")
       ).not.toBeNull();
     });
 
     expect(
-      orb.getElement().querySelector(".pf-orb-search-meta")?.textContent
+      orb.getElement().querySelector(".pf-orb-morph-latency")?.textContent
     ).toBe("1.4 ms");
+    expect(
+      orb.getElement().querySelector(".pf-orb-morph-meta")?.textContent
+    ).toContain("Lin · 2025 · Radiology");
     orb
       .getElement()
-      .querySelector<HTMLButtonElement>(".pf-orb-search-hit")!
+      .querySelector<HTMLButtonElement>(".pf-orb-morph-hit")!
       .click();
     expect(onOpenPaper).toHaveBeenCalledWith("ABCD1234", {
+      target: "note",
       page: 4,
       unitId: "u-9",
       pdfAnchor: { page: 4, anchor_id: "u-9", block_id: "b-19" },
     });
+
+    orb.destroy();
+  });
+
+  it("supports toggleMorphSearch, extensible engines pill, and full keyboard navigation (Arrow/Enter/Ctrl+Enter/Alt+Enter/Shift+Enter/Escape)", async () => {
+    vi.useRealTimers();
+    const onOpenPaper = vi.fn();
+    const onCopyCitation = vi.fn().mockResolvedValue(true);
+    const pubmedSearch = vi.fn().mockResolvedValue([
+      {
+        key: "PM1",
+        title: "PubMed Result",
+        firstAuthor: "Chen",
+        year: "2026",
+        badge: "PubMed",
+      },
+    ]);
+
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getSearchItems: () => [
+        {
+          key: "K1",
+          title: "Alpha Paper",
+          firstAuthor: "Lin",
+          year: "2025",
+          journal: "Radiology",
+          citekey: "lin2025alpha",
+        },
+        {
+          key: "K2",
+          title: "Beta Paper",
+          firstAuthor: "Wang",
+          year: "2024",
+          journal: "Nature Med",
+          citekey: "wang2024beta",
+        },
+      ],
+      searchEngines: [
+        { id: "library", label: "库内", labelEn: "Library" },
+        {
+          id: "pubmed",
+          label: "PubMed",
+          labelEn: "PubMed",
+          search: pubmedSearch,
+        },
+      ],
+      onOpenPaper,
+      onCopyCitation,
+    });
+
+    // Toggle open
+    orb.toggleMorphSearch();
+    expect(orb.isMorphSearchOpen()).toBe(true);
+    const root = orb.getElement();
+    const input = root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="floating-orb-morph-input"]'
+    )!;
+    const engBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="floating-orb-morph-engine"]'
+    )!;
+    expect(engBtn.textContent).toBe("库内");
+    expect(root.querySelectorAll(".pf-orb-morph-hit").length).toBe(2);
+
+    // ArrowDown -> select second item -> Shift+Enter copies citation without closing
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "ArrowDown",
+        bubbles: true,
+      })
+    );
+    expect(
+      root
+        .querySelectorAll(".pf-orb-morph-hit")[1]
+        .classList.contains("is-selected")
+    ).toBe(true);
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "Enter",
+        shiftKey: true,
+        bubbles: true,
+      })
+    );
+    await vi.waitFor(() => {
+      expect(onCopyCitation).toHaveBeenCalledWith(
+        expect.objectContaining({ key: "K2" })
+      );
+    });
+    expect(orb.isMorphSearchOpen()).toBe(true);
+
+    // Ctrl+Enter -> open PDF & retract
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "Enter",
+        ctrlKey: true,
+        bubbles: true,
+      })
+    );
+    expect(onOpenPaper).toHaveBeenLastCalledWith(
+      "K2",
+      expect.objectContaining({ target: "pdf" })
+    );
+    expect(orb.isMorphSearchOpen()).toBe(false);
+
+    // Re-open -> Alt+Enter -> open Split & retract
+    orb.openMorphSearch();
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", {
+        key: "Enter",
+        altKey: true,
+        bubbles: true,
+      })
+    );
+    expect(onOpenPaper).toHaveBeenLastCalledWith(
+      "K1",
+      expect.objectContaining({ target: "split" })
+    );
+
+    // Switch engine pill -> PubMed custom search
+    orb.openMorphSearch();
+    engBtn.click();
+    expect(engBtn.textContent).toBe("PubMed");
+    await vi.waitFor(() => {
+      expect(pubmedSearch).toHaveBeenCalledWith("");
+      expect(
+        root.querySelector('[data-pf-testid="floating-orb-morph-hit-PM1"]')
+      ).not.toBeNull();
+    });
+
+    // Escape retracts smoothly
+    input.dispatchEvent(
+      new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+    );
+    expect(orb.isMorphSearchOpen()).toBe(false);
+    expect(root.classList.contains("is-morph-closing")).toBe(true);
 
     orb.destroy();
   });
@@ -818,18 +981,19 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     });
     expect(orb.getElement().classList.contains("has-popover")).toBe(true);
 
-    // Switch directly from fetch popover to search popover via fan-out button
+    // Switch directly from fetch popover to morph search bar via fan-out button
     orb
       .getElement()
       .querySelector<HTMLButtonElement>(
         '[data-pf-testid="floating-orb-tool-search"]'
       )!
       .click();
-    expect(orb.getActivePopover()).toBe("search");
+    expect(orb.isMorphSearchOpen()).toBe(true);
+    expect(orb.getActivePopover()).toBeNull();
     expect(
       orb
         .getElement()
-        .querySelector('[data-pf-testid="floating-orb-search-popover"]')
+        .querySelector('[data-pf-testid="floating-orb-morph-bar"]')
     ).not.toBeNull();
 
     // Re-open fetch -> retries and loads live Zotero collections
@@ -890,6 +1054,11 @@ describe("PaperForgeFloatingOrb — Precision Halo, Hover Peek, Fan-Out & Fetch 
     expect(toolBtnMatch![1]).toContain("border-radius: 0");
     // Silky liquid motion contracts
     expect(css).toContain("@keyframes pf-orb-popover-in");
+    expect(css).toContain("@keyframes pf-orb-morph-in");
+    expect(css).toContain("@keyframes pf-orb-morph-out");
+    expect(css).toContain(".pf-orb-root button.pf-orb-morph-engine");
+    expect(css).toContain(".pf-orb-root button.pf-orb-morph-close");
+    expect(css).toContain(".pf-orb-root button.pf-orb-morph-hit");
     expect(css).toContain(".pf-orb-root:not(.is-open) button.pf-orb-tool-btn");
     expect(css).toContain("var(--pf-orb-stagger-max");
     expect(css).toContain(".pf-orb-root.is-open .pf-orb-tool-tip");

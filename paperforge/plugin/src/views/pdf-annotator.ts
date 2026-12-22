@@ -2910,6 +2910,13 @@ export class PaperForgePdfView extends ItemView {
     return typeof raw === "string" && raw.trim() ? raw.trim() : "zh";
   }
 
+  private _resolveTransFontPreset(): string {
+    const raw = (
+      this.plugin as unknown as { settings?: { trans_font_preset?: string } }
+    )?.settings?.trans_font_preset;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : "medium_serif";
+  }
+
   public getTranslationSnapshot() {
     const st = this._tx.st;
     return {
@@ -2923,6 +2930,7 @@ export class PaperForgePdfView extends ItemView {
       hasApiKey: st?.has_api_key ?? true,
       hasTransBin: st?.has_trans_bin ?? true,
       targetLang: this._resolveTransTargetLang(),
+      fontPreset: this._resolveTransFontPreset(),
       setMode: (mode: LiveTransMode) => this.setLiveTransMode(mode),
       setPendingTargetMode: (mode: LiveTransMode) => {
         if (mode !== "original") this._tx.p = mode;
@@ -2933,6 +2941,7 @@ export class PaperForgePdfView extends ItemView {
       }) => this.startTranslation(opts),
       cancelTranslate: () => this.cancelTranslation(),
       setTargetLang: (lang: string) => this.setTranslationTargetLang(lang),
+      setFontPreset: (preset: string) => this.setTranslationFontPreset(preset),
       openSettings: () => openTransSettings(this.app, this.plugin),
     };
   }
@@ -3016,6 +3025,32 @@ export class PaperForgePdfView extends ItemView {
     }
     this._emitTransState();
     await this._txCheck(true);
+  }
+
+  public async setTranslationFontPreset(preset: string): Promise<void> {
+    const next = (preset || "medium_serif").trim() || "medium_serif";
+    const p = this.plugin as unknown as {
+      settings?: { trans_font_preset?: string };
+      saveSettings?: () => Promise<void>;
+      getClient?: () => {
+        configSet?: (k: string, v: string) => Promise<unknown>;
+      };
+    };
+    if (p?.settings) p.settings.trans_font_preset = next;
+    void p?.saveSettings?.();
+    try {
+      await p?.getClient?.()?.configSet?.("trans_font_preset", next);
+    } catch {
+      // Non-fatal: daemon may still render with local/default preset
+    }
+    this._liveTrans.invalidatePaperCache(
+      this._state.paperKey,
+      this._resolveTransTargetLang()
+    );
+    this._emitTransState();
+    if (this._liveTrans.getMode() !== "original") {
+      await this._loadLiveTransPdf();
+    }
   }
 
   private _emitTransState(): void {

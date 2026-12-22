@@ -71,7 +71,7 @@
 
 ## 3. 磁盘文件、数据库表与协议 JSON 字段字典
 
-### 3.1 `FIELD_SPECS` 全量配置字段字典（共 29 个字段）
+### 3.1 `FIELD_SPECS` 全量配置字段字典（共 33 个字段）
 
 下表逐项核对自 `paperforge/config.py` 的 `FIELD_SPECS` 元组（`writable` 默认值均为 `True`）：
 
@@ -104,6 +104,10 @@
 | `mineru_ocr_mode`         | `("mineru_ocr_mode",)`               | `"enum"`     | `"auto"`                                               | `"MINERU_OCR_MODE"`                 | `("auto", "txt", "ocr")`                | `False` | `False`     |
 | `trans_default_view`      | `("trans_default_view",)`            | `"enum"`     | `"original"`                                           | `"PAPERFORGE_TRANS_DEFAULT_VIEW"`   | `("original", "overlay", "bilingual", "side_by_side")` | `False` | `False` |
 | `trans_target_lang`       | `("trans_target_lang",)`             | `"string"`   | `"zh"`                                                 | `"PAPERFORGE_TRANS_TARGET_LANG"`    | `()`                                    | `False` | `False`     |
+| `trans_provider`          | `("trans_provider",)`                | `"enum"`     | `"deepseek"`                                           | `"PAPERFORGE_TRANS_PROVIDER"`       | `("deepseek", "siliconflow", "dashscope", "zhipu", "openai", "openrouter", "custom")` | `False` | `False` |
+| `trans_base_url`          | `("trans_base_url",)`                | `"string"`   | `"https://api.deepseek.com/v1"`                        | `"PAPERFORGE_TRANS_BASE_URL"`       | `()`                                    | `False` | `False`     |
+| `trans_model`             | `("trans_model",)`                   | `"string"`   | `"deepseek-chat"`                                      | `"PAPERFORGE_TRANS_MODEL"`          | `()`                                    | `False` | `False`     |
+| `trans_font_preset`       | `("trans_font_preset",)`             | `"enum"`     | `"medium_serif"`                                       | `"PAPERFORGE_TRANS_FONT_PRESET"`    | `("medium_serif", "editorial_serif", "classic_song", "modern_sans")` | `False` | `False` |
 | `fetch_default_collection` | `("fetch_default_collection",)`     | `"string"`   | `""`                                                   | `"PAPERFORGE_FETCH_DEFAULT_COLLECTION"` | `()`                                | `True`  | `False`     |
 | `fetch_unpaywall_email`   | `("fetch_unpaywall_email",)`         | `"string"`   | `""`                                                   | `"UNPAYWALL_EMAIL"`                 | `()`                                    | `True`  | `False`     |
 

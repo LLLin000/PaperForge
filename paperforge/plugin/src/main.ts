@@ -5457,17 +5457,42 @@ export default class PaperForgePlugin extends Plugin {
         getToolboxBridge: () => this._buildOrbToolboxBridge(),
         getDefaultCollection: () => readStr("fetch_default_collection"),
         getZoteroDataDir: () => readStr("zotero_data_dir"),
-        onOpenSearch: () => {
-          new PaperForgeQuickSwitcherModal(this.app, this, "open").open();
-        },
+        getSearchItems: () =>
+          Object.values(this._baseSnapshotCache?.rows ?? {})
+            .slice(0, 200)
+            .map((row) => ({
+              key: row.zotero_key,
+              title: row.title || row.zotero_key,
+              firstAuthor: row.first_author || undefined,
+              year: row.year || undefined,
+              journal: row.journal || undefined,
+              citekey: row.citation_key || undefined,
+              notePath: row.main_note_path || undefined,
+              hasPdf: Boolean(row.has_pdf),
+              badge: row.year || undefined,
+            })),
         onOpenPaper: (docId, opts) => {
-          void this.openPaperSplitReading(
-            docId,
-            undefined,
+          const row = this._baseSnapshotCache?.rows?.[docId];
+          const pageOpts =
             typeof opts?.page === "number" && opts.page > 0
               ? { page: opts.page }
-              : undefined
-          );
+              : undefined;
+          const target = opts?.target ?? (pageOpts ? "split" : "note");
+          if (target === "pdf") {
+            void this.openPaperPdf(docId, pageOpts);
+          } else if (target === "split") {
+            void this.openPaperSplitReading(
+              docId,
+              row?.main_note_path || undefined,
+              pageOpts
+            );
+          } else {
+            void openVaultFileSafely(this.app, {
+              filePath: row?.main_note_path || null,
+              zoteroKey: docId,
+              mod: false,
+            });
+          }
         },
         getTranslationBridge: () => {
           const ws = this.app?.workspace as
@@ -6628,6 +6653,23 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   private _registerExtendedCommands(): void {
+    this.addCommand({
+      id: "paperforge-orb-search",
+      name:
+        t("nav_close") === "关闭"
+          ? "PaperForge: 悬浮球快速检索"
+          : "PaperForge: Orb Quick Search",
+      hotkeys: [{ modifiers: ["Alt"], key: "k" }],
+      callback: () => {
+        if (
+          !this._floatingOrb ||
+          !this._floatingOrb.getElement()?.isConnected
+        ) {
+          this._mountFloatingOrb();
+        }
+        this._floatingOrb?.toggleMorphSearch();
+      },
+    });
     this.addCommand({
       id: "paperforge-command-palette",
       name: t("cmd_command_palette") || "PaperForge: Unified Command Palette",

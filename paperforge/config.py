@@ -80,6 +80,12 @@ _VALID_JOURNAL_METRICS_MODES = ("auto", "easyscholar", "local_only")
 _VALID_OCR_PROVIDERS = ("paddleocr", "mineru", "native_pdf")
 _VALID_MINERU_OCR_MODES = ("auto", "txt", "ocr")
 _VALID_TRANS_DEFAULT_VIEWS = ("original", "overlay", "bilingual", "side_by_side")
+_VALID_TRANS_PROVIDERS = (
+    "deepseek", "siliconflow", "dashscope", "zhipu", "openai", "openrouter", "custom",
+)
+_VALID_TRANS_FONT_PRESETS = (
+    "medium_serif", "editorial_serif", "classic_song", "modern_sans",
+)
 
 LEGACY_PATH_KEYS = (
     "system_dir", "resources_dir", "literature_dir", "control_dir",
@@ -163,6 +169,14 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
               env="PAPERFORGE_TRANS_DEFAULT_VIEW", choices=_VALID_TRANS_DEFAULT_VIEWS),
     FieldSpec("trans_target_lang", ("trans_target_lang",), "string", "zh",
               env="PAPERFORGE_TRANS_TARGET_LANG"),
+    FieldSpec("trans_provider", ("trans_provider",), "enum", "deepseek",
+              env="PAPERFORGE_TRANS_PROVIDER", choices=_VALID_TRANS_PROVIDERS),
+    FieldSpec("trans_base_url", ("trans_base_url",), "string", "https://api.deepseek.com/v1",
+              env="PAPERFORGE_TRANS_BASE_URL"),
+    FieldSpec("trans_model", ("trans_model",), "string", "deepseek-chat",
+              env="PAPERFORGE_TRANS_MODEL"),
+    FieldSpec("trans_font_preset", ("trans_font_preset",), "enum", "medium_serif",
+              env="PAPERFORGE_TRANS_FONT_PRESET", choices=_VALID_TRANS_FONT_PRESETS),
     FieldSpec("fetch_default_collection", ("fetch_default_collection",), "string", "",
               env="PAPERFORGE_FETCH_DEFAULT_COLLECTION", allow_empty=True),
     FieldSpec("fetch_unpaywall_email", ("fetch_unpaywall_email",), "string", "",
@@ -526,7 +540,7 @@ def validate_field_value(spec: FieldSpec, value: object, source_label: str) -> t
             if err:
                 return None, err
         return value, None
-    if spec.key == "paddleocr_job_url":
+    if spec.key in ("paddleocr_job_url", "trans_base_url"):
         if value.strip():
             err = _validate_http_url(value, source_label)
             if err:

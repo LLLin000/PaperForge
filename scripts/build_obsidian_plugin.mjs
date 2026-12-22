@@ -75,6 +75,7 @@ await esbuild.build({
   ],
   format: "cjs",
   target: "es2022",
+  charset: "utf8",
   logLevel: "info",
   sourcemap: prod ? false : "inline",
   treeShaking: true,

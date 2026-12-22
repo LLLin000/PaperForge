@@ -688,6 +688,64 @@ export interface NativeFetchRunDto {
   [key: string]: unknown;
 }
 
+export interface NativeProviderModelsDto {
+  models: string[];
+  total: number;
+  elapsed_ms: number;
+}
+
+export interface NativeProviderTestDto {
+  reachable: boolean;
+  latency_ms: number;
+  message: string;
+  model_count?: number;
+}
+
+export interface NativeFetchSchoolDto {
+  id: string;
+  name: string;
+  chinese_name?: string;
+  kind?: string;
+  webvpn_base?: string;
+  aliases?: string[];
+}
+
+export interface NativeFetchDiagnosticsDto {
+  available: boolean;
+  network_mode: "campus_direct" | "webvpn" | "proxy" | "oa_only" | string;
+  school_id?: string;
+  school_name?: string;
+  institution_mode?: "auto" | "direct" | "webvpn" | string;
+  webvpn_base?: string;
+  webvpn_valid?: boolean;
+  chrome_ready?: boolean;
+  chrome_path?: string;
+  session_count?: number;
+  proxy_url?: string;
+  unpaywall_email?: string;
+  configured_keys?: {
+    openalex?: boolean;
+    elsevier?: boolean;
+    wiley?: boolean;
+    springer?: boolean;
+  };
+  details?: Record<string, unknown>;
+}
+
+export interface NativeFetchConfigureOpts {
+  school_id?: string;
+  school_name?: string;
+  institution_mode?: string;
+  webvpn_base?: string;
+  webvpn_kind?: string;
+  network_proxy?: string;
+  unpaywall_email?: string;
+  openalex_api_key?: string;
+  elsevier_api_key?: string;
+  wiley_tdm_token?: string;
+  springer_api_key?: string;
+}
+
 function unwrapNativeRpcObject(raw: string): Record<string, unknown> | null {
   let parsed: unknown;
   try {
@@ -6217,9 +6275,12 @@ export class PaperForgeClient {
 
   /** Pure in-RAM PDF composition via `native.trans.render` (zero disk PDF). */
   async nativeTransRender(
-    opts: NativeTransBaseOptions
+    opts: NativeTransBaseOptions & { fontPreset?: string }
   ): Promise<NativeTransRenderDto | null> {
-    const r = await this._transRpc("native.trans.render", opts, 120000);
+    const extra = opts.fontPreset?.trim()
+      ? { font_preset: opts.fontPreset.trim() }
+      : undefined;
+    const r = await this._transRpc("native.trans.render", opts, 120000, extra);
     const clean =
       typeof r?.data.pdf_base64 === "string"
         ? r.data.pdf_base64.replace(/\s+/g, "")
@@ -6366,6 +6427,119 @@ export class PaperForgeClient {
     } catch {
       return null;
     }
+  }
+
+  private async _rpcData(
+    op: string,
+    extra: Record<string, unknown> = {},
+    timeoutMs = 10000
+  ): Promise<Record<string, unknown> | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    try {
+      const payload: Record<string, unknown> = { op };
+      for (const [k, v] of Object.entries(extra)) {
+        if (v !== undefined) payload[k] = v;
+      }
+      return unwrapNativeRpcObject(
+        await this._transport.rpc(payload, timeoutMs)
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  /** Fetch live model list via daemon `native.provider.models` (zero CORS). */
+  async nativeProviderModels(opts: {
+    baseUrl: string;
+    service: "trans" | "embed";
+    apiKey?: string;
+    timeoutMs?: number;
+  }): Promise<NativeProviderModelsDto | null> {
+    const d = await this._rpcData(
+      "native.provider.models",
+      {
+        base_url: opts.baseUrl.trim(),
+        service: opts.service,
+        api_key: opts.apiKey?.trim() || undefined,
+      },
+      opts.timeoutMs ?? 12000
+    );
+    if (!d || !Array.isArray(d.models)) return null;
+    const models = d.models.filter((m): m is string => typeof m === "string");
+    return {
+      models,
+      total: typeof d.total === "number" ? d.total : models.length,
+      elapsed_ms: typeof d.elapsed_ms === "number" ? d.elapsed_ms : 0,
+    };
+  }
+
+  /** Lightweight connectivity probe via daemon `native.provider.test`. */
+  async nativeProviderTest(opts: {
+    service: "trans" | "embed" | "ocr" | "easyscholar";
+    provider?: string;
+    baseUrl?: string;
+    model?: string;
+    apiKey?: string;
+    timeoutMs?: number;
+  }): Promise<NativeProviderTestDto | null> {
+    const d = await this._rpcData(
+      "native.provider.test",
+      {
+        service: opts.service,
+        provider: opts.provider?.trim() || undefined,
+        base_url: opts.baseUrl?.trim() || undefined,
+        model: opts.model?.trim() || undefined,
+        api_key: opts.apiKey?.trim() || undefined,
+      },
+      opts.timeoutMs ?? 15000
+    );
+    if (!d || typeof d.reachable !== "boolean") return null;
+    return {
+      reachable: d.reachable,
+      latency_ms: typeof d.latency_ms === "number" ? d.latency_ms : 0,
+      message: typeof d.message === "string" ? d.message : "",
+      model_count:
+        typeof d.model_count === "number" ? d.model_count : undefined,
+    };
+  }
+
+  /** Cached institutional school directory (`native.fetch.schools`). */
+  async nativeFetchSchools(): Promise<{
+    schools: NativeFetchSchoolDto[];
+  } | null> {
+    const d = await this._rpcData("native.fetch.schools", {}, 10000);
+    if (!d || !Array.isArray(d.schools)) return null;
+    return { schools: d.schools as NativeFetchSchoolDto[] };
+  }
+
+  /** Compact network, WebVPN, Chrome & key readiness (`native.fetch.diagnostics`). */
+  async nativeFetchDiagnostics(): Promise<NativeFetchDiagnosticsDto | null> {
+    const d = await this._rpcData("native.fetch.diagnostics", {}, 12000);
+    if (!d || typeof d.available !== "boolean") return null;
+    return d as unknown as NativeFetchDiagnosticsDto;
+  }
+
+  /** Persist institutional & publisher fetch settings (`native.fetch.configure`). */
+  async nativeFetchConfigure(
+    cfg: NativeFetchConfigureOpts
+  ): Promise<Record<string, unknown> | null> {
+    return this._rpcData(
+      "native.fetch.configure",
+      cfg as Record<string, unknown>,
+      10000
+    );
+  }
+
+  /** Launch detached Chrome for WebVPN / publisher SSO cookie capture (`native.fetch.login`). */
+  async nativeFetchLogin(
+    kind: "webvpn" | "publisher" = "webvpn"
+  ): Promise<{ launched: boolean; kind: string } | null> {
+    const d = await this._rpcData("native.fetch.login", { kind }, 10000);
+    if (!d || typeof d.launched !== "boolean") return null;
+    return {
+      launched: d.launched,
+      kind: typeof d.kind === "string" ? d.kind : kind,
+    };
   }
 
   /**
