@@ -22647,8 +22647,8 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-orb-ripple {
-  stroke: var(--pf-success, #23784a);
-  stroke-width: 2;
+  stroke: var(--pf-accent, #7c5cff);
+  stroke-width: 1.8;
   opacity: 0;
   transform-origin: 21px 21px;
 }
@@ -22744,8 +22744,17 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   width: 6px;
   height: 6px;
   border-radius: 9999px;
-  border: 1.5px solid var(--pf-canvas, #ffffff);
-  background: var(--pf-success, #23784a);
+  border: 1.5px solid transparent;
+  background: transparent;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.pf-orb-status-dot[data-tone="active"],
+.pf-orb-status-dot[data-tone="warning"],
+.pf-orb-status-dot[data-tone="error"] {
+  opacity: 1;
+  border-color: var(--pf-canvas, #ffffff);
 }
 
 .pf-orb-status-dot[data-tone="active"],
@@ -22768,10 +22777,20 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-orb-status-dot[data-tone="ready"],
+.pf-orb-status-dot[data-tone="ok"] {
+  opacity: 0;
+  background: transparent;
+  border-color: transparent;
+}
+
 .pf-orb-peek-dot[data-tone="ready"],
 .pf-orb-chrome-dot[data-tone="ready"],
-.pf-orb-row-dot[data-tone="ready"] {
-  background: var(--pf-success, #23784a);
+.pf-orb-row-dot[data-tone="ready"],
+.pf-orb-peek-dot[data-tone="ok"],
+.pf-orb-chrome-dot[data-tone="ok"],
+.pf-orb-row-dot[data-tone="ok"] {
+  background: var(--pf-text-subtle, #666d7d);
+  opacity: 0.72;
 }
 
 /* --------------------------------------------------------------------------
@@ -22920,14 +22939,12 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-orb-root.has-popover .pf-orb-tool-tip {
+  display: none;
   opacity: 0;
   transform: translate(6px, -50%);
   visibility: hidden;
   pointer-events: none;
-  transition:
-    opacity 140ms ease,
-    transform 140ms cubic-bezier(0.4, 0, 0.2, 1),
-    visibility 0ms linear 140ms;
+  transition: none;
   transition-delay: 0ms;
 }
 
@@ -22972,6 +22989,14 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   outline-offset: 2px;
 }
 
+.pf-orb-root button.pf-orb-tool-btn.has-ready-dot .pf-orb-tool-circle {
+  border-color: color-mix(
+    in srgb,
+    var(--pf-accent, #7c5cff) 34%,
+    var(--pf-border-strong, rgba(0, 0, 0, 0.14))
+  );
+}
+
 .pf-orb-root button.pf-orb-tool-btn.has-ready-dot .pf-orb-tool-circle::after,
 .pf-orb-root button.pf-orb-tool-btn.is-translating .pf-orb-tool-circle::after {
   content: "";
@@ -22985,7 +23010,11 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-orb-root button.pf-orb-tool-btn.has-ready-dot .pf-orb-tool-circle::after {
-  background: var(--pf-success, #23784a);
+  background: color-mix(
+    in srgb,
+    var(--pf-accent, #7c5cff) 52%,
+    var(--pf-text-muted, #666d7d)
+  );
 }
 
 .pf-orb-root button.pf-orb-tool-btn.is-translating .pf-orb-tool-circle::after {
@@ -23001,11 +23030,11 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   right: 54px;
   bottom: 0;
   z-index: 90;
-  width: 360px;
+  width: 340px;
   max-width: calc(100vw - 84px);
-  max-height: min(520px, 70vh);
+  max-height: min(460px, 68vh);
   overflow-y: auto;
-  border-radius: 10px;
+  border-radius: 12px;
   border: 1px solid var(--pf-border-strong, rgba(0, 0, 0, 0.14));
   background: color-mix(in srgb, var(--pf-surface, #f7f7f8) 94%, transparent);
   backdrop-filter: blur(18px) saturate(1.4);
@@ -23014,6 +23043,255 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   pointer-events: auto;
   transform-origin: bottom right;
   animation: pf-orb-popover-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    opacity 160ms ease,
+    transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.pf-orb-popover.is-closing {
+  animation: none;
+  opacity: 0;
+  transform: translateX(12px) scale(0.95);
+  pointer-events: none;
+}
+
+/* 34px High-Craft Liquid-Glass Horizontal Capsule anchored at tool circle Y */
+.pf-orb-popover.pf-orb-capsule-popover {
+  right: 44px;
+  bottom: var(--pf-orb-cap-bottom, 52px);
+  width: max-content;
+  max-width: calc(100vw - 80px);
+  height: 34px;
+  max-height: 34px;
+  overflow: visible;
+  border-radius: 9999px;
+  display: inline-flex;
+  align-items: center;
+  transform-origin: right center;
+  box-shadow:
+    0 6px 20px rgba(0, 0, 0, 0.14),
+    0 1px 3px rgba(0, 0, 0, 0.08);
+  animation: pf-orb-capsule-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.pf-orb-popover.pf-orb-capsule-popover.is-closing {
+  animation: none;
+  opacity: 0;
+  transform: translateX(12px) scaleX(0.9);
+  pointer-events: none;
+}
+
+.pf-orb-popover.pf-orb-capsule-popover.pf-orb-trans-popover {
+  width: max-content;
+}
+
+.pf-orb-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+.pf-orb-cap-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--pf-border-subtle, rgba(0, 0, 0, 0.12));
+  flex-shrink: 0;
+  margin: 0 2px;
+}
+
+.pf-orb-cap-muted {
+  padding: 0 8px;
+  font-size: 11.5px;
+  color: var(--pf-text-subtle, var(--text-faint));
+}
+
+.pf-orb-cap-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.pf-orb-cap-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 9999px;
+  padding: 1px 2px;
+  transition: background-color 160ms ease;
+}
+
+.pf-orb-cap-strip.is-highlighted {
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.14));
+}
+
+.pf-orb-root button.pf-orb-cap-btn {
+  position: relative;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  min-height: 0;
+  min-width: 24px;
+  margin: 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color 130ms ease,
+    color 130ms ease,
+    transform 100ms ease;
+}
+
+.pf-orb-root button.pf-orb-cap-btn:hover,
+.pf-orb-root button.pf-orb-cap-btn:focus-visible {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  background-color: var(--pf-elevated, var(--background-modifier-hover));
+  color: var(--pf-text, var(--text-normal));
+  box-shadow: none;
+  outline: none;
+}
+
+.pf-orb-root button.pf-orb-cap-btn:active {
+  transform: scale(0.95);
+}
+
+.pf-orb-root button.pf-orb-cap-btn.is-active {
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.14));
+  background-color: var(--pf-accent-soft, rgba(124, 92, 255, 0.14));
+  color: var(--pf-accent, #7c5cff);
+  box-shadow: none;
+}
+
+.pf-orb-cap-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pf-orb-cap-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 2px;
+}
+
+.pf-orb-root button.pf-orb-cap-swatch-btn {
+  position: relative;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.pf-orb-root button.pf-orb-cap-swatch-btn:hover,
+.pf-orb-root button.pf-orb-cap-swatch-btn:focus-visible {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  background-color: var(--pf-elevated, var(--background-modifier-hover));
+  box-shadow: none;
+  outline: none;
+}
+
+.pf-orb-cap-swatch {
+  width: 15px;
+  height: 15px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--pf-border-strong, rgba(0, 0, 0, 0.22));
+  box-sizing: border-box;
+  transition:
+    transform 120ms ease,
+    border-color 120ms ease;
+}
+
+.pf-orb-root button.pf-orb-cap-swatch-btn.is-active .pf-orb-cap-swatch {
+  border-color: var(--pf-accent, #7c5cff);
+  transform: scale(1.1);
+}
+
+.pf-orb-cap-swatch[data-theme="paper"] {
+  background: #ffffff;
+}
+
+.pf-orb-cap-swatch[data-theme="sepia"] {
+  background: #f2e6cf;
+}
+
+.pf-orb-cap-swatch[data-theme="dark"] {
+  background: #1b1d24;
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+/* Rich upward-floating hover detail tooltip inside 34px capsules */
+.pf-orb-capsule [data-tip] {
+  position: relative;
+}
+
+.pf-orb-capsule [data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 9px);
+  transform: translate(-50%, 4px);
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border-strong, rgba(0, 0, 0, 0.14));
+  background: var(--pf-surface, #1e1f26);
+  color: var(--pf-text, #14151a);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 120;
+  transition:
+    opacity 130ms ease,
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0ms linear 130ms;
+}
+
+.pf-orb-capsule [data-tip]:hover::after,
+.pf-orb-capsule [data-tip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, 0);
+  transition:
+    opacity 140ms ease,
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0ms linear 0ms;
 }
 
 .pf-no-glass .pf-orb-popover,
@@ -23324,6 +23602,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   align-items: center;
   padding: 2px 6px;
   border-radius: 4px;
+  border: 1px solid transparent;
   font-size: 11px;
   font-weight: 500;
   color: var(--pf-text-muted, #525766);
@@ -23332,8 +23611,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-orb-trans-badge[data-status="done"] {
-  color: var(--pf-success, #23784a);
-  background: color-mix(in srgb, var(--pf-success, #23784a) 12%, transparent);
+  color: var(--pf-text-muted, #525766);
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  border-color: var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
 }
 
 .pf-orb-trans-badge[data-status="queued"],
@@ -23520,6 +23800,8 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   background: var(--pf-accent, #7c5cff);
   background-color: var(--pf-accent, #7c5cff);
   color: #ffffff;
+  border-radius: 9999px;
+  padding: 0 9px;
 }
 
 .pf-orb-root button.pf-orb-trans-action-btn.is-primary:hover {
@@ -23568,6 +23850,198 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   box-shadow: none;
 }
 
+/* Context-Aware Adaptive Toolbox Drawers (strict 4/6/10px radii, zero Obsidian bleed) */
+.pf-orb-popover.pf-orb-toolbox-popover {
+  width: 288px;
+}
+
+.pf-orb-toolbox-list {
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  gap: 2px;
+}
+
+.pf-orb-toolbox-sep {
+  border-top: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
+}
+
+.pf-orb-toolbox-paper-title {
+  padding: 8px 14px 4px;
+  font-size: 11.5px;
+  color: var(--pf-text-subtle, var(--text-faint));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.06));
+}
+
+.pf-orb-root button.pf-orb-toolbox-row {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: auto;
+  min-height: 32px;
+  margin: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--pf-text, var(--text-normal));
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.pf-orb-root button.pf-orb-toolbox-row:hover,
+.pf-orb-root button.pf-orb-toolbox-row:focus-visible {
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  background-color: var(--pf-elevated, var(--background-modifier-hover));
+  color: var(--pf-text, var(--text-normal));
+  box-shadow: none;
+  outline: none;
+}
+
+.pf-orb-toolbox-row-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-orb-toolbox-row-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-orb-toolbox-row-hint {
+  font-size: 11px;
+  color: var(--pf-text-subtle, var(--text-faint));
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-orb-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding: 10px 10px 8px;
+}
+
+.pf-orb-root button.pf-orb-theme-btn {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: auto;
+  min-height: 52px;
+  margin: 0;
+  padding: 7px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-border-subtle, var(--background-modifier-border));
+  background: var(--pf-canvas, var(--background-primary));
+  background-color: var(--pf-canvas, var(--background-primary));
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.pf-orb-root button.pf-orb-theme-btn:hover,
+.pf-orb-root button.pf-orb-theme-btn:focus-visible {
+  border-color: var(--pf-border-strong, rgba(0, 0, 0, 0.22));
+  color: var(--pf-text, var(--text-normal));
+  box-shadow: none;
+  outline: none;
+}
+
+.pf-orb-root button.pf-orb-theme-btn.is-active {
+  border-color: var(--pf-accent, #7c5cff);
+  background: var(--pf-accent-soft, rgba(124, 92, 255, 0.1));
+  background-color: var(--pf-accent-soft, rgba(124, 92, 255, 0.1));
+  color: var(--pf-accent, #7c5cff);
+  box-shadow: none;
+}
+
+.pf-orb-theme-swatch {
+  width: 22px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid var(--pf-border-strong, rgba(0, 0, 0, 0.16));
+}
+
+.pf-orb-theme-swatch[data-theme="paper"] {
+  background: #ffffff;
+}
+
+.pf-orb-theme-swatch[data-theme="sepia"] {
+  background: #f4ebd8;
+}
+
+.pf-orb-theme-swatch[data-theme="dark"] {
+  background: #1b1d24;
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.pf-orb-cite-fmt-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  border: 1px solid var(--pf-border-subtle, var(--background-modifier-border));
+}
+
+.pf-orb-root button.pf-orb-cite-fmt-btn {
+  appearance: none;
+  height: 20px;
+  min-height: 0;
+  margin: 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pf-orb-root button.pf-orb-cite-fmt-btn.is-active {
+  background: var(--pf-canvas, var(--background-primary));
+  background-color: var(--pf-canvas, var(--background-primary));
+  color: var(--pf-text, var(--text-normal));
+  box-shadow: none;
+}
+
 /* --------------------------------------------------------------------------
    6. Animations, Reduced Motion & Narrow Viewports
    -------------------------------------------------------------------------- */
@@ -23611,10 +24085,22 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   }
 }
 
+@keyframes pf-orb-capsule-in {
+  from {
+    opacity: 0;
+    transform: translateX(14px) scaleX(0.88);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scaleX(1);
+  }
+}
+
 .pf-reduce-motion .pf-orb-halo-idle,
 .pf-reduce-motion .pf-orb-root.is-complete-ripple .pf-orb-ripple,
 .pf-reduce-motion .pf-orb-root.is-indeterminate .pf-orb-halo-arc,
 .pf-reduce-motion .pf-orb-popover,
+.pf-reduce-motion .pf-orb-popover.pf-orb-capsule-popover,
 .pf-reduce-motion
   .pf-orb-root
   button.pf-orb-tool-btn.is-translating
@@ -25583,19 +26069,6 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   padding: 12px 16px;
 }
 
-.pf-trans-sbs-header {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  padding: 8px 14px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--pf-text-muted, var(--text-muted));
-  background: var(--pf-surface, var(--background-secondary));
-  border-bottom: 1px solid
-    var(--pf-border-subtle, var(--background-modifier-border));
-}
-
 .pf-trans-sbs-stream {
   padding: 12px 14px 28px;
   display: flex;
@@ -25715,7 +26188,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-trans-status-pill.is-ready {
-  color: var(--pf-success, #23784a);
+  color: var(--pf-text-muted, var(--text-muted));
 }
 
 .pf-trans-status-pill.is-error {

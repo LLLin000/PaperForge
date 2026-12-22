@@ -1251,3 +1251,327 @@ describe("R3 regression: Base raw file filtering & columnSize YAML persistence",
     expect(cleared).not.toContain("columnSize:");
   });
 });
+
+describe("Context-Aware Adaptive Floating Toolbox & Round-5 QA polishes", () => {
+  let mount: HTMLElement;
+
+  beforeEach(() => {
+    setLanguage({} as any, "zh");
+    mount = dom.window.document.createElement("div");
+    dom.window.document.body.appendChild(mount);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    mount.remove();
+  });
+
+  it("renders strictly <= 5 tools per context mode with fixed universal base [search, queue]", () => {
+    let mode: "library" | "pdf" | "paper_note" | "writing" = "library";
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getContextMode: () => mode,
+    });
+    const getToolIds = () =>
+      Array.from(
+        orb
+          .getElement()
+          .querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+      ).map((b) =>
+        (b.getAttribute("data-pf-testid") || "").replace(
+          "floating-orb-tool-",
+          ""
+        )
+      );
+
+    expect(getToolIds()).toEqual(["search", "queue", "fetch", "library_ops"]);
+    expect(getToolIds().length).toBeLessThanOrEqual(5);
+
+    mode = "pdf";
+    orb.update();
+    expect(getToolIds()).toEqual([
+      "search",
+      "queue",
+      "translate",
+      "reader_appearance",
+      "paper_ai",
+    ]);
+    expect(getToolIds().length).toBe(5);
+
+    // Open PDF-only drawer, then switch to paper_note -> stale drawer closes cleanly
+    orb.openPopover("reader_appearance");
+    expect(orb.getActivePopover()).toBe("reader_appearance");
+    mode = "paper_note";
+    orb.update();
+    expect(orb.getActivePopover()).toBeNull();
+    expect(getToolIds()).toEqual(["search", "queue", "open_pdf", "paper_ai"]);
+    expect(getToolIds().length).toBe(4);
+
+    mode = "writing";
+    orb.update();
+    expect(getToolIds()).toEqual(["search", "queue", "fetch", "insert_cite"]);
+    expect(getToolIds().length).toBe(4);
+
+    orb.destroy();
+  });
+
+  it("wires library_ops, reader_appearance, paper_ai, and insert_cite drawers cleanly", async () => {
+    vi.useFakeTimers();
+    let mode: "library" | "pdf" | "paper_note" | "writing" = "library";
+    let theme: "paper" | "sepia" | "dark" = "paper";
+    const bridge = {
+      syncZotero: vi.fn(),
+      backfillEmbeddings: vi.fn(),
+      openHealthCheck: vi.fn(),
+      openLiteratureBase: vi.fn(),
+      openSettings: vi.fn(),
+      getReaderAppearance: () => ({
+        theme,
+        scale: 1.2,
+        setTheme: vi.fn((t: "paper" | "sepia" | "dark") => {
+          theme = t;
+        }),
+        setFitWidth: vi.fn(),
+        resetZoom: vi.fn(),
+        openCompanionNote: vi.fn(),
+      }),
+      getActivePaper: () => ({
+        key: "K2026",
+        title: "Precision Radiology Benchmark",
+        citekey: "lin2026precision",
+        notePath: "Lit/AI/K2026.md",
+      }),
+      copyText: vi.fn().mockResolvedValue(true),
+      openCompanionNote: vi.fn(),
+      openPaperPdf: vi.fn(),
+      runPaperIndexOrOcr: vi.fn(),
+      searchCitations: vi.fn().mockResolvedValue([
+        {
+          key: "K2026",
+          title: "Precision Radiology Benchmark",
+          firstAuthor: "Lin",
+          year: "2026",
+          citekey: "lin2026precision",
+          notePath: "Lit/AI/K2026.md",
+        },
+      ]),
+      insertCitation: vi.fn().mockResolvedValue(true),
+    };
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getContextMode: () => mode,
+      getToolboxBridge: () => bridge,
+    });
+    const root = orb.getElement();
+
+    // Library Ops
+    orb.openPopover("library_ops");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-lib-sync"]')!
+      .click();
+    expect(bridge.syncZotero).toHaveBeenCalledTimes(1);
+    orb.openPopover("library_ops");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-lib-backfill"]')!
+      .click();
+    expect(bridge.backfillEmbeddings).toHaveBeenCalledTimes(1);
+    orb.openPopover("library_ops");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-lib-health"]')!
+      .click();
+    expect(bridge.openHealthCheck).toHaveBeenCalledTimes(1);
+    orb.openPopover("library_ops");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-lib-open-base"]')!
+      .click();
+    expect(bridge.openLiteratureBase).toHaveBeenCalledTimes(1);
+    orb.openPopover("library_ops");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-lib-settings"]')!
+      .click();
+    expect(bridge.openSettings).toHaveBeenCalledTimes(1);
+
+    // PDF Reader Appearance
+    mode = "pdf";
+    orb.update();
+    orb.openPopover("reader_appearance");
+    root
+      .querySelector<HTMLButtonElement>('[data-pf-testid="orb-theme-sepia"]')!
+      .click();
+    expect(theme).toBe("sepia");
+    expect(
+      root
+        .querySelector('[data-pf-testid="orb-theme-sepia"]')
+        ?.classList.contains("is-active")
+    ).toBe(true);
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-reader-fit-width"]'
+      )!
+      .click();
+    expect(orb.getActivePopover()).toBeNull();
+
+    // PDF Paper AI capsule: copy MCP prompt & citekey with brief feedback + hover detail tip
+    orb.openPopover("paper_ai");
+    expect(
+      root
+        .querySelector(".pf-orb-popover")
+        ?.classList.contains("pf-orb-capsule-popover")
+    ).toBe(true);
+    const mcpBtn = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="orb-paper-copy-mcp"]'
+    )!;
+    expect(mcpBtn.getAttribute("data-tip")).toContain(
+      "Precision Radiology Benchmark"
+    );
+    mcpBtn.click();
+    await Promise.resolve();
+    expect(bridge.copyText).toHaveBeenCalledWith(
+      expect.stringContaining("paperforge_deep_read")
+    );
+    expect(mcpBtn.textContent).toContain("已复制");
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-paper-copy-cite"]'
+      )!
+      .click();
+    await Promise.resolve();
+    expect(bridge.copyText).toHaveBeenLastCalledWith("[@lin2026precision]");
+
+    // Smooth reverse retract animation on closePopover()
+    orb.closePopover();
+    const popEl = root.querySelector<HTMLElement>(".pf-orb-popover")!;
+    expect(orb.getActivePopover()).toBeNull();
+    expect(popEl.classList.contains("is-closing")).toBe(true);
+    vi.advanceTimersByTime(200);
+    expect(popEl.hidden).toBe(true);
+    expect(popEl.classList.contains("is-closing")).toBe(false);
+
+    // Paper Note mode: 1-click open_pdf
+    mode = "paper_note";
+    orb.update();
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="floating-orb-tool-open_pdf"]'
+      )!
+      .click();
+    expect(bridge.openPaperPdf).toHaveBeenCalledTimes(1);
+
+    // Writing mode: citation inserter
+    mode = "writing";
+    orb.update();
+    orb.openPopover("insert_cite");
+    await Promise.resolve();
+    await Promise.resolve();
+    root
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-cite-fmt-wikilink"]'
+      )!
+      .click();
+    const hit = root.querySelector<HTMLButtonElement>(
+      '[data-pf-testid="orb-cite-item-K2026"]'
+    )!;
+    expect(hit).not.toBeNull();
+    hit.click();
+    await Promise.resolve();
+    expect(bridge.insertCitation).toHaveBeenCalledWith(
+      expect.objectContaining({ key: "K2026" }),
+      "wikilink"
+    );
+
+    orb.destroy();
+  });
+
+  it("remembers side_by_side target mode when clicking [开始翻译] on an untranslated paper", () => {
+    const snap: any = {
+      mode: "original",
+      status: "none",
+      pageCount: 5,
+      hasApiKey: true,
+      hasTransBin: true,
+      targetLang: "zh",
+      setMode: vi.fn(),
+      setPendingTargetMode: vi.fn(),
+      startTranslate: vi.fn(),
+      cancelTranslate: vi.fn(),
+      setTargetLang: vi.fn(),
+      openSettings: vi.fn(),
+    };
+    const orb = new PaperForgeFloatingOrb({
+      container: mount,
+      isZh: true,
+      getContextMode: () => "pdf",
+      getTranslationBridge: () => snap,
+    });
+    orb.openPopover("translate");
+    orb
+      .getElement()
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-mode-side_by_side"]'
+      )!
+      .click();
+    expect(snap.setPendingTargetMode).toHaveBeenCalledWith("side_by_side");
+    orb
+      .getElement()
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-start-btn"]'
+      )!
+      .click();
+    expect(snap.startTranslate).toHaveBeenCalledWith({
+      force: false,
+      targetMode: "side_by_side",
+    });
+    orb.destroy();
+  });
+
+  it("CSS polish contract: removes loud green orb statuses, hides tooltip peek, and scopes toolbox buttons", () => {
+    const fs = require("fs");
+    const path = require("path");
+    const css: string = fs.readFileSync(
+      path.resolve(__dirname, "../styles.css"),
+      "utf-8"
+    );
+    const doneBadge = css.match(
+      /\.pf-orb-trans-badge\[data-status="done"\]\s*\{([^}]*)\}/
+    );
+    expect(doneBadge).not.toBeNull();
+    expect(doneBadge![1]).not.toContain("--pf-success");
+    expect(doneBadge![1]).toContain("--pf-elevated");
+
+    const readyDot = css.match(
+      /\.pf-orb-root button\.pf-orb-tool-btn\.has-ready-dot \.pf-orb-tool-circle::after\s*\{([^}]*)\}/
+    );
+    expect(readyDot).not.toBeNull();
+    expect(readyDot![1]).not.toContain("--pf-success");
+
+    const tipHidden = css.match(
+      /\.pf-orb-root\.has-popover \.pf-orb-tool-tip\s*\{([^}]*)\}/
+    );
+    expect(tipHidden).not.toBeNull();
+    expect(tipHidden![1]).toContain("display: none");
+
+    const orbReadyDot = css.match(
+      /\.pf-orb-status-dot\[data-tone="ready"\][\s\S]*?\{([^}]*)\}/
+    );
+    expect(orbReadyDot).not.toBeNull();
+    expect(orbReadyDot![1]).toContain("opacity: 0");
+
+    expect(css).not.toContain(".pf-trans-sbs-header");
+    expect(css).toContain("@keyframes pf-orb-capsule-in");
+    expect(css).toContain(".pf-orb-popover.pf-orb-capsule-popover.is-closing");
+    expect(css).toContain(".pf-orb-capsule [data-tip]::after");
+    for (const sel of [
+      ".pf-orb-root button.pf-orb-cap-btn",
+      ".pf-orb-root button.pf-orb-cap-swatch-btn",
+      ".pf-orb-root button.pf-orb-toolbox-row",
+      ".pf-orb-root button.pf-orb-theme-btn",
+      ".pf-orb-root button.pf-orb-cite-fmt-btn",
+    ]) {
+      expect(css).toContain(sel);
+    }
+    const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(cssNoComments).not.toMatch(/!important/i);
+  });
+});

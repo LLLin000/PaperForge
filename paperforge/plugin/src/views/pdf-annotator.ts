@@ -804,6 +804,53 @@ export class PaperForgePdfView extends ItemView {
     return "paper";
   }
 
+  public getReadingTheme(): PdfReadingTheme {
+    return this._readingTheme;
+  }
+
+  public getFitWidth(): boolean {
+    return this._fitWidth;
+  }
+
+  public getScale(): number {
+    return this._scale;
+  }
+
+  public setFitWidth(enabled: boolean): void {
+    this._fitWidth = Boolean(enabled);
+    if (this._fitWidth && this._scrollEl) {
+      this._setScaleAnchored(
+        this._recomputeFitWidthScale(),
+        undefined,
+        undefined,
+        false
+      );
+    } else {
+      this._syncChromeState();
+    }
+    this._emitTransState();
+  }
+
+  public resetZoom(): void {
+    this._fitWidth = false;
+    this._setScaleAnchored(1.0, undefined, undefined, false);
+    this._emitTransState();
+  }
+
+  public openCompanionNote(): Promise<void> {
+    return this._openNoteSideBySide();
+  }
+
+  public getPaperInfo(): { key: string; title?: string; notePath?: string } {
+    return {
+      key: String(this._state?.paperKey ?? "").trim(),
+      title: this._ctx?.title ? String(this._ctx.title).trim() : undefined,
+      notePath: this._ctx?.note_rel_path
+        ? String(this._ctx.note_rel_path).trim()
+        : undefined,
+    };
+  }
+
   public setReadingTheme(theme: PdfReadingTheme): void {
     this._readingTheme = theme;
     try {
@@ -812,6 +859,7 @@ export class PaperForgePdfView extends ItemView {
       // Non-fatal
     }
     this._applyReadingTheme();
+    this._emitTransState();
   }
 
   private _cycleReadingTheme(): void {
@@ -2876,21 +2924,37 @@ export class PaperForgePdfView extends ItemView {
       hasTransBin: st?.has_trans_bin ?? true,
       targetLang: this._resolveTransTargetLang(),
       setMode: (mode: LiveTransMode) => this.setLiveTransMode(mode),
-      startTranslate: (opts?: { force?: boolean }) =>
-        this.startTranslation(opts),
+      setPendingTargetMode: (mode: LiveTransMode) => {
+        if (mode !== "original") this._tx.p = mode;
+      },
+      startTranslate: (opts?: {
+        force?: boolean;
+        targetMode?: LiveTransMode;
+      }) => this.startTranslation(opts),
       cancelTranslate: () => this.cancelTranslation(),
       setTargetLang: (lang: string) => this.setTranslationTargetLang(lang),
       openSettings: () => openTransSettings(this.app, this.plugin),
     };
   }
 
-  public async startTranslation(opts?: { force?: boolean }): Promise<void> {
+  public async startTranslation(opts?: {
+    force?: boolean;
+    targetMode?: LiveTransMode;
+  }): Promise<void> {
     const tx = this._tx;
     const c = this.plugin?.getClient?.() as TransPdfClient | undefined;
     const key = this._state.paperKey;
     if (!key || !c?.nativeTransStart) return;
     const lang = this._resolveTransTargetLang();
     const force = Boolean(opts?.force);
+    if (opts?.targetMode && opts.targetMode !== "original") {
+      tx.p = opts.targetMode;
+    } else if (!tx.p) {
+      tx.p =
+        this._liveTrans.getMode() === "side_by_side"
+          ? "side_by_side"
+          : "translated";
+    }
     if (force) this._liveTrans.invalidatePaperCache(key, lang);
     tx.re = false;
     const r = await c.nativeTransStart({

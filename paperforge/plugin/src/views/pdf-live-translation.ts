@@ -1031,16 +1031,6 @@ export class PdfLiveTranslationController {
     this._sb.clear();
 
     const doc = host.ownerDocument;
-    const header = createEl(
-      doc,
-      "div",
-      "pf-trans-sbs-header",
-      this._isZh
-        ? `译文 PDF · ${this._lang.toUpperCase()} (${pdfDoc.numPages} 页)`
-        : `Translated PDF · ${this._lang.toUpperCase()} (${pdfDoc.numPages}p)`
-    );
-    host.appendChild(header);
-
     const scroller = createEl(doc, "div", "pf-trans-sbs-scroll");
     scroller.setAttribute("data-pf-testid", "pdf-trans-sbs-scroll");
     scroller.setAttribute("data-doc-key", expectedKey);

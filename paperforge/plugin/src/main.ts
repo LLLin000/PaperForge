@@ -10,6 +10,7 @@ import {
   Modal,
   Setting,
   App,
+  MarkdownView,
   TFile,
   WorkspaceLeaf,
   requestUrl,
@@ -96,8 +97,18 @@ import {
 import { orchestrateFromSync } from "./services/next-actions-bridge";
 import { PaperForgeStatusView } from "./views/dashboard";
 import { PaperForgeBasesView } from "./views/paperforge-base-view";
-import { PaperForgeFloatingOrb } from "./views/floating-orb";
-import { PaperForgeQuickSwitcherModal } from "./views/quick-switcher";
+import {
+  PaperForgeFloatingOrb,
+  type OrbCitationItem,
+  type OrbContextMode,
+  type OrbToolboxBridge,
+} from "./views/floating-orb";
+import {
+  PaperForgeQuickSwitcherModal,
+  formatCitationToken,
+  formatPaperCitation,
+  scorePaperQuickMatch,
+} from "./views/quick-switcher";
 import { openVaultFileSafely } from "./views/paper-interactions";
 import { PaperForgeCitationSuggest } from "./views/citation-suggest";
 import { PaperForgeGalleryView } from "./views/ui-gallery";
@@ -5173,6 +5184,218 @@ export default class PaperForgePlugin extends Plugin {
     }
   }
 
+  private _getOrbContextMode(): OrbContextMode {
+    try {
+      const ws = this.app?.workspace as
+        | {
+            getActiveViewOfType?: (t: unknown) => unknown;
+            getActiveFile?: () => { path?: string; extension?: string } | null;
+            activeLeaf?: {
+              view?: {
+                getViewType?: () => string;
+                file?: { path?: string; extension?: string } | null;
+              };
+            };
+            getMostRecentLeaf?: () => {
+              view?: {
+                getViewType?: () => string;
+                file?: { path?: string; extension?: string } | null;
+              };
+            } | null;
+          }
+        | undefined;
+      if (ws?.getActiveViewOfType?.(PaperForgePdfView as any)) {
+        return "pdf";
+      }
+      const activeLeaf = ws?.activeLeaf ?? ws?.getMostRecentLeaf?.() ?? null;
+      const viewType = String(
+        activeLeaf?.view?.getViewType?.() ?? ""
+      ).toLowerCase();
+      const activeFile =
+        ws?.getActiveFile?.() ?? activeLeaf?.view?.file ?? null;
+      const ext = String(activeFile?.extension ?? "").toLowerCase();
+      const filePath = String(activeFile?.path ?? "");
+      if (
+        viewType === VIEW_TYPE_PF_BASE_TABLE.toLowerCase() ||
+        viewType === "bases" ||
+        ext === "base" ||
+        filePath.toLowerCase().endsWith(".base")
+      ) {
+        return "library";
+      }
+      if (filePath && this._resolvePaperByPath(filePath)) {
+        return "paper_note";
+      }
+      if (filePath && ext === "md") {
+        const af = this.app.vault.getAbstractFileByPath?.(
+          filePath
+        ) as TFile | null;
+        const fm = af
+          ? (this.app.metadataCache?.getFileCache?.(af)?.frontmatter as
+              | Record<string, unknown>
+              | undefined)
+          : undefined;
+        const fmKey = String(
+          fm?.zotero_key ?? fm?.paperforge_key ?? fm?.pf_key ?? ""
+        ).trim();
+        if (fmKey) return "paper_note";
+      }
+    } catch {
+      // Safe fallback
+    }
+    return "writing";
+  }
+
+  private _buildOrbToolboxBridge(): OrbToolboxBridge {
+    const getPdfView = (): PaperForgePdfView | null => {
+      const ws = this.app?.workspace as
+        | { getActiveViewOfType?: (t: unknown) => PaperForgePdfView | null }
+        | undefined;
+      return ws?.getActiveViewOfType?.(PaperForgePdfView as any) ?? null;
+    };
+    const copyText = async (text: string): Promise<boolean> => {
+      try {
+        if (
+          typeof navigator !== "undefined" &&
+          typeof navigator.clipboard?.writeText === "function"
+        ) {
+          await navigator.clipboard.writeText(text);
+          new Notice(
+            t("nav_close") === "关闭"
+              ? "已复制到剪贴板"
+              : "Copied to clipboard",
+            2200
+          );
+          return true;
+        }
+      } catch {
+        // Fallback below
+      }
+      return false;
+    };
+    return {
+      syncZotero: () => this.triggerManualSync(),
+      backfillEmbeddings: () => this.resumeEmbedBuild(),
+      openLiteratureBase: () => this.openLiteratureBase(),
+      openHealthCheck: () => this.openOcrDiagnostic(),
+      openSettings: () => this.openSettingsControlCenter(),
+      getReaderAppearance: () => {
+        const pv = getPdfView();
+        if (!pv) return null;
+        return {
+          theme: pv.getReadingTheme(),
+          fitWidth: pv.getFitWidth(),
+          scale: pv.getScale(),
+          setTheme: (theme) => pv.setReadingTheme(theme),
+          setFitWidth: () => pv.setFitWidth(true),
+          resetZoom: () => pv.resetZoom(),
+          openCompanionNote: () => pv.openCompanionNote(),
+        };
+      },
+      getActivePaper: () => {
+        const pv = getPdfView();
+        const rows = this._baseSnapshotCache?.rows ?? {};
+        if (pv) {
+          const info = pv.getPaperInfo();
+          const row = info.key ? rows[info.key] : undefined;
+          return {
+            key: info.key,
+            title: info.title || row?.title,
+            citekey: row?.citation_key || undefined,
+            notePath: info.notePath || row?.main_note_path || undefined,
+            pdfAvailable: true,
+          };
+        }
+        const ctx = this._resolveActivePaperKey();
+        if (!ctx?.key) return null;
+        const row = rows[ctx.key];
+        return {
+          key: ctx.key,
+          title: row?.title,
+          citekey: row?.citation_key || undefined,
+          notePath: ctx.notePath || row?.main_note_path || undefined,
+          pdfAvailable: Boolean(row?.has_pdf),
+        };
+      },
+      copyText,
+      openCompanionNote: (paper) => {
+        const pv = getPdfView();
+        if (pv) {
+          void pv.openCompanionNote();
+          return;
+        }
+        void openVaultFileSafely(this.app, {
+          filePath: paper.notePath,
+          zoteroKey: paper.key,
+          mod: "split",
+        });
+      },
+      openPaperPdf: (paper) =>
+        this.openPaperSplitReading(paper.key, paper.notePath),
+      runPaperIndexOrOcr: (paper) => {
+        if (!paper.key) return;
+        const row = this._baseSnapshotCache?.rows?.[paper.key];
+        if (row?.ocr_status === "done") {
+          void this.requestIndexRun({ kind: "papers", keys: [paper.key] });
+        } else {
+          void this.requestOcrRun({ kind: "papers", keys: [paper.key] });
+        }
+      },
+      searchCitations: async (query: string): Promise<OrbCitationItem[]> => {
+        if (!this._baseSnapshotCache?.rows) {
+          await this.refreshBaseSnapshot().catch(() => null);
+        }
+        const rows = Object.values(this._baseSnapshotCache?.rows ?? {});
+        const scored = rows
+          .map((row) => ({
+            row,
+            score: scorePaperQuickMatch(row, query),
+          }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 8);
+        return scored.map(({ row }) => ({
+          key: row.zotero_key,
+          title: row.title || row.zotero_key,
+          firstAuthor: row.first_author || undefined,
+          year: row.year || undefined,
+          citekey: row.citation_key || undefined,
+          notePath: row.main_note_path || undefined,
+        }));
+      },
+      insertCitation: async (
+        item: OrbCitationItem,
+        format: "wikilink" | "citekey"
+      ): Promise<boolean> => {
+        const row = this._baseSnapshotCache?.rows?.[item.key] ?? {
+          zotero_key: item.key,
+          title: item.title,
+          citation_key: item.citekey,
+          main_note_path: item.notePath,
+        };
+        const text =
+          format === "wikilink"
+            ? formatPaperCitation(row as any)
+            : formatCitationToken(row as any);
+        try {
+          const mdView = this.app.workspace.getActiveViewOfType?.(
+            MarkdownView
+          ) as MarkdownView | null;
+          if (
+            mdView?.editor &&
+            typeof mdView.editor.replaceSelection === "function"
+          ) {
+            mdView.editor.replaceSelection(text);
+            return true;
+          }
+        } catch {
+          // Fall back to clipboard
+        }
+        return copyText(text);
+      },
+    };
+  }
+
   private _syncFloatingOrb(
     tasks?: ActiveBackgroundTask[],
     alerts?: Array<{ level: string }>
@@ -5191,12 +5414,14 @@ export default class PaperForgePlugin extends Plugin {
     const paperCount = this._baseSnapshotCache?.rows
       ? Object.keys(this._baseSnapshotCache.rows).length
       : null;
+    const contextMode = this._getOrbContextMode();
     this._floatingOrb.update({
       tasks: activeTasks,
       paperCount,
       hasAttention: notices.some((n) => n.level === "warning"),
       hasError: notices.some((n) => n.level === "error"),
-      isPdfViewActive: this._isPdfViewActive(),
+      isPdfViewActive: contextMode === "pdf",
+      contextMode,
     });
   }
 
@@ -5228,6 +5453,8 @@ export default class PaperForgePlugin extends Plugin {
         hasError: () =>
           (this._recentDaemonNotices ?? []).some((n) => n.level === "error"),
         isPdfViewActive: () => this._isPdfViewActive(),
+        getContextMode: () => this._getOrbContextMode(),
+        getToolboxBridge: () => this._buildOrbToolboxBridge(),
         getDefaultCollection: () => readStr("fetch_default_collection"),
         getZoteroDataDir: () => readStr("zotero_data_dir"),
         onOpenSearch: () => {
@@ -5326,6 +5553,10 @@ export default class PaperForgePlugin extends Plugin {
         this._syncFloatingOrb();
       });
       if (leafRef) this.registerEvent(leafRef);
+      const layoutRef = ws.on("layout-change", () => {
+        this._syncFloatingOrb();
+      });
+      if (layoutRef) this.registerEvent(layoutRef);
     }
     this._syncFloatingOrb();
   }

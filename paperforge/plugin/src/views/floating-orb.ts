@@ -30,6 +30,12 @@ import {
   type TransPaperStatusState,
 } from "./pdf-live-translation";
 
+function buildOrbMcpDeepReadPrompt(paperKey: string, title?: string): string {
+  const safeKey = String(paperKey || "").trim();
+  const titleHint = title ? ` ("${String(title).trim()}")` : "";
+  return `Deep read paper ${safeKey}${titleHint} using PaperForge MCP (paperforge_deep_read / paperforge_paper_board / paperforge_read_paper): run a 3-pass critical appraisal, refine Living Memory facets via paperforge_memory_refine, and record verified reading-log evidence.`;
+}
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 export const ORB_SVG_SIZE = 42;
@@ -38,7 +44,67 @@ export const ORB_RING_RADIUS = 19;
 export const ORB_RING_CIRCUMFERENCE = 2 * Math.PI * ORB_RING_RADIUS;
 export const DEFAULT_FALLBACK_COLLECTION = "PaperForge Inbox";
 
-export type OrbPopoverId = "fetch" | "queue" | "search" | "translate";
+export type OrbContextMode = "library" | "pdf" | "paper_note" | "writing";
+
+export type OrbPopoverId =
+  | "fetch"
+  | "queue"
+  | "search"
+  | "translate"
+  | "library_ops"
+  | "reader_appearance"
+  | "paper_ai"
+  | "insert_cite";
+
+export type OrbToolId = OrbPopoverId | "open_pdf";
+
+export interface OrbPaperInfo {
+  key: string;
+  title?: string;
+  citekey?: string;
+  notePath?: string;
+  pdfAvailable?: boolean;
+}
+
+export interface OrbReaderAppearanceSnapshot {
+  theme: "paper" | "sepia" | "dark";
+  fitWidth?: boolean;
+  scale?: number;
+  setTheme: (theme: "paper" | "sepia" | "dark") => void;
+  setFitWidth: () => void;
+  resetZoom: () => void;
+  openCompanionNote: () => void | Promise<void>;
+}
+
+export interface OrbCitationItem {
+  key: string;
+  title: string;
+  firstAuthor?: string;
+  year?: string;
+  citekey?: string;
+  notePath?: string;
+}
+
+export interface OrbToolboxBridge {
+  syncZotero?: () => void | Promise<void>;
+  backfillEmbeddings?: () => void | Promise<void>;
+  openLiteratureBase?: () => void | Promise<void>;
+  openHealthCheck?: () => void | Promise<void>;
+  openSettings?: () => void;
+  getReaderAppearance?: () => OrbReaderAppearanceSnapshot | null;
+  getActivePaper?: () => OrbPaperInfo | null;
+  copyText?: (text: string) => Promise<boolean> | boolean;
+  openCompanionNote?: (paper: OrbPaperInfo) => void | Promise<void>;
+  openPaperPdf?: (paper: OrbPaperInfo) => void | Promise<void>;
+  runPaperIndexOrOcr?: (paper: OrbPaperInfo) => void | Promise<void>;
+  searchCitations?: (
+    query: string
+  ) => OrbCitationItem[] | Promise<OrbCitationItem[]>;
+  insertCitation?: (
+    item: OrbCitationItem,
+    format: "wikilink" | "citekey"
+  ) => Promise<boolean> | boolean;
+}
 
 export interface OrbTranslationSnapshot {
   mode: LiveTransMode;
@@ -52,7 +118,11 @@ export interface OrbTranslationSnapshot {
   hasTransBin: boolean;
   targetLang: string;
   setMode: (mode: LiveTransMode) => void | Promise<void>;
-  startTranslate: (opts?: { force?: boolean }) => void | Promise<void>;
+  setPendingTargetMode?: (mode: LiveTransMode) => void;
+  startTranslate: (opts?: {
+    force?: boolean;
+    targetMode?: LiveTransMode;
+  }) => void | Promise<void>;
   cancelTranslate: () => void | Promise<void>;
   setTargetLang: (lang: string) => void | Promise<void>;
   openSettings: () => void;
@@ -91,6 +161,7 @@ export interface FloatingOrbState {
   hasAttention?: boolean;
   hasError?: boolean;
   isPdfViewActive?: boolean;
+  contextMode?: OrbContextMode;
   activeDomainCollection?: string;
   defaultCollection?: string;
 }
@@ -103,6 +174,8 @@ export interface FloatingOrbOptions {
   hasAttention?: () => boolean;
   hasError?: () => boolean;
   isPdfViewActive?: () => boolean;
+  getContextMode?: () => OrbContextMode;
+  getToolboxBridge?: () => OrbToolboxBridge | null;
   getActiveDomainCollection?: () => string;
   getDefaultCollection?: () => string;
   getZoteroDataDir?: () => string;
@@ -343,7 +416,7 @@ export class PaperForgeFloatingOrb {
   private _fanoutEl: HTMLElement;
   private _fanoutSignature = "";
   private _fanoutButtons: Array<{
-    id: "search" | "fetch" | "queue" | "translate";
+    id: OrbToolId;
     btn: HTMLButtonElement;
   }> = [];
   private _popoverEl: HTMLElement;
@@ -357,6 +430,7 @@ export class PaperForgeFloatingOrb {
   private _hadActiveTasks = false;
   private _lastPct = 0;
   private _rippleTimer: ReturnType<typeof setTimeout> | null = null;
+  private _closeTimer: ReturnType<typeof setTimeout> | null = null;
   private _searchTimer: ReturnType<typeof setTimeout> | null = null;
   private _destroyed = false;
 
@@ -379,6 +453,12 @@ export class PaperForgeFloatingOrb {
   private _searchMetaEl: HTMLElement | null = null;
   private _searchResultsEl: HTMLElement | null = null;
   private _transHighlightAction = false;
+  private _transPendingMode: LiveTransMode | null = null;
+  private _citeFormat: "citekey" | "wikilink" = "citekey";
+  private _citeInputEl: HTMLInputElement | null = null;
+  private _citeResultsEl: HTMLElement | null = null;
+  private _citeTimer: ReturnType<typeof setTimeout> | null = null;
+  private _copyFeedbackTimers: ReturnType<typeof setTimeout>[] = [];
 
   private _onDocKeyDown: (ev: KeyboardEvent) => void;
   private _onDocPointerDown: (ev: Event) => void;
@@ -725,10 +805,24 @@ export class PaperForgeFloatingOrb {
   }
 
   private _effectiveIsPdfView(): boolean {
+    const mode = this._effectiveContextMode();
+    if (mode !== null) return mode === "pdf";
     if (typeof this._state.isPdfViewActive === "boolean") {
       return this._state.isPdfViewActive;
     }
     return this._opts.isPdfViewActive?.() ?? false;
+  }
+
+  private _effectiveContextMode(): OrbContextMode | null {
+    if (this._state.contextMode) return this._state.contextMode;
+    return this._opts.getContextMode?.() ?? null;
+  }
+
+  getContextMode(): OrbContextMode {
+    return (
+      this._effectiveContextMode() ??
+      (this._effectiveIsPdfView() ? "pdf" : "writing")
+    );
   }
 
   private _resolveDefaultCollection(): string {
@@ -760,6 +854,10 @@ export class PaperForgeFloatingOrb {
     if (this._rippleTimer) {
       clearTimeout(this._rippleTimer);
       this._rippleTimer = null;
+    }
+    if (this._closeTimer) {
+      clearTimeout(this._closeTimer);
+      this._closeTimer = null;
     }
     this._rootEl.classList.remove("is-complete-ripple");
     // Force reflow restart only when supported cleanly
@@ -888,6 +986,10 @@ export class PaperForgeFloatingOrb {
       this._renderQueuePopover();
     } else if (this._activePopover === "translate") {
       this._renderTranslatePopover();
+    } else if (this._activePopover === "reader_appearance") {
+      this._renderReaderAppearancePopover();
+    } else if (this._activePopover === "paper_ai") {
+      this._renderPaperAiPopover();
     }
   }
 
@@ -923,20 +1025,53 @@ export class PaperForgeFloatingOrb {
 
   openPopover(id: OrbPopoverId): void {
     if (this._destroyed) return;
+    if (this._closeTimer) {
+      clearTimeout(this._closeTimer);
+      this._closeTimer = null;
+    }
     this._isOpen = true;
     this._isPeeking = false;
     this._activePopover = id;
     this._fanoutEl.setAttribute("aria-hidden", "false");
     this._popoverEl.hidden = false;
+    this._popoverEl.classList.remove("is-closing");
     this._popoverEl.setAttribute("data-popover", id);
+
+    const isCapsule =
+      id === "translate" ||
+      id === "library_ops" ||
+      id === "reader_appearance" ||
+      id === "paper_ai";
+    const isToolbox =
+      id === "library_ops" ||
+      id === "reader_appearance" ||
+      id === "paper_ai" ||
+      id === "insert_cite";
+    this._popoverEl.classList.toggle("pf-orb-capsule-popover", isCapsule);
     this._popoverEl.classList.toggle(
       "pf-orb-trans-popover",
       id === "translate"
     );
+    this._popoverEl.classList.toggle(
+      "pf-orb-toolbox-popover",
+      isToolbox && !isCapsule
+    );
     this._rootEl.classList.add("has-popover");
-    if (id === "translate") this._transHighlightAction = false;
+    if (id === "translate") {
+      this._transHighlightAction = false;
+      this._transPendingMode = null;
+    }
     this._syncPeekVisibility();
     this.update();
+
+    // Anchor 34px capsule directly on the clicked tool circle's vertical axis
+    if (isCapsule) {
+      const idx = this._fanoutButtons.findIndex((b) => b.id === id);
+      const bottomPx = 52 + Math.max(0, idx) * 42;
+      this._popoverEl.style.setProperty("--pf-orb-cap-bottom", `${bottomPx}px`);
+    } else {
+      this._popoverEl.style.removeProperty("--pf-orb-cap-bottom");
+    }
 
     if (id === "fetch") {
       this._renderFetchPopover();
@@ -949,17 +1084,24 @@ export class PaperForgeFloatingOrb {
       this._searchInputEl?.focus();
     } else if (id === "translate") {
       this._renderTranslatePopover();
+    } else if (id === "library_ops") {
+      this._renderLibraryOpsPopover();
+    } else if (id === "reader_appearance") {
+      this._renderReaderAppearancePopover();
+    } else if (id === "paper_ai") {
+      this._renderPaperAiPopover();
+    } else if (id === "insert_cite") {
+      this._renderInsertCitePopover();
+      this._citeInputEl?.focus();
     }
   }
 
   closePopover(): void {
     if (this._destroyed) return;
+    const hadPopover = this._activePopover !== null;
     this._activePopover = null;
     this._transHighlightAction = false;
-    this._popoverEl.hidden = true;
-    this._popoverEl.removeAttribute("data-popover");
-    this._popoverEl.classList.remove("pf-orb-trans-popover");
-    this._popoverEl.textContent = "";
+    this._transPendingMode = null;
     this._rootEl.classList.remove("has-popover");
     this._fetchInputEl = null;
     this._fetchCollectionSelectEl = null;
@@ -968,8 +1110,41 @@ export class PaperForgeFloatingOrb {
     this._searchInputEl = null;
     this._searchMetaEl = null;
     this._searchResultsEl = null;
+    this._citeInputEl = null;
+    this._citeResultsEl = null;
     this._syncFanoutState();
     this._syncPeekVisibility();
+
+    if (this._closeTimer) {
+      clearTimeout(this._closeTimer);
+      this._closeTimer = null;
+    }
+
+    const finalize = () => {
+      this._closeTimer = null;
+      if (this._destroyed || this._activePopover !== null) return;
+      this._popoverEl.hidden = true;
+      this._popoverEl.classList.remove(
+        "is-closing",
+        "pf-orb-capsule-popover",
+        "pf-orb-trans-popover",
+        "pf-orb-toolbox-popover"
+      );
+      this._popoverEl.removeAttribute("data-popover");
+      this._popoverEl.style.removeProperty("--pf-orb-cap-bottom");
+      this._popoverEl.textContent = "";
+    };
+
+    const reduceMotion =
+      this._doc.body?.classList.contains("pf-reduce-motion") ||
+      this._doc.documentElement?.classList.contains("pf-reduce-motion");
+    if (!hadPopover || reduceMotion) {
+      finalize();
+      return;
+    }
+
+    this._popoverEl.classList.add("is-closing");
+    this._closeTimer = setTimeout(finalize, 185);
   }
 
   private _syncFanoutState(): void {
@@ -992,53 +1167,122 @@ export class PaperForgeFloatingOrb {
 
   private _rebuildFanout(): void {
     const zh = this._isZh();
+    const ctxMode = this._effectiveContextMode();
     const showTranslate = this._effectiveIsPdfView();
+    const searchTool = {
+      id: "search" as const,
+      icon: "search" as PfIconName,
+      label: tr("orb_tool_search", zh ? "检索" : "Search"),
+      hint: "⌘K",
+      onClick: () => {
+        if (this._opts.onOpenSearch) {
+          this.closePopover();
+          this.closeMenu();
+          this._opts.onOpenSearch();
+        } else {
+          this.openPopover("search");
+        }
+      },
+    };
+    const fetchTool = {
+      id: "fetch" as const,
+      icon: "arrow-up-right" as PfIconName,
+      label: tr("orb_tool_fetch", zh ? "抓文献" : "Fetch"),
+      onClick: () => this.openPopover("fetch"),
+    };
+    const queueTool = {
+      id: "queue" as const,
+      icon: "refresh-cw" as PfIconName,
+      label: tr("orb_tool_queue", zh ? "同步队列" : "Queue"),
+      onClick: () => this.openPopover("queue"),
+    };
+    const translateTool = {
+      id: "translate" as const,
+      icon: "layers" as PfIconName,
+      label: tr("orb_tool_translate", zh ? "翻译" : "Translate"),
+      onClick: () => this.openPopover("translate"),
+    };
+
     const tools: Array<{
-      id: "search" | "fetch" | "queue" | "translate";
+      id: OrbToolId;
       icon: PfIconName;
       label: string;
       hint?: string;
       onClick: () => void;
-    }> = [
-      {
-        id: "search",
-        icon: "search",
-        label: tr("orb_tool_search", zh ? "检索" : "Search"),
-        hint: "⌘K",
-        onClick: () => {
-          if (this._opts.onOpenSearch) {
-            this.closePopover();
-            this.closeMenu();
-            this._opts.onOpenSearch();
-          } else {
-            this.openPopover("search");
-          }
-        },
-      },
-      {
-        id: "fetch",
-        icon: "arrow-up-right",
-        label: tr("orb_tool_fetch", zh ? "抓文献" : "Fetch"),
-        onClick: () => this.openPopover("fetch"),
-      },
-      {
-        id: "queue",
-        icon: "refresh-cw",
-        label: tr("orb_tool_queue", zh ? "同步队列" : "Queue"),
-        onClick: () => this.openPopover("queue"),
-      },
-    ];
+    }> = [];
 
-    if (showTranslate) {
-      tools.push({
-        id: "translate",
-        icon: "layers",
-        label: tr("orb_tool_translate", zh ? "翻译" : "Translate"),
-        onClick: () => this.openPopover("translate"),
-      });
+    if (ctxMode === null) {
+      // Legacy fallback for callers without getContextMode()
+      tools.push(searchTool, fetchTool, queueTool);
+      if (showTranslate) tools.push(translateTool);
+    } else {
+      // Fixed universal base (bottom 2 slots for muscle memory)
+      tools.push(searchTool, queueTool);
+      if (ctxMode === "library") {
+        tools.push(fetchTool, {
+          id: "library_ops",
+          icon: "sliders",
+          label: zh ? "库维护" : "Library Ops",
+          onClick: () => this.openPopover("library_ops"),
+        });
+      } else if (ctxMode === "pdf") {
+        tools.push(
+          translateTool,
+          {
+            id: "reader_appearance",
+            icon: "eye",
+            label: zh ? "纸面与阅读" : "Appearance",
+            onClick: () => this.openPopover("reader_appearance"),
+          },
+          {
+            id: "paper_ai",
+            icon: "sparkles",
+            label: zh ? "本篇 AI" : "Paper AI",
+            onClick: () => this.openPopover("paper_ai"),
+          }
+        );
+      } else if (ctxMode === "paper_note") {
+        tools.push(
+          {
+            id: "open_pdf",
+            icon: "book-open",
+            label: zh ? "打开原文 PDF" : "Open PDF",
+            onClick: () => {
+              const bridge = this._opts.getToolboxBridge?.();
+              const paper = bridge?.getActivePaper?.();
+              this.closePopover();
+              this.closeMenu();
+              if (paper && bridge?.openPaperPdf) {
+                void bridge.openPaperPdf(paper);
+              }
+            },
+          },
+          {
+            id: "paper_ai",
+            icon: "sparkles",
+            label: zh ? "引用与 AI" : "Cite & AI",
+            onClick: () => this.openPopover("paper_ai"),
+          }
+        );
+      } else {
+        // "writing" / default
+        tools.push(fetchTool, {
+          id: "insert_cite",
+          icon: "quote",
+          label: zh ? "插入引用" : "Insert Cite",
+          onClick: () => this.openPopover("insert_cite"),
+        });
+      }
     }
 
-    const signature = `${zh ? "zh" : "en"}|${showTranslate ? "1" : "0"}|${tools
+    if (
+      this._activePopover &&
+      !tools.some((tool) => tool.id === this._activePopover)
+    ) {
+      this.closePopover();
+    }
+
+    const signature = `${zh ? "zh" : "en"}|${ctxMode ?? "legacy"}|${showTranslate ? "1" : "0"}|${tools
       .map((tool) => `${tool.id}:${tool.label}:${tool.hint ?? ""}`)
       .join("|")}`;
 
@@ -1609,37 +1853,60 @@ export class PaperForgeFloatingOrb {
     }
   }
 
+  private _capBtn(
+    parent: HTMLElement,
+    opts: {
+      icon?: PfIconName;
+      label?: string;
+      tip: string;
+      cls?: string;
+      testid?: string;
+      active?: boolean;
+      onClick: (btn: HTMLButtonElement, labelEl: HTMLElement | null) => void;
+    }
+  ): HTMLButtonElement {
+    const btn = this._el(
+      parent,
+      "button",
+      `pf-orb-cap-btn${opts.active ? " is-active" : ""}${opts.cls ? ` ${opts.cls}` : ""}`,
+      undefined,
+      opts.testid
+    );
+    btn.type = "button";
+    btn.setAttribute("data-tip", opts.tip);
+    btn.setAttribute("aria-label", opts.tip);
+    if (opts.icon) {
+      setPfIcon(this._el(btn, "span", "pf-orb-cap-ic"), opts.icon, 13);
+    }
+    const labelEl = opts.label
+      ? this._el(btn, "span", "pf-orb-cap-label", opts.label)
+      : null;
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      opts.onClick(btn, labelEl);
+    });
+    return btn;
+  }
+
   private _renderTranslatePopover(): void {
     const zh = this._isZh();
-    const tBtn = (
-      p: HTMLElement,
-      cls: string,
-      tid: string,
-      cb: () => void,
-      txt?: string
-    ) => {
-      const b = this._el(p, "button", cls, txt, tid);
-      b.type = "button";
-      b.addEventListener("click", cb);
-      return b;
-    };
     this._popoverEl.textContent = "";
     this._popoverEl.setAttribute(
       "data-pf-testid",
       "floating-orb-translate-popover"
     );
-    const card = this._el(
+    const cap = this._el(
       this._popoverEl,
       "div",
-      "pf-orb-drawer pf-orb-trans-drawer"
+      "pf-orb-capsule pf-orb-trans-capsule"
     );
     const snap = this._opts.getTranslationBridge?.() ?? null;
     if (!snap) {
       this._el(
-        card,
-        "div",
-        "pf-orb-empty",
-        zh ? "打开 PDF 后可使用翻译" : "Open a PDF to translate"
+        cap,
+        "span",
+        "pf-orb-cap-muted",
+        zh ? "打开 PDF 后可用" : "Open a PDF"
       );
       return;
     }
@@ -1659,186 +1926,580 @@ export class PaperForgeFloatingOrb {
       done: `${zh ? "已译" : "Ready"}${sz ? ` · ${sz}` : ""}`,
       queued: `${zh ? "翻译中" : "Translating"} ${pct}%`,
       translating: `${zh ? "翻译中" : "Translating"} ${pct}%`,
-      stale: zh ? "译文过期" : "Stale",
-      failed: zh ? "翻译失败" : "Failed",
+      stale: zh ? "过期" : "Stale",
+      failed: zh ? "失败" : "Failed",
       none: `${zh ? "未翻译" : "Untranslated"}${snap.pageCount ? ` · ${snap.pageCount}${zh ? " 页" : "p"}` : ""}`,
     };
-
-    const header = this._el(card, "div", "pf-orb-trans-header");
-    const titleWrap = this._el(header, "div", "pf-orb-trans-title-wrap");
-    this._el(
-      titleWrap,
-      "span",
-      "pf-orb-drawer-title",
-      zh ? "论文翻译" : "Translation"
-    );
-    this._el(
-      titleWrap,
-      "span",
-      "pf-orb-trans-badge pf-tnum",
-      badgeMap[st],
-      "orb-trans-status-badge"
-    ).setAttribute("data-status", st);
-
-    const seg = this._el(
-      header,
-      "div",
-      "pf-orb-trans-seg",
-      undefined,
-      "orb-trans-mode-toggle"
-    );
-    seg.setAttribute("role", "tablist");
-    for (const m of LIVE_TRANS_MODES) {
-      const tip = zh ? m.tooltipZh : m.tooltipEn;
-      const isAct = snap.mode === m.id;
-      const btn = tBtn(
-        seg,
-        `pf-orb-trans-mode-btn${isAct ? " is-active" : ""}`,
-        `orb-trans-mode-${m.id}`,
-        () => {
-          if (m.id === "original" || st === "done") {
-            this._transHighlightAction = false;
-            void snap.setMode(m.id);
-          } else {
-            this._transHighlightAction = true;
-            this._renderTranslatePopover();
-          }
-        }
-      );
-      btn.setAttribute("role", "tab");
-      btn.setAttribute("aria-selected", String(isAct));
-      btn.setAttribute("aria-label", tip);
-      btn.title = tip;
-      setPfIcon(btn, m.icon, 14);
-    }
-
-    const strip = this._el(
-      card,
-      "div",
-      `pf-orb-trans-strip${this._transHighlightAction && st !== "done" ? " is-highlighted" : ""}`,
-      undefined,
-      "orb-trans-action-strip"
-    );
-
-    if (st === "queued" || st === "translating") {
-      const prog = this._el(strip, "div", "pf-orb-trans-prog-wrap");
-      const meta = this._el(prog, "div", "pf-orb-trans-prog-meta");
-      this._el(
-        meta,
-        "span",
-        "pf-orb-trans-note",
-        snap.stage || (zh ? "正在排版翻译…" : "Translating PDF…")
-      );
-      this._el(meta, "span", "pf-orb-trans-pct pf-tnum", `${pct}%`);
-      this._el(
-        this._el(prog, "div", "pf-orb-trans-progress-track"),
-        "div",
-        "pf-orb-trans-progress-fill"
-      ).style.width = `${pct}%`;
-      tBtn(
-        strip,
-        "pf-orb-trans-action-btn is-ghost",
-        "orb-trans-cancel-btn",
-        () => void snap.cancelTranslate(),
-        zh ? "取消" : "Cancel"
-      );
-      return;
-    }
-
-    if (st === "done") {
-      const utils = this._el(strip, "div", "pf-orb-trans-utils");
-      this._el(
-        utils,
-        "span",
-        "pf-orb-trans-hint",
-        zh ? "Alt 预览原文" : "Hold Alt to peek"
-      );
-      const sel = this._el(
-        utils,
-        "select",
-        "pf-orb-trans-lang-select",
-        undefined,
-        "orb-trans-lang-select"
-      );
-      for (const [v, l] of [
-        ["zh", "中文 zh"],
-        ["en", "English en"],
-        ["ja", "日本語 ja"],
-      ] as const) {
-        this._el(sel, "option", "", l).value = v;
-      }
-      sel.value = snap.targetLang || "zh";
-      sel.addEventListener("change", () => void snap.setTargetLang(sel.value));
-      tBtn(
-        utils,
-        "pf-orb-trans-action-btn is-ghost",
-        "orb-trans-retranslate-btn",
-        () => void snap.startTranslate({ force: true }),
-        zh ? "重译" : "Redo"
-      );
-      const gear = tBtn(
-        utils,
-        "pf-orb-trans-icon-btn",
-        "orb-trans-settings-btn",
-        () => snap.openSettings()
-      );
-      gear.title = zh ? "翻译设置" : "Translation settings";
-      gear.setAttribute("aria-label", gear.title);
-      setPfIcon(gear, "settings", 13);
-      return;
-    }
-
     const needsSetup = !snap.hasTransBin || !snap.hasApiKey;
-    const note = !snap.hasTransBin
+    const detailTip = !snap.hasTransBin
       ? zh
         ? "未检测到 PaperForge-trans 组件"
         : "PaperForge-trans not found"
       : !snap.hasApiKey
         ? zh
-          ? "尚未配置翻译密钥"
+          ? "尚未配置翻译服务密钥"
           : "API key not configured"
-        : st === "stale"
+        : st === "done"
           ? zh
-            ? "原 PDF 已更新"
-            : "Source PDF updated"
-          : st === "failed"
-            ? snap.error || (zh ? "上次翻译失败" : "Translation failed")
-            : zh
-              ? "仅存约 40 KB 缓存，不生成重复 PDF"
-              : "~40 KB cache, no duplicate PDF";
-    this._el(
+            ? `已译${sz ? ` · ${sz} 缓存` : ""} · 按住 Alt 预览原文`
+            : `Ready${sz ? ` · ${sz} cache` : ""} · Hold Alt to peek original`
+          : st === "queued" || st === "translating"
+            ? `${snap.stage || (zh ? "正在排版翻译…" : "Translating…")} (${pct}%)`
+            : st === "stale"
+              ? zh
+                ? "原 PDF 已更新，建议重新翻译"
+                : "Source PDF updated — re-translate"
+              : st === "failed"
+                ? snap.error || (zh ? "上次翻译失败" : "Translation failed")
+                : zh
+                  ? `${badgeMap.none} · 仅存 ~40 KB 缓存，不生成重复 PDF`
+                  : `${badgeMap.none} · ~40 KB cache, no duplicate PDF`;
+
+    // Mode segment icons
+    const seg = this._el(
+      cap,
+      "div",
+      "pf-orb-trans-seg pf-orb-cap-seg",
+      undefined,
+      "orb-trans-mode-toggle"
+    );
+    seg.setAttribute("role", "tablist");
+    for (const m of LIVE_TRANS_MODES) {
+      const tip = `${zh ? m.tooltipZh : m.tooltipEn}${st !== "done" && m.id !== "original" ? ` · ${detailTip}` : ""}`;
+      const isAct = snap.mode === m.id;
+      const btn = this._capBtn(seg, {
+        icon: m.icon,
+        tip,
+        cls: "pf-orb-trans-mode-btn",
+        testid: `orb-trans-mode-${m.id}`,
+        active: isAct,
+        onClick: () => {
+          if (m.id === "original" || st === "done") {
+            this._transHighlightAction = false;
+            this._transPendingMode = null;
+            void snap.setMode(m.id);
+          } else {
+            this._transPendingMode = m.id;
+            snap.setPendingTargetMode?.(m.id);
+            this._transHighlightAction = true;
+            this._renderTranslatePopover();
+          }
+        },
+      });
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(isAct));
+    }
+
+    this._el(cap, "span", "pf-orb-cap-sep");
+
+    // Compact action strip (monochrome calm status + essential button)
+    const strip = this._el(
+      cap,
+      "div",
+      `pf-orb-cap-strip${this._transHighlightAction && st !== "done" ? " is-highlighted" : ""}`,
+      undefined,
+      "orb-trans-action-strip"
+    );
+    const badge = this._el(
       strip,
       "span",
-      `pf-orb-trans-note${st === "failed" && !needsSetup ? " is-error" : ""}`,
-      note
+      "pf-orb-trans-badge pf-tnum",
+      badgeMap[st],
+      "orb-trans-status-badge"
     );
+    badge.setAttribute("data-status", st);
+    badge.setAttribute("data-tip", detailTip);
+
+    if (st === "queued" || st === "translating") {
+      this._capBtn(strip, {
+        icon: "x",
+        label: zh ? "取消" : "Cancel",
+        tip: detailTip,
+        cls: "pf-orb-trans-action-btn is-ghost",
+        testid: "orb-trans-cancel-btn",
+        onClick: () => void snap.cancelTranslate(),
+      });
+      return;
+    }
+
+    if (st === "done") {
+      const sel = this._el(
+        strip,
+        "select",
+        "pf-orb-trans-lang-select",
+        undefined,
+        "orb-trans-lang-select"
+      );
+      sel.setAttribute("aria-label", zh ? "目标语言" : "Target language");
+      for (const [v, l] of [
+        ["zh", "zh"],
+        ["en", "en"],
+        ["ja", "ja"],
+      ] as const) {
+        this._el(sel, "option", "", l).value = v;
+      }
+      sel.value = snap.targetLang || "zh";
+      sel.addEventListener("change", () => void snap.setTargetLang(sel.value));
+      this._capBtn(strip, {
+        icon: "refresh-cw",
+        tip: zh ? "重新翻译" : "Re-translate",
+        cls: "pf-orb-trans-icon-btn",
+        testid: "orb-trans-retranslate-btn",
+        onClick: () => void snap.startTranslate({ force: true }),
+      });
+      this._capBtn(strip, {
+        icon: "settings",
+        tip: zh ? "翻译设置" : "Translation settings",
+        cls: "pf-orb-trans-icon-btn",
+        testid: "orb-trans-settings-btn",
+        onClick: () => snap.openSettings(),
+      });
+      return;
+    }
+
     const force = st === "stale";
-    tBtn(
-      strip,
-      "pf-orb-trans-action-btn is-primary",
-      needsSetup ? "orb-trans-settings-btn" : "orb-trans-start-btn",
-      needsSetup
-        ? () => snap.openSettings()
-        : () => {
-            this._transHighlightAction = false;
-            void snap.startTranslate({ force });
-          },
-      needsSetup
+    this._capBtn(strip, {
+      label: needsSetup
         ? zh
           ? "去设置"
           : "Settings"
         : force
           ? zh
-            ? "重新翻译"
-            : "Re-translate"
+            ? "重译"
+            : "Redo"
           : st === "failed"
             ? zh
               ? "重试"
               : "Retry"
             : zh
               ? "开始翻译"
-              : "Translate"
+              : "Translate",
+      tip: detailTip,
+      cls: "pf-orb-trans-action-btn is-primary",
+      testid: needsSetup ? "orb-trans-settings-btn" : "orb-trans-start-btn",
+      onClick: needsSetup
+        ? () => snap.openSettings()
+        : () => {
+            this._transHighlightAction = false;
+            const pending = this._transPendingMode;
+            this._transPendingMode = null;
+            if (pending === "side_by_side") {
+              snap.setPendingTargetMode?.(pending);
+              void snap.startTranslate({ force, targetMode: pending });
+            } else {
+              void snap.startTranslate({ force });
+            }
+          },
+    });
+  }
+
+  private async _copyWithFeedback(
+    text: string,
+    labelEl: HTMLElement | null,
+    originalLabel: string
+  ): Promise<void> {
+    const bridge = this._opts.getToolboxBridge?.();
+    let ok = false;
+    if (bridge?.copyText) {
+      ok = Boolean(await bridge.copyText(text));
+    } else if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard?.writeText
+    ) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok || !labelEl || this._destroyed) return;
+    labelEl.textContent = this._isZh() ? "已复制" : "Copied";
+    const timer = setTimeout(() => {
+      if (!this._destroyed) labelEl.textContent = originalLabel;
+      this._copyFeedbackTimers = this._copyFeedbackTimers.filter(
+        (t) => t !== timer
+      );
+    }, 1400);
+    this._copyFeedbackTimers.push(timer);
+  }
+
+  private _renderLibraryOpsPopover(): void {
+    const zh = this._isZh();
+    const bridge = this._opts.getToolboxBridge?.();
+    this._popoverEl.textContent = "";
+    this._popoverEl.setAttribute(
+      "data-pf-testid",
+      "floating-orb-library_ops-popover"
     );
+    const cap = this._el(this._popoverEl, "div", "pf-orb-capsule");
+    const runAndClose = (fn?: () => void | Promise<void>) => {
+      this.closePopover();
+      this.closeMenu();
+      void fn?.();
+    };
+    this._capBtn(cap, {
+      icon: "refresh-cw",
+      label: zh ? "同步" : "Sync",
+      tip: zh ? "增量同步 Zotero 文献库" : "Sync Zotero Library",
+      testid: "orb-lib-sync",
+      onClick: () => runAndClose(bridge?.syncZotero ?? this._opts.onSyncNow),
+    });
+    this._el(cap, "span", "pf-orb-cap-sep");
+    this._capBtn(cap, {
+      icon: "database",
+      label: zh ? "补全向量" : "Embed",
+      tip: zh ? "补全缺失的语义向量索引" : "Backfill missing embeddings",
+      testid: "orb-lib-backfill",
+      onClick: () => runAndClose(bridge?.backfillEmbeddings),
+    });
+    this._el(cap, "span", "pf-orb-cap-sep");
+    this._capBtn(cap, {
+      icon: "stethoscope",
+      tip: zh ? "重建索引健康检查" : "Index Health Check",
+      testid: "orb-lib-health",
+      onClick: () => runAndClose(bridge?.openHealthCheck),
+    });
+    this._capBtn(cap, {
+      icon: "book-open",
+      tip: zh ? "打开文献库总表" : "Open Literature Base",
+      testid: "orb-lib-open-base",
+      onClick: () =>
+        runAndClose(bridge?.openLiteratureBase ?? this._opts.onOpenHub),
+    });
+    this._capBtn(cap, {
+      icon: "settings",
+      tip: zh ? "打开 PaperForge 设置" : "Open PaperForge Settings",
+      testid: "orb-lib-settings",
+      onClick: () =>
+        runAndClose(
+          bridge?.openSettings ?? (() => this._opts.onOpenSettings?.())
+        ),
+    });
+  }
+
+  private _renderReaderAppearancePopover(): void {
+    const zh = this._isZh();
+    const snap =
+      this._opts.getToolboxBridge?.()?.getReaderAppearance?.() ?? null;
+    this._popoverEl.textContent = "";
+    this._popoverEl.setAttribute(
+      "data-pf-testid",
+      "floating-orb-reader_appearance-popover"
+    );
+    const cap = this._el(this._popoverEl, "div", "pf-orb-capsule");
+    if (!snap) {
+      this._el(
+        cap,
+        "span",
+        "pf-orb-cap-muted",
+        zh ? "打开 PDF 后可用" : "Open a PDF"
+      );
+      return;
+    }
+
+    const themeRow = this._el(cap, "div", "pf-orb-cap-swatches");
+    themeRow.setAttribute("role", "radiogroup");
+    themeRow.setAttribute("aria-label", zh ? "纸面主题" : "Paper theme");
+    const themes: Array<{
+      id: "paper" | "sepia" | "dark";
+      tip: string;
+    }> = [
+      {
+        id: "paper",
+        tip: zh ? "纸白 · 标准白底阅读" : "Paper · Crisp white background",
+      },
+      {
+        id: "sepia",
+        tip: zh ? "暖纸 Sepia · 柔和护眼" : "Sepia · Warm low-glare paper",
+      },
+      {
+        id: "dark",
+        tip: zh
+          ? "Oklab 暗色护眼 · 保留彩图与 MRI"
+          : "Oklab Dark · Preserves color figures & MRI",
+      },
+    ];
+    for (const item of themes) {
+      const active = snap.theme === item.id;
+      const btn = this._el(
+        themeRow,
+        "button",
+        `pf-orb-cap-swatch-btn${active ? " is-active" : ""}`,
+        undefined,
+        `orb-theme-${item.id}`
+      );
+      btn.type = "button";
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", String(active));
+      btn.setAttribute("aria-label", item.tip);
+      btn.setAttribute("data-tip", item.tip);
+      this._el(btn, "span", "pf-orb-cap-swatch").setAttribute(
+        "data-theme",
+        item.id
+      );
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        snap.setTheme(item.id);
+        this._renderReaderAppearancePopover();
+      });
+    }
+
+    this._el(cap, "span", "pf-orb-cap-sep");
+    this._capBtn(cap, {
+      icon: "maximize-2",
+      tip: zh ? "适应页宽" : "Fit Width",
+      testid: "orb-reader-fit-width",
+      onClick: () => {
+        snap.setFitWidth();
+        this.closePopover();
+        this.closeMenu();
+      },
+    });
+    this._capBtn(cap, {
+      label: "100%",
+      tip: zh
+        ? `重置为 100% 缩放${snap.scale ? `（当前 ${Math.round(snap.scale * 100)}%）` : ""}`
+        : `Reset zoom to 100%${snap.scale ? ` (current ${Math.round(snap.scale * 100)}%)` : ""}`,
+      cls: "pf-tnum",
+      testid: "orb-reader-zoom-reset",
+      onClick: () => {
+        snap.resetZoom();
+        this.closePopover();
+        this.closeMenu();
+      },
+    });
+    this._capBtn(cap, {
+      icon: "columns-2",
+      tip: zh ? "分栏打开关联笔记" : "Split Companion Note",
+      testid: "orb-reader-open-note",
+      onClick: () => {
+        this.closePopover();
+        this.closeMenu();
+        void snap.openCompanionNote();
+      },
+    });
+  }
+
+  private _renderPaperAiPopover(): void {
+    const zh = this._isZh();
+    const ctxMode = this.getContextMode();
+    const bridge = this._opts.getToolboxBridge?.();
+    const paper = bridge?.getActivePaper?.() ?? null;
+    this._popoverEl.textContent = "";
+    this._popoverEl.setAttribute(
+      "data-pf-testid",
+      "floating-orb-paper_ai-popover"
+    );
+    const cap = this._el(this._popoverEl, "div", "pf-orb-capsule");
+    if (!paper || !paper.key) {
+      this._el(
+        cap,
+        "span",
+        "pf-orb-cap-muted",
+        zh ? "未检测到当前论文" : "No active paper"
+      );
+      return;
+    }
+
+    const paperTitle = paper.title || paper.key;
+    cap.setAttribute("data-pf-paper-title", paperTitle);
+    const mcpLabel = zh ? "AI 精读" : "AI Read";
+    this._capBtn(cap, {
+      icon: "sparkles",
+      label: mcpLabel,
+      tip: zh
+        ? `复制 MCP 精读指令 · ${paperTitle}`
+        : `Copy MCP deep-read prompt · ${paperTitle}`,
+      testid: "orb-paper-copy-mcp",
+      onClick: (_btn, el) => {
+        const prompt = buildOrbMcpDeepReadPrompt(paper.key, paper.title);
+        void this._copyWithFeedback(prompt, el, mcpLabel);
+      },
+    });
+    this._el(cap, "span", "pf-orb-cap-sep");
+    this._capBtn(cap, {
+      icon: "refresh-cw",
+      label: zh ? "索引" : "Index",
+      tip:
+        ctxMode === "paper_note"
+          ? zh
+            ? `刷新本篇索引 · ${paperTitle}`
+            : `Refresh index · ${paperTitle}`
+          : zh
+            ? `本篇 OCR / 重建索引 · ${paperTitle}`
+            : `OCR / Re-index · ${paperTitle}`,
+      testid: "orb-paper-reindex",
+      onClick: () => {
+        this.closePopover();
+        this.closeMenu();
+        void bridge?.runPaperIndexOrOcr?.(paper);
+      },
+    });
+    const citeToken = `[@${paper.citekey || paper.key}]`;
+    const citeLabel = zh ? "引用" : "Cite";
+    this._capBtn(cap, {
+      icon: "quote",
+      label: citeLabel,
+      tip: zh ? `复制引用 ${citeToken}` : `Copy ${citeToken}`,
+      testid: "orb-paper-copy-cite",
+      onClick: (_btn, el) => {
+        void this._copyWithFeedback(citeToken, el, citeLabel);
+      },
+    });
+    if (ctxMode === "paper_note") {
+      this._capBtn(cap, {
+        icon: "book-open",
+        label: zh ? "原文" : "PDF",
+        tip: zh ? "分栏精读原文 PDF" : "Split Read PDF",
+        testid: "orb-paper-open-pdf",
+        onClick: () => {
+          this.closePopover();
+          this.closeMenu();
+          void bridge?.openPaperPdf?.(paper);
+        },
+      });
+    } else {
+      this._capBtn(cap, {
+        icon: "file-text",
+        label: zh ? "笔记" : "Note",
+        tip: zh ? "打开关联笔记" : "Open Companion Note",
+        testid: "orb-paper-open-note",
+        onClick: () => {
+          this.closePopover();
+          this.closeMenu();
+          void bridge?.openCompanionNote?.(paper);
+        },
+      });
+    }
+  }
+
+  private _renderInsertCitePopover(): void {
+    const zh = this._isZh();
+    this._popoverEl.textContent = "";
+    this._popoverEl.setAttribute(
+      "data-pf-testid",
+      "floating-orb-insert_cite-popover"
+    );
+    const card = this._el(
+      this._popoverEl,
+      "div",
+      "pf-orb-drawer pf-orb-toolbox-drawer"
+    );
+    const header = this._el(card, "div", "pf-orb-drawer-header");
+    this._el(
+      header,
+      "span",
+      "pf-orb-drawer-title",
+      zh ? "插入引用" : "Insert Citation"
+    );
+    const fmtWrap = this._el(header, "div", "pf-orb-cite-fmt-toggle");
+    for (const [fmt, label] of [
+      ["citekey", "[@key]"],
+      ["wikilink", "[[Note]]"],
+    ] as const) {
+      const b = this._el(
+        fmtWrap,
+        "button",
+        `pf-orb-cite-fmt-btn${this._citeFormat === fmt ? " is-active" : ""}`,
+        label,
+        `orb-cite-fmt-${fmt}`
+      );
+      b.type = "button";
+      b.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._citeFormat = fmt;
+        fmtWrap
+          .querySelectorAll(".pf-orb-cite-fmt-btn")
+          .forEach((node) => node.classList.remove("is-active"));
+        b.classList.add("is-active");
+      });
+    }
+
+    const inputRow = this._el(card, "div", "pf-orb-search-input-row");
+    setPfIcon(this._el(inputRow, "span", "pf-orb-search-icon"), "search", 14);
+    const input = this._el(
+      inputRow,
+      "input",
+      "pf-orb-search-input",
+      undefined,
+      "orb-cite-search-input"
+    );
+    input.type = "search";
+    input.placeholder = zh
+      ? "搜索标题、作者、年份或 citekey…"
+      : "Filter title, author, year, or citekey…";
+    this._citeInputEl = input;
+
+    const results = this._el(
+      card,
+      "div",
+      "pf-orb-search-results",
+      undefined,
+      "orb-cite-results"
+    );
+    this._citeResultsEl = results;
+    input.addEventListener("input", () => {
+      if (this._citeTimer) clearTimeout(this._citeTimer);
+      const q = input.value.trim();
+      this._citeTimer = setTimeout(() => void this._runCitationSearch(q), 50);
+    });
+    void this._runCitationSearch("");
+  }
+
+  private async _runCitationSearch(query: string): Promise<void> {
+    const zh = this._isZh();
+    const resultsEl = this._citeResultsEl;
+    const bridge = this._opts.getToolboxBridge?.();
+    if (!resultsEl) return;
+    if (!bridge?.searchCitations) {
+      resultsEl.textContent = "";
+      this._el(
+        resultsEl,
+        "div",
+        "pf-orb-empty",
+        zh ? "文献快照尚未就绪" : "Library snapshot unavailable"
+      );
+      return;
+    }
+    const items = await bridge.searchCitations(query);
+    if (this._destroyed || !this._citeResultsEl) return;
+    resultsEl.textContent = "";
+    if (!items.length) {
+      this._el(
+        resultsEl,
+        "div",
+        "pf-orb-empty",
+        zh ? "无匹配文献" : "No matching papers"
+      );
+      return;
+    }
+    for (const item of items.slice(0, 8)) {
+      const btn = this._el(
+        resultsEl,
+        "button",
+        "pf-orb-search-hit",
+        undefined,
+        `orb-cite-item-${item.key}`
+      );
+      btn.type = "button";
+      const top = this._el(btn, "div", "pf-orb-search-hit-top");
+      this._el(top, "span", "pf-orb-search-hit-title", item.title || item.key);
+      this._el(top, "span", "pf-orb-search-hit-page pf-tnum", item.year || "");
+      const metaParts = [
+        item.firstAuthor,
+        item.citekey ? `@${item.citekey}` : `@${item.key}`,
+      ].filter(Boolean);
+      this._el(btn, "div", "pf-orb-search-hit-snippet", metaParts.join(" · "));
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void (async () => {
+          await bridge.insertCitation?.(item, this._citeFormat);
+          this.closePopover();
+          this.closeMenu();
+        })();
+      });
+    }
   }
 
   destroy(): void {
@@ -1848,10 +2509,20 @@ export class PaperForgeFloatingOrb {
       clearTimeout(this._rippleTimer);
       this._rippleTimer = null;
     }
+    if (this._closeTimer) {
+      clearTimeout(this._closeTimer);
+      this._closeTimer = null;
+    }
     if (this._searchTimer) {
       clearTimeout(this._searchTimer);
       this._searchTimer = null;
     }
+    if (this._citeTimer) {
+      clearTimeout(this._citeTimer);
+      this._citeTimer = null;
+    }
+    for (const t of this._copyFeedbackTimers) clearTimeout(t);
+    this._copyFeedbackTimers = [];
     this._doc.removeEventListener("keydown", this._onDocKeyDown);
     this._doc.removeEventListener("pointerdown", this._onDocPointerDown);
     this._rootEl.remove();

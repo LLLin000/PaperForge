@@ -305,6 +305,8 @@ describe("pdf-live-translation (real PaperForge-trans Dual-PDF 3-mode engine)", 
       '[data-pf-testid="pdf-trans-sbs-scroll"]'
     );
     expect(sbsScroll).not.toBeNull();
+    // No redundant 32px header bar pushing right Chinese Page 1 out of alignment
+    expect(sbs.querySelector(".pf-trans-sbs-header")).toBeNull();
     const sbsCanvases = sbs.querySelectorAll<HTMLCanvasElement>(
       '[data-pf-testid="pdf-trans-sbs-canvas"]'
     );
