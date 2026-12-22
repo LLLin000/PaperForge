@@ -12435,7 +12435,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   border-radius: var(--pf-radius-panel);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .pf-upgrade-maint-heading {
@@ -12443,7 +12443,27 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   padding: 0;
   font-size: 14px;
   font-weight: 600;
+  line-height: 1.35;
   color: var(--pf-text);
+}
+
+.pf-settings-scope .pf-upgrade-maint-section,
+.pf-storage-tab .pf-upgrade-maint-section {
+  gap: 6px;
+}
+
+.pf-settings-scope .pf-upgrade-maint-section h3.pf-upgrade-maint-heading,
+.pf-storage-tab .pf-upgrade-maint-section h3.pf-upgrade-maint-heading {
+  margin: 0;
+  padding: 0;
+  line-height: 1.35;
+}
+
+.pf-settings-scope .pf-upgrade-maint-section p.setting-item-description,
+.pf-storage-tab .pf-upgrade-maint-section p.setting-item-description {
+  margin: 0;
+  padding: 0;
+  line-height: 1.45;
 }
 
 .pf-upgrade-cleanup-list {
@@ -24535,13 +24555,21 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-settings-scope .pf-set-topbar.pf-cc-topbar.pf-cc-topbar,
 .modal-content .pf-settings-scope .pf-set-topbar.pf-cc-topbar.pf-cc-topbar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
   padding: 4px 0 0;
   margin-bottom: 12px;
   border-bottom: 1px solid var(--pf-set-divider);
-  flex-wrap: nowrap;
+}
+
+.pf-settings-scope .pf-set-topbar-row1 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
 }
 
 .pf-settings-scope .pf-set-brand {
@@ -24550,7 +24578,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   gap: 8px;
   min-width: 0;
   flex-shrink: 0;
-  padding-bottom: 11px;
+  padding-bottom: 0;
 }
 
 .pf-settings-scope .pf-set-brand-name {
@@ -24576,10 +24604,11 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-settings-scope .pf-set-tabs.pf-cc-topbar-center {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 20px;
   overflow-x: auto;
   scrollbar-width: none;
-  flex: 1 1 auto;
+  flex: 0 0 auto;
+  width: 100%;
   min-width: 0;
   padding: 0;
   border: none;
@@ -24645,13 +24674,14 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
-  padding-bottom: 8px;
+  padding-bottom: 0;
 }
 
 .pf-settings-scope .pf-set-topbar-right .pf-cc-quick-filter {
   height: 28px;
-  width: 150px;
-  min-width: 120px;
+  width: 190px;
+  min-width: 130px;
+  max-width: 100%;
   font-size: 12px;
   border-radius: 6px;
   border: 1px solid var(--pf-set-group-border);
@@ -25487,14 +25517,13 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 /* ── Responsive Narrow Viewport (< 720px) ── */
 
 @media (max-width: 720px) {
-  .pf-settings-scope .pf-set-topbar.pf-cc-topbar.pf-cc-topbar,
-  .modal-content .pf-settings-scope .pf-set-topbar.pf-cc-topbar.pf-cc-topbar {
+  .pf-settings-scope .pf-set-topbar-row1 {
     flex-wrap: wrap;
     gap: 6px 12px;
   }
 
-  .pf-settings-scope .pf-set-brand {
-    padding-bottom: 4px;
+  .pf-settings-scope .pf-set-topbar-right .pf-cc-quick-filter {
+    width: 150px;
   }
 
   .pf-settings-scope .pf-set-tabs.pf-cc-topbar-center {

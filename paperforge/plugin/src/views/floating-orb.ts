@@ -463,6 +463,8 @@ export class PaperForgeFloatingOrb {
   private _isPeeking = false;
   private _isMorphSearch = false;
   private _activePopover: OrbPopoverId | null = null;
+  private _lastOrbIconKey = "";
+  private _lastPopoverSignature = "";
   private _hadActiveTasks = false;
   private _lastPct = 0;
   private _rippleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1070,17 +1072,30 @@ export class PaperForgeFloatingOrb {
     // Orb center icon vs tabular percentage vs × when open
     if (this._isOpen) {
       this._rootEl.classList.add("is-open");
-      setPfIcon(this._iconSlotEl, "x", 15);
-      this._pctLabelEl.textContent = "";
+      if (this._lastOrbIconKey !== "x") {
+        setPfIcon(this._iconSlotEl, "x", 15);
+        this._lastOrbIconKey = "x";
+      }
+      if (this._pctLabelEl.textContent !== "") {
+        this._pctLabelEl.textContent = "";
+      }
       this._pctLabelEl.classList.remove("is-visible");
     } else if (activeCount > 0 && hasProgress) {
       this._rootEl.classList.remove("is-open");
-      this._pctLabelEl.textContent = `${geom.clampedPct}%`;
+      const nextPct = `${geom.clampedPct}%`;
+      if (this._pctLabelEl.textContent !== nextPct) {
+        this._pctLabelEl.textContent = nextPct;
+      }
       this._pctLabelEl.classList.add("is-visible");
     } else {
       this._rootEl.classList.remove("is-open");
-      setPfIcon(this._iconSlotEl, "sparkles", 15);
-      this._pctLabelEl.textContent = "";
+      if (this._lastOrbIconKey !== "sparkles") {
+        setPfIcon(this._iconSlotEl, "sparkles", 15);
+        this._lastOrbIconKey = "sparkles";
+      }
+      if (this._pctLabelEl.textContent !== "") {
+        this._pctLabelEl.textContent = "";
+      }
       this._pctLabelEl.classList.remove("is-visible");
     }
 
@@ -1128,13 +1143,25 @@ export class PaperForgeFloatingOrb {
     this._syncPeekVisibility();
 
     if (this._activePopover === "queue") {
-      this._renderQueuePopover();
+      const sig = this._computeQueuePopoverSignature();
+      if (sig !== this._lastPopoverSignature) {
+        this._renderQueuePopover();
+      }
     } else if (this._activePopover === "translate") {
-      this._renderTranslatePopover();
+      const sig = this._computeTranslatePopoverSignature();
+      if (sig !== this._lastPopoverSignature) {
+        this._renderTranslatePopover();
+      }
     } else if (this._activePopover === "reader_appearance") {
-      this._renderReaderAppearancePopover();
+      const sig = this._computeReaderAppearancePopoverSignature();
+      if (sig !== this._lastPopoverSignature) {
+        this._renderReaderAppearancePopover();
+      }
     } else if (this._activePopover === "paper_ai") {
-      this._renderPaperAiPopover();
+      const sig = this._computePaperAiPopoverSignature();
+      if (sig !== this._lastPopoverSignature) {
+        this._renderPaperAiPopover();
+      }
     }
   }
 
@@ -1190,6 +1217,7 @@ export class PaperForgeFloatingOrb {
     this._isOpen = true;
     this._isPeeking = false;
     this._activePopover = id;
+    this._lastPopoverSignature = "";
     this._fanoutEl.setAttribute("aria-hidden", "false");
     this._popoverEl.hidden = false;
     this._popoverEl.classList.remove("is-closing");
@@ -1235,20 +1263,13 @@ export class PaperForgeFloatingOrb {
       this._renderFetchPopover();
       void this._loadFetchMetadata();
       this._fetchInputEl?.focus();
-    } else if (id === "queue") {
-      this._renderQueuePopover();
     } else if (id === "translate") {
-      this._renderTranslatePopover();
       const snap = this._opts.getTranslationBridge?.() ?? null;
       if (snap && (!snap.hasApiKey || snap.status === "none")) {
         void snap.refreshStatus?.();
       }
     } else if (id === "library_ops") {
       this._renderLibraryOpsPopover();
-    } else if (id === "reader_appearance") {
-      this._renderReaderAppearancePopover();
-    } else if (id === "paper_ai") {
-      this._renderPaperAiPopover();
     } else if (id === "insert_cite") {
       this._renderInsertCitePopover();
       this._citeInputEl?.focus();
@@ -1259,6 +1280,7 @@ export class PaperForgeFloatingOrb {
     if (this._destroyed) return;
     const hadPopover = this._activePopover !== null;
     this._activePopover = null;
+    this._lastPopoverSignature = "";
     this._transHighlightAction = false;
     this._transPendingMode = null;
     this._rootEl.classList.remove("has-popover");
@@ -1306,9 +1328,15 @@ export class PaperForgeFloatingOrb {
   private _syncFanoutState(): void {
     const maxIdx = String(Math.max(0, this._fanoutButtons.length - 1));
     const trans = this._opts.getTranslationBridge?.() ?? null;
-    this._fanoutEl.style.setProperty("--pf-orb-stagger-max", maxIdx);
+    if (
+      this._fanoutEl.style.getPropertyValue("--pf-orb-stagger-max") !== maxIdx
+    ) {
+      this._fanoutEl.style.setProperty("--pf-orb-stagger-max", maxIdx);
+    }
     for (const entry of this._fanoutButtons) {
-      entry.btn.style.setProperty("--pf-orb-stagger-max", maxIdx);
+      if (entry.btn.style.getPropertyValue("--pf-orb-stagger-max") !== maxIdx) {
+        entry.btn.style.setProperty("--pf-orb-stagger-max", maxIdx);
+      }
       entry.btn.classList.toggle("is-active", this._activePopover === entry.id);
       if (entry.id === "translate") {
         const st = trans?.status;
@@ -1831,7 +1859,51 @@ export class PaperForgeFloatingOrb {
     }
   }
 
+  private _computeQueuePopoverSignature(): string {
+    const zh = this._isZh();
+    const extra = this._opts.getActivityProps?.() ?? {};
+    const tasks = this._effectiveTasks();
+    const taskSig = tasks
+      .map(
+        (t) =>
+          `${t.kind}:${t.jobId ?? t.key ?? ""}:${t.phase ?? ""}:${t.current ?? ""}:${t.total ?? ""}:${t.label ?? ""}`
+      )
+      .join(",");
+    const feed = Array.isArray(extra.feed) ? extra.feed : [];
+    const feedHead = feed[0]
+      ? `${feed[0].id}:${feed[0].level}:${feed[0].at}:${feed[0].message}`
+      : "";
+    return `queue|${zh ? "zh" : "en"}|${this._effectivePaperCount() ?? ""}|${extra.syncErrorMessage ?? ""}|${extra.ocrIncompleteCount ?? 0}|${extra.ocrStatusText ?? ""}|${extra.ocrStatusTone ?? ""}|${extra.embedPaused ? "1" : "0"}|${feed.length}:${feedHead}|${taskSig}`;
+  }
+
+  private _computeTranslatePopoverSignature(): string {
+    const zh = this._isZh();
+    const snap = this._opts.getTranslationBridge?.() ?? null;
+    if (!snap) return `translate|${zh ? "zh" : "en"}|none`;
+    const pct = Math.max(0, Math.min(100, Math.round(snap.progressPct ?? 0)));
+    return `translate|${zh ? "zh" : "en"}|${snap.status}|${snap.mode}|${pct}|${snap.hasApiKey ? "1" : "0"}|${snap.hasTransBin ? "1" : "0"}|${snap.cacheBytes ?? 0}|${snap.pageCount ?? 0}|${snap.stage ?? ""}|${snap.error ?? ""}|${snap.targetLang ?? ""}|${snap.fontPreset ?? ""}|${this._transHighlightAction ? "1" : "0"}|${this._transPendingMode ?? ""}`;
+  }
+
+  private _computeReaderAppearancePopoverSignature(): string {
+    const zh = this._isZh();
+    const snap =
+      this._opts.getToolboxBridge?.()?.getReaderAppearance?.() ?? null;
+    if (!snap) return `reader_appearance|${zh ? "zh" : "en"}|none`;
+    return `reader_appearance|${zh ? "zh" : "en"}|${snap.theme}|${Math.round((snap.scale ?? 0) * 100)}`;
+  }
+
+  private _computePaperAiPopoverSignature(): string {
+    const zh = this._isZh();
+    const ctxMode = this.getContextMode();
+    const paper = this._opts.getToolboxBridge?.()?.getActivePaper?.() ?? null;
+    if (!paper || !paper.key) {
+      return `paper_ai|${zh ? "zh" : "en"}|${ctxMode}|none`;
+    }
+    return `paper_ai|${zh ? "zh" : "en"}|${ctxMode}|${paper.key}|${paper.title ?? ""}|${paper.citekey ?? ""}`;
+  }
+
   private _renderQueuePopover(): void {
+    this._lastPopoverSignature = this._computeQueuePopoverSignature();
     const zh = this._isZh();
     this._popoverEl.textContent = "";
     this._popoverEl.setAttribute(
@@ -2474,6 +2546,7 @@ export class PaperForgeFloatingOrb {
   }
 
   private _renderTranslatePopover(): void {
+    this._lastPopoverSignature = this._computeTranslatePopoverSignature();
     const zh = this._isZh();
     this._popoverEl.textContent = "";
     this._popoverEl.setAttribute(
@@ -2791,6 +2864,8 @@ export class PaperForgeFloatingOrb {
   }
 
   private _renderReaderAppearancePopover(): void {
+    this._lastPopoverSignature =
+      this._computeReaderAppearancePopoverSignature();
     const zh = this._isZh();
     const snap =
       this._opts.getToolboxBridge?.()?.getReaderAppearance?.() ?? null;
@@ -2894,6 +2969,7 @@ export class PaperForgeFloatingOrb {
   }
 
   private _renderPaperAiPopover(): void {
+    this._lastPopoverSignature = this._computePaperAiPopoverSignature();
     const zh = this._isZh();
     const ctxMode = this.getContextMode();
     const bridge = this._opts.getToolboxBridge?.();

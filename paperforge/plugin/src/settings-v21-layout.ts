@@ -80,6 +80,7 @@ export interface ProviderPreset {
   baseUrl: string;
   model: string;
   keyUrl: string;
+  keyOptional?: boolean;
 }
 
 const U_SF = "https://api.siliconflow.cn/v1";
@@ -147,6 +148,7 @@ export const TRANS_PROVIDER_PRESETS: readonly ProviderPreset[] = [
     baseUrl: "",
     model: "",
     keyUrl: "",
+    keyOptional: true,
   },
 ];
 
@@ -190,6 +192,7 @@ export const EMBED_PROVIDER_PRESETS: readonly ProviderPreset[] = [
     baseUrl: "",
     model: "",
     keyUrl: "",
+    keyOptional: true,
   },
 ];
 
@@ -666,6 +669,7 @@ function renderKeyringSecretRow(
     placeholderUnset: string;
     testIdPrefix: string;
     keyUrl?: string;
+    keyOptional?: boolean;
     onTest?: (statusSlot: HTMLElement, inputVal: string) => Promise<void>;
     onSaved?: () => void;
   }
@@ -768,11 +772,48 @@ function renderKeyringSecretRow(
   });
   if (configured) {
     setInlineStatus(statusSlot, "ok", host.isZh ? "已存 · 密钥链" : "Keyring");
+  } else if (opts.keyOptional) {
+    setInlineStatus(
+      statusSlot,
+      "ok",
+      host.isZh ? "免密钥可直接测试或使用" : "No key needed for local endpoint"
+    );
   }
 
   saveBtn.addEventListener("click", () => {
     const val = input.value.trim();
     if (!val) {
+      if (opts.keyOptional) {
+        saveBtn.disabled = input.disabled = true;
+        if (testBtn) testBtn.disabled = true;
+        setInlineStatus(statusSlot, "idle", host.isZh ? "保存中…" : "Saving…");
+        void (async () => {
+          try {
+            writeSetting(host.settings, opts.configuredFlag, false);
+            await host.saveSettings();
+            input.placeholder = opts.placeholderUnset;
+            saveBtn.textContent = host.isZh ? "保存" : "Save";
+            setInlineStatus(
+              statusSlot,
+              "ok",
+              host.isZh ? "免密钥模式 · 已保存" : "Keyless mode · Saved"
+            );
+            opts.onSaved?.();
+          } catch (err) {
+            applyReactionToSlot(statusSlot, {
+              code:
+                String((err as { code?: unknown })?.code ?? "") || undefined,
+              stage: "save",
+              hasInlineSlot: true,
+              rawMessage: (err as { message?: unknown })?.message ?? err,
+            });
+          } finally {
+            saveBtn.disabled = input.disabled = false;
+            if (testBtn) testBtn.disabled = false;
+          }
+        })();
+        return;
+      }
       applyReactionToSlot(statusSlot, {
         code: "empty_secret",
         stage: "save",
@@ -877,6 +918,7 @@ export function renderUnifiedProviderCard(
       : "sk-...",
     testIdPrefix: `${opts.testIdPrefix}-key`,
     keyUrl: opts.preset.keyUrl || undefined,
+    keyOptional: opts.preset.keyOptional,
     onTest: (slot, inputVal) =>
       runProviderProbe(host, slot, {
         service: opts.service,
@@ -1063,7 +1105,7 @@ export function renderUnifiedProviderCard(
   }
 }
 
-/** Render the 6-tab top navigation bar (no legacy redundant activity button). */
+/** Render the 2-row top navigation bar: Row 1 = brand + persistent filter slot, Row 2 = 6 full-width tabs. */
 export function renderV21TopBar(
   containerEl: HTMLElement,
   host: V21SettingsHost,
@@ -1074,7 +1116,8 @@ export function renderV21TopBar(
     attr: { "data-pf-testid": "v21-settings-topbar" },
   });
 
-  const brand = el(topbar, "div", { cls: "pf-set-brand pf-cc-topbar-left" });
+  const row1 = el(topbar, "div", { cls: "pf-set-topbar-row1" });
+  const brand = el(row1, "div", { cls: "pf-set-brand pf-cc-topbar-left" });
   el(brand, "span", { cls: "pf-set-brand-name", text: "PaperForge" });
   el(brand, "span", { cls: "pf-set-brand-ver", text: `v${host.version}` });
 
@@ -1082,7 +1125,6 @@ export function renderV21TopBar(
     cls: "pf-set-tabs pf-cc-topbar-center",
     attr: {
       role: "tablist",
-      "aria-label": host.isZh ? "设置分类" : "Settings",
     },
   });
 
@@ -1125,7 +1167,7 @@ export function renderKernelStateStrip(
     strip.textContent = "";
     const caps = state?.engine_capabilities;
     const daemonOk = caps?.daemon?.available ?? true;
-    const daemonVer = caps?.daemon?.version || host.version || "2.1.2";
+    const daemonVer = caps?.daemon?.version || host.version || "2.1.3";
     const pyReq = caps?.python_optional?.required === true;
     const ocrOk = caps?.ocr_rs?.available ?? false;
     const embedOk = caps?.embed?.available ?? false;
@@ -2465,8 +2507,10 @@ export function renderV21FetchTab(
         emailInput.value = d.unpaywall_email;
       if (d.school_id) {
         lastSchoolId = d.school_id;
-        if (schoolSelect.querySelector(`option[value="${d.school_id}"]`)) {
-          schoolSelect.value = d.school_id;
+        const resolvedId =
+          schoolAliasToCanonical.get(d.school_id) ?? d.school_id;
+        if (schoolSelect.querySelector(`option[value="${resolvedId}"]`)) {
+          schoolSelect.value = resolvedId;
         }
       }
       if (
@@ -2518,25 +2562,74 @@ export function renderV21FetchTab(
     attr: { "data-pf-testid": "v21-fetch-school-select" },
   }) as HTMLSelectElement;
   let schoolsCache: NativeFetchSchoolDto[] = [];
+  let schoolAliasToCanonical = new Map<string, string>();
   let lastSchoolId = "";
+  const schoolKindPriority = (kind?: string): number => {
+    const k = String(kind ?? "")
+      .trim()
+      .toLowerCase();
+    if (k === "wrd" || k === "wrdvpn" || k === "webvpn") return 3;
+    if (k === "ezproxy" || k === "shibboleth") return 2;
+    if (k === "carsi") return 1;
+    return 0;
+  };
   const fillSchools = (items: NativeFetchSchoolDto[]) => {
-    schoolsCache = items;
+    // Deduplicate universities that ship both WebVPN (wrd) and CARSI entries —
+    // the canonical wrd record already carries both webvpn_base and carsi_idp,
+    // and the adjacent mode slider (Auto / Direct / WebVPN) chooses transport.
+    const byName = new Map<
+      string,
+      { label: string; canonical: NativeFetchSchoolDto; ids: string[] }
+    >();
+    const order: string[] = [];
+    for (const sc of items) {
+      const label = (isZh ? sc.chinese_name || sc.name : sc.name).trim();
+      const key = label.toLowerCase();
+      const existing = byName.get(key);
+      if (!existing) {
+        byName.set(key, { label, canonical: sc, ids: [sc.id] });
+        order.push(key);
+      } else {
+        existing.ids.push(sc.id);
+        if (
+          schoolKindPriority(sc.kind) >
+          schoolKindPriority(existing.canonical.kind)
+        ) {
+          existing.canonical = sc;
+        }
+      }
+    }
+    const deduped: NativeFetchSchoolDto[] = [];
+    const aliasMap = new Map<string, string>();
+    for (const key of order) {
+      const grp = byName.get(key)!;
+      deduped.push(grp.canonical);
+      for (const id of grp.ids) {
+        aliasMap.set(id, grp.canonical.id);
+      }
+    }
+    schoolsCache = deduped;
+    schoolAliasToCanonical = aliasMap;
     schoolSelect.textContent = "";
     const customOpt = el(schoolSelect, "option", {
       text: isZh ? "自定义" : "Custom",
     });
     customOpt.value = "";
-    for (const sc of items) {
+    for (const sc of deduped) {
+      const label = (isZh ? sc.chinese_name || sc.name : sc.name).trim();
       const opt = el(schoolSelect, "option", {
-        text: isZh ? sc.chinese_name || sc.name : sc.name,
+        text: label,
       });
       opt.value = sc.id;
     }
+    const resolvedLast =
+      (lastSchoolId && schoolAliasToCanonical.get(lastSchoolId)) ||
+      lastSchoolId;
     if (
-      lastSchoolId &&
-      schoolSelect.querySelector(`option[value="${lastSchoolId}"]`)
+      resolvedLast &&
+      schoolSelect.querySelector(`option[value="${resolvedLast}"]`)
     ) {
-      schoolSelect.value = lastSchoolId;
+      schoolSelect.value = resolvedLast;
     }
   };
   fillSchools([]);

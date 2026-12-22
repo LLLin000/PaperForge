@@ -488,6 +488,46 @@ fn is_ollama_like_url(url: &str) -> bool {
     lower.contains(":11434")
 }
 
+/// Returns `true` when `url` points at a loopback host (`localhost`, `127.0.0.1`,
+/// `[::1]`, `::1`, `0.0.0.0`).
+pub fn is_loopback_base_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let h = host.trim().to_ascii_lowercase();
+    matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+}
+
+/// Canonical keyless-readiness rule for translation providers.
+///
+/// Returns `true` for `ollama` / `mock`, or when `provider` is `custom` (or empty)
+/// and `base_url` targets Ollama (`:11434`) or a loopback host.
+pub fn is_trans_provider_keyless(provider: &str, base_url: &str) -> bool {
+    let p = provider.trim().to_ascii_lowercase();
+    if matches!(p.as_str(), "ollama" | "mock") {
+        return true;
+    }
+    matches!(p.as_str(), "custom" | "")
+        && (is_ollama_like_url(base_url) || is_loopback_base_url(base_url))
+}
+
 fn ollama_origin(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
     let authority = rest.split('/').next().unwrap_or("");
@@ -919,8 +959,10 @@ impl TransBridge {
                 "medium_serif"
             });
 
-        cmd.arg("--provider")
-            .arg(map_trans_cli_provider(effective_provider, Some(effective_base_url)));
+        let mapped_provider =
+            map_trans_cli_provider(effective_provider, Some(effective_base_url));
+        let keyless = is_trans_provider_keyless(effective_provider, effective_base_url);
+        cmd.arg("--provider").arg(mapped_provider);
         if !effective_base_url.is_empty() {
             cmd.arg("--base-url").arg(effective_base_url);
         }
@@ -934,9 +976,16 @@ impl TransBridge {
             .stderr(Stdio::piped());
 
         // Pass API keys exclusively via env (never argv).
-        if let Some(api_key) = auth_ops::read_secret("trans", None) {
+        // Do not leak a stored cloud key to keyless Ollama endpoints.
+        if keyless && mapped_provider == "ollama" {
+            // Ollama requires no API key.
+        } else if let Some(api_key) = resolve_trans_api_key() {
             cmd.env("PAPERFORGE_TRANS_API_KEY", &api_key);
             cmd.env("OPENAI_API_KEY", api_key);
+        } else if keyless && mapped_provider == "openai" {
+            // Custom loopback OpenAI-compatible servers (e.g. vLLM / LM Studio) accept dummy keys.
+            cmd.env("PAPERFORGE_TRANS_API_KEY", "ollama");
+            cmd.env("OPENAI_API_KEY", "ollama");
         }
         cmd.env("PAPERFORGE_TRANS_NO_PROMPT", "1");
         configure_worker_command(&mut cmd);
@@ -1083,8 +1132,24 @@ impl TransBridge {
 
         let (ocr_dir, canonical_cache, cache_candidates) =
             trans_cache_json_paths(vp, paper_key, target_lang);
+        let cfg_provider = resolve_canonical_string(Some(vp), "trans_provider", "deepseek");
+        let cfg_base_url =
+            resolve_canonical_string(Some(vp), "trans_base_url", "https://api.deepseek.com/v1");
+        let effective_provider = params
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg_provider);
+        let effective_base_url = params
+            .get("base_url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cfg_base_url);
+        let keyless = is_trans_provider_keyless(effective_provider, effective_base_url);
         let has_trans_bin = resolve_trans_binary().is_some();
-        let has_api_key = resolve_trans_api_key().is_some();
+        let has_api_key = keyless || resolve_trans_api_key().is_some();
         let page_count = read_ocr_page_count(&ocr_dir);
         let disk_cache = find_cached_trans_json(&cache_candidates);
         let job_opt = daemon.find_translate_job(vp, paper_key, target_lang);
@@ -1164,6 +1229,7 @@ impl TransBridge {
                 "cache_bytes": cache_bytes,
                 "has_trans_bin": has_trans_bin,
                 "has_api_key": has_api_key,
+                "keyless": keyless,
                 "page_count": page_count,
                 "job_id": job_id,
                 "progress_pct": progress_pct,
@@ -2819,7 +2885,22 @@ impl ProviderBridge {
                 } else {
                     "trans"
                 };
-                let api_key = override_key.or_else(|| auth_ops::read_secret(keyring_kind, None));
+                let keyless = if service == "trans" {
+                    is_trans_provider_keyless(provider, base_url)
+                } else {
+                    matches!(provider.to_ascii_lowercase().as_str(), "ollama" | "mock")
+                        || (matches!(provider.to_ascii_lowercase().as_str(), "custom" | "")
+                            && (is_ollama_like_url(base_url) || is_loopback_base_url(base_url)))
+                };
+                let api_key = override_key.or_else(|| {
+                    if keyless {
+                        None
+                    } else if service == "trans" {
+                        resolve_trans_api_key()
+                    } else {
+                        auth_ops::read_secret(keyring_kind, None)
+                    }
+                });
                 let req_model = params
                     .get("model")
                     .and_then(Value::as_str)
@@ -2846,6 +2927,7 @@ impl ProviderBridge {
                                 "latency_ms": latency_ms,
                                 "message": message,
                                 "model_count": count,
+                                "keyless": keyless,
                             }),
                         )
                     }
@@ -2855,6 +2937,7 @@ impl ProviderBridge {
                             "reachable": false,
                             "latency_ms": started.elapsed().as_millis() as u64,
                             "message": msg,
+                            "keyless": keyless,
                         }),
                     ),
                 }
@@ -3896,6 +3979,117 @@ mod tests {
         }
         if let Some(v) = old_path {
             env::set_var("PATH", v);
+        }
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn trans_keyless_ollama_and_loopback_readiness() {
+        let _guard = crate::platform::env_test_lock();
+        assert!(is_loopback_base_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_base_url("http://localhost:8080/v1"));
+        assert!(is_loopback_base_url("http://[::1]:11434/v1"));
+        assert!(!is_loopback_base_url("https://api.openai.com/v1"));
+
+        assert!(is_trans_provider_keyless("ollama", "http://10.0.0.5:11434/v1"));
+        assert!(is_trans_provider_keyless("mock", ""));
+        assert!(is_trans_provider_keyless("custom", "http://127.0.0.1:11434/v1"));
+        assert!(is_trans_provider_keyless("custom", "http://localhost:8080/v1"));
+        assert!(is_trans_provider_keyless("", "http://[::1]:11434/v1"));
+        assert!(!is_trans_provider_keyless("custom", "https://api.openai.com/v1"));
+        assert!(!is_trans_provider_keyless("deepseek", "http://127.0.0.1:11434/v1"));
+
+        let old_pf_key = env::var_os("PAPERFORGE_TRANS_API_KEY");
+        let old_oa_key = env::var_os("OPENAI_API_KEY");
+        env::remove_var("PAPERFORGE_TRANS_API_KEY");
+        env::remove_var("OPENAI_API_KEY");
+
+        let vault = make_temp_dir("keyless-ollama");
+        fs::write(
+            vault.join("paperforge.json"),
+            json!({
+                "schema_version": 2,
+                "vault_config": { "system_dir": ".paperforge" },
+                "trans_provider": "custom",
+                "trans_base_url": "http://127.0.0.1:11434/v1",
+                "trans_model": "hy-mt2-translate:latest",
+                "trans_target_lang": "zh"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let st = TransBridge::handle_paper_status(
+            &daemon,
+            Some(&vault),
+            &json!({ "paper_key": "OLLAMA01" }),
+        );
+        assert_eq!(st["ok"], true, "{st}");
+        assert_eq!(st["data"]["keyless"], true, "{st}");
+        assert_eq!(st["data"]["has_api_key"], true, "{st}");
+
+        // ProviderBridge::handle_test against a real loopback HTTP server with NO key required.
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    assert!(
+                        !req.to_ascii_lowercase().contains("authorization:"),
+                        "keyless loopback request should not send Authorization header: {req}"
+                    );
+                    let body = r#"{"data":[{"id":"hy-mt2-translate:latest"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let base_url = format!("http://{addr}/v1");
+
+        let t_trans = ProviderBridge::handle_test(
+            Some(&vault),
+            &json!({
+                "service": "trans",
+                "provider": "custom",
+                "base_url": base_url,
+                "model": "hy-mt2-translate:latest"
+            }),
+        );
+        assert_eq!(t_trans["ok"], true, "{t_trans}");
+        assert_eq!(t_trans["data"]["reachable"], true, "{t_trans}");
+        assert_eq!(t_trans["data"]["keyless"], true, "{t_trans}");
+        assert_eq!(t_trans["data"]["model_count"], 1, "{t_trans}");
+
+        let t_embed = ProviderBridge::handle_test(
+            Some(&vault),
+            &json!({
+                "service": "embed",
+                "provider": "custom",
+                "base_url": base_url,
+                "model": "hy-mt2-translate:latest"
+            }),
+        );
+        assert_eq!(t_embed["ok"], true, "{t_embed}");
+        assert_eq!(t_embed["data"]["reachable"], true, "{t_embed}");
+        assert_eq!(t_embed["data"]["keyless"], true, "{t_embed}");
+        assert_eq!(t_embed["data"]["model_count"], 1, "{t_embed}");
+
+        let _ = server.join();
+        if let Some(v) = old_pf_key {
+            env::set_var("PAPERFORGE_TRANS_API_KEY", v);
+        }
+        if let Some(v) = old_oa_key {
+            env::set_var("OPENAI_API_KEY", v);
         }
         let _ = fs::remove_dir_all(&vault);
     }

@@ -1935,4 +1935,79 @@ describe("Context-Aware Adaptive Floating Toolbox & Round-5 QA polishes", () => 
     const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
     expect(cssNoComments).not.toMatch(/!important/i);
   });
+
+  it("v2.1.3 fix 3: decouples orb progress spin from fanout DOM and unrelated translate popover DOM", () => {
+    let embedCurrent = 1;
+    let transStatus: "none" | "done" = "none";
+    const orb = new PaperForgeFloatingOrb({
+      container: document.body,
+      isZh: () => true,
+      getContextMode: () => "pdf",
+      getTasks: () => [
+        {
+          kind: "embed",
+          label: "语义索引",
+          current: embedCurrent,
+          total: 100,
+        },
+      ],
+      getTranslationBridge: () => ({
+        mode: "original",
+        status: transStatus,
+        pageCount: 12,
+        hasApiKey: false,
+        hasTransBin: true,
+        targetLang: "zh",
+        setMode: vi.fn(),
+        startTranslate: vi.fn(),
+        cancelTranslate: vi.fn(),
+        setTargetLang: vi.fn(),
+        openSettings: vi.fn(),
+      }),
+    });
+
+    try {
+      orb.openPopover("translate");
+      const popover = document.body.querySelector<HTMLElement>(
+        '[data-pf-testid="floating-orb-translate-popover"]'
+      )!;
+      const fanout =
+        document.body.querySelector<HTMLElement>(".pf-orb-fanout")!;
+      const iconSlot =
+        document.body.querySelector<HTMLElement>(".pf-orb-icon")!;
+      expect(popover).not.toBeNull();
+      const firstBadge = popover.querySelector(
+        '[data-pf-testid="orb-trans-status-badge"]'
+      );
+      const firstFanoutBtn = fanout.firstElementChild;
+      const firstIconSvg = iconSlot.firstElementChild;
+      expect(firstBadge).not.toBeNull();
+      expect(firstFanoutBtn).not.toBeNull();
+
+      // Simulate rapid background embed progress ticks (no translation change)
+      for (const next of [5, 18, 42, 79, 95]) {
+        embedCurrent = next;
+        orb.update();
+      }
+
+      expect(
+        popover.querySelector('[data-pf-testid="orb-trans-status-badge"]')
+      ).toBe(firstBadge);
+      expect(fanout.firstElementChild).toBe(firstFanoutBtn);
+      expect(iconSlot.firstElementChild).toBe(firstIconSvg);
+
+      // Now change translation status -> popover DOES update
+      transStatus = "done";
+      orb.update();
+      expect(
+        popover.querySelector('[data-pf-testid="orb-trans-status-badge"]')
+      ).not.toBe(firstBadge);
+      expect(
+        popover.querySelector('[data-pf-testid="orb-trans-status-badge"]')
+          ?.textContent
+      ).toContain("已译");
+    } finally {
+      orb.destroy();
+    }
+  });
 });

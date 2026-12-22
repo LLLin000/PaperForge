@@ -81,6 +81,202 @@ pub fn resolve_embed_db_path(vault: &Path) -> PathBuf {
         .join("embed.db")
 }
 
+/// Canonical read-only snapshot of standalone `<engine_dir>/indexes/embed.db`.
+///
+/// Single source of truth for vector coverage across `supervisor`, `health_ops`,
+/// `probe_ops`, `brief`, `board_ops`, `query_ops`, `vault_world`, and `storage_ops`.
+/// Callers fall back to legacy `paperforge.db::vec_*_meta` tables ONLY when
+/// `has_vectors()` is `false`.
+#[derive(Debug, Clone, Default)]
+pub struct EmbedDbSnapshot {
+    /// True when `embed.db` exists on disk and contains a `units` table.
+    pub present: bool,
+    /// Size of `embed.db` on disk in bytes (0 when absent).
+    pub size_bytes: u64,
+    /// Total valid embedded units (`unit_id <> '' AND doc_id <> '' AND vector IS NOT NULL AND dim > 0`).
+    pub total_units: i64,
+    /// Valid body units (`lower(kind) != 'object'`).
+    pub body_units: i64,
+    /// Valid object units (`lower(kind) == 'object'`).
+    pub object_units: i64,
+    /// Distinct `doc_id`s with at least one valid embedded unit.
+    pub doc_ids: HashSet<String>,
+    /// Per-`doc_id` valid body unit counts.
+    pub body_counts_by_doc: HashMap<String, i64>,
+    /// Per-`doc_id` valid object unit counts.
+    pub object_counts_by_doc: HashMap<String, i64>,
+    /// Metadata from `index_meta` (if present).
+    pub provider: String,
+    pub model: String,
+    pub embed_identity: String,
+    pub dimension: i64,
+}
+
+impl EmbedDbSnapshot {
+    /// True when standalone `embed.db` holds at least one valid vector unit.
+    pub fn has_vectors(&self) -> bool {
+        self.total_units > 0
+    }
+
+    /// Number of distinct papers (`doc_id`s) with at least one valid vector unit.
+    pub fn paper_count(&self) -> i64 {
+        self.doc_ids.len() as i64
+    }
+
+    /// Combined `(body + object)` valid unit count for a single paper.
+    pub fn paper_unit_count(&self, paper_id: &str) -> i64 {
+        self.body_counts_by_doc.get(paper_id).copied().unwrap_or(0)
+            + self.object_counts_by_doc.get(paper_id).copied().unwrap_or(0)
+    }
+}
+
+/// Read the canonical `EmbedDbSnapshot` for `vault` (`<engine_dir>/indexes/embed.db`).
+pub fn read_embed_db_coverage(vault: &Path) -> EmbedDbSnapshot {
+    read_embed_db_coverage_from_path(&resolve_embed_db_path(vault))
+}
+
+/// Read the canonical `EmbedDbSnapshot` from an explicit `embed.db` path (read-only).
+pub fn read_embed_db_coverage_from_path(embed_db_path: &Path) -> EmbedDbSnapshot {
+    let mut snap = EmbedDbSnapshot::default();
+    let Ok(meta) = std::fs::metadata(embed_db_path) else {
+        return snap;
+    };
+    if !meta.is_file() {
+        return snap;
+    }
+    snap.size_bytes = meta.len();
+    let Some(conn) = crate::query_ops::open_readonly_db(embed_db_path) else {
+        return snap;
+    };
+    if crate::query_ops::table_exists(&conn, "index_meta") {
+        if let Ok(mut st) = conn.prepare("SELECT key, value FROM index_meta") {
+            if let Ok(rows) =
+                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (k, v) in rows.flatten() {
+                    let trimmed = v.trim();
+                    match k.as_str() {
+                        "provider" => snap.provider = trimmed.to_string(),
+                        "model" => snap.model = trimmed.to_string(),
+                        "embed_identity" => snap.embed_identity = trimmed.to_string(),
+                        "dimension" => {
+                            if let Ok(d) = trimmed.parse::<i64>() {
+                                snap.dimension = d.max(0);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if !crate::query_ops::table_exists(&conn, "units") {
+        return snap;
+    }
+    snap.present = true;
+    let sql = "SELECT doc_id, lower(COALESCE(kind, 'body')), COUNT(DISTINCT unit_id) \
+               FROM units \
+               WHERE unit_id <> '' AND doc_id <> '' AND vector IS NOT NULL AND dim > 0 \
+               GROUP BY doc_id, lower(COALESCE(kind, 'body'))";
+    if let Ok(mut st) = conn.prepare(sql) {
+        if let Ok(rows) = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, i64>(2).unwrap_or(0),
+            ))
+        }) {
+            for (doc_id, kind, cnt) in rows.flatten() {
+                if cnt <= 0 || doc_id.trim().is_empty() {
+                    continue;
+                }
+                snap.doc_ids.insert(doc_id.clone());
+                snap.total_units += cnt;
+                if kind == "object" {
+                    snap.object_units += cnt;
+                    *snap.object_counts_by_doc.entry(doc_id).or_insert(0) += cnt;
+                } else {
+                    snap.body_units += cnt;
+                    *snap.body_counts_by_doc.entry(doc_id).or_insert(0) += cnt;
+                }
+            }
+        }
+    }
+    snap
+}
+
+/// Read-only per-paper `(body_units, object_units)` counts from `embed.db`.
+pub fn read_embed_db_unit_counts_for_paper(embed_db_path: &Path, paper_key: &str) -> (i64, i64) {
+    if paper_key.trim().is_empty() || !embed_db_path.is_file() {
+        return (0, 0);
+    }
+    let Some(conn) = crate::query_ops::open_readonly_db(embed_db_path) else {
+        return (0, 0);
+    };
+    if !crate::query_ops::table_exists(&conn, "units") {
+        return (0, 0);
+    }
+    let mut body = 0i64;
+    let mut obj = 0i64;
+    let sql = "SELECT lower(COALESCE(kind, 'body')), COUNT(DISTINCT unit_id) \
+               FROM units \
+               WHERE doc_id = ?1 AND unit_id <> '' AND vector IS NOT NULL AND dim > 0 \
+               GROUP BY lower(COALESCE(kind, 'body'))";
+    if let Ok(mut st) = conn.prepare(sql) {
+        if let Ok(rows) = st.query_map([paper_key], |r| {
+            Ok((
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, i64>(1).unwrap_or(0),
+            ))
+        }) {
+            for (kind, cnt) in rows.flatten() {
+                if kind == "object" {
+                    obj += cnt;
+                } else {
+                    body += cnt;
+                }
+            }
+        }
+    }
+    (body, obj)
+}
+
+/// Load existing valid `unit_id`s from `embed.db` so incremental sync skips already-embedded units.
+pub fn load_existing_embed_unit_ids(embed_db_path: &Path) -> (HashSet<String>, String) {
+    let mut ids = HashSet::new();
+    let mut provider = String::new();
+    if !embed_db_path.is_file() {
+        return (ids, provider);
+    }
+    let Some(conn) = crate::query_ops::open_readonly_db(embed_db_path) else {
+        return (ids, provider);
+    };
+    if crate::query_ops::table_exists(&conn, "index_meta") {
+        if let Ok(p) = conn.query_row::<String, _, _>(
+            "SELECT value FROM index_meta WHERE key = 'provider'",
+            [],
+            |r| r.get(0),
+        ) {
+            provider = p.trim().to_string();
+        }
+    }
+    if !crate::query_ops::table_exists(&conn, "units") {
+        return (ids, provider);
+    }
+    if let Ok(mut st) = conn.prepare(
+        "SELECT unit_id FROM units WHERE unit_id <> '' AND vector IS NOT NULL AND dim > 0",
+    ) {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+            for uid in rows.flatten() {
+                if !uid.is_empty() {
+                    ids.insert(uid);
+                }
+            }
+        }
+    }
+    (ids, provider)
+}
+
 fn default_models_dir() -> Option<PathBuf> {
     if let Ok(root) = std::env::var("PAPERFORGE_MODELS_DIR") {
         let trimmed = root.trim();
@@ -155,6 +351,23 @@ pub fn resolve_default_model_dir() -> Option<PathBuf> {
     )
 }
 
+/// Resolve the default `paperforge-embed` provider string for a given `model_dir`.
+///
+/// Without an explicit `"provider": "model2vec"`, `paperforge-embed` silently falls
+/// back to the hash stub (`pf-hash-256`) even when `potion-multilingual-128M` is
+/// installed on disk.
+pub fn resolve_default_embed_provider(model_dir: Option<&Path>) -> Option<&'static str> {
+    let md = model_dir?;
+    if !md.is_dir() {
+        return None;
+    }
+    if md.join("embeddings.fp16.npy").is_file() || md.join("model.safetensors").is_file() {
+        Some("model2vec")
+    } else {
+        None
+    }
+}
+
 fn is_missing_or_empty_str(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => true,
@@ -186,6 +399,231 @@ fn inject_default_db_and_model(body: &mut Map<String, Value>, params: &Value, in
             );
         }
     }
+    if inject_model && is_missing_or_empty_str(body.get("provider")) {
+        let md_opt = body
+            .get("model_dir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if let Some(provider) = resolve_default_embed_provider(md_opt.as_deref()) {
+            body.insert("provider".to_string(), Value::String(provider.to_string()));
+        }
+    }
+}
+
+/// Query `paper_id`s whose `lineage(layer='vector').derived_from` lags behind
+/// `meta['manifest:' || paper_id].retrieval_identity`.
+fn query_stale_vector_paper_ids(conn: &rusqlite::Connection) -> HashSet<String> {
+    let mut stale = HashSet::new();
+    if !crate::query_ops::table_exists(conn, "papers")
+        || !crate::query_ops::table_exists(conn, "meta")
+        || !crate::query_ops::table_exists(conn, "lineage")
+    {
+        return stale;
+    }
+    let sql = "SELECT DISTINCT p.zotero_key
+               FROM papers p
+               JOIN meta m ON m.key = 'manifest:' || p.zotero_key
+               JOIN lineage l ON l.paper_id = p.zotero_key AND l.layer = 'vector'
+               WHERE p.ocr_status = 'done'
+                 AND json_valid(m.value) = 1
+                 AND json_extract(m.value, '$.retrieval_identity') IS NOT NULL
+                 AND json_extract(m.value, '$.retrieval_identity') <> ''
+                 AND COALESCE(l.derived_from, '') <> json_extract(m.value, '$.retrieval_identity')";
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            for pid in rows.flatten() {
+                if !pid.trim().is_empty() {
+                    stale.insert(pid);
+                }
+            }
+        }
+    }
+    stale
+}
+
+/// Synchronize `paperforge.db::lineage(layer='vector')` and `build_state` after a
+/// successful `paperforge-embed` run so subsequent restarts see `stale_papers == 0`
+/// and `pending_papers == 0` instead of re-triggering auto-embed forever.
+pub fn sync_paperforge_embed_state_after_run(
+    vault: &Path,
+    embed_snap: &EmbedDbSnapshot,
+) -> Result<usize, String> {
+    if !embed_snap.has_vectors() {
+        return Ok(0);
+    }
+    let pf_db = crate::query_ops::resolve_engine_dir(vault)
+        .join("indexes")
+        .join("paperforge.db");
+    if !pf_db.is_file() {
+        return Ok(0);
+    }
+    let mut conn = rusqlite::Connection::open(&pf_db)
+        .map_err(|e| format!("Failed to open {} for lineage writeback: {e}", pf_db.display()))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+
+    let now_iso: String = conn
+        .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |r| r.get(0))
+        .unwrap_or_default();
+
+    let mut updated_lineage = 0usize;
+    let has_lineage = crate::query_ops::table_exists(&conn, "lineage");
+    let has_meta = crate::query_ops::table_exists(&conn, "meta");
+    let has_build_state = crate::query_ops::table_exists(&conn, "build_state");
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to start writeback transaction: {e}"))?;
+
+    if has_lineage && has_meta {
+        let cols: HashSet<String> = crate::query_ops::table_columns(&tx, "lineage")
+            .into_iter()
+            .collect();
+        if cols.contains("paper_id") && cols.contains("layer") && cols.contains("derived_from") {
+            let mut manifests: Vec<(String, String)> = Vec::new();
+            if let Ok(mut stmt) = tx.prepare(
+                "SELECT substr(key, 10), json_extract(value, '$.retrieval_identity')
+                 FROM meta
+                 WHERE key LIKE 'manifest:%'
+                   AND json_valid(value) = 1
+                   AND json_extract(value, '$.retrieval_identity') IS NOT NULL
+                   AND json_extract(value, '$.retrieval_identity') <> ''",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    for (pid, rid) in rows.flatten() {
+                        if embed_snap.doc_ids.contains(&pid) && !rid.trim().is_empty() {
+                            manifests.push((pid, rid));
+                        }
+                    }
+                }
+            }
+
+            let has_identity = cols.contains("identity");
+            let has_emb_id = cols.contains("embedding_identity");
+            let has_updated = cols.contains("updated_at");
+            let emb_id = if !embed_snap.embed_identity.is_empty() {
+                embed_snap.embed_identity.as_str()
+            } else if !embed_snap.provider.is_empty() || !embed_snap.model.is_empty() {
+                // Fallback when embed_identity row is absent.
+                embed_snap.model.as_str()
+            } else {
+                "embed.db"
+            };
+
+            let mut ins_cols = vec!["paper_id", "layer", "derived_from"];
+            let mut ins_vals = vec!["?1", "'vector'", "?2"];
+            let mut upd_sets = vec!["derived_from = excluded.derived_from"];
+            if has_identity {
+                ins_cols.push("identity");
+                ins_vals.push("?3");
+                upd_sets.push("identity = excluded.identity");
+            }
+            if has_emb_id {
+                ins_cols.push("embedding_identity");
+                ins_vals.push("?3");
+                upd_sets.push("embedding_identity = excluded.embedding_identity");
+            }
+            if has_updated {
+                ins_cols.push("updated_at");
+                ins_vals.push("?4");
+                upd_sets.push("updated_at = excluded.updated_at");
+            }
+            let upsert_sql = format!(
+                "INSERT INTO lineage ({}) VALUES ({}) \
+                 ON CONFLICT(paper_id, layer) DO UPDATE SET {}",
+                ins_cols.join(", "),
+                ins_vals.join(", "),
+                upd_sets.join(", ")
+            );
+            let fallback_del_ins = has_identity || has_emb_id || has_updated;
+            for (pid, rid) in manifests {
+                let res = if !has_identity && !has_emb_id && !has_updated {
+                    tx.execute(
+                        "INSERT INTO lineage (paper_id, layer, derived_from) VALUES (?1, 'vector', ?2) \
+                         ON CONFLICT(paper_id, layer) DO UPDATE SET derived_from = excluded.derived_from",
+                        rusqlite::params![pid, rid],
+                    )
+                } else {
+                    tx.execute(&upsert_sql, rusqlite::params![pid, rid, emb_id, now_iso])
+                };
+                match res {
+                    Ok(_) => updated_lineage += 1,
+                    Err(_) if fallback_del_ins => {
+                        // Legacy tables without PRIMARY KEY (paper_id, layer): delete then insert.
+                        let _ = tx.execute(
+                            "DELETE FROM lineage WHERE paper_id = ?1 AND layer = 'vector'",
+                            rusqlite::params![pid],
+                        );
+                        let ins_sql = format!(
+                            "INSERT INTO lineage ({}) VALUES ({})",
+                            ins_cols.join(", "),
+                            ins_vals.join(", ")
+                        );
+                        if tx
+                            .execute(&ins_sql, rusqlite::params![pid, rid, emb_id, now_iso])
+                            .is_ok()
+                        {
+                            updated_lineage += 1;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    if has_build_state {
+        let bs_cols: HashSet<String> = crate::query_ops::table_columns(&tx, "build_state")
+            .into_iter()
+            .collect();
+        let has_bs_updated = bs_cols.contains("updated_at");
+        let total_str = embed_snap.paper_count().to_string();
+        let endpoint = if embed_snap.provider.eq_ignore_ascii_case("model2vec")
+            || embed_snap.model.to_ascii_lowercase().contains("potion")
+        {
+            "local://onnx/potion-multilingual-128M".to_string()
+        } else if !embed_snap.embed_identity.is_empty() {
+            embed_snap.embed_identity.clone()
+        } else {
+            "local://onnx/potion-multilingual-128M".to_string()
+        };
+        let model_val = if !embed_snap.model.is_empty() {
+            embed_snap.model.clone()
+        } else {
+            "minishlab/potion-multilingual-128M".to_string()
+        };
+        let entries = [
+            ("status", "completed"),
+            ("current", total_str.as_str()),
+            ("total", total_str.as_str()),
+            ("model", model_val.as_str()),
+            ("vector_provider_endpoint", endpoint.as_str()),
+            ("finished_at", now_iso.as_str()),
+            ("last_update", now_iso.as_str()),
+        ];
+        for (k, v) in entries {
+            if has_bs_updated {
+                let _ = tx.execute(
+                    "INSERT INTO build_state (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    rusqlite::params![k, v, now_iso],
+                );
+            } else {
+                let _ = tx.execute(
+                    "INSERT INTO build_state (key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![k, v],
+                );
+            }
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit embed state writeback: {e}"))?;
+    Ok(updated_lineage)
 }
 
 fn extract_first_page(raw_json: &str) -> i64 {
@@ -596,11 +1034,28 @@ impl EmbedBridge {
     /// (read-only, bounded 256-unit batches) into the dedicated `embed.db` via
     /// the warm `paperforge-embed serve --stdio` bridge.
     ///
+    /// Incremental by default (`force_rebuild = false`): skips every `unit_id`
+    /// already stored with a valid vector in `embed.db`, returning immediately
+    /// without spawning batches when 0 units are pending.
+    ///
     /// Never writes to or passes `paperforge.db` to `paperforge-embed`.
     pub fn sync_vault_units_to_embed_db(
         &self,
         vault: &Path,
         keys: Option<&[String]>,
+        on_progress: impl FnMut(usize, usize, &str),
+    ) -> Result<Value, String> {
+        self.sync_vault_units_to_embed_db_with_options(vault, keys, false, on_progress)
+    }
+
+    /// Stream indexable `body_units` and `object_units` into `embed.db` with explicit
+    /// `force_rebuild` control (`false` = incremental skip of existing `unit_id`s;
+    /// `true` = re-embed all matching units).
+    pub fn sync_vault_units_to_embed_db_with_options(
+        &self,
+        vault: &Path,
+        keys: Option<&[String]>,
+        force_rebuild: bool,
         mut on_progress: impl FnMut(usize, usize, &str),
     ) -> Result<Value, String> {
         let pf_db = crate::query_ops::resolve_engine_dir(vault)
@@ -618,6 +1073,30 @@ impl EmbedBridge {
         }
         let embed_db_str = embed_db.to_string_lossy().into_owned();
         let model_dir_opt = resolve_default_model_dir();
+        let resolved_provider = resolve_default_embed_provider(model_dir_opt.as_deref());
+
+        let (raw_existing_ids, existing_provider) = if force_rebuild {
+            (HashSet::new(), String::new())
+        } else {
+            load_existing_embed_unit_ids(&embed_db)
+        };
+        // One-time auto-upgrade: if embed.db was previously mis-indexed with the hash stub
+        // while a real model2vec directory (potion-multilingual-128M) is installed, rebuild once.
+        let auto_upgrade_from_hash = !force_rebuild
+            && existing_provider.eq_ignore_ascii_case("hash")
+            && resolved_provider == Some("model2vec");
+        let effective_force = force_rebuild || auto_upgrade_from_hash;
+        let existing_unit_ids = if effective_force {
+            HashSet::new()
+        } else {
+            raw_existing_ids
+        };
+        let stale_paper_ids = if effective_force {
+            HashSet::new()
+        } else {
+            query_stale_vector_paper_ids(&conn)
+        };
+        let stale_papers_reembedded = stale_paper_ids.len();
 
         let key_filter: Option<HashSet<String>> = keys.and_then(|ks| {
             let set: HashSet<String> = ks
@@ -631,6 +1110,132 @@ impl EmbedBridge {
         let has_papers = crate::query_ops::table_exists(&conn, "papers");
         let has_body = crate::query_ops::table_exists(&conn, "body_units");
         let has_objects = crate::query_ops::table_exists(&conn, "object_units");
+
+        let mut total_units = 0usize;
+        let mut skipped_units = 0usize;
+        if existing_unit_ids.is_empty() {
+            if has_body {
+                if let Some(ref f) = key_filter {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT COUNT(*) FROM body_units WHERE paper_id = ?1 AND indexable != 0",
+                        )
+                        .map_err(|e| format!("Failed to count body_units: {e}"))?;
+                    for k in f {
+                        let c: i64 = stmt.query_row([k], |r| r.get(0)).unwrap_or(0);
+                        total_units = total_units.saturating_add(c.max(0) as usize);
+                    }
+                } else {
+                    let c: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM body_units WHERE indexable != 0",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    total_units = total_units.saturating_add(c.max(0) as usize);
+                }
+            }
+            if has_objects {
+                if let Some(ref f) = key_filter {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT COUNT(*) FROM object_units WHERE paper_id = ?1 AND indexable != 0",
+                        )
+                        .map_err(|e| format!("Failed to count object_units: {e}"))?;
+                    for k in f {
+                        let c: i64 = stmt.query_row([k], |r| r.get(0)).unwrap_or(0);
+                        total_units = total_units.saturating_add(c.max(0) as usize);
+                    }
+                } else {
+                    let c: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM object_units WHERE indexable != 0",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    total_units = total_units.saturating_add(c.max(0) as usize);
+                }
+            }
+        } else {
+            if has_body {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT unit_id, paper_id FROM body_units WHERE indexable != 0 AND trim(COALESCE(unit_text, '')) <> ''",
+                    )
+                    .map_err(|e| format!("Failed to scan body_units ids: {e}"))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0).unwrap_or_default(),
+                            r.get::<_, String>(1).unwrap_or_default(),
+                        ))
+                    })
+                    .map_err(|e| format!("Failed to query body_units ids: {e}"))?;
+                for (uid, pid) in rows.flatten() {
+                    if let Some(ref f) = key_filter {
+                        if !f.contains(&pid) {
+                            continue;
+                        }
+                    }
+                    if existing_unit_ids.contains(&uid) && !stale_paper_ids.contains(&pid) {
+                        skipped_units = skipped_units.saturating_add(1);
+                    } else {
+                        total_units = total_units.saturating_add(1);
+                    }
+                }
+            }
+            if has_objects {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT unit_id, paper_id FROM object_units WHERE indexable != 0 AND (trim(COALESCE(object_label, '')) <> '' OR trim(COALESCE(caption_text, '')) <> '' OR trim(COALESCE(nearby_body_text, '')) <> '')",
+                    )
+                    .map_err(|e| format!("Failed to scan object_units ids: {e}"))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0).unwrap_or_default(),
+                            r.get::<_, String>(1).unwrap_or_default(),
+                        ))
+                    })
+                    .map_err(|e| format!("Failed to query object_units ids: {e}"))?;
+                for (uid, pid) in rows.flatten() {
+                    if let Some(ref f) = key_filter {
+                        if !f.contains(&pid) {
+                            continue;
+                        }
+                    }
+                    if existing_unit_ids.contains(&uid) && !stale_paper_ids.contains(&pid) {
+                        skipped_units = skipped_units.saturating_add(1);
+                    } else {
+                        total_units = total_units.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // Fast-path: nothing pending — still sync lineage/build_state so restarts stay no-op.
+        if total_units == 0 {
+            drop(conn);
+            let after_snap = read_embed_db_coverage_from_path(&embed_db);
+            let lineage_updated =
+                sync_paperforge_embed_state_after_run(vault, &after_snap).unwrap_or(0);
+            on_progress(0, 0, "");
+            return Ok(json!({
+                "indexed_units": 0,
+                "skipped_units": skipped_units,
+                "pending_units": 0,
+                "indexed_papers": 0,
+                "stale_papers_reembedded": stale_papers_reembedded,
+                "lineage_updated": lineage_updated,
+                "auto_upgraded_from_hash": auto_upgrade_from_hash,
+                "db_path": embed_db_str,
+                "provider": if !existing_provider.is_empty() { existing_provider.as_str() } else { "skipped" },
+                "incremental": !effective_force,
+                "force_rebuild": effective_force,
+            }));
+        }
 
         let mut papers_meta: HashMap<String, PaperMetaRow> = HashMap::new();
         if has_papers {
@@ -664,44 +1269,6 @@ impl EmbedBridge {
             }
         }
 
-        let mut total_units = 0usize;
-        if has_body {
-            if let Some(ref f) = key_filter {
-                let mut stmt = conn
-                    .prepare("SELECT COUNT(*) FROM body_units WHERE paper_id = ?1 AND indexable != 0")
-                    .map_err(|e| format!("Failed to count body_units: {e}"))?;
-                for k in f {
-                    let c: i64 = stmt.query_row([k], |r| r.get(0)).unwrap_or(0);
-                    total_units = total_units.saturating_add(c.max(0) as usize);
-                }
-            } else {
-                let c: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM body_units WHERE indexable != 0", [], |r| r.get(0))
-                    .unwrap_or(0);
-                total_units = total_units.saturating_add(c.max(0) as usize);
-            }
-        }
-        if has_objects {
-            if let Some(ref f) = key_filter {
-                let mut stmt = conn
-                    .prepare("SELECT COUNT(*) FROM object_units WHERE paper_id = ?1 AND indexable != 0")
-                    .map_err(|e| format!("Failed to count object_units: {e}"))?;
-                for k in f {
-                    let c: i64 = stmt.query_row([k], |r| r.get(0)).unwrap_or(0);
-                    total_units = total_units.saturating_add(c.max(0) as usize);
-                }
-            } else {
-                let c: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM object_units WHERE indexable != 0",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                total_units = total_units.saturating_add(c.max(0) as usize);
-            }
-        }
-
         let mut batch: Vec<Value> = Vec::with_capacity(EMBED_BATCH_SIZE);
         let mut indexed_units = 0usize;
         let mut indexed_papers: HashSet<String> = HashSet::new();
@@ -726,6 +1293,9 @@ impl EmbedBridge {
                     "model_dir".to_string(),
                     Value::String(md.to_string_lossy().into_owned()),
                 );
+            }
+            if let Some(p) = resolved_provider {
+                req.insert("provider".to_string(), Value::String(p.to_string()));
             }
             let resp = self.handle_index(&Value::Object(req));
             if resp.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -803,6 +1373,12 @@ impl EmbedBridge {
                         continue;
                     }
                 }
+                if !effective_force
+                    && existing_unit_ids.contains(&unit_id)
+                    && !stale_paper_ids.contains(&paper_id)
+                {
+                    continue;
+                }
                 if text.trim().is_empty() {
                     continue;
                 }
@@ -869,6 +1445,12 @@ impl EmbedBridge {
                         continue;
                     }
                 }
+                if !effective_force
+                    && existing_unit_ids.contains(&unit_id)
+                    && !stale_paper_ids.contains(&paper_id)
+                {
+                    continue;
+                }
                 let mut text = if !object_label.trim().is_empty() && !caption_text.trim().is_empty() {
                     format!("{}: {}", object_label.trim(), caption_text.trim())
                 } else if !caption_text.trim().is_empty() {
@@ -922,12 +1504,29 @@ impl EmbedBridge {
         if indexed_units == 0 {
             on_progress(0, 0, "");
         }
+        drop(conn);
+        let after_snap = read_embed_db_coverage_from_path(&embed_db);
+        let lineage_updated =
+            sync_paperforge_embed_state_after_run(vault, &after_snap).unwrap_or(0);
 
         Ok(json!({
             "indexed_units": indexed_units,
+            "skipped_units": skipped_units,
+            "pending_units": total_units,
             "indexed_papers": indexed_papers.len(),
+            "stale_papers_reembedded": stale_papers_reembedded,
+            "lineage_updated": lineage_updated,
+            "auto_upgraded_from_hash": auto_upgrade_from_hash,
             "db_path": embed_db_str,
-            "provider": if provider.is_empty() { "unknown" } else { provider.as_str() },
+            "provider": if !provider.is_empty() {
+                provider.as_str()
+            } else if !existing_provider.is_empty() {
+                existing_provider.as_str()
+            } else {
+                "unknown"
+            },
+            "incremental": !effective_force,
+            "force_rebuild": effective_force,
         }))
     }
 }
@@ -1321,6 +1920,317 @@ for line in sys.stdin:
             .ends_with("embed.db"));
 
         bridge.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_embed_db_coverage_reads_counts_and_index_meta_ignoring_invalid_rows() {
+        let dir = make_temp_dir("coverage");
+        let embed_db = dir.join("embed.db");
+        let conn = rusqlite::Connection::open(&embed_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE units (
+                 unit_id TEXT PRIMARY KEY,
+                 doc_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 vector BLOB,
+                 dim INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT INTO index_meta VALUES ('provider', 'hash');
+             INSERT INTO index_meta VALUES ('model', 'pf-hash-256');
+             INSERT INTO index_meta VALUES ('embed_identity', 'hash:pf-hash-256');
+             INSERT INTO index_meta VALUES ('dimension', '256');
+             INSERT INTO units VALUES ('P1:b0', 'P1', 'body', X'01020304', 256);
+             INSERT INTO units VALUES ('P1:b1', 'P1', 'body', X'01020304', 256);
+             INSERT INTO units VALUES ('P1:o0', 'P1', 'object', X'01020304', 256);
+             INSERT INTO units VALUES ('P2:b0', 'P2', 'body', X'01020304', 256);
+             INSERT INTO units VALUES ('P2:bad1', 'P2', 'body', NULL, 256);
+             INSERT INTO units VALUES ('P2:bad2', 'P2', 'body', X'01020304', 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let snap = read_embed_db_coverage_from_path(&embed_db);
+        assert!(snap.present);
+        assert!(snap.has_vectors());
+        assert_eq!(snap.total_units, 4);
+        assert_eq!(snap.body_units, 3);
+        assert_eq!(snap.object_units, 1);
+        assert_eq!(snap.paper_count(), 2);
+        assert_eq!(snap.paper_unit_count("P1"), 3);
+        assert_eq!(snap.paper_unit_count("P2"), 1);
+        assert_eq!(snap.provider, "hash");
+        assert_eq!(snap.model, "pf-hash-256");
+        assert_eq!(snap.embed_identity, "hash:pf-hash-256");
+        assert_eq!(snap.dimension, 256);
+        assert_eq!(read_embed_db_unit_counts_for_paper(&embed_db, "P1"), (2, 1));
+        assert_eq!(read_embed_db_unit_counts_for_paper(&embed_db, "P2"), (1, 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_vault_units_incremental_skips_existing_and_force_rebuilds_all() {
+        let _env_guard = crate::platform::env_test_lock();
+        let Some(py) = find_python() else {
+            eprintln!("skipping incremental sync test: python not found");
+            return;
+        };
+        let dir = make_temp_dir("incsync");
+        let indexes = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        let pf_db = indexes.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&pf_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY,
+                title TEXT,
+                year TEXT,
+                first_author TEXT,
+                journal TEXT,
+                domain TEXT
+            );
+            CREATE TABLE body_units (
+                unit_id TEXT PRIMARY KEY,
+                paper_id TEXT,
+                section_path TEXT,
+                unit_text TEXT,
+                page_span_json TEXT,
+                block_span_json TEXT,
+                indexable INTEGER
+            );
+            CREATE TABLE object_units (
+                unit_id TEXT PRIMARY KEY,
+                paper_id TEXT,
+                section_path TEXT,
+                object_label TEXT,
+                caption_text TEXT,
+                nearby_body_text TEXT,
+                page_span_json TEXT,
+                block_span_json TEXT,
+                indexable INTEGER
+            );
+            INSERT INTO papers VALUES ('P1','Sample','2025','Lin','Radiology','AI');
+            INSERT INTO body_units VALUES ('P1:b0','P1','Methods','Already embedded','[1]','[\"b0\"]',1);
+            INSERT INTO body_units VALUES ('P1:b1','P1','Methods','Skip non-indexable','[2]','[\"b1\"]',0);
+            INSERT INTO object_units VALUES ('P1:o0','P1','Results','Figure 1','New figure','','[3]','[\"o0\"]',1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Pre-populate embed.db with P1:b0 only.
+        let embed_db = indexes.join("embed.db");
+        let econn = rusqlite::Connection::open(&embed_db).unwrap();
+        econn
+            .execute_batch(
+                "CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE units (
+                     unit_id TEXT PRIMARY KEY,
+                     doc_id TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     vector BLOB,
+                     dim INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO index_meta VALUES ('provider', 'potion');
+                 INSERT INTO units VALUES ('P1:b0', 'P1', 'body', X'01020304', 256);",
+            )
+            .unwrap();
+        drop(econn);
+
+        let log_path = dir.join("sent_units.jsonl");
+        let script = dir.join("mock_inc_embed.py");
+        let body = format!(
+            r#"import json, sys
+log_file = r"{}"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    rid = req.get("id")
+    if op == "shutdown":
+        print(json.dumps({{"id": rid, "status": "succeeded", "data": {{"shutdown": True}}}}), flush=True)
+        break
+    if op == "index":
+        units_list = req.get("units") or []
+        with open(log_file, "a", encoding="utf-8") as f:
+            for u in units_list:
+                f.write(u.get("unit_id", "") + "\n")
+        print(json.dumps({{
+            "id": rid,
+            "status": "succeeded",
+            "data": {{"count": len(units_list), "provider": "potion"}}
+        }}), flush=True)
+"#,
+            log_path.to_string_lossy()
+        );
+        fs::write(&script, body).unwrap();
+        let bridge = EmbedBridge::with_command(
+            PathBuf::from(py),
+            vec![script.to_string_lossy().into_owned()],
+        );
+
+        // 1. Incremental sync skips P1:b0 and embeds ONLY P1:o0.
+        let r1 = bridge
+            .sync_vault_units_to_embed_db(&dir, None, |_, _, _| {})
+            .expect("incremental sync should succeed");
+        assert_eq!(r1["indexed_units"], 1);
+        assert_eq!(r1["skipped_units"], 1);
+        assert_eq!(r1["pending_units"], 1);
+        assert_eq!(r1["incremental"], true);
+        assert_eq!(r1["force_rebuild"], false);
+        let sent1: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(sent1, vec!["P1:o0".to_string()]);
+
+        // 2. After P1:o0 is persisted, incremental sync returns immediately with 0 pending & 0 batches.
+        let econn = rusqlite::Connection::open(&embed_db).unwrap();
+        econn
+            .execute(
+                "INSERT INTO units VALUES ('P1:o0', 'P1', 'object', X'01020304', 256)",
+                [],
+            )
+            .unwrap();
+        drop(econn);
+        let _ = fs::remove_file(&log_path);
+
+        let r2 = bridge
+            .sync_vault_units_to_embed_db(&dir, None, |_, _, _| {})
+            .expect("no-op incremental sync should succeed");
+        assert_eq!(r2["indexed_units"], 0);
+        assert_eq!(r2["skipped_units"], 2);
+        assert_eq!(r2["pending_units"], 0);
+        assert_eq!(r2["provider"], "potion");
+        assert!(!log_path.exists(), "should not invoke embed batch when 0 pending");
+
+        // 3. Explicit force_rebuild=true sends ALL indexable units again.
+        let r3 = bridge
+            .sync_vault_units_to_embed_db_with_options(&dir, None, true, |_, _, _| {})
+            .expect("force rebuild should succeed");
+        assert_eq!(r3["indexed_units"], 2);
+        assert_eq!(r3["skipped_units"], 0);
+        assert_eq!(r3["force_rebuild"], true);
+        let sent3: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(sent3, vec!["P1:b0".to_string(), "P1:o0".to_string()]);
+
+        bridge.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_default_embed_provider_and_auto_upgrade_from_hash() {
+        let _env_guard = crate::platform::env_test_lock();
+        let Some(py) = find_python() else {
+            eprintln!("skipping auto-upgrade test: python not found");
+            return;
+        };
+        let dir = make_temp_dir("autoupgrade");
+        let mdir = dir.join("potion-multilingual-128M");
+        fs::create_dir_all(&mdir).unwrap();
+        assert_eq!(resolve_default_embed_provider(Some(&mdir)), None);
+        fs::write(mdir.join("embeddings.fp16.npy"), b"ok").unwrap();
+        assert_eq!(resolve_default_embed_provider(Some(&mdir)), Some("model2vec"));
+
+        let indexes = dir.join(".paperforge").join("indexes");
+        fs::create_dir_all(&indexes).unwrap();
+        let pf_db = indexes.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&pf_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (zotero_key TEXT PRIMARY KEY, title TEXT, year TEXT, first_author TEXT, journal TEXT, domain TEXT);
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, section_path TEXT, unit_text TEXT, page_span_json TEXT, block_span_json TEXT, indexable INTEGER);
+             INSERT INTO papers VALUES ('P1','T','2025','A','J','D');
+             INSERT INTO body_units VALUES ('P1:b0','P1','Intro','Hello world','[1]','[\"b0\"]',1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Pre-populate embed.db with stale hash provider.
+        let embed_db = indexes.join("embed.db");
+        let econn = rusqlite::Connection::open(&embed_db).unwrap();
+        econn
+            .execute_batch(
+                "CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE units (unit_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, kind TEXT NOT NULL, vector BLOB, dim INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO index_meta VALUES ('provider', 'hash');
+                 INSERT INTO index_meta VALUES ('model', 'pf-hash-256');
+                 INSERT INTO units VALUES ('P1:b0', 'P1', 'body', X'01020304', 256);",
+            )
+            .unwrap();
+        drop(econn);
+
+        let old_md = std::env::var_os("PAPERFORGE_EMBED_MODEL_DIR");
+        std::env::set_var("PAPERFORGE_EMBED_MODEL_DIR", &mdir);
+
+        let seen_provider = dir.join("provider.txt");
+        let script = dir.join("mock_upgrade.py");
+        let body = format!(
+            r#"import json, sqlite3, sys
+out_file = r"{}"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    rid = req.get("id")
+    if op == "shutdown":
+        print(json.dumps({{"id": rid, "status": "succeeded", "data": {{"shutdown": True}}}}), flush=True)
+        break
+    if op == "index":
+        prov = req.get("provider", "")
+        with open(out_file, "w", encoding="utf-8") as f:
+            f.write(str(prov))
+        db = req.get("db")
+        c = sqlite3.connect(db)
+        c.execute("INSERT OR REPLACE INTO index_meta VALUES ('provider', ?)", (prov,))
+        c.execute("INSERT OR REPLACE INTO index_meta VALUES ('model', 'potion-multilingual-128M')")
+        c.execute("INSERT OR REPLACE INTO index_meta VALUES ('embed_identity', 'model2vec:potion-multilingual-128M')")
+        c.commit()
+        c.close()
+        print(json.dumps({{"id": rid, "status": "succeeded", "data": {{"count": len(req.get("units") or []), "provider": prov}}}}), flush=True)
+"#,
+            seen_provider.to_string_lossy()
+        );
+        fs::write(&script, body).unwrap();
+        let bridge = EmbedBridge::with_command(
+            PathBuf::from(py),
+            vec![script.to_string_lossy().into_owned()],
+        );
+
+        // First run auto-upgrades from hash -> model2vec and injects provider="model2vec".
+        let r1 = bridge
+            .sync_vault_units_to_embed_db(&dir, None, |_, _, _| {})
+            .expect("auto-upgrade should succeed");
+        assert_eq!(r1["auto_upgraded_from_hash"], true, "r1={r1}");
+        assert_eq!(r1["indexed_units"], 1, "r1={r1}");
+        assert_eq!(r1["provider"], "model2vec", "r1={r1}");
+        assert_eq!(fs::read_to_string(&seen_provider).unwrap(), "model2vec");
+
+        // Second run sees provider="model2vec" and skips everything (strict no-op).
+        let _ = fs::remove_file(&seen_provider);
+        let r2 = bridge
+            .sync_vault_units_to_embed_db(&dir, None, |_, _, _| {})
+            .expect("second run should be strict no-op");
+        assert_eq!(r2["auto_upgraded_from_hash"], false, "r2={r2}");
+        assert_eq!(r2["indexed_units"], 0, "r2={r2}");
+        assert_eq!(r2["skipped_units"], 1, "r2={r2}");
+        assert!(!seen_provider.exists(), "must not re-invoke embed after upgrade");
+
+        bridge.shutdown();
+        if let Some(v) = old_md {
+            std::env::set_var("PAPERFORGE_EMBED_MODEL_DIR", v);
+        } else {
+            std::env::remove_var("PAPERFORGE_EMBED_MODEL_DIR");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

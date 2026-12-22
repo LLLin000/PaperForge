@@ -1726,14 +1726,15 @@ impl NativeControlDaemon {
                     .arg(&params.source_lang)
                     .arg("--to")
                     .arg(&params.target_lang);
+                let mut mapped_provider = "openai";
                 if let Some(ref provider) = params.provider {
                     let trimmed = provider.trim();
                     if !trimmed.is_empty() {
-                        let mapped = crate::tool_bridges::map_trans_cli_provider(
+                        mapped_provider = crate::tool_bridges::map_trans_cli_provider(
                             trimmed,
                             params.base_url.as_deref(),
                         );
-                        cmd.arg("--provider").arg(mapped);
+                        cmd.arg("--provider").arg(mapped_provider);
                     }
                 }
                 if let Some(ref base_url) = params.base_url {
@@ -1758,10 +1759,21 @@ impl NativeControlDaemon {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
 
+                let keyless = crate::tool_bridges::is_trans_provider_keyless(
+                    params.provider.as_deref().unwrap_or(""),
+                    params.base_url.as_deref().unwrap_or(""),
+                );
                 // Pass API keys strictly via environment (NEVER argv).
-                if let Some(api_key) = crate::tool_bridges::resolve_trans_api_key() {
+                // Do not leak a stored cloud key to keyless Ollama endpoints.
+                if keyless && mapped_provider == "ollama" {
+                    // Ollama requires no API key.
+                } else if let Some(api_key) = crate::tool_bridges::resolve_trans_api_key() {
                     cmd.env("PAPERFORGE_TRANS_API_KEY", &api_key);
                     cmd.env("OPENAI_API_KEY", api_key);
+                } else if keyless && mapped_provider == "openai" {
+                    // Custom loopback OpenAI-compatible servers (e.g. vLLM / LM Studio) accept dummy keys.
+                    cmd.env("PAPERFORGE_TRANS_API_KEY", "ollama");
+                    cmd.env("OPENAI_API_KEY", "ollama");
                 }
                 cmd.env("PAPERFORGE_TRANS_NO_PROMPT", "1");
                 configure_worker_command(&mut cmd);
@@ -2316,9 +2328,10 @@ impl NativeControlDaemon {
                     if kind_str == "embed" {
                         let db_p = resolve_engine_dir(&v_path).join("indexes").join("paperforge.db");
                         if let Some(conn) = open_readonly_db(&db_p) {
+                            let embed_snap = crate::embed_bridge::read_embed_db_coverage(&v_path);
                             let elig = Self::query_eligible_embed_papers(&conn);
-                            let emb = Self::query_embedded_papers(&conn);
-                            let stale = Self::query_vector_stale_papers(&conn);
+                            let emb = Self::query_embedded_papers(&conn, &embed_snap);
+                            let stale = Self::query_vector_stale_papers(&conn, &embed_snap);
                             let ep = Self::resolve_local_model_spec(Some(&v_path)).endpoint;
                             daemon_clone
                                 .inner
@@ -2749,9 +2762,10 @@ impl NativeControlDaemon {
                     if kind_str == "embed" {
                         let db_p = resolve_engine_dir(&v_path).join("indexes").join("paperforge.db");
                         if let Some(conn) = open_readonly_db(&db_p) {
+                            let embed_snap = crate::embed_bridge::read_embed_db_coverage(&v_path);
                             let elig = Self::query_eligible_embed_papers(&conn);
-                            let emb = Self::query_embedded_papers(&conn);
-                            let stale = Self::query_vector_stale_papers(&conn);
+                            let emb = Self::query_embedded_papers(&conn, &embed_snap);
+                            let stale = Self::query_vector_stale_papers(&conn, &embed_snap);
                             let ep = Self::resolve_local_model_spec(Some(&v_path)).endpoint;
                             daemon_clone
                                 .inner
@@ -3102,9 +3116,14 @@ impl NativeControlDaemon {
                 NativeJobRoute::Embed => {
                     let keys_filter = parse_argv_keys(&argv_owned);
                     let keys_slice = (!keys_filter.is_empty()).then_some(keys_filter.as_slice());
-                    match sup.embed_bridge().sync_vault_units_to_embed_db(
+                    let force_rebuild = argv_owned.get(1).map(String::as_str) == Some("rebuild")
+                        || argv_owned
+                            .iter()
+                            .any(|a| a == "--force" || a == "--rebuild");
+                    match sup.embed_bridge().sync_vault_units_to_embed_db_with_options(
                         &vault_owned,
                         keys_slice,
+                        force_rebuild,
                         |cur, tot, item_id| {
                             update_progress(cur as i64, tot as i64, "embed", item_id);
                         },
@@ -4302,7 +4321,13 @@ impl NativeControlDaemon {
         g.auto_embed_settled.remove(&vkey);
     }
 
-    fn query_embedded_papers(conn: &rusqlite::Connection) -> i64 {
+    fn query_embedded_papers(
+        conn: &rusqlite::Connection,
+        embed_snap: &crate::embed_bridge::EmbedDbSnapshot,
+    ) -> i64 {
+        if embed_snap.has_vectors() {
+            return embed_snap.paper_count();
+        }
         conn.query_row(
             "SELECT COUNT(DISTINCT paper_id) FROM (
                 SELECT paper_id FROM vec_body_meta WHERE unit_id <> ''
@@ -4380,13 +4405,77 @@ impl NativeControlDaemon {
                 return cnt;
             }
         }
+        let has_units_data = {
+            let bu_cnt: i64 = if crate::query_ops::table_exists(conn, "body_units") {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM body_units WHERE indexable = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            let ou_cnt: i64 = if crate::query_ops::table_exists(conn, "object_units") {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM object_units WHERE indexable = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            (bu_cnt > 0, ou_cnt > 0)
+        };
+        let fallback_units_sql = match has_units_data {
+            (true, true) => {
+                " AND (EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1) \
+                       OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1))"
+            }
+            (true, false) => {
+                " AND EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)"
+            }
+            (false, true) => {
+                " AND EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)"
+            }
+            (false, false) => "",
+        };
         let fallback_sql = format!(
-            "SELECT COUNT(*) FROM papers p WHERE p.ocr_status='done'{exclude_conflict_sql}"
+            "SELECT COUNT(*) FROM papers p WHERE p.ocr_status='done'{fallback_units_sql}{exclude_conflict_sql}"
         );
         conn.query_row(&fallback_sql, [], |r| r.get(0)).unwrap_or(0)
     }
 
-    fn query_vector_stale_papers(conn: &rusqlite::Connection) -> i64 {
+    fn query_vector_stale_papers(
+        conn: &rusqlite::Connection,
+        embed_snap: &crate::embed_bridge::EmbedDbSnapshot,
+    ) -> i64 {
+        if embed_snap.has_vectors() {
+            let mut count = 0i64;
+            let sql = "SELECT DISTINCT p.zotero_key
+                       FROM papers p
+                       JOIN meta m ON m.key = 'manifest:' || p.zotero_key
+                       JOIN lineage l ON l.paper_id = p.zotero_key AND l.layer = 'vector'
+                       WHERE p.ocr_status = 'done'
+                         AND json_extract(m.value, '$.retrieval_identity') IS NOT NULL
+                         AND json_extract(m.value, '$.retrieval_identity') <> ''
+                         AND COALESCE(l.derived_from, '') <> json_extract(m.value, '$.retrieval_identity')
+                         AND (
+                           EXISTS (SELECT 1 FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1)
+                           OR EXISTS (SELECT 1 FROM object_units o WHERE o.paper_id = p.zotero_key AND o.indexable = 1)
+                         )";
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for pid in rows.flatten() {
+                        if embed_snap.doc_ids.contains(&pid) {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            return count;
+        }
         conn.query_row(
             "SELECT COUNT(DISTINCT p.zotero_key)
              FROM papers p
@@ -4537,10 +4626,11 @@ impl NativeControlDaemon {
             let paused = self.is_auto_embed_paused(vp);
             let db_path = resolve_engine_dir(vp).join("indexes").join("paperforge.db");
             let build_db_path = resolve_engine_dir(vp).join("indexes").join("paperforge.db.build");
+            let embed_snap = crate::embed_bridge::read_embed_db_coverage(vp);
             let (ocr_d, emb_p, stale_p, ep_s, lv_st, lv_tot) = if let Some(conn) = open_readonly_db(&db_path) {
                 let od = Self::query_eligible_embed_papers(&conn);
-                let ep = Self::query_embedded_papers(&conn);
-                let sp = Self::query_vector_stale_papers(&conn);
+                let ep = Self::query_embedded_papers(&conn, &embed_snap);
+                let sp = Self::query_vector_stale_papers(&conn, &embed_snap);
                 let sep: String = conn
                     .query_row(
                         "SELECT value FROM build_state WHERE key='vector_provider_endpoint'",
@@ -4548,6 +4638,12 @@ impl NativeControlDaemon {
                         |r| r.get(0),
                     )
                     .unwrap_or_default();
+                let sep_clean = sep.trim_matches('"').to_string();
+                let stored_ep = if !sep_clean.is_empty() {
+                    sep_clean
+                } else {
+                    embed_snap.embed_identity.clone()
+                };
                 let l_st = conn
                     .query_row::<String, _, _>(
                         "SELECT value FROM build_state WHERE key='status'",
@@ -4567,9 +4663,16 @@ impl NativeControlDaemon {
                     .ok()
                     .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok())
                     .unwrap_or(0);
-                (od, ep, sp, sep.trim_matches('"').to_string(), l_st, l_tot)
+                (od, ep, sp, stored_ep, l_st, l_tot)
             } else {
-                (0, 0, 0, String::new(), String::new(), 0)
+                (
+                    0,
+                    embed_snap.paper_count(),
+                    0,
+                    embed_snap.embed_identity.clone(),
+                    String::new(),
+                    0,
+                )
             };
             let (sh_ep, sh_cur, sh_tot, sh_st, sh_pid) = if build_db_path.is_file() {
                 if let Some(sconn) = open_readonly_db(&build_db_path) {
@@ -4711,17 +4814,20 @@ impl NativeControlDaemon {
 
         let is_local_active = enabled && provider_type == "onnx_local";
         let shadow_matches_config = !shadow_ep.is_empty() && shadow_ep == spec.endpoint;
-        let is_model_switch =
-            !stored_endpoint.is_empty() && stored_endpoint != spec.endpoint;
+        let embed_db_has_vectors = vault
+            .map(|vp| crate::embed_bridge::read_embed_db_coverage(vp).has_vectors())
+            .unwrap_or(false);
+        let is_model_switch = !embed_db_has_vectors
+            && !stored_endpoint.is_empty()
+            && stored_endpoint != spec.endpoint;
         let pending_papers = if ocr_done <= 0 {
             0
         } else if is_model_switch {
             ocr_done
         } else if stale_papers == 0
-            && live_status == "completed"
-            && live_total > 0
-            && embedded_papers >= live_total
-            && ocr_done <= embedded_papers
+            && embedded_papers >= ocr_done
+            && (embed_db_has_vectors
+                || (live_status == "completed" && live_total > 0 && embedded_papers >= live_total))
         {
             0
         } else {
@@ -5122,8 +5228,9 @@ impl NativeControlDaemon {
         if ocr_done <= 0 {
             return;
         }
-        let embedded_papers = Self::query_embedded_papers(&conn);
-        let stale_papers = Self::query_vector_stale_papers(&conn);
+        let embed_snap = crate::embed_bridge::read_embed_db_coverage(vault);
+        let embedded_papers = Self::query_embedded_papers(&conn, &embed_snap);
+        let stale_papers = Self::query_vector_stale_papers(&conn, &embed_snap);
         let stored_ep: String = conn
             .query_row(
                 "SELECT value FROM build_state WHERE key='vector_provider_endpoint'",
@@ -5132,7 +5239,10 @@ impl NativeControlDaemon {
             )
             .unwrap_or_default();
         let ep_clean = stored_ep.trim_matches('"');
-        let is_model_switch = !ep_clean.is_empty() && ep_clean != spec.endpoint;
+        // When standalone embed.db is populated, legacy Python build_state.vector_provider_endpoint
+        // must not trigger a false cross-model switch loop.
+        let is_model_switch =
+            !embed_snap.has_vectors() && !ep_clean.is_empty() && ep_clean != spec.endpoint;
         let live_status = conn
             .query_row::<String, _, _>(
                 "SELECT value FROM build_state WHERE key='status'",
@@ -5154,10 +5264,11 @@ impl NativeControlDaemon {
             .unwrap_or(0);
         if !is_model_switch
             && stale_papers == 0
-            && live_status == "completed"
-            && live_total > 0
-            && embedded_papers >= live_total
-            && ocr_done <= live_total
+            && ((embed_snap.has_vectors() && embedded_papers >= ocr_done)
+                || (live_status == "completed"
+                    && live_total > 0
+                    && embedded_papers >= live_total
+                    && ocr_done <= live_total))
         {
             return;
         }
@@ -6660,7 +6771,13 @@ mod tests {
              INSERT INTO lineage VALUES ('P1','vector','v1','old_hash_1','e1','2026'),('P2','vector','v2','same_hash_2','e1','2026');",
         )
         .unwrap();
-        assert_eq!(NativeControlDaemon::query_vector_stale_papers(&conn), 1);
+        assert_eq!(
+            NativeControlDaemon::query_vector_stale_papers(
+                &conn,
+                &crate::embed_bridge::EmbedDbSnapshot::default()
+            ),
+            1
+        );
         drop(conn);
 
         let _env_guard = FastEmbedEnvGuard::set(&mdir);
@@ -6770,9 +6887,10 @@ mod tests {
         )
         .unwrap();
         // P3 has no vec_*_meta rows -> must NOT be double-counted by query_vector_stale_papers; only P2 is stale+embedded.
+        let empty_snap = crate::embed_bridge::EmbedDbSnapshot::default();
         assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 3);
-        assert_eq!(NativeControlDaemon::query_embedded_papers(&conn), 2);
-        assert_eq!(NativeControlDaemon::query_vector_stale_papers(&conn), 1);
+        assert_eq!(NativeControlDaemon::query_embedded_papers(&conn, &empty_snap), 2);
+        assert_eq!(NativeControlDaemon::query_vector_stale_papers(&conn, &empty_snap), 1);
         drop(conn);
 
         let _env_guard = FastEmbedEnvGuard::set(&mdir);
@@ -6853,7 +6971,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 3);
-        assert_eq!(NativeControlDaemon::query_embedded_papers(&conn), 2);
+        assert_eq!(
+            NativeControlDaemon::query_embedded_papers(
+                &conn,
+                &crate::embed_bridge::EmbedDbSnapshot::default()
+            ),
+            2
+        );
         drop(conn);
 
         let sup = NativeControlDaemon::new(None, None);
@@ -7518,5 +7642,349 @@ mod tests {
         assert!(cache_path.is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embed_db_only_ssot_consistent_across_all_modules() {
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_embed_ssot_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let vault = base.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        let mdir = base.join("models").join("potion-multilingual-128M");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("embeddings.fp16.npy"), b"ok").unwrap();
+        fs::write(mdir.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local","vector_db_api_model":"minishlab/potion-multilingual-128M"}"#,
+        )
+        .unwrap();
+
+        // Populate paperforge.db with 0 rows in vec_body_meta / vec_objects_meta,
+        // stale build_state.vector_provider_endpoint, and 3 ocr_done papers (P3 has 0 units like QJAKWMHE).
+        let pf_db = idx_dir.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&pf_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY,
+                citation_key TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                year TEXT DEFAULT '',
+                doi TEXT DEFAULT '',
+                pmid TEXT DEFAULT '',
+                journal TEXT DEFAULT '',
+                first_author TEXT DEFAULT '',
+                authors_json TEXT DEFAULT '[]',
+                abstract TEXT DEFAULT '',
+                domain TEXT DEFAULT '',
+                collection_path TEXT DEFAULT '',
+                collections_json TEXT DEFAULT '[]',
+                has_pdf INTEGER NOT NULL DEFAULT 1,
+                ocr_status TEXT DEFAULT 'done',
+                deep_reading_status TEXT DEFAULT 'pending',
+                lifecycle TEXT DEFAULT 'fulltext_ready',
+                pdf_path TEXT DEFAULT '',
+                note_path TEXT DEFAULT '',
+                main_note_path TEXT DEFAULT '',
+                paper_root TEXT DEFAULT ''
+             );
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, section_path TEXT DEFAULT '', unit_text TEXT DEFAULT 'text', indexable INTEGER DEFAULT 1);
+             CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, section_path TEXT DEFAULT '', object_label TEXT DEFAULT 'Fig 1', caption_text TEXT DEFAULT 'cap', indexable INTEGER DEFAULT 1);
+             CREATE TABLE vec_body_meta (rowid INTEGER PRIMARY KEY, paper_id TEXT NOT NULL, unit_id TEXT NOT NULL DEFAULT '');
+             CREATE TABLE vec_objects_meta (rowid INTEGER PRIMARY KEY, paper_id TEXT NOT NULL, unit_id TEXT NOT NULL DEFAULT '');
+             CREATE TABLE vec_fulltext_meta (rowid INTEGER PRIMARY KEY, paper_id TEXT NOT NULL);
+             CREATE TABLE build_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE lineage (paper_id TEXT, layer TEXT, derived_from TEXT, embedding_identity TEXT);
+             INSERT INTO papers (zotero_key, title, ocr_status, lifecycle) VALUES
+               ('P1', 'Paper One', 'done', 'fulltext_ready'),
+               ('P2', 'Paper Two', 'done', 'fulltext_ready'),
+               ('P3', 'Zero Unit Paper', 'done', 'fulltext_ready');
+             INSERT INTO body_units VALUES
+               ('P1:b0', 'P1', 'Intro', 'alpha', 1),
+               ('P1:b1', 'P1', 'Methods', 'beta', 1),
+               ('P2:b0', 'P2', 'Intro', 'gamma', 1);
+             INSERT INTO object_units VALUES ('P1:o0', 'P1', 'Results', 'Fig 1', 'ROC', 1);
+             INSERT INTO build_state VALUES ('vector_provider_endpoint', '\"https://api.siliconflow.cn/v1\"', '2026');
+             INSERT INTO build_state VALUES ('status', 'idle', '2026');
+             INSERT INTO meta VALUES ('schema_version', '2');",
+        )
+        .unwrap();
+
+        // Populate standalone embed.db with P1 (2 body + 1 object) and P2 (1 body).
+        let embed_db = idx_dir.join("embed.db");
+        let econn = rusqlite::Connection::open(&embed_db).unwrap();
+        econn
+            .execute_batch(
+                "CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE units (
+                     unit_id TEXT PRIMARY KEY,
+                     doc_id TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     vector BLOB,
+                     dim INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO index_meta VALUES ('provider', 'hash');
+                 INSERT INTO index_meta VALUES ('model', 'pf-hash-256');
+                 INSERT INTO index_meta VALUES ('embed_identity', 'hash:pf-hash-256');
+                 INSERT INTO index_meta VALUES ('dimension', '256');
+                 INSERT INTO units VALUES ('P1:b0', 'P1', 'body', X'01020304', 256);
+                 INSERT INTO units VALUES ('P1:b1', 'P1', 'body', X'01020304', 256);
+                 INSERT INTO units VALUES ('P1:o0', 'P1', 'object', X'01020304', 256);
+                 INSERT INTO units VALUES ('P2:b0', 'P2', 'body', X'01020304', 256);",
+            )
+            .unwrap();
+        drop(econn);
+
+        let _env_guard = FastEmbedEnvGuard::set(&mdir);
+        let sup = NativeControlDaemon::new(None, None);
+        let embed_snap = crate::embed_bridge::read_embed_db_coverage(&vault);
+
+        // 1. supervisor helpers
+        assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 2);
+        assert_eq!(NativeControlDaemon::query_embedded_papers(&conn, &embed_snap), 2);
+        assert_eq!(NativeControlDaemon::query_vector_stale_papers(&conn, &embed_snap), 0);
+        drop(conn);
+
+        let st = sup.read_local_embed_status(Some(&vault));
+        assert_eq!(st["ocr_done"], json!(2), "st={st}");
+        assert_eq!(st["embedded_papers"], json!(2), "st={st}");
+        assert_eq!(st["stale_papers"], json!(0), "st={st}");
+        assert_eq!(st["pending_papers"], json!(0), "st={st}");
+        assert_eq!(st["is_model_switch"], json!(false), "st={st}");
+        assert_eq!(st["needs_manual_rebuild"], json!(false), "st={st}");
+
+        // MUST NOT trigger auto-embed rebuild!
+        sup.maybe_trigger_auto_embed(&vault);
+        assert!(!sup.has_active_jobs(), "maybe_trigger_auto_embed must not rebuild when embed.db covers all eligible papers");
+
+        // 2. health_ops (enable vector_db feature flag so the vector layer inspects embed.db)
+        let plugin_data_dir = vault.join(".obsidian").join("plugins").join("paperforge");
+        fs::create_dir_all(&plugin_data_dir).unwrap();
+        fs::write(
+            plugin_data_dir.join("data.json"),
+            r#"{"features":{"vector_db":true}}"#,
+        )
+        .unwrap();
+        let (_rc, doc) = crate::health_ops::build_runtime_health(&sup, &vault, true);
+        let vec_layer = &doc["data"]["layers"]["vector"];
+        assert_eq!(vec_layer["status"], json!("ok"), "doc={doc}");
+        let vec_summary = vec_layer["evidence"][0].as_str().unwrap_or("");
+        assert!(
+            vec_summary.contains("4 units") && vec_summary.contains("2 papers"),
+            "vec_summary={vec_summary}"
+        );
+
+        // 3. probe_ops (embed status + probe memory)
+        let (rc_e, out_e, _) = crate::probe_ops::try_handle_probe_cli(
+            &vault,
+            &["embed".into(), "status".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(rc_e, 0, "{out_e}");
+        let ep: Value = serde_json::from_str(&out_e).unwrap();
+        assert_eq!(ep["data"]["valid_body_chunk_count"], json!(3), "ep={ep}");
+        assert_eq!(ep["data"]["valid_object_chunk_count"], json!(1), "ep={ep}");
+        assert_eq!(ep["data"]["valid_total_chunks"], json!(4), "ep={ep}");
+        assert_eq!(ep["data"]["vector_state"], json!("ready"), "ep={ep}");
+
+        let (rc_m, out_m, _) = crate::probe_ops::try_handle_probe_cli(
+            &vault,
+            &["probe".into(), "memory".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(rc_m, 0, "{out_m}");
+        let mp: Value = serde_json::from_str(&out_m).unwrap();
+        assert_eq!(mp["capability_state"], json!("ready"), "mp={mp}");
+
+        // 4. brief (build_agent_brief + query_library_filtered)
+        let br = crate::brief::build_agent_brief(&vault, Some("P1"));
+        assert_eq!(br["data"]["capabilities"]["vector_enabled"], json!(true), "br={br}");
+        assert_eq!(br["data"]["capabilities"]["vector_retrieve"], json!(true), "br={br}");
+        assert_eq!(br["data"]["capabilities"]["vector_info"]["chunks"], json!(4), "br={br}");
+        assert_eq!(br["data"]["library"]["index_counts"]["indexed"], json!(2), "br={br}");
+        assert_eq!(br["data"]["paper"]["index_status"], json!("indexed"), "br={br}");
+        assert_eq!(br["data"]["paper"]["valid_vector_count"], json!(3), "br={br}");
+
+        let lib_q = crate::brief::query_library_filtered(&vault, &json!({}));
+        let p1_q = lib_q["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["zotero_key"] == "P1")
+            .expect("P1 in library query");
+        assert_eq!(p1_q["index_status"], json!("indexed"), "p1_q={p1_q}");
+
+        // 5. board_ops::resolve_paper_native
+        let rp = crate::board_ops::resolve_paper_native(&vault, "P1").expect("resolve P1");
+        assert_eq!(rp.valid_body_units, 2);
+        assert_eq!(rp.valid_object_units, 1);
+        assert_eq!(rp.valid_vector_count, 3);
+        assert!(rp.semantic_ready);
+
+        // 6. query_ops::handle_base_snapshot
+        let (rc_b, out_b, _) = crate::query_ops::handle_base_snapshot(&vault);
+        assert_eq!(rc_b, 0, "{out_b}");
+        let bs: Value = serde_json::from_str(&out_b).unwrap();
+        let p1_b = &bs["data"]["rows"]["P1"];
+        assert_eq!(p1_b["index_status"], json!("indexed"), "p1_b={p1_b}");
+        assert_eq!(p1_b["valid_vector_count"], json!(3), "p1_b={p1_b}");
+        assert_eq!(p1_b["semantic_ready"], json!(true), "p1_b={p1_b}");
+        let p2_b = &bs["data"]["rows"]["P2"];
+        assert_eq!(p2_b["index_status"], json!("indexed"), "p2_b={p2_b}");
+        assert_eq!(p2_b["valid_vector_count"], json!(1), "p2_b={p2_b}");
+
+        // 7. vault_world
+        let vw_rt = sup.vault_world();
+        let vw = vw_rt.papers_window(&vault, &json!({ "offset": 0, "limit": 10 }), &sup);
+        let p1_w = vw["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["key"] == "P1")
+            .expect("P1 in vault_world");
+        assert_eq!(p1_w["embed_status"], json!("indexed"), "p1_w={p1_w}");
+        assert_eq!(p1_w["ocr_state"], json!("searchable"), "p1_w={p1_w}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn boot1_embed_boot2_strict_noop_idempotency() {
+        let base = std::env::temp_dir().join(format!(
+            "pf_test_boot_idempotent_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let vault = base.join("vault");
+        let idx_dir = vault.join(".paperforge").join("indexes");
+        let mdir = base.join("models").join("potion-multilingual-128M");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(mdir.join("embeddings.fp16.npy"), b"ok").unwrap();
+        fs::write(mdir.join("tokenizer.json"), b"{}").unwrap();
+        fs::write(
+            vault.join("paperforge.json"),
+            r#"{"schema_version":2,"vault_config":{"system_dir":".paperforge"},"local_embedding_enabled":true,"vector_db_provider_type":"onnx_local","vector_db_api_model":"minishlab/potion-multilingual-128M"}"#,
+        )
+        .unwrap();
+
+        // Legacy upgraded vault: empty vec_body_meta, 2 stale lineage papers, 1 zero-unit paper (QJAKWMHE-like).
+        let pf_db = idx_dir.join("paperforge.db");
+        let conn = rusqlite::Connection::open(&pf_db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE papers (
+                zotero_key TEXT PRIMARY KEY,
+                title TEXT DEFAULT '',
+                year TEXT DEFAULT '',
+                first_author TEXT DEFAULT '',
+                journal TEXT DEFAULT '',
+                domain TEXT DEFAULT '',
+                ocr_status TEXT DEFAULT 'done'
+             );
+             CREATE TABLE body_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, section_path TEXT DEFAULT '', unit_text TEXT DEFAULT 'text', page_span_json TEXT DEFAULT '[1]', block_span_json TEXT DEFAULT '[\"b0\"]', indexable INTEGER DEFAULT 1);
+             CREATE TABLE object_units (unit_id TEXT PRIMARY KEY, paper_id TEXT, section_path TEXT DEFAULT '', object_label TEXT DEFAULT '', caption_text TEXT DEFAULT '', nearby_body_text TEXT DEFAULT '', page_span_json TEXT DEFAULT '[1]', block_span_json TEXT DEFAULT '[]', indexable INTEGER DEFAULT 1);
+             CREATE TABLE vec_body_meta (paper_id TEXT, unit_id TEXT);
+             CREATE TABLE vec_objects_meta (paper_id TEXT, unit_id TEXT);
+             CREATE TABLE build_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE lineage (paper_id TEXT NOT NULL, layer TEXT NOT NULL, identity TEXT NOT NULL, derived_from TEXT, embedding_identity TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (paper_id, layer));
+             INSERT INTO papers (zotero_key, title, ocr_status) VALUES ('P1','One','done'), ('P2','Two','done'), ('QJAKWMHE','Empty','done');
+             INSERT INTO body_units VALUES ('P1:b0','P1','Intro','alpha','[1]','[\"b0\"]',1), ('P2:b0','P2','Intro','beta','[1]','[\"b0\"]',1);
+             INSERT INTO meta VALUES ('manifest:P1','{\"retrieval_identity\":\"new_r1\"}'), ('manifest:P2','{\"retrieval_identity\":\"new_r2\"}');
+             INSERT INTO lineage VALUES ('P1','vector','old_v1','old_r1','old_e1','2026-01-01'), ('P2','vector','old_v2','old_r2','old_e1','2026-01-01');
+             INSERT INTO build_state VALUES ('vector_provider_endpoint','local://onnx/potion-multilingual-128M','2026-01-01');
+             INSERT INTO build_state VALUES ('status','idle','2026-01-01');
+             INSERT INTO build_state VALUES ('total','0','2026-01-01');",
+        )
+        .unwrap();
+        drop(conn);
+
+        // Existing embed.db already has both units under model2vec (no re-embed needed except stale lineage).
+        let embed_db = idx_dir.join("embed.db");
+        let econn = rusqlite::Connection::open(&embed_db).unwrap();
+        econn
+            .execute_batch(
+                "CREATE TABLE index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE units (unit_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL, kind TEXT NOT NULL, vector BLOB, dim INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO index_meta VALUES ('provider', 'model2vec');
+                 INSERT INTO index_meta VALUES ('model', 'potion-multilingual-128M');
+                 INSERT INTO index_meta VALUES ('embed_identity', 'model2vec:potion-multilingual-128M');
+                 INSERT INTO index_meta VALUES ('dimension', '256');
+                 INSERT INTO units VALUES ('P1:b0', 'P1', 'body', X'01020304', 256);
+                 INSERT INTO units VALUES ('P2:b0', 'P2', 'body', X'01020304', 256);",
+            )
+            .unwrap();
+        drop(econn);
+
+        let _env_guard = FastEmbedEnvGuard::set(&mdir);
+
+        // Boot 1: confirms 2 stale papers before sync.
+        let sup1 = NativeControlDaemon::new(None, None);
+        let st1 = sup1.read_local_embed_status(Some(&vault));
+        assert_eq!(st1["stale_papers"], json!(2), "st1={st1}");
+        assert_eq!(st1["pending_papers"], json!(2), "st1={st1}");
+
+        let py = ["python", "python3"]
+            .into_iter()
+            .find(|c| {
+                Command::new(c)
+                    .arg("--version")
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            })
+            .expect("python available for mock embed");
+        let script = base.join("mock_stale_sync.py");
+        fs::write(
+            &script,
+            r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    op = req.get("op")
+    rid = req.get("id")
+    if op == "shutdown":
+        print(json.dumps({"id": rid, "status": "succeeded", "data": {"shutdown": True}}), flush=True)
+        break
+    if op == "index":
+        assert req.get("provider") == "model2vec", f"expected model2vec, got {req.get('provider')}"
+        print(json.dumps({"id": rid, "status": "succeeded", "data": {"count": len(req.get("units") or []), "provider": "model2vec"}}), flush=True)
+"#,
+        )
+        .unwrap();
+        let bridge = crate::embed_bridge::EmbedBridge::with_command(
+            PathBuf::from(py),
+            vec![script.to_string_lossy().into_owned()],
+        );
+        let sync_res = bridge
+            .sync_vault_units_to_embed_db(&vault, None, |_, _, _| {})
+            .expect("stale sync + lineage writeback should succeed");
+        assert_eq!(sync_res["stale_papers_reembedded"], 2, "sync_res={sync_res}");
+        assert_eq!(sync_res["indexed_units"], 2, "sync_res={sync_res}");
+        assert_eq!(sync_res["lineage_updated"], 2, "sync_res={sync_res}");
+        bridge.shutdown();
+
+        // Boot 2: fresh NativeControlDaemon simulates Obsidian restart -> strict no-op!
+        let sup2 = NativeControlDaemon::new(None, None);
+        let st2 = sup2.read_local_embed_status(Some(&vault));
+        assert_eq!(st2["stale_papers"], json!(0), "st2={st2}");
+        assert_eq!(st2["pending_papers"], json!(0), "st2={st2}");
+        assert_eq!(st2["is_model_switch"], json!(false), "st2={st2}");
+        sup2.maybe_trigger_auto_embed(&vault);
+        assert!(
+            !sup2.has_active_jobs(),
+            "Boot2 must be a strict no-op with zero auto-embed jobs"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

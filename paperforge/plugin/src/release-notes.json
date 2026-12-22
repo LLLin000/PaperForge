@@ -1,6 +1,27 @@
 {
   "versions": [
     {
+      "version": "2.1.3",
+      "date": "2026-12-23",
+      "title": "语义向量单一事实源 · Ollama 免密钥全链路 · 悬浮球解耦零闪烁 · 设置双行顶栏 / Embed DB SSOT · Keyless Ollama · Flicker-Free Orb · 2-Row Settings Topbar",
+      "breaking_or_migration": [],
+      "new_features": [
+        "统一 7 个守护进程模块至独立 embed.db 单一事实源（SSOT），新增增量跳过已索引 unit_id、自动升级旧 hash 索引至 model2vec（potion-multilingual-128M）及完成后回写 lineage/build_state，彻底消除重启重复构建 29,968 向量 / Unified 7 daemon modules onto standalone embed.db SSOT with incremental unit skipping, one-time auto-upgrade from hash to model2vec, and lineage/build_state writeback so restarts trigger zero rebuilds",
+        "前后端全链路支持本地 Ollama / 自定义回环地址免密钥模式：空密钥点击「保存」即可启用免密钥模式，悬浮球与 PDF 翻译栏直接就绪可译，且严禁向回环地址泄露云端密钥 / Full-stack keyless local Ollama/loopback support across Settings, daemon trans.status, and Floating Orb without leaking cloud keyring secrets",
+        "设置页升级为双行顶栏（品牌与「快速筛选配置…」常驻全 6 页且支持跨页实时筛选，全宽 6 标签永不遮挡裁切） / Upgraded Settings to a 2-row topbar with persistent cross-tab quick filter and unclipped full-width 6-tab bar",
+        "新增 CI 架构静态门禁 S16（Single Vector SSOT）、Boot1→Boot2 重启幂等测试及跨层发布不变量测试套件 / Added permanent CI gate S16 (Single Vector SSOT), Boot1→Boot2 restart-idempotency test, and cross-layer release-invariants suite"
+      ],
+      "fixes": [
+        "修复 Rust 内核已就绪时「基础环境」仍读取旧 Python 残留指针显示 v2.0.38 及误弹同步提示的问题 / Prioritized live Rust daemon version over stale legacy Python runtime.json pointers so Core Setup always shows Rust 内核 v2.1.3",
+        "彻底解耦悬浮球进度环刷新与展开菜单/翻译胶囊 DOM，消除后台旋转时文字与气泡闪烁 / Decoupled Floating Orb progress ring ticks from expanded fanout and popover DOM to eliminate text/tooltip flicker",
+        "抓取页高校下拉列表自动合并同名多协议重复项（每所高校仅保留唯一条目，连接方式统一由右侧「自动 / 校园网 / WebVPN」滑块控制） / Deduplicated multi-protocol university entries in Fetch school dropdown so each institution appears once while the adjacent slider controls Auto / Direct / WebVPN mode",
+        "修复「存储与迁移维护」标题与描述间 ~60px 异常空白（保持 0 !important） / Fixed excessive ~60px vertical gap under Storage & Migration Maintenance heading (0 !important)"
+      ],
+      "recommended_actions": [
+        "重载插件即可生效；若此前曾以 hash 向量写入 embed.db，首次启动将自动一次性升级为本地 model2vec 向量，之后重启保持零重建 / Reload the plugin; vaults previously indexed with hash vectors will auto-upgrade once to local model2vec, with zero rebuilds on subsequent restarts"
+      ]
+    },
+    {
       "version": "2.1.2",
       "date": "2026-12-22",
       "title": "极速存储扫描 · 单框模型选择 · 伴随引擎一键安装 · 悬浮球检索增强 / Fast Storage Scan · Single Model Selector · 1-Click Companion Install · Orb Search Polish",

@@ -995,13 +995,11 @@ fn compute_embed_status(vault: &Path) -> Value {
     let db_path = engine_dir.join("indexes").join("paperforge.db");
     let embed_db_path = engine_dir.join("indexes").join("embed.db");
     let db_exists = db_path.is_file();
-    let embed_db_meta = fs::metadata(&embed_db_path).ok();
-    let embed_db_exists = embed_db_meta
-        .as_ref()
-        .is_some_and(|m| m.is_file() && m.len() > 4096);
-    let embed_db_size_bytes = embed_db_meta.map(|m| m.len()).unwrap_or(0);
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage_from_path(&embed_db_path);
+    let embed_db_exists = embed_snap.has_vectors() || embed_snap.size_bytes > 4096;
+    let embed_db_size_bytes = embed_snap.size_bytes;
 
-    let (provider_type, model, local_enabled, api_base) = match load_canonical_config(vault) {
+    let (provider_type, mut model, local_enabled, api_base) = match load_canonical_config(vault) {
         Ok(cfg) => (
             cfg_str(&cfg.doc, "vector_db_provider_type"),
             cfg_str(&cfg.doc, "vector_db_api_model"),
@@ -1028,36 +1026,60 @@ fn compute_embed_status(vault: &Path) -> Value {
 
     if let Some(conn) = open_ro(&db_path) {
         build_state = read_build_state(&conn);
-        if !table_cols(&conn, "vec_fulltext_meta").is_empty() {
-            chunk_count = conn
-                .query_row("SELECT COUNT(*) FROM vec_fulltext_meta", [], |r| r.get(0))
-                .unwrap_or(0);
+        if embed_snap.has_vectors() {
+            body_chunk_count = embed_snap.body_units;
+            object_chunk_count = embed_snap.object_units;
+            valid_body = embed_snap.body_units;
+            valid_object = embed_snap.object_units;
+            dimension = if embed_snap.dimension > 0 {
+                embed_snap.dimension
+            } else {
+                extract_vec_dimension(&conn)
+            };
+            if !embed_snap.model.is_empty() {
+                model = embed_snap.model.clone();
+            }
+        } else {
+            if !table_cols(&conn, "vec_fulltext_meta").is_empty() {
+                chunk_count = conn
+                    .query_row("SELECT COUNT(*) FROM vec_fulltext_meta", [], |r| r.get(0))
+                    .unwrap_or(0);
+            }
+            if !table_cols(&conn, "vec_body_meta").is_empty() {
+                body_chunk_count = conn
+                    .query_row("SELECT COUNT(*) FROM vec_body_meta", [], |r| r.get(0))
+                    .unwrap_or(0);
+                valid_body = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM vec_body_meta WHERE unit_id <> ''",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+            }
+            if !table_cols(&conn, "vec_objects_meta").is_empty() {
+                object_chunk_count = conn
+                    .query_row("SELECT COUNT(*) FROM vec_objects_meta", [], |r| r.get(0))
+                    .unwrap_or(0);
+                valid_object = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM vec_objects_meta WHERE unit_id <> ''",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+            }
+            dimension = extract_vec_dimension(&conn);
         }
-        if !table_cols(&conn, "vec_body_meta").is_empty() {
-            body_chunk_count = conn
-                .query_row("SELECT COUNT(*) FROM vec_body_meta", [], |r| r.get(0))
-                .unwrap_or(0);
-            valid_body = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM vec_body_meta WHERE unit_id <> ''",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
+    } else if embed_snap.has_vectors() {
+        body_chunk_count = embed_snap.body_units;
+        object_chunk_count = embed_snap.object_units;
+        valid_body = embed_snap.body_units;
+        valid_object = embed_snap.object_units;
+        dimension = embed_snap.dimension;
+        if !embed_snap.model.is_empty() {
+            model = embed_snap.model.clone();
         }
-        if !table_cols(&conn, "vec_objects_meta").is_empty() {
-            object_chunk_count = conn
-                .query_row("SELECT COUNT(*) FROM vec_objects_meta", [], |r| r.get(0))
-                .unwrap_or(0);
-            valid_object = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM vec_objects_meta WHERE unit_id <> ''",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-        }
-        dimension = extract_vec_dimension(&conn);
     } else if db_path.exists() {
         healthy = false;
         error = "unable to open paperforge.db read-only".into();
@@ -1982,7 +2004,10 @@ fn probe_memory_native(vault: &Path) -> Value {
         0
     };
     let build_state = read_build_state(&conn);
-    let vec_body_count: i64 = if !table_cols(&conn, "vec_body_meta").is_empty() {
+    let embed_snap = crate::embed_bridge::read_embed_db_coverage_from_path(&embed_db_path);
+    let vec_body_count: i64 = if embed_snap.has_vectors() {
+        embed_snap.body_units
+    } else if !table_cols(&conn, "vec_body_meta").is_empty() {
         conn.query_row(
             "SELECT COUNT(*) FROM vec_body_meta WHERE unit_id <> ''",
             [],
@@ -1992,7 +2017,7 @@ fn probe_memory_native(vault: &Path) -> Value {
     } else {
         0
     };
-    let vec_ready = vec_body_count > 0 || embed_db_ready;
+    let vec_ready = embed_snap.has_vectors() || vec_body_count > 0 || embed_db_ready;
     let bs_status = build_state["status"].as_str().unwrap_or("idle");
 
     let mut env = if vec_ready || bs_status == "completed" {

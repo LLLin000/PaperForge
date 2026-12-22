@@ -879,7 +879,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       brand.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
       brand.createSpan({
         cls: "pf-set-brand-ver",
-        text: `v${this.plugin?.manifest?.version ?? "2.1.2"}`,
+        text: `v${this.plugin?.manifest?.version ?? "2.1.3"}`,
       });
       containerEl.createEl("p", {
         cls: "pf-set-note",
@@ -960,7 +960,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     const v21Host: V21SettingsHost = {
       isZh,
-      version: this.plugin.manifest?.version ?? "2.1.2",
+      version: this.plugin.manifest?.version ?? "2.1.3",
       settings: this.plugin.settings,
       getClient: () => {
         try {
@@ -1159,14 +1159,16 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         const prevReady =
           this._kernelStateCache?.engine_capabilities?.daemon?.available ===
           true;
+        const prevDaemonVer =
+          this._kernelStateCache?.engine_capabilities?.daemon?.version || "";
         this._kernelStateCache = next;
-        if (
-          next?.engine_capabilities?.daemon?.available === true &&
-          !this._resolveRuntimeCommand()
-        ) {
-          const changed = this._syncEnvelopesFromKernelState(next);
+        const nextDaemonVer = next?.engine_capabilities?.daemon?.version || "";
+        if (next?.engine_capabilities?.daemon?.available === true) {
+          const changed = !this._resolveRuntimeCommand()
+            ? this._syncEnvelopesFromKernelState(next)
+            : false;
           if (
-            (changed || !prevReady) &&
+            (changed || !prevReady || prevDaemonVer !== nextDaemonVer) &&
             this.activeTab === "overview" &&
             this._isOpen
           ) {
@@ -1197,25 +1199,25 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         });
       }
     }
-    if (this.activeTab === "overview") {
-      const quickWrap = topbar.createDiv({
-        cls: "pf-set-topbar-right pf-cc-topbar-right",
-      });
-      const quickInput = quickWrap.createEl("input", {
-        cls: "pf-cc-quick-filter",
-        type: "search",
-        placeholder: t("cc_quick_filter_placeholder") || "Quick filter…",
-        attr: {
-          "aria-label": t("cc_quick_filter_aria") || "Quick filter modules",
-          "data-pf-testid": "cc-quick-filter",
-        },
-      }) as HTMLInputElement;
-      quickInput.value = this._quickFilterQuery;
-      quickInput.addEventListener("input", () => {
-        this._quickFilterQuery = quickInput.value.trim().toLowerCase();
-        this._applyControlCenterQuickFilter(containerEl);
-      });
-    }
+    const row1 =
+      topbar.querySelector<HTMLElement>(".pf-set-topbar-row1") ?? topbar;
+    const quickWrap = row1.createDiv({
+      cls: "pf-set-topbar-right pf-cc-topbar-right",
+    });
+    const quickInput = quickWrap.createEl("input", {
+      cls: "pf-cc-quick-filter",
+      type: "search",
+      placeholder: t("cc_quick_filter_placeholder") || "Quick filter…",
+      attr: {
+        "aria-label": t("cc_quick_filter_aria") || "Quick filter modules",
+        "data-pf-testid": "cc-quick-filter",
+      },
+    }) as HTMLInputElement;
+    quickInput.value = this._quickFilterQuery;
+    quickInput.addEventListener("input", () => {
+      this._quickFilterQuery = quickInput.value.trim().toLowerCase();
+      this._applyControlCenterQuickFilter(containerEl);
+    });
 
     // --- 1-line kernel.state Health Strip ---
     renderKernelStateStrip(containerEl, v21Host);
@@ -1275,7 +1277,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         this._focusTargetId = null;
       }
     }
-    if (this._quickFilterQuery && this.activeTab === "overview") {
+    if (this._quickFilterQuery) {
       this._applyControlCenterQuickFilter(containerEl);
     }
     if (prevScrollTop > 0) {
@@ -1316,7 +1318,9 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     if (!box) {
       const host =
-        root.querySelector<HTMLElement>(".pf-control-center") ?? root;
+        root.querySelector<HTMLElement>(".pf-control-center") ??
+        root.querySelector<HTMLElement>(".paperforge-tab-content") ??
+        root;
       box = renderEmptyState(host, {
         title: t("cc_filter_empty_title"),
         subtitle: t("cc_filter_empty_hint").replace("{query}", q),
@@ -1352,18 +1356,91 @@ export class PaperForgeSettingTab extends PluginSettingTab {
   ): void {
     const q = (rawQuery ?? this._quickFilterQuery).trim().toLowerCase();
     this._quickFilterQuery = q;
-    const rows = Array.from(
+
+    const overviewRows = Array.from(
       root.querySelectorAll<HTMLElement>(
         ".pf-cc-accordion-item, .pf-cc-module-card, .pf-maintenance-inbox-item, .pf-cc-nav-row, .pf-cc-row"
       )
     );
+    const hasOverviewRows = overviewRows.length > 0;
+    const setHidden = (el: HTMLElement, hidden: boolean) => {
+      el.classList.toggle("pf-filter-hidden", hidden);
+      el.classList.toggle("pf-is-filtered-out", hidden);
+    };
+
     let visibleCount = 0;
-    for (const row of rows) {
-      const match = this._quickFilterRowMatches(row, q);
-      row.classList.toggle("pf-filter-hidden", !match);
-      row.classList.toggle("pf-is-filtered-out", !match);
-      if (match) visibleCount += 1;
+    if (hasOverviewRows) {
+      for (const row of overviewRows) {
+        const match = this._quickFilterRowMatches(row, q);
+        setHidden(row, !match);
+        if (match) visibleCount += 1;
+      }
+      const lists = Array.from(
+        root.querySelectorAll<HTMLElement>(".pf-cc-module-list")
+      );
+      for (const list of lists) {
+        const items = Array.from(
+          list.querySelectorAll<HTMLElement>(".pf-cc-nav-row, .pf-cc-row")
+        );
+        const anyVisible =
+          !q || items.some((i) => !i.classList.contains("pf-filter-hidden"));
+        setHidden(list, items.length > 0 && !anyVisible);
+        const prev = list.previousElementSibling as HTMLElement | null;
+        if (prev && prev.classList.contains("pf-cc-section-head")) {
+          setHidden(prev, items.length > 0 && !anyVisible);
+        }
+      }
+    } else {
+      const units = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          ".pf-set-card, .pf-set-provider-card, .pf-upgrade-maint-section, .pf-set-row"
+        )
+      ).filter((el) => {
+        if (el.classList.contains("pf-set-row")) {
+          return !el.parentElement?.closest(
+            ".pf-set-card, .pf-set-provider-card, .pf-upgrade-maint-section"
+          );
+        }
+        return true;
+      });
+      for (const unit of units) {
+        const match = this._quickFilterRowMatches(unit, q);
+        setHidden(unit, !match);
+        if (match) visibleCount += 1;
+      }
+      const wrappers = Array.from(
+        root.querySelectorAll<HTMLElement>(".pf-set-section, .pf-set-group")
+      );
+      // Reveal wrapper if query is empty or section title itself matches, else hide when all units inside are hidden
+      for (const wrap of wrappers) {
+        if (!q) {
+          setHidden(wrap, false);
+          continue;
+        }
+        const innerUnits = units.filter((u) => wrap.contains(u));
+        if (innerUnits.length === 0) {
+          const match = this._quickFilterRowMatches(wrap, q);
+          setHidden(wrap, !match);
+          if (match) visibleCount += 1;
+          continue;
+        }
+        const headText =
+          wrap
+            .querySelector<HTMLElement>(":scope > .pf-set-section-head")
+            ?.textContent?.toLowerCase() ?? "";
+        if (headText && headText.includes(q)) {
+          for (const u of innerUnits) setHidden(u, false);
+          setHidden(wrap, false);
+          visibleCount += innerUnits.length;
+          continue;
+        }
+        const anyVisible = innerUnits.some(
+          (u) => !u.classList.contains("pf-filter-hidden")
+        );
+        setHidden(wrap, !anyVisible);
+      }
     }
+
     this._updateQuickFilterEmptyState(root, q, visibleCount);
   }
   private _client: PaperForgeClient | null = null;
@@ -9165,7 +9242,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const caps = state?.engine_capabilities;
     if (!caps?.daemon?.available) return false;
     const isZh = getActiveLang(this.app) === "zh";
-    const ver = caps.daemon.version || this.plugin.manifest?.version || "2.1.2";
+    const ver = caps.daemon.version || this.plugin.manifest?.version || "2.1.3";
     const now = new Date().toISOString();
     const zoteroDir = (this.plugin.settings.zotero_data_dir || "").trim();
     const snapRows = (
@@ -10018,12 +10095,18 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       text: t("cc_group_core") || (isZh ? "核心基础" : "Core Setup"),
     });
 
-    const versionTag =
-      runtimePtr?.paperforgeVersion ||
-      this._kernelStateCache?.engine_capabilities?.daemon?.version ||
-      this._runtimeStatusVersion ||
-      this.plugin.manifest?.version ||
-      "";
+    const daemonVer =
+      this._kernelStateCache?.engine_capabilities?.daemon?.version || "";
+    const versionTag = nativeReady
+      ? daemonVer ||
+        this._runtimeStatusVersion ||
+        this.plugin.manifest?.version ||
+        ""
+      : runtimePtr?.paperforgeVersion ||
+        daemonVer ||
+        this._runtimeStatusVersion ||
+        this.plugin.manifest?.version ||
+        "";
     const coreList = cc.createDiv({ cls: "pf-cc-module-list" });
     this._renderOverviewNavRow(
       coreList,
@@ -10031,7 +10114,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       t("cc_module_foundation") || (isZh ? "计算引擎" : "Compute Engine"),
       foundationEnv,
       versionTag
-        ? nativeReady && !runtimePtr
+        ? nativeReady
           ? isZh
             ? `Rust 内核 v${versionTag}（零 Python）`
             : `Rust core v${versionTag} (zero Python)`
@@ -11150,7 +11233,11 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       modules,
       environment: {
         managedRuntime: this._diagnosticPath(pointer?.environmentRoot ?? null),
-        runtimeVersion: pointer?.paperforgeVersion ?? null,
+        runtimeVersion: this._isNativeEngineReady()
+          ? (this._kernelStateCache?.engine_capabilities?.daemon?.version ??
+            pointer?.paperforgeVersion ??
+            null)
+          : (pointer?.paperforgeVersion ?? null),
         pythonSetting: null,
       },
       lastSetupFailure: failure
@@ -11622,7 +11709,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     brandRow.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
     brandRow.createSpan({
       cls: "pf-set-brand-ver",
-      text: `v${this.plugin?.manifest?.version ?? "2.1.2"}`,
+      text: `v${this.plugin?.manifest?.version ?? "2.1.3"}`,
     });
     headCopy.createDiv({
       cls: "pf-express-title",
