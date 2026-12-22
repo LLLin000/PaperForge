@@ -337,7 +337,8 @@ async function safeRpcJson<T>(
 function createSection(
   parent: HTMLElement,
   title: string,
-  testId?: string
+  testId?: string,
+  meta?: string
 ): HTMLElement {
   const sec = el(parent, "section", {
     cls: "pf-set-section",
@@ -345,7 +346,10 @@ function createSection(
   });
   const head = el(sec, "div", { cls: "pf-set-section-head" });
   el(head, "h3", { cls: "pf-set-section-title", text: title });
-  return sec;
+  if (meta) {
+    el(head, "span", { cls: "pf-set-section-meta", text: meta });
+  }
+  return el(sec, "div", { cls: "pf-set-group" });
 }
 
 function createRow(
@@ -433,11 +437,16 @@ function renderKeyringSecretRow(
     onSaved?: () => void;
   }
 ): HTMLElement {
-  const { row, ctrl } = createRow(parent, {
+  const { row, copy, ctrl } = createRow(parent, {
     label: opts.label,
     desc: opts.desc,
+    stacked: true,
     testId: `${opts.testIdPrefix}-row`,
   });
+  row.classList.add("is-key-row");
+  const headLine = el(copy, "div", { cls: "pf-set-key-head" });
+  const labelNode = copy.querySelector(".pf-set-row-label");
+  if (labelNode) headLine.appendChild(labelNode);
   const configured = Boolean(
     (host.settings as Record<string, unknown>)[opts.configuredFlag]
   );
@@ -450,7 +459,7 @@ function renderKeyringSecretRow(
       placeholder: configured
         ? host.isZh
           ? "••••••••（已存入密钥链）"
-          : "•••••••• (saved in keyring)"
+          : "•••••••• (in keyring)"
         : opts.placeholderUnset,
       "data-pf-testid": `${opts.testIdPrefix}-input`,
     },
@@ -505,7 +514,7 @@ function renderKeyringSecretRow(
     }) as HTMLButtonElement;
   }
 
-  const statusSlot = el(ctrl, "span", {
+  const statusSlot = el(headLine, "span", {
     cls: "pf-set-inline-status",
     attr: {
       role: "status",
@@ -514,11 +523,7 @@ function renderKeyringSecretRow(
     },
   });
   if (configured) {
-    setInlineStatus(
-      statusSlot,
-      "ok",
-      host.isZh ? "已验证 · 密钥链" : "Saved · Keyring"
-    );
+    setInlineStatus(statusSlot, "ok", host.isZh ? "已存 · 密钥链" : "Keyring");
   }
 
   saveBtn.addEventListener("click", () => {
@@ -552,12 +557,12 @@ function renderKeyringSecretRow(
         await host.saveSettings();
         input.placeholder = host.isZh
           ? "••••••••（已存入密钥链）"
-          : "•••••••• (saved in keyring)";
+          : "•••••••• (in keyring)";
         saveBtn.textContent = host.isZh ? "更换" : "Replace";
         setInlineStatus(
           statusSlot,
           "ok",
-          host.isZh ? "已保存 · 密钥链" : "Saved · Keyring"
+          host.isZh ? "已存 · 密钥链" : "Keyring"
         );
         opts.onSaved?.();
       } catch (err) {
@@ -735,7 +740,9 @@ export function renderV21OverviewTab(
   });
   host.renderOverviewBody(panel);
 
-  const helpDisc = el(panel, "details", {
+  const helpSec = el(panel, "section", { cls: "pf-set-section" });
+  const helpGroup = el(helpSec, "div", { cls: "pf-set-group" });
+  const helpDisc = el(helpGroup, "details", {
     cls: "pf-set-disclosure",
     attr: { "data-pf-testid": "v21-overview-help-disclosure" },
   });
@@ -775,8 +782,8 @@ export function renderV21ZoteroTab(
   const dirRow = createRow(srcSec, {
     label: isZh ? "Zotero 数据目录" : "Zotero data directory",
     desc: isZh
-      ? "包含 zotero.sqlite 与 storage/ 附件文件夹的路径。"
-      : "Path containing zotero.sqlite and the storage/ folder.",
+      ? "含 zotero.sqlite 与 storage/ 的目录"
+      : "Folder with zotero.sqlite & storage/",
     field: "zotero_data_dir",
   });
   const dirInput = el(dirRow.ctrl, "input", {
@@ -825,9 +832,7 @@ export function renderV21ZoteroTab(
   // zotero_source_mode
   const modeRow = createRow(srcSec, {
     label: isZh ? "读取模式" : "Source mode",
-    desc: isZh
-      ? "推荐无锁 SQLite 只读直读；JSON 导出仅作兼容备用。"
-      : "Lock-free read-only SQLite is recommended; JSON export is legacy fallback.",
+    desc: isZh ? "推荐 SQLite 只读直读" : "Read-only SQLite recommended",
     field: "zotero_source_mode",
   });
   const modeStatus = el(modeRow.ctrl, "span", { cls: "pf-set-inline-status" });
@@ -865,9 +870,7 @@ export function renderV21ZoteroTab(
 
     const colRow = createRow(colSec, {
       label: isZh ? "同步集合" : "Selected collections",
-      desc: isZh
-        ? "留空表示全部集合；勾选后仅同步所选 Zotero 集合。"
-        : "Leave empty to sync all; check items to scope import.",
+      desc: isZh ? "留空同步全部集合" : "Blank syncs all collections",
       stacked: true,
       field: "zotero_selected_collections",
       testId: "v21-zotero-collections-row",
@@ -950,8 +953,8 @@ export function renderV21ZoteroTab(
     const domRow = createRow(colSec, {
       label: isZh ? "目录组织方式" : "Domain layout",
       desc: isZh
-        ? "按顶级集合分目录，或全部统一存放并使用 Base 筛选。"
-        : "Separate folder per top collection, or single folder with Base filters.",
+        ? "按顶级集合分目录或统一存放"
+        : "Split by top collection or keep unified",
       field: "domain_mode",
     });
     const domStatus = el(domRow.ctrl, "span", { cls: "pf-set-inline-status" });
@@ -986,8 +989,8 @@ export function renderV21ZoteroTab(
   const jmRow = createRow(metricsSec, {
     label: isZh ? "指标来源" : "Metrics source",
     desc: isZh
-      ? "本地离线指标库始终可用；开启 EasyScholar 可补充最新分区/IF。"
-      : "Local metrics work offline; EasyScholar enriches live rankings/IF.",
+      ? "本地离线始终可用，EasyScholar 补充 IF"
+      : "Offline metrics included; EasyScholar adds IF",
     field: "journal_metrics_mode",
   });
   const jmStatus = el(jmRow.ctrl, "span", { cls: "pf-set-inline-status" });
@@ -1026,9 +1029,7 @@ export function renderV21ZoteroTab(
     renderKeyringSecretRow(metricsSec, host, {
       kind: "easyscholar",
       label: isZh ? "EasyScholar 密钥" : "EasyScholar API Key",
-      desc: isZh
-        ? "仅保存至系统密钥链，不写入 vault 文件。"
-        : "Stored solely in the OS keyring, never in vault files.",
+      desc: isZh ? "存入系统密钥链" : "Stored in OS keyring",
       configuredFlag: "_easyscholar_configured",
       placeholderUnset: isZh
         ? "输入 EasyScholar secretKey…"
@@ -1037,12 +1038,13 @@ export function renderV21ZoteroTab(
     });
   }
 
-  // Action row
-  const actRow = createRow(panel, {
-    label: isZh ? "同步操作" : "Sync Actions",
+  // Action row (inside its own grouped section)
+  const syncSec = createSection(panel, isZh ? "同步" : "Sync");
+  const actRow = createRow(syncSec, {
+    label: isZh ? "同步文献" : "Sync library",
     desc: isZh
-      ? "将当前 Zotero 设置写入配置并增量同步文献。"
-      : "Apply current Zotero settings and run an incremental sync.",
+      ? "保存设置并增量同步 Zotero"
+      : "Apply settings & run incremental sync",
   });
   const saveSyncBtn = el(actRow.ctrl, "button", {
     cls: "pf-set-btn is-primary",
@@ -1073,8 +1075,9 @@ export function renderV21OcrEmbedTab(
   // ── Section 1: OCR (PaperForge-ocr) ──
   const ocrSec = createSection(
     panel,
-    isZh ? "文献解析 (PaperForge-ocr)" : "Document Parsing (PaperForge-ocr)",
-    "v21-ocr-section"
+    isZh ? "文献解析" : "Document Parsing",
+    "v21-ocr-section",
+    "PaperForge-ocr"
   );
 
   const curOcrRaw = readStringSetting(s, "ocr_provider", "paddleocr");
@@ -1088,8 +1091,8 @@ export function renderV21OcrEmbedTab(
   const provRow = createRow(ocrSec, {
     label: isZh ? "OCR 解析引擎" : "OCR provider",
     desc: isZh
-      ? "选择云端结构化解析或零依赖本地 PDFium 文本提取。"
-      : "Choose cloud layout OCR or zero-key offline PDFium text extraction.",
+      ? "云端版面解析或本地 PDFium 提取"
+      : "Cloud layout OCR or local PDFium",
     field: "ocr_provider",
   });
   const provStatus = el(provRow.ctrl, "span", { cls: "pf-set-inline-status" });
@@ -1133,9 +1136,7 @@ export function renderV21OcrEmbedTab(
           : isZh
             ? "PaddleOCR API 密钥"
             : "PaddleOCR API Key",
-      desc: isZh
-        ? "仅保存至系统密钥链（auth set ocr），点击测试验证连通性。"
-        : "Saved in OS keyring (auth set ocr). Test verifies live reachability.",
+      desc: isZh ? "存入系统密钥链，不写入 vault" : "Stored in OS keyring",
       configuredFlag: "_paddleocr_configured",
       placeholderUnset:
         curOcr === "mineru"
@@ -1189,9 +1190,7 @@ export function renderV21OcrEmbedTab(
   if (curOcr === "paddleocr") {
     const modelRow = createRow(ocrSec, {
       label: isZh ? "PaddleOCR 模型" : "PaddleOCR model",
-      desc: isZh
-        ? "默认 PaddleOCR-VL-1.6，与云端 Job 接口对应。"
-        : "Defaults to PaddleOCR-VL-1.6 for cloud layout parsing.",
+      desc: isZh ? "默认 PaddleOCR-VL-1.6" : "Default: PaddleOCR-VL-1.6",
       field: "paddleocr_model",
       testId: "v21-paddleocr-model-row",
     });
@@ -1229,10 +1228,8 @@ export function renderV21OcrEmbedTab(
     });
     const urlBody = el(urlDisc, "div", { cls: "pf-set-disclosure-body" });
     const uRow = createRow(urlBody, {
-      label: "paddleocr_job_url",
-      desc: isZh
-        ? "仅自建/代理部署时需要修改。"
-        : "Change only for self-hosted/proxied endpoints.",
+      label: isZh ? "自定义 Job URL" : "Custom Job URL",
+      desc: isZh ? "仅自建或代理时修改" : "Self-hosted or proxy only",
       field: "paddleocr_job_url",
     });
     const uInput = el(uRow.ctrl, "input", {
@@ -1264,8 +1261,8 @@ export function renderV21OcrEmbedTab(
     const mmRow = createRow(ocrSec, {
       label: isZh ? "MinerU 解析模式" : "MinerU OCR mode",
       desc: isZh
-        ? "对应 MINERU_OCR_MODE：自动识别、纯文本层或强制 OCR。"
-        : "Maps to MINERU_OCR_MODE: auto detect, text layer, or forced OCR.",
+        ? "自动、纯文本层或强制 OCR"
+        : "Auto, text layer, or forced OCR",
       field: "mineru_ocr_mode",
       testId: "v21-mineru-mode-row",
     });
@@ -1291,8 +1288,8 @@ export function renderV21OcrEmbedTab(
     const pdfRow = createRow(ocrSec, {
       label: isZh ? "PDFium 离线引擎" : "PDFium offline engine",
       desc: isZh
-        ? "本地零密钥直接提取 PDF 文本与页码，不消耗云端额度。"
-        : "Extracts PDF text and page anchors locally with zero API key.",
+        ? "零密钥本地提取 PDF 文本与页码"
+        : "Local zero-key PDF text extraction",
       testId: "v21-native-pdf-status-row",
     });
     const slot = el(pdfRow.ctrl, "span", { cls: "pf-set-inline-status" });
@@ -1306,18 +1303,17 @@ export function renderV21OcrEmbedTab(
   // ── Section 2: Embedding (PaperForge-embed) ──
   const embSec = createSection(
     panel,
-    isZh ? "语义检索 (PaperForge-embed)" : "Semantic Search (PaperForge-embed)",
-    "v21-embed-section"
+    isZh ? "语义检索" : "Semantic Search",
+    "v21-embed-section",
+    "PaperForge-embed"
   );
 
   // local_embedding_enabled toggle + real status/latency
   const localRow = createRow(embSec, {
-    label: isZh
-      ? "本地离线向量 (potion-multilingual-128M)"
-      : "Local offline embeddings (potion-multilingual-128M)",
+    label: isZh ? "本地离线向量" : "Local offline embeddings",
     desc: isZh
-      ? "完全离线运行，零 API 费用；关闭时回退至下方远程向量接口。"
-      : "Runs offline with zero API cost; disable to use a remote provider below.",
+      ? "potion-multilingual-128M，零 API 费用"
+      : "potion-multilingual-128M, zero API cost",
     field: "local_embedding_enabled",
   });
   const localStatus = el(localRow.ctrl, "span", {
@@ -1374,8 +1370,8 @@ export function renderV21OcrEmbedTab(
   const vecRow = createRow(embSec, {
     label: isZh ? "向量提供方" : "Vector provider",
     desc: isZh
-      ? "选择本地 ONNX 引擎、OpenAI 兼容接口或自定义 HTTP 直连。"
-      : "Choose local ONNX, OpenAI-compatible API, or custom HTTP requests.",
+      ? "本地 ONNX、OpenAI 兼容或 HTTP"
+      : "Local ONNX, OpenAI compat, or HTTP",
     field: "vector_db_provider_type",
   });
   const vecStatus = el(vecRow.ctrl, "span", { cls: "pf-set-inline-status" });
@@ -1425,10 +1421,8 @@ export function renderV21OcrEmbedTab(
   // Conditional remote embedding fields (HIDDEN when onnx_local is active!)
   if (curVecProv !== "onnx_local") {
     const baseRow = createRow(embSec, {
-      label: isZh ? "API Base URL" : "API Base URL",
-      desc: isZh
-        ? "支持快速填入 SiliconFlow、OpenAI 或本地 Ollama。"
-        : "Use quick presets for SiliconFlow, OpenAI, or local Ollama.",
+      label: "API Base URL",
+      desc: isZh ? "支持一键填入常用预设" : "Quick presets available below",
       stacked: true,
       field: "vector_db_api_base",
       testId: "v21-embed-remote-base-row",
@@ -1466,9 +1460,7 @@ export function renderV21OcrEmbedTab(
 
     const modelRow = createRow(embSec, {
       label: isZh ? "向量模型" : "Embedding model",
-      desc: isZh
-        ? "更换模型后请点击下方「重建索引」。"
-        : "Rebuild the vector index below after changing models.",
+      desc: isZh ? "更换后需重建索引" : "Rebuild index after switching",
       field: "vector_db_api_model",
       testId: "v21-embed-remote-model-row",
     });
@@ -1539,10 +1531,8 @@ export function renderV21OcrEmbedTab(
     });
     const dimBody = el(dimDisc, "div", { cls: "pf-set-disclosure-body" });
     const dimRow = createRow(dimBody, {
-      label: "vector_db_dimensions",
-      desc: isZh
-        ? "留空由模型自动返回。"
-        : "Leave blank to use the model default.",
+      label: isZh ? "向量维度" : "Vector dimensions",
+      desc: isZh ? "留空自动检测" : "Leave blank for auto",
       field: "vector_db_dimensions",
     });
     const dimInput = el(dimRow.ctrl, "input", {
@@ -1571,9 +1561,7 @@ export function renderV21OcrEmbedTab(
     renderKeyringSecretRow(embSec, host, {
       kind: "embedding",
       label: isZh ? "Embedding API 密钥" : "Embedding API Key",
-      desc: isZh
-        ? "仅保存至系统密钥链（auth set embedding）。"
-        : "Saved in OS keyring (auth set embedding).",
+      desc: isZh ? "存入系统密钥链" : "Stored in OS keyring",
       configuredFlag: "_vector_db_configured",
       placeholderUnset: "sk-...",
       testIdPrefix: "v21-embed-key",
@@ -1612,9 +1600,7 @@ export function renderV21OcrEmbedTab(
   // Real index count + rebuild action row
   const idxRow = createRow(embSec, {
     label: isZh ? "向量索引状态" : "Vector index",
-    desc: isZh
-      ? "实时读取本地索引条数；更换模型后可一键重建。"
-      : "Live index count; rebuild safely after switching embedding models.",
+    desc: isZh ? "当前索引条目数" : "Current indexed entries",
     testId: "v21-embed-index-row",
   });
   const idxStatus = el(idxRow.ctrl, "span", {
@@ -1729,15 +1715,15 @@ export function renderV21ReadingTransTab(
   // ── Section 1: PDF Viewer preferences ──
   const pdfSec = createSection(
     panel,
-    isZh ? "PDF 阅读偏好" : "PDF Viewer Preferences",
+    isZh ? "PDF 阅读" : "PDF Reader",
     "v21-pdf-prefs-section"
   );
 
   const darkRow = createRow(pdfSec, {
-    label: isZh ? "默认启用 Oklab 暗色阅读" : "Default Oklab dark mode",
+    label: isZh ? "默认 Oklab 暗色阅读" : "Default Oklab dark mode",
     desc: isZh
-      ? "深色模式下智能反转纸面背景，同时保护彩图与 MRI 不失真。"
-      : "Inverts paper background in dark mode while preserving color figures.",
+      ? "反转纸面背景，保留彩图与 MRI"
+      : "Darkens paper while preserving figures",
     field: "pdf_dark_mode_default",
   });
   const darkToggle = el(darkRow.ctrl, "input", {
@@ -1758,9 +1744,7 @@ export function renderV21ReadingTransTab(
 
   const hlRow = createRow(pdfSec, {
     label: isZh ? "默认高亮色" : "Default highlight color",
-    desc: isZh
-      ? "新建批注与页旁 Margin Rail 的初始语义色。"
-      : "Initial color for new highlights and Margin Rail cards.",
+    desc: isZh ? "新建批注的初始色" : "Initial color for new highlights",
     field: "pdf_default_highlight_color",
   });
   const swatches = el(hlRow.ctrl, "div", { cls: "pf-set-swatches" });
@@ -1796,15 +1780,14 @@ export function renderV21ReadingTransTab(
   // ── Section 2: Translation (PaperForge-trans) ──
   const trSec = createSection(
     panel,
-    isZh ? "双语翻译 (PaperForge-trans)" : "Translation (PaperForge-trans)",
-    "v21-trans-section"
+    isZh ? "双语翻译" : "Translation",
+    "v21-trans-section",
+    "PaperForge-trans"
   );
 
   const trStatusRow = createRow(trSec, {
-    label: isZh ? "paperforge-trans 伴生组件" : "paperforge-trans companion",
-    desc: isZh
-      ? "生成 trans-layout.json，支持四视图 0 ms 零重载切换。"
-      : "Builds trans-layout.json for 0 ms switching across 4 reading modes.",
+    label: isZh ? "翻译伴生组件" : "Translation companion",
+    desc: isZh ? "四视图 0 ms 切换" : "0 ms 4-mode layout cache",
     testId: "v21-trans-status-row",
   });
   const trStatusSlot = el(trStatusRow.ctrl, "span", {
@@ -1836,9 +1819,7 @@ export function renderV21ReadingTransTab(
           : "original";
   const viewRow = createRow(trSec, {
     label: isZh ? "默认翻译视图" : "Default translation view",
-    desc: isZh
-      ? "对应 trans_default_view：打开 PDF 时的初始排版模式。"
-      : "Maps to trans_default_view when opening a paper.",
+    desc: isZh ? "打开论文时的初始模式" : "Initial mode when opening a paper",
     field: "trans_default_view",
   });
   const viewStatus = el(viewRow.ctrl, "span", { cls: "pf-set-inline-status" });
@@ -1868,9 +1849,7 @@ export function renderV21ReadingTransTab(
   // trans_target_lang
   const langRow = createRow(trSec, {
     label: isZh ? "目标翻译语言" : "Target language",
-    desc: isZh
-      ? "对应 trans_target_lang，支持常用语言或自定义 ISO 代码。"
-      : "Maps to trans_target_lang (preset or custom ISO code).",
+    desc: isZh ? "常用语言或自定义 ISO 代码" : "Preset or custom ISO code",
     field: "trans_target_lang",
   });
   const curLang = readStringSetting(s, "trans_target_lang", "zh");
@@ -1928,23 +1907,20 @@ export function renderV21ReadingTransTab(
   renderKeyringSecretRow(trSec, host, {
     kind: "trans",
     label: isZh ? "翻译服务 API 密钥" : "Translation API Key",
-    desc: isZh
-      ? "仅保存至系统密钥链（auth set trans），供 paperforge-trans 读取。"
-      : "Stored in OS keyring (auth set trans) for paperforge-trans.",
+    desc: isZh ? "存入系统密钥链" : "Stored in OS keyring",
     configuredFlag: "_trans_configured",
     placeholderUnset: "sk-...",
     testIdPrefix: "v21-trans-key",
   });
 
   // ── Section 3: Existing Appearance Controls (theme / density / glass / motion) ──
-  const appDisc = el(panel, "details", {
+  const appSec = createSection(panel, isZh ? "界面与外观" : "Appearance");
+  const appDisc = el(appSec, "details", {
     cls: "pf-set-disclosure",
     attr: { open: "true", "data-pf-testid": "v21-appearance-disclosure" },
   });
   el(appDisc, "summary", {
-    text: isZh
-      ? "界面主题、密度与 Liquid Glass"
-      : "Theme, density & Liquid Glass",
+    text: isZh ? "主题、密度与 Liquid Glass" : "Theme, density & Liquid Glass",
   });
   const appBody = el(appDisc, "div", { cls: "pf-set-disclosure-body" });
   host.renderAppearanceBody(appBody);
@@ -1964,17 +1940,14 @@ export function renderV21FetchTab(
 
   const sec = createSection(
     panel,
-    isZh
-      ? "Chrome 文献抓取 (Paperforge-fetch)"
-      : "Chrome Paper Fetching (Paperforge-fetch)",
-    "v21-fetch-section"
+    isZh ? "Chrome 文献抓取" : "Chrome Paper Fetching",
+    "v21-fetch-section",
+    "Paperforge-fetch"
   );
 
   const stRow = createRow(sec, {
     label: isZh ? "伴生组件与 Chrome 会话" : "Companion & Chrome session",
-    desc: isZh
-      ? "复用独立 Chrome 机构会话与 Cookie；不包含 Obsidian Web Viewer。"
-      : "Reuses isolated Chrome institutional session; no Obsidian Web Viewer.",
+    desc: isZh ? "复用独立 Chrome 机构会话" : "Reuses isolated Chrome session",
     testId: "v21-fetch-status-row",
   });
   const stSlot = el(stRow.ctrl, "span", {
@@ -2006,10 +1979,8 @@ export function renderV21FetchTab(
 
   // fetch_default_collection
   const colRow = createRow(sec, {
-    label: isZh ? "默认写回 Zotero 集合" : "Default Zotero collection",
-    desc: isZh
-      ? "对应 fetch_default_collection；留空时使用 Inbox 或当前活跃集合。"
-      : "Maps to fetch_default_collection; blank uses active domain or Inbox.",
+    label: isZh ? "默认写回集合" : "Default Zotero collection",
+    desc: isZh ? "留空时写入 Inbox" : "Defaults to Inbox when blank",
     field: "fetch_default_collection",
   });
   const colSelect = el(colRow.ctrl, "select", {
@@ -2073,10 +2044,8 @@ export function renderV21FetchTab(
 
   // fetch_unpaywall_email
   const emailRow = createRow(sec, {
-    label: isZh ? "Unpaywall 联系邮箱" : "Unpaywall email",
-    desc: isZh
-      ? "对应 fetch_unpaywall_email（UNPAYWALL_EMAIL），用于开放获取解析。"
-      : "Maps to fetch_unpaywall_email (UNPAYWALL_EMAIL) for OA lookup.",
+    label: isZh ? "Unpaywall 邮箱" : "Unpaywall email",
+    desc: isZh ? "用于开放获取 PDF 解析" : "Used for OA PDF lookup",
     field: "fetch_unpaywall_email",
   });
   const emailInput = el(emailRow.ctrl, "input", {
@@ -2136,25 +2105,10 @@ export function renderV21KernelStorageTab(
     "v21-vault-dirs-section"
   );
   for (const [key, labelZh, labelEn, fallback] of [
-    [
-      "system_dir",
-      "系统目录 (system_dir)",
-      "System directory (system_dir)",
-      ".paperforge",
-    ],
-    [
-      "resources_dir",
-      "资源目录 (resources_dir)",
-      "Resources directory (resources_dir)",
-      "Resources",
-    ],
-    [
-      "literature_dir",
-      "文献目录 (literature_dir)",
-      "Literature directory (literature_dir)",
-      "Literature",
-    ],
-    ["base_dir", "Base 目录 (base_dir)", "Base directory (base_dir)", "Bases"],
+    ["system_dir", "系统目录", "System directory", ".paperforge"],
+    ["resources_dir", "资源目录", "Resources directory", "Resources"],
+    ["literature_dir", "文献目录", "Literature directory", "Literature"],
+    ["base_dir", "Base 目录", "Base directory", "Bases"],
   ] as const) {
     const row = createRow(dirSec, {
       label: isZh ? labelZh : labelEn,
@@ -2187,9 +2141,7 @@ export function renderV21KernelStorageTab(
   );
   const agRow = createRow(agSec, {
     label: isZh ? "默认 Agent 平台" : "Agent platform",
-    desc: isZh
-      ? "选择 MCP 与 Skills 自动部署的目标工具。"
-      : "Target client for MCP registration and Skill deployment.",
+    desc: isZh ? "MCP 与 Skills 目标工具" : "Target client for MCP & Skills",
     field: "agent_platform",
   });
   const agSelect = el(agRow.ctrl, "select", {
@@ -2220,9 +2172,7 @@ export function renderV21KernelStorageTab(
 
   const mcpRow = createRow(agSec, {
     label: isZh ? "MCP 服务注册" : "MCP server registration",
-    desc: isZh
-      ? "一键为当前 Agent 平台写入或更新 PaperForge MCP 配置。"
-      : "Write or refresh PaperForge MCP configuration for the selected agent.",
+    desc: isZh ? "写入或更新当前平台 MCP 配置" : "Write or refresh MCP config",
   });
   const mcpStatus = el(mcpRow.ctrl, "span", { cls: "pf-set-inline-status" });
   const mcpBtn = el(mcpRow.ctrl, "button", {
@@ -2268,8 +2218,8 @@ export function renderV21KernelStorageTab(
   const compactRow = createRow(stSec, {
     label: isZh ? "数据库与缓存压缩" : "Compact storage & database",
     desc: isZh
-      ? "回收 SQLite 空闲页并清理无引用临时文件（不影响笔记与批注）。"
-      : "Reclaim SQLite free pages and orphan temp files safely.",
+      ? "回收 SQLite 空闲页，不影响笔记"
+      : "Reclaim SQLite free pages safely",
   });
   const compactStatus = el(compactRow.ctrl, "span", {
     cls: "pf-set-inline-status",
@@ -2341,9 +2291,7 @@ export function renderV21KernelStorageTab(
   );
   const verRow = createRow(verSec, {
     label: `PaperForge v${host.version}`,
-    desc: isZh
-      ? "导出脱敏诊断信息用于排查问题（不包含 API Key）。"
-      : "Copy a redacted diagnostic snapshot (never includes API keys).",
+    desc: isZh ? "导出脱敏诊断信息" : "Copy redacted diagnostics",
   });
   if (host.hasPendingUpgrade?.() && host.openUpgradeModal) {
     const upgBtn = el(verRow.ctrl, "button", {
