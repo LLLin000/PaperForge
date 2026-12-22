@@ -45,11 +45,7 @@ export const V21_TAB_IDS: readonly string[] = V21_SETTINGS_TABS.map(
 export type OcrProviderId = "paddleocr" | "mineru" | "native_pdf";
 export type MineruOcrModeId = "auto" | "txt" | "ocr";
 export type VectorProviderTypeId = "onnx_local" | "openai_sdk" | "requests";
-export type TransDefaultViewId =
-  | "original"
-  | "overlay"
-  | "bilingual"
-  | "side_by_side";
+export type TransDefaultViewId = "original" | "translated" | "side_by_side";
 export type ZoteroSourceModeId = "sqlite" | "bbt";
 export type DomainModeId = "per_collection" | "unified";
 export type JournalMetricsModeId = "auto" | "easyscholar" | "local_only";
@@ -1803,7 +1799,9 @@ export function renderV21ReadingTransTab(
 
   const trStatusRow = createRow(trSec, {
     label: isZh ? "翻译伴生组件" : "Translation companion",
-    desc: isZh ? "四视图 0 ms 切换" : "0 ms 4-mode layout cache",
+    desc: isZh
+      ? "PaperForge-trans 原位排版 · 0 ms 切换"
+      : "PaperForge-trans native PDF typesetting · 0 ms flip",
     testId: "v21-trans-status-row",
   });
   const trStatusSlot = el(trStatusRow.ctrl, "span", {
@@ -1823,16 +1821,16 @@ export function renderV21ReadingTransTab(
     }
   });
 
-  // trans_default_view
+  // trans_default_view (normalize legacy overlay/bilingual -> translated)
   const viewRaw = readStringSetting(s, "trans_default_view", "original");
   const curView: TransDefaultViewId =
-    viewRaw === "overlay"
-      ? "overlay"
-      : viewRaw === "bilingual"
-        ? "bilingual"
-        : viewRaw === "side_by_side"
-          ? "side_by_side"
-          : "original";
+    viewRaw === "side_by_side"
+      ? "side_by_side"
+      : viewRaw === "translated" ||
+          viewRaw === "overlay" ||
+          viewRaw === "bilingual"
+        ? "translated"
+        : "original";
   const viewRow = createRow(trSec, {
     label: isZh ? "默认翻译视图" : "Default translation view",
     desc: isZh ? "打开论文时的初始模式" : "Initial mode when opening a paper",
@@ -1843,9 +1841,8 @@ export function renderV21ReadingTransTab(
     viewRow.ctrl,
     [
       { value: "original", label: isZh ? "原文" : "Original" },
-      { value: "overlay", label: isZh ? "原位覆盖" : "Overlay" },
-      { value: "bilingual", label: isZh ? "沉浸双语" : "Bilingual" },
-      { value: "side_by_side", label: isZh ? "同步并排" : "Side-by-side" },
+      { value: "translated", label: isZh ? "原位译文" : "Translated" },
+      { value: "side_by_side", label: isZh ? "对照并排" : "Side-by-Side" },
     ],
     curView,
     (next) => {

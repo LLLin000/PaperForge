@@ -598,6 +598,29 @@ export interface NativeTransLayoutDto {
   [key: string]: unknown;
 }
 
+export interface NativeTransPdfOptions {
+  paperKey: string;
+  pdfPath?: string;
+  targetLang?: string;
+  sourceLang?: string;
+  force?: boolean;
+  provider?: string;
+  baseUrl?: string;
+  model?: string;
+  vault?: string;
+  timeoutMs?: number;
+}
+
+export interface NativeTransPdfDto {
+  cached: boolean;
+  paper_key: string;
+  target_lang: string;
+  pdf_path: string;
+  size_bytes: number;
+  elapsed_ms?: number;
+  [key: string]: unknown;
+}
+
 export interface NativeFetchStatusDto {
   available: boolean;
   program?: string | null;
@@ -6061,6 +6084,83 @@ export class PaperForgeClient {
         cache_path:
           typeof data.cache_path === "string" ? data.cache_path : undefined,
         layout: layoutRaw,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Resolve or generate a publication-grade translated PDF via `native.trans.pdf`
+   * (backed by `paperforge-trans translate`). Returns cached PDFs in <1ms.
+   */
+  async nativeTransPdf(
+    opts: NativeTransPdfOptions
+  ): Promise<NativeTransPdfDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const cleanKey = String(opts?.paperKey ?? "").trim();
+    if (!cleanKey) return null;
+    const transportVault =
+      typeof this._transport.getVaultPath === "function"
+        ? String(this._transport.getVaultPath() ?? "").trim()
+        : "";
+    const resolvedVault =
+      opts.vault?.trim() || this._vaultPath || transportVault;
+    const payload: Record<string, unknown> = {
+      op: "native.trans.pdf",
+      paper_key: cleanKey,
+    };
+    if (resolvedVault) payload.vault = resolvedVault;
+    if (opts.pdfPath && opts.pdfPath.trim()) {
+      payload.pdf_path = opts.pdfPath.trim();
+    }
+    if (opts.targetLang && opts.targetLang.trim()) {
+      payload.target_lang = opts.targetLang.trim();
+    }
+    if (opts.sourceLang && opts.sourceLang.trim()) {
+      payload.source_lang = opts.sourceLang.trim();
+    }
+    if (typeof opts.force === "boolean") {
+      payload.force = opts.force;
+    }
+    if (opts.provider && opts.provider.trim()) {
+      payload.provider = opts.provider.trim();
+    }
+    if (opts.baseUrl && opts.baseUrl.trim()) {
+      payload.base_url = opts.baseUrl.trim();
+    }
+    if (opts.model && opts.model.trim()) {
+      payload.model = opts.model.trim();
+    }
+    try {
+      const raw = await this._transport.rpc(payload, opts.timeoutMs ?? 600000);
+      const data = unwrapNativeRpcObject(raw);
+      if (!data) return null;
+      const pdfPath =
+        typeof data.pdf_path === "string" ? data.pdf_path.trim() : "";
+      if (!pdfPath) return null;
+      return {
+        ...data,
+        cached: data.cached === true,
+        paper_key:
+          typeof data.paper_key === "string" && data.paper_key
+            ? data.paper_key
+            : cleanKey,
+        target_lang:
+          typeof data.target_lang === "string" && data.target_lang
+            ? data.target_lang
+            : opts.targetLang?.trim() || "zh",
+        pdf_path: pdfPath,
+        size_bytes:
+          typeof data.size_bytes === "number" &&
+          Number.isFinite(data.size_bytes)
+            ? data.size_bytes
+            : 0,
+        elapsed_ms:
+          typeof data.elapsed_ms === "number" &&
+          Number.isFinite(data.elapsed_ms)
+            ? data.elapsed_ms
+            : undefined,
       };
     } catch {
       return null;

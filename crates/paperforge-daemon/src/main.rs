@@ -902,6 +902,10 @@ fn dispatch_request(
             let payload = tool_bridges::TransBridge::handle_layout(vault_path.as_deref(), req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
+        "native.trans.pdf" => {
+            let payload = tool_bridges::TransBridge::handle_pdf(vault_path.as_deref(), req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
         "native.fetch.status" => {
             let payload = tool_bridges::FetchBridge::status();
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);

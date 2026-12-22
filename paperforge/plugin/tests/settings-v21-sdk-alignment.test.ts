@@ -426,7 +426,7 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     });
   });
 
-  it("Reading & Trans tab binds trans_default_view, trans_target_lang, PDF prefs, and trans keyring key", async () => {
+  it("Reading & Trans tab binds 3-mode trans_default_view, normalizes legacy values, and binds trans prefs", async () => {
     const { tab, root, client } = makeHarness({
       settings: {
         trans_default_view: "overlay",
@@ -442,15 +442,44 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     expect(
       root.querySelector('[data-pf-testid="v21-highlight-swatch-yellow"]')
     ).not.toBeNull();
-    expect(
-      root.querySelector('[data-pf-testid="v21-trans-default-view"]')
-    ).not.toBeNull();
+    const viewSeg = root.querySelector(
+      '[data-pf-testid="v21-trans-default-view"]'
+    )!;
+    const viewBtns = Array.from(viewSeg.querySelectorAll("button"));
+    expect(viewBtns.map((b) => b.textContent)).toEqual([
+      "原文",
+      "原位译文",
+      "对照并排",
+    ]);
+    expect(viewBtns[1].getAttribute("aria-pressed")).toBe("true");
+    expect(root.textContent).not.toContain("沉浸双语");
+    expect(root.textContent).toContain("PaperForge-trans 原位排版");
     expect(
       root.querySelector('[data-pf-testid="v21-trans-target-lang-select"]')
     ).not.toBeNull();
     expect(
       root.querySelector('[data-pf-testid="v21-trans-key-row"]')
     ).not.toBeNull();
+
+    // Legacy "bilingual" also normalizes cleanly to "translated"
+    const leg = makeHarness({ settings: { trans_default_view: "bilingual" } });
+    leg.tab.activeTab = "reading_trans";
+    leg.tab.display();
+    const legBtns = Array.from(
+      leg.root.querySelectorAll(
+        '[data-pf-testid="v21-trans-default-view"] button'
+      )
+    );
+    expect(legBtns[1].getAttribute("aria-pressed")).toBe("true");
+
+    // Clicking "对照并排" persists "side_by_side"
+    viewBtns[2].click();
+    await vi.waitFor(() => {
+      expect(client.configSet).toHaveBeenCalledWith(
+        "trans_default_view",
+        "side_by_side"
+      );
+    });
 
     await vi.waitFor(() => {
       expect(
@@ -627,6 +656,105 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     expect(
       agRow.querySelector(".pf-set-row-ctrl .pf-set-inline-status")
     ).toBeNull();
+  });
+
+  it("R4 cold relaunch: display() renders topbar even when presence throws, settings are pending, or activeTab is unknown", () => {
+    const h1 = makeHarness();
+    (h1.plugin as { refreshAgentPresence?: () => void }).refreshAgentPresence =
+      () => {
+        throw new Error("cold boot race");
+      };
+    h1.tab.activeTab = "legacy-unknown-tab";
+    h1.tab.display();
+    expect(
+      h1.root.querySelector('[data-pf-testid="v21-settings-topbar"]')
+    ).not.toBeNull();
+    expect(
+      h1.root.querySelector('[data-pf-testid="v21-panel-overview"]')
+    ).not.toBeNull();
+    expect(
+      (h1.tab as unknown as { _displayInProgress: boolean })._displayInProgress
+    ).toBe(false);
+
+    const h2 = makeHarness();
+    (h2.plugin as { settings: unknown }).settings = undefined;
+    h2.tab.display();
+    expect(
+      h2.root.querySelector('[data-pf-testid="v21-settings-topbar"]')
+    ).not.toBeNull();
+  });
+
+  it("Express Setup shows Rust-native zero-Python copy when native kernel is ready", async () => {
+    const ptrSpy = vi
+      .spyOn(managedRuntime, "readRuntimePointer")
+      .mockReturnValue(null);
+    try {
+      const { tab, root } = makeHarness({
+        settings: {
+          _setup_complete: false,
+          zotero_data_dir: "D:/zotero",
+          zotero_selected_collections: ["CERV1234"],
+        },
+        client: {
+          zoteroDetect: vi.fn(async () => ({
+            found: true,
+            zotero_dir: "D:/zotero",
+            total_papers: 42,
+            collections: [
+              {
+                key: "CERV1234",
+                name: "宫颈癌",
+                item_count: 42,
+                top_level: true,
+              },
+            ],
+          })),
+        },
+      });
+      (tab as unknown as { _kernelStateCache: unknown })._kernelStateCache = {
+        engine_capabilities: {
+          daemon: { available: true, version: "2.1.0" },
+          python_optional: { available: false, required: false },
+        },
+      };
+      (tab as unknown as { _zoteroDetectRan: boolean })._zoteroDetectRan = true;
+      (tab as unknown as { _zoteroDetectData: unknown })._zoteroDetectData = {
+        found: true,
+        zotero_dir: "D:/zotero",
+        total_papers: 42,
+        collections: [
+          { key: "CERV1234", name: "宫颈癌", item_count: 42, top_level: true },
+        ],
+      };
+      tab.display();
+      const text = root.textContent ?? "";
+      expect(text).toContain("Rust 本地内核已就绪（零 Python）");
+      expect(text).toContain("立即导入已选 1 个集合");
+      expect(text).not.toContain("无需手动装 Python");
+      expect(text).not.toContain("安装引擎并导入");
+    } finally {
+      ptrSpy.mockRestore();
+    }
+  });
+
+  it("Express Setup & dual-PDF translation CSS use scoped selectors and 0 !important", () => {
+    const cssPath = path.resolve(__dirname, "../styles.css");
+    const css = fs.readFileSync(cssPath, "utf-8");
+    for (const sel of [
+      ".pf-setup-journey button.pf-express-ai-head-btn",
+      ".pf-setup-journey button.pf-express-ai-tab",
+      ".pf-setup-journey button.pf-express-preset-chip",
+      ".pf-setup-journey button.pf-secret-eye-btn",
+      ".pf-trans-pdf-canvas",
+      ".pf-trans-sbs-pane",
+      ".pf-trans-sbs-scroll",
+      ".pf-trans-sbs-page-wrap",
+      ".pf-trans-sbs-canvas",
+      ".pf-trans-status-pill",
+    ]) {
+      expect(css).toContain(sel);
+    }
+    expect(css).not.toMatch(/!important/i);
   });
 
   it("QA S3: zero-Python Rust mode Overview reflects live kernel.state without engine_not_installed or detection_failed", async () => {

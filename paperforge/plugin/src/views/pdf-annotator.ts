@@ -12,8 +12,11 @@ import {
 import {
   LIVE_TRANS_MODES,
   PdfLiveTranslationController,
+  normalizeLiveTransMode,
+  readLocalPdfBytes,
   type LiveTransMode,
-  type TransLayoutClient,
+  type TransPdfClient,
+  type TransPdfDocumentLike,
 } from "./pdf-live-translation";
 
 function escapeAnnIdForSelector(id: string): string {
@@ -413,10 +416,17 @@ export class PaperForgePdfView extends ItemView {
   private _sidebarUserToggled = false;
   private _sidebarTab: SidebarTab = "annotations";
   private _liveTrans = new PdfLiveTranslationController({
+    isZh: t("nav_close") === "关闭",
     onModeChange: (mode, prevMode) => {
       this._handleLiveTransModeChanged(mode, prevMode);
     },
+    onCanvasRendered: (canvas) => {
+      if (this._readingTheme === "dark") {
+        applyOklabDarkModeToCanvas(canvas);
+      }
+    },
   });
+  private _pdfJsLib: Awaited<ReturnType<typeof loadPdfJs>> | null = null;
   private _transModeBtns = new Map<LiveTransMode, HTMLButtonElement>();
   private _sideBySidePaneEl: HTMLElement | null = null;
   private _altRevealCleanup: (() => void) | null = null;
@@ -883,6 +893,24 @@ export class PaperForgePdfView extends ItemView {
     }
     if (needsRerender && this._doc) {
       this._scheduleVisibleRender(true);
+    }
+    for (const canvas of Array.from(
+      this.contentEl?.querySelectorAll<HTMLCanvasElement>(
+        ".pf-trans-pdf-canvas, .pf-trans-sbs-canvas"
+      ) ?? []
+    )) {
+      if (isDark) {
+        if (
+          canvas.dataset.pfDarkMode !== "oklab" &&
+          canvas.dataset.pfDarkMode !== "preserved"
+        ) {
+          applyOklabDarkModeToCanvas(canvas);
+        }
+      } else if (canvas.dataset.pfDarkMode === "oklab") {
+        delete canvas.dataset.pfDarkMode;
+        this._liveTrans.invalidateRenderedCanvases([this._currentPage]);
+        break;
+      }
     }
   }
 
@@ -1777,6 +1805,7 @@ export class PaperForgePdfView extends ItemView {
         throw (loaded as { __loadError: unknown }).__loadError;
       }
       const pdfjsLib = loaded as Awaited<ReturnType<typeof loadPdfJs>>;
+      this._pdfJsLib = pdfjsLib;
       const task = pdfjsLib.getDocument(resourceUrl);
       this._doc = (await task.promise) as PdfDocumentLike;
     } catch (err) {
@@ -1793,16 +1822,19 @@ export class PaperForgePdfView extends ItemView {
     loading.remove();
     this._buildChrome();
     await this._mountPages();
-    this._liveTrans.setPaper(this._state.paperKey);
-    this._liveTrans.setPageSizes(this._pageBaseSizes);
+    this._liveTrans.setPaper(
+      this._state.paperKey,
+      this._resolveTransTargetLang(),
+      this._ctx?.pdf_abs_path || undefined
+    );
     this._liveTrans.attachContainers(
       this.contentEl,
       this._pageEls,
-      this._sideBySidePaneEl
+      this._sideBySidePaneEl,
+      this._scrollEl
     );
     if (this._liveTrans.getMode() !== "original") {
-      this._liveTrans.projectAll(true);
-      void this._prefetchLiveTransPages();
+      void this._loadLiveTransPdf();
     }
     this._altRevealCleanup?.();
     this._altRevealCleanup = this._liveTrans.attachAltKeyListeners(
@@ -2011,31 +2043,34 @@ export class PaperForgePdfView extends ItemView {
     // Right: Live Bilingual 4-Mode Switch + Reading Theme + Apple Preview Split Highlight + Markup + AI Layer + Note Split + Search
     const rightGroup = toolbar.createDiv({ cls: "pf-pdf-toolbar-right" });
 
-    // 2.1.0: Slim 0 ms 4-mode Live Bilingual Segmented Toggle
+    // 2.1.0+: Clean 3-mode Publication-Grade Translated PDF Switch (原文 | 译文 | 并排)
     const transToggle = rightGroup.createDiv({
       cls: "pf-trans-mode-toggle",
       attr: {
         "data-pf-testid": "pdf-trans-mode-toggle",
         role: "tablist",
-        "aria-label": lbl("双语阅读模式", "Bilingual reading mode"),
+        "aria-label": lbl("译文阅读模式", "Translation reading mode"),
       },
     });
     this._transModeBtns.clear();
     const isZhToolbar = t("nav_close") === "关闭";
     for (const m of LIVE_TRANS_MODES) {
+      const tooltip = isZhToolbar ? m.tooltipZh : m.tooltipEn;
       const btn = transToggle.createEl("button", {
         cls: `pf-trans-mode-btn${this._liveTrans.getMode() === m.id ? " is-active" : ""}`,
         type: "button",
-        text: isZhToolbar ? m.labelZh : m.labelEn,
         attr: {
           "data-pf-testid": `pdf-trans-mode-${m.id}`,
+          "data-mode": m.id,
           "data-trans-mode": m.id,
           role: "tab",
           "aria-selected":
             this._liveTrans.getMode() === m.id ? "true" : "false",
-          title: isZhToolbar ? m.labelZh : m.labelEn,
+          "aria-label": tooltip,
+          title: tooltip,
         },
       });
+      setPfIcon(btn, m.icon, 14);
       btn.addEventListener("click", () => {
         this.setLiveTransMode(m.id);
       });
@@ -2801,18 +2836,30 @@ export class PaperForgePdfView extends ItemView {
     return this._liveTrans;
   }
 
-  public setLiveTransMode(mode: LiveTransMode): void {
-    this._liveTrans.setPaper(this._state.paperKey);
-    this._liveTrans.setPageSizes(this._pageBaseSizes);
+  private _resolveTransTargetLang(): string {
+    const raw = (
+      this.plugin as unknown as { settings?: { trans_target_lang?: string } }
+    )?.settings?.trans_target_lang;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : "zh";
+  }
+
+  public setLiveTransMode(mode: LiveTransMode | string): void {
+    const normalized = normalizeLiveTransMode(mode);
+    this._liveTrans.setPaper(
+      this._state.paperKey,
+      this._resolveTransTargetLang(),
+      this._ctx?.pdf_abs_path || undefined
+    );
     this._liveTrans.attachContainers(
       this.contentEl,
       this._pageEls,
-      this._sideBySidePaneEl
+      this._sideBySidePaneEl,
+      this._scrollEl
     );
-    this._liveTrans.setMode(mode);
+    this._liveTrans.setMode(normalized);
     this._syncTransModeButtons();
-    if (mode !== "original") {
-      void this._prefetchLiveTransPages();
+    if (normalized !== "original") {
+      void this._loadLiveTransPdf();
     }
   }
 
@@ -2848,16 +2895,47 @@ export class PaperForgePdfView extends ItemView {
     this._emitReaderStateToCompanion();
   }
 
-  private _prefetchLiveTransPages(): Promise<number[]> {
-    const total = Math.max(
-      1,
-      this._doc?.numPages || this._ctx?.page_count || 1
-    );
-    const client = this.plugin?.getClient?.() as TransLayoutClient | undefined;
-    return this._liveTrans.ensurePagesLoaded(
-      client,
+  private async _loadLiveTransPdf(): Promise<boolean> {
+    if (!this._state.paperKey || this._liveTrans.getMode() === "original") {
+      return false;
+    }
+    const client = this.plugin?.getClient?.() as TransPdfClient | undefined;
+    return this._liveTrans.ensureLoadedAndRender(
+      async ({ paperKey, pdfPath, targetLang }) => {
+        if (!client?.nativeTransPdf) return null;
+        const res = await client.nativeTransPdf({
+          paperKey,
+          pdfPath,
+          targetLang,
+        });
+        const resolvedPath = res?.pdf_path?.trim();
+        if (!resolvedPath) return null;
+
+        let pdfjsLib = this._pdfJsLib;
+        if (!pdfjsLib) {
+          try {
+            pdfjsLib = await loadPdfJs();
+            this._pdfJsLib = pdfjsLib;
+          } catch {
+            return null;
+          }
+        }
+        if (!pdfjsLib) return null;
+
+        const bytes = await readLocalPdfBytes(
+          resolvedPath,
+          this.app?.vault?.adapter as unknown as {
+            readBinary?: (p: string) => Promise<ArrayBuffer>;
+          }
+        );
+        if (!bytes || bytes.byteLength === 0) return null;
+
+        const doc = (await pdfjsLib.getDocument({ data: bytes })
+          .promise) as unknown as TransPdfDocumentLike;
+        return { pdfPath: resolvedPath, doc };
+      },
       [this._currentPage],
-      total
+      this._scale
     );
   }
 
@@ -3629,7 +3707,7 @@ export class PaperForgePdfView extends ItemView {
       this._updateReadingProgress();
       this._highlightActiveThumb();
       if (this._liveTrans.getMode() !== "original") {
-        void this._prefetchLiveTransPages();
+        void this._loadLiveTransPdf();
       }
     }
     return primaryPage;
@@ -3922,6 +4000,9 @@ export class PaperForgePdfView extends ItemView {
 
       this._renderedPages.add(pageNumber);
       this._pageRenderedScale.set(pageNumber, renderScale);
+      if (this._liveTrans.getMode() !== "original") {
+        this._liveTrans.syncPageRender(pageNumber, renderScale);
+      }
       this._evictDistantCanvases(this._currentPage || pageNumber);
       this._renderPageOverlays(pageNumber, pageEl);
       if (this._sidebarOpen && this._sidebarTab === "thumbs") {

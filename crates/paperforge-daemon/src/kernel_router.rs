@@ -295,6 +295,12 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "Cached-first live translation layout via `paperforge-trans` (`trans-layout.<lang>.json`).",
     },
     KernelRoute {
+        command: "native.trans.pdf",
+        tier: "companion",
+        requires_vault: true,
+        description: "Cached-first publication-grade translated PDF via `paperforge-trans translate` (`translated.<lang>.pdf`).",
+    },
+    KernelRoute {
         command: "native.fetch.status",
         tier: "companion",
         requires_vault: false,
@@ -914,6 +920,7 @@ mod tests {
         assert!(routes.iter().any(|r| r["command"] == "probe"));
         assert!(routes.iter().any(|r| r["command"] == "native.trans.status"));
         assert!(routes.iter().any(|r| r["command"] == "native.trans.layout"));
+        assert!(routes.iter().any(|r| r["command"] == "native.trans.pdf"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.status"));
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.run"));
 

@@ -24364,6 +24364,603 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   }
 }
 
+/* ── First-Run / Express Setup v2.1 Linear/macOS 4-Tier Visual Overhaul ── */
+
+.pf-setup-journey {
+  --pf-set-group-bg: rgba(20, 21, 26, 0.024);
+  --pf-set-group-border: rgba(20, 21, 26, 0.095);
+  --pf-set-divider: rgba(20, 21, 26, 0.075);
+  --pf-set-strip-bg: rgba(20, 21, 26, 0.036);
+  --pf-set-ctrl-bg: var(--pf-canvas, var(--background-primary, #ffffff));
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding-bottom: 16px;
+  color: var(--pf-text, var(--text-normal));
+  font-family:
+    "Inter", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui,
+    sans-serif;
+}
+
+.theme-dark .pf-setup-journey {
+  --pf-set-group-bg: rgba(255, 255, 255, 0.032);
+  --pf-set-group-border: rgba(255, 255, 255, 0.085);
+  --pf-set-divider: rgba(255, 255, 255, 0.07);
+  --pf-set-strip-bg: rgba(255, 255, 255, 0.04);
+  --pf-set-ctrl-bg: rgba(255, 255, 255, 0.045);
+}
+
+.pf-setup-journey .pf-express-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 6px 0 14px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--pf-set-divider);
+}
+
+.pf-setup-journey .pf-express-header-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pf-setup-journey .pf-express-brand-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+
+.pf-setup-journey .pf-set-brand-name {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-setup-journey .pf-set-brand-ver {
+  font-family: var(--pf-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--pf-text-faint, var(--text-muted));
+  font-variant-numeric: tabular-nums;
+  padding: 2px 7px;
+  border-radius: 9999px;
+  background: var(--pf-set-strip-bg);
+}
+
+.pf-setup-journey .pf-express-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-setup-journey .pf-setup-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--pf-text-faint, var(--text-muted));
+}
+
+/* 2×2 Capability Map — single-layer inset cards */
+.pf-setup-journey .pf-setup-cap-map {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.pf-setup-journey .pf-setup-cap-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--pf-set-group-border);
+  background: var(--pf-set-group-bg);
+}
+
+.pf-setup-journey .pf-setup-cap-icon {
+  background: var(--pf-set-strip-bg);
+  color: var(--pf-accent, #5b4bd6);
+}
+
+.pf-setup-journey .pf-setup-cap-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-setup-journey .pf-setup-cap-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--pf-text-faint, var(--text-muted));
+}
+
+.pf-setup-journey .pf-setup-byok-note {
+  margin: 0 0 12px;
+  padding: 0 2px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--pf-text-faint, var(--text-muted));
+  border: none;
+  background: transparent;
+}
+
+/* Step 1 & Step 2 sleek single-layer inset surfaces */
+.pf-setup-journey .pf-express-card {
+  padding: 15px 16px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--pf-set-group-border);
+  background: var(--pf-set-group-bg);
+  box-shadow: none;
+}
+
+.pf-setup-journey .pf-express-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.pf-setup-journey .pf-express-card-head strong {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.005em;
+  color: var(--pf-text, var(--text-normal));
+}
+
+.pf-setup-journey .pf-express-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 9999px;
+  background: var(--pf-accent, #5b4bd6);
+  color: var(--pf-accent-fg, #ffffff);
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.pf-setup-journey .pf-express-card-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--pf-text-faint, var(--text-muted));
+}
+
+.pf-setup-journey .pf-express-trust-chip {
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--pf-set-divider);
+  background: var(--pf-set-strip-bg);
+  color: var(--pf-text-faint, var(--text-muted));
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.pf-setup-journey .pf-express-default-summary {
+  margin: 6px 0 10px;
+  padding: 0 2px;
+  background: transparent;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-setup-journey .pf-express-rust-ready {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 5px 11px;
+  border-radius: 6px;
+  background: var(--pf-set-strip-bg);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-setup-journey .pf-express-rust-ready .pf-set-dot.is-ok {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--pf-success, #23784a);
+  flex-shrink: 0;
+}
+
+/* Zotero Scope Box — clean recessed grouped checklist, zero double heavy borders */
+.pf-setup-journey .pf-zotero-scope-box {
+  margin: 8px 0 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--pf-set-divider);
+  background: var(--pf-set-ctrl-bg);
+}
+
+.pf-setup-journey .pf-zotero-scope-head {
+  padding-bottom: 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--pf-set-divider);
+}
+
+.pf-setup-journey .pf-zotero-col-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  max-height: 210px;
+  overflow-y: auto;
+  padding: 0;
+  margin: 2px 0 6px;
+  border: none;
+  background: transparent;
+}
+
+.pf-setup-journey .pf-zotero-col-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--pf-text, var(--text-normal));
+  cursor: pointer;
+}
+
+.pf-setup-journey .pf-zotero-col-item + .pf-zotero-col-item {
+  border-top: 1px solid var(--pf-set-divider);
+  border-radius: 0;
+}
+
+.pf-setup-journey .pf-zotero-col-item:hover {
+  background: var(--pf-set-strip-bg);
+}
+
+.pf-setup-journey .pf-zotero-scope-all-toggle {
+  padding: 8px 12px 2px;
+  margin-top: 4px;
+  border-top: 1px solid var(--pf-set-divider);
+  font-size: 12px;
+  color: var(--pf-text-faint, var(--text-muted));
+}
+
+.pf-setup-journey .pf-express-customize-details {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--pf-set-divider);
+}
+
+.pf-setup-journey .pf-express-customize-details > summary {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-setup-journey .pf-express-customize-details > summary:hover {
+  color: var(--pf-text, var(--text-normal));
+}
+
+/* Inputs inside Express Setup match v2.1 30px height */
+.pf-setup-journey input.pf-setup-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-set-group-border);
+  background: var(--pf-set-ctrl-bg);
+  color: var(--pf-text, var(--text-normal));
+  font-size: 12.5px;
+  box-shadow: none;
+  box-sizing: border-box;
+}
+
+.pf-setup-journey input.pf-setup-input:focus {
+  outline: none;
+  border-color: var(--pf-accent, #5b4bd6);
+  box-shadow: none;
+}
+
+/* Systemic Obsidian <button> bleed fix for ALL Express Setup buttons (>= (0,2,1), zero bang-important) */
+.pf-setup-journey button.pf-express-ai-head-btn {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--pf-text, var(--text-normal));
+  cursor: pointer;
+  text-align: left;
+}
+
+.pf-setup-journey button.pf-express-ai-head-btn:hover,
+.pf-setup-journey button.pf-express-ai-head-btn:focus-visible {
+  background: transparent;
+  box-shadow: none;
+}
+
+.pf-setup-journey .pf-express-ai-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  margin-top: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-set-divider);
+  background: var(--pf-set-strip-bg);
+}
+
+.pf-setup-journey button.pf-express-ai-tab {
+  appearance: none;
+  height: 26px;
+  min-height: 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pf-setup-journey button.pf-express-ai-tab:hover,
+.pf-setup-journey button.pf-express-ai-tab:focus-visible {
+  color: var(--pf-text, var(--text-normal));
+  background: transparent;
+  box-shadow: none;
+}
+
+.pf-setup-journey button.pf-express-ai-tab.is-active {
+  background: var(--pf-set-ctrl-bg);
+  color: var(--pf-text, var(--text-normal));
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.pf-setup-journey .pf-express-ai-pane {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--pf-set-divider);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pf-setup-journey button.pf-express-preset-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  min-height: 0;
+  padding: 0 10px;
+  border-radius: 9999px;
+  border: 1px solid var(--pf-set-group-border);
+  background: var(--pf-set-ctrl-bg);
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pf-setup-journey button.pf-express-preset-chip:hover,
+.pf-setup-journey button.pf-express-preset-chip:focus-visible {
+  background: var(--pf-set-strip-bg);
+  color: var(--pf-text, var(--text-normal));
+  box-shadow: none;
+}
+
+.pf-setup-journey button.pf-express-preset-chip.is-active {
+  background: var(--pf-accent-soft, rgba(91, 75, 214, 0.1));
+  border-color: var(--pf-accent, #5b4bd6);
+  color: var(--pf-accent, #5b4bd6);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.pf-setup-journey button.pf-secret-eye-btn {
+  appearance: none;
+  height: 24px;
+  width: 24px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+}
+
+.pf-setup-journey button.pf-secret-eye-btn:hover,
+.pf-setup-journey button.pf-secret-eye-btn:focus-visible {
+  background: var(--pf-set-strip-bg);
+  color: var(--pf-text, var(--text-normal));
+  box-shadow: none;
+}
+
+.pf-setup-journey a.pf-express-help-link,
+.pf-setup-journey button.pf-express-help-link {
+  appearance: none;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12px;
+  color: var(--pf-accent, #5b4bd6);
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pf-setup-journey a.pf-express-help-link:hover,
+.pf-setup-journey button.pf-express-help-link:hover {
+  text-decoration: underline;
+  background: transparent;
+  box-shadow: none;
+}
+
+.pf-setup-journey button.pf-btn,
+.pf-setup-journey button.pf-action-btn,
+.pf-setup-journey .pf-zotero-scope-actions button.pf-btn {
+  appearance: none;
+  height: 30px;
+  min-height: 0;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--pf-set-group-border);
+  background: var(--pf-set-ctrl-bg);
+  color: var(--pf-text, var(--text-normal));
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: none;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pf-setup-journey button.pf-btn:hover:not(:disabled),
+.pf-setup-journey button.pf-action-btn:hover:not(:disabled),
+.pf-setup-journey button.pf-btn:focus-visible:not(:disabled),
+.pf-setup-journey button.pf-action-btn:focus-visible:not(:disabled) {
+  background: var(--pf-set-strip-bg);
+  border-color: var(--pf-border-strong, rgba(128, 128, 128, 0.35));
+  box-shadow: none;
+}
+
+.pf-setup-journey button.pf-btn-ghost,
+.pf-setup-journey button.pf-action-btn.pf-action-btn--ghost,
+.pf-setup-journey button.pf-action-btn.pf-btn-ghost,
+.pf-setup-journey .pf-zotero-scope-actions button.pf-btn.pf-btn-ghost {
+  border-color: var(--pf-set-divider);
+  background: transparent;
+  color: var(--pf-text-muted, var(--text-muted));
+  box-shadow: none;
+}
+
+.pf-setup-journey button.pf-btn-ghost:hover:not(:disabled),
+.pf-setup-journey
+  button.pf-action-btn.pf-action-btn--ghost:hover:not(:disabled),
+.pf-setup-journey button.pf-action-btn.pf-btn-ghost:hover:not(:disabled) {
+  color: var(--pf-text, var(--text-normal));
+  background: var(--pf-set-strip-bg);
+  box-shadow: none;
+}
+
+.pf-setup-journey button.pf-action-btn.pf-action-btn--secondary {
+  border-color: var(--pf-set-group-border);
+  background: var(--pf-set-ctrl-bg);
+  color: var(--pf-text, var(--text-normal));
+  box-shadow: none;
+}
+
+.pf-setup-journey
+  button.pf-action-btn.pf-action-btn--secondary:hover:not(:disabled) {
+  background: var(--pf-set-strip-bg);
+  border-color: var(--pf-border-strong, rgba(128, 128, 128, 0.35));
+  box-shadow: none;
+}
+
+.pf-setup-journey button.pf-btn-primary,
+.pf-setup-journey
+  button.pf-action-btn:not(.pf-action-btn--secondary):not(
+    .pf-action-btn--ghost
+  ),
+.pf-setup-journey
+  .pf-express-footer-actions
+  button.pf-action-btn:not(.pf-action-btn--secondary):not(
+    .pf-action-btn--ghost
+  ) {
+  height: 34px;
+  padding: 0 16px;
+  background: var(--pf-accent, #5b4bd6);
+  border-color: var(--pf-accent, #5b4bd6);
+  color: var(--pf-accent-fg, #ffffff);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.pf-setup-journey button.pf-btn-primary:hover:not(:disabled),
+.pf-setup-journey
+  button.pf-action-btn:not(.pf-action-btn--secondary):not(
+    .pf-action-btn--ghost
+  ):hover:not(:disabled) {
+  filter: brightness(1.06);
+  background: var(--pf-accent, #5b4bd6);
+  box-shadow: none;
+}
+
+.pf-setup-journey button.pf-btn:disabled,
+.pf-setup-journey button.pf-action-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+  box-shadow: none;
+}
+
+.pf-setup-journey .pf-express-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  margin: 16px 0 0;
+  border-radius: 10px;
+  border: 1px solid var(--pf-set-group-border);
+  background: color-mix(
+    in srgb,
+    var(--pf-canvas, var(--background-primary, #ffffff)) 96%,
+    transparent
+  );
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.04);
+}
+
+.theme-dark .pf-setup-journey .pf-express-footer {
+  background: color-mix(
+    in srgb,
+    var(--pf-canvas, var(--background-primary, #16181d)) 96%,
+    transparent
+  );
+  box-shadow: 0 -6px 22px rgba(0, 0, 0, 0.28);
+}
+
+.pf-setup-journey .pf-express-footer-summary {
+  font-size: 12px;
+  color: var(--pf-text-faint, var(--text-muted));
+}
+
+.pf-setup-journey .pf-express-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
 /* --- source: v21-reader-sidebar.css.fragment --- */
 /* PaperForge 2.1.0 — Phase B Track 3 CSS fragment
  * Unified Reader, Live Bilingual Layer & Minimalist Companion Sidebar
@@ -24383,35 +24980,53 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 .pf-trans-mode-toggle button.pf-trans-mode-btn {
   appearance: none;
-  height: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
   min-height: 0;
   border: 0;
   background: transparent;
+  background-color: transparent;
   box-shadow: none;
   color: var(--pf-text-muted, var(--text-muted));
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1;
-  padding: 4px 8px;
+  padding: 0;
   border-radius: 4px;
   cursor: pointer;
-  white-space: nowrap;
   transition:
-    background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
-    color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 100ms ease,
+    box-shadow 140ms ease;
+}
+
+.pf-trans-mode-toggle button.pf-trans-mode-btn svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+  pointer-events: none;
 }
 
 .pf-trans-mode-toggle button.pf-trans-mode-btn:hover,
 .pf-trans-mode-toggle button.pf-trans-mode-btn:focus-visible {
   color: var(--pf-text, var(--text-normal));
   background: transparent;
+  background-color: transparent;
   box-shadow: none;
+}
+
+.pf-trans-mode-toggle button.pf-trans-mode-btn:active {
+  transform: scale(0.93);
 }
 
 .pf-trans-mode-toggle button.pf-trans-mode-btn.is-active {
   background: var(--pf-canvas, var(--background-primary));
+  background-color: var(--pf-canvas, var(--background-primary));
   color: var(--pf-accent, var(--interactive-accent));
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.08),
+    0 0 0 1px var(--pf-border-subtle, rgba(0, 0, 0, 0.05));
 }
 
 /* ── Live Overlay Layer (0 ms Alt Reveal + Preserve Figures/Equations) ── */
@@ -24589,6 +25204,133 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   font-size: 12px;
   color: var(--pf-text-muted, var(--text-muted));
   text-align: center;
+}
+
+/* ── Real Dual-PDF Translation Canvas Overlay & Side-by-Side Spread ── */
+.pf-trans-pdf-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 6;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+[data-alt-reveal="true"] .pf-trans-pdf-canvas,
+.is-alt-reveal .pf-trans-pdf-canvas {
+  opacity: 0;
+}
+
+.pf-trans-sbs-pane {
+  flex: 1 1 50%;
+  min-width: 280px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-left: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+  background: var(--pf-surface, var(--background-secondary));
+}
+
+.pf-trans-sbs-scroll {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  background: var(--pf-canvas, var(--background-primary));
+}
+
+.pf-trans-sbs-page-wrap {
+  position: relative;
+  flex-shrink: 0;
+  background: #ffffff;
+  border-radius: 2px;
+  overflow: hidden;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.1);
+}
+
+.pf-trans-sbs-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.pf-trans-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 9999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--pf-text-muted, var(--text-muted));
+  background: var(--pf-elevated, var(--background-modifier-hover));
+  border: 1px solid var(--pf-border-subtle, var(--background-modifier-border));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pf-trans-status-pill.is-ready {
+  color: var(--pf-success, #23784a);
+}
+
+.pf-trans-status-pill.is-error {
+  color: var(--pf-danger, #c4383b);
+}
+
+/* Dark / Sepia / Oklab filter parity for translated PDF canvases */
+.pf-pdf-view.pf-pdf-theme-sepia .pf-trans-pdf-canvas,
+.pf-pdf-view.pf-pdf-theme-sepia .pf-trans-sbs-canvas {
+  filter: sepia(0.24) contrast(0.97) brightness(0.98);
+}
+
+.pf-pdf-view.pf-pdf-theme-sepia .pf-trans-sbs-page-wrap {
+  background: color-mix(in srgb, var(--pf-surface) 92%, var(--pf-warning));
+}
+
+.pf-pdf-view.pf-pdf-theme-dark .pf-trans-sbs-page-wrap,
+.pf-pdf-dark-reading .pf-trans-sbs-page-wrap {
+  background: #1a1d21;
+  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.45);
+}
+
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-trans-pdf-canvas:not([data-pf-dark-mode="oklab"]):not(
+    [data-pf-dark-mode="preserved"]
+  ),
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-trans-sbs-canvas:not([data-pf-dark-mode="oklab"]):not(
+    [data-pf-dark-mode="preserved"]
+  ),
+.pf-pdf-dark-reading .pf-trans-pdf-canvas:not(.pf-pdf-oklab),
+.pf-pdf-dark-reading .pf-trans-sbs-canvas:not(.pf-pdf-oklab) {
+  filter: invert(0.88) hue-rotate(180deg) contrast(0.95) brightness(0.98);
+}
+
+.pf-pdf-view.pf-pdf-theme-dark .pf-trans-pdf-canvas[data-pf-dark-mode="oklab"],
+.pf-pdf-view.pf-pdf-theme-dark .pf-trans-sbs-canvas[data-pf-dark-mode="oklab"],
+.pf-pdf-oklab .pf-trans-pdf-canvas,
+.pf-pdf-oklab .pf-trans-sbs-canvas {
+  filter: none;
+}
+
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-trans-pdf-canvas[data-pf-dark-mode="preserved"],
+.pf-pdf-view.pf-pdf-theme-dark
+  .pf-trans-sbs-canvas[data-pf-dark-mode="preserved"] {
+  filter: brightness(0.9) contrast(0.98);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-trans-pdf-canvas {
+    transition: none;
+  }
 }
 
 /* ── Unified Companion Sidebar: Paper Pulse Strip + Single-Focus Lenses ── */
