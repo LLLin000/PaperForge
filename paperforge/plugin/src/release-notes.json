@@ -1,6 +1,26 @@
 {
   "versions": [
     {
+      "version": "2.1.2",
+      "date": "2026-12-22",
+      "title": "极速存储扫描 · 单框模型选择 · 伴随引擎一键安装 · 悬浮球检索增强 / Fast Storage Scan · Single Model Selector · 1-Click Companion Install · Orb Search Polish",
+      "breaking_or_migration": [],
+      "new_features": [
+        "Win32 FindFirstFileExW 并行子树存储扫描，14.34 GiB 文献库缓存快照 < 1 ms（热缓存约 2.5s / 冷启动约 8.4s），并修复 searchable 汇总统计 / Parallel Win32 storage scan with < 1 ms cached snapshots (~2.5s warm / ~8.4s cold on a 14.34 GiB vault) and fixed searchable rollup",
+        "统一单框模型选择器：拉取模型后自动切换下拉列表，选择自定义可还原文本输入 / Single-box model selector that switches to a dropdown after fetch and restores free-text input on custom",
+        "支持自动与一键安装 paperforge-fetch v0.1.4 及 paperforge-trans v0.2.1 伴随二进制 / Auto and 1-click install for companion binaries paperforge-fetch v0.1.4 and paperforge-trans v0.2.1",
+        "简化「MCP 与 AI 助手接入」面板并移除冗余平台选择器 / Simplified MCP & AI assistants panel by removing redundant platform selector",
+        "悬浮球变形检索新增 @ 深度证据检索（含片段与页码徽标） / Added @ Deep Evidence Search with snippets and page badges in Orb Morph Search"
+      ],
+      "fixes": [
+        "Morph Search 打开时压入 Obsidian keymap Scope 并对 handleMorphKey 去重，确保 Ctrl/Alt/Shift+Enter 在实时应用中稳定生效 / Pushed dedicated Obsidian keymap Scope while Morph Search is open (with event deduplication) so Ctrl/Alt/Shift+Enter win over global hotkeys",
+        "修复变形检索结果行被压缩问题（flex-shrink: 0）并完善 IME 组合输入保护 / Fixed squashed Morph Search hit rows (flex-shrink: 0) and hardened IME composition guards"
+      ],
+      "recommended_actions": [
+        "重载插件即可使用，无需迁移文献库 / Reload the plugin to apply; no vault migration required"
+      ]
+    },
+    {
       "version": "2.1.1",
       "date": "2026-12-22",
       "title": "4 层极简设置 · 34px 悬浮工具箱 · 零重复 PDF 翻译 · 深度 QA 加固 / 4-Tier Settings · 34px Toolbox · Zero-Dup Translation · Deep QA",

@@ -1500,7 +1500,7 @@ export function isSyntheticAgentClient(rawName: string): boolean {
   const clean = String(rawName || "")
     .trim()
     .toLowerCase();
-  return !clean || SYNTHETIC_AGENT_CLIENTS.has(clean);
+  return clean.length < 2 || SYNTHETIC_AGENT_CLIENTS.has(clean);
 }
 
 export function formatAgentClientName(rawName: string): string {

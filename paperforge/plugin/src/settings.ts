@@ -13,10 +13,13 @@ import * as path from "path";
 import * as os from "os";
 import { migrateLegacySecret } from "./services/secret-storage";
 import {
+  MAX_CHECKSUMS_BYTES,
+  createObsidianRequestFetcher,
   managedNativeDaemonPath,
   resolveNativeDaemonBinary,
   syncStableDaemonEntry,
 } from "./services/native-daemon";
+import { ensureCompanionBinaryById } from "./services/companion-bins";
 import {
   t,
   setLanguage,
@@ -180,6 +183,7 @@ import {
   exactDerivedOnlyKeys,
   exactNeedsReOcrKeys,
   formatAgentClientName,
+  isSyntheticAgentClient,
   ocrStateBlocksRun,
   normalizeAgentPresenceSnapshot,
 } from "./client/paperforge-client";
@@ -875,7 +879,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
       brand.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
       brand.createSpan({
         cls: "pf-set-brand-ver",
-        text: `v${this.plugin?.manifest?.version ?? "2.1.1"}`,
+        text: `v${this.plugin?.manifest?.version ?? "2.1.2"}`,
       });
       containerEl.createEl("p", {
         cls: "pf-set-note",
@@ -956,7 +960,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     );
     const v21Host: V21SettingsHost = {
       isZh,
-      version: this.plugin.manifest?.version ?? "2.1.1",
+      version: this.plugin.manifest?.version ?? "2.1.2",
       settings: this.plugin.settings,
       getClient: () => {
         try {
@@ -1141,6 +1145,15 @@ export class PaperForgeSettingTab extends PluginSettingTab {
               : "warn";
         return { label, tone };
       },
+      getAgentPresenceSnapshot: () => this._getEffectiveAgentPresence(),
+      installCompanionBinary: (id) =>
+        ensureCompanionBinaryById(id, {
+          forceCheck: true,
+          fetchChecksumBuffer:
+            typeof requestUrl === "function"
+              ? createObsidianRequestFetcher(requestUrl, MAX_CHECKSUMS_BYTES)
+              : undefined,
+        }),
       getKernelState: () => this._kernelStateCache,
       setKernelState: (next) => {
         const prevReady =
@@ -6144,8 +6157,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     if (presence.state === "configured_idle") {
       if (presence.has_connected_before) {
+        const histFirst = Array.isArray(presence.historical_clients)
+          ? presence.historical_clients.find(
+              (c) => typeof c === "string" && !isSyntheticAgentClient(c)
+            ) || ""
+          : "";
+        const rawLast =
+          typeof presence.last_client_name === "string"
+            ? presence.last_client_name.trim()
+            : "";
         const lastRaw =
-          presence.last_client_name || presence.historical_clients?.[0] || "";
+          rawLast && !isSyntheticAgentClient(rawLast) ? rawLast : histFirst;
         const lastLabel = lastRaw ? formatAgentClientName(lastRaw) : "AI Agent";
         return t("agent_state_standby").replace("{client}", lastLabel);
       }
@@ -6212,8 +6234,17 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     }
     if (presence.state === "configured_idle") {
       if (presence.has_connected_before) {
+        const histFirst = Array.isArray(presence.historical_clients)
+          ? presence.historical_clients.find(
+              (c) => typeof c === "string" && !isSyntheticAgentClient(c)
+            ) || ""
+          : "";
+        const rawLast =
+          typeof presence.last_client_name === "string"
+            ? presence.last_client_name.trim()
+            : "";
         const lastRaw =
-          presence.last_client_name || presence.historical_clients?.[0] || "";
+          rawLast && !isSyntheticAgentClient(rawLast) ? rawLast : histFirst;
         const lastLabel = lastRaw ? formatAgentClientName(lastRaw) : "AI Agent";
         return t("agent_overview_standby_sentence").replace(
           "{client}",
@@ -6221,11 +6252,14 @@ export class PaperForgeSettingTab extends PluginSettingTab {
         );
       }
       const platforms =
-        presence.configured_platforms &&
+        Array.isArray(presence.configured_platforms) &&
         presence.configured_platforms.length > 0
           ? presence.configured_platforms
+              .filter(
+                (p) => typeof p === "string" && !isSyntheticAgentClient(p)
+              )
               .map((p) => AGENT_PLATFORM_LABELS[p] ?? formatAgentClientName(p))
-              .join(", ")
+              .join(", ") || "MCP"
           : "MCP";
       return t("agent_overview_configured_idle_sentence").replace(
         "{platforms}",
@@ -9131,7 +9165,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     const caps = state?.engine_capabilities;
     if (!caps?.daemon?.available) return false;
     const isZh = getActiveLang(this.app) === "zh";
-    const ver = caps.daemon.version || this.plugin.manifest?.version || "2.1.1";
+    const ver = caps.daemon.version || this.plugin.manifest?.version || "2.1.2";
     const now = new Date().toISOString();
     const zoteroDir = (this.plugin.settings.zotero_data_dir || "").trim();
     const snapRows = (
@@ -11588,7 +11622,7 @@ export class PaperForgeSettingTab extends PluginSettingTab {
     brandRow.createSpan({ cls: "pf-set-brand-name", text: "PaperForge" });
     brandRow.createSpan({
       cls: "pf-set-brand-ver",
-      text: `v${this.plugin?.manifest?.version ?? "2.1.1"}`,
+      text: `v${this.plugin?.manifest?.version ?? "2.1.2"}`,
     });
     headCopy.createDiv({
       cls: "pf-express-title",

@@ -483,6 +483,15 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       remote.root.querySelector('[data-pf-testid="v21-embed-preset-custom"]')
     ).not.toBeNull();
 
+    const inputBefore = remote.root.querySelector<HTMLInputElement>(
+      '[data-pf-testid="v21-embed-api-model-input"]'
+    )!;
+    const selBefore = remote.root.querySelector<HTMLSelectElement>(
+      '[data-pf-testid="v21-embed-model-select"]'
+    )!;
+    expect(inputBefore.hidden).toBe(false);
+    expect(selBefore.hidden).toBe(true);
+
     remote.root
       .querySelector<HTMLButtonElement>(
         '[data-pf-testid="v21-embed-fetch-models"]'
@@ -492,11 +501,24 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       expect(remote.client.nativeProviderModels).toHaveBeenCalledWith(
         expect.objectContaining({ service: "embed" })
       );
-      const sel = remote.root.querySelector<HTMLSelectElement>(
-        '[data-pf-testid="v21-embed-model-select"]'
-      )!;
-      expect(sel.hidden).toBe(false);
+      expect(selBefore.hidden).toBe(false);
+      expect(selBefore.classList.contains("pf-is-hidden")).toBe(false);
+      // True single-box combo: <input> hides once <select> is populated!
+      expect(inputBefore.hidden).toBe(true);
+      expect(inputBefore.classList.contains("pf-is-hidden")).toBe(true);
     });
+    const options = Array.from(selBefore.options).map((o) => o.value);
+    expect(options[options.length - 1]).toBe("__custom__");
+    expect(selBefore.options[selBefore.options.length - 1].textContent).toBe(
+      "自定义输入…"
+    );
+    // Picking __custom__ swaps back to <input> cleanly
+    selBefore.value = "__custom__";
+    selBefore.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(selBefore.hidden).toBe(true);
+    expect(selBefore.classList.contains("pf-is-hidden")).toBe(true);
+    expect(inputBefore.hidden).toBe(false);
+    expect(inputBefore.classList.contains("pf-is-hidden")).toBe(false);
   });
 
   it("routes OCR keyring save errors through resolveUiReaction without test-connection prefix", async () => {
@@ -683,6 +705,12 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
     expect(
       root.querySelector('[data-pf-testid="v21-fetch-key-openalex-link"]')
     ).not.toBeNull();
+    const springerLink = root.querySelector<HTMLAnchorElement>(
+      '[data-pf-testid="v21-fetch-key-springer-link"]'
+    )!;
+    expect(springerLink).not.toBeNull();
+    expect(springerLink.title).toContain("Open Access API");
+    expect(springerLink.title).toContain("Full Text API");
   });
 
   it("Kernel & Storage tab exposes Obsidian startup boost, vault dirs, MCP install, and calls storageCompact(true)", async () => {
@@ -828,17 +856,18 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       trCopy.firstElementChild?.classList.contains("pf-set-key-head")
     ).toBe(true);
 
-    // S4 (Agent platform hint lives in left copy, not right ctrl)
+    // S4 (v2.1.2: redundant agent_platform row removed; consolidated into single MCP row)
     const ks = makeHarness();
     ks.tab.activeTab = "kernel_storage";
     ks.tab.display();
-    const agRow = ks.root.querySelector('[data-pf-field="agent_platform"]')!;
     expect(
-      agRow.querySelector(".pf-set-row-copy .pf-set-inline-status.is-copy-note")
-    ).not.toBeNull();
-    expect(
-      agRow.querySelector(".pf-set-row-ctrl .pf-set-inline-status")
+      ks.root.querySelector('[data-pf-field="agent_platform"]')
     ).toBeNull();
+    expect(
+      ks.root.querySelector(
+        '[data-pf-testid="v21-agent-mcp-row"] .pf-set-row-desc'
+      )
+    ).not.toBeNull();
   });
 
   it("R4 cold relaunch: display() renders topbar even when presence throws, settings are pending, or activeTab is unknown", () => {
@@ -984,5 +1013,154 @@ describe("PaperForge 2.1.0 Settings UI & SDK Canonical Alignment", () => {
       ptrSpy.mockRestore();
       cmdSpy.mockRestore();
     }
+  });
+
+  it("v2.1.2: Kernel & Storage removes redundant Agent platform select and strips garbled 't' client name", async () => {
+    const { tab, root } = makeHarness();
+    (tab as unknown as { _agentPresenceCache: unknown })._agentPresenceCache = {
+      state: "configured_idle",
+      active_sessions: [],
+      total_active: 0,
+      has_connected_before: true,
+      last_client_name: "t",
+      historical_clients: ["t", "claude-code"],
+      configured_platforms: ["claude-code", "cursor"],
+    };
+    tab.activeTab = "kernel_storage";
+    tab.display();
+
+    expect(
+      root.querySelector('[data-pf-testid="v21-agent-platform-select"]')
+    ).toBeNull();
+    expect(root.textContent).not.toContain("默认 Agent 平台");
+    const mcpRow = root.querySelector('[data-pf-testid="v21-agent-mcp-row"]')!;
+    expect(mcpRow).not.toBeNull();
+    expect(mcpRow.textContent).toContain("Claude Code · Cursor");
+    expect(mcpRow.textContent).not.toContain("已接入 t");
+    expect(
+      root.querySelector('[data-pf-testid="v21-mcp-install-btn"]')?.textContent
+    ).toBe("一键配置 MCP");
+  });
+
+  it("v2.1.2: shows one-click Install button for missing fetch & trans companions and refreshes state on success", async () => {
+    const companionBins = await import("../src/services/companion-bins");
+    const installSpy = vi
+      .spyOn(companionBins, "ensureCompanionBinaryById")
+      .mockImplementation(async (id) => `/tmp/bin/paperforge-${id}`);
+    try {
+      let fetchInstalled = false;
+      const nativeFetchSchools = vi.fn(async () => ({
+        schools: fetchInstalled
+          ? [
+              {
+                id: "zju",
+                name: "Zhejiang University",
+                chinese_name: "浙江大学",
+                webvpn_base: "https://webvpn.zju.edu.cn",
+                kind: "webvpn",
+              },
+            ]
+          : [],
+      }));
+      const nativeFetchDiagnostics = vi.fn(async () => ({
+        available: fetchInstalled,
+        network_mode: fetchInstalled ? "oa_only" : "uninstalled",
+        chrome_ready: false,
+      }));
+      const fetchHarness = makeHarness({
+        client: {
+          nativeFetchDiagnostics,
+          nativeFetchSchools,
+        },
+      });
+      fetchHarness.tab.activeTab = "fetch";
+      fetchHarness.tab.display();
+
+      await vi.waitFor(() => {
+        const btn = fetchHarness.root.querySelector<HTMLButtonElement>(
+          '[data-pf-testid="v21-fetch-install-btn"]'
+        )!;
+        expect(btn.hidden).toBe(false);
+        expect(btn.textContent).toBe("一键安装");
+      });
+
+      fetchInstalled = true;
+      fetchHarness.root
+        .querySelector<HTMLButtonElement>(
+          '[data-pf-testid="v21-fetch-install-btn"]'
+        )!
+        .click();
+
+      await vi.waitFor(() => {
+        expect(installSpy).toHaveBeenCalledWith(
+          "fetch",
+          expect.objectContaining({ forceCheck: true })
+        );
+        expect(
+          fetchHarness.root.querySelector<HTMLButtonElement>(
+            '[data-pf-testid="v21-fetch-install-btn"]'
+          )!.hidden
+        ).toBe(true);
+        expect(
+          fetchHarness.root.querySelector(
+            '[data-pf-testid="v21-fetch-school-select"]'
+          )?.textContent
+        ).toContain("浙江大学");
+      });
+
+      let transInstalled = false;
+      const transHarness = makeHarness({
+        client: {
+          nativeTransStatus: vi.fn(async () => ({
+            available: transInstalled,
+          })),
+        },
+      });
+      transHarness.tab.activeTab = "reading_trans";
+      transHarness.tab.display();
+
+      await vi.waitFor(() => {
+        const btn = transHarness.root.querySelector<HTMLButtonElement>(
+          '[data-pf-testid="v21-trans-install-btn"]'
+        )!;
+        expect(btn.hidden).toBe(false);
+      });
+
+      transInstalled = true;
+      transHarness.root
+        .querySelector<HTMLButtonElement>(
+          '[data-pf-testid="v21-trans-install-btn"]'
+        )!
+        .click();
+
+      await vi.waitFor(() => {
+        expect(installSpy).toHaveBeenCalledWith(
+          "trans",
+          expect.objectContaining({ forceCheck: true })
+        );
+        expect(
+          transHarness.root.querySelector(
+            '[data-pf-testid="v21-trans-companion-status"]'
+          )?.textContent
+        ).toContain("已就绪");
+      });
+    } finally {
+      installSpy.mockRestore();
+    }
+  });
+
+  it("v2.1.2: styles.css prevents Orb morph hit row squashing and expands model select full-width", () => {
+    const css = fs.readFileSync(
+      path.join(__dirname, "..", "styles.css"),
+      "utf-8"
+    );
+    expect(css).toMatch(
+      /\.pf-orb-root button\.pf-orb-morph-hit\s*\{[^}]*flex:\s*0\s+0\s+auto;/
+    );
+    expect(css).toMatch(/\.pf-orb-morph-list\s*\{[^}]*min-height:\s*0;/);
+    expect(css).toMatch(/\.pf-orb-morph-meta\s*\{[^}]*flex-shrink:\s*0;/);
+    expect(css).toMatch(
+      /\.pf-settings-scope \.pf-set-model-select\s*\{[^}]*flex:\s*1\s+1\s+auto;/
+    );
   });
 });

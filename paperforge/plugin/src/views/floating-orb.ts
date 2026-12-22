@@ -211,6 +211,7 @@ export interface FloatingOrbOptions {
   getZoteroDataDir?: () => string;
   getClient?: () => PaperForgeClient | null | undefined;
   onOpenSearch?: () => void;
+  onMorphSearchActiveChange?: (active: boolean) => void;
   getSearchItems?: () => OrbSearchItem[];
   searchEngines?: OrbSearchEngine[];
   onCopyCitation?: (item: OrbSearchItem) => Promise<boolean> | boolean;
@@ -493,9 +494,12 @@ export class PaperForgeFloatingOrb {
   private _morphResultsEl: HTMLElement | null = null;
   private _morphFooterEl: HTMLElement | null = null;
   private _morphEngineIdx = 0;
+  private _morphDeepActive = false;
   private _morphItems: OrbSearchItem[] = [];
   private _morphSelectedIdx = 0;
   private _morphReqSeq = 0;
+  private _onMorphCaptureKeyDown: ((ev: KeyboardEvent) => void) | null = null;
+  private _handledMorphKeyEvents = new WeakSet<Event>();
   private _transHighlightAction = false;
   private _transPendingMode: LiveTransMode | null = null;
   private _citeFormat: "citekey" | "wikilink" = "citekey";
@@ -708,7 +712,7 @@ export class PaperForgeFloatingOrb {
 
     // Global dismiss handlers
     this._onDocKeyDown = (ev: KeyboardEvent) => {
-      if (this._destroyed) return;
+      if (this._destroyed || ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Escape") {
         if (this._isMorphSearch) {
           ev.preventDefault();
@@ -935,6 +939,7 @@ export class PaperForgeFloatingOrb {
 
     this._ensureMorphDom();
     this._isMorphSearch = true;
+    this._attachMorphCaptureKeyDown();
     this._morphSelectedIdx = 0;
     this._rootEl.classList.add("is-morph-search");
     this._rootEl.classList.remove("is-morph-closing");
@@ -957,6 +962,7 @@ export class PaperForgeFloatingOrb {
     if (this._destroyed) return;
     const wasOpen = this._isMorphSearch;
     this._isMorphSearch = false;
+    this._detachMorphCaptureKeyDown();
     if (this._searchTimer) {
       clearTimeout(this._searchTimer);
       this._searchTimer = null;
@@ -1864,6 +1870,73 @@ export class PaperForgeFloatingOrb {
     });
   }
 
+  /**
+   * Handle Morph Search keyboard shortcuts from either Obsidian's keymap Scope
+   * (highest priority, pre-empts global `Ctrl+Enter` / `Alt+Enter` hotkeys) or
+   * the document capture-phase fallback. Returns true when the event was claimed.
+   */
+  handleMorphKey(ev: KeyboardEvent): boolean {
+    if (this._handledMorphKeyEvents.has(ev)) return true;
+    if (!this._isMorphSearch || this._destroyed) return false;
+    if (ev.isComposing || ev.keyCode === 229) return false;
+    const target = ev.target as Node | null;
+    const inMorph =
+      this._doc.activeElement === this._morphInputEl ||
+      (target !== null && Boolean(this._morphWrapEl?.contains(target)));
+    if (!inMorph) return false;
+
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      if (!this._morphItems.length) return false;
+      this._handledMorphKeyEvents.add(ev);
+      ev.preventDefault();
+      ev.stopImmediatePropagation?.();
+      const dir = ev.key === "ArrowDown" ? 1 : -1;
+      this._morphSelectedIdx =
+        (this._morphSelectedIdx + dir + this._morphItems.length) %
+        this._morphItems.length;
+      this._syncMorphSelection();
+      return true;
+    }
+    if (ev.key === "Enter") {
+      if (!this._morphItems.length) return false;
+      this._handledMorphKeyEvents.add(ev);
+      ev.preventDefault();
+      ev.stopImmediatePropagation?.();
+      const item =
+        this._morphItems[this._morphSelectedIdx] ?? this._morphItems[0];
+      this._activateMorphItem(item, ev);
+      return true;
+    }
+    if (ev.key === "Escape") {
+      this._handledMorphKeyEvents.add(ev);
+      ev.preventDefault();
+      ev.stopImmediatePropagation?.();
+      this.closeMorphSearch();
+      this._orbBtnEl.focus();
+      return true;
+    }
+    return false;
+  }
+
+  private _attachMorphCaptureKeyDown(): void {
+    if (this._onMorphCaptureKeyDown) return;
+    const handler = (ev: KeyboardEvent) => {
+      this.handleMorphKey(ev);
+    };
+    this._onMorphCaptureKeyDown = handler;
+    this._doc.addEventListener("keydown", handler, { capture: true });
+    this._opts.onMorphSearchActiveChange?.(true);
+  }
+
+  private _detachMorphCaptureKeyDown(): void {
+    if (!this._onMorphCaptureKeyDown) return;
+    this._doc.removeEventListener("keydown", this._onMorphCaptureKeyDown, {
+      capture: true,
+    });
+    this._onMorphCaptureKeyDown = null;
+    this._opts.onMorphSearchActiveChange?.(false);
+  }
+
   private _getSearchEngines(): OrbSearchEngine[] {
     if (this._opts.searchEngines && this._opts.searchEngines.length > 0) {
       return this._opts.searchEngines;
@@ -1873,8 +1946,15 @@ export class PaperForgeFloatingOrb {
         id: "library",
         label: "库内",
         labelEn: "Library",
-        placeholder: "搜标题、作者、正文或语义…",
-        placeholderEn: "Search titles, authors, text, or concepts…",
+        placeholder: "空格多词搜索 · 输 @ 深度搜正文…",
+        placeholderEn: "Space for multi-term · @ for deep text…",
+      },
+      {
+        id: "deep",
+        label: "@ 深度",
+        labelEn: "@ Deep",
+        placeholder: "深度检索正文、摘要与图注…",
+        placeholderEn: "Deep search full text, abstracts & captions…",
       },
     ];
   }
@@ -1884,23 +1964,35 @@ export class PaperForgeFloatingOrb {
     const engines = this._getSearchEngines();
     if (this._morphEngineIdx >= engines.length) this._morphEngineIdx = 0;
     const eng = engines[this._morphEngineIdx];
+    const rawVal = this._morphInputEl?.value.trim() ?? "";
+    const deepOverride = rawVal.startsWith("@");
+    const isDeep = deepOverride || eng.id === "deep";
+    this._morphDeepActive = isDeep;
     if (this._morphEngineBtnEl) {
-      this._morphEngineBtnEl.textContent = zh
-        ? eng.label
-        : eng.labelEn || eng.label;
-      this._morphEngineBtnEl.title =
-        engines.length > 1
+      this._morphEngineBtnEl.textContent = deepOverride
+        ? zh
+          ? "@ 深度"
+          : "@ Deep"
+        : zh
+          ? eng.label
+          : eng.labelEn || eng.label;
+      this._morphEngineBtnEl.classList.toggle("is-deep", isDeep);
+      this._morphEngineBtnEl.title = isDeep
+        ? zh
+          ? "深度证据检索（直达正文片段与页码）"
+          : "Deep evidence search (jumps to snippet & PDF page)"
+        : engines.length > 1
           ? zh
             ? `点击切换检索范围（当前：${eng.label}）`
             : `Click to switch engine (${eng.labelEn || eng.label})`
           : zh
-            ? "库内检索（后续可扩展 PubMed / OpenAlex）"
-            : "Library search (extensible for PubMed / OpenAlex)";
+            ? "库内检索（输 @ 切换深度检索）"
+            : "Library search (prefix @ for deep text)";
     }
     if (this._morphInputEl) {
       this._morphInputEl.placeholder = zh
-        ? eng.placeholder || "搜标题、作者、正文或语义…"
-        : eng.placeholderEn || "Search titles, authors, text, or concepts…";
+        ? eng.placeholder || "空格多词搜索 · 输 @ 深度搜正文…"
+        : eng.placeholderEn || "Space for multi-term · @ for deep text…";
     }
   }
 
@@ -1910,8 +2002,8 @@ export class PaperForgeFloatingOrb {
     this._morphFooterEl.textContent =
       customText ??
       (zh
-        ? "↵ 笔记 · Ctrl↵ PDF · Alt↵ 分栏 · Esc 收起"
-        : "↵ Note · Ctrl↵ PDF · Alt↵ Split · Esc Close");
+        ? "↵ 笔记 · Ctrl↵ PDF · Alt↵ 分栏 · @ 深度检索 · Esc 收起"
+        : "↵ Note · Ctrl↵ PDF · Alt↵ Split · @ Deep · Esc Close");
   }
 
   private _ensureMorphDom(): void {
@@ -2011,37 +2103,13 @@ export class PaperForgeFloatingOrb {
     input.addEventListener("input", () => {
       if (this._searchTimer) clearTimeout(this._searchTimer);
       const q = input.value.trim();
+      this._syncMorphEngineUi();
       this._morphSelectedIdx = 0;
       if (!q) {
         void this._runMorphSearch("");
         return;
       }
       this._searchTimer = setTimeout(() => void this._runMorphSearch(q), 60);
-    });
-
-    input.addEventListener("keydown", (ev) => {
-      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-        if (!this._morphItems.length) return;
-        ev.preventDefault();
-        ev.stopPropagation();
-        const dir = ev.key === "ArrowDown" ? 1 : -1;
-        this._morphSelectedIdx =
-          (this._morphSelectedIdx + dir + this._morphItems.length) %
-          this._morphItems.length;
-        this._syncMorphSelection();
-      } else if (ev.key === "Enter") {
-        if (!this._morphItems.length) return;
-        ev.preventDefault();
-        ev.stopPropagation();
-        const item =
-          this._morphItems[this._morphSelectedIdx] ?? this._morphItems[0];
-        this._activateMorphItem(item, ev);
-      } else if (ev.key === "Escape") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        this.closeMorphSearch();
-        this._orbBtnEl.focus();
-      }
     });
 
     this._morphWrapEl = wrap;
@@ -2073,29 +2141,68 @@ export class PaperForgeFloatingOrb {
     const reqId = ++this._morphReqSeq;
     const engines = this._getSearchEngines();
     const eng = engines[this._morphEngineIdx] ?? engines[0];
+    const deepOverride = query.startsWith("@");
+    const isDeep = deepOverride || eng.id === "deep";
+    const cleanQuery = query.replace(/^@+\s*/, "").trim();
+    this._morphDeepActive = isDeep;
 
     if (this._morphLatencyEl) this._morphLatencyEl.textContent = "";
 
     // Custom pluggable engine (e.g. future PubMed / OpenAlex / Fetch)
-    if (eng.search) {
+    if (eng.search && !deepOverride) {
       const customItems = await eng.search(query);
       if (this._destroyed || reqId !== this._morphReqSeq) return;
-      this._renderMorphResults(customItems.slice(0, 8), query);
+      this._renderMorphResults(customItems.slice(0, 8), query, false);
+      return;
+    }
+
+    if (isDeep) {
+      if (!cleanQuery) {
+        this._renderMorphResults([], "@", true);
+        return;
+      }
+      const client = this._opts.getClient?.();
+      if (!client || typeof client.nativeEmbedSearch !== "function") {
+        this._renderMorphResults([], cleanQuery, true);
+        return;
+      }
+      const res = await client.nativeEmbedSearch(cleanQuery, {
+        mode: "hybrid",
+        limit: 10,
+      });
+      if (this._destroyed || reqId !== this._morphReqSeq) return;
+      if (this._morphLatencyEl) {
+        if (res && typeof res.duration_ms === "number") {
+          this._morphLatencyEl.textContent = `${res.duration_ms.toFixed(1)} ms`;
+        } else if (res && typeof res.duration_us === "number") {
+          this._morphLatencyEl.textContent = `${(res.duration_us / 1000).toFixed(1)} ms`;
+        } else {
+          this._morphLatencyEl.textContent = "";
+        }
+      }
+      const deepHits: NativeEmbedHitDto[] = res?.hits ?? [];
+      const byKey = new Map(
+        (this._opts.getSearchItems?.() ?? []).map((it) => [it.key, it])
+      );
+      const mappedDeep: OrbSearchItem[] = deepHits.map((hit) =>
+        this._mapEmbedHitToSearchItem(hit, byKey)
+      );
+      this._renderMorphResults(mappedDeep, cleanQuery, true);
       return;
     }
 
     const localItems = this._filterLocalSearchItems(query);
     if (!query) {
-      this._renderMorphResults(localItems, "");
+      this._renderMorphResults(localItems, "", false);
       return;
     }
     if (localItems.length > 0) {
-      this._renderMorphResults(localItems, query);
+      this._renderMorphResults(localItems, query, false);
     }
 
     const client = this._opts.getClient?.();
     if (!client || typeof client.nativeEmbedSearch !== "function") {
-      if (!localItems.length) this._renderMorphResults([], query);
+      if (!localItems.length) this._renderMorphResults([], query, false);
       return;
     }
 
@@ -2117,57 +2224,68 @@ export class PaperForgeFloatingOrb {
 
     const hits: NativeEmbedHitDto[] = res?.hits ?? [];
     if (!hits.length) {
-      this._renderMorphResults(localItems, query);
+      this._renderMorphResults(localItems, query, false);
       return;
     }
 
     const byKey = new Map(
       (this._opts.getSearchItems?.() ?? []).map((it) => [it.key, it])
     );
-    const mapped: OrbSearchItem[] = hits.map((hit) => {
-      const metaObj = hit.metadata ?? {};
-      const local = byKey.get(hit.doc_id);
-      const pdfAnchor =
-        typeof hit.page === "number" && hit.page > 0
-          ? {
-              page: hit.page,
-              anchor_id: hit.unit_id || hit.block_id || "",
-              block_id: hit.block_id ?? "",
-            }
-          : undefined;
-      return {
-        key: hit.doc_id,
-        title:
-          (typeof metaObj.title === "string" && metaObj.title.trim()) ||
-          local?.title ||
-          hit.doc_id,
-        firstAuthor:
-          local?.firstAuthor ||
-          (typeof metaObj.first_author === "string"
-            ? metaObj.first_author
-            : undefined),
-        year:
-          local?.year ||
-          (metaObj.year != null ? String(metaObj.year) : undefined),
-        journal:
-          local?.journal ||
-          (typeof metaObj.journal === "string" ? metaObj.journal : undefined),
-        citekey: local?.citekey,
-        notePath: local?.notePath,
-        snippet: hit.text.slice(0, 110),
-        page: hit.page ?? null,
-        unitId: hit.unit_id,
-        pdfAnchor,
-        badge:
-          typeof hit.page === "number" && hit.page > 0
-            ? `p.${hit.page}`
-            : local?.year || undefined,
-      };
-    });
-    this._renderMorphResults(mapped, query);
+    const mapped: OrbSearchItem[] = hits.map((hit) =>
+      this._mapEmbedHitToSearchItem(hit, byKey)
+    );
+    this._renderMorphResults(mapped, query, false);
   }
 
-  private _renderMorphResults(items: OrbSearchItem[], query: string): void {
+  private _mapEmbedHitToSearchItem(
+    hit: NativeEmbedHitDto,
+    byKey: Map<string, OrbSearchItem>
+  ): OrbSearchItem {
+    const metaObj = hit.metadata ?? {};
+    const local = byKey.get(hit.doc_id);
+    const pdfAnchor =
+      typeof hit.page === "number" && hit.page > 0
+        ? {
+            page: hit.page,
+            anchor_id: hit.unit_id || hit.block_id || "",
+            block_id: hit.block_id ?? "",
+          }
+        : undefined;
+    return {
+      key: hit.doc_id,
+      title:
+        (typeof metaObj.title === "string" && metaObj.title.trim()) ||
+        local?.title ||
+        hit.doc_id,
+      firstAuthor:
+        local?.firstAuthor ||
+        (typeof metaObj.first_author === "string"
+          ? metaObj.first_author
+          : undefined),
+      year:
+        local?.year ||
+        (metaObj.year != null ? String(metaObj.year) : undefined),
+      journal:
+        local?.journal ||
+        (typeof metaObj.journal === "string" ? metaObj.journal : undefined),
+      citekey: local?.citekey,
+      notePath: local?.notePath,
+      snippet: hit.text.slice(0, 180),
+      page: hit.page ?? null,
+      unitId: hit.unit_id,
+      pdfAnchor,
+      badge:
+        typeof hit.page === "number" && hit.page > 0
+          ? `p.${hit.page}`
+          : local?.year || undefined,
+    };
+  }
+
+  private _renderMorphResults(
+    items: OrbSearchItem[],
+    query: string,
+    isDeep = false
+  ): void {
     const resultsEl = this._morphResultsEl;
     if (!resultsEl) return;
     const zh = this._isZh();
@@ -2181,13 +2299,21 @@ export class PaperForgeFloatingOrb {
         list,
         "div",
         "pf-orb-empty",
-        query
-          ? zh
-            ? "无匹配结果"
-            : "No matches"
-          : zh
-            ? "输入关键词以检索库内论文与正文"
-            : "Type to search library papers and text"
+        isDeep
+          ? query === "@" || !query
+            ? zh
+              ? "输入正文关键词，直接语义检索证据片段与页码"
+              : "Type keywords to search full-text evidence snippets & pages"
+            : zh
+              ? "未找到匹配的正文片段"
+              : "No matching text snippets"
+          : query
+            ? zh
+              ? "无匹配结果"
+              : "No matches"
+            : zh
+              ? "输入关键词以检索库内论文与正文"
+              : "Type to search library papers and text"
       );
     } else {
       items.forEach((item, idx) => {
@@ -2221,7 +2347,12 @@ export class PaperForgeFloatingOrb {
           this._el(btn, "div", "pf-orb-morph-meta", metaLine);
         }
         if (item.snippet) {
-          this._el(btn, "div", "pf-orb-search-hit-snippet", item.snippet);
+          this._el(
+            btn,
+            "div",
+            isDeep ? "pf-orb-morph-snippet" : "pf-orb-search-hit-snippet",
+            item.snippet
+          );
         }
         btn.addEventListener("pointerenter", () => {
           this._morphSelectedIdx = idx;
@@ -2294,7 +2425,9 @@ export class PaperForgeFloatingOrb {
 
     const target: OrbOpenTarget = ev.altKey
       ? "split"
-      : ev.ctrlKey || ev.metaKey
+      : ev.ctrlKey ||
+          ev.metaKey ||
+          (this._morphDeepActive && item.page && item.page > 0)
         ? "pdf"
         : "note";
     this._opts.onOpenPaper?.(item.key, {
@@ -3010,6 +3143,7 @@ export class PaperForgeFloatingOrb {
     }
     for (const t of this._copyFeedbackTimers) clearTimeout(t);
     this._copyFeedbackTimers = [];
+    this._detachMorphCaptureKeyDown();
     this._doc.removeEventListener("keydown", this._onDocKeyDown);
     this._doc.removeEventListener("pointerdown", this._onDocPointerDown);
     this._rootEl.remove();

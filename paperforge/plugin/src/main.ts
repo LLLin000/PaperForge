@@ -8,6 +8,7 @@ import {
   Plugin,
   Notice,
   Modal,
+  Scope,
   Setting,
   App,
   MarkdownView,
@@ -70,15 +71,13 @@ import {
   type PointerInfo,
 } from "./services/managed-runtime";
 import {
+  MAX_CHECKSUMS_BYTES,
   createObsidianRequestFetcher,
   ensureNativeDaemonDownloaded,
   readNativeDaemonMeta,
   resolveNativeDaemonBinary,
 } from "./services/native-daemon";
-import {
-  MAX_COMPANION_BINARY_BYTES,
-  ensureAllCompanionBinaries,
-} from "./services/companion-bins";
+import { ensureAllCompanionBinaries } from "./services/companion-bins";
 import {
   isEngineVersionCompatible,
   normalizeSemverForCompare,
@@ -474,6 +473,8 @@ export default class PaperForgePlugin extends Plugin {
   private _lastSyncedZoteroSig: string | null = null;
   private _statusBarEl: HTMLElement | null = null;
   private _floatingOrb: PaperForgeFloatingOrb | null = null;
+  private _morphSearchScope: Scope | null = null;
+  private _morphSearchScopeActive = false;
   private _recentDaemonNotices: Array<{
     id: string;
     level: string;
@@ -2704,8 +2705,9 @@ export default class PaperForgePlugin extends Plugin {
               downloadedBin && downloadedBin !== prevNativeBin
             );
             this._daemonUpdating = false;
-            // Non-blocking best-effort companion Rust binary sync (embed + ocr-rs)
-            // directly beside paperforge-daemon in ~/.paperforge/bin/.
+            // Non-blocking best-effort companion Rust binary sync
+            // (embed + ocr-rs + fetch + trans) directly beside paperforge-daemon
+            // in ~/.paperforge/bin/.
             if (
               downloadedBin &&
               !process.env.VITEST &&
@@ -2713,11 +2715,11 @@ export default class PaperForgePlugin extends Plugin {
             ) {
               void ensureAllCompanionBinaries({
                 useRemoteTtl: true,
-                fetchBuffer:
+                fetchChecksumBuffer:
                   typeof requestUrl === "function"
                     ? createObsidianRequestFetcher(
                         requestUrl,
-                        MAX_COMPANION_BINARY_BYTES
+                        MAX_CHECKSUMS_BYTES
                       )
                     : undefined,
                 logger: (level, message) => {
@@ -5425,6 +5427,37 @@ export default class PaperForgePlugin extends Plugin {
     });
   }
 
+  private _pushMorphSearchScope(): void {
+    const keymap = this.app?.keymap;
+    if (!keymap) return;
+    if (!this._morphSearchScope) {
+      const scope = new Scope(this.app.scope);
+      const claim = (ev: KeyboardEvent): boolean =>
+        this._floatingOrb?.handleMorphKey(ev) ? false : true;
+      scope.register(["Mod"], "Enter", claim);
+      scope.register(["Ctrl"], "Enter", claim);
+      scope.register(["Alt"], "Enter", claim);
+      scope.register(["Shift"], "Enter", claim);
+      scope.register([], "Enter", claim);
+      scope.register([], "ArrowDown", claim);
+      scope.register([], "ArrowUp", claim);
+      scope.register([], "Escape", claim);
+      this._morphSearchScope = scope;
+    }
+    if (this._morphSearchScopeActive) return;
+    keymap.pushScope(this._morphSearchScope);
+    this._morphSearchScopeActive = true;
+  }
+
+  private _popMorphSearchScope(): void {
+    if (!this._morphSearchScopeActive || !this._morphSearchScope) {
+      this._morphSearchScopeActive = false;
+      return;
+    }
+    this.app?.keymap?.popScope(this._morphSearchScope);
+    this._morphSearchScopeActive = false;
+  }
+
   private _mountFloatingOrb(): void {
     if (typeof document === "undefined" || !document.body) return;
     if (this._floatingOrb) {
@@ -5457,6 +5490,10 @@ export default class PaperForgePlugin extends Plugin {
         getToolboxBridge: () => this._buildOrbToolboxBridge(),
         getDefaultCollection: () => readStr("fetch_default_collection"),
         getZoteroDataDir: () => readStr("zotero_data_dir"),
+        onMorphSearchActiveChange: (active) => {
+          if (active) this._pushMorphSearchScope();
+          else this._popMorphSearchScope();
+        },
         getSearchItems: () =>
           Object.values(this._baseSnapshotCache?.rows ?? {})
             .slice(0, 200)
@@ -7000,6 +7037,7 @@ export default class PaperForgePlugin extends Plugin {
     this._closeStatusPopover();
     this._floatingOrb?.destroy();
     this._floatingOrb = null;
+    this._popMorphSearchScope();
     if (this._statusBarHeartbeat) {
       clearInterval(this._statusBarHeartbeat);
       this._statusBarHeartbeat = null;
