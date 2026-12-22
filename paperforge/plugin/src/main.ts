@@ -92,6 +92,7 @@ import {
   updateActivityProgress,
   type ActivityOcrBatchItem,
   type ActivityOcrBatchSummary,
+  type ActivityPopoverProps,
 } from "./views/activity-popover";
 import { orchestrateFromSync } from "./services/next-actions-bridge";
 import { PaperForgeStatusView } from "./views/dashboard";
@@ -651,6 +652,7 @@ export default class PaperForgePlugin extends Plugin {
         this._settingTabRefreshThrottleTimer = null;
       }
       this._refreshStatusPopoverIfOpen(false, true);
+      this._floatingOrb?.update();
       this._settingTab?.refreshTaskProgress?.();
       return;
     }
@@ -659,6 +661,7 @@ export default class PaperForgePlugin extends Plugin {
       this._settingTabRefreshThrottleTimer = null;
       this._lastSettingTabRefreshAt = Date.now();
       this._refreshStatusPopoverIfOpen(false, true);
+      this._floatingOrb?.update();
       this._settingTab?.refreshTaskProgress?.();
     }, 200);
   }
@@ -919,6 +922,7 @@ export default class PaperForgePlugin extends Plugin {
             this._settingTab?._refreshAllReadModels({ background: true });
             this._refreshSettingTabIfOpen();
             this._refreshStatusPopoverIfOpen();
+            this._floatingOrb?.update();
           }
         }
       }
@@ -3312,6 +3316,8 @@ export default class PaperForgePlugin extends Plugin {
       focusRects?: number[][];
       focusLabel?: string;
       reuseSplitLeaf?: boolean;
+      leafMode?: "tab" | "split";
+      preferNewSplit?: boolean;
     }
   ): Promise<WorkspaceLeaf | undefined> {
     if (!paperKey) return undefined;
@@ -3333,12 +3339,15 @@ export default class PaperForgePlugin extends Plugin {
     });
     const reusableSplitPdf =
       !existing &&
+      !opts?.preferNewSplit &&
       opts?.reuseSplitLeaf &&
       this._isLeafAlive(this._splitPdfLeaf, VIEW_TYPE_PAPERFORGE_PDF)
         ? this._splitPdfLeaf
         : null;
     const leaf =
-      existing ?? reusableSplitPdf ?? this.app.workspace.getLeaf("tab");
+      existing ??
+      reusableSplitPdf ??
+      this.app.workspace.getLeaf(opts?.leafMode ?? "tab");
     if (opts?.reuseSplitLeaf) {
       this._splitPdfLeaf = leaf;
     }
@@ -3348,6 +3357,11 @@ export default class PaperForgePlugin extends Plugin {
       state: { ...state },
     });
     await this.app.workspace.revealLeaf(leaf);
+    (
+      this.app.workspace as unknown as {
+        setActiveLeaf?: (l: WorkspaceLeaf, o?: { focus?: boolean }) => void;
+      }
+    ).setActiveLeaf?.(leaf, { focus: true });
     if (
       existing &&
       (opts?.page !== undefined || opts?.annId || opts?.focusRects?.length) &&
@@ -3431,10 +3445,6 @@ export default class PaperForgePlugin extends Plugin {
     }
   ): Promise<void> {
     if (!paperKey) return;
-    const pdfLeaf = await this._openPaperPdfLeaf(paperKey, {
-      ...pdfOpts,
-      reuseSplitLeaf: true,
-    });
     let targetPath =
       notePath ||
       this._baseSnapshotCache?.rows?.[paperKey]?.main_note_path ||
@@ -3467,20 +3477,76 @@ export default class PaperForgePlugin extends Plugin {
       setActiveLeaf?: (leaf: WorkspaceLeaf, opts?: { focus?: boolean }) => void;
     };
 
+    const mdLeaves =
+      typeof ws?.getLeavesOfType === "function"
+        ? ws.getLeavesOfType("markdown")
+        : [];
+    // Check if the exact Markdown note is already open BEFORE opening the PDF
+    // so we open the PDF in a separate "split" pane instead of burying it in the same tab group.
+    const exactLeaf = targetFile
+      ? mdLeaves.find((l) => {
+          const file = (l.view as { file?: { path?: string } } | undefined)
+            ?.file;
+          return file?.path === targetFile.path;
+        })
+      : undefined;
+    const exactParent = (
+      exactLeaf as unknown as { parent?: unknown } | undefined
+    )?.parent;
+    const pdfLeavesBefore =
+      typeof ws?.getLeavesOfType === "function"
+        ? ws.getLeavesOfType(VIEW_TYPE_PAPERFORGE_PDF)
+        : [];
+    const existingPdfBefore = pdfLeavesBefore.find((leaf) => {
+      const st = leaf.getViewState().state as
+        | Partial<PdfAnnotatorOpenState>
+        | undefined;
+      return st?.paperKey === paperKey;
+    });
+    const reusablePdfBefore =
+      !existingPdfBefore &&
+      this._isLeafAlive(this._splitPdfLeaf, VIEW_TYPE_PAPERFORGE_PDF)
+        ? this._splitPdfLeaf
+        : null;
+    const candidatePdfBefore = existingPdfBefore ?? reusablePdfBefore;
+    const candidatePdfParent = (
+      candidatePdfBefore as unknown as { parent?: unknown } | undefined
+    )?.parent;
+    const pdfInOtherSplit = Boolean(
+      candidatePdfBefore &&
+      exactLeaf &&
+      exactParent !== undefined &&
+      candidatePdfParent !== undefined &&
+      exactParent !== candidatePdfParent
+    );
+    const openPdfAsSplit = Boolean(exactLeaf && !pdfInOtherSplit);
+
+    const pdfLeaf = await this._openPaperPdfLeaf(paperKey, {
+      ...pdfOpts,
+      reuseSplitLeaf: true,
+      leafMode: openPdfAsSplit ? "split" : "tab",
+      preferNewSplit: openPdfAsSplit,
+    });
+
     if (targetFile && typeof ws?.getLeaf === "function") {
-      const mdLeaves =
-        typeof ws.getLeavesOfType === "function"
-          ? ws.getLeavesOfType("markdown")
-          : [];
-      // 1. Exact note already open -> reuse and focus it (zero new split)
-      const exactLeaf = mdLeaves.find((l) => {
-        const file = (l.view as { file?: { path?: string } } | undefined)?.file;
-        return file?.path === targetFile.path;
-      });
+      // 1. Exact note already open -> keep it visible if in another split group,
+      // and NEVER switch focus back onto exactLeaf over pdfLeaf!
       if (exactLeaf && exactLeaf !== pdfLeaf) {
         this._splitNoteLeaf = exactLeaf;
-        await ws.revealLeaf?.(exactLeaf);
-        ws.setActiveLeaf?.(exactLeaf, { focus: true });
+        const pdfParent = (
+          pdfLeaf as unknown as { parent?: unknown } | undefined
+        )?.parent;
+        const inDifferentSplit =
+          exactParent !== undefined &&
+          pdfParent !== undefined &&
+          exactParent !== pdfParent;
+        if (inDifferentSplit) {
+          await ws.revealLeaf?.(exactLeaf);
+        }
+        if (pdfLeaf) {
+          await ws.revealLeaf?.(pdfLeaf);
+          ws.setActiveLeaf?.(pdfLeaf, { focus: true });
+        }
         return;
       }
 
@@ -3614,8 +3680,9 @@ export default class PaperForgePlugin extends Plugin {
 
   private _refreshLocalActivity(): void {
     const generation = ++this._embedReadGeneration;
+    const orbQueueOpen = this._floatingOrb?.getActivePopover() === "queue";
     if (
-      !this._statusPopoverEl ||
+      (!this._statusPopoverEl && !orbQueueOpen) ||
       !this.settings.local_embedding_enabled ||
       this.settings.vector_db_provider_type !== "onnx_local"
     )
@@ -3623,10 +3690,15 @@ export default class PaperForgePlugin extends Plugin {
     void this.getClient()
       .getLocalEmbedStatus()
       .then((status) => {
-        if (generation !== this._embedReadGeneration || !this._statusPopoverEl)
+        if (
+          generation !== this._embedReadGeneration ||
+          (!this._statusPopoverEl &&
+            this._floatingOrb?.getActivePopover() !== "queue")
+        )
           return;
         this._lastLocalStatus = status;
         this._refreshStatusPopoverIfOpen(true);
+        this._floatingOrb?.update();
       });
   }
 
@@ -4743,27 +4815,16 @@ export default class PaperForgePlugin extends Plugin {
     this._statusPopoverEl = null;
   }
 
-  private _refreshStatusPopoverIfOpen(force = false, throttle = false): void {
-    if (!this._statusPopoverEl) return;
-    const now = Date.now();
-    if (!force && throttle && now - this._lastStatusPopoverRefreshAt < 200) {
-      if (!this._statusPopoverRefreshTimer) {
-        this._statusPopoverRefreshTimer = setTimeout(
-          () => {
-            this._statusPopoverRefreshTimer = null;
-            this._refreshStatusPopoverIfOpen(true, true);
-          },
-          200 - (now - this._lastStatusPopoverRefreshAt)
-        );
-      }
-      return;
-    }
-    this._lastStatusPopoverRefreshAt = now;
-    const pop = this._statusPopoverEl;
-    if (!pop) return;
+  private _buildActivityPopoverProps(opts?: {
+    compact?: boolean;
+  }): ActivityPopoverProps {
+    const compact = Boolean(opts?.compact);
+    const closeSurface = () => {
+      this._closeStatusPopover();
+      if (compact) this._floatingOrb?.closePopover();
+    };
     const isZh = t("nav_close") === "关闭";
     const tasks = this.getActiveBackgroundTasks();
-    if (throttle && updateActivityProgress(pop, tasks)) return;
     const settingCapState = (
       this._settingTab as unknown as {
         _capabilityState?: Record<string, ProbeEnvelope>;
@@ -4942,7 +5003,7 @@ export default class PaperForgePlugin extends Plugin {
         : `${cur}/${memBuild.total} indexed`;
     }
 
-    renderActivityPopover(pop, {
+    return {
       isZh,
       paperCount,
       tasks,
@@ -4955,9 +5016,11 @@ export default class PaperForgePlugin extends Plugin {
       embedStatusTone,
       feed: this._recentDaemonNotices,
       feedFilter: this._statusPopoverFilter,
+      compact,
       onFeedFilterChange: (next) => {
         this._statusPopoverFilter = next;
         this._refreshStatusPopoverIfOpen();
+        this._floatingOrb?.update();
       },
       onPauseAll: () => {
         void this.pauseAllBackgroundTasks();
@@ -4989,29 +5052,30 @@ export default class PaperForgePlugin extends Plugin {
         });
       },
       onRepairOcr: () => {
-        this._closeStatusPopover();
+        closeSurface();
         void this.triggerLocalOcrRepair();
       },
       onSyncNow: () => {
-        this._closeStatusPopover();
+        closeSurface();
         this.triggerManualSync();
       },
       onClearFeed: () => {
         this._recentDaemonNotices = [];
         this._lastAutoSyncError = null;
         this._updateStatusBar();
-        this._closeStatusPopover();
+        closeSurface();
+        this._syncFloatingOrb();
       },
       onOpenCompanion: () => {
-        this._closeStatusPopover();
+        closeSurface();
         void PaperForgeStatusView.open(this as any);
       },
       onOpenHub: () => {
-        this._closeStatusPopover();
+        closeSurface();
         void this.openLiteratureBase();
       },
       onOpenSettings: (moduleId) => {
-        this._closeStatusPopover();
+        closeSurface();
         // Reuse the canonical module entry point: setting the fields by
         // hand and then opening the control center used to clobber the
         // module selection back to the overview.
@@ -5021,7 +5085,30 @@ export default class PaperForgePlugin extends Plugin {
           this.openSettingsControlCenter();
         }
       },
-    });
+    };
+  }
+
+  private _refreshStatusPopoverIfOpen(force = false, throttle = false): void {
+    if (!this._statusPopoverEl) return;
+    const now = Date.now();
+    if (!force && throttle && now - this._lastStatusPopoverRefreshAt < 200) {
+      if (!this._statusPopoverRefreshTimer) {
+        this._statusPopoverRefreshTimer = setTimeout(
+          () => {
+            this._statusPopoverRefreshTimer = null;
+            this._refreshStatusPopoverIfOpen(true, true);
+          },
+          200 - (now - this._lastStatusPopoverRefreshAt)
+        );
+      }
+      return;
+    }
+    this._lastStatusPopoverRefreshAt = now;
+    const pop = this._statusPopoverEl;
+    if (!pop) return;
+    const tasks = this.getActiveBackgroundTasks();
+    if (throttle && updateActivityProgress(pop, tasks)) return;
+    renderActivityPopover(pop, this._buildActivityPopoverProps());
   }
 
   toggleActivityCenter(anchorEl?: HTMLElement): void {
@@ -5336,8 +5423,7 @@ export default class PaperForgePlugin extends Plugin {
           mod: "split",
         });
       },
-      openPaperPdf: (paper) =>
-        this.openPaperSplitReading(paper.key, paper.notePath),
+      openPaperPdf: (paper) => this.openPaperPdf(paper.key),
       runPaperIndexOrOcr: (paper) => {
         if (!paper.key) return;
         const row = this._baseSnapshotCache?.rows?.[paper.key];
@@ -5492,6 +5578,11 @@ export default class PaperForgePlugin extends Plugin {
         isPdfViewActive: () => this._isPdfViewActive(),
         getContextMode: () => this._getOrbContextMode(),
         getToolboxBridge: () => this._buildOrbToolboxBridge(),
+        getActivityProps: () =>
+          this._buildActivityPopoverProps({ compact: true }),
+        onQueuePopoverOpen: () => {
+          this._refreshLocalActivity();
+        },
         getDefaultCollection: () => readStr("fetch_default_collection"),
         getZoteroDataDir: () => readStr("zotero_data_dir"),
         onMorphSearchActiveChange: (active) => {

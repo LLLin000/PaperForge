@@ -1705,8 +1705,9 @@ impl NativeControlDaemon {
                 let mut cmd = Command::new(&params.bin_path);
                 cmd.arg("translate").arg(&params.source_pdf);
                 if let Some(ref ocr_dir) = params.ocr_dir {
-                    if crate::ocr_artifact::resolve_structured_blocks(ocr_dir).is_some() {
-                        cmd.arg("-b").arg(ocr_dir);
+                    if let Some(bundle_dir) = crate::ocr_artifact::resolve_trans_bundle_dir(ocr_dir)
+                    {
+                        cmd.arg("-b").arg(bundle_dir);
                     }
                 }
                 cmd.arg("-o")
@@ -6073,6 +6074,8 @@ pub fn parse_trans_progress_event(line: &str) -> Option<(i64, String)> {
     let val: Value = serde_json::from_str(trimmed).ok()?;
     let ev = val.get("event").and_then(Value::as_str)?;
     match ev {
+        "ocr_start" => Some((5, "ocr_start".to_string())),
+        "ocr_progress" => Some((10, "ocr_progress".to_string())),
         "ocr_done" => Some((15, "ocr_done".to_string())),
         "layout_done" => Some((25, "layout_done".to_string())),
         "translate_start" => Some((30, "translate_start".to_string())),
@@ -7479,6 +7482,14 @@ mod tests {
     #[test]
     fn parse_trans_progress_event_maps_stages_and_ratios() {
         assert_eq!(
+            parse_trans_progress_event(r#"{"event":"ocr_start"}"#),
+            Some((5, "ocr_start".to_string()))
+        );
+        assert_eq!(
+            parse_trans_progress_event(r#"{"event":"ocr_progress","page":2,"total":5}"#),
+            Some((10, "ocr_progress".to_string()))
+        );
+        assert_eq!(
             parse_trans_progress_event(r#"{"event":"ocr_done","pages":5}"#),
             Some((15, "ocr_done".to_string()))
         );
@@ -7640,6 +7651,83 @@ mod tests {
         assert_eq!(settled["current"], 100);
         assert_eq!(settled["phase"], "done");
         assert!(cache_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn translate_job_passes_nested_pfocr_bundle_dir() {
+        let dir = env::temp_dir().join(format!(
+            "pf-trans-bundle-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src_pdf = dir.join("source.pdf");
+        fs::write(&src_pdf, b"%PDF-1.4\n%test").unwrap();
+        let ocr_dir = dir.join(".paperforge").join("ocr").join("K3");
+        let nested_bundle = ocr_dir.join(".pfocr-bundle");
+        fs::create_dir_all(&nested_bundle).unwrap();
+        fs::write(nested_bundle.join("bundle.manifest.json"), "{}").unwrap();
+        let cache_path = ocr_dir.join("derived").join("trans-cache.zh.json");
+        let args_log = dir.join("argv.txt");
+        let fake_bin = dir.join("fake_trans_argv.cmd");
+        let script = format!(
+            "@echo off\r\n\
+             > \"{}\" echo %*\r\n\
+             echo {{\"event\":\"layout_done\"}}\r\n\
+             echo {{\"event\":\"translated\"}}\r\n\
+             > \"{}\" echo {{\"schema_version\":1,\"source_pdf_sha256\":\"\",\"target_lang\":\"zh\",\"entries\":{{\"k\":\"v\"}}}}\r\n\
+             exit /b 0\r\n",
+            args_log.to_string_lossy(),
+            cache_path.to_string_lossy()
+        );
+        fs::write(&fake_bin, script).unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let res = daemon.submit_translate_job(TranslateJobParams {
+            vault: dir.clone(),
+            paper_key: "K3".to_string(),
+            target_lang: "zh".to_string(),
+            source_lang: "en".to_string(),
+            source_pdf: src_pdf,
+            ocr_dir: Some(ocr_dir),
+            cache_path: cache_path.clone(),
+            bin_path: fake_bin,
+            force: false,
+            provider: Some("mock".to_string()),
+            base_url: None,
+            model: None,
+            font_preset: Some("medium_serif".to_string()),
+        });
+        assert_eq!(res["accepted"], true);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let settled = loop {
+            if let Some(j) = daemon.find_translate_job(&dir, "K3", "zh") {
+                if j["status"] == "succeeded" || j["status"] == "failed" {
+                    break Some(j);
+                }
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        .expect("translate job should settle");
+
+        assert_eq!(settled["status"], "succeeded", "{settled}");
+        let captured = fs::read_to_string(&args_log).unwrap();
+        let expected_b = format!("-b {}", nested_bundle.to_string_lossy());
+        assert!(
+            captured.contains(&expected_b)
+                || captured.contains(&format!("-b \"{}\"", nested_bundle.to_string_lossy())),
+            "expected {expected_b} in argv: {captured}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -30,7 +30,10 @@ import {
   type V21SettingsTabId,
 } from "../src/settings-v21-layout";
 import { PaperForgeFloatingOrb } from "../src/views/floating-orb";
+import { renderActivityPopover } from "../src/views/activity-popover";
 import { renderTransConfirmBar } from "../src/views/pdf-live-translation";
+import PaperForgePlugin from "../src/main";
+import { VIEW_TYPE_PAPERFORGE_PDF } from "../src/constants";
 import type {
   NativeFetchSchoolDto,
   PaperForgeClient,
@@ -867,6 +870,340 @@ describe("PaperForge permanent cross-layer release invariants", () => {
       const src = fs.readFileSync(dashPath, "utf-8");
       expect(src).not.toContain("tier2_structure");
       expect(src).toContain("tier1_inventory?.structure_tree?.nodes");
+    });
+  });
+
+  describe("Archetype 5 — v2.1.4 P0 PDF open focus & Floating Orb live queue popover", () => {
+    it("orb toolbox openPaperPdf calls openPaperPdf (never openPaperSplitReading) and focuses VIEW_TYPE_PAPERFORGE_PDF", async () => {
+      const pdfLeaf = {
+        getViewState: () => ({
+          type: VIEW_TYPE_PAPERFORGE_PDF,
+          state: { paperKey: "KEY1" },
+        }),
+        setViewState: vi.fn(async () => undefined),
+        view: {},
+        parent: { id: "grp-a" },
+      };
+      const getLeaf = vi.fn(() => pdfLeaf);
+      const revealLeaf = vi.fn(async () => undefined);
+      const setActiveLeaf = vi.fn();
+
+      const plugin = Object.create(PaperForgePlugin.prototype) as InstanceType<
+        typeof PaperForgePlugin
+      > & {
+        _buildOrbToolboxBridge: () => {
+          openPaperPdf?: (paper: { key: string; notePath?: string }) => unknown;
+        };
+      };
+      plugin.app = {
+        workspace: {
+          getLeavesOfType: vi.fn(() => []),
+          getLeaf,
+          revealLeaf,
+          setActiveLeaf,
+          getActiveViewOfType: vi.fn(() => null),
+        },
+        vault: {
+          getAbstractFileByPath: vi.fn(() => null),
+          getMarkdownFiles: vi.fn(() => []),
+        },
+      } as never;
+      (
+        plugin as unknown as { _baseSnapshotCache: unknown }
+      )._baseSnapshotCache = {
+        rows: {
+          KEY1: {
+            zotero_key: "KEY1",
+            title: "Test Paper",
+            main_note_path: "Lit/KEY1.md",
+            has_pdf: true,
+          },
+        },
+      };
+
+      const splitSpy = vi.spyOn(plugin, "openPaperSplitReading");
+      const openPdfSpy = vi.spyOn(plugin, "openPaperPdf");
+
+      const bridge = plugin._buildOrbToolboxBridge();
+      await bridge.openPaperPdf?.({ key: "KEY1", notePath: "Lit/KEY1.md" });
+
+      expect(splitSpy).not.toHaveBeenCalled();
+      expect(openPdfSpy).toHaveBeenCalledWith("KEY1");
+      expect(pdfLeaf.setViewState).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: VIEW_TYPE_PAPERFORGE_PDF,
+          active: true,
+        })
+      );
+      expect(revealLeaf).toHaveBeenCalledWith(pdfLeaf);
+      expect(setActiveLeaf).toHaveBeenCalledWith(pdfLeaf, { focus: true });
+
+      const orbSrc = fs.readFileSync(
+        path.join(__dirname, "..", "src", "views", "floating-orb.ts"),
+        "utf-8"
+      );
+      expect(orbSrc).toContain('testid: "orb-paper-open-pdf"');
+      expect(orbSrc).toContain('tip: zh ? "打开原文 PDF" : "Open PDF"');
+    });
+
+    it("openPaperSplitReading from an already-open note opens PDF in a split pane and keeps PDF focused", async () => {
+      const noteFile = { path: "Lit/P1.md", basename: "P1", extension: "md" };
+      const groupA = { id: "group-a" };
+      const groupB = { id: "group-b" };
+      const existingNoteLeaf = {
+        getViewState: () => ({ type: "markdown", state: {} }),
+        setViewState: vi.fn(async () => undefined),
+        openFile: vi.fn(async () => undefined),
+        view: { file: noteFile },
+        parent: groupA,
+      };
+      const splitPdfLeaf = {
+        getViewState: () => ({
+          type: VIEW_TYPE_PAPERFORGE_PDF,
+          state: { paperKey: "P1" },
+        }),
+        setViewState: vi.fn(async () => undefined),
+        view: {},
+        parent: groupB,
+      };
+      const getLeaf = vi.fn((mode?: string) => {
+        if (mode === "split") return splitPdfLeaf;
+        throw new Error(`Unexpected getLeaf(${String(mode)})`);
+      });
+      const revealLeaf = vi.fn(async () => undefined);
+      const setActiveLeaf = vi.fn();
+
+      const plugin = Object.create(PaperForgePlugin.prototype) as InstanceType<
+        typeof PaperForgePlugin
+      >;
+      plugin.app = {
+        vault: {
+          getAbstractFileByPath: (p: string) =>
+            p === "Lit/P1.md" ? noteFile : null,
+          getMarkdownFiles: () => [noteFile],
+        },
+        workspace: {
+          getLeavesOfType: (t: string) =>
+            t === "markdown" ? [existingNoteLeaf] : [],
+          getLeaf,
+          revealLeaf,
+          setActiveLeaf,
+        },
+      } as never;
+
+      await plugin.openPaperSplitReading("P1", "Lit/P1.md");
+
+      expect(getLeaf).toHaveBeenCalledWith("split");
+      expect(splitPdfLeaf.setViewState).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: VIEW_TYPE_PAPERFORGE_PDF,
+          active: true,
+        })
+      );
+      // Last focused leaf must be the PDF, never the note!
+      const lastActive =
+        setActiveLeaf.mock.calls[setActiveLeaf.mock.calls.length - 1];
+      expect(lastActive?.[0]).toBe(splitPdfLeaf);
+      expect(lastActive?.[1]).toEqual({ focus: true });
+    });
+
+    it("openPaperSplitReading never buries an existing same-group PDF behind the Markdown note", async () => {
+      const noteFile = { path: "Lit/P1.md", basename: "P1", extension: "md" };
+      const sharedGroup = { id: "shared-group" };
+      const existingNoteLeaf = {
+        getViewState: () => ({ type: "markdown", state: {} }),
+        setViewState: vi.fn(async () => undefined),
+        openFile: vi.fn(async () => undefined),
+        view: { file: noteFile },
+        parent: sharedGroup,
+      };
+      const existingPdfLeaf = {
+        getViewState: () => ({
+          type: VIEW_TYPE_PAPERFORGE_PDF,
+          state: { paperKey: "P1" },
+        }),
+        setViewState: vi.fn(async () => undefined),
+        view: {},
+        parent: sharedGroup,
+      };
+      const revealLeaf = vi.fn(async () => undefined);
+      const setActiveLeaf = vi.fn();
+
+      const plugin = Object.create(PaperForgePlugin.prototype) as InstanceType<
+        typeof PaperForgePlugin
+      >;
+      plugin.app = {
+        vault: {
+          getAbstractFileByPath: (p: string) =>
+            p === "Lit/P1.md" ? noteFile : null,
+          getMarkdownFiles: () => [noteFile],
+        },
+        workspace: {
+          getLeavesOfType: (t: string) =>
+            t === "markdown"
+              ? [existingNoteLeaf]
+              : t === VIEW_TYPE_PAPERFORGE_PDF
+                ? [existingPdfLeaf]
+                : [],
+          getLeaf: vi.fn(() => {
+            throw new Error("Should reuse existing PDF leaf");
+          }),
+          revealLeaf,
+          setActiveLeaf,
+        },
+      } as never;
+
+      await plugin.openPaperSplitReading("P1", "Lit/P1.md");
+
+      expect(revealLeaf).not.toHaveBeenCalledWith(existingNoteLeaf);
+      expect(setActiveLeaf).not.toHaveBeenCalledWith(
+        existingNoteLeaf,
+        expect.anything()
+      );
+      const lastActive =
+        setActiveLeaf.mock.calls[setActiveLeaf.mock.calls.length - 1];
+      expect(lastActive?.[0]).toBe(existingPdfLeaf);
+    });
+
+    it("_mountFloatingOrb wires live getActivityProps so queue popover displays real embedStatusText (e.g. 已索引 949 篇)", () => {
+      const plugin = Object.create(PaperForgePlugin.prototype) as InstanceType<
+        typeof PaperForgePlugin
+      > & {
+        _mountFloatingOrb: () => void;
+        _floatingOrb: PaperForgeFloatingOrb | null;
+        _lastLocalStatus: Record<string, unknown> | null;
+        _baseSnapshotCache: { rows: Record<string, unknown> } | null;
+        _recentDaemonNotices: unknown[];
+        _daemonJobs: Map<string, unknown>;
+        _lastAutoSyncError: { message: string } | null;
+        _ocrUpgradesReport: unknown;
+        _upgradePlanCache: unknown;
+        _ocrAutoUpgradePausedByUser: boolean;
+        _ocrAutoUpgradeInFlight: boolean;
+        _statusPopoverFilter: "all" | "alerts";
+        _settingTab: unknown;
+      };
+      plugin.settings = {
+        ...DEFAULT_SETTINGS,
+        language: "zh",
+        local_embedding_enabled: true,
+        vector_db_provider_type: "onnx_local",
+      } as PaperForgeSettings;
+      plugin._floatingOrb = null;
+      plugin._lastLocalStatus = {
+        model_ready: true,
+        ocr_done: 949,
+        embedded_papers: 949,
+        pending_papers: 0,
+      };
+      plugin._baseSnapshotCache = {
+        rows: { A: { zotero_key: "A" }, B: { zotero_key: "B" } },
+      };
+      plugin._recentDaemonNotices = [];
+      plugin._daemonJobs = new Map();
+      plugin._lastAutoSyncError = null;
+      plugin._ocrUpgradesReport = null;
+      plugin._upgradePlanCache = null;
+      plugin._ocrAutoUpgradePausedByUser = false;
+      plugin._ocrAutoUpgradeInFlight = false;
+      plugin._statusPopoverFilter = "all";
+      plugin._settingTab = null;
+      plugin.app = {
+        workspace: {
+          getActiveViewOfType: () => null,
+          getActiveFile: () => null,
+        },
+        keymap: null,
+      } as never;
+      (plugin as unknown as { getClient: () => unknown }).getClient = () => ({
+        getLocalEmbedStatus: vi.fn(async () => plugin._lastLocalStatus),
+      });
+      (
+        plugin as unknown as { getActiveBackgroundTasks: () => unknown[] }
+      ).getActiveBackgroundTasks = () => [];
+
+      plugin._mountFloatingOrb();
+      const orb = plugin._floatingOrb!;
+      expect(orb).not.toBeNull();
+      try {
+        orb.openPopover("queue");
+        const pop = document.querySelector<HTMLElement>(
+          '[data-pf-testid="floating-orb-queue-popover"]'
+        )!;
+        expect(pop).not.toBeNull();
+        expect(pop.textContent).toContain("已索引 949 篇");
+        expect(pop.textContent).not.toContain("就绪 · 等待已解析文献");
+        expect(pop.textContent).toContain("后台任务");
+        expect(pop.textContent).toContain("全部就绪");
+        expect(pop.textContent).not.toContain("后台活动中心");
+        expect(pop.querySelector(".pf-status-popover-actions")).toBeNull();
+
+        // Signature must include embedStatusText so live status updates re-render open drawer
+        plugin._lastLocalStatus = {
+          model_ready: true,
+          ocr_done: 955,
+          embedded_papers: 952,
+          pending_papers: 3,
+        };
+        orb.update();
+        expect(pop.textContent).toContain("3 篇待索引");
+      } finally {
+        orb.destroy();
+      }
+    });
+
+    it("compact orb queue popover omits 2x2 footer and styles.css defines .pf-orb-queue-drawer padding & button resets with 0 !important", () => {
+      const host = document.createElement("div");
+      renderActivityPopover(host, {
+        isZh: true,
+        compact: true,
+        paperCount: 949,
+        tasks: [],
+        syncErrorMessage: null,
+        ocrIncompleteCount: 0,
+        ocrStatusText: "已解析 949/950 篇",
+        embedPaused: false,
+        embedStatusText: "已索引 949 篇",
+        feed: [],
+        onPauseAll: vi.fn(),
+        onPauseEmbed: vi.fn(),
+        onResumeEmbed: vi.fn(),
+        onPauseOcr: vi.fn(),
+        onRepairOcr: vi.fn(),
+        onSyncNow: vi.fn(),
+        onClearFeed: vi.fn(),
+        onOpenCompanion: vi.fn(),
+        onOpenHub: vi.fn(),
+        onOpenSettings: vi.fn(),
+      });
+
+      expect(host.classList.contains("is-compact")).toBe(true);
+      expect(host.classList.contains("pf-elev-floating")).toBe(false);
+      expect(host.textContent).toContain("后台任务");
+      expect(host.textContent).toContain("全部就绪");
+      expect(host.textContent).toContain("已索引 949 篇");
+      expect(host.textContent).not.toContain("运行正常");
+      expect(host.textContent).not.toContain("后台活动中心");
+      expect(host.querySelector(".pf-status-popover-actions")).toBeNull();
+      expect(
+        host.querySelector('[data-pf-testid="pf-status-companion"]')
+      ).toBeNull();
+      expect(host.querySelector('[data-pf-testid="pf-status-hub"]')).toBeNull();
+      expect(
+        host.querySelector('[data-pf-testid="pf-status-settings"]')
+      ).toBeNull();
+
+      const cssPath = path.join(__dirname, "..", "styles.css");
+      const cssNoComments = fs
+        .readFileSync(cssPath, "utf-8")
+        .replace(/\/\*[\s\S]*?\*\//g, "");
+      expect(cssNoComments).not.toMatch(/!important/i);
+      expect(cssNoComments).toMatch(
+        /\.pf-orb-drawer\.pf-orb-queue-drawer\s*\{[^}]*width:\s*304px;[^}]*padding:\s*12px\s+14px;/
+      );
+      expect(cssNoComments).toMatch(
+        /\.pf-orb-drawer\.pf-orb-queue-drawer\s+button\.pf-act-row-btn[^{]*\{[^}]*height:\s*24px;[^}]*padding:\s*0\s+10px;[^}]*box-shadow:\s*none;/
+      );
     });
   });
 });

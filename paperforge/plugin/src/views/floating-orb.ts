@@ -237,6 +237,7 @@ export interface FloatingOrbOptions {
   onFetchComplete?: (query: string, res: NativeFetchRunDto) => void;
   onSaveDefaultCollection?: (collection: string) => void;
   getActivityProps?: () => Partial<ActivityPopoverProps>;
+  onQueuePopoverOpen?: () => void;
 }
 
 let orbInstanceSeq = 0;
@@ -1242,6 +1243,7 @@ export class PaperForgeFloatingOrb {
       "pf-orb-toolbox-popover",
       isToolbox && !isCapsule
     );
+    this._popoverEl.classList.toggle("pf-orb-queue-popover", id === "queue");
     this._rootEl.classList.add("has-popover");
     if (id === "translate") {
       this._transHighlightAction = false;
@@ -1263,6 +1265,8 @@ export class PaperForgeFloatingOrb {
       this._renderFetchPopover();
       void this._loadFetchMetadata();
       this._fetchInputEl?.focus();
+    } else if (id === "queue") {
+      this._opts.onQueuePopoverOpen?.();
     } else if (id === "translate") {
       const snap = this._opts.getTranslationBridge?.() ?? null;
       if (snap && (!snap.hasApiKey || snap.status === "none")) {
@@ -1306,7 +1310,8 @@ export class PaperForgeFloatingOrb {
         "is-closing",
         "pf-orb-capsule-popover",
         "pf-orb-trans-popover",
-        "pf-orb-toolbox-popover"
+        "pf-orb-toolbox-popover",
+        "pf-orb-queue-popover"
       );
       this._popoverEl.removeAttribute("data-popover");
       this._popoverEl.style.removeProperty("--pf-orb-cap-bottom");
@@ -1873,7 +1878,7 @@ export class PaperForgeFloatingOrb {
     const feedHead = feed[0]
       ? `${feed[0].id}:${feed[0].level}:${feed[0].at}:${feed[0].message}`
       : "";
-    return `queue|${zh ? "zh" : "en"}|${this._effectivePaperCount() ?? ""}|${extra.syncErrorMessage ?? ""}|${extra.ocrIncompleteCount ?? 0}|${extra.ocrStatusText ?? ""}|${extra.ocrStatusTone ?? ""}|${extra.embedPaused ? "1" : "0"}|${feed.length}:${feedHead}|${taskSig}`;
+    return `queue|${zh ? "zh" : "en"}|${this._effectivePaperCount() ?? ""}|${extra.syncErrorMessage ?? ""}|${extra.ocrIncompleteCount ?? 0}|${extra.ocrStatusText ?? ""}|${extra.ocrStatusTone ?? ""}|${extra.ocrPaused ? "1" : "0"}|${extra.embedPaused ? "1" : "0"}|${extra.embedStatusText ?? ""}|${extra.embedStatusTone ?? ""}|${extra.feedFilter ?? ""}|${feed.length}:${feedHead}|${taskSig}`;
   }
 
   private _computeTranslatePopoverSignature(): string {
@@ -1939,6 +1944,7 @@ export class PaperForgeFloatingOrb {
       onOpenSettings:
         extra.onOpenSettings ?? ((mod) => this._opts.onOpenSettings?.(mod)),
       ...extra,
+      compact: true,
     });
   }
 
@@ -3039,8 +3045,8 @@ export class PaperForgeFloatingOrb {
       this._capBtn(cap, {
         icon: "book-open",
         label: zh ? "原文" : "PDF",
-        tip: zh ? "分栏精读原文 PDF" : "Split Read PDF",
         testid: "orb-paper-open-pdf",
+        tip: zh ? "打开原文 PDF" : "Open PDF",
         onClick: () => {
           this.closePopover();
           this.closeMenu();
