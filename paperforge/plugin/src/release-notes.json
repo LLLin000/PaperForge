@@ -1,6 +1,22 @@
 {
   "versions": [
     {
+      "version": "2.1.4",
+      "date": "2026-12-23",
+      "title": "翻译直读 OCR 包秒开 · 打开 PDF 精准聚焦 · 悬浮球后台任务卡片重制 / Direct .pfocr-bundle Translation · Reliable PDF Focus · Sleek Orb Activity Drawer",
+      "breaking_or_migration": [],
+      "new_features": [
+        "悬浮球「后台任务」弹窗重制为紧凑液态玻璃卡片（规范留白、精简行内胶囊按钮、移除重复 2×2 底部大按钮与刺眼绿标），并接入实时 Zotero / OCR / 语义向量真实计数 / Redesigned Floating Orb Background Tasks drawer into a sleek compact Liquid-Glass popover wired to live Zotero, OCR, and embedding status counts"
+      ],
+      "fixes": [
+        "修复已解析论文点击翻译卡在 0% 的严重缺陷：统一 daemon 全部 4 处 -b/--bundle 路径优先指向 .pfocr-bundle 目录（0 ms 跳过重复云端 OCR），并补齐 ocr_start/ocr_progress 进度映射与 wikilink PDF 路径解析 / Fixed translation stuck at 0% on already-OCR'd papers by resolving nested .pfocr-bundle across all 4 daemon call sites (0 ms bundle hit), mapping ocr_start/ocr_progress events, and handling wikilink PDF paths",
+        "修复点击悬浮球「打开原文 PDF」错误切回笔记页的问题：改为直开并聚焦 PDF 视图，同时修复「分栏精读」从已有笔记触发时改为真正分栏而不把 PDF 盖回笔记后方 / Fixed Open PDF focusing the Markdown note instead of the PDF view; openPaperPdf now focuses the PDF leaf directly and split reading opens a genuine side-by-side split without burying the PDF"
+      ],
+      "recommended_actions": [
+        "重载插件即可生效；已解析论文点击翻译将直接从本地 OCR 结构包秒速开始翻译 / Reload the plugin; already-OCR'd papers will start translating immediately from the local .pfocr-bundle"
+      ]
+    },
+    {
       "version": "2.1.3",
       "date": "2026-12-23",
       "title": "语义向量单一事实源 · Ollama 免密钥全链路 · 悬浮球解耦零闪烁 · 设置双行顶栏 / Embed DB SSOT · Keyless Ollama · Flicker-Free Orb · 2-Row Settings Topbar",

@@ -75,6 +75,8 @@ export interface ActivityPopoverProps {
   onOpenSettings: (moduleId?: string) => void;
   resolvePaperTitle?: (key: string) => string;
   onOpenPaper?: (key: string) => void;
+  /** Render compact orb drawer layout (minimal header, calm muted status, no 2×2 footer). */
+  compact?: boolean;
 }
 
 function formatRelativeAge(ts: number, isZh: boolean): string {
@@ -249,9 +251,14 @@ export function renderActivityPopover(
   props: ActivityPopoverProps
 ): void {
   const doc = container.ownerDocument || document;
-  const { isZh, tasks, feed } = props;
+  const { isZh, tasks, feed, compact } = props;
   container.textContent = "";
-  container.classList.add("pf-elev-floating");
+  container.classList.toggle("is-compact", Boolean(compact));
+  if (!compact) {
+    container.classList.add("pf-elev-floating");
+  } else {
+    container.classList.remove("pf-elev-floating");
+  }
 
   const syncTask = tasks.find((t) => t.kind === "sync");
   const ocrTask = tasks.find((t) => t.kind === "ocr");
@@ -286,40 +293,75 @@ export function renderActivityPopover(
   titleWrap.className = "pf-act-title-wrap";
   const title = doc.createElement("div");
   title.className = "pf-status-popover-title";
-  title.textContent = "PaperForge";
-  const sub = doc.createElement("div");
-  sub.className = "pf-act-subtitle";
-  sub.textContent = isZh ? "后台活动中心" : "Background Activity";
+  title.textContent = compact
+    ? isZh
+      ? "后台任务"
+      : "Background Tasks"
+    : "PaperForge";
   titleWrap.appendChild(title);
-  titleWrap.appendChild(sub);
+  if (!compact) {
+    const sub = doc.createElement("div");
+    sub.className = "pf-act-subtitle";
+    sub.textContent = isZh ? "后台活动中心" : "Background Activity";
+    titleWrap.appendChild(sub);
+  }
   headLeft.appendChild(titleWrap);
   head.appendChild(headLeft);
 
   const headRight = doc.createElement("div");
   headRight.className = "pf-act-head-right";
-  const statusLabel =
-    tasks.length > 0
-      ? isZh
-        ? "后台处理中"
-        : "Working"
-      : props.embedPaused || props.ocrPaused
+  if (compact) {
+    const compactStatus =
+      tasks.length > 0
         ? isZh
-          ? "已暂停"
-          : "Paused"
-        : hasAlerts
+          ? `运行中 · ${tasks.length}`
+          : `Running · ${tasks.length}`
+        : props.embedPaused || props.ocrPaused
           ? isZh
-            ? `${alertItems.length || 1} 项提醒`
-            : `${alertItems.length || 1} alerts`
-          : isZh
-            ? "运行正常"
-            : "Healthy";
-  const statusTone =
-    tasks.length > 0
-      ? "accent"
-      : props.embedPaused || props.ocrPaused || hasAlerts
-        ? "warning"
-        : "success";
-  renderBadge(headRight, statusLabel, statusTone);
+            ? "已暂停"
+            : "Paused"
+          : hasAlerts
+            ? isZh
+              ? `${alertItems.length || 1} 项提醒`
+              : `${alertItems.length || 1} alerts`
+            : isZh
+              ? "全部就绪"
+              : "All ready";
+    const statusEl = doc.createElement("span");
+    statusEl.className = `pf-act-compact-status${
+      tasks.length > 0
+        ? " is-busy"
+        : props.embedPaused || props.ocrPaused || hasAlerts
+          ? " is-warn"
+          : ""
+    }`;
+    statusEl.textContent = compactStatus;
+    headRight.appendChild(statusEl);
+  } else {
+    const statusLabel =
+      tasks.length > 0
+        ? isZh
+          ? "后台处理中"
+          : "Working"
+        : props.embedPaused || props.ocrPaused
+          ? isZh
+            ? "已暂停"
+            : "Paused"
+          : hasAlerts
+            ? isZh
+              ? `${alertItems.length || 1} 项提醒`
+              : `${alertItems.length || 1} alerts`
+            : isZh
+              ? "运行正常"
+              : "Healthy";
+    const statusTone =
+      tasks.length > 0
+        ? "accent"
+        : props.embedPaused || props.ocrPaused || hasAlerts
+          ? "warning"
+          : "success";
+    renderBadge(headRight, statusLabel, statusTone);
+  }
 
   if (hasPausable) {
     headRight.appendChild(
@@ -635,7 +677,8 @@ export function renderActivityPopover(
     container.appendChild(feedWrap);
   }
 
-  // ── 4. Quick Jump Footer ──
+  // ── 4. Quick Jump Footer (omitted in compact orb drawer) ──
+  if (compact) return;
   const actions = doc.createElement("div");
   actions.className = "pf-status-popover-actions";
   const addFootBtn = (

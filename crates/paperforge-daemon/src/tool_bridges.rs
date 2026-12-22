@@ -404,9 +404,10 @@ fn resolve_source_pdf_for_trans(
     explicit_pdf: Option<&str>,
 ) -> Option<PathBuf> {
     if let Some(raw) = explicit_pdf.map(str::trim).filter(|s| !s.is_empty()) {
-        let candidate = PathBuf::from(raw);
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(resolved) =
+            crate::board_ops::resolve_pdf_path_for_paper(vault, raw, None, paper_key)
+        {
+            return Some(resolved);
         }
     }
     crate::board_ops::resolve_paper_native(vault, paper_key)
@@ -709,7 +710,9 @@ impl TransBridge {
         }
 
         let mut cmd = Command::new(&bin);
-        cmd.arg("layout").arg("--bundle").arg(&ocr_dir);
+        let bundle_dir = crate::ocr_artifact::resolve_trans_bundle_dir(&ocr_dir)
+            .unwrap_or_else(|| ocr_dir.clone());
+        cmd.arg("layout").arg("--bundle").arg(&bundle_dir);
         if let Some(ref pages) = requested_pages {
             let joined = pages
                 .iter()
@@ -912,8 +915,8 @@ impl TransBridge {
 
         let mut cmd = Command::new(&bin);
         cmd.arg("translate").arg(&source_pdf);
-        if crate::ocr_artifact::resolve_structured_blocks(&ocr_dir).is_some() {
-            cmd.arg("-b").arg(&ocr_dir);
+        if let Some(bundle_dir) = crate::ocr_artifact::resolve_trans_bundle_dir(&ocr_dir) {
+            cmd.arg("-b").arg(bundle_dir);
         }
         cmd.arg("-o")
             .arg(&work_dir)
@@ -1557,7 +1560,7 @@ impl TransBridge {
             );
         };
 
-        if !ocr_dir.is_dir() {
+        let Some(bundle_dir) = crate::ocr_artifact::resolve_trans_bundle_dir(&ocr_dir) else {
             return pf_err(
                 "native.trans.render",
                 "OCR_BUNDLE_MISSING",
@@ -1569,7 +1572,7 @@ impl TransBridge {
                 }),
                 &["Run OCR for this paper before rendering the translated PDF."],
             );
-        }
+        };
 
         let cfg_font_preset =
             resolve_canonical_string(Some(vp), "trans_font_preset", "medium_serif");
@@ -1588,7 +1591,7 @@ impl TransBridge {
         cmd.arg("render")
             .arg(&source_pdf)
             .arg("-b")
-            .arg(&ocr_dir)
+            .arg(&bundle_dir)
             .arg("--cache")
             .arg(&cache_path)
             .arg("--from")
@@ -3606,6 +3609,9 @@ mod tests {
         let (ocr_dir, _, _) = trans_cache_json_paths(&vault, "REND01", "zh");
         let derived_dir = ocr_dir.join("derived");
         fs::create_dir_all(&derived_dir).unwrap();
+        let nested_bundle = ocr_dir.join(".pfocr-bundle");
+        fs::create_dir_all(&nested_bundle).unwrap();
+        fs::write(nested_bundle.join("bundle.manifest.json"), "{}").unwrap();
         let cache_path = derived_dir.join("trans-cache.zh.json");
         fs::write(
             &cache_path,
@@ -3942,6 +3948,9 @@ mod tests {
         let (ocr_dir, _, _) = trans_cache_json_paths(&vault, "PRESET01", "zh");
         let derived_dir = ocr_dir.join("derived");
         fs::create_dir_all(&derived_dir).unwrap();
+        let nested_bundle = ocr_dir.join(".pfocr-bundle");
+        fs::create_dir_all(&nested_bundle).unwrap();
+        fs::write(nested_bundle.join("bundle.manifest.json"), "{}").unwrap();
         fs::write(
             derived_dir.join("trans-cache.zh.json"),
             br#"{"schema_version":1,"source_pdf_sha256":"","target_lang":"zh","entries":{"a":"b"}}"#,
@@ -3971,6 +3980,16 @@ mod tests {
             captured.contains("--font-preset editorial_serif"),
             "expected --font-preset editorial_serif in: {captured}"
         );
+        let expected_b = format!("-b {}", nested_bundle.to_string_lossy());
+        assert!(
+            captured.contains(&expected_b)
+                || captured.contains(&format!("-b \"{}\"", nested_bundle.to_string_lossy())),
+            "expected {expected_b} in: {captured}"
+        );
+
+        // Also verify wikilink explicit pdf_path resolves cleanly
+        let wiki_res = resolve_source_pdf_for_trans(&vault, "PRESET01", Some("[[paper.pdf]]"));
+        assert_eq!(wiki_res, Some(src_pdf.clone()));
 
         if let Some(v) = old_trans {
             env::set_var("PAPERFORGE_TRANS_BIN", v);

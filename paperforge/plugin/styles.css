@@ -23325,6 +23325,181 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   flex-direction: column;
 }
 
+.pf-orb-popover.pf-orb-queue-popover {
+  width: 304px;
+  max-width: calc(100vw - 84px);
+  border-radius: 14px;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer {
+  width: 304px;
+  max-width: 100%;
+  padding: 12px 14px;
+  border-radius: 14px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-head {
+  gap: 8px;
+  min-height: 22px;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-status-popover-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-compact-status {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--pf-text-muted, var(--text-muted));
+  white-space: nowrap;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-compact-status.is-busy {
+  color: var(--pf-accent, var(--interactive-accent));
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-compact-status.is-warn {
+  color: var(--pf-warning, #c47f17);
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-queues {
+  border-radius: 10px;
+  border: 1px solid var(--pf-border-subtle, var(--background-modifier-border));
+  background: color-mix(
+    in srgb,
+    var(--pf-elevated, var(--background-secondary)) 68%,
+    transparent
+  );
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-queue-row {
+  padding: 8px 10px;
+  gap: 8px;
+  border-bottom: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-queue-row:last-child {
+  border-bottom: none;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-queue-copy {
+  gap: 3px;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-queue-top {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-queue-name {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-queue-detail {
+  max-width: 100%;
+  font-size: 11px;
+  line-height: 1.3;
+  text-align: left;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-master-btn,
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-row-btn,
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-clear-btn {
+  height: 24px;
+  min-height: 0;
+  margin: 0;
+  padding: 0 10px;
+  border: 1px solid var(--pf-border-subtle, var(--background-modifier-border));
+  border-radius: 999px;
+  background: color-mix(
+    in srgb,
+    var(--pf-surface, var(--background-primary)) 82%,
+    transparent
+  );
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-master-btn:hover,
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-row-btn:hover,
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-clear-btn:hover,
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-master-btn:focus-visible,
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-row-btn:focus-visible,
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-clear-btn:focus-visible {
+  background: var(--pf-hover, var(--background-modifier-hover));
+  border-color: var(
+    --pf-border-strong,
+    var(--background-modifier-border-hover)
+  );
+  color: var(--pf-text, var(--text-normal));
+  box-shadow: none;
+  outline: none;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer .pf-act-feed {
+  gap: 5px;
+  padding-top: 8px;
+  border-top: 1px solid
+    var(--pf-border-subtle, var(--background-modifier-border));
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-filter-btn {
+  height: 20px;
+  min-height: 0;
+  margin: 0;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--pf-text-muted, var(--text-muted));
+  font-size: 10.5px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-filter-btn.is-active {
+  background: var(--pf-surface, var(--background-primary));
+  color: var(--pf-text, var(--text-normal));
+  font-weight: 600;
+}
+
+.pf-orb-drawer.pf-orb-queue-drawer button.pf-act-ocr-item-key {
+  height: auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+  cursor: pointer;
+}
+
 .pf-orb-drawer-header {
   display: flex;
   align-items: center;

@@ -80,6 +80,25 @@ pub fn resolve_structured_blocks(ocr_dir: &Path) -> Option<PathBuf> {
     )
 }
 
+/// Resolve the directory containing a `paperforge-trans`-readable OCR bundle:
+/// 1. `<ocr_dir>/.pfocr-bundle` when `<ocr_dir>/.pfocr-bundle/bundle.manifest.json` is a file
+/// 2. `<ocr_dir>` when `<ocr_dir>/bundle.manifest.json` is a file
+/// 3. `<ocr_dir>` fallback when structured blocks JSONL exists (`resolve_structured_blocks`)
+/// 4. `None` otherwise
+pub fn resolve_trans_bundle_dir(ocr_dir: &Path) -> Option<PathBuf> {
+    let nested = ocr_dir.join(".pfocr-bundle");
+    if nested.join("bundle.manifest.json").is_file() {
+        return Some(nested);
+    }
+    if ocr_dir.join("bundle.manifest.json").is_file() {
+        return Some(ocr_dir.to_path_buf());
+    }
+    if resolve_structured_blocks(ocr_dir).is_some() {
+        return Some(ocr_dir.to_path_buf());
+    }
+    None
+}
+
 /// Resolve figure inventory JSON:
 /// `derived/figure_inventory.json` -> `structure/figure_inventory.json` -> `figure_inventory.json`.
 pub fn resolve_figure_inventory(ocr_dir: &Path) -> Option<PathBuf> {
@@ -545,6 +564,30 @@ mod tests {
         let meta = read_ocr_manifest(&dir).unwrap();
         assert!(meta.corrupt);
         assert_eq!(meta.source, "meta.json");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_trans_bundle_dir_prefers_nested_then_flat_then_blocks() {
+        let dir = make_temp_dir("trans_bundle");
+        assert_eq!(resolve_trans_bundle_dir(&dir), None);
+
+        // Fallback 3: legacy structured blocks only -> ocr_dir
+        let legacy_dir = dir.join("structure");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(legacy_dir.join("blocks.structured.jsonl"), "{}\n").unwrap();
+        assert_eq!(resolve_trans_bundle_dir(&dir), Some(dir.clone()));
+
+        // Fallback 2: flat bundle.manifest.json -> ocr_dir
+        fs::write(dir.join("bundle.manifest.json"), "{}").unwrap();
+        assert_eq!(resolve_trans_bundle_dir(&dir), Some(dir.clone()));
+
+        // Priority 1: nested .pfocr-bundle/bundle.manifest.json -> ocr_dir/.pfocr-bundle
+        let nested = dir.join(".pfocr-bundle");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("bundle.manifest.json"), "{}").unwrap();
+        assert_eq!(resolve_trans_bundle_dir(&dir), Some(nested));
 
         let _ = fs::remove_dir_all(&dir);
     }

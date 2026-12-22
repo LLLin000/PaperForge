@@ -322,6 +322,11 @@ describe("Control Center status consistency & refresh coalescing", () => {
       _ocrUpgradesReport: null,
       settings: { ...DEFAULT_SETTINGS, language: "zh" },
       getActiveBackgroundTasks: () => [],
+      _buildActivityPopoverProps: (
+        PaperForgePlugin.prototype as unknown as {
+          _buildActivityPopoverProps: (opts?: { compact?: boolean }) => unknown;
+        }
+      )._buildActivityPopoverProps,
       _settingTab: {
         _capabilityState: {
           library: {
