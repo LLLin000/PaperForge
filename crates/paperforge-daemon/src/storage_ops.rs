@@ -69,6 +69,11 @@ pub(crate) fn compute_dir_mtime_fingerprint(engine_root: &Path) -> String {
     if let Ok(mut entries) = read_dir_fast(engine_root) {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         for e in entries {
+            // Skip `indexes` directory mtime itself because writing `indexes/storage-summary.json`
+            // mutates `indexes/` mtime across 1s boundaries; the 4 real index files are hashed below.
+            if e.name == "indexes" || e.name == "storage-summary.json" || e.name.starts_with('.') {
+                continue;
+            }
             h.update(e.name.as_bytes());
             h.update([if e.is_dir { 1 } else { 0 }]);
             h.update(e.bytes.to_le_bytes());
