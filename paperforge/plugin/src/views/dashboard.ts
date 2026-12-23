@@ -3090,7 +3090,12 @@ export class PaperForgeStatusView extends ItemView {
               {
                 openPaperPdf?: (
                   k: string,
-                  opts?: { page?: number; focusRects?: number[][] }
+                  opts?: {
+                    page?: number;
+                    focusRects?: number[][];
+                    focusLabel?: string;
+                    targetId?: string;
+                  }
                 ) => Promise<void>;
               }
             >;
@@ -3122,6 +3127,7 @@ export class PaperForgeStatusView extends ItemView {
           void pfPlugin?.openPaperPdf?.(key, {
             page: item.page,
             focusRects: item.bbox ? [item.bbox] : undefined,
+            focusLabel: item.title,
           });
         });
       }
@@ -4333,6 +4339,7 @@ export class PaperForgeStatusView extends ItemView {
                     page?: number;
                     focusRects?: number[][];
                     focusLabel?: string;
+                    targetId?: string;
                   }
                 ) => Promise<void>;
               }
@@ -4445,6 +4452,7 @@ export class PaperForgeStatusView extends ItemView {
             page: obj.page,
             focusRects: obj.bbox ? [obj.bbox] : undefined,
             focusLabel: label.slice(0, 48),
+            targetId: obj.id,
           });
         });
       }
