@@ -612,6 +612,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   private _collapsedGroupsLoaded = false;
   private _localSort: { key: string; dir: "ASC" | "DESC" } | null = null;
   private _activeResizeCleanup: (() => void) | null = null;
+  private _localColumnSizes: Record<string, number> = {};
   private _currentFlatItems: RenderItem[] = [];
   private _currentSlots: RenderSlot[] = [];
   private _currentColumns: ColumnSpec[] = [];
@@ -1054,10 +1055,17 @@ export class PaperForgeBasesView extends RuntimeBasesView {
     const rowsByKey = snapshot?.rows ?? {};
     const pathIndex = getPathIndex(snapshot);
     const grouped = this.data?.groupedData;
+    const groupHasKey = (g: unknown): boolean => {
+      if (!g || typeof g !== "object") return false;
+      const obj = g as { hasKey?: unknown; key?: unknown };
+      if (typeof obj.hasKey === "function") return Boolean(obj.hasKey());
+      if (typeof obj.hasKey === "boolean") return obj.hasKey;
+      return Boolean(obj.key);
+    };
     if (
       Array.isArray(grouped) &&
       grouped.length > 0 &&
-      (grouped.length > 1 || Boolean(grouped[0]?.hasKey?.()))
+      (grouped.length > 1 || groupHasKey(grouped[0]))
     ) {
       const seen = new Set<string>();
       const out: RenderGroup[] = [];
@@ -1073,7 +1081,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
           }
         }
         if (items.length > 0) {
-          const rawKey = grp.hasKey?.() ? readValueString(grp.key) : "";
+          const rawKey = groupHasKey(grp) ? readValueString(grp.key) : "";
           out.push({
             groupLabel: rawKey || t("base_ungrouped"),
             items,
@@ -2663,11 +2671,15 @@ export class PaperForgeBasesView extends RuntimeBasesView {
         | Record<string, unknown>
         | undefined) ??
       (this.config?.get?.("widths") as Record<string, unknown> | undefined);
-    if (!raw || typeof raw !== "object") return {};
     const out: Record<string, number> = {};
-    for (const [k, v] of Object.entries(raw)) {
-      const n = Number(v);
-      if (Number.isFinite(n) && n >= 40) out[k] = Math.round(n);
+    if (raw && typeof raw === "object") {
+      for (const [k, v] of Object.entries(raw)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 40) out[k] = Math.round(n);
+      }
+    }
+    for (const [k, v] of Object.entries(this._localColumnSizes)) {
+      if (Number.isFinite(v) && v >= 40) out[k] = Math.round(v);
     }
     return out;
   }
@@ -2695,6 +2707,7 @@ export class PaperForgeBasesView extends RuntimeBasesView {
   }
 
   private _persistColumnSizes(next: Record<string, number>): void {
+    this._localColumnSizes = { ...next };
     try {
       this.config?.set?.("columnSize", next);
     } catch {

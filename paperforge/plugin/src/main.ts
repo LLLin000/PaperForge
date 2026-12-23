@@ -2573,7 +2573,11 @@ export default class PaperForgePlugin extends Plugin {
           this.settings.engine_download_consented = true;
         }
 
+        const envPinnedDaemon = Boolean(
+          process.env.PAPERFORGE_NATIVE_DAEMON_PATH?.trim() && prevNativeBin
+        );
         const needsDaemonSwap = Boolean(
+          !envPinnedDaemon &&
           pluginVersion &&
           (!prevNativeBin ||
             !prevMeta?.tag ||

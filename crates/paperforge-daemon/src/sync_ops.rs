@@ -19,8 +19,7 @@ use crate::mcp::{bump_vault_state_seq, format_unix_iso_utc};
 use crate::platform::{acquire_advisory_lock, atomic_write_bytes};
 use crate::query_ops::resolve_engine_dir;
 use paperforge_zotero::discover::{
-    auto_detect_zotero_data_dir, detect_zotero_location, read_zotero_base_attachment_path,
-    ZoteroLocationStatus,
+    detect_zotero_location, read_zotero_base_attachment_path, ZoteroLocationStatus,
 };
 use paperforge_zotero::paths::obsidian_wikilink_for_pdf;
 use paperforge_zotero::{collection_fields, LibraryOptions, ScopeMode, ZoteroItem};
@@ -319,7 +318,8 @@ fn resolve_zotero_dir_for_vault(
         // silently sync a different host Zotero library.
         return None;
     }
-    auto_detect_zotero_data_dir().filter(|p| p.join("zotero.sqlite").is_file())
+    crate::native_engines::env_or_auto_detect_zotero_data_dir()
+        .filter(|p| p.join("zotero.sqlite").is_file())
 }
 
 fn read_domain_map(engine: &Path) -> HashMap<String, String> {

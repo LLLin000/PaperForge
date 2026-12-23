@@ -3204,13 +3204,41 @@ export class PaperForgeClient {
           op === "retrieve" &&
           code === "PRECONDITION_FAILED" &&
           (vectorState === "not_built" || vectorState === "stale");
-        if (hasAuthorityError && !isExpectedEmptyDb && !isExpectedVectorState)
-          traceConsoleError({
-            op,
-            stage: "pfresult",
-            code,
-            exitCode: transportExitCode(transportError),
-          });
+        const errDetails: unknown =
+          envelope.error !== null &&
+          typeof envelope.error === "object" &&
+          "details" in envelope.error
+            ? envelope.error.details
+            : undefined;
+        const configCode =
+          errDetails !== null &&
+          typeof errDetails === "object" &&
+          "config_code" in errDetails
+            ? errDetails.config_code
+            : undefined;
+        const isExpectedUninitializedConfig =
+          (op === "config list" || op === "config set") &&
+          code === "VALIDATION_ERROR" &&
+          (configCode === "config.not_found" ||
+            errMsg === "config.not_found" ||
+            (typeof errMsg === "string" &&
+              /config\.not_found|paperforge\.json|not initialized/i.test(
+                errMsg
+              )));
+        if (hasAuthorityError && !isExpectedEmptyDb && !isExpectedVectorState) {
+          if (isExpectedUninitializedConfig) {
+            console.debug(
+              `[PF] expected uninitialized op=${op} stage=pfresult code=${code} config_code=${String(configCode ?? "config.not_found")}`
+            );
+          } else {
+            traceConsoleError({
+              op,
+              stage: "pfresult",
+              code,
+              exitCode: transportExitCode(transportError),
+            });
+          }
+        }
         const rejection = new Error(
           String(errMsg || errCode || "backend_error")
         );
@@ -6553,12 +6581,14 @@ export class PaperForgeClient {
    */
   async zoteroDetect(customPath?: string): Promise<ZoteroDetectDto> {
     const native = await this.nativeZoteroCollections(customPath);
-    if (native && native.found && Array.isArray(native.collections)) {
+    if (native !== null) {
       return {
-        found: true,
+        found: native.found === true && Array.isArray(native.collections),
         zotero_dir: String(native.zotero_data_dir ?? ""),
         total_papers: Number(native.total_papers ?? 0),
-        collections: native.collections,
+        collections: Array.isArray(native.collections)
+          ? native.collections
+          : [],
       };
     }
 
