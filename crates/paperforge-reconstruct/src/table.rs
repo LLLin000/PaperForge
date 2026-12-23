@@ -132,6 +132,7 @@ pub fn reconstruct_table(
                         lookup_translation(table_block.text.trim()),
                     ),
                     colspan: 1,
+                    rowspan: 1,
                     is_header: false,
                     is_numeric: false,
                     is_bold: false,
@@ -307,6 +308,7 @@ pub fn reconstruct_table(
                 cells: vec![TableCell {
                     text: BilingualText::new(txt, lookup_translation(txt)),
                     colspan: col_count,
+                    rowspan: 1,
                     is_header: false,
                     is_numeric: false,
                     is_bold: true,
@@ -367,6 +369,7 @@ pub fn reconstruct_table(
                 row_cells.push(TableCell {
                     text: BilingualText::new(txt, trans),
                     colspan: span,
+                    rowspan: 1,
                     is_header,
                     is_numeric: is_num,
                     is_bold: sp.bold || is_header,
@@ -376,6 +379,7 @@ pub fn reconstruct_table(
                 row_cells.push(TableCell {
                     text: BilingualText::new("", None),
                     colspan: 1,
+                    rowspan: 1,
                     is_header,
                     is_numeric: false,
                     is_bold: false,
@@ -409,9 +413,49 @@ pub fn reconstruct_table(
 /// Export a reconstructed table to RFC 4180 CSV (optionally preferring translated headers/labels).
 pub fn table_to_csv(table: &TableNode, prefer_translated: bool) -> String {
     let mut out = String::new();
+    let cols = table.col_count.max(1);
+    let mut active_rowspans: Vec<usize> = vec![0; cols];
+
     for row in &table.rows {
-        let mut fields: Vec<String> = Vec::with_capacity(table.col_count);
-        for cell in &row.cells {
+        let mut fields: Vec<String> = Vec::with_capacity(cols);
+        let mut col_idx = 0usize;
+        let mut cell_iter = row.cells.iter();
+
+        while col_idx < cols {
+            if active_rowspans[col_idx] > 0 {
+                active_rowspans[col_idx] -= 1;
+                fields.push(String::new());
+                col_idx += 1;
+                continue;
+            }
+            let Some(cell) = cell_iter.next() else {
+                break;
+            };
+            let val = if prefer_translated {
+                cell.text.translated.as_deref().unwrap_or(&cell.text.source)
+            } else {
+                &cell.text.source
+            };
+            let escaped = if val.contains(',') || val.contains('"') || val.contains('\n') {
+                format!("\"{}\"", val.replace('"', "\"\""))
+            } else {
+                val.to_string()
+            };
+            let cs = cell.colspan.max(1);
+            let rs = cell.rowspan.max(1);
+            fields.push(escaped);
+            for offset in 0..cs {
+                if col_idx + offset < active_rowspans.len() && rs > 1 {
+                    active_rowspans[col_idx + offset] = rs - 1;
+                }
+                if offset > 0 {
+                    fields.push(String::new());
+                }
+            }
+            col_idx += cs;
+        }
+        // Any remaining cells beyond declared col_count
+        for cell in cell_iter {
             let val = if prefer_translated {
                 cell.text.translated.as_deref().unwrap_or(&cell.text.source)
             } else {
@@ -445,10 +489,24 @@ pub fn table_to_markdown(table: &TableNode, prefer_translated: bool) -> String {
         out.push_str(&format!("**{}**\n\n", title.trim()));
     }
     let cols = table.col_count.max(1);
+    let mut active_rowspans: Vec<usize> = vec![0; cols];
     let mut emitted_sep = false;
     for (idx, row) in table.rows.iter().enumerate() {
         let mut cells_str: Vec<String> = Vec::with_capacity(cols);
-        for cell in &row.cells {
+        let mut col_idx = 0usize;
+        let mut cell_iter = row.cells.iter();
+        while col_idx < cols {
+            if active_rowspans[col_idx] > 0 {
+                active_rowspans[col_idx] -= 1;
+                cells_str.push(String::new());
+                col_idx += 1;
+                continue;
+            }
+            let Some(cell) = cell_iter.next() else {
+                cells_str.push(String::new());
+                col_idx += 1;
+                continue;
+            };
             let val = if prefer_translated {
                 cell.text.translated.as_deref().unwrap_or(&cell.text.source)
             } else {
@@ -460,10 +518,18 @@ pub fn table_to_markdown(table: &TableNode, prefer_translated: bool) -> String {
             } else {
                 clean
             };
+            let cs = cell.colspan.max(1);
+            let rs = cell.rowspan.max(1);
             cells_str.push(formatted);
-            for _ in 1..cell.colspan {
-                cells_str.push(String::new());
+            for offset in 0..cs {
+                if col_idx + offset < active_rowspans.len() && rs > 1 {
+                    active_rowspans[col_idx + offset] = rs - 1;
+                }
+                if offset > 0 {
+                    cells_str.push(String::new());
+                }
             }
+            col_idx += cs;
         }
         while cells_str.len() < cols {
             cells_str.push(String::new());

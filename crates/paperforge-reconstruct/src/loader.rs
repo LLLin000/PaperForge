@@ -103,6 +103,35 @@ pub struct LoadOptions {
     pub pmc_xml_path: Option<std::path::PathBuf>,
     pub target_lang: Option<String>,
     pub layout: crate::html::HtmlLayout,
+    pub embed_obsidian: bool,
+}
+
+/// Load optional `trans-cache.<lang>.json` (and sibling `translation.json`) for bilingual overlay.
+pub(crate) fn load_translation_lookup(opts: &LoadOptions) -> (TranslationLookup, Option<String>) {
+    let mut trans_lookup = TranslationLookup::default();
+    let mut detected_lang = opts.target_lang.clone();
+    if let Some(cp) = &opts.cache_path {
+        if let Some(cache_val) = read_json_opt(cp) {
+            trans_lookup = TranslationLookup::from_json(&cache_val);
+            if detected_lang.is_none() {
+                detected_lang = cache_val
+                    .get("target_lang")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+            }
+        }
+        // Auto-load sibling `translation.json` if present next to `trans-cache.<lang>.json`
+        // for 100% exact block-ID + source-text bilingual matching.
+        if let Some(parent) = cp.parent() {
+            let sibling = parent.join("translation.json");
+            if sibling != *cp {
+                if let Some(sib_val) = read_json_opt(&sibling) {
+                    trans_lookup.merge_from_json(&sib_val);
+                }
+            }
+        }
+    }
+    (trans_lookup, detected_lang)
 }
 
 /// Load a `.pfocr-bundle` (+ optional `trans-cache` + optional PMC XML) into canonical `DocumentIr`.
@@ -180,29 +209,7 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
         set.into_iter().collect()
     };
 
-    let mut trans_lookup = TranslationLookup::default();
-    let mut detected_lang = opts.target_lang.clone();
-    if let Some(cp) = &opts.cache_path {
-        if let Some(cache_val) = read_json_opt(cp) {
-            trans_lookup = TranslationLookup::from_json(&cache_val);
-            if detected_lang.is_none() {
-                detected_lang = cache_val
-                    .get("target_lang")
-                    .and_then(Value::as_str)
-                    .map(String::from);
-            }
-        }
-        // Auto-load sibling `translation.json` if present next to `trans-cache.<lang>.json`
-        // for 100% exact block-ID + source-text bilingual matching.
-        if let Some(parent) = cp.parent() {
-            let sibling = parent.join("translation.json");
-            if sibling != *cp {
-                if let Some(sib_val) = read_json_opt(&sibling) {
-                    trans_lookup.merge_from_json(&sib_val);
-                }
-            }
-        }
-    }
+    let (trans_lookup, detected_lang) = load_translation_lookup(opts);
 
     let lookup_with_ctx =
         |src: &str, kind: &str, ctx: &str, cap_lbl: &str, bids: &[String]| -> Option<String> {

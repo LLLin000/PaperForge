@@ -115,10 +115,16 @@ pub struct AbstractSection {
     pub provenance: Provenance,
 }
 
+fn default_span_one() -> usize {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TableCell {
     pub text: BilingualText,
     pub colspan: usize,
+    #[serde(default = "default_span_one")]
+    pub rowspan: usize,
     pub is_header: bool,
     pub is_numeric: bool,
     pub is_bold: bool,

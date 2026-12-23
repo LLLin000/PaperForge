@@ -205,8 +205,13 @@ fn emit_table_html(out: &mut String, tbl: &TableNode) {
                 } else {
                     String::new()
                 };
+                let rs = if cell.rowspan > 1 {
+                    format!(" rowspan=\"{}\"", cell.rowspan)
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "<th scope=\"col\"{cs}>{}</th>",
+                    "<th scope=\"col\"{cs}{rs}>{}</th>",
                     emit_bilingual_inline(&cell.text)
                 ));
             }
@@ -228,6 +233,11 @@ fn emit_table_html(out: &mut String, tbl: &TableNode) {
             } else {
                 String::new()
             };
+            let rs = if cell.rowspan > 1 {
+                format!(" rowspan=\"{}\"", cell.rowspan)
+            } else {
+                String::new()
+            };
             if ci == 0 && !row.is_group_row && !cell.is_numeric {
                 let th_cls = if cell.is_bold {
                     " class=\"lbl bold\""
@@ -235,7 +245,7 @@ fn emit_table_html(out: &mut String, tbl: &TableNode) {
                     " class=\"lbl\""
                 };
                 out.push_str(&format!(
-                    "<th scope=\"row\"{cs}{th_cls}>{}</th>",
+                    "<th scope=\"row\"{cs}{rs}{th_cls}>{}</th>",
                     emit_bilingual_inline(&cell.text)
                 ));
             } else {
@@ -247,7 +257,7 @@ fn emit_table_html(out: &mut String, tbl: &TableNode) {
                     " class=\"lbl\""
                 };
                 out.push_str(&format!(
-                    "<td{cs}{td_cls}>{}</td>",
+                    "<td{cs}{rs}{td_cls}>{}</td>",
                     emit_bilingual_inline(&cell.text)
                 ));
             }
@@ -381,11 +391,21 @@ fn emit_section_html(out: &mut String, sec: &SectionNode) {
 
 /// Emit standalone HTML5 with the default layout (`Zen` minimalist focus).
 pub fn emit_html(doc: &DocumentIr) -> String {
-    emit_html_with_layout(doc, HtmlLayout::Zen)
+    emit_html_with_options(doc, HtmlLayout::Zen, false)
 }
 
 /// Emit standalone HTML5 pinned to an initial layout (`zen` | `journal`).
 pub fn emit_html_with_layout(doc: &DocumentIr, initial_layout: HtmlLayout) -> String {
+    emit_html_with_options(doc, initial_layout, false)
+}
+
+/// Emit HTML5 with explicit initial layout and optional Obsidian iframe embed mode
+/// (`data-embed="obsidian"` + bidirectional `postMessage` host bridge).
+pub fn emit_html_with_options(
+    doc: &DocumentIr,
+    initial_layout: HtmlLayout,
+    embed_obsidian: bool,
+) -> String {
     let has_trans = doc.stats.translated_nodes > 0;
     let default_mode = if has_trans { "zh" } else { "en" };
     let mut out = String::with_capacity(110 * 1024);
@@ -394,7 +414,11 @@ pub fn emit_html_with_layout(doc: &DocumentIr, initial_layout: HtmlLayout) -> St
     out.push_str(initial_layout.as_str());
     out.push_str("\" data-mode=\"");
     out.push_str(default_mode);
-    out.push_str("\">\n<head>\n<meta charset=\"UTF-8\">\n");
+    out.push('"');
+    if embed_obsidian {
+        out.push_str(" data-embed=\"obsidian\"");
+    }
+    out.push_str(">\n<head>\n<meta charset=\"UTF-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
     out.push_str("<meta name=\"color-scheme\" content=\"light dark\">\n");
     out.push_str("<script>try{var s=localStorage.getItem('pf-color-scheme');if(s==='light'||s==='dark'){document.querySelector('meta[name=\"color-scheme\"]').content=s;}}catch(e){}</script>\n");
@@ -920,6 +944,23 @@ html[data-layout="journal"] .pf-article { max-width: 1060px; }
   .pf-article { padding: 48px 18px 72px; }
   .pf-abstract { padding: 14px 16px; }
 }
+
+/* === Embedded Obsidian Highlight Overlays & Scroll Flash === */
+.pf-hl-mark {
+  background: light-dark(rgba(255, 224, 102, 0.55), rgba(212, 175, 55, 0.34));
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.pf-hl-mark[data-hl-color="green"] { background: light-dark(rgba(134, 239, 172, 0.45), rgba(34, 197, 94, 0.30)); }
+.pf-hl-mark[data-hl-color="blue"] { background: light-dark(rgba(147, 197, 253, 0.45), rgba(59, 130, 246, 0.32)); }
+.pf-hl-mark[data-hl-color="pink"] { background: light-dark(rgba(249, 168, 212, 0.45), rgba(236, 72, 153, 0.30)); }
+.pf-hl-mark[data-hl-color="purple"] { background: light-dark(rgba(216, 180, 254, 0.45), rgba(168, 85, 247, 0.32)); }
+.pf-scroll-flash {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 4px;
+}
 </style>
 "#;
 
@@ -929,28 +970,134 @@ const HTML_JS: &str = r#"<script>
   const meta = document.querySelector('meta[name="color-scheme"]');
   const mqDark = window.matchMedia('(prefers-color-scheme: dark)');
 
+  function applyLayout(layout) {
+    if (layout !== 'zen' && layout !== 'journal') return;
+    root.setAttribute('data-layout', layout);
+    document.querySelectorAll('[data-set-layout]').forEach(b => {
+      const on = b.dataset.setLayout === layout;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+  }
+
+  function applyMode(mode) {
+    if (mode !== 'zh' && mode !== 'bilingual' && mode !== 'en') return;
+    root.setAttribute('data-mode', mode);
+    document.querySelectorAll('[data-set-mode]').forEach(b => {
+      const on = b.dataset.setMode === mode;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+  }
+
+  function applyTheme(theme) {
+    if (!meta) return;
+    if (theme === 'light' || theme === 'dark') {
+      meta.content = theme;
+      try { localStorage.setItem('pf-color-scheme', theme); } catch (_) {}
+    } else if (theme === 'system') {
+      meta.content = 'light dark';
+      try { localStorage.removeItem('pf-color-scheme'); } catch (_) {}
+    }
+  }
+
+  function clearHighlights() {
+    document.querySelectorAll('mark.pf-hl-mark').forEach(mark => {
+      const parent = mark.parentNode;
+      if (!parent) return;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+      parent.normalize();
+    });
+  }
+
+  function wrapQuoteInElement(container, quote, id, color) {
+    if (!container || !quote) return false;
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+        const p = node.parentElement;
+        if (p && (p.closest('.pf-peek-btn') || p.closest('mark.pf-hl-mark'))) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    const nodes = [];
+    let n;
+    while ((n = walker.nextNode())) nodes.push(n);
+    for (const textNode of nodes) {
+      const val = textNode.nodeValue || '';
+      const idx = val.indexOf(quote);
+      if (idx >= 0) {
+        const range = document.createRange();
+        range.setStart(textNode, idx);
+        range.setEnd(textNode, idx + quote.length);
+        const mark = document.createElement('mark');
+        mark.className = 'pf-hl-mark';
+        if (id) mark.setAttribute('data-hl-id', String(id));
+        if (color) mark.setAttribute('data-hl-color', String(color));
+        range.surroundContents(mark);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function applyHighlights(highlights) {
+    clearHighlights();
+    if (!Array.isArray(highlights)) return;
+    for (const h of highlights) {
+      if (!h || typeof h !== 'object') continue;
+      const quote = String(h.quote || h.text || '').trim();
+      if (!quote) continue;
+      const blockId = String(h.block_id || h.blockId || '').trim();
+      const lang = String(h.anchor_lang || h.lang || '').trim();
+      const color = String(h.color || 'yellow').trim();
+      const hlId = h.id || h.annotation_id || '';
+      let target = null;
+      if (blockId) {
+        target = document.getElementById(blockId) ||
+          Array.from(document.querySelectorAll('[data-blocks]')).find(el =>
+            (el.getAttribute('data-blocks') || '').split(',').includes(blockId)
+          ) || null;
+      }
+      if (target) {
+        const langRoot = lang === 'zh'
+          ? target.querySelector('.pf-zh')
+          : lang === 'en'
+            ? (target.querySelector('.pf-en') || target.querySelector('.pf-only-en'))
+            : null;
+        if (langRoot && wrapQuoteInElement(langRoot, quote, hlId, color)) continue;
+        if (wrapQuoteInElement(target, quote, hlId, color)) continue;
+      }
+      const article = document.querySelector('.pf-article');
+      if (article) wrapQuoteInElement(article, quote, hlId, color);
+    }
+  }
+
+  function scrollToId(id) {
+    if (!id) return;
+    let target = document.getElementById(String(id));
+    if (!target) {
+      target = Array.from(document.querySelectorAll('[data-blocks]')).find(el =>
+        (el.getAttribute('data-blocks') || '').split(',').includes(String(id))
+      ) || null;
+    }
+    if (!target) return;
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    target.classList.add('pf-scroll-flash');
+    setTimeout(() => target.classList.remove('pf-scroll-flash'), 1200);
+  }
+
   // Layout switcher (`zen` | `journal`)
   document.querySelectorAll('[data-set-layout]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      root.setAttribute('data-layout', btn.dataset.setLayout);
-      document.querySelectorAll('[data-set-layout]').forEach(b => {
-        const on = b === btn;
-        b.classList.toggle('active', on);
-        b.setAttribute('aria-selected', on ? 'true' : 'false');
-      });
-    });
+    btn.addEventListener('click', () => applyLayout(btn.dataset.setLayout));
   });
 
   // Language mode switcher (`zh` | `bilingual` | `en`)
   document.querySelectorAll('[data-set-mode]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      root.setAttribute('data-mode', btn.dataset.setMode);
-      document.querySelectorAll('[data-set-mode]').forEach(b => {
-        const on = b === btn;
-        b.classList.toggle('active', on);
-        b.setAttribute('aria-selected', on ? 'true' : 'false');
-      });
-    });
+    btn.addEventListener('click', () => applyMode(btn.dataset.setMode));
   });
 
   // Per-paragraph EN peek in pure Chinese mode (click `EN` micro-badge or hold `Alt` + hover)
@@ -972,15 +1119,68 @@ const HTML_JS: &str = r#"<script>
       const cur = meta.content === 'dark' ? 'dark' : meta.content === 'light' ? 'light' : (mqDark.matches ? 'dark' : 'light');
       const target = cur === 'dark' ? 'light' : 'dark';
       const sys = mqDark.matches ? 'dark' : 'light';
-      if (target === sys) {
-        meta.content = 'light dark';
-        try { localStorage.removeItem('pf-color-scheme'); } catch (_) {}
-      } else {
-        meta.content = target;
-        try { localStorage.setItem('pf-color-scheme', target); } catch (_) {}
-      }
+      applyTheme(target === sys ? 'system' : target);
     });
   }
+
+  // Host <-> Iframe postMessage bridge for Obsidian embedded reader
+  window.addEventListener('message', (event) => {
+    const msg = event && event.data;
+    if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+    switch (msg.type) {
+      case 'pf:set-layout':
+        applyLayout(msg.layout);
+        break;
+      case 'pf:set-mode':
+        applyMode(msg.mode);
+        break;
+      case 'pf:set-theme':
+        applyTheme(msg.theme);
+        break;
+      case 'pf:scroll-to':
+        scrollToId(msg.id);
+        break;
+      case 'pf:apply-highlights':
+        applyHighlights(msg.highlights);
+        break;
+      default:
+        break;
+    }
+  });
+
+  // Emit text selection to Obsidian host for unified native annotations
+  document.addEventListener('mouseup', () => {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+    const quote = sel.toString().trim();
+    if (quote.length < 2) return;
+    const range = sel.getRangeAt(0);
+    const node = range.commonAncestorContainer;
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    if (!el || el.closest('.pf-float-bar')) return;
+    const blk = el.closest('[data-blocks], [id]');
+    const rawBlocks = blk && blk.getAttribute('data-blocks')
+      ? blk.getAttribute('data-blocks').split(',')[0].trim()
+      : '';
+    const block_id = rawBlocks || (blk && blk.id) || '';
+    const pageAttr = blk ? parseInt(blk.getAttribute('data-page') || '1', 10) : 1;
+    const page = Number.isFinite(pageAttr) && pageAttr > 0 ? pageAttr : 1;
+    const inZh = !!el.closest('.pf-zh');
+    const inEn = !!(el.closest('.pf-en') || el.closest('.pf-only-en'));
+    const anchor_lang = inZh ? 'zh' : inEn ? 'en' : (root.getAttribute('data-mode') === 'en' ? 'en' : 'zh');
+    const r = range.getBoundingClientRect();
+    const rect = { x: r.left, y: r.top, width: r.width, height: r.height };
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({
+        type: 'pf:selection',
+        block_id,
+        page,
+        quote,
+        anchor_lang,
+        rect,
+      }, '*');
+    }
+  });
 
   // Copy CSV / Markdown buttons
   document.querySelectorAll('[data-copy]').forEach(btn => {

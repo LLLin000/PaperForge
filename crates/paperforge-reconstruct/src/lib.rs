@@ -9,16 +9,27 @@
 //! serves both PDF and XML/HTML outputs.
 
 pub mod html;
+pub mod ingest_html;
+pub mod ingest_xml;
 pub mod jats;
 pub mod layout_model;
 pub mod loader;
 pub mod model;
+pub mod router;
 pub mod table;
 
-pub use html::{emit_html, emit_html_with_layout, HtmlLayout};
+pub use html::{emit_html, emit_html_with_layout, emit_html_with_options, HtmlLayout};
+pub use ingest_html::{
+    assess_html_quality, load_academic_html_file, parse_academic_html, HtmlQualityAssessment,
+};
+pub use ingest_xml::{load_jats_xml_file, parse_jats_xml, validate_jats_xml};
 pub use jats::emit_jats_xml;
 pub use loader::{load_and_reconstruct, LoadOptions};
 pub use model::{DocumentIr, ReconstructStats, TableNode};
+pub use router::{
+    discover_candidates_in_dir, reconstruct_auto, select_best_source, AutoRouteDecision,
+    SourceCandidates, SourceKind,
+};
 pub use table::{table_to_csv, table_to_markdown};
 
 use std::fs;
@@ -64,18 +75,28 @@ pub fn reconstruct_to_dir(
     format: OutputFormat,
 ) -> Result<WrittenArtifacts, String> {
     let doc = load_and_reconstruct(bundle_dir, opts)?;
+    write_artifacts_to_dir(&doc, out_dir, opts, format)
+}
+
+/// Write a reconstructed `DocumentIr` (from JATS XML, clean HTML, or OCR bundle) to `out_dir`.
+pub fn write_artifacts_to_dir(
+    doc: &DocumentIr,
+    out_dir: &Path,
+    opts: &LoadOptions,
+    format: OutputFormat,
+) -> Result<WrittenArtifacts, String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
 
     let ir_json = out_dir.join("document.ir.json");
     fs::write(
         &ir_json,
-        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?,
+        serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("{}: {e}", ir_json.display()))?;
 
     let jats_xml = if matches!(format, OutputFormat::All | OutputFormat::Jats) {
         let p = out_dir.join("article.jats.xml");
-        fs::write(&p, emit_jats_xml(&doc)).map_err(|e| format!("{}: {e}", p.display()))?;
+        fs::write(&p, emit_jats_xml(doc)).map_err(|e| format!("{}: {e}", p.display()))?;
         Some(p)
     } else {
         None
@@ -83,8 +104,11 @@ pub fn reconstruct_to_dir(
 
     let html_path = if matches!(format, OutputFormat::All | OutputFormat::Html) {
         let p = out_dir.join("article.html");
-        fs::write(&p, emit_html_with_layout(&doc, opts.layout))
-            .map_err(|e| format!("{}: {e}", p.display()))?;
+        fs::write(
+            &p,
+            emit_html_with_options(doc, opts.layout, opts.embed_obsidian),
+        )
+        .map_err(|e| format!("{}: {e}", p.display()))?;
         Some(p)
     } else {
         None
@@ -113,7 +137,7 @@ pub fn reconstruct_to_dir(
         jats_xml,
         html: html_path,
         table_files,
-        stats: doc.stats,
+        stats: doc.stats.clone(),
     })
 }
 
@@ -229,6 +253,7 @@ mod tests {
             pmc_xml_path: None,
             target_lang: Some("zh".into()),
             layout: HtmlLayout::Zen,
+            embed_obsidian: false,
         };
         let art = reconstruct_to_dir(&tmp, &out_dir, &opts, OutputFormat::All).unwrap();
         assert_eq!(art.stats.table_count, 1);
@@ -253,5 +278,78 @@ mod tests {
             ..Default::default()
         };
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn embed_obsidian_emits_attribute_and_postmessage_bridge() {
+        let xml = r#"<?xml version="1.0"?>
+<article>
+  <front><article-meta><title-group><article-title>Obsidian Bridge Check</article-title></title-group></article-meta></front>
+  <body><sec id="s1"><title>Results</title><p id="p1">Calibrated survival risk stratification improved concordance.</p></sec></body>
+</article>"#;
+        let doc = parse_jats_xml(xml, Some("OBS_TEST"), &LoadOptions::default()).unwrap();
+
+        let standalone = emit_html_with_options(&doc, HtmlLayout::Zen, false);
+        let standalone_html_tag = standalone.lines().nth(1).unwrap_or("");
+        assert!(standalone_html_tag.starts_with("<html "));
+        assert!(!standalone_html_tag.contains("data-embed=\"obsidian\""));
+
+        let embedded = emit_html_with_options(&doc, HtmlLayout::Journal, true);
+        let embedded_html_tag = embedded.lines().nth(1).unwrap_or("");
+        assert!(embedded_html_tag.starts_with("<html "));
+        assert!(embedded_html_tag.contains("data-embed=\"obsidian\""));
+        assert!(embedded_html_tag.contains("data-layout=\"journal\""));
+        assert!(embedded.contains("window.addEventListener('message'"));
+        assert!(embedded.contains("'pf:set-layout'"));
+        assert!(embedded.contains("'pf:set-mode'"));
+        assert!(embedded.contains("'pf:set-theme'"));
+        assert!(embedded.contains("'pf:scroll-to'"));
+        assert!(embedded.contains("'pf:apply-highlights'"));
+        assert!(embedded.contains("type: 'pf:selection'"));
+        assert!(embedded.contains("anchor_lang"));
+    }
+
+    #[test]
+    fn rowspan_and_colspan_align_cleanly_in_csv_markdown_and_html() {
+        let xml = r#"<?xml version="1.0"?>
+<article>
+  <front><article-meta><title-group><article-title>Span Alignment Study</article-title></title-group></article-meta></front>
+  <body>
+    <sec id="s1">
+      <title>Results</title>
+      <table-wrap id="t1">
+        <label>Table 1</label>
+        <caption><title>Cohort Metrics</title></caption>
+        <table>
+          <thead>
+            <tr><th rowspan="2">Metric</th><th colspan="2">Cohort</th></tr>
+            <tr><th>Train</th><th>Test</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>AUC</td><td>0.91</td><td>0.88</td></tr>
+          </tbody>
+        </table>
+      </table-wrap>
+    </sec>
+  </body>
+</article>"#;
+        let doc = parse_jats_xml(xml, Some("SPAN_TEST"), &LoadOptions::default()).unwrap();
+        let tbl = &doc.tables[0];
+        assert_eq!(tbl.col_count, 3);
+
+        let csv = table_to_csv(tbl, false);
+        let csv_lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(csv_lines[0], "Metric,Cohort,");
+        assert_eq!(csv_lines[1], ",Train,Test");
+        assert_eq!(csv_lines[2], "AUC,0.91,0.88");
+
+        let md = table_to_markdown(tbl, false);
+        assert!(md.contains("| Metric | Cohort |  |"));
+        assert!(md.contains("|  | Train | Test |"));
+        assert!(md.contains("| AUC | 0.91 | 0.88 |"));
+
+        let html = emit_html(&doc);
+        assert!(html.contains("rowspan=\"2\""));
+        assert!(html.contains("colspan=\"2\""));
     }
 }

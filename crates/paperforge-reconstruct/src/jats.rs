@@ -105,6 +105,11 @@ fn emit_table_wrap(out: &mut String, indent: &str, tbl: &TableNode, target_lang:
                 } else {
                     String::new()
                 };
+                let rs = if cell.rowspan > 1 {
+                    format!(" rowspan=\"{}\"", cell.rowspan)
+                } else {
+                    String::new()
+                };
                 let tr_attr = cell
                     .text
                     .translated
@@ -112,7 +117,7 @@ fn emit_table_wrap(out: &mut String, indent: &str, tbl: &TableNode, target_lang:
                     .map(|t| format!(" data-trans=\"{}\"", esc_xml(t)))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "{indent}        <th{cs}{tr_attr}>{}</th>\n",
+                    "{indent}        <th{cs}{rs}{tr_attr}>{}</th>\n",
                     esc_xml(&cell.text.source)
                 ));
             }
@@ -134,6 +139,11 @@ fn emit_table_wrap(out: &mut String, indent: &str, tbl: &TableNode, target_lang:
             } else {
                 String::new()
             };
+            let rs = if cell.rowspan > 1 {
+                format!(" rowspan=\"{}\"", cell.rowspan)
+            } else {
+                String::new()
+            };
             let align = if cell.is_numeric {
                 " align=\"right\""
             } else {
@@ -146,7 +156,7 @@ fn emit_table_wrap(out: &mut String, indent: &str, tbl: &TableNode, target_lang:
                 .map(|t| format!(" data-trans=\"{}\"", esc_xml(t)))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "{indent}        <td{cs}{align}{tr_attr}>{}</td>\n",
+                "{indent}        <td{cs}{rs}{align}{tr_attr}>{}</td>\n",
                 esc_xml(&cell.text.source)
             ));
         }
