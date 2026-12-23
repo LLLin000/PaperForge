@@ -131,6 +131,37 @@ pub(crate) fn read_library_lock_free(
     }
 }
 
+/// Run a read-only SQLite closure against `<dir>/zotero.sqlite`, automatically
+/// falling back to a lock-free RAII online backup snapshot if Zotero holds an
+/// active WAL write lock (avoiding Windows `ERROR_LOCK_VIOLATION`).
+pub(crate) fn with_zotero_sqlite_readonly<T, F>(dir: &Path, mut f: F) -> Result<T, String>
+where
+    F: FnMut(&Connection) -> Result<T, String>,
+{
+    let db_path = dir.join("zotero.sqlite");
+    if !db_path.is_file() {
+        return Err(format!("zotero.sqlite not found in {}", dir.display()));
+    }
+    let open_ro = |p: &Path| -> Result<Connection, String> {
+        let conn = Connection::open_with_flags(
+            p,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("open zotero.sqlite read-only: {e}"))?;
+        let _ = conn.busy_timeout(Duration::from_millis(1500));
+        Ok(conn)
+    };
+    match open_ro(&db_path).and_then(|conn| f(&conn)) {
+        Ok(val) => Ok(val),
+        Err(first_err) => {
+            let snap = capture_zotero_backup_snapshot(dir)
+                .map_err(|backup_err| format!("{first_err}; backup fallback failed: {backup_err}"))?;
+            let conn = open_ro(&snap.dir.join("zotero.sqlite"))?;
+            f(&conn)
+        }
+    }
+}
+
 fn non_empty_str<'a>(params: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = params
