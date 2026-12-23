@@ -74,6 +74,13 @@ export interface OrbReaderAppearanceSnapshot {
   setFitWidth: () => void;
   resetZoom: () => void;
   openCompanionNote: () => void | Promise<void>;
+  surfaceMode?: "pdf" | "reconstruct";
+  setSurfaceMode?: (mode: "pdf" | "reconstruct") => void | Promise<void>;
+  reconstructLayout?: "zen" | "journal";
+  setReconstructLayout?: (layout: "zen" | "journal") => void;
+  reconstructLangMode?: "zh" | "bilingual" | "en";
+  setReconstructLangMode?: (mode: "zh" | "bilingual" | "en") => void;
+  reconstructHasTranslation?: boolean;
 }
 
 export interface OrbCitationItem {
@@ -1903,7 +1910,7 @@ export class PaperForgeFloatingOrb {
     const snap =
       this._opts.getToolboxBridge?.()?.getReaderAppearance?.() ?? null;
     if (!snap) return `reader_appearance|${zh ? "zh" : "en"}|none`;
-    return `reader_appearance|${zh ? "zh" : "en"}|${snap.theme}|${Math.round((snap.scale ?? 0) * 100)}`;
+    return `reader_appearance|${zh ? "zh" : "en"}|${snap.theme}|${Math.round((snap.scale ?? 0) * 100)}|${snap.surfaceMode ?? "pdf"}|${snap.reconstructLayout ?? ""}|${snap.reconstructLangMode ?? ""}|${snap.reconstructHasTranslation ? "1" : "0"}`;
   }
 
   private _computePaperAiPopoverSignature(): string {
@@ -2897,6 +2904,88 @@ export class PaperForgeFloatingOrb {
         "pf-orb-cap-muted",
         zh ? "打开 PDF 后可用" : "Open a PDF"
       );
+      return;
+    }
+
+    const isReconstruct = snap.surfaceMode === "reconstruct";
+    const addSeg = <T extends string>(
+      tid: string,
+      cur: T,
+      items: ReadonlyArray<readonly [T, string, string, string, string]>,
+      onPick: (id: T) => void | Promise<void>
+    ) => {
+      const seg = this._el(cap, "div", "pf-orb-cap-seg", undefined, tid);
+      seg.setAttribute("role", "tablist");
+      for (const [id, lz, le, tz, te] of items) {
+        const active = cur === id;
+        const b = this._capBtn(seg, {
+          label: zh ? lz : le,
+          tip: zh ? tz : te,
+          testid: `${tid === "orb-reader-surface-toggle" ? "orb-surface" : tid.replace("-toggle", "")}-${id}`,
+          active,
+          onClick: () => {
+            void Promise.resolve(onPick(id)).then(() => {
+              if (
+                !this._destroyed &&
+                this._activePopover === "reader_appearance"
+              ) {
+                this._renderReaderAppearancePopover();
+              }
+            });
+          },
+        });
+        b.setAttribute("role", "tab");
+        b.setAttribute("aria-selected", String(active));
+      }
+      this._el(cap, "span", "pf-orb-cap-sep");
+    };
+
+    if (snap.setSurfaceMode) {
+      addSeg(
+        "orb-reader-surface-toggle",
+        snap.surfaceMode ?? "pdf",
+        [
+          ["pdf", "原位 PDF", "PDF", "原位 PDF 阅读与批注", "Original / Translated PDF"],
+          ["reconstruct", "重构阅读", "Reflow", "自适应流式 HTML 重构阅读", "Reflowable HTML Reader"],
+        ],
+        (id) => snap.setSurfaceMode?.(id)
+      );
+    }
+
+    if (isReconstruct) {
+      if (snap.setReconstructLayout) {
+        addSeg(
+          "orb-reconstruct-layout-toggle",
+          snap.reconstructLayout ?? "zen",
+          [
+            ["zen", "专注", "Zen", "单栏专注版式", "Single-column focus layout"],
+            ["journal", "期刊双栏", "2-Col", "自适应期刊双栏版式", "Two-column journal layout"],
+          ],
+          (id) => snap.setReconstructLayout?.(id)
+        );
+      }
+      if (snap.setReconstructLangMode) {
+        addSeg(
+          "orb-reconstruct-lang-toggle",
+          snap.reconstructLangMode ?? "zh",
+          [
+            ["zh", "中文", "ZH", "切换为中文模式", "Chinese mode"],
+            ["bilingual", "双语", "Bi", "切换为双语模式", "Bilingual mode"],
+            ["en", "原文", "EN", "切换为原文模式", "Original mode"],
+          ],
+          (id) => snap.setReconstructLangMode?.(id)
+        );
+      }
+      this._capBtn(cap, {
+        icon: "columns-2",
+        tip: zh ? "分栏打开关联笔记" : "Split Companion Note",
+        testid: "orb-reader-open-note",
+        onClick: () => {
+          this.closePopover();
+          this.closeMenu();
+          void snap.openCompanionNote();
+        },
+      });
       return;
     }
 

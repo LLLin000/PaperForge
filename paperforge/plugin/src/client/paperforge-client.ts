@@ -223,6 +223,8 @@ export interface AnnotationStyleDto {
   visual_placement?: "card" | "inline";
   visual_rect?: number[];
   anchor_lang?: string;
+  anchor_kind?: string;
+  block_id?: string;
   verification_status?:
     | "exact"
     | "ambiguous"
@@ -664,6 +666,59 @@ export interface NativeTransRenderDto {
   cache_bytes?: number;
   elapsed_ms?: number;
   source?: string;
+}
+
+export type ReconstructLayoutMode = "zen" | "journal";
+export type ReconstructLangMode = "zh" | "bilingual" | "en";
+export type ReconstructThemeMode = "light" | "dark" | "system";
+
+export interface NativeReconstructStatusDto {
+  available: boolean;
+  paper_key: string;
+  preferred_source?: string | null;
+  has_xml?: boolean;
+  has_html?: boolean;
+  has_bundle?: boolean;
+  has_translation_cache?: boolean;
+  cached_html_path?: string | null;
+  cached_jats_path?: string | null;
+  xml_paths?: string[];
+  html_paths?: string[];
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface NativeReconstructRenderOptions {
+  layout?: ReconstructLayoutMode;
+  target_lang?: string;
+  force?: boolean;
+  embed?: boolean;
+  vault?: string;
+  timeoutMs?: number;
+}
+
+export interface NativeReconstructItemRef {
+  id: string;
+  label?: string;
+  title?: string;
+  caption?: string;
+  level?: number;
+  page?: number;
+}
+
+export interface NativeReconstructRenderDto {
+  paper_key: string;
+  source_kind: string;
+  route_reason?: string;
+  html: string;
+  html_path?: string;
+  jats_path?: string;
+  has_translation?: boolean;
+  outline?: NativeReconstructItemRef[];
+  tables?: NativeReconstructItemRef[];
+  figures?: NativeReconstructItemRef[];
+  stats?: Record<string, unknown>;
+  [key: string]: unknown;
 }
 
 export interface NativeFetchStatusDto {
@@ -6363,6 +6418,82 @@ export class PaperForgeClient {
       size_bytes: typeof d.size_bytes === "number" ? d.size_bytes : 0,
       elapsed_ms: typeof d.elapsed_ms === "number" ? d.elapsed_ms : undefined,
     };
+  }
+
+  /** Probe reconstructible XML/HTML/Bundle sources (`native.reconstruct.status`). */
+  async reconstructStatus(
+    paperKey: string,
+    opts?: { vault?: string; timeoutMs?: number }
+  ): Promise<NativeReconstructStatusDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const key = String(paperKey ?? "").trim();
+    if (!key) return null;
+    const vault =
+      opts?.vault?.trim() ||
+      this._vaultPath ||
+      String(this._transport.getVaultPath?.() ?? "").trim();
+    const payload: Record<string, unknown> = {
+      op: "native.reconstruct.status",
+      paper_key: key,
+    };
+    if (vault) payload.vault = vault;
+    try {
+      const data = unwrapNativeRpcObject(
+        await this._transport.rpc(payload, opts?.timeoutMs ?? 5000)
+      );
+      if (!data || typeof data.available !== "boolean") return null;
+      return {
+        ...data,
+        available: data.available,
+        paper_key:
+          typeof data.paper_key === "string" && data.paper_key
+            ? data.paper_key
+            : key,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Render reflowable HTML reader + structure via `native.reconstruct.render`. */
+  async reconstructRender(
+    paperKey: string,
+    opts: NativeReconstructRenderOptions = {}
+  ): Promise<NativeReconstructRenderDto | null> {
+    if (typeof this._transport.rpc !== "function") return null;
+    const key = String(paperKey ?? "").trim();
+    if (!key) return null;
+    const vault =
+      opts.vault?.trim() ||
+      this._vaultPath ||
+      String(this._transport.getVaultPath?.() ?? "").trim();
+    const payload: Record<string, unknown> = {
+      op: "native.reconstruct.render",
+      paper_key: key,
+      embed: opts.embed ?? true,
+    };
+    if (vault) payload.vault = vault;
+    if (opts.layout) payload.layout = opts.layout;
+    if (opts.target_lang?.trim()) payload.target_lang = opts.target_lang.trim();
+    if (typeof opts.force === "boolean") payload.force = opts.force;
+    try {
+      const data = unwrapNativeRpcObject(
+        await this._transport.rpc(payload, opts.timeoutMs ?? 60000)
+      );
+      if (!data || typeof data.html !== "string" || !data.html) return null;
+      return {
+        ...data,
+        paper_key:
+          typeof data.paper_key === "string" && data.paper_key
+            ? data.paper_key
+            : key,
+        source_kind:
+          typeof data.source_kind === "string" ? data.source_kind : "bundle",
+        html: data.html,
+      };
+    } catch {
+      return null;
+    }
   }
 
   /**

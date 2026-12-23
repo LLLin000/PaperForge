@@ -3307,6 +3307,7 @@ export default class PaperForgePlugin extends Plugin {
       annId?: string;
       focusRects?: number[][];
       focusLabel?: string;
+      targetId?: string;
     }
   ): Promise<void> {
     await this._openPaperPdfLeaf(paperKey, opts);
@@ -3319,6 +3320,7 @@ export default class PaperForgePlugin extends Plugin {
       annId?: string;
       focusRects?: number[][];
       focusLabel?: string;
+      targetId?: string;
       reuseSplitLeaf?: boolean;
       leafMode?: "tab" | "split";
       preferNewSplit?: boolean;
@@ -3331,6 +3333,7 @@ export default class PaperForgePlugin extends Plugin {
       annId: opts?.annId,
       focusRects: opts?.focusRects,
       focusLabel: opts?.focusLabel,
+      targetId: opts?.targetId,
     };
     const pdfLeaves = this.app.workspace.getLeavesOfType(
       VIEW_TYPE_PAPERFORGE_PDF
@@ -3368,10 +3371,20 @@ export default class PaperForgePlugin extends Plugin {
     ).setActiveLeaf?.(leaf, { focus: true });
     if (
       existing &&
-      (opts?.page !== undefined || opts?.annId || opts?.focusRects?.length) &&
+      (opts?.page !== undefined ||
+        opts?.annId ||
+        opts?.focusRects?.length ||
+        opts?.targetId) &&
       existing.view instanceof PaperForgePdfView
     ) {
-      if (
+      if (existing.view.getSurfaceMode() === "reconstruct") {
+        existing.view.scrollReconstructTarget({
+          id: opts?.targetId,
+          label: opts?.focusLabel,
+          page: opts?.page,
+          annId: opts?.annId,
+        });
+      } else if (
         opts.focusRects &&
         opts.focusRects.length > 0 &&
         opts.page !== undefined
@@ -5379,6 +5392,7 @@ export default class PaperForgePlugin extends Plugin {
       getReaderAppearance: () => {
         const pv = getPdfView();
         if (!pv) return null;
+        const rec = pv.getReconstructState?.();
         return {
           theme: pv.getReadingTheme(),
           fitWidth: pv.getFitWidth(),
@@ -5387,6 +5401,17 @@ export default class PaperForgePlugin extends Plugin {
           setFitWidth: () => pv.setFitWidth(true),
           resetZoom: () => pv.resetZoom(),
           openCompanionNote: () => pv.openCompanionNote(),
+          ...(rec
+            ? {
+                surfaceMode: rec.surfaceMode,
+                setSurfaceMode: rec.setSurfaceMode,
+                reconstructLayout: rec.layout,
+                setReconstructLayout: rec.setLayout,
+                reconstructLangMode: rec.langMode,
+                setReconstructLangMode: rec.setLangMode,
+                reconstructHasTranslation: rec.hasTranslation,
+              }
+            : {}),
         };
       },
       getActivePaper: () => {
