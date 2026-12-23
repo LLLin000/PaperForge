@@ -1,7 +1,7 @@
 {
   "versions": [
     {
-      "version": "2.2.0",
+      "version": "2.1.7",
       "date": "2026-12-23",
       "title": "独立 XML/HTML 重构引擎 · Obsidian 统一流式阅读器 · PaperForge-trans v0.4.1 / Standalone XML/HTML Reconstruction SDK · Unified Obsidian Reflowable Reader · PaperForge-trans v0.4.1",
       "breaking_or_migration": [],
