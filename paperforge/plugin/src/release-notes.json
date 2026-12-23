@@ -1,6 +1,23 @@
 {
   "versions": [
     {
+      "version": "2.1.6",
+      "date": "2026-12-23",
+      "title": "译文原生精准批注 · paperforge-trans v0.2.3 出版级中文排版 · 悬浮球与大纲精修 / Native Translated-View Annotations · paperforge-trans v0.2.3 Typography · Orb & Outline Polish",
+      "breaking_or_migration": [],
+      "new_features": [
+        "译文模式支持原生像素级中文划词高亮、下划线与批注（Plan A 统一批注流）：直读译文 PDF 矢量字形层实现 ±0.5 px 精准框选，写入 style.anchor_lang 并在中/英跨视图自动以整洁的左侧边距色条提示（译文模式下按住 Alt 可同步透视原文及英文高亮），框选/手绘/便签跨视图完全共享 / Enabled pixel-exact Chinese text selection & highlighting directly in Translated PDF view (Plan A unified annotation stream via translated PDF text layer + style.anchor_lang), rendering cross-language highlights as clean left-margin anchor bars with Alt-peek support while sharing area/ink/note markups across both views",
+        "升级伴随翻译引擎默认版本至 paperforge-trans v0.2.3：引入 Good-Rag 启发式 Knuth-Plass 动态规划平衡断行（彻底消除 1–3 字中文孤行如「伤。」「险。」），修复跨页 block_id 碰撞、双栏 OCR 合并残留、CIDFont 子集字体英文残片（如 spac/reduc）、首字下沉整行变上标以及页脚横线重叠问题 / Upgraded default paperforge-trans companion binary to v0.2.3 with Knuth-Plass DP widow-free CJK line balancing, cross-page block_id isolation, CIDFont erasure fix, drop-cap superscript fix, and publisher footnote horizontal-rule barriers"
+      ],
+      "fixes": [
+        "修复悬浮球工具按钮二次点击未收起弹窗的问题，改为点击展开、再点收起；同时修复「抓取文献」抽屉中「写回 Zotero 集合」下拉框超出右边界、输入框占位符截断，以及单篇伴读大纲长标题左右裁切且挤飞页码的问题 / Fixed Floating Orb tool buttons not toggling popovers closed on second click, fixed Fetch drawer Zotero collection <select> right-edge overflow & clipped textarea placeholder, and fixed Companion Sidebar Outline clipping long headings and pushing page numbers off-screen",
+        "修复 Windows 长论文目录路径下 atomic_write_bytes 因临时文件名触发 MAX_PATH（os error 3）导致首次写入 annotations.jsonl 失败的问题，并为译文叠加层修正 z-index 层级确保标注始终清晰显示在译文画布之上 / Fixed Windows MAX_PATH (os error 3) failures in atomic_write_bytes on deep paper workspace directories when creating annotations.jsonl, and lowered translated canvas z-index below text/overlay/SVG layers so highlights render cleanly above translated pages"
+      ],
+      "recommended_actions": [
+        "重载插件并在设置中更新 paperforge-trans 至 v0.2.3（或自动拉取），重新渲染译文即可立即体验出版级中文排版与译文精准批注 / Reload the plugin and update paperforge-trans to v0.2.3 to enjoy balanced CJK typography and native translated-view annotations"
+      ]
+    },
+    {
       "version": "2.1.5",
       "date": "2026-12-23",
       "title": "伴读头部与文献库侧栏重塑 · 总表悬停与列宽优化 · 悬浮球丝滑无撕裂 · 8 法则本地预检 / Refined Companion & Library Sidebars · Base Hover & Resize Polish · Glitch-Free Orb · 8-Law Preflight",

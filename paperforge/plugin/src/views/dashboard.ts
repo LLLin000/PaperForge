@@ -3109,7 +3109,11 @@ export class PaperForgeStatusView extends ItemView {
         });
         row.style.paddingLeft = `${6 + Math.max(0, Math.min(3, item.level - 1)) * 12}px`;
         row.createEl("span", { cls: "pf-companion-outline-dot" });
-        row.createEl("span", { text: item.title });
+        row.createEl("span", {
+          cls: "pf-companion-outline-title",
+          text: item.title,
+          attr: { title: item.title },
+        });
         row.createEl("span", {
           cls: "pf-companion-outline-page",
           text: `P${item.page}`,

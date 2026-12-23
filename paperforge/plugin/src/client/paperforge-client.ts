@@ -222,6 +222,7 @@ export interface AnnotationStyleDto {
   linked_anchors?: LinkedAnnotationAnchorDto[];
   visual_placement?: "card" | "inline";
   visual_rect?: number[];
+  anchor_lang?: string;
   verification_status?:
     | "exact"
     | "ambiguous"

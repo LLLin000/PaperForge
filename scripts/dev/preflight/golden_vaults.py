@@ -44,7 +44,7 @@ TOKEN_MOCK_LLM_URL = "__MOCK_LLM_URL__"
 
 PAPERFORGE_DB_SCHEMA_VERSION = 7
 EMBED_DIM = 256
-BUILDER_SCHEMA_VERSION = "2026-12-23-v3-stage2"
+BUILDER_SCHEMA_VERSION = "2026-12-23-v4-stage2"
 
 
 def _utc_now_iso() -> str:
@@ -2353,7 +2353,7 @@ def _build_vault_03_power_researcher(target: Path) -> None:
     _create_zotero_db(
         zotero,
         collections=[
-            {"key": "PWRSHLD1", "name": "Shoulder"},
+            {"key": "PWRSHLD1", "name": "Shoulder / Arthroscopic Rotator Cuff Repair & Perianchor Osteolysis Long-Term Follow-Up"},
             {"key": "PWRKNEE1", "name": "Knee"},
         ],
         papers=pwr_papers,
@@ -2450,7 +2450,7 @@ def _build_vault_03_power_researcher(target: Path) -> None:
                 },
                 {
                     "node_id": "sec:methods:imaging",
-                    "title": "2.2 Imaging Criteria",
+                    "title": "2.2 | Origami Structural Design and Construction of 3D Piezoelectric Scaffolds for Cartilage",
                     "level": 3,
                     "depth": 1,
                     "page": 2,

@@ -1200,6 +1200,15 @@ export class PaperForgeFloatingOrb {
     this.update();
   }
 
+  togglePopover(id: OrbPopoverId): void {
+    if (this._destroyed) return;
+    if (this._activePopover === id && !this._popoverEl.hidden) {
+      this.closePopover();
+      return;
+    }
+    this.openPopover(id);
+  }
+
   openPopover(id: OrbPopoverId): void {
     if (this._destroyed) return;
     if (id === "search") {
@@ -1371,19 +1380,19 @@ export class PaperForgeFloatingOrb {
       id: "fetch" as const,
       icon: "arrow-up-right" as PfIconName,
       label: tr("orb_tool_fetch", zh ? "抓文献" : "Fetch"),
-      onClick: () => this.openPopover("fetch"),
+      onClick: () => this.togglePopover("fetch"),
     };
     const queueTool = {
       id: "queue" as const,
       icon: "refresh-cw" as PfIconName,
       label: tr("orb_tool_queue", zh ? "同步队列" : "Queue"),
-      onClick: () => this.openPopover("queue"),
+      onClick: () => this.togglePopover("queue"),
     };
     const translateTool = {
       id: "translate" as const,
       icon: "layers" as PfIconName,
       label: tr("orb_tool_translate", zh ? "翻译" : "Translate"),
-      onClick: () => this.openPopover("translate"),
+      onClick: () => this.togglePopover("translate"),
     };
 
     const tools: Array<{
@@ -1406,7 +1415,7 @@ export class PaperForgeFloatingOrb {
           id: "library_ops",
           icon: "sliders",
           label: zh ? "库维护" : "Library Ops",
-          onClick: () => this.openPopover("library_ops"),
+          onClick: () => this.togglePopover("library_ops"),
         });
       } else if (ctxMode === "pdf") {
         tools.push(
@@ -1415,13 +1424,13 @@ export class PaperForgeFloatingOrb {
             id: "reader_appearance",
             icon: "eye",
             label: zh ? "纸面与阅读" : "Appearance",
-            onClick: () => this.openPopover("reader_appearance"),
+            onClick: () => this.togglePopover("reader_appearance"),
           },
           {
             id: "paper_ai",
             icon: "sparkles",
             label: zh ? "本篇 AI" : "Paper AI",
-            onClick: () => this.openPopover("paper_ai"),
+            onClick: () => this.togglePopover("paper_ai"),
           }
         );
       } else if (ctxMode === "paper_note") {
@@ -1444,7 +1453,7 @@ export class PaperForgeFloatingOrb {
             id: "paper_ai",
             icon: "sparkles",
             label: zh ? "引用与 AI" : "Cite & AI",
-            onClick: () => this.openPopover("paper_ai"),
+            onClick: () => this.togglePopover("paper_ai"),
           }
         );
       } else {
@@ -1453,7 +1462,7 @@ export class PaperForgeFloatingOrb {
           id: "insert_cite",
           icon: "quote",
           label: zh ? "插入引用" : "Insert Cite",
-          onClick: () => this.openPopover("insert_cite"),
+          onClick: () => this.togglePopover("insert_cite"),
         });
       }
     }
@@ -1661,7 +1670,7 @@ export class PaperForgeFloatingOrb {
       undefined,
       "floating-orb-fetch-input"
     );
-    input.rows = 1;
+    input.rows = 2;
     input.placeholder = tr(
       "orb_fetch_placeholder",
       zh

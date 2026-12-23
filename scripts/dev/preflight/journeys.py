@@ -799,6 +799,39 @@ def run_vault_03_power_researcher(sandbox: VaultSandbox, auditor: UIAuditor) -> 
                 outline_cnt >= 5 and "暂无结构大纲" not in outline_txt,
                 f"outline_count={outline_cnt}",
             )
+            outline_geom = page.evaluate(
+                """() => {
+                    const rows = Array.from(document.querySelectorAll("[data-pf-testid='companion-outline-row']"));
+                    const bad = [];
+                    for (const row of rows) {
+                        const rr = row.getBoundingClientRect();
+                        const title = row.querySelector(".pf-companion-outline-title");
+                        const pg = row.querySelector(".pf-companion-outline-page");
+                        if (!title || !pg) { bad.push("missing_child"); continue; }
+                        const tr = title.getBoundingClientRect();
+                        const pr = pg.getBoundingClientRect();
+                        if (tr.left < rr.left - 1) bad.push("title_clip_left:" + title.textContent);
+                        if (pr.right > rr.right + 1.5) bad.push("page_clip_right:" + pg.textContent);
+                        if (tr.right > pr.left + 1.5) bad.push("title_overlap_page:" + title.textContent);
+                        if (row.scrollWidth > row.clientWidth + 2) bad.push("row_hscroll:" + row.scrollWidth + ">" + row.clientWidth);
+                    }
+                    return { count: rows.length, bad };
+                }"""
+            )
+            _record(
+                assertions,
+                logs,
+                "companion_outline_no_clipping_or_overflow",
+                int(outline_geom.get("count", 0)) >= 5 and len(outline_geom.get("bad") or []) == 0,
+                f"{outline_geom}",
+            )
+            _capture_light_dark(
+                auditor,
+                page,
+                ".paperforge-status-panel",
+                "v3-companion-outline",
+                opts={"allow_orb_overlay": True},
+            )
             if outline_cnt > 0:
                 page_before = page.evaluate(
                     "() => { const v = window.app.workspace.getLeavesOfType('paperforge-pdf-view')[0]?.view; return v?._currentPage || v?.getState?.()?.page || 0; }"
@@ -1041,9 +1074,11 @@ def run_vault_03_power_researcher(sandbox: VaultSandbox, auditor: UIAuditor) -> 
                         const leaf = window.app?.workspace?.getLeavesOfType?.('paperforge-pdf-view')?.[0];
                         const view = leaf?.view;
                         if (!view || typeof view.setLiveTransMode !== 'function') return { ok: false };
-                        await view.setLiveTransMode('bilingual');
-                        const sbs = document.querySelector('[data-pf-testid="pdf-trans-sbs-pane"]');
-                        return { ok: true, sbsVisible: !!(sbs && sbs.getBoundingClientRect().width > 100) };
+                        await view.setLiveTransMode('side_by_side');
+                        await new Promise(r => setTimeout(r, 350));
+                        const sbs = document.querySelector('[data-pf-testid="pdf-trans-sbs-pane"], .pf-trans-sbs-scroll');
+                        const canvasCount = document.querySelectorAll('.pf-trans-sbs-canvas').length;
+                        return { ok: true, mode: view._liveTrans?.getMode?.(), sbsVisible: !!(sbs && sbs.getBoundingClientRect().width > 100), canvasCount };
                     }"""
                 )
                 page.wait_for_timeout(700)
@@ -1051,7 +1086,7 @@ def run_vault_03_power_researcher(sandbox: VaultSandbox, auditor: UIAuditor) -> 
                     assertions,
                     logs,
                     "live_trans_3view_switch_and_sbs",
-                    bool(sbs_res.get("ok")),
+                    bool(sbs_res.get("ok")) and bool(sbs_res.get("sbsVisible")) and int(sbs_res.get("canvasCount", 0)) >= 1,
                     f"translated={mode_res}, sbs={sbs_res}",
                 )
                 _capture_light_dark(
@@ -1222,12 +1257,34 @@ def run_vault_03_power_researcher(sandbox: VaultSandbox, auditor: UIAuditor) -> 
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(200)
 
-        # 4d. Floating Orb Fetch Popover
+        # 4d. Floating Orb Fetch Popover: open -> verify no <select> overflow -> 2nd click toggles closed
         if _ensure_orb_open_and_click_tool(page, "fetch"):
             page.wait_for_timeout(400)
             fetch_drawer = page.locator(".pf-orb-fetch-drawer")
             fetch_vis = fetch_drawer.count() > 0 and fetch_drawer.first.is_visible()
-            _record(assertions, logs, "orb_fetch_popover_opens", fetch_vis, f"visible={fetch_vis}")
+            fetch_bounds = page.evaluate(
+                """() => {
+                    const dr = document.querySelector('.pf-orb-fetch-drawer');
+                    const sel = document.querySelector('.pf-orb-fetch-col-select');
+                    if (!dr || !sel) return { ok: false };
+                    const dRect = dr.getBoundingClientRect();
+                    const sRect = sel.getBoundingClientRect();
+                    return {
+                        ok: dr.scrollWidth <= dr.clientWidth + 2 && sRect.right <= dRect.right + 1,
+                        scrollW: dr.scrollWidth,
+                        clientW: dr.clientWidth,
+                        selRight: Math.round(sRect.right),
+                        drawerRight: Math.round(dRect.right),
+                    };
+                }"""
+            )
+            _record(
+                assertions,
+                logs,
+                "orb_fetch_popover_opens_no_overflow",
+                fetch_vis and bool(fetch_bounds.get("ok")),
+                f"visible={fetch_vis}, bounds={fetch_bounds}",
+            )
             if fetch_vis:
                 _capture_light_dark(
                     auditor,
@@ -1235,6 +1292,21 @@ def run_vault_03_power_researcher(sandbox: VaultSandbox, auditor: UIAuditor) -> 
                     ".pf-orb-fetch-drawer",
                     "v3-orb-fetch",
                     opts={"is_floating": True},
+                )
+            # 2nd click on the same Fetch tool button MUST close the popover cleanly
+            fetch_btn = page.locator("[data-pf-testid='floating-orb-tool-fetch']")
+            if fetch_btn.count() > 0 and fetch_btn.first.is_visible():
+                fetch_btn.first.click()
+                page.wait_for_timeout(250)
+                closed_on_second_click = (
+                    fetch_drawer.count() == 0 or not fetch_drawer.first.is_visible()
+                )
+                _record(
+                    assertions,
+                    logs,
+                    "orb_tool_second_click_toggles_closed",
+                    closed_on_second_click,
+                    f"closed_after_second_click={closed_on_second_click}",
                 )
             page.keyboard.press("Escape")
             page.wait_for_timeout(200)

@@ -1337,3 +1337,109 @@ describe("R5 regression: stale frontmatter index_status overridden when embed.db
     await view.onClose();
   });
 });
+
+describe("Plan A: unified cross-language PDF annotations in translated vs original views", () => {
+  beforeEach(() => {
+    polyfillObsidianDom();
+    document.body.innerHTML = "";
+  });
+
+  it("renders native highlights in matching view and margin anchor bar in cross-language view", () => {
+    const view = new PaperForgePdfView({} as any);
+    const root = document.createElement("div");
+    (view as any).contentEl = root;
+    document.body.appendChild(root);
+
+    const pageEl = document.createElement("div");
+    pageEl.className = "pf-pdf-page";
+    pageEl.setAttribute("data-page-number", "1");
+    const overlay = document.createElement("div");
+    overlay.className = "pf-pdf-overlay-layer";
+    pageEl.appendChild(overlay);
+    root.appendChild(pageEl);
+
+    (view as any)._pageEls = new Map([[1, pageEl]]);
+    (view as any)._resolveTransTargetLang = () => "zh";
+    (view as any)._annotations = [
+      {
+        ann_id: "ann_en_1",
+        paper_id: "P1",
+        page: 1,
+        kind: "highlight",
+        color: "yellow",
+        intent: "general",
+        exact_text: "Original English sentence.",
+        comment: "",
+        tags: [],
+        rects: [[0.1, 0.2, 0.45, 0.23]],
+        section_path: "",
+        block_id: "",
+        figure_id: "",
+        crop_asset_rel: "",
+        embed_wikilink: "",
+        pdf_sha256: "",
+        created_at: "",
+        updated_at: "",
+      },
+      {
+        ann_id: "ann_zh_1",
+        paper_id: "P1",
+        page: 1,
+        kind: "highlight",
+        color: "blue",
+        intent: "general",
+        exact_text: "中文译文批注句子。",
+        comment: "重点结论",
+        tags: [],
+        rects: [[0.52, 0.3, 0.88, 0.34]],
+        style: { anchor_lang: "zh" },
+        section_path: "",
+        block_id: "",
+        figure_id: "",
+        crop_asset_rel: "",
+        embed_wikilink: "",
+        pdf_sha256: "",
+        created_at: "",
+        updated_at: "",
+      },
+    ];
+
+    // 1. Original mode: English highlight is full box; Chinese highlight is margin anchor bar
+    (view as any)._liveTrans.setMode("original");
+    (view as any)._renderPageOverlays(1, pageEl);
+    expect(
+      pageEl.querySelector(
+        '[data-ann-id="ann_en_1"].pf-pdf-ann-kind--highlight'
+      )
+    ).not.toBeNull();
+    expect(
+      pageEl.querySelector(
+        '[data-ann-id="ann_zh_1"][data-pf-testid="pdf-crosslang-anchor"]'
+      )
+    ).not.toBeNull();
+    expect(
+      pageEl.querySelector(
+        '[data-ann-id="ann_zh_1"].pf-pdf-ann-kind--highlight'
+      )
+    ).toBeNull();
+
+    // 2. Translated mode: Chinese highlight is full box; English highlight is margin anchor + Alt-peek
+    (view as any)._liveTrans.setMode("translated");
+    (view as any)._renderPageOverlays(1, pageEl);
+    expect(
+      pageEl.querySelector(
+        '[data-ann-id="ann_zh_1"].pf-pdf-ann-kind--highlight'
+      )
+    ).not.toBeNull();
+    expect(
+      pageEl.querySelector(
+        '[data-ann-id="ann_en_1"][data-pf-testid="pdf-crosslang-anchor"]'
+      )
+    ).not.toBeNull();
+    expect(
+      pageEl.querySelector(
+        '[data-ann-id="ann_en_1"].pf-pdf-crosslang-native-peek'
+      )
+    ).not.toBeNull();
+  });
+});
