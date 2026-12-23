@@ -38,12 +38,24 @@ from .golden_vaults import (
 )
 
 PLUGIN_DIST_DIR = REPO_ROOT / "paperforge" / "plugin"
-DEFAULT_OBSIDIAN_EXE = Path(r"D:\programs\Obsidian\Obsidian.exe")
+DEFAULT_OBSIDIAN_EXE = Path(
+    os.environ.get("OBSIDIAN_EXE")
+    or shutil.which("Obsidian")
+    or str(Path.home() / "AppData" / "Local" / "Programs" / "obsidian" / "Obsidian.exe")
+)
+if not DEFAULT_OBSIDIAN_EXE.is_file():
+    for _cand in (
+        Path("D:/programs/Obsidian/Obsidian.exe"),
+        Path("C:/Program Files/Obsidian/Obsidian.exe"),
+    ):
+        if _cand.is_file():
+            DEFAULT_OBSIDIAN_EXE = _cand
+            break
 DEFAULT_DAEMON_DEBUG = (
     REPO_ROOT / "crates" / "paperforge-daemon" / "target" / "debug" / "paperforge-daemon.exe"
 )
-DEFAULT_USER_PF_BIN = Path(r"C:\Users\Lin\.paperforge\bin")
-DEFAULT_MODELS_DIR = Path(r"C:\Users\Lin\.paperforge\models")
+DEFAULT_USER_PF_BIN = Path.home() / ".paperforge" / "bin"
+DEFAULT_MODELS_DIR = Path.home() / ".paperforge" / "models"
 SANDBOX_BASE_DIR = REPO_ROOT / "target" / "_preflight_run"
 
 MOCK_ZH_TRANSLATION = "肩袖修复术后骨溶解临床结局系统评价与荟萃分析。"

@@ -4,7 +4,7 @@ Usage:
     python scripts/dev/preflight/run_preflight.py --suite all
     python scripts/dev/preflight/run_preflight.py --vaults 2,3 --update-baselines
     python scripts/dev/preflight/run_preflight.py --rebuild-golden --report-dir target/preflight-report
-    python scripts/dev/preflight/run_preflight.py --shadow-vault D:/L/OB/Literature-hub
+    python scripts/dev/preflight/run_preflight.py --shadow-vault /path/to/your-vault
 """
 
 from __future__ import annotations
