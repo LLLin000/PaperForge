@@ -81,10 +81,19 @@ import type {
   AnnotationColor,
   AnnotationKind,
   AnnotationStyleDto,
+  NativeReconstructStatusDto,
   PaperForgeClient,
   PaperPdfContextDto,
   PdfAnnotationDto,
+  ReconstructLangMode,
+  ReconstructLayoutMode,
 } from "../client/paperforge-client";
+import {
+  ReconstructReaderController,
+  annotationsToReconstructHighlights,
+  type ReconstructHighlightItem,
+  type ReconstructSelectionPayload,
+} from "./reconstruct-reader";
 import { createPfIconBtn, setPfIcon, type PfIconName } from "./icons";
 import { openVaultFileSafely } from "./paper-interactions";
 import { applyOklabDarkModeToCanvas } from "./pdf-dark-mode";
@@ -117,12 +126,15 @@ import {
 
 export { multiplyPdfTransform, normalizeSelectionRects, type SimpleRectLike };
 
+export type ReaderSurfaceMode = "pdf" | "reconstruct";
+
 export interface PdfAnnotatorOpenState {
   paperKey: string;
   page?: number;
   annId?: string;
   focusRects?: number[][];
   focusLabel?: string;
+  targetId?: string;
 }
 
 /**
@@ -429,6 +441,13 @@ export class PaperForgePdfView extends ItemView {
   });
   private _pdfJsLib: Awaited<ReturnType<typeof loadPdfJs>> | null = null;
   private _sideBySidePaneEl: HTMLElement | null = null;
+  private _surfaceMode: ReaderSurfaceMode = "pdf";
+  private _reconstructHostEl: HTMLElement | null = null;
+  private _reconstructReader = new ReconstructReaderController();
+  private _reconstructLayout: ReconstructLayoutMode = "zen";
+  private _reconstructLangMode: ReconstructLangMode = "zh";
+  private _reconstructStatus: NativeReconstructStatusDto | null = null;
+  private _hasPdfDoc = true;
   private _altRevealCleanup: (() => void) | null = null;
   private _unifiedCompanionActive = false;
   private _preSideBySideSidebarOpen: boolean | null = null;
@@ -756,15 +775,32 @@ export class PaperForgePdfView extends ItemView {
       typeof raw.focusLabel === "string" && raw.focusLabel.trim()
         ? raw.focusLabel.trim()
         : undefined;
+    const targetId =
+      typeof raw.targetId === "string" && raw.targetId.trim()
+        ? raw.targetId.trim()
+        : undefined;
     this._state = {
       paperKey: nextKey,
       page: typeof raw.page === "number" ? raw.page : undefined,
       annId: raw.annId ? String(raw.annId) : undefined,
       focusRects,
       focusLabel,
+      targetId,
     };
     await super.setState(state, result);
-    if (samePaper && (this._state.page !== undefined || this._state.annId)) {
+    if (
+      samePaper &&
+      (this._state.page !== undefined || this._state.annId || targetId)
+    ) {
+      if (this._surfaceMode === "reconstruct") {
+        this.scrollReconstructTarget({
+          id: targetId,
+          label: focusLabel,
+          page: this._state.page,
+          annId: this._state.annId,
+        });
+        return;
+      }
       this._tracePdfDeepLink("reuse.land");
       this._landDeepLinkTarget({ rects: focusRects, label: focusLabel });
       return;
@@ -863,7 +899,190 @@ export class PaperForgePdfView extends ItemView {
       // Non-fatal
     }
     this._applyReadingTheme();
+    if (this._reconstructReader.isMounted()) {
+      this._reconstructReader.setTheme(theme === "dark" ? "dark" : "light");
+    }
     this._emitTransState();
+  }
+
+  public getSurfaceMode(): ReaderSurfaceMode {
+    return this._surfaceMode;
+  }
+
+  public async setSurfaceMode(mode: ReaderSurfaceMode): Promise<void> {
+    if (mode === "pdf" && !this._hasPdfDoc) return;
+    if (
+      mode === this._surfaceMode &&
+      (mode === "pdf" || this._reconstructReader.isMounted())
+    ) {
+      return;
+    }
+    this._surfaceMode = mode;
+    if (mode === "pdf") {
+      this._reconstructReader.unmount();
+      this._reconstructHostEl?.addClass("pf-is-hidden");
+      this._scrollEl?.removeClass("pf-is-hidden");
+      if (this._liveTrans.getMode() === "side_by_side") {
+        this._sideBySidePaneEl?.removeClass("pf-is-hidden");
+      }
+      this.contentEl?.removeClass("is-reconstruct-mode");
+      this._emitTransState();
+      this._emitReaderStateToCompanion();
+      return;
+    }
+    this._scrollEl?.addClass("pf-is-hidden");
+    this._sideBySidePaneEl?.addClass("pf-is-hidden");
+    this._reconstructHostEl?.removeClass("pf-is-hidden");
+    this.contentEl?.addClass("is-reconstruct-mode");
+    this._emitTransState();
+    this._emitReaderStateToCompanion();
+    if (!this._reconstructHostEl || !this._state.paperKey) return;
+    await this._reconstructReader.mount(
+      this._reconstructHostEl,
+      this._state.paperKey,
+      {
+        client: this.plugin.getClient(),
+        layout: this._reconstructLayout,
+        langMode: this._reconstructLangMode,
+        targetLang: this._resolveTransTargetLang(),
+        theme: this._readingTheme === "dark" ? "dark" : "system",
+        isZh: t("nav_close") === "关闭",
+        initialHighlights: annotationsToReconstructHighlights(
+          this._annotations
+        ),
+        onCreateAnnotation: (sel) => this._handleReconstructAnnotation(sel),
+        onRenderMeta: (meta) => {
+          if (!meta.has_translation && this._reconstructLangMode !== "en") {
+            this._reconstructLangMode = "en";
+          }
+          this._emitTransState();
+        },
+      }
+    );
+    this._emitTransState();
+  }
+
+  public setReconstructLayout(layout: ReconstructLayoutMode): void {
+    this._reconstructLayout = layout;
+    if (this._reconstructReader.isMounted()) {
+      this._reconstructReader.setLayout(layout);
+    }
+    this._emitTransState();
+  }
+
+  public setReconstructLangMode(mode: ReconstructLangMode): void {
+    this._reconstructLangMode = mode;
+    if (this._reconstructReader.isMounted()) {
+      this._reconstructReader.setLangMode(mode);
+    }
+    this._emitTransState();
+  }
+
+  public getReconstructState() {
+    return {
+      surfaceMode: this._surfaceMode,
+      layout: this._reconstructLayout,
+      langMode: this._reconstructLangMode,
+      hasTranslation: this._reconstructReader.hasTranslation(),
+      available: this._reconstructStatus?.available ?? true,
+      setSurfaceMode: (m: ReaderSurfaceMode) => this.setSurfaceMode(m),
+      setLayout: (l: ReconstructLayoutMode) => this.setReconstructLayout(l),
+      setLangMode: (m: ReconstructLangMode) => this.setReconstructLangMode(m),
+    };
+  }
+
+  public scrollReconstructTarget(target: {
+    id?: string;
+    label?: string;
+    page?: number;
+    annId?: string;
+  }): boolean {
+    if (!this._reconstructReader.isMounted()) return false;
+    const meta = this._reconstructReader.getRenderMeta();
+    const allRefs = [
+      ...(meta?.outline ?? []),
+      ...(meta?.tables ?? []),
+      ...(meta?.figures ?? []),
+    ];
+    const tryId = (raw?: string): string | null => {
+      const clean = String(raw ?? "").trim();
+      if (!clean) return null;
+      return allRefs.find((r) => r.id === clean)?.id ?? null;
+    };
+    let resolved = tryId(target.id);
+    if (!resolved && target.annId) {
+      const ann = this._annotations.find((a) => a.ann_id === target.annId);
+      const bid = String(ann?.block_id || ann?.style?.block_id || "").trim();
+      if (bid) resolved = bid;
+    }
+    if (!resolved && target.label) {
+      const q = target.label.trim().toLowerCase();
+      const numMatch = q.match(
+        /(?:table|tab\.?|表|figure|fig\.?|图)\s*(s?\d+)/i
+      );
+      const isTbl = /(?:table|tab\.?|表)/i.test(q);
+      const isFig = /(?:figure|fig\.?|图)/i.test(q);
+      const pool = isTbl
+        ? (meta?.tables ?? [])
+        : isFig
+          ? (meta?.figures ?? [])
+          : allRefs;
+      resolved =
+        pool.find((r) => {
+          const hay =
+            `${r.id} ${r.label ?? ""} ${r.title ?? ""} ${r.caption ?? ""}`.toLowerCase();
+          return hay.includes(q) || (numMatch && hay.includes(numMatch[1]));
+        })?.id ?? null;
+    }
+    if (!resolved && typeof target.page === "number" && target.page >= 1) {
+      resolved =
+        allRefs.find((r) => r.page === target.page)?.id ??
+        (target.id ? target.id.trim() : `page-${target.page}`);
+    }
+    if (!resolved && target.id?.trim()) resolved = target.id.trim();
+    if (!resolved) return false;
+    this._reconstructReader.scrollToId(resolved);
+    return true;
+  }
+
+  private async _handleReconstructAnnotation(
+    sel: ReconstructSelectionPayload
+  ): Promise<ReconstructHighlightItem[]> {
+    const key = this._state.paperKey;
+    if (!key) return annotationsToReconstructHighlights(this._annotations);
+    try {
+      const saved = await this.plugin.getClient().addAnnotation(key, {
+        page: Math.max(1, sel.page),
+        rects: [[0.02, 0.02, 0.98, 0.05]],
+        kind: "highlight",
+        color: sel.color,
+        intent: "general",
+        exact_text: sel.quote,
+        comment: sel.comment ?? "",
+        style: {
+          anchor_kind: sel.anchor_kind,
+          block_id: sel.block_id,
+          anchor_lang: sel.anchor_lang,
+        },
+      });
+      const enriched: PdfAnnotationDto = {
+        ...saved,
+        block_id: saved.block_id || sel.block_id,
+        style: {
+          ...(saved.style ?? {}),
+          anchor_kind: sel.anchor_kind,
+          block_id: sel.block_id,
+          anchor_lang: sel.anchor_lang,
+        },
+      };
+      this._annotations.push(enriched);
+      this._renderSidebarBody();
+      this._emitReaderStateToCompanion();
+      this.dismissErrorPill();
+    } catch (err) {
+      this.showErrorPill(formatHumanError(err));
+    }
+    return annotationsToReconstructHighlights(this._annotations);
   }
 
   private _cycleReadingTheme(): void {
@@ -1521,6 +1740,9 @@ export class PaperForgePdfView extends ItemView {
     };
     this._liveTrans.destroy();
     this._sideBySidePaneEl = null;
+    this._reconstructReader.unmount();
+    this._reconstructHostEl = null;
+    this._surfaceMode = "pdf";
     this._emitTransState();
     if (this._clearAiConfirmTimer) {
       clearTimeout(this._clearAiConfirmTimer);
@@ -1713,6 +1935,11 @@ export class PaperForgePdfView extends ItemView {
 
   private _teardownDocument(): void {
     this._closeTransientPopups();
+    this._reconstructReader.unmount();
+    this._reconstructHostEl = null;
+    this._reconstructStatus = null;
+    this._surfaceMode = "pdf";
+    this._hasPdfDoc = true;
     if (this._searchDebounceTimer) {
       clearTimeout(this._searchDebounceTimer);
       this._searchDebounceTimer = null;
@@ -1895,6 +2122,21 @@ export class PaperForgePdfView extends ItemView {
 
     const resourceUrl = resolvePdfResourceUrl(this.app, ctx);
     if (!resourceUrl) {
+      const recSt = await this.plugin
+        .getClient()
+        .reconstructStatus?.(this._state.paperKey)
+        .catch(() => null);
+      if (version !== this._loadVersion) return;
+      if (recSt?.available) {
+        this._reconstructStatus = recSt;
+        this._hasPdfDoc = false;
+        loading.remove();
+        this._buildChrome();
+        this._emitReaderStateToCompanion();
+        void this._loadTocOutline();
+        await this.setSurfaceMode("reconstruct");
+        return;
+      }
       loading.setText(
         t("pdf_not_available") || "Canonical PDF not available for this paper."
       );
@@ -1942,6 +2184,22 @@ export class PaperForgePdfView extends ItemView {
     renderTransConfirmBar(this._tx.bar, null, {}, () => {});
     // Zero-cost <1ms status check on paper open (never auto-triggers translation)
     void this._txCheck(true);
+    void this.plugin
+      .getClient()
+      .reconstructStatus?.(this._state.paperKey)
+      ?.then((st) => {
+        if (version !== this._loadVersion) return;
+        this._reconstructStatus = st;
+        if (
+          st?.available &&
+          (st.preferred_source === "jats_xml" ||
+            st.preferred_source === "clean_html") &&
+          this._surfaceMode === "pdf"
+        ) {
+          void this.setSurfaceMode("reconstruct");
+        }
+      })
+      .catch(() => {});
     this._altRevealCleanup?.();
     this._altRevealCleanup = this._liveTrans.attachAltKeyListeners(
       this._domWin()
@@ -2411,6 +2669,10 @@ export class PaperForgePdfView extends ItemView {
     this._sideBySidePaneEl = body.createDiv({
       cls: "pf-trans-side-by-side-pane pf-is-hidden",
       attr: { "data-pf-testid": "pdf-trans-sbs-pane" },
+    });
+    this._reconstructHostEl = body.createDiv({
+      cls: "pf-reconstruct-surface pf-is-hidden",
+      attr: { "data-pf-testid": "pdf-reconstruct-surface" },
     });
     if (this._wheelContentHandler && this.contentEl) {
       this.contentEl.removeEventListener("wheel", this._wheelContentHandler, {
@@ -7157,6 +7419,13 @@ export class PaperForgePdfView extends ItemView {
               : `P${item.page}`,
         });
         row.addEventListener("click", () => {
+          if (this._surfaceMode === "reconstruct") {
+            this.scrollReconstructTarget({
+              label: item.title,
+              page: item.page,
+            });
+            return;
+          }
           this._recordJump(this._currentPage, item.page);
           if (item.bbox) {
             this.scrollToPage(item.page, undefined, item.bbox, {
@@ -7201,6 +7470,14 @@ export class PaperForgePdfView extends ItemView {
           text: `P${obj.page}`,
         });
         row.addEventListener("click", () => {
+          if (this._surfaceMode === "reconstruct") {
+            this.scrollReconstructTarget({
+              id: obj.id,
+              label,
+              page: obj.page,
+            });
+            return;
+          }
           this._recordJump(this._currentPage, obj.page);
           if (obj.bbox) {
             this.scrollToPage(obj.page, undefined, obj.bbox, {
@@ -8214,6 +8491,10 @@ export class PaperForgePdfView extends ItemView {
     rects?: number[][],
     label?: string
   ): void {
+    if (this._surfaceMode === "reconstruct") {
+      this.scrollReconstructTarget({ label, page });
+      return;
+    }
     this._clearEvidenceFocus();
     const validRects = (rects ?? []).filter(
       (r) =>
@@ -8283,6 +8564,10 @@ export class PaperForgePdfView extends ItemView {
     focusRect?: number[],
     opts?: { topMargin?: number; flashTarget?: boolean }
   ): void {
+    if (this._surfaceMode === "reconstruct") {
+      this.scrollReconstructTarget({ page, annId });
+      return;
+    }
     const knownTotal = this._doc?.numPages || this._ctx?.page_count || 0;
     const pageElsTotal =
       this._pageEls.size > 0 ? Math.max(...this._pageEls.keys()) : 0;

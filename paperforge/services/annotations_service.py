@@ -227,6 +227,14 @@ def _normalize_style(raw: dict[str, Any] | None) -> dict[str, Any]:
         al = str(raw["anchor_lang"]).strip().lower()
         if al and len(al) <= 16 and all(c.isalnum() or c in "-_" for c in al):
             out["anchor_lang"] = al
+    if "anchor_kind" in raw and raw["anchor_kind"] is not None:
+        ak = str(raw["anchor_kind"]).strip().lower()
+        if ak in {"block_text", "pdf_rect"}:
+            out["anchor_kind"] = ak
+    if "block_id" in raw and raw["block_id"] is not None:
+        bid = str(raw["block_id"]).strip()
+        if bid and len(bid) <= 128 and all(c.isalnum() or c in "-_:." for c in bid):
+            out["block_id"] = bid
     return out
 
 
