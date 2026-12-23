@@ -270,12 +270,13 @@ export function classifyImageForDarkInvert(
   const paperFraction = paper / samples;
   const darkFraction = dark / samples;
   const coloredFraction = colored / samples;
-  const decision =
-    paperFraction >= 0.56 &&
-    paperFraction + darkFraction >= 0.78 &&
-    coloredFraction <= 0.08
-      ? "invert"
-      : "preserve";
+  // Only preserve genuinely full-bleed photographic / color-slide pages
+  // (nearly zero white paper margin). Scientific paper pages containing MRI/CT
+  // figures still have >= 22% white paper margin/captions and MUST invert
+  // uniformly alongside pure-text pages so consecutive pages never flash white.
+  const isFullBleedPhoto =
+    paperFraction < 0.14 || (paperFraction < 0.24 && coloredFraction > 0.22);
+  const decision = isFullBleedPhoto ? "preserve" : "invert";
 
   return {
     samples,

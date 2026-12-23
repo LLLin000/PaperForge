@@ -1184,6 +1184,10 @@ export class PaperForgeFloatingOrb {
   }
 
   toggleMenu(): void {
+    if (this._isMorphSearch) {
+      this.closeMorphSearch();
+      return;
+    }
     if (this._isOpen) {
       this.closePopover();
       this.closeMenu();
@@ -2111,16 +2115,6 @@ export class PaperForgeFloatingOrb {
     );
     wrap.hidden = true;
 
-    const results = this._el(
-      wrap,
-      "div",
-      "pf-orb-morph-results",
-      undefined,
-      "floating-orb-morph-results"
-    );
-    results.setAttribute("role", "listbox");
-    this._morphResultsEl = results;
-
     const bar = this._el(
       wrap,
       "div",
@@ -2205,6 +2199,16 @@ export class PaperForgeFloatingOrb {
       }
       this._searchTimer = setTimeout(() => void this._runMorphSearch(q), 60);
     });
+
+    const results = this._el(
+      wrap,
+      "div",
+      "pf-orb-morph-results",
+      undefined,
+      "floating-orb-morph-results"
+    );
+    results.setAttribute("role", "listbox");
+    this._morphResultsEl = results;
 
     this._morphWrapEl = wrap;
     this._syncMorphEngineUi();
@@ -2945,8 +2949,20 @@ export class PaperForgeFloatingOrb {
         "orb-reader-surface-toggle",
         snap.surfaceMode ?? "pdf",
         [
-          ["pdf", "原位 PDF", "PDF", "原位 PDF 阅读与批注", "Original / Translated PDF"],
-          ["reconstruct", "重构阅读", "Reflow", "自适应流式 HTML 重构阅读", "Reflowable HTML Reader"],
+          [
+            "pdf",
+            "原位 PDF",
+            "PDF",
+            "原位 PDF 阅读与批注",
+            "Original / Translated PDF",
+          ],
+          [
+            "reconstruct",
+            "重构阅读",
+            "Reflow",
+            "自适应流式 HTML 重构阅读",
+            "Reflowable HTML Reader",
+          ],
         ],
         (id) => snap.setSurfaceMode?.(id)
       );
@@ -2958,8 +2974,20 @@ export class PaperForgeFloatingOrb {
           "orb-reconstruct-layout-toggle",
           snap.reconstructLayout ?? "zen",
           [
-            ["zen", "专注", "Zen", "单栏专注版式", "Single-column focus layout"],
-            ["journal", "期刊双栏", "2-Col", "自适应期刊双栏版式", "Two-column journal layout"],
+            [
+              "zen",
+              "专注",
+              "Zen",
+              "单栏专注版式",
+              "Single-column focus layout",
+            ],
+            [
+              "journal",
+              "期刊双栏",
+              "2-Col",
+              "自适应期刊双栏版式",
+              "Two-column journal layout",
+            ],
           ],
           (id) => snap.setReconstructLayout?.(id)
         );

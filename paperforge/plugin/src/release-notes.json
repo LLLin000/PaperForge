@@ -1,6 +1,25 @@
 {
   "versions": [
     {
+      "version": "2.1.8",
+      "date": "2026-12-24",
+      "title": "PDF 丝滑锚点缩放 · 暗色多页一致 · 双栏逐页锁步滚动 · 集合范围收敛与丝滑浮窗检索 / Smooth Cursor-Anchored Zoom · Uniform Multi-Page Dark Mode · Page-Locked Split Scroll · Scoped Collections & Spotlight Search Card",
+      "breaking_or_migration": [],
+      "new_features": [
+        "重构右下角悬浮球「检索 Alt+K」交互：改为悬浮在悬浮球上方的一体化浮窗搜索卡片（搜索框置顶、结果自然向下展开、与其余按钮统一的柔和弹性动效），并保持悬浮球原地可见且再次点击即可一键收起 / Redesigned Floating Orb Search (Alt+K) into a unified spotlight card anchored cleanly above the orb (top input, downward results, matching spring easing, orb stays visible to toggle closed)",
+        "新增物理级 PDF/XML/HTML 自动化回归测试套件（Vitest + 真实 Chromium Playwright）：覆盖 Ctrl+滚轮缩放锚点、202% 译文重绘、双栏页级滚动锁步、多图医学页暗色分类以及 640/820/1140px 响应式 XML/HTML 无溢出与 0 重复 ID 断言 / Added deep physics & real-browser Playwright regression suites covering Ctrl+Wheel zoom anchoring, translated canvas zoom resync, page-locked split scroll, MRI dark-mode consistency, and 640/820/1140px XML/HTML invariants"
+      ],
+      "fixes": [
+        "修复文库侧栏「Zotero 集合」展示全库未选集合的问题：严格按设置的同步范围（zotero_selected_collections 及其子集合）过滤并显示真实库内文献计数 / Fixed Library sidebar Zotero Collections displaying all unselected Zotero collections instead of strictly filtering by zotero_selected_collections (and descendant subcollections)",
+        "修复按住 Ctrl+滚轮缩放 PDF 时因手势期间反复重算 transform-origin 导致的中心跳动，以及放大至 202% 后译文叠层（.pf-trans-pdf-canvas）停留在左上角固定尺寸不跟随恢复的问题（改为 100% 弹性贴合并在缩放落定后按新比例重绘高清译文） / Fixed Ctrl+Wheel zoom center jumping caused by recomputing transform-origin mid-gesture, and fixed translated PDF overlay canvases staying shrunk in the top-left corner after zoom by enforcing 100% responsive sizing plus post-zoom crisp re-render",
+        "修复双栏对照模式（side-by-side）左右滚动幅度不一致的问题：右侧页面尺寸与左侧真实页面比例对齐（消除 US-Letter 与默认 A4 高度错位），并升级为逐页比例锚点同步滚动 / Fixed side-by-side left/right scroll divergence by matching right-pane page dimensions to real source page ratios and upgrading scroll sync to exact page-anchored alignment",
+        "修复暗色模式下含多张医学影像图的页面（如第 2 页 MRI）被误判为纯照片而保持刺眼白底、以及译文底部露出深色底条的问题，同时修复切换主题时提前 break 导致其余译文页未刷新 / Fixed dark-mode classifier leaving figure-heavy medical journal pages bright white while Page 1 was dark, eliminated the bottom dark strip peeking beneath translated canvases, and removed the premature break in theme canvas invalidation"
+      ],
+      "recommended_actions": [
+        "更新插件后重载 Obsidian 即可体验丝滑缩放、统一多页暗色阅读、双栏精准同步及顶部输入框悬浮检索卡片 / Reload Obsidian after updating to enjoy smooth anchored zoom, uniform dark mode, page-locked split scroll, and the redesigned floating search card"
+      ]
+    },
+    {
       "version": "2.1.7",
       "date": "2026-12-23",
       "title": "独立 XML/HTML 重构引擎 · Obsidian 统一流式阅读器 · PaperForge-trans v0.4.1 / Standalone XML/HTML Reconstruction SDK · Unified Obsidian Reflowable Reader · PaperForge-trans v0.4.1",

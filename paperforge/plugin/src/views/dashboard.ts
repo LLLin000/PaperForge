@@ -1779,6 +1779,8 @@ export class PaperForgeStatusView extends ItemView {
         collections?: Array<{
           key?: string;
           name?: string;
+          parent_key?: string | null;
+          parentKey?: string | null;
           item_count?: number;
           count?: number;
         }>;
@@ -1789,13 +1791,88 @@ export class PaperForgeStatusView extends ItemView {
         .nativeZoteroCollections()
         .then((res) => {
           if (!treeList.isConnected || !Array.isArray(res?.collections)) return;
-          const mapped = res.collections
-            .filter((c) => c && (c.key || c.name))
-            .map((c) => ({
+          const rawCols = res.collections.filter((c) => c && (c.key || c.name));
+          const pfPlugin = (
+            this.app as unknown as {
+              plugins?: {
+                plugins?: Record<
+                  string,
+                  { settings?: { zotero_selected_collections?: string[] } }
+                >;
+              };
+            }
+          ).plugins?.plugins?.["paperforge"];
+          const rawSel = pfPlugin?.settings?.zotero_selected_collections;
+          const selRaw: string[] = Array.isArray(rawSel)
+            ? rawSel.map((s) => String(s ?? "").trim()).filter(Boolean)
+            : [];
+          const hasExplicitScope = selRaw.length > 0 && !selRaw.includes("*");
+          const vaultColCounts = new Map<string, number>();
+          for (const it of items) {
+            const rec = it as Record<string, unknown>;
+            const cList = Array.isArray(rec.collections)
+              ? (rec.collections as unknown[])
+              : [];
+            for (const c of cList) {
+              const name = String(c ?? "").trim();
+              if (name) {
+                vaultColCounts.set(name, (vaultColCounts.get(name) ?? 0) + 1);
+              }
+            }
+          }
+          let scopedCols = rawCols;
+          if (hasExplicitScope) {
+            const selSet = new Set(selRaw.map((s) => s.toLowerCase()));
+            const allowedKeys = new Set<string>();
+            for (const c of rawCols) {
+              const k = String(c.key ?? "").trim();
+              const n = String(c.name ?? "").trim();
+              if (
+                (k && selSet.has(k.toLowerCase())) ||
+                (n && selSet.has(n.toLowerCase()))
+              ) {
+                if (k) allowedKeys.add(k);
+              }
+            }
+            // Include descendants of selected collections
+            let grew = true;
+            while (grew) {
+              grew = false;
+              for (const c of rawCols) {
+                const k = String(c.key ?? "").trim();
+                const pk = String(c.parent_key ?? c.parentKey ?? "").trim();
+                if (k && pk && allowedKeys.has(pk) && !allowedKeys.has(k)) {
+                  allowedKeys.add(k);
+                  grew = true;
+                }
+              }
+            }
+            scopedCols = rawCols.filter((c) => {
+              const k = String(c.key ?? "").trim();
+              const n = String(c.name ?? "").trim();
+              return (
+                (k && allowedKeys.has(k)) || (n && selSet.has(n.toLowerCase()))
+              );
+            });
+          } else if (vaultColCounts.size > 0) {
+            const matched = rawCols.filter((c) => {
+              const n = String(c.name ?? "").trim();
+              return n && vaultColCounts.has(n);
+            });
+            if (matched.length > 0) scopedCols = matched;
+          }
+          const mapped = scopedCols.map((c) => {
+            const name = String(c.name || c.key || "");
+            const vaultCount = vaultColCounts.get(name);
+            return {
               key: String(c.key || c.name || ""),
-              name: String(c.name || c.key || ""),
-              count: Number(c.item_count ?? c.count ?? 0),
-            }));
+              name,
+              count:
+                typeof vaultCount === "number"
+                  ? vaultCount
+                  : Number(c.item_count ?? c.count ?? 0),
+            };
+          });
           if (mapped.length > 0) renderTreeRows(mapped);
         })
         .catch(() => {
