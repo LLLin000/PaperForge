@@ -5,6 +5,7 @@
  * and text-selection annotation creation over postMessage.
  */
 
+import { Platform } from "obsidian";
 import type {
   AnnotationColor,
   NativeReconstructRenderDto,
@@ -67,6 +68,32 @@ const HIGHLIGHT_SWATCHES: ReadonlyArray<{
 export function ensureObsidianEmbedHtml(html: string): string {
   if (/data-embed\s*=\s*["']obsidian["']/i.test(html)) return html;
   return html.replace(/<html(\b[^>]*)>/i, '<html$1 data-embed="obsidian">');
+}
+
+export function rewriteRelativeAssetsHtml(
+  html: string,
+  assetsBaseDir?: string,
+  prefix = Platform?.resourcePathPrefix || "app://local/"
+): string {
+  const base = String(assetsBaseDir ?? "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "");
+  if (!base) return html;
+  return html.replace(
+    /(<img\b[^>]*\bsrc=)(["'])([^"']+)\2/gi,
+    (full, pre: string, q: string, rawSrc: string) => {
+      const s = rawSrc.trim();
+      if (!s || /^(?:https?:|data:|blob:|app:|file:|\/)/i.test(s)) return full;
+      const joined = `${base}/${s.replace(/^\.\//, "")}`.replace(/^\/+/, "");
+      const enc = joined
+        .split("/")
+        .map((seg, i) =>
+          i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)
+        )
+        .join("/");
+      return `${pre}${q}${prefix}${enc}${q}`;
+    }
+  );
 }
 
 export function detectObsidianTheme(doc: Document): "light" | "dark" {
@@ -167,7 +194,7 @@ export class ReconstructReaderController {
 
     this._renderMeta = res;
     this._hasTranslation = Boolean(res.has_translation);
-    if (!this._hasTranslation && !opts.langMode) {
+    if (!this._hasTranslation) {
       this._langMode = "en";
     }
 
@@ -180,8 +207,11 @@ export class ReconstructReaderController {
       "title",
       this._isZh ? "PaperForge 重构阅读器" : "PaperForge Reflowable Reader"
     );
-    iframe.srcdoc =
-      opts.embed === false ? res.html : ensureObsidianEmbedHtml(res.html);
+    const preparedHtml = rewriteRelativeAssetsHtml(
+      opts.embed === false ? res.html : ensureObsidianEmbedHtml(res.html),
+      res.assets_base_dir
+    );
+    iframe.srcdoc = preparedHtml;
     iframe.addEventListener("load", () => {
       if (seq === this._mountSeq && this._mounted) {
         this._syncIframeState();

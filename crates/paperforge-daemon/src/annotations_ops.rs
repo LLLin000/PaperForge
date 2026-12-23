@@ -231,6 +231,27 @@ fn normalize_style(raw: Option<&Value>) -> Result<Map<String, Value>, String> {
             }
         }
     }
+    if let Some(ak_v) = obj.get("anchor_kind").filter(|v| !v.is_null()) {
+        if let Some(raw_ak) = ak_v.as_str() {
+            let trimmed = raw_ak.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "block_text" | "pdf_rect") {
+                out.insert("anchor_kind".to_string(), Value::String(trimmed));
+            }
+        }
+    }
+    if let Some(bid_v) = obj.get("block_id").filter(|v| !v.is_null()) {
+        if let Some(raw_bid) = bid_v.as_str() {
+            let trimmed = raw_bid.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 128
+                && trimmed.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')
+                })
+            {
+                out.insert("block_id".to_string(), Value::String(trimmed.to_string()));
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -1065,8 +1086,14 @@ fn handle_add(vault: &Path, argv: &[String]) -> Option<(i32, String, String)> {
     let rects_json_str = serde_json::to_string(&norm_rects).unwrap_or_else(|_| "[]".to_string());
     let ann_id = generate_ann_id(paper_key, page, &rects_json_str, &exact_text);
     let now = utcnow_iso_micros();
-    let (block_id, section_path, figure_id) =
+    let (bound_block_id, section_path, figure_id) =
         bind_ocr_structure(&ctx.paths, paper_key, page, &norm_rects);
+    let block_id = norm_style
+        .get("block_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(bound_block_id);
 
     let mut crop_asset_rel = String::new();
     let mut embed_wikilink = String::new();

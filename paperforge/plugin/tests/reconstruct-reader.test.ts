@@ -51,6 +51,7 @@ import {
   ReconstructReaderController,
   annotationsToReconstructHighlights,
   ensureObsidianEmbedHtml,
+  rewriteRelativeAssetsHtml,
 } from "../src/views/reconstruct-reader";
 import { PaperForgeFloatingOrb } from "../src/views/floating-orb";
 import { PaperForgePdfView } from "../src/views/pdf-annotator";
@@ -270,7 +271,9 @@ describe("ReconstructReaderController — sandboxed iframe + postMessage bridge"
     );
     expect(bar).not.toBeNull();
     bar!
-      .querySelector<HTMLButtonElement>('[data-pf-testid="reconstruct-hl-green"]')!
+      .querySelector<HTMLButtonElement>(
+        '[data-pf-testid="reconstruct-hl-green"]'
+      )!
       .click();
 
     await vi.waitFor(() => {
@@ -504,8 +507,17 @@ describe("PaperForgePdfView — surface mode & Companion Sidebar jump routing", 
       html: "<!DOCTYPE html><html><body><section id='sec-results'></section><figure id='tbl-2'></figure></body></html>",
       has_translation: true,
       outline: [{ id: "sec-results", title: "Results", level: 1, page: 3 }],
-      tables: [{ id: "tbl-2", label: "Table 2", caption: "Table 2: Cox Regression", page: 4 }],
-      figures: [{ id: "fig-1", label: "Figure 1", caption: "Figure 1: ROC", page: 5 }],
+      tables: [
+        {
+          id: "tbl-2",
+          label: "Table 2",
+          caption: "Table 2: Cox Regression",
+          page: 4,
+        },
+      ],
+      figures: [
+        { id: "fig-1", label: "Figure 1", caption: "Figure 1: ROC", page: 5 },
+      ],
     }));
 
     const leaf = {
@@ -556,7 +568,11 @@ describe("PaperForgePdfView — surface mode & Companion Sidebar jump routing", 
     });
 
     // Companion Sidebar Outline / Table / Figure clicks route to scrollToId
-    view.focusEvidenceAnchor(4, [[0.1, 0.2, 0.8, 0.6]], "Table 2: Cox Regression");
+    view.focusEvidenceAnchor(
+      4,
+      [[0.1, 0.2, 0.8, 0.6]],
+      "Table 2: Cox Regression"
+    );
     view.scrollReconstructTarget({ label: "Results", page: 3 });
     view.scrollReconstructTarget({ id: "fig-1", page: 5 });
     expect(posted).toContainEqual({ type: "pf:scroll-to", id: "tbl-2" });
@@ -608,5 +624,20 @@ describe("PaperForgePdfView — surface mode & Companion Sidebar jump routing", 
       true
     );
     await view.onClose();
+  });
+
+  it("rewrites relative figure asset paths to Obsidian resource URLs without touching remote/data URLs", () => {
+    const html =
+      '<img src="assets/figures/figure_001.jpg" alt="F1"/><img src="https://example.com/a.png"/><img src="data:image/png;base64,AAA"/>';
+    const out = rewriteRelativeAssetsHtml(
+      html,
+      "D:\\Vault\\.paperforge\\ocr\\KEY1\\.pfocr-bundle",
+      "app://local/"
+    );
+    expect(out).toContain(
+      'src="app://local/D:/Vault/.paperforge/ocr/KEY1/.pfocr-bundle/assets/figures/figure_001.jpg"'
+    );
+    expect(out).toContain('src="https://example.com/a.png"');
+    expect(out).toContain('src="data:image/png;base64,AAA"');
   });
 });

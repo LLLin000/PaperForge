@@ -879,17 +879,25 @@ pub fn load_and_reconstruct(bundle_dir: &Path, opts: &LoadOptions) -> Result<Doc
 
     let mut figures_by_block: HashMap<String, FigureNode> = HashMap::new();
     let mut all_figures: Vec<FigureNode> = Vec::new();
+    let mut seen_figure_ids: HashSet<String> = HashSet::new();
     let mut fig_seq = 0usize;
     for (idx, b) in blocks.iter().enumerate() {
         if b.role != "figure_asset" {
             continue;
         }
-        fig_seq += 1;
         let fid = if b.owner_id.is_empty() {
+            fig_seq += 1;
             format!("fig-{fig_seq}")
         } else {
             b.owner_id.clone()
         };
+        // Deduplicate multi-panel figure_asset blocks sharing the same figure owner ID
+        if !seen_figure_ids.insert(fid.clone()) {
+            continue;
+        }
+        if !b.owner_id.is_empty() {
+            fig_seq += 1;
+        }
         let label = label_by_owner
             .get(&fid)
             .cloned()

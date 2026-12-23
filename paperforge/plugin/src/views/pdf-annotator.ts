@@ -447,6 +447,7 @@ export class PaperForgePdfView extends ItemView {
   private _reconstructLayout: ReconstructLayoutMode = "zen";
   private _reconstructLangMode: ReconstructLangMode = "zh";
   private _reconstructStatus: NativeReconstructStatusDto | null = null;
+  private _hasPdfDoc = true;
   private _altRevealCleanup: (() => void) | null = null;
   private _unifiedCompanionActive = false;
   private _preSideBySideSidebarOpen: boolean | null = null;
@@ -909,6 +910,7 @@ export class PaperForgePdfView extends ItemView {
   }
 
   public async setSurfaceMode(mode: ReaderSurfaceMode): Promise<void> {
+    if (mode === "pdf" && !this._hasPdfDoc) return;
     if (
       mode === this._surfaceMode &&
       (mode === "pdf" || this._reconstructReader.isMounted())
@@ -949,6 +951,12 @@ export class PaperForgePdfView extends ItemView {
           this._annotations
         ),
         onCreateAnnotation: (sel) => this._handleReconstructAnnotation(sel),
+        onRenderMeta: (meta) => {
+          if (!meta.has_translation && this._reconstructLangMode !== "en") {
+            this._reconstructLangMode = "en";
+          }
+          this._emitTransState();
+        },
       }
     );
     this._emitTransState();
@@ -1009,7 +1017,9 @@ export class PaperForgePdfView extends ItemView {
     }
     if (!resolved && target.label) {
       const q = target.label.trim().toLowerCase();
-      const numMatch = q.match(/(?:table|tab\.?|表|figure|fig\.?|图)\s*(s?\d+)/i);
+      const numMatch = q.match(
+        /(?:table|tab\.?|表|figure|fig\.?|图)\s*(s?\d+)/i
+      );
       const isTbl = /(?:table|tab\.?|表)/i.test(q);
       const isFig = /(?:figure|fig\.?|图)/i.test(q);
       const pool = isTbl
@@ -1019,7 +1029,8 @@ export class PaperForgePdfView extends ItemView {
           : allRefs;
       resolved =
         pool.find((r) => {
-          const hay = `${r.id} ${r.label ?? ""} ${r.title ?? ""} ${r.caption ?? ""}`.toLowerCase();
+          const hay =
+            `${r.id} ${r.label ?? ""} ${r.title ?? ""} ${r.caption ?? ""}`.toLowerCase();
           return hay.includes(q) || (numMatch && hay.includes(numMatch[1]));
         })?.id ?? null;
     }
@@ -1928,6 +1939,7 @@ export class PaperForgePdfView extends ItemView {
     this._reconstructHostEl = null;
     this._reconstructStatus = null;
     this._surfaceMode = "pdf";
+    this._hasPdfDoc = true;
     if (this._searchDebounceTimer) {
       clearTimeout(this._searchDebounceTimer);
       this._searchDebounceTimer = null;
@@ -2110,6 +2122,21 @@ export class PaperForgePdfView extends ItemView {
 
     const resourceUrl = resolvePdfResourceUrl(this.app, ctx);
     if (!resourceUrl) {
+      const recSt = await this.plugin
+        .getClient()
+        .reconstructStatus?.(this._state.paperKey)
+        .catch(() => null);
+      if (version !== this._loadVersion) return;
+      if (recSt?.available) {
+        this._reconstructStatus = recSt;
+        this._hasPdfDoc = false;
+        loading.remove();
+        this._buildChrome();
+        this._emitReaderStateToCompanion();
+        void this._loadTocOutline();
+        await this.setSurfaceMode("reconstruct");
+        return;
+      }
       loading.setText(
         t("pdf_not_available") || "Canonical PDF not available for this paper."
       );
@@ -2161,7 +2188,16 @@ export class PaperForgePdfView extends ItemView {
       .getClient()
       .reconstructStatus?.(this._state.paperKey)
       ?.then((st) => {
-        if (version === this._loadVersion) this._reconstructStatus = st;
+        if (version !== this._loadVersion) return;
+        this._reconstructStatus = st;
+        if (
+          st?.available &&
+          (st.preferred_source === "jats_xml" ||
+            st.preferred_source === "clean_html") &&
+          this._surfaceMode === "pdf"
+        ) {
+          void this.setSurfaceMode("reconstruct");
+        }
       })
       .catch(() => {});
     this._altRevealCleanup?.();

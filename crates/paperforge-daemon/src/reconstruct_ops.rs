@@ -944,6 +944,15 @@ pub fn reconstruct_render(params: &Value) -> Value {
     let jats_path = discovered.reconstruct_dir.join("article.jats.xml");
     let ir_path = discovered.reconstruct_dir.join("document.ir.json");
     let meta_path = discovered.reconstruct_dir.join("cache.meta.json");
+    let assets_base_dir = match route.preferred_source {
+        Some("jats_xml") | Some("clean_html") => route
+            .chosen_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(path_to_display_string)
+            .or_else(|| discovered.bundle_dir.as_deref().map(path_to_display_string)),
+        _ => discovered.bundle_dir.as_deref().map(path_to_display_string),
+    };
 
     // Fast cache hit path when `!force` and fingerprints + options match.
     if !force
@@ -979,6 +988,7 @@ pub fn reconstruct_render(params: &Value) -> Value {
                                     "html_path": path_to_display_string(&html_path),
                                     "jats_path": path_to_display_string(&jats_path),
                                     "ir_path": path_to_display_string(&ir_path),
+                                    "assets_base_dir": assets_base_dir,
                                     "has_translation": doc.stats.translated_nodes > 0,
                                     "outline": build_outline_json(&doc),
                                     "tables": build_tables_json(&doc),
@@ -1080,6 +1090,7 @@ pub fn reconstruct_render(params: &Value) -> Value {
             "html_path": path_to_display_string(&html_path),
             "jats_path": path_to_display_string(&jats_path),
             "ir_path": path_to_display_string(&ir_path),
+            "assets_base_dir": assets_base_dir,
             "has_translation": doc.stats.translated_nodes > 0,
             "outline": build_outline_json(&doc),
             "tables": build_tables_json(&doc),

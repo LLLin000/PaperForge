@@ -713,6 +713,7 @@ export interface NativeReconstructRenderDto {
   html: string;
   html_path?: string;
   jats_path?: string;
+  assets_base_dir?: string;
   has_translation?: boolean;
   outline?: NativeReconstructItemRef[];
   tables?: NativeReconstructItemRef[];
