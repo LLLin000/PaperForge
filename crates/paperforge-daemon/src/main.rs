@@ -31,6 +31,7 @@ mod pdf_render_ops;
 mod platform;
 mod probe_ops;
 mod query_ops;
+mod reconstruct_ops;
 mod related_ops;
 mod runtime_ops;
 mod sdk_bridge;
@@ -950,6 +951,14 @@ fn dispatch_request(
         }
         "native.provider.test" => {
             let payload = tool_bridges::ProviderBridge::handle_test(vault_path.as_deref(), req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.reconstruct.status" => {
+            let payload = reconstruct_ops::reconstruct_status(req);
+            return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
+        }
+        "native.reconstruct.render" => {
+            let payload = reconstruct_ops::reconstruct_render(req);
             return DispatchOutcome::Immediate(native_rpc_resp(id, payload), false);
         }
         "kernel.state" => {
@@ -4642,5 +4651,108 @@ mod tests {
         assert_eq!(bad_key["result"]["isError"], true);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dispatch_native_reconstruct_status_and_render_roundtrip() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let vault = std::env::temp_dir().join(format!(
+            "pf_dispatch_reconstruct_{}_{nanos}",
+            std::process::id()
+        ));
+        let bundle = vault
+            .join(".paperforge")
+            .join("ocr")
+            .join("DSP001")
+            .join(".pfocr-bundle");
+        fs::create_dir_all(bundle.join("derived")).unwrap();
+        let cfg = json!({
+            "schema_version": 2,
+            "zotero_data_dir": vault.join("no_zotero").to_string_lossy(),
+            "vault_config": {
+                "system_dir": ".paperforge",
+                "literature_dir": "Papers",
+                "bases_dir": "Bases",
+                "control_dir": "Control",
+                "skill_dir": ".agents/skills"
+            }
+        });
+        fs::write(
+            vault.join("paperforge.json"),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        let resolved = json!({
+            "doc_id": "DSP001",
+            "blocks": [
+                {
+                    "block_id": "1",
+                    "page": 1,
+                    "role": "paper_title",
+                    "text": "Dispatch Test Paper",
+                    "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 80.0, "x1": 540.0, "y1": 115.0},
+                    "reading_order": 1,
+                    "font_size": 18.0
+                },
+                {
+                    "block_id": "2",
+                    "page": 1,
+                    "role": "section_heading",
+                    "text": "Methods",
+                    "bbox": {"space": "pdf_user", "x0": 54.0, "y0": 140.0, "x1": 200.0, "y1": 155.0},
+                    "reading_order": 2,
+                    "heading_level": 1,
+                    "font_size": 12.0
+                }
+            ]
+        });
+        fs::write(
+            bundle.join("derived").join("resolved_document.json"),
+            serde_json::to_string_pretty(&resolved).unwrap(),
+        )
+        .unwrap();
+
+        let daemon = NativeControlDaemon::new(None, None);
+        let status_req = json!({
+            "id": "r1",
+            "op": "native.reconstruct.status",
+            "vault": vault.to_string_lossy(),
+            "paper_key": "DSP001"
+        });
+        let DispatchOutcome::Immediate(st_resp, false) =
+            dispatch_request(&daemon, &status_req, None)
+        else {
+            panic!("expected immediate dispatch for native.reconstruct.status");
+        };
+        assert_eq!(st_resp["ok"], true, "st_resp={st_resp}");
+        let st_body: Value = serde_json::from_str(st_resp["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(st_body["data"]["available"], true);
+        assert_eq!(st_body["data"]["preferred_source"], "pfocr_bundle");
+
+        let render_req = json!({
+            "id": "r2",
+            "op": "native.reconstruct.render",
+            "vault": vault.to_string_lossy(),
+            "paper_key": "DSP001",
+            "layout": "zen",
+            "embed": true
+        });
+        let DispatchOutcome::Immediate(rd_resp, false) =
+            dispatch_request(&daemon, &render_req, None)
+        else {
+            panic!("expected immediate dispatch for native.reconstruct.render");
+        };
+        assert_eq!(rd_resp["ok"], true, "rd_resp={rd_resp}");
+        let rd_body: Value = serde_json::from_str(rd_resp["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(rd_body["data"]["paper_key"], "DSP001");
+        assert!(rd_body["data"]["html"]
+            .as_str()
+            .unwrap()
+            .contains("Dispatch Test Paper"));
+
+        let _ = fs::remove_dir_all(&vault);
     }
 }

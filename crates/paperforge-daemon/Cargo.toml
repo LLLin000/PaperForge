@@ -15,6 +15,7 @@ jpeg-encoder = "0.6"
 libloading = "0.8"
 paperforge-sdk = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.2.1" }
 paperforge-ground = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.2.1" }
+paperforge-reconstruct = { path = "../paperforge-reconstruct" }
 paperforge-zotero = { git = "https://github.com/LLLin000/PaperForge-sdk", tag = "v0.2.1" }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde = { version = "1.0", features = ["derive"] }

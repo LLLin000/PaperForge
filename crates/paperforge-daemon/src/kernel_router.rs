@@ -409,6 +409,18 @@ pub const KERNEL_ROUTES: &[KernelRoute] = &[
         description: "Lightweight connectivity & auth check for `trans`, `embed`, `ocr`, or `easyscholar`.",
     },
     KernelRoute {
+        command: "native.reconstruct.status",
+        tier: "native",
+        requires_vault: true,
+        description: "Discover XML/HTML/bundle sources and cached reconstruction status for a paper.",
+    },
+    KernelRoute {
+        command: "native.reconstruct.render",
+        tier: "native",
+        requires_vault: true,
+        description: "In-process JATS XML / reflowable bilingual HTML reconstruction via `paperforge-reconstruct`.",
+    },
+    KernelRoute {
         command: "python.worker",
         tier: "fallback",
         requires_vault: false,
@@ -651,6 +663,9 @@ pub fn build_vault_runtime_state(daemon: &NativeControlDaemon, vault: Option<&Pa
                 "zotero_data_dir": zotero_data.get("zotero_data_dir").cloned().unwrap_or(Value::Null),
             },
             "ground": {
+                "available": true,
+            },
+            "reconstruct": {
                 "available": true,
             },
             "python_optional": {
@@ -1032,6 +1047,8 @@ mod tests {
         assert!(routes.iter().any(|r| r["command"] == "native.fetch.login"));
         assert!(routes.iter().any(|r| r["command"] == "native.provider.models"));
         assert!(routes.iter().any(|r| r["command"] == "native.provider.test"));
+        assert!(routes.iter().any(|r| r["command"] == "native.reconstruct.status"));
+        assert!(routes.iter().any(|r| r["command"] == "native.reconstruct.render"));
 
         let _ = fs::remove_dir_all(&vault);
     }
