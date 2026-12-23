@@ -2033,7 +2033,7 @@ pub fn handle_zotero_detect(path_arg: Option<&str>) -> (i32, String, String) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(crate::config_ops::expand_tilde);
-    let detected = explicit.or_else(paperforge_zotero::discover::auto_detect_zotero_data_dir);
+    let detected = explicit.or_else(crate::native_engines::env_or_auto_detect_zotero_data_dir);
     let Some(zdir) = detected else {
         let out = pf_ok(
             "zotero detect",

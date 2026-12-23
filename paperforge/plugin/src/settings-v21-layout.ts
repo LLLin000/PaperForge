@@ -449,7 +449,22 @@ async function persistConfigField(
   try {
     const cli = host.getClient();
     if (cli && typeof cli.configSet === "function") {
-      await cli.configSet(key, value);
+      try {
+        await cli.configSet(key, value);
+      } catch (cfgErr) {
+        const msg = String(
+          (cfgErr as { message?: unknown })?.message ?? cfgErr ?? ""
+        );
+        const code = String((cfgErr as { code?: unknown })?.code ?? "");
+        const isUninitializedVault =
+          code === "config.not_found" ||
+          /paperforge\.json|config\.not_found|not initialized|VALIDATION_ERROR/i.test(
+            `${code} ${msg}`
+          );
+        if (!isUninitializedVault) {
+          throw cfgErr;
+        }
+      }
     }
     writeSetting(host.settings, key, value);
     await host.saveSettings();
@@ -1167,7 +1182,7 @@ export function renderKernelStateStrip(
     strip.textContent = "";
     const caps = state?.engine_capabilities;
     const daemonOk = caps?.daemon?.available ?? true;
-    const daemonVer = caps?.daemon?.version || host.version || "2.1.4";
+    const daemonVer = caps?.daemon?.version || host.version || "2.1.5";
     const pyReq = caps?.python_optional?.required === true;
     const ocrOk = caps?.ocr_rs?.available ?? false;
     const embedOk = caps?.embed?.available ?? false;
@@ -2012,21 +2027,37 @@ export function renderV21OcrEmbedTab(
         .embedStatus()
         .then((st) => {
           if (!st || !idxStatus.isConnected) return;
+          const payload = st as {
+            valid_total_chunks?: number;
+            total_chunks?: number;
+            vector_count?: number;
+            indexed_papers?: number;
+            paper_count_index?: number;
+            vector_state?: string;
+            embed_db_exists?: boolean;
+          };
           const cnt =
-            (
-              st as {
-                vector_count?: number;
-                indexed_papers?: number;
-                paper_count_index?: number;
-              }
-            ).vector_count ??
-            (st as { indexed_papers?: number }).indexed_papers ??
-            (st as { paper_count_index?: number }).paper_count_index;
-          if (typeof cnt === "number") {
+            payload.valid_total_chunks ??
+            payload.total_chunks ??
+            payload.vector_count ??
+            payload.indexed_papers ??
+            payload.paper_count_index;
+          if (typeof cnt === "number" && cnt > 0) {
             setInlineStatus(
               idxStatus,
-              cnt > 0 ? "ok" : "idle",
-              isZh ? `已索引 ${cnt} 项` : `${cnt} indexed`
+              "ok",
+              isZh ? `已索引 ${cnt} 段` : `${cnt} vectors indexed`
+            );
+          } else if (
+            payload.vector_state === "ready" ||
+            payload.embed_db_exists
+          ) {
+            setInlineStatus(idxStatus, "ok", isZh ? "已就绪" : "Ready");
+          } else if (payload.vector_state === "stale") {
+            setInlineStatus(
+              idxStatus,
+              "warn",
+              isZh ? "待增量更新" : "Update pending"
             );
           } else {
             setInlineStatus(

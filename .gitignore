@@ -114,3 +114,8 @@ pip/cache/
 
 # Rust build artifacts (native sidecar crate)
 crates/**/target/
+
+# Local 4-vault preflight QA golden fixtures & reports
+.pf-qa-vaults/
+target/preflight-report/
+

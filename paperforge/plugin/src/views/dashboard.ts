@@ -1547,7 +1547,7 @@ export class PaperForgeStatusView extends ItemView {
     this._contentEl.scrollTop = savedOffset;
   }
 
-  /* ── Global Mode Render: Minimalist Library Companion (Zero Duplicate Paper Cards) ── */
+  /* ── Global Mode Render: Unified Compact Library Companion ── */
   _renderGlobalMode() {
     if (!this._contentEl) return;
     this._hideFigureZoomPeek();
@@ -1555,8 +1555,6 @@ export class PaperForgeStatusView extends ItemView {
       cls: "paperforge-global-view",
     });
     this._renderLibraryCompanion(view);
-    const library = view.createEl("div", { cls: "pf-library-snapshot-host" });
-    this._renderLibrarySnapshot(library);
     this._renderGlobalControls(view);
   }
 
@@ -1566,16 +1564,165 @@ export class PaperForgeStatusView extends ItemView {
       ? Object.values(this._baseSnapshot.rows)
       : this._getCachedIndex();
 
-    // 1. Zotero Collections Tree (lock-free native.zotero.collections with domain fallback)
+    const totalPapers = items.length;
+    const ocrDone = items.filter(
+      (it: Record<string, any>) => it?.ocr_status === "done"
+    ).length;
+    const indexedCount = items.filter((it: Record<string, any>) => {
+      const hasVec = (it?.valid_vector_count ?? 0) > 0;
+      return it?.index_status === "indexed" || hasVec;
+    }).length;
+    const missingPdf = items.filter(
+      (it: Record<string, any>) => !it?.has_pdf
+    ).length;
+    const pendingOcr = items.filter(
+      (it: Record<string, any>) => it?.has_pdf && it?.ocr_status !== "done"
+    ).length;
+    const sourceConflict = items.filter((it: Record<string, any>) => {
+      const st = String(it?.ocr_status ?? "");
+      return st === "conflict" || st === "blocked" || st === "done_incomplete";
+    }).length;
+    const coveragePct =
+      totalPapers > 0 ? Math.round((ocrDone / totalPapers) * 100) : 0;
+
+    // 1. Unified Library Summary + Actionable Todo Bar (merges Library Snapshot + Todo Radar)
+    const unifiedCard = view.createEl("div", {
+      cls: "pf-lib-unified-card",
+      attr: { "data-pf-testid": "library-unified-card" },
+    });
+    const kpiRow = unifiedCard.createEl("div", {
+      cls: "pf-lib-kpi-row",
+      attr: { "data-pf-testid": "library-snapshot-inline" },
+    });
+    const kpiItems: Array<{ label: string; value: string; accent?: boolean }> =
+      [
+        {
+          label: isZh ? "文献" : "Papers",
+          value: String(totalPapers),
+          accent: true,
+        },
+        { label: isZh ? "已解析" : "Parsed", value: String(ocrDone) },
+        { label: isZh ? "向量" : "Indexed", value: String(indexedCount) },
+      ];
+    for (const kpi of kpiItems) {
+      const cell = kpiRow.createEl("div", { cls: "pf-lib-kpi-cell" });
+      cell.createEl("span", {
+        cls: `pf-lib-kpi-val pf-tnum${kpi.accent ? " is-accent" : ""}`,
+        text: kpi.value,
+      });
+      cell.createEl("span", { cls: "pf-lib-kpi-label", text: kpi.label });
+    }
+    const snapshotHost = unifiedCard.createEl("div", {
+      cls: "pf-library-snapshot-host is-unified-inline",
+    });
+    this._renderLibrarySnapshot(snapshotHost);
+
+    // Inline Todo Radar Chips inside the same top card
+    const radarStrip = unifiedCard.createEl("div", {
+      cls: "pf-lib-todo-chips",
+      attr: { "data-pf-testid": "library-todo-radar" },
+    });
+    const radarRows: Array<{
+      id: string;
+      tone: string;
+      label: string;
+      count: number;
+      action: string;
+      onClick: () => void;
+    }> = [];
+    if (missingPdf > 0) {
+      radarRows.push({
+        id: "missing-pdf",
+        tone: "is-warning",
+        label: isZh ? "缺 PDF" : "No PDF",
+        count: missingPdf,
+        action: isZh ? "抓取 →" : "Fetch →",
+        onClick: () => {
+          const ws = this.app?.workspace as unknown as {
+            trigger?: (name: string, payload?: unknown) => void;
+          };
+          ws?.trigger?.("paperforge:open-orb-tool", { tool: "fetch" });
+        },
+      });
+    }
+    if (pendingOcr > 0) {
+      radarRows.push({
+        id: "pending-ocr",
+        tone: "is-accent",
+        label: isZh ? "待 OCR" : "Pending OCR",
+        count: pendingOcr,
+        action: isZh ? "运行 →" : "Run →",
+        onClick: () => {
+          const pf = (
+            this.app as unknown as {
+              plugins?: { plugins?: Record<string, Record<string, unknown>> };
+            }
+          )?.plugins?.plugins?.["paperforge"] as
+            | { requestOcrRun?: (scope?: unknown) => void }
+            | undefined;
+          pf?.requestOcrRun?.({ kind: "pending" });
+        },
+      });
+    }
+    if (sourceConflict > 0) {
+      radarRows.push({
+        id: "source-conflict",
+        tone: "is-danger",
+        label: isZh ? "冲突" : "Conflicts",
+        count: sourceConflict,
+        action: isZh ? "处理 →" : "Fix →",
+        onClick: () => {
+          const ws = this.app?.workspace as unknown as {
+            trigger?: (name: string, payload?: unknown) => void;
+          };
+          ws?.trigger?.("paperforge:open-orb-tool", { tool: "queue" });
+        },
+      });
+    }
+    if (radarRows.length === 0) {
+      const okChip = radarStrip.createEl("span", {
+        cls: "pf-lib-todo-chip is-clear",
+        attr: { "data-pf-testid": "library-radar-all-clear" },
+      });
+      okChip.createEl("span", { cls: "pf-lib-radar-dot is-success" });
+      okChip.createEl("span", {
+        text: isZh ? "全部文献已就绪" : "All papers ready",
+      });
+    } else {
+      for (const r of radarRows) {
+        const chip = radarStrip.createEl("button", {
+          cls: "pf-lib-todo-chip",
+          attr: {
+            type: "button",
+            "data-pf-testid": `library-radar-${r.id}`,
+            title: `${r.label} · ${r.count} (${r.action})`,
+          },
+        });
+        chip.createEl("span", { cls: `pf-lib-radar-dot ${r.tone}` });
+        chip.createEl("span", {
+          cls: "pf-lib-todo-chip-label pf-tnum",
+          text: `${r.label} ${r.count}`,
+        });
+        chip.createEl("span", {
+          cls: "pf-lib-todo-chip-act",
+          text: r.action,
+        });
+        chip.addEventListener("click", r.onClick);
+      }
+    }
+
+    // 2. Zotero Collections Tree (borderless inset group, lock-free native.zotero.collections)
     const treeSec = view.createEl("div", {
       cls: "pf-lib-section",
       attr: { "data-pf-testid": "library-zotero-tree" },
     });
     treeSec.createEl("div", {
       cls: "pf-lib-section-title",
-      text: isZh ? "Zotero 集合" : "Zotero Collections",
+      text: isZh ? "Zotero 集合" : "Collections",
     });
-    const treeList = treeSec.createEl("div", { cls: "pf-lib-tree-list" });
+    const treeList = treeSec.createEl("div", {
+      cls: "pf-lib-tree-list pf-lib-group",
+    });
     const renderTreeRows = (
       rows: Array<{ key: string; name: string; count: number }>
     ) => {
@@ -1585,7 +1732,10 @@ export class PaperForgeStatusView extends ItemView {
         cls: `pf-lib-tree-row${this._activeLibraryCollectionKey === "" ? " is-active" : ""}`,
         attr: { type: "button", "data-collection-key": "" },
       });
-      allBtn.createEl("span", { text: isZh ? "全部文献" : "All Papers" });
+      allBtn.createEl("span", {
+        cls: "pf-lib-row-name",
+        text: isZh ? "全部文献" : "All Papers",
+      });
       allBtn.createEl("span", {
         cls: "pf-lib-row-count pf-tnum",
         text: String(total),
@@ -1601,7 +1751,7 @@ export class PaperForgeStatusView extends ItemView {
             "data-pf-testid": `library-collection-${row.key}`,
           },
         });
-        btn.createEl("span", { text: row.name });
+        btn.createEl("span", { cls: "pf-lib-row-name", text: row.name });
         btn.createEl("span", {
           cls: "pf-lib-row-count pf-tnum",
           text: String(row.count),
@@ -1653,112 +1803,7 @@ export class PaperForgeStatusView extends ItemView {
         });
     }
 
-    // 2. Actionable Todo Radar (only render non-zero rows; quiet green when all clear)
-    const missingPdf = items.filter(
-      (it: Record<string, any>) => !it?.has_pdf
-    ).length;
-    const pendingOcr = items.filter(
-      (it: Record<string, any>) => it?.has_pdf && it?.ocr_status !== "done"
-    ).length;
-    const sourceConflict = items.filter((it: Record<string, any>) => {
-      const st = String(it?.ocr_status ?? "");
-      return st === "conflict" || st === "blocked" || st === "done_incomplete";
-    }).length;
-
-    const radarSec = view.createEl("div", {
-      cls: "pf-lib-section",
-      attr: { "data-pf-testid": "library-todo-radar" },
-    });
-    radarSec.createEl("div", {
-      cls: "pf-lib-section-title",
-      text: isZh ? "待办雷达" : "Todo Radar",
-    });
-    const radarRows: Array<{
-      id: string;
-      tone: string;
-      label: string;
-      count: number;
-      action: string;
-      onClick: () => void;
-    }> = [];
-    if (missingPdf > 0) {
-      radarRows.push({
-        id: "missing-pdf",
-        tone: "is-warning",
-        label: isZh ? "缺 PDF" : "Missing PDF",
-        count: missingPdf,
-        action: isZh ? "批量抓取 →" : "Fetch →",
-        onClick: () => {
-          const ws = this.app?.workspace as unknown as {
-            trigger?: (name: string, payload?: unknown) => void;
-          };
-          ws?.trigger?.("paperforge:open-orb-tool", { tool: "fetch" });
-        },
-      });
-    }
-    if (pendingOcr > 0) {
-      radarRows.push({
-        id: "pending-ocr",
-        tone: "is-accent",
-        label: isZh ? "待 OCR" : "Pending OCR",
-        count: pendingOcr,
-        action: isZh ? "运行 →" : "Run →",
-        onClick: () => {
-          const pf = (
-            this.app as unknown as {
-              plugins?: { plugins?: Record<string, Record<string, unknown>> };
-            }
-          )?.plugins?.plugins?.["paperforge"] as
-            | { requestOcrRun?: (scope?: unknown) => void }
-            | undefined;
-          pf?.requestOcrRun?.({ kind: "pending" });
-        },
-      });
-    }
-    if (sourceConflict > 0) {
-      radarRows.push({
-        id: "source-conflict",
-        tone: "is-danger",
-        label: isZh ? "来源冲突" : "Source Conflict",
-        count: sourceConflict,
-        action: isZh ? "处理 →" : "Resolve →",
-        onClick: () => {
-          const ws = this.app?.workspace as unknown as {
-            trigger?: (name: string, payload?: unknown) => void;
-          };
-          ws?.trigger?.("paperforge:open-orb-tool", { tool: "queue" });
-        },
-      });
-    }
-    if (radarRows.length === 0) {
-      const okRow = radarSec.createEl("div", {
-        cls: "pf-lib-radar-row",
-        attr: { "data-pf-testid": "library-radar-all-clear" },
-      });
-      const left = okRow.createEl("span", { cls: "pf-inline-flex-gap" });
-      left.createEl("span", { cls: "pf-lib-radar-dot is-success" });
-      left.createEl("span", { text: isZh ? "全部就绪" : "All clear" });
-    } else {
-      for (const r of radarRows) {
-        const btn = radarSec.createEl("button", {
-          cls: "pf-lib-radar-row",
-          attr: {
-            type: "button",
-            "data-pf-testid": `library-radar-${r.id}`,
-          },
-        });
-        const left = btn.createEl("span", { cls: "pf-inline-flex-gap" });
-        left.createEl("span", { cls: `pf-lib-radar-dot ${r.tone}` });
-        left.createEl("span", { text: `${r.label} · ${r.count}` });
-        btn.createEl("span", {
-          cls: "pf-lib-row-count",
-          text: r.action,
-        });
-        btn.addEventListener("click", r.onClick);
-      }
-    }
-
-    // 3. Recent Reading (max 5 compact micro-progress rows — NO paper card wall)
+    // 3. Recent Reading (compact grouped list: top 3 by default + expandable toggle)
     const recentItems = items
       .filter((it: Record<string, any>) => it && (it.zotero_key || it.title))
       .slice(0, 5);
@@ -1767,54 +1812,89 @@ export class PaperForgeStatusView extends ItemView {
         cls: "pf-lib-section",
         attr: { "data-pf-testid": "library-recent-reading" },
       });
-      recentSec.createEl("div", {
+      const recentHead = recentSec.createEl("div", {
+        cls: "pf-lib-section-head",
+      });
+      recentHead.createEl("span", {
         cls: "pf-lib-section-title",
         text: isZh ? "最近阅读" : "Recent Reading",
       });
-      for (const it of recentItems) {
-        const itemKey = String(it.zotero_key || "");
-        const rec = it as Record<string, unknown>;
-        const rawPct = Number(rec.reading_progress ?? rec.progress_pct ?? NaN);
-        const pct = Number.isFinite(rawPct)
-          ? Math.max(0, Math.min(100, Math.round(rawPct)))
-          : it.deep_reading_status === "done"
-            ? 100
-            : it.ocr_status === "done"
-              ? 40
-              : 10;
-        const btn = recentSec.createEl("button", {
-          cls: "pf-lib-recent-row",
-          attr: {
-            type: "button",
-            "data-pf-testid": "library-recent-item",
-            "data-paper-key": itemKey,
-          },
-        });
-        const main = btn.createEl("div", { cls: "pf-lib-recent-main" });
-        main.createEl("span", {
-          cls: "pf-lib-recent-title",
-          text: String(it.title || itemKey || "Untitled"),
-        });
-        const track = main.createEl("div", { cls: "pf-lib-micro-progress" });
-        const fill = track.createEl("div", {
-          cls: "pf-lib-micro-progress-fill",
-        });
-        fill.style.width = `${pct}%`;
-        btn.createEl("span", {
-          cls: "pf-lib-row-count pf-tnum",
-          text: `${pct}%`,
-        });
-        btn.addEventListener("click", () => {
-          const pf = (
-            this.app as unknown as {
-              plugins?: { plugins?: Record<string, Record<string, unknown>> };
+      let showAllRecent = false;
+      const recentGroup = recentSec.createEl("div", { cls: "pf-lib-group" });
+      const renderRecentRows = () => {
+        recentGroup.empty();
+        const visible = showAllRecent ? recentItems : recentItems.slice(0, 4);
+        for (const it of visible) {
+          const itemKey = String(it.zotero_key || "");
+          const rec = it as Record<string, unknown>;
+          const rawPct = Number(
+            rec.reading_progress ?? rec.progress_pct ?? NaN
+          );
+          const pct = Number.isFinite(rawPct)
+            ? Math.max(0, Math.min(100, Math.round(rawPct)))
+            : it.deep_reading_status === "done"
+              ? 100
+              : it.ocr_status === "done"
+                ? 40
+                : 10;
+          const btn = recentGroup.createEl("button", {
+            cls: "pf-lib-recent-row",
+            attr: {
+              type: "button",
+              "data-pf-testid": "library-recent-item",
+              "data-paper-key": itemKey,
+              title: String(it.title || itemKey || ""),
+            },
+          });
+          const main = btn.createEl("div", { cls: "pf-lib-recent-main" });
+          main.createEl("span", {
+            cls: "pf-lib-recent-title",
+            text: String(it.title || itemKey || "Untitled"),
+          });
+          const track = main.createEl("div", { cls: "pf-lib-micro-progress" });
+          const fill = track.createEl("div", {
+            cls: "pf-lib-micro-progress-fill",
+          });
+          fill.style.width = `${pct}%`;
+          btn.createEl("span", {
+            cls: "pf-lib-row-count pf-tnum",
+            text: `${pct}%`,
+          });
+          btn.addEventListener("click", () => {
+            const pf = (
+              this.app as unknown as {
+                plugins?: { plugins?: Record<string, Record<string, unknown>> };
+              }
+            )?.plugins?.plugins?.["paperforge"] as
+              | { openPaperPdf?: (k: string) => Promise<void> }
+              | undefined;
+            if (itemKey && typeof pf?.openPaperPdf === "function") {
+              void pf.openPaperPdf(itemKey);
             }
-          )?.plugins?.plugins?.["paperforge"] as
-            | { openPaperPdf?: (k: string) => Promise<void> }
-            | undefined;
-          if (itemKey && typeof pf?.openPaperPdf === "function") {
-            void pf.openPaperPdf(itemKey);
-          }
+          });
+        }
+      };
+      renderRecentRows();
+      if (recentItems.length > 4) {
+        const moreBtn = recentHead.createEl("button", {
+          cls: "pf-lib-more-btn",
+          attr: { type: "button", "data-pf-testid": "library-recent-toggle" },
+          text: isZh
+            ? `全部 (${recentItems.length}) ▾`
+            : `All (${recentItems.length}) ▾`,
+        });
+        moreBtn.addEventListener("click", () => {
+          showAllRecent = !showAllRecent;
+          moreBtn.setText(
+            showAllRecent
+              ? isZh
+                ? "收起 ▴"
+                : "Less ▴"
+              : isZh
+                ? `全部 (${recentItems.length}) ▾`
+                : `All (${recentItems.length}) ▾`
+          );
+          renderRecentRows();
         });
       }
     }
@@ -1894,32 +1974,35 @@ export class PaperForgeStatusView extends ItemView {
     this._librarySnapshotSig = snapSig;
     view.empty();
 
-    const snapshot = view.createEl("div", {
-      cls: "paperforge-library-snapshot",
-    });
-    snapshot.createEl("div", {
-      cls: "paperforge-section-label",
-      text: t("dash_library_snapshot"),
-    });
-    const pills = snapshot.createEl("div", {
-      cls: "paperforge-snapshot-pills",
-    });
-    const snapData = [
-      { value: totalPapers, label: t("dash_papers") },
-      { value: pdfReady, label: t("dash_pdfs_ready") },
-      { value: ocrDone, label: t("dash_ocr_done") },
-      { value: deepReadDone, label: t("dash_deep_read_done") },
-    ];
-    for (const s of snapData) {
-      const pill = pills.createEl("div", { cls: "paperforge-snapshot-pill" });
-      pill.createEl("span", {
-        cls: "paperforge-snapshot-value",
-        text: String(s.value),
+    const isInlineUnified = view.classList.contains("is-unified-inline");
+    if (!isInlineUnified) {
+      const snapshot = view.createEl("div", {
+        cls: "paperforge-library-snapshot",
       });
-      pill.createEl("span", {
-        cls: "paperforge-snapshot-label",
-        text: " " + s.label,
+      snapshot.createEl("div", {
+        cls: "paperforge-section-label",
+        text: t("dash_library_snapshot"),
       });
+      const pills = snapshot.createEl("div", {
+        cls: "paperforge-snapshot-pills",
+      });
+      const snapData = [
+        { value: totalPapers, label: t("dash_papers") },
+        { value: pdfReady, label: t("dash_pdfs_ready") },
+        { value: ocrDone, label: t("dash_ocr_done") },
+        { value: deepReadDone, label: t("dash_deep_read_done") },
+      ];
+      for (const s of snapData) {
+        const pill = pills.createEl("div", { cls: "paperforge-snapshot-pill" });
+        pill.createEl("span", {
+          cls: "paperforge-snapshot-value",
+          text: String(s.value),
+        });
+        pill.createEl("span", {
+          cls: "paperforge-snapshot-label",
+          text: " " + s.label,
+        });
+      }
     }
     if (pdfReady > 0) {
       const idxSummary = view.createEl("div", {
@@ -2375,7 +2458,10 @@ export class PaperForgeStatusView extends ItemView {
     const isZh = getActiveLang(this.app) === "zh";
     const meta = header.createEl("div", { cls: "paperforge-paper-meta" });
     if (entry.authors && entry.authors.length > 0) {
-      const authorsWrap = meta.createEl("span", {
+      const authorsRow = meta.createEl("div", {
+        cls: "paperforge-paper-meta-authors",
+      });
+      const authorsWrap = authorsRow.createEl("span", {
         cls: "paperforge-paper-authors-wrap",
       });
       if (entry.authors.length > 2) {
@@ -2415,23 +2501,39 @@ export class PaperForgeStatusView extends ItemView {
         });
       }
     }
-    if (entry.journal) {
-      meta.createEl("span", {
-        cls: "paperforge-paper-journal",
-        text: String(entry.journal),
+    if (entry.journal || entry.year) {
+      const venueRow = meta.createEl("div", {
+        cls: "paperforge-paper-meta-venue",
       });
-    }
-    if (entry.year) {
-      meta.createEl("span", {
-        cls: "paperforge-paper-year pf-tnum",
-        text: String(entry.year),
-      });
+      if (entry.journal) {
+        venueRow.createEl("span", {
+          cls: "paperforge-paper-journal",
+          text: String(entry.journal),
+        });
+      }
+      if (entry.year) {
+        venueRow.createEl("span", {
+          cls: `paperforge-paper-year pf-tnum${entry.journal ? " has-journal" : ""}`,
+          text: String(entry.year),
+        });
+      }
     }
     if (entry.journal_partition) {
-      meta.createEl("span", {
-        cls: "pf-base-quartile-pill",
-        text: String(entry.journal_partition),
-      });
+      const cleanedPartition = String(entry.journal_partition)
+        .trim()
+        .replace(/[。.]+$/u, "");
+      if (cleanedPartition) {
+        const badgesRow = meta.createEl("div", {
+          cls: "paperforge-paper-meta-badges",
+        });
+        const isTopTier = /(^|[\s·/])(Q1|1区|中科院1区|医学1区)/i.test(
+          cleanedPartition
+        );
+        badgesRow.createEl("span", {
+          cls: `pf-base-quartile-pill pf-meta-partition-pill${isTopTier ? " is-q1" : ""}`,
+          text: cleanedPartition,
+        });
+      }
     }
     const strip = view.createEl("div", { cls: "paperforge-status-strip" });
     const stripLeft = strip.createEl("div", {

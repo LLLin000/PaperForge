@@ -1,6 +1,25 @@
 {
   "versions": [
     {
+      "version": "2.1.5",
+      "date": "2026-12-23",
+      "title": "伴读头部与文献库侧栏重塑 · 总表悬停与列宽优化 · 悬浮球丝滑无撕裂 · 8 法则本地预检 / Refined Companion & Library Sidebars · Base Hover & Resize Polish · Glitch-Free Orb · 8-Law Preflight",
+      "breaking_or_migration": [],
+      "new_features": [
+        "单篇伴读头部升级为三行清晰排版层级（作者全宽 + 内联展开胶囊、期刊 · 年份内联排布、独立可换行分区徽章），彻底消除窄侧栏挤压成竖条 / Redesigned Companion Sidebar paper header into a clean 3-row typographic stack (full-width authors with inline expand pill, inline journal · year, and wrap-safe partition badge)",
+        "文献库侧边栏合并「库概览 + 待办雷达」为顶部统一紧凑卡片，搭配无按钮框污染的线性集合与最近阅读列表，一屏直览全部核心状态 / Unified Library Snapshot + Todo Radar into a compact top card paired with borderless grouped Collections & Recent Reading lists",
+        "新增 4 金库 + 8 法则 UI 几何/像素回归 + 只读影子库本地预检体系（scripts/dev/preflight/），覆盖真实 Obsidian 首次零 Python 启动、旧版升级重启幂等、总表列宽拖拽/悬停、PDF 渲染/实时翻译、守护进程强杀自愈与 50 步随机混沌测试 / Added local 4-Golden-Vault + 8-Law UI geometry/visual regression + read-only Shadow Vault preflight suite (scripts/dev/preflight/)"
+      ],
+      "fixes": [
+        "修复文献总表鼠标悬停时快捷按钮（预览/分栏）透明盖住标题文字的问题，改用与悬停行像素级一致的不透明渐变遮罩，同时修复 Obsidian Bases 触发的 r.hasKey is not a function 异常与列宽拖拽松手回弹 / Fixed transparent hover action icons overlapping title text in Literature Base with an opaque row-matched gradient mask, fixed r.hasKey is not a function on Obsidian Bases, and prevented column width snap-back after drag",
+        "修复悬浮球旋转与完成波纹时偶发紫色卡顿线条飞出的问题：改为旋转外层 SVG 容器并补齐 transform-box: view-box，同时修复 Fetch 抽屉零留白、PDF 窄分栏工具栏按钮裁切及全局对比度 / Fixed stuttering purple arc/streak glitch during Floating Orb spin & ripple by animating the outer SVG container with transform-box: view-box, plus fixed Fetch drawer padding, narrow PDF toolbar clipping, and Light/Dark text contrast (>=4.6:1)",
+        "修复「解析与检索」页在已有 embed.db 向量时误报「索引待建立」的字段错配，修复零 Python 新库误报未安装计算运行时，并让 Rust 守护进程全部 5 处 Zotero 检测优先尊重 ZOTERO_DATA_DIR 环境变量 / Fixed OCR & Embed tab falsely reporting Ready to index on indexed vaults, fixed false missing-runtime error on fresh zero-Python vaults, and made all 5 Rust daemon Zotero discovery paths honor ZOTERO_DATA_DIR"
+      ],
+      "recommended_actions": [
+        "重载插件即可立即体验新版伴读头部、紧凑文献库侧栏与丝滑无撕裂悬浮球 / Reload the plugin to apply the refined sidebars, opaque Base hover mask, and glitch-free Floating Orb"
+      ]
+    },
+    {
       "version": "2.1.4",
       "date": "2026-12-23",
       "title": "翻译直读 OCR 包秒开 · 打开 PDF 精准聚焦 · 悬浮球后台任务卡片重制 / Direct .pfocr-bundle Translation · Reliable PDF Focus · Sleek Orb Activity Drawer",

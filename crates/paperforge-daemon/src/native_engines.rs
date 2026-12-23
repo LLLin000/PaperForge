@@ -20,6 +20,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Resolve the Zotero data directory honoring explicit environment overrides
+/// (`ZOTERO_DATA_DIR` / `PAPERFORGE_ZOTERO_DATA_DIR`) before falling back to
+/// host-profile auto-detection (`paperforge_zotero::discover::auto_detect_zotero_data_dir`).
+/// Setting the env var to `""` or `"none"` explicitly disables host fallback.
+pub(crate) fn env_or_auto_detect_zotero_data_dir() -> Option<PathBuf> {
+    for key in ["ZOTERO_DATA_DIR", "PAPERFORGE_ZOTERO_DATA_DIR"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            return Some(crate::config_ops::expand_tilde(trimmed));
+        }
+    }
+    auto_detect_zotero_data_dir()
+}
+
 struct ZoteroBackupSnapshot {
     dir: PathBuf,
 }
@@ -328,7 +345,7 @@ pub fn handle_native_zotero_discover(params: &Value) -> Value {
             ZoteroLocationStatus::Missing => ("missing", None, None, None),
         }
     } else {
-        let candidate = configured_dir.or_else(auto_detect_zotero_data_dir);
+        let candidate = configured_dir.or_else(env_or_auto_detect_zotero_data_dir);
         let valid = candidate.filter(|d| d.join("zotero.sqlite").is_file());
         if let Some(dir) = valid {
             ("detected", Some(dir), None, None)
@@ -361,7 +378,7 @@ pub fn handle_native_zotero_discover(params: &Value) -> Value {
 pub fn handle_native_zotero_collections(params: &Value) -> Value {
     let explicit_dir =
         non_empty_str(params, &["zotero_data_dir", "zotero_dir"]).map(PathBuf::from);
-    let zotero_dir = explicit_dir.or_else(auto_detect_zotero_data_dir);
+    let zotero_dir = explicit_dir.or_else(env_or_auto_detect_zotero_data_dir);
 
     let Some(dir) = zotero_dir else {
         return pf_err(

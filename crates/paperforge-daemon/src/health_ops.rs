@@ -11,9 +11,7 @@ use crate::index_ops::{read_formal_library_envelope, CURRENT_SCHEMA_VERSION};
 use crate::query_ops::{open_readonly_db, resolve_engine_dir, table_exists};
 use crate::sdk_bridge::resolve_standalone_ocr_rs_bin;
 use crate::supervisor::NativeControlDaemon;
-use paperforge_zotero::discover::{
-    auto_detect_zotero_data_dir, detect_zotero_location, ZoteroLocationStatus,
-};
+use paperforge_zotero::discover::{detect_zotero_location, ZoteroLocationStatus};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
@@ -88,7 +86,7 @@ fn detect_zotero_summary(vault: &Path) -> (bool, &'static str, Option<String>) {
             Some(zotero_dir.to_string_lossy().into_owned()),
         ),
         ZoteroLocationStatus::Missing => {
-            if let Some(auto) = auto_detect_zotero_data_dir() {
+            if let Some(auto) = crate::native_engines::env_or_auto_detect_zotero_data_dir() {
                 if auto.join("zotero.sqlite").is_file() {
                     return (
                         true,
