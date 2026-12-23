@@ -526,6 +526,9 @@ export class PaperForgePdfView extends ItemView {
   private _pageTexts = new Map<number, string>();
   private _pageTextsLower = new Map<number, string>();
   private _pageTextModels = new Map<number, PageTextModel>();
+  private _transPageTextModels = new Map<number, PageTextModel>();
+  private _transPageTextModelKey = "";
+  private _transPageTextPending = new Set<number>();
   private _thumbObjectUrls = new Map<number, string>();
   private _observer: IntersectionObserver | null = null;
   private _pageEls = new Map<number, HTMLElement>();
@@ -1780,6 +1783,9 @@ export class PaperForgePdfView extends ItemView {
     this._pageTexts.clear();
     this._pageTextsLower.clear();
     this._pageTextModels.clear();
+    this._transPageTextModels.clear();
+    this._transPageTextModelKey = "";
+    this._transPageTextPending.clear();
     this._pageEls.clear();
     this._thumbEls.clear();
     this._pagesStageEl = null;
@@ -3102,14 +3108,22 @@ export class PaperForgePdfView extends ItemView {
     if (next === "original") {
       this._txHide();
       this._liveTrans.setMode("original");
+      this._clearVisualSelection();
+      this._refreshOverlays();
       this._emitTransState();
       return;
     }
     if (this._liveTrans.hasCachedDoc(this._state.paperKey, lang)) {
       this._txHide();
       this._liveTrans.setMode(next);
+      this._clearVisualSelection();
       this._emitTransState();
-      void this._loadLiveTransPdf();
+      void this._loadLiveTransPdf().then(() => {
+        if (next === "translated") {
+          void this._warmTransTextModels([this._currentPage]);
+        }
+        this._refreshOverlays();
+      });
       return;
     }
     const client = this.plugin?.getClient?.() as TransPdfClient | undefined;
@@ -3121,8 +3135,14 @@ export class PaperForgePdfView extends ItemView {
     if (!st || st.status === "done") {
       if (st) this._txHide();
       this._liveTrans.setMode(next);
+      this._clearVisualSelection();
       this._emitTransState();
-      void this._loadLiveTransPdf();
+      void this._loadLiveTransPdf().then(() => {
+        if (next === "translated") {
+          void this._warmTransTextModels([this._currentPage]);
+        }
+        this._refreshOverlays();
+      });
       return;
     }
     tx.re = false;
@@ -3278,7 +3298,7 @@ export class PaperForgePdfView extends ItemView {
   private async _loadLiveTransPdf(): Promise<boolean> {
     if (!this._state.paperKey || this._liveTrans.getMode() === "original")
       return false;
-    return this._liveTrans.ensureLoadedAndRender(
+    const ok = await this._liveTrans.ensureLoadedAndRender(
       ({ paperKey, pdfPath, targetLang }) =>
         loadTransPdfDocument({
           client: this.plugin?.getClient?.() as TransPdfClient | undefined,
@@ -3296,6 +3316,85 @@ export class PaperForgePdfView extends ItemView {
       [this._currentPage],
       this._scale
     );
+    if (ok && this._liveTrans.getMode() === "translated") {
+      void this._warmTransTextModels([this._currentPage]);
+    }
+    this._refreshOverlays();
+    return ok;
+  }
+
+  private async _ensureTransPageTextModel(
+    pageNumber: number
+  ): Promise<PageTextModel | null> {
+    const cacheKey = this._liveTrans.getCurrentCacheKey();
+    if (cacheKey !== this._transPageTextModelKey) {
+      this._transPageTextModels.clear();
+      this._transPageTextPending.clear();
+      this._transPageTextModelKey = cacheKey;
+    }
+    const existing = this._transPageTextModels.get(pageNumber);
+    if (existing) return existing;
+    if (this._transPageTextPending.has(pageNumber)) return null;
+    this._transPageTextPending.add(pageNumber);
+    try {
+      const page = await this._liveTrans.getTranslatedPage(pageNumber);
+      if (!page || typeof page.getTextContent !== "function") return null;
+      const tc = (await page.getTextContent()) as PdfTextContentLike | null;
+      if (!tc) return null;
+      const vp = page.getViewport({ scale: 1 }) as unknown as PdfViewportLike;
+      const model = buildPageTextModel(tc, vp);
+      if (cacheKey === this._transPageTextModelKey && model.runs.length > 0) {
+        this._transPageTextModels.set(pageNumber, model);
+        return model;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      this._transPageTextPending.delete(pageNumber);
+    }
+  }
+
+  private async _warmTransTextModels(pages: number[]): Promise<void> {
+    const targets = new Set<number>();
+    const maxP = this._doc?.numPages ?? this._ctx?.page_count ?? 1;
+    for (const p of pages) {
+      if (p >= 1 && p <= maxP) targets.add(p);
+      if (p + 1 <= maxP) targets.add(p + 1);
+    }
+    for (const p of targets) {
+      await this._ensureTransPageTextModel(p);
+    }
+  }
+
+  private _activeTextModel(pageNumber: number): PageTextModel | undefined {
+    if (this._liveTrans.getMode() === "translated") {
+      const cacheKey = this._liveTrans.getCurrentCacheKey();
+      if (cacheKey !== this._transPageTextModelKey) {
+        this._transPageTextModels.clear();
+        this._transPageTextPending.clear();
+        this._transPageTextModelKey = cacheKey;
+      }
+      const transModel = this._transPageTextModels.get(pageNumber);
+      if (transModel && transModel.runs.length > 0) return transModel;
+      void this._ensureTransPageTextModel(pageNumber);
+    }
+    return this._pageTextModels.get(pageNumber);
+  }
+
+  private _activeTextAnchorStyle(
+    kind: AnnotationKind,
+    base?: AnnotationStyleDto
+  ): AnnotationStyleDto | undefined {
+    const isTextKind =
+      kind === "highlight" || kind === "underline" || kind === "strikethrough";
+    if (!isTextKind || this._liveTrans.getMode() !== "translated") {
+      return base;
+    }
+    return {
+      ...(base ?? {}),
+      anchor_lang: this._resolveTransTargetLang(),
+    };
   }
 
   public getReaderBridgeState(): {
@@ -3597,14 +3696,16 @@ export class PaperForgePdfView extends ItemView {
     const key = this._state.paperKey;
     if (!key) return;
     try {
+      const kind = kindOverride ?? this._highlightKind;
       const saved = await this.plugin.getClient().addAnnotation(key, {
         page: selData.pageNumber,
         rects: selData.rects,
-        kind: kindOverride ?? this._highlightKind,
+        kind,
         color: colorOverride ?? this._highlightColor,
         intent: "general",
         exact_text: normalizeQuoteText(selData.exactText),
         comment: "",
+        style: this._activeTextAnchorStyle(kind),
       });
       this._annotations.push(saved);
       this._pushUndo({
@@ -3789,6 +3890,9 @@ export class PaperForgePdfView extends ItemView {
     this._renderingPages.clear();
     this._pageEls.clear();
     this._pageTextModels.clear();
+    this._transPageTextModels.clear();
+    this._transPageTextModelKey = "";
+    this._transPageTextPending.clear();
     this._activeSelection = null;
     this._scrollEl.empty();
 
@@ -4361,6 +4465,9 @@ export class PaperForgePdfView extends ItemView {
       this._pageRenderedScale.set(pageNumber, renderScale);
       if (this._liveTrans.getMode() !== "original") {
         this._liveTrans.syncPageRender(pageNumber, renderScale);
+        if (this._liveTrans.getMode() === "translated") {
+          void this._ensureTransPageTextModel(pageNumber);
+        }
       }
       this._evictDistantCanvases(this._currentPage || pageNumber);
       this._renderPageOverlays(pageNumber, pageEl);
@@ -4598,7 +4705,7 @@ export class PaperForgePdfView extends ItemView {
       ) {
         return;
       }
-      const model = this._pageTextModels.get(pageNumber);
+      const model = this._activeTextModel(pageNumber);
       const pt = toNorm(ev);
       if (!model || !pt) return;
       const res = selectWordAt(model, pt[0], pt[1]);
@@ -4670,7 +4777,7 @@ export class PaperForgePdfView extends ItemView {
         return;
       }
       if (this._activeTool === "select") {
-        const model = this._pageTextModels.get(pageNumber);
+        const model = this._activeTextModel(pageNumber);
         const pt = toNorm(ev);
         if (!model || model.runs.length === 0 || !pt) return;
         if (ev.button !== 0) return;
@@ -4773,7 +4880,7 @@ export class PaperForgePdfView extends ItemView {
           selMoved = true;
         }
         if (!selMoved) return;
-        const model = this._pageTextModels.get(pageNumber);
+        const model = this._activeTextModel(pageNumber);
         const pt = toNorm(ev);
         if (!model || !pt) return;
         const focus = hitTestPoint(model, pt[0], pt[1], selAnchorColId);
@@ -5467,6 +5574,7 @@ export class PaperForgePdfView extends ItemView {
               intent: "general",
               exact_text: params.exactText,
               comment: commentBox.value.trim(),
+              style: this._activeTextAnchorStyle(params.kind),
             });
             this._annotations.push(saved);
             this._pushUndo({
@@ -6118,29 +6226,89 @@ export class PaperForgePdfView extends ItemView {
         author: ann.author,
       }).join(" ");
 
+      const viewLang =
+        this._liveTrans.getMode() === "translated"
+          ? this._resolveTransTargetLang()
+          : "original";
+      const annLang = ann.style?.anchor_lang || "original";
+      const isTextHighlight =
+        ann.kind === "highlight" ||
+        ann.kind === "underline" ||
+        ann.kind === "strikethrough";
+      const isCrossLang = isTextHighlight && annLang !== viewLang;
+
       const lineRects = ann.rects || [];
-      lineRects.forEach((rect, lineIdx) => {
-        const box = doc.createElement("div");
-        box.className = clsStr;
-        box.setAttribute("data-ann-id", ann.ann_id);
-        box.setAttribute("data-ann-line-idx", String(lineIdx));
-        box.style.left = `${rect[0] * 100}%`;
-        box.style.top = `${rect[1] * 100}%`;
-        box.style.width = `${Math.max(0.5, (rect[2] - rect[0]) * 100)}%`;
-        box.style.height = `${Math.max(0.5, (rect[3] - rect[1]) * 100)}%`;
-
-        if (ann.kind === "textbox") {
-          box.textContent = ann.comment || ann.exact_text || "";
-          box.style.fontSize = `${ann.style?.font_size || 14}px`;
-          box.style.color = ann.style?.stroke_color || "#1c1b19";
-        } else if (ann.kind === "note") {
-          setPfIcon(box, "sticky-note", 14);
-          box.title = ann.comment || lbl("便签批注", "Sticky Note");
+      if (isCrossLang && lineRects.length > 0) {
+        // Cross-language text highlight: avoid slapping shifted line rects over
+        // unrelated words in the other language. Render a clean column-margin
+        // anchor bar instead, plus Alt-peek support when holding Alt in
+        // translated mode to reveal native English highlights.
+        let minTop = 1;
+        let maxBot = 0;
+        let minLeft = 1;
+        for (const r of lineRects) {
+          minTop = Math.min(minTop, r[1]);
+          maxBot = Math.max(maxBot, r[3]);
+          minLeft = Math.min(minLeft, r[0]);
         }
+        const bar = doc.createElement("div");
+        const colorCls =
+          PDF_ANNOTATION_COLOR_CLASSES[ann.color as AnnotationColor] ??
+          PDF_ANNOTATION_COLOR_CLASSES[PDF_ANNOTATION_DEFAULT_COLOR];
+        bar.className = `${PDF_ANNOTATION_BOX_CLASS} pf-pdf-crosslang-anchor ${colorCls}`;
+        bar.setAttribute("data-ann-id", ann.ann_id);
+        bar.setAttribute("data-pf-testid", "pdf-crosslang-anchor");
+        bar.setAttribute("data-anchor-lang", annLang);
+        const colX = minLeft > 0.48 ? 0.488 : 0.014;
+        bar.style.left = `${colX * 100}%`;
+        bar.style.top = `${Math.max(0.01, minTop) * 100}%`;
+        bar.style.height = `${Math.max(0.016, maxBot - minTop) * 100}%`;
+        const langBadge =
+          annLang === "original"
+            ? lbl("原文批注", "Original highlight")
+            : lbl("译文批注", "Translated highlight");
+        bar.title =
+          `[${langBadge}] ${ann.exact_text || ""}${ann.comment ? `\n${ann.comment}` : ""}`.trim();
+        this._bindOverlayAnnotationEvents(bar, layer, pageEl, ann);
+        frag.appendChild(bar);
 
-        this._bindOverlayAnnotationEvents(box, layer, pageEl, ann);
-        frag.appendChild(box);
-      });
+        if (annLang === "original" && viewLang !== "original") {
+          lineRects.forEach((rect, lineIdx) => {
+            const peek = doc.createElement("div");
+            peek.className = `${clsStr} pf-pdf-crosslang-native-peek`;
+            peek.setAttribute("data-ann-id", ann.ann_id);
+            peek.setAttribute("data-ann-line-idx", String(lineIdx));
+            peek.style.left = `${rect[0] * 100}%`;
+            peek.style.top = `${rect[1] * 100}%`;
+            peek.style.width = `${Math.max(0.5, (rect[2] - rect[0]) * 100)}%`;
+            peek.style.height = `${Math.max(0.5, (rect[3] - rect[1]) * 100)}%`;
+            frag.appendChild(peek);
+          });
+        }
+      } else {
+        lineRects.forEach((rect, lineIdx) => {
+          const box = doc.createElement("div");
+          box.className = clsStr;
+          box.setAttribute("data-ann-id", ann.ann_id);
+          box.setAttribute("data-ann-line-idx", String(lineIdx));
+          box.style.left = `${rect[0] * 100}%`;
+          box.style.top = `${rect[1] * 100}%`;
+          box.style.width = `${Math.max(0.5, (rect[2] - rect[0]) * 100)}%`;
+          box.style.height = `${Math.max(0.5, (rect[3] - rect[1]) * 100)}%`;
+
+          if (ann.kind === "textbox") {
+            box.textContent = ann.comment || ann.exact_text || "";
+            box.style.fontSize = `${ann.style?.font_size || 14}px`;
+            box.style.color = ann.style?.stroke_color || "#1c1b19";
+          } else if (ann.kind === "note") {
+            setPfIcon(box, "sticky-note", 14);
+            box.title = ann.comment || lbl("便签批注", "Sticky Note");
+          }
+
+          this._bindOverlayAnnotationEvents(box, layer, pageEl, ann);
+          frag.appendChild(box);
+        });
+      }
 
       if (ann.style?.visual_placement === "inline") {
         this._renderInlineVisualCard(layer, pageEl, ann);

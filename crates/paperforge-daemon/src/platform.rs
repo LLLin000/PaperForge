@@ -935,7 +935,8 @@ pub fn kill_process_tree(child: &mut Child) {
 #[cfg(windows)]
 pub(crate) fn require_space(dir: &Path, required: u64) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let probe = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain([0]).collect();
     let mut available = 0;
     // SAFETY: wide is NUL-terminated and available is valid for the call.
     let ok = unsafe {
@@ -1198,22 +1199,28 @@ where
 }
 
 pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut target_path = path.to_path_buf();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
         #[cfg(windows)]
-        require_space(parent, data.len() as u64)?;
+        {
+            // Canonicalize parent to a verbatim `\\?\` path when deep so Windows
+            // MAX_PATH (260 chars) never breaks atomic temp-file writes or renames.
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                require_space(&canon_parent, data.len() as u64)?;
+                if let Some(name) = path.file_name() {
+                    if path.as_os_str().len() >= 220 {
+                        target_path = canon_parent.join(name);
+                    }
+                }
+            } else {
+                require_space(parent, data.len() as u64)?;
+            }
+        }
     }
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file");
-    let ts_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     let seq = ATOMIC_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{file_name}.{}.{ts_nanos}.{seq}.tmp", std::process::id());
-    let tmp_path = path.with_file_name(tmp_name);
+    let tmp_name = format!(".pf.{}.{seq}.tmp", std::process::id());
+    let tmp_path = target_path.with_file_name(tmp_name);
 
     {
         let mut f = OpenOptions::new()
@@ -1230,7 +1237,7 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(path) {
+        if let Ok(meta) = fs::metadata(&target_path) {
             let mode = meta.permissions().mode() & 0o777;
             let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
         }
@@ -1238,7 +1245,7 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
 
     let mut last_err = None;
     for attempt in 0..4 {
-        match fs::rename(&tmp_path, path) {
+        match fs::rename(&tmp_path, &target_path) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = Some(e);

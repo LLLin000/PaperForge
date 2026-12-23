@@ -218,6 +218,19 @@ fn normalize_style(raw: Option<&Value>) -> Result<Map<String, Value>, String> {
         }
         out.insert("points".to_string(), Value::Array(norm_pts));
     }
+    if let Some(al_v) = obj.get("anchor_lang").filter(|v| !v.is_null()) {
+        if let Some(raw_al) = al_v.as_str() {
+            let trimmed = raw_al.trim().to_ascii_lowercase();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 16
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                out.insert("anchor_lang".to_string(), Value::String(trimmed));
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -390,7 +403,10 @@ fn resolve_paper_context(vault: &Path, paper_key: &str) -> Option<PaperContext> 
     }
 
     let ws_rel = paper_root.replace('\\', "/").trim_end_matches('/').to_string();
-    let ws_dir = vault_root.join(&ws_rel);
+    let ws_dir = ws_rel
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .fold(vault_root.clone(), |acc, seg| acc.join(seg));
     if is_symlink_or_reparse(&ws_dir) {
         return None;
     }

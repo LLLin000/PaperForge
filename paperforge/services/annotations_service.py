@@ -223,6 +223,10 @@ def _normalize_style(raw: dict[str, Any] | None) -> dict[str, Any]:
             py = round(max(0.0, min(1.0, float(pt[1]))), 5)
             norm_pts.append([px, py])
         out["points"] = norm_pts
+    if "anchor_lang" in raw and raw["anchor_lang"] is not None:
+        al = str(raw["anchor_lang"]).strip().lower()
+        if al and len(al) <= 16 and all(c.isalnum() or c in "-_" for c in al):
+            out["anchor_lang"] = al
     return out
 
 

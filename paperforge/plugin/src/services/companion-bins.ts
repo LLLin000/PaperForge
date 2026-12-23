@@ -135,7 +135,7 @@ export const COMPANION_BINARY_SPECS: Readonly<
   "paperforge-trans": {
     name: "paperforge-trans",
     repo: "LLLin000/PaperForge-trans",
-    defaultTag: "v0.2.1",
+    defaultTag: "v0.2.3",
     assetPrefix: "PaperForge-trans",
     stableFilenameBase: "paperforge-trans",
     metaFilename: ".trans-meta.json",

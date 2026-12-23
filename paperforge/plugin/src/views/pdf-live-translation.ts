@@ -81,6 +81,7 @@ export interface TransPdfPageLike {
     canvasContext: CanvasRenderingContext2D;
     viewport: TransPdfViewportLike;
   }) => TransPdfRenderTaskLike;
+  getTextContent?: () => Promise<unknown>;
 }
 
 export interface TransPdfDocumentLike {
@@ -768,6 +769,33 @@ export class PdfLiveTranslationController {
       this._sOn();
     }
     return true;
+  }
+
+  /**
+   * Expose the active translation cache key so `PaperForgePdfView` can keep
+   * per-page translated text models scoped to the current paper + language.
+   */
+  public getCurrentCacheKey(): string {
+    return this._cacheKey();
+  }
+
+  /**
+   * Fetch a page handle from the already-loaded in-memory translated PDF so
+   * `PaperForgePdfView` can extract pixel-exact Chinese text coordinates for
+   * selection and highlighting in `translated` mode with zero extra I/O.
+   */
+  public async getTranslatedPage(
+    pageNumber: number
+  ): Promise<TransPdfPageLike | null> {
+    const entry = this._dc.get(this._cacheKey());
+    if (!entry || pageNumber < 1 || pageNumber > entry.doc.numPages) {
+      return null;
+    }
+    try {
+      return await entry.doc.getPage(pageNumber);
+    } catch {
+      return null;
+    }
   }
 
   /**

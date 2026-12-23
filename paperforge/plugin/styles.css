@@ -1,10 +1,10 @@
-/* ==========================================================================
+/*
    PaperForge — Obsidian Plugin Styles
    AsterLab v2 Handbook Design Token Layer:
    - Obsidian Native Host Bridge (default body.pf-theme-obsidian)
    - AsterLab Pure Obsidian Preset (body.pf-theme-asterlab)
    - AsterLab Classic Warm Paper Preset (body.pf-theme-warm)
-   ========================================================================== */
+*/
 
 :root,
 body.pf-theme-asterlab:not(.theme-dark),
@@ -672,9 +672,9 @@ body.pf-theme-obsidian,
 
 /* ── Spacing utilities ── */
 
-/* ==========================================================================
+/*
    SECTION 1 — Header
-   ========================================================================== */
+*/
 .paperforge-header {
   display: flex;
   align-items: center;
@@ -749,9 +749,9 @@ body.pf-theme-obsidian,
   transform: rotate(180deg);
 }
 
-/* ==========================================================================
+/*
    SECTION 2 — Metric Cards
-   ========================================================================== */
+*/
 .paperforge-metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
@@ -823,9 +823,9 @@ body.pf-theme-obsidian,
   transition: width 0.3s;
 }
 
-/* ==========================================================================
+/*
    SECTION 3 — OCR Pipeline
-   ========================================================================== */
+*/
 .paperforge-ocr-section {
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
@@ -965,9 +965,9 @@ body.pf-theme-obsidian,
   font-size: var(--font-ui-small);
 }
 
-/* ==========================================================================
+/*
    SECTION 4 — Quick Actions
-   ========================================================================== */
+*/
 .paperforge-actions-section {
   display: flex;
   flex-direction: column;
@@ -1046,9 +1046,9 @@ body.pf-theme-obsidian,
   align-self: flex-end;
 }
 
-/* ==========================================================================
+/*
    Misc
-   ========================================================================== */
+*/
 .paperforge-message {
   padding: 8px 12px;
   border-radius: var(--radius-s);
@@ -1104,9 +1104,9 @@ body.pf-theme-obsidian,
   font-size: var(--font-ui-small);
 }
 
-/* ==========================================================================
+/*
    SECTION 5 — Settings Tab: Guide & Summary
-   ========================================================================== */
+*/
 .paperforge-settings-desc {
   font-size: var(--font-ui-small);
   color: var(--text-muted);
@@ -1184,9 +1184,9 @@ body.pf-theme-obsidian,
   font-size: 11px;
 }
 
-/* ==========================================================================
+/*
    SECTION 6 — Setup Wizard Modal
-   ========================================================================== */
+*/
 .paperforge-modal {
   padding: 0 20px 20px;
 }
@@ -1643,9 +1643,9 @@ body.pf-theme-obsidian,
   }
 }
 
-/* ==========================================================================
+/*
    SECTION 7 — Loading Skeleton & Empty States
-   ========================================================================== */
+*/
 .paperforge-loading {
   position: relative;
   overflow: hidden;
@@ -1699,9 +1699,9 @@ body.pf-theme-obsidian,
   font-style: italic;
 }
 
-/* ==========================================================================
+/*
    SECTION 9 — Lifecycle Stepper
-   ========================================================================== */
+*/
 .paperforge-lifecycle-stepper {
   display: flex;
   flex-direction: column;
@@ -1814,9 +1814,9 @@ body.pf-theme-obsidian,
   opacity: 0.5;
 }
 
-/* ==========================================================================
+/*
    SECTION 10 — Health Matrix
-   ========================================================================== */
+*/
 .paperforge-health-matrix {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1910,9 +1910,9 @@ body.pf-theme-obsidian,
   z-index: 100;
 }
 
-/* ==========================================================================
+/*
    SECTION 11 — Maturity Gauge
-   ========================================================================== */
+*/
 .paperforge-maturity-gauge {
   display: flex;
   flex-direction: column;
@@ -1979,9 +1979,9 @@ body.pf-theme-obsidian,
   line-height: 1.5;
 }
 
-/* ==========================================================================
+/*
    SECTION 12 — Bar Chart
-   ========================================================================== */
+*/
 .paperforge-bar-chart {
   display: flex;
   flex-direction: column;
@@ -2046,9 +2046,9 @@ body.pf-theme-obsidian,
   background: var(--text-warning);
 }
 
-/* ==========================================================================
+/*
    SECTION 13 — Mode-Aware Content Area
-   ========================================================================== */
+*/
 .paperforge-content-area {
   display: flex;
   flex-direction: column;
@@ -2072,9 +2072,9 @@ body.pf-theme-obsidian,
   font-style: italic;
 }
 
-/* ==========================================================================
+/*
    SECTION 14 — Mode-Aware Header Context
-   ========================================================================== */
+*/
 .paperforge-mode-context {
   display: flex;
   align-items: center;
@@ -2154,9 +2154,9 @@ body.pf-theme-obsidian,
   margin-left: auto;
 }
 
-/* ==========================================================================
+/*
    SECTION 15 — Per-Paper View Layout
-   ========================================================================== */
+*/
 .paperforge-paper-view {
   display: flex;
   flex-direction: column;
@@ -2260,9 +2260,9 @@ body.pf-theme-obsidian,
   flex-wrap: wrap;
 }
 
-/* ==========================================================================
+/*
    SECTION 16 — Next-Step Recommendation Card
-   ========================================================================== */
+*/
 .paperforge-next-step-card {
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
@@ -2326,9 +2326,9 @@ body.pf-theme-obsidian,
   pointer-events: none;
 }
 
-/* ==========================================================================
+/*
    SECTION 17 — Collection View Layout
-   ========================================================================== */
+*/
 .paperforge-collection-view {
   display: flex;
   flex-direction: column;
@@ -2386,9 +2386,9 @@ body.pf-theme-obsidian,
   color: var(--text-error);
 }
 
-/* ==========================================================================
+/*
    SECTION 33 — Deep-Reading Dashboard Mode
-   ========================================================================== */
+*/
 .paperforge-mode-deepreading {
   display: flex;
   flex-direction: column;
@@ -2522,9 +2522,9 @@ body.pf-theme-obsidian,
   line-height: 1.5;
 }
 
-/* ==========================================================================
+/*
    SECTION 34 — Runtime Health
-   ========================================================================== */
+*/
 .paperforge-runtime-badge {
   display: inline-block;
   padding: 2px 8px;
@@ -2546,9 +2546,9 @@ body.pf-theme-obsidian,
   color: var(--text-on-accent);
 }
 
-/* ==========================================================================
+/*
    SECTION 35 — Dashboard Drift Banner
-   ========================================================================== */
+*/
 .paperforge-drift-banner {
   background: var(--text-warning);
   color: var(--background-primary);
@@ -2562,9 +2562,9 @@ body.pf-theme-obsidian,
   opacity: 0.9;
 }
 
-/* ==========================================================================
+/*
    SECTION 36 — Copy Diagnostic Button
-   ========================================================================== */
+*/
 .paperforge-copy-diag-btn {
   margin-top: 8px;
   padding: 4px 12px;
@@ -2579,9 +2579,9 @@ body.pf-theme-obsidian,
   background: var(--interactive-hover);
 }
 
-/* ==========================================================================
+/*
    SECTION 37 — DASH-01: OCR Queue Hint (per-paper)
-   ========================================================================== */
+*/
 .paperforge-ocr-queue-hint {
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
@@ -2597,9 +2597,9 @@ body.pf-theme-obsidian,
   font-style: italic;
 }
 
-/* ==========================================================================
+/*
    SECTION 39 — Dashboard Visual System
-   ========================================================================== */
+*/
 
 /* Shared tokens */
 .paperforge-section-label {
@@ -2659,9 +2659,9 @@ body.pf-theme-obsidian,
   outline-offset: 2px;
 }
 
-/* ==========================================================================
+/*
    SECTION 39b — Dashboard Global & Paper & Collection Vercel Polish
-   ========================================================================== */
+*/
 
 /* Click-to-copy indicator */
 .pf-copy {
@@ -2925,9 +2925,9 @@ body.pf-theme-obsidian,
   margin-bottom: 14px;
 }
 
-/* ==========================================================================
+/*
    SECTION 40 — Maintenance Tab (Vercel-inspired)
-   ========================================================================== */
+*/
 
 /* ── Maintenance filter tabs ── */
 
@@ -2941,9 +2941,9 @@ body.pf-theme-obsidian,
 
 /* ── Status reason cell ── */
 
-/* ==========================================================================
+/*
    SECTION 41 — Global Settings Tab Polish (Vercel-inspired)
-   ========================================================================== */
+*/
 .paperforge-settings-tabs.paperforge-settings-tabs.paperforge-settings-tabs {
   gap: 0;
   margin-bottom: 20px;
@@ -4004,9 +4004,9 @@ body.pf-theme-obsidian,
 
 /* ── OCR Maintenance UX (actionability-first) ── */
 
-/* ==========================================================================
+/*
    Search Section (Collection Mode)
-   ========================================================================== */
+*/
 .paperforge-search-section {
   margin-top: 16px;
   border-top: 1px solid var(--background-modifier-border);
@@ -4614,9 +4614,9 @@ label.pf-kit-switch
   font-size: 13px;
 }
 
-/* ==========================================================================
+/*
    SECTION 9 — Version History Panel (File Recovery-style)
-   ========================================================================== */
+*/
 
 .paperforge-version-panel {
   display: flex;
@@ -4866,11 +4866,11 @@ label.pf-kit-switch
   overflow-y: auto;
 }
 
-/* ==========================================================================
+/*
    SECTION 14 — Control Center (Issue #76) — Capability state cards
    Vercel-inspired status dashboard. Self-contained under .pf-control-center.
    CSS tokens bridge Obsidian variables; no dependency on .paperforge-status-panel.
-   ========================================================================== */
+*/
 
 .pf-control-center {
   container-type: inline-size;
@@ -5091,10 +5091,10 @@ label.pf-kit-switch
   }
 }
 
-/* ==========================================================================
+/*
    SECTION 15 — Installation Navigation (Issue #77)
    Navigation button on card headers, module detail selector, back button
-   ========================================================================== */
+*/
 
 /* ── Card header with navigation entry ── */
 .pf-control-center .pf-cc-card-name-area {
@@ -6107,9 +6107,9 @@ label.pf-kit-switch
 
 /* ── Detail panel ── */
 
-/* ==========================================================================
+/*
    OCR Workspace — prototype-matching ItemView
-   ========================================================================== */
+*/
 
 /* ── Header ── */
 
@@ -6196,10 +6196,10 @@ label.pf-kit-switch
 
 /* ── Responsive ── */
 
-/* ==========================================================================
+/*
    Control Center — DESIGN.md compliant
    Borders-only, Obsidian variables, 4px spacing, full-width editorial list
-   ========================================================================== */
+*/
 
 /* ── Shell ── */
 .pf-control-center {
@@ -7158,10 +7158,10 @@ label.pf-kit-switch
   padding: var(--size-4-3);
 }
 
-/* ─────────────────────────────────────────────────────────────────────────
+/*
    Setup flow polish (install → library) — typographic hierarchy + cards.
    Theme-driven: every color comes from Obsidian variables.
-   ───────────────────────────────────────────────────────────────────────── */
+*/
 .pf-setup-progress {
   display: flex;
   gap: 6px;
@@ -7728,7 +7728,7 @@ label.pf-kit-switch
 /* ── Dashboard responsiveness ────────────────────────────────────────────
    Flex children default to min-width:auto, so long status rows and pill
    groups forced a ~380px min-content width and the panel could not shrink.
-   ────────────────────────────────────────────────────────────────────── */
+*/
 .paperforge-status-panel > * {
   min-width: 0;
 }
@@ -8340,10 +8340,13 @@ label.pf-kit-switch
 }
 .pf-pdf-canvas {
   display: block;
+  position: relative;
+  z-index: 1;
 }
 .pf-pdf-text-layer {
   position: absolute;
   inset: 0;
+  z-index: 4;
   overflow: hidden;
   cursor: text;
   user-select: none;
@@ -8358,12 +8361,14 @@ label.pf-kit-switch
 .pf-pdf-overlay-layer {
   position: absolute;
   inset: 0;
+  z-index: 6;
   pointer-events: none;
 }
 .pf-pdf-svg-layer,
 .pf-pdf-svg-draft {
   position: absolute;
   inset: 0;
+  z-index: 7;
   width: 100%;
   height: 100%;
   pointer-events: none;
@@ -9016,9 +9021,9 @@ label.pf-kit-switch
   font-size: 11.5px;
 }
 
-/* ==========================================================================
+/*
    AsterLab Alignment Overrides — Dashboard, Control Center, OCR Workspace, Modals
-   ========================================================================== */
+*/
 .paperforge-status-panel .paperforge-library-snapshot,
 .paperforge-status-panel .paperforge-system-status,
 .paperforge-status-panel .paperforge-global-actions,
@@ -9216,9 +9221,9 @@ label.pf-kit-switch
   border-radius: var(--pf-radius-dialog, 12px);
 }
 
-/* ==========================================================================
+/*
    VibeDesign Micro-Craft Polish (#001 / #004 / #007 / #009 / #015)
-   ========================================================================== */
+*/
 
 /* 1. Continuous Squircle Corners (#004) + Global Typography Switches (#007) */
 @supports (corner-shape: superellipse(1.25)) {
@@ -9813,9 +9818,9 @@ label.pf-kit-switch
   border-top: 1px solid var(--pf-border);
 }
 
-/* ==========================================================================
+/*
    v3 Global Craft Layer — macOS Preview / System Settings & VibeDesign Skills
-   ========================================================================== */
+*/
 
 /* ── 1. Zero Raw Browser Form Controls (Checkbox / Switch / Select / Input / Details) ── */
 
@@ -10796,9 +10801,9 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   }
 }
 
-/* ==========================================================================
+/*
    v4 Obsidian-Native Unification & Scoped Settings / Minimal Sidebar Layer
-   ========================================================================== */
+*/
 
 .pf-sr-only {
   position: absolute;
@@ -11524,10 +11529,10 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   color: var(--pf-text);
 }
 
-/* ==========================================================================
+/*
    ADR-016: AsterLab UX Contract Alignment (Activity Strip, Recovery Banner,
    Memory <-> PDF DeepLinks, & Narrow Split-Pane PDF Responsive Toolbar)
-   ========================================================================== */
+*/
 
 /* Zero-idle cross-surface background activity strip */
 .pf-global-activity-strip:empty {
@@ -11817,10 +11822,10 @@ input[type="checkbox"].pf-switch.pf-switch.pf-switch:checked::after {
   height: auto;
 }
 
-/* ==========================================================================
+/*
    AsterLab Handbook v2 Polish: Native Button Radii Sync, Liquid Glass v2,
    Anti-XP-Box Surfaces, Solid Dark Modals, & Four-Tier Physical Motion System
-   ========================================================================== */
+*/
 
 /* 1. Native Obsidian Button & Modal Radii Inheritance */
 :is(
@@ -13248,9 +13253,9 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   gap: 10px;
 }
 
-/* ==========================================================================
+/*
    v2.0.5 Precision Polish — High-FPS Base Workbench & Serene Multi-Page Settings
-   ========================================================================== */
+*/
 
 /* 1. Base Workbench: zero button chrome on titles, tight proportional columns, 60fps isolation */
 .pf-base-view-root {
@@ -14784,7 +14789,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   line-height: 1.5;
 }
 
-/* ── Base Keyboard Focus & Floating Hover Row Actions ─────────────────────────── */
+/* ── Base Keyboard Focus & Floating Hover Row Actions*/
 .pf-base-table-wrap:focus {
   outline: none;
 }
@@ -14836,7 +14841,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   border-color: var(--pf-border, var(--background-modifier-border));
 }
 
-/* ── PDF Reading Progress Hairline ────────────────────────────────────────── */
+/* ── PDF Reading Progress Hairline*/
 .pf-pdf-progress-track {
   position: relative;
   width: 100%;
@@ -14854,7 +14859,7 @@ body.pf-no-glass.pf-no-glass.pf-no-glass
   transition: width 0.16s ease;
 }
 
-/* ── PaperForge Quick Switcher Modal ──────────────────────────────────────── */
+/* ── PaperForge Quick Switcher Modal*/
 .pf-qs-gallery-shell {
   border: 1px solid var(--pf-border);
   border-radius: var(--pf-radius-panel, 10px);
@@ -19855,7 +19860,7 @@ body.theme-dark.pf-theme-obsidian,
   );
 }
 
-/* ── DS-4 Local Asset Upgrade Card ────────────────────────────────────────── */
+/* ── DS-4 Local Asset Upgrade Card*/
 .pf-asset-upgrade-card {
   display: flex;
   flex-direction: column;
@@ -20612,9 +20617,9 @@ body.theme-dark.pf-theme-obsidian,
   color: var(--pf-text-muted, var(--text-muted));
 }
 
-/* ==========================================================================
+/*
    Utility & State Classes (Obsidian no-static-styles-assignment compliance)
-   ========================================================================== */
+*/
 
 .pf-is-hidden.pf-is-hidden {
   display: none;
@@ -20677,7 +20682,7 @@ body.theme-dark.pf-theme-obsidian,
   transform-origin: 50% 0%;
 }
 
-/* ── v2 VirtualList & Grouped Trash Cards ─────────────────────────────────────────── */
+/* ── v2 VirtualList & Grouped Trash Cards*/
 
 .pf-vlist-viewport {
   position: relative;
@@ -20781,7 +20786,7 @@ body.theme-dark.pf-theme-obsidian,
   text-align: right;
 }
 
-/* ── Minimalist UI Gallery Storage Explorer ─────────────────────────────────────────── */
+/* ── Minimalist UI Gallery Storage Explorer*/
 
 .pf-storage-card {
   background: var(--pf-surface, var(--background-secondary));
@@ -21037,9 +21042,9 @@ body.theme-dark.pf-theme-obsidian,
   gap: 4px;
 }
 
-/* ============================================================
+/*
    Inline Citation Suggest ([@...)
-   ============================================================ */
+*/
 .pf-cite-suggest-item {
   display: flex;
   flex-direction: column;
@@ -21565,17 +21570,17 @@ button.pf-recovery-title-btn:hover {
   cursor: pointer;
 }
 
-/* ==========================================================================
+/*
    PaperForge Reading & Knowledge Workspace — Human-Centered UX Layer
    Semantic --pf-* tokens ONLY. Appended into styles.css by integrator.
    Covers: PDF Reading Themes, On-Page Search Highlights, Figures Inspector,
    Companion Header Search & Relevance Meter, Living Memory Markdown,
    Base Table Single-Line 34px Rhythm + SidePeek + FilterBar, Quick Switcher.
-   ========================================================================== */
+*/
 
-/* --------------------------------------------------------------------------
+/*
    1. PDF Reader — Reading Themes (Paper / Sepia / Dark) & Smart Inversion
-   -------------------------------------------------------------------------- */
+*/
 .pf-pdf-theme-toggle-btn {
   display: inline-flex;
   align-items: center;
@@ -21874,9 +21879,9 @@ button.pf-recovery-title-btn:hover {
   color: #f87171;
 }
 
-/* --------------------------------------------------------------------------
+/*
    2. PDF Reader — Real On-Page Search Highlighting & Navigation Controls
-   -------------------------------------------------------------------------- */
+*/
 .pf-pdf-search-nav {
   display: inline-flex;
   align-items: center;
@@ -21941,9 +21946,9 @@ button.pf-recovery-title-btn:hover {
   background: var(--pf-accent-soft);
 }
 
-/* --------------------------------------------------------------------------
+/*
    3. Visual Figures & Tables Inspector (PDF Sidebar Tab + Companion Section)
-   -------------------------------------------------------------------------- */
+*/
 .pf-pdf-figures-header {
   display: flex;
   align-items: center;
@@ -22095,9 +22100,9 @@ button.pf-recovery-title-btn:hover {
   padding: 0;
 }
 
-/* --------------------------------------------------------------------------
+/*
    4. Companion Header Search Dock (Replaces Overlapping Bottom FAB)
-   -------------------------------------------------------------------------- */
+*/
 .pf-header-search-btn {
   position: relative;
 }
@@ -22152,9 +22157,9 @@ button.pf-recovery-title-btn:hover {
   background: var(--pf-elevated);
 }
 
-/* --------------------------------------------------------------------------
+/*
    5. Companion Authors Pill, Relevance Meter, Living Memory MD & Undo Toast
-   -------------------------------------------------------------------------- */
+*/
 .paperforge-paper-authors-wrap {
   display: block;
   line-height: 1.5;
@@ -22289,9 +22294,9 @@ button.pf-recovery-title-btn:hover {
   cursor: pointer;
 }
 
-/* --------------------------------------------------------------------------
+/*
    6. Research Record Modals (AsterLab v2 Clean Layout)
-   -------------------------------------------------------------------------- */
+*/
 .pf-record-modal-v2 .pf-record-modal-head {
   display: flex;
   align-items: center;
@@ -22472,10 +22477,10 @@ button.pf-recovery-title-btn:hover {
   word-break: break-word;
 }
 
-/* --------------------------------------------------------------------------
+/*
    7. Base Table — 34px Single-Line Status, Quartile Pill, Floating Actions,
       UIKit FilterBar & SidePeek Integration
-   -------------------------------------------------------------------------- */
+*/
 .pf-base-status-stack.pf-base-status-singleline {
   display: inline-flex;
   flex-wrap: nowrap;
@@ -22629,9 +22634,9 @@ tr.pf-base-row:focus-within .pf-base-row-actions.pf-base-row-actions--floating {
   color: var(--pf-text);
 }
 
-/* --------------------------------------------------------------------------
+/*
    8. Quick Switcher — Refined Localized Semantic Status Badges
-   -------------------------------------------------------------------------- */
+*/
 .pf-qs-badge-deep {
   background: var(--pf-accent-soft);
   color: var(--pf-accent);
@@ -22675,9 +22680,9 @@ tr.pf-base-row:focus-within .pf-base-row-actions.pf-base-row-actions--floating {
   border: 1px solid var(--pf-border);
 }
 
-/* --------------------------------------------------------------------------
+/*
    9. Reduced Motion Coverage across Reading Workspace
-   -------------------------------------------------------------------------- */
+*/
 body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-pdf-view *,
 body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion .pf-base-view-root *,
 body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
@@ -22687,21 +22692,21 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   animation-duration: 0.01ms;
 }
 
-/* ==========================================================================
+/*
    PaperForge 2.1.0 Minimalist UI
    Merged from Phase B fragments (zero bang-important).
-   ========================================================================== */
+*/
 
 /* --- source: v21-orb-base.css.fragment --- */
-/* ==========================================================================
+/*
    PaperForge 2.1.0 — Base Frozen-Px Column Resize + Precision Halo Orb
    Temporary CSS fragment merged into paperforge/plugin/styles.css.
    STRICT RULE: ZERO bang-important declarations anywhere in this file.
-   ========================================================================== */
+*/
 
-/* --------------------------------------------------------------------------
+/*
    1. Base Table Frozen-Pixel Column Resizing
-   -------------------------------------------------------------------------- */
+*/
 .pf-base-table-wrap {
   position: relative;
 }
@@ -22745,9 +22750,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: #14151a;
 }
 
-/* --------------------------------------------------------------------------
+/*
    2. Precision Halo Floating Action Orb (38px frosted orb + 42px SVG ring)
-   -------------------------------------------------------------------------- */
+*/
 .pf-orb-root {
   position: fixed;
   right: 20px;
@@ -22988,9 +22993,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   opacity: 0.72;
 }
 
-/* --------------------------------------------------------------------------
+/*
    3. Hover Peek Pill (glides LEFT of the orb)
-   -------------------------------------------------------------------------- */
+*/
 .pf-orb-hover-peek {
   position: absolute;
   right: 50px;
@@ -23033,9 +23038,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   background: var(--pf-text-subtle, #666d7d);
 }
 
-/* --------------------------------------------------------------------------
+/*
    4. Click Fan-Out Menu (staggers UPWARD)
-   -------------------------------------------------------------------------- */
+*/
 .pf-orb-fanout {
   display: flex;
   flex-direction: column-reverse;
@@ -23217,9 +23222,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   animation: pf-trans-dot-pulse 1.2s ease-in-out infinite;
 }
 
-/* --------------------------------------------------------------------------
+/*
    5. Popovers (Fetch / Queue / Search — glides LEFT of Orb, zero card nesting)
-   -------------------------------------------------------------------------- */
+*/
 .pf-orb-popover {
   position: absolute;
   right: 54px;
@@ -23228,6 +23233,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   width: 340px;
   max-width: calc(100vw - 84px);
   max-height: min(460px, 68vh);
+  overflow-x: hidden;
   overflow-y: auto;
   border-radius: 12px;
   border: 1px solid var(--pf-border-strong, rgba(0, 0, 0, 0.14));
@@ -23700,9 +23706,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 .pf-orb-fetch-input-row {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 8px;
-  padding: 10px 14px;
+  padding: 10px 0;
   border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
 }
 
@@ -23712,16 +23718,18 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 
 .pf-orb-fetch-input {
   flex: 1;
-  min-height: 32px;
-  max-height: 84px;
-  resize: vertical;
-  padding: 6px 10px;
+  min-width: 0;
+  min-height: 48px;
+  max-height: 96px;
+  resize: none;
+  padding: 7px 10px;
   border-radius: 6px;
   border: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
   background: var(--pf-canvas, #ffffff);
   color: var(--pf-text, #14151a);
   font-size: 12.5px;
   line-height: 1.4;
+  box-sizing: border-box;
 }
 
 .pf-orb-fetch-input:focus {
@@ -23759,7 +23767,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 14px;
+  padding: 8px 0;
   border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
 }
 
@@ -23769,15 +23777,21 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   white-space: nowrap;
 }
 
-.pf-orb-fetch-col-select {
-  max-width: 210px;
-  height: 26px;
-  padding: 0 6px;
+.pf-orb-fetch-col-row .pf-orb-fetch-col-select {
+  flex: 1 1 0;
+  width: 0;
+  min-width: 0;
+  max-width: 100%;
+  height: 28px;
+  padding: 0 8px;
   border-radius: 6px;
   border: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
   background: var(--pf-canvas, #ffffff);
   color: var(--pf-text, #14151a);
   font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
 }
 
 .pf-orb-fetch-queue {
@@ -23788,7 +23802,7 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 
 .pf-orb-fetch-row {
-  padding: 9px 14px;
+  padding: 9px 0;
   border-bottom: 1px solid var(--pf-border-subtle, rgba(0, 0, 0, 0.08));
   display: flex;
   flex-direction: column;
@@ -24680,9 +24694,9 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   box-shadow: none;
 }
 
-/* --------------------------------------------------------------------------
+/*
    6. Animations, Reduced Motion & Narrow Viewports
-   -------------------------------------------------------------------------- */
+*/
 @keyframes pf-orb-breathe {
   0%,
   100% {
@@ -26888,9 +26902,39 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   inset: 0;
   width: 100%;
   height: 100%;
-  z-index: 6;
+  z-index: 2;
   pointer-events: none;
   transition: opacity 120ms ease;
+}
+
+.pf-pdf-crosslang-anchor {
+  position: absolute;
+  width: 4px;
+  min-height: 12px;
+  border-radius: 2px;
+  opacity: 0.85;
+  pointer-events: auto;
+  cursor: pointer;
+  transition:
+    width 120ms ease,
+    opacity 120ms ease;
+}
+.pf-pdf-crosslang-anchor:hover {
+  width: 6px;
+  opacity: 1;
+}
+.pf-pdf-crosslang-native-peek {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+[data-alt-reveal="true"] .pf-pdf-crosslang-native-peek,
+.is-alt-reveal .pf-pdf-crosslang-native-peek {
+  opacity: 1;
+}
+[data-alt-reveal="true"] .pf-pdf-crosslang-anchor[data-anchor-lang="original"],
+.is-alt-reveal .pf-pdf-crosslang-anchor[data-anchor-lang="original"] {
+  opacity: 0.25;
 }
 
 [data-alt-reveal="true"] .pf-trans-pdf-canvas,
@@ -27266,8 +27310,10 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 .pf-companion-lens-panel button.pf-companion-outline-row {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: 6px;
   width: 100%;
+  max-width: 100%;
   height: auto;
   min-height: 0;
   appearance: none;
@@ -27282,6 +27328,8 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   color: var(--pf-text-muted, var(--text-muted));
   cursor: pointer;
   border-radius: 4px;
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 .pf-companion-lens-panel button.pf-companion-outline-row:hover,
@@ -27310,8 +27358,17 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
   background: var(--pf-accent, #7c5cff);
 }
 
+.pf-companion-outline-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .pf-companion-outline-page {
   margin-left: auto;
+  flex-shrink: 0;
   font-size: 11px;
   color: var(--pf-text-subtle, var(--text-faint));
   font-variant-numeric: tabular-nums;
@@ -27530,9 +27587,12 @@ body.pf-reduce-motion.pf-reduce-motion.pf-reduce-motion
 }
 .pf-orb-fetch-drawer {
   padding: 12px 14px;
-  width: 320px;
-  max-width: calc(100vw - 88px);
+  width: 100%;
+  overflow: hidden;
   box-sizing: border-box;
+}
+.pf-orb-fetch-drawer .pf-orb-drawer-header {
+  padding: 0 0 10px;
 }
 .pf-is-hidden {
   display: none;
