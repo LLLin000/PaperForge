@@ -649,7 +649,7 @@ fn select_preferred_source(discovered: &DiscoveredSources) -> RouteSelection {
     }
 }
 
-/// Reconstruct a canonical `DocumentIr` from discovered sources using
+/// Reconstruct a canonical `DocumentIr` using the located sources via
 /// `paperforge_reconstruct::reconstruct_auto` (`JatsXml > CleanHtml > PfocrBundle`).
 /// Standalone JATS XML and clean academic HTML papers reconstruct directly without
 /// requiring a `.pfocr-bundle`.

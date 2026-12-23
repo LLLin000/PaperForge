@@ -1,6 +1,24 @@
 {
   "versions": [
     {
+      "version": "2.2.0",
+      "date": "2026-12-23",
+      "title": "独立 XML/HTML 重构引擎 · Obsidian 统一流式阅读器 · PaperForge-trans v0.4.1 / Standalone XML/HTML Reconstruction SDK · Unified Obsidian Reflowable Reader · PaperForge-trans v0.4.1",
+      "breaking_or_migration": [],
+      "new_features": [
+        "新增独立 Rust 重构引擎 crates/paperforge-reconstruct 并进程内直连 Daemon（native.reconstruct.status / render）：自动按最高保真优先级路由 JATS/NLM XML > 干净学术 HTML > .pfocr-bundle；原生 XML/HTML 文献无需先跑 OCR 即可直出完整章节层级、多跨度三线表与参考文献，内置反快照/反付费墙质量门禁自动过滤 Zotero 噪点网页快照并无感回退至 OCR bundle / Added standalone paperforge-reconstruct Rust SDK wired in-process into paperforge-daemon (native.reconstruct.status & render) with automatic highest-fidelity routing (JATS XML > Clean Academic HTML > .pfocr-bundle), anti-snapshot/paywall HTML quality gating, and zero-OCR direct reconstruction for XML/HTML attachments",
+        "Obsidian 统一阅读器支持「原位 PDF ↔ 重构阅读」一键无缝切换：内置极简专注单栏（zen）与容器查询自适应期刊双栏（journal >= 860px）双版式、中文（Alt / 点击 EN 微标原位偷看英文）/ 双语 / 原文三模式，复用右下角悬浮球胶囊、侧边栏大纲/图表跳转以及原生四色高亮批注流（block_text 锚点持久化），Zotero 同步的 XML/HTML 文献打开时自动直入重构阅读视图 / Integrated the unified reflowable HTML reader into Obsidian's PaperForgePdfView with Floating Orb toggles (PDF ↔ Reflow, Zen / 2-Col Journal, ZH / Bilingual / EN), automatic routing for Zotero XML/HTML papers (including PDF-less items), Companion Sidebar outline/table/figure jumps, and unified native block_text highlights",
+        "升级伴随原位翻译引擎默认版本至 PaperForge-trans v0.4.1：新增光学弹性排布与 Georgia 出版级中西文混排、悬挂标点、小数点安全上标保护、多跨度安全表格原位翻译，并彻底清理遗留冗余渲染层 / Upgraded default paperforge-trans companion binary to v0.4.1 with elastic optical layout, Georgia editorial typography, hanging punctuation, decimal-safe Vancouver superscripts, and safe in-place table translation"
+      ],
+      "fixes": [
+        "修复重构阅读器多面板插图重复渲染与沙箱 iframe 相对图片路径加载问题（自动重写为 Obsidian 本地资源 URL），修复 5 列多跨度临床回归表格窄屏裁切与目录跳转整节边框过重问题 / Fixed multi-panel figure deduplication and sandboxed iframe relative asset URL resolution (app://local/), widened multi-span clinical tables in zen mode to prevent right-edge clipping, and refined pf:scroll-to visual feedback to a subtle heading accent bar",
+        "修复 Rust 与 Python 批注服务持久化 style.anchor_kind 与 style.block_id 时被白名单过滤的问题，确保重构阅读器的划词高亮在重载后 100% 保留 / Fixed style.anchor_kind and style.block_id persistence in both Rust annotations_ops and Python annotations_service so reflowable reader highlights survive reloads intact"
+      ],
+      "recommended_actions": [
+        "更新插件并重启 Daemon 后，在任意论文阅读视图点击右下角悬浮球「外观」胶囊即可体验「重构阅读」；带有 Zotero XML/HTML 附件的文献将自动择优直出 / Reload the plugin and daemon to use Reflowable Reading from the Floating Orb appearance capsule; Zotero XML/HTML papers route automatically"
+      ]
+    },
+    {
       "version": "2.1.6",
       "date": "2026-12-23",
       "title": "译文原生精准批注 · paperforge-trans v0.2.3 出版级中文排版 · 悬浮球与大纲精修 / Native Translated-View Annotations · paperforge-trans v0.2.3 Typography · Orb & Outline Polish",
