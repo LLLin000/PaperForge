@@ -11,6 +11,7 @@ Exit code 0 if every invariant passes; non-zero with exact failing assertion oth
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -20,9 +21,8 @@ from playwright.sync_api import sync_playwright
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 PLUGIN_CSS = REPO_ROOT / "paperforge" / "plugin" / "styles.css"
 RECONSTRUCT_CRATE = REPO_ROOT / "crates" / "paperforge-reconstruct"
-ART_DIR = pathlib.Path(
-    r"C:\Users\Lin\.gemini\antigravity-cli\brain\e7900dff-9e7f-422a-85ef-2339361e0e0b"
-)
+_ART_ENV = os.environ.get("PAPERFORGE_QA_ARTIFACT_DIR", "").strip()
+ART_DIR = pathlib.Path(_ART_ENV) if _ART_ENV else None
 
 SAMPLE_JATS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <article article-type="research-article">
@@ -346,10 +346,12 @@ def render_search_card_screenshots(browser) -> None:
         assert geom["overlap"] <= 0, f"[SearchCard {theme}] overlaps orb by {geom['overlap']}px"
         assert geom["closeClip"] <= 1, f"[SearchCard {theme}] close button clipped by {geom['closeClip']}px"
         assert geom["badgeClip"] <= 1, f"[SearchCard {theme}] year badge clipped by {geom['badgeClip']}px"
-        out = ART_DIR / f"qa-v218-search-card-{theme}.png"
-        if ART_DIR.is_dir():
+        if ART_DIR and ART_DIR.is_dir():
+            out = ART_DIR / f"qa-v218-search-card-{theme}.png"
             page.screenshot(path=str(out))
             print(f"  [PASS] SearchCard {theme}: 0px overlap (gap={-geom['overlap']:.1f}px), 0px right clip -> {out}")
+        else:
+            print(f"  [PASS] SearchCard {theme}: 0px overlap (gap={-geom['overlap']:.1f}px), 0px right clip")
         ctx.close()
 
 
@@ -378,12 +380,12 @@ def main() -> int:
             verify_reconstruct_html(browser, "Native-JATS-XML+ZH", jats_html, has_zh=True)
             verify_reconstruct_html(browser, "Clean-Academic-HTML", clean_html, has_zh=False)
 
-            # If real RSNA bundle exists locally, stress-test it read-only too (verifies 0 dup figure_003!)
-            rsna_bundle = pathlib.Path(r"D:\L\OB\Literature-hub\.paperforge\ocr\7IF94LAT\.pfocr-bundle")
-            if rsna_bundle.is_dir():
-                rsna_res = run_reconstruct(["--bundle", str(rsna_bundle), "--out-dir", str(tmp / "out_rsna")])
+            sample_bundle_env = os.environ.get("PAPERFORGE_QA_SAMPLE_BUNDLE", "").strip()
+            sample_bundle = pathlib.Path(sample_bundle_env) if sample_bundle_env else None
+            if sample_bundle and sample_bundle.is_dir():
+                rsna_res = run_reconstruct(["--bundle", str(sample_bundle), "--out-dir", str(tmp / "out_rsna")])
                 rsna_html = pathlib.Path(rsna_res["html"]).read_text(encoding="utf-8")
-                verify_reconstruct_html(browser, "Real-RSNA-7IF94LAT", rsna_html, has_zh=False, hl_quote="MRI")
+                verify_reconstruct_html(browser, "Sample-OCR-Bundle", rsna_html, has_zh=False, hl_quote="MRI")
 
             render_search_card_screenshots(browser)
             browser.close()
