@@ -575,18 +575,19 @@ export class PdfLiveTranslationController {
     this._syncR();
   }
 
-  setScale(scale: number): void {
+  setScale(scale: number, visiblePages = [1]): void {
     if (!Number.isFinite(scale) || scale <= 0) return;
     if (Math.abs(scale - this._scale) < 0.001) return;
     this._scale = scale;
     if (this._mode === "original") return;
     const entry = this._dc.get(this._cacheKey());
     if (!entry) return;
+    const pages = visiblePages.length ? visiblePages : [1];
     if (this._mode === "translated") {
-      this._ovP(entry.doc, [1]);
+      void this._ovP(entry.doc, pages);
     } else if (this._mode === "side_by_side") {
       this._sbB(entry.doc);
-      this._sbP(entry.doc, [1]);
+      void this._sbP(entry.doc, pages);
     }
   }
 
@@ -998,16 +999,6 @@ export class PdfLiveTranslationController {
       return;
     }
     if (epoch !== this._ep || this._mode !== "translated") return;
-    const src = pageEl.querySelector<HTMLCanvasElement>(".pf-pdf-canvas");
-    const vp = page.getViewport({ scale: this._scale });
-    const cssW =
-      src?.style.width && parseFloat(src.style.width) > 0
-        ? src.style.width
-        : `${Math.round(vp.width)}px`;
-    const cssH =
-      src?.style.height && parseFloat(src.style.height) > 0
-        ? src.style.height
-        : `${Math.round(vp.height)}px`;
     const canvas = await this._rc(
       page,
       pageNumber,
@@ -1015,8 +1006,8 @@ export class PdfLiveTranslationController {
       pageEl,
       "pf-trans-pdf-canvas is-active",
       "pdf-trans-canvas",
-      cssW,
-      cssH,
+      "100%",
+      "100%",
       this._ovT,
       epoch,
       "translated"
@@ -1034,6 +1025,24 @@ export class PdfLiveTranslationController {
     this._ov.set(pageNumber, sig);
   }
 
+  private _sbPageSize(pageNumber: number): { w: number; h: number } {
+    const srcEl = this._pageEls.get(pageNumber);
+    const sw = srcEl
+      ? parseFloat(srcEl.style.width) || srcEl.clientWidth || 0
+      : 0;
+    const sh = srcEl
+      ? parseFloat(srcEl.style.height) || srcEl.clientHeight || 0
+      : 0;
+    if (sw > 40 && sh > 40) {
+      const paneW = this._sbS?.clientWidth || this._sbH?.clientWidth || 0;
+      const maxW = paneW > 0 ? Math.max(200, paneW - 32) : sw;
+      const ratio = sw > maxW ? maxW / sw : 1;
+      return { w: Math.round(sw * ratio), h: Math.round(sh * ratio) };
+    }
+    const fitScale = this._sbFit(undefined, pageNumber);
+    return { w: Math.round(595 * fitScale), h: Math.round(842 * fitScale) };
+  }
+
   private _sbB(pdfDoc: TransPdfDocumentLike): void {
     const host = this._sbH;
     if (!host) return;
@@ -1044,11 +1053,9 @@ export class PdfLiveTranslationController {
       this._sbS.getAttribute("data-doc-key") === expectedKey
     ) {
       for (const [p, wrap] of this._sbW) {
-        const fitScale = this._sbFit(undefined, p);
-        if (this._sbH?.clientWidth || this._srcS) {
-          wrap.style.width = `${Math.round(595 * fitScale)}px`;
-          wrap.style.height = `${Math.round(842 * fitScale)}px`;
-        }
+        const sz = this._sbPageSize(p);
+        wrap.style.width = `${sz.w}px`;
+        wrap.style.height = `${sz.h}px`;
       }
       return;
     }
@@ -1063,14 +1070,12 @@ export class PdfLiveTranslationController {
     scroller.setAttribute("data-pf-testid", "pdf-trans-sbs-scroll");
     scroller.setAttribute("data-doc-key", expectedKey);
 
-    const fallbackScale = this._sbFit(undefined, 1);
-    const fallbackW = Math.round(595 * fallbackScale);
-    const fallbackH = Math.round(842 * fallbackScale);
     for (let p = 1; p <= pdfDoc.numPages; p++) {
       const wrap = createEl(doc, "div", "pf-trans-sbs-page-wrap");
       wrap.setAttribute("data-page-number", String(p));
-      wrap.style.width = `${fallbackW}px`;
-      wrap.style.height = `${fallbackH}px`;
+      const sz = this._sbPageSize(p);
+      wrap.style.width = `${sz.w}px`;
+      wrap.style.height = `${sz.h}px`;
       scroller.appendChild(wrap);
       this._sbW.set(p, wrap);
     }
@@ -1144,11 +1149,78 @@ export class PdfLiveTranslationController {
     const fm = Math.max(0, from.scrollHeight - from.clientHeight);
     const tm = Math.max(0, to.scrollHeight - to.clientHeight);
     if (!fm || !tm) return;
-    this._sync = true;
-    try {
-      to.scrollTop = Math.round(
+    const fromIsSrc = from === this._srcS;
+    const fromPages = fromIsSrc ? this._pageEls : this._sbW;
+    const toPages = fromIsSrc ? this._sbW : this._pageEls;
+
+    let targetTop: number | null = null;
+    if (fromPages.size > 0 && toPages.size > 0) {
+      const fromTop = from.scrollTop;
+      const fromRect = from.getBoundingClientRect();
+      const firstFrom = fromPages.values().next().value as
+        | HTMLElement
+        | undefined;
+      const firstTo = toPages.values().next().value as HTMLElement | undefined;
+      const hasLayout =
+        Boolean(
+          firstFrom &&
+          (firstFrom.offsetHeight > 0 ||
+            firstFrom.getBoundingClientRect().height > 0)
+        ) &&
+        Boolean(
+          firstTo &&
+          (firstTo.offsetHeight > 0 ||
+            firstTo.getBoundingClientRect().height > 0)
+        );
+      if (hasLayout) {
+        let anchorPage = 1;
+        let anchorFrac = 0;
+        let found = false;
+        for (const [p, el] of fromPages.entries()) {
+          const elTop =
+            fromRect.height > 0
+              ? el.getBoundingClientRect().top - fromRect.top + fromTop
+              : el.offsetTop;
+          const elH = el.offsetHeight || el.getBoundingClientRect().height || 1;
+          if (elTop + elH > fromTop + 4) {
+            anchorPage = p;
+            anchorFrac = Math.max(
+              0,
+              Math.min(1, (fromTop - elTop) / Math.max(1, elH))
+            );
+            found = true;
+            break;
+          }
+          anchorPage = p;
+          anchorFrac = 1;
+        }
+        if (found || anchorPage >= 1) {
+          const dstEl = toPages.get(anchorPage);
+          if (dstEl) {
+            const toRect = to.getBoundingClientRect();
+            const dstTop =
+              toRect.height > 0
+                ? dstEl.getBoundingClientRect().top - toRect.top + to.scrollTop
+                : dstEl.offsetTop;
+            const dstH =
+              dstEl.offsetHeight || dstEl.getBoundingClientRect().height || 1;
+            targetTop = Math.max(
+              0,
+              Math.min(tm, Math.round(dstTop + anchorFrac * dstH))
+            );
+          }
+        }
+      }
+    }
+
+    if (targetTop === null) {
+      targetTop = Math.round(
         Math.max(0, Math.min(1, from.scrollTop / fm)) * tm
       );
+    }
+    this._sync = true;
+    try {
+      to.scrollTop = targetTop;
     } finally {
       this._sync = false;
     }

@@ -624,6 +624,8 @@ export class PaperForgePdfView extends ItemView {
     cx: number;
     cy: number;
     prevRatio: number;
+    stageOriginX?: number;
+    stageOriginY?: number;
   } | null = null;
 
   constructor(leaf: WorkspaceLeaf, plugin: PdfPluginHost) {
@@ -1184,6 +1186,7 @@ export class PaperForgePdfView extends ItemView {
     if (needsRerender && this._doc) {
       this._scheduleVisibleRender(true);
     }
+    let needsTransRerender = false;
     for (const canvas of Array.from(
       this.contentEl?.querySelectorAll<HTMLCanvasElement>(
         ".pf-trans-pdf-canvas, .pf-trans-sbs-canvas"
@@ -1196,11 +1199,14 @@ export class PaperForgePdfView extends ItemView {
         ) {
           applyOklabDarkModeToCanvas(canvas);
         }
-      } else if (canvas.dataset.pfDarkMode === "oklab") {
+      } else if (canvas.dataset.pfDarkMode) {
+        const wasOklab = canvas.dataset.pfDarkMode === "oklab";
         delete canvas.dataset.pfDarkMode;
-        this._liveTrans.invalidateRenderedCanvases([this._currentPage]);
-        break;
+        if (wasOklab) needsTransRerender = true;
       }
+    }
+    if (needsTransRerender) {
+      this._liveTrans.invalidateRenderedCanvases([this._currentPage]);
     }
   }
 
@@ -2786,6 +2792,8 @@ export class PaperForgePdfView extends ItemView {
     cx: number;
     cy: number;
     prevRatio: number;
+    stageOriginX?: number;
+    stageOriginY?: number;
   } | null {
     const scrollEl = this._scrollEl;
     if (!scrollEl || this._pageEls.size === 0) return null;
@@ -2799,6 +2807,8 @@ export class PaperForgePdfView extends ItemView {
     let relY = 0;
     let cx = 0;
     let cy = 0;
+    let stageOriginX: number | undefined;
+    let stageOriginY: number | undefined;
 
     if (scrollRect.width > 0 && scrollRect.height > 0) {
       cx =
@@ -2809,6 +2819,13 @@ export class PaperForgePdfView extends ItemView {
         typeof anchorClientY === "number" && Number.isFinite(anchorClientY)
           ? Math.max(scrollRect.top, Math.min(scrollRect.bottom, anchorClientY))
           : scrollRect.top + scrollRect.height / 2;
+      if (this._pagesStageEl) {
+        const sr = this._pagesStageEl.getBoundingClientRect();
+        if (sr.width > 0 && sr.height > 0) {
+          stageOriginX = Math.max(0, Math.min(sr.width, cx - sr.left));
+          stageOriginY = Math.max(0, Math.min(sr.height, cy - sr.top));
+        }
+      }
 
       let bestDist = Infinity;
       for (const pageEl of this._pageEls.values()) {
@@ -2829,7 +2846,16 @@ export class PaperForgePdfView extends ItemView {
         if (pr.width > 0 && pr.height > 0) {
           relX = Math.max(-0.5, Math.min(1.5, (cx - pr.left) / pr.width));
           relY = Math.max(-0.5, Math.min(1.5, (cy - pr.top) / pr.height));
-          return { pageEl: anchorPageEl, relX, relY, cx, cy, prevRatio };
+          return {
+            pageEl: anchorPageEl,
+            relX,
+            relY,
+            cx,
+            cy,
+            prevRatio,
+            stageOriginX,
+            stageOriginY,
+          };
         }
       }
     }
@@ -2842,6 +2868,8 @@ export class PaperForgePdfView extends ItemView {
       cx: 0,
       cy: 0,
       prevRatio,
+      stageOriginX,
+      stageOriginY,
     };
   }
 
@@ -2872,6 +2900,13 @@ export class PaperForgePdfView extends ItemView {
         if (oldCanvas) {
           oldCanvas.style.width = targetW;
           oldCanvas.style.height = targetH;
+        }
+        const transCanvas = pageEl.querySelector(
+          ".pf-trans-pdf-canvas"
+        ) as HTMLCanvasElement | null;
+        if (transCanvas) {
+          transCanvas.style.removeProperty("width");
+          transCanvas.style.removeProperty("height");
         }
       }
 
@@ -2931,22 +2966,14 @@ export class PaperForgePdfView extends ItemView {
     if (debounced && this._pagesStageEl) {
       const ratio =
         this._committedScale > 0 ? this._scale / this._committedScale : 1;
-      const stageRect = this._pagesStageEl.getBoundingClientRect();
-      const scrollEl = this._scrollEl;
-      if (stageRect.width > 0 && stageRect.height > 0 && scrollEl) {
-        const sr = scrollEl.getBoundingClientRect();
-        const cx =
-          typeof anchorClientX === "number" && Number.isFinite(anchorClientX)
-            ? anchorClientX
-            : sr.left + sr.width / 2;
-        const cy =
-          typeof anchorClientY === "number" && Number.isFinite(anchorClientY)
-            ? anchorClientY
-            : sr.top + sr.height / 2;
-        const ox = Math.max(0, cx - stageRect.left);
-        const oy = Math.max(0, cy - stageRect.top);
+      const anchor = this._zoomBurstAnchor;
+      if (
+        anchor &&
+        typeof anchor.stageOriginX === "number" &&
+        typeof anchor.stageOriginY === "number"
+      ) {
         this._pagesStageEl.classList.remove("pf-zoom-origin-top");
-        this._pagesStageEl.style.transformOrigin = `${Math.round(ox)}px ${Math.round(oy)}px`;
+        this._pagesStageEl.style.transformOrigin = `${Math.round(anchor.stageOriginX)}px ${Math.round(anchor.stageOriginY)}px`;
       } else {
         this._pagesStageEl.style.removeProperty("transform-origin");
         this._pagesStageEl.classList.add("pf-zoom-origin-top");
@@ -3847,6 +3874,7 @@ export class PaperForgePdfView extends ItemView {
     const primary = this._updateVisiblePageState();
     this._scheduleVisibleRender(true);
     this._evictDistantCanvases(primary);
+    this._liveTrans.setScale(this._scale, [primary]);
   }
 
   private _syncZoomAndRerender(): void {
