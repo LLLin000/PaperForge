@@ -19,7 +19,8 @@ use crate::platform::atomic_write_bytes;
 use crate::query_ops::resolve_engine_dir;
 use paperforge_reconstruct::model::SectionNode;
 use paperforge_reconstruct::{
-    emit_html_with_layout, emit_jats_xml, load_and_reconstruct, DocumentIr, HtmlLayout, LoadOptions,
+    emit_html_with_options, emit_jats_xml, reconstruct_auto, select_best_source, DocumentIr,
+    HtmlLayout, LoadOptions, SourceCandidates, SourceKind,
 };
 use paperforge_zotero::discover::{
     detect_zotero_location, read_zotero_base_attachment_path, ZoteroLocationStatus,
@@ -29,11 +30,10 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const RECONSTRUCT_CACHE_SCHEMA_VERSION: u32 = 1;
+const RECONSTRUCT_CACHE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttachmentKind {
@@ -43,7 +43,6 @@ enum AttachmentKind {
 
 #[derive(Clone, Debug)]
 struct DiscoveredSources {
-    paper_key: String,
     bundle_dir: Option<PathBuf>,
     translation_cache_path: Option<PathBuf>,
     xml_paths: Vec<PathBuf>,
@@ -57,7 +56,9 @@ struct DiscoveredSources {
 struct RouteSelection {
     preferred_source: Option<&'static str>,
     reason: String,
+    chosen_path: Option<PathBuf>,
     chosen_xml: Option<PathBuf>,
+    rejected_candidates: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,26 +193,6 @@ fn html_sort_rank(path: &Path) -> (u8, String) {
         2
     };
     (rank, path_to_display_string(path))
-}
-
-fn looks_like_jats_xml(path: &Path) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut buf = [0u8; 16384];
-    let Ok(n) = file.read(&mut buf) else {
-        return false;
-    };
-    if n == 0 {
-        return false;
-    }
-    let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-    head.contains("<article")
-        || head.contains("<article-title")
-        || head.contains("<jats:")
-        || head.contains("<front")
-        || head.contains("jats.nlm.nih.gov")
-        || head.contains("archiving and interchange tag library")
 }
 
 fn safe_join_rel(base: &Path, rel: &str) -> Option<PathBuf> {
@@ -614,7 +595,6 @@ fn discover_sources(
     let jats_cache = reconstruct_dir.join("article.jats.xml");
 
     DiscoveredSources {
-        paper_key: paper_key.to_string(),
         bundle_dir,
         translation_cache_path,
         xml_paths,
@@ -625,82 +605,61 @@ fn discover_sources(
     }
 }
 
-/// Select the preferred reconstruction source in canonical fidelity priority
-/// (`jats_xml > clean_html > pfocr_bundle`).
-///
-/// NOTE: Once `paperforge-reconstruct` exports `SourceCandidates` +
-/// `select_best_source`, this function can delegate directly to
-/// `paperforge_reconstruct::select_best_source`.
-fn select_preferred_source(discovered: &DiscoveredSources) -> RouteSelection {
-    if let Some(jats) = discovered.xml_paths.iter().find(|p| looks_like_jats_xml(p)) {
-        return RouteSelection {
-            preferred_source: Some("jats_xml"),
-            reason: format!(
-                "Found JATS XML attachment ({})",
-                path_to_display_string(jats)
-            ),
-            chosen_xml: Some(jats.clone()),
-        };
-    }
-    if let Some(html) = discovered.html_paths.first() {
-        return RouteSelection {
-            preferred_source: Some("clean_html"),
-            reason: format!("Found HTML attachment ({})", path_to_display_string(html)),
-            chosen_xml: None,
-        };
-    }
-    if let Some(ref bdir) = discovered.bundle_dir {
-        return RouteSelection {
-            preferred_source: Some("pfocr_bundle"),
-            reason: format!("Using OCR bundle ({})", path_to_display_string(bdir)),
-            chosen_xml: None,
-        };
-    }
-    RouteSelection {
-        preferred_source: None,
-        reason: "No JATS XML, HTML attachment, or .pfocr-bundle found for paper".to_string(),
-        chosen_xml: None,
+fn to_source_candidates(discovered: &DiscoveredSources) -> SourceCandidates {
+    SourceCandidates {
+        xml_paths: discovered.xml_paths.clone(),
+        html_paths: discovered.html_paths.clone(),
+        bundle_dir: discovered.bundle_dir.clone(),
     }
 }
 
-/// Reconstruct a canonical `DocumentIr` from discovered sources.
-///
-/// NOTE: Once `paperforge-reconstruct` exports `reconstruct_auto(&SourceCandidates, &LoadOptions)`,
-/// replace the body below with `paperforge_reconstruct::reconstruct_auto` so standalone
-/// JATS XML and clean HTML inputs reconstruct without requiring a `.pfocr-bundle`.
+/// Select the preferred reconstruction source in canonical fidelity priority
+/// (`jats_xml > clean_html > pfocr_bundle`) via `paperforge_reconstruct::select_best_source`.
+/// Noisy Zotero web snapshots / paywalls are rejected by the HTML quality gate and fall back
+/// cleanly to `.pfocr-bundle`.
+fn select_preferred_source(discovered: &DiscoveredSources) -> RouteSelection {
+    let candidates = to_source_candidates(discovered);
+    match select_best_source(&candidates) {
+        Ok(decision) => {
+            let chosen_xml = if decision.kind == SourceKind::JatsXml {
+                Some(decision.chosen_path.clone())
+            } else {
+                None
+            };
+            let rejected_candidates = decision
+                .rejected_candidates
+                .into_iter()
+                .map(|(p, why)| (path_to_display_string(&p), why))
+                .collect();
+            RouteSelection {
+                preferred_source: Some(decision.kind.as_str()),
+                reason: decision.reason,
+                chosen_path: Some(decision.chosen_path),
+                chosen_xml,
+                rejected_candidates,
+            }
+        }
+        Err(why) => RouteSelection {
+            preferred_source: None,
+            reason: why,
+            chosen_path: None,
+            chosen_xml: None,
+            rejected_candidates: Vec::new(),
+        },
+    }
+}
+
+/// Reconstruct a canonical `DocumentIr` from discovered sources using
+/// `paperforge_reconstruct::reconstruct_auto` (`JatsXml > CleanHtml > PfocrBundle`).
+/// Standalone JATS XML and clean academic HTML papers reconstruct directly without
+/// requiring a `.pfocr-bundle`.
 fn reconstruct_document_from_discovered(
     discovered: &DiscoveredSources,
-    route: &RouteSelection,
     opts: &LoadOptions,
 ) -> Result<(DocumentIr, &'static str, String), String> {
-    if let Some(ref bdir) = discovered.bundle_dir {
-        let mut load_opts = opts.clone();
-        if load_opts.pmc_xml_path.is_none() {
-            load_opts.pmc_xml_path = route.chosen_xml.clone();
-        }
-        let doc = load_and_reconstruct(bdir, &load_opts)?;
-        let reason = if load_opts.pmc_xml_path.is_some() {
-            "Reconstructed from .pfocr-bundle enriched with JATS XML metadata".to_string()
-        } else {
-            format!(
-                "Reconstructed from .pfocr-bundle ({})",
-                path_to_display_string(bdir)
-            )
-        };
-        return Ok((doc, "pfocr_bundle", reason));
-    }
-
-    if let Some(pref) = route.preferred_source {
-        return Err(format!(
-            "Found {pref} source ({}) but no .pfocr-bundle is available yet for this paper",
-            route.reason
-        ));
-    }
-
-    Err(format!(
-        "No reconstructable source (.pfocr-bundle, JATS XML, or HTML) found for '{}'",
-        discovered.paper_key
-    ))
+    let candidates = to_source_candidates(discovered);
+    let (doc, decision) = reconstruct_auto(&candidates, opts)?;
+    Ok((doc, decision.kind.as_str(), decision.reason))
 }
 
 fn file_stat_fingerprint(path: &Path) -> String {
@@ -719,26 +678,40 @@ fn file_stat_fingerprint(path: &Path) -> String {
 }
 
 fn compute_source_fingerprint(discovered: &DiscoveredSources, route: &RouteSelection) -> String {
-    let mut parts = Vec::new();
-    if let Some(ref bdir) = discovered.bundle_dir {
-        parts.push(file_stat_fingerprint(
-            &bdir.join("derived").join("resolved_document.json"),
-        ));
-        let ev = file_stat_fingerprint(&bdir.join("evidence").join("document_evidence.json"));
-        if !ev.is_empty() {
-            parts.push(ev);
+    let mut parts = vec![format!(
+        "tier:{}",
+        route.preferred_source.unwrap_or("none")
+    )];
+    if let Some(ref chosen) = route.chosen_path {
+        let cf = file_stat_fingerprint(chosen);
+        if !cf.is_empty() {
+            parts.push(cf);
         }
-        let fig = file_stat_fingerprint(&bdir.join("derived").join("figure_inventory.json"));
-        if !fig.is_empty() {
-            parts.push(fig);
-        }
-        let tbl = file_stat_fingerprint(&bdir.join("derived").join("table_inventory.json"));
-        if !tbl.is_empty() {
-            parts.push(tbl);
+    }
+    if route.preferred_source == Some("pfocr_bundle") {
+        if let Some(ref bdir) = discovered.bundle_dir {
+            parts.push(file_stat_fingerprint(
+                &bdir.join("derived").join("resolved_document.json"),
+            ));
+            let ev = file_stat_fingerprint(&bdir.join("evidence").join("document_evidence.json"));
+            if !ev.is_empty() {
+                parts.push(ev);
+            }
+            let fig = file_stat_fingerprint(&bdir.join("derived").join("figure_inventory.json"));
+            if !fig.is_empty() {
+                parts.push(fig);
+            }
+            let tbl = file_stat_fingerprint(&bdir.join("derived").join("table_inventory.json"));
+            if !tbl.is_empty() {
+                parts.push(tbl);
+            }
         }
     }
     if let Some(ref xml) = route.chosen_xml {
-        parts.push(file_stat_fingerprint(xml));
+        let xf = file_stat_fingerprint(xml);
+        if !xf.is_empty() && !parts.contains(&xf) {
+            parts.push(xf);
+        }
     }
     parts.join(";")
 }
@@ -758,28 +731,6 @@ fn compute_translation_fingerprint(discovered: &DiscoveredSources) -> String {
         }
     }
     parts.join(";")
-}
-
-/// Ensure `<html ...>` carries `data-embed="obsidian"` when embedded inside Obsidian's
-/// sandboxed iframe so standalone floating bars stay hidden.
-fn apply_embed_attr(html: String, embed: bool) -> String {
-    if !embed {
-        return html;
-    }
-    if let Some(start) = html.find("<html ") {
-        if let Some(rel_end) = html[start..].find('>') {
-            let tag = &html[start..start + rel_end];
-            if tag.contains("data-embed=") {
-                return html;
-            }
-            let mut out = String::with_capacity(html.len() + 24);
-            out.push_str(&html[..start + 6]);
-            out.push_str("data-embed=\"obsidian\" ");
-            out.push_str(&html[start + 6..]);
-            return out;
-        }
-    }
-    html
 }
 
 fn flatten_sections(sections: &[SectionNode], out: &mut Vec<Value>) {
@@ -917,6 +868,11 @@ pub fn reconstruct_status(params: &Value) -> Value {
             "cached_jats_path": discovered.cached_jats_path.as_deref().map(path_to_display_string),
             "xml_paths": xml_paths,
             "html_paths": html_paths,
+            "rejected_candidates": route
+                .rejected_candidates
+                .iter()
+                .map(|(path, why)| json!({ "path": path, "reason": why }))
+                .collect::<Vec<_>>(),
             "reason": route.reason,
         }),
     )
@@ -1042,10 +998,11 @@ pub fn reconstruct_render(params: &Value) -> Value {
         pmc_xml_path: route.chosen_xml.clone(),
         target_lang: Some(target_lang.to_string()),
         layout,
+        embed_obsidian: embed,
     };
 
     let (doc, source_kind, route_reason) =
-        match reconstruct_document_from_discovered(&discovered, &route, &opts) {
+        match reconstruct_document_from_discovered(&discovered, &opts) {
             Ok(res) => res,
             Err(msg) => {
                 return pf_err(
@@ -1062,7 +1019,7 @@ pub fn reconstruct_render(params: &Value) -> Value {
             }
         };
 
-    let html = apply_embed_attr(emit_html_with_layout(&doc, layout), embed);
+    let html = emit_html_with_options(&doc, layout, embed);
     let jats_xml = emit_jats_xml(&doc);
     let ir_json = match serde_json::to_vec_pretty(&doc) {
         Ok(b) => b,
@@ -1316,7 +1273,8 @@ mod tests {
         assert_eq!(d1["has_translation"], true);
 
         let html = d1["html"].as_str().expect("html string");
-        assert!(html.contains("<html data-embed=\"obsidian\" "));
+        assert!(html.contains("data-embed=\"obsidian\""));
+        assert!(html.contains("pf:set-layout"));
         assert!(html.contains("基于 MRI 的早期复发风险评分系统"));
         assert!(html.contains("1.03 (1.00, 1.07)"));
 
@@ -1379,10 +1337,13 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("data-layout=\"journal\""));
-        assert!(!journal["data"]["html"]
+        let html_tag_line = journal["data"]["html"]
             .as_str()
             .unwrap()
-            .contains("<html data-embed=\"obsidian\""));
+            .lines()
+            .find(|l| l.starts_with("<html"))
+            .unwrap_or("");
+        assert!(!html_tag_line.contains("data-embed=\"obsidian\""));
 
         let _ = fs::remove_dir_all(&vault);
     }
@@ -1456,6 +1417,164 @@ mod tests {
         }));
         assert_eq!(bad_layout["ok"], false);
         assert_eq!(bad_layout["error"]["code"], "VALIDATION_ERROR");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn reconstruct_standalone_jats_xml_without_ocr_bundle() {
+        let vault = make_temp_vault("standalone_jats");
+        let zot_dir = vault.join(".paperforge").join("Zotero");
+        let att_xml_dir = zot_dir.join("storage").join("JATS0001");
+        fs::create_dir_all(&att_xml_dir).unwrap();
+
+        let jats_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<article article-type="research-article">
+  <front>
+    <journal-meta><journal-title-group><journal-title>Radiology</journal-title></journal-title-group></journal-meta>
+    <article-meta>
+      <article-id pub-id-type="doi">10.1148/radiol.20260001</article-id>
+      <title-group><article-title>Native JATS Reconstruction Test Study</article-title></title-group>
+      <contrib-group>
+        <contrib contrib-type="author"><name><surname>Lin</surname><given-names>Wei</given-names></name></contrib>
+      </contrib-group>
+      <pub-date pub-type="epub"><year>2026</year></pub-date>
+      <abstract>
+        <sec><title>Purpose</title><p>To verify native JATS XML reconstruction without OCR.</p></sec>
+      </abstract>
+    </article-meta>
+  </front>
+  <body>
+    <sec id="s1">
+      <title>Methods</title>
+      <p>Patients underwent standardized multiparametric MRI scanning across three centers.</p>
+      <table-wrap id="t1">
+        <label>Table 1</label>
+        <caption><p>Cohort Demographics</p></caption>
+        <table>
+          <thead><tr><th>Group</th><th>N</th><th>Age</th></tr></thead>
+          <tbody><tr><td>Training</td><td>204</td><td>59.0</td></tr></tbody>
+        </table>
+      </table-wrap>
+    </sec>
+  </body>
+</article>"#;
+        fs::write(att_xml_dir.join("article.nxml"), jats_xml).unwrap();
+
+        let conn = Connection::open(zot_dir.join("zotero.sqlite")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE items (itemID INTEGER PRIMARY KEY, key TEXT NOT NULL);
+             CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+             CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, linkMode INTEGER, contentType TEXT, path TEXT);
+             INSERT INTO items VALUES (1, 'XMLONLY1'), (2, 'JATS0001');
+             INSERT INTO itemAttachments VALUES (2, 1, 0, 'application/xml', 'storage:article.nxml');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let st = reconstruct_status(&json!({
+            "vault": vault.to_string_lossy(),
+            "paper_key": "XMLONLY1",
+            "zotero_data_dir": zot_dir.to_string_lossy()
+        }));
+        assert_eq!(st["ok"], true, "st={st}");
+        assert_eq!(st["data"]["available"], true);
+        assert_eq!(st["data"]["preferred_source"], "jats_xml");
+        assert_eq!(st["data"]["has_bundle"], false);
+
+        let rendered = reconstruct_render(&json!({
+            "vault": vault.to_string_lossy(),
+            "paper_key": "XMLONLY1",
+            "layout": "zen",
+            "embed": true,
+            "zotero_data_dir": zot_dir.to_string_lossy()
+        }));
+        assert_eq!(rendered["ok"], true, "rendered={rendered}");
+        assert_eq!(rendered["data"]["source_kind"], "jats_xml");
+        assert_eq!(rendered["data"]["cached"], false);
+        let html = rendered["data"]["html"].as_str().unwrap();
+        assert!(html.contains("data-embed=\"obsidian\""));
+        assert!(html.contains("Native JATS Reconstruction Test Study"));
+        assert!(html.contains("Cohort Demographics"));
+        assert_eq!(rendered["data"]["tables"].as_array().unwrap().len(), 1);
+
+        // Second call must hit cache cleanly
+        let hit = reconstruct_render(&json!({
+            "vault": vault.to_string_lossy(),
+            "paper_key": "XMLONLY1",
+            "layout": "zen",
+            "embed": true,
+            "zotero_data_dir": zot_dir.to_string_lossy()
+        }));
+        assert_eq!(hit["ok"], true);
+        assert_eq!(hit["data"]["cached"], true);
+        assert_eq!(hit["data"]["source_kind"], "jats_xml");
+
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn reconstruct_rejects_noisy_zotero_snapshot_and_falls_back_to_ocr_bundle() {
+        let vault = make_temp_vault("snapshot_fallback");
+        let zot_dir = vault.join(".paperforge").join("Zotero");
+        let att_html_dir = zot_dir.join("storage").join("SNAP0001");
+        fs::create_dir_all(&att_html_dir).unwrap();
+
+        let noisy_snapshot = r#"<!DOCTYPE html>
+<html><head><title>Sign in - Publisher</title></head>
+<body>
+  <nav><a href="/home">Home</a><a href="/login">Sign in</a><a href="/subscribe">Subscribe</a></nav>
+  <div class="cookie-banner">We use cookies to improve your experience. Accept all cookies.</div>
+  <main><h1>Access through your institution</h1><p>Purchase PDF or sign in to view full text.</p></main>
+</body></html>"#;
+        fs::write(att_html_dir.join("snapshot.html"), noisy_snapshot).unwrap();
+
+        let conn = Connection::open(zot_dir.join("zotero.sqlite")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE items (itemID INTEGER PRIMARY KEY, key TEXT NOT NULL);
+             CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+             CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INTEGER, linkMode INTEGER, contentType TEXT, path TEXT);
+             INSERT INTO items VALUES (1, 'SNAPFALL'), (2, 'SNAP0001');
+             INSERT INTO itemAttachments VALUES (2, 1, 0, 'text/html', 'storage:snapshot.html');",
+        )
+        .unwrap();
+        drop(conn);
+
+        seed_synthetic_bundle(&vault, "SNAPFALL", true);
+
+        let st = reconstruct_status(&json!({
+            "vault": vault.to_string_lossy(),
+            "paper_key": "SNAPFALL",
+            "zotero_data_dir": zot_dir.to_string_lossy()
+        }));
+        assert_eq!(st["ok"], true, "st={st}");
+        assert_eq!(st["data"]["available"], true);
+        assert_eq!(st["data"]["preferred_source"], "pfocr_bundle");
+        assert_eq!(st["data"]["has_html"], true);
+        assert_eq!(st["data"]["has_bundle"], true);
+        assert!(
+            !st["data"]["rejected_candidates"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "noisy snapshot must be listed in rejected_candidates: {st}"
+        );
+
+        let rendered = reconstruct_render(&json!({
+            "vault": vault.to_string_lossy(),
+            "paper_key": "SNAPFALL",
+            "layout": "zen",
+            "embed": true,
+            "zotero_data_dir": zot_dir.to_string_lossy()
+        }));
+        assert_eq!(rendered["ok"], true, "rendered={rendered}");
+        assert_eq!(rendered["data"]["source_kind"], "pfocr_bundle");
+        assert!(rendered["data"]["html"]
+            .as_str()
+            .unwrap()
+            .contains("基于 MRI 的早期复发风险评分系统"));
 
         let _ = fs::remove_dir_all(&vault);
     }

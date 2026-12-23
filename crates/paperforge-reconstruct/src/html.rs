@@ -830,6 +830,11 @@ html[data-mode="en"] .pf-sec-title .pf-en {
 
 /* === Publication-Grade Academic Three-Line Tables (三线表, Zero Heavy Cards) === */
 .pf-table-wrap { margin: 30px 0; }
+@container pf-reader (inline-size >= 760px) {
+  html[data-layout="zen"] .pf-table-wrap {
+    margin-inline: -36px;
+  }
+}
 .pf-table-cap {
   display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
   margin-bottom: 8px;
@@ -856,16 +861,16 @@ html[data-mode="en"] .pf-sec-title .pf-en {
 }
 .pf-table {
   width: 100%; border-collapse: separate; border-spacing: 0;
-  font-family: var(--sans); font-size: 12.5px; font-variant-numeric: tabular-nums;
+  font-family: var(--sans); font-size: 12px; font-variant-numeric: tabular-nums;
 }
 .pf-table thead th {
   background: var(--bg); color: var(--ink);
   border-bottom: 1px solid var(--rule-strong);
-  padding: 7px 9px; text-align: left; font-weight: 650; white-space: nowrap;
+  padding: 6.5px 7px; text-align: left; font-weight: 650; line-height: 1.32;
 }
 .pf-table thead th .pf-en { display: block; font-size: 10.5px; font-weight: 400; color: var(--ink-muted); }
 .pf-table tbody th, .pf-table tbody td {
-  padding: 6px 9px; border-bottom: 1px solid color-mix(in srgb, var(--hairline) 75%, transparent);
+  padding: 5.5px 7px; border-bottom: 1px solid color-mix(in srgb, var(--hairline) 75%, transparent);
   vertical-align: top; text-align: left; font-weight: 400;
 }
 .pf-table tbody tr:last-child th,
@@ -957,9 +962,10 @@ html[data-layout="journal"] .pf-article { max-width: 1060px; }
 .pf-hl-mark[data-hl-color="pink"] { background: light-dark(rgba(249, 168, 212, 0.45), rgba(236, 72, 153, 0.30)); }
 .pf-hl-mark[data-hl-color="purple"] { background: light-dark(rgba(216, 180, 254, 0.45), rgba(168, 85, 247, 0.32)); }
 .pf-scroll-flash {
-  outline: 2px solid var(--accent);
-  outline-offset: 4px;
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
   border-radius: 4px;
+  padding-inline: 8px;
 }
 </style>
 "#;
@@ -1086,8 +1092,11 @@ const HTML_JS: &str = r#"<script>
     }
     if (!target) return;
     target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    target.classList.add('pf-scroll-flash');
-    setTimeout(() => target.classList.remove('pf-scroll-flash'), 1200);
+    const flashEl = target.matches('section')
+      ? (target.querySelector(':scope > h2, :scope > h3, :scope > h4') || target)
+      : target;
+    flashEl.classList.add('pf-scroll-flash');
+    setTimeout(() => flashEl.classList.remove('pf-scroll-flash'), 1200);
   }
 
   // Layout switcher (`zen` | `journal`)
