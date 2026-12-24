@@ -1205,5 +1205,179 @@ describe("PaperForge permanent cross-layer release invariants", () => {
         /\.pf-orb-drawer\.pf-orb-queue-drawer\s+button\.pf-act-row-btn[^{]*\{[^}]*height:\s*24px;[^}]*padding:\s*0\s+10px;[^}]*box-shadow:\s*none;/
       );
     });
+
+    it("floating orb follows the visible main panel (rootSplit) instead of lagging focus or sidebar clicks", () => {
+      const rootSplit = { id: "root" };
+      const rightSplit = { id: "right" };
+      const tabGroup: { children: unknown[]; currentTab: number } = {
+        children: [],
+        currentTab: 0,
+      };
+      const baseFile = { path: "Literature Hub.base", extension: "base" };
+      const baseLeaf = {
+        parent: tabGroup,
+        getRoot: () => rootSplit,
+        view: {
+          getViewType: () => "bases",
+          file: baseFile,
+        },
+      };
+      const fakePdfView = {
+        getViewType: () => "paperforge-pdf-view",
+        getState: () => ({ paperKey: "P_PDF_1" }),
+        getPaperInfo: () => ({ key: "P_PDF_1", title: "Radiology MRI" }),
+        getReadingTheme: () => "paper" as const,
+        getFitWidth: () => true,
+        getScale: () => 1.2,
+        setReadingTheme: vi.fn(),
+        setFitWidth: vi.fn(),
+        resetZoom: vi.fn(),
+        openCompanionNote: vi.fn(),
+        getTranslationSnapshot: () => ({
+          mode: "original" as const,
+          status: "done" as const,
+          pageCount: 6,
+          hasApiKey: true,
+          hasTransBin: true,
+          targetLang: "zh",
+          setMode: vi.fn(),
+          startTranslate: vi.fn(),
+          cancelTranslate: vi.fn(),
+          setTargetLang: vi.fn(),
+          openSettings: vi.fn(),
+        }),
+      };
+      const pdfLeaf: {
+        parent: { children: unknown[]; currentTab: number } | null;
+        getRoot: () => unknown;
+        view: typeof fakePdfView;
+      } = {
+        parent: tabGroup,
+        getRoot: () => rootSplit,
+        view: fakePdfView,
+      };
+      const emptyLeaf = {
+        parent: tabGroup,
+        getRoot: () => rootSplit,
+        view: { getViewType: () => "empty" },
+      };
+      const sidebarLeaf = {
+        parent: { children: [] as unknown[], currentTab: 0 },
+        getRoot: () => rightSplit,
+        view: { getViewType: () => "paperforge-status-view" },
+      };
+      sidebarLeaf.parent.children = [sidebarLeaf];
+      tabGroup.children = [baseLeaf, pdfLeaf, emptyLeaf];
+
+      const wsListeners = new Map<
+        string,
+        Array<(...args: unknown[]) => void>
+      >();
+      const ws = {
+        rootSplit,
+        rightSplit,
+        leftSplit: { id: "left" },
+        activeLeaf: baseLeaf as unknown,
+        getActiveViewOfType: () => null, // focus hasn't entered PDF yet!
+        getActiveFile: () => baseFile, // Obsidian keeps stale last FileView (.base)!
+        getMostRecentLeaf: (root?: unknown) =>
+          root === rootSplit
+            ? (tabGroup.children[tabGroup.currentTab] ?? null)
+            : ws.activeLeaf,
+        iterateRootLeaves: (cb: (leaf: unknown) => void) => {
+          for (const child of tabGroup.children) cb(child);
+        },
+        on: (name: string, cb: (...args: unknown[]) => void) => {
+          const list = wsListeners.get(name) ?? [];
+          list.push(cb);
+          wsListeners.set(name, list);
+          return { name, cb };
+        },
+      };
+      const emit = (name: string, ...args: unknown[]) => {
+        for (const cb of wsListeners.get(name) ?? []) cb(...args);
+      };
+
+      const plugin = Object.create(PaperForgePlugin.prototype) as InstanceType<
+        typeof PaperForgePlugin
+      > & {
+        _mountFloatingOrb: () => void;
+        _syncFloatingOrb: (t?: unknown, a?: unknown, leaf?: unknown) => void;
+        _getOrbContextMode: (leaf?: unknown) => string;
+        _buildOrbToolboxBridge: () => {
+          getReaderAppearance: () => unknown;
+          getActivePaper: () => { key: string } | null;
+        };
+        _floatingOrb: PaperForgeFloatingOrb | null;
+        _lastOrbPanelLeaf: unknown;
+        _baseSnapshotCache: { rows: Record<string, unknown> } | null;
+        _recentDaemonNotices: unknown[];
+        _daemonJobs: Map<string, unknown>;
+      };
+      plugin.settings = {
+        ...DEFAULT_SETTINGS,
+        language: "zh",
+      } as PaperForgeSettings;
+      plugin._floatingOrb = null;
+      plugin._lastOrbPanelLeaf = null;
+      plugin._baseSnapshotCache = { rows: {} };
+      plugin._recentDaemonNotices = [];
+      plugin._daemonJobs = new Map();
+      plugin.app = {
+        workspace: ws,
+        vault: { getAbstractFileByPath: () => null },
+        metadataCache: { getFileCache: () => undefined },
+        keymap: null,
+      } as never;
+      (
+        plugin as unknown as { registerEvent: (ref: unknown) => void }
+      ).registerEvent = vi.fn();
+      (plugin as unknown as { getClient: () => unknown }).getClient =
+        () => ({});
+
+      plugin._mountFloatingOrb();
+      const orb = plugin._floatingOrb!;
+      expect(orb).not.toBeNull();
+      try {
+        // 1. Starts on Library Base
+        expect(orb.getContextMode()).toBe("library");
+
+        // 2. User opens PDF from Library Base: PDF tab becomes active foreground tab,
+        //    EVEN THOUGH ws.activeLeaf still lags on background baseLeaf,
+        //    ws.getActiveFile() still returns Literature Hub.base,
+        //    and ws.getActiveViewOfType(PaperForgePdfView) returns null!
+        tabGroup.currentTab = 1;
+        emit("layout-change");
+        expect(orb.getContextMode()).toBe("pdf");
+        const bridge = plugin._buildOrbToolboxBridge();
+        expect(bridge.getReaderAppearance()).not.toBeNull();
+        expect(bridge.getActivePaper()?.key).toBe("P_PDF_1");
+
+        // 3. User clicks the Right Companion Sidebar while reading PDF -> stays "pdf"
+        ws.activeLeaf = sidebarLeaf;
+        emit("active-leaf-change", sidebarLeaf);
+        expect(orb.getContextMode()).toBe("pdf");
+
+        // 4. User switches to an empty tab while ws.getActiveFile() is still Literature Hub.base
+        tabGroup.currentTab = 2;
+        ws.activeLeaf = emptyLeaf;
+        emit("active-leaf-change", emptyLeaf);
+        expect(orb.getContextMode()).toBe("writing");
+
+        // 5. User switches back to PDF, then closes the PDF tab exposing Library Base underneath
+        tabGroup.currentTab = 1;
+        ws.activeLeaf = pdfLeaf;
+        emit("active-leaf-change", pdfLeaf);
+        expect(orb.getContextMode()).toBe("pdf");
+
+        pdfLeaf.parent = null;
+        tabGroup.children = [baseLeaf, emptyLeaf];
+        tabGroup.currentTab = 0;
+        emit("layout-change");
+        expect(orb.getContextMode()).toBe("library");
+      } finally {
+        orb.destroy();
+      }
+    });
   });
 });

@@ -666,6 +666,11 @@ export interface NativeTransRenderDto {
   cache_bytes?: number;
   elapsed_ms?: number;
   source?: string;
+  cache_incomplete?: boolean;
+  missing_units?: number;
+  tasks_hit?: number;
+  tasks_total?: number;
+  warning?: string;
 }
 
 export type ReconstructLayoutMode = "zen" | "journal";
@@ -6393,6 +6398,13 @@ export class PaperForgeClient {
       cache_bytes: d.cache_bytes as number | undefined,
       elapsed_ms: d.elapsed_ms as number | undefined,
       source: d.source as string | undefined,
+      cache_incomplete: d.cache_incomplete === true,
+      missing_units:
+        typeof d.missing_units === "number" ? d.missing_units : undefined,
+      tasks_hit: typeof d.tasks_hit === "number" ? d.tasks_hit : undefined,
+      tasks_total:
+        typeof d.tasks_total === "number" ? d.tasks_total : undefined,
+      warning: typeof d.warning === "string" ? d.warning : undefined,
     };
   }
 

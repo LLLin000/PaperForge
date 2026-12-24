@@ -119,6 +119,9 @@ export interface TransPaperStatusLike {
   progress_pct?: number;
   stage?: string;
   error?: string;
+  missing_units?: number;
+  tasks_hit?: number;
+  tasks_total?: number;
 }
 
 export interface TransPdfClient {
@@ -152,6 +155,10 @@ export interface TransPdfClient {
     cache_bytes?: number;
     elapsed_ms?: number;
     source?: string;
+    cache_incomplete?: boolean;
+    missing_units?: number;
+    tasks_hit?: number;
+    tasks_total?: number;
   } | null>;
   daemonCancelJob?: (
     jobId: string
@@ -183,7 +190,7 @@ export interface PdfLiveTranslationOptions {
   }) => void;
 }
 
-const DEFAULT_MAX_CANVAS_PIXELS = 4_096 * 4_096;
+const DEFAULT_MAX_CANVAS_PIXELS = 3_600_000;
 
 interface CachedTransDocEntry {
   pdfPath: string;
@@ -293,11 +300,21 @@ export function buildTransConfirmModel(
       msg: z ? "尚未配置翻译服务密钥" : "API key missing",
       actions: [t, s],
     };
-  if (st.status === "stale")
+  if (st.status === "stale") {
+    const mu = st.missing_units ?? 0;
+    const msg =
+      mu > 0
+        ? z
+          ? `译文缓存不完整（命中 ${st.tasks_hit ?? 0}/${st.tasks_total ?? 0}，缺 ${mu} 段），请重新翻译补全`
+          : `Incomplete cache (${st.tasks_hit ?? 0}/${st.tasks_total ?? 0}, ${mu} missing) — re-translate`
+        : z
+          ? "原 PDF 已更新，译文缓存已过期"
+          : "Cache stale";
     return {
-      msg: z ? "原 PDF 已更新，译文缓存已过期" : "Cache stale",
+      msg,
       actions: [a("force", "重新翻译", "Re-translate", true), s],
     };
+  }
   if (st.status === "failed")
     return {
       msg: `${z ? "上次翻译失败：" : "Failed: "}${st.error || (z ? "未知错误" : "Unknown")}`,
@@ -362,6 +379,12 @@ export async function loadTransPdfDocument(opts: {
     getDocument: (src: { data: Uint8Array }) => { promise: Promise<unknown> };
   } | null>;
   adapter?: { readBinary?: (p: string) => Promise<ArrayBuffer> };
+  onRenderMeta?: (meta: {
+    cacheIncomplete?: boolean;
+    missingUnits?: number;
+    tasksHit?: number;
+    tasksTotal?: number;
+  }) => void;
 }): Promise<{ pdfPath: string; doc: TransPdfDocumentLike } | null> {
   const lib = await opts.getPdfJs();
   if (!lib) return null;
@@ -373,6 +396,12 @@ export async function loadTransPdfDocument(opts: {
       targetLang: opts.targetLang,
     });
     if (r?.pdf_bytes?.byteLength) {
+      opts.onRenderMeta?.({
+        cacheIncomplete: r.cache_incomplete,
+        missingUnits: r.missing_units,
+        tasksHit: r.tasks_hit,
+        tasksTotal: r.tasks_total,
+      });
       return {
         pdfPath: `ram://${opts.paperKey}/${opts.targetLang}`,
         doc: (await lib.getDocument({ data: r.pdf_bytes })
@@ -441,6 +470,8 @@ export class PdfLiveTranslationController {
   private _sb = new Map<number, string>();
   private _ovT = new Map<number, TransPdfRenderTaskLike>();
   private _sbT = new Map<number, TransPdfRenderTaskLike>();
+  private _ovS = new Map<number, number>();
+  private _nbT: ReturnType<typeof setTimeout> | null = null;
   private _ep = 0;
 
   private _sH: (() => void) | null = null;
@@ -804,6 +835,14 @@ export class PdfLiveTranslationController {
     return this._sbW.get(pageNumber) ?? null;
   }
 
+  public hasLoadedDoc(): boolean {
+    return this._dc.has(this._cacheKey());
+  }
+
+  public cancelActiveRenders(): void {
+    this._cAll();
+  }
+
   /**
    * Called by `PaperForgePdfView` whenever a source PDF page finishes rendering
    * (or after zoom/theme changes) so its stacked translated canvas stays synced.
@@ -941,9 +980,39 @@ export class PdfLiveTranslationController {
     doc: TransPdfDocumentLike,
     visiblePages: number[]
   ): Promise<void> {
-    const targets = this._exp(visiblePages, doc.numPages);
-    for (const p of targets) {
+    const epoch = this._ep;
+    const maxP = Math.max(1, doc.numPages || 1);
+    const primary = Array.from(
+      new Set(
+        (visiblePages.length ? visiblePages : [1])
+          .filter((n) => Number.isFinite(n))
+          .map((n) => Math.max(1, Math.min(maxP, Math.round(n))))
+      )
+    );
+    for (const p of primary) {
+      if (epoch !== this._ep || this._mode !== "translated") return;
       await this._ov1(doc, p);
+    }
+    const primarySet = new Set(primary);
+    const neighbors = this._exp(primary, maxP).filter(
+      (p) => !primarySet.has(p)
+    );
+    if (
+      neighbors.length > 0 &&
+      epoch === this._ep &&
+      this._mode === "translated"
+    ) {
+      if (this._nbT) clearTimeout(this._nbT);
+      this._nbT = setTimeout(() => {
+        this._nbT = null;
+        if (epoch !== this._ep || this._mode !== "translated") return;
+        void (async () => {
+          for (const p of neighbors) {
+            if (epoch !== this._ep || this._mode !== "translated") return;
+            await this._ov1(doc, p);
+          }
+        })();
+      }, 180);
     }
   }
 
@@ -967,14 +1036,22 @@ export class PdfLiveTranslationController {
     canvas.setAttribute("data-page-number", String(pageNumber));
     canvas.style.width = cssW;
     canvas.style.height = cssH;
+    const baseCap =
+      scale >= 1.85 ? Math.min(this._maxPx, 1_600_000) : this._maxPx;
     const { dpr, pxW, pxH } = computeCanvasBacking(
       viewport,
       getDevicePixelRatio(hostEl),
-      this._maxPx
+      baseCap
     );
     canvas.width = pxW;
     canvas.height = pxH;
-    const ctx = canvas.getContext("2d");
+    const isDark = Boolean(
+      this._rootEl?.classList.contains("pf-pdf-theme-dark")
+    );
+    const ctx = canvas.getContext("2d", {
+      alpha: false,
+      willReadFrequently: isDark,
+    });
     if (ctx) {
       ctx.setTransform?.(dpr, 0, 0, dpr, 0, 0);
       const task = page.render({ canvasContext: ctx, viewport });
@@ -1012,7 +1089,17 @@ export class PdfLiveTranslationController {
     const existing = pageEl.querySelector<HTMLCanvasElement>(
       ".pf-trans-pdf-canvas"
     );
-    if (existing && this._ov.get(pageNumber) === sig) {
+    const prevScale = this._ovS.get(pageNumber) ?? 0;
+    const prevKeyOk = this._ov
+      .get(pageNumber)
+      ?.startsWith(`${this._cacheKey()}@`);
+    const reuseSharp =
+      existing &&
+      prevKeyOk &&
+      prevScale > 0 &&
+      this._scale / prevScale >= 0.72 &&
+      this._scale / prevScale <= 1.06;
+    if (existing && (this._ov.get(pageNumber) === sig || reuseSharp)) {
       existing.classList.add("is-active");
       existing.classList.remove("pf-is-hidden");
       return;
@@ -1051,6 +1138,7 @@ export class PdfLiveTranslationController {
       existing.remove();
     }
     this._ov.set(pageNumber, sig);
+    this._ovS.set(pageNumber, this._scale);
   }
 
   private _sbPageSize(pageNumber: number): { w: number; h: number } {
@@ -1117,9 +1205,39 @@ export class PdfLiveTranslationController {
     pdfDoc: TransPdfDocumentLike,
     visiblePages: number[]
   ): Promise<void> {
-    const targets = this._exp(visiblePages, pdfDoc.numPages);
-    for (const p of targets) {
+    const epoch = this._ep;
+    const maxP = Math.max(1, pdfDoc.numPages || 1);
+    const primary = Array.from(
+      new Set(
+        (visiblePages.length ? visiblePages : [1])
+          .filter((n) => Number.isFinite(n))
+          .map((n) => Math.max(1, Math.min(maxP, Math.round(n))))
+      )
+    );
+    for (const p of primary) {
+      if (epoch !== this._ep || this._mode !== "side_by_side") return;
       await this._sb1(pdfDoc, p);
+    }
+    const primarySet = new Set(primary);
+    const neighbors = this._exp(primary, maxP).filter(
+      (p) => !primarySet.has(p)
+    );
+    if (
+      neighbors.length > 0 &&
+      epoch === this._ep &&
+      this._mode === "side_by_side"
+    ) {
+      if (this._nbT) clearTimeout(this._nbT);
+      this._nbT = setTimeout(() => {
+        this._nbT = null;
+        if (epoch !== this._ep || this._mode !== "side_by_side") return;
+        void (async () => {
+          for (const p of neighbors) {
+            if (epoch !== this._ep || this._mode !== "side_by_side") return;
+            await this._sb1(pdfDoc, p);
+          }
+        })();
+      }, 180);
     }
   }
 
@@ -1307,6 +1425,10 @@ export class PdfLiveTranslationController {
   }
 
   private _cAll(): void {
+    if (this._nbT) {
+      clearTimeout(this._nbT);
+      this._nbT = null;
+    }
     for (const m of [this._ovT, this._sbT]) {
       for (const task of m.values()) task?.cancel?.();
       m.clear();
@@ -1323,6 +1445,7 @@ export class PdfLiveTranslationController {
       );
     }
     this._ov.clear();
+    this._ovS.clear();
   }
 
   private _cSb(): void {

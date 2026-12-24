@@ -278,7 +278,11 @@ pub fn cache_covers_pages(layout: &Value, requested_pages: Option<&[u64]>) -> bo
     }
 }
 
-pub fn trans_layout_cache_path(vault: &Path, paper_key: &str, target_lang: &str) -> (PathBuf, PathBuf) {
+pub fn trans_layout_cache_path(
+    vault: &Path,
+    paper_key: &str,
+    target_lang: &str,
+) -> (PathBuf, PathBuf) {
     let ocr_dir = resolve_engine_dir(vault).join("ocr").join(paper_key);
     let cache_path = ocr_dir
         .join("translations")
@@ -311,7 +315,13 @@ pub fn trans_pdf_cache_paths(
     };
 
     let mut candidates = Vec::new();
-    for p in [canonical.clone(), ocr_derived, ocr_legacy, ocr_subdir, fallback_path] {
+    for p in [
+        canonical.clone(),
+        ocr_derived,
+        ocr_legacy,
+        ocr_subdir,
+        fallback_path,
+    ] {
         if !candidates.contains(&p) {
             candidates.push(p);
         }
@@ -962,8 +972,7 @@ impl TransBridge {
                 "medium_serif"
             });
 
-        let mapped_provider =
-            map_trans_cli_provider(effective_provider, Some(effective_base_url));
+        let mapped_provider = map_trans_cli_provider(effective_provider, Some(effective_base_url));
         let keyless = is_trans_provider_keyless(effective_provider, effective_base_url);
         cmd.arg("--provider").arg(mapped_provider);
         if !effective_base_url.is_empty() {
@@ -1606,8 +1615,10 @@ impl TransBridge {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            cmd.arg("--provider")
-                .arg(map_trans_cli_provider(provider, params.get("base_url").and_then(Value::as_str)));
+            cmd.arg("--provider").arg(map_trans_cli_provider(
+                provider,
+                params.get("base_url").and_then(Value::as_str),
+            ));
         }
         if let Some(model) = params
             .get("model")
@@ -1668,6 +1679,11 @@ impl TransBridge {
 
         let pdf_len = output.stdout.len();
         let b64 = crate::pdf_render_ops::encode_base64(&output.stdout);
+        let cache_miss = parse_trans_render_cache_miss(&output.stderr);
+        let (missing_units, tasks_hit, tasks_total, warning) = match cache_miss {
+            Some((m, h, t, w)) => (m, h, t, Some(w)),
+            None => (0, 0, 0, None),
+        };
         pf_ok(
             "native.trans.render",
             json!({
@@ -1678,9 +1694,48 @@ impl TransBridge {
                 "cache_bytes": cache_bytes,
                 "elapsed_ms": started.elapsed().as_millis() as u64,
                 "source": "in_memory_render",
+                "cache_incomplete": missing_units > 0,
+                "missing_units": missing_units,
+                "tasks_hit": tasks_hit,
+                "tasks_total": tasks_total,
+                "warning": warning,
             }),
         )
     }
+}
+
+/// Parse `paperforge-trans render` stderr line:
+/// `warning: render cache missed 151 unit(s) (13/107 tasks hit); fell back to source text`
+pub(crate) fn parse_trans_render_cache_miss(stderr: &[u8]) -> Option<(u64, u64, u64, String)> {
+    let text = String::from_utf8_lossy(stderr);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(after_missed) = trimmed.split("render cache missed ").nth(1) else {
+            continue;
+        };
+        let missing_units = after_missed
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        if missing_units == 0 {
+            continue;
+        }
+        let mut tasks_hit = 0u64;
+        let mut tasks_total = 0u64;
+        for tok in after_missed.split_whitespace() {
+            let clean = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '/');
+            if let Some((h, t)) = clean.split_once('/') {
+                if let (Ok(hv), Ok(tv)) = (h.parse::<u64>(), t.parse::<u64>()) {
+                    tasks_hit = hv;
+                    tasks_total = tv;
+                    break;
+                }
+            }
+        }
+        return Some((missing_units, tasks_hit, tasks_total, trimmed.to_string()));
+    }
+    None
 }
 
 fn resolve_fetch_data_dir() -> Option<PathBuf> {
@@ -1771,7 +1826,11 @@ fn is_env_key_configured(cfg_map: &BTreeMap<String, String>, names: &[&str]) -> 
 
 fn get_env_map_or_proc(cfg_map: &BTreeMap<String, String>, names: &[&str]) -> Option<String> {
     for name in names {
-        if let Some(v) = cfg_map.get(*name).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(v) = cfg_map
+            .get(*name)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
             return Some(v.to_string());
         }
         if let Ok(v) = env::var(name) {
@@ -1865,12 +1924,7 @@ fn load_raw_school_presets(refresh: bool) -> Result<(Vec<Value>, bool), Value> {
     let list = parsed
         .as_array()
         .cloned()
-        .or_else(|| {
-            parsed
-                .get("schools")
-                .and_then(Value::as_array)
-                .cloned()
-        })
+        .or_else(|| parsed.get("schools").and_then(Value::as_array).cloned())
         .unwrap_or_default();
     {
         let mut guard = SCHOOLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2026,13 +2080,19 @@ impl FetchBridge {
                             }),
                         )
                     }
-                    None => (false, json!({ "skipped": true, "reason": "sync_not_applicable" })),
+                    None => (
+                        false,
+                        json!({ "skipped": true, "reason": "sync_not_applicable" }),
+                    ),
                 }
             } else {
                 (false, json!({ "skipped": true, "reason": "no_vault" }))
             }
         } else {
-            (false, json!({ "skipped": true, "reason": "auto_sync_disabled" }))
+            (
+                false,
+                json!({ "skipped": true, "reason": "auto_sync_disabled" }),
+            )
         };
 
         pf_ok(
@@ -2374,7 +2434,11 @@ impl FetchBridge {
             updated_keys.push("webvpn_base".into());
         }
 
-        if let Some(proxy) = params.get("network_proxy").and_then(Value::as_str).map(str::trim) {
+        if let Some(proxy) = params
+            .get("network_proxy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
             if let Err(e) = check_no_ctl("network_proxy", proxy) {
                 return e;
             }
@@ -2432,7 +2496,10 @@ impl FetchBridge {
                                 updates.push((env_key.to_string(), Some(v.to_string())));
                             }
                         }
-                        updates.push(("PAPERFORGE_FETCH_INSTITUTION_ENABLED".into(), Some("1".into())));
+                        updates.push((
+                            "PAPERFORGE_FETCH_INSTITUTION_ENABLED".into(),
+                            Some("1".into()),
+                        ));
                     }
                 }
             }
@@ -2470,7 +2537,10 @@ impl FetchBridge {
         } else if explicit_school_id.is_some_and(|s| !s.is_empty())
             || explicit_webvpn_base.is_some_and(|s| !s.is_empty())
         {
-            updates.push(("PAPERFORGE_FETCH_INSTITUTION_ENABLED".into(), Some("1".into())));
+            updates.push((
+                "PAPERFORGE_FETCH_INSTITUTION_ENABLED".into(),
+                Some("1".into()),
+            ));
         }
 
         if let Err(e) = write_config_env_updates(&env_path, &updates) {
@@ -2689,11 +2759,18 @@ fn fetch_models_http(
         }
         match req.call() {
             Ok(resp) => {
-                let text = resp
-                    .into_string()
-                    .map_err(|e| (None, redact_secret(&format!("failed to read response: {e}"), api_key)))?;
-                let payload: Value = serde_json::from_str(&text)
-                    .map_err(|e| (None, redact_secret(&format!("invalid JSON response: {e}"), api_key)))?;
+                let text = resp.into_string().map_err(|e| {
+                    (
+                        None,
+                        redact_secret(&format!("failed to read response: {e}"), api_key),
+                    )
+                })?;
+                let payload: Value = serde_json::from_str(&text).map_err(|e| {
+                    (
+                        None,
+                        redact_secret(&format!("invalid JSON response: {e}"), api_key),
+                    )
+                })?;
                 Ok(parse_model_ids_from_payload(&payload))
             }
             Err(ureq::Error::Status(code, resp)) => {
@@ -2710,9 +2787,10 @@ fn fetch_models_http(
                 };
                 Err((Some(code), msg))
             }
-            Err(ureq::Error::Transport(t)) => {
-                Err((None, redact_secret(&format!("connection failed: {t}"), api_key)))
-            }
+            Err(ureq::Error::Transport(t)) => Err((
+                None,
+                redact_secret(&format!("connection failed: {t}"), api_key),
+            )),
         }
     };
 
@@ -2843,11 +2921,7 @@ impl ProviderBridge {
                         configured
                     }
                 } else {
-                    resolve_canonical_string(
-                        vault,
-                        "trans_base_url",
-                        "https://api.deepseek.com/v1",
-                    )
+                    resolve_canonical_string(vault, "trans_base_url", "https://api.deepseek.com/v1")
                 };
                 let base_url = params
                     .get("base_url")
@@ -3389,7 +3463,10 @@ mod tests {
         assert_eq!(parsed["zotero_collection"], "CERV1234");
 
         let single = "{\"ok\":true}";
-        assert_eq!(parse_last_jsonl_object(single.as_bytes()).unwrap()["ok"], true);
+        assert_eq!(
+            parse_last_jsonl_object(single.as_bytes()).unwrap()["ok"],
+            true
+        );
 
         let non_object = "[1,2,3]\nplain log line\n";
         assert!(parse_last_jsonl_object(non_object.as_bytes()).is_none());
@@ -3419,7 +3496,10 @@ mod tests {
         fs::create_dir_all(&ocr_dir).unwrap();
         // Recompute canonical after ocr_dir exists -> <ocr_dir>/derived/translated.zh.pdf
         let (_ocr2, canonical_ocr, _cand2) = trans_pdf_cache_paths(&vault, "PDFKEY01", "zh");
-        assert_eq!(canonical_ocr, ocr_dir.join("derived").join("translated.zh.pdf"));
+        assert_eq!(
+            canonical_ocr,
+            ocr_dir.join("derived").join("translated.zh.pdf")
+        );
         assert!(canonical.ends_with("translated.zh.pdf"));
 
         // Missing cache + missing binary -> graceful TRANS_UNAVAILABLE
@@ -3453,8 +3533,7 @@ mod tests {
         let _ = fs::remove_file(&canonical_ocr);
         let legacy_path = ocr_dir.join("translated.zh.pdf");
         fs::write(&legacy_path, fake_pdf.as_bytes()).unwrap();
-        let legacy_hit =
-            TransBridge::handle_pdf(Some(&vault), &json!({ "paper_key": "PDFKEY01" }));
+        let legacy_hit = TransBridge::handle_pdf(Some(&vault), &json!({ "paper_key": "PDFKEY01" }));
         assert_eq!(legacy_hit["ok"], true, "{legacy_hit}");
         assert_eq!(legacy_hit["data"]["cached"], true);
         assert_eq!(
@@ -3622,7 +3701,11 @@ mod tests {
         #[cfg(windows)]
         {
             let fake_bin = vault.join("fake_trans_render.cmd");
-            fs::write(&fake_bin, "@echo off\r\necho %%PDF-1.4-INRAM\r\nexit /b 0\r\n").unwrap();
+            fs::write(
+                &fake_bin,
+                "@echo off\r\necho %%PDF-1.4-INRAM\r\nexit /b 0\r\n",
+            )
+            .unwrap();
             env::set_var("PAPERFORGE_TRANS_BIN", &fake_bin);
 
             let ok = TransBridge::handle_render(
@@ -3660,16 +3743,30 @@ mod tests {
 
     #[test]
     fn trans_provider_mapping_and_font_preset_validation() {
-        assert_eq!(map_trans_cli_provider("deepseek", Some("https://api.deepseek.com/v1")), "openai");
-        assert_eq!(map_trans_cli_provider("siliconflow", Some("https://api.siliconflow.cn/v1")), "openai");
+        assert_eq!(
+            map_trans_cli_provider("deepseek", Some("https://api.deepseek.com/v1")),
+            "openai"
+        );
+        assert_eq!(
+            map_trans_cli_provider("siliconflow", Some("https://api.siliconflow.cn/v1")),
+            "openai"
+        );
         assert_eq!(map_trans_cli_provider("dashscope", None), "openai");
         assert_eq!(map_trans_cli_provider("zhipu", None), "openai");
         assert_eq!(map_trans_cli_provider("openrouter", None), "openai");
-        assert_eq!(map_trans_cli_provider("custom", Some("http://localhost:11434/v1")), "ollama");
+        assert_eq!(
+            map_trans_cli_provider("custom", Some("http://localhost:11434/v1")),
+            "ollama"
+        );
         assert_eq!(map_trans_cli_provider("ollama", None), "ollama");
         assert_eq!(map_trans_cli_provider("mock", None), "mock");
 
-        for valid in ["medium_serif", "editorial_serif", "classic_song", "modern_sans"] {
+        for valid in [
+            "medium_serif",
+            "editorial_serif",
+            "classic_song",
+            "modern_sans",
+        ] {
             assert!(is_valid_trans_font_preset(valid), "expected valid: {valid}");
         }
         assert!(!is_valid_trans_font_preset("comic_sans"));
@@ -3765,7 +3862,11 @@ mod tests {
             .collect();
         assert_eq!(
             emodels,
-            vec!["BAAI/bge-m3", "qwen3-embedding-8b", "text-embedding-3-small"]
+            vec![
+                "BAAI/bge-m3",
+                "qwen3-embedding-8b",
+                "text-embedding-3-small"
+            ]
         );
 
         // 3. provider.test reachable == true with model_count
@@ -3781,7 +3882,10 @@ mod tests {
         assert_eq!(test_ok["ok"], true, "{test_ok}");
         assert_eq!(test_ok["data"]["reachable"], true);
         assert_eq!(test_ok["data"]["model_count"], 8);
-        assert!(test_ok["data"]["message"].as_str().unwrap().contains("deepseek-chat"));
+        assert!(test_ok["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("deepseek-chat"));
         assert!(!test_ok.to_string().contains(secret));
 
         // 4. provider.test auth fail never leaks secret
@@ -3795,7 +3899,10 @@ mod tests {
         );
         assert_eq!(test_401["ok"], true, "{test_401}");
         assert_eq!(test_401["data"]["reachable"], false);
-        assert!(test_401["data"]["message"].as_str().unwrap().contains("401"));
+        assert!(test_401["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("401"));
         assert!(!test_401.to_string().contains(secret));
 
         // 5. EasyScholar missing key + OCR native_pdf
@@ -3860,7 +3967,10 @@ mod tests {
         assert_eq!(diag_after["data"]["network_mode"], "proxy");
         assert_eq!(diag_after["data"]["school_id"], "zju");
         assert_eq!(diag_after["data"]["institution_mode"], "webvpn");
-        assert_eq!(diag_after["data"]["webvpn_base"], "https://webvpn.zju.edu.cn");
+        assert_eq!(
+            diag_after["data"]["webvpn_base"],
+            "https://webvpn.zju.edu.cn"
+        );
         assert_eq!(diag_after["data"]["proxy_url"], "http://127.0.0.1:7890");
         assert_eq!(diag_after["data"]["unpaywall_email"], "me@example.edu");
         assert_eq!(diag_after["data"]["configured_keys"]["elsevier"], true);
@@ -4010,13 +4120,28 @@ mod tests {
         assert!(is_loopback_base_url("http://[::1]:11434/v1"));
         assert!(!is_loopback_base_url("https://api.openai.com/v1"));
 
-        assert!(is_trans_provider_keyless("ollama", "http://10.0.0.5:11434/v1"));
+        assert!(is_trans_provider_keyless(
+            "ollama",
+            "http://10.0.0.5:11434/v1"
+        ));
         assert!(is_trans_provider_keyless("mock", ""));
-        assert!(is_trans_provider_keyless("custom", "http://127.0.0.1:11434/v1"));
-        assert!(is_trans_provider_keyless("custom", "http://localhost:8080/v1"));
+        assert!(is_trans_provider_keyless(
+            "custom",
+            "http://127.0.0.1:11434/v1"
+        ));
+        assert!(is_trans_provider_keyless(
+            "custom",
+            "http://localhost:8080/v1"
+        ));
         assert!(is_trans_provider_keyless("", "http://[::1]:11434/v1"));
-        assert!(!is_trans_provider_keyless("custom", "https://api.openai.com/v1"));
-        assert!(!is_trans_provider_keyless("deepseek", "http://127.0.0.1:11434/v1"));
+        assert!(!is_trans_provider_keyless(
+            "custom",
+            "https://api.openai.com/v1"
+        ));
+        assert!(!is_trans_provider_keyless(
+            "deepseek",
+            "http://127.0.0.1:11434/v1"
+        ));
 
         let old_pf_key = env::var_os("PAPERFORGE_TRANS_API_KEY");
         let old_oa_key = env::var_os("OPENAI_API_KEY");
@@ -4111,5 +4236,17 @@ mod tests {
             env::set_var("OPENAI_API_KEY", v);
         }
         let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn parse_trans_render_cache_miss_extracts_missing_and_hit_counts() {
+        let stderr = b"warning: block p4:1: protected\nwarning: render cache missed 151 unit(s) (13/107 tasks hit); fell back to source text\n";
+        let parsed = parse_trans_render_cache_miss(stderr).expect("should detect cache miss");
+        assert_eq!(parsed.0, 151);
+        assert_eq!(parsed.1, 13);
+        assert_eq!(parsed.2, 107);
+        assert!(parsed.3.contains("151 unit(s)"));
+
+        assert!(parse_trans_render_cache_miss(b"warning: block p4:1: protected\n").is_none());
     }
 }
