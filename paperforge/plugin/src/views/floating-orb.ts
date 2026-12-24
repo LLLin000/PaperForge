@@ -148,6 +148,9 @@ export interface OrbTranslationSnapshot {
   progressPct?: number;
   stage?: string;
   error?: string;
+  missingUnits?: number;
+  tasksHit?: number;
+  tasksTotal?: number;
   hasApiKey: boolean;
   hasTransBin: boolean;
   targetLang: string;
@@ -508,6 +511,8 @@ export class PaperForgeFloatingOrb {
   private _morphItems: OrbSearchItem[] = [];
   private _morphSelectedIdx = 0;
   private _morphReqSeq = 0;
+  private _searchHayCache = new WeakMap<OrbSearchItem, string>();
+  private _lastHaloSig = "";
   private _onMorphCaptureKeyDown: ((ev: KeyboardEvent) => void) | null = null;
   private _handledMorphKeyEvents = new WeakSet<Event>();
   private _transHighlightAction = false;
@@ -1029,6 +1034,10 @@ export class PaperForgeFloatingOrb {
     if (patch) {
       this._state = { ...this._state, ...patch };
     }
+    if (this._opts.getContextMode && patch?.contextMode === undefined) {
+      delete this._state.contextMode;
+      delete this._state.isPdfViewActive;
+    }
 
     const tasks = this._effectiveTasks();
     const { activeCount, pct, hasProgress, primary } =
@@ -1053,29 +1062,31 @@ export class PaperForgeFloatingOrb {
     else if (hasAttention) tone = "warning";
     else if (activeCount > 0) tone = "active";
 
-    this._rootEl.setAttribute("data-tone", tone);
-    this._statusDotEl.setAttribute("data-tone", tone);
-    this._rootEl.classList.toggle("is-busy", activeCount > 0);
-    this._rootEl.classList.toggle(
-      "is-indeterminate",
-      activeCount > 0 && !hasProgress
-    );
-
-    // SVG Precision Halo Ring geometry
+    // SVG Precision Halo Ring geometry (dirty-checked to avoid redundant SVG DOM writes)
+    const isDark = this._isDarkTheme();
     const geom = computeOrbHaloGeometry(
       activeCount > 0 && hasProgress ? pct : 0
     );
-    this._arcEl.setAttribute(
-      "stroke",
-      this._isDarkTheme()
-        ? `url(#${this._gradIdDark})`
-        : `url(#${this._gradIdLight})`
-    );
-    this._arcEl.setAttribute("stroke-dasharray", String(geom.dashArray));
-    this._arcEl.setAttribute("stroke-dashoffset", String(geom.dashOffset));
-    this._tipEl.setAttribute("cx", String(geom.tipX));
-    this._tipEl.setAttribute("cy", String(geom.tipY));
-    this._tipEl.classList.toggle("is-visible", geom.showTip);
+    const haloSig = `${tone}|${activeCount > 0}|${!hasProgress}|${isDark}|${geom.clampedPct}|${this._isOpen}`;
+    if (haloSig !== this._lastHaloSig) {
+      this._lastHaloSig = haloSig;
+      this._rootEl.setAttribute("data-tone", tone);
+      this._statusDotEl.setAttribute("data-tone", tone);
+      this._rootEl.classList.toggle("is-busy", activeCount > 0);
+      this._rootEl.classList.toggle(
+        "is-indeterminate",
+        activeCount > 0 && !hasProgress
+      );
+      this._arcEl.setAttribute(
+        "stroke",
+        isDark ? `url(#${this._gradIdDark})` : `url(#${this._gradIdLight})`
+      );
+      this._arcEl.setAttribute("stroke-dasharray", String(geom.dashArray));
+      this._arcEl.setAttribute("stroke-dashoffset", String(geom.dashOffset));
+      this._tipEl.setAttribute("cx", String(geom.tipX));
+      this._tipEl.setAttribute("cy", String(geom.tipY));
+      this._tipEl.classList.toggle("is-visible", geom.showTip);
+    }
 
     // Orb center icon vs tabular percentage vs × when open
     if (this._isOpen) {
@@ -2220,8 +2231,12 @@ export class PaperForgeFloatingOrb {
     const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
     const scored: Array<{ item: OrbSearchItem; score: number }> = [];
     for (const item of all) {
-      const hay =
-        `${item.title} ${item.firstAuthor ?? ""} ${item.year ?? ""} ${item.journal ?? ""} ${item.citekey ?? ""} ${item.key}`.toLowerCase();
+      let hay = this._searchHayCache.get(item);
+      if (hay === undefined) {
+        hay =
+          `${item.title} ${item.firstAuthor ?? ""} ${item.year ?? ""} ${item.journal ?? ""} ${item.citekey ?? ""} ${item.key}`.toLowerCase();
+        this._searchHayCache.set(item, hay);
+      }
       if (terms.every((t) => hay.includes(t))) {
         const titleHit = item.title.toLowerCase().includes(terms[0]) ? 2 : 1;
         scored.push({ item, score: titleHit });
@@ -2621,11 +2636,17 @@ export class PaperForgeFloatingOrb {
           : cb < 1048576
             ? `${(cb / 1024).toFixed(1)} KB`
             : `${(cb / 1048576).toFixed(1)} MB`;
+    const mu = snap.missingUnits ?? 0;
     const badgeMap = {
       done: `${zh ? "已译" : "Ready"}${sz ? ` · ${sz}` : ""}`,
       queued: `${zh ? "翻译中" : "Translating"} ${pct}%`,
       translating: `${zh ? "翻译中" : "Translating"} ${pct}%`,
-      stale: zh ? "过期" : "Stale",
+      stale:
+        mu > 0
+          ? `${zh ? "缺段" : "Partial"} ${snap.tasksHit ?? 0}/${snap.tasksTotal ?? 0}`
+          : zh
+            ? "过期"
+            : "Stale",
       failed: zh ? "失败" : "Failed",
       none: `${zh ? "未翻译" : "Untranslated"}${snap.pageCount ? ` · ${snap.pageCount}${zh ? " 页" : "p"}` : ""}`,
     };
@@ -2645,9 +2666,13 @@ export class PaperForgeFloatingOrb {
           : st === "queued" || st === "translating"
             ? `${snap.stage || (zh ? "正在排版翻译…" : "Translating…")} (${pct}%)`
             : st === "stale"
-              ? zh
-                ? "原 PDF 已更新，建议重新翻译"
-                : "Source PDF updated — re-translate"
+              ? mu > 0
+                ? zh
+                  ? `译文缓存不完整（命中 ${snap.tasksHit ?? 0}/${snap.tasksTotal ?? 0}，缺 ${mu} 段），请重新翻译`
+                  : `Incomplete cache (${snap.tasksHit ?? 0}/${snap.tasksTotal ?? 0}, ${mu} missing) — re-translate`
+                : zh
+                  ? "原 PDF 已更新，建议重新翻译"
+                  : "Source PDF updated — re-translate"
               : st === "failed"
                 ? snap.error || (zh ? "上次翻译失败" : "Translation failed")
                 : zh

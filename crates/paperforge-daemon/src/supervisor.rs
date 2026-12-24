@@ -44,8 +44,12 @@ pub(crate) fn download_state_is_interrupted(
 }
 
 fn index_settlement_paths(vault: &Path) -> Vec<PathBuf> {
-    let dir = resolve_engine_dir(vault).join("indexes").join(".index-settlements");
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let dir = resolve_engine_dir(vault)
+        .join("indexes")
+        .join(".index-settlements");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut paths: Vec<_> = entries
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -71,15 +75,22 @@ fn persist_index_settlement(vault: &Path, job: &Value) -> std::io::Result<()> {
     record["error"] = Value::Null;
     let data = serde_json::to_vec(&record)?;
     if data.len() as u64 > MAX_INDEX_SETTLEMENT_BYTES {
-        return Err(std::io::Error::other("index settlement exceeds retention limit"));
+        return Err(std::io::Error::other(
+            "index settlement exceeds retention limit",
+        ));
     }
     let finished_us = (job["finished_at"].as_f64().unwrap_or_default() * 1_000_000.0) as u64;
     let id = job["job_id"].as_str().unwrap_or_default();
-    let path = indexes.join(".index-settlements").join(format!("settled-{finished_us:020}-{id}.json"));
+    let path = indexes
+        .join(".index-settlements")
+        .join(format!("settled-{finished_us:020}-{id}.json"));
     atomic_write_bytes(&path, &data)?;
     // Distinct filenames prevent concurrent daemons from overwriting settlements.
     let paths = index_settlement_paths(vault);
-    for old in paths.iter().take(paths.len().saturating_sub(MAX_RECENT_JOBS)) {
+    for old in paths
+        .iter()
+        .take(paths.len().saturating_sub(MAX_RECENT_JOBS))
+    {
         let _ = fs::remove_file(old);
     }
     Ok(())
@@ -97,8 +108,11 @@ fn read_index_settlements(vault: &Path, vault_key: &str) -> Vec<Value> {
             }
             let job: Value = serde_json::from_reader(f).ok()?;
             (job["vault"].as_str() == Some(vault_key)
-                && matches!(job["status"].as_str(), Some("succeeded" | "failed" | "cancelled")))
-                .then_some(job)
+                && matches!(
+                    job["status"].as_str(),
+                    Some("succeeded" | "failed" | "cancelled")
+                ))
+            .then_some(job)
         })
         .collect()
 }
@@ -237,10 +251,21 @@ pub fn parse_pf_progress_line(line: &str, last_cur: i64, last_tot: i64) -> Optio
     let raw_json = line.trim().strip_prefix("PF_PROGRESS:")?;
     let ev = serde_json::from_str::<Value>(raw_json.trim()).ok()?;
     Some(PfProgressEvent {
-        phase: ev.get("phase").and_then(|v| v.as_str()).unwrap_or("starting").to_string(),
-        current: ev.get("current").and_then(|v| v.as_i64()).unwrap_or(last_cur),
+        phase: ev
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or("starting")
+            .to_string(),
+        current: ev
+            .get("current")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(last_cur),
         total: ev.get("total").and_then(|v| v.as_i64()).unwrap_or(last_tot),
-        detail: ev.get("detail").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        detail: ev
+            .get("detail")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
     })
 }
 
@@ -415,7 +440,9 @@ impl JobRecord {
     }
 
     pub fn to_json(&self) -> Value {
-        let duration_ms = self.finished_at.map(|fin| ((fin - self.started_at).max(0.0) * 1000.0).round() as u64);
+        let duration_ms = self
+            .finished_at
+            .map(|fin| ((fin - self.started_at).max(0.0) * 1000.0).round() as u64);
         json!({
             "job_id": self.job_id,
             "trace_id": self.trace_id,
@@ -701,7 +728,9 @@ impl NativeControlDaemon {
     fn query_bounded_sqlite(vault: &Path) -> (HashMap<String, String>, HashMap<String, i64>) {
         let mut ws_map = HashMap::new();
         let mut ocr_counts = HashMap::new();
-        let db_path = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+        let db_path = resolve_engine_dir(vault)
+            .join("indexes")
+            .join("paperforge.db");
         let Some(conn) = open_readonly_db(&db_path) else {
             return (ws_map, ocr_counts);
         };
@@ -714,8 +743,12 @@ impl NativeControlDaemon {
                 }
             }
         }
-        if let Ok(mut st) = conn.prepare("SELECT salvage_action, COUNT(*) FROM ocr_catalog GROUP BY salvage_action") {
-            if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+        if let Ok(mut st) =
+            conn.prepare("SELECT salvage_action, COUNT(*) FROM ocr_catalog GROUP BY salvage_action")
+        {
+            if let Ok(rows) =
+                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            {
                 for r in rows.flatten() {
                     ocr_counts.insert(r.0, r.1);
                 }
@@ -814,7 +847,9 @@ impl NativeControlDaemon {
         }
         // Only hit SQLite on cache miss when cache may be truncated or empty
         if c.workspace_map.len() >= MAX_WORKSPACES_PER_VAULT || c.workspace_map.is_empty() {
-            let db_path = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+            let db_path = resolve_engine_dir(vault)
+                .join("indexes")
+                .join("paperforge.db");
             if let Some(conn) = open_readonly_db(&db_path) {
                 if let Ok(rel) = conn.query_row(
                     "SELECT workspace_relpath FROM workspace_registry WHERE zotero_key = ?1 LIMIT 1",
@@ -833,24 +868,24 @@ impl NativeControlDaemon {
     pub fn get_or_build_base_snapshot(&self, vault: &Path) -> (i32, String, String) {
         let vkey = Self::norm_vault(vault);
         let fp = crate::query_ops::base_snapshot_fingerprint(vault);
-        let cur_epoch = {
-            let mut g = self.inner.lock_recover();
-            let ep = *g.verify_epochs.get(&vkey).unwrap_or(&0);
-            if let Some(pos) = g
-                .base_snapshot_cache
-                .iter()
-                .position(|c| c.vault_key == vkey && c.fingerprint == fp && c.verify_epoch == ep)
+        let cur_epoch =
             {
-                if let Some(mut entry) = g.base_snapshot_cache.remove(pos) {
-                    entry.last_access = Instant::now();
-                    let res = entry.payload.clone();
-                    g.base_snapshot_cache.push_back(entry);
-                    return res;
+                let mut g = self.inner.lock_recover();
+                let ep = *g.verify_epochs.get(&vkey).unwrap_or(&0);
+                if let Some(pos) = g.base_snapshot_cache.iter().position(|c| {
+                    c.vault_key == vkey && c.fingerprint == fp && c.verify_epoch == ep
+                }) {
+                    if let Some(mut entry) = g.base_snapshot_cache.remove(pos) {
+                        entry.last_access = Instant::now();
+                        let res = entry.payload.clone();
+                        g.base_snapshot_cache.push_back(entry);
+                        return res;
+                    }
                 }
-            }
-            ep
-        };
-        let (rc, out, err, pending_pdfs) = crate::query_ops::handle_base_snapshot_with_bg(vault, true);
+                ep
+            };
+        let (rc, out, err, pending_pdfs) =
+            crate::query_ops::handle_base_snapshot_with_bg(vault, true);
         let fresh = (rc, out, err);
         let mut spawn_bg = false;
         {
@@ -893,18 +928,10 @@ impl NativeControlDaemon {
                                 let fp = format!("sha256:{hex}");
                                 if !is_racy {
                                     crate::board_ops::mem_cache_put(
-                                        &cache_key,
-                                        size_bytes,
-                                        mtime_ns,
-                                        ctime_ns,
-                                        &fp,
+                                        &cache_key, size_bytes, mtime_ns, ctime_ns, &fp,
                                     );
                                     cache.record_pending_write(
-                                        cache_key,
-                                        size_bytes,
-                                        mtime_ns,
-                                        ctime_ns,
-                                        hex,
+                                        cache_key, size_bytes, mtime_ns, ctime_ns, hex,
                                     );
                                 }
                             }
@@ -1052,7 +1079,8 @@ impl NativeControlDaemon {
         let vkey = Self::norm_vault(vault);
         let (to_cancel, delegated_to_reap): (Vec<String>, Vec<u32>) = {
             let mut g = self.inner.lock_recover();
-            g.exclusive_barriers.insert(vkey.clone(), reason.to_string());
+            g.exclusive_barriers
+                .insert(vkey.clone(), reason.to_string());
             let jobs = g
                 .active_jobs
                 .iter()
@@ -1081,7 +1109,10 @@ impl NativeControlDaemon {
             }
             let deadline = Instant::now() + Duration::from_millis(1500);
             while Instant::now() < deadline {
-                if delegated_to_reap.iter().all(|&pid| !is_pid_alive(pid, None)) {
+                if delegated_to_reap
+                    .iter()
+                    .all(|&pid| !is_pid_alive(pid, None))
+                {
                     break;
                 }
                 thread::sleep(Duration::from_millis(40));
@@ -1099,7 +1130,11 @@ impl NativeControlDaemon {
         self.write_heartbeat(vault);
     }
 
-    fn default_argv_for_kind(kind: &str, priority_key: Option<&str>, backfill_ocr: bool) -> Result<Vec<String>, String> {
+    fn default_argv_for_kind(
+        kind: &str,
+        priority_key: Option<&str>,
+        backfill_ocr: bool,
+    ) -> Result<Vec<String>, String> {
         match kind {
             "sync" => Ok(vec!["sync".into(), "--json".into()]),
             "ocr" => Ok(vec!["ocr".into(), "--stream".into()]),
@@ -1109,7 +1144,11 @@ impl NativeControlDaemon {
                 "--resume".into(),
                 "--stream".into(),
             ]),
-            "embed.model_install" => Ok(vec!["embed-model".into(), "install".into(), "--json".into()]),
+            "embed.model_install" => Ok(vec![
+                "embed-model".into(),
+                "install".into(),
+                "--json".into(),
+            ]),
             "upgrade.heal" => {
                 let mut cmd = vec!["upgrade".into(), "--heal".into(), "--json".into()];
                 if let Some(pk) = priority_key.filter(|s| !s.is_empty()) {
@@ -1213,7 +1252,11 @@ impl NativeControlDaemon {
         let rpid_worker = runtime_child_pid.clone();
         let opts_worker = opts;
         thread::spawn(move || {
-            let v_opt = if vkey == "global" { None } else { Some(vkey.as_str()) };
+            let v_opt = if vkey == "global" {
+                None
+            } else {
+                Some(vkey.as_str())
+            };
             let res = crate::runtime_ops::install_runtime_native_with_opts(
                 &act,
                 &ver,
@@ -1238,7 +1281,10 @@ impl NativeControlDaemon {
                 let mut j = job_worker.lock_recover();
                 j.finished_at = Some(now_unix_secs());
                 match res {
-                    Ok(_) if !cf_worker.load(Ordering::SeqCst) && j.status != JobStatus::Cancelling => {
+                    Ok(_)
+                        if !cf_worker.load(Ordering::SeqCst)
+                            && j.status != JobStatus::Cancelling =>
+                    {
                         let _ = j.transition(JobStatus::Succeeded);
                         j.current = 5;
                         j.exit_code = Some(0);
@@ -1249,7 +1295,10 @@ impl NativeControlDaemon {
                         j.exit_code = Some(130);
                         (JobStatus::Cancelled, String::new(), j.to_json())
                     }
-                    Err(_e) if cf_worker.load(Ordering::SeqCst) || j.status == JobStatus::Cancelling => {
+                    Err(_e)
+                        if cf_worker.load(Ordering::SeqCst)
+                            || j.status == JobStatus::Cancelling =>
+                    {
                         let _ = j.transition(JobStatus::Cancelled);
                         j.exit_code = Some(130);
                         j.error = "cancelled".into();
@@ -1324,7 +1373,11 @@ impl NativeControlDaemon {
 
     pub fn submit_structure_rebuild(&self, vault: &Path, key: &str, lazy: bool) -> Value {
         let clean_key = key.trim().to_string();
-        if clean_key.is_empty() || clean_key.contains(['/', '\\', ':']) || clean_key.starts_with('-') || matches!(clean_key.as_str(), "." | "..") {
+        if clean_key.is_empty()
+            || clean_key.contains(['/', '\\', ':'])
+            || clean_key.starts_with('-')
+            || matches!(clean_key.as_str(), "." | "..")
+        {
             return json!({ "accepted": false, "reason": "invalid_key", "error": "invalid paper key" });
         }
         let vkey = Self::norm_vault(vault);
@@ -1351,20 +1404,21 @@ impl NativeControlDaemon {
         }
         let plan = crate::ocr_upgrade_eval::handle_ocr_upgrades_native(vault, Some(&clean_key));
         let paper = &plan["ocr_upgrade"];
-        if paper["plan_complete"] != true || (paper["lazy_structure_available"] != true && (lazy || paper["action"] != "rebuild")) {
+        if paper["plan_complete"] != true
+            || (paper["lazy_structure_available"] != true && (lazy || paper["action"] != "rebuild"))
+        {
             return json!({"accepted":false,"reason":"rebuild_unavailable","ocr_upgrade":paper});
         }
         if let Some(ocr_rs_bin) = crate::sdk_bridge::resolve_standalone_ocr_rs_bin() {
             let bundle_dir = resolve_engine_dir(vault).join("ocr").join(&clean_key);
             if bundle_dir.join("raw").join("raw_document.json").is_file() {
-                let res = self.submit_native_ocr_rebuild_job(
-                    vault,
-                    &clean_key,
-                    ocr_rs_bin,
-                    bundle_dir,
-                );
+                let res =
+                    self.submit_native_ocr_rebuild_job(vault, &clean_key, ocr_rs_bin, bundle_dir);
                 if res["accepted"] == true {
-                    self.inner.lock_recover().lazy_structure_cooldowns.insert(cd_key, now);
+                    self.inner
+                        .lock_recover()
+                        .lazy_structure_cooldowns
+                        .insert(cd_key, now);
                 }
                 return res;
             }
@@ -1384,7 +1438,10 @@ impl NativeControlDaemon {
             false,
         );
         if result["accepted"] == true {
-            self.inner.lock_recover().lazy_structure_cooldowns.insert(cd_key, now);
+            self.inner
+                .lock_recover()
+                .lazy_structure_cooldowns
+                .insert(cd_key, now);
         }
         result
     }
@@ -1647,7 +1704,9 @@ impl NativeControlDaemon {
             "translate",
             &vkey,
             crate::activity_runtime::ExecutorKind::RustNative,
-            vec![crate::activity_runtime::ResourceScope::Paper(scope_key.clone())],
+            vec![crate::activity_runtime::ResourceScope::Paper(
+                scope_key.clone(),
+            )],
             true,
         );
         self.emit_push("task.updated", Some(&vkey), initial_snap.clone());
@@ -1688,7 +1747,11 @@ impl NativeControlDaemon {
             let _ = fs::remove_dir_all(&work_dir);
 
             let (rc, cancelled, err_msg) = if let Err(e) = fs::create_dir_all(&work_dir) {
-                (1, false, format!("failed to create translation work dir: {e}"))
+                (
+                    1,
+                    false,
+                    format!("failed to create translation work dir: {e}"),
+                )
             } else if cf.load(Ordering::SeqCst) {
                 (130, true, "cancelled".to_string())
             } else {
@@ -1710,11 +1773,16 @@ impl NativeControlDaemon {
                         cmd.arg("-b").arg(bundle_dir);
                     }
                 }
+                let effective_cache_out = if params.force {
+                    work_dir.join("trans-cache.fresh.json")
+                } else {
+                    params.cache_path.clone()
+                };
                 cmd.arg("-o")
                     .arg(&work_dir)
                     .arg("--layout-only")
                     .arg("--cache-out")
-                    .arg(&params.cache_path);
+                    .arg(&effective_cache_out);
                 if !params.force
                     && params.cache_path.is_file()
                     && fs::metadata(&params.cache_path)
@@ -1776,6 +1844,25 @@ impl NativeControlDaemon {
                     cmd.env("PAPERFORGE_TRANS_API_KEY", "ollama");
                     cmd.env("OPENAI_API_KEY", "ollama");
                 }
+                if mapped_provider == "ollama"
+                    || params
+                        .base_url
+                        .as_deref()
+                        .is_some_and(crate::tool_bridges::is_loopback_base_url)
+                {
+                    for proxy_var in [
+                        "HTTP_PROXY",
+                        "HTTPS_PROXY",
+                        "ALL_PROXY",
+                        "http_proxy",
+                        "https_proxy",
+                        "all_proxy",
+                    ] {
+                        cmd.env_remove(proxy_var);
+                    }
+                    cmd.env("NO_PROXY", "127.0.0.1,localhost,::1");
+                    cmd.env("no_proxy", "127.0.0.1,localhost,::1");
+                }
                 cmd.env("PAPERFORGE_TRANS_NO_PROMPT", "1");
                 configure_worker_command(&mut cmd);
 
@@ -1815,15 +1902,17 @@ impl NativeControlDaemon {
                                 let mut last_emit: Option<Instant> = None;
                                 let mut last_stage = String::new();
                                 for line in reader.lines().map_while(Result::ok) {
-                                    let Some((pct, stage)) = parse_trans_progress_event(&line) else {
+                                    let Some((pct, stage)) = parse_trans_progress_event(&line)
+                                    else {
                                         continue;
                                     };
                                     if stage == "cancelled" {
                                         cancel_ev.store(true, Ordering::SeqCst);
                                     }
                                     let should_emit = stage != last_stage
-                                        || last_emit
-                                            .map_or(true, |t| t.elapsed() >= Duration::from_millis(120));
+                                        || last_emit.map_or(true, |t| {
+                                            t.elapsed() >= Duration::from_millis(120)
+                                        });
                                     let snap_opt = {
                                         let mut j = job_ev.lock_recover();
                                         if !j.status.is_terminal() {
@@ -1864,7 +1953,8 @@ impl NativeControlDaemon {
                                             let _ = sin.flush();
                                         }
                                         sent_cancel = true;
-                                        kill_deadline = Some(Instant::now() + Duration::from_secs(3));
+                                        kill_deadline =
+                                            Some(Instant::now() + Duration::from_secs(3));
                                     }
                                     if let Some(deadline) = kill_deadline {
                                         if Instant::now() >= deadline {
@@ -1895,12 +1985,38 @@ impl NativeControlDaemon {
                         if is_cancelled {
                             (130, true, "cancelled".to_string())
                         } else if rc == 0 {
-                            let cache_ok = params.cache_path.is_file()
-                                && fs::metadata(&params.cache_path)
+                            let cache_ok = effective_cache_out.is_file()
+                                && fs::metadata(&effective_cache_out)
                                     .map(|m| m.len() > 20)
                                     .unwrap_or(false);
                             if cache_ok {
-                                (0, false, String::new())
+                                if params.force && effective_cache_out != params.cache_path {
+                                    let tmp_dest = cache_parent.join(format!(
+                                        ".trans-cache.swap.{}.{nanos}.tmp",
+                                        std::process::id()
+                                    ));
+                                    match fs::copy(&effective_cache_out, &tmp_dest)
+                                        .and_then(|_| fs::rename(&tmp_dest, &params.cache_path))
+                                    {
+                                        Ok(()) => (0, false, String::new()),
+                                        Err(_) => {
+                                            let _ = fs::remove_file(&tmp_dest);
+                                            match fs::copy(&effective_cache_out, &params.cache_path)
+                                            {
+                                                Ok(_) => (0, false, String::new()),
+                                                Err(e) => (
+                                                    1,
+                                                    false,
+                                                    format!(
+                                                        "failed to install refreshed translation cache: {e}"
+                                                    ),
+                                                ),
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    (0, false, String::new())
+                                }
                             } else {
                                 (
                                     1,
@@ -1914,11 +2030,7 @@ impl NativeControlDaemon {
                             (rc, false, summarize_stderr_line(&tail, rc))
                         }
                     }
-                    Err(e) => (
-                        1,
-                        false,
-                        format!("failed to spawn paperforge-trans: {e}"),
-                    ),
+                    Err(e) => (1, false, format!("failed to spawn paperforge-trans: {e}")),
                 }
             };
 
@@ -2010,7 +2122,8 @@ impl NativeControlDaemon {
         if kind == "embed" {
             self.reap_same_parent_orphan_daemon(vault);
         }
-        let (_, scope_key) = infer_kind_and_scope(&resolved_argv, Some(kind), priority_key.as_deref());
+        let (_, scope_key) =
+            infer_kind_and_scope(&resolved_argv, Some(kind), priority_key.as_deref());
         let trace_id = self.next_trace_id(None);
 
         let py_exe_opt = Self::resolve_python_exe();
@@ -2049,7 +2162,12 @@ impl NativeControlDaemon {
             }
             let is_pipeline_group = matches!(
                 kind,
-                "index" | "ocr" | "ocr.rebuild_structure" | "embed" | "memory" | "embed.model_install"
+                "index"
+                    | "ocr"
+                    | "ocr.rebuild_structure"
+                    | "embed"
+                    | "memory"
+                    | "embed.model_install"
             );
             let mut pipeline_conflict: Option<Value> = None;
             let mut coalesced: Option<(Value, Option<String>)> = None;
@@ -2203,7 +2321,9 @@ impl NativeControlDaemon {
                     if !trimmed.starts_with('{') {
                         continue;
                     }
-                    let Ok(ev) = serde_json::from_str::<Value>(trimmed) else { continue };
+                    let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
                     if ev.get("schema_version").and_then(|v| v.as_i64()) != Some(1) {
                         continue;
                     }
@@ -2290,7 +2410,11 @@ impl NativeControlDaemon {
             let _ = daemon_clone.activity_runtime.finish_external_activity(
                 final_snap["job_id"].as_str().unwrap_or_default(),
                 act_status,
-                if err_msg.is_empty() { None } else { Some(err_msg.as_str()) },
+                if err_msg.is_empty() {
+                    None
+                } else {
+                    Some(err_msg.as_str())
+                },
             );
             let v_path = PathBuf::from(&vault_str);
             if final_status == JobStatus::Succeeded
@@ -2324,10 +2448,16 @@ impl NativeControlDaemon {
                 );
             } else if final_status == JobStatus::Succeeded {
                 if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
-                    daemon_clone.inner.lock_recover().auto_embed_failures.insert(vault_str.clone(), 0);
+                    daemon_clone
+                        .inner
+                        .lock_recover()
+                        .auto_embed_failures
+                        .insert(vault_str.clone(), 0);
                     daemon_clone.clear_auto_embed_error(&v_path);
                     if kind_str == "embed" {
-                        let db_p = resolve_engine_dir(&v_path).join("indexes").join("paperforge.db");
+                        let db_p = resolve_engine_dir(&v_path)
+                            .join("indexes")
+                            .join("paperforge.db");
                         if let Some(conn) = open_readonly_db(&db_p) {
                             let embed_snap = crate::embed_bridge::read_embed_db_coverage(&v_path);
                             let elig = Self::query_eligible_embed_papers(&conn);
@@ -2352,10 +2482,21 @@ impl NativeControlDaemon {
                         Some(&tid_out),
                     );
                 }
-                if matches!(kind_str.as_str(), "ocr" | "index" | "ocr.rebuild_structure" | "embed.model_install") {
+                if matches!(
+                    kind_str.as_str(),
+                    "ocr" | "index" | "ocr.rebuild_structure" | "embed.model_install"
+                ) {
                     daemon_clone.clear_auto_embed_throttle(&v_path);
                 }
-                if matches!(kind_str.as_str(), "ocr" | "index" | "ocr.rebuild_structure" | "sync" | "upgrade.heal" | "embed.model_install") {
+                if matches!(
+                    kind_str.as_str(),
+                    "ocr"
+                        | "index"
+                        | "ocr.rebuild_structure"
+                        | "sync"
+                        | "upgrade.heal"
+                        | "embed.model_install"
+                ) {
                     daemon_clone.maybe_trigger_auto_embed(&v_path);
                 }
                 if kind_str == "embed" {
@@ -2369,7 +2510,10 @@ impl NativeControlDaemon {
                 let _ = daemon_clone.submit_job(&v_path, "upgrade.heal", None, Some(pk), false);
             }
             if final_status != JobStatus::Succeeded
-                && matches!(kind_str.as_str(), "ocr" | "ocr.rebuild_structure" | "index" | "sync" | "upgrade.heal")
+                && matches!(
+                    kind_str.as_str(),
+                    "ocr" | "ocr.rebuild_structure" | "index" | "sync" | "upgrade.heal"
+                )
             {
                 let was_deferred = {
                     let mut g = daemon_clone.inner.lock_recover();
@@ -2484,7 +2628,10 @@ impl NativeControlDaemon {
             // cancellation while the old process is still unwinding.
             for active in g.active_jobs.values() {
                 let j = active.lock_recover();
-                if j.vault == vkey && !j.status.is_terminal() && pipeline_kinds_conflict(&kind, &j.kind) {
+                if j.vault == vkey
+                    && !j.status.is_terminal()
+                    && pipeline_kinds_conflict(&kind, &j.kind)
+                {
                     return json!({
                         "accepted":false, "reason":"pipeline_job_conflict", "trace_id":trace_id,
                         "error":format!("Another pipeline job ({}) is already active on this vault.", j.kind),
@@ -2539,7 +2686,11 @@ impl NativeControlDaemon {
         let mut cmd = Command::new(&py_exe);
         cmd.args(["-m", "paperforge", "--vault", &vkey])
             .args(&argv)
-            .stdin(if close_stdin { Stdio::null() } else { Stdio::piped() })
+            .stdin(if close_stdin {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if Path::new(&vkey).is_dir() {
@@ -2584,9 +2735,8 @@ impl NativeControlDaemon {
         self.emit_push("task.updated", Some(&vkey), snap.clone());
         self.write_heartbeat(Path::new(&vkey));
 
-        let err_handle = stderr_pipe.map(|err_pipe| {
-            spawn_supervised_stderr_drain(err_pipe, job_arc.clone(), self.clone())
-        });
+        let err_handle = stderr_pipe
+            .map(|err_pipe| spawn_supervised_stderr_drain(err_pipe, job_arc.clone(), self.clone()));
 
         let daemon_clone = self.clone();
         let job_out = job_arc.clone();
@@ -2614,7 +2764,9 @@ impl NativeControlDaemon {
                     if !trimmed.starts_with('{') {
                         continue;
                     }
-                    let Ok(ev) = serde_json::from_str::<Value>(trimmed) else { continue };
+                    let Ok(ev) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
                     if ev.get("schema_version").and_then(|v| v.as_i64()) != Some(1) {
                         continue;
                     }
@@ -2722,7 +2874,11 @@ impl NativeControlDaemon {
             let _ = daemon_clone.activity_runtime.finish_external_activity(
                 &jid_out,
                 act_status,
-                if err_msg.is_empty() { None } else { Some(err_msg.as_str()) },
+                if err_msg.is_empty() {
+                    None
+                } else {
+                    Some(err_msg.as_str())
+                },
             );
 
             on_frame(json!({
@@ -2758,10 +2914,16 @@ impl NativeControlDaemon {
                 }
             } else if final_status == JobStatus::Succeeded {
                 if matches!(kind_str.as_str(), "embed" | "embed.model_install") {
-                    daemon_clone.inner.lock_recover().auto_embed_failures.insert(vault_str.clone(), 0);
+                    daemon_clone
+                        .inner
+                        .lock_recover()
+                        .auto_embed_failures
+                        .insert(vault_str.clone(), 0);
                     daemon_clone.clear_auto_embed_error(&v_path);
                     if kind_str == "embed" {
-                        let db_p = resolve_engine_dir(&v_path).join("indexes").join("paperforge.db");
+                        let db_p = resolve_engine_dir(&v_path)
+                            .join("indexes")
+                            .join("paperforge.db");
                         if let Some(conn) = open_readonly_db(&db_p) {
                             let embed_snap = crate::embed_bridge::read_embed_db_coverage(&v_path);
                             let elig = Self::query_eligible_embed_papers(&conn);
@@ -2776,10 +2938,21 @@ impl NativeControlDaemon {
                         }
                     }
                 }
-                if matches!(kind_str.as_str(), "ocr" | "index" | "ocr.rebuild_structure" | "embed.model_install") {
+                if matches!(
+                    kind_str.as_str(),
+                    "ocr" | "index" | "ocr.rebuild_structure" | "embed.model_install"
+                ) {
                     daemon_clone.clear_auto_embed_throttle(&v_path);
                 }
-                if matches!(kind_str.as_str(), "ocr" | "index" | "ocr.rebuild_structure" | "sync" | "upgrade.heal" | "embed.model_install") {
+                if matches!(
+                    kind_str.as_str(),
+                    "ocr"
+                        | "index"
+                        | "ocr.rebuild_structure"
+                        | "sync"
+                        | "upgrade.heal"
+                        | "embed.model_install"
+                ) {
                     daemon_clone.maybe_trigger_auto_embed(&v_path);
                 }
                 if kind_str == "embed" {
@@ -2789,7 +2962,10 @@ impl NativeControlDaemon {
                 daemon_clone.mark_auto_embed_interrupted(&v_path);
             }
             if final_status != JobStatus::Succeeded
-                && matches!(kind_str.as_str(), "ocr" | "ocr.rebuild_structure" | "index" | "sync" | "upgrade.heal")
+                && matches!(
+                    kind_str.as_str(),
+                    "ocr" | "ocr.rebuild_structure" | "index" | "sync" | "upgrade.heal"
+                )
             {
                 let was_deferred = {
                     let mut g = daemon_clone.inner.lock_recover();
@@ -2927,7 +3103,12 @@ impl NativeControlDaemon {
             }
             let is_pipeline_group = matches!(
                 eff_kind,
-                "index" | "ocr" | "ocr.rebuild_structure" | "embed" | "memory" | "embed.model_install"
+                "index"
+                    | "ocr"
+                    | "ocr.rebuild_structure"
+                    | "embed"
+                    | "memory"
+                    | "embed.model_install"
             );
             for active in g.active_jobs.values() {
                 let aj = active.lock_recover();
@@ -3065,10 +3246,16 @@ impl NativeControlDaemon {
                     if !sync_argv.iter().any(|a| a == "--json") {
                         sync_argv.push("--json".to_string());
                     }
-                    match crate::sync_ops::try_handle_sync_cli(&vault_owned, &sync_argv, python_available) {
+                    match crate::sync_ops::try_handle_sync_cli(
+                        &vault_owned,
+                        &sync_argv,
+                        python_available,
+                    ) {
                         Some((code, stdout, stderr)) => {
                             let parsed = serde_json::from_str::<Value>(stdout.trim())
-                                .unwrap_or_else(|_| json!({"ok": code == 0, "stdout": stdout.trim()}));
+                                .unwrap_or_else(
+                                    |_| json!({"ok": code == 0, "stdout": stdout.trim()}),
+                                );
                             if code == 0 {
                                 update_progress(1, 1, "sync", "");
                                 emit_ndjson(json!({
@@ -3121,14 +3308,16 @@ impl NativeControlDaemon {
                         || argv_owned
                             .iter()
                             .any(|a| a == "--force" || a == "--rebuild");
-                    match sup.embed_bridge().sync_vault_units_to_embed_db_with_options(
-                        &vault_owned,
-                        keys_slice,
-                        force_rebuild,
-                        |cur, tot, item_id| {
-                            update_progress(cur as i64, tot as i64, "embed", item_id);
-                        },
-                    ) {
+                    match sup
+                        .embed_bridge()
+                        .sync_vault_units_to_embed_db_with_options(
+                            &vault_owned,
+                            keys_slice,
+                            force_rebuild,
+                            |cur, tot, item_id| {
+                                update_progress(cur as i64, tot as i64, "embed", item_id);
+                            },
+                        ) {
                         Ok(res) => {
                             emit_ndjson(json!({
                                 "schema_version": 1,
@@ -3150,30 +3339,19 @@ impl NativeControlDaemon {
                         }
                     }
                 }
-                NativeJobRoute::Ocr => {
-                    run_native_ocr_queue(
-                        &vault_owned,
-                        &argv_owned,
-                        &cancel_flag,
-                        &runtime_child_pid,
-                        &update_progress,
-                        &emit_ndjson,
-                    )
-                }
+                NativeJobRoute::Ocr => run_native_ocr_queue(
+                    &vault_owned,
+                    &argv_owned,
+                    &cancel_flag,
+                    &runtime_child_pid,
+                    &update_progress,
+                    &emit_ndjson,
+                ),
                 NativeJobRoute::EmbedModelInstall => {
-                    run_native_embed_model_install(
-                        &cancel_flag,
-                        &update_progress,
-                        &emit_ndjson,
-                    )
+                    run_native_embed_model_install(&cancel_flag, &update_progress, &emit_ndjson)
                 }
                 NativeJobRoute::Setup => {
-                    run_native_setup_cli(
-                        &vault_owned,
-                        &argv_owned,
-                        &update_progress,
-                        &emit_ndjson,
-                    )
+                    run_native_setup_cli(&vault_owned, &argv_owned, &update_progress, &emit_ndjson)
                 }
             };
 
@@ -3216,7 +3394,11 @@ impl NativeControlDaemon {
             let _ = sup.activity_runtime.finish_external_activity(
                 &jid_owned,
                 act_status,
-                if err_msg.is_empty() { None } else { Some(err_msg.as_str()) },
+                if err_msg.is_empty() {
+                    None
+                } else {
+                    Some(err_msg.as_str())
+                },
             );
 
             if let (Some(ref sink), Some(ref sid)) = (&on_frame, &sid_owned) {
@@ -3300,10 +3482,7 @@ impl NativeControlDaemon {
             if let Some(ja) = g.active_jobs.get(job_or_stream_id).cloned() {
                 (job_or_stream_id.to_string(), ja)
             } else if let Some((jid, ja)) = g.active_jobs.iter().find(|(_, arc)| {
-                arc.lock()
-                    .ok()
-                    .and_then(|j| j.stream_id.clone())
-                    .as_deref()
+                arc.lock().ok().and_then(|j| j.stream_id.clone()).as_deref()
                     == Some(job_or_stream_id)
             }) {
                 (jid.clone(), ja.clone())
@@ -3331,8 +3510,9 @@ impl NativeControlDaemon {
                 }
             }
             let is_native_trans = j.source == "native_trans";
-            let is_cooperative_native =
-                j.source == "runtime" || is_native_trans || (j.cancel_flag.is_some() && j.child.is_none());
+            let is_cooperative_native = j.source == "runtime"
+                || is_native_trans
+                || (j.cancel_flag.is_some() && j.child.is_none());
             (
                 j.vault.clone(),
                 j.to_json(),
@@ -3448,9 +3628,8 @@ impl NativeControlDaemon {
             g.recent_jobs
                 .iter()
                 .filter(|r| {
-                    vkey.as_deref().is_none_or(|vk| {
-                        r.get("vault").and_then(|v| v.as_str()) == Some(vk)
-                    })
+                    vkey.as_deref()
+                        .is_none_or(|vk| r.get("vault").and_then(|v| v.as_str()) == Some(vk))
                 })
                 .cloned()
                 .collect()
@@ -3463,14 +3642,18 @@ impl NativeControlDaemon {
                 let same_job = |job: &Value| {
                     job["job_id"] == record["job_id"]
                         && (job["started_at"].as_f64().unwrap_or_default()
-                            - record["started_at"].as_f64().unwrap_or_default()).abs() < 0.00001
+                            - record["started_at"].as_f64().unwrap_or_default())
+                        .abs()
+                            < 0.00001
                 };
                 if !recent.iter().chain(&active).any(same_job) {
                     recent.push(record);
                 }
             }
             recent.sort_by(|a, b| {
-                a["finished_at"].as_f64().unwrap_or_default()
+                a["finished_at"]
+                    .as_f64()
+                    .unwrap_or_default()
                     .total_cmp(&b["finished_at"].as_f64().unwrap_or_default())
             });
             if recent.len() > MAX_RECENT_JOBS {
@@ -3695,7 +3878,11 @@ impl NativeControlDaemon {
                     }
                 }
                 let res = if is_sync_cmd {
-                    let v_opt = if vkey_str.is_empty() { None } else { Some(vkey_str.as_str()) };
+                    let v_opt = if vkey_str.is_empty() {
+                        None
+                    } else {
+                        Some(vkey_str.as_str())
+                    };
                     self.emit_push(
                         "task.updated",
                         v_opt,
@@ -3730,8 +3917,15 @@ impl NativeControlDaemon {
                         let reader = BufReader::new(ep);
                         for line in reader.lines().map_while(Result::ok) {
                             if let Some(ev) = parse_pf_progress_line(&line, last_cur, last_tot) {
-                                let PfProgressEvent { phase, current: cur, total: tot, detail } = ev;
-                                if phase != last_phase || last_emit.elapsed() >= Duration::from_millis(120) {
+                                let PfProgressEvent {
+                                    phase,
+                                    current: cur,
+                                    total: tot,
+                                    detail,
+                                } = ev;
+                                if phase != last_phase
+                                    || last_emit.elapsed() >= Duration::from_millis(120)
+                                {
                                     last_phase = phase.clone();
                                     last_cur = cur;
                                     last_tot = tot;
@@ -3758,14 +3952,8 @@ impl NativeControlDaemon {
                             stderr_clean.push('\n');
                         }
                     }
-                    let rc = child
-                        .wait()
-                        .ok()
-                        .and_then(|s| s.code())
-                        .unwrap_or(1);
-                    let stdout_str = out_thread
-                        .and_then(|t| t.join().ok())
-                        .unwrap_or_default();
+                    let rc = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
+                    let stdout_str = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
                     self.emit_push(
                         "task.updated",
                         v_opt,
@@ -3800,7 +3988,11 @@ impl NativeControlDaemon {
                 }
                 res
             }
-            Err(e) => (1, String::new(), format!("Failed to spawn Python worker: {e}")),
+            Err(e) => (
+                1,
+                String::new(),
+                format!("Failed to spawn Python worker: {e}"),
+            ),
         };
 
         if let Some(v) = vault {
@@ -3902,8 +4094,8 @@ impl NativeControlDaemon {
         }
         let gte_dir = Self::local_model_dir_for("gte-multilingual-base-int8");
         let gte_tok = gte_dir.join("tokenizer.json").is_file();
-        let gte_onnx = gte_dir.join("model_int8.onnx").is_file()
-            || gte_dir.join("model_fp16.onnx").is_file();
+        let gte_onnx =
+            gte_dir.join("model_int8.onnx").is_file() || gte_dir.join("model_fp16.onnx").is_file();
         gte_tok && gte_onnx
     }
 
@@ -3925,10 +4117,7 @@ impl NativeControlDaemon {
             return;
         };
         let prev_pid = val.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let prev_ppid = val
-            .get("parent_pid")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
+        let prev_ppid = val.get("parent_pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         if prev_pid == 0 || prev_pid == std::process::id() || prev_ppid != ppid {
             return;
         }
@@ -4209,7 +4398,10 @@ impl NativeControlDaemon {
         self.reset_auto_embed_circuit(vault);
         let cleared = self.set_auto_embed_paused(vault, false, "");
         let res = self.submit_job(vault, kind, None, None, false);
-        let accepted = res.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false);
+        let accepted = res
+            .get("accepted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if !accepted {
             let reason = res
                 .get("reason")
@@ -4626,55 +4818,58 @@ impl NativeControlDaemon {
                 .unwrap_or_default();
             let paused = self.is_auto_embed_paused(vp);
             let db_path = resolve_engine_dir(vp).join("indexes").join("paperforge.db");
-            let build_db_path = resolve_engine_dir(vp).join("indexes").join("paperforge.db.build");
+            let build_db_path = resolve_engine_dir(vp)
+                .join("indexes")
+                .join("paperforge.db.build");
             let embed_snap = crate::embed_bridge::read_embed_db_coverage(vp);
-            let (ocr_d, emb_p, stale_p, ep_s, lv_st, lv_tot) = if let Some(conn) = open_readonly_db(&db_path) {
-                let od = Self::query_eligible_embed_papers(&conn);
-                let ep = Self::query_embedded_papers(&conn, &embed_snap);
-                let sp = Self::query_vector_stale_papers(&conn, &embed_snap);
-                let sep: String = conn
-                    .query_row(
-                        "SELECT value FROM build_state WHERE key='vector_provider_endpoint'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_default();
-                let sep_clean = sep.trim_matches('"').to_string();
-                let stored_ep = if !sep_clean.is_empty() {
-                    sep_clean
+            let (ocr_d, emb_p, stale_p, ep_s, lv_st, lv_tot) =
+                if let Some(conn) = open_readonly_db(&db_path) {
+                    let od = Self::query_eligible_embed_papers(&conn);
+                    let ep = Self::query_embedded_papers(&conn, &embed_snap);
+                    let sp = Self::query_vector_stale_papers(&conn, &embed_snap);
+                    let sep: String = conn
+                        .query_row(
+                            "SELECT value FROM build_state WHERE key='vector_provider_endpoint'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_default();
+                    let sep_clean = sep.trim_matches('"').to_string();
+                    let stored_ep = if !sep_clean.is_empty() {
+                        sep_clean
+                    } else {
+                        embed_snap.embed_identity.clone()
+                    };
+                    let l_st = conn
+                        .query_row::<String, _, _>(
+                            "SELECT value FROM build_state WHERE key='status'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_default()
+                        .trim()
+                        .trim_matches('"')
+                        .to_string();
+                    let l_tot: i64 = conn
+                        .query_row::<String, _, _>(
+                            "SELECT value FROM build_state WHERE key='total'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                        .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok())
+                        .unwrap_or(0);
+                    (od, ep, sp, stored_ep, l_st, l_tot)
                 } else {
-                    embed_snap.embed_identity.clone()
+                    (
+                        0,
+                        embed_snap.paper_count(),
+                        0,
+                        embed_snap.embed_identity.clone(),
+                        String::new(),
+                        0,
+                    )
                 };
-                let l_st = conn
-                    .query_row::<String, _, _>(
-                        "SELECT value FROM build_state WHERE key='status'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_default()
-                    .trim()
-                    .trim_matches('"')
-                    .to_string();
-                let l_tot: i64 = conn
-                    .query_row::<String, _, _>(
-                        "SELECT value FROM build_state WHERE key='total'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                    .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok())
-                    .unwrap_or(0);
-                (od, ep, sp, stored_ep, l_st, l_tot)
-            } else {
-                (
-                    0,
-                    embed_snap.paper_count(),
-                    0,
-                    embed_snap.embed_identity.clone(),
-                    String::new(),
-                    0,
-                )
-            };
             let (sh_ep, sh_cur, sh_tot, sh_st, sh_pid) = if build_db_path.is_file() {
                 if let Some(sconn) = open_readonly_db(&build_db_path) {
                     let s_ep = sconn
@@ -4835,9 +5030,12 @@ impl NativeControlDaemon {
             (ocr_done - embedded_papers).max(0) + stale_papers
         };
         // The eligible library count is not a denominator for work in flight.
-        let (build_current, build_total) = if active_tot > 0 && (0..=active_tot).contains(&active_cur) {
+        let (build_current, build_total) = if active_tot > 0
+            && (0..=active_tot).contains(&active_cur)
+        {
             (active_cur, active_tot)
-        } else if shadow_matches_config && shadow_tot > 0 && (0..=shadow_tot).contains(&shadow_cur) {
+        } else if shadow_matches_config && shadow_tot > 0 && (0..=shadow_tot).contains(&shadow_cur)
+        {
             (shadow_cur, shadow_tot)
         } else {
             (0, 0)
@@ -4885,7 +5083,10 @@ impl NativeControlDaemon {
                 .find_map(|arc| {
                     let j = arc.lock().ok()?;
                     if j.vault == vkey
-                        && matches!(j.kind.as_str(), "ocr" | "ocr.rebuild_structure" | "upgrade.heal")
+                        && matches!(
+                            j.kind.as_str(),
+                            "ocr" | "ocr.rebuild_structure" | "upgrade.heal"
+                        )
                         && matches!(j.status, JobStatus::Queued | JobStatus::Running)
                     {
                         Some(j.kind.clone())
@@ -4953,7 +5154,9 @@ impl NativeControlDaemon {
         })
     }
 
-    fn ensure_warm_worker_locked(slot: &mut Option<WarmWorkerHandle>) -> Option<&mut WarmWorkerHandle> {
+    fn ensure_warm_worker_locked(
+        slot: &mut Option<WarmWorkerHandle>,
+    ) -> Option<&mut WarmWorkerHandle> {
         if let Some(ref mut hw) = slot {
             if let Ok(None) = hw.child.try_wait() {
                 return slot.as_mut();
@@ -5131,7 +5334,10 @@ impl NativeControlDaemon {
             return None;
         }
         let parsed: Value = serde_json::from_str(&resp_line).ok()?;
-        let rc = parsed.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(1) as i32;
+        let rc = parsed
+            .get("exit_code")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1) as i32;
         let out = parsed
             .get("stdout")
             .and_then(|v| v.as_str())
@@ -5221,7 +5427,9 @@ impl NativeControlDaemon {
             return;
         }
 
-        let db_path = resolve_engine_dir(vault).join("indexes").join("paperforge.db");
+        let db_path = resolve_engine_dir(vault)
+            .join("indexes")
+            .join("paperforge.db");
         let Some(conn) = open_readonly_db(&db_path) else {
             return;
         };
@@ -5255,11 +5463,9 @@ impl NativeControlDaemon {
             .trim_matches('"')
             .to_string();
         let live_total: i64 = conn
-            .query_row::<String, _, _>(
-                "SELECT value FROM build_state WHERE key='total'",
-                [],
-                |r| r.get(0),
-            )
+            .query_row::<String, _, _>("SELECT value FROM build_state WHERE key='total'", [], |r| {
+                r.get(0)
+            })
             .ok()
             .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok())
             .unwrap_or(0);
@@ -5276,7 +5482,12 @@ impl NativeControlDaemon {
         {
             let g = self.inner.lock_recover();
             if g.auto_embed_settled.get(&vkey)
-                == Some(&(ocr_done, embedded_papers, stale_papers, spec.endpoint.clone()))
+                == Some(&(
+                    ocr_done,
+                    embedded_papers,
+                    stale_papers,
+                    spec.endpoint.clone(),
+                ))
             {
                 return;
             }
@@ -5435,7 +5646,8 @@ fn prefer_cn_mirrors_local() -> bool {
 fn resolve_canonical_ocr_field(vault: &Path, key: &str, default_val: &str) -> String {
     let spec_opt = crate::config_ops::FIELD_SPECS.iter().find(|s| s.key == key);
     if let (Ok(cfg), Some(spec)) = (crate::config_ops::load_canonical_config(vault), spec_opt) {
-        if let Some(p) = crate::config_ops::resolve_field_payload(&cfg.doc, spec)["value"].as_str() {
+        if let Some(p) = crate::config_ops::resolve_field_payload(&cfg.doc, spec)["value"].as_str()
+        {
             let trimmed = p.trim();
             if !trimmed.is_empty() {
                 return trimmed.to_string();
@@ -5526,10 +5738,7 @@ fn collect_ocr_queue_items(
                 _ => Vec::new(),
             };
             for (k, e) in entries {
-                let raw_pdf = e
-                    .get("pdf_path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let raw_pdf = e.get("pdf_path").and_then(Value::as_str).unwrap_or("");
                 let pdf = unwrap_pdf_wikilink(raw_pdf);
                 let st = e
                     .get("ocr_status")
@@ -5554,8 +5763,12 @@ fn collect_ocr_queue_items(
                 if let Ok(rows) = stmt.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0).unwrap_or_default(),
-                        r.get::<_, Option<String>>(1).unwrap_or(None).unwrap_or_default(),
-                        r.get::<_, Option<String>>(2).unwrap_or(None).unwrap_or_default(),
+                        r.get::<_, Option<String>>(1)
+                            .unwrap_or(None)
+                            .unwrap_or_default(),
+                        r.get::<_, Option<String>>(2)
+                            .unwrap_or(None)
+                            .unwrap_or_default(),
                     ))
                 }) {
                     for (k, pdf, st) in rows.flatten() {
@@ -5624,8 +5837,11 @@ fn run_native_ocr_queue(
     };
     let paddle_job_url = cfg_str_opt("paddleocr_job_url");
     let paddle_model = cfg_str_opt("paddleocr_model");
-    let mineru_api_url = cfg_str_opt("mineru_api_url")
-        .or_else(|| env::var("MINERU_API_URL").ok().filter(|s| !s.trim().is_empty()));
+    let mineru_api_url = cfg_str_opt("mineru_api_url").or_else(|| {
+        env::var("MINERU_API_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
     let pdfium_lib = crate::pdf_render_ops::probe_pdfium_path();
 
     let mut succeeded: Vec<String> = Vec::new();
@@ -5783,7 +5999,10 @@ fn run_native_embed_model_install(
 
     let dest_dir = NativeControlDaemon::local_model_dir_for("potion-multilingual-128M");
     if let Err(e) = fs::create_dir_all(&dest_dir) {
-        let msg = format!("Failed to create model directory {}: {e}", dest_dir.display());
+        let msg = format!(
+            "Failed to create model directory {}: {e}",
+            dest_dir.display()
+        );
         emit_ndjson(json!({
             "schema_version": 1,
             "event": "error",
@@ -5908,7 +6127,11 @@ fn run_native_embed_model_install(
                 let _ = file.flush();
                 drop(file);
                 if let Err(e) = fs::rename(&part_path, &target) {
-                    last_err = format!("rename {} -> {}: {e}", part_path.display(), target.display());
+                    last_err = format!(
+                        "rename {} -> {}: {e}",
+                        part_path.display(),
+                        target.display()
+                    );
                     let _ = fs::remove_file(&part_path);
                     continue;
                 }
@@ -5958,7 +6181,11 @@ fn run_native_setup_cli(
 ) -> (i32, bool, String) {
     update_progress(0, 2, "config", "paperforge.json");
     if !vault.join("paperforge.json").exists() {
-        let init_argv = vec!["config".to_string(), "init".to_string(), "--json".to_string()];
+        let init_argv = vec![
+            "config".to_string(),
+            "init".to_string(),
+            "--json".to_string(),
+        ];
         if let Some((rc, out, err)) = crate::config_ops::try_handle_config_cli(vault, &init_argv) {
             if rc != 0 {
                 let msg = format!("config init failed: {err}{out}");
@@ -6112,7 +6339,10 @@ pub(crate) fn pipeline_kinds_conflict(incoming: &str, active: &str) -> bool {
         ),
         // OCR writes per-paper ocr/<KEY>/ + ocr_catalog; Embedding writes body_units/vec_body -> parallel!
         "ocr" => matches!(active, "ocr" | "ocr.rebuild_structure" | "index"),
-        "ocr.rebuild_structure" => matches!(active, "ocr" | "ocr.rebuild_structure" | "index" | "upgrade.heal"),
+        "ocr.rebuild_structure" => matches!(
+            active,
+            "ocr" | "ocr.rebuild_structure" | "index" | "upgrade.heal"
+        ),
         "embed" => matches!(active, "embed" | "index" | "memory" | "embed.model_install"),
         "memory" => matches!(active, "memory" | "index" | "embed"),
         "embed.model_install" => matches!(active, "embed.model_install" | "embed" | "index"),
@@ -6127,7 +6357,10 @@ mod pipeline_conflict_tests {
     #[test]
     fn ocr_and_embed_jobs_do_not_conflict_while_same_kind_and_index_do() {
         assert!(!pipeline_kinds_conflict("ocr", "embed"));
-        assert!(pipeline_kinds_conflict("ocr.rebuild_structure", "ocr.rebuild_structure"));
+        assert!(pipeline_kinds_conflict(
+            "ocr.rebuild_structure",
+            "ocr.rebuild_structure"
+        ));
         assert!(!pipeline_kinds_conflict("embed", "ocr"));
         assert!(!pipeline_kinds_conflict("ocr.rebuild_structure", "embed"));
         assert!(!pipeline_kinds_conflict("embed", "ocr.rebuild_structure"));
@@ -6229,8 +6462,10 @@ mod tests {
         let sup = NativeControlDaemon::new(None, None);
         {
             let mut g = sup.inner.lock().unwrap();
-            g.delegated_pids.insert(pid_a, NativeControlDaemon::norm_vault(&vault_a));
-            g.delegated_pids.insert(pid_b, NativeControlDaemon::norm_vault(&vault_b));
+            g.delegated_pids
+                .insert(pid_a, NativeControlDaemon::norm_vault(&vault_a));
+            g.delegated_pids
+                .insert(pid_b, NativeControlDaemon::norm_vault(&vault_b));
         }
 
         sup.acquire_exclusive_barrier(&vault_a, "upgrade_cutover_or_rollback");
@@ -6294,7 +6529,11 @@ mod tests {
         // Inferred kinds route through the same gate: `action run ocr.*`
         // and plain argv must agree with the explicit kind strings above.
         let (k, _) = infer_kind_and_scope(
-            &["ocr".to_string(), "rebuild".to_string(), "--stream".to_string()],
+            &[
+                "ocr".to_string(),
+                "rebuild".to_string(),
+                "--stream".to_string(),
+            ],
             None,
             None,
         );
@@ -6317,11 +6556,7 @@ mod tests {
             None,
         );
         assert!(is_raster_capable_kind(&k));
-        let (k, _) = infer_kind_and_scope(
-            &["embed".to_string(), "build".to_string()],
-            None,
-            None,
-        );
+        let (k, _) = infer_kind_and_scope(&["embed".to_string(), "build".to_string()], None, None);
         assert!(!is_raster_capable_kind(&k));
         let (k, _) = infer_kind_and_scope(&["sync".to_string()], None, None);
         assert!(!is_raster_capable_kind(&k));
@@ -6356,9 +6591,17 @@ mod tests {
         assert_eq!(sup.active_raster_jobs(), 2);
         assert!(sup.active_raster_jobs() >= MAX_CONCURRENT_RASTER_JOBS);
         // Settlement/removal releases the reservation: no separate counter.
-        sup.inner.lock().unwrap().active_jobs.remove("job_raster_ocr");
+        sup.inner
+            .lock()
+            .unwrap()
+            .active_jobs
+            .remove("job_raster_ocr");
         assert_eq!(sup.active_raster_jobs(), 1);
-        sup.inner.lock().unwrap().active_jobs.remove("job_raster_index");
+        sup.inner
+            .lock()
+            .unwrap()
+            .active_jobs
+            .remove("job_raster_index");
         assert_eq!(sup.active_raster_jobs(), 0);
         // Non-raster kinds never consume the raster budget.
         assert!(!is_raster_capable_kind("embed"));
@@ -6367,7 +6610,11 @@ mod tests {
 
     #[test]
     fn fresh_daemon_lists_partial_index_settlement_without_restarting_job() {
-        let vault = env::temp_dir().join(format!("pf-settlement-{}-{}", std::process::id(), now_unix_secs()));
+        let vault = env::temp_dir().join(format!(
+            "pf-settlement-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
         fs::create_dir_all(vault.join(".paperforge").join("indexes")).unwrap();
         let job = json!({
             "job_id": "job_test_1",
@@ -6386,8 +6633,18 @@ mod tests {
         let live = NativeControlDaemon::new(None, None);
         let mut fresh_snapshot = job.clone();
         fresh_snapshot["started_at"] = json!(1.0000002);
-        live.inner.lock().unwrap().recent_jobs.push_back(fresh_snapshot);
-        assert_eq!(live.list_jobs(Some(&vault), true)["recent"].as_array().unwrap().len(), 1);
+        live.inner
+            .lock()
+            .unwrap()
+            .recent_jobs
+            .push_back(fresh_snapshot);
+        assert_eq!(
+            live.list_jobs(Some(&vault), true)["recent"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         let restarted = NativeControlDaemon::new(None, None);
         let jobs = restarted.list_jobs(Some(&vault), true);
         fs::remove_dir_all(&vault).unwrap();
@@ -6450,7 +6707,11 @@ mod tests {
                 j.vault = vkey.clone();
                 j.plan_token_digest = Some(digest.clone());
             }
-            sup.inner.lock().unwrap().active_jobs.insert("job_active_plan".into(), rec);
+            sup.inner
+                .lock()
+                .unwrap()
+                .active_jobs
+                .insert("job_active_plan".into(), rec);
         }
         let sink: PushSink = Arc::new(|_| {});
         let res_active = sup.submit_stream_job(
@@ -6557,7 +6818,9 @@ mod tests {
 
     impl FastEmbedEnvGuard {
         fn set(path: &Path) -> Self {
-            let lock = FAST_EMBED_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let lock = FAST_EMBED_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let prev = std::env::var("PAPERFORGE_FAST_EMBED_DIR").ok();
             std::env::set_var("PAPERFORGE_FAST_EMBED_DIR", path);
             Self { _lock: lock, prev }
@@ -6623,7 +6886,11 @@ mod tests {
         assert_eq!(st_paused["paused"], json!(true));
         assert_eq!(st_paused["is_model_switch"], json!(true));
         assert_eq!(st_paused["pending_papers"], json!(2));
-        assert_eq!(st_paused["build_total"], json!(0), "library size is not build progress");
+        assert_eq!(
+            st_paused["build_total"],
+            json!(0),
+            "library size is not build progress"
+        );
 
         sup.set_auto_embed_paused(&vault, false, "");
         assert!(!sup.is_auto_embed_paused(&vault));
@@ -6892,8 +7159,14 @@ mod tests {
         // P3 has no vec_*_meta rows -> must NOT be double-counted by query_vector_stale_papers; only P2 is stale+embedded.
         let empty_snap = crate::embed_bridge::EmbedDbSnapshot::default();
         assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 3);
-        assert_eq!(NativeControlDaemon::query_embedded_papers(&conn, &empty_snap), 2);
-        assert_eq!(NativeControlDaemon::query_vector_stale_papers(&conn, &empty_snap), 1);
+        assert_eq!(
+            NativeControlDaemon::query_embedded_papers(&conn, &empty_snap),
+            2
+        );
+        assert_eq!(
+            NativeControlDaemon::query_vector_stale_papers(&conn, &empty_snap),
+            1
+        );
         drop(conn);
 
         let _env_guard = FastEmbedEnvGuard::set(&mdir);
@@ -7144,7 +7417,9 @@ mod tests {
             true
         ));
         // Only "downloading" states can be interrupted.
-        assert!(!download_state_is_interrupted("error", 0.0, now, false, false));
+        assert!(!download_state_is_interrupted(
+            "error", 0.0, now, false, false
+        ));
     }
 
     #[test]
@@ -7255,7 +7530,8 @@ mod tests {
             crate::activity_runtime::scopes_for_pipeline_kind("ocr", "K1"),
             true,
         );
-        sup.activity_runtime().update_external_progress("job_py_1", 2, 10, "K1");
+        sup.activity_runtime()
+            .update_external_progress("job_py_1", 2, 10, "K1");
         let list = sup.activity_runtime().list_json(Some("D:/vault"));
         let active = list["active"].as_array().unwrap();
         assert_eq!(active.len(), 1);
@@ -7298,10 +7574,21 @@ mod tests {
 
     #[test]
     fn parse_argv_keys_handles_positional_ocr_keys_and_ignores_subverbs() {
-        let argv = vec!["ocr".to_string(), "PADDLE01".to_string(), "--redo".to_string()];
+        let argv = vec![
+            "ocr".to_string(),
+            "PADDLE01".to_string(),
+            "--redo".to_string(),
+        ];
         assert_eq!(parse_argv_keys(&argv), vec!["PADDLE01".to_string()]);
-        let argv2 = vec!["ocr".to_string(), "run".to_string(), "KEY1,KEY2".to_string()];
-        assert_eq!(parse_argv_keys(&argv2), vec!["KEY1".to_string(), "KEY2".to_string()]);
+        let argv2 = vec![
+            "ocr".to_string(),
+            "run".to_string(),
+            "KEY1,KEY2".to_string(),
+        ];
+        assert_eq!(
+            parse_argv_keys(&argv2),
+            vec!["KEY1".to_string(), "KEY2".to_string()]
+        );
         let argv3 = vec!["ocr".to_string(), "test-connection".to_string()];
         assert!(parse_argv_keys(&argv3).is_empty());
     }
@@ -7337,7 +7624,10 @@ mod tests {
         )
         .unwrap();
         let queue = collect_ocr_queue_items(&vault, &["PADDLE01".to_string()], false);
-        assert_eq!(queue, vec![("PADDLE01".to_string(), "D:/tmp/PADDLE01.pdf".to_string())]);
+        assert_eq!(
+            queue,
+            vec![("PADDLE01".to_string(), "D:/tmp/PADDLE01.pdf".to_string())]
+        );
         let _ = fs::remove_dir_all(&vault);
     }
 
@@ -7444,36 +7734,92 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         assert_eq!(
-            classify_native_job_route(&dir, "sync", &["sync".into(), "--json".into()], false, false, false),
+            classify_native_job_route(
+                &dir,
+                "sync",
+                &["sync".into(), "--json".into()],
+                false,
+                false,
+                false
+            ),
             Some(NativeJobRoute::Sync)
         );
         // --prune stays on Python
         assert_eq!(
-            classify_native_job_route(&dir, "sync", &["sync".into(), "--prune".into()], false, false, true),
+            classify_native_job_route(
+                &dir,
+                "sync",
+                &["sync".into(), "--prune".into()],
+                false,
+                false,
+                true
+            ),
             None
         );
         assert_eq!(
-            classify_native_job_route(&dir, "embed", &["embed".into(), "build".into()], true, false, false),
+            classify_native_job_route(
+                &dir,
+                "embed",
+                &["embed".into(), "build".into()],
+                true,
+                false,
+                false
+            ),
             Some(NativeJobRoute::Embed)
         );
         assert_eq!(
-            classify_native_job_route(&dir, "embed", &["embed".into(), "build".into()], false, false, true),
+            classify_native_job_route(
+                &dir,
+                "embed",
+                &["embed".into(), "build".into()],
+                false,
+                false,
+                true
+            ),
             None
         );
         assert_eq!(
-            classify_native_job_route(&dir, "ocr", &["ocr".into(), "--stream".into()], false, true, false),
+            classify_native_job_route(
+                &dir,
+                "ocr",
+                &["ocr".into(), "--stream".into()],
+                false,
+                true,
+                false
+            ),
             Some(NativeJobRoute::Ocr)
         );
         assert_eq!(
-            classify_native_job_route(&dir, "ocr", &["ocr".into(), "--stream".into()], false, false, true),
+            classify_native_job_route(
+                &dir,
+                "ocr",
+                &["ocr".into(), "--stream".into()],
+                false,
+                false,
+                true
+            ),
             None
         );
         assert_eq!(
-            classify_native_job_route(&dir, "embed.model_install", &["embed-model".into(), "install".into()], false, false, false),
+            classify_native_job_route(
+                &dir,
+                "embed.model_install",
+                &["embed-model".into(), "install".into()],
+                false,
+                false,
+                false
+            ),
             Some(NativeJobRoute::EmbedModelInstall)
         );
         assert_eq!(
-            classify_native_job_route(&dir, "setup", &["setup".into(), "--system-dir".into(), ".paperforge".into()], false, false, false),
+            classify_native_job_route(
+                &dir,
+                "setup",
+                &["setup".into(), "--system-dir".into(), ".paperforge".into()],
+                false,
+                false,
+                false
+            ),
             Some(NativeJobRoute::Setup)
         );
         let _ = fs::remove_dir_all(&dir);
@@ -7539,7 +7885,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let src_pdf = dir.join("source.pdf");
         fs::write(&src_pdf, b"%PDF-1.4\n%test").unwrap();
-        let cache_path = dir.join(".paperforge").join("trans").join("K1").join("trans-cache.zh.json");
+        let cache_path = dir
+            .join(".paperforge")
+            .join("trans")
+            .join("K1")
+            .join("trans-cache.zh.json");
 
         let daemon = NativeControlDaemon::new(None, None);
         let res = daemon.submit_translate_job(TranslateJobParams {
@@ -7597,7 +7947,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let src_pdf = dir.join("source.pdf");
         fs::write(&src_pdf, b"%PDF-1.4\n%test").unwrap();
-        let cache_path = dir.join(".paperforge").join("trans").join("K2").join("trans-cache.zh.json");
+        let cache_path = dir
+            .join(".paperforge")
+            .join("trans")
+            .join("K2")
+            .join("trans-cache.zh.json");
         let fake_bin = dir.join("fake_trans.cmd");
         let script = format!(
             "@echo off\r\n\
@@ -7834,8 +8188,14 @@ mod tests {
 
         // 1. supervisor helpers
         assert_eq!(NativeControlDaemon::query_eligible_embed_papers(&conn), 2);
-        assert_eq!(NativeControlDaemon::query_embedded_papers(&conn, &embed_snap), 2);
-        assert_eq!(NativeControlDaemon::query_vector_stale_papers(&conn, &embed_snap), 0);
+        assert_eq!(
+            NativeControlDaemon::query_embedded_papers(&conn, &embed_snap),
+            2
+        );
+        assert_eq!(
+            NativeControlDaemon::query_vector_stale_papers(&conn, &embed_snap),
+            0
+        );
         drop(conn);
 
         let st = sup.read_local_embed_status(Some(&vault));
@@ -7848,7 +8208,10 @@ mod tests {
 
         // MUST NOT trigger auto-embed rebuild!
         sup.maybe_trigger_auto_embed(&vault);
-        assert!(!sup.has_active_jobs(), "maybe_trigger_auto_embed must not rebuild when embed.db covers all eligible papers");
+        assert!(
+            !sup.has_active_jobs(),
+            "maybe_trigger_auto_embed must not rebuild when embed.db covers all eligible papers"
+        );
 
         // 2. health_ops (enable vector_db feature flag so the vector layer inspects embed.db)
         let plugin_data_dir = vault.join(".obsidian").join("plugins").join("paperforge");
@@ -7893,12 +8256,36 @@ mod tests {
 
         // 4. brief (build_agent_brief + query_library_filtered)
         let br = crate::brief::build_agent_brief(&vault, Some("P1"));
-        assert_eq!(br["data"]["capabilities"]["vector_enabled"], json!(true), "br={br}");
-        assert_eq!(br["data"]["capabilities"]["vector_retrieve"], json!(true), "br={br}");
-        assert_eq!(br["data"]["capabilities"]["vector_info"]["chunks"], json!(4), "br={br}");
-        assert_eq!(br["data"]["library"]["index_counts"]["indexed"], json!(2), "br={br}");
-        assert_eq!(br["data"]["paper"]["index_status"], json!("indexed"), "br={br}");
-        assert_eq!(br["data"]["paper"]["valid_vector_count"], json!(3), "br={br}");
+        assert_eq!(
+            br["data"]["capabilities"]["vector_enabled"],
+            json!(true),
+            "br={br}"
+        );
+        assert_eq!(
+            br["data"]["capabilities"]["vector_retrieve"],
+            json!(true),
+            "br={br}"
+        );
+        assert_eq!(
+            br["data"]["capabilities"]["vector_info"]["chunks"],
+            json!(4),
+            "br={br}"
+        );
+        assert_eq!(
+            br["data"]["library"]["index_counts"]["indexed"],
+            json!(2),
+            "br={br}"
+        );
+        assert_eq!(
+            br["data"]["paper"]["index_status"],
+            json!("indexed"),
+            "br={br}"
+        );
+        assert_eq!(
+            br["data"]["paper"]["valid_vector_count"],
+            json!(3),
+            "br={br}"
+        );
 
         let lib_q = crate::brief::query_library_filtered(&vault, &json!({}));
         let p1_q = lib_q["data"]["items"]
@@ -8056,7 +8443,10 @@ for line in sys.stdin:
         let sync_res = bridge
             .sync_vault_units_to_embed_db(&vault, None, |_, _, _| {})
             .expect("stale sync + lineage writeback should succeed");
-        assert_eq!(sync_res["stale_papers_reembedded"], 2, "sync_res={sync_res}");
+        assert_eq!(
+            sync_res["stale_papers_reembedded"], 2,
+            "sync_res={sync_res}"
+        );
         assert_eq!(sync_res["indexed_units"], 2, "sync_res={sync_res}");
         assert_eq!(sync_res["lineage_updated"], 2, "sync_res={sync_res}");
         bridge.shutdown();

@@ -21,11 +21,11 @@ Usage:
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import subprocess
 import sys
 import tempfile
+
 from playwright.sync_api import sync_playwright
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -753,6 +753,30 @@ html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow
                 check(pr["hasTrans"] and pr["wDiff"] <= 1.5 and pr["hDiff"] <= 1.5 and pr["leftDiff"] <= 1.5 and pr["topDiff"] <= 1.5,
                       f"Page {pr['p']} translated canvas matches pageEl 100% after zoom (wDiff={pr['wDiff']}, hDiff={pr['hDiff']}, backingW={pr['backingW']})")
             check(trans_report["altOn"] and trans_report["altOff"], "Alt-peek toggles cleanly on and off")
+
+            # 2a-tile. Verify Tier-2 Viewport Hi-Res Tile mounts at 400% zoom, stays <= 2.4M px, and clears at 100%
+            tile_report = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              await new Promise(r => setTimeout(r, 180));
+              const tile = document.querySelector('[data-pf-testid="pdf-hi-res-tile"]');
+              const tilePx = tile ? tile.width * tile.height : 0;
+              const tileW = tile ? parseFloat(tile.style.width || '0') : 0;
+              const tileH = tile ? parseFloat(tile.style.height || '0') : 0;
+              const isTransTile = tile ? tile.classList.contains('is-trans-tile') : false;
+              // Zoom back to 1.0x -> tile must immediately unmount
+              v._setScaleAnchored(1.0, undefined, undefined, false);
+              await new Promise(r => setTimeout(r, 80));
+              const tileAfterReset = document.querySelector('[data-pf-testid="pdf-hi-res-tile"]');
+              return { hasTile: !!tile, tilePx, tileW, tileH, isTransTile, clearedAt1x: !tileAfterReset };
+            }""")
+            print("  Hi-Res Tile 400% report:", json.dumps(tile_report))
+            check(
+                tile_report["hasTile"]
+                and 0 < tile_report["tilePx"] <= 2_500_000
+                and tile_report["isTransTile"]
+                and tile_report["clearedAt1x"],
+                f"Tier-2 Viewport Hi-Res Tile activates crisply at 400% (<=2.4M px) & clears at 100% ({tile_report})",
+            )
 
             # 2b. Outline jump highlight in translated Chinese mode snaps onto elastic-shifted Chinese heading (y~30% vs English y=39%)!
             outline_snap = page.evaluate("""async () => {

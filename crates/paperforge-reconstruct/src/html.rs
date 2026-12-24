@@ -700,7 +700,8 @@ html[data-embed="obsidian"] .pf-float-bar { display: none; }
 .pf-runin { font-family: var(--sans); font-weight: 700; font-size: 0.94em; color: var(--ink); }
 
 /* === Section Headings (Editorial Spacing Rhythm, No Clunky Underlines) === */
-.pf-sec { margin-top: 38px; }
+.pf-sec { margin-top: 38px; content-visibility: auto; contain-intrinsic-size: auto 340px; }
+.pf-refs { content-visibility: auto; contain-intrinsic-size: auto 420px; }
 .pf-sec-title {
   font-family: var(--sans);
   font-size: 17.5px;
@@ -716,7 +717,7 @@ html[data-embed="obsidian"] .pf-float-bar { display: none; }
 h3.pf-sec-title { font-size: 15.5px; margin-top: 26px; }
 
 /* === Paragraphs & Coherent 3-Mode Bilingual Strategy === */
-.pf-bi-block { position: relative; margin: 0 0 18px; }
+.pf-bi-block { position: relative; margin: 0 0 18px; contain: layout style; }
 .pf-bi-block p { margin: 0; text-wrap: pretty; }
 .pf-bi-block p.pf-zh {
   font-family: var(--serif-zh);
@@ -1077,6 +1078,24 @@ const HTML_JS: &str = r#"<script>
     return true;
   }
 
+  let _blockMap = null;
+  function lookupBlockEl(id) {
+    if (!id) return null;
+    const direct = document.getElementById(id);
+    if (direct) return direct;
+    if (!_blockMap) {
+      _blockMap = new Map();
+      document.querySelectorAll('[data-blocks]').forEach(el => {
+        const raw = el.getAttribute('data-blocks') || '';
+        for (const part of raw.split(',')) {
+          const k = part.trim();
+          if (k && !_blockMap.has(k)) _blockMap.set(k, el);
+        }
+      });
+    }
+    return _blockMap.get(id) || null;
+  }
+
   function applyHighlights(highlights) {
     clearHighlights();
     if (!Array.isArray(highlights)) return;
@@ -1088,13 +1107,7 @@ const HTML_JS: &str = r#"<script>
       const lang = String(h.anchor_lang || h.lang || '').trim();
       const color = String(h.color || 'yellow').trim();
       const hlId = h.id || h.annotation_id || '';
-      let target = null;
-      if (blockId) {
-        target = document.getElementById(blockId) ||
-          Array.from(document.querySelectorAll('[data-blocks]')).find(el =>
-            (el.getAttribute('data-blocks') || '').split(',').includes(blockId)
-          ) || null;
-      }
+      const target = blockId ? lookupBlockEl(blockId) : null;
       if (target) {
         const langRoot = lang === 'zh'
           ? target.querySelector('.pf-zh')
@@ -1111,12 +1124,7 @@ const HTML_JS: &str = r#"<script>
 
   function scrollToId(id) {
     if (!id) return;
-    let target = document.getElementById(String(id));
-    if (!target) {
-      target = Array.from(document.querySelectorAll('[data-blocks]')).find(el =>
-        (el.getAttribute('data-blocks') || '').split(',').includes(String(id))
-      ) || null;
-    }
+    const target = lookupBlockEl(String(id));
     if (!target) return;
     target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     const flashEl = target.matches('section')

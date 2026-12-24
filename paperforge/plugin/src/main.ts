@@ -474,6 +474,7 @@ export default class PaperForgePlugin extends Plugin {
   private _lastSyncedZoteroSig: string | null = null;
   private _statusBarEl: HTMLElement | null = null;
   private _floatingOrb: PaperForgeFloatingOrb | null = null;
+  private _lastOrbPanelLeaf: WorkspaceLeaf | null = null;
   private _morphSearchScope: Scope | null = null;
   private _morphSearchScopeActive = false;
   private _recentDaemonNotices: Array<{
@@ -3369,6 +3370,14 @@ export default class PaperForgePlugin extends Plugin {
         setActiveLeaf?: (l: WorkspaceLeaf, o?: { focus?: boolean }) => void;
       }
     ).setActiveLeaf?.(leaf, { focus: true });
+    this._syncFloatingOrb(undefined, undefined, leaf);
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        if (!this._unloaded && this._isOrbLeafVisibleInPane(leaf)) {
+          this._syncFloatingOrb(undefined, undefined, leaf);
+        }
+      });
+    }
     if (
       existing &&
       (opts?.page !== undefined ||
@@ -3563,6 +3572,7 @@ export default class PaperForgePlugin extends Plugin {
         if (pdfLeaf) {
           await ws.revealLeaf?.(pdfLeaf);
           ws.setActiveLeaf?.(pdfLeaf, { focus: true });
+          this._syncFloatingOrb(undefined, undefined, pdfLeaf);
         }
         return;
       }
@@ -3603,6 +3613,7 @@ export default class PaperForgePlugin extends Plugin {
         ).openFile(targetFile);
         await ws.revealLeaf?.(noteLeaf);
         ws.setActiveLeaf?.(noteLeaf, { focus: true });
+        this._syncFloatingOrb(undefined, undefined, noteLeaf);
         return;
       }
     }
@@ -5283,54 +5294,170 @@ export default class PaperForgePlugin extends Plugin {
     this._syncFloatingOrb(tasks, alerts);
   }
 
-  private _isPdfViewActive(): boolean {
-    try {
+  private _isOrbSidebarLeaf(leaf: WorkspaceLeaf | null | undefined): boolean {
+    if (!leaf) return false;
+    const ws = this.app?.workspace as unknown as
+      | { leftSplit?: unknown; rightSplit?: unknown }
+      | undefined;
+    const root = (leaf as unknown as { getRoot?: () => unknown }).getRoot?.();
+    if (root && (root === ws?.leftSplit || root === ws?.rightSplit)) {
+      return true;
+    }
+    const vt = String(leaf.view?.getViewType?.() ?? "").toLowerCase();
+    return (
+      vt === VIEW_TYPE_PAPERFORGE.toLowerCase() ||
+      /^(file-explorer|search|bookmarks|tag|outline|backlink|outgoing-link|all-properties|file-properties)$/.test(
+        vt
+      )
+    );
+  }
+
+  private _isOrbLeafVisibleInPane(
+    leaf: WorkspaceLeaf | null | undefined
+  ): boolean {
+    if (!leaf || !leaf.view) return false;
+    const anyLeaf = leaf as unknown as {
+      parent?: { children?: unknown[]; currentTab?: number } | null;
+      containerEl?: HTMLElement;
+    };
+    if (anyLeaf.parent === null) return false;
+    if (anyLeaf.containerEl && anyLeaf.containerEl.isConnected === false) {
+      return false;
+    }
+    const parent = anyLeaf.parent;
+    if (
+      parent &&
+      Array.isArray(parent.children) &&
+      typeof parent.currentTab === "number"
+    ) {
+      return parent.children[parent.currentTab] === leaf;
+    }
+    return true;
+  }
+
+  private _resolveOrbPanelLeaf(
+    preferredLeaf?: WorkspaceLeaf | null
+  ): WorkspaceLeaf | null {
+    const ws = this.app?.workspace as unknown as
+      | {
+          activeLeaf?: WorkspaceLeaf | null;
+          rootSplit?: unknown;
+          getMostRecentLeaf?: (root?: unknown) => WorkspaceLeaf | null;
+          iterateRootLeaves?: (cb: (leaf: WorkspaceLeaf) => void) => void;
+          getActiveViewOfType?: (t: unknown) => { leaf?: WorkspaceLeaf } | null;
+        }
+      | undefined;
+    if (!ws) return null;
+
+    const isUsable = (
+      leaf: WorkspaceLeaf | null | undefined
+    ): leaf is WorkspaceLeaf =>
+      Boolean(leaf) &&
+      !this._isOrbSidebarLeaf(leaf) &&
+      this._isOrbLeafVisibleInPane(leaf);
+
+    if (isUsable(preferredLeaf)) {
+      this._lastOrbPanelLeaf = preferredLeaf;
+      return preferredLeaf;
+    }
+
+    if (isUsable(ws.activeLeaf)) {
+      this._lastOrbPanelLeaf = ws.activeLeaf;
+      return ws.activeLeaf;
+    }
+
+    const rootRecent = ws.rootSplit
+      ? ws.getMostRecentLeaf?.(ws.rootSplit)
+      : ws.getMostRecentLeaf?.();
+    if (isUsable(rootRecent)) {
+      this._lastOrbPanelLeaf = rootRecent;
+      return rootRecent;
+    }
+
+    if (isUsable(this._lastOrbPanelLeaf)) {
+      return this._lastOrbPanelLeaf;
+    }
+
+    let visibleRootLeaf: WorkspaceLeaf | null = null;
+    if (typeof ws.iterateRootLeaves === "function") {
+      ws.iterateRootLeaves((leaf) => {
+        if (!visibleRootLeaf && isUsable(leaf)) {
+          visibleRootLeaf = leaf;
+        }
+      });
+    }
+    if (visibleRootLeaf) {
+      this._lastOrbPanelLeaf = visibleRootLeaf;
+      return visibleRootLeaf;
+    }
+
+    const activePdf = ws.getActiveViewOfType?.(PaperForgePdfView as any);
+    if (activePdf?.leaf) return activePdf.leaf;
+    return ws.activeLeaf ?? ws.getMostRecentLeaf?.() ?? null;
+  }
+
+  private _getActivePanelPdfView(
+    preferredLeaf?: WorkspaceLeaf | null
+  ): PaperForgePdfView | null {
+    const panelLeaf = this._resolveOrbPanelLeaf(preferredLeaf);
+    const panelView = panelLeaf?.view;
+    if (
+      panelView &&
+      (panelView instanceof PaperForgePdfView ||
+        String(panelView.getViewType?.() ?? "").toLowerCase() ===
+          VIEW_TYPE_PAPERFORGE_PDF.toLowerCase())
+    ) {
+      return panelView as PaperForgePdfView;
+    }
+    if (!panelLeaf) {
       const ws = this.app?.workspace as
-        | { getActiveViewOfType?: (t: unknown) => unknown }
+        | { getActiveViewOfType?: (t: unknown) => PaperForgePdfView | null }
         | undefined;
-      return Boolean(ws?.getActiveViewOfType?.(PaperForgePdfView as any));
+      return ws?.getActiveViewOfType?.(PaperForgePdfView as any) ?? null;
+    }
+    return null;
+  }
+
+  private _isPdfViewActive(preferredLeaf?: WorkspaceLeaf | null): boolean {
+    try {
+      return Boolean(this._getActivePanelPdfView(preferredLeaf));
     } catch {
       return false;
     }
   }
 
-  private _getOrbContextMode(): OrbContextMode {
+  private _getOrbContextMode(
+    preferredLeaf?: WorkspaceLeaf | null
+  ): OrbContextMode {
     try {
-      const ws = this.app?.workspace as
-        | {
-            getActiveViewOfType?: (t: unknown) => unknown;
-            getActiveFile?: () => { path?: string; extension?: string } | null;
-            activeLeaf?: {
-              view?: {
-                getViewType?: () => string;
-                file?: { path?: string; extension?: string } | null;
-              };
-            };
-            getMostRecentLeaf?: () => {
-              view?: {
-                getViewType?: () => string;
-                file?: { path?: string; extension?: string } | null;
-              };
-            } | null;
-          }
-        | undefined;
-      if (ws?.getActiveViewOfType?.(PaperForgePdfView as any)) {
+      const panelLeaf = this._resolveOrbPanelLeaf(preferredLeaf);
+      if (this._getActivePanelPdfView(panelLeaf)) {
         return "pdf";
       }
-      const activeLeaf = ws?.activeLeaf ?? ws?.getMostRecentLeaf?.() ?? null;
+      const ws = this.app?.workspace as
+        | {
+            getActiveFile?: () => { path?: string; extension?: string } | null;
+          }
+        | undefined;
       const viewType = String(
-        activeLeaf?.view?.getViewType?.() ?? ""
+        panelLeaf?.view?.getViewType?.() ?? ""
       ).toLowerCase();
-      const activeFile =
-        ws?.getActiveFile?.() ?? activeLeaf?.view?.file ?? null;
-      const ext = String(activeFile?.extension ?? "").toLowerCase();
-      const filePath = String(activeFile?.path ?? "");
       if (
         viewType === VIEW_TYPE_PF_BASE_TABLE.toLowerCase() ||
-        viewType === "bases" ||
-        ext === "base" ||
-        filePath.toLowerCase().endsWith(".base")
+        viewType === "bases"
       ) {
+        return "library";
+      }
+      const leafFile =
+        (
+          panelLeaf?.view as
+            | { file?: { path?: string; extension?: string } | null }
+            | undefined
+        )?.file ?? null;
+      const activeFile = panelLeaf ? leafFile : (ws?.getActiveFile?.() ?? null);
+      const ext = String(activeFile?.extension ?? "").toLowerCase();
+      const filePath = String(activeFile?.path ?? "");
+      if (ext === "base" || filePath.toLowerCase().endsWith(".base")) {
         return "library";
       }
       if (filePath && this._resolvePaperByPath(filePath)) {
@@ -5357,12 +5484,8 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   private _buildOrbToolboxBridge(): OrbToolboxBridge {
-    const getPdfView = (): PaperForgePdfView | null => {
-      const ws = this.app?.workspace as
-        | { getActiveViewOfType?: (t: unknown) => PaperForgePdfView | null }
-        | undefined;
-      return ws?.getActiveViewOfType?.(PaperForgePdfView as any) ?? null;
-    };
+    const getPdfView = (): PaperForgePdfView | null =>
+      this._getActivePanelPdfView();
     const copyText = async (text: string): Promise<boolean> => {
       try {
         if (
@@ -5519,7 +5642,8 @@ export default class PaperForgePlugin extends Plugin {
 
   private _syncFloatingOrb(
     tasks?: ActiveBackgroundTask[],
-    alerts?: Array<{ level: string }>
+    alerts?: Array<{ level: string }>,
+    preferredLeaf?: WorkspaceLeaf | null
   ): void {
     if (!this._floatingOrb || !this._floatingOrb.getElement()?.isConnected) {
       this._mountFloatingOrb();
@@ -5535,7 +5659,7 @@ export default class PaperForgePlugin extends Plugin {
     const paperCount = this._baseSnapshotCache?.rows
       ? Object.keys(this._baseSnapshotCache.rows).length
       : null;
-    const contextMode = this._getOrbContextMode();
+    const contextMode = this._getOrbContextMode(preferredLeaf);
     this._floatingOrb.update({
       tasks: activeTasks,
       paperCount,
@@ -5655,16 +5779,8 @@ export default class PaperForgePlugin extends Plugin {
             });
           }
         },
-        getTranslationBridge: () => {
-          const ws = this.app?.workspace as
-            | { getActiveViewOfType?: (t: unknown) => PaperForgePdfView | null }
-            | undefined;
-          return (
-            ws
-              ?.getActiveViewOfType?.(PaperForgePdfView as any)
-              ?.getTranslationSnapshot?.() ?? null
-          );
-        },
+        getTranslationBridge: () =>
+          this._getActivePanelPdfView()?.getTranslationSnapshot?.() ?? null,
         onSyncNow: () => {
           this.triggerManualSync();
         },
@@ -5735,10 +5851,18 @@ export default class PaperForgePlugin extends Plugin {
         this._syncFloatingOrb();
       });
       if (transRef) this.registerEvent(transRef);
-      const leafRef = ws.on("active-leaf-change", () => {
-        this._syncFloatingOrb();
+      const leafRef = ws.on("active-leaf-change", (leaf?: unknown) => {
+        this._syncFloatingOrb(
+          undefined,
+          undefined,
+          (leaf as WorkspaceLeaf | null) ?? null
+        );
       });
       if (leafRef) this.registerEvent(leafRef);
+      const fileRef = ws.on("file-open", () => {
+        this._syncFloatingOrb();
+      });
+      if (fileRef) this.registerEvent(fileRef);
       const layoutRef = ws.on("layout-change", () => {
         this._syncFloatingOrb();
       });
@@ -6517,6 +6641,7 @@ export default class PaperForgePlugin extends Plugin {
         const leaf = this.app.workspace.getLeaf(false);
         if (typeof leaf?.openFile === "function") {
           await leaf.openFile(targetFile as TFile);
+          this._syncFloatingOrb(undefined, undefined, leaf);
           return;
         }
       }
@@ -6624,14 +6749,18 @@ export default class PaperForgePlugin extends Plugin {
   }
 
   private _resolveActivePaperKey(): { key: string; notePath?: string } | null {
-    const pdfView = this.app.workspace.getActiveViewOfType?.(
-      PaperForgePdfView as any
-    ) as PaperForgePdfView | null;
+    const pdfView = this._getActivePanelPdfView();
     if (pdfView) {
       const k = String(pdfView.getState?.()?.paperKey ?? "").trim();
       if (k) return { key: k };
     }
-    const activeFile = this.app.workspace.getActiveFile?.();
+    const panelLeaf = this._resolveOrbPanelLeaf();
+    const leafFile =
+      (panelLeaf?.view as { file?: { path?: string } | null } | undefined)
+        ?.file ?? null;
+    const activeFile = panelLeaf
+      ? leafFile
+      : (this.app.workspace.getActiveFile?.() ?? null);
     if (activeFile?.path) {
       const cached = this._resolvePaperByPath(activeFile.path);
       if (cached) {
@@ -7161,6 +7290,7 @@ export default class PaperForgePlugin extends Plugin {
     this._closeStatusPopover();
     this._floatingOrb?.destroy();
     this._floatingOrb = null;
+    this._lastOrbPanelLeaf = null;
     this._popMorphSearchScope();
     if (this._statusBarHeartbeat) {
       clearInterval(this._statusBarHeartbeat);

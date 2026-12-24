@@ -2010,4 +2010,88 @@ describe("Context-Aware Adaptive Floating Toolbox & Round-5 QA polishes", () => 
       orb.destroy();
     }
   });
+
+  it("re-queries live getContextMode on openMenu() / update() even after a prior patched contextMode", () => {
+    let liveMode: "library" | "pdf" | "paper_note" | "writing" = "library";
+    const orb = new PaperForgeFloatingOrb({
+      container: document.body,
+      isZh: () => true,
+      getContextMode: () => liveMode,
+    });
+    const getToolIds = () =>
+      Array.from(
+        orb
+          .getElement()
+          .querySelectorAll<HTMLButtonElement>("button.pf-orb-tool-btn")
+      ).map((b) =>
+        (b.getAttribute("data-pf-testid") || "").replace(
+          "floating-orb-tool-",
+          ""
+        )
+      );
+    try {
+      // Simulate _syncFloatingOrb stamping library into _state
+      orb.update({ contextMode: "library", isPdfViewActive: false });
+      expect(getToolIds()).toEqual(["search", "queue", "fetch", "library_ops"]);
+
+      // Panel switches to PDF without pushing a patched contextMode
+      liveMode = "pdf";
+      orb.openMenu();
+      expect(orb.getContextMode()).toBe("pdf");
+      expect(getToolIds()).toEqual([
+        "search",
+        "queue",
+        "translate",
+        "reader_appearance",
+        "paper_ai",
+      ]);
+
+      // Background task-only update also respects live panel context
+      liveMode = "paper_note";
+      orb.update({ tasks: [] });
+      expect(orb.getContextMode()).toBe("paper_note");
+      expect(getToolIds()).toEqual(["search", "queue", "open_pdf", "paper_ai"]);
+    } finally {
+      orb.destroy();
+    }
+  });
+
+  it("flags incomplete translation cache (e.g. 13/107 hit, 151 missing) as partial/stale with one-click re-translate", () => {
+    const startTranslate = vi.fn();
+    const orb = new PaperForgeFloatingOrb({
+      container: document.body,
+      isZh: () => true,
+      getContextMode: () => "pdf",
+      getTranslationBridge: () => ({
+        mode: "translated",
+        status: "stale",
+        missingUnits: 151,
+        tasksHit: 13,
+        tasksTotal: 107,
+        hasApiKey: true,
+        hasTransBin: true,
+        targetLang: "zh",
+        setMode: vi.fn(),
+        startTranslate,
+        cancelTranslate: vi.fn(),
+        setTargetLang: vi.fn(),
+        openSettings: vi.fn(),
+      }),
+    });
+    try {
+      orb.openPopover("translate");
+      const badge = document.body.querySelector<HTMLElement>(
+        '[data-pf-testid="orb-trans-status-badge"]'
+      )!;
+      expect(badge.textContent).toContain("缺段 13/107");
+      expect(badge.getAttribute("data-tip")).toContain("缺 151 段");
+      const btn = document.body.querySelector<HTMLButtonElement>(
+        '[data-pf-testid="orb-trans-start-btn"]'
+      )!;
+      btn.click();
+      expect(startTranslate).toHaveBeenCalledWith({ force: true });
+    } finally {
+      orb.destroy();
+    }
+  });
 });

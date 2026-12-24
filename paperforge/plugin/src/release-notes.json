@@ -1,67 +1,58 @@
 {
   "versions": [
     {
-      "version": "2.1.9",
+      "version": "2.1.10",
       "date": "2026-12-24",
-      "title": "零卡顿零飞页 PDF 缩放 · 中文大纲精准贴合高亮 · 重构阅读划词/跨标签高亮修复 · 全站 17 套 Chromium 暴力回归 / Jitter-Free PDF Zoom · Translated Outline Snap · Reconstruct Selection & Inline-Tag Highlights · 17-Suite Chromium Chaos QA",
+      "title": "PDF 视口高清分块渲染与全界面提速 · 悬浮球紧跟主面板 · 缺段译文检测与原子重译 / 2-Tier PDF Tile Engine · Panel-Tracked Orb · Incomplete Cache Detection & Clean Retranslate",
       "breaking_or_migration": [],
       "new_features": [
-        "中文译文模式与双栏模式大纲跳转升级为「译文字形层精准反算」：Rust Daemon 自动透传 trans-cache.zh.json 标题译文（title_zh），前端基于译文 PDF 真实字形坐标补偿弹性排版位移并支持双栏右侧同步高亮、暗色模式高可见度以及重构视图 title_zh 匹配 / Upgraded translated & side-by-side outline jumps with real translated-PDF text-layer heading resolution (plus daemon title_zh passthrough), synced right-pane highlights, dark-mode visible flash, and reconstruct title_zh matching",
-        "新增覆盖全站高频交互的 17 套真实 Chromium 暴力回归测试框架（scripts/dev/run_all_ui_chaos.py）：覆盖 PDF 编辑器暴力 Ctrl+滚轮/明暗像素/双栏锁步、重构阅读器沙箱 iframe 划词高亮、悬浮球 4 场景/Spotlight 检索乱序与 IME、以及 2,000 行文献总表/设置 V2.1/260px 侧边栏 / Added 17 real-Chromium interactive chaos test suites (scripts/dev/run_all_ui_chaos.py) spanning PDF Editor, Reconstruct Reader, Floating Orb & Spotlight Search, Literature Base, Settings V2.1, and Sidebars"
+        "PDF 编辑器升级双层视口高清分块渲染（>=185% 放大启用 Retina 视口块、单次缩放像素算力降 22 倍、rAF 零重排缩放、Oklab 暗色 LUT 加速 2.5–5 倍），并同步优化重构阅读器与悬浮球性能 / 2-tier viewport Hi-Res tile PDF engine (22x pixel reduction, zero-reflow rAF zoom, 1D/3D LUT Oklab dark mode) plus Reconstruct & Floating Orb perf upgrades",
+        "新增译文缺段检测与一键原子重译：识别旧版引擎缓存漏译段并在顶栏与悬浮球提示缺段修复，搭配 PaperForge-trans v0.4.2 实时流式进度与本地 Ollama 免代理 / Detect incomplete translation caches on render with 1-click atomic force re-translate and loopback proxy isolation (pairs with PaperForge-trans v0.4.2)"
       ],
       "fixes": [
-        "彻底修复 Ctrl+滚轮缩放时容易卡顿与页面飞走：新增边缘钳制 GPU translate3d 补偿（页尾缩小时跳动 81.6px -> 0px）、突发期暂停 scroll/IO 渲染并取消过期任务、防抖优化至 240ms、手势缩放自动解除适宽回弹，同时修复暗色切回纸白时离屏译文页黑底残留 / Fixed Ctrl+Wheel zoom stutter and edge page jumping via GPU translate3d clamp compensation (81.6px -> 0px), burst-gated scroll/IO render suppression, 240ms debounce, automatic fit-width release on wheel zoom, and off-screen dark translated canvas purge on Dark -> Paper",
-        "修复重构阅读器（XML/HTML）三处划词高亮缺陷：统一 iframe 选区坐标（x/y 与 left/top 失配导致浮条飞顶 468px -> 0px）、点击空白或滚走自动收起浮条，以及跨 <em>/<sup> 行内标签分段包裹高亮不再丢失 / Fixed Reconstruct Reader selection popover positioning (468px -> 0px), auto-dismiss on iframe blank click / scroll, and cross-inline-tag (<em>/<sup>) highlight wrapping",
-        "加固悬浮球 Spotlight 深度检索：为缺失 text 字段的命中项及 Daemon 重启异常补全安全兜底，杜绝未捕获 TypeError / Hardened Floating Orb Spotlight deep search against missing hit.text and transient daemon errors"
+        "修复悬浮球只跟随鼠标焦点而不跟随主工作区面板切换的问题：从文献库点开 PDF 或点击侧边栏时即刻绑定当前可见主面板 / Fixed Floating Orb to track the active visible main workspace panel instead of lagging focus or sidebar clicks"
       ],
       "recommended_actions": [
-        "更新插件并重启 Daemon 后即可体验丝滑零飞页缩放、中文译文大纲精准高亮与重构阅读器精准划词批注 / Reload Obsidian and daemon to apply smooth zoom, accurate translated outline highlights, and polished reconstruct selection highlights"
+        "重载 Obsidian 并更新 PaperForge-trans v0.4.2 即可生效 / Reload Obsidian and update PaperForge-trans to v0.4.2"
+      ]
+    },
+    {
+      "version": "2.1.9",
+      "date": "2026-12-24",
+      "title": "零卡顿 PDF 缩放 · 中文大纲精准高亮 · 重构阅读划词修复 · 17 套回归 / Smooth PDF Zoom · Outline Snap · Reconstruct Selection",
+      "breaking_or_migration": [],
+      "new_features": [
+        "中文译文/双栏大纲跳转升级为译文字形层反算，并新增 17 套真实 Chromium 全站暴力回归测试 / Upgraded translated outline jumps via glyph lookup and added 17-suite Chromium chaos QA"
+      ],
+      "fixes": [
+        "修复 Ctrl+滚轮卡顿飞页、暗色离屏黑底、重构阅读器划词浮条定位及跨标签高亮 / Fixed Ctrl+Wheel stutter, dark canvas purge, and Reconstruct selection & inline-tag highlights"
+      ],
+      "recommended_actions": [
+        "重载 Obsidian 并重启 Daemon / Reload Obsidian and daemon"
       ]
     },
     {
       "version": "2.1.8",
       "date": "2026-12-24",
-      "title": "PDF 丝滑锚点缩放 · 暗色多页一致 · 双栏逐页锁步滚动 · 集合范围收敛与丝滑浮窗检索 / Smooth Cursor-Anchored Zoom · Uniform Multi-Page Dark Mode · Page-Locked Split Scroll · Scoped Collections & Spotlight Search Card",
+      "title": "PDF 丝滑锚点缩放 · 暗色多页一致 · 双栏逐页锁步 · 集合范围收敛与浮窗检索 / Anchored Zoom · Uniform Dark Mode · Split Scroll & Spotlight Card",
       "breaking_or_migration": [],
       "new_features": [
-        "重构右下角悬浮球「检索 Alt+K」交互：改为悬浮在悬浮球上方的一体化浮窗搜索卡片（搜索框置顶、结果自然向下展开、与其余按钮统一的柔和弹性动效），并保持悬浮球原地可见且再次点击即可一键收起 / Redesigned Floating Orb Search (Alt+K) into a unified spotlight card anchored cleanly above the orb (top input, downward results, matching spring easing, orb stays visible to toggle closed)",
-        "新增物理级 PDF/XML/HTML 自动化回归测试套件（Vitest + 真实 Chromium Playwright）：覆盖 Ctrl+滚轮缩放锚点、202% 译文重绘、双栏页级滚动锁步、多图医学页暗色分类以及 640/820/1140px 响应式 XML/HTML 无溢出与 0 重复 ID 断言 / Added deep physics & real-browser Playwright regression suites covering Ctrl+Wheel zoom anchoring, translated canvas zoom resync, page-locked split scroll, MRI dark-mode consistency, and 640/820/1140px XML/HTML invariants"
+        "重构右下角悬浮球「检索 Alt+K」为悬浮于球体上方的浮窗检索卡片，并新增物理级 PDF/XML/HTML 自动化回归测试 / Redesigned Floating Orb Search (Alt+K) card and added deep physics regression suites"
       ],
       "fixes": [
-        "修复文库侧栏「Zotero 集合」展示全库未选集合的问题：严格按设置的同步范围（zotero_selected_collections 及其子集合）过滤并显示真实库内文献计数 / Fixed Library sidebar Zotero Collections displaying all unselected Zotero collections instead of strictly filtering by zotero_selected_collections (and descendant subcollections)",
-        "修复按住 Ctrl+滚轮缩放 PDF 时因手势期间反复重算 transform-origin 导致的中心跳动，以及放大至 202% 后译文叠层（.pf-trans-pdf-canvas）停留在左上角固定尺寸不跟随恢复的问题（改为 100% 弹性贴合并在缩放落定后按新比例重绘高清译文） / Fixed Ctrl+Wheel zoom center jumping caused by recomputing transform-origin mid-gesture, and fixed translated PDF overlay canvases staying shrunk in the top-left corner after zoom by enforcing 100% responsive sizing plus post-zoom crisp re-render",
-        "修复双栏对照模式（side-by-side）左右滚动幅度不一致的问题：右侧页面尺寸与左侧真实页面比例对齐（消除 US-Letter 与默认 A4 高度错位），并升级为逐页比例锚点同步滚动 / Fixed side-by-side left/right scroll divergence by matching right-pane page dimensions to real source page ratios and upgrading scroll sync to exact page-anchored alignment",
-        "修复暗色模式下含多张医学影像图的页面（如第 2 页 MRI）被误判为纯照片而保持刺眼白底、以及译文底部露出深色底条的问题，同时修复切换主题时提前 break 导致其余译文页未刷新 / Fixed dark-mode classifier leaving figure-heavy medical journal pages bright white while Page 1 was dark, eliminated the bottom dark strip peeking beneath translated canvases, and removed the premature break in theme canvas invalidation"
+        "修复 Zotero 集合范围过滤、译文缩放自适应、双栏逐页锁步滚动与暗色多图页一致反转 / Fixed Zotero collection scoping, translated zoom resync, page-locked split scroll, and uniform MRI dark mode"
       ],
       "recommended_actions": [
-        "更新插件后重载 Obsidian 即可体验丝滑缩放、统一多页暗色阅读、双栏精准同步及顶部输入框悬浮检索卡片 / Reload Obsidian after updating to enjoy smooth anchored zoom, uniform dark mode, page-locked split scroll, and the redesigned floating search card"
-      ]
-    },
-    {
-      "version": "2.1.7",
-      "date": "2026-12-23",
-      "title": "独立 XML/HTML 重构引擎 · Obsidian 统一流式阅读器 · PaperForge-trans v0.4.1 / Standalone XML/HTML Reconstruction SDK · Unified Obsidian Reflowable Reader · PaperForge-trans v0.4.1",
-      "breaking_or_migration": [],
-      "new_features": [
-        "新增独立 Rust 重构引擎 crates/paperforge-reconstruct 并进程内直连 Daemon（native.reconstruct.status / render）：自动按最高保真优先级路由 JATS/NLM XML > 干净学术 HTML > .pfocr-bundle；原生 XML/HTML 文献无需先跑 OCR 即可直出完整章节层级、多跨度三线表与参考文献，内置反快照/反付费墙质量门禁自动过滤 Zotero 噪点网页快照并无感回退至 OCR bundle / Added standalone paperforge-reconstruct Rust SDK wired in-process into paperforge-daemon (native.reconstruct.status & render) with automatic highest-fidelity routing (JATS XML > Clean Academic HTML > .pfocr-bundle), anti-snapshot/paywall HTML quality gating, and zero-OCR direct reconstruction for XML/HTML attachments",
-        "Obsidian 统一阅读器支持「原位 PDF ↔ 重构阅读」一键无缝切换：内置极简专注单栏（zen）与容器查询自适应期刊双栏（journal >= 860px）双版式、中文（Alt / 点击 EN 微标原位偷看英文）/ 双语 / 原文三模式，复用右下角悬浮球胶囊、侧边栏大纲/图表跳转以及原生四色高亮批注流（block_text 锚点持久化），Zotero 同步的 XML/HTML 文献打开时自动直入重构阅读视图 / Integrated the unified reflowable HTML reader into Obsidian's PaperForgePdfView with Floating Orb toggles (PDF ↔ Reflow, Zen / 2-Col Journal, ZH / Bilingual / EN), automatic routing for Zotero XML/HTML papers (including PDF-less items), Companion Sidebar outline/table/figure jumps, and unified native block_text highlights",
-        "升级伴随原位翻译引擎默认版本至 PaperForge-trans v0.4.1：新增光学弹性排布与 Georgia 出版级中西文混排、悬挂标点、小数点安全上标保护、多跨度安全表格原位翻译，并彻底清理遗留冗余渲染层 / Upgraded default paperforge-trans companion binary to v0.4.1 with elastic optical layout, Georgia editorial typography, hanging punctuation, decimal-safe Vancouver superscripts, and safe in-place table translation"
-      ],
-      "fixes": [
-        "修复重构阅读器多面板插图重复渲染与沙箱 iframe 相对图片路径加载问题（自动重写为 Obsidian 本地资源 URL），修复 5 列多跨度临床回归表格窄屏裁切与目录跳转整节边框过重问题 / Fixed multi-panel figure deduplication and sandboxed iframe relative asset URL resolution (app://local/), widened multi-span clinical tables in zen mode to prevent right-edge clipping, and refined pf:scroll-to visual feedback to a subtle heading accent bar",
-        "修复 Rust 与 Python 批注服务持久化 style.anchor_kind 与 style.block_id 时被白名单过滤的问题，确保重构阅读器的划词高亮在重载后 100% 保留 / Fixed style.anchor_kind and style.block_id persistence in both Rust annotations_ops and Python annotations_service so reflowable reader highlights survive reloads intact"
-      ],
-      "recommended_actions": [
-        "更新插件并重启 Daemon 后，在任意论文阅读视图点击右下角悬浮球「外观」胶囊即可体验「重构阅读」；带有 Zotero XML/HTML 附件的文献将自动择优直出 / Reload the plugin and daemon to use Reflowable Reading from the Floating Orb appearance capsule; Zotero XML/HTML papers route automatically"
+        "重载 Obsidian 即可生效 / Reload Obsidian to apply"
       ]
     },
     {
       "version": "2.1.0",
       "date": "2026-12-22",
-      "title": "极简 UI · 悬浮球变形检索 · 统一供应商设置 · 实时双语与原生批注（含 2.1.0–2.1.6 里程碑） / Minimal UI · Orb Search · Unified Providers · Live Bilingual & Native Annotations (2.1.0–2.1.6)",
+      "title": "独立 XML/HTML 重构引擎 · 统一流式阅读器 · 极简设置与实时双语批注（含 2.1.0–2.1.7 里程碑） / Reconstruct SDK · Unified Reader · Minimal Settings & Live Bilingual (2.1.0–2.1.7)",
       "breaking_or_migration": [],
       "new_features": [
-        "统一 4 层设置页、API 供应商密钥链与单框模型拉取、本地 Ollama 免密钥支持、34px 悬浮工具箱与 Alt+K 悬浮球变形检索（含 @ 深度证据检索）、独立 embed.db 向量单一事实源、Win32 并行存储扫描、伴读头部与文献总表优化及方案 A 零重复 PDF 实时翻译 / Unified 4-tier Settings, provider keyring & single-box model selector, keyless local Ollama, 34px Floating Toolbox, Alt+K Orb Search with @ deep evidence, standalone embed.db SSOT, parallel Win32 storage scan, refined Companion & Base views, and Scheme A zero-duplicate live PDF translation"
+        "独立 Rust XML/HTML 重构引擎与 Obsidian 统一流式阅读器（zen/journal 双版式、中文/双语/原文）、PaperForge-trans v0.4.1 原位翻译与原生批注、4 层设置页、Ollama 免密钥、Alt+K 悬浮检索、embed.db 单一事实源与 Win32 并行存储扫描 / Standalone Rust XML/HTML reconstruct SDK & unified reader, PaperForge-trans v0.4.1 with native annotations, 4-tier Settings, keyless Ollama, Alt+K Spotlight search, embed.db SSOT, and parallel Win32 scan"
       ],
       "fixes": [
         "完整历史变更记录请见仓库 CHANGELOG.md 与 GitHub Releases / See repository CHANGELOG.md and GitHub Releases for full historical patch notes"

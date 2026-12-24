@@ -376,7 +376,7 @@ export function resolvePdfResourceUrl(
 export class PaperForgePdfView extends ItemView {
   private static readonly MAX_RENDERED_CANVASES = 9;
   private static readonly CANVAS_KEEP_RADIUS = 4;
-  private static readonly MAX_CANVAS_PIXELS = 6_000_000;
+  private static readonly MAX_CANVAS_PIXELS = 3_600_000;
   private static readonly MIN_SCALE = 0.25;
   private static readonly MAX_SCALE = 4.0;
   private static readonly WHEEL_ZOOM_STEP = 1.1;
@@ -387,7 +387,7 @@ export class PaperForgePdfView extends ItemView {
   private static readonly ZOOM_DEBOUNCE_MS = 240;
   private static readonly RELOAD_DEBOUNCE_MS = 150;
   private static readonly SCROLL_SETTLE_MS = 70;
-  private static readonly MAX_CONCURRENT_PAGE_RENDERS = 2;
+  private static readonly MAX_CONCURRENT_PAGE_RENDERS = 1;
   private static readonly FAST_SCROLL_VELOCITY_PX_MS = 2.8;
   private static readonly MAX_UNDO_STACK = 30;
   private static readonly PLACEHOLDER_HOLD_MS = 150;
@@ -521,6 +521,14 @@ export class PaperForgePdfView extends ItemView {
   private _areaMarqueeEl: HTMLElement | null = null;
   private _resizeFitTimer: ReturnType<typeof setTimeout> | null = null;
   private _zoomDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private _zoomRafId: number | null = null;
+  private _neighborPreloadTimer: ReturnType<typeof setTimeout> | null = null;
+  private _hiTileTimer: ReturnType<typeof setTimeout> | null = null;
+  private _hiTileTask: { cancel(): void } | null = null;
+  private _hiTileEl: HTMLCanvasElement | null = null;
+  private _hiTileKey = "";
+  private _overlayVer = 0;
+  private _pageOverlayVer = new Map<number, number>();
   private _reloadDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private _scrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
   private _scrollDragTimer: ReturnType<typeof setTimeout> | null = null;
@@ -628,6 +636,8 @@ export class PaperForgePdfView extends ItemView {
     cx: number;
     cy: number;
     prevRatio: number;
+    scrollLeft0: number;
+    scrollTop0: number;
     stageOriginX?: number;
     stageOriginY?: number;
   } | null = null;
@@ -1164,6 +1174,7 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _syncRenderedCanvasesForTheme(): void {
+    this._clearHiResTile();
     const isDark = this._readingTheme === "dark";
     let needsRerender = false;
     for (const [pageNumber, pageEl] of this._pageEls.entries()) {
@@ -1711,6 +1722,15 @@ export class PaperForgePdfView extends ItemView {
       clearTimeout(this._zoomDebounceTimer);
       this._zoomDebounceTimer = null;
     }
+    if (this._zoomRafId !== null) {
+      this._domWin().cancelAnimationFrame?.(this._zoomRafId);
+      this._zoomRafId = null;
+    }
+    if (this._neighborPreloadTimer) {
+      clearTimeout(this._neighborPreloadTimer);
+      this._neighborPreloadTimer = null;
+    }
+    this._clearHiResTile();
     if (this._reloadDebounceTimer) {
       clearTimeout(this._reloadDebounceTimer);
       this._reloadDebounceTimer = null;
@@ -1959,6 +1979,15 @@ export class PaperForgePdfView extends ItemView {
       clearTimeout(this._zoomDebounceTimer);
       this._zoomDebounceTimer = null;
     }
+    if (this._zoomRafId !== null) {
+      this._domWin().cancelAnimationFrame?.(this._zoomRafId);
+      this._zoomRafId = null;
+    }
+    if (this._neighborPreloadTimer) {
+      clearTimeout(this._neighborPreloadTimer);
+      this._neighborPreloadTimer = null;
+    }
+    this._clearHiResTile();
     if (this._reloadDebounceTimer) {
       clearTimeout(this._reloadDebounceTimer);
       this._reloadDebounceTimer = null;
@@ -2801,15 +2830,17 @@ export class PaperForgePdfView extends ItemView {
     cx: number;
     cy: number;
     prevRatio: number;
+    scrollLeft0: number;
+    scrollTop0: number;
     stageOriginX?: number;
     stageOriginY?: number;
   } | null {
     const scrollEl = this._scrollEl;
     if (!scrollEl || this._pageEls.size === 0) return null;
+    const scrollLeft0 = scrollEl.scrollLeft;
+    const scrollTop0 = scrollEl.scrollTop;
     const prevRatio =
-      scrollEl.scrollHeight > 0
-        ? scrollEl.scrollTop / scrollEl.scrollHeight
-        : 0;
+      scrollEl.scrollHeight > 0 ? scrollTop0 / scrollEl.scrollHeight : 0;
     const scrollRect = scrollEl.getBoundingClientRect();
     let anchorPageEl: HTMLElement | null = null;
     let relX = 0.5;
@@ -2862,6 +2893,8 @@ export class PaperForgePdfView extends ItemView {
             cx,
             cy,
             prevRatio,
+            scrollLeft0,
+            scrollTop0,
             stageOriginX,
             stageOriginY,
           };
@@ -2877,16 +2910,51 @@ export class PaperForgePdfView extends ItemView {
       cx: 0,
       cy: 0,
       prevRatio,
+      scrollLeft0,
+      scrollTop0,
       stageOriginX,
       stageOriginY,
     };
   }
 
+  private _flushZoomPreviewFrame(): void {
+    const stage = this._pagesStageEl;
+    if (!stage || !this._zoomBurstAnchor) return;
+    if (this._zoomLabelEl) {
+      this._zoomLabelEl.setText(`${Math.round(this._scale * 100)}%`);
+    }
+    const ratio =
+      this._committedScale > 0 ? this._scale / this._committedScale : 1;
+    const anchor = this._zoomBurstAnchor;
+    stage.style.transform = `scale(${ratio.toFixed(4)})`;
+    // Pure O(1) scalar edge-clamp compensation ONLY when zooming out near bottom/right edge
+    // — ZERO getBoundingClientRect() forced Blink layout flushes during wheel gestures!
+    const scrollEl = this._scrollEl;
+    if (
+      ratio < 1 &&
+      scrollEl &&
+      (anchor.scrollTop0 > 0 || anchor.scrollLeft0 > 0)
+    ) {
+      const dx = scrollEl.scrollLeft - anchor.scrollLeft0;
+      const dy = scrollEl.scrollTop - anchor.scrollTop0;
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+        stage.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${ratio.toFixed(4)})`;
+      }
+    }
+  }
+
   private _commitScaleAnchored(): void {
+    if (this._zoomRafId !== null) {
+      this._domWin().cancelAnimationFrame?.(this._zoomRafId);
+      this._zoomRafId = null;
+    }
     const scrollEl = this._scrollEl;
     const anchor = this._zoomBurstAnchor;
     this._zoomBurstAnchor = null;
     this._committedScale = this._scale;
+    if (this._zoomLabelEl) {
+      this._zoomLabelEl.setText(`${Math.round(this._scale * 100)}%`);
+    }
 
     if (this._pagesStageEl) {
       this._pagesStageEl.classList.remove("is-zoom-burst");
@@ -2968,47 +3036,49 @@ export class PaperForgePdfView extends ItemView {
       return;
     }
     this._scale = nextScale;
-    if (this._zoomLabelEl) {
-      this._zoomLabelEl.setText(`${Math.round(this._scale * 100)}%`);
-    }
     this._dismissSelectionBar();
 
-    if (!this._zoomBurstAnchor) {
+    const isBurstStart = !this._zoomBurstAnchor;
+    if (isBurstStart) {
       if (debounced) {
         this._cancelAllRenderTasks();
+        this._liveTrans.cancelActiveRenders();
+        this._clearHiResTile();
+        if (this._neighborPreloadTimer) {
+          clearTimeout(this._neighborPreloadTimer);
+          this._neighborPreloadTimer = null;
+        }
         this._pagesStageEl?.classList.add("is-zoom-burst");
       }
       this._zoomBurstAnchor = this._captureZoomAnchor(
         anchorClientX,
         anchorClientY
       );
+      if (debounced && this._pagesStageEl) {
+        const a = this._zoomBurstAnchor;
+        if (
+          a &&
+          typeof a.stageOriginX === "number" &&
+          typeof a.stageOriginY === "number"
+        ) {
+          this._pagesStageEl.classList.remove("pf-zoom-origin-top");
+          this._pagesStageEl.style.transformOrigin = `${Math.round(a.stageOriginX)}px ${Math.round(a.stageOriginY)}px`;
+        } else {
+          this._pagesStageEl.style.removeProperty("transform-origin");
+          this._pagesStageEl.classList.add("pf-zoom-origin-top");
+        }
+      }
     }
 
     if (debounced && this._pagesStageEl) {
-      const ratio =
-        this._committedScale > 0 ? this._scale / this._committedScale : 1;
-      const anchor = this._zoomBurstAnchor;
-      if (
-        anchor &&
-        typeof anchor.stageOriginX === "number" &&
-        typeof anchor.stageOriginY === "number"
-      ) {
-        this._pagesStageEl.classList.remove("pf-zoom-origin-top");
-        this._pagesStageEl.style.transformOrigin = `${Math.round(anchor.stageOriginX)}px ${Math.round(anchor.stageOriginY)}px`;
-      } else {
-        this._pagesStageEl.style.removeProperty("transform-origin");
-        this._pagesStageEl.classList.add("pf-zoom-origin-top");
-      }
-      this._pagesStageEl.style.transform = `scale(${ratio.toFixed(4)})`;
-      if (anchor && anchor.cx > 0 && anchor.cy > 0) {
-        const pr = anchor.pageEl.getBoundingClientRect();
-        if (pr.width > 0 && pr.height > 0) {
-          const dx = anchor.cx - (pr.left + anchor.relX * pr.width);
-          const dy = anchor.cy - (pr.top + anchor.relY * pr.height);
-          if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
-            this._pagesStageEl.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${ratio.toFixed(4)})`;
-          }
-        }
+      const raf = this._domWin().requestAnimationFrame;
+      if (isBurstStart || typeof raf !== "function") {
+        this._flushZoomPreviewFrame();
+      } else if (this._zoomRafId === null) {
+        this._zoomRafId = raf(() => {
+          this._zoomRafId = null;
+          this._flushZoomPreviewFrame();
+        });
       }
 
       if (this._zoomDebounceTimer) {
@@ -3019,6 +3089,9 @@ export class PaperForgePdfView extends ItemView {
         this._commitScaleAnchored();
       }, PaperForgePdfView.ZOOM_DEBOUNCE_MS);
     } else {
+      if (this._zoomLabelEl) {
+        this._zoomLabelEl.setText(`${Math.round(this._scale * 100)}%`);
+      }
       if (this._zoomDebounceTimer) {
         clearTimeout(this._zoomDebounceTimer);
         this._zoomDebounceTimer = null;
@@ -3267,6 +3340,9 @@ export class PaperForgePdfView extends ItemView {
       progressPct: st?.progress_pct,
       stage: st?.stage,
       error: st?.error,
+      missingUnits: st?.missing_units,
+      tasksHit: st?.tasks_hit,
+      tasksTotal: st?.tasks_total,
       hasApiKey: st?.has_api_key ?? true,
       hasTransBin: st?.has_trans_bin ?? true,
       targetLang: this._resolveTransTargetLang(),
@@ -3571,6 +3647,7 @@ export class PaperForgePdfView extends ItemView {
     mode: LiveTransMode,
     prevMode: LiveTransMode
   ): void {
+    this._clearHiResTile();
     const tx = this._tx;
     this._emitTransState();
     if (mode === "side_by_side" && prevMode !== "side_by_side") {
@@ -3612,6 +3689,9 @@ export class PaperForgePdfView extends ItemView {
         this._setScaleAnchored(s, undefined, undefined, false);
       }
     }
+    if (prevMode === "translated" && mode !== "translated") {
+      this._scheduleVisibleRender(true);
+    }
     this._emitReaderStateToCompanion();
   }
 
@@ -3631,6 +3711,25 @@ export class PaperForgePdfView extends ItemView {
             (this._pdfJsLib = await loadPdfJs().catch(() => null)),
           adapter: this.app?.vault?.adapter as unknown as {
             readBinary?: (p: string) => Promise<ArrayBuffer>;
+          },
+          onRenderMeta: (meta) => {
+            if (meta.cacheIncomplete && (meta.missingUnits ?? 0) > 0) {
+              const cur = this._tx.st;
+              this._tx.st = {
+                ...(cur ?? {
+                  paper_key: paperKey,
+                  target_lang: targetLang,
+                  has_trans_bin: true,
+                  has_api_key: true,
+                }),
+                status: "stale",
+                missing_units: meta.missingUnits,
+                tasks_hit: meta.tasksHit,
+                tasks_total: meta.tasksTotal,
+              };
+              this._txBar();
+              this._emitTransState();
+            }
           },
         }),
       [this._currentPage],
@@ -3895,17 +3994,232 @@ export class PaperForgePdfView extends ItemView {
         }
       });
     }
+    if (this._neighborPreloadTimer) {
+      clearTimeout(this._neighborPreloadTimer);
+      this._neighborPreloadTimer = null;
+    }
+    this._clearHiResTile();
     for (const p of Array.from(this._renderedPages)) {
       const renderedAt = this._pageRenderedScale.get(p) ?? this._scale;
       const ratio = renderedAt > 0 ? this._scale / renderedAt : 1;
-      if (ratio > 1.06 || ratio < 0.45) {
+      // Reuse sharper GPU bitmap on zoom-out (down to 0.6x supersampled) for 0ms crispness
+      if (ratio > 1.06 || ratio < 0.6) {
         this._renderedPages.delete(p);
       }
     }
-    const primary = this._updateVisiblePageState();
-    this._scheduleVisibleRender(true);
-    this._evictDistantCanvases(primary);
-    this._liveTrans.setScale(this._scale, [primary]);
+    const { visible, primaryPage } = this._getVisiblePageRange();
+    if (primaryPage !== this._currentPage) {
+      this._updateVisiblePageState();
+    }
+    const skipHiddenEnglish =
+      this._liveTrans.getMode() === "translated" &&
+      this._liveTrans.hasLoadedDoc();
+    if (!skipHiddenEnglish) {
+      // Render ONLY visible page(s) immediately; defer off-screen neighbors by 200ms
+      this._scheduleVisibleRender(false);
+      const gen = this._zoomGen;
+      this._neighborPreloadTimer = setTimeout(() => {
+        this._neighborPreloadTimer = null;
+        if (gen === this._zoomGen && !this._zoomBurstAnchor) {
+          this._scheduleVisibleRender(true);
+        }
+      }, 200);
+    }
+    this._evictDistantCanvases(primaryPage);
+    this._liveTrans.setScale(
+      this._scale,
+      visible.length ? visible : [primaryPage]
+    );
+    this._scheduleHiResTile(90);
+  }
+
+  private _clearHiResTile(): void {
+    if (this._hiTileTimer) {
+      clearTimeout(this._hiTileTimer);
+      this._hiTileTimer = null;
+    }
+    if (this._hiTileTask) {
+      try {
+        this._hiTileTask.cancel();
+      } catch {
+        // Ignore already-completed cancel
+      }
+      this._hiTileTask = null;
+    }
+    if (this._hiTileEl) {
+      this._hiTileEl.width = 0;
+      this._hiTileEl.height = 0;
+      this._hiTileEl.remove();
+      this._hiTileEl = null;
+    }
+    this._hiTileKey = "";
+  }
+
+  private _scheduleHiResTile(delayMs = 110): void {
+    if (this._hiTileTimer) {
+      clearTimeout(this._hiTileTimer);
+      this._hiTileTimer = null;
+    }
+    if (
+      this._scale < 1.85 ||
+      this._zoomBurstAnchor ||
+      this._surfaceMode === "reconstruct" ||
+      !this._scrollEl ||
+      !this._doc
+    ) {
+      this._clearHiResTile();
+      return;
+    }
+    const gen = this._zoomGen;
+    this._hiTileTimer = setTimeout(() => {
+      this._hiTileTimer = null;
+      if (gen !== this._zoomGen || this._zoomBurstAnchor) return;
+      void this._renderHiResTile();
+    }, delayMs);
+  }
+
+  private async _renderHiResTile(): Promise<void> {
+    const scrollEl = this._scrollEl;
+    if (
+      !scrollEl ||
+      !this._doc ||
+      this._scale < 1.85 ||
+      this._zoomBurstAnchor ||
+      this._surfaceMode === "reconstruct" ||
+      this._domDoc().hidden
+    ) {
+      return;
+    }
+    const pageNumber = this._currentPage || 1;
+    const pageEl = this._pageEls.get(pageNumber);
+    if (!pageEl) return;
+    const scRect = scrollEl.getBoundingClientRect();
+    const pgRect = pageEl.getBoundingClientRect();
+    if (
+      scRect.width <= 0 ||
+      scRect.height <= 0 ||
+      pgRect.width <= 0 ||
+      pgRect.height <= 0
+    ) {
+      return;
+    }
+    const pad = 100;
+    const visL = Math.max(0, Math.floor(scRect.left - pgRect.left - pad));
+    const visT = Math.max(0, Math.floor(scRect.top - pgRect.top - pad));
+    const visR = Math.min(
+      Math.ceil(pgRect.width),
+      Math.ceil(scRect.right - pgRect.left + pad)
+    );
+    const visB = Math.min(
+      Math.ceil(pgRect.height),
+      Math.ceil(scRect.bottom - pgRect.top + pad)
+    );
+    const tileW = visR - visL;
+    const tileH = visB - visT;
+    if (tileW < 32 || tileH < 32) return;
+    const mode = this._liveTrans.getMode();
+    const isTrans = mode === "translated" && this._liveTrans.hasLoadedDoc();
+    const key = `${pageNumber}@${this._scale.toFixed(3)}:${isTrans ? "t" : "s"}:${this._readingTheme}:${visL},${visT},${tileW},${tileH}`;
+    if (this._hiTileKey === key && this._hiTileEl?.isConnected) return;
+
+    if (this._hiTileTask) {
+      try {
+        this._hiTileTask.cancel();
+      } catch {
+        // Ignore
+      }
+      this._hiTileTask = null;
+    }
+
+    const startScale = this._scale;
+    const startGen = this._zoomGen;
+    const pdfPage = isTrans
+      ? await this._liveTrans.getTranslatedPage(pageNumber)
+      : await this._doc.getPage(pageNumber).catch(() => null);
+    if (
+      !pdfPage ||
+      startGen !== this._zoomGen ||
+      Math.abs(this._scale - startScale) > 0.001 ||
+      this._zoomBurstAnchor
+    ) {
+      return;
+    }
+
+    const viewport = pdfPage.getViewport({ scale: startScale });
+    const rawDpr = Math.min(this._domWin().devicePixelRatio || 1, 2);
+    const maxTilePx = 2_400_000;
+    const budgetDpr = Math.sqrt(maxTilePx / Math.max(1, tileW * tileH));
+    const dpr = Math.max(0.75, Math.min(rawDpr, budgetDpr));
+    const pxW = Math.max(1, Math.floor(tileW * dpr));
+    const pxH = Math.max(1, Math.floor(tileH * dpr));
+
+    const tile = this._domDoc().createElement("canvas");
+    tile.className = isTrans
+      ? "pf-pdf-hi-tile is-trans-tile"
+      : "pf-pdf-hi-tile";
+    tile.setAttribute("data-pf-testid", "pdf-hi-res-tile");
+    tile.width = pxW;
+    tile.height = pxH;
+    tile.style.left = `${visL}px`;
+    tile.style.top = `${visT}px`;
+    tile.style.width = `${tileW}px`;
+    tile.style.height = `${tileH}px`;
+
+    const ctx = tile.getContext("2d", {
+      alpha: false,
+      willReadFrequently: this._readingTheme === "dark",
+    });
+    if (!ctx) return;
+    ctx.setTransform?.(dpr, 0, 0, dpr, -visL * dpr, -visT * dpr);
+    const renderTask = pdfPage.render({
+      canvasContext: ctx,
+      viewport: viewport as never,
+    });
+    const handle = {
+      cancel: () => {
+        try {
+          renderTask?.cancel?.();
+        } catch {
+          // Ignore
+        }
+      },
+    };
+    this._hiTileTask = handle;
+    try {
+      await renderTask.promise;
+    } catch {
+      tile.width = tile.height = 0;
+      return;
+    } finally {
+      if (this._hiTileTask === handle) this._hiTileTask = null;
+    }
+
+    if (
+      startGen !== this._zoomGen ||
+      Math.abs(this._scale - startScale) > 0.001 ||
+      this._zoomBurstAnchor ||
+      !pageEl.isConnected
+    ) {
+      tile.width = tile.height = 0;
+      return;
+    }
+    if (this._readingTheme === "dark") {
+      applyOklabDarkModeToCanvas(tile);
+    }
+
+    const anchor =
+      pageEl.querySelector(".pf-pdf-text-layer") ??
+      pageEl.querySelector(".pf-pdf-overlay-layer");
+    if (anchor) pageEl.insertBefore(tile, anchor);
+    else pageEl.appendChild(tile);
+
+    if (this._hiTileEl && this._hiTileEl !== tile) {
+      this._hiTileEl.width = 0;
+      this._hiTileEl.height = 0;
+      this._hiTileEl.remove();
+    }
+    this._hiTileEl = tile;
+    this._hiTileKey = key;
   }
 
   private _syncZoomAndRerender(): void {
@@ -4208,7 +4522,9 @@ export class PaperForgePdfView extends ItemView {
     this._cancelAllRenderTasks();
     this._renderedPages.clear();
     this._pageRenderedScale.clear();
+    this._pageOverlayVer.clear();
     this._renderingPages.clear();
+    this._clearHiResTile();
     this._pageEls.clear();
     this._pageTextModels.clear();
     this._transPageTextModels.clear();
@@ -4319,6 +4635,7 @@ export class PaperForgePdfView extends ItemView {
         const primary = this._updateVisiblePageState();
         this._scheduleVisibleRender(true);
         this._evictDistantCanvases(primary);
+        if (this._scale >= 1.85) this._scheduleHiResTile(110);
       }, PaperForgePdfView.SCROLL_SETTLE_MS);
     };
     this._scrollEl.addEventListener("scroll", this._scrollHandler, {
@@ -4662,20 +4979,14 @@ export class PaperForgePdfView extends ItemView {
       const rawDpr = Math.min(this._domWin().devicePixelRatio || 1, 2);
       const baseW = Math.max(1, viewport.width);
       const baseH = Math.max(1, viewport.height);
-      const budgetDpr = Math.sqrt(
-        PaperForgePdfView.MAX_CANVAS_PIXELS / (baseW * baseH)
-      );
+      const baseCap =
+        renderScale >= 1.85 ? 1_600_000 : PaperForgePdfView.MAX_CANVAS_PIXELS;
+      const budgetDpr = Math.sqrt(baseCap / (baseW * baseH));
       const dpr = Math.max(0.5, Math.min(rawDpr, budgetDpr));
-      const pxW = Math.max(
-        1,
-        Math.min(Math.floor(baseW * dpr), PaperForgePdfView.MAX_CANVAS_PIXELS)
-      );
+      const pxW = Math.max(1, Math.min(Math.floor(baseW * dpr), baseCap));
       const pxH = Math.max(
         1,
-        Math.min(
-          Math.floor(baseH * dpr),
-          Math.floor(PaperForgePdfView.MAX_CANVAS_PIXELS / pxW)
-        )
+        Math.min(Math.floor(baseH * dpr), Math.floor(baseCap / pxW))
       );
       canvas.width = pxW;
       canvas.height = pxH;
@@ -4688,7 +4999,10 @@ export class PaperForgePdfView extends ItemView {
             .catch(() => null)
         : null;
 
-      const ctx2d = canvas.getContext("2d");
+      const ctx2d = canvas.getContext("2d", {
+        alpha: false,
+        willReadFrequently: this._readingTheme === "dark",
+      });
       if (ctx2d) {
         if (typeof ctx2d.setTransform === "function") {
           ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -4792,7 +5106,12 @@ export class PaperForgePdfView extends ItemView {
         }
       }
       this._evictDistantCanvases(this._currentPage || pageNumber);
-      this._renderPageOverlays(pageNumber, pageEl);
+      if (this._pageOverlayVer.get(pageNumber) !== this._overlayVer) {
+        this._renderPageOverlays(pageNumber, pageEl);
+      }
+      if (renderScale >= 1.85 && pageNumber === (this._currentPage || 1)) {
+        this._scheduleHiResTile(90);
+      }
       if (this._sidebarOpen && this._sidebarTab === "thumbs") {
         this._updateThumbPreview(pageNumber, canvas);
       }
@@ -5926,6 +6245,7 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _refreshOverlays(targetPage?: number): void {
+    this._overlayVer += 1;
     if (targetPage !== undefined) {
       const pageEl = this._pageEls.get(targetPage);
       if (pageEl) {
@@ -6449,6 +6769,7 @@ export class PaperForgePdfView extends ItemView {
       ".pf-pdf-overlay-layer"
     ) as HTMLElement | null;
     if (!layer) return;
+    this._pageOverlayVer.set(pageNumber, this._overlayVer);
     layer.empty();
     this._renderSearchHighlightsForPage(pageNumber, pageEl);
 
