@@ -1,6 +1,24 @@
 {
   "versions": [
     {
+      "version": "2.1.9",
+      "date": "2026-12-24",
+      "title": "零卡顿零飞页 PDF 缩放 · 中文大纲精准贴合高亮 · 重构阅读划词/跨标签高亮修复 · 全站 17 套 Chromium 暴力回归 / Jitter-Free PDF Zoom · Translated Outline Snap · Reconstruct Selection & Inline-Tag Highlights · 17-Suite Chromium Chaos QA",
+      "breaking_or_migration": [],
+      "new_features": [
+        "中文译文模式与双栏模式大纲跳转升级为「译文字形层精准反算」：Rust Daemon 自动透传 trans-cache.zh.json 标题译文（title_zh），前端基于译文 PDF 真实字形坐标补偿弹性排版位移并支持双栏右侧同步高亮、暗色模式高可见度以及重构视图 title_zh 匹配 / Upgraded translated & side-by-side outline jumps with real translated-PDF text-layer heading resolution (plus daemon title_zh passthrough), synced right-pane highlights, dark-mode visible flash, and reconstruct title_zh matching",
+        "新增覆盖全站高频交互的 17 套真实 Chromium 暴力回归测试框架（scripts/dev/run_all_ui_chaos.py）：覆盖 PDF 编辑器暴力 Ctrl+滚轮/明暗像素/双栏锁步、重构阅读器沙箱 iframe 划词高亮、悬浮球 4 场景/Spotlight 检索乱序与 IME、以及 2,000 行文献总表/设置 V2.1/260px 侧边栏 / Added 17 real-Chromium interactive chaos test suites (scripts/dev/run_all_ui_chaos.py) spanning PDF Editor, Reconstruct Reader, Floating Orb & Spotlight Search, Literature Base, Settings V2.1, and Sidebars"
+      ],
+      "fixes": [
+        "彻底修复 Ctrl+滚轮缩放时容易卡顿与页面飞走：新增边缘钳制 GPU translate3d 补偿（页尾缩小时跳动 81.6px -> 0px）、突发期暂停 scroll/IO 渲染并取消过期任务、防抖优化至 240ms、手势缩放自动解除适宽回弹，同时修复暗色切回纸白时离屏译文页黑底残留 / Fixed Ctrl+Wheel zoom stutter and edge page jumping via GPU translate3d clamp compensation (81.6px -> 0px), burst-gated scroll/IO render suppression, 240ms debounce, automatic fit-width release on wheel zoom, and off-screen dark translated canvas purge on Dark -> Paper",
+        "修复重构阅读器（XML/HTML）三处划词高亮缺陷：统一 iframe 选区坐标（x/y 与 left/top 失配导致浮条飞顶 468px -> 0px）、点击空白或滚走自动收起浮条，以及跨 <em>/<sup> 行内标签分段包裹高亮不再丢失 / Fixed Reconstruct Reader selection popover positioning (468px -> 0px), auto-dismiss on iframe blank click / scroll, and cross-inline-tag (<em>/<sup>) highlight wrapping",
+        "加固悬浮球 Spotlight 深度检索：为缺失 text 字段的命中项及 Daemon 重启异常补全安全兜底，杜绝未捕获 TypeError / Hardened Floating Orb Spotlight deep search against missing hit.text and transient daemon errors"
+      ],
+      "recommended_actions": [
+        "更新插件并重启 Daemon 后即可体验丝滑零飞页缩放、中文译文大纲精准高亮与重构阅读器精准划词批注 / Reload Obsidian and daemon to apply smooth zoom, accurate translated outline highlights, and polished reconstruct selection highlights"
+      ]
+    },
+    {
       "version": "2.1.8",
       "date": "2026-12-24",
       "title": "PDF 丝滑锚点缩放 · 暗色多页一致 · 双栏逐页锁步滚动 · 集合范围收敛与丝滑浮窗检索 / Smooth Cursor-Anchored Zoom · Uniform Multi-Page Dark Mode · Page-Locked Split Scroll · Scoped Collections & Spotlight Search Card",
@@ -38,132 +56,19 @@
       ]
     },
     {
-      "version": "2.1.6",
-      "date": "2026-12-23",
-      "title": "译文原生精准批注 · paperforge-trans v0.2.3 出版级中文排版 · 悬浮球与大纲精修 / Native Translated-View Annotations · paperforge-trans v0.2.3 Typography · Orb & Outline Polish",
-      "breaking_or_migration": [],
-      "new_features": [
-        "译文模式支持原生像素级中文划词高亮、下划线与批注（Plan A 统一批注流）：直读译文 PDF 矢量字形层实现 ±0.5 px 精准框选，写入 style.anchor_lang 并在中/英跨视图自动以整洁的左侧边距色条提示（译文模式下按住 Alt 可同步透视原文及英文高亮），框选/手绘/便签跨视图完全共享 / Enabled pixel-exact Chinese text selection & highlighting directly in Translated PDF view (Plan A unified annotation stream via translated PDF text layer + style.anchor_lang), rendering cross-language highlights as clean left-margin anchor bars with Alt-peek support while sharing area/ink/note markups across both views",
-        "升级伴随翻译引擎默认版本至 paperforge-trans v0.2.3：引入 Good-Rag 启发式 Knuth-Plass 动态规划平衡断行（彻底消除 1–3 字中文孤行如「伤。」「险。」），修复跨页 block_id 碰撞、双栏 OCR 合并残留、CIDFont 子集字体英文残片（如 spac/reduc）、首字下沉整行变上标以及页脚横线重叠问题 / Upgraded default paperforge-trans companion binary to v0.2.3 with Knuth-Plass DP widow-free CJK line balancing, cross-page block_id isolation, CIDFont erasure fix, drop-cap superscript fix, and publisher footnote horizontal-rule barriers"
-      ],
-      "fixes": [
-        "修复悬浮球工具按钮二次点击未收起弹窗的问题，改为点击展开、再点收起；同时修复「抓取文献」抽屉中「写回 Zotero 集合」下拉框超出右边界、输入框占位符截断，以及单篇伴读大纲长标题左右裁切且挤飞页码的问题 / Fixed Floating Orb tool buttons not toggling popovers closed on second click, fixed Fetch drawer Zotero collection <select> right-edge overflow & clipped textarea placeholder, and fixed Companion Sidebar Outline clipping long headings and pushing page numbers off-screen",
-        "修复 Windows 长论文目录路径下 atomic_write_bytes 因临时文件名触发 MAX_PATH（os error 3）导致首次写入 annotations.jsonl 失败的问题，并为译文叠加层修正 z-index 层级确保标注始终清晰显示在译文画布之上 / Fixed Windows MAX_PATH (os error 3) failures in atomic_write_bytes on deep paper workspace directories when creating annotations.jsonl, and lowered translated canvas z-index below text/overlay/SVG layers so highlights render cleanly above translated pages"
-      ],
-      "recommended_actions": [
-        "重载插件并在设置中更新 paperforge-trans 至 v0.2.3（或自动拉取），重新渲染译文即可立即体验出版级中文排版与译文精准批注 / Reload the plugin and update paperforge-trans to v0.2.3 to enjoy balanced CJK typography and native translated-view annotations"
-      ]
-    },
-    {
-      "version": "2.1.5",
-      "date": "2026-12-23",
-      "title": "伴读头部与文献库侧栏重塑 · 总表悬停与列宽优化 · 悬浮球丝滑无撕裂 · 8 法则本地预检 / Refined Companion & Library Sidebars · Base Hover & Resize Polish · Glitch-Free Orb · 8-Law Preflight",
-      "breaking_or_migration": [],
-      "new_features": [
-        "单篇伴读头部升级为三行清晰排版层级（作者全宽 + 内联展开胶囊、期刊 · 年份内联排布、独立可换行分区徽章），彻底消除窄侧栏挤压成竖条 / Redesigned Companion Sidebar paper header into a clean 3-row typographic stack (full-width authors with inline expand pill, inline journal · year, and wrap-safe partition badge)",
-        "文献库侧边栏合并「库概览 + 待办雷达」为顶部统一紧凑卡片，搭配无按钮框污染的线性集合与最近阅读列表，一屏直览全部核心状态 / Unified Library Snapshot + Todo Radar into a compact top card paired with borderless grouped Collections & Recent Reading lists",
-        "新增 4 金库 + 8 法则 UI 几何/像素回归 + 只读影子库本地预检体系（scripts/dev/preflight/），覆盖真实 Obsidian 首次零 Python 启动、旧版升级重启幂等、总表列宽拖拽/悬停、PDF 渲染/实时翻译、守护进程强杀自愈与 50 步随机混沌测试 / Added local 4-Golden-Vault + 8-Law UI geometry/visual regression + read-only Shadow Vault preflight suite (scripts/dev/preflight/)"
-      ],
-      "fixes": [
-        "修复文献总表鼠标悬停时快捷按钮（预览/分栏）透明盖住标题文字的问题，改用与悬停行像素级一致的不透明渐变遮罩，同时修复 Obsidian Bases 触发的 r.hasKey is not a function 异常与列宽拖拽松手回弹 / Fixed transparent hover action icons overlapping title text in Literature Base with an opaque row-matched gradient mask, fixed r.hasKey is not a function on Obsidian Bases, and prevented column width snap-back after drag",
-        "修复悬浮球旋转与完成波纹时偶发紫色卡顿线条飞出的问题：改为旋转外层 SVG 容器并补齐 transform-box: view-box，同时修复 Fetch 抽屉零留白、PDF 窄分栏工具栏按钮裁切及全局对比度 / Fixed stuttering purple arc/streak glitch during Floating Orb spin & ripple by animating the outer SVG container with transform-box: view-box, plus fixed Fetch drawer padding, narrow PDF toolbar clipping, and Light/Dark text contrast (>=4.6:1)",
-        "修复「解析与检索」页在已有 embed.db 向量时误报「索引待建立」的字段错配，修复零 Python 新库误报未安装计算运行时，并让 Rust 守护进程全部 5 处 Zotero 检测优先尊重 ZOTERO_DATA_DIR 环境变量 / Fixed OCR & Embed tab falsely reporting Ready to index on indexed vaults, fixed false missing-runtime error on fresh zero-Python vaults, and made all 5 Rust daemon Zotero discovery paths honor ZOTERO_DATA_DIR"
-      ],
-      "recommended_actions": [
-        "重载插件即可立即体验新版伴读头部、紧凑文献库侧栏与丝滑无撕裂悬浮球 / Reload the plugin to apply the refined sidebars, opaque Base hover mask, and glitch-free Floating Orb"
-      ]
-    },
-    {
-      "version": "2.1.4",
-      "date": "2026-12-23",
-      "title": "翻译直读 OCR 包秒开 · 打开 PDF 精准聚焦 · 悬浮球后台任务卡片重制 / Direct .pfocr-bundle Translation · Reliable PDF Focus · Sleek Orb Activity Drawer",
-      "breaking_or_migration": [],
-      "new_features": [
-        "悬浮球「后台任务」弹窗重制为紧凑液态玻璃卡片（规范留白、精简行内胶囊按钮、移除重复 2×2 底部大按钮与刺眼绿标），并接入实时 Zotero / OCR / 语义向量真实计数 / Redesigned Floating Orb Background Tasks drawer into a sleek compact Liquid-Glass popover wired to live Zotero, OCR, and embedding status counts"
-      ],
-      "fixes": [
-        "修复已解析论文点击翻译卡在 0% 的严重缺陷：统一 daemon 全部 4 处 -b/--bundle 路径优先指向 .pfocr-bundle 目录（0 ms 跳过重复云端 OCR），并补齐 ocr_start/ocr_progress 进度映射与 wikilink PDF 路径解析 / Fixed translation stuck at 0% on already-OCR'd papers by resolving nested .pfocr-bundle across all 4 daemon call sites (0 ms bundle hit), mapping ocr_start/ocr_progress events, and handling wikilink PDF paths",
-        "修复点击悬浮球「打开原文 PDF」错误切回笔记页的问题：改为直开并聚焦 PDF 视图，同时修复「分栏精读」从已有笔记触发时改为真正分栏而不把 PDF 盖回笔记后方 / Fixed Open PDF focusing the Markdown note instead of the PDF view; openPaperPdf now focuses the PDF leaf directly and split reading opens a genuine side-by-side split without burying the PDF"
-      ],
-      "recommended_actions": [
-        "重载插件即可生效；已解析论文点击翻译将直接从本地 OCR 结构包秒速开始翻译 / Reload the plugin; already-OCR'd papers will start translating immediately from the local .pfocr-bundle"
-      ]
-    },
-    {
-      "version": "2.1.3",
-      "date": "2026-12-23",
-      "title": "语义向量单一事实源 · Ollama 免密钥全链路 · 悬浮球解耦零闪烁 · 设置双行顶栏 / Embed DB SSOT · Keyless Ollama · Flicker-Free Orb · 2-Row Settings Topbar",
-      "breaking_or_migration": [],
-      "new_features": [
-        "统一 7 个守护进程模块至独立 embed.db 单一事实源（SSOT），新增增量跳过已索引 unit_id、自动升级旧 hash 索引至 model2vec（potion-multilingual-128M）及完成后回写 lineage/build_state，彻底消除重启重复构建 29,968 向量 / Unified 7 daemon modules onto standalone embed.db SSOT with incremental unit skipping, one-time auto-upgrade from hash to model2vec, and lineage/build_state writeback so restarts trigger zero rebuilds",
-        "前后端全链路支持本地 Ollama / 自定义回环地址免密钥模式：空密钥点击「保存」即可启用免密钥模式，悬浮球与 PDF 翻译栏直接就绪可译，且严禁向回环地址泄露云端密钥 / Full-stack keyless local Ollama/loopback support across Settings, daemon trans.status, and Floating Orb without leaking cloud keyring secrets",
-        "设置页升级为双行顶栏（品牌与「快速筛选配置…」常驻全 6 页且支持跨页实时筛选，全宽 6 标签永不遮挡裁切） / Upgraded Settings to a 2-row topbar with persistent cross-tab quick filter and unclipped full-width 6-tab bar",
-        "新增 CI 架构静态门禁 S16（Single Vector SSOT）、Boot1→Boot2 重启幂等测试及跨层发布不变量测试套件 / Added permanent CI gate S16 (Single Vector SSOT), Boot1→Boot2 restart-idempotency test, and cross-layer release-invariants suite"
-      ],
-      "fixes": [
-        "修复 Rust 内核已就绪时「基础环境」仍读取旧 Python 残留指针显示 v2.0.38 及误弹同步提示的问题 / Prioritized live Rust daemon version over stale legacy Python runtime.json pointers so Core Setup always shows Rust 内核 v2.1.3",
-        "彻底解耦悬浮球进度环刷新与展开菜单/翻译胶囊 DOM，消除后台旋转时文字与气泡闪烁 / Decoupled Floating Orb progress ring ticks from expanded fanout and popover DOM to eliminate text/tooltip flicker",
-        "抓取页高校下拉列表自动合并同名多协议重复项（每所高校仅保留唯一条目，连接方式统一由右侧「自动 / 校园网 / WebVPN」滑块控制） / Deduplicated multi-protocol university entries in Fetch school dropdown so each institution appears once while the adjacent slider controls Auto / Direct / WebVPN mode",
-        "修复单篇精读侧边栏「大纲」页签误读废弃字段导致已索引论文始终显示「暂无结构大纲」的问题，现直接对接 Rust paper-board 的 tier1_inventory.structure_tree.nodes 并支持点击精准跳转 / Fixed Companion Sidebar Outline lens reading a nonexistent field (causing indexed papers to show empty outline); now reads canonical Rust tier1_inventory.structure_tree.nodes with page & bbox jump",
-        "修复「存储与迁移维护」标题与描述间 ~60px 异常空白（保持 0 !important） / Fixed excessive ~60px vertical gap under Storage & Migration Maintenance heading (0 !important)"
-      ],
-      "recommended_actions": [
-        "重载插件即可生效；若此前曾以 hash 向量写入 embed.db，首次启动将自动一次性升级为本地 model2vec 向量，之后重启保持零重建 / Reload the plugin; vaults previously indexed with hash vectors will auto-upgrade once to local model2vec, with zero rebuilds on subsequent restarts"
-      ]
-    },
-    {
-      "version": "2.1.2",
-      "date": "2026-12-22",
-      "title": "极速存储扫描 · 单框模型选择 · 伴随引擎一键安装 · 悬浮球检索增强 / Fast Storage Scan · Single Model Selector · 1-Click Companion Install · Orb Search Polish",
-      "breaking_or_migration": [],
-      "new_features": [
-        "Win32 FindFirstFileExW 并行子树存储扫描，14.34 GiB 文献库缓存快照 < 1 ms（热缓存约 2.5s / 冷启动约 8.4s），并修复 searchable 汇总统计 / Parallel Win32 storage scan with < 1 ms cached snapshots (~2.5s warm / ~8.4s cold on a 14.34 GiB vault) and fixed searchable rollup",
-        "统一单框模型选择器：拉取模型后自动切换下拉列表，选择自定义可还原文本输入 / Single-box model selector that switches to a dropdown after fetch and restores free-text input on custom",
-        "支持自动与一键安装 paperforge-fetch v0.1.4 及 paperforge-trans v0.2.1 伴随二进制 / Auto and 1-click install for companion binaries paperforge-fetch v0.1.4 and paperforge-trans v0.2.1",
-        "简化「MCP 与 AI 助手接入」面板并移除冗余平台选择器 / Simplified MCP & AI assistants panel by removing redundant platform selector",
-        "悬浮球变形检索新增 @ 深度证据检索（含片段与页码徽标） / Added @ Deep Evidence Search with snippets and page badges in Orb Morph Search"
-      ],
-      "fixes": [
-        "Morph Search 打开时压入 Obsidian keymap Scope 并对 handleMorphKey 去重，确保 Ctrl/Alt/Shift+Enter 在实时应用中稳定生效 / Pushed dedicated Obsidian keymap Scope while Morph Search is open (with event deduplication) so Ctrl/Alt/Shift+Enter win over global hotkeys",
-        "修复变形检索结果行被压缩问题（flex-shrink: 0）并完善 IME 组合输入保护 / Fixed squashed Morph Search hit rows (flex-shrink: 0) and hardened IME composition guards"
-      ],
-      "recommended_actions": [
-        "重载插件即可使用，无需迁移文献库 / Reload the plugin to apply; no vault migration required"
-      ]
-    },
-    {
-      "version": "2.1.1",
-      "date": "2026-12-22",
-      "title": "4 层极简设置 · 34px 悬浮工具箱 · 零重复 PDF 翻译 · 深度 QA 加固 / 4-Tier Settings · 34px Toolbox · Zero-Dup Translation · Deep QA",
-      "breaking_or_migration": [],
-      "new_features": [
-        "设置页升级为 4 层信息层级与统一 API 供应商卡片（支持密钥链、拉取模型与连通测试） / 4-tier Settings hierarchy with unified API provider cards (keyring, model discovery, and live connectivity test)",
-        "34px 上下文悬浮工具箱与 Alt+K 悬浮球变形检索，支持跨模态直达 / 34px context-aware floating toolbox and Alt+K Orb-Morphing Search",
-        "方案 A 零重复 PDF 翻译与 4 套跨平台中文字体预设（默认华文中宋） / Scheme A zero-duplicate-PDF translation with 4 font presets (default medium_serif / 华文中宋)",
-        "可视化文献抓取高校/WebVPN 配置与 Obsidian 开库索引加速 / Visualized Fetch institutional/WebVPN config and Obsidian startup index accelerator"
-      ],
-      "fixes": [
-        "修复悬浮球层叠遮挡弹窗问题（z-index: 25 低于 Obsidian 弹窗层 50） / Lowered floating orb z-index to 25 (below Obsidian modal layer 50)",
-        "从设置页保存 API Key 返回后自动刷新翻译胶囊状态，无需重开 PDF / Refresh translation capsule status immediately on orb open and after saving config/secrets",
-        "补齐 kernel_router 7 个 native.* 路由清单、暴露 native.trans.start coalesced 字段并新增 TS↔Rust RPC 契约一致性测试 / Registered 7 missing native.* routes in KERNEL_ROUTES, returned coalesced bool from native.trans.start, and added permanent RPC contract parity CI test",
-        "共享 PROCESS_ENV_LOCK 消除 Rust 并行 cargo test PATH 竞态抖动 / Shared PROCESS_ENV_LOCK eliminates parallel cargo test PATH race flakes"
-      ],
-      "recommended_actions": [
-        "重载插件即可使用，无需迁移文献库 / Reload the plugin to apply; no vault migration required"
-      ]
-    },
-    {
       "version": "2.1.0",
       "date": "2026-12-22",
-      "title": "极简 UI · 悬浮球变形检索 · 统一供应商设置 · 双语阅读",
+      "title": "极简 UI · 悬浮球变形检索 · 统一供应商设置 · 实时双语与原生批注（含 2.1.0–2.1.6 里程碑） / Minimal UI · Orb Search · Unified Providers · Live Bilingual & Native Annotations (2.1.0–2.1.6)",
       "breaking_or_migration": [],
       "new_features": [
-        "Alt+K 悬浮球上浮变形为 Rust 搜索胶囊，支持多引擎扩展与键盘直达",
-        "统一供应商配置、拉取模型、延迟测试、排版字体预设与极简抓取页",
-        "Precision Halo 悬浮球、四透镜伴读与 0 ms 实时双语层"
+        "统一 4 层设置页、API 供应商密钥链与单框模型拉取、本地 Ollama 免密钥支持、34px 悬浮工具箱与 Alt+K 悬浮球变形检索（含 @ 深度证据检索）、独立 embed.db 向量单一事实源、Win32 并行存储扫描、伴读头部与文献总表优化及方案 A 零重复 PDF 实时翻译 / Unified 4-tier Settings, provider keyring & single-box model selector, keyless local Ollama, 34px Floating Toolbox, Alt+K Orb Search with @ deep evidence, standalone embed.db SSOT, parallel Win32 storage scan, refined Companion & Base views, and Scheme A zero-duplicate live PDF translation"
       ],
-      "fixes": ["对齐 fetch/trans 原生桥接并新增 Obsidian 开库加速"],
-      "recommended_actions": ["重载插件即可使用，无需迁移文献库"]
+      "fixes": [
+        "完整历史变更记录请见仓库 CHANGELOG.md 与 GitHub Releases / See repository CHANGELOG.md and GitHub Releases for full historical patch notes"
+      ],
+      "recommended_actions": [
+        "重载插件即可使用，无需迁移文献库 / Reload the plugin to apply; no vault migration required"
+      ]
     }
   ]
 }

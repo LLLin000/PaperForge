@@ -579,6 +579,7 @@ export class PdfLiveTranslationController {
     if (!Number.isFinite(scale) || scale <= 0) return;
     if (Math.abs(scale - this._scale) < 0.001) return;
     this._scale = scale;
+    this._cAll();
     if (this._mode === "original") return;
     const entry = this._dc.get(this._cacheKey());
     if (!entry) return;
@@ -799,6 +800,10 @@ export class PdfLiveTranslationController {
     }
   }
 
+  public getSideBySidePageEl(pageNumber: number): HTMLElement | null {
+    return this._sbW.get(pageNumber) ?? null;
+  }
+
   /**
    * Called by `PaperForgePdfView` whenever a source PDF page finishes rendering
    * (or after zoom/theme changes) so its stacked translated canvas stays synced.
@@ -818,11 +823,34 @@ export class PdfLiveTranslationController {
   }
 
   invalidateRenderedCanvases(visiblePages: number[]): void {
+    this._cAll();
     this._ov.clear();
     this._sb.clear();
-    if (this._mode === "original") return;
     const entry = this._dc.get(this._cacheKey());
-    if (!entry) return;
+    const keepSet = new Set(
+      entry ? this._exp(visiblePages, entry.doc.numPages) : visiblePages
+    );
+    // Remove stale off-screen translated canvases so Oklab-inverted pixels never
+    // linger when the user switches Dark -> Paper and scrolls back to earlier pages.
+    for (const [p, pageEl] of this._pageEls.entries()) {
+      if (keepSet.has(p) && this._mode === "translated") continue;
+      pageEl
+        .querySelectorAll<HTMLCanvasElement>(".pf-trans-pdf-canvas")
+        .forEach((c) => {
+          c.width = c.height = 0;
+          c.remove();
+        });
+    }
+    for (const [p, wrap] of this._sbW.entries()) {
+      if (keepSet.has(p) && this._mode === "side_by_side") continue;
+      wrap
+        .querySelectorAll<HTMLCanvasElement>(".pf-trans-sbs-canvas")
+        .forEach((c) => {
+          c.width = c.height = 0;
+          c.remove();
+        });
+    }
+    if (this._mode === "original" || !entry) return;
     if (this._mode === "translated") {
       void this._ovP(entry.doc, visiblePages);
     } else if (this._mode === "side_by_side") {

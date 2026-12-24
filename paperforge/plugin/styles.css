@@ -8331,6 +8331,9 @@ label.pf-kit-switch
   align-items: center;
   gap: 18px;
 }
+.pf-pdf-pages-stage.is-zoom-burst {
+  will-change: transform;
+}
 .pf-pdf-page {
   position: relative;
   isolation: isolate;
@@ -19107,7 +19110,6 @@ body.theme-dark.pf-theme-obsidian,
   position: absolute;
   pointer-events: none;
   z-index: 24;
-  mix-blend-mode: multiply;
   box-sizing: border-box;
   animation: pf-toc-jump-fade 950ms var(--pf-ease-out, ease-out) forwards;
 }

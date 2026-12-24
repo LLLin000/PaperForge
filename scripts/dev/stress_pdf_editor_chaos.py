@@ -1,0 +1,1018 @@
+#!/usr/bin/env python3
+"""Brutal Real-Chromium PDF Editor Chaos & Physics Stress Suite.
+
+Bundles the live `paperforge/plugin/src/views/pdf-annotator.ts` + `styles.css`
+with an Obsidian browser shim using `esbuild`, mounts `PaperForgePdfView` in
+real headless Chromium via Playwright, and executes 6 torture suites:
+
+  1. Brutal Ctrl+Wheel zoom chaos (off-center anchor, multi-burst, fitWidth fight,
+     350% -> 50% -> 100%, frame latency & pixel-exact anchor jump measurement)
+  2. Translated overlay under violent zoom + scroll + Alt-peek
+  3. Side-by-side page-locked scroll sync + zoom + resize
+  4. Dark / Sepia / Paper multi-page pixel luminance audit (Page 1 text,
+     Page 2 48%-MRI figures, Page 3 mixed) across original/translated/side_by_side
+  5. Exhaustive toolbar / sidebar / markup / reconstruct button clicking
+  6. 60-step randomized chaos fuzzer
+
+Usage:
+  python scripts/dev/stress_pdf_editor_chaos.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+from playwright.sync_api import sync_playwright
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+PLUGIN_DIR = REPO_ROOT / "paperforge" / "plugin"
+PDF_VIEW_TS = PLUGIN_DIR / "src" / "views" / "pdf-annotator.ts"
+STYLES_CSS = PLUGIN_DIR / "styles.css"
+
+SHIM_TS = r"""
+const proto = HTMLElement.prototype as unknown as Record<string, unknown>;
+if (typeof proto.empty !== "function") {
+  proto.empty = function (this: HTMLElement) { this.textContent = ""; };
+}
+if (typeof proto.addClass !== "function") {
+  proto.addClass = function (this: HTMLElement, ...cls: string[]) {
+    for (const c of cls) for (const t of String(c || "").split(/\s+/).filter(Boolean)) this.classList.add(t);
+  };
+}
+if (typeof proto.removeClass !== "function") {
+  proto.removeClass = function (this: HTMLElement, ...cls: string[]) {
+    for (const c of cls) for (const t of String(c || "").split(/\s+/).filter(Boolean)) this.classList.remove(t);
+  };
+}
+if (typeof proto.toggleClass !== "function") {
+  proto.toggleClass = function (this: HTMLElement, cls: string, force?: boolean) { this.classList.toggle(cls, force); };
+}
+if (typeof proto.setText !== "function") {
+  proto.setText = function (this: HTMLElement, text: string) { this.textContent = text; };
+}
+if (typeof proto.createEl !== "function") {
+  proto.createEl = function (this: HTMLElement, tag: string, opts?: any, cb?: (el: HTMLElement) => void) {
+    const el = this.ownerDocument.createElement(tag);
+    if (opts?.cls) for (const c of String(opts.cls).split(/\s+/).filter(Boolean)) el.classList.add(c);
+    if (opts?.text !== undefined) el.textContent = String(opts.text);
+    if (opts?.type && "type" in el) (el as HTMLInputElement).type = opts.type;
+    if (opts?.value !== undefined && "value" in el) (el as HTMLInputElement).value = opts.value;
+    if (opts?.placeholder !== undefined && "placeholder" in el) (el as HTMLInputElement).placeholder = opts.placeholder;
+    if (opts?.attr) for (const [k, v] of Object.entries(opts.attr)) if (v != null) el.setAttribute(k, String(v));
+    this.appendChild(el);
+    cb?.(el);
+    return el;
+  };
+}
+if (typeof proto.createDiv !== "function") {
+  proto.createDiv = function (this: HTMLElement, opts?: any, cb?: any) { return (this as any).createEl("div", opts, cb); };
+}
+if (typeof proto.createSpan !== "function") {
+  proto.createSpan = function (this: HTMLElement, opts?: any, cb?: any) { return (this as any).createEl("span", opts, cb); };
+}
+
+export class App {}
+export class TFile {}
+export class WorkspaceLeaf {}
+export class Notice { constructor(_msg?: string) {} }
+export class Menu {
+  addItem() { return this; }
+  addSeparator() { return this; }
+  showAtMouseEvent() {}
+}
+export class ItemView {
+  app: any;
+  leaf: any;
+  contentEl = document.createElement("div");
+  containerEl = document.createElement("div");
+  constructor(leaf: any) {
+    this.leaf = leaf;
+    this.app = leaf?.app ?? {};
+    this.containerEl.appendChild(this.contentEl);
+  }
+  async setState() {}
+  registerEvent() {}
+}
+export const Platform = { isWin: true, isMacOS: false, isLinux: false, resourcePathPrefix: "app://local/" };
+
+function paintRealisticPdfPage(
+  ctx: CanvasRenderingContext2D,
+  pageNumber: number,
+  w: number,
+  h: number,
+  scale: number,
+  isTranslated: boolean
+) {
+  ctx.save();
+  ctx.scale(scale, scale);
+  // Crisp white paper background
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, w, h);
+
+  // Page header
+  ctx.fillStyle = "#111827";
+  ctx.font = "bold 14px sans-serif";
+  ctx.fillText(
+    isTranslated
+      ? `中文译文 第 ${pageNumber} 页 — 肩关节镜 Bankart 修复术后锚孔扩大`
+      : `Page ${pageNumber} — Anchor hole enlargement after arthroscopic Bankart repair`,
+    44,
+    46
+  );
+
+  if (pageNumber === 2) {
+    // EXACT replica of Takubo Page 2: 4 large grayscale MRI panels (~48% area)
+    const panels = [
+      [48, 86, 248, 182],
+      [314, 86, 248, 182],
+      [48, 282, 248, 182],
+      [314, 282, 248, 182],
+    ];
+    for (const [px, py, pw, ph] of panels) {
+      ctx.fillStyle = "#6e737b";
+      ctx.fillRect(px, py, pw, ph);
+      ctx.fillStyle = "#3f444c";
+      ctx.beginPath();
+      ctx.arc(px + pw * 0.5, py + ph * 0.5, Math.min(pw, ph) * 0.34, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#d5d8de";
+      ctx.beginPath();
+      ctx.arc(px + pw * 0.54, py + ph * 0.44, 14, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = "#1f2937";
+    ctx.font = "11px sans-serif";
+    for (let i = 0; i < 10; i++) {
+      ctx.fillText(
+        isTranslated
+          ? `图 1A-D 术后 3 个月与 1 年肩关节 MRI 斜冠状位及轴位 T2 加权像（第 ${i + 1} 行）`
+          : `Figure 1. High signal intensity at 7 and 9 o'clock anchor holes on oblique coronal MRI (line ${i + 1}).`,
+        48,
+        496 + i * 24
+      );
+    }
+  } else {
+    // Dense two-column academic text
+    ctx.fillStyle = "#111827";
+    ctx.font = "10.5px serif";
+    for (let r = 0; r < 28; r++) {
+      const y = 84 + r * 23;
+      ctx.fillText(
+        isTranslated
+          ? `左栏第 ${r + 1} 行：可吸收缝线锚钉固定后 MRI 随访评估临床结局与骨溶解变化。`
+          : `Left col row ${r + 1}: Arthroscopic Bankart repair with absorbable PANALOK anchors.`,
+        44,
+        y
+      );
+      ctx.fillText(
+        isTranslated
+          ? `右栏第 ${r + 1} 行：术后 19 个月随访功能稳定，未见复发脱位或软骨退变。`
+          : `Right col row ${r + 1}: Follow-up at 19 months showed stable shoulder function.`,
+        320,
+        y
+      );
+    }
+  }
+  ctx.restore();
+}
+
+function makeFakePdfDoc(totalPages: number, isTranslated: boolean) {
+  return {
+    numPages: totalPages,
+    getPage: async (pageNumber: number) => {
+      // US-Letter 612x792 (exact dimension that broke A4 595x842 side-by-side sync!)
+      const baseW = 612;
+      const baseH = 792;
+      return {
+        getViewport: ({ scale }: { scale: number }) => ({
+          width: baseW * scale,
+          height: baseH * scale,
+          transform: [scale, 0, 0, -scale, 0, baseH * scale],
+        }),
+        render: ({ canvasContext, viewport }: { canvasContext: CanvasRenderingContext2D; viewport: { width: number; height: number } }) => {
+          let done = false;
+          let timer: any = null;
+          let rej: any = null;
+          const promise = new Promise<void>((resolve, reject) => {
+            rej = reject;
+            timer = setTimeout(() => {
+              if (done) return;
+              done = true;
+              const s = viewport.width / baseW;
+              paintRealisticPdfPage(canvasContext, pageNumber, baseW, baseH, s, isTranslated);
+              resolve();
+            }, isTranslated ? 14 : 10);
+          });
+          return {
+            promise,
+            cancel: () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              const err = new Error("Rendering cancelled");
+              err.name = "RenderingCancelledException";
+              rej?.(err);
+            },
+          };
+        },
+        getTextContent: async () => ({
+          items: [
+            {
+              str: isTranslated ? `中文第${pageNumber}页锚孔扩大` : `Page ${pageNumber} Bankart anchor`,
+              transform: [11, 0, 0, 11, 44, 740],
+              width: 180,
+              height: 11,
+              hasEOL: true,
+            },
+            {
+              str: isTranslated ? "案例报告" : "CASE REPORTS",
+              transform: [12, 0, 0, 12, 48, isTranslated ? 545 : 474],
+              width: 90,
+              height: 12,
+              hasEOL: true,
+            },
+            {
+              str: isTranslated ? "患者 1 临床经过说明正文内容" : "Patient 1 clinical course body text",
+              transform: [10, 0, 0, 10, 48, 474],
+              width: 210,
+              height: 10,
+              hasEOL: true,
+            },
+          ],
+          styles: {},
+        }),
+      };
+    },
+    destroy: async () => {},
+  };
+}
+
+export async function loadPdfJs() {
+  const cfg = (window as any).__PF_CHAOS_CFG__ || { pages: 6 };
+  return {
+    getDocument: (src: any) => {
+      const isTrans = typeof src === "string" && src.includes("translated")
+        || (src && typeof src === "object" && src.data);
+      return {
+        promise: Promise.resolve(makeFakePdfDoc(cfg.pages, Boolean(isTrans))),
+      };
+    },
+  };
+}
+"""
+
+ENTRY_TS = r"""
+import { PaperForgePdfView } from __PDF_VIEW_PATH__;
+
+(window as any).__mountChaosPdf = async function (pages: number) {
+  (window as any).__PF_CHAOS_CFG__ = { pages };
+  const host = document.getElementById("app")!;
+  host.innerHTML = "";
+  const annotations: any[] = [
+    {
+      ann_id: "ann_1",
+      paper_id: "TAKUBO",
+      page: 1,
+      kind: "highlight",
+      color: "yellow",
+      intent: "general",
+      author: "user",
+      exact_text: "Anchor hole enlargement",
+      comment: "",
+      tags: [],
+      rects: [[0.08, 0.14, 0.45, 0.18]],
+      section_path: "Introduction",
+      block_id: "b1",
+      figure_id: "",
+      crop_asset_rel: "",
+      embed_wikilink: "",
+      pdf_sha256: "sha",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    },
+  ];
+  const mockClient: any = {
+    getPdfContext: async () => ({
+      paper_key: "TAKUBO",
+      title: "Anchor hole enlargement after arthroscopic Bankart repair",
+      pdf_abs_path: "/mock/takubo.pdf",
+      pdf_vault_rel: "takubo.pdf",
+      is_vault_relative: true,
+      page_count: pages,
+      annotations,
+      note_path: "Papers/Takubo.md",
+      ocr_available: true,
+    }),
+    getPaperToc: async () => ({
+      items: [
+        { id: "sec-1", title: "Case Reports", level: 1, page: 1 },
+        { id: "sec-2", title: "MRI Findings", level: 1, page: 2 },
+        { id: "sec-3", title: "Discussion", level: 1, page: 3 },
+      ],
+    }),
+    addAnnotation: async (_k: string, payload: any) => {
+      const a = { ann_id: `ann_${annotations.length + 1}`, paper_id: "TAKUBO", ...payload };
+      annotations.push(a);
+      return a;
+    },
+    deleteAnnotation: async () => ({ ok: true }),
+    updateAnnotation: async (_k: string, id: string, patch: any) => ({ ann_id: id, ...patch }),
+    nativeTransStatus: async () => ({
+      status: "done",
+      target_lang: "zh",
+      translated_pdf_path: "/mock/translated.zh.pdf",
+      has_cache: true,
+      pages_done: pages,
+      total_pages: pages,
+    }),
+    nativeTransRender: async () => ({
+      ok: true,
+      pdf_path: "/mock/translated.zh.pdf",
+      pdf_base64: "JVBERi0xLjQ=",
+    }),
+    reconstructStatus: async () => ({
+      available: true,
+      paper_key: "TAKUBO",
+      preferred_source: "pfocr_bundle",
+      has_bundle: true,
+      has_xml: false,
+      has_html: false,
+    }),
+    reconstructRender: async () => ({
+      paper_key: "TAKUBO",
+      source_kind: "pfocr_bundle",
+      has_translation: true,
+      html: `<!DOCTYPE html><html data-embed="obsidian" data-layout="zen" data-mode="zh"><head><meta charset="utf-8"><style>body{font-family:sans-serif;padding:24px;}</style></head><body><h1 id="sec-1">重构阅读测试</h1><p id="b1">Anchor hole enlargement after arthroscopic Bankart repair.</p></body></html>`,
+      outline: [{ id: "sec-1", title: "重构阅读测试", page: 1 }],
+      tables: [],
+      figures: [],
+    }),
+  };
+
+  const leaf: any = {
+    app: {
+      vault: { adapter: { getResourcePath: (p: string) => `mock://${p}` } },
+      workspace: {
+        trigger: () => {},
+        getLeavesOfType: () => [],
+      },
+    },
+    updateHeader: () => {},
+  };
+  const plugin: any = {
+    settings: { trans_target_lang: "zh" },
+    getClient: () => mockClient,
+    openCompanionNote: async () => {},
+  };
+
+  const view = new PaperForgePdfView(leaf, plugin);
+  view.contentEl.style.width = "100%";
+  view.contentEl.style.height = "100%";
+  host.appendChild(view.contentEl);
+  await view.setState({ paperKey: "TAKUBO", page: 1 }, {});
+
+  // Pre-register fake translated PDF document directly so translated / side_by_side
+  // modes exercise the real PdfLiveTranslationController rendering & Oklab dark mode!
+  const pdfjs = await (await import("obsidian" as any)).loadPdfJs();
+  const transDoc = await pdfjs.getDocument("mock://translated.zh.pdf").promise;
+  (view as any)._liveTrans.registerDocument("TAKUBO", "zh", "/mock/translated.zh.pdf", transDoc);
+  (window as any).__PF_VIEW__ = view;
+  return { pages };
+};
+"""
+
+
+def build_bundle(tmp_dir: pathlib.Path) -> pathlib.Path:
+    shim_file = tmp_dir / "obsidian_shim.ts"
+    entry_file = tmp_dir / "chaos_entry.ts"
+    bundle_js = tmp_dir / "chaos_bundle.js"
+    shim_file.write_text(SHIM_TS, encoding="utf-8")
+    entry_file.write_text(
+        ENTRY_TS.replace("__PDF_VIEW_PATH__", json.dumps(str(PDF_VIEW_TS))),
+        encoding="utf-8",
+    )
+
+    fs_shim = tmp_dir / "fs_shim.ts"
+    fs_shim.write_text("export const existsSync = () => false; export const readFileSync = () => new Uint8Array(); export const statSync = () => ({ size: 0, mtimeMs: 0 }); export default { existsSync, readFileSync, statSync };\n", encoding="utf-8")
+
+    build_script = tmp_dir / "run_esbuild.mjs"
+    build_script.write_text(
+        f"""
+import esbuild from {json.dumps((PLUGIN_DIR / "node_modules" / "esbuild" / "lib" / "main.js").as_uri())};
+await esbuild.build({{
+  entryPoints: [{json.dumps(str(entry_file))}],
+  outfile: {json.dumps(str(bundle_js))},
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  target: "es2022",
+  alias: {{ obsidian: {json.dumps(str(shim_file))}, fs: {json.dumps(str(fs_shim))}, "node:fs": {json.dumps(str(fs_shim))} }},
+  define: {{ "process.env.NODE_ENV": '"production"' }},
+}});
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["node", str(build_script)], check=True, cwd=str(PLUGIN_DIR))
+    return bundle_js
+
+
+def run_chaos() -> int:
+    failures: list[str] = []
+
+    def check(cond: bool, msg: str) -> None:
+        if cond:
+            print(f"  [PASS] {msg}")
+        else:
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+
+    with tempfile.TemporaryDirectory(prefix="pf_pdf_chaos_") as td:
+        tmp = pathlib.Path(td)
+        bundle_js = build_bundle(tmp)
+        css_text = STYLES_CSS.read_text(encoding="utf-8")
+        js_text = bundle_js.read_text(encoding="utf-8")
+
+        html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+:root {{
+  --background-primary: #ffffff;
+  --background-primary-alt: #f0f2f5;
+  --background-secondary: #f6f7f9;
+  --background-modifier-border: #d8dde6;
+  --text-normal: #14171f;
+  --text-muted: #5c6473;
+  --interactive-accent: #5b4bd6;
+  --font-interface: "Inter", "Microsoft YaHei UI", sans-serif;
+}}
+html, body, #app {{ margin: 0; padding: 0; width: 100vw; height: 100vh; overflow: hidden; }}
+{css_text}
+</style></head>
+<body class="theme-light"><div id="app"></div></body></html>"""
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            ctx = browser.new_context(viewport={"width": 1280, "height": 840}, device_scale_factor=2)
+            page = ctx.new_page()
+            console_errors: list[str] = []
+            page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
+            page.on(
+                "console",
+                lambda m: console_errors.append(f"console.{m.type}: {m.text}")
+                if m.type == "error"
+                else None,
+            )
+
+            page.set_content(html, wait_until="load")
+            page.add_script_tag(content=js_text)
+            page.evaluate("() => window.__mountChaosPdf(6)")
+            page.wait_for_timeout(400)
+
+            # ─────────────────────────────────────────────────────────────
+            # SUITE 1: Brutal Ctrl+Wheel Zoom Chaos ("不卡、不飞")
+            # ─────────────────────────────────────────────────────────────
+            print("\n=== Suite 1: Brutal Ctrl+Wheel Zoom Chaos ===")
+            # Scroll to middle of Page 2 first
+            page.evaluate("""() => {
+              const s = document.querySelector('.pf-pdf-scroll');
+              const p2 = document.querySelector('.pf-pdf-page[data-page-number="2"]');
+              s.scrollTop = p2.offsetTop + 180;
+            }""")
+            page.wait_for_timeout(200)
+
+            # Helper to capture document point under (cx, cy)
+            zoom_report = page.evaluate("""async () => {
+              const s = document.querySelector('.pf-pdf-scroll');
+              const sr = s.getBoundingClientRect();
+              const cx = Math.round(sr.left + sr.width * 0.68);
+              const cy = Math.round(sr.top + sr.height * 0.56);
+
+              function findDocAnchor() {
+                const pages = Array.from(document.querySelectorAll('.pf-pdf-page'));
+                for (const p of pages) {
+                  const r = p.getBoundingClientRect();
+                  if (cy >= r.top && cy <= r.bottom) {
+                    return {
+                      pageNum: Number(p.getAttribute('data-page-number')),
+                      relX: (cx - r.left) / r.width,
+                      relY: (cy - r.top) / r.height,
+                      rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+                    };
+                  }
+                }
+                return null;
+              }
+
+              function anchorScreenPos(a) {
+                const p = document.querySelector(`.pf-pdf-page[data-page-number="${a.pageNum}"]`);
+                const r = p.getBoundingClientRect();
+                return { x: r.left + a.relX * r.width, y: r.top + a.relY * r.height };
+              }
+
+              const startAnchor = findDocAnchor();
+              let maxMidDriftX = 0, maxMidDriftY = 0, maxTickMs = 0;
+              const tickDrifts = [];
+
+              // 20 rapid zoom-in wheel ticks (simulating fast mouse wheel spin)
+              for (let i = 0; i < 20; i++) {
+                const t0 = performance.now();
+                const ev = new WheelEvent('wheel', {
+                  deltaY: -100,
+                  deltaMode: 0,
+                  ctrlKey: true,
+                  clientX: cx,
+                  clientY: cy,
+                  bubbles: true,
+                  cancelable: true,
+                });
+                s.dispatchEvent(ev);
+                const dt = performance.now() - t0;
+                if (dt > maxTickMs) maxTickMs = dt;
+                const pos = anchorScreenPos(startAnchor);
+                const dx = Math.abs(pos.x - cx);
+                const dy = Math.abs(pos.y - cy);
+                if (dx > maxMidDriftX) maxMidDriftX = dx;
+                if (dy > maxMidDriftY) maxMidDriftY = dy;
+                tickDrifts.push({ i, dx: +dx.toFixed(1), dy: +dy.toFixed(1) });
+                await new Promise(r => setTimeout(r, 14));
+              }
+
+              const beforeCommit = anchorScreenPos(startAnchor);
+              // Wait for debounce commit (ZOOM_DEBOUNCE_MS = 240ms)
+              await new Promise(r => setTimeout(r, 340));
+              const afterCommit = anchorScreenPos(startAnchor);
+              const commitSnapX = Math.abs(afterCommit.x - beforeCommit.x);
+              const commitSnapY = Math.abs(afterCommit.y - beforeCommit.y);
+              const totalDriftX = Math.abs(afterCommit.x - cx);
+              const totalDriftY = Math.abs(afterCommit.y - cy);
+
+              // Now test multi-burst reversal: zoom out 15 ticks in two bursts
+              const revAnchor = findDocAnchor();
+              for (let i = 0; i < 8; i++) {
+                s.dispatchEvent(new WheelEvent('wheel', {
+                  deltaY: 100, deltaMode: 0, ctrlKey: true, clientX: cx, clientY: cy, bubbles: true, cancelable: true
+                }));
+                await new Promise(r => setTimeout(r, 14));
+              }
+              await new Promise(r => setTimeout(r, 320));
+              for (let i = 0; i < 7; i++) {
+                s.dispatchEvent(new WheelEvent('wheel', {
+                  deltaY: 100, deltaMode: 0, ctrlKey: true, clientX: cx, clientY: cy, bubbles: true, cancelable: true
+                }));
+                await new Promise(r => setTimeout(r, 14));
+              }
+              await new Promise(r => setTimeout(r, 340));
+              const afterRev = anchorScreenPos(revAnchor);
+              const revDriftY = Math.abs(afterRev.y - cy);
+
+              const stage = document.querySelector('.pf-pdf-pages-stage');
+              return {
+                startPage: startAnchor?.pageNum,
+                maxMidDriftX: +maxMidDriftX.toFixed(1),
+                maxMidDriftY: +maxMidDriftY.toFixed(1),
+                commitSnapX: +commitSnapX.toFixed(1),
+                commitSnapY: +commitSnapY.toFixed(1),
+                totalDriftX: +totalDriftX.toFixed(1),
+                totalDriftY: +totalDriftY.toFixed(1),
+                revDriftY: +revDriftY.toFixed(1),
+                maxTickMs: +maxTickMs.toFixed(2),
+                leftoverTransform: stage?.style.transform || "",
+                scale: window.__PF_VIEW__.getScale(),
+                fitWidthAfterWheel: window.__PF_VIEW__.getFitWidth(),
+              };
+            }""")
+            print("  Zoom report:", json.dumps(zoom_report))
+            check(zoom_report["maxMidDriftX"] <= 8.0 and zoom_report["maxMidDriftY"] <= 8.0,
+                  f"Mid-burst Ctrl+Wheel drift <= 8px (got dx={zoom_report['maxMidDriftX']}px, dy={zoom_report['maxMidDriftY']}px)")
+            check(zoom_report["commitSnapX"] <= 12.0 and zoom_report["commitSnapY"] <= 12.0,
+                  f"Commit snap jump <= 12px (got snapX={zoom_report['commitSnapX']}px, snapY={zoom_report['commitSnapY']}px)")
+            check(zoom_report["totalDriftY"] <= 16.0,
+                  f"Post-zoom vertical anchor drift <= 16px (got {zoom_report['totalDriftY']}px)")
+            check(zoom_report["revDriftY"] <= 20.0,
+                  f"Multi-burst reversal vertical drift <= 20px (got {zoom_report['revDriftY']}px)")
+            check(zoom_report["maxTickMs"] <= 25.0,
+                  f"Wheel handler main-thread time <= 25ms (got {zoom_report['maxTickMs']}ms)")
+            check(zoom_report["leftoverTransform"] == "",
+                  f"Zero leftover CSS transform on stage (got {zoom_report['leftoverTransform']!r})")
+            check(zoom_report["fitWidthAfterWheel"] is False,
+                  f"Ctrl+Wheel disables fitWidth so ResizeObserver never snaps zoom back (got fitWidth={zoom_report['fitWidthAfterWheel']})")
+
+            # Test 1E: REAL-WORLD FIT-WIDTH FIGHT!
+            # Real PDFs auto-enable fitWidth=true on open. Ctrl+Wheel MUST disable fitWidth
+            # so subsequent container resize / scrollbar changes NEVER snap zoom back!
+            fit_fight = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              const s = document.querySelector('.pf-pdf-scroll');
+              v.setFitWidth(true);
+              await new Promise(r => setTimeout(r, 80));
+              const beforeScale = v.getScale();
+              const sr = s.getBoundingClientRect();
+              for (let i = 0; i < 8; i++) {
+                s.dispatchEvent(new WheelEvent('wheel', {
+                  deltaY: -100, deltaMode: 0, ctrlKey: true,
+                  clientX: sr.left + sr.width * 0.5, clientY: sr.top + sr.height * 0.5,
+                  bubbles: true, cancelable: true
+                }));
+                await new Promise(r => setTimeout(r, 15));
+              }
+              await new Promise(r => setTimeout(r, 340));
+              const afterWheelScale = v.getScale();
+              const fitWidthFlag = v.getFitWidth();
+              // Simulate a 24px container resize (like scrollbar / sidebar / split pane)
+              const app = document.getElementById('app');
+              app.style.width = '1240px';
+              await new Promise(r => setTimeout(r, 220));
+              const afterResizeScale = v.getScale();
+              app.style.width = '100vw';
+              await new Promise(r => setTimeout(r, 100));
+              return {
+                beforeScale: +beforeScale.toFixed(3),
+                afterWheelScale: +afterWheelScale.toFixed(3),
+                afterResizeScale: +afterResizeScale.toFixed(3),
+                fitWidthFlag,
+                snappedBack: Math.abs(afterResizeScale - afterWheelScale) > 0.05,
+              };
+            }""")
+            print("  FitWidth fight report:", json.dumps(fit_fight))
+            check(fit_fight["fitWidthFlag"] is False and not fit_fight["snappedBack"],
+                  f"fitWidth=true + Ctrl+Wheel + resize stays zoomed (before={fit_fight['beforeScale']}, afterWheel={fit_fight['afterWheelScale']}, afterResize={fit_fight['afterResizeScale']}, fitWidth={fit_fight['fitWidthFlag']})")
+
+            # Test 1F: Multi-flick Dark-Mode Ctrl+Wheel from Page 1, Page 3, Page 6
+            edge_zoom = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              const s = document.querySelector('.pf-pdf-scroll');
+              v._setScaleAnchored(1.25, undefined, undefined, false);
+              v.setReadingTheme('dark');
+              await new Promise(r => setTimeout(r, 180));
+              const results = [];
+              for (const [label, targetPage, fracX, fracY] of [
+                ['P1-mid', 1, 0.32, 0.45],
+                ['P3-mid-right', 3, 0.72, 0.52],
+                ['P6-bottom', 6, 0.50, 0.78],
+              ]) {
+                const pEl = document.querySelector(`.pf-pdf-page[data-page-number="${targetPage}"]`);
+                s.scrollTop = Math.max(0, pEl.offsetTop - 40);
+                s.scrollLeft = 0;
+                s.dispatchEvent(new Event('scroll'));
+                await new Promise(r => setTimeout(r, 140));
+                const sr = s.getBoundingClientRect();
+                const cx = Math.round(sr.left + sr.width * fracX);
+                const cy = Math.round(sr.top + sr.height * fracY);
+                const pr0 = pEl.getBoundingClientRect();
+                const relX = (cx - pr0.left) / pr0.width;
+                const relY = (cy - pr0.top) / pr0.height;
+                let maxJumpY = 0;
+                // 3 human wheel flicks separated by 180ms (within 240ms debounce -> zero mid-flick commit stall!)
+                for (let flick = 0; flick < 3; flick++) {
+                  for (let t = 0; t < 4; t++) {
+                    s.dispatchEvent(new WheelEvent('wheel', {
+                      deltaY: flick === 2 ? 100 : -100, deltaMode: 0, ctrlKey: true,
+                      clientX: cx, clientY: cy, bubbles: true, cancelable: true
+                    }));
+                    await new Promise(r => setTimeout(r, 16));
+                  }
+                  await new Promise(r => setTimeout(r, 180));
+                  const prNow = pEl.getBoundingClientRect();
+                  const curY = prNow.top + relY * prNow.height;
+                  const dy = Math.abs(curY - cy);
+                  if (dy > maxJumpY) maxJumpY = dy;
+                }
+                await new Promise(r => setTimeout(r, 340));
+                const prEnd = pEl.getBoundingClientRect();
+                const endY = prEnd.top + relY * prEnd.height;
+                results.push({ label, maxJumpY: +maxJumpY.toFixed(1), endDriftY: +Math.abs(endY - cy).toFixed(1) });
+              }
+              v.setReadingTheme('paper');
+              await new Promise(r => setTimeout(r, 180));
+              return results;
+            }""")
+            print("  Edge/Dark multi-flick zoom:", json.dumps(edge_zoom))
+            for er in edge_zoom:
+                check(er["maxJumpY"] <= 16.0 and er["endDriftY"] <= 16.0,
+                      f"Multi-flick Dark zoom [{er['label']}] stays anchored (maxJumpY={er['maxJumpY']}px, endDriftY={er['endDriftY']}px)")
+
+            # ─────────────────────────────────────────────────────────────
+            # SUITE 2: Translated Overlay Under Brutal Zoom + Alt-Peek
+            # ─────────────────────────────────────────────────────────────
+            print("\n=== Suite 2: Translated Overlay Under Brutal Zoom ===")
+            trans_report = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              v._liveTrans.setMode('translated');
+              await v._liveTrans.ensureLoadedAndRender(
+                async () => v._liveTrans._dc.get(v._liveTrans.getCurrentCacheKey()).doc,
+                [1, 2],
+                v.getScale()
+              );
+              await new Promise(r => setTimeout(r, 150));
+
+              const s = document.querySelector('.pf-pdf-scroll');
+              const sr = s.getBoundingClientRect();
+              // Violently zoom to >200% via Ctrl+Wheel
+              for (let i = 0; i < 12; i++) {
+                s.dispatchEvent(new WheelEvent('wheel', {
+                  deltaY: -100, deltaMode: 0, ctrlKey: true,
+                  clientX: sr.left + sr.width / 2, clientY: sr.top + sr.height / 2,
+                  bubbles: true, cancelable: true
+                }));
+                await new Promise(r => setTimeout(r, 12));
+              }
+              await new Promise(r => setTimeout(r, 320));
+
+              const pages = [1, 2].map(p => {
+                const pEl = document.querySelector(`.pf-pdf-page[data-page-number="${p}"]`);
+                const sCan = pEl?.querySelector('.pf-pdf-canvas');
+                const tCan = pEl?.querySelector('.pf-trans-pdf-canvas');
+                const sr2 = sCan?.getBoundingClientRect();
+                const tr = tCan?.getBoundingClientRect();
+                return {
+                  p,
+                  hasTrans: Boolean(tCan),
+                  wDiff: sr2 && tr ? +Math.abs(sr2.width - tr.width).toFixed(1) : -1,
+                  hDiff: sr2 && tr ? +Math.abs(sr2.height - tr.height).toFixed(1) : -1,
+                  leftDiff: sr2 && tr ? +Math.abs(sr2.left - tr.left).toFixed(1) : -1,
+                  topDiff: sr2 && tr ? +Math.abs(sr2.top - tr.top).toFixed(1) : -1,
+                  backingW: tCan?.width || 0,
+                };
+              });
+
+              // Alt-peek toggle test
+              window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt' }));
+              await new Promise(r => setTimeout(r, 30));
+              const altOn = document.querySelector('.pf-pdf-view')?.classList.contains('is-alt-reveal');
+              window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt' }));
+              await new Promise(r => setTimeout(r, 30));
+              const altOff = !document.querySelector('.pf-pdf-view')?.classList.contains('is-alt-reveal');
+
+              return { scale: v.getScale(), pages, altOn, altOff };
+            }""")
+            print("  Translated zoom report:", json.dumps(trans_report))
+            for pr in trans_report["pages"]:
+                check(pr["hasTrans"] and pr["wDiff"] <= 1.5 and pr["hDiff"] <= 1.5 and pr["leftDiff"] <= 1.5 and pr["topDiff"] <= 1.5,
+                      f"Page {pr['p']} translated canvas matches pageEl 100% after zoom (wDiff={pr['wDiff']}, hDiff={pr['hDiff']}, backingW={pr['backingW']})")
+            check(trans_report["altOn"] and trans_report["altOff"], "Alt-peek toggles cleanly on and off")
+
+            # 2b. Outline jump highlight in translated Chinese mode snaps onto elastic-shifted Chinese heading (y~30% vs English y=39%)!
+            outline_snap = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              v._liveTrans.setMode('translated');
+              await v._ensureTransPageTextModel(1);
+              v.focusEvidenceAnchor(1, [[0.08, 0.39, 0.28, 0.41]], 'CASE REPORTS');
+              await new Promise(r => setTimeout(r, 80));
+              const box = document.querySelector('[data-page-number="1"] .pf-pdf-evidence-focus-box');
+              const topPct = box ? parseFloat(box.style.top || '99') : -1;
+              v._clearEvidenceFocus();
+              return { hasBox: !!box, topPct };
+            }""")
+            print("  Translated outline jump snap:", json.dumps(outline_snap))
+            check(
+                outline_snap["hasBox"] and 27.0 <= outline_snap["topPct"] <= 33.0,
+                f"Translated outline jump snaps onto shifted Chinese heading (~30%, NOT stale English 39%; got {outline_snap['topPct']}%)",
+            )
+
+            # ─────────────────────────────────────────────────────────────
+            # SUITE 3: Side-by-Side Page-Locked Scroll Sync + Zoom
+            # ─────────────────────────────────────────────────────────────
+            print("\n=== Suite 3: Side-by-Side Page-Locked Scroll Sync ===")
+            sbs_report = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              v.setFitWidth(true);
+              await new Promise(r => setTimeout(r, 100));
+              v._liveTrans.setMode('side_by_side');
+              await v._liveTrans.ensureLoadedAndRender(
+                async () => v._liveTrans._dc.get(v._liveTrans.getCurrentCacheKey()).doc,
+                [1, 2],
+                v.getScale()
+              );
+              await new Promise(r => setTimeout(r, 200));
+
+              const leftS = document.querySelector('.pf-pdf-scroll');
+              const rightS = document.querySelector('.pf-trans-sbs-scroll');
+
+              function topPageFrac(scroller, sel) {
+                const sr = scroller.getBoundingClientRect();
+                const els = Array.from(scroller.querySelectorAll(sel));
+                for (const el of els) {
+                  const r = el.getBoundingClientRect();
+                  if (r.bottom > sr.top + 4) {
+                    const p = Number(el.getAttribute('data-page-number'));
+                    const frac = Math.max(0, Math.min(1, (sr.top - r.top) / Math.max(1, r.height)));
+                    return { p, frac: +frac.toFixed(3) };
+                  }
+                }
+                return { p: -1, frac: -1 };
+              }
+
+              const stops = [];
+              const maxL = Math.max(1, leftS.scrollHeight - leftS.clientHeight);
+              for (const ratio of [0.0, 0.18, 0.35, 0.55, 0.78, 0.95, 0.25]) {
+                leftS.scrollTop = Math.round(ratio * maxL);
+                leftS.dispatchEvent(new Event('scroll'));
+                await new Promise(r => setTimeout(r, 40));
+                const L = topPageFrac(leftS, '.pf-pdf-page');
+                const R = topPageFrac(rightS, '.pf-trans-sbs-page-wrap');
+                stops.push({
+                  ratio,
+                  L,
+                  R,
+                  samePage: L.p === R.p,
+                  fracDiff: +(Math.abs(L.frac - R.frac)).toFixed(3),
+                });
+              }
+              return { stops };
+            }""")
+            print("  Side-by-side stops:", json.dumps(sbs_report["stops"]))
+            for st in sbs_report["stops"]:
+                check(st["samePage"] and st["fracDiff"] <= 0.06,
+                      f"SBS ratio={st['ratio']}: Left={st['L']} vs Right={st['R']} (fracDiff={st['fracDiff']})")
+
+            # ─────────────────────────────────────────────────────────────
+            # SUITE 4: Dark / Sepia / Paper Multi-Page Real Pixel Luminance
+            # ─────────────────────────────────────────────────────────────
+            print("\n=== Suite 4: Dark / Sepia / Paper Real Pixel Luminance (incl. MRI Page 2) ===")
+            theme_report = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              // Switch back to translated mode so BOTH source & translated canvases exist
+              v._liveTrans.setMode('translated');
+              await v._liveTrans.ensureLoadedAndRender(
+                async () => v._liveTrans._dc.get(v._liveTrans.getCurrentCacheKey()).doc,
+                [1, 2, 3],
+                1.0
+              );
+              v._setScaleAnchored(1.0, undefined, undefined, false);
+              // Force render Pages 1, 2, 3
+              const s = document.querySelector('.pf-pdf-scroll');
+              for (const p of [1, 2, 3]) {
+                const el = document.querySelector(`.pf-pdf-page[data-page-number="${p}"]`);
+                s.scrollTop = el.offsetTop;
+                s.dispatchEvent(new Event('scroll'));
+                await new Promise(r => setTimeout(r, 120));
+              }
+
+              function sampleEffectiveBgLum(canvas) {
+                if (!canvas || canvas.width < 20 || canvas.height < 20) return { lum: -1, mode: 'missing' };
+                const ctx = canvas.getContext('2d');
+                const d = ctx.getImageData(12, 12, 1, 1).data;
+                let lum = (0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2]) / 255;
+                const flt = getComputedStyle(canvas).filter || '';
+                if (flt.includes('invert(')) {
+                  lum = 1 - lum; // CSS invert darkens white pixels
+                }
+                return { lum: +lum.toFixed(3), mode: canvas.dataset.pfDarkMode || 'none', filter: flt };
+              }
+
+              // Enter Dark mode
+              v.setReadingTheme('dark');
+              await new Promise(r => setTimeout(r, 220));
+              const darkSrc = [1, 2, 3].map(p => ({
+                p, ...sampleEffectiveBgLum(document.querySelector(`.pf-pdf-page[data-page-number="${p}"] .pf-pdf-canvas`))
+              }));
+              const darkTrans = [1, 2, 3].map(p => ({
+                p, ...sampleEffectiveBgLum(document.querySelector(`.pf-pdf-page[data-page-number="${p}"] .pf-trans-pdf-canvas`))
+              }));
+
+              // Now switch Dark -> Paper while scrolled on Page 3, then scroll back to Page 1!
+              v.setReadingTheme('paper');
+              await new Promise(r => setTimeout(r, 260));
+              // Scroll back up to Page 1 so purged off-screen Page 1 re-renders fresh bright white!
+              s.scrollTop = 0;
+              s.dispatchEvent(new Event('scroll'));
+              await new Promise(r => setTimeout(r, 260));
+              const paperSrc = [1, 2, 3].map(p => ({
+                p, ...sampleEffectiveBgLum(document.querySelector(`.pf-pdf-page[data-page-number="${p}"] .pf-pdf-canvas`))
+              }));
+              const paperTrans = [1, 2, 3].map(p => ({
+                p, ...sampleEffectiveBgLum(document.querySelector(`.pf-pdf-page[data-page-number="${p}"] .pf-trans-pdf-canvas`))
+              }));
+
+              return { darkSrc, darkTrans, paperSrc, paperTrans };
+            }""")
+            print("  Theme luminance:", json.dumps(theme_report))
+            for item in theme_report["darkSrc"]:
+                check(0 <= item["lum"] < 0.30,
+                      f"Dark source Page {item['p']} is genuinely dark (lum={item['lum']}, mode={item['mode']})")
+            for item in theme_report["darkTrans"]:
+                check(0 <= item["lum"] < 0.30,
+                      f"Dark translated Page {item['p']} is genuinely dark (lum={item['lum']}, mode={item['mode']})")
+            for item in theme_report["paperSrc"]:
+                check(item["lum"] > 0.85,
+                      f"Restored Paper source Page {item['p']} is bright white (lum={item['lum']}, mode={item['mode']})")
+            for item in theme_report["paperTrans"]:
+                check(item["lum"] > 0.85,
+                      f"Restored Paper translated Page {item['p']} is bright white (lum={item['lum']}, mode={item['mode']})")
+
+            # ─────────────────────────────────────────────────────────────
+            # SUITE 5: Exhaustive Toolbar, Sidebar, Markup & Reconstruct Buttons
+            # ─────────────────────────────────────────────────────────────
+            print("\n=== Suite 5: Exhaustive Toolbar / Sidebar / Markup / Reconstruct Buttons ===")
+            btn_report = page.evaluate("""async () => {
+              const clicked = [];
+              const v = window.__PF_VIEW__;
+              // Click every visible toolbar button safely
+              const buttons = Array.from(document.querySelectorAll('.pf-pdf-toolbar button, .pf-pdf-markup-bar button'));
+              for (const b of buttons) {
+                const r = b.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) continue;
+                const id = b.getAttribute('data-pf-testid') || b.className;
+                b.click();
+                clicked.push(id);
+                await new Promise(r => setTimeout(r, 25));
+              }
+              // Stress page input edge values
+              const pIn = document.querySelector('.pf-pdf-page-input');
+              if (pIn) {
+                for (const val of ['4', '999', '0', '-5', 'abc', '2']) {
+                  pIn.value = val;
+                  pIn.dispatchEvent(new Event('change'));
+                  await new Promise(r => setTimeout(r, 20));
+                }
+              }
+              // Toggle Reconstruct surface & back to PDF twice
+              await v.setSurfaceMode('reconstruct');
+              await new Promise(r => setTimeout(r, 150));
+              const recMounted = v._reconstructReader.isMounted();
+              await v.setSurfaceMode('pdf');
+              await new Promise(r => setTimeout(r, 80));
+              const backToPdf = v.getSurfaceMode() === 'pdf' && !v._reconstructReader.isMounted();
+
+              return {
+                clickedCount: clicked.length,
+                recMounted,
+                backToPdf,
+                finalScale: v.getScale(),
+                scaleValid: Number.isFinite(v.getScale()) && v.getScale() >= 0.25 && v.getScale() <= 4.0,
+              };
+            }""")
+            print("  Buttons report:", json.dumps(btn_report))
+            check(btn_report["clickedCount"] >= 10, f"Exercised {btn_report['clickedCount']} live toolbar/markup buttons")
+            check(btn_report["recMounted"] and btn_report["backToPdf"], "PDF <-> Reconstruct surface toggle clean")
+            check(btn_report["scaleValid"], f"Final scale valid after button torture ({btn_report['finalScale']})")
+
+            # ─────────────────────────────────────────────────────────────
+            # SUITE 6: 60-Step Randomized Chaos Fuzzer
+            # ─────────────────────────────────────────────────────────────
+            print("\n=== Suite 6: 60-Step Randomized Chaos Fuzzer ===")
+            fuzz_report = page.evaluate("""async () => {
+              const v = window.__PF_VIEW__;
+              const s = document.querySelector('.pf-pdf-scroll');
+              let seed = 20261224;
+              const rand = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 0xffffffff; };
+              const themes = ['paper', 'sepia', 'dark'];
+              const modes = ['original', 'translated', 'side_by_side'];
+
+              for (let step = 0; step < 60; step++) {
+                const op = Math.floor(rand() * 6);
+                const sr = s.getBoundingClientRect();
+                if (op === 0) {
+                  // Ctrl+Wheel burst
+                  const dir = rand() > 0.5 ? -100 : 100;
+                  s.dispatchEvent(new WheelEvent('wheel', {
+                    deltaY: dir, deltaMode: 0, ctrlKey: true,
+                    clientX: sr.left + sr.width * (0.2 + rand() * 0.6),
+                    clientY: sr.top + sr.height * (0.2 + rand() * 0.6),
+                    bubbles: true, cancelable: true,
+                  }));
+                } else if (op === 1) {
+                  s.scrollTop = Math.round(rand() * Math.max(0, s.scrollHeight - s.clientHeight));
+                  s.dispatchEvent(new Event('scroll'));
+                } else if (op === 2) {
+                  v.setReadingTheme(themes[Math.floor(rand() * 3)]);
+                } else if (op === 3) {
+                  v._liveTrans.setMode(modes[Math.floor(rand() * 3)]);
+                } else if (op === 4) {
+                  v.setFitWidth(rand() > 0.5);
+                } else {
+                  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+                }
+                await new Promise(r => setTimeout(r, 15));
+              }
+              await new Promise(r => setTimeout(r, 300));
+              const stage = document.querySelector('.pf-pdf-pages-stage');
+              return {
+                scale: v.getScale(),
+                scaleFinite: Number.isFinite(v.getScale()) && v.getScale() >= 0.25 && v.getScale() <= 4.0,
+                scrollFinite: Number.isFinite(s.scrollTop) && Number.isFinite(s.scrollLeft),
+                leftoverTransform: stage?.style.transform || "",
+              };
+            }""")
+            print("  Fuzzer report:", json.dumps(fuzz_report))
+            check(fuzz_report["scaleFinite"] and fuzz_report["scrollFinite"], "Post-fuzz scale & scroll finite")
+            check(fuzz_report["leftoverTransform"] == "", f"Post-fuzz zero leftover transform ({fuzz_report['leftoverTransform']!r})")
+            check(len(console_errors) == 0, f"Zero console/page errors across all 6 chaos suites (got {console_errors})")
+
+            browser.close()
+
+    print("\n============================================================")
+    if failures:
+        print(f"CHAOS SUITE FOUND {len(failures)} REAL BUG(S):")
+        for f in failures:
+            print(f"  - {f}")
+        return 1
+    print("ALL 6 BRUTAL PDF EDITOR CHAOS SUITES PASSED 100%!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_chaos())

@@ -1,0 +1,970 @@
+#!/usr/bin/env python3
+"""
+Brutal Real-Chromium Interactive Chaos & Stress Test for:
+  1. Literature Base Table (`PaperForgeBasesView` — 2,000 rows, column drag resize,
+     hover opaque mask, rapid sort/filter/select-all, progressOnly scroll stability)
+  2. Settings V2.1 6-Tab Surface (`settings-v21-layout.ts` — narrow 720px & wide 1180px
+     tab non-overlap, rapid 24-click tab storm, Ollama keyless save, single-box model
+     selector fetch/custom restore, Fetch university dedup)
+  3. Companion & Library Sidebars (`PaperForgeStatusView` in `dashboard.ts` — Zotero
+     collection scope filtering, out-of-order async paper switch race, rapid lens
+     switches, narrow 260px sidebar zero horizontal overflow & full-width author row)
+  4. Zero console/page errors across all 3 production UI surfaces.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PLUGIN_DIR = REPO_ROOT / "paperforge" / "plugin"
+
+
+def build_ui_bundle(tmp_dir: Path) -> Path:
+    shim_path = tmp_dir / "obsidian_shim.ts"
+    shim_path.write_text(
+        """
+export const Platform = { isWin: true, isDesktop: true, resourcePathPrefix: "app://local/" };
+export function getLanguage() { return "zh"; }
+export class Notice { constructor(_msg: string, _timeout?: number) {} }
+export class Scope { register() {} unregister() {} }
+export const Keymap = { isModEvent: () => false };
+export class Component { load() {} unload() {} register(_fn: any) {} registerEvent(_ev: any) {} registerDomEvent(el: any, ev: string, cb: any, opts?: any) { el.addEventListener(ev, cb, opts); } }
+export class BasesView extends Component {
+  containerEl: HTMLElement;
+  app: any;
+  config: any;
+  data: any;
+  constructor(_controller?: any) { super(); this.containerEl = document.createElement("div"); }
+}
+export class ItemView extends Component {
+  leaf: any;
+  app: any;
+  containerEl: HTMLElement;
+  contentEl: HTMLElement;
+  constructor(leaf: any) {
+    super();
+    this.leaf = leaf;
+    this.app = leaf?.app;
+    this.containerEl = document.createElement("div");
+    this.containerEl.appendChild(document.createElement("div"));
+    this.contentEl = document.createElement("div");
+    this.containerEl.appendChild(this.contentEl);
+  }
+  getViewType() { return ""; }
+  getDisplayText() { return ""; }
+}
+export class Modal {
+  app: any;
+  contentEl: HTMLElement;
+  modalEl: HTMLElement;
+  constructor(app: any) { this.app = app; this.modalEl = document.createElement("div"); this.contentEl = document.createElement("div"); this.modalEl.appendChild(this.contentEl); }
+  open() {}
+  close() {}
+}
+export class Menu {
+  addItem(cb: any) { cb({ setTitle: () => ({ setIcon: () => ({ onClick: () => ({}) }) }) }); return this; }
+  addSeparator() { return this; }
+  showAtMouseEvent() {}
+}
+export class TFile { path = ""; basename = ""; name = ""; extension = "md"; }
+export class MarkdownRenderer { static async render(_a: any, md: string, el: HTMLElement) { el.textContent = md; } }
+export function setIcon(el: HTMLElement, _name: string) {
+  if (!el.querySelector("svg")) {
+    const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    s.setAttribute("width", "14");
+    s.setAttribute("height", "14");
+    el.appendChild(s);
+  }
+}
+export class Setting {
+  settingEl: HTMLElement;
+  nameEl: HTMLElement;
+  descEl: HTMLElement;
+  controlEl: HTMLElement;
+  constructor(containerEl: HTMLElement) {
+    this.settingEl = document.createElement("div");
+    this.settingEl.className = "setting-item";
+    const info = document.createElement("div");
+    info.className = "setting-item-info";
+    this.nameEl = document.createElement("div");
+    this.nameEl.className = "setting-item-name";
+    this.descEl = document.createElement("div");
+    this.descEl.className = "setting-item-description";
+    info.appendChild(this.nameEl);
+    info.appendChild(this.descEl);
+    this.controlEl = document.createElement("div");
+    this.controlEl.className = "setting-item-control";
+    this.settingEl.appendChild(info);
+    this.settingEl.appendChild(this.controlEl);
+    containerEl.appendChild(this.settingEl);
+  }
+  setName(n: string) { this.nameEl.textContent = n; return this; }
+  setDesc(d: string) { this.descEl.textContent = d; return this; }
+  setHeading() { this.settingEl.classList.add("setting-item-heading"); return this; }
+  setClass(c: string) { this.settingEl.classList.add(c); return this; }
+  addText(cb: any) {
+    const inp = document.createElement("input");
+    inp.type = "text";
+    this.controlEl.appendChild(inp);
+    const api = {
+      inputEl: inp,
+      setValue(v: string) { inp.value = v; return api; },
+      setPlaceholder(p: string) { inp.placeholder = p; return api; },
+      onChange(fn: any) { inp.addEventListener("input", () => fn(inp.value)); return api; },
+    };
+    cb(api);
+    return this;
+  }
+  addToggle(cb: any) {
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    this.controlEl.appendChild(chk);
+    const api = {
+      toggleEl: chk,
+      setValue(v: boolean) { chk.checked = v; return api; },
+      onChange(fn: any) { chk.addEventListener("change", () => fn(chk.checked)); return api; },
+    };
+    cb(api);
+    return this;
+  }
+  addDropdown(cb: any) {
+    const sel = document.createElement("select");
+    this.controlEl.appendChild(sel);
+    const api = {
+      selectEl: sel,
+      addOption(v: string, label: string) { const o = document.createElement("option"); o.value = v; o.textContent = label; sel.appendChild(o); return api; },
+      setValue(v: string) { sel.value = v; return api; },
+      onChange(fn: any) { sel.addEventListener("change", () => fn(sel.value)); return api; },
+    };
+    cb(api);
+    return this;
+  }
+  addButton(cb: any) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    this.controlEl.appendChild(btn);
+    const api = {
+      buttonEl: btn,
+      setButtonText(t: string) { btn.textContent = t; return api; },
+      setCta() { btn.classList.add("mod-cta"); return api; },
+      onClick(fn: any) { btn.addEventListener("click", fn); return api; },
+    };
+    cb(api);
+    return this;
+  }
+}
+""",
+        encoding="utf-8",
+    )
+
+    fs_shim = tmp_dir / "fs_shim.ts"
+    fs_shim.write_text(
+        "export const promises = { readFile: async () => new Uint8Array() }; export function existsSync() { return false; } export function readFileSync() { return ''; }\n",
+        encoding="utf-8",
+    )
+
+    base_src = (PLUGIN_DIR / "src" / "views" / "paperforge-base-view.ts").resolve().as_posix()
+    dash_src = (PLUGIN_DIR / "src" / "views" / "dashboard.ts").resolve().as_posix()
+    set_src = (PLUGIN_DIR / "src" / "settings-v21-layout.ts").resolve().as_posix()
+    const_src = (PLUGIN_DIR / "src" / "constants.ts").resolve().as_posix()
+
+    entry_path = tmp_dir / "entry.ts"
+    entry_path.write_text(
+        f"""
+import {{ PaperForgeBasesView }} from "{base_src}";
+import {{ PaperForgeStatusView }} from "{dash_src}";
+import {{
+  renderV21TopBar,
+  renderKernelStateStrip,
+  renderV21OverviewTab,
+  renderV21ZoteroTab,
+  renderV21OcrEmbedTab,
+  renderV21ReadingTransTab,
+  renderV21FetchTab,
+  renderV21KernelStorageTab,
+}} from "{set_src}";
+import {{ DEFAULT_SETTINGS }} from "{const_src}";
+
+// Polyfill Obsidian HTMLElement helpers in browser
+const proto = HTMLElement.prototype as any;
+if (!proto.empty) proto.empty = function () {{ this.textContent = ""; }};
+if (!proto.addClass) proto.addClass = function (...cls: string[]) {{ for (const c of cls) if (c) this.classList.add(...c.split(/\\s+/).filter(Boolean)); return this; }};
+if (!proto.removeClass) proto.removeClass = function (...cls: string[]) {{ for (const c of cls) if (c) this.classList.remove(...c.split(/\\s+/).filter(Boolean)); return this; }};
+if (!proto.toggleClass) proto.toggleClass = function (c: string, v?: boolean) {{ this.classList.toggle(c, v); return this; }};
+if (!proto.setText) proto.setText = function (t: string) {{ this.textContent = t; return this; }};
+if (!proto.setAttr) proto.setAttr = function (k: string, v: any) {{ if (v === null || v === undefined || v === false) this.removeAttribute(k); else this.setAttribute(k, String(v)); return this; }};
+if (!proto.setAttrs) proto.setAttrs = function (obj: Record<string, any>) {{ for (const [k, v] of Object.entries(obj || {{}})) this.setAttr(k, v); return this; }};
+if (!proto.createEl) proto.createEl = function (tag: string, opts?: any) {{
+  const el = document.createElement(tag);
+  if (typeof opts === "string") el.className = opts;
+  else if (opts) {{
+    if (opts.cls) el.className = Array.isArray(opts.cls) ? opts.cls.join(" ") : opts.cls;
+    if (opts.text !== undefined) el.textContent = opts.text;
+    if (opts.title) el.title = opts.title;
+    if (opts.type) (el as any).type = opts.type;
+    if (opts.value !== undefined) (el as any).value = opts.value;
+    if (opts.placeholder) (el as any).placeholder = opts.placeholder;
+    if (opts.href) (el as any).href = opts.href;
+    if (opts.attr) for (const [k, v] of Object.entries(opts.attr)) el.setAttribute(k, String(v));
+  }}
+  this.appendChild(el);
+  return el;
+}};
+if (!proto.createDiv) proto.createDiv = function (opts?: any) {{ return this.createEl("div", opts); }};
+if (!proto.createSpan) proto.createSpan = function (opts?: any) {{ return this.createEl("span", opts); }};
+
+// ===== 1. LITERATURE BASE MOUNT (2,000 rows) =====
+(window as any).__mountBase = () => {{
+  const root = document.getElementById("stage")!;
+  root.textContent = "";
+  const stateListeners: Array<(p?: any) => void> = [];
+  const rows: Record<string, any> = {{}};
+  const entries: any[] = [];
+  const journals = ["Radiology", "Nature Medicine", "Lancet Digit Health", "Eur Radiol", "J Shoulder Elbow Surg"];
+  const domains = ["Liver MRI", "Orthopedics", "Radiomics", "Oncology"];
+  for (let i = 1; i <= 2000; i++) {{
+    const key = "PFK_" + String(i).padStart(4, "0");
+    const isZh = i % 5 === 0;
+    const title = isZh
+      ? `基于多参数 MRI 的单发肝细胞癌早期复发个体化预测模型研究（队列 #${{i}}）`
+      : `Multicenter validation of deep MRI radiomics risk score for hepatocellular carcinoma cohort #${{i}}`;
+    const row = {{
+      zotero_key: key,
+      title,
+      first_author: i % 3 === 0 ? "Zhang W, Chen L, Tanaka K" : "Takubo Y, Morihara T",
+      year: String(2018 + (i % 9)),
+      journal: journals[i % journals.length],
+      journal_partition: i % 2 === 0 ? "Q1 · 1区" : "Q2 · 2区",
+      impact_factor: (3.2 + (i % 15)).toFixed(1),
+      domain: domains[i % domains.length],
+      collections: [i % 2 === 0 ? "HCC MRI" : "Shoulder"],
+      has_pdf: true,
+      do_ocr: false,
+      analyze: i % 3 === 0,
+      ocr_status: i % 20 === 0 ? "failed" : i % 4 === 0 ? "pending" : "done",
+      deep_reading_status: i % 3 === 0 ? "done" : "pending",
+      main_note_path: `Resources/Literature/${{key}}/${{key}}.md`,
+      user_ann_count: i % 5,
+      agent_ann_count: i % 4,
+      memory_facet_count: i % 3,
+      needs_diagnostic: i % 20 === 0,
+    }};
+    rows[key] = row;
+    // Deliberately mimic Obsidian Bases Entry WITHOUT .hasKey() to verify regression immunity!
+    entries.push({{
+      file: {{ path: row.main_note_path, basename: key, name: key + ".md", extension: "md" }},
+      getValue: (prop: string) => {{
+        const p = String(prop).replace(/^note\\./, "");
+        return {{ data: (row as any)[p] ?? "", toString: () => String((row as any)[p] ?? "") }};
+      }},
+    }});
+  }}
+  const snapshot = {{ ok: true, count: 2000, rows }};
+  const host: any = {{
+    app: {{
+      workspace: {{
+        on: (_ev: string, cb: any) => {{ stateListeners.push(cb); return cb; }},
+        offref: () => {{}},
+        openLinkText: async () => {{}},
+      }},
+      vault: {{ getAbstractFileByPath: () => null }},
+    }},
+    getClient: () => ({{}}),
+    getBaseSnapshotCache: () => snapshot,
+    refreshBaseSnapshot: async () => snapshot,
+    isOcrRunningForKey: () => false,
+    openPaperPdf: async () => {{}},
+    openPaperSplitReading: async () => {{}},
+    requestOcrRun: async () => {{}},
+    triggerManualSync: () => {{}},
+    openOcrDiagnostic: () => {{}},
+  }};
+
+  const container = document.createElement("div");
+  container.style.cssText = "width:100%;height:100%;overflow:hidden;display:flex;flex-direction:column;";
+  root.appendChild(container);
+  const view = new PaperForgeBasesView({{}} as any, container, host);
+  (view as any).app = host.app;
+  (view as any).config = {{
+    getOrder: () => ["file.name", "note.title", "note.first_author", "note.journal", "note.year", "note.impact_factor", "note.ocr_status"],
+    getDisplayName: (id: string) => id.replace(/^(note|file)\\./, ""),
+  }};
+  (view as any).data = {{ data: entries, groupedData: [{{ key: null, entries }}] }};
+  view.onload();
+  view.onDataUpdated();
+
+  (window as any).__BASE_VIEW__ = view;
+  (window as any).__FIRE_PROGRESS_TICK__ = (i: number) => {{
+    for (const cb of stateListeners) cb({{ progressOnly: true, changedKeys: ["PFK_000" + ((i % 9) + 1)] }});
+  }};
+}};
+
+// ===== 2. SETTINGS V2.1 MOUNT =====
+(window as any).__mountSettings = () => {{
+  const root = document.getElementById("stage")!;
+  root.textContent = "";
+  const settings: any = {{ ...DEFAULT_SETTINGS, language: "zh" }};
+  let activeTab: any = "overview";
+  const secretCalls: any[] = [];
+  const configSaves: any[] = [];
+  let hostSaves = 0;
+  (window as any).__SETTINGS_SECRET_CALLS__ = secretCalls;
+  (window as any).__SETTINGS_CONFIG_SAVES__ = configSaves;
+  (window as any).__SETTINGS_HOST_SAVES__ = () => hostSaves;
+
+  const fakeClient: any = {{
+    async kernelState() {{
+      return {{
+        ok: true,
+        engine_capabilities: {{
+          daemon: {{ available: true, version: "2.1.8" }},
+          ocr_rs: {{ available: true }},
+          embed: {{ available: true }},
+          trans: {{ available: true, version: "0.4.1" }},
+          fetch: {{ available: true, version: "0.1.4" }},
+          python_optional: {{ required: false }},
+        }},
+      }};
+    }},
+    async nativeConfigGet() {{
+      return {{
+        ok: true,
+        config: {{
+          trans_provider: "deepseek",
+          trans_base_url: "https://api.deepseek.com/v1",
+          trans_model: "deepseek-chat",
+          trans_target_lang: "zh",
+          trans_font_preset: "medium_serif",
+          trans_default_view: "translated",
+          ocr_provider: "mineru",
+          embed_provider: "onnx_local",
+          fetch_school_id: "zju",
+          fetch_school_mode: "auto",
+        }},
+        secrets_configured: {{ trans: false, ocr: true, embedding: false }},
+      }};
+    }},
+    async nativeConfigSet(patch: any) {{
+      configSaves.push(patch);
+      return {{ ok: true }};
+    }},
+    async nativeProviderModels(_req: any) {{
+      return {{ ok: true, models: ["qwen2.5:14b", "llama3.1:8b", "deepseek-r1:14b"] }};
+    }},
+    async nativeFetchStatus() {{ return {{ ok: true, available: true, chrome_session_ready: true }}; }},
+    async nativeFetchDiagnostics() {{ return {{ ok: true, proxy_detected: false, school_connected: false, chrome_session_ready: true }}; }},
+    async nativeFetchSchools() {{
+      return {{
+        ok: true,
+        schools: [
+          {{ id: "zju", name: "浙江大学 (ZJU)", protocols: ["direct", "webvpn"] }},
+          {{ id: "zju_webvpn", name: "浙江大学 (ZJU)", protocols: ["webvpn"] }},
+          {{ id: "pku", name: "北京大学 (PKU)", protocols: ["direct", "webvpn"] }},
+          {{ id: "tsinghua", name: "清华大学 (THU)", protocols: ["webvpn"] }},
+        ],
+      }};
+    }},
+    async nativeTransStatus() {{ return {{ ok: true, available: true, version: "0.4.1" }}; }},
+    async nativeEmbedStatus() {{ return {{ ok: true, available: true, indexed_units: 29968, provider: "model2vec" }}; }},
+    async nativeZoteroCollections() {{ return {{ ok: true, collections: [{{ key: "C1", name: "HCC MRI", item_count: 18 }}] }}; }},
+  }};
+
+  const renderAll = () => {{
+    root.textContent = "";
+    const wrap = document.createElement("div");
+    wrap.className = "pf-settings-container pf-v21-settings";
+    wrap.style.cssText = "width:100%;height:100%;overflow-y:auto;padding:16px 20px;box-sizing:border-box;";
+    root.appendChild(wrap);
+    const host: any = {{
+      isZh: true,
+      version: "2.1.8",
+      settings,
+      getClient: () => fakeClient,
+      saveSettings: async () => {{ hostSaves += 1; }},
+      refresh: () => renderAll(),
+      setActiveTab: (tab: any) => {{ activeTab = tab; renderAll(); }},
+      getCachedCollections: () => [{{ key: "C1", name: "HCC MRI", count: 18 }}],
+      rescanZotero: () => {{}},
+      pickFolder: async () => null,
+      applyLibraryAndSync: () => {{}},
+      runManualSync: () => {{}},
+      authSetSecret: async (kind: string, val: string) => {{ secretCalls.push({{ kind, val }}); return {{ ok: true }}; }},
+      renderOverviewBody: (el: HTMLElement) => {{ el.createDiv({{ cls: "pf-set-section", text: "Overview Control Center Ready" }}); }},
+      renderAppearanceBody: (el: HTMLElement) => {{ el.createDiv({{ cls: "pf-set-section", text: "Appearance Body" }}); }},
+      renderStorageBody: (el: HTMLElement) => {{ el.createDiv({{ cls: "pf-storage-tab", text: "Storage Explorer Ready" }}); }},
+      renderHelpBody: (el: HTMLElement) => {{ el.createDiv({{ cls: "pf-set-section", text: "Help Body" }}); }},
+      copyDiagnostic: () => {{}},
+      getKernelState: async () => fakeClient.kernelState(),
+      getAgentPlatformChoices: () => [],
+      getAgentPresenceLabel: () => ({{ label: "Ready", tone: "ok" }}),
+    }};
+    renderV21TopBar(wrap, host, activeTab);
+    renderKernelStateStrip(wrap, host);
+    const body = document.createElement("div");
+    body.className = "pf-v21-tab-body";
+    wrap.appendChild(body);
+    if (activeTab === "overview") renderV21OverviewTab(body, host);
+    else if (activeTab === "zotero") renderV21ZoteroTab(body, host);
+    else if (activeTab === "ocr_embed") renderV21OcrEmbedTab(body, host);
+    else if (activeTab === "reading_trans") renderV21ReadingTransTab(body, host);
+    else if (activeTab === "fetch") renderV21FetchTab(body, host);
+    else if (activeTab === "kernel_storage") renderV21KernelStorageTab(body, host);
+  }};
+
+  renderAll();
+  (window as any).__SETTINGS_SET_TAB__ = (tab: string) => {{ activeTab = tab; renderAll(); }};
+}};
+
+// ===== 3. SIDEBAR MOUNT (Library + Companion Paper Mode) =====
+(window as any).__mountSidebar = async () => {{
+  const root = document.getElementById("stage")!;
+  root.textContent = "";
+  const collections = [
+    {{ key: "C1", name: "HCC MRI", item_count: 12, parent_key: "" }},
+    {{ key: "C1_SUB", name: "MERIS Validation", item_count: 5, parent_key: "C1" }},
+  ];
+  for (let i = 1; i <= 18; i++) {{
+    collections.push({{ key: "UNSEL_" + i, name: "Unselected Group " + i, item_count: i + 3, parent_key: "" }});
+  }}
+
+  const fakeClient: any = {{
+    async backendVersion() {{ return {{ ok: true, version: "2.1.8" }}; }},
+    async health() {{ return {{ ok: true }}; }},
+    async status() {{ return {{ ok: true, count: 2 }}; }},
+    async nativeZoteroCollections() {{ return {{ ok: true, collections }}; }},
+    async librarySnapshot() {{
+      return {{
+        ok: true,
+        items: [
+          {{ key: "PAPER_SLOW", title: "Slow Loading Legacy Study", authors: ["Old Author A", "Old Author B"], year: "2020", journal: "Old Journal", collections: ["HCC MRI"], ocr_status: "done" }},
+          {{ key: "PAPER_FAST", title: "MERIS Fast Winning Paper Title", authors: ["Wei Zhang", "Lin Chen", "Kenji Tanaka", "Maria Garcia", "David Kim"], year: "2026", journal: "Radiology", journal_partition: "Q1 · 中科院1区", impact_factor: "15.2", collections: ["HCC MRI", "MERIS Validation"], ocr_status: "done" }},
+        ],
+      }};
+    }},
+    async paperBoard(paperKey: string) {{
+      const delay = paperKey === "PAPER_SLOW" ? 260 : 15;
+      await new Promise((r) => setTimeout(r, delay));
+      const isSlow = paperKey === "PAPER_SLOW";
+      return {{
+        ok: true,
+        paper_key: paperKey,
+        title: isSlow ? "STALE_SLOW_PAPER_TITLE" : "WINNER_FAST_PAPER_TITLE",
+        tier1_inventory: {{
+          structure_tree: {{
+            nodes: [
+              {{ id: "sec-1", title: isSlow ? "STALE Slow Section 1" : "1. Introduction and Clinical Motivation with Very Long Academic Heading", page: 1, level: 1 }},
+              {{ id: "sec-2", title: isSlow ? "STALE Slow Section 2" : "2. Multivariable MRI Regression Results and External Validation", page: 3, level: 1 }},
+            ],
+          }},
+          figures: [{{ figure_id: "fig-1", label: "Figure 1", caption: "Representative hepatobiliary phase MRI", page: 2 }}],
+        }},
+      }};
+    }},
+    async annotationsList() {{ return {{ ok: true, annotations: [] }}; }},
+    async nativeSearch() {{ return {{ ok: true, results: [] }}; }},
+  }};
+
+  const fakePlugin: any = {{
+    settings: {{
+      ...DEFAULT_SETTINGS,
+      language: "zh",
+      zotero_selected_collections: ["C1"],
+    }},
+    getClient: () => fakeClient,
+    openPaperPdf: async () => {{}},
+    openPaperSplitReading: async () => {{}},
+    getLibraryCache: () => [
+      {{ key: "PAPER_SLOW", title: "Slow Loading Legacy Study", authors: ["Old Author A", "Old Author B"], year: "2020", journal: "Old Journal", collections: ["HCC MRI"], ocr_status: "done" }},
+      {{ key: "PAPER_FAST", title: "MERIS Fast Winning Paper Title", authors: ["Wei Zhang", "Lin Chen", "Kenji Tanaka", "Maria Garcia", "David Kim"], year: "2026", journal: "Radiology", journal_partition: "Q1 · 中科院1区", impact_factor: "15.2", collections: ["HCC MRI", "MERIS Validation"], ocr_status: "done" }},
+    ],
+  }};
+
+  const fakeApp: any = {{
+    plugins: {{ plugins: {{ paperforge: fakePlugin }} }},
+    workspace: {{
+      on: () => ({{}}),
+      offref: () => {{}},
+      getActiveFile: () => null,
+      getLeavesOfType: () => [],
+    }},
+    vault: {{
+      getAbstractFileByPath: () => null,
+      adapter: {{ getResourcePath: (p: string) => p }},
+    }},
+    metadataCache: {{ getFileCache: () => null }},
+  }};
+
+  const view = new PaperForgeStatusView({{ app: fakeApp }} as any);
+  (view as any).app = fakeApp;
+  view.containerEl.style.cssText = "width:100%;height:100%;overflow-y:auto;box-sizing:border-box;";
+  root.appendChild(view.containerEl);
+  await view.onOpen();
+  (window as any).__SIDEBAR_VIEW__ = view;
+}};
+""",
+        encoding="utf-8",
+    )
+
+    node_shim = tmp_dir / "node_shim.ts"
+    node_shim.write_text(
+        """
+export const promises = { readFile: async () => new Uint8Array(), writeFile: async () => {}, mkdir: async () => {} };
+export function existsSync() { return false; }
+export function readFileSync() { return ""; }
+export function join(...p: string[]) { return p.filter(Boolean).join("/"); }
+export function resolve(...p: string[]) { return p.filter(Boolean).join("/"); }
+export function basename(p: string) { return String(p || "").split(/[\\\\/]/).pop() || ""; }
+export function dirname(p: string) { const s = String(p || "").split(/[\\\\/]/); s.pop(); return s.join("/"); }
+export function extname(p: string) { const b = basename(p); const i = b.lastIndexOf("."); return i > 0 ? b.slice(i) : ""; }
+export const sep = "/";
+export function homedir() { return "/home/user"; }
+export function platform() { return "win32"; }
+export function tmpdir() { return "/tmp"; }
+export function arch() { return "x64"; }
+export function createHash() { return { update() { return this; }, digest() { return "0000"; } }; }
+export function randomBytes(n: number) { return new Uint8Array(n); }
+export function spawn() { return { on() {}, stdout: { on() {} }, stderr: { on() {} }, kill() {} }; }
+export function execFile() {}
+export default { promises, existsSync, readFileSync, join, resolve, basename, dirname, extname, sep, homedir, platform, tmpdir, arch, createHash, randomBytes, spawn, execFile };
+""",
+        encoding="utf-8",
+    )
+
+    out_bundle = tmp_dir / "bundle.js"
+    esbuild_js = (PLUGIN_DIR / "node_modules" / "esbuild" / "lib" / "main.js").resolve().as_uri()
+    build_script = tmp_dir / "build.mjs"
+    build_script.write_text(
+        f"""
+import * as esbuild from {json.dumps(esbuild_js)};
+const nodeBuiltins = new Set(["fs","path","os","crypto","http","https","net","tls","zlib","child_process","stream","url","util","events","buffer"]);
+await esbuild.build({{
+  entryPoints: [{json.dumps(str(entry_path))}],
+  outfile: {json.dumps(str(out_bundle))},
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  target: "es2020",
+  alias: {{ obsidian: {json.dumps(str(shim_path))} }},
+  plugins: [{{
+    name: "node-shims",
+    setup(build) {{
+      build.onResolve({{ filter: /.*/ }}, (args) => {{
+        const clean = args.path.replace(/^node:/, "");
+        if (nodeBuiltins.has(clean)) return {{ path: {json.dumps(str(node_shim))} }};
+        return null;
+      }});
+    }},
+  }}],
+}});
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(["node", str(build_script)], check=True, cwd=str(PLUGIN_DIR))
+
+    css_text = (PLUGIN_DIR / "styles.css").read_text(encoding="utf-8")
+    html_out = tmp_dir / "harness.html"
+    html_out.write_text(
+        f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root {{
+      --background-primary: #ffffff;
+      --background-primary-alt: #f7f7f7;
+      --background-secondary: #f2f2f2;
+      --background-modifier-border: #dcdcdc;
+      --background-modifier-hover: rgba(0, 0, 0, 0.05);
+      --text-normal: #1e1e1e;
+      --text-muted: #5a5a5a;
+      --text-faint: #888888;
+      --interactive-accent: #5b5bd6;
+      --text-on-accent: #ffffff;
+      --font-interface: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }}
+    html, body {{ margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: var(--background-primary); color: var(--text-normal); font-family: var(--font-interface); }}
+    #stage {{ width: 100vw; height: 100vh; overflow: hidden; }}
+    {css_text}
+  </style>
+</head>
+<body class="theme-light">
+  <div id="stage"></div>
+  <script src="bundle.js"></script>
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
+    return html_out
+
+
+def main() -> int:
+    from playwright.sync_api import sync_playwright
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="pf-ui-chaos-"))
+    failures: list[str] = []
+
+    def check(cond: bool, msg: str) -> None:
+        if cond:
+            print(f"  [PASS] {msg}")
+        else:
+            print(f"  [FAIL] {msg}")
+            failures.append(msg)
+
+    try:
+        harness = build_ui_bundle(tmp_dir)
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1180, "height": 800})
+            console_errors: list[str] = []
+            page.on("pageerror", lambda err: console_errors.append(f"pageerror: {err}"))
+            page.on(
+                "console",
+                lambda m: console_errors.append(f"console.{m.type}: {m.text}")
+                if m.type == "error"
+                else None,
+            )
+
+            page.goto(harness.as_uri(), wait_until="load")
+
+            # =====================================================================
+            # SUITE 1: Literature Base 2,000-Row Torture
+            # =====================================================================
+            print("\n=== Suite 1: Literature Base (2,000 rows, Resize Drag, Progress Storm, Sort/Filter) ===")
+            page.evaluate("() => window.__mountBase()")
+            page.wait_for_timeout(200)
+
+            base_init = page.evaluate(
+                """() => {
+                    const rows = document.querySelectorAll('tbody tr').length;
+                    const resizers = document.querySelectorAll('.pf-base-col-resizer').length;
+                    const scroller = document.querySelector('.pf-base-table-wrap') || document.querySelector('.pf-base-scroll') || document.querySelector('table')?.parentElement;
+                    return { rows, resizers, hasScroller: !!scroller };
+                }"""
+            )
+            print("  Base init:", json.dumps(base_init))
+            check(base_init["rows"] >= 10, f"Base renders rows from 2,000-paper dataset without r.hasKey error (rows={base_init['rows']})")
+            check(base_init["resizers"] >= 2, f"Base mounts column resizers (count={base_init['resizers']})")
+
+            # 1a. Scroll down + 25 rapid progressOnly ticks -> scrollTop must NOT snap back to 0
+            scroll_stab = page.evaluate(
+                """async () => {
+                    const scroller = document.querySelector('.pf-base-table-wrap') || document.querySelector('.pf-base-scroll') || document.querySelector('table')?.parentElement;
+                    if (!scroller) return { ok: false };
+                    scroller.scrollTop = 420;
+                    const before = scroller.scrollTop;
+                    for (let i = 0; i < 25; i++) {
+                        window.__FIRE_PROGRESS_TICK__(i);
+                        await new Promise(r => setTimeout(r, 8));
+                    }
+                    const after = scroller.scrollTop;
+                    return { ok: true, before, after, drift: Math.abs(after - before) };
+                }"""
+            )
+            check(scroll_stab.get("ok") and scroll_stab.get("drift", 999) <= 2, f"25 progressOnly ticks preserve Base scrollTop ({scroll_stab})")
+
+            # 1b. Real pointer drag on column resizer (+110px then release outside table)
+            drag_res = page.evaluate(
+                """() => {
+                    const resizer = document.querySelector('.pf-base-col-resizer');
+                    const th = resizer?.closest('th');
+                    if (!resizer || !th) return { ok: false };
+                    const w0 = Math.round(th.getBoundingClientRect().width);
+                    const r = resizer.getBoundingClientRect();
+                    const sx = r.left + r.width / 2;
+                    const sy = r.top + r.height / 2;
+                    resizer.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: sx, clientY: sy, pointerId: 1 }));
+                    document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: sx + 110, clientY: sy, pointerId: 1 }));
+                    document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: sx + 110, clientY: sy + 300, pointerId: 1 }));
+                    const w1 = Math.round(th.getBoundingClientRect().width);
+                    const stuckDrag = resizer.classList.contains('is-dragging');
+                    // Now drag -400px to verify safe min-width clamping
+                    const r2 = resizer.getBoundingClientRect();
+                    resizer.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: r2.left, clientY: sy, pointerId: 2 }));
+                    document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: r2.left - 400, clientY: sy, pointerId: 2 }));
+                    document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: r2.left - 400, clientY: sy, pointerId: 2 }));
+                    const w2 = Math.round(th.getBoundingClientRect().width);
+                    const stuckDrag2 = resizer.classList.contains('is-dragging');
+                    return { ok: true, w0, w1, w2, stuckDrag, stuckDrag2 };
+                }"""
+            )
+            print("  Column resize drag:", json.dumps(drag_res))
+            check(
+                drag_res.get("ok")
+                and drag_res["w1"] > drag_res["w0"] + 30
+                and drag_res["w2"] >= 40
+                and not drag_res["stuckDrag"]
+                and not drag_res["stuckDrag2"],
+                f"Column resize persists wider width, clamps safely on extreme shrink, zero stuck drag ({drag_res})",
+            )
+
+            # 1c. Rapid column header sort clicks + search filter + checkbox toggle
+            interact_res = page.evaluate(
+                """async () => {
+                    const ths = Array.from(document.querySelectorAll('thead th'));
+                    for (let i = 1; i < Math.min(5, ths.length); i++) {
+                        ths[i].click();
+                        ths[i].click();
+                    }
+                    const searchInp = document.querySelector('input[type="search"], input.pf-filter-search, input[placeholder*="搜"], input[placeholder*="Filter"]');
+                    if (searchInp) {
+                        searchInp.value = '肝细胞癌';
+                        searchInp.dispatchEvent(new Event('input', { bubbles: true }));
+                        await new Promise(r => setTimeout(r, 120));
+                    }
+                    const rowsFiltered = document.querySelectorAll('tbody tr').length;
+                    const countTextFiltered = (document.querySelector('.pf-base-count, .pf-base-status-count, .pf-filter-count')?.textContent || '').trim();
+                    const firstChk = document.querySelector('tbody input[type="checkbox"]');
+                    if (firstChk) firstChk.click();
+                    const checkedCount = document.querySelectorAll('tbody input[type="checkbox"]:checked').length;
+                    if (searchInp) {
+                        searchInp.value = '';
+                        searchInp.dispatchEvent(new Event('input', { bubbles: true }));
+                        await new Promise(r => setTimeout(r, 120));
+                    }
+                    const rowsRestored = document.querySelectorAll('tbody tr').length;
+                    const countTextRestored = (document.querySelector('.pf-base-count, .pf-base-status-count, .pf-filter-count')?.textContent || '').trim();
+                    const rawTotal = window.__BASE_VIEW__?._lastRawItems?.length ?? 0;
+                    return { rowsFiltered, countTextFiltered, checkedCount, rowsRestored, countTextRestored, rawTotal };
+                }"""
+            )
+            print("  Base sort/filter/select:", json.dumps(interact_res))
+            check(
+                interact_res["rowsFiltered"] >= 1
+                and interact_res["rowsRestored"] >= 10
+                and interact_res["rowsRestored"] <= 120
+                and interact_res["rawTotal"] == 2000,
+                f"Base sort/filter/clear stays virtualized over 2,000 rows ({interact_res})",
+            )
+
+            # =====================================================================
+            # SUITE 2: Settings V2.1 6-Tab Torture (720px & 1180px, Ollama Keyless, Single-Box Model)
+            # =====================================================================
+            print("\n=== Suite 2: Settings V2.1 6-Tab Surface (720px & 1180px, Ollama Keyless, Model Selector) ===")
+            page.evaluate("() => window.__mountSettings()")
+            page.wait_for_timeout(150)
+
+            for vw in [720, 1180]:
+                page.set_viewport_size({"width": vw, "height": 800})
+                page.wait_for_timeout(80)
+                tab_geom = page.evaluate(
+                    """() => {
+                        const tabs = Array.from(document.querySelectorAll('[data-pf-v21-tab]'));
+                        const rects = tabs.map(t => {
+                            const r = t.getBoundingClientRect();
+                            return { id: t.getAttribute('data-pf-v21-tab'), l: Math.round(r.left), r: Math.round(r.right), t: Math.round(r.top), b: Math.round(r.bottom) };
+                        });
+                        let overlaps = 0;
+                        for (let i = 0; i < rects.length - 1; i++) {
+                            if (rects[i].t === rects[i+1].t && rects[i].r > rects[i+1].l + 1) overlaps++;
+                        }
+                        const clipped = rects.filter(x => x.l < 0 || x.r > window.innerWidth + 1).length;
+                        return { count: rects.length, overlaps, clipped };
+                    }"""
+                )
+                check(tab_geom["count"] == 6 and tab_geom["overlaps"] == 0 and tab_geom["clipped"] == 0, f"Settings V2.1 {vw}px: all 6 tabs non-overlapping & unclipped ({tab_geom})")
+
+            # Rapid 24-click tab storm across all 6 tabs
+            tab_storm = page.evaluate(
+                """async () => {
+                    const tabs = ['overview', 'zotero', 'ocr_embed', 'reading_trans', 'fetch', 'kernel_storage'];
+                    let emptyTabs = 0;
+                    let overflowMax = 0;
+                    for (let i = 0; i < 24; i++) {
+                        const tab = tabs[i % tabs.length];
+                        const btn = document.querySelector(`[data-pf-v21-tab="${tab}"]`);
+                        btn?.click();
+                        await new Promise(r => setTimeout(r, 25));
+                        const body = document.querySelector('.pf-v21-tab-body');
+                        if (!body || body.textContent.trim().length < 5) emptyTabs++;
+                        const wrap = document.querySelector('.pf-v21-settings');
+                        if (wrap) overflowMax = Math.max(overflowMax, Math.max(0, wrap.scrollWidth - wrap.clientWidth));
+                    }
+                    return { emptyTabs, overflowMax };
+                }"""
+            )
+            check(tab_storm["emptyTabs"] == 0 and tab_storm["overflowMax"] <= 2, f"24-click 6-tab storm renders every tab with zero horizontal overflow ({tab_storm})")
+
+            # Ollama keyless save + Single-box model fetch on reading_trans tab
+            page.evaluate("() => window.__SETTINGS_SET_TAB__('reading_trans')")
+            page.wait_for_timeout(150)
+            ollama_res = page.evaluate(
+                """async () => {
+                    const customBtn = document.querySelector('[data-pf-testid="v21-trans-provider-custom"]');
+                    if (!customBtn) return { foundCustomBtn: false };
+                    customBtn.click();
+                    await new Promise(r => setTimeout(r, 140));
+
+                    // Set Base URL to local Ollama loopback endpoint
+                    const urlInput = document.querySelector('[data-pf-testid="v21-trans-base-url"]')
+                        || Array.from(document.querySelectorAll('.pf-v21-tab-body input[type="text"], .pf-v21-tab-body input[type="url"]'))
+                            .find(el => /11434|base|url|http/i.test((el.placeholder || '') + (el.value || '')));
+                    if (urlInput) {
+                        urlInput.value = 'http://127.0.0.1:11434/v1';
+                        urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+                        urlInput.dispatchEvent(new Event('change', { bubbles: true }));
+                        await new Promise(r => setTimeout(r, 50));
+                    }
+                    // Click Fetch Models button
+                    const fetchBtn = document.querySelector('[data-pf-testid="v21-trans-fetch-models"]');
+                    if (fetchBtn) {
+                        fetchBtn.click();
+                        await new Promise(r => setTimeout(r, 150));
+                    }
+                    // Verify single-box model selector: inside the model row, only <select> is visible (NOT both <input> and <select>)
+                    const modelSelect = document.querySelector('[data-pf-testid="v21-trans-model-select"]');
+                    const modelRow = modelSelect?.parentElement;
+                    const visibleModelInputs = modelRow
+                        ? Array.from(modelRow.querySelectorAll('input[type="text"]')).filter(el => !el.hidden && getComputedStyle(el).display !== 'none').length
+                        : 99;
+                    const hasFetchedModel = !!(modelSelect && !modelSelect.hidden && Array.from(modelSelect.options).some(o => o.value === 'qwen2.5:14b'));
+                    // Click Save with empty API key
+                    const saveBtn = document.querySelector('[data-pf-testid="v21-trans-key-save"]')
+                        || Array.from(document.querySelectorAll('.pf-v21-tab-body button')).find(b => /^(保存|Save)$/i.test((b.textContent || '').trim()));
+                    const beforeSaves = window.__SETTINGS_HOST_SAVES__();
+                    if (saveBtn) {
+                        saveBtn.click();
+                        await new Promise(r => setTimeout(r, 150));
+                    }
+                    const afterSaves = window.__SETTINGS_HOST_SAVES__();
+                    const statusText = document.querySelector('.pf-v21-tab-body')?.textContent || '';
+                    return {
+                        foundCustomBtn: true,
+                        hasFetchedModel,
+                        visibleModelInputs,
+                        savedWithoutKey: afterSaves > beforeSaves && /免密钥|Keyless/i.test(statusText),
+                    };
+                }"""
+            )
+            print("  Settings Ollama & Model Fetch:", json.dumps(ollama_res))
+            check(ollama_res.get("foundCustomBtn") and ollama_res.get("hasFetchedModel"), f"Model fetch populates dropdown cleanly ({ollama_res})")
+            check(ollama_res.get("visibleModelInputs", 99) == 0, f"Single-box model selector hides redundant text box after fetch ({ollama_res})")
+            check(ollama_res.get("savedWithoutKey"), f"Keyless Ollama/Custom saves without requiring API key ({ollama_res})")
+
+            # Fetch tab university deduplication check
+            page.evaluate("() => window.__SETTINGS_SET_TAB__('fetch')")
+            page.wait_for_timeout(180)
+            fetch_dedup = page.evaluate(
+                """() => {
+                    const selects = Array.from(document.querySelectorAll('.pf-v21-tab-body select'));
+                    const schoolSel = selects.find(s => Array.from(s.options).some(o => /浙江大学|ZJU/.test(o.textContent || '')));
+                    if (!schoolSel) return { found: false };
+                    const zjuMatches = Array.from(schoolSel.options).filter(o => /浙江大学|ZJU/.test(o.textContent || ''));
+                    return { found: true, zjuCount: zjuMatches.length, labels: zjuMatches.map(o => o.textContent) };
+                }"""
+            )
+            check(fetch_dedup.get("found") and fetch_dedup.get("zjuCount") == 1, f"Fetch university dropdown deduplicates multi-protocol ZJU entries ({fetch_dedup})")
+
+            # =====================================================================
+            # SUITE 3: Library & Companion Sidebar (Zotero Scope + Narrow 260px + Stale Race)
+            # =====================================================================
+            print("\n=== Suite 3: Library & Companion Sidebar (Zotero Scope + Narrow 260px + Paper Switch) ===")
+            page.set_viewport_size({"width": 260, "height": 800})
+            page.evaluate("() => window.__mountSidebar()")
+            page.wait_for_timeout(250)
+
+            lib_check = page.evaluate(
+                """() => {
+                    const txt = document.body.textContent || '';
+                    const hasC1 = txt.includes('HCC MRI');
+                    const hasUnsel = txt.includes('Unselected Group 5');
+                    const overflowX = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth);
+                    return { hasC1, hasUnsel, overflowX };
+                }"""
+            )
+            print("  Library sidebar 260px:", json.dumps(lib_check))
+            check(lib_check["hasC1"] and not lib_check["hasUnsel"], f"Library sidebar strictly scopes Zotero collections to selected tree ({lib_check})")
+            check(lib_check["overflowX"] <= 2, f"Library sidebar at 260px has zero horizontal overflow (got {lib_check['overflowX']}px)")
+
+            # Companion paper mode + out-of-order async paper switch race + narrow 260px check + lens tab rapid switching
+            comp_check = page.evaluate(
+                """async () => {
+                    const v = window.__SIDEBAR_VIEW__;
+                    const slowEntry = {
+                        key: 'PAPER_SLOW',
+                        title: 'Slow Loading Legacy Study',
+                        authors: ['Old Author A', 'Old Author B'],
+                        year: '2020',
+                        journal: 'Old Journal',
+                        ocr_status: 'done',
+                    };
+                    const fastEntry = {
+                        key: 'PAPER_FAST',
+                        title: 'MERIS Fast Winning Paper Title',
+                        authors: ['Wei Zhang', 'Lin Chen', 'Kenji Tanaka', 'Maria Garcia', 'David Kim'],
+                        year: '2026',
+                        journal: 'Radiology',
+                        journal_partition: 'Q1 · 中科院1区',
+                        impact_factor: '15.2',
+                        ocr_status: 'done',
+                    };
+                    // Trigger slow paper first via real _renderCurrentMode, then immediately switch to fast paper (out-of-order race!)
+                    v._currentMode = 'paper';
+                    v._currentPaperKey = 'PAPER_SLOW';
+                    v._currentPaperEntry = slowEntry;
+                    if (typeof v._renderCurrentMode === 'function') v._renderCurrentMode();
+                    else { v._contentEl.empty(); v._renderPaperMode(); }
+                    await new Promise(r => setTimeout(r, 20));
+                    v._currentPaperKey = 'PAPER_FAST';
+                    v._currentPaperEntry = fastEntry;
+                    if (typeof v._renderCurrentMode === 'function') v._renderCurrentMode();
+                    else { v._contentEl.empty(); v._renderPaperMode(); }
+                    // Wait past slow paperBoard RPC (260ms) to confirm stale slow paper NEVER overwrites fast paper!
+                    await new Promise(r => setTimeout(r, 340));
+
+                    // Click through all lens tabs rapidly
+                    const lensBtns = Array.from(document.querySelectorAll('.pf-lens-tab, .pf-companion-tab, [role="tab"]'));
+                    for (let round = 0; round < 2; round++) {
+                        for (const b of lensBtns) {
+                            b.click();
+                            await new Promise(r => setTimeout(r, 35));
+                        }
+                    }
+                    // Click Outline tab specifically so we verify fast outline rendered and stale slow outline never leaked
+                    const outlineTab = lensBtns.find(b => /大纲|Outline/i.test(b.textContent || ''));
+                    if (outlineTab) {
+                        outlineTab.click();
+                        await new Promise(r => setTimeout(r, 60));
+                    }
+                    const overflowX = Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth);
+                    const txt = document.body.textContent || '';
+                    return {
+                        lensCount: lensBtns.length,
+                        hasTitle: txt.includes('MERIS Fast Winning Paper Title'),
+                        hasAuthor: txt.includes('Wei Zhang'),
+                        hasFastOutline: txt.includes('Introduction and Clinical Motivation'),
+                        leakedSlow: txt.includes('STALE Slow Section') || txt.includes('Slow Loading Legacy Study'),
+                        overflowX,
+                    };
+                }"""
+            )
+            print("  Companion sidebar 260px:", json.dumps(comp_check))
+            check(
+                comp_check["hasTitle"] and comp_check["hasAuthor"] and not comp_check["leakedSlow"],
+                f"Companion sidebar renders fast paper & blocks stale slow RPC overwrite ({comp_check})",
+            )
+            check(comp_check["overflowX"] <= 2, f"Companion sidebar at 260px has zero horizontal overflow across all lens tabs (got {comp_check['overflowX']}px)")
+
+            check(len(console_errors) == 0, f"Zero console/page errors across Base, Settings & Sidebar suites (got {console_errors})")
+            browser.close()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    print("\n" + "=" * 60)
+    if failures:
+        print(f"BASE / SETTINGS / SIDEBAR CHAOS FAILED ({len(failures)} issues):")
+        for f in failures:
+            print(f"  - {f}")
+        return 1
+    print("ALL 3 BASE / SETTINGS / SIDEBAR CHAOS SUITES PASSED 100%!")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

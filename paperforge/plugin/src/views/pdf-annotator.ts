@@ -114,6 +114,7 @@ import {
   multiplyPdfTransform,
   normalizeQuoteText,
   normalizeSelectionRects,
+  resolveTranslatedHeadingRect,
   selectLineOrParagraphAt,
   selectRange,
   selectWordAt,
@@ -383,7 +384,7 @@ export class PaperForgePdfView extends ItemView {
     0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5,
     3.0, 4.0,
   ];
-  private static readonly ZOOM_DEBOUNCE_MS = 140;
+  private static readonly ZOOM_DEBOUNCE_MS = 240;
   private static readonly RELOAD_DEBOUNCE_MS = 150;
   private static readonly SCROLL_SETTLE_MS = 70;
   private static readonly MAX_CONCURRENT_PAGE_RENDERS = 2;
@@ -398,6 +399,7 @@ export class PaperForgePdfView extends ItemView {
   private _annotations: PdfAnnotationDto[] = [];
   private _tocItems: Array<{
     title: string;
+    titleZh?: string;
     page: number;
     endPage?: number;
     depth: number;
@@ -615,6 +617,8 @@ export class PaperForgePdfView extends ItemView {
   private _evidenceFocusTimer: ReturnType<typeof setTimeout> | null = null;
   private _tocJumpFlashTimer: ReturnType<typeof setTimeout> | null = null;
   private _tocJumpFlashEl: HTMLElement | null = null;
+  private _tocJumpFlashSbsEl: HTMLElement | null = null;
+  private _evidenceFocusSeq = 0;
   private _evidenceFocusFadeTimer: ReturnType<typeof setTimeout> | null = null;
   private _evictEpoch = 0;
   private _zoomBurstAnchor: {
@@ -1031,8 +1035,9 @@ export class PaperForgePdfView extends ItemView {
           : allRefs;
       resolved =
         pool.find((r) => {
+          const rZh = (r as { title_zh?: string }).title_zh ?? "";
           const hay =
-            `${r.id} ${r.label ?? ""} ${r.title ?? ""} ${r.caption ?? ""}`.toLowerCase();
+            `${r.id} ${r.label ?? ""} ${r.title ?? ""} ${rZh} ${r.caption ?? ""}`.toLowerCase();
           return hay.includes(q) || (numMatch && hay.includes(numMatch[1]));
         })?.id ?? null;
     }
@@ -2737,6 +2742,10 @@ export class PaperForgePdfView extends ItemView {
         ev.deltaMode === 0 && Math.abs(clamped) < 40
           ? Math.exp(-clamped * 0.0045)
           : Math.exp(-Math.sign(clamped) * 0.08);
+      if (this._fitWidth) {
+        this._fitWidth = false;
+        this._fitWidthBtn?.toggleClass("is-active", false);
+      }
       this._setScaleAnchored(
         this._scale * factor,
         ev.clientX,
@@ -2880,6 +2889,7 @@ export class PaperForgePdfView extends ItemView {
     this._committedScale = this._scale;
 
     if (this._pagesStageEl) {
+      this._pagesStageEl.classList.remove("is-zoom-burst");
       this._pagesStageEl.style.removeProperty("transform");
       this._pagesStageEl.style.removeProperty("transform-origin");
     }
@@ -2950,6 +2960,13 @@ export class PaperForgePdfView extends ItemView {
         Math.round(targetScale * 1000) / 1000
       )
     );
+    if (
+      debounced &&
+      Math.abs(nextScale - this._scale) < 0.0005 &&
+      !this._zoomBurstAnchor
+    ) {
+      return;
+    }
     this._scale = nextScale;
     if (this._zoomLabelEl) {
       this._zoomLabelEl.setText(`${Math.round(this._scale * 100)}%`);
@@ -2957,6 +2974,10 @@ export class PaperForgePdfView extends ItemView {
     this._dismissSelectionBar();
 
     if (!this._zoomBurstAnchor) {
+      if (debounced) {
+        this._cancelAllRenderTasks();
+        this._pagesStageEl?.classList.add("is-zoom-burst");
+      }
       this._zoomBurstAnchor = this._captureZoomAnchor(
         anchorClientX,
         anchorClientY
@@ -2979,6 +3000,16 @@ export class PaperForgePdfView extends ItemView {
         this._pagesStageEl.classList.add("pf-zoom-origin-top");
       }
       this._pagesStageEl.style.transform = `scale(${ratio.toFixed(4)})`;
+      if (anchor && anchor.cx > 0 && anchor.cy > 0) {
+        const pr = anchor.pageEl.getBoundingClientRect();
+        if (pr.width > 0 && pr.height > 0) {
+          const dx = anchor.cx - (pr.left + anchor.relX * pr.width);
+          const dy = anchor.cy - (pr.top + anchor.relY * pr.height);
+          if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+            this._pagesStageEl.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${ratio.toFixed(4)})`;
+          }
+        }
+      }
 
       if (this._zoomDebounceTimer) {
         clearTimeout(this._zoomDebounceTimer);
@@ -4238,7 +4269,7 @@ export class PaperForgePdfView extends ItemView {
     this._lastScrollTop = this._scrollEl.scrollTop;
     this._lastScrollTs = performance.now();
     this._scrollHandler = () => {
-      if (!this._scrollEl) return;
+      if (!this._scrollEl || this._zoomBurstAnchor) return;
       if (performance.now() < this._suppressScrollUntilTs) {
         this._lastScrollTop = this._scrollEl.scrollTop;
         this._lastScrollTs = performance.now();
@@ -4297,6 +4328,7 @@ export class PaperForgePdfView extends ItemView {
     if (typeof IntersectionObserver !== "undefined") {
       this._observer = new IntersectionObserver(
         (entries) => {
+          if (this._zoomBurstAnchor) return;
           if (!entries.some((e) => e.isIntersecting)) return;
           const primary = this._updateVisiblePageState();
           if (!this._isFastScrolling) {
@@ -7042,6 +7074,7 @@ export class PaperForgePdfView extends ItemView {
   private async _loadTocOutline(): Promise<void> {
     const items: Array<{
       title: string;
+      titleZh?: string;
       page: number;
       endPage?: number;
       depth: number;
@@ -7247,8 +7280,12 @@ export class PaperForgePdfView extends ItemView {
                     ? Math.max(0, rawLevel - minLevel)
                     : 0;
                 const depth = Math.max(treeDepth, levelDepth);
+                const titleZh = String(
+                  (node as { title_zh?: unknown }).title_zh || ""
+                ).trim();
                 items.push({
                   title,
+                  titleZh: titleZh || undefined,
                   page,
                   endPage,
                   depth,
@@ -7456,10 +7493,12 @@ export class PaperForgePdfView extends ItemView {
           }
           this._recordJump(this._currentPage, item.page);
           if (item.bbox) {
-            this.scrollToPage(item.page, undefined, item.bbox, {
-              topMargin: 28,
-              flashTarget: true,
-            });
+            this._jumpWithTranslatedHeading(
+              item.page,
+              item.bbox,
+              item.title,
+              item.titleZh
+            );
           } else {
             this.scrollToPage(item.page);
           }
@@ -7508,10 +7547,7 @@ export class PaperForgePdfView extends ItemView {
           }
           this._recordJump(this._currentPage, obj.page);
           if (obj.bbox) {
-            this.scrollToPage(obj.page, undefined, obj.bbox, {
-              topMargin: 28,
-              flashTarget: true,
-            });
+            this._jumpWithTranslatedHeading(obj.page, obj.bbox, label);
           } else {
             this.scrollToPage(obj.page);
           }
@@ -8239,6 +8275,7 @@ export class PaperForgePdfView extends ItemView {
   }
 
   private _clearEvidenceFocus(): void {
+    this._evidenceFocusSeq += 1;
     if (this._evidenceFocusTimer) {
       clearTimeout(this._evidenceFocusTimer);
       this._evidenceFocusTimer = null;
@@ -8248,24 +8285,27 @@ export class PaperForgePdfView extends ItemView {
       this._evidenceFocusFadeTimer = null;
     }
     this._evidenceFocus = null;
-    this._pageEls.forEach((pageEl) => {
+    this._pageEls.forEach((pageEl, pageNum) => {
       pageEl.querySelector(".pf-pdf-evidence-focus-layer")?.remove();
+      this._liveTrans
+        .getSideBySidePageEl(pageNum)
+        ?.querySelector(".pf-pdf-evidence-focus-layer")
+        ?.remove();
     });
   }
 
-  private _renderEvidenceFocusForPage(pageNumber: number): void {
-    const pageEl = this._pageEls.get(pageNumber);
-    if (!pageEl) return;
-    pageEl.querySelector(".pf-pdf-evidence-focus-layer")?.remove();
-    if (!this._evidenceFocus || this._evidenceFocus.page !== pageNumber) {
-      return;
-    }
-    const layer = pageEl.createDiv({
+  private _renderFocusLayerOn(
+    hostEl: HTMLElement,
+    rects: number[][],
+    label?: string
+  ): void {
+    hostEl.querySelector(".pf-pdf-evidence-focus-layer")?.remove();
+    const layer = hostEl.createDiv({
       cls: "pf-pdf-evidence-focus-layer",
       attr: { "data-pf-testid": "pdf-evidence-focus-layer" },
     });
     let firstBoxRect: number[] | null = null;
-    for (const raw of this._evidenceFocus.rects) {
+    for (const raw of rects) {
       if (!Array.isArray(raw) || raw.length < 4) continue;
       const x0 = Math.max(0, Math.min(1, Number(raw[0])));
       const y0 = Math.max(0, Math.min(1, Number(raw[1])));
@@ -8282,13 +8322,115 @@ export class PaperForgePdfView extends ItemView {
       box.style.width = `${((x1 - x0) * 100).toFixed(3)}%`;
       box.style.height = `${((y1 - y0) * 100).toFixed(3)}%`;
     }
-    if (firstBoxRect && this._evidenceFocus.label) {
+    if (firstBoxRect && label) {
       const tag = layer.createEl("span", {
         cls: "pf-pdf-evidence-focus-tag",
-        text: this._evidenceFocus.label,
+        text: label,
       });
       tag.style.left = `${(firstBoxRect[0] * 100).toFixed(3)}%`;
       tag.style.top = `${Math.max(0, firstBoxRect[1] * 100 - 2.6).toFixed(3)}%`;
+    }
+  }
+
+  private _renderEvidenceFocusForPage(pageNumber: number): void {
+    const pageEl = this._pageEls.get(pageNumber);
+    if (!pageEl) return;
+    pageEl.querySelector(".pf-pdf-evidence-focus-layer")?.remove();
+    if (!this._evidenceFocus || this._evidenceFocus.page !== pageNumber) {
+      return;
+    }
+    this._renderFocusLayerOn(
+      pageEl,
+      this._evidenceFocus.rects,
+      this._evidenceFocus.label
+    );
+  }
+
+  private _lookupTocTitleZh(page: number, label?: string): string | undefined {
+    const clean = String(label ?? "")
+      .trim()
+      .toLowerCase();
+    if (!clean) return undefined;
+    return this._tocItems.find(
+      (it) => it.page === page && it.title.trim().toLowerCase() === clean
+    )?.titleZh;
+  }
+
+  private async _resolveTransHeadingRect(
+    page: number,
+    origRect: number[],
+    title?: string,
+    titleZh?: string
+  ): Promise<number[]> {
+    const model =
+      this._transPageTextModels.get(page) ??
+      (await this._ensureTransPageTextModel(page));
+    if (!model) return origRect;
+    return resolveTranslatedHeadingRect(
+      model,
+      origRect,
+      title,
+      titleZh ?? this._lookupTocTitleZh(page, title)
+    );
+  }
+
+  private _jumpWithTranslatedHeading(
+    page: number,
+    origRect: number[],
+    title?: string,
+    titleZh?: string
+  ): void {
+    const mode = this._liveTrans.getMode();
+    if (mode === "translated") {
+      const cached = this._transPageTextModels.get(page);
+      if (cached) {
+        const resolved = resolveTranslatedHeadingRect(
+          cached,
+          origRect,
+          title,
+          titleZh ?? this._lookupTocTitleZh(page, title)
+        );
+        this.scrollToPage(page, undefined, resolved, {
+          topMargin: 28,
+          flashTarget: true,
+        });
+        return;
+      }
+      this.scrollToPage(page, undefined, origRect, {
+        topMargin: 28,
+        flashTarget: true,
+      });
+      void this._resolveTransHeadingRect(page, origRect, title, titleZh).then(
+        (resolved) => {
+          if (
+            this._liveTrans.getMode() !== "translated" ||
+            this._currentPage !== page
+          ) {
+            return;
+          }
+          if (Math.abs(resolved[1] - origRect[1]) > 0.005) {
+            this.scrollToPage(page, undefined, resolved, {
+              topMargin: 28,
+              flashTarget: true,
+            });
+          }
+        }
+      );
+      return;
+    }
+    this.scrollToPage(page, undefined, origRect, {
+      topMargin: 28,
+      flashTarget: true,
+    });
+    if (mode === "side_by_side") {
+      void this._resolveTransHeadingRect(page, origRect, title, titleZh).then(
+        (resolved) => {
+          const sbsEl = this._liveTrans.getSideBySidePageEl(page);
+          if (sbsEl && this._liveTrans.getMode() === "side_by_side") {
+            this._renderTocJumpFlashOn(sbsEl, resolved, true);
+          }
+        }
+      );
     }
   }
 
@@ -8535,18 +8677,74 @@ export class PaperForgePdfView extends ItemView {
         r[2] > r[0] &&
         r[3] > r[1]
     );
-    this.scrollToPage(page, undefined, validRects[0]);
-    if (validRects.length === 0) return;
+    const mode = this._liveTrans.getMode();
+    let activeRects = validRects;
+    if (mode === "translated" && validRects.length === 1) {
+      const cached = this._transPageTextModels.get(page);
+      if (cached) {
+        activeRects = [
+          resolveTranslatedHeadingRect(
+            cached,
+            validRects[0],
+            label,
+            this._lookupTocTitleZh(page, label)
+          ),
+        ];
+      }
+    }
+    this.scrollToPage(page, undefined, activeRects[0]);
+    if (activeRects.length === 0) return;
 
+    const seq = this._evidenceFocusSeq;
     this._evidenceFocus = {
       page,
-      rects: validRects,
+      rects: activeRects,
       label: label?.trim() || undefined,
     };
     this._renderEvidenceFocusForPage(page);
+
+    if (
+      mode === "translated" &&
+      validRects.length === 1 &&
+      !this._transPageTextModels.get(page)
+    ) {
+      void this._resolveTransHeadingRect(page, validRects[0], label).then(
+        (resolved) => {
+          if (seq !== this._evidenceFocusSeq || !this._evidenceFocus) return;
+          if (Math.abs(resolved[1] - activeRects[0][1]) > 0.005) {
+            this._evidenceFocus = {
+              page,
+              rects: [resolved],
+              label: label?.trim() || undefined,
+            };
+            this.scrollToPage(page, undefined, resolved);
+            this._renderEvidenceFocusForPage(page);
+          }
+        }
+      );
+    } else if (mode === "side_by_side" && validRects.length === 1) {
+      void this._resolveTransHeadingRect(page, validRects[0], label).then(
+        (resolved) => {
+          if (seq !== this._evidenceFocusSeq || !this._evidenceFocus) return;
+          const sbsEl = this._liveTrans.getSideBySidePageEl(page);
+          if (sbsEl) {
+            this._renderFocusLayerOn(
+              sbsEl,
+              [resolved],
+              label?.trim() || undefined
+            );
+          }
+        }
+      );
+    }
+
     this._evidenceFocusFadeTimer = setTimeout(() => {
       const pageEl = this._pageEls.get(page);
       pageEl
+        ?.querySelector(".pf-pdf-evidence-focus-layer")
+        ?.classList.add("is-fading");
+      this._liveTrans
+        .getSideBySidePageEl(page)
         ?.querySelector(".pf-pdf-evidence-focus-layer")
         ?.classList.add("is-fading");
     }, 2800);
@@ -8564,10 +8762,23 @@ export class PaperForgePdfView extends ItemView {
       this._tocJumpFlashEl.remove();
       this._tocJumpFlashEl = null;
     }
+    if (this._tocJumpFlashSbsEl) {
+      this._tocJumpFlashSbsEl.remove();
+      this._tocJumpFlashSbsEl = null;
+    }
   }
 
-  private _renderTocJumpFlash(pageEl: HTMLElement, rect: number[]): void {
-    this._clearTocJumpFlash();
+  private _renderTocJumpFlashOn(
+    pageEl: HTMLElement,
+    rect: number[],
+    isSbs = false
+  ): void {
+    if (!isSbs) {
+      this._clearTocJumpFlash();
+    } else if (this._tocJumpFlashSbsEl) {
+      this._tocJumpFlashSbsEl.remove();
+      this._tocJumpFlashSbsEl = null;
+    }
     const doc = pageEl.ownerDocument;
     const flash = doc.createElement("div");
     flash.className = "pf-pdf-toc-jump-flash";
@@ -8576,14 +8787,18 @@ export class PaperForgePdfView extends ItemView {
     flash.style.width = `${Math.max(1.5, (rect[2] - rect[0]) * 100).toFixed(2)}%`;
     flash.style.height = `${Math.max(0.8, (rect[3] - rect[1]) * 100).toFixed(2)}%`;
     pageEl.appendChild(flash);
-    this._tocJumpFlashEl = flash;
-    this._tocJumpFlashTimer = setTimeout(() => {
-      if (this._tocJumpFlashEl === flash) {
-        flash.remove();
-        this._tocJumpFlashEl = null;
-      }
-      this._tocJumpFlashTimer = null;
-    }, 950);
+    if (isSbs) {
+      this._tocJumpFlashSbsEl = flash;
+    } else {
+      this._tocJumpFlashEl = flash;
+      this._tocJumpFlashTimer = setTimeout(() => {
+        this._clearTocJumpFlash();
+      }, 950);
+    }
+  }
+
+  private _renderTocJumpFlash(pageEl: HTMLElement, rect: number[]): void {
+    this._renderTocJumpFlashOn(pageEl, rect, false);
   }
 
   public scrollToPage(

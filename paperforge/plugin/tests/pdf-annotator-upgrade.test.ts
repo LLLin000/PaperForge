@@ -793,10 +793,21 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
         })
       );
       expect(view._pagesStageEl.style.transform).not.toBe("");
-      expect(cancelSpy).not.toHaveBeenCalled();
+      // Stale-scale in-flight render is cancelled immediately on burst start so wheel ticks stay smooth on the GPU compositor
+      expect(cancelSpy).toHaveBeenCalled();
+      expect(
+        parseInt(
+          (
+            view.contentEl.querySelector(
+              '[data-page-number="1"]'
+            ) as HTMLElement
+          ).style.width,
+          10
+        )
+      ).toBe(page1BeforeW);
 
-      // After 140ms debounce, crisp re-render commits, clears transform, resizes layout, and cancels stale render task
-      await vi.advanceTimersByTimeAsync(150);
+      // After 240ms debounce, crisp re-render commits, clears transform, and resizes layout
+      await vi.advanceTimersByTimeAsync(260);
       await pendingP3;
       const page1AfterW = parseInt(
         (view.contentEl.querySelector('[data-page-number="1"]') as HTMLElement)
@@ -804,7 +815,6 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
         10
       );
       expect(page1AfterW).toBeGreaterThan(page1BeforeW);
-      expect(cancelSpy).toHaveBeenCalled();
       expect(view._pagesStageEl.style.transform).toBe("");
 
       // 4. Canvas LRU eviction caps rendered canvases at <= 9
@@ -827,7 +837,7 @@ describe("PaperForgePdfView upgrade: Option B selection, CRUD closed-loop, and p
       expect(wheelEv.defaultPrevented).toBe(true);
       expect(stopSpy).toHaveBeenCalled();
       expect(stopImmSpy).toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(150);
+      await vi.advanceTimersByTimeAsync(260);
 
       // 4c. Clickable zoom percentage resets scale to 100%, and Shift+wheel pans horizontally
       const zoomResetBtn = view.contentEl.querySelector(

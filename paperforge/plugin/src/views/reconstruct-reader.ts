@@ -389,7 +389,14 @@ export class ReconstructReaderController {
       (this._langMode === "en" ? "en" : "zh");
     const rect =
       d.rect && typeof d.rect === "object"
-        ? (d.rect as { left?: number; top?: number; width?: number })
+        ? (d.rect as {
+            left?: number;
+            top?: number;
+            x?: number;
+            y?: number;
+            width?: number;
+            height?: number;
+          })
         : undefined;
 
     this._showSelectionPopover({ block_id, page, quote, anchor_lang }, rect);
@@ -402,7 +409,14 @@ export class ReconstructReaderController {
       quote: string;
       anchor_lang: string;
     },
-    rect?: { left?: number; top?: number; width?: number }
+    rect?: {
+      left?: number;
+      top?: number;
+      x?: number;
+      y?: number;
+      width?: number;
+      height?: number;
+    }
   ): void {
     this._dismissPopover();
     if (!this._hostEl || !this._doc) return;
@@ -417,14 +431,31 @@ export class ReconstructReaderController {
     );
 
     const hostW = this._hostEl.clientWidth || 640;
-    const rawLeft =
+    const hostH = this._hostEl.clientHeight || 640;
+    const rectLeft =
       typeof rect?.left === "number"
-        ? rect.left + (rect.width ?? 0) / 2
-        : hostW / 2;
+        ? rect.left
+        : typeof rect?.x === "number"
+          ? rect.x
+          : undefined;
+    const rectTop =
+      typeof rect?.top === "number"
+        ? rect.top
+        : typeof rect?.y === "number"
+          ? rect.y
+          : undefined;
+    const rawLeft =
+      rectLeft !== undefined ? rectLeft + (rect?.width ?? 0) / 2 : hostW / 2;
     const clampedLeft = Math.max(92, Math.min(hostW - 92, Math.round(rawLeft)));
+    const preferredTop =
+      rectTop !== undefined
+        ? rectTop < 56
+          ? rectTop + (rect?.height ?? 20) + 10
+          : rectTop - 44
+        : 12;
     const clampedTop = Math.max(
       12,
-      Math.round((typeof rect?.top === "number" ? rect.top : 52) - 44)
+      Math.min(Math.max(12, hostH - 52), Math.round(preferredTop))
     );
     bar.style.left = `${clampedLeft}px`;
     bar.style.top = `${clampedTop}px`;

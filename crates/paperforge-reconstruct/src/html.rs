@@ -1032,6 +1032,13 @@ const HTML_JS: &str = r#"<script>
     const nodes = [];
     let n;
     while ((n = walker.nextNode())) nodes.push(n);
+    const makeMark = () => {
+      const mark = document.createElement('mark');
+      mark.className = 'pf-hl-mark';
+      if (id) mark.setAttribute('data-hl-id', String(id));
+      if (color) mark.setAttribute('data-hl-color', String(color));
+      return mark;
+    };
     for (const textNode of nodes) {
       const val = textNode.nodeValue || '';
       const idx = val.indexOf(quote);
@@ -1039,15 +1046,35 @@ const HTML_JS: &str = r#"<script>
         const range = document.createRange();
         range.setStart(textNode, idx);
         range.setEnd(textNode, idx + quote.length);
-        const mark = document.createElement('mark');
-        mark.className = 'pf-hl-mark';
-        if (id) mark.setAttribute('data-hl-id', String(id));
-        if (color) mark.setAttribute('data-hl-color', String(color));
-        range.surroundContents(mark);
+        range.surroundContents(makeMark());
         return true;
       }
     }
-    return false;
+    // Cross-inline-tag fallback (e.g. quotes spanning <em>, <sup>, <a>)
+    let full = '';
+    const segs = [];
+    for (const textNode of nodes) {
+      const val = textNode.nodeValue || '';
+      const start = full.length;
+      full += val;
+      segs.push({ node: textNode, start, end: full.length });
+    }
+    const crossIdx = full.indexOf(quote);
+    if (crossIdx < 0) return false;
+    const crossEnd = crossIdx + quote.length;
+    const hits = segs.filter(s => s.end > crossIdx && s.start < crossEnd);
+    if (hits.length === 0) return false;
+    for (let i = hits.length - 1; i >= 0; i--) {
+      const s = hits[i];
+      const localStart = Math.max(0, crossIdx - s.start);
+      const localEnd = Math.min(s.end - s.start, crossEnd - s.start);
+      if (localEnd <= localStart) continue;
+      const range = document.createRange();
+      range.setStart(s.node, localStart);
+      range.setEnd(s.node, localEnd);
+      range.surroundContents(makeMark());
+    }
+    return true;
   }
 
   function applyHighlights(highlights) {
@@ -1157,12 +1184,37 @@ const HTML_JS: &str = r#"<script>
     }
   });
 
-  // Emit text selection to Obsidian host for unified native annotations
+  // Emit text selection (and dismissal) to Obsidian host for unified native annotations
+  let selectionActive = false;
+  let selectionScrollY = 0;
+  function clearHostSelection() {
+    if (!selectionActive) return;
+    selectionActive = false;
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: 'pf:selection', quote: '' }, '*');
+    }
+  }
+  document.addEventListener('mousedown', (e) => {
+    const t = e.target;
+    if (t && t.closest && t.closest('.pf-float-bar')) return;
+    clearHostSelection();
+  });
+  window.addEventListener('scroll', () => {
+    if (selectionActive && Math.abs(window.scrollY - selectionScrollY) > 12) {
+      clearHostSelection();
+    }
+  }, { passive: true });
   document.addEventListener('mouseup', () => {
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      clearHostSelection();
+      return;
+    }
     const quote = sel.toString().trim();
-    if (quote.length < 2) return;
+    if (quote.length < 2) {
+      clearHostSelection();
+      return;
+    }
     const range = sel.getRangeAt(0);
     const node = range.commonAncestorContainer;
     const el = node.nodeType === 1 ? node : node.parentElement;
@@ -1178,7 +1230,9 @@ const HTML_JS: &str = r#"<script>
     const inEn = !!(el.closest('.pf-en') || el.closest('.pf-only-en'));
     const anchor_lang = inZh ? 'zh' : inEn ? 'en' : (root.getAttribute('data-mode') === 'en' ? 'en' : 'zh');
     const r = range.getBoundingClientRect();
-    const rect = { x: r.left, y: r.top, width: r.width, height: r.height };
+    const rect = { left: r.left, top: r.top, x: r.left, y: r.top, width: r.width, height: r.height };
+    selectionActive = true;
+    selectionScrollY = window.scrollY;
     if (window.parent && window.parent !== window) {
       window.parent.postMessage({
         type: 'pf:selection',
