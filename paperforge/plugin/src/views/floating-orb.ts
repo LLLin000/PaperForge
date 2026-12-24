@@ -2264,10 +2264,17 @@ export class PaperForgeFloatingOrb {
         this._renderMorphResults([], cleanQuery, true);
         return;
       }
-      const res = await client.nativeEmbedSearch(cleanQuery, {
-        mode: "hybrid",
-        limit: 10,
-      });
+      let res: Awaited<
+        ReturnType<PaperForgeClient["nativeEmbedSearch"]>
+      > | null = null;
+      try {
+        res = await client.nativeEmbedSearch(cleanQuery, {
+          mode: "hybrid",
+          limit: 10,
+        });
+      } catch {
+        res = null;
+      }
       if (this._destroyed || reqId !== this._morphReqSeq) return;
       if (this._morphLatencyEl) {
         if (res && typeof res.duration_ms === "number") {
@@ -2304,10 +2311,16 @@ export class PaperForgeFloatingOrb {
       return;
     }
 
-    const res = await client.nativeEmbedSearch(query, {
-      mode: "hybrid",
-      limit: 8,
-    });
+    let res: Awaited<ReturnType<PaperForgeClient["nativeEmbedSearch"]>> | null =
+      null;
+    try {
+      res = await client.nativeEmbedSearch(query, {
+        mode: "hybrid",
+        limit: 8,
+      });
+    } catch {
+      res = null;
+    }
     if (this._destroyed || reqId !== this._morphReqSeq) return;
 
     if (this._morphLatencyEl) {
@@ -2340,7 +2353,9 @@ export class PaperForgeFloatingOrb {
     byKey: Map<string, OrbSearchItem>
   ): OrbSearchItem {
     const metaObj = hit.metadata ?? {};
-    const local = byKey.get(hit.doc_id);
+    const docId = String(hit.doc_id ?? "");
+    const local = byKey.get(docId);
+    const rawText = typeof hit.text === "string" ? hit.text : "";
     const pdfAnchor =
       typeof hit.page === "number" && hit.page > 0
         ? {
@@ -2350,11 +2365,11 @@ export class PaperForgeFloatingOrb {
           }
         : undefined;
     return {
-      key: hit.doc_id,
+      key: docId,
       title:
         (typeof metaObj.title === "string" && metaObj.title.trim()) ||
         local?.title ||
-        hit.doc_id,
+        docId,
       firstAuthor:
         local?.firstAuthor ||
         (typeof metaObj.first_author === "string"
@@ -2368,7 +2383,7 @@ export class PaperForgeFloatingOrb {
         (typeof metaObj.journal === "string" ? metaObj.journal : undefined),
       citekey: local?.citekey,
       notePath: local?.notePath,
-      snippet: hit.text.slice(0, 180),
+      snippet: rawText.slice(0, 180),
       page: hit.page ?? null,
       unitId: hit.unit_id,
       pdfAnchor,

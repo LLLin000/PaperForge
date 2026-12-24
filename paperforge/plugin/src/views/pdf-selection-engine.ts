@@ -1008,9 +1008,7 @@ export function selectRange(
         prevSeg &&
         curSeg &&
         prevSeg.runs[0]?.run.columnId === curSeg.runs[0]?.run.columnId;
-      const lineH = prevSeg
-        ? Math.max(0.006, prevSeg.b - prevSeg.t)
-        : 0.015;
+      const lineH = prevSeg ? Math.max(0.006, prevSeg.b - prevSeg.t) : 0.015;
       const vGap = prevSeg && curSeg ? curSeg.t - prevSeg.b : 0;
       if (sameCol && vGap > lineH * 1.15) {
         exactText += "\n\n" + cur;
@@ -1039,7 +1037,9 @@ const CJK_IDEOGRAPH_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
  * single- or multi-paragraph Markdown blockquotes.
  */
 export function normalizeQuoteText(raw: string): string {
-  const normalized = String(raw || "").replace(/\r\n?/g, "\n").trim();
+  const normalized = String(raw || "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
   if (!normalized) return "";
   const paragraphs = normalized.split(/\n{2,}/);
   return paragraphs
@@ -1086,15 +1086,12 @@ export function formatMarkdownBlockquote(
   }
   const paragraphs = cleaned.split(/\n{2,}/);
   if (paragraphs.length === 1) {
-    return suffix
-      ? `> "${paragraphs[0]}" — ${suffix}`
-      : `> "${paragraphs[0]}"`;
+    return suffix ? `> "${paragraphs[0]}" — ${suffix}` : `> "${paragraphs[0]}"`;
   }
   const quoted = paragraphs.map((p, idx) => {
     const open = idx === 0 ? '"' : "";
     const close = idx === paragraphs.length - 1 ? '"' : "";
-    const tail =
-      idx === paragraphs.length - 1 && suffix ? ` — ${suffix}` : "";
+    const tail = idx === paragraphs.length - 1 && suffix ? ` — ${suffix}` : "";
     return `> ${open}${p}${close}${tail}`;
   });
   return quoted.join("\n>\n");
@@ -1113,7 +1110,9 @@ export function findTextMatchesInModel(
   model: PageTextModel,
   query: string
 ): PageTextSearchMatch[] {
-  const q = String(query || "").trim().toLowerCase();
+  const q = String(query || "")
+    .trim()
+    .toLowerCase();
   if (!q || !model || model.runs.length === 0) return [];
 
   let haystack = "";
@@ -1356,4 +1355,206 @@ export function selectLineOrParagraphAt(
     { runIndex: firstRunIdx, charOffset: 0 },
     { runIndex: lastRunIdx, charOffset: lastRun.str.length }
   );
+}
+
+const BILINGUAL_HEADING_MAP: ReadonlyArray<[RegExp, readonly string[]]> = [
+  [/\babstract\b/i, ["摘要"]],
+  [/\bintroduction\b/i, ["引言", "简介", "导言", "背景"]],
+  [/\bbackground\b/i, ["背景", "研究背景"]],
+  [
+    /\b(?:materials?\s+and\s+methods?|patients?\s+and\s+methods?|methods?)\b/i,
+    [
+      "材料与方法",
+      "材料和方法",
+      "患者与方法",
+      "对象与方法",
+      "研究方法",
+      "方法",
+    ],
+  ],
+  [/\bcase\s+reports?\b/i, ["案例报告", "病例报告", "病例介绍"]],
+  [/\b(?:results?|findings?)\b/i, ["结果", "研究结果"]],
+  [/\bdiscussion\b/i, ["讨论"]],
+  [/\bconclusions?\b/i, ["结论"]],
+  [/\blimitations?\b/i, ["局限性", "局限"]],
+  [/\breferences?\b/i, ["参考文献"]],
+  [/\backnowledg(?:e)?ments?\b/i, ["致谢", "鸣谢"]],
+];
+
+function normHeadingKey(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[\s\u00a0.,:;·\-—–_()（）[\]【】]+/g, "")
+    .trim();
+}
+
+/**
+ * Resolve an English OCR outline/object `origRect` onto the rendered Chinese
+ * translated PDF's `PageTextModel`, compensating for elastic layout shifts.
+ */
+export function resolveTranslatedHeadingRect(
+  model: PageTextModel | null | undefined,
+  origRect: number[],
+  title?: string,
+  translatedTitle?: string
+): number[] {
+  if (!model || model.lines.length === 0 || origRect.length < 4) {
+    return origRect;
+  }
+  const [ox0, oy0, ox1, oy1] = origRect;
+  const origCx = (ox0 + ox1) / 2;
+  const origCy = (oy0 + oy1) / 2;
+  const origW = Math.max(0.02, ox1 - ox0);
+
+  const needles: Array<{ norm: string; weight: number }> = [];
+  const pushNeedle = (raw: string | undefined, weight: number) => {
+    const n = normHeadingKey(String(raw ?? ""));
+    if (n.length >= 2 && !needles.some((x) => x.norm === n)) {
+      needles.push({ norm: n, weight });
+    }
+  };
+  pushNeedle(translatedTitle, 10);
+  const rawTitle = String(title ?? "").trim();
+  if (rawTitle) {
+    pushNeedle(rawTitle, 7);
+    for (const [re, syns] of BILINGUAL_HEADING_MAP) {
+      if (re.test(rawTitle)) {
+        for (const syn of syns) pushNeedle(syn, 8);
+      }
+    }
+    const patM = rawTitle.match(/\b(patient|case)\s*(\d+)\b/i);
+    if (patM) {
+      pushNeedle(`患者${patM[2]}`, 9);
+      pushNeedle(`病例${patM[2]}`, 9);
+    }
+    const objM = rawTitle.match(/\b(figure|fig\.?|table|tab\.?)\s*(s?\d+)/i);
+    if (objM) {
+      const zhPrefix = /^t/i.test(objM[1]) ? "表" : "图";
+      pushNeedle(`${zhPrefix}${objM[2]}`, 9);
+    }
+    const numM = rawTitle.match(/^\s*(\d+(?:\.\d+)*)\b/);
+    if (numM) pushNeedle(numM[1], 4);
+  }
+
+  const lineText = (line: TextLine): string =>
+    line.runIndices
+      .map((idx) => model.runs[idx]?.str ?? "")
+      .join(" ")
+      .trim();
+
+  const lineHeights = model.lines
+    .map((ln) => Math.max(0.004, ln.b - ln.t))
+    .filter((h) => h < 0.08);
+  const medH = median(lineHeights, 0.015);
+
+  const colScore = (l: number, r: number): number => {
+    const overlap = Math.min(r, ox1) - Math.max(l, ox0);
+    if (overlap > 0.02) return 3.0;
+    const sameHalf =
+      (origCx < 0.5 && (l + r) / 2 < 0.52) ||
+      (origCx >= 0.5 && (l + r) / 2 >= 0.48);
+    if (origW > 0.55 || sameHalf) return 1.5;
+    return -4.0;
+  };
+
+  let bestScore = 0;
+  let bestRect: number[] | null = null;
+
+  const evalCandidate = (
+    text: string,
+    l: number,
+    t: number,
+    r: number,
+    b: number,
+    gapAbove: number
+  ) => {
+    const cy = (t + b) / 2;
+    const dy = Math.abs(cy - origCy);
+    if (dy > 0.35) return;
+    const nLine = normHeadingKey(text);
+    if (!nLine) return;
+    const cScore = colScore(l, r);
+    const prox = (1 - dy / 0.35) * 2.5;
+    let textScore = 0;
+    for (const nd of needles) {
+      if (nLine === nd.norm) {
+        textScore = Math.max(textScore, nd.weight + 4.0);
+      } else if (
+        nLine.startsWith(nd.norm) ||
+        (nd.norm.length >= 3 && nLine.includes(nd.norm))
+      ) {
+        const tightness =
+          nLine.length <= nd.norm.length + 6
+            ? 2.8
+            : nLine.length <= nd.norm.length + 18
+              ? 1.0
+              : -1.5;
+        textScore = Math.max(textScore, nd.weight + tightness);
+      } else if (nLine.length >= 4 && nd.norm.includes(nLine)) {
+        textScore = Math.max(textScore, nd.weight - 1.5);
+      }
+    }
+    if (textScore > 0) {
+      const total = textScore + cScore + prox;
+      if (total > bestScore) {
+        bestScore = total;
+        bestRect = [l, t, r, b];
+      }
+      return;
+    }
+    // Structural heading fallback within tight vertical window when no text match exists
+    if (dy <= 0.14 && cScore >= 1.5 && nLine.length <= 28) {
+      const h = b - t;
+      const w = r - l;
+      const isLarge = h >= medH * 1.08;
+      const isShortStandalone =
+        w <= Math.max(0.28, origW * 1.15) && gapAbove >= medH * 0.45;
+      if (isLarge || isShortStandalone) {
+        const total =
+          (isLarge ? 2.6 : 1.8) + cScore * 0.5 + (1 - dy / 0.14) * 2.0;
+        if (total > bestScore) {
+          bestScore = total;
+          bestRect = [l, t, r, b];
+        }
+      }
+    }
+  };
+
+  for (let i = 0; i < model.lines.length; i++) {
+    const ln = model.lines[i];
+    const prev = i > 0 ? model.lines[i - 1] : null;
+    const gapAbove =
+      prev && prev.columnId === ln.columnId ? Math.max(0, ln.t - prev.b) : medH;
+    const txt = lineText(ln);
+    evalCandidate(txt, ln.l, ln.t, ln.r, ln.b, gapAbove);
+    // Also test wrapped 2-line heading pairs in the same column
+    if (i + 1 < model.lines.length) {
+      const nxt = model.lines[i + 1];
+      if (
+        nxt.columnId === ln.columnId &&
+        nxt.t - ln.b >= -medH * 0.3 &&
+        nxt.t - ln.b <= medH * 0.9
+      ) {
+        const pairTxt = `${txt} ${lineText(nxt)}`.trim();
+        evalCandidate(
+          pairTxt,
+          Math.min(ln.l, nxt.l),
+          Math.min(ln.t, nxt.t),
+          Math.max(ln.r, nxt.r),
+          Math.max(ln.b, nxt.b),
+          gapAbove
+        );
+      }
+    }
+  }
+
+  const resolvedRect = bestRect as number[] | null;
+  if (!resolvedRect || bestScore < 4.5) return origRect;
+  const [rl, rt, rr, rb] = resolvedRect;
+  return [
+    Math.max(0, rl - 0.004),
+    Math.max(0, rt - 0.003),
+    Math.min(1, rr + 0.006),
+    Math.min(1, rb + 0.003),
+  ];
 }

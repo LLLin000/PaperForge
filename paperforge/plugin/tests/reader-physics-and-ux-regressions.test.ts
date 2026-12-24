@@ -3,6 +3,10 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { classifyImageForDarkInvert } from "../src/views/pdf-dark-mode";
 import { PdfLiveTranslationController } from "../src/views/pdf-live-translation";
 import { PaperForgeFloatingOrb } from "../src/views/floating-orb";
+import {
+  resolveTranslatedHeadingRect,
+  type PageTextModel,
+} from "../src/views/pdf-selection-engine";
 
 afterEach(() => {
   document.body.innerHTML = "";
@@ -202,5 +206,101 @@ describe("Deep Reader Physics & UX Regressions (v2.1.8)", () => {
     expect(orb.isMorphSearchOpen()).toBe(false);
 
     orb.destroy();
+  });
+
+  it("resolveTranslatedHeadingRect snaps elastic-shifted Chinese headings onto exact rendered text boxes without cross-column jumps", () => {
+    const mkLine = (
+      idx: number,
+      col: number,
+      l: number,
+      t: number,
+      r: number,
+      b: number,
+      str: string
+    ) => ({
+      line: { lineIndex: idx, columnId: col, l, t, r, b, runIndices: [idx] },
+      run: {
+        str,
+        l,
+        t,
+        r,
+        b,
+        fontH: b - t,
+        hasEOL: true,
+        charEdges: [l, r],
+        lineIndex: idx,
+        columnId: col,
+        orderIndex: idx,
+      },
+    });
+    const entries = [
+      // Left column: shifted UP from English y=0.39 -> Chinese y=0.31
+      mkLine(0, 0, 0.08, 0.31, 0.22, 0.33, "案例报告"),
+      mkLine(
+        1,
+        0,
+        0.08,
+        0.35,
+        0.45,
+        0.365,
+        "一名 20 岁男性在左肩首次出现半脱位"
+      ),
+      mkLine(
+        2,
+        0,
+        0.08,
+        0.39,
+        0.46,
+        0.405,
+        "此处为原来英文标题位置的中文正文内容"
+      ),
+      // Right column: shifted UP from English y=0.43 -> Chinese y=0.36
+      mkLine(3, 1, 0.54, 0.36, 0.64, 0.38, "患者 2"),
+      mkLine(
+        4,
+        1,
+        0.54,
+        0.43,
+        0.9,
+        0.445,
+        "另一段正文在右侧列继续描述术后复查"
+      ),
+      // Custom heading shifted DOWN to y=0.62
+      mkLine(5, 1, 0.54, 0.62, 0.78, 0.64, "MRI 风险分层"),
+    ];
+    const model: PageTextModel = {
+      pageWidth: 612,
+      pageHeight: 792,
+      lines: entries.map((e) => e.line),
+      runs: entries.map((e) => e.run),
+      plainText: entries.map((e) => e.run.str).join("\n"),
+    };
+
+    // 1. Standard bilingual synonym match ("CASE REPORTS" -> "案例报告", shifted 8% up)
+    const rCase = resolveTranslatedHeadingRect(
+      model,
+      [0.08, 0.39, 0.28, 0.41],
+      "CASE REPORTS"
+    );
+    expect(Math.abs(rCase[1] - 0.31)).toBeLessThan(0.01);
+    expect(rCase[0]).toBeLessThan(0.15);
+
+    // 2. Numbered patient heading in right column ("Patient 2" -> "患者 2")
+    const rPat2 = resolveTranslatedHeadingRect(
+      model,
+      [0.54, 0.43, 0.68, 0.45],
+      "Patient 2"
+    );
+    expect(Math.abs(rPat2[1] - 0.36)).toBeLessThan(0.01);
+    expect(rPat2[0]).toBeGreaterThan(0.5);
+
+    // 3. Custom heading with explicit titleZh from trans-cache.zh.json
+    const rCustom = resolveTranslatedHeadingRect(
+      model,
+      [0.54, 0.55, 0.8, 0.57],
+      "MRI Risk Stratification",
+      "MRI 风险分层"
+    );
+    expect(Math.abs(rCustom[1] - 0.62)).toBeLessThan(0.01);
   });
 });

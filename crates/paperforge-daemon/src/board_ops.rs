@@ -1854,6 +1854,32 @@ fn union_bbox(acc: &mut Option<[f64; 4]>, next: [f64; 4]) {
     }
 }
 
+fn load_optional_trans_lookup(
+    ocr_dir: &Path,
+    zotero_key: &str,
+) -> Option<paperforge_reconstruct::table::TranslationLookup> {
+    let cache_name = "trans-cache.zh.json";
+    let mut candidates = vec![
+        ocr_dir.join("derived").join(cache_name),
+        ocr_dir.join("translations").join(cache_name),
+        ocr_dir.join(cache_name),
+    ];
+    if let Some(engine_dir) = ocr_dir.parent().and_then(|p| p.parent()) {
+        candidates.push(engine_dir.join("trans").join(zotero_key).join(cache_name));
+    }
+    for cand in candidates {
+        if let Ok(raw) = fs::read_to_string(&cand) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                let lookup = paperforge_reconstruct::table::TranslationLookup::from_json(&val);
+                if !lookup.is_empty() {
+                    return Some(lookup);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn load_compact_structure_tree(
     ocr_dir: &Path,
     conn: Option<&Connection>,
@@ -1866,6 +1892,7 @@ fn load_compact_structure_tree(
     if raw_nodes.is_empty() {
         return None;
     }
+    let trans_lookup = load_optional_trans_lookup(ocr_dir, zotero_key);
 
     fn dfs(
         nodes: &[Value],
@@ -1874,6 +1901,7 @@ fn load_compact_structure_tree(
         depth: usize,
         ocr_dir: &Path,
         bbox_idx: &mut Option<BlockBboxIndex>,
+        trans_lookup: Option<&paperforge_reconstruct::table::TranslationLookup>,
         out: &mut Vec<Value>,
     ) {
         for node in nodes {
@@ -1904,26 +1932,44 @@ fn load_compact_structure_tree(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(depth as u64);
             let doc_order = out.len() + 1;
+            let bid_opt = node.get("block_id").and_then(json_id_to_string);
+            let page_opt = node
+                .get("page")
+                .and_then(|v| v.as_i64())
+                .or_else(|| {
+                    page_span
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|v| v.as_i64())
+                });
             let mut bbox_norm = node
                 .get("bbox_norm")
                 .and_then(|v| normalize_bbox_value(v, Some((1.0, 1.0))));
             if bbox_norm.is_none() {
-                if let Some(bid) = node.get("block_id").and_then(json_id_to_string) {
-                    let page = node
-                        .get("page")
-                        .and_then(|v| v.as_i64())
-                        .or_else(|| {
-                            page_span
-                                .as_array()
-                                .and_then(|arr| arr.first())
-                                .and_then(|v| v.as_i64())
-                        });
-                    if let Some(p) = page {
-                        let idx = bbox_idx.get_or_insert_with(|| BlockBboxIndex::load(ocr_dir));
-                        bbox_norm = idx.lookup(p, &bid);
-                    }
+                if let (Some(bid), Some(p)) = (&bid_opt, page_opt) {
+                    let idx = bbox_idx.get_or_insert_with(|| BlockBboxIndex::load(ocr_dir));
+                    bbox_norm = idx.lookup(p, bid);
                 }
             }
+            let title_zh = trans_lookup.and_then(|lk| {
+                if let Some(bid) = &bid_opt {
+                    let mut ids = vec![bid.clone()];
+                    if let Some(p) = page_opt {
+                        ids.push(format!("p{p}:{bid}"));
+                    }
+                    if let Some(hit) = lk.lookup_block_ids(&ids) {
+                        let clean = hit.trim();
+                        if !clean.is_empty() {
+                            return Some(clean.to_string());
+                        }
+                    }
+                }
+                if !title.is_empty() {
+                    lk.lookup(title, "heading", "", "")
+                } else {
+                    None
+                }
+            });
             let mut item = json!({
                 "node_id": nid,
                 "parent_id": parent_id,
@@ -1937,21 +1983,42 @@ fn load_compact_structure_tree(
                 "page_span": page_span,
                 "document_order": doc_order,
             });
-            if let Some(rect) = bbox_norm {
-                if let Some(obj) = item.as_object_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                if let Some(rect) = bbox_norm {
                     obj.insert("bbox_norm".to_string(), json!(rect));
+                }
+                if let Some(zh) = title_zh {
+                    obj.insert("title_zh".to_string(), json!(zh));
                 }
             }
             out.push(item);
             if !children.is_empty() {
-                dfs(children, Some(nid), &cur_path, depth + 1, ocr_dir, bbox_idx, out);
+                dfs(
+                    children,
+                    Some(nid),
+                    &cur_path,
+                    depth + 1,
+                    ocr_dir,
+                    bbox_idx,
+                    trans_lookup,
+                    out,
+                );
             }
         }
     }
 
     let mut compact: Vec<Value> = Vec::new();
     let mut bbox_idx: Option<BlockBboxIndex> = None;
-    dfs(raw_nodes, None, &[], 1, ocr_dir, &mut bbox_idx, &mut compact);
+    dfs(
+        raw_nodes,
+        None,
+        &[],
+        1,
+        ocr_dir,
+        &mut bbox_idx,
+        trans_lookup.as_ref(),
+        &mut compact,
+    );
 
     let mut version = String::new();
     if let Some(c) = conn {
@@ -4219,6 +4286,37 @@ mod tests {
         let tree = load_compact_structure_tree(&tmp, None, "TESTKEY").unwrap();
         let nodes = tree["nodes"].as_array().unwrap();
         assert_eq!(nodes[0]["bbox_norm"], json!([0.09, 0.25, 0.28, 0.27]));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_compact_structure_tree_attaches_title_zh_from_trans_cache() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pf-tree-title-zh-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let idx_dir = tmp.join("index");
+        let derived_dir = tmp.join("derived");
+        fs::create_dir_all(&idx_dir).unwrap();
+        fs::create_dir_all(&derived_dir).unwrap();
+        fs::write(
+            idx_dir.join("structure-tree.json"),
+            r#"{"nodes":[{"node_id":"sec:p1:2","title":"MRI Risk Stratification","level":2,"page":1,"block_id":"2","page_span":[1,1],"bbox_norm":[0.08,0.39,0.30,0.41],"children":[]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            derived_dir.join("trans-cache.zh.json"),
+            r#"{"target_lang":"zh","entries":{"e1":{"source":"MRI Risk Stratification","target":"MRI 风险分层"}}}"#,
+        )
+        .unwrap();
+
+        let tree = load_compact_structure_tree(&tmp, None, "TESTKEY").unwrap();
+        let nodes = tree["nodes"].as_array().unwrap();
+        assert_eq!(nodes[0]["title_zh"], json!("MRI 风险分层"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
