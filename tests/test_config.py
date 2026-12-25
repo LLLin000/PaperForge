@@ -300,9 +300,10 @@ def test_bootstrap_creates_explicit_defaults(tmp_path: Path):
     assert mutation.changed is True
     snapshot = mutation.snapshot
     assert snapshot.schema_version == SCHEMA_VERSION
-    assert snapshot.values["system_dir"].value == "System"
+    assert snapshot.values["system_dir"].value == ".paperforge"
     assert snapshot.values["system_dir"].source == SOURCE_FILE
     assert snapshot.values["vector_db_api_model"].value == "text-embedding-3-small"
+    assert (tmp_path / ".paperforge" / "vault-manifest.json").is_file()
 
 
 def test_bootstrap_idempotent(tmp_path: Path):

@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS papers (
     deep_reading_status  TEXT,
     ocr_job_id           TEXT,
     impact_factor        REAL,
+    impact_factor_source TEXT DEFAULT '',
+    journal_partition    TEXT DEFAULT '',
     lifecycle            TEXT,
     maturity_level       INTEGER,
     maturity_name        TEXT,
@@ -418,6 +420,33 @@ CREATE TABLE IF NOT EXISTS engine_jobs (
 );
 """
 
+CREATE_ORG_FOLDERS = """
+CREATE TABLE IF NOT EXISTS org_folders (
+    id         TEXT PRIMARY KEY,
+    parent_id  TEXT,
+    name       TEXT NOT NULL,
+    color      TEXT DEFAULT '',
+    sort_order INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+CREATE_ORG_MEMBERSHIPS = """
+CREATE TABLE IF NOT EXISTS org_memberships (
+    folder_id TEXT NOT NULL,
+    paper_key TEXT NOT NULL,
+    added_at  TEXT NOT NULL,
+    PRIMARY KEY (folder_id, paper_key),
+    FOREIGN KEY (folder_id) REFERENCES org_folders(id) ON DELETE CASCADE
+);
+"""
+
+ORG_INDEX_SQL = [
+    "CREATE INDEX IF NOT EXISTS idx_org_memberships_paper ON org_memberships(paper_key);",
+    "CREATE INDEX IF NOT EXISTS idx_org_folders_parent ON org_folders(parent_id, sort_order);",
+]
+
 ENGINE_INDEX_SQL = [
     "CREATE INDEX IF NOT EXISTS idx_workspace_registry_domain ON workspace_registry(domain);",
     "CREATE INDEX IF NOT EXISTS idx_ocr_catalog_salvage ON ocr_catalog(salvage_action);",
@@ -454,6 +483,15 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create tables and indexes if they don't exist."""
     conn.execute(CREATE_META)
     conn.execute(CREATE_PAPERS)
+    existing_paper_cols = {
+        str(r[1]) for r in conn.execute("PRAGMA table_info(papers)").fetchall()
+    }
+    for col_name, col_def in (
+        ("impact_factor_source", "TEXT DEFAULT ''"),
+        ("journal_partition", "TEXT DEFAULT ''"),
+    ):
+        if col_name not in existing_paper_cols:
+            conn.execute(f"ALTER TABLE papers ADD COLUMN {col_name} {col_def}")
     conn.execute(CREATE_ASSETS)
     conn.execute(CREATE_ALIASES)
     conn.execute(CREATE_PAPER_FTS)
@@ -516,6 +554,12 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(CREATE_ENGINE_JOBS)
     for idx_sql in ENGINE_INDEX_SQL:
         conn.execute(idx_sql)
+    # Unified SQLite Literature Organizer tables — additive parity with Rust
+    # `index_ops.rs` while keeping CURRENT_SCHEMA_VERSION == 7.
+    conn.execute(CREATE_ORG_FOLDERS)
+    conn.execute(CREATE_ORG_MEMBERSHIPS)
+    for idx_sql in ORG_INDEX_SQL:
+        conn.execute(idx_sql)
 
     # Run pending migrations
     migrate_schema(conn, get_schema_version(conn), CURRENT_SCHEMA_VERSION)
@@ -550,6 +594,8 @@ _TIER0_PRESERVED_TABLES = (
     "project_log",
     "paper_annotations",
     "paper_memory_cards",
+    "org_folders",
+    "org_memberships",
 )
 
 

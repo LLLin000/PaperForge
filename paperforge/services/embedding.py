@@ -209,14 +209,30 @@ def select_embedding_candidates(vault: Path, keys: list[str] | None = None) -> d
     not_ready: list[str] = []
     stale_retrieval: list[str] = []
     current_vectors: list[str] = []
+    metadata_only: list[str] = []
+    meta_text_keys: set[str] = set()
+    if db.exists():
+        try:
+            with open_live_reader(vault, db) as conn:
+                for pid, title, abstract in conn.execute(
+                    "SELECT zotero_key, COALESCE(title, ''), COALESCE(abstract, '') FROM papers"
+                ).fetchall():
+                    if str(title or "").strip() or str(abstract or "").strip():
+                        meta_text_keys.add(str(pid))
+        except Exception:  # noqa: BLE001
+            meta_text_keys = set()
     for key in keys if keys is not None else sorted(papers):
         state = papers.get(key, {})
         if state.get("retrieval") != "current":
             not_ready.append(key)
             if state.get("ocr") == "current" and state.get("retrieval") in ("stale", "missing"):
                 stale_retrieval.append(key)
+            elif key in meta_text_keys:
+                metadata_only.append(key)
         elif unit_counts.get(key, 0) == 0:
             no_content.append(key)
+            if key in meta_text_keys:
+                metadata_only.append(key)
         else:
             eligible.append(key)
             if state.get("vector") == "current":
@@ -227,6 +243,7 @@ def select_embedding_candidates(vault: Path, keys: list[str] | None = None) -> d
         "not_ready": not_ready,
         "stale_retrieval": stale_retrieval,
         "current_vectors": current_vectors,
+        "metadata_only": metadata_only,
     }
 
 
@@ -457,7 +474,30 @@ def run_embedding_build(
         except Exception as exc:
             logger.warning("Pre-embed retrieval refresh failed for %d keys: %s", len(_stale_ret), exc)
     _eligible = set(_cand["eligible"])
-    candidates = [e for e in items if e.get("zotero_key") in _eligible]
+    _provider_type = ""
+    try:
+        from paperforge.embedding._config import get_provider_type as _get_ptype
+
+        _provider_type = str(_get_ptype(vault) or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        _provider_type = ""
+    _metadata_only_keys: set[str] = set()
+    if _provider_type == "onnx_local":
+        for _mk in _cand.get("metadata_only") or ():
+            if _mk not in _eligible:
+                _metadata_only_keys.add(str(_mk))
+        for _item in items:
+            _ik = str(_item.get("zotero_key") or "")
+            if (
+                _ik
+                and _ik in _target_keys
+                and _ik not in _eligible
+                and (str(_item.get("title") or "").strip() or str(_item.get("abstract") or "").strip())
+            ):
+                _metadata_only_keys.add(_ik)
+    candidates = [
+        e for e in items if e.get("zotero_key") in (_eligible | _metadata_only_keys)
+    ]
     _all_eligible_total = len(candidates)
     _current_vectors = set(_cand.get("current_vectors") or ())
     _pre_skipped_current = 0
@@ -887,6 +927,9 @@ def run_embedding_build(
                                "vec_fulltext", "vec_body", "vec_objects"):
                         _candidate_conn.execute(f'DROP TABLE IF EXISTS "{_t}"')
                     ensure_schema(_candidate_conn)
+                    from paperforge.memory.org_store import restore_org_from_snapshot_if_empty
+
+                    restore_org_from_snapshot_if_empty(_candidate_conn, vault)
                     # P1-2: the dimension comes FROM the model detection that
                     # actually built the tables — never re-derive it from the
                     # candidate DDL later (that would be self-verification).
@@ -1291,58 +1334,64 @@ def run_embedding_build(
                     else:
                         fulltext_rel = entry.get("fulltext_path", "")
                         if not fulltext_rel:
-                            continue
-                        vault / fulltext_rel
+                            if key in _metadata_only_keys:
+                                payloads = prepare_payloads_for_entry(
+                                    vault, key, False, False, [], [], entry=entry
+                                )
+                            else:
+                                continue
+                        else:
+                            vault / fulltext_rel
 
-                        from paperforge.config import fallback_paperforge_dir, paperforge_paths
+                            from paperforge.config import fallback_paperforge_dir, paperforge_paths
 
-                        try:
-                            ocr_base = paperforge_paths(vault)["ocr"]
-                        except Exception:
-                            ocr_base = fallback_paperforge_dir(vault) / "ocr"
-                        ocr_root = ocr_base / key
-                        has_files = (ocr_root / "structure" / "blocks.structured.jsonl").exists() and (
-                            ocr_root / "index" / "structure-tree.json"
-                        ).exists()
-                        if has_files and not has_body:
-                            print(
-                                f"Skip {key}: has structured blocks but no body_units in DB. "
-                                f"Run `paperforge memory build` first.",
-                                file=sys.stderr,
-                            )
-                            continue
-
-                        if resume:
                             try:
+                                ocr_base = paperforge_paths(vault)["ocr"]
+                            except Exception:
+                                ocr_base = fallback_paperforge_dir(vault) / "ocr"
+                            ocr_root = ocr_base / key
+                            has_files = (ocr_root / "structure" / "blocks.structured.jsonl").exists() and (
+                                ocr_root / "index" / "structure-tree.json"
+                            ).exists()
+                            if has_files and not has_body:
+                                print(
+                                    f"Skip {key}: has structured blocks but no body_units in DB. "
+                                    f"Run `paperforge memory build` first.",
+                                    file=sys.stderr,
+                                )
+                                continue
 
-                                if _candidate_conn is not None:
-                                    conn = _candidate_conn
-                                else:
-                                    db_path = get_memory_db_path(vault)
-                                    conn = get_connection(db_path)
+                            if resume:
                                 try:
-                                    ensure_vec_extension(conn)
-                                    ensure_schema(conn)
-                                    row = conn.execute(
-                                        "SELECT 1 FROM vec_fulltext_meta WHERE paper_id = ? LIMIT 1", (key,)
-                                    ).fetchone()
-                                    if row:
-                                        processed_count += 1
-                                        papers_skipped += 1
-                                        _emit_paper_event(key, "noop")
-                                        _mark(
-                                            current=processed_count, paper_id=key, last_update=_now()
-                                        )
-                                        continue
-                                finally:
-                                    if _candidate_conn is None:
-                                        conn.close()
-                            except Exception as exc:
-                                logger.warning("Resume fulltext check failed for %s: %s", key, exc)
 
-                        payloads = prepare_payloads_for_entry(
-                            vault, key, has_body, has_object, [], [], fulltext_rel=fulltext_rel
-                        )
+                                    if _candidate_conn is not None:
+                                        conn = _candidate_conn
+                                    else:
+                                        db_path = get_memory_db_path(vault)
+                                        conn = get_connection(db_path)
+                                    try:
+                                        ensure_vec_extension(conn)
+                                        ensure_schema(conn)
+                                        row = conn.execute(
+                                            "SELECT 1 FROM vec_fulltext_meta WHERE paper_id = ? LIMIT 1", (key,)
+                                        ).fetchone()
+                                        if row:
+                                            processed_count += 1
+                                            papers_skipped += 1
+                                            _emit_paper_event(key, "noop")
+                                            _mark(
+                                                current=processed_count, paper_id=key, last_update=_now()
+                                            )
+                                            continue
+                                    finally:
+                                        if _candidate_conn is None:
+                                            conn.close()
+                                except Exception as exc:
+                                    logger.warning("Resume fulltext check failed for %s: %s", key, exc)
+
+                            payloads = prepare_payloads_for_entry(
+                                vault, key, has_body, has_object, [], [], fulltext_rel=fulltext_rel, entry=entry
+                            )
 
                     if not payloads:
                         processed_count += 1
@@ -1963,3 +2012,205 @@ def _resolve_embed_worker_budget(vault: Path) -> tuple[int, int]:
     if ptype == "onnx_local":
         return 1, 2
     return PR9B_MAX_WORKERS, PR9B_MAX_WORKERS * 4
+
+
+def sync_embed_metadata_abstracts_local(
+    vault: Path,
+    items: list[dict] | None = None,
+) -> dict[str, Any]:
+    """Fast, fail-soft incremental local ONNX metadata-abstract embed step for `sync`.
+
+    Runs ONLY when `vector_db_provider_type == "onnx_local"` AND the local ONNX
+    model is installed on disk. Skips cleanly for paid/API providers or missing
+    models, never fails `sync`, and never downgrades papers that already have
+    fulltext OCR `body_units` vectors.
+    """
+    from datetime import datetime, timezone
+
+    from paperforge.embedding._config import (
+        get_api_model,
+        get_effective_api_base_url,
+        get_provider_type,
+    )
+    from paperforge.embedding.builder import (
+        EncodedPayload,
+        METADATA_ABSTRACT_UNIT_SUFFIX,
+        prepare_metadata_abstract_payload,
+    )
+    from paperforge.embedding.providers import resolve_embedding_provider
+    from paperforge.embedding.substrate import _has_any_rows
+
+    try:
+        provider_type = str(get_provider_type(vault) or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        provider_type = ""
+    if provider_type != "onnx_local":
+        return {"skipped": True, "reason": "not_onnx_local", "embedded": 0, "reused": 0}
+
+    pre = assess_embedding_preconditions(vault)
+    if not pre.get("ok"):
+        return {
+            "skipped": True,
+            "reason": "model_not_ready",
+            "detail": str(pre.get("error") or ""),
+            "embedded": 0,
+            "reused": 0,
+        }
+
+    db_path = get_memory_db_path(vault)
+    if not db_path.is_file():
+        return {"skipped": True, "reason": "db_missing", "embedded": 0, "reused": 0}
+
+    if items is None:
+        envelope = read_index(vault)
+        items = (
+            list(envelope.get("items", []))
+            if isinstance(envelope, dict)
+            else (list(envelope) if isinstance(envelope, list) else [])
+        )
+    if not items:
+        return {"skipped": True, "reason": "no_items", "embedded": 0, "reused": 0}
+
+    from filelock import Timeout as _FileLockTimeout
+
+    try:
+        lock = WriterLock(vault, timeout=2.0)
+        lock.__enter__()
+    except _FileLockTimeout:
+        return {"skipped": True, "reason": "locked", "embedded": 0, "reused": 0}
+
+    conn = None
+    try:
+        conn = get_connection(db_path, read_only=False)
+        ensure_vec_extension(conn)
+        ensure_schema(conn)
+
+        has_rows = _has_any_rows(conn)
+        dim = ensure_vec_tables(conn, vault, allow_recreate=not has_rows)
+
+        # Never downgrade papers that already carry real OCR body_units vectors.
+        ocr_vec_papers = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT paper_id FROM vec_body_meta "
+                "WHERE unit_id <> '' AND unit_id NOT LIKE ?",
+                (f"%{METADATA_ABSTRACT_UNIT_SUFFIX}",),
+            ).fetchall()
+        }
+        ocr_body_papers = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT paper_id FROM body_units WHERE indexable = 1"
+            ).fetchall()
+        }
+
+        pending_pairs: list[tuple[str, Any]] = []
+        reused = 0
+        skipped_ocr = 0
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            key = str(entry.get("zotero_key") or "").strip()
+            if not key:
+                continue
+            if key in ocr_vec_papers or key in ocr_body_papers:
+                skipped_ocr += 1
+                continue
+            pl = prepare_metadata_abstract_payload(key, entry)
+            if pl is None:
+                continue
+            _, pend, _ = split_payload_for_reuse(
+                pl, conn, expected_dim=int(dim or 0), decode_vectors=False
+            )
+            if pend is None:
+                reused += 1
+                continue
+            pending_pairs.append((key, pend))
+
+        if not pending_pairs:
+            return {
+                "skipped": False,
+                "embedded": 0,
+                "reused": reused,
+                "skipped_ocr": skipped_ocr,
+            }
+
+        provider = resolve_embedding_provider(vault)
+        batch_texts = [p.texts[0] for _, p in pending_pairs]
+        vectors = provider.encode(batch_texts)
+        if not isinstance(vectors, list) or len(vectors) != len(pending_pairs):
+            return {
+                "skipped": True,
+                "reason": "encode_mismatch",
+                "embedded": 0,
+                "reused": reused,
+            }
+
+        for (key, pl), vec in zip(pending_pairs, vectors, strict=True):
+            encoded = EncodedPayload(
+                collection_name=pl.collection_name,
+                texts=pl.texts,
+                ids=pl.ids,
+                metadatas=pl.metadatas,
+                embeddings=[vec],
+            )
+            publish_paper_vectors(
+                conn,
+                key,
+                [encoded],
+                {pl.collection_name: set(pl.ids)},
+            )
+
+        # Populate build_state metadata if empty/idle so Spotlight & embed status see live vectors.
+        try:
+            from paperforge.embedding.build_state import (
+                _build_state_to_dict,
+                _default_state,
+                _dict_to_build_state,
+            )
+
+            bs = _build_state_to_dict(conn) or _default_state()
+            if bs.get("status") in ("", "idle", None) or not bs.get("model"):
+                now_iso = datetime.now(timezone.utc).isoformat()
+                total_embedded = len(pending_pairs) + reused + skipped_ocr
+                bs.update(
+                    {
+                        "status": "completed",
+                        "current": total_embedded,
+                        "total": total_embedded,
+                        "model": get_api_model(vault),
+                        "vector_provider_endpoint": (get_effective_api_base_url(vault) or "").rstrip("/"),
+                        "vector_dimension": str(dim or len(vectors[0])),
+                        "vector_identity_version": VECTOR_IDENTITY_VERSION,
+                        "finished_at": now_iso,
+                        "message": "metadata_abstract_ready",
+                        "pid": 0,
+                        "mode": "local_onnx",
+                    }
+                )
+                _dict_to_build_state(conn, bs)
+        except Exception as bs_exc:  # noqa: BLE001
+            logger.debug("metadata_abstract build_state update skipped: %s", bs_exc)
+
+        conn.commit()
+        return {
+            "skipped": False,
+            "embedded": len(pending_pairs),
+            "reused": reused,
+            "skipped_ocr": skipped_ocr,
+        }
+    except Exception as exc:  # noqa: BLE001 — sync must stay fail-soft
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+        logger.debug("sync_embed_metadata_abstracts_local skipped: %s", exc)
+        return {"skipped": True, "reason": str(exc)[:160], "embedded": 0, "reused": 0}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+        lock.__exit__(None, None, None)

@@ -65,16 +65,23 @@ def canonical_test_config(vault: Path, **overrides: str) -> None:
 
     The fail-closed config authority rejects legacy/missing configs, so every
     test vault that reaches ``paperforge_paths`` / the seam must be bootstrapped
-    here. When ``system_dir=".paperforge"`` is explicitly requested, also stamp
-    ``.paperforge/vault-manifest.json`` so the vault represents a modern v2 setup.
+    here. Legacy unit tests expect ``System`` unless ``system_dir`` is passed;
+    when ``system_dir=".paperforge"`` is requested, ``.paperforge/vault-manifest.json``
+    is stamped so the vault represents a modern v2 setup.
     """
     from paperforge.config import bootstrap_config, set_config
     from paperforge.services.vault_engine import ensure_current_vault_manifest
 
     bootstrap_config(vault)
-    for key, value in overrides.items():
+    effective = dict(overrides)
+    if "system_dir" not in effective:
+        effective["system_dir"] = "System"
+        manifest = vault / ".paperforge" / "vault-manifest.json"
+        if manifest.exists():
+            manifest.unlink()
+    for key, value in effective.items():
         set_config(vault, key, value)
-    if overrides.get("system_dir") == ".paperforge":
+    if effective.get("system_dir") == ".paperforge":
         ensure_current_vault_manifest(vault)
 
 

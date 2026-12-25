@@ -12,6 +12,41 @@ from paperforge.config import paperforge_paths
 logger = logging.getLogger(__name__)
 
 
+def _collect_duplicate_formal_notes(lit_dir: Path) -> list[dict]:
+    """Detect workspaces where both canonical ``<KEY>.md`` and legacy ``<KEY> - *.md`` exist."""
+    if not lit_dir.exists() or _is_reparse_or_symlink(lit_dir):
+        return []
+    dups: list[dict] = []
+    for domain_dir in sorted(lit_dir.iterdir()):
+        if not domain_dir.is_dir() or _is_reparse_or_symlink(domain_dir):
+            continue
+        try:
+            entries = sorted(domain_dir.iterdir())
+        except OSError:
+            continue
+        for sub in entries:
+            if not sub.is_dir() or _is_reparse_or_symlink(sub) or _SYNC_CONFLICT_RE.search(sub.name):
+                continue
+            parts = sub.name.split(" - ", 1)
+            if len(parts) < 2:
+                continue
+            key = parts[0].strip()
+            if not key or not _KEY_TOKEN_RE.match(key):
+                continue
+            canonical = sub / f"{key}.md"
+            if not canonical.is_file():
+                continue
+            for cand in sorted(sub.glob(f"{key} - *.md")):
+                if cand != canonical and cand.is_file() and not _is_reparse_or_symlink(cand):
+                    dups.append({
+                        "key": key,
+                        "domain": domain_dir.name,
+                        "canonical_note": str(canonical),
+                        "duplicate_note": str(cand),
+                    })
+    return dups
+
+
 def _collect_orphan_candidates(lit_dir: Path, fresh_keys: set[str]) -> list[dict]:
     if not lit_dir.exists() or _is_reparse_or_symlink(lit_dir):
         return []
@@ -126,8 +161,34 @@ def prune_orphan_papers(
             if item.get("zotero_key")
         }
     candidates = _candidates if _candidates is not None else _collect_orphan_candidates(lit_dir, fresh_keys)
-    if not candidates:
-        return {"preview": [], "deleted": [], "counts": {}}
+    duplicate_notes = _collect_duplicate_formal_notes(lit_dir) if _candidates is None else []
+    if not candidates and not duplicate_notes:
+        return {"preview": [], "deleted": [], "counts": {}, "duplicate_notes": []}
+    if not candidates and duplicate_notes:
+        if dry_run:
+            return {"preview": [], "deleted": [], "counts": {"duplicate_notes": len(duplicate_notes)}, "duplicate_notes": duplicate_notes}
+        from paperforge.worker.trash import trash_remove
+
+        removed_dups: list[str] = []
+        for dup in duplicate_notes:
+            try:
+                trash_remove(
+                    Path(dup["duplicate_note"]),
+                    vault=vault,
+                    allowed_root=lit_dir.resolve(),
+                    operation="duplicate_formal_note",
+                    paper_key=dup["key"],
+                )
+                removed_dups.append(dup["duplicate_note"])
+            except Exception as exc:
+                logger.warning("prune: failed to trash duplicate note %s: %s", dup["duplicate_note"], exc)
+        return {
+            "preview": [],
+            "deleted": [],
+            "counts": {"duplicate_notes": len(removed_dups)},
+            "duplicate_notes": duplicate_notes,
+            "removed_duplicate_notes": removed_dups,
+        }
 
     for c in candidates:
         c["ocr_dir"] = _resolve_ocr_dir(vault, c["key"])

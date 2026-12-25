@@ -243,7 +243,37 @@ def run(args: Any) -> int:
             "warnings": list(validation.warnings),
             "migration": validation.migration,
         }
-        result = _ok("config.validate", data)
+        is_invalid = validation.state in ("missing", "invalid", "corrupt") or bool(validation.errors)
+        if is_invalid:
+            err_codes = [
+                str(e.get("code") or e.get("reason") or "invalid")
+                for e in validation.errors
+                if isinstance(e, dict)
+            ]
+            err_msg = (
+                f"config.{validation.state}: " + ", ".join(err_codes)
+                if err_codes
+                else f"config.{validation.state}"
+            )
+            result = PFResult(
+                ok=False,
+                command="config.validate",
+                version=PF_VERSION,
+                data=data,
+                error=PFError(
+                    code=ErrorCode.VALIDATION_ERROR,
+                    message=err_msg,
+                    details=data,
+                    suggestions=(
+                        ["run 'paperforge config init' to initialize paperforge.json"]
+                        if validation.state == "missing"
+                        else ["fix or restore paperforge.json and re-run 'paperforge config validate'"]
+                    ),
+                ),
+            )
+            _print_error(result, args)
+            return 1
+        result = _ok("config.validate", data, warnings=list(validation.warnings))
 
     elif verb == "paths":
         try:
@@ -285,5 +315,19 @@ def run(args: Any) -> int:
         _print_error(result, args)
         return 2
 
-    print(result.to_json() if args.json else (result.error.message if result.error else "ok"))
+    if args.json:
+        print(result.to_json())
+    elif result.error:
+        print(result.error.message)
+    elif verb == "list":
+        for field in (result.data or {}).get("fields", []):
+            print(f"{field['key']} = {field['value']} ({field['source']})")
+    elif verb == "get":
+        field = (result.data or {}).get("field") or {}
+        print(f"{field.get('key', '')} = {field.get('value', '')}")
+    elif verb == "validate":
+        state = (result.data or {}).get("state", "valid")
+        print(f"ok ({state})")
+    else:
+        print("ok")
     return 0

@@ -19,6 +19,11 @@ from paperforge.memory.db import (
     rebuild_fts_indexes,
     safe_delete_body_units_fts,
 )
+from paperforge.memory.org_store import (
+    load_org_project_paths_by_key,
+    org_snapshot_path as _org_snapshot_path,
+    restore_org_from_snapshot_if_empty,
+)
 from paperforge.memory.paper_state import ASSET_FIELDS, ALIAS_TYPES, _paper_state_hash, upsert_paper_state
 from paperforge.memory.schema import (
     CURRENT_SCHEMA_VERSION,
@@ -484,7 +489,7 @@ def _build_from_index_locked(vault: Path, keys: list[str] | None = None, *, bump
         generated_at = envelope.get("generated_at", "")
     canonical_hash = (
         compute_hash(items)
-        if isinstance(items, list) and items and isinstance(items[0], dict)
+        if isinstance(items, list) and (not items or isinstance(items[0], dict))
         else ""
     )
 
@@ -512,6 +517,7 @@ def _build_from_index_locked(vault: Path, keys: list[str] | None = None, *, bump
         # ── 1. Schema migration ──────────────────────────────────────────
         migration_action = migrate_schema(conn, stored_version, CURRENT_SCHEMA_VERSION)
         ensure_schema(conn)
+        restore_org_from_snapshot_if_empty(conn, vault)
         if migration_action in ("none", "additive"):
             check_and_heal_fts(conn)
 
@@ -649,6 +655,10 @@ def _build_from_index_locked(vault: Path, keys: list[str] | None = None, *, bump
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                 ("canonical_index_generated_at", generated_at),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                ("last_full_build_at", now_utc),
             )
 
         logger.info(
@@ -795,6 +805,7 @@ def _full_rebuild(
     project_result = _import_project_log(conn, vault)
     _import_paper_annotations(conn, vault, items, valid_keys)
     _import_paper_memory_cards(conn, vault, items, valid_keys)
+    restore_org_from_snapshot_if_empty(conn, vault)
     conn.execute("DELETE FROM paper_events WHERE event_type = 'correction_note';")
     correction_result = _import_correction_log(conn, vault, valid_keys)
     conn.execute("DELETE FROM paper_events WHERE event_type != 'correction_note';")

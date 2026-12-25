@@ -1987,6 +1987,12 @@ def render_fulltext_markdown(
             "figure_caption",
             "figure_inner_text",
         }
+        if role == "frontmatter_support":
+            from paperforge.worker.ocr_document import is_substantive_body_prose_block
+
+            if is_substantive_body_prose_block(block):
+                role = "body_paragraph"
+
         if role in _SKIPPED_BODY_ROLES:
             bm_start = getattr(document_structure, "spread_start", None) if document_structure else None
             if role == "frontmatter_noise" and block_page is not None and bm_start and block_page >= bm_start:

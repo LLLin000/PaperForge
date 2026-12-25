@@ -28,7 +28,8 @@ class TestObsidianWikilinkForPdf:
         zotero = tmp_path / "zotero_data"
         zotero.mkdir()
         result = obsidian_wikilink_for_pdf("storage:ABCD1234/paper.pdf", vault, zotero)
-        assert result == f"[[{(zotero / 'storage' / 'ABCD1234' / 'paper.pdf').as_posix()}]]"
+        assert result == (zotero / "storage" / "ABCD1234" / "paper.pdf").as_posix()
+        assert not result.startswith("[[")
 
     def test_absolute_windows_path_outside_vault(self, tmp_path: Path) -> None:
         vault = tmp_path / "vault"
@@ -39,8 +40,8 @@ class TestObsidianWikilinkForPdf:
         result = obsidian_wikilink_for_pdf(str(abs_path), vault)
         assert "outside" in result
         assert "file.pdf" in result
-        assert result.startswith("[[")
-        assert result.endswith("]]")
+        assert not result.startswith("[[")
+        assert not result.endswith("]]")
 
     def test_cjk_filename_with_spaces(self, tmp_path: Path) -> None:
         vault = tmp_path / "vault"
@@ -136,11 +137,11 @@ class TestObsidianWikilinkForPath:
         abs_path.parent.mkdir(parents=True)
         abs_path.write_text("content")
         result = obsidian_wikilink_for_path(vault, str(abs_path))
-        assert result == f"[[{abs_path.as_posix()}]]"
+        assert result == abs_path.as_posix()
 
 
 def test_external_linked_pdf_absolute_prefix_resolves_cleanly(tmp_path: Path) -> None:
-    """PF-MIG-005: external linked PDFs with `absolute:` prefix produce clean wikilinks and resolve on disk."""
+    """PF-MIG-005 / PF-P1-14: external linked PDFs with `absolute:` prefix produce plain paths (no phantom [[...]]) and resolve on disk."""
     from paperforge.pdf_resolver import resolve_pdf_path
 
     vault = tmp_path / "vault"
@@ -152,7 +153,8 @@ def test_external_linked_pdf_absolute_prefix_resolves_cleanly(tmp_path: Path) ->
     tagged = f"absolute:{ext_pdf}"
     wikilink = obsidian_wikilink_for_pdf(tagged, vault)
     assert "absolute:" not in wikilink
-    assert wikilink == f"[[{ext_pdf.as_posix()}]]"
+    assert wikilink == ext_pdf.as_posix()
+    assert not wikilink.startswith("[[")
 
     assert Path(resolve_pdf_path(tagged, True, vault)).resolve() == ext_pdf.resolve()
     assert Path(resolve_pdf_path(f"[[{tagged}]]", True, vault)).resolve() == ext_pdf.resolve()

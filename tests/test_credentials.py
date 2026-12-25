@@ -164,7 +164,7 @@ class TestCliContract:
         rc, payload = _run_cli("--vault", "/tmp/v", "auth", "status", "--json")
         assert rc == 0
         kinds = {cred["kind"] for cred in payload["data"]["credentials"]}
-        assert kinds == {"ocr", "embedding"}
+        assert kinds == {"ocr", "embedding", "easyscholar"}
 
     def test_set_via_stdin(self) -> None:
         rc, payload = _run_cli("--vault", "/tmp/v", "auth", "set", "ocr", "--stdin", "--json", stdin="sekrit\n")

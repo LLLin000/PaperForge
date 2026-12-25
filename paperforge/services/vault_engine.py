@@ -264,6 +264,24 @@ def read_vault_manifest(vault: Path) -> dict[str, Any] | None:
     return None
 
 
+def is_vault_manifest_corrupt(vault: Path) -> tuple[bool, Path | None, str]:
+    """Detect when ``vault-manifest.json`` exists on disk but is unreadable/corrupt JSON."""
+    vault_root = Path(vault).expanduser().resolve()
+    for cand in (
+        vault_root / ".paperforge" / VAULT_MANIFEST_FILENAME,
+        vault_manifest_path(vault_root),
+    ):
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    return True, cand, "vault-manifest.json is not a JSON object"
+                return False, cand, ""
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                return True, cand, str(exc)
+    return False, None, ""
+
+
 def write_vault_manifest(
     vault: Path,
     *,

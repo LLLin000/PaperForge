@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import time
 import urllib.parse
@@ -21,15 +22,60 @@ from paperforge.worker.asset_index import read_index
 
 logger = logging.getLogger(__name__)
 
+_NATIVE_PDF_ALIASES = frozenset({"native_pdf", "native", "pdfium", "local_native"})
+
+
+def _resolve_effective_ocr_provider(vault: Path | None = None) -> str:
+    """Resolve effective OCR provider honoring `PAPERFORGE_OCR_PROVIDER` and vault config."""
+    env_raw = str(os.environ.get("PAPERFORGE_OCR_PROVIDER", "") or "").strip().lower()
+    if env_raw in _NATIVE_PDF_ALIASES:
+        return "native_pdf"
+    if env_raw in ("paddleocr", "mineru"):
+        return env_raw
+    if vault is not None:
+        try:
+            vals = load_config(vault).values
+            cv = vals.get("ocr_provider")
+            val = str(cv.value if cv is not None else "").strip().lower()
+            if val in _NATIVE_PDF_ALIASES:
+                return "native_pdf"
+            if val in ("paddleocr", "mineru"):
+                return val
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("ocr_provider config lookup skipped: %s", exc)
+    return "paddleocr"
+
 
 def _is_ocr_configured() -> bool:
-    """Return True when the OCR credential is currently available."""
+    """Return True when offline native_pdf env is active OR OCR credential is available."""
+    if _resolve_effective_ocr_provider(None) == "native_pdf":
+        return True
     return credential_status(CredentialKey("ocr")).state == "available"
+
+
+def _is_embedding_remote(vault: Path) -> bool:
+    """Return True when the configured embedding provider sends text to a remote host."""
+    try:
+        vals = load_config(vault).values
+    except ConfigError:
+        vals = {}
+    provider_cv = vals.get("vector_db_provider_type")
+    provider_type = str(provider_cv.value if provider_cv is not None else "").strip().lower()
+    if provider_type == "onnx_local":
+        return False
+    base_cv = vals.get("vector_db_api_base")
+    base_url = str(base_cv.value if base_cv is not None else "").strip()
+    if base_url:
+        host = (urllib.parse.urlparse(base_url).hostname or "").strip().lower()
+        if host in {"127.0.0.1", "localhost", "::1"}:
+            return False
+    return True
 
 
 def _resolve_provider_labels(vault: Path) -> tuple[str, str]:
     """Return human-readable OCR and Embedding provider/model labels from canonical config."""
-    ocr_label = "PaddleOCR"
+    effective_ocr = _resolve_effective_ocr_provider(vault)
+    ocr_label = "Native PDF (Local)" if effective_ocr == "native_pdf" else "PaddleOCR"
     embed_label = "未配置"
     try:
         vals = load_config(vault).values
@@ -37,12 +83,13 @@ def _resolve_provider_labels(vault: Path) -> tuple[str, str]:
         logger.debug("provider label lookup skipped: %s", exc)
         return ocr_label, embed_label
 
-    ocr_cv = vals.get("paddleocr_job_url")
-    ocr_url = str(ocr_cv.value if ocr_cv is not None else "").strip()
-    if ocr_url:
-        host = urllib.parse.urlparse(ocr_url).hostname or ""
-        if host and "aistudio.baidu.com" not in host:
-            ocr_label = f"PaddleOCR ({host})"
+    if effective_ocr != "native_pdf":
+        ocr_cv = vals.get("paddleocr_job_url")
+        ocr_url = str(ocr_cv.value if ocr_cv is not None else "").strip()
+        if ocr_url:
+            host = urllib.parse.urlparse(ocr_url).hostname or ""
+            if host and "aistudio.baidu.com" not in host:
+                ocr_label = f"PaddleOCR ({host})"
 
     provider_cv = vals.get("vector_db_provider_type")
     provider_type = str(provider_cv.value if provider_cv is not None else "").strip().lower()
@@ -76,16 +123,22 @@ def _resolve_provider_labels(vault: Path) -> tuple[str, str]:
 def _resolve_auth_binding_context(vault: Path) -> dict[str, str]:
     """Return canonical vault, config, endpoint, and model identifiers for plan_token binding."""
     vault_id = "sha256:" + hashlib.sha256(str(vault.resolve()).encode("utf-8")).hexdigest()[:16]
-    ocr_endpoint = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
-    ocr_model = "PaddleOCR-VL-1.6"
+    effective_ocr = _resolve_effective_ocr_provider(vault)
+    if effective_ocr == "native_pdf":
+        ocr_endpoint = "local://native_pdf"
+        ocr_model = "native-pdfium-v1"
+    else:
+        ocr_endpoint = "https://paddleocr.aistudio-app.com/api/v2/ocr/jobs"
+        ocr_model = "PaddleOCR-VL-1.6"
     embed_provider_type = ""
     embed_endpoint = ""
     embed_model = ""
     embed_dims = ""
     try:
         vals = load_config(vault).values
-        ocr_endpoint = str(getattr(vals.get("paddleocr_job_url"), "value", "") or "").strip() or ocr_endpoint
-        ocr_model = str(getattr(vals.get("paddleocr_model"), "value", "") or "").strip() or ocr_model
+        if effective_ocr != "native_pdf":
+            ocr_endpoint = str(getattr(vals.get("paddleocr_job_url"), "value", "") or "").strip() or ocr_endpoint
+            ocr_model = str(getattr(vals.get("paddleocr_model"), "value", "") or "").strip() or ocr_model
         embed_provider_type = str(getattr(vals.get("vector_db_provider_type"), "value", "") or "").strip()
         embed_endpoint = str(getattr(vals.get("vector_db_api_base"), "value", "") or "").strip()
         embed_model = str(getattr(vals.get("vector_db_api_model"), "value", "") or "").strip()
@@ -1245,8 +1298,11 @@ def _plan_index_run_from_items(
     stored_model = str(vec_truth["stored_model"] or "")
     current_model = str(vec_truth["current_model"] or "")
 
-    ocr_configured = _is_ocr_configured()
+    effective_ocr_provider = _resolve_effective_ocr_provider(vault)
+    ocr_configured = (effective_ocr_provider == "native_pdf") or _is_ocr_configured()
     embedding_configured = _is_embedding_configured(vault)
+    ocr_is_remote = effective_ocr_provider != "native_pdf"
+    embed_is_remote = embedding_configured and _is_embedding_remote(vault)
     ocr_provider_label, embedding_provider_label = _resolve_provider_labels(vault)
     auth_ctx = _resolve_auth_binding_context(vault)
     vector_rebuild_required = bool(
@@ -1479,12 +1535,19 @@ def _plan_index_run_from_items(
     target_label = "已索引" if embedding_configured else "已 OCR"
     disclosure_parts: list[str] = []
     if needs_ocr_keys:
-        disclosure_parts.append(
-            f"将上传 {len(needs_ocr_keys)} 篇需解析 PDF（共 {needs_ocr_pages} 页）至 {ocr_provider_label}"
-            + (f"（含 {len(pdf_replaced_keys)} 篇源 PDF 已更新）" if pdf_replaced_keys else "")
-            + (f"；已有 OCR 产物的 {len(skip_ocr_keys)} 篇将跳过 OCR 计费" if skip_ocr_keys else "")
-            + "。"
-        )
+        if ocr_is_remote:
+            disclosure_parts.append(
+                f"将上传 {len(needs_ocr_keys)} 篇需解析 PDF（共 {needs_ocr_pages} 页）至 {ocr_provider_label}"
+                + (f"（含 {len(pdf_replaced_keys)} 篇源 PDF 已更新）" if pdf_replaced_keys else "")
+                + (f"；已有 OCR 产物的 {len(skip_ocr_keys)} 篇将跳过 OCR 计费" if skip_ocr_keys else "")
+                + "。"
+            )
+        else:
+            disclosure_parts.append(
+                f"将本地离线解析 {len(needs_ocr_keys)} 篇 PDF（共 {needs_ocr_pages} 页，{ocr_provider_label}，0 云端上传）"
+                + (f"（含 {len(pdf_replaced_keys)} 篇源 PDF 已更新）" if pdf_replaced_keys else "")
+                + "。"
+            )
     else:
         disclosure_parts.append("本次无需上传 PDF 至 OCR 服务商，仅执行本地结构化/向量增量补齐。")
     if needs_derived_rebuild_keys:
@@ -1492,7 +1555,10 @@ def _plan_index_run_from_items(
             f"其中 {len(needs_derived_rebuild_keys)} 篇保留完整原始 OCR 数据，将本地免费重建派生结构（0 OCR 费用）。"
         )
     if needs_embed_keys and embedding_configured:
-        disclosure_parts.append(f"文本单元将发送至语义服务「{embedding_provider_label}」生成向量。")
+        if embed_is_remote:
+            disclosure_parts.append(f"文本单元将发送至语义服务「{embedding_provider_label}」生成向量。")
+        else:
+            disclosure_parts.append(f"文本单元将在本地使用「{embedding_provider_label}」生成向量（0 云端上传）。")
     if vector_rebuild_required:
         disclosure_parts.append(
             f"检测到向量模型变化（{stored_model or '?'} → {current_model or '?'}），"
@@ -1522,9 +1588,12 @@ def _plan_index_run_from_items(
         "pdf_file_missing_keys": pdf_file_missing_keys,
         "no_embeddable_keys": no_embeddable_keys,
         "needs_ocr_pages": needs_ocr_pages,
+        "ocr_provider": effective_ocr_provider,
         "ocr_configured": ocr_configured,
         "embedding_configured": embedding_configured,
-        "requires_remote_upload": bool(needs_ocr_keys or (needs_embed_keys and embedding_configured)),
+        "requires_remote_upload": bool(
+            (needs_ocr_keys and ocr_is_remote) or (needs_embed_keys and embed_is_remote)
+        ),
         "ocr_provider_label": ocr_provider_label,
         "ocr_endpoint": auth_ctx["ocr_endpoint"],
         "ocr_model": auth_ctx["ocr_model"],
@@ -1864,8 +1933,22 @@ def _settle_final_statuses(
             outcomes_by_key[key] = "blocked"
             final_status_by_key[key] = "no_pdf"
         elif key in ocr_failed or key in der_fail_set or key in mem_failed:
-            outcomes_by_key[key] = "failed"
-            final_status_by_key[key] = "needs_repair"
+            # Do NOT flip a paper to `needs_repair` when PaddleOCR failed solely due to
+            # an authentication error (HTTP 401/403 invalid API token) with no corrupt artifacts.
+            _auth_only_fail = False
+            if key in ocr_failed and key not in der_fail_set and key not in mem_failed:
+                _meta_ok, _meta_dict = _read_ocr_meta_dict(ocr_root / key)
+                if _meta_ok and isinstance(_meta_dict, dict):
+                    _err_stage = str(_meta_dict.get("error_stage") or "").strip().lower()
+                    _http_st = _meta_dict.get("provider_error_status")
+                    if _err_stage == "auth" or _http_st in (401, 403):
+                        _auth_only_fail = True
+            if _auth_only_fail:
+                outcomes_by_key[key] = "blocked"
+                final_status_by_key[key] = paper["current_status"]
+            else:
+                outcomes_by_key[key] = "failed"
+                final_status_by_key[key] = "needs_repair"
         elif _is_no_embeddable_content(
             ocr_usable=bool(has_ocr_now),
             expected_total=expected_total_real,

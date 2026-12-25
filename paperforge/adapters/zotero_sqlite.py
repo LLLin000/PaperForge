@@ -832,18 +832,46 @@ def build_bbt_export_documents_from_sqlite(
 
     def _serialize_collections(cids: list[int], allowed_item_ids: set[int]) -> dict:
         cid_set = set(cids)
+        # Include ancestor collection nodes (with empty items) so build_collection_lookup
+        # always resolves the full hierarchical path (e.g. "骨科/电刺激软骨修复综述/1")
+        # even when only a nested sub-collection is selected.
+        all_cids: set[int] = set(cid_set)
+        for cid in list(cid_set):
+            pid = cols_by_id[cid]["parent_id"]
+            seen_anc: set[int] = {cid}
+            while pid and pid in cols_by_id and pid not in seen_anc:
+                seen_anc.add(pid)
+                all_cids.add(pid)
+                pid = cols_by_id[pid]["parent_id"]
         out: dict[str, dict] = {}
-        for cid in cids:
+        for cid in sorted(all_cids):
             node = cols_by_id[cid]
             pid = node["parent_id"]
-            parent_key = cols_by_id[pid]["key"] if pid and pid in cid_set else ""
+            parent_key = cols_by_id[pid]["key"] if pid and pid in all_cids else ""
+            items_list = (
+                [iid for iid in col_items_by_cid.get(cid, []) if iid in allowed_item_ids]
+                if cid in cid_set
+                else []
+            )
             out[node["key"]] = {
                 "key": node["key"],
                 "name": node["name"],
                 "parent": parent_key,
-                "items": [iid for iid in col_items_by_cid.get(cid, []) if iid in allowed_item_ids],
+                "items": items_list,
             }
         return out
+
+    def _top_ancestor_cid(cid: int) -> int:
+        cur = cid
+        seen_anc: set[int] = set()
+        while cur in cols_by_id and cur not in seen_anc:
+            seen_anc.add(cur)
+            pid = cols_by_id[cur]["parent_id"]
+            if pid and pid in cols_by_id:
+                cur = pid
+            else:
+                break
+        return cur
 
     def _collection_full_path(cid: int, seen: set[int] | None = None) -> str:
         seen = seen or set()
@@ -899,17 +927,27 @@ def build_bbt_export_documents_from_sqlite(
         if resolved_root_cids:
             used_names: set[str] = set()
             assigned_iids: set[int] = set()
+            # Group selected collections by their top-level ancestor collection so
+            # nested selections (e.g. "骨科/电刺激软骨修复综述/1") share the canonical
+            # root domain ("骨科") — matching Rust native sync's resolve_domain().
+            grouped_by_top: dict[int, list[int]] = {}
             for root_cid in resolved_root_cids:
-                cids = _descendant_cids(root_cid)
+                top_cid = _top_ancestor_cid(root_cid)
+                grouped_by_top.setdefault(top_cid, []).append(root_cid)
+            for top_cid, group_roots in grouped_by_top.items():
+                cids_set: set[int] = set()
+                for rc in group_roots:
+                    cids_set.update(_descendant_cids(rc))
+                cids = sorted(cids_set)
                 col_keys_in_slice = {cols_by_id[cid]["key"] for cid in cids}
                 iids_set: set[int] = set()
                 for cid in cids:
                     iids_set.update(col_items_by_cid.get(cid, []))
                 iids = sorted(iid for iid in iids_set if iid in docs_by_id)
                 assigned_iids.update(iids)
-                dom_name = _safe_domain_filename(cols_by_id[root_cid]["name"])
+                dom_name = _safe_domain_filename(cols_by_id[top_cid]["name"])
                 if dom_name in used_names:
-                    dom_name = f"{dom_name}_{cols_by_id[root_cid]['key']}"
+                    dom_name = f"{dom_name}_{cols_by_id[top_cid]['key']}"
                 used_names.add(dom_name)
                 docs_out[dom_name] = {
                     "__managed_by": "zotero_sqlite",

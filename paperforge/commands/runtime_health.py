@@ -21,16 +21,33 @@ def _normalize_health_for_cli(vault: Path, health: dict) -> dict:
     capabilities = health.get("capabilities", {})
 
     # Replace bash-only mkdir -p repair suggestion with cross-platform CLI command.
+    paths = paperforge_paths(vault)
+    pf_root = Path(paths.get("paperforge", fallback_paperforge_dir(vault)))
+    logs_dir = pf_root / "logs"
+
     read_layer = layers.get("read")
-    if isinstance(read_layer, dict) and "mkdir -p" in str(read_layer.get("repair_command") or ""):
-        read_layer["repair_command"] = "paperforge sync"
-        read_layer["next_action"] = "Run paperforge sync to initialize logs directory"
+    if isinstance(read_layer, dict):
+        if "mkdir -p" in str(read_layer.get("repair_command") or ""):
+            read_layer["repair_command"] = "paperforge sync"
+            read_layer["next_action"] = "Run paperforge sync to initialize logs directory"
+        # CN-10: Missing logs/ on a writable vault is not a degraded read layer
+        # when no reading/project logs have been written yet.
+        if (
+            read_layer.get("status") == "degraded"
+            and not logs_dir.exists()
+            and probe_writable(pf_root if pf_root.is_dir() else Path(vault))
+            and "logs" in str(read_layer.get("next_action") or "").lower()
+        ):
+            layers["read"] = {
+                "status": "ok",
+                "evidence": [f"No logs yet; parent directory writable ({pf_root})"],
+                "next_action": "",
+                "repair_command": "",
+            }
+            summary["safe_read"] = True
 
     write_layer = layers.get("write")
     if isinstance(write_layer, dict) and write_layer.get("status") == "blocked":
-        paths = paperforge_paths(vault)
-        pf_root = Path(paths.get("paperforge", fallback_paperforge_dir(vault)))
-        logs_dir = pf_root / "logs"
         if not logs_dir.exists():
             parent = pf_root if pf_root.is_dir() else Path(vault)
             if probe_writable(parent):
@@ -43,24 +60,20 @@ def _normalize_health_for_cli(vault: Path, health: dict) -> dict:
                 summary["safe_write"] = True
                 capabilities["reading_log_write"] = True
                 capabilities["project_log_write"] = True
-                # Re-derive overall summary status/reason without the false write-blocked signal.
-                reasons = [
-                    r
-                    for r in str(summary.get("reason") or "").split("; ")
-                    if r and r not in ("Write layer degraded", "Read and write both blocked", "All systems operational")
-                ]
-                boot_s = layers.get("bootstrap", {}).get("status", "ok")
-                read_s = layers.get("read", {}).get("status", "ok")
-                idx_s = layers.get("index", {}).get("status", "ok")
-                vec_s = layers.get("vector", {}).get("status", "ok")
-                if boot_s == "blocked":
-                    summary["status"] = "blocked"
-                elif any(s in ("degraded", "blocked") for s in (read_s, idx_s, vec_s)):
-                    summary["status"] = "degraded"
-                else:
-                    summary["status"] = "ok"
-                    reasons = ["All systems operational"]
-                summary["reason"] = "; ".join(reasons)
+
+    # Re-derive overall summary status/reason after normalizing read/write layers.
+    boot_s = layers.get("bootstrap", {}).get("status", "ok")
+    read_s = layers.get("read", {}).get("status", "ok")
+    write_s = layers.get("write", {}).get("status", "ok")
+    idx_s = layers.get("index", {}).get("status", "ok")
+    vec_s = layers.get("vector", {}).get("status", "ok")
+    if boot_s == "blocked" or write_s == "blocked":
+        summary["status"] = "blocked"
+    elif any(s in ("degraded", "blocked") for s in (read_s, write_s, idx_s, vec_s)):
+        summary["status"] = "degraded"
+    else:
+        summary["status"] = "ok"
+        summary["reason"] = "All systems operational"
 
     return health
 

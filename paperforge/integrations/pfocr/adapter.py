@@ -278,6 +278,8 @@ def _replace_directory_clean(src: Path, dst: Path) -> None:
 
 
 def _sync_structured_blocks(src_path: Path, dst_path: Path, key: str) -> list[dict[str, Any]]:
+    from paperforge.worker.ocr_document import is_substantive_body_prose_block
+
     rows: list[dict[str, Any]] = []
     if src_path.is_file():
         for line in src_path.read_text(encoding="utf-8").splitlines():
@@ -287,10 +289,77 @@ def _sync_structured_blocks(src_path: Path, dst_path: Path, key: str) -> list[di
             row = json.loads(line)
             if isinstance(row, dict):
                 row["paper_id"] = key
+                # PF-P1-17: rescue substantive academic body prose misclassified as
+                # frontmatter_support (e.g. narrow 2-col Page-1 intro continuation).
+                if str(row.get("role") or "").strip().lower() == "frontmatter_support" and is_substantive_body_prose_block(row):
+                    row["role"] = "body_paragraph"
+                    row["zone"] = "BODY"
+                    row["render_default"] = True
+                    row["index_default"] = True
+                    row["role_source"] = "body_prose_rescue_guard"
+                    row["_rescued_from_frontmatter_support"] = True
                 rows.append(row)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     write_structured_blocks_jsonl(dst_path, rows)
     return rows
+
+
+def _recover_rescued_body_blocks_in_markdown(
+    fulltext_md: str,
+    structured_rows: list[dict[str, Any]],
+) -> str:
+    """Splice any rescued body-prose blocks that were dropped by upstream markdown projection."""
+    import re as _re
+
+    if not fulltext_md or not structured_rows:
+        return fulltext_md
+    rescued = [r for r in structured_rows if r.get("_rescued_from_frontmatter_support")]
+    if not rescued:
+        return fulltext_md
+
+    def _norm(s: str) -> str:
+        return _re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", s.lower()).strip()
+
+    md_norm = _norm(fulltext_md)
+    updated = fulltext_md
+    for blk in rescued:
+        txt = str(blk.get("text") or "").strip()
+        if not txt:
+            continue
+        words = _norm(txt).split()
+        if len(words) >= 8 and " ".join(words[:8]) in md_norm:
+            continue
+        page = int(blk.get("page") or 0)
+        raw_ord = blk.get("raw_order")
+        # Find preceding block on the same page by raw_order to anchor splice position
+        anchor_text = ""
+        if raw_ord is not None:
+            same_page = [
+                r
+                for r in structured_rows
+                if int(r.get("page") or 0) == page
+                and r.get("raw_order") is not None
+                and int(r.get("raw_order")) < int(raw_ord)
+                and str(r.get("role") or "") in {"body_paragraph", "section_heading", "subsection_heading"}
+                and str(r.get("text") or "").strip()
+            ]
+            if same_page:
+                prev_blk = max(same_page, key=lambda r: int(r.get("raw_order") or 0))
+                anchor_text = str(prev_blk.get("text") or "").strip()
+
+        inserted = False
+        if anchor_text:
+            tail = anchor_text[-48:].strip()
+            pos = updated.find(tail)
+            if pos >= 0:
+                end_pos = pos + len(tail)
+                joiner = " " if (txt[0].islower() and not tail.endswith((".", "!", "?"))) else "\n\n"
+                updated = updated[:end_pos] + joiner + txt + updated[end_pos:]
+                inserted = True
+        if not inserted:
+            updated = updated.rstrip() + "\n\n" + txt + "\n"
+        md_norm = _norm(updated)
+    return updated
 
 
 def _sync_role_index(src_path: Path, dst_path: Path, key: str) -> None:
@@ -321,6 +390,9 @@ def _sync_health_report(
     dst_path: Path,
     key: str,
     degradations: tuple[str, ...],
+    *,
+    structured_rows: list[dict[str, Any]] | None = None,
+    rendered_markdown: str = "",
 ) -> dict[str, Any]:
     report = read_json(src_path) if src_path.is_file() else {}
     if not isinstance(report, dict):
@@ -332,6 +404,48 @@ def _sync_health_report(
             if str(d).strip()
         )
     )
+    # PF-P1-17: Audit projected fulltext.md against substantive structured body blocks
+    # so silent body drops never pass with overall="green" and rendered_text_gap_count=0.
+    if rendered_markdown and structured_rows:
+        from paperforge.worker.ocr_health import audit_dropped_body_blocks
+
+        body_gap = audit_dropped_body_blocks(
+            rendered_markdown=rendered_markdown,
+            structured_blocks=structured_rows,
+        )
+        if body_gap["rendered_text_gap_count"] > 0:
+            prev_gap = int(report.get("rendered_text_gap_count") or 0)
+            new_gap = prev_gap + int(body_gap["rendered_text_gap_count"])
+            report["rendered_text_gap_count"] = new_gap
+            prev_ex = list(report.get("rendered_text_gap_examples") or [])
+            report["rendered_text_gap_examples"] = list(
+                dict.fromkeys([*prev_ex, *body_gap["rendered_text_gap_examples"]])
+            )[:5]
+            reason = f"rendered text gaps ({new_gap} segments missing from fulltext)"
+            if reason not in merged_degs:
+                merged_degs.append(reason)
+            if report.get("overall") == "green":
+                report["overall"] = "yellow" if new_gap == 1 else "red"
+
+    # PI-12c: Do not emit bogus `no_numbered_figures` when matched figures exist.
+    matched_figs = int(
+        report.get("matched_figure_count_v2")
+        or report.get("grouped_figure_match_count")
+        or report.get("figure_asset_count")
+        or 0
+    )
+    if matched_figs > 0 and isinstance(report.get("status_reasons"), list):
+        report["status_reasons"] = [
+            (
+                {"scope": "figure", "reason": f"figure_accounting_ok:{matched_figs}/{matched_figs}"}
+                if isinstance(sr, dict)
+                and sr.get("scope") == "figure"
+                and sr.get("reason") == "no_numbered_figures"
+                else sr
+            )
+            for sr in report["status_reasons"]
+        ]
+
     report["degradations"] = merged_degs
     report["degraded_reasons"] = list(merged_degs)
     report.setdefault("doc_id", key)
@@ -465,6 +579,7 @@ def _project_bundle_to_paperforge_dir(
 
         fulltext_src = stage_dir / "fulltext.md"
         fulltext_md = fulltext_src.read_text(encoding="utf-8") if fulltext_src.is_file() else ""
+        fulltext_md = _recover_rescued_body_blocks_in_markdown(fulltext_md, structured_rows)
         (mirror / "fulltext.md").write_text(fulltext_md, encoding="utf-8")
         if not preserve_user_fulltext:
             _queue(mirror / "fulltext.md", ocr_root / "fulltext.md")
@@ -481,6 +596,8 @@ def _project_bundle_to_paperforge_dir(
             health_dir / "ocr_health.json",
             key,
             bundle_result.degradations,
+            structured_rows=structured_rows,
+            rendered_markdown=fulltext_md,
         )
         decisions_src = stage_dir / "derived" / "decisions.jsonl"
         decisions_text = decisions_src.read_text(encoding="utf-8") if decisions_src.is_file() else ""

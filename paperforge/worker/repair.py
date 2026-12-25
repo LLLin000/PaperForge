@@ -232,6 +232,36 @@ def repair_pdf_paths(
     return fixed
 
 
+def _detect_duplicate_formal_notes(paths: dict[str, Path]) -> list[dict]:
+    """Detect workspaces containing both canonical ``<KEY>.md`` and legacy ``<KEY> - *.md``."""
+    lit_root = paths.get("literature")
+    if not lit_root or not lit_root.exists():
+        return []
+    duplicates: list[dict] = []
+    for domain_dir in sorted(lit_root.iterdir()):
+        if not domain_dir.is_dir():
+            continue
+        for ws_dir in sorted(domain_dir.iterdir()):
+            if not ws_dir.is_dir() or " - " not in ws_dir.name:
+                continue
+            key = ws_dir.name.split(" - ", 1)[0].strip()
+            if not key:
+                continue
+            canonical = ws_dir / f"{key}.md"
+            if not canonical.is_file():
+                continue
+            for cand in sorted(ws_dir.glob(f"{key} - *.md")):
+                if cand == canonical or not cand.is_file():
+                    continue
+                duplicates.append({
+                    "zotero_key": key,
+                    "domain": domain_dir.name,
+                    "canonical_note": str(canonical),
+                    "duplicate_note": str(cand),
+                })
+    return duplicates
+
+
 def run_repair(vault: Path, paths: dict, verbose: bool = False, fix: bool = False, fix_paths: bool = False) -> dict:
     """Scan all domains for three-way state divergence and optionally repair.
 
@@ -243,7 +273,7 @@ def run_repair(vault: Path, paths: dict, verbose: bool = False, fix: bool = Fals
     Returns:
         dict with scanned, divergent, fixed, errors counts
     """
-    result = {"scanned": 0, "divergent": [], "fixed": 0, "errors": [], "rebuilt": 0}
+    result = {"scanned": 0, "divergent": [], "fixed": 0, "errors": [], "rebuilt": 0, "duplicate_notes": []}
     index_ocr_by_key = _load_index_ocr_status_map(paths["index"])
     record_paths = [
         p
@@ -379,6 +409,31 @@ def run_repair(vault: Path, paths: dict, verbose: bool = False, fix: bool = Fals
                             result["fixed"] += 1
                         else:
                             logger.warning("Failed to update index entry for %s via shared refresh", zotero_key)
+    # Duplicate formal note detection (PF-P0-02: <KEY>.md + <KEY> - <Title>.md in same workspace)
+    dup_notes = _detect_duplicate_formal_notes(paths)
+    result["duplicate_notes"] = dup_notes
+    if dup_notes:
+        for dup in dup_notes:
+            result["divergent"].append({
+                "zotero_key": dup["zotero_key"],
+                "domain": dup["domain"],
+                "reason": f"duplicate formal note: {Path(dup['duplicate_note']).name}",
+            })
+            if fix:
+                from paperforge.worker.trash import trash_remove
+
+                try:
+                    trash_remove(
+                        Path(dup["duplicate_note"]),
+                        vault=vault,
+                        allowed_root=paths["literature"],
+                        operation="duplicate_formal_note",
+                        paper_key=dup["zotero_key"],
+                    )
+                    result["fixed"] += 1
+                except Exception as exc:
+                    result["errors"].append({"file": dup["duplicate_note"], "error": str(exc)})
+
     # Path error detection and repair
     path_errors = _detect_path_errors(paths, verbose)
     if path_errors["total"] > 0:

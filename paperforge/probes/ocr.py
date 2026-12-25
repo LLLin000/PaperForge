@@ -48,25 +48,36 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
     #    #161: local materialization defects outrank credential readiness) ──
     notices: list[dict[str, Any]] = []
     provider_reachable = True
+    provider_error = ""
     try:
-        from paperforge.config import paperforge_paths
+        from paperforge.config import ConfigError, load_vault_config, paperforge_paths
         from paperforge.ocr_diagnostics import ocr_doctor
+
+        try:
+            ocr_cfg: dict[str, Any] = load_vault_config(vault)
+        except ConfigError:
+            ocr_cfg = dict(data)
+            vc = data.get("vault_config")
+            if isinstance(vc, dict):
+                ocr_cfg.update(vc)
 
         ocr_cache_path: Path | None = None
         pf_dir = paperforge_paths(vault).get("paperforge")
         if pf_dir is not None and pf_dir.exists():
             ocr_cache_path = pf_dir / "state" / "ocr-doctor-cache.json"
         try:
-            diag = ocr_doctor(config=None, live=False, cache_path=ocr_cache_path)
+            diag = ocr_doctor(config=ocr_cfg, live=False, cache_path=ocr_cache_path)
         except TypeError:
-            diag = ocr_doctor(config=None, live=False)
-        provider_reachable = diag.get("passed", False)
+            diag = ocr_doctor(config=ocr_cfg, live=False)
+        provider_reachable = bool(diag.get("passed", False))
         if not provider_reachable:
+            provider_error = str(diag.get("error", "unknown error") or "unknown error")
             notices.append({"level": "warning",
-                            "message": f"PaddleOCR API unreachable: {diag.get('error', 'unknown error')}"})
+                            "message": f"PaddleOCR API unreachable: {provider_error}"})
     except Exception:
         provider_reachable = False
-        notices.append({"level": "warning", "message": "PaddleOCR API diagnostics unavailable"})
+        provider_error = "PaddleOCR API diagnostics unavailable"
+        notices.append({"level": "warning", "message": provider_error})
 
     # ── Canonical maintenance rows ──
     try:
@@ -326,15 +337,29 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
         notices=notices, ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
 
     if _n_pending or (pending_rows and (_n_nopdf or _n_pdf_missing)):
-        # NOT a defect: a library where some papers have not been processed
-        # yet is normal and the processed papers are fully searchable.  The
-        # module reports ready with an informational notice; the module
-        # detail offers "Run OCR" as an ordinary action.
+        # NOT a defect when provider is reachable: a library where some papers have not
+        # been processed yet is normal. However, if provider auth/reachability failed
+        # (e.g. HTTP 401 or unreachable custom URL), NEVER report fake-ready!
         _unprocessed = pending_rows or _n_pending
         _pending_notice = (
             f"{_unprocessed} of {_ocr_counts['with_pdf']} papers have no OCR output yet "
             "— run OCR when you want them processed"
         )
+        if not provider_reachable:
+            return _wrap(module="ocr", capability_state="limited", severity="warning",
+            reason_code="ocr.api_unreachable",
+            reason_text=(
+                f"PaddleOCR API is unreachable ({provider_error or 'auth/network failure'}) "
+                f"— {_unprocessed} pending paper(s) cannot run OCR until fixed."
+            ),
+            user_state=USER_STATE_ACTION_REQUIRED, capability_kind=CAPABILITY_OPTIONAL,
+            action_primary=build_action_primary(
+                action_id="ocr.diagnose",
+                verb="investigate", label="Run diagnostics",
+            ),
+            activity_state=act_state, activity_label=act_label, activity_progress=act_progress,
+            notices=notices + [{"level": "info", "message": _pending_notice}],
+            ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
         return _wrap(module="ocr", capability_state="ready", severity="ok",
         reason_code="ocr.pending",
         reason_text=_pending_notice,
@@ -444,6 +469,21 @@ def _probe_ocr_impl(vault: Path, lineage: dict[str, Any] | None = None) -> dict[
             f"{pending_rows} of {_ocr_counts['with_pdf']} papers have no OCR output yet "
             "— run OCR when you want them processed"
         )
+        if not provider_reachable:
+            return _wrap(module="ocr", capability_state="limited", severity="warning",
+            reason_code="ocr.api_unreachable",
+            reason_text=(
+                f"PaddleOCR API is unreachable ({provider_error or 'auth/network failure'}) "
+                f"— {pending_rows} pending paper(s) cannot run OCR until fixed."
+            ),
+            user_state=USER_STATE_ACTION_REQUIRED, capability_kind=CAPABILITY_OPTIONAL,
+            action_primary=build_action_primary(
+                action_id="ocr.diagnose",
+                verb="investigate", label="Run diagnostics",
+            ),
+            activity_state=act_state, activity_label=act_label, activity_progress=act_progress,
+            notices=notices + [{"level": "info", "message": _fallback_notice}],
+            ttl_seconds=TTL_OCR, pipeline_version=OCR_PIPELINE_VERSION)
         return _wrap(module="ocr", capability_state="ready", severity="ok",
         reason_code="ocr.pending",
         reason_text=_fallback_notice,

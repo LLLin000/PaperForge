@@ -4,10 +4,11 @@ import re
 import sqlite3
 
 _RE_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
-# Preserve hyphenated/dotted/slashed biomedical terms intact (PD-1, COVID-19, IL-6, SARS-CoV-2, T2-weighted)
-# and keep contiguous CJK runs together so they are not split into stray ASCII digits.
+# Preserve hyphenated/dotted/slashed/underscored biomedical & token terms intact
+# (PD-1, COVID-19, IL-6, SARS-CoV-2, T2-weighted, QA_UNIQUE_TOKEN) and keep
+# contiguous CJK runs together so they are not split into stray ASCII digits.
 _RE_BIO_TOKEN = re.compile(
-    r"[A-Za-z0-9]+(?:[-./+][A-Za-z0-9]+)*|[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+"
+    r"[A-Za-z0-9]+(?:[-./+_][A-Za-z0-9]+)*|[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+"
 )
 
 
@@ -101,29 +102,31 @@ def search_papers(conn: sqlite3.Connection, query: str, limit: int = 20,
     # query on "MRI" would return English-only hits and silently drop "肝细胞癌".
     # Run CJK-aware multi-token matching first (AND across all EN+CJK tokens, then
     # trigram/bigram CJK fallback), preserving both EN and CJK constraints!
+    base_hits: list[dict] = []
     if has_cjk(query):
-        hits = _like_query(conn, query, filter_clause, filter_params, limit)
-        if hits:
-            return hits
+        base_hits = _like_query(conn, query, filter_clause, filter_params, limit)
 
-    # Level 1: Safe phrase-quoted AND FTS5 (preserves hyphenated terms like "PD-1", "COVID-19")
-    and_query = tokenize_for_fts(query, operator="AND")
-    if and_query:
-        try:
-            hits = _fts_query(conn, and_query, filter_clause, filter_params, limit)
-            if hits:
-                return hits
-        except sqlite3.OperationalError:
-            pass
+    if not base_hits:
+        # Level 1: Safe phrase-quoted AND FTS5 (preserves hyphenated terms like "PD-1", "COVID-19")
+        and_query = tokenize_for_fts(query, operator="AND")
+        if and_query:
+            try:
+                base_hits = _fts_query(conn, and_query, filter_clause, filter_params, limit)
+            except sqlite3.OperationalError:
+                base_hits = []
 
-    # Level 2: Raw FTS5 (supports explicit user operators like prefix* or NEAR when safe)
-    if query.strip() and not has_cjk(query) and "-" not in query:
+    if not base_hits and query.strip() and not has_cjk(query) and "-" not in query and "_" not in query:
+        # Level 2: Raw FTS5 (supports explicit user operators like prefix* or NEAR when safe)
         try:
-            hits = _fts_query(conn, query, filter_clause, filter_params, limit)
-            if hits:
-                return hits
+            base_hits = _fts_query(conn, query, filter_clause, filter_params, limit)
         except sqlite3.OperationalError:
-            pass
+            base_hits = []
+
+    # PF-P1-16: Also search Research Memory Cards, PDF Annotations, and Reading Log
+    # BEFORE falling back to noisy Level-3 OR so exact user-note terms rank cleanly!
+    note_hits = _search_notes_and_memory(conn, query, filter_clause, filter_params, limit)
+    if base_hits or note_hits:
+        return _merge_unique_hits(base_hits, note_hits, limit)
 
     # Level 3: Safe phrase-quoted OR FTS5 (only for multi-token non-CJK queries)
     tokens = extract_biomedical_tokens(query)
@@ -138,6 +141,112 @@ def search_papers(conn: sqlite3.Connection, query: str, limit: int = 20,
 
     # Level 4: LIKE fallback (handles CJK substrings, trigram/bigram partial CJK, and FTS 0-hit queries)
     return _like_query(conn, query, filter_clause, filter_params, limit)
+
+
+def _merge_unique_hits(primary: list[dict], secondary: list[dict], limit: int) -> list[dict]:
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for row in primary:
+        key = str(row.get("zotero_key") or "")
+        if key and key not in seen:
+            seen.add(key)
+            merged.append(row)
+    for row in secondary:
+        if len(merged) >= limit:
+            break
+        key = str(row.get("zotero_key") or "")
+        if key and key not in seen:
+            seen.add(key)
+            merged.append(row)
+    return merged[:limit]
+
+
+def _search_notes_and_memory(
+    conn: sqlite3.Connection,
+    query: str,
+    filter_clause: str,
+    filter_params: list,
+    limit: int,
+) -> list[dict]:
+    """Search paper_memory_cards, paper_annotations, and reading_log for all query tokens."""
+    tokens = extract_biomedical_tokens(query)
+    if not tokens:
+        cleaned = (query or "").strip()
+        tokens = [cleaned] if cleaned else []
+    if not tokens:
+        return []
+
+    try:
+        tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+    except sqlite3.Error:
+        return []
+
+    subqueries: list[tuple[str, list[str]]] = []
+
+    def _and_clause(cols: list[str]) -> tuple[str, list[str]]:
+        groups: list[str] = []
+        params: list[str] = []
+        for tok in tokens:
+            pat = f"%{_escape_like(tok)}%"
+            per_col = [f"LOWER(COALESCE({c}, '')) LIKE LOWER(?) ESCAPE '\\'" for c in cols]
+            params.extend([pat] * len(cols))
+            groups.append("(" + " OR ".join(per_col) + ")")
+        return "(" + " AND ".join(groups) + ")", params
+
+    if "paper_memory_cards" in tables:
+        mc_where, mc_params = _and_clause(["mc.content", "mc.facet"])
+        subqueries.append(
+            (
+                f"EXISTS (SELECT 1 FROM paper_memory_cards mc WHERE mc.zotero_key = p.zotero_key AND {mc_where})",
+                mc_params,
+            )
+        )
+    if "paper_annotations" in tables:
+        ann_where, ann_params = _and_clause(["pa.exact_text", "pa.comment", "pa.tags_json", "pa.section_path"])
+        subqueries.append(
+            (
+                f"EXISTS (SELECT 1 FROM paper_annotations pa WHERE pa.paper_id = p.zotero_key AND {ann_where})",
+                ann_params,
+            )
+        )
+    if "reading_log" in tables:
+        rl_where, rl_params = _and_clause(["rl.excerpt", "rl.note", "rl.usage", "rl.context", "rl.section", "rl.tags_json"])
+        subqueries.append(
+            (
+                f"EXISTS (SELECT 1 FROM reading_log rl WHERE rl.paper_id = p.zotero_key AND {rl_where})",
+                rl_params,
+            )
+        )
+
+    if not subqueries:
+        return []
+
+    combined_where = "(" + " OR ".join(sq for sq, _ in subqueries) + ")"
+    combined_params: list = []
+    for _, p_list in subqueries:
+        combined_params.extend(p_list)
+
+    sql = f"""
+        SELECT p.zotero_key, p.citation_key, p.title, p.year, p.doi,
+               p.first_author, p.journal, p.domain, p.lifecycle,
+               p.ocr_status, p.deep_reading_status, p.next_step,
+               substr(p.abstract, 1, 300) as abstract,
+               (SELECT COUNT(*) FROM body_units b WHERE b.paper_id = p.zotero_key AND b.indexable = 1) as body_units_count,
+               0 as rank
+        FROM papers p
+        WHERE {combined_where}{filter_clause}
+        ORDER BY p.year DESC
+        LIMIT ?
+    """
+    try:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(sql, combined_params + filter_params + [limit]).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.Error:
+        return []
 
 
 def _fts_query(conn, query, filter_clause, filter_params, limit):

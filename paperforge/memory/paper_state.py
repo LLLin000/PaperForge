@@ -115,7 +115,14 @@ def upsert_paper_state(
         path_val = row_entry.get(entry_field, "")
         if not path_val:
             continue
-        rel_path = str(path_val).replace("\\", "/")
+        raw_str = str(path_val).strip()
+        if raw_str.startswith("[[") and raw_str.endswith("]]"):
+            raw_str = raw_str[2:-2].strip()
+        if "|" in raw_str and str(path_val).strip().startswith("[["):
+            raw_str = raw_str.split("|", 1)[0].strip()
+        if not raw_str:
+            continue
+        rel_path = raw_str.replace("\\", "/")
         abs_path = vault / rel_path if not Path(rel_path).is_absolute() else Path(rel_path)
         exists = 1 if abs_path.exists() else 0
         if asset_type == "deep_reading" and abs_path.exists():

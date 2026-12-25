@@ -6,6 +6,10 @@ import re
 import sqlite3
 from pathlib import Path
 
+from paperforge.embedding.builder import (
+    METADATA_ABSTRACT_SOURCE_KIND,
+    is_metadata_abstract_unit_id,
+)
 from paperforge.embedding.providers import resolve_embedding_provider
 from paperforge.embedding.providers.openai_compatible import OpenAICompatibleProvider
 from paperforge.embedding.vectors import (
@@ -113,6 +117,20 @@ def enrich_retrieval_hit(conn, *, paper_id: str, source_kind: str, unit_id: str)
     Used by both merge_retrieve() and hybrid_search().
     """
     enrichment: dict = {"structure_resolved": False}
+    if is_metadata_abstract_unit_id(unit_id):
+        enrichment["node_id"] = ""
+        enrichment["structure_path"] = ["Title & Abstract"]
+        enrichment["section_title"] = "Title & Abstract"
+        enrichment["section_level"] = 0
+        enrichment["part_ordinal"] = 0
+        enrichment["unit_kind"] = METADATA_ABSTRACT_SOURCE_KIND
+        enrichment["source_kind"] = METADATA_ABSTRACT_SOURCE_KIND
+        enrichment["structure_resolved"] = True
+        enrichment["page_span"] = []
+        enrichment["source_block_ids"] = []
+        enrichment["quality_hints"] = []
+        enrichment["structure_version"] = ""
+        return enrichment
     if source_kind == "body":
         row = conn.execute(
             "SELECT node_id, section_path_json, section_title, section_level, part_ordinal, unit_kind, "
@@ -519,19 +537,22 @@ def hybrid_search(
                 ).items()
             }
 
-        def _not_invalidated(pid: str) -> bool:
+        def _hit_not_invalidated(hit: dict) -> bool:
+            pid = str(hit.get("paper_id") or "")
             if not pid:
                 return False
+            if is_metadata_abstract_unit_id(hit.get("unit_id")):
+                return True
             return not inv_cache.get(pid, True)
 
         effective_cap = None if paper_id else max_per_paper
 
         def _build_and_rank() -> list[dict]:
             nonlocal bm25_results, vec_results, obj_lex_results, bridge_hits
-            bm25_results = [r for r in bm25_results if _not_invalidated(str(r.get("paper_id") or ""))]
-            vec_results = [r for r in vec_results if _not_invalidated(str(r.get("paper_id") or ""))]
-            obj_lex_results = [r for r in obj_lex_results if _not_invalidated(str(r.get("paper_id") or ""))]
-            bridge_hits = [r for r in bridge_hits if _not_invalidated(str(r.get("paper_id") or ""))]
+            bm25_results = [r for r in bm25_results if _hit_not_invalidated(r)]
+            vec_results = [r for r in vec_results if _hit_not_invalidated(r)]
+            obj_lex_results = [r for r in obj_lex_results if _hit_not_invalidated(r)]
+            bridge_hits = [r for r in bridge_hits if _hit_not_invalidated(r)]
 
             body_vec_hits = (
                 []
@@ -586,7 +607,13 @@ def hybrid_search(
 
         # Strict corrupt-JSON verification only on top-K fused papers (zero pre-rank overhead)
         if not is_patched and fused:
-            top_pids = list(dict.fromkeys(str(r.get("paper_id") or "").strip() for r in fused if r.get("paper_id")))
+            top_pids = list(
+                dict.fromkeys(
+                    str(r.get("paper_id") or "").strip()
+                    for r in fused
+                    if r.get("paper_id") and not is_metadata_abstract_unit_id(r.get("unit_id"))
+                )
+            )
             if top_pids:
                 strict_map = batch_check_ocr_invalidated(vault, top_pids, conn=conn, fast_batch=False)
                 bad_pids = {pid for pid, (inv, _st) in strict_map.items() if inv}
@@ -597,6 +624,13 @@ def hybrid_search(
 
         # Hydrate paper metadata & heading for vector-only hits in batch
         _hydrate_paper_metadata(conn, fused)
+
+        for r in fused:
+            if is_metadata_abstract_unit_id(r.get("unit_id")):
+                r.setdefault("heading", "Title & Abstract")
+                if not r.get("heading"):
+                    r["heading"] = "Title & Abstract"
+                r["source_kind"] = METADATA_ABSTRACT_SOURCE_KIND
 
         body_uids = [
             str(r["unit_id"])

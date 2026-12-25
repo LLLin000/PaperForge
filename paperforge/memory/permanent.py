@@ -106,10 +106,60 @@ def append_reading_note(
     except OSError as e:
         return _error(str(e), "io")
 
+    # PF-P1-15: Mirror reading-log writes into SQLite `reading_log` atomically
+    # so `paperforge-daemon pull --kind reading_log` and `paperforge search`
+    # immediately see entries written by `reading-log --write` and `annotations promote`.
+    _mirror_reading_note_to_sqlite(vault, entry)
+
     return {
         "ok": True, "id": entry_id, "path": str(filepath),
         "provenance": entry.get("source", {}).get("verification", {"status": "unknown", "basis": "none"}),
     }
+
+
+def _mirror_reading_note_to_sqlite(vault: Path, entry: dict[str, object]) -> None:
+    """Best-effort upsert of a reading-log entry into SQLite ``reading_log``."""
+    try:
+        from paperforge.memory.db import WriterLock, get_connection, get_memory_db_path
+        from paperforge.memory.schema import ensure_schema
+
+        db_path = get_memory_db_path(vault)
+        if not db_path.exists():
+            return
+        with WriterLock(vault, timeout=10):
+            conn = get_connection(db_path, read_only=False)
+            try:
+                ensure_schema(conn)
+                fk_row = conn.execute("PRAGMA foreign_keys").fetchone()
+                prev_fk = int(fk_row[0]) if fk_row else 0
+                conn.execute("PRAGMA foreign_keys=OFF")
+                try:
+                    conn.execute(
+                        """INSERT OR REPLACE INTO reading_log
+                           (id, paper_id, project, section, excerpt, context, usage, note, tags_json, created_at, agent, verified)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            str(entry.get("id") or ""),
+                            str(entry.get("paper_id") or ""),
+                            str(entry.get("project") or ""),
+                            str(entry.get("section") or ""),
+                            str(entry.get("excerpt") or ""),
+                            str(entry.get("context") or ""),
+                            str(entry.get("usage") or ""),
+                            str(entry.get("note") or ""),
+                            json.dumps(entry.get("tags") or [], ensure_ascii=False),
+                            str(entry.get("created_at") or ""),
+                            str(entry.get("agent") or ""),
+                            1 if entry.get("verified") else 0,
+                        ),
+                    )
+                    conn.commit()
+                finally:
+                    conn.execute(f"PRAGMA foreign_keys={prev_fk}")
+            finally:
+                conn.close()
+    except Exception as exc:  # noqa: BLE001 — JSONL is permanent authority
+        logger.debug("SQLite reading_log mirror skipped: %s", exc)
 
 
 def _read_jsonl(filepath: Path) -> list[dict]:

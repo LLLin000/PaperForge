@@ -412,10 +412,30 @@ def _detect_heavy_legacy_dirs(
 
 
 def detect_vault_provenance(vault: Path) -> dict[str, Any]:
-    """Classify *vault* into ``standard_current`` | ``veteran_legacy`` | ``veteran_rescue`` | ``fresh_or_foreign``."""
-    from paperforge.services.vault_engine import CURRENT_LAYOUT_VERSION, read_vault_manifest
+    """Classify *vault* into ``standard_current`` | ``veteran_legacy`` | ``veteran_rescue`` | ``fresh_or_foreign`` | ``manifest_corrupt``."""
+    from paperforge.services.vault_engine import (
+        CURRENT_LAYOUT_VERSION,
+        is_vault_manifest_corrupt,
+        read_vault_manifest,
+    )
 
     vault_root = Path(vault).expanduser().resolve()
+    corrupt_manifest, corrupt_path, corrupt_err = is_vault_manifest_corrupt(vault_root)
+    if corrupt_manifest:
+        return {
+            "state": "manifest_corrupt",
+            "needs_upgrade": False,
+            "manifest_corrupt": True,
+            "manifest_error": corrupt_err,
+            "manifest_path": str(corrupt_path) if corrupt_path else "",
+            "confidence": "high",
+            "signals": ["vault_manifest_corrupt"],
+            "tier1_evidence": ["vault_manifest_corrupt"],
+            "tier2_evidence": [],
+            "legacy_engine_dir": None,
+            "is_heavy_cutover": False,
+            "heavy_dir_entries": 0,
+        }
     manifest = read_vault_manifest(vault_root)
     tier1_evidence: list[str] = []
     tier2_evidence: list[str] = []
@@ -3027,7 +3047,11 @@ def _execute_vault_upgrade_locked(
                 or zotero_source_mode is not None
                 or zotero_selected_collections is not None
             )
+            progressive_heal_count = int((plan.get("summary") or {}).get("progressive_heal_count", 0) or 0)
             heavy_deferred = bool(fast_cutover and defer_heavy_dirs and any(safe_is_dir(lr / sub) for lr in legacy_roots_cutover for sub in _HEAVY_DEFERRED_SUBDIRS))
+            # PF-P1-10 / PI-11: skip heal_pending=True when 0 items need progressive healing
+            # and no heavy legacy dirs were deferred.
+            needs_background_heal = bool(fast_cutover and (progressive_heal_count > 0 or heavy_deferred))
             manifest_path = write_vault_manifest(
                 vault_root,
                 migration_entry={
@@ -3038,7 +3062,7 @@ def _execute_vault_upgrade_locked(
                     "steps": [s["step"] for s in executed_steps],
                     "error_count": len(errors),
                 },
-                heal_pending=bool(fast_cutover),
+                heal_pending=needs_background_heal,
                 post_upgrade_sync_pending=sync_pending,
                 heavy_cutover_pending=heavy_deferred,
             )
@@ -3127,6 +3151,8 @@ def _execute_vault_upgrade_locked(
         and defer_heavy_dirs
         and any(safe_is_dir(lr / sub) for lr in legacy_roots_cutover for sub in _HEAVY_DEFERRED_SUBDIRS)
     )
+    progressive_heal_count_out = int((plan.get("summary") or {}).get("progressive_heal_count", 0) or 0)
+    heal_pending_out = bool(fast_cutover and (progressive_heal_count_out > 0 or heavy_pending_out))
     fast_post_check = (
         {
             "provenance": {
@@ -3134,7 +3160,7 @@ def _execute_vault_upgrade_locked(
                 "state": "heavy_cutover_pending" if heavy_pending_out else "standard_current",
             },
             "manifest_state": {
-                "heal_pending": True,
+                "heal_pending": heal_pending_out,
                 "post_upgrade_sync_pending": True,
                 "heavy_cutover_pending": heavy_pending_out,
             },

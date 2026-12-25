@@ -938,7 +938,10 @@ _KNOWN_FRONTMATTER_KEYS = frozenset({
     "pmid",
     "collection_path",
     "collection_tags",
+    "projects",
     "impact_factor",
+    "impact_factor_source",
+    "journal_partition",
     "abstract",
     "has_pdf",
     "do_ocr",
@@ -953,7 +956,45 @@ _KNOWN_FRONTMATTER_KEYS = frozenset({
 })
 
 
-def frontmatter_note(entry: dict, existing_text: str = "", preserved_tags: list[str] | None = None, preserved_ocr_redo: bool | None = None) -> str:
+def _format_yaml_impact_factor(raw_val: object) -> str:
+    """Serialize impact_factor as a numeric YAML float or null (never a string)."""
+    if raw_val is None:
+        return "null"
+    text = str(raw_val).strip()
+    if not text:
+        return "null"
+    try:
+        num = float(text)
+    except (ValueError, TypeError):
+        return "null"
+    import math
+
+    if not math.isfinite(num):
+        return "null"
+    return f"{num:g}"
+
+
+def _format_yaml_tag(raw_tag: object) -> str:
+    """Sanitize/quote YAML tags so bare integers like `- 1` never break Obsidian tag rules."""
+    tag = str(raw_tag or "").strip()
+    if not tag:
+        return ""
+    # All-numeric tags (e.g. Zotero collection named "1") violate Obsidian's tag spec
+    # and parse as YAML integers unless quoted/sanitized.
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", tag):
+        return yaml_quote(f"col-{tag}")
+    if any(ch in tag for ch in (":", "#", "[", "]", "{", "}", ",", "&", "*", "!", "|", ">", "'", '"', "%", "@", "`")) or tag.lower() in ("true", "false", "null", "yes", "no"):
+        return yaml_quote(tag)
+    return tag
+
+
+def frontmatter_note(
+    entry: dict,
+    existing_text: str = "",
+    preserved_tags: list[str] | None = None,
+    preserved_ocr_redo: bool | None = None,
+    org_projects: list[str] | None = None,
+) -> str:
     preserved_deep = extract_preserved_deep_reading(existing_text)
     if preserved_tags is None and existing_text:
         preserved_tags = extract_preserved_tags(existing_text)
@@ -961,6 +1002,21 @@ def frontmatter_note(entry: dict, existing_text: str = "", preserved_tags: list[
         preserved_ocr_redo = extract_preserved_ocr_redo(existing_text)
     existing_fm = read_frontmatter_dict(existing_text) if existing_text else {}
     custom_fm = {k: v for k, v in existing_fm.items() if k not in _KNOWN_FRONTMATTER_KEYS}
+
+    # Unified Literature Organizer `projects` YAML preservation:
+    # Prefer live `org_memberships` folder paths when present; otherwise preserve
+    # any existing user `projects` frontmatter verbatim (never overwrite/delete!).
+    effective_projects: list[str] = []
+    if org_projects:
+        effective_projects = sorted({str(p).strip() for p in org_projects if str(p).strip()})
+    elif isinstance(entry.get("projects"), list) and entry.get("projects"):
+        effective_projects = sorted({str(p).strip() for p in entry["projects"] if str(p).strip()})
+    else:
+        existing_projects = existing_fm.get("projects")
+        if isinstance(existing_projects, list):
+            effective_projects = [str(p).strip() for p in existing_projects if str(p).strip()]
+        elif isinstance(existing_projects, str) and existing_projects.strip():
+            effective_projects = [existing_projects.strip()]
     first_author = entry.get("first_author", "")
     if not first_author:
         authors = entry.get("authors", [])
@@ -997,10 +1053,13 @@ def frontmatter_note(entry: dict, existing_text: str = "", preserved_tags: list[
     ]
     lines.extend(yaml_list("collection_path", entry.get("collections", [])))
     lines.extend(yaml_list("collection_tags", entry.get("collection_tags", [])))
+    if effective_projects:
+        lines.extend(yaml_list("projects", effective_projects))
     lines.extend([
-        f"impact_factor: {yaml_quote(entry.get('impact_factor', ''))}",
+        f"impact_factor: {_format_yaml_impact_factor(entry.get('impact_factor', ''))}",
+        f"impact_factor_source: {yaml_quote(entry.get('impact_factor_source', ''))}",
+        f"journal_partition: {yaml_quote(entry.get('journal_partition', ''))}",
     ])
-    lines.extend(yaml_block(entry.get("abstract", "")))
     _raw_ft = str(entry.get("fulltext_path", "") or "")
     _public_ft = "" if (not _raw_ft or _raw_ft.startswith(".")) else _raw_ft
     lines.extend(
@@ -1020,15 +1079,15 @@ def frontmatter_note(entry: dict, existing_text: str = "", preserved_tags: list[
     if preserved_tags is not None:
         lines.append("tags:")
         for tag in preserved_tags:
-            lines.append(f"  - {tag}")
+            fmt_tag = _format_yaml_tag(tag)
+            if fmt_tag:
+                lines.append(f"  - {fmt_tag}")
     else:
-        lines.extend(
-            [
-                "tags:",
-                "  - 文献阅读",
-                f"  - {entry.get('domain', '')}",
-            ]
-        )
+        lines.append("tags:")
+        lines.append("  - 文献阅读")
+        dom_tag = _format_yaml_tag(entry.get("domain", ""))
+        if dom_tag:
+            lines.append(f"  - {dom_tag}")
     if custom_fm:
         try:
             import yaml

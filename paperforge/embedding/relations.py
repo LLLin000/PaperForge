@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import sqlite3
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -41,8 +43,143 @@ _STOPWORDS = frozenset(
         "study", "analysis", "clinical", "patients", "paper", "method", "methods",
         "results", "effect", "effects", "model", "models", "data", "between",
         "among", "after", "before", "into", "over", "under", "across", "within",
+        "are", "was", "were", "have", "has", "had", "not", "can", "may", "also",
+        "their", "these", "those", "which", "such", "more", "than", "both",
+        "through", "during", "been", "being", "its", "our", "via", "however",
+        "background", "objective", "objectives", "purpose", "conclusion", "conclusions",
+        "findings", "review", "systematic", "meta", "compared", "associated",
+        "significantly", "group", "groups", "treatment", "role", "potential",
     }
 )
+
+_TOKEN_RE = re.compile(r"[a-z0-9]{2,}|[\u4e00-\u9fff]+")
+
+
+def _normalize_lex_token(tok: str) -> str:
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith("ing"):
+        return tok[:-3]
+    if len(tok) > 4 and tok.endswith("ed"):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
+def _tokenize_title_abstract(title: str, abstract: str) -> Counter[str]:
+    """Build weighted token counts from title (2.5x) and abstract (1.0x), EN + CJK."""
+    weights: Counter[str] = Counter()
+
+    def _add(text: str, weight: float) -> None:
+        if not text:
+            return
+        for raw in _TOKEN_RE.findall(text.lower()):
+            if raw[0] >= "\u4e00":
+                if len(raw) == 1:
+                    weights[raw] += weight
+                else:
+                    for i in range(len(raw) - 1):
+                        weights[raw[i : i + 2]] += weight
+            else:
+                if len(raw) < 3 or raw in _STOPWORDS:
+                    continue
+                norm = _normalize_lex_token(raw)
+                if len(norm) >= 3 and norm not in _STOPWORDS:
+                    weights[norm] += weight
+
+    _add(title, 2.5)
+    _add(abstract, 1.0)
+    return weights
+
+
+def _compute_title_abstract_lexical_scores(
+    conn: sqlite3.Connection,
+    center: dict[str, Any],
+    *,
+    max_candidates: int = 80,
+) -> dict[str, float]:
+    """Compute IDF-weighted Title+Abstract lexical similarity for pre-OCR & hybrid recall.
+
+    Works on freshly synced vaults with zero `body_units`, returning real cosine
+    TF-IDF scores in (0.0, 1.0] so topical sister papers rank ahead of unrelated
+    papers instead of collapsing to `lexical: 0.0` alphabetical ties.
+    """
+    center_key = str(center.get("zotero_key") or "")
+    center_tf = _tokenize_title_abstract(
+        str(center.get("title") or ""),
+        str(center.get("abstract") or ""),
+    )
+    if not center_tf:
+        return {}
+
+    try:
+        rows = conn.execute(
+            "SELECT zotero_key, COALESCE(title, ''), COALESCE(abstract, '') "
+            "FROM papers WHERE zotero_key <> ?",
+            (center_key,),
+        ).fetchall()
+    except Exception:
+        return {}
+    if not rows:
+        return {}
+
+    doc_tfs: dict[str, Counter[str]] = {}
+    df: Counter[str] = Counter()
+    for tok in center_tf:
+        df[tok] += 1
+
+    for row in rows:
+        pid = str(row[0] or "")
+        if not pid:
+            continue
+        tf = _tokenize_title_abstract(str(row[1] or ""), str(row[2] or ""))
+        if not tf:
+            continue
+        doc_tfs[pid] = tf
+        for tok in tf:
+            df[tok] += 1
+
+    if not doc_tfs:
+        return {}
+
+    n_docs = len(doc_tfs) + 1
+    idf = {tok: math.log((n_docs + 1.0) / (freq + 1.0)) + 1.0 for tok, freq in df.items()}
+
+    center_vec = {tok: (1.0 + math.log(val)) * idf[tok] for tok, val in center_tf.items()}
+    center_norm = math.sqrt(sum(v * v for v in center_vec.values()))
+    if center_norm <= 1e-12:
+        return {}
+
+    raw_scores: list[tuple[str, float]] = []
+    for pid, tf in doc_tfs.items():
+        dot = 0.0
+        doc_norm_sq = 0.0
+        for tok, val in tf.items():
+            w = (1.0 + math.log(val)) * idf[tok]
+            doc_norm_sq += w * w
+            cw = center_vec.get(tok)
+            if cw is not None:
+                dot += cw * w
+        if dot <= 0.0 or doc_norm_sq <= 1e-12:
+            continue
+        cos = dot / (center_norm * math.sqrt(doc_norm_sq))
+        if cos > 0.0:
+            raw_scores.append((pid, min(1.0, cos)))
+
+    if not raw_scores:
+        return {}
+    raw_scores.sort(key=lambda item: (-item[1], item[0]))
+    top_slice = raw_scores[:max_candidates]
+    max_cos = top_slice[0][1]
+    # Preserve absolute similarity while scaling well-matched topical peers clearly
+    # above weak incidental overlaps (prevents tiny raw cosines from dropping below min_score).
+    out: dict[str, float] = {}
+    for pid, cos in top_slice:
+        rel = cos / max_cos if max_cos > 0 else 0.0
+        blended = min(1.0, 0.55 * cos + 0.45 * (rel * min(1.0, max_cos * 2.5)))
+        out[pid] = round(max(cos, blended), 4)
+    return out
 
 
 def _resolve_center_paper(conn: sqlite3.Connection, paper_ref: str) -> dict[str, Any] | None:
@@ -358,6 +495,16 @@ def find_related_papers(
                     )
             except Exception as exc:
                 logger.debug("BM25 relation probe skipped for %s: %s", center_key, exc)
+
+        # 2b. Title + Abstract TF-IDF lexical similarity (crucial for un-OCR'd papers
+        # where `body_units_fts` is empty, and boosts topical precision in hybrid mode).
+        ta_lex_scores = _compute_title_abstract_lexical_scores(
+            conn, center, max_candidates=max(safe_limit * 6, 60)
+        )
+        for pid, score in ta_lex_scores.items():
+            if pid == center_key:
+                continue
+            cand_lex[pid] = max(cand_lex.get(pid, 0.0), score)
 
         # 3. Metadata peers (same domain / journal, bounded)
         candidate_keys: set[str] = set(cand_sem.keys()) | set(cand_lex.keys())

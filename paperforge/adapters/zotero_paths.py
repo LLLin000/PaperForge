@@ -66,7 +66,10 @@ def obsidian_wikilink_for_pdf(pdf_path: str, vault_dir: Path, zotero_dir: Path |
                 return f"[[{relative.as_posix()}]]"
             except (ValueError, OSError):
                 continue
-        return f"[[{absolute_path.as_posix()}]]"
+        # External OS paths outside the vault must NOT be wrapped in [[...]] wikilinks:
+        # Obsidian treats [[D:/...pdf]] as an unresolved phantom link, and downstream
+        # filesystem checks expect a plain path string.
+        return absolute_path.as_posix()
     return f"[[{relative.as_posix()}]]"
 
 
@@ -93,5 +96,5 @@ def obsidian_wikilink_for_path(vault: Path, path: str) -> str:
     try:
         relative = absolute_path.relative_to(vault)
     except ValueError:
-        return f"[[{absolute_path.as_posix()}]]"
+        return absolute_path.as_posix()
     return f"[[{relative.as_posix()}]]"

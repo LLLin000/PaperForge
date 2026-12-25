@@ -89,8 +89,12 @@ def run_status(args: argparse.Namespace) -> int:
         key = _parse_key(args)
         credentials = [_status_data(key)]
     else:
-        # Vault credential profiles: OCR + embedding default profiles.
-        credentials = [_status_data(CredentialKey("ocr")), _status_data(CredentialKey("embedding"))]
+        # Vault credential profiles: OCR + embedding + easyscholar default profiles.
+        credentials = [
+            _status_data(CredentialKey("ocr")),
+            _status_data(CredentialKey("embedding")),
+            _status_data(CredentialKey("easyscholar")),
+        ]
     data = {"schema_version": 1, "credentials": credentials}
 
     result = PFResult(ok=True, command="auth.status", version=PF_VERSION, data=data)

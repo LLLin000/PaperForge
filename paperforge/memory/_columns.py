@@ -7,7 +7,7 @@ PAPER_COLUMNS = [
     "journal", "first_author", "authors_json", "abstract", "domain",
     "collection_path", "collections_json",
     "has_pdf", "do_ocr", "analyze", "ocr_status", "deep_reading_status",
-    "ocr_job_id", "impact_factor",
+    "ocr_job_id", "impact_factor", "impact_factor_source", "journal_partition",
     "lifecycle", "maturity_level", "maturity_name", "next_step",
     "pdf_path", "note_path", "main_note_path", "paper_root",
     "fulltext_path", "ocr_md_path", "ocr_json_path", "ai_path",

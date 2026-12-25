@@ -23,6 +23,7 @@ Design decisions (see Phase 23 context):
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -99,13 +100,14 @@ def mutate_index(vault: Path, mutator) -> bool:
 
         payload = json.dumps(updated, ensure_ascii=False, indent=2)
         require_free_space(path, required_bytes=len(payload.encode("utf-8")))
-        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False, dir=path.parent)
+        tmp_name: str | None = None
         try:
-            tmp.write(payload)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            tmp.close()
-            os.replace(tmp.name, path)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False, dir=path.parent) as tmp:
+                tmp_name = tmp.name
+                tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_name, path)
             _invalidate_read_cache(path)
             try:
                 from paperforge.services.state_signal import bump_state_seq_in_dir
@@ -114,11 +116,9 @@ def mutate_index(vault: Path, mutator) -> bool:
             except Exception:
                 pass
         except BaseException:
-            tmp.close()
-            try:
-                os.unlink(tmp.name)
-            except OSError:
-                pass
+            if tmp_name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
             raise
     return True
 
@@ -201,19 +201,19 @@ def atomic_write_index(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
     with _index_lock(path):
-        tmp = None
+        tmp_name: str | None = None
         try:
-            tmp = tempfile.NamedTemporaryFile(
+            with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
                 delete=False,
                 dir=path.parent,
-            )
-            tmp.write(payload)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            tmp.close()
-            os.replace(tmp.name, path)
+            ) as tmp:
+                tmp_name = tmp.name
+                tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_name, path)
             _invalidate_read_cache(path)
             try:
                 from paperforge.services.state_signal import bump_state_seq_in_dir
@@ -222,12 +222,9 @@ def atomic_write_index(path: Path, data: dict) -> None:
             except Exception:
                 pass
         except BaseException:
-            if tmp is not None:
-                tmp.close()
-                try:
-                    os.unlink(tmp.name)
-                except OSError:
-                    pass
+            if tmp_name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
             raise
 
 
@@ -330,6 +327,7 @@ def _build_entry(
     allow_journal_network: bool = True,
     existing_workspaces: dict[str, dict[str, Path]] | None = None,
     existing_stale_notes: dict[str, dict[str, list[Path]]] | None = None,
+    org_projects: list[str] | None = None,
 ) -> dict:
     """Construct a single canonical index entry from a BBT export *item*.
 
@@ -346,7 +344,7 @@ def _build_entry(
 
     from paperforge import __version__ as PAPERFORGE_VERSION
     from paperforge.adapters.obsidian_frontmatter import has_deep_reading_content
-    from paperforge.worker._utils import lookup_impact_factor, read_json, slugify_filename, yaml_quote
+    from paperforge.worker._utils import read_json, slugify_filename, yaml_quote
     from paperforge.worker.asset_state import (
         compute_health,
         compute_lifecycle,
@@ -508,6 +506,31 @@ def _build_entry(
             except Exception:
                 pass  # alias will be injected on next full frontmatter_note pass
             break  # only one old file per key
+    else:
+        # PF-P0-02: if both canonical <KEY>.md and duplicate <KEY> - <Title>.md exist
+        # in the same workspace, safely trash the duplicate legacy note after checking
+        # for unpreserved deep-reading sections.
+        for dup_candidate in workspace_dir.glob(f"{key} - *.md"):
+            if dup_candidate == main_note_path or not dup_candidate.exists():
+                continue
+            try:
+                dup_text = dup_candidate.read_text(encoding="utf-8")
+                dup_fm = read_frontmatter_dict(dup_text)
+                dup_key = str(dup_fm.get("zotero_key") or "").strip()
+            except Exception:
+                dup_text = ""
+                dup_key = ""
+            if dup_key and dup_key != key:
+                continue
+            from paperforge.worker.trash import trash_remove
+
+            trash_remove(
+                dup_candidate,
+                vault=vault,
+                allowed_root=paths["literature"],
+                operation="duplicate_formal_note",
+                paper_key=key,
+            )
     source_fulltext = paths["ocr"] / key / "fulltext.md"
     stale_workspace_fulltext = workspace_dir / "fulltext.md"
     hidden_engine = Path(str(paths["paperforge"])).name == ".paperforge"
@@ -614,10 +637,8 @@ def _build_entry(
     elif fm_was_main:
         _dr_status = "done" if has_deep_reading_content(fm_cached_text) else "pending"
     elif main_note_path.exists():
-        try:
+        with contextlib.suppress(Exception):
             _dr_status = "done" if has_deep_reading_content(main_note_path.read_text(encoding="utf-8")) else "pending"
-        except Exception:
-            pass
 
     entry = {
         "zotero_key": key,
@@ -687,7 +708,12 @@ def _build_entry(
             if split_old is not None:
                 _old_fm, body = split_old
                 preserved_tags = extract_preserved_tags(text)
-                new_full = frontmatter_note(entry, text, preserved_tags=preserved_tags)
+                new_full = frontmatter_note(
+                    entry,
+                    text,
+                    preserved_tags=preserved_tags,
+                    org_projects=org_projects,
+                )
                 split_new = split_frontmatter_block(new_full)
                 if split_new is not None:
                     new_fm, _ = split_new
@@ -698,7 +724,7 @@ def _build_entry(
                     write_text_atomic(main_note_path, target_text)
             elif not text.strip():
                 # Empty placeholder note: safe to initialize frontmatter.
-                write_text_atomic(main_note_path, frontmatter_note(entry, ""))
+                write_text_atomic(main_note_path, frontmatter_note(entry, "", org_projects=org_projects))
             else:
                 # Fail-closed on broken/missing YAML frontmatter fence: NEVER wipe
                 # the user's prose body. Preserve file verbatim and record a warning.
@@ -717,7 +743,9 @@ def _build_entry(
         existing_text = fm_cached_text if not fm_was_main and fm_cached_text else (
             note_path.read_text(encoding="utf-8") if note_path.exists() else ""
         )
-        write_text_atomic(main_note_path, frontmatter_note(entry, existing_text))
+        write_text_atomic(
+            main_note_path, frontmatter_note(entry, existing_text, org_projects=org_projects)
+        )
 
     # Write per-workspace paper-meta.json (Phase 37: internal state outside frontmatter)
     write_paper_meta(workspace_dir, entry, paperforge_version=PAPERFORGE_VERSION)
@@ -953,10 +981,7 @@ def _sync_workspace_fulltexts(items: list[dict], vault: Path, paths: dict, verbo
         if ws_ft.exists():
             continue
         ft_rel = entry.get("fulltext_path", "")
-        if not ft_rel:
-            ocr_ft = paths["ocr"] / entry["zotero_key"] / "fulltext.md"
-        else:
-            ocr_ft = vault / ft_rel
+        ocr_ft = paths["ocr"] / entry["zotero_key"] / "fulltext.md" if not ft_rel else vault / ft_rel
         if ocr_ft.exists():
             ws_dir.mkdir(parents=True, exist_ok=True)
             _copy2_guarded(ocr_ft, ws_ft)
@@ -966,7 +991,6 @@ def _sync_workspace_fulltexts(items: list[dict], vault: Path, paths: dict, verbo
 
 def build_index(vault: Path, verbose: bool = False, force_rebuild: bool = False) -> int:
     """Full rebuild of the canonical asset index for *vault*."""
-    from paperforge.config import load_vault_config
     from paperforge.worker._utils import pipeline_paths  # noqa: F811
     from paperforge.worker.base_views import ensure_base_views
     from paperforge.worker.sync import load_domain_config, load_export_rows
@@ -990,19 +1014,23 @@ def build_index(vault: Path, verbose: bool = False, force_rebuild: bool = False)
     zotero_dir = paths.get("zotero_dir") or (Path(paths.get("paperforge", vault / ".paperforge")) / "Zotero")
 
     export_hash = _compute_export_hash(paths)
-    if not force_rebuild and isinstance(existing_data, dict) and existing_data.get("export_hash") == export_hash:
-        if existing_data.get("schema_version") == CURRENT_SCHEMA_VERSION:
-            items = existing_data.get("items", [])
-            sample = items[:min(5, len(items))]
-            if sample and not all(isinstance(it, dict) and "ocr_redo" in it and "ocr_time" in it for it in sample):
-                if verbose:
-                    print("index-refresh: ocr_redo or ocr_time field missing in index, forcing rebuild")
-            else:
-                count = len(items)
-                _sync_workspace_fulltexts(items, vault, paths, verbose)
-                if verbose:
-                    print(f"index-refresh: {count} entries (unchanged)")
-                return count
+    if (
+        not force_rebuild
+        and isinstance(existing_data, dict)
+        and existing_data.get("export_hash") == export_hash
+        and existing_data.get("schema_version") == CURRENT_SCHEMA_VERSION
+    ):
+        items = existing_data.get("items", [])
+        sample = items[:min(5, len(items))]
+        if sample and not all(isinstance(it, dict) and "ocr_redo" in it and "ocr_time" in it for it in sample):
+            if verbose:
+                print("index-refresh: ocr_redo or ocr_time field missing in index, forcing rebuild")
+        else:
+            count = len(items)
+            _sync_workspace_fulltexts(items, vault, paths, verbose)
+            if verbose:
+                print(f"index-refresh: {count} entries (unchanged)")
+            return count
 
     domain_lookup = {entry["export_file"]: entry["domain"] for entry in config["domains"]}
 
@@ -1073,20 +1101,40 @@ def build_index(vault: Path, verbose: bool = False, force_rebuild: bool = False)
                 seen_pos[item_key] = len(canonical_items)
             canonical_items.append((domain, item))
 
+    allow_journal_network = False
+    try:
+        from paperforge.journal_metrics import get_journal_metrics_mode
+
+        if get_journal_metrics_mode(vault) == "easyscholar":
+            from paperforge.credentials import CredentialKey
+            from paperforge.credentials import resolve as _resolve_cred
+
+            if _resolve_cred(CredentialKey("easyscholar")):
+                allow_journal_network = True
+    except Exception:
+        allow_journal_network = False
+
+    from paperforge.journal_metrics import easyscholar_sync_batch
+    from paperforge.memory.org_store import load_org_project_paths_by_key
+
+    org_projects_by_key = load_org_project_paths_by_key(vault)
+
     index_rows: list[dict] = []
-    for domain, item in canonical_items:
-        entry = _build_entry(
-            item,
-            vault,
-            paths,
-            domain,
-            zotero_dir,
-            active_domain_keys=active_domain_keys,
-            allow_journal_network=False,
-            existing_workspaces=existing_workspaces,
-            existing_stale_notes=existing_stale_notes,
-        )
-        index_rows.append(entry)
+    with easyscholar_sync_batch():
+        for domain, item in canonical_items:
+            entry = _build_entry(
+                item,
+                vault,
+                paths,
+                domain,
+                zotero_dir,
+                active_domain_keys=active_domain_keys,
+                allow_journal_network=allow_journal_network,
+                existing_workspaces=existing_workspaces,
+                existing_stale_notes=existing_stale_notes,
+                org_projects=org_projects_by_key.get(str(item.get("key") or "")),
+            )
+            index_rows.append(entry)
 
     index_path = paths["index"]
     envelope = build_envelope(index_rows, export_hash)
@@ -1124,7 +1172,6 @@ def refresh_index_entry(vault: Path, key: str) -> bool:
         ``True`` if incremental refresh was performed,
         ``False`` if a full rebuild was triggered instead.
     """
-    from paperforge.config import load_vault_config
     from paperforge.worker._utils import pipeline_paths
     from paperforge.worker.sync import load_domain_config, load_export_rows
 
@@ -1170,7 +1217,12 @@ def refresh_index_entry(vault: Path, key: str) -> bool:
         return False
 
     # Build single entry and update the items list
-    new_entry = _build_entry(found_item, vault, paths, found_domain, zotero_dir)
+    from paperforge.memory.org_store import load_org_project_paths_by_key
+
+    _org_projects = load_org_project_paths_by_key(vault).get(key)
+    new_entry = _build_entry(
+        found_item, vault, paths, found_domain, zotero_dir, org_projects=_org_projects
+    )
 
     try:
         from paperforge.memory.refresh import refresh_paper

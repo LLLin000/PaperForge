@@ -18,6 +18,90 @@ from paperforge.retrieval.manifest import RETRIEVAL_POLICY_VERSION, compute_body
 
 logger = logging.getLogger(__name__)
 
+METADATA_ABSTRACT_SOURCE_KIND = "metadata_abstract"
+METADATA_ABSTRACT_UNIT_SUFFIX = ":meta_abstract"
+
+
+def metadata_abstract_unit_id(zotero_key: str) -> str:
+    """Canonical synthetic unit_id for pre-OCR Title+Abstract vector chunks."""
+    return f"{zotero_key}{METADATA_ABSTRACT_UNIT_SUFFIX}"
+
+
+def is_metadata_abstract_unit_id(unit_id: str | None) -> bool:
+    """Return True when *unit_id* identifies a pre-OCR metadata-abstract chunk."""
+    return str(unit_id or "").endswith(METADATA_ABSTRACT_UNIT_SUFFIX)
+
+
+def format_metadata_abstract_text(entry: dict) -> str:
+    """Build clean ``Title + Authors + Journal + Abstract`` text for Day-1 ONNX search."""
+    parts: list[str] = []
+    title = str(entry.get("title") or "").strip()
+    if title:
+        parts.append(f"Title: {title}")
+
+    authors_raw = entry.get("authors")
+    if authors_raw is None:
+        authors_raw = entry.get("authors_json")
+    authors_list: list[str] = []
+    if isinstance(authors_raw, str) and authors_raw.strip():
+        try:
+            parsed = json.loads(authors_raw)
+            if isinstance(parsed, list):
+                authors_list = [str(a).strip() for a in parsed if str(a).strip()]
+            else:
+                authors_list = [authors_raw.strip()]
+        except ValueError:
+            authors_list = [authors_raw.strip()]
+    elif isinstance(authors_raw, (list, tuple)):
+        authors_list = [str(a).strip() for a in authors_raw if str(a).strip()]
+    if not authors_list:
+        fa = str(entry.get("first_author") or "").strip()
+        if fa:
+            authors_list = [fa]
+    if authors_list:
+        parts.append(f"Authors: {', '.join(authors_list[:8])}")
+
+    journal = str(entry.get("journal") or "").strip()
+    year = str(entry.get("year") or "").strip()
+    if journal and year:
+        parts.append(f"Journal: {journal} ({year})")
+    elif journal:
+        parts.append(f"Journal: {journal}")
+    elif year:
+        parts.append(f"Year: {year}")
+
+    abstract = str(entry.get("abstract") or "").strip()
+    if abstract:
+        parts.append(f"Abstract: {abstract}")
+
+    return "\n".join(parts).strip()
+
+
+def prepare_metadata_abstract_payload(zotero_key: str, entry: dict) -> EmbeddingPayload | None:
+    """Emit a single ``metadata_abstract`` EmbeddingPayload for an un-OCR'd paper."""
+    text = format_metadata_abstract_text(entry)
+    if not text:
+        return None
+    uid = metadata_abstract_unit_id(zotero_key)
+    text_sha = compute_text_sha256(text)
+    return EmbeddingPayload(
+        collection_name="paperforge_body",
+        texts=[text],
+        ids=[uid],
+        metadatas=[
+            {
+                "paper_id": zotero_key,
+                "section_path": "Title & Abstract",
+                "unit_id": uid,
+                "unit_kind": METADATA_ABSTRACT_SOURCE_KIND,
+                "source_kind": METADATA_ABSTRACT_SOURCE_KIND,
+                "body_units_hash": f"{METADATA_ABSTRACT_SOURCE_KIND}:{text_sha[:16]}",
+                "retrieval_policy_version": RETRIEVAL_POLICY_VERSION,
+                "token_estimate": max(1, len(text.split())),
+            }
+        ],
+    )
+
 
 def compute_text_sha256(text: str) -> str:
     """Deterministic SHA-256 hex digest of an outbound embedding text."""
@@ -603,6 +687,11 @@ def write_encoded_payload_to_conn(conn: sqlite3.Connection, encoded: EncodedPayl
         rowid = cur.lastrowid
         meta = encoded.metadatas[i]
         if meta_table == "vec_body_meta":
+            _uid = str(meta.get("unit_id", "") or "")
+            _is_meta_abs = (
+                is_metadata_abstract_unit_id(_uid)
+                or meta.get("source_kind") == METADATA_ABSTRACT_SOURCE_KIND
+            )
             if has_text_sha:
                 conn.execute(
                     f"INSERT INTO {meta_table}(rowid, paper_id, chunk_index, unit_id, text, text_sha256, body_units_hash, retrieval_policy_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -610,8 +699,8 @@ def write_encoded_payload_to_conn(conn: sqlite3.Connection, encoded: EncodedPayl
                         rowid,
                         meta.get("paper_id", ""),
                         meta.get("chunk_index", i),
-                        meta.get("unit_id", ""),
-                        "",
+                        _uid,
+                        encoded.texts[i] if _is_meta_abs else "",
                         compute_text_sha256(encoded.texts[i]),
                         meta.get("body_units_hash"),
                         meta.get("retrieval_policy_version"),
@@ -624,7 +713,7 @@ def write_encoded_payload_to_conn(conn: sqlite3.Connection, encoded: EncodedPayl
                         rowid,
                         meta.get("paper_id", ""),
                         meta.get("chunk_index", i),
-                        meta.get("unit_id", ""),
+                        _uid,
                         encoded.texts[i],
                         meta.get("body_units_hash"),
                         meta.get("retrieval_policy_version"),
@@ -691,6 +780,8 @@ def prepare_payloads_for_entry(
     body_units: list,
     object_units: list,
     fulltext_rel: str = "",
+    *,
+    entry: dict | None = None,
 ) -> list[EmbeddingPayload] | None:
     payloads: list[EmbeddingPayload] = []
     if has_body and body_units:
@@ -704,6 +795,10 @@ def prepare_payloads_for_entry(
         chunks = chunk_fulltext(fulltext_path)
         if chunks:
             payloads.append(prepare_legacy_payload(key, chunks))
+    if not payloads and entry is not None:
+        meta_payload = prepare_metadata_abstract_payload(key, entry)
+        if meta_payload is not None:
+            payloads.append(meta_payload)
     return payloads if payloads else None
 
 

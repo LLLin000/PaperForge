@@ -1153,18 +1153,13 @@ class TestOcrPriorityOrdering:
     """OCR probe priority: redo > run > rebuild > investigate (Issue #78 repair)."""
 
     def test_pending_is_outstanding_work_not_a_fault(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Unprocessed papers are WORK, not a fault: the module stays ready.
-
-        It used to report needs_action, which reads as "something is broken"
-        for a library that simply has papers nobody has run OCR on yet.  The
-        provider-unreachable fact must still be reported — as a notice.
+        """Unprocessed papers are WORK, not a fault when the provider is reachable;
+        if the provider is unreachable/401, readiness MUST demote to limited/warning (PF-P1-12).
         """
         from paperforge import probes as probe_mod
         tmp_path.mkdir(parents=True, exist_ok=True)
         canonical_test_config(tmp_path, system_dir="99_System")
         monkeypatch.setenv("PADDLEOCR_API_TOKEN", "test-token")
-        monkeypatch.setattr("paperforge.ocr_diagnostics.ocr_doctor",
-            lambda config=None, live=False: {"passed": False, "error": "unreachable"})
 
         class FakePendingRow:
             status = "pending"
@@ -1173,11 +1168,23 @@ class TestOcrPriorityOrdering:
         monkeypatch.setattr("paperforge.worker.ocr_maintenance.collect_maintenance_rows",
             lambda v: [FakePendingRow()])
 
-        data = probe_mod.probe_ocr(tmp_path)
-        assert data["capability_state"] == "ready"
-        assert data["reason"]["code"] == "ocr.pending"
-        assert data["action"]["primary"] is None
-        messages = [n["message"] for n in data["notices"]]
+        # Reachable provider -> pending rows stay ready
+        monkeypatch.setattr("paperforge.ocr_diagnostics.ocr_doctor",
+            lambda config=None, live=False, **kw: {"passed": True})
+        data_ok = probe_mod.probe_ocr(tmp_path)
+        assert data_ok["capability_state"] == "ready"
+        assert data_ok["reason"]["code"] == "ocr.pending"
+        assert data_ok["action"]["primary"] is None
+
+        # Unreachable/401 provider -> MUST demote readiness (never fake-ready)
+        monkeypatch.setattr("paperforge.ocr_diagnostics.ocr_doctor",
+            lambda config=None, live=False, **kw: {"passed": False, "error": "unreachable"})
+        data_bad = probe_mod.probe_ocr(tmp_path)
+        assert data_bad["capability_state"] == "limited"
+        assert data_bad["severity"] == "warning"
+        assert data_bad["user_state"] == "action_required"
+        assert data_bad["reason"]["code"] == "ocr.api_unreachable"
+        messages = [n["message"] for n in data_bad["notices"]]
         assert any("no OCR output" in m for m in messages)
         assert any("unreachable" in m for m in messages)
 

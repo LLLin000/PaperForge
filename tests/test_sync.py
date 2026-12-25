@@ -257,14 +257,20 @@ def test_sync_does_not_create_db_on_fresh_vault_and_dashboard_falls_back_when_pa
     res = svc.run(json_output=True)
     assert res.ok is True
     db_path = get_memory_db_path(vault)
-    # sync on a fresh vault must NOT prematurely create paperforge.db with 0 papers
-    assert not db_path.exists()
-
-    # If paperforge.db exists with empty papers table while formal-library.json has items,
-    # _dashboard_from_db must return None so dashboard falls back to formal-library.json.
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+    # PF-P0-01: sync on a fresh vault incrementally populates paperforge.db `papers` & `paper_fts`
+    assert db_path.exists()
     conn = get_connection(db_path)
-    ensure_schema(conn)
+    assert conn.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM paper_fts").fetchone()[0] == 1
+    # If paperforge.db exists with empty papers table while formal-library.json has items,
+    # both _dashboard_from_db and get_base_table_snapshot must fall back to formal-library.json.
+    conn.execute("DELETE FROM paper_aliases")
+    conn.execute("DELETE FROM paper_assets")
+    conn.execute("DELETE FROM papers")
     conn.commit()
     conn.close()
     assert _dashboard_from_db(vault) is None
+    from paperforge.services.memory_card_service import get_base_table_snapshot
+
+    snap = get_base_table_snapshot(vault)
+    assert "GK000002" in snap["rows"]

@@ -88,12 +88,13 @@ def compute_health(entry: dict) -> dict[str, str]:
     # Note health
     note_health = "Formal note missing: run `paperforge sync` to regenerate" if not note_path else "healthy"
 
-    # Asset health — check three workspace paths (deep reading lives in main note)
+    # Asset health — check workspace paths (`fulltext_path` is only expected once OCR is done)
     workspace_paths = {
-        "fulltext_path": entry.get("fulltext_path", ""),
         "main_note_path": entry.get("main_note_path", ""),
         "ai_path": entry.get("ai_path", ""),
     }
+    if ocr_status == "done":
+        workspace_paths["fulltext_path"] = entry.get("fulltext_path", "")
     missing = [name for name, val in workspace_paths.items() if not val]
 
     if not missing:

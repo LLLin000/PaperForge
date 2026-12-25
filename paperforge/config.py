@@ -1012,13 +1012,22 @@ def bootstrap_config(vault: Path) -> MutationResult:
             return False, data, ()
         document: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "vault_config": {}}
         for spec in FIELD_SPECS:
+            default_val = ".paperforge" if spec.key == "system_dir" else spec.default
             if spec.storage_path[0] == "vault_config":
-                document["vault_config"][spec.storage_path[1]] = spec.default
+                document["vault_config"][spec.storage_path[1]] = default_val
             else:
-                document[spec.key] = spec.default
+                document[spec.key] = default_val
         return True, document, ()
 
-    return _transaction(vault, _apply, allow_missing=True)
+    mutation = _transaction(vault, _apply, allow_missing=True)
+    if mutation.changed and str(mutation.snapshot.values["system_dir"].value) == ".paperforge":
+        try:
+            from paperforge.services.vault_engine import ensure_current_vault_manifest
+
+            ensure_current_vault_manifest(vault)
+        except Exception:
+            pass
+    return mutation
 
 
 def _migrate_transform(data: dict[str, Any]) -> tuple[bool, dict[str, Any], tuple[str, ...]]:

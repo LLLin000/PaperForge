@@ -295,7 +295,12 @@ def score_and_build_relation_graph(
         meta_score, meta_tags = _metadata_affinity(center, cand)
 
         if has_semantic:
-            total = 0.58 * sem_score + 0.24 * cit_score + 0.18 * meta_score
+            eff_sem = (
+                sem_score
+                if lex_score <= 0.0
+                else min(1.0, max(sem_score, 0.75 * sem_score + 0.30 * lex_score))
+            )
+            total = 0.58 * eff_sem + 0.24 * cit_score + 0.18 * meta_score
         else:
             total = 0.50 * lex_score + 0.30 * cit_score + 0.20 * meta_score
 

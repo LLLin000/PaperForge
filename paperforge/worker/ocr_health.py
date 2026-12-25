@@ -20,6 +20,49 @@ def audit_rendered_text_coverage(*, rendered_markdown: str, pdf_segments: list[s
     }
 
 
+def audit_dropped_body_blocks(*, rendered_markdown: str, structured_blocks: list[dict]) -> dict:
+    """Detect substantive body prose blocks dropped from ``rendered_markdown``.
+
+    Catches silent Page-1 / 2-column body deletions (e.g. PF-P1-17 where a ~110-word
+    intro block was misclassified as ``frontmatter_support`` and omitted from fulltext.md).
+    """
+    if not rendered_markdown or not rendered_markdown.strip() or not structured_blocks:
+        return {"rendered_text_gap_count": 0, "rendered_text_gap_examples": []}
+
+    from paperforge.worker.ocr_document import is_substantive_body_prose_block
+
+    norm_md = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", rendered_markdown.lower()).strip()
+    missing: list[str] = []
+    for block in structured_blocks:
+        if not isinstance(block, dict):
+            continue
+        role = str(block.get("role") or "").strip().lower()
+        if role not in {"body_paragraph", "frontmatter_support", "frontmatter_noise", "unknown_structural"}:
+            continue
+        if not is_substantive_body_prose_block(block):
+            continue
+        raw_txt = str(block.get("text") or block.get("block_content") or "").strip()
+        if not raw_txt:
+            continue
+        norm_txt = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", raw_txt.lower()).strip()
+        words = norm_txt.split()
+        if len(words) < 12:
+            continue
+        # Check two distinct 8-word windows (start + middle) so minor inline citation/hyphen
+        # formatting differences don't cause false positives while truly dropped paragraphs are caught.
+        win_start = " ".join(words[:8])
+        mid = max(0, len(words) // 2 - 4)
+        win_mid = " ".join(words[mid : mid + 8])
+        if win_start not in norm_md and win_mid not in norm_md:
+            bid = str(block.get("block_id") or "?")
+            pg = block.get("page", "?")
+            missing.append(f"p{pg}/{bid}: {raw_txt[:120]}")
+    return {
+        "rendered_text_gap_count": len(missing),
+        "rendered_text_gap_examples": missing[:5],
+    }
+
+
 def _build_page_text_coverage(structured_blocks: list[dict]) -> dict[int, dict[str, Any]]:
     from paperforge.worker.ocr_blocks import _summarize_page_text_coverage
 
@@ -132,6 +175,9 @@ def _compute_figure_status(figure_inventory: dict) -> tuple[str, list[str]]:
     gaps = c["gap_count"]
 
     if total == 0:
+        matched_cnt = len(figure_inventory.get("matched_figures") or [])
+        if matched_cnt > 0:
+            return "green", [f"figure_accounting_ok:{matched_cnt}/{matched_cnt}"]
         return "green", ["no_numbered_figures"]
 
     ratio = accounted / total
@@ -343,6 +389,27 @@ def build_ocr_health(
         rendered_markdown=rendered_markdown or "",
         pdf_segments=pdf_segments,
     )
+    if rendered_markdown:
+        dropped_body_gap = audit_dropped_body_blocks(
+            rendered_markdown=rendered_markdown,
+            structured_blocks=structured_blocks,
+        )
+        if dropped_body_gap["rendered_text_gap_count"] > 0:
+            merged_examples = list(
+                dict.fromkeys(
+                    [
+                        *rendered_gap["rendered_text_gap_examples"],
+                        *dropped_body_gap["rendered_text_gap_examples"],
+                    ]
+                )
+            )[:5]
+            rendered_gap = {
+                "rendered_text_gap_count": (
+                    int(rendered_gap["rendered_text_gap_count"])
+                    + int(dropped_body_gap["rendered_text_gap_count"])
+                ),
+                "rendered_text_gap_examples": merged_examples,
+            }
 
     report = {
         "page_count": page_count,
@@ -503,6 +570,8 @@ def build_ocr_health(
         hard_degraded_reasons.append(
             f"rendered text gaps ({rendered_gap['rendered_text_gap_count']} segments missing from fulltext)"
         )
+        if report.get("overall") == "green":
+            report["overall"] = "yellow" if rendered_gap["rendered_text_gap_count"] == 1 else "red"
 
     report["hard_degraded_reasons"] = hard_degraded_reasons
     report["warning_reasons"] = warning_reasons

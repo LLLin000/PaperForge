@@ -167,7 +167,9 @@ def run(args: argparse.Namespace) -> int:
     single_json = bool(getattr(args, "json", False)) and not stream_mode
     is_rebuild = sub == "rebuild"
     force_flag = bool(getattr(args, "force", False)) or is_rebuild
-    resume_flag = False if is_rebuild else bool(getattr(args, "resume", False))
+    # PF-P1-18: default `embed build` is incremental (skip unchanged papers like --resume);
+    # reserve full vec0 table wipe & rebuild for `--force` or `embed rebuild`.
+    resume_flag = not force_flag
     raw_keys = getattr(args, "keys", None)
     norm_keys = normalize_paper_keys(raw_keys) if raw_keys else None
 

@@ -491,6 +491,26 @@ class SyncService:
                     )
 
             prov = detect_vault_provenance(self.vault)
+            if prov.get("state") == "manifest_corrupt":
+                return PFResult(
+                    ok=False,
+                    command="sync",
+                    version=__version__,
+                    error=PFError(
+                        code=ErrorCode.VALIDATION_ERROR,
+                        message=(
+                            "Vault manifest (.paperforge/vault-manifest.json) is corrupt JSON: "
+                            f"{prov.get('manifest_error', 'parse error')}. "
+                            "Restore from backup or run `paperforge upgrade --apply` to rewrite it."
+                        ),
+                        details={
+                            "phase": "vault_auth",
+                            "vault_state": "manifest_corrupt",
+                            "manifest_path": prov.get("manifest_path", ""),
+                            "manifest_error": prov.get("manifest_error", ""),
+                        },
+                    ),
+                )
             if prov.get("needs_upgrade"):
                 return PFResult(
                     ok=False,
@@ -751,6 +771,47 @@ class SyncService:
                 with timing.phase("sync.rebuild_index_after_cleanup"):
                     index_count = asset_index.build_index(self.vault, verbose, force_rebuild=rebuild_index)
 
+            # PF-P1-19 / CN-10: ensure .paperforge/logs/ exists so runtime-health is never degraded
+            try:
+                pf_dir = paths.get("paperforge")
+                if pf_dir is not None:
+                    (Path(pf_dir) / "logs").mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.debug("logs dir init skipped: %s", exc)
+
+            # PF-P0-01: Incrementally project formal-library.json into SQLite `papers` & `paper_fts`
+            # so immediate `paperforge search` and `memory-card base-snapshot` work after sync
+            # without requiring a manual `memory build` or `rebuild-db`.
+            metadata_embed_info: dict[str, Any] = {}
+            try:
+                from paperforge.memory.refresh import refresh_papers
+
+                envelope = asset_index.read_index(self.vault)
+                idx_items = envelope.get("items", []) if isinstance(envelope, dict) else (envelope or [])
+                idx_gen_at = str(envelope.get("generated_at", "") or "") if isinstance(envelope, dict) else ""
+                if idx_items:
+                    with timing.phase("sync.project_sqlite"):
+                        refresh_papers(
+                            self.vault,
+                            idx_items,
+                            prune_missing=True,
+                            generated_at_index=idx_gen_at,
+                        )
+                    # Tier A #1: Instant fail-soft local ONNX Title+Abstract embedding on sync
+                    # (<1s Day-1 semantic search when onnx_local model is installed on disk;
+                    # skips cleanly if model missing or API-paid provider, never fails sync).
+                    try:
+                        from paperforge.services.embedding import sync_embed_metadata_abstracts_local
+
+                        with timing.phase("sync.metadata_embed"):
+                            metadata_embed_info = sync_embed_metadata_abstracts_local(
+                                self.vault, idx_items
+                            )
+                    except Exception as emb_exc:  # noqa: BLE001
+                        logger.debug("Sync metadata-abstract ONNX embed skipped: %s", emb_exc)
+            except Exception as exc:
+                logger.warning("SQLite metadata/FTS projection skipped: %s", exc)
+
             try:
                 db_file = paths["paperforge"] / "indexes" / "paperforge.db"
                 if db_file.is_file():
@@ -897,16 +958,20 @@ class SyncService:
 
         is_ok = selection_result.get("failed", 0) == 0 and not selection_result.get("errors")
 
+        result_data: dict[str, Any] = {
+            "selection": selection_result,
+            "index": {"updated": index_count, "orphaned_cleaned": orphaned, "flat_cleaned": flat_cleaned},
+            "prune": {"preview": _prune_preview} if _prune_preview else None,
+            "ocr_runtime": ocr_runtime_summary,
+        }
+        if metadata_embed_info:
+            result_data["metadata_embed"] = metadata_embed_info
+
         result = PFResult(
             ok=is_ok,
             command="sync",
             version=__version__,
-            data={
-                "selection": selection_result,
-                "index": {"updated": index_count, "orphaned_cleaned": orphaned, "flat_cleaned": flat_cleaned},
-                "prune": {"preview": _prune_preview} if _prune_preview else None,
-                "ocr_runtime": ocr_runtime_summary,
-            },
+            data=result_data,
         )
 
         if _export_code != "ok":

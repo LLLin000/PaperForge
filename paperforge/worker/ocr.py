@@ -501,6 +501,75 @@ def _native_fallback_enabled() -> bool:
     return True
 
 
+def _emit_reconstruct_resolved_document(ocr_root: Path, key: str, meta: dict) -> Path | None:
+    """Emit a ``derived/resolved_document.json`` compatible with ``paperforge-reconstruct``.
+
+    Runs when no ``pfocr`` bundle already wrote ``derived/resolved_document.json``
+    (e.g. legacy postprocess or ``native_pdf`` offline extraction) so
+    ``paperforge-reconstruct`` never fails with ``missing derived/resolved_document.json``.
+    """
+    pfocr_resolved = ocr_root / ".pfocr-bundle" / "derived" / "resolved_document.json"
+    direct_resolved = ocr_root / "derived" / "resolved_document.json"
+    if pfocr_resolved.is_file():
+        return pfocr_resolved
+
+    structured_path = ocr_root / "structure" / "blocks.structured.jsonl"
+    if not structured_path.is_file():
+        return None
+    try:
+        from paperforge.core.io import read_jsonl as _read_jsonl
+
+        rows = _read_jsonl(structured_path)
+    except Exception:
+        return None
+    if not rows:
+        return None
+
+    pages_map: dict[int, dict] = {}
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        try:
+            pno = int(row.get("page") or 1)
+        except (TypeError, ValueError):
+            pno = 1
+        pw = float(row.get("page_width") or 595.276)
+        ph = float(row.get("page_height") or 790.866)
+        page_entry = pages_map.setdefault(
+            pno, {"page": pno, "width": pw, "height": ph, "blocks": []}
+        )
+        raw_bid = row.get("block_id")
+        bid = str(raw_bid) if raw_bid not in (None, "") else f"b{idx}"
+        span_sig = row.get("span_signature") if isinstance(row.get("span_signature"), dict) else {}
+        font_size = float(row.get("font_size") or span_sig.get("font_size") or 9.5)
+        blk: dict = {
+            "block_id": bid,
+            "page": pno,
+            "role": str(row.get("role") or row.get("seed_role") or "body_paragraph"),
+            "zone": str(row.get("zone") or ""),
+            "text": str(row.get("text") or ""),
+            "bbox": row.get("bbox") if isinstance(row.get("bbox"), list) else [0, 0, pw, ph],
+            "reading_order": int(row.get("reading_order") if row.get("reading_order") is not None else idx),
+            "font_size": font_size,
+        }
+        if row.get("heading_level") is not None:
+            blk["heading_level"] = row["heading_level"]
+        page_entry["blocks"].append(blk)
+
+    if not pages_map:
+        return None
+
+    payload = {
+        "schema_version": 1,
+        "paper_id": key,
+        "source_provider": str(meta.get("ocr_provider") or "native_pdf"),
+        "pages": [pages_map[p] for p in sorted(pages_map)],
+    }
+    direct_resolved.parent.mkdir(parents=True, exist_ok=True)
+    write_json(direct_resolved, payload)
+    return direct_resolved
+
+
 def run_native_pdf_ocr_for_key(
     vault: Path,
     key: str,
@@ -537,6 +606,10 @@ def run_native_pdf_ocr_for_key(
     page_num, md_path, json_path, fulltext_md_path, meta = postprocess_ocr_result(
         vault, key, results, meta=meta
     )
+    try:
+        _emit_reconstruct_resolved_document(paths["ocr"] / key, key, meta)
+    except Exception as _rd_exc:  # noqa: BLE001 — reconstruct bridge is best-effort
+        logger.debug("resolved_document.json bridge skipped for %s: %s", key, _rd_exc)
     health_path = paths["ocr"] / key / "health" / "ocr_health.json"
     health_report = read_json(health_path) if health_path.exists() else {}
     hard_reasons = _extract_hard_degraded_reasons(health_report)
@@ -786,6 +859,13 @@ def _read_meta_or_empty(meta_path: Path) -> dict:
 
 def validate_ocr_meta(paths: dict[str, Path], meta: dict) -> tuple[str, str]:
     status = str(meta.get("ocr_status", "pending") or "pending").strip().lower()
+    if status == "blocked" and (
+        str(meta.get("error_stage") or "").strip().lower() == "auth"
+        or meta.get("provider_error_status") in (401, 403)
+    ):
+        # Auth failure (e.g. HTTP 401 invalid API token) is NOT a paper defect:
+        # keep paper-level status as `pending` with the clear auth error message.
+        return ("pending", str(meta.get("error") or "PaddleOCR authentication failed"))
     if status not in ("done", "done_degraded"):
         return (status, str(meta.get("error", "") or ""))
     key = str(meta.get("zotero_key", "") or "").strip()
@@ -885,10 +965,17 @@ def _ocr_queue_unlock(lock) -> None:
         pass
 
 
-def write_ocr_queue(paths: dict[str, Path], queue_rows: list[dict]) -> None:
+def write_ocr_queue(
+    paths: dict[str, Path],
+    queue_rows: list[dict],
+    *,
+    remove_keys: set[str] | None = None,
+) -> None:
     """Merge-write the queue under a short lock: existing rows are kept and
     updated, never wholesale-replaced, so a concurrent ocr.run cannot
-    clobber another process's pending rows."""
+    clobber another process's pending rows. Settled keys passed via
+    ``remove_keys`` are explicitly removed so completed papers never stay
+    frozen at ``pending`` in ``ocr-queue.json`` (PF-P1-19)."""
     deduped = []
     seen = set()
     for row in queue_rows:
@@ -901,6 +988,9 @@ def write_ocr_queue(paths: dict[str, Path], queue_rows: list[dict]) -> None:
     try:
         existing = read_ocr_queue(paths)
         merged = {r.get("zotero_key"): r for r in existing if r.get("zotero_key")}
+        for k in (remove_keys or ()):
+            if k not in seen:
+                merged.pop(k, None)
         for row in deduped:
             merged[row["zotero_key"]] = row
         write_json(paths["ocr_queue"], list(merged.values()))
@@ -913,17 +1003,25 @@ def sync_ocr_queue(paths: dict[str, Path], target_rows: list[dict]) -> list[dict
     target_map = {row["zotero_key"]: row for row in target_rows}
     synced_queue: list[dict] = []
     queued_keys: set[str] = set()
+    settled_or_dropped: set[str] = set()
     for row in existing_queue:
         key = row.get("zotero_key")
         if not key or key not in target_map:
             continue
         target = target_map[key]
         if not target.get("has_pdf"):
+            settled_or_dropped.add(key)
             continue
         meta_path = paths["ocr"] / key / "meta.json"
         meta = _read_meta_or_empty(meta_path)
         status = str(meta.get("ocr_status", "pending") or "pending").strip().lower()
+        if status == "blocked" and (
+            str(meta.get("error_stage") or "").strip().lower() == "auth"
+            or meta.get("provider_error_status") in (401, 403)
+        ):
+            status = "pending"
         if status in OCR_SETTLED_STATUSES:
+            settled_or_dropped.add(key)
             continue
         if status == "nopdf":
             status = "pending"
@@ -945,6 +1043,11 @@ def sync_ocr_queue(paths: dict[str, Path], target_rows: list[dict]) -> list[dict
         meta_path = paths["ocr"] / key / "meta.json"
         meta = _read_meta_or_empty(meta_path)
         status = str(meta.get("ocr_status", "pending") or "pending").strip().lower()
+        if status == "blocked" and (
+            str(meta.get("error_stage") or "").strip().lower() == "auth"
+            or meta.get("provider_error_status") in (401, 403)
+        ):
+            status = "pending"
         if status in OCR_SETTLED_STATUSES:
             continue
         if status == "nopdf":
@@ -959,7 +1062,7 @@ def sync_ocr_queue(paths: dict[str, Path], target_rows: list[dict]) -> list[dict
                 "queue_status": status,
             }
         )
-    write_ocr_queue(paths, synced_queue)
+    write_ocr_queue(paths, synced_queue, remove_keys=settled_or_dropped)
     return synced_queue
 
 
@@ -3009,6 +3112,12 @@ def _postprocess_ocr_result_legacy(
     except Exception:
         pass
 
+    # Emit reconstruct-compatible derived/resolved_document.json for legacy/native_pdf bundles.
+    try:
+        _emit_reconstruct_resolved_document(ocr_root, key, meta)
+    except Exception:
+        pass
+
     # #126: verified success — publish the canonical hash, then clear the
     # publication marker (commit point). Missing artifacts leave the marker.
     if publish_ocr_result_hash(ocr_root) is not None:
@@ -4907,13 +5016,22 @@ def _run_ocr_impl(
     settled_snapshot.update(
         {r.get("zotero_key", ""): r.get("queue_status", "?") for r in ocr_queue}
     )
+    settled_keys = {
+        str(k)
+        for k, st in settled_snapshot.items()
+        if k and str(st).strip().lower() in OCR_SETTLED_STATUSES
+    }
     if queue_changed:
+        for row in ocr_queue:
+            rk = str(row.get("zotero_key", "") or "")
+            if rk and str(row.get("queue_status", "")).lower() in OCR_SETTLED_STATUSES:
+                settled_keys.add(rk)
         ocr_queue = [
             row
             for row in ocr_queue
             if str(row.get("queue_status", "")).lower() not in OCR_SETTLED_STATUSES
         ]
-    write_ocr_queue(paths, ocr_queue)
+    write_ocr_queue(paths, ocr_queue, remove_keys=settled_keys)
     # Determine exit code: 0 = all settled, 1 = some items still pending.
     final_remaining = [
         r

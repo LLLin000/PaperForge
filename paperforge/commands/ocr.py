@@ -635,6 +635,27 @@ def _run_ocr_status(
 
     paths = pipeline_paths(vault)
     ocr_root = paths.get("ocr")
+
+    # CN-09: Explicitly detect corrupt ocr-queue.json / ocr_queue.json instead of
+    # silently printing "OCR status: complete (no unfinished papers)."
+    corrupt_queues: list[dict[str, str]] = []
+    pf_dir = paths.get("paperforge")
+    queue_candidates: list[Path] = []
+    if paths.get("ocr_queue"):
+        queue_candidates.append(Path(paths["ocr_queue"]))
+    if pf_dir is not None:
+        for legacy_q in (Path(pf_dir) / "ocr_queue.json", Path(pf_dir) / "ocr" / "ocr_queue.json"):
+            if legacy_q not in queue_candidates:
+                queue_candidates.append(legacy_q)
+    for q_path in queue_candidates:
+        if q_path.is_file():
+            try:
+                parsed_q = _json.loads(q_path.read_text(encoding="utf-8"))
+                if not isinstance(parsed_q, (list, dict)):
+                    corrupt_queues.append({"path": str(q_path), "error": "expected JSON list or object"})
+            except Exception as exc:  # noqa: BLE001
+                corrupt_queues.append({"path": str(q_path), "error": str(exc)})
+
     jobs: list[dict] = []
     if ocr_root and ocr_root.exists():
         for meta_dir in sorted(ocr_root.iterdir()):
@@ -666,6 +687,28 @@ def _run_ocr_status(
                         "source_pdf": str(meta.get("source_pdf", "") or "")[:48],
                     }
                 )
+    if corrupt_queues:
+        if json_output:
+            print(
+                _json.dumps(
+                    {
+                        "status": "corrupt_queue",
+                        "count": len(jobs),
+                        "jobs": jobs,
+                        "corrupt_queues": corrupt_queues,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            for cq in corrupt_queues:
+                print(
+                    f"Error: OCR queue file is corrupt JSON ({cq['path']}): {cq['error']}",
+                    file=sys.stderr,
+                )
+            print("Run `paperforge ocr run` or delete the corrupt queue file to rebuild it.", file=sys.stderr)
+        return 1
+
     if not jobs:
         if json_output:
             print(_json.dumps({"status": "complete", "count": 0, "jobs": []}, ensure_ascii=False))
@@ -903,23 +946,19 @@ def _run_ocr_rebuild(
     resume: bool = False,
     parallel_workers: int = 4,
     structure_only: bool = False,
+    json_output: bool = False,
+    stream: bool = False,
 ) -> int:
     """Rebuild OCR-derived artifacts from existing raw blocks.
 
-    #126 progress contract — every non-dry-run rebuild (including a single
-    explicit key) emits the full token sequence:
-      OCR_REBUILD_START:{total}
-      OCR_REBUILD_PROGRESS:{current}:{total}:{key}
-      OCR_REBUILD_RESULT:{key}:ok|failed|skipped
-      OCR_REBUILD_DONE:{success}:{failed}:{skipped}
-
-    Exit codes: all requested keys succeeded → 0; any failed/skipped requested
-    key → 1; user stop → 130; --all with nothing needing rebuild → 0; explicit
-    keys with no candidates → 1.
+    #126 progress contract — when streaming (default CLI or ``--stream``), emits
+    NDJSON stream events. When ``--json`` is passed WITHOUT ``--stream``, emits
+    a single ``PFResult`` JSON object on stdout (PI-10).
     """
     from paperforge.worker.ocr_maintenance import collect_maintenance_rows
     from paperforge.worker.ocr_rebuild import run_derived_rebuild_for_keys
 
+    single_json = bool(json_output and not stream)
     rows = collect_maintenance_rows(vault)
     selected, reasons = _select_rebuild_keys(vault, rows, all_papers, status_filter, keys)
 
@@ -944,18 +983,33 @@ def _run_ocr_rebuild(
                 flush=True,
             )
         if keys:
-            # #137: stream chosen → exactly-one terminal (error), then EOF.
             from paperforge.core.ndjson import emit_terminal
             from paperforge import __version__ as _PFV
             from paperforge.core.result import PFError, PFResult
 
-            emit_terminal("error", "ocr.rebuild", PFResult(
+            err_res = PFResult(
                 ok=False, command="ocr rebuild", version=_PFV,
                 error=PFError(
                     ErrorCode.ACTION_UNAVAILABLE,
                     "No papers matched for rebuild",
                 ),
-            ))
+            )
+            if single_json:
+                print(err_res.to_json())
+            else:
+                emit_terminal("error", "ocr.rebuild", err_res)
+        elif single_json:
+            from paperforge import __version__ as _PFV
+            from paperforge.core.result import PFResult
+
+            print(
+                PFResult(
+                    ok=True,
+                    command="ocr rebuild",
+                    version=_PFV,
+                    data={"rebuilt": 0, "failed": 0, "skipped": 0},
+                ).to_json()
+            )
         # #126: an explicit key list that cannot enter rebuild is a failure.
         return 1 if keys else 0
 
@@ -974,24 +1028,43 @@ def _run_ocr_rebuild(
     total = len(selected)
 
     if dry_run:
-        print(f"Would rebuild {total} paper(s):")
-        for k in selected:
-            reason = reasons.get(k, "manual_override")
-            print(f"  - {k}: {reason}")
+        if single_json:
+            from paperforge import __version__ as _PFV
+            from paperforge.core.result import PFResult
+
+            print(
+                PFResult(
+                    ok=True,
+                    command="ocr rebuild",
+                    version=_PFV,
+                    data={
+                        "dry_run": True,
+                        "selected": selected,
+                        "reasons": {k: reasons.get(k, "manual_override") for k in selected},
+                    },
+                ).to_json()
+            )
+        else:
+            print(f"Would rebuild {total} paper(s):")
+            for k in selected:
+                reason = reasons.get(k, "manual_override")
+                print(f"  - {k}: {reason}")
         return 0
 
     from paperforge.worker._progress import progress_bar
     from paperforge.core.ndjson import emit_item_result, emit_progress, emit_start
 
-    emit_start("ocr.rebuild", total=total)
+    if not single_json:
+        emit_start("ocr.rebuild", total=total)
     _count = 0
 
     def _on_progress(key: str, result: dict) -> None:
         nonlocal _count
         _count += 1
         status = result.get("status", "unknown")
-        emit_progress("ocr.rebuild", _count, total, item_id=key)
-        emit_item_result("ocr.rebuild", key, status)
+        if not single_json:
+            emit_progress("ocr.rebuild", _count, total, item_id=key)
+            emit_item_result("ocr.rebuild", key, status)
 
     # Force sequential for cooperative stop; the parallel path now stops
     # between chunks (#126 G5), but serial remains the CLI default.
@@ -1016,10 +1089,14 @@ def _run_ocr_rebuild(
         from paperforge.core.result import PFResult, PFError
         from paperforge.core.errors import ErrorCode as _EC
 
-        emit_terminal("error", "ocr.rebuild", PFResult(
+        err_res = PFResult(
             ok=False, command="ocr rebuild", version=_PFV,
             error=PFError(code=_EC.INTERNAL_ERROR, message=str(exc)),
-        ))
+        )
+        if single_json:
+            print(err_res.to_json())
+        else:
+            emit_terminal("error", "ocr.rebuild", err_res)
         _restore_signal()
         return 1
 
@@ -1050,7 +1127,10 @@ def _run_ocr_rebuild(
             data={"rebuilt": success_count, "failed": failed_count, "skipped": skipped_count},
         ))
     )
-    emit_terminal(_terminal[0], "ocr.rebuild", _terminal[1])
+    if single_json:
+        print(_terminal[1].to_json())
+    else:
+        emit_terminal(_terminal[0], "ocr.rebuild", _terminal[1])
     _restore_signal()
 
     if _real_stop:
@@ -1256,6 +1336,8 @@ def _run_ocr_dispatch(args, vault, json_output, ocr_action, keys, diagnose_only)
             resume=getattr(args, "resume", False),
             parallel_workers=parallel_workers,
             structure_only=bool(getattr(args, "structure_only", False)),
+            json_output=json_output,
+            stream=bool(getattr(args, "stream", False)),
         )
 
     collection = str(getattr(args, "collection", "") or "").strip()

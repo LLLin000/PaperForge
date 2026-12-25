@@ -1154,6 +1154,49 @@ def _duplicate_block_ids_from_blocks(blocks: list[dict]) -> set[str]:
     return {key for key, count in counts.items() if count > 1}
 
 
+_RE_INLINE_NUMERIC_CITE = re.compile(r"\[\s*\d+(?:\s*[-–,]\s*\d+)*\s*\]")
+
+
+def is_substantive_body_prose_block(block: dict) -> bool:
+    """Guard against misclassifying substantive academic body prose (e.g. narrow
+    page-1 right-column intro continuation `p1_b8` with ~110 words and citations
+    `[4]–[8]`) as ``frontmatter_support`` and silently deleting it from fulltext.
+    """
+    raw_label = str(block.get("raw_label") or block.get("block_label") or "").strip().lower()
+    seed_role = str(block.get("seed_role") or "").strip().lower()
+    if raw_label in {
+        "footnote", "header", "footer", "header_image", "footer_image",
+        "abstract", "reference", "reference_content", "figure_title",
+        "table_title", "table", "image", "chart", "doc_title", "formula_number",
+    }:
+        return False
+    if seed_role not in {"body_paragraph", ""} and raw_label != "text":
+        return False
+    if block.get("_object_owner_id") or block.get("_object_consumed"):
+        return False
+    text = str(block.get("text") or block.get("block_content") or "").strip()
+    if not text:
+        return False
+    text_plain = re.sub(r"<[^>]+>", " ", text)
+    text_plain = re.sub(r"\s+", " ", text_plain).strip()
+    if not text_plain:
+        return False
+    lower = text_plain.lower()
+    if _is_explicit_frontmatter_support_furniture(text_plain):
+        return False
+    if "@" in text_plain or "e-mail:" in lower or "email:" in lower or "http://" in lower or "https://" in lower:
+        return False
+    words = text_plain.split()
+    word_count = len(words)
+    has_cite = bool(_RE_INLINE_NUMERIC_CITE.search(text_plain))
+    if word_count >= 45:
+        return True
+    if word_count >= 25 and has_cite:
+        return True
+    sentence_ends = len(re.findall(r"[.!?](?:\s|\[|$)", text_plain))
+    return word_count >= 30 and sentence_ends >= 2
+
+
 def _is_explicit_frontmatter_support_furniture(text: str) -> bool:
     lower = text.strip().lower()
     if not lower:
@@ -1245,6 +1288,9 @@ def _is_frontmatter_side_candidate(
 
     text = str(block.get("text") or block.get("block_content") or "").strip()
     if not text:
+        return False
+
+    if is_substantive_body_prose_block(block):
         return False
 
     lower = text.lower()
@@ -5464,6 +5510,9 @@ def _demote_early_frontmatter_body_leaks(blocks: list[dict]) -> None:
             continue
         if seed_role == "abstract_body":
             continue
+        if is_substantive_body_prose_block(block):
+            body_started = True
+            continue
         text = _block_text(block).strip()
         text_plain = _strip_inline_html(text)
         lower = text.lower()
@@ -5486,7 +5535,7 @@ def _demote_early_frontmatter_body_leaks(blocks: list[dict]) -> None:
         # Journal badge/marker text above the real title — not body content
         if lower in ("highlighted paper", "research highlight", "highlight", "research article",
                       "review article", "original article", "editorial", "letter", "perspective",
-                      "communication", "technical note", "case report"):
+                      "communication", "technical note", "case report", "check for updates"):
             block["role"] = "frontmatter_noise"
             block["render_default"] = False
             continue

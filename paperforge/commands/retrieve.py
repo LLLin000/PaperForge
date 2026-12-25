@@ -325,17 +325,28 @@ def run(args: argparse.Namespace) -> int:
         state = status.get("vector_state", "not_built")
         if not healthy and state == "ready":
             state = "corrupted" if status.get("corrupted") else "unhealthy"
+        elif healthy and valid_total == 0 and state in ("ready", "not_built"):
+            state = "empty"
+        if state == "empty":
+            msg = "Vector index is empty (0 chunks indexed — run OCR on PDFs first, then run `paperforge embed build`)."
+            next_act = "ocr.run" if int(status.get("total_body_units", 0) or 0) == 0 else "embed.build"
+        elif state == "not_built":
+            msg = "Vector index is not_built. Rebuild vectors before retrieving."
+            next_act = "embed.build"
+        else:
+            msg = f"Vector index is {state}. Rebuild required."
+            next_act = "embed.build"
         result = PFResult(
             ok=False,
             command="retrieve",
             version=PF_VERSION,
             error=PFError(
                 code=ErrorCode.PRECONDITION_FAILED,
-                message=f"Vector index is {state}. {'Rebuild vectors before retrieving.' if state == 'not_built' else 'Rebuild required.'}",
+                message=msg,
             ),
             data={
                 # T9 (#170): registered action id, never a command string.
-                "next_action_id": "embed.build",
+                "next_action_id": next_act,
                 "vector_state": state,
             },
         )

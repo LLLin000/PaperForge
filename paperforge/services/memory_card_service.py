@@ -439,13 +439,17 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                     }
                     has_root_col = "paper_root" in paper_cols
                     has_pdf_col = "pdf_path" in paper_cols
+                    has_part_col = "journal_partition" in paper_cols
+                    has_if_src_col = "impact_factor_source" in paper_cols
                     for r in conn.execute(
                         f"""SELECT zotero_key, title, first_author, year, journal,
                                    impact_factor, domain, collections_json, has_pdf,
                                    do_ocr, analyze, ocr_status, deep_reading_status,
                                    main_note_path, note_path,
                                    {"COALESCE(paper_root, '')" if has_root_col else "''"} AS paper_root,
-                                   {"COALESCE(pdf_path, '')" if has_pdf_col else "''"} AS pdf_path
+                                   {"COALESCE(pdf_path, '')" if has_pdf_col else "''"} AS pdf_path,
+                                   {"COALESCE(journal_partition, '')" if has_part_col else "''"} AS journal_partition,
+                                   {"COALESCE(impact_factor_source, '')" if has_if_src_col else "''"} AS impact_factor_source
                             FROM papers"""
                     ).fetchall():
                         cols_val: list[str] = []
@@ -461,6 +465,8 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                             "year": str(r["year"] or ""),
                             "journal": str(r["journal"] or ""),
                             "impact_factor": str(r["impact_factor"] or ""),
+                            "impact_factor_source": str(r["impact_factor_source"] or ""),
+                            "journal_partition": str(r["journal_partition"] or ""),
                             "domain": str(r["domain"] or ""),
                             "collections": cols_val,
                             "has_pdf": bool(r["has_pdf"]),
@@ -535,9 +541,12 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
     compat_ok = vec_truth["compat_state"] == "compatible"
 
     rows: dict[str, dict[str, Any]] = {}
-    state_authority = "sqlite" if db_has_papers_table else "index_json"
+    # PF-P0-01: Fall back to formal-library.json whenever `papers` table is empty
+    # while formal-library.json already has records (e.g. freshly initialized DB).
+    use_sqlite = db_has_papers_table and (bool(db_papers) or not items_by_key)
+    state_authority = "sqlite" if use_sqlite else "index_json"
 
-    if db_has_papers_table:
+    if use_sqlite:
         # SQLite `papers` is SSOT: never resurrect deleted keys or empty tables from formal-library.json.
         for key, db_p in db_papers.items():
             item = items_by_key.get(key, {})
@@ -625,8 +634,8 @@ def get_base_table_snapshot(vault: Path) -> dict[str, Any]:
                 "year": str(db_p.get("year") or item.get("year") or ""),
                 "journal": str(db_p.get("journal") or item.get("journal") or ""),
                 "impact_factor": str(db_p.get("impact_factor") or item.get("impact_factor") or ""),
-                "impact_factor_source": str(item.get("impact_factor_source") or ""),
-                "journal_partition": str(item.get("journal_partition") or ""),
+                "impact_factor_source": str(db_p.get("impact_factor_source") or item.get("impact_factor_source") or ""),
+                "journal_partition": str(db_p.get("journal_partition") or item.get("journal_partition") or ""),
                 "domain": str(db_p.get("domain") or item.get("domain") or ""),
                 "collections": db_p.get("collections") or [
                     str(c) for c in (item.get("collections") or []) if str(c).strip()

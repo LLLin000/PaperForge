@@ -18,12 +18,15 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Collection
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 # The embedding provider is the openai-compatible provider seam; its endpoint
 # is semantically identity-bearing (different endpoints → different embedding
@@ -314,6 +317,46 @@ def _papers_with_vectors(conn: sqlite3.Connection) -> list[str]:
 
 # ── probe read model ──────────────────────────────────────────────────────
 
+def _no_pdf_keys_map(
+    vault: Path,
+    keys: Collection[str] | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> set[str]:
+    """Return the set of keys explicitly known to have ``has_pdf == False``
+    (no PDF attachment in Zotero) so reconcile never queues them for ``ocr.run``."""
+    from paperforge.worker.asset_index import read_index
+
+    wanted = set(keys) if keys is not None else None
+    no_pdf: set[str] = set()
+    try:
+        try:
+            envelope = read_index(vault, readonly=True)
+        except TypeError:
+            envelope = read_index(vault)
+        items = envelope.get("items") if isinstance(envelope, dict) else (envelope or [])
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("zotero_key", "") or "").strip()
+            if not key or (wanted is not None and key not in wanted):
+                continue
+            if item.get("has_pdf") is False and not str(item.get("pdf_path") or "").strip():
+                no_pdf.add(key)
+    except Exception:
+        pass
+    if conn is not None:
+        try:
+            for r in conn.execute("SELECT zotero_key, has_pdf, COALESCE(pdf_path, '') FROM papers").fetchall():
+                key = str(r[0] or "").strip()
+                if not key or (wanted is not None and key not in wanted):
+                    continue
+                if int(r[1] or 0) == 0 and not str(r[2] or "").strip():
+                    no_pdf.add(key)
+        except sqlite3.Error:
+            pass
+    return no_pdf
+
+
 def _canonical_pdf_map(
     vault: Path,
     keys: Collection[str] | None = None,
@@ -486,10 +529,50 @@ def _probe_lineage(
 ) -> dict[str, Any]:
     """Build the lineage read model for all or an explicit paper scope.
 
-    ``requested_keys`` is validated against the canonical paper universe
-    before any per-paper materialization is inspected.  Library residuals and
-    orphan scans are included only for the full-library observation.
+    Catches ``sqlite3.DatabaseError`` on a corrupt ``paperforge.db`` and
+    quarantines + rebuilds cleanly via ``build_from_index`` instead of
+    propagating an unhandled traceback.
     """
+    try:
+        return _probe_lineage_once(
+            vault, requested_keys=requested_keys, include_library=include_library
+        )
+    except sqlite3.DatabaseError as exc:
+        logger.warning(
+            "Corrupt paperforge.db detected during lineage probe (%s); quarantining and rebuilding",
+            exc,
+        )
+        try:
+            from paperforge.memory.builder import build_from_index
+
+            build_from_index(vault)
+            return _probe_lineage_once(
+                vault, requested_keys=requested_keys, include_library=include_library
+            )
+        except Exception as rebuild_exc:  # noqa: BLE001
+            return {
+                "schema_version": 2,
+                "module": "lineage",
+                "capability_state": "unavailable",
+                "reason": {
+                    "code": "lineage.db_corrupt",
+                    "text": (
+                        f"Memory database is corrupt ({exc}); automatic rebuild failed ({rebuild_exc}). "
+                        "Run `paperforge memory build` to recover."
+                    ),
+                },
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "papers": {},
+            }
+
+
+def _probe_lineage_once(
+    vault: Path,
+    *,
+    requested_keys: Collection[str] | None = None,
+    include_library: bool = True,
+) -> dict[str, Any]:
+    """Single attempt at building the lineage read model."""
     from paperforge.config import paperforge_paths
 
     paths = paperforge_paths(vault)
@@ -535,6 +618,7 @@ def _probe_lineage(
         )
         embedding_identity = _current_embedding_identity(conn, vault)
         bulk = _load_lineage_bulk_caches(conn, keys, has_lineage_table)
+        no_pdf_keys = _no_pdf_keys_map(vault, keys, conn=conn)
         manifest_map = bulk["manifest_map"]
         vec_lineage_map = bulk["vec_lineage_map"]
         has_vec_tables = bulk["has_vec_tables"]
@@ -565,7 +649,11 @@ def _probe_lineage(
             _ocr_dir = (ocr_root / key) if ocr_root is not None else None
             _canonical_pdf = canonical_pdfs.get(key)
 
-            def _compute_ocr_bundle() -> tuple[str, str | None, str | None, dict | None, bool]:
+            def _compute_ocr_bundle(
+                _ocr_dir: Path | None = _ocr_dir,
+                _canonical_pdf: Path | None = _canonical_pdf,
+                _key: str = key,
+            ) -> tuple[str, str | None, str | None, dict | None, bool]:
                 # meta.json is read ONCE per paper for the whole observation —
                 # lifecycle, detail, version, and execution all consume it.
                 _raw_meta = read_meta(_ocr_dir) if _ocr_dir is not None else None
@@ -578,6 +666,13 @@ def _probe_lineage(
                     if _ost == "current"
                     else _ocr_detail(_ocr_dir, canonical_pdf=_canonical_pdf, meta=_meta)
                 )
+                if (
+                    _ost == "missing"
+                    and _key in no_pdf_keys
+                    and _canonical_pdf is None
+                    and _odet not in ("queued", "blocked", "raw_not_file", "raw_permission")
+                ):
+                    _odet = "no_pdf"
                 _oexec = _ocr_execution_detail(_ocr_dir, meta=_meta)
                 _ovold = bool(_ocr_version_old(_ocr_dir, meta=_meta))
                 return (_ost, _oid, _odet, _oexec, _ovold)
@@ -594,7 +689,7 @@ def _probe_lineage(
                 _cached_bundle = cached_stat_verdict(
                     _watch_paths,
                     _verdict_ns,
-                    lambda: json.dumps(_compute_ocr_bundle(), separators=(",", ":")),
+                    lambda _fn=_compute_ocr_bundle: json.dumps(_fn(), separators=(",", ":")),
                 )
                 if _cached_bundle is not None:
                     try:

@@ -544,7 +544,7 @@ def run_doctor(
     _ptr = _read_pointer()
     _PTR_SETUP_FIX = "Run `paperforge setup` to publish the executable PaperForge runtime"
     _PTR_REPAIR_FIX = "Run `paperforge repair --runtime` to rebuild and republish the runtime"
-    _PTR_UPDATE_FIX = "Run `paperforge update` to publish the current PaperForge runtime"
+    _PTR_UPDATE_FIX = "Run `paperforge setup` to publish the current PaperForge runtime"
     interp: str | None = None
     if _ptr is None:
         add_check("Python 环境 (插件)", "fail", "未发布已验证的运行时 pointer", _PTR_SETUP_FIX)
@@ -1507,8 +1507,44 @@ def run_status(vault: Path, verbose: bool = False, json_output: bool = False) ->
     maturity_distribution = {}
     if summary is not None:
         lifecycle_level_counts = summary["lifecycle_level_counts"]
-        health_aggregate = summary["health_aggregate"]
+        health_aggregate = {
+            k: (dict(v) if isinstance(v, dict) else v)
+            for k, v in (summary["health_aggregate"] or {}).items()
+        }
         maturity_distribution = summary["maturity_distribution"]
+        # Reconcile pdf_health.healthy to count ONLY actual PDF-bearing healthy papers
+        # (never count no-PDF papers as healthy PDFs in status --json or text output).
+        try:
+            from paperforge.worker.asset_index import read_index as _read_idx_for_pdf_health
+
+            _idx_env_ph = _read_idx_for_pdf_health(vault)
+            _idx_rows_ph = (
+                _idx_env_ph.get("items", [])
+                if isinstance(_idx_env_ph, dict)
+                else (_idx_env_ph or [])
+            )
+            if _idx_rows_ph and isinstance(health_aggregate.get("pdf_health"), dict):
+                _pdf_healthy_cnt = 0
+                _pdf_unhealthy_cnt = 0
+                for _it in _idx_rows_ph:
+                    if not isinstance(_it, dict):
+                        continue
+                    _h_dict = _it.get("health") if isinstance(_it.get("health"), dict) else {}
+                    _pdf_h_str = str(_h_dict.get("pdf_health", "healthy") or "healthy")
+                    if "has_pdf" in _it:
+                        _has_pdf_val = bool(_it.get("has_pdf"))
+                    else:
+                        _has_pdf_val = str(_it.get("lifecycle") or "").strip().lower() != "indexed"
+                    if _has_pdf_val and _pdf_h_str == "healthy":
+                        _pdf_healthy_cnt += 1
+                    else:
+                        _pdf_unhealthy_cnt += 1
+                health_aggregate["pdf_health"] = {
+                    "healthy": _pdf_healthy_cnt,
+                    "unhealthy": _pdf_unhealthy_cnt,
+                }
+        except Exception:
+            pass
 
     try:
         from paperforge.memory.db import get_connection, get_memory_db_path, open_live_reader
@@ -1631,7 +1667,7 @@ def run_status(vault: Path, verbose: bool = False, json_output: bool = False) ->
     print(f"- literature_dir: {cfg['literature_dir']}")
     print(f"- exports: {len(export_files)} JSON file(s)")
     print(f"- domains: {len(config.get('domains', []))}")
-    print(f"- formal_notes: {record_count}")
+    print(f"- records: {record_count}")
     print(f"- formal_notes: {note_count}")
     print(f"- bases: {base_count}")
     # Phase 25: index section (only when canonical index available)
@@ -1644,8 +1680,22 @@ def run_status(vault: Path, verbose: bool = False, json_output: bool = False) ->
             f"ai_ready={lc['ai_context_ready']}"
         )
         ha = health_aggregate
+        from paperforge.worker.asset_index import read_index as _read_idx_for_status
+
+        _idx_env = _read_idx_for_status(vault)
+        _idx_rows = (
+            _idx_env.get("items", []) if isinstance(_idx_env, dict) else (_idx_env or [])
+        )
+        if _idx_rows:
+            _pdf_present = sum(
+                1 for it in _idx_rows if isinstance(it, dict) and bool(it.get("has_pdf"))
+            )
+            _pdf_missing = len(_idx_rows) - _pdf_present
+        else:
+            _pdf_present = ha["pdf_health"]["healthy"]
+            _pdf_missing = ha["pdf_health"]["unhealthy"]
         print(
-            f"  health: pdf={ha['pdf_health']['healthy']}/{ha['pdf_health']['unhealthy']} "
+            f"  health: pdf={_pdf_present}/{_pdf_missing} "
             f"ocr={ha['ocr_health']['healthy']}/{ha['ocr_health']['unhealthy']} "
             f"note={ha['note_health']['healthy']}/{ha['note_health']['unhealthy']} "
             f"asset={ha['asset_health']['healthy']}/{ha['asset_health']['unhealthy']}"
